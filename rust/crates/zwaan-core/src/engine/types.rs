@@ -359,6 +359,78 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct PagedKvParams {
+    pub block_size: u32,
+    pub gpu_blocks: u32,
+    pub host_blocks: u32,
+    pub enable_prefix_cache: bool,
+    pub use_pinned_host: bool,
+    pub enable_checksums: bool,
+    pub max_cached_blocks: u32,
+    pub model_revision: Option<String>,
+    pub adapter_id: Option<String>,
+}
+
+impl PagedKvParams {
+    pub fn with_block_size(block_size: u32) -> Self {
+        Self {
+            block_size,
+            enable_prefix_cache: true,
+            use_pinned_host: true,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PagedKvStats {
+    pub block_size: u32,
+    pub gpu_blocks_total: u32,
+    pub gpu_blocks_used: u32,
+    pub gpu_blocks_pinned: u32,
+    pub host_blocks_total: u32,
+    pub host_blocks_used: u32,
+    pub host_blocks_pinned: u32,
+    pub shared_blocks: u32,
+    pub cached_unreferenced: u32,
+    pub migrating_blocks: u32,
+    pub gpu_bytes_total: u64,
+    pub host_bytes_total: u64,
+    pub logical_kv_bytes: u64,
+    pub physical_kv_bytes_used: u64,
+    pub prefix_hits: u64,
+    pub prefix_misses: u64,
+    pub cow_copies: u64,
+    pub cow_bytes: u64,
+    pub mig_h2d_count: u64,
+    pub mig_d2h_count: u64,
+    pub mig_bytes: u64,
+    pub evictions: u64,
+    pub reclaims: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NativeExecStats {
+    pub graph_builds: u64,
+    pub graph_allocs: u64,
+    pub graph_reuses: u64,
+    pub sync_calls: u64,
+    pub last_graph_build_us: u64,
+    pub last_graph_alloc_us: u64,
+    pub last_compute_us: u64,
+    pub last_logits_d2h_us: u64,
+    pub compute_workspace_gpu: u64,
+    pub compute_workspace_cpu: u64,
+    pub kv_cache_bytes: u64,
+    pub last_sched_splits: i32,
+    pub last_n_outputs: u32,
+    pub using_flash_attn: bool,
+    pub using_gpu_argmax: bool,
+    pub using_pinned_host: bool,
+    pub paged_kv_active: bool,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct EngineTelemetry {
     pub eval_prefill_calls: u64,

@@ -474,6 +474,7 @@ async fn api_status(State(state): State<AppState>) -> Json<Value> {
     let mut n_layers: usize = 0;
     let mut vision_enabled = false;
     let mut engine_tel: Option<Value> = None;
+    let mut scheduler_tel: Option<Value> = None;
     let mut loras: Vec<Value> = Vec::new();
     let mut inspected_layout: Option<GgufLayout> = None;
 
@@ -490,6 +491,9 @@ async fn api_status(State(state): State<AppState>) -> Json<Value> {
         n_layers = ist.n_layers.max(0) as usize;
         if let Some(etel) = rt.telemetry_snapshot().await {
             engine_tel = Some(json!(etel));
+        }
+        if let Some(snap) = rt.scheduler_snapshot().await {
+            scheduler_tel = Some(json!(snap));
         }
         state.backend_healthy.store(backend_ok, Ordering::Relaxed);
     } else if let Ok(hr) = state
@@ -626,6 +630,7 @@ async fn api_status(State(state): State<AppState>) -> Json<Value> {
         "vision_enabled": vision_enabled,
         "vram_profile": cfg.vram_profile,
         "zwaan": engine_tel,
+        "scheduler": scheduler_tel,
         "model_capabilities": model_caps_json,
         "hardware_profile": hw_summary,
         "calibrated": sup.calibrated,

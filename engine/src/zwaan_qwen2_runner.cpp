@@ -468,9 +468,17 @@ ExecResult Qwen2Runner::create(
                             + 65536;
     r->graph_meta_buf_.resize(meta_bytes);
 
-    // Pre-reserve compute workspace from worst-case measure graph (n_ubatch tokens, full KV row capacity).
+    // Pre-reserve compute workspace from worst-case measure graph (n_ubatch tokens, full KV row capacity,
+    // and up to min(n_seq_max, n_ubatch) simultaneous output rows so continuous batching does not realloc).
     GraphHandles measure{};
-    std::vector<int32_t> measure_out = { r->cfg_.n_ubatch - 1 };
+    const int32_t n_measure_out = (r->cfg_.n_seq_max > 1)
+        ? std::min<int32_t>(r->cfg_.n_seq_max, r->cfg_.n_ubatch)
+        : 1;
+    std::vector<int32_t> measure_out;
+    measure_out.reserve(static_cast<size_t>(n_measure_out));
+    for (int32_t i = 0; i < n_measure_out; ++i) {
+        measure_out.push_back(r->cfg_.n_ubatch - n_measure_out + i);
+    }
     if (!r->build_graph(r->cfg_.n_ubatch, max_kv_rows, measure_out,
                         r->host_embd_cap_, r->gpu_argmax_cap_, measure)) {
         return {ExecStatus::InternalError, "failed to construct worst-case measure graph"};
@@ -703,9 +711,57 @@ ExecResult Qwen2Runner::eval_ubatch(
     }
 
     // 3. Upload unpadded causal mask (O(1) 2-byte delta update on contiguous single-seq cached decode;
-    //    exact logical block-table interval mask in paged mode; per-(seq_id, pos) isolation for multi-seq!)
+    //    single-lock coalesced block-slot interval mask in paged mode; per-(seq_id, pos) isolation for multi-seq!)
     const size_t mask_elems = static_cast<size_t>(n_kv) * static_cast<size_t>(n_tokens);
     const bool single_seq_fast = !cfg_.paged_kv && kv_.is_contiguous_single_seq();
+    auto fill_paged_mask_rows = [&](auto * mptr, auto ninf_val) {
+        using ElemT = std::remove_pointer_t<decltype(mptr)>;
+        const uint32_t bs = pkv_.block_size();
+        const size_t n_seq_cap = static_cast<size_t>(std::max<int32_t>(1, cfg_.n_seq_max));
+        if (pkv_slot_cache_.size() != n_seq_cap) {
+            pkv_slot_cache_.assign(n_seq_cap, {});
+            pkv_slot_cached_.assign(n_seq_cap, 0u);
+        } else {
+            std::fill(pkv_slot_cached_.begin(), pkv_slot_cached_.end(), 0u);
+        }
+        for (int32_t i = 0; i < n_tokens; ++i) {
+            ElemT * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(n_kv);
+            std::fill_n(row, static_cast<size_t>(n_kv), ninf_val);
+            const int32_t s_i = plan_seq_ids[static_cast<size_t>(i)];
+            const int32_t p_i = plan_positions[static_cast<size_t>(i)];
+            if (s_i < 0 || static_cast<size_t>(s_i) >= n_seq_cap || p_i < 0) { continue; }
+            auto & slots = pkv_slot_cache_[static_cast<size_t>(s_i)];
+            if (!pkv_slot_cached_[static_cast<size_t>(s_i)]) {
+                pkv_.seq_block_slots(s_i, slots);
+                pkv_slot_cached_[static_cast<size_t>(s_i)] = 1u;
+            }
+            const size_t max_lb = static_cast<size_t>(p_i) / bs;
+            int32_t run_start = -1;
+            int32_t run_end = -1;
+            for (size_t lb = 0; lb <= max_lb && lb < slots.size(); ++lb) {
+                const uint32_t slot = slots[lb];
+                if (slot == std::numeric_limits<uint32_t>::max()) { continue; }
+                const int32_t base = static_cast<int32_t>(slot * bs);
+                const int32_t b_start = static_cast<int32_t>(lb * bs);
+                const int32_t valid = std::min<int32_t>(static_cast<int32_t>(bs), p_i - b_start + 1);
+                const int32_t end = std::min<int32_t>(base + valid, n_kv);
+                if (base >= end) { continue; }
+                if (run_start < 0) {
+                    run_start = base;
+                    run_end = end;
+                } else if (base == run_end) {
+                    run_end = end;
+                } else {
+                    std::memset(row + run_start, 0, static_cast<size_t>(run_end - run_start) * sizeof(ElemT));
+                    run_start = base;
+                    run_end = end;
+                }
+            }
+            if (run_start >= 0 && run_start < run_end) {
+                std::memset(row + run_start, 0, static_cast<size_t>(run_end - run_start) * sizeof(ElemT));
+            }
+        }
+    };
     if (use_flash_attn_) {
         const uint16_t h_zero = f32_to_f16_mask(0.0f);
         const uint16_t h_ninf = f32_to_f16_mask(-INFINITY);
@@ -720,26 +776,7 @@ ExecResult Qwen2Runner::eval_ubatch(
             set_input_pinned(gh.inp_mask, mptr, 0, mask_elems * sizeof(uint16_t));
         } else {
             if (cfg_.paged_kv) {
-                const uint32_t bs = pkv_.block_size();
-                for (int32_t i = 0; i < n_tokens; ++i) {
-                    uint16_t * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(n_kv);
-                    std::fill_n(row, static_cast<size_t>(n_kv), h_ninf);
-                    const int32_t s_i = plan_seq_ids[static_cast<size_t>(i)];
-                    const int32_t p_i = plan_positions[static_cast<size_t>(i)];
-                    const auto blks = pkv_.seq_block_handles(s_i);
-                    const size_t max_lb = static_cast<size_t>(p_i) / bs;
-                    for (size_t lb = 0; lb <= max_lb && lb < blks.size(); ++lb) {
-                        PagedBlockInfo bi;
-                        if (pkv_.inspect_block(blks[lb], bi) != PagedKvStatus::Ok) { continue; }
-                        const int32_t base = static_cast<int32_t>(bi.slot_index * bs);
-                        const int32_t b_start = static_cast<int32_t>(lb * bs);
-                        const int32_t valid = std::min<int32_t>(static_cast<int32_t>(bs), p_i - b_start + 1);
-                        const int32_t end = std::min<int32_t>(base + valid, n_kv);
-                        if (base < end) {
-                            std::memset(row + base, 0, static_cast<size_t>(end - base) * sizeof(uint16_t));
-                        }
-                    }
-                }
+                fill_paged_mask_rows(mptr, h_ninf);
             } else if (single_seq_fast) {
                 for (int32_t i = 0; i < n_tokens; ++i) {
                     uint16_t * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(n_kv);
@@ -776,26 +813,7 @@ ExecResult Qwen2Runner::eval_ubatch(
         pinned_mask_.ensure_bytes(mask_elems * sizeof(float));
         float * mptr = pinned_mask_.as<float>();
         if (cfg_.paged_kv) {
-            const uint32_t bs = pkv_.block_size();
-            for (int32_t i = 0; i < n_tokens; ++i) {
-                float * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(n_kv);
-                std::fill_n(row, static_cast<size_t>(n_kv), -INFINITY);
-                const int32_t s_i = plan_seq_ids[static_cast<size_t>(i)];
-                const int32_t p_i = plan_positions[static_cast<size_t>(i)];
-                const auto blks = pkv_.seq_block_handles(s_i);
-                const size_t max_lb = static_cast<size_t>(p_i) / bs;
-                for (size_t lb = 0; lb <= max_lb && lb < blks.size(); ++lb) {
-                    PagedBlockInfo bi;
-                    if (pkv_.inspect_block(blks[lb], bi) != PagedKvStatus::Ok) { continue; }
-                    const int32_t base = static_cast<int32_t>(bi.slot_index * bs);
-                    const int32_t b_start = static_cast<int32_t>(lb * bs);
-                    const int32_t valid = std::min<int32_t>(static_cast<int32_t>(bs), p_i - b_start + 1);
-                    const int32_t end = std::min<int32_t>(base + valid, n_kv);
-                    if (base < end) {
-                        std::memset(row + base, 0, static_cast<size_t>(end - base) * sizeof(float));
-                    }
-                }
-            }
+            fill_paged_mask_rows(mptr, -INFINITY);
         } else if (single_seq_fast) {
             for (int32_t i = 0; i < n_tokens; ++i) {
                 float * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(n_kv);
@@ -854,6 +872,8 @@ ExecResult Qwen2Runner::eval_ubatch(
     }
 
     ggml_backend_sched_synchronize(sched_);
+    stats_.sync_calls++;
+    stats_.last_n_outputs = static_cast<uint32_t>(gh.n_outputs);
     const auto t_comp1 = std::chrono::steady_clock::now();
     stats_.last_compute_us = elapsed_us(t_comp0, t_comp1);
 

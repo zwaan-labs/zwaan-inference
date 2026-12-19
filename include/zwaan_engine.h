@@ -556,6 +556,34 @@ ZWAAN_API zwaan_status_t zwaan_kv_migrate_seq(
     zwaan_seq_id_t    seq_id,
     uint32_t          target_tier);
 
+/* Read-only execution and resource telemetry (additive ABI v1). */
+typedef struct zwaan_exec_stats {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint64_t graph_builds;
+    uint64_t graph_allocs;
+    uint64_t graph_reuses;
+    uint64_t sync_calls;
+    uint64_t last_graph_build_us;
+    uint64_t last_graph_alloc_us;
+    uint64_t last_compute_us;
+    uint64_t last_logits_d2h_us;
+    uint64_t compute_workspace_gpu;
+    uint64_t compute_workspace_cpu;
+    uint64_t kv_cache_bytes;
+    int32_t  last_sched_splits;
+    uint32_t last_n_outputs;
+    bool     using_flash_attn;
+    bool     using_gpu_argmax;
+    bool     using_pinned_host;
+    bool     paged_kv_active;
+    uint8_t  _pad[4];
+} zwaan_exec_stats_t;
+
+ZWAAN_API zwaan_status_t zwaan_context_get_exec_stats(
+    const zwaan_context_t * ctx,
+    zwaan_exec_stats_t *    out_stats);
+
 /* ---------- Tokenizer & Chat Template ---------- */
 
 ZWAAN_API zwaan_status_t zwaan_tokenize(

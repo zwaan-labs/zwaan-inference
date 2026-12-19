@@ -137,6 +137,7 @@ struct RunnerStats {
     uint64_t graph_builds          = 0;
     uint64_t graph_allocs          = 0;
     uint64_t graph_reuses          = 0;
+    uint64_t sync_calls            = 0;
     uint64_t last_graph_build_us   = 0;
     uint64_t last_graph_alloc_us   = 0;
     uint64_t last_compute_us       = 0;
@@ -146,6 +147,7 @@ struct RunnerStats {
     uint64_t compute_workspace_cpu = 0;
     uint64_t kv_cache_bytes        = 0;
     int32_t  last_sched_splits     = 0;
+    uint32_t last_n_outputs        = 0;
     bool     using_flash_attn      = false;
     bool     using_pinned_host     = false;
     bool     using_gpu_argmax      = false;
@@ -387,6 +389,8 @@ private:
     PagedKvCache              pkv_;
     mutable std::vector<SequenceSamplerState> samplers_;
     std::vector<int32_t>      output_seq_ids_;
+    std::vector<std::vector<uint32_t>> pkv_slot_cache_;
+    std::vector<uint8_t>      pkv_slot_cached_;
     std::vector<uint8_t>      graph_meta_buf_;
     GraphHandles              cached_decode_{};
     GraphHandles              last_temp_gh_{};

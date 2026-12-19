@@ -252,6 +252,24 @@ pub struct ZwaanConfig {
     /// Inference engine implementation (`reference` = `libargus_engine` [default], `native` = zero-`libllama` `libargus_native_engine`).
     #[serde(default = "default_engine_backend")]
     pub engine_backend: String,
+    /// Opt-in Z2 heterogeneous paged KV for in-process continuous batching (default `false`).
+    #[serde(default)]
+    pub inprocess_paged_kv: bool,
+    /// Optional logical block size for in-process paged KV (default `16`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inprocess_paged_block_size: Option<u32>,
+    /// Optional max concurrent sequences for in-process continuous batching (default derived from hardware).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inprocess_max_active_seqs: Option<usize>,
+    /// Optional max tokens per scheduled native `eval_batch` (clamped to `n_ubatch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inprocess_max_batch_tokens: Option<usize>,
+    /// Optional chunked prefill budget per sequence per step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inprocess_prefill_chunk_size: Option<usize>,
+    /// Optional toggle for mixed prefill+decode in a single native graph (default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inprocess_mixed_batch: Option<bool>,
 }
 
 impl Default for ZwaanConfig {
@@ -334,6 +352,12 @@ impl Default for ZwaanConfig {
             calibration_store_path: None,
             engine_mode: "subprocess".into(),
             engine_backend: "reference".into(),
+            inprocess_paged_kv: false,
+            inprocess_paged_block_size: None,
+            inprocess_max_active_seqs: None,
+            inprocess_max_batch_tokens: None,
+            inprocess_prefill_chunk_size: None,
+            inprocess_mixed_batch: None,
         }
     }
 }
@@ -649,6 +673,34 @@ impl ZwaanConfig {
                     .into(),
             ));
         }
+        if let Some(bs) = self.inprocess_paged_block_size {
+            if !(1..=1024).contains(&bs) {
+                return Err(ZwaanError::InvalidConfig(format!(
+                    "inprocess_paged_block_size must be in 1..=1024; got {bs}"
+                )));
+            }
+        }
+        if let Some(ms) = self.inprocess_max_active_seqs {
+            if !(1..=64).contains(&ms) {
+                return Err(ZwaanError::InvalidConfig(format!(
+                    "inprocess_max_active_seqs must be in 1..=64; got {ms}"
+                )));
+            }
+        }
+        if let Some(mb) = self.inprocess_max_batch_tokens {
+            if !(1..=8192).contains(&mb) {
+                return Err(ZwaanError::InvalidConfig(format!(
+                    "inprocess_max_batch_tokens must be in 1..=8192; got {mb}"
+                )));
+            }
+        }
+        if let Some(pc) = self.inprocess_prefill_chunk_size {
+            if !(1..=8192).contains(&pc) {
+                return Err(ZwaanError::InvalidConfig(format!(
+                    "inprocess_prefill_chunk_size must be in 1..=8192; got {pc}"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -784,6 +836,56 @@ impl ZwaanConfig {
         }
         if let Some(v) = non_empty("CALIBRATION_STORE_PATH") {
             self.calibration_store_path = Some(v);
+        }
+        if let Some(v) = get("ZWAAN_INPROCESS_PAGED_KV")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            self.inprocess_paged_kv = parse_bool("ZWAAN_INPROCESS_PAGED_KV", &v)?;
+        }
+        if let Some(v) = get("ZWAAN_INPROCESS_PAGED_BLOCK_SIZE")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            self.inprocess_paged_block_size = Some(v.parse::<u32>().map_err(|_| {
+                ZwaanError::InvalidConfig(format!(
+                    "invalid ZWAAN_INPROCESS_PAGED_BLOCK_SIZE: {v:?}"
+                ))
+            })?);
+        }
+        if let Some(v) = get("ZWAAN_INPROCESS_MAX_ACTIVE_SEQS")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            self.inprocess_max_active_seqs = Some(v.parse::<usize>().map_err(|_| {
+                ZwaanError::InvalidConfig(format!("invalid ZWAAN_INPROCESS_MAX_ACTIVE_SEQS: {v:?}"))
+            })?);
+        }
+        if let Some(v) = get("ZWAAN_INPROCESS_MAX_BATCH_TOKENS")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            self.inprocess_max_batch_tokens = Some(v.parse::<usize>().map_err(|_| {
+                ZwaanError::InvalidConfig(format!(
+                    "invalid ZWAAN_INPROCESS_MAX_BATCH_TOKENS: {v:?}"
+                ))
+            })?);
+        }
+        if let Some(v) = get("ZWAAN_INPROCESS_PREFILL_CHUNK_SIZE")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            self.inprocess_prefill_chunk_size = Some(v.parse::<usize>().map_err(|_| {
+                ZwaanError::InvalidConfig(format!(
+                    "invalid ZWAAN_INPROCESS_PREFILL_CHUNK_SIZE: {v:?}"
+                ))
+            })?);
+        }
+        if let Some(v) = get("ZWAAN_INPROCESS_MIXED_BATCH")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            self.inprocess_mixed_batch = Some(parse_bool("ZWAAN_INPROCESS_MIXED_BATCH", &v)?);
         }
         self.validate()
     }

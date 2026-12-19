@@ -497,6 +497,44 @@ ZWAAN_API zwaan_status_t zwaan_kv_migrate_seq(
     }
 }
 
+ZWAAN_API zwaan_status_t zwaan_context_get_exec_stats(
+        const zwaan_context_t * ctx,
+        zwaan_exec_stats_t *    out_stats) {
+    clear_last_error_impl();
+    try {
+        if (!ctx || !ctx->runner) { set_last_error("null context handle"); return ZWAAN_STATUS_INVALID_HANDLE; }
+        if (!validate_pod_out(out_stats, "zwaan_exec_stats_t")) { return ZWAAN_STATUS_ABI_MISMATCH; }
+        const auto s = ctx->runner->stats();
+        std::memset(out_stats, 0, sizeof(*out_stats));
+        out_stats->struct_size           = sizeof(zwaan_exec_stats_t);
+        out_stats->abi_version           = ZWAAN_ENGINE_ABI_VERSION;
+        out_stats->graph_builds          = s.graph_builds;
+        out_stats->graph_allocs          = s.graph_allocs;
+        out_stats->graph_reuses          = s.graph_reuses;
+        out_stats->sync_calls            = s.sync_calls;
+        out_stats->last_graph_build_us   = s.last_graph_build_us;
+        out_stats->last_graph_alloc_us   = s.last_graph_alloc_us;
+        out_stats->last_compute_us       = s.last_compute_us;
+        out_stats->last_logits_d2h_us    = s.last_logits_d2h_us;
+        out_stats->compute_workspace_gpu = s.compute_workspace_gpu;
+        out_stats->compute_workspace_cpu = s.compute_workspace_cpu;
+        out_stats->kv_cache_bytes        = s.kv_cache_bytes;
+        out_stats->last_sched_splits     = s.last_sched_splits;
+        out_stats->last_n_outputs        = s.last_n_outputs;
+        out_stats->using_flash_attn      = s.using_flash_attn;
+        out_stats->using_gpu_argmax      = s.using_gpu_argmax;
+        out_stats->using_pinned_host     = s.using_pinned_host;
+        out_stats->paged_kv_active       = ctx->runner->uses_paged_kv();
+        return ZWAAN_STATUS_OK;
+    } catch (const std::exception & e) {
+        set_last_error(e.what());
+        return ZWAAN_STATUS_INTERNAL_ERROR;
+    } catch (...) {
+        set_last_error("unknown exception in zwaan_context_get_exec_stats");
+        return ZWAAN_STATUS_INTERNAL_ERROR;
+    }
+}
+
 ZWAAN_API zwaan_status_t zwaan_tokenize(
         const zwaan_model_t * model,
         const char *          text,

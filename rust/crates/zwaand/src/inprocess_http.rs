@@ -1,4 +1,8 @@
-//! HTTP / OpenAI SSE & JSON handlers backed directly by `InProcessRuntime` (`libzwaan_engine`).
+//! HTTP / OpenAI SSE & JSON handlers backed directly by `InProcessRuntime` (`zwaan_core::scheduler`).
+//!
+//! Multiple HTTP/SSE clients execute concurrently without acquiring `state.slot_lock`.
+//! Each request owns an independent `RequestCancelHandle` so client disconnect cancels ONLY
+//! that request and never interferes with unrelated peers.
 
 use std::convert::Infallible;
 use std::sync::atomic::Ordering;
@@ -15,7 +19,9 @@ use zwaan_core::engine::{ChatMessage, SamplingParams};
 
 use crate::api::AppState;
 use crate::chat_proxy::{ActiveRequestGuard, ChatReq};
-use crate::inprocess::{CancelOnDropStream, GenerationEvent, GenerationRequest, InProcessRuntime};
+use crate::inprocess::{
+    CancelOnDropStream, GenerationEvent, GenerationRequest, InProcessRuntime, RuntimeSubmitError,
+};
 use crate::openai_validate::openai_error;
 
 fn now_unix_secs() -> u64 {
@@ -81,6 +87,46 @@ fn extract_chat_messages(raw: &[Value]) -> Vec<ChatMessage> {
         .collect()
 }
 
+fn map_submit_error(err: RuntimeSubmitError) -> Response {
+    match err {
+        RuntimeSubmitError::NotReady(m) => openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "model_not_ready",
+            None,
+            m,
+        ),
+        RuntimeSubmitError::QueueFull(m) => openai_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            "queue_full",
+            None,
+            m,
+        ),
+        RuntimeSubmitError::ResourceExhausted(m) => openai_error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "server_error",
+            "resource_exhausted",
+            None,
+            m,
+        ),
+        RuntimeSubmitError::InvalidRequest(m) => openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_request",
+            None,
+            m,
+        ),
+        RuntimeSubmitError::EngineInvalid(m) => openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "inprocess_engine_error",
+            None,
+            m,
+        ),
+    }
+}
+
 pub async fn handle_openai_inprocess(
     state: AppState,
     rt: Arc<InProcessRuntime>,
@@ -142,23 +188,26 @@ pub async fn handle_openai_inprocess(
         }
     };
 
+    let active = match rt.submit_request(gen_req).await {
+        Ok(a) => a,
+        Err(e) => return map_submit_error(e),
+    };
     let req_id = format!(
-        "{}-zwaan-{}",
+        "{}-zwaan-{}-{}",
         if is_chat { "chatcmpl" } else { "cmpl" },
-        now_unix_secs()
+        now_unix_secs(),
+        active.req_id.0
     );
     let created = now_unix_secs();
 
     if !stream_mode {
         let _permit = permit;
-        let _slot = state.slot_lock.lock().await;
         state.active_requests.fetch_add(1, Ordering::SeqCst);
         let _guard = ActiveRequestGuard(state.active_requests.clone());
 
         let (tx, mut rx) = mpsc::channel::<GenerationEvent>(64);
-        let run_rt = rt.clone();
         let runner = tokio::spawn(async move {
-            run_rt.run_generation(gen_req, tx).await;
+            InProcessRuntime::stream_generation(active, tx).await;
         });
 
         let mut text = String::new();
@@ -207,6 +256,9 @@ pub async fn handle_openai_inprocess(
             "prompt_ms": s.prompt_ms,
             "predicted_n": s.completion_tokens,
             "predicted_ms": s.predicted_ms,
+            "queue_wait_ms": s.queue_wait_ms,
+            "ttft_with_queue_ms": s.ttft_with_queue_ms,
+            "ttft_without_queue_ms": s.ttft_without_queue_ms,
         });
         let body = if is_chat {
             json!({
@@ -240,20 +292,18 @@ pub async fn handle_openai_inprocess(
         return (StatusCode::OK, Json(body)).into_response();
     }
 
-    // Streaming SSE mode: attach CancelOnDropStream so TCP/SSE disconnect aborts native eval!
+    // Streaming SSE mode: per-request CancelOnDropStream cancels ONLY this request on disconnect!
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
-    let cancel_on_drop = rt.active_cancel_token();
-    let run_rt = rt.clone();
+    let cancel_on_drop = active.cancel.clone();
+    let cancel_on_send_err = active.cancel.clone();
     tokio::spawn(async move {
         let _permit = permit;
-        let _slot = state.slot_lock.lock().await;
         state.active_requests.fetch_add(1, Ordering::SeqCst);
         let _guard = ActiveRequestGuard(state.active_requests.clone());
 
         let (gen_tx, mut gen_rx) = mpsc::channel::<GenerationEvent>(64);
-        let gen_rt = run_rt.clone();
         let worker = tokio::spawn(async move {
-            gen_rt.run_generation(gen_req, gen_tx).await;
+            InProcessRuntime::stream_generation(active, gen_tx).await;
         });
 
         while let Some(ev) = gen_rx.recv().await {
@@ -289,7 +339,7 @@ pub async fn handle_openai_inprocess(
                         .await
                         .is_err()
                     {
-                        run_rt.cancel_active();
+                        cancel_on_send_err.cancel();
                         break;
                     }
                 }
@@ -310,6 +360,9 @@ pub async fn handle_openai_inprocess(
                                 "prompt_ms": s.prompt_ms,
                                 "predicted_n": s.completion_tokens,
                                 "predicted_ms": s.predicted_ms,
+                                "queue_wait_ms": s.queue_wait_ms,
+                                "ttft_with_queue_ms": s.ttft_with_queue_ms,
+                                "ttft_without_queue_ms": s.ttft_without_queue_ms,
                             }
                         })
                     } else {
@@ -364,7 +417,7 @@ pub async fn handle_openai_inprocess(
         let _ = worker.await;
     });
 
-    let stream = CancelOnDropStream::new(sse_rx, cancel_on_drop);
+    let stream = CancelOnDropStream::new(sse_rx, Some(cancel_on_drop));
     let mut resp = Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response();
@@ -381,36 +434,41 @@ pub async fn handle_api_chat_inprocess(
     req: ChatReq,
     permit: OwnedSemaphorePermit,
 ) -> Response {
+    let gen_req = GenerationRequest {
+        prompt: String::new(),
+        messages: Some(extract_chat_messages(&req.messages)),
+        sampling: SamplingParams {
+            temperature: req.temperature as f32,
+            ..SamplingParams::default()
+        },
+        max_tokens: req.max_tokens,
+        stop_sequences: Vec::new(),
+    };
+    let active = match rt.submit_request(gen_req).await {
+        Ok(a) => a,
+        Err(e) => return map_submit_error(e),
+    };
+
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
-    let cancel_on_drop = rt.active_cancel_token();
-    let run_rt = rt.clone();
+    let cancel_on_drop = active.cancel.clone();
+    let cancel_on_send_err = active.cancel.clone();
+    let routing = req.routing;
 
     tokio::spawn(async move {
         let _permit = permit;
-        let _slot = state.slot_lock.lock().await;
         state.active_requests.fetch_add(1, Ordering::SeqCst);
         let _guard = ActiveRequestGuard(state.active_requests.clone());
 
         let _ = sse_tx
             .send(Ok(Event::default().event("meta").data(
-                json!({ "routing": req.routing, "engine": "inprocess" }).to_string(),
+                json!({ "routing": routing, "engine": "inprocess", "req_id": active.req_id.0 })
+                    .to_string(),
             )))
             .await;
 
-        let gen_req = GenerationRequest {
-            prompt: String::new(),
-            messages: Some(extract_chat_messages(&req.messages)),
-            sampling: SamplingParams {
-                temperature: req.temperature as f32,
-                ..SamplingParams::default()
-            },
-            max_tokens: req.max_tokens,
-            stop_sequences: Vec::new(),
-        };
         let (gen_tx, mut gen_rx) = mpsc::channel::<GenerationEvent>(64);
-        let gen_rt = run_rt.clone();
         let worker = tokio::spawn(async move {
-            gen_rt.run_generation(gen_req, gen_tx).await;
+            InProcessRuntime::stream_generation(active, gen_tx).await;
         });
 
         while let Some(ev) = gen_rx.recv().await {
@@ -423,7 +481,7 @@ pub async fn handle_api_chat_inprocess(
                         .await
                         .is_err()
                     {
-                        run_rt.cancel_active();
+                        cancel_on_send_err.cancel();
                         break;
                     }
                 }
@@ -440,6 +498,9 @@ pub async fn handle_api_chat_inprocess(
                                 "completion_tokens": s.completion_tokens,
                                 "tps": tps,
                                 "finish_reason": s.finish_reason,
+                                "queue_wait_ms": s.queue_wait_ms,
+                                "ttft_with_queue_ms": s.ttft_with_queue_ms,
+                                "ttft_without_queue_ms": s.ttft_without_queue_ms,
                             })
                             .to_string(),
                         )))
@@ -464,7 +525,7 @@ pub async fn handle_api_chat_inprocess(
         let _ = worker.await;
     });
 
-    let stream = CancelOnDropStream::new(sse_rx, cancel_on_drop);
+    let stream = CancelOnDropStream::new(sse_rx, Some(cancel_on_drop));
     let mut resp = Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response();

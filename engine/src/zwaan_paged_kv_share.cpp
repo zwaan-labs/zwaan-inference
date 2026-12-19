@@ -218,6 +218,7 @@ PagedKvStatus PagedKvCache::seal_block_locked(BlockHandle h, const PrefixIdentit
     b->sealed_prefix = true;
     if (cfg_.enable_checksums) {
         b->checksum = compute_checksum_locked(*b);
+        b->has_checksum = true;
     }
     if (cfg_.enable_prefix_cache) {
         unindex_prefix_locked(h.id);
@@ -475,7 +476,7 @@ PagedKvStatus PagedKvCache::attach_cached_prefix(
             for (const auto & mh : matched) { release_block_locked(mh, nullptr); }
             return PagedKvStatus::IntegrityMismatch;
         }
-        if (cfg_.enable_checksums && hit.checksum != 0) {
+        if (cfg_.enable_checksums && hit.has_checksum) {
             const uint64_t actual = compute_checksum_locked(hit);
             if (actual != hit.checksum) {
                 for (const auto & mh : matched) { release_block_locked(mh, nullptr); }
@@ -592,6 +593,7 @@ PagedKvStatus PagedKvCache::ensure_writable_locked(
     new_b.last_access_tick = ++tick_;
     if (cfg_.enable_checksums) {
         new_b.checksum = compute_checksum_locked(new_b);
+        new_b.has_checksum = true;
     }
 
     sq.blocks[logical_blk] = new_h;

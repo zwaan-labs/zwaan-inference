@@ -240,7 +240,9 @@ ExecResult Qwen2Runner::seq_set_seed(int32_t seq_id, uint32_t seed) {
     if (!is_seq_active(seq_id)) {
         return {ExecStatus::InvalidArgument, "inactive or out-of-range seq_id " + std::to_string(seq_id)};
     }
-    samplers_[static_cast<size_t>(seq_id)].set_explicit_seed(seed, static_cast<uint64_t>(seq_id) + 1u);
+    // Use canonical stream 1u for explicit seeds so continuous-batching slot assignment
+    // never changes the stochastic sequence produced for an identical caller-provided seed.
+    samplers_[static_cast<size_t>(seq_id)].set_explicit_seed(seed, 1u);
     return {ExecStatus::Ok, {}};
 }
 

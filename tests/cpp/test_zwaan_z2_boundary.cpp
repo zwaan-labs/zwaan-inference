@@ -23,11 +23,21 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace zwaan::native;
 
 namespace {
+
+int32_t default_test_threads() {
+    if (const char * env = std::getenv("ZWAAN_TEST_THREADS"); env && env[0] != '\0') {
+        const int v = std::atoi(env);
+        if (v > 0) { return std::min<int32_t>(64, v); }
+    }
+    const unsigned hc = std::thread::hardware_concurrency();
+    return static_cast<int32_t>(std::min<unsigned>(4u, std::max<unsigned>(1u, hc)));
+}
 
 struct SweepRow {
     std::string mode;
@@ -139,8 +149,8 @@ SweepRow eval_point(
     cfg.n_ctx = n_ctx;
     cfg.n_ubatch = n_ubatch;
     cfg.n_seq_max = 4;
-    cfg.n_threads = 4;
-    cfg.n_threads_batch = 4;
+    cfg.n_threads = default_test_threads();
+    cfg.n_threads_batch = cfg.n_threads;
     cfg.kv_type_k = kv_type;
     cfg.kv_type_v = kv_type;
     cfg.kv_offload = use_gpu;

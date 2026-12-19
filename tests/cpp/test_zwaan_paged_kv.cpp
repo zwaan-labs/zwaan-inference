@@ -531,6 +531,36 @@ void test_heterogeneous_migration_and_eviction(ggml_backend_dev_t gpu_dev, ggml_
     CHECK(kv.destroy_seq(s0, &err) == PagedKvStatus::Ok);
     CHECK(kv.destroy_seq(s1, &err) == PagedKvStatus::Ok);
     CHECK(kv.stats().gpu_blocks_used == 0 && kv.stats().host_blocks_used == 0);
+
+    // Addendum §3: Lossless physical tier migration preserves logical PrefixIdentity, seal validity,
+    // and checksum across GPU <-> Host without recomputation.
+    {
+        ZwaanBufferPool pool2;
+        PagedKvCache kv2;
+        CHECK(kv2.allocate(pool2, gpu_dev, gpu_be, cpu_be, make_cfg(4, 2u, 4u, 4, true), &err) == PagedKvStatus::Ok);
+        int32_t a = 0, b = -1;
+        CHECK(kv2.create_seq(1, b, &err) == PagedKvStatus::Ok);
+        CHECK(kv2.set_seq_isolation_domain(a, "tier_inv", &err) == PagedKvStatus::Ok);
+        CHECK(kv2.set_seq_isolation_domain(b, "tier_inv", &err) == PagedKvStatus::Ok);
+        append_tokens(kv2, a, { 1, 2, 3, 4 }, KvTier::Gpu);
+        write_seq_block_pattern(kv2, a, 0, 53);
+        CHECK(kv2.seal_seq_prefix(a, 4, &err) == PagedKvStatus::Ok);
+        const auto ha = kv2.seq_block_handles(a)[0];
+        CHECK(kv2.migrate_block(ha, KvTier::Host, false, &err) == PagedKvStatus::Ok);
+        CHECK(kv2.verify_block_integrity(ha, &err) == PagedKvStatus::Ok);
+        int32_t reused = 0;
+        CHECK(kv2.attach_cached_prefix(b, { 1, 2, 3, 4 }, reused, &err) == PagedKvStatus::Ok);
+        CHECK(reused == 4 && kv2.seq_block_handles(b)[0] == ha);
+        CHECK(kv2.migrate_block(ha, KvTier::Gpu, false, &err) == PagedKvStatus::Ok);
+        CHECK(kv2.verify_block_integrity(ha, &err) == PagedKvStatus::Ok);
+        verify_seq_block_pattern(kv2, b, 0, 53);
+        CHECK(kv2.destroy_seq(a, &err) == PagedKvStatus::Ok);
+        CHECK(kv2.destroy_seq(b, &err) == PagedKvStatus::Ok);
+        kv2.reclaim_unused_blocks(KvTier::Gpu);
+        kv2.reclaim_unused_blocks(KvTier::Host);
+        CHECK(kv2.stats().gpu_blocks_used == 0 && kv2.stats().host_blocks_used == 0);
+        CHECK(kv2.check_invariants(&err));
+    }
 }
 
 void test_randomized_lifecycle_and_concurrency() {
@@ -635,6 +665,50 @@ void test_randomized_lifecycle_and_concurrency() {
     kv.reclaim_unused_blocks(KvTier::Host);
     CHECK(kv.stats().host_blocks_used == 0);
     CHECK(kv.check_invariants(&err));
+
+    // Z3 follow-up checks: duplicate (seq_id, pos) rejection, has_checksum flag, and seq_block_slots.
+    {
+        int32_t dsid = -1;
+        CHECK(kv.create_seq(-1, dsid, &err) == PagedKvStatus::Ok);
+        std::vector<int32_t> dtoks = { 7, 8 };
+        std::vector<int32_t> dsids = { dsid, dsid };
+        std::vector<int32_t> dpos_dup = { 0, 0 };
+        PagedBatchPlan dplan;
+        CHECK(kv.prepare_batch_write(dtoks.data(), dsids.data(), dpos_dup.data(), 2, KvTier::Host, dplan) == PagedKvStatus::InvalidArgument);
+        CHECK(dplan.aborted);
+        std::vector<int32_t> dpos_ok = { 0, 1 };
+        CHECK(kv.prepare_batch_write(dtoks.data(), dsids.data(), dpos_ok.data(), 2, KvTier::Host, dplan) == PagedKvStatus::Ok);
+        kv.commit_batch_write(dplan);
+        kv.release_exec_pins(dplan);
+        std::vector<uint32_t> slots;
+        CHECK(kv.seq_block_slots(dsid, slots) && slots.size() == 1);
+        const auto handles = kv.seq_block_handles(dsid);
+        PagedBlockInfo bi{};
+        CHECK(handles.size() == 1 && kv.inspect_block(handles[0], bi) == PagedKvStatus::Ok);
+        CHECK(bi.slot_index == slots[0]);
+        CHECK(!bi.has_checksum); // enable_checksums=false in this randomized fixture
+        CHECK(kv.destroy_seq(dsid, &err) == PagedKvStatus::Ok);
+        kv.reclaim_unused_blocks(KvTier::Host);
+        CHECK(kv.check_invariants(&err));
+    }
+    // Also verify has_checksum=true when enable_checksums=true.
+    {
+        ZwaanBufferPool cpool;
+        PagedKvCache ckv;
+        auto ccfg = make_cfg(2, 0u, 8u, 16, true);
+        CHECK(ckv.allocate(cpool, nullptr, nullptr, nullptr, ccfg, &err) == PagedKvStatus::Ok);
+        std::vector<int32_t> ctoks = { 3, 4 };
+        std::vector<int32_t> csids = { 0, 0 };
+        std::vector<int32_t> cposs = { 0, 1 };
+        PagedBatchPlan cplan;
+        CHECK(ckv.prepare_batch_write(ctoks.data(), csids.data(), cposs.data(), 2, KvTier::Host, cplan) == PagedKvStatus::Ok);
+        ckv.commit_batch_write(cplan);
+        ckv.release_exec_pins(cplan);
+        const auto ch = ckv.seq_block_handles(0);
+        PagedBlockInfo cbi{};
+        CHECK(ch.size() == 1 && ckv.inspect_block(ch[0], cbi) == PagedKvStatus::Ok && cbi.has_checksum);
+        CHECK(ckv.verify_block_integrity(ch[0], &err) == PagedKvStatus::Ok);
+    }
 }
 
 } // namespace

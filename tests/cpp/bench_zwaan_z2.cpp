@@ -21,11 +21,21 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace zwaan::native;
 
 namespace {
+
+int32_t default_test_threads() {
+    if (const char * env = std::getenv("ZWAAN_TEST_THREADS"); env && env[0] != '\0') {
+        const int v = std::atoi(env);
+        if (v > 0) { return std::min<int32_t>(64, v); }
+    }
+    const unsigned hc = std::thread::hardware_concurrency();
+    return static_cast<int32_t>(std::min<unsigned>(4u, std::max<unsigned>(1u, hc)));
+}
 
 uint64_t now_us() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -154,8 +164,8 @@ BenchRow run_single_trial(
     cfg.n_ctx = cap_ctx;
     cfg.n_ubatch = std::min<int32_t>(512, cap_ctx);
     cfg.n_seq_max = std::max<int32_t>(1, n_seq);
-    cfg.n_threads = 4;
-    cfg.n_threads_batch = 4;
+    cfg.n_threads = default_test_threads();
+    cfg.n_threads_batch = cfg.n_threads;
     cfg.kv_type_k = GGML_TYPE_F16;
     cfg.kv_type_v = GGML_TYPE_F16;
     cfg.kv_offload = use_gpu;

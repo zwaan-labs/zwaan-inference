@@ -1,43 +1,70 @@
-//! In-process native inference runtime for `zwaand --engine inprocess`.
+//! In-process inference runtime for `zwaand --engine inprocess`.
 //!
-//! Calls `libzwaan_engine` directly via `zwaan_core::engine` without spawning `llama-server`.
+//! Routes all requests through the single authoritative `zwaan_core::scheduler` worker thread
+//! (`SchedulerWorker` + `NativeBatchEngine`), enabling genuine continuous batching, chunked
+//! prefill, fair scheduling, bounded backpressure, and per-request cancellation without holding
+//! any global lock across HTTP/SSE network I/O.
+//!
 //! Safety note: in-process execution shares the `zwaand` process address space with CUDA/GGML;
-//! `libzwaan_engine` enforces a C++ exception firewall, but cannot isolate native driver
-//! segfaults (`--engine subprocess` remains the default until parity & soak gates complete).
+//! `libzwaan_native_engine` enforces a C++ exception firewall, but cannot isolate native driver
+//! segfaults (`--engine subprocess` remains the default).
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
 use futures_util::Stream;
-use tokio::sync::{mpsc, Mutex as AsyncMutex, RwLock};
+use tokio::sync::{mpsc, RwLock};
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::{info, warn};
+use tracing::info;
 use zwaan_core::command::{default_cpu_threads, plan_llama_server_launch};
 use zwaan_core::config::{ZwaanConfig, AUTO_NUM_CTX};
 use zwaan_core::engine::ffi::ZWAAN_CAP_P3_LAYER_MAJOR;
 use zwaan_core::engine::{
-    CancelToken, ChatMessage, ContextParams, EngineCapabilities, EngineError, EngineImplementation,
-    EngineParams, EngineStatus, EngineTelemetry, KvDtype, LazyMode, LoadMode, ModelInfo,
-    ModelParams, NativeContext, NativeEngine, NativeModel, PrefillMode, SamplingParams,
-    StreamTextFilter,
+    ChatMessage, ContextParams, EngineCapabilities, EngineImplementation, EngineParams,
+    EngineTelemetry, KvDtype, LazyMode, LoadMode, ModelParams, NativeEngine, NativeModel,
+    PagedKvParams, PrefillMode, SamplingExParams, SamplingParams, StreamTextFilter,
 };
 use zwaan_core::hw_discovery::GpuBackendKind;
 use zwaan_core::planner::PlacementMode;
+use zwaan_core::scheduler::{
+    cached_hardware_snapshot, conservative_defaults_for, start_scheduler_worker, AdmissionError,
+    EventSink, HardwareExecutionSnapshot, NativeBatchEngine, PushResult, RequestId, RequestSpec,
+    SchedulerConfig, SchedulerEvent, SchedulerHandle, SchedulerSnapshot, SchedulerWorker,
+    SubmitError,
+};
 use zwaan_core::telemetry::GpuTelemetry;
 
-/// Wraps a `ReceiverStream` so dropping it before natural completion (e.g. HTTP/SSE client
-/// disconnect) immediately fires `CancelToken::cancel()` -> native `zwaan_context_cancel()`.
+/// Per-request cancellation handle tied strictly to ONE scheduled request.
+/// Dropping `CancelOnDropStream` before natural completion cancels ONLY that request
+/// (fixes the previous global `active_cancel` cross-request disconnect bug).
+#[derive(Clone)]
+pub struct RequestCancelHandle {
+    handle: SchedulerHandle,
+    req_id: RequestId,
+    flag: Arc<AtomicBool>,
+}
+
+impl RequestCancelHandle {
+    pub fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+        self.handle.cancel(self.req_id);
+    }
+}
+
+/// Wraps a `ReceiverStream` so dropping it before natural completion (e.g., HTTP/SSE client
+/// disconnect) cancels ONLY this request's generation in `SchedulerWorker`.
 pub struct CancelOnDropStream<T> {
     inner: ReceiverStream<T>,
-    cancel: Option<CancelToken>,
+    cancel: Option<RequestCancelHandle>,
     finished: bool,
 }
 
 impl<T> CancelOnDropStream<T> {
-    pub fn new(rx: mpsc::Receiver<T>, cancel: Option<CancelToken>) -> Self {
+    pub fn new(rx: mpsc::Receiver<T>, cancel: Option<RequestCancelHandle>) -> Self {
         Self {
             inner: ReceiverStream::new(rx),
             cancel,
@@ -71,6 +98,25 @@ impl<T> Drop for CancelOnDropStream<T> {
     }
 }
 
+/// Non-blocking bounded tokio event sink plugged into `zwaan_core::scheduler::Scheduler`.
+struct TokioEventSink {
+    tx: mpsc::Sender<SchedulerEvent>,
+}
+
+impl EventSink for TokioEventSink {
+    fn try_send(&self, event: SchedulerEvent) -> PushResult {
+        match self.tx.try_send(event) {
+            Ok(()) => PushResult::Sent,
+            Err(mpsc::error::TrySendError::Full(_)) => PushResult::Full,
+            Err(mpsc::error::TrySendError::Closed(_)) => PushResult::Closed,
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct InProcessStatus {
     pub ready: bool,
@@ -83,6 +129,8 @@ pub struct InProcessStatus {
     pub last_error: Option<String>,
     pub capabilities: Option<EngineCapabilities>,
     pub context_recreations: u64,
+    pub scheduler_config: Option<SchedulerConfig>,
+    pub hardware: Option<HardwareExecutionSnapshot>,
 }
 
 #[derive(Debug, Clone)]
@@ -109,24 +157,40 @@ pub struct GenerationStats {
     pub finish_reason: String,
     pub prompt_ms: f64,
     pub predicted_ms: f64,
+    pub queue_wait_ms: f64,
+    pub ttft_with_queue_ms: f64,
+    pub ttft_without_queue_ms: f64,
     pub context_recreated: bool,
 }
 
-struct LoadedModelState {
-    model_path: PathBuf,
-    model_id: String,
-    model_info: ModelInfo,
-    model: NativeModel,
-    ctx: NativeContext,
-    ctx_params: ContextParams,
-    plan_summary: String,
+#[derive(Debug, Clone)]
+pub enum RuntimeSubmitError {
+    NotReady(String),
+    InvalidRequest(String),
+    QueueFull(String),
+    ResourceExhausted(String),
+    EngineInvalid(String),
+}
+
+pub struct ActiveGeneration {
+    pub req_id: RequestId,
+    pub cancel: RequestCancelHandle,
+    pub model: Arc<NativeModel>,
+    pub rx: mpsc::Receiver<SchedulerEvent>,
+    pub stop_sequences: Vec<String>,
+}
+
+struct LoadedSchedulerState {
+    model: Arc<NativeModel>,
+    handle: SchedulerHandle,
+    worker: Option<SchedulerWorker>,
+    output_buffer_capacity: usize,
 }
 
 pub struct InProcessRuntime {
     implementation: EngineImplementation,
     engine: StdMutex<Option<NativeEngine>>,
-    loaded: Arc<AsyncMutex<Option<LoadedModelState>>>,
-    active_cancel: Arc<StdMutex<Option<CancelToken>>>,
+    loaded: Arc<RwLock<Option<LoadedSchedulerState>>>,
     status: Arc<RwLock<InProcessStatus>>,
 }
 
@@ -145,8 +209,7 @@ impl InProcessRuntime {
         Self {
             implementation,
             engine: StdMutex::new(None),
-            loaded: Arc::new(AsyncMutex::new(None)),
-            active_cancel: Arc::new(StdMutex::new(None)),
+            loaded: Arc::new(RwLock::new(None)),
             status: Arc::new(RwLock::new(InProcessStatus {
                 state: "IDLE".into(),
                 ..InProcessStatus::default()
@@ -172,36 +235,54 @@ impl InProcessRuntime {
     }
 
     pub async fn status(&self) -> InProcessStatus {
-        self.status.read().await.clone()
+        let mut st = self.status.read().await.clone();
+        if let Some(ref loaded) = *self.loaded.read().await {
+            st.context_recreations = loaded.handle.snapshot().context_recreations;
+        }
+        st
+    }
+
+    pub async fn scheduler_snapshot(&self) -> Option<SchedulerSnapshot> {
+        self.loaded
+            .read()
+            .await
+            .as_ref()
+            .map(|l| l.handle.snapshot())
     }
 
     pub async fn telemetry_snapshot(&self) -> Option<EngineTelemetry> {
-        let guard = self.loaded.lock().await;
-        guard.as_ref().and_then(|st| st.ctx.telemetry().ok())
-    }
-
-    pub fn active_cancel_token(&self) -> Option<CancelToken> {
-        self.active_cancel
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        let snap = self.scheduler_snapshot().await?;
+        Some(EngineTelemetry {
+            eval_prefill_calls: snap.prefill_only_steps,
+            eval_decode_calls: snap
+                .decode_only_steps
+                .saturating_add(snap.mixed_batch_steps),
+            tokens_prefilled: snap.tokens_prefilled_total,
+            tokens_decoded: snap.tokens_decoded_total,
+            last_eval_us: snap.last_step.as_ref().map(|s| s.eval_us).unwrap_or(0),
+            last_logits_view_us: snap.last_step.as_ref().map(|s| s.d2h_us).unwrap_or(0),
+            kv_total_cells: snap.kv_tokens_capacity as u64,
+            ..EngineTelemetry::default()
+        })
     }
 
     pub fn cancel_active(&self) -> bool {
-        let tok = self.active_cancel_token();
-        if let Some(t) = tok {
-            t.cancel();
-            true
-        } else {
-            false
+        if let Ok(guard) = self.loaded.try_read() {
+            if let Some(ref loaded) = *guard {
+                loaded.handle.cancel_all();
+                return true;
+            }
         }
+        false
     }
 
     pub async fn unload(&self) {
-        self.cancel_active();
-        let mut guard = self.loaded.lock().await;
-        *guard = None;
-        *self.active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let taken = self.loaded.write().await.take();
+        if let Some(mut loaded) = taken {
+            if let Some(worker) = loaded.worker.take() {
+                let _ = tokio::task::spawn_blocking(move || worker.shutdown()).await;
+            }
+        }
         let mut st = self.status.write().await;
         st.ready = false;
         st.state = "STOPPED".into();
@@ -223,6 +304,9 @@ impl InProcessRuntime {
             return Err(format!("model file not found: {}", model_path.display()));
         }
 
+        // Cleanly stop any previous scheduler worker before reloading.
+        self.unload().await;
+
         {
             let mut st = self.status.write().await;
             st.ready = false;
@@ -237,36 +321,60 @@ impl InProcessRuntime {
         let repo_owned = repo_root.map(Path::to_path_buf);
 
         let load_res = tokio::task::spawn_blocking(move || {
-            let (model_params, ctx_params, summary) = resolve_inprocess_params(
-                &cfg_owned,
-                &gpu_owned,
-                free_ram_mib,
-                repo_owned.as_deref(),
-                &model_path,
-                &caps,
-            )?;
-            let model = engine
-                .load_model(&model_path, &model_params)
-                .map_err(|e| e.to_string())?;
+            let (model_params, ctx_params, paged_params, sched_cfg, summary, hw_snap) =
+                resolve_inprocess_params(
+                    &cfg_owned,
+                    &gpu_owned,
+                    free_ram_mib,
+                    repo_owned.as_deref(),
+                    &model_path,
+                    &caps,
+                )?;
+            let model = Arc::new(
+                engine
+                    .load_model(&model_path, &model_params)
+                    .map_err(|e| e.to_string())?,
+            );
             let model_info = model.info().map_err(|e| e.to_string())?;
-            let ctx = model
-                .create_context(&ctx_params)
-                .map_err(|e| e.to_string())?;
+            let ctx = if let Some(ref pkv) = paged_params {
+                model
+                    .create_context_paged(&ctx_params, pkv)
+                    .map_err(|e| e.to_string())?
+            } else {
+                model
+                    .create_context(&ctx_params)
+                    .map_err(|e| e.to_string())?
+            };
+            let batch_engine = NativeBatchEngine::new(
+                Arc::clone(&model),
+                ctx,
+                ctx_params.clone(),
+                paged_params,
+                caps.backend_name.clone(),
+            )
+            .map_err(|e| e.to_string())?;
+            let out_cap = sched_cfg.output_buffer_capacity;
+            let worker = start_scheduler_worker(batch_engine, sched_cfg.clone())?;
+            let handle = worker.handle();
             let model_id = model_path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("zwaan-local")
                 .to_string();
             Ok::<_, String>((
-                LoadedModelState {
-                    model_path,
-                    model_id,
-                    model_info,
+                LoadedSchedulerState {
                     model,
-                    ctx,
-                    ctx_params,
-                    plan_summary: summary,
+                    handle,
+                    worker: Some(worker),
+                    output_buffer_capacity: out_cap,
                 },
+                model_path,
+                model_id,
+                model_info,
+                ctx_params,
+                sched_cfg,
+                summary,
+                hw_snap,
                 caps,
             ))
         })
@@ -274,24 +382,33 @@ impl InProcessRuntime {
         .map_err(|e| format!("inprocess load task join failed: {e}"))?;
 
         match load_res {
-            Ok((loaded, caps)) => {
-                let summary = loaded.plan_summary.clone();
-                let cancel = loaded.ctx.cancel_token();
-                *self.active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel);
+            Ok((
+                loaded,
+                model_path,
+                model_id,
+                model_info,
+                ctx_params,
+                sched_cfg,
+                summary,
+                hw_snap,
+                caps,
+            )) => {
                 {
                     let mut st = self.status.write().await;
                     st.ready = true;
                     st.state = "READY".into();
-                    st.model_path = loaded.model_path.to_string_lossy().into_owned();
-                    st.model_name = loaded.model_id.clone();
-                    st.n_ctx = loaded.ctx_params.n_ctx;
-                    st.n_layers = loaded.model_info.n_layers;
+                    st.model_path = model_path.to_string_lossy().into_owned();
+                    st.model_name = model_id;
+                    st.n_ctx = ctx_params.n_ctx;
+                    st.n_layers = model_info.n_layers;
                     st.plan_summary = summary.clone();
                     st.last_error = None;
                     st.capabilities = Some(caps);
+                    st.scheduler_config = Some(sched_cfg);
+                    st.hardware = Some(hw_snap);
                 }
-                *self.loaded.lock().await = Some(loaded);
-                info!(summary = %summary, "in-process libzwaan_engine ready (no llama-server spawned)");
+                *self.loaded.write().await = Some(loaded);
+                info!(summary = %summary, "in-process continuous-batching scheduler ready (no llama-server spawned)");
                 Ok(summary)
             }
             Err(err) => {
@@ -304,244 +421,180 @@ impl InProcessRuntime {
         }
     }
 
-    /// Execute a single completion/chat generation directly against `NativeContext`,
-    /// streaming deltas to `tx` and guaranteeing DMA drain + rollback / recreation on abort.
-    pub async fn run_generation(&self, req: GenerationRequest, tx: mpsc::Sender<GenerationEvent>) {
-        let mut guard = self.loaded.lock().await;
-        let Some(mut state) = guard.take() else {
-            let _ = tx
-                .send(GenerationEvent::Error(
+    /// Tokenize and submit a request directly to the continuous-batching scheduler without
+    /// acquiring any global generation slot lock.
+    pub async fn submit_request(
+        &self,
+        req: GenerationRequest,
+    ) -> Result<ActiveGeneration, RuntimeSubmitError> {
+        let (model, handle, out_cap) = {
+            let guard = self.loaded.read().await;
+            let Some(ref loaded) = *guard else {
+                return Err(RuntimeSubmitError::NotReady(
                     "In-process engine has no loaded model".into(),
-                ))
-                .await;
-            return;
+                ));
+            };
+            (
+                Arc::clone(&loaded.model),
+                loaded.handle.clone(),
+                loaded.output_buffer_capacity,
+            )
         };
 
-        let cancel_tok = state.ctx.cancel_token();
-        cancel_tok.reset();
-        *self.active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel_tok.clone());
+        let parse_special = req.messages.is_some();
+        let prompt_text = if let Some(ref msgs) = req.messages {
+            match model.apply_chat_template(None, msgs, true) {
+                Ok(rendered) => rendered,
+                Err(_) => format_fallback_chat(msgs),
+            }
+        } else {
+            req.prompt.clone()
+        };
 
-        let tx_bg = tx.clone();
-        let (returned_state, recreated) = tokio::task::spawn_blocking(move || {
-            let recreated = run_generation_blocking(&mut state, req, &tx_bg, &cancel_tok);
-            (state, recreated)
+        let tok_model = Arc::clone(&model);
+        let tokens = tokio::task::spawn_blocking(move || {
+            tok_model.tokenize(&prompt_text, true, parse_special)
         })
         .await
-        .expect("inprocess generation blocking task panicked");
+        .map_err(|e| RuntimeSubmitError::EngineInvalid(format!("tokenize join failed: {e}")))?
+        .map_err(|e| RuntimeSubmitError::InvalidRequest(format!("tokenize failed: {e}")))?;
 
-        let next_cancel = returned_state.ctx.cancel_token();
-        *self.active_cancel.lock().unwrap_or_else(|e| e.into_inner()) = Some(next_cancel);
-        *guard = Some(returned_state);
-
-        if recreated {
-            let mut st = self.status.write().await;
-            st.context_recreations += 1;
-        }
-    }
-}
-
-fn run_generation_blocking(
-    state: &mut LoadedModelState,
-    req: GenerationRequest,
-    tx: &mpsc::Sender<GenerationEvent>,
-    cancel_tok: &CancelToken,
-) -> bool {
-    let mut context_recreated = false;
-
-    if state.ctx.is_invalid() {
-        match recreate_context(state) {
-            Ok(()) => context_recreated = true,
-            Err(e) => {
-                let _ = tx.blocking_send(GenerationEvent::Error(e));
-                return false;
-            }
-        }
-    }
-
-    if let Err(e) = state.ctx.reset() {
-        if e.is_context_invalid() {
-            match recreate_context(state) {
-                Ok(()) => context_recreated = true,
-                Err(re) => {
-                    let _ = tx.blocking_send(GenerationEvent::Error(re));
-                    return false;
-                }
-            }
-        } else {
-            let _ = tx.blocking_send(GenerationEvent::Error(e.to_string()));
-            return context_recreated;
-        }
-    }
-
-    let prompt_text = if let Some(ref msgs) = req.messages {
-        match state.model.apply_chat_template(None, msgs, true) {
-            Ok(rendered) => rendered,
-            Err(_) => format_fallback_chat(msgs),
-        }
-    } else {
-        req.prompt.clone()
-    };
-
-    let parse_special = req.messages.is_some();
-    let tokens = match state.model.tokenize(&prompt_text, true, parse_special) {
-        Ok(t) => t,
-        Err(e) => {
-            let _ = tx.blocking_send(GenerationEvent::Error(format!("tokenize failed: {e}")));
-            return context_recreated;
-        }
-    };
-    if tokens.is_empty() {
-        let _ = tx.blocking_send(GenerationEvent::Done(GenerationStats {
-            finish_reason: "stop".into(),
-            context_recreated,
-            ..GenerationStats::default()
-        }));
-        return context_recreated;
-    }
-
-    let max_ctx = state.ctx_params.n_ctx as usize;
-    if tokens.len() >= max_ctx {
-        let _ = tx.blocking_send(GenerationEvent::Error(format!(
-            "prompt length ({}) exceeds context size ({max_ctx})",
-            tokens.len()
-        )));
-        return context_recreated;
-    }
-
-    let t_prefill = Instant::now();
-    if let Err(e) = state.ctx.eval_prefill(0, &tokens, 0, true) {
-        let recreated = ensure_healthy_after_error(state, &e);
-        context_recreated |= recreated;
-        if e.is_cancelled() || cancel_tok.is_cancelled() {
-            let _ = tx.blocking_send(GenerationEvent::Cancelled(GenerationStats {
-                prompt_tokens: tokens.len(),
-                finish_reason: "cancelled".into(),
-                prompt_ms: t_prefill.elapsed().as_secs_f64() * 1000.0,
-                context_recreated,
-                ..GenerationStats::default()
-            }));
-        } else {
-            let _ = tx.blocking_send(GenerationEvent::Error(e.to_string()));
-        }
-        return context_recreated;
-    }
-    let prompt_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
-
-    let mut filter = StreamTextFilter::new(req.stop_sequences);
-    let mut recent: Vec<i32> = Vec::with_capacity(req.max_tokens.min(512) as usize);
-    let mut pos = tokens.len() as i32;
-    let max_gen = req
-        .max_tokens
-        .min((max_ctx.saturating_sub(tokens.len())) as u32);
-    let t_decode = Instant::now();
-    let mut completion_tokens = 0usize;
-    let mut finish_reason = "length".to_string();
-
-    for step in 0..max_gen {
-        if cancel_tok.is_cancelled() || tx.is_closed() {
-            cancel_tok.cancel();
-            finish_reason = "cancelled".into();
-            break;
-        }
-        let tok = match state.ctx.sample_next(-1, &req.sampling, &recent) {
-            Ok(t) => t,
-            Err(e) => {
-                context_recreated |= ensure_healthy_after_error(state, &e);
-                let _ = tx.blocking_send(GenerationEvent::Error(e.to_string()));
-                return context_recreated;
-            }
+        let sampling_ex = SamplingExParams {
+            base: req.sampling,
+            ..SamplingExParams::default()
         };
-        if state.model.is_eog(tok) {
-            finish_reason = "stop".into();
-            break;
-        }
-        completion_tokens += 1;
-        recent.push(tok);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let mut spec = RequestSpec::new(tokens, sampling_ex, req.max_tokens);
+        spec.arrived_at = Instant::now();
+        spec.cancel_flag = Arc::clone(&cancel_flag);
 
-        match state.model.token_to_piece_bytes(tok, false) {
-            Ok(piece) => {
-                let delta = filter.push_bytes(&piece);
-                if !delta.is_empty() && tx.blocking_send(GenerationEvent::Delta(delta)).is_err() {
-                    cancel_tok.cancel();
-                    finish_reason = "cancelled".into();
-                    break;
+        let (tx, rx) = mpsc::channel::<SchedulerEvent>(out_cap.max(1));
+        let sink = Box::new(TokioEventSink { tx });
+        let req_id = handle.submit(spec, sink).map_err(|e| match e {
+            SubmitError::Shutdown => RuntimeSubmitError::NotReady("Scheduler shutting down".into()),
+            SubmitError::Admission(ae) => match ae {
+                AdmissionError::QueueFull { .. } => RuntimeSubmitError::QueueFull(ae.to_string()),
+                AdmissionError::MemoryBudgetExceeded { .. } => {
+                    RuntimeSubmitError::ResourceExhausted(ae.to_string())
                 }
-                if filter.is_stopped() {
-                    finish_reason = "stop".into();
-                    break;
-                }
-            }
-            Err(e) => {
-                let _ = tx.blocking_send(GenerationEvent::Error(e.to_string()));
-                return context_recreated;
-            }
-        }
+                AdmissionError::EngineInvalid(m) => RuntimeSubmitError::EngineInvalid(m),
+                other => RuntimeSubmitError::InvalidRequest(other.to_string()),
+            },
+        })?;
 
-        if step + 1 < max_gen {
-            if let Err(e) = state.ctx.eval_decode(0, tok, pos, true) {
-                context_recreated |= ensure_healthy_after_error(state, &e);
-                if e.is_cancelled() || cancel_tok.is_cancelled() {
-                    finish_reason = "cancelled".into();
-                    break;
-                }
-                let _ = tx.blocking_send(GenerationEvent::Error(e.to_string()));
-                return context_recreated;
-            }
-            pos += 1;
-        }
+        Ok(ActiveGeneration {
+            req_id,
+            cancel: RequestCancelHandle {
+                handle,
+                req_id,
+                flag: cancel_flag,
+            },
+            model,
+            rx,
+            stop_sequences: req.stop_sequences,
+        })
     }
 
-    if finish_reason != "cancelled" {
-        let tail = filter.finish();
-        if !tail.is_empty() {
-            let _ = tx.blocking_send(GenerationEvent::Delta(tail));
-        }
-    } else if state.ctx.is_invalid() {
-        context_recreated |= recreate_context(state).is_ok();
-    }
-
-    let stats = GenerationStats {
-        prompt_tokens: tokens.len(),
-        completion_tokens,
-        finish_reason: finish_reason.clone(),
-        prompt_ms,
-        predicted_ms: t_decode.elapsed().as_secs_f64() * 1000.0,
-        context_recreated,
-    };
-    let ev = if finish_reason == "cancelled" {
-        GenerationEvent::Cancelled(stats)
-    } else {
-        GenerationEvent::Done(stats)
-    };
-    let _ = tx.blocking_send(ev);
-    context_recreated
-}
-
-fn ensure_healthy_after_error(state: &mut LoadedModelState, err: &EngineError) -> bool {
-    let invalid = err.is_context_invalid() || state.ctx.is_invalid();
-    if invalid {
-        warn!("in-process context invalidated after abort/error; recreating clean context");
-        return recreate_context(state).is_ok();
-    }
-    if matches!(
-        err,
-        EngineError::Native {
-            status: EngineStatus::Cancelled,
-            ..
-        }
+    /// Drive an already-submitted `ActiveGeneration` into decoded UTF-8 `GenerationEvent`s.
+    pub async fn stream_generation(
+        mut active: ActiveGeneration,
+        tx: mpsc::Sender<GenerationEvent>,
     ) {
-        let _ = state.ctx.reset();
+        let mut filter = StreamTextFilter::new(active.stop_sequences);
+        while let Some(ev) = active.rx.recv().await {
+            match ev {
+                SchedulerEvent::Token { token_id, .. } => {
+                    match active.model.token_to_piece_bytes(token_id, false) {
+                        Ok(piece) => {
+                            let delta = filter.push_bytes(&piece);
+                            if !delta.is_empty()
+                                && tx.send(GenerationEvent::Delta(delta)).await.is_err()
+                            {
+                                active.cancel.cancel();
+                                return;
+                            }
+                            if filter.is_stopped() {
+                                active.cancel.cancel();
+                                // Continue briefly to await terminal stat event from scheduler.
+                                while let Some(tail) = active.rx.recv().await {
+                                    match tail {
+                                        SchedulerEvent::Completed(s)
+                                        | SchedulerEvent::Cancelled(s) => {
+                                            let _ = tx
+                                                .send(GenerationEvent::Done(GenerationStats {
+                                                    prompt_tokens: s.prompt_tokens,
+                                                    completion_tokens: s.completion_tokens,
+                                                    finish_reason: "stop".into(),
+                                                    prompt_ms: s.prefill_ms,
+                                                    predicted_ms: s.decode_ms,
+                                                    queue_wait_ms: s.queue_wait_ms,
+                                                    ttft_with_queue_ms: s.ttft_with_queue_ms,
+                                                    ttft_without_queue_ms: s.ttft_without_queue_ms,
+                                                    context_recreated: s.context_recreated,
+                                                }))
+                                                .await;
+                                            return;
+                                        }
+                                        SchedulerEvent::Failed { error, .. } => {
+                                            let _ = tx.send(GenerationEvent::Error(error)).await;
+                                            return;
+                                        }
+                                        SchedulerEvent::Token { .. } => {}
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            active.cancel.cancel();
+                            let _ = tx.send(GenerationEvent::Error(e.to_string())).await;
+                            return;
+                        }
+                    }
+                }
+                SchedulerEvent::Completed(s) => {
+                    let tail = filter.finish();
+                    if !tail.is_empty() {
+                        let _ = tx.send(GenerationEvent::Delta(tail)).await;
+                    }
+                    let _ = tx
+                        .send(GenerationEvent::Done(GenerationStats {
+                            prompt_tokens: s.prompt_tokens,
+                            completion_tokens: s.completion_tokens,
+                            finish_reason: s.finish_reason,
+                            prompt_ms: s.prefill_ms,
+                            predicted_ms: s.decode_ms,
+                            queue_wait_ms: s.queue_wait_ms,
+                            ttft_with_queue_ms: s.ttft_with_queue_ms,
+                            ttft_without_queue_ms: s.ttft_without_queue_ms,
+                            context_recreated: s.context_recreated,
+                        }))
+                        .await;
+                    return;
+                }
+                SchedulerEvent::Cancelled(s) => {
+                    let _ = tx
+                        .send(GenerationEvent::Cancelled(GenerationStats {
+                            prompt_tokens: s.prompt_tokens,
+                            completion_tokens: s.completion_tokens,
+                            finish_reason: "cancelled".into(),
+                            prompt_ms: s.prefill_ms,
+                            predicted_ms: s.decode_ms,
+                            queue_wait_ms: s.queue_wait_ms,
+                            ttft_with_queue_ms: s.ttft_with_queue_ms,
+                            ttft_without_queue_ms: s.ttft_without_queue_ms,
+                            context_recreated: s.context_recreated,
+                        }))
+                        .await;
+                    return;
+                }
+                SchedulerEvent::Failed { error, .. } => {
+                    let _ = tx.send(GenerationEvent::Error(error)).await;
+                    return;
+                }
+            }
+        }
     }
-    false
-}
-
-fn recreate_context(state: &mut LoadedModelState) -> Result<(), String> {
-    let fresh = state
-        .model
-        .create_context(&state.ctx_params)
-        .map_err(|e| format!("failed to recreate clean native context: {e}"))?;
-    state.ctx = fresh;
-    Ok(())
 }
 
 fn format_fallback_chat(msgs: &[ChatMessage]) -> String {
@@ -556,6 +609,15 @@ fn format_fallback_chat(msgs: &[ChatMessage]) -> String {
     out
 }
 
+type NativeLoadPlan = (
+    ModelParams,
+    ContextParams,
+    Option<PagedKvParams>,
+    SchedulerConfig,
+    String,
+    HardwareExecutionSnapshot,
+);
+
 fn resolve_inprocess_params(
     cfg: &ZwaanConfig,
     gpu: &GpuTelemetry,
@@ -563,7 +625,7 @@ fn resolve_inprocess_params(
     repo_root: Option<&Path>,
     _model_path: &Path,
     caps: &EngineCapabilities,
-) -> Result<(ModelParams, ContextParams, String), String> {
+) -> Result<NativeLoadPlan, String> {
     let (def_threads, def_threads_batch) = default_cpu_threads();
     let explicit_backend = GpuBackendKind::parse_device_mode(&cfg.device_mode);
     let selected_gpu = if explicit_backend == Some(GpuBackendKind::CpuOnly) {
@@ -613,12 +675,32 @@ fn resolve_inprocess_params(
         tensor_overrides: cfg.tensor_overrides.clone().unwrap_or_default(),
     };
 
+    let is_native = caps.implementation_name.contains("native");
+    let is_cpu_backend = caps.backend_name.eq_ignore_ascii_case("cpu");
+    let hw_snap = cached_hardware_snapshot(&caps.backend_name, false);
+
+    let default_seqs = if is_native {
+        if is_cpu_backend {
+            2
+        } else {
+            4
+        }
+    } else {
+        1
+    };
+    let n_seq_max = cfg
+        .inprocess_max_active_seqs
+        .unwrap_or(default_seqs)
+        .clamp(1, 64) as u32;
+    let n_ctx = eff_ctx.max(512);
+    let n_ubatch = cfg.ubatch_size.unwrap_or(512).min(n_ctx);
+
     let kv_dt = KvDtype::parse(&eff_kv);
     let mut cp = ContextParams {
-        n_ctx: eff_ctx.max(512),
-        n_batch: cfg.batch_size.unwrap_or(eff_ctx.clamp(512, 8192)),
-        n_ubatch: cfg.ubatch_size.unwrap_or(512),
-        n_seq_max: 1,
+        n_ctx,
+        n_batch: cfg.batch_size.unwrap_or(n_ctx.clamp(512, 8192)),
+        n_ubatch,
+        n_seq_max,
         n_threads: cfg.threads.unwrap_or(def_threads) as i32,
         n_threads_batch: cfg.threads_batch.unwrap_or(def_threads_batch) as i32,
         kv_offload: cfg.kv_offload.resolve_explicit().unwrap_or(true),
@@ -671,10 +753,7 @@ fn resolve_inprocess_params(
         }
     }
 
-    // Reconcile against loaded native engine capabilities: a CPU-only library
-    // (such as the default Linux x86_64 CPU wheel) cannot accept a GPU PCI bus ID
-    // or GPU layer/KV offload even when the host has an NVIDIA/Vulkan GPU installed.
-    if caps.backend_name.eq_ignore_ascii_case("cpu") {
+    if is_cpu_backend {
         mp.n_gpu_layers = 0;
         mp.pci_bus_id = None;
         cp.kv_offload = false;
@@ -683,5 +762,45 @@ fn resolve_inprocess_params(
         cp.prefill_mode = PrefillMode::Auto;
     }
 
-    Ok((mp, cp, summary))
+    let paged_params = if cfg.inprocess_paged_kv && is_native {
+        let bs = cfg.inprocess_paged_block_size.unwrap_or(16).max(1);
+        let cap_aligned = if !is_cpu_backend && cp.kv_offload && cp.flash_attn {
+            n_ctx.div_ceil(256) * 256
+        } else {
+            n_ctx
+        };
+        let total_blks = cap_aligned.div_ceil(bs);
+        let mut pkv = PagedKvParams::with_block_size(bs);
+        pkv.gpu_blocks = if !is_cpu_backend && cp.kv_offload {
+            total_blks
+        } else {
+            0
+        };
+        pkv.host_blocks = if !is_cpu_backend && cp.kv_offload {
+            8.min(total_blks)
+        } else {
+            total_blks
+        };
+        Some(pkv)
+    } else {
+        None
+    };
+
+    let mut sched_cfg =
+        conservative_defaults_for(&caps.backend_name, n_ubatch as usize, n_seq_max as usize);
+    sched_cfg.max_active_seqs = n_seq_max as usize;
+    if let Some(mb) = cfg.inprocess_max_batch_tokens {
+        sched_cfg.max_batch_tokens = mb.min(n_ubatch as usize).max(1);
+    }
+    if let Some(pc) = cfg.inprocess_prefill_chunk_size {
+        sched_cfg.prefill_chunk_size = pc.min(sched_cfg.max_batch_tokens).max(1);
+    }
+    if let Some(mx) = cfg.inprocess_mixed_batch {
+        sched_cfg.enable_mixed_batch = mx;
+    }
+    sched_cfg.max_queue_depth = cfg.max_queue_depth.clamp(1, 256);
+    sched_cfg.paged_kv = paged_params.is_some();
+    sched_cfg.paged_block_size = paged_params.as_ref().map(|p| p.block_size).unwrap_or(16);
+
+    Ok((mp, cp, paged_params, sched_cfg, summary, hw_snap))
 }

@@ -1,0 +1,292 @@
+=== z3_a4sub_graphs_on ===
+=== PROBE tag=z3_a4sub_graphs_on graphs_env=0 threads=2 gpu=CUDA0 desc=Tesla T4 ===
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  step=4 sid=(0,2) logit_exact_diffs=151936 max_abs=0.319612 max_rel=1.9997 rms=0.0637028 | draw_u32=(3177011795,3177011795) f01=(0.739705701,0.739705701) state_eq=1 | tok=(7407,264) rank=(2,2) margin12=(0.550043,0.469519) dist=(0.104029/0.107185 | 0.107497/0.107008)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.193359 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE repro_trial_0] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=17.1229 | first_tok_div=4 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.193359 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE repro_trial_1] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=17.1229 | first_tok_div=4 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.193359 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE repro_trial_2] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=17.1229 | first_tok_div=4 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  step=4 sid=(0,2) logit_exact_diffs=151936 max_abs=0.319612 max_rel=1.9997 rms=0.0637028 | draw_u32=(3177011795,3177011795) f01=(0.739705701,0.739705701) state_eq=1 | tok=(7407,264) rank=(2,2) margin12=(0.550043,0.469519) dist=(0.104029/0.107185 | 0.107497/0.107008)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.193359 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE repro_with_node_observer] paged=0 fa=1 shift=0 reset=0 obs=1 temp=0.80 | first_logit_div=1 max_logit_abs=17.1229 | first_tok_div=4 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  OBS_FIRST_DIV: step=1 node=__fattn__-0 exact_diffs=896 max_abs=2.930e-05 rms=3.657e-06 first=(0: -0.002396156 vs -0.002395141)
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.117188 first=(L1 pos=3 K byte=0: 0xd1 vs 0xd3)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.164062 first=(L1 pos=3 K byte=0: 0xd1 vs 0xd3)
+[CASE swap_888_777_777] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=0 max_logit_abs=0.381132 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=1)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.117188 first=(L1 pos=3 K byte=0: 0xd3 vs 0xd1)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.195312 first=(L1 pos=3 K byte=0: 0xd3 vs 0xd1)
+[CASE swap_777_777_888] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=0 max_logit_abs=16.9905 | first_tok_div=4 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=1)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.193359 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE reverse_create_2_1_0] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=17.1229 | first_tok_div=4 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.193359 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE reverse_batch_2_1_0] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=17.1229 | first_tok_div=4 eng_trace_mm=0 replay_mm=0 | pair_a(sid=2)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.117188 first=(L1 pos=3 K byte=0: 0xd3 vs 0xd1)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.234375 first=(L1 pos=3 K byte=0: 0xd3 vs 0xd1)
+[CASE batched_2seq_0_2] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=0 max_logit_abs=0.403089 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+[CASE solo_sid0] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=-1 max_logit_abs=0 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | solo(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+[CASE solo_sid2] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=-1 max_logit_abs=0 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | solo(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE paged_3seq] paged=1 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=-1 max_logit_abs=0 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 3460, 3283] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 3460, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE paged_3seq_shifted] paged=1 fa=1 shift=1 reset=0 obs=0 temp=0.80 | first_logit_div=-1 max_logit_abs=0 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 3460, 3283] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 3460, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.170898 first=(L1 pos=1 K byte=2: 0x04 vs 0x05)
+  step=4 sid=(0,2) logit_exact_diffs=151936 max_abs=0.3543 max_rel=1.99938 rms=0.0654231 | draw_u32=(3177011795,3177011795) f01=(0.739705701,0.739705701) state_eq=1 | tok=(7407,7407) rank=(2,2) margin12=(0.458317,0.535872) dist=(0.0931368/0.121339 | 0.103739/0.108399)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.18457 first=(L1 pos=1 K byte=2: 0x04 vs 0x05)
+[CASE contig_3seq_shifted] paged=0 fa=1 shift=1 reset=0 obs=0 temp=0.80 | first_logit_div=0 max_logit_abs=0.380291 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 13, 1084, 374, 7407, 304, 892, 3146]
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.170898 first=(L1 pos=1 K byte=2: 0x04 vs 0x05)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.18457 first=(L1 pos=1 K byte=2: 0x04 vs 0x05)
+[CASE contig_3seq_shifted_obs] paged=0 fa=1 shift=1 reset=0 obs=1 temp=0.80 | first_logit_div=0 max_logit_abs=0.380291 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 13, 1084, 374, 7407, 304, 892, 3146]
+  OBS_FIRST_DIV: step=0 node=__fattn__-0 exact_diffs=3458 max_abs=4.879e-05 rms=4.291e-06 first=(896: 0.005803266 vs 0.005804693)
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE contig_3seq_shifted_fa0] paged=0 fa=0 shift=1 reset=0 obs=0 temp=0.80 | first_logit_div=-1 max_logit_abs=0 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.193359 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE reset_reused_ctx] paged=0 fa=1 shift=0 reset=1 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=17.1229 | first_tok_div=4 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  step=4 sid=(0,2) logit_exact_diffs=0 max_abs=0 max_rel=0 rms=0 | draw_u32=(3177011795,3177011795) f01=(0.739705701,0.739705701) state_eq=1 | tok=(264,264) rank=(2,2) margin12=(0.486866,0.486866) dist=(0.099131/0.117518 | 0.099131/0.117518)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE standard_attn_fa0] paged=0 fa=0 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=-1 max_logit_abs=0 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE standard_attn_fa0_obs] paged=0 fa=0 shift=0 reset=0 obs=1 temp=0.80 | first_logit_div=-1 max_logit_abs=0 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  OBS_FIRST_DIV: step=0 node=node_25 exact_diffs=420 max_abs=1.000e+00 rms=7.144e-02 first=(0: 1 vs 0)
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.185547 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE greedy_3seq] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.00 | first_logit_div=1 max_logit_abs=0.398055 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 11, 323, 432, 374, 279, 6722, 315] pair_b(sid=2)=[12095, 11, 323, 432, 374, 279, 6722, 315]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.193359 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE n_ctx_2048_ubatch_512] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=17.1229 | first_tok_div=4 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+=== PROBE_DONE tag=z3_a4sub_graphs_on ===
+=== z3_a4sub_graphs_off ===
+=== PROBE tag=z3_a4sub_graphs_off graphs_env=1 threads=2 gpu=CUDA0 desc=Tesla T4 ===
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  step=4 sid=(0,2) logit_exact_diffs=151936 max_abs=0.319612 max_rel=1.9997 rms=0.0637028 | draw_u32=(3177011795,3177011795) f01=(0.739705701,0.739705701) state_eq=1 | tok=(7407,264) rank=(2,2) margin12=(0.550043,0.469519) dist=(0.104029/0.107185 | 0.107497/0.107008)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.193359 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE repro_trial_0] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=17.1229 | first_tok_div=4 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.193359 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE repro_trial_1] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=17.1229 | first_tok_div=4 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.193359 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE repro_trial_2] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=17.1229 | first_tok_div=4 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  step=4 sid=(0,2) logit_exact_diffs=151936 max_abs=0.319612 max_rel=1.9997 rms=0.0637028 | draw_u32=(3177011795,3177011795) f01=(0.739705701,0.739705701) state_eq=1 | tok=(7407,264) rank=(2,2) margin12=(0.550043,0.469519) dist=(0.104029/0.107185 | 0.107497/0.107008)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.193359 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE repro_with_node_observer] paged=0 fa=1 shift=0 reset=0 obs=1 temp=0.80 | first_logit_div=1 max_logit_abs=17.1229 | first_tok_div=4 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  OBS_FIRST_DIV: step=1 node=__fattn__-0 exact_diffs=896 max_abs=2.930e-05 rms=3.657e-06 first=(0: -0.002396156 vs -0.002395141)
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.117188 first=(L1 pos=3 K byte=0: 0xd1 vs 0xd3)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.164062 first=(L1 pos=3 K byte=0: 0xd1 vs 0xd3)
+[CASE swap_888_777_777] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=0 max_logit_abs=0.381132 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=1)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.117188 first=(L1 pos=3 K byte=0: 0xd3 vs 0xd1)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.195312 first=(L1 pos=3 K byte=0: 0xd3 vs 0xd1)
+[CASE swap_777_777_888] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=0 max_logit_abs=16.9905 | first_tok_div=4 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=1)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.193359 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE reverse_create_2_1_0] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=17.1229 | first_tok_div=4 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.193359 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE reverse_batch_2_1_0] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=17.1229 | first_tok_div=4 eng_trace_mm=0 replay_mm=0 | pair_a(sid=2)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.117188 first=(L1 pos=3 K byte=0: 0xd3 vs 0xd1)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.234375 first=(L1 pos=3 K byte=0: 0xd3 vs 0xd1)
+[CASE batched_2seq_0_2] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=0 max_logit_abs=0.403089 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+[CASE solo_sid0] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=-1 max_logit_abs=0 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | solo(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+[CASE solo_sid2] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=-1 max_logit_abs=0 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | solo(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE paged_3seq] paged=1 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=-1 max_logit_abs=0 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 3460, 3283] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 3460, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE paged_3seq_shifted] paged=1 fa=1 shift=1 reset=0 obs=0 temp=0.80 | first_logit_div=-1 max_logit_abs=0 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 3460, 3283] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 3460, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.170898 first=(L1 pos=1 K byte=2: 0x04 vs 0x05)
+  step=4 sid=(0,2) logit_exact_diffs=151936 max_abs=0.3543 max_rel=1.99938 rms=0.0654231 | draw_u32=(3177011795,3177011795) f01=(0.739705701,0.739705701) state_eq=1 | tok=(7407,7407) rank=(2,2) margin12=(0.458317,0.535872) dist=(0.0931368/0.121339 | 0.103739/0.108399)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.18457 first=(L1 pos=1 K byte=2: 0x04 vs 0x05)
+[CASE contig_3seq_shifted] paged=0 fa=1 shift=1 reset=0 obs=0 temp=0.80 | first_logit_div=0 max_logit_abs=0.380291 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 13, 1084, 374, 7407, 304, 892, 3146]
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.170898 first=(L1 pos=1 K byte=2: 0x04 vs 0x05)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.18457 first=(L1 pos=1 K byte=2: 0x04 vs 0x05)
+[CASE contig_3seq_shifted_obs] paged=0 fa=1 shift=1 reset=0 obs=1 temp=0.80 | first_logit_div=0 max_logit_abs=0.380291 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 13, 1084, 374, 7407, 304, 892, 3146]
+  OBS_FIRST_DIV: step=0 node=__fattn__-0 exact_diffs=3458 max_abs=4.879e-05 rms=4.291e-06 first=(896: 0.005803266 vs 0.005804693)
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE contig_3seq_shifted_fa0] paged=0 fa=0 shift=1 reset=0 obs=0 temp=0.80 | first_logit_div=-1 max_logit_abs=0 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.193359 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE reset_reused_ctx] paged=0 fa=1 shift=0 reset=1 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=17.1229 | first_tok_div=4 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  step=4 sid=(0,2) logit_exact_diffs=0 max_abs=0 max_rel=0 rms=0 | draw_u32=(3177011795,3177011795) f01=(0.739705701,0.739705701) state_eq=1 | tok=(264,264) rank=(2,2) margin12=(0.486866,0.486866) dist=(0.099131/0.117518 | 0.099131/0.117518)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE standard_attn_fa0] paged=0 fa=0 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=-1 max_logit_abs=0 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE standard_attn_fa0_obs] paged=0 fa=0 shift=0 reset=0 obs=1 temp=0.80 | first_logit_div=-1 max_logit_abs=0 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  OBS_FIRST_DIV: step=0 node=node_25 exact_diffs=420 max_abs=1.000e+00 rms=7.144e-02 first=(0: 1 vs 0)
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.185547 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE greedy_3seq] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.00 | first_logit_div=1 max_logit_abs=0.398055 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 11, 323, 432, 374, 279, 6722, 315] pair_b(sid=2)=[12095, 11, 323, 432, 374, 279, 6722, 315]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.193359 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE n_ctx_2048_ubatch_512] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=17.1229 | first_tok_div=4 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+=== PROBE_DONE tag=z3_a4sub_graphs_off ===
+=== a4_a4sub_graphs_on ===
+=== PROBE tag=a4_a4sub_graphs_on graphs_env=0 threads=2 gpu=CUDA0 desc=Tesla T4 ===
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  [TRACE_MISMATCH] step=4 i=1 sid=1 eng=1293 trace=220 err=
+  [TRACE_MISMATCH] step=4 i=2 sid=2 eng=6722 trace=7772 err=
+  step=4 sid=(0,2) logit_exact_diffs=151936 max_abs=12.8278 max_rel=1.99992 rms=2.46528 | draw_u32=(3177011795,3177011795) f01=(0.739705701,0.739705701) state_eq=1 | tok=(7407,7772) rank=(2,2) margin12=(0.550043,1.736572) dist=(0.104029/0.107185 | 0.0348539/0.0327067)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.125 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE repro_trial_0] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=14.2941 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.125 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE repro_trial_1] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=14.2941 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.125 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE repro_trial_2] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=14.2941 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  [TRACE_MISMATCH] step=4 i=1 sid=1 eng=1293 trace=220 err=
+  [TRACE_MISMATCH] step=4 i=2 sid=2 eng=6722 trace=7772 err=
+  step=4 sid=(0,2) logit_exact_diffs=151936 max_abs=12.8278 max_rel=1.99992 rms=2.46528 | draw_u32=(3177011795,3177011795) f01=(0.739705701,0.739705701) state_eq=1 | tok=(7407,7772) rank=(2,2) margin12=(0.550043,1.736572) dist=(0.104029/0.107185 | 0.0348539/0.0327067)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.125 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE repro_with_node_observer] paged=0 fa=1 shift=0 reset=0 obs=1 temp=0.80 | first_logit_div=1 max_logit_abs=14.2941 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  OBS_FIRST_DIV: step=1 node=__fattn__-0 exact_diffs=896 max_abs=2.930e-05 rms=3.657e-06 first=(0: -0.002396156 vs -0.002395141)
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.117188 first=(L1 pos=3 K byte=0: 0xd1 vs 0xd3)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.134766 first=(L1 pos=3 K byte=0: 0xd1 vs 0xd3)
+[CASE swap_888_777_777] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=0 max_logit_abs=16.9408 | first_tok_div=2 eng_trace_mm=1 replay_mm=0 | pair_a(sid=1)=[12095, 11, 7407, 304, 279, 18494, 949, 315] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.117188 first=(L1 pos=3 K byte=0: 0xd3 vs 0xd1)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.125 first=(L1 pos=3 K byte=0: 0xd3 vs 0xd1)
+[CASE swap_777_777_888] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=0 max_logit_abs=16.04 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=1)=[12095, 11, 7407, 304, 279, 18494, 949, 315]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.125 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE reverse_create_2_1_0] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=14.2941 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.125 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE reverse_batch_2_1_0] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=15.592 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374] pair_b(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.117188 first=(L1 pos=3 K byte=0: 0xd3 vs 0xd1)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.155762 first=(L1 pos=3 K byte=0: 0xd3 vs 0xd1)
+[CASE batched_2seq_0_2] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=0 max_logit_abs=15.6416 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+[CASE solo_sid0] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=-1 max_logit_abs=0 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | solo(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+[CASE solo_sid2] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=-1 max_logit_abs=0 | first_tok_div=-1 eng_trace_mm=1 replay_mm=0 | solo(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE paged_3seq] paged=1 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=2 max_logit_abs=15.6992 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 3460, 3283] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE paged_3seq_shifted] paged=1 fa=1 shift=1 reset=0 obs=0 temp=0.80 | first_logit_div=2 max_logit_abs=15.6992 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 3460, 3283] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.170898 first=(L1 pos=1 K byte=2: 0x04 vs 0x05)
+  [TRACE_MISMATCH] step=4 i=1 sid=1 eng=2415 trace=220 err=
+  [TRACE_MISMATCH] step=4 i=2 sid=2 eng=6722 trace=7772 err=
+  step=4 sid=(0,2) logit_exact_diffs=151936 max_abs=12.872 max_rel=1.99998 rms=2.4605 | draw_u32=(3177011795,3177011795) f01=(0.739705701,0.739705701) state_eq=1 | tok=(7407,7772) rank=(2,2) margin12=(0.458317,1.867485) dist=(0.0931368/0.121339 | 0.0217753/0.038031)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.170898 first=(L1 pos=1 K byte=2: 0x04 vs 0x05)
+[CASE contig_3seq_shifted] paged=0 fa=1 shift=1 reset=0 obs=0 temp=0.80 | first_logit_div=0 max_logit_abs=14.1567 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.170898 first=(L1 pos=1 K byte=2: 0x04 vs 0x05)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.170898 first=(L1 pos=1 K byte=2: 0x04 vs 0x05)
+[CASE contig_3seq_shifted_obs] paged=0 fa=1 shift=1 reset=0 obs=1 temp=0.80 | first_logit_div=0 max_logit_abs=14.1567 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  OBS_FIRST_DIV: step=0 node=__fattn__-0 exact_diffs=3458 max_abs=4.879e-05 rms=4.291e-06 first=(896: 0.005803266 vs 0.005804693)
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE contig_3seq_shifted_fa0] paged=0 fa=0 shift=1 reset=0 obs=0 temp=0.80 | first_logit_div=2 max_logit_abs=15.589 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.125 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE reset_reused_ctx] paged=0 fa=1 shift=0 reset=1 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=14.2941 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  [TRACE_MISMATCH] step=4 i=1 sid=1 eng=1293 trace=6722 err=
+  [TRACE_MISMATCH] step=4 i=2 sid=2 eng=6722 trace=3283 err=
+  step=4 sid=(0,2) logit_exact_diffs=151936 max_abs=12.9526 max_rel=2 rms=2.46163 | draw_u32=(3177011795,3177011795) f01=(0.739705701,0.739705701) state_eq=1 | tok=(264,3283) rank=(2,2) margin12=(0.486866,1.734854) dist=(0.099131/0.117518 | 0.0183432/0.045915)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE standard_attn_fa0] paged=0 fa=0 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=2 max_logit_abs=15.589 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE standard_attn_fa0_obs] paged=0 fa=0 shift=0 reset=0 obs=1 temp=0.80 | first_logit_div=2 max_logit_abs=15.589 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  OBS_FIRST_DIV: step=0 node=node_25 exact_diffs=420 max_abs=1.000e+00 rms=7.144e-02 first=(0: 1 vs 0)
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.185547 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE greedy_3seq] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.00 | first_logit_div=1 max_logit_abs=0.398055 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 11, 323, 432, 374, 279, 6722, 315] pair_b(sid=2)=[12095, 11, 323, 432, 374, 279, 6722, 315]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.125 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE n_ctx_2048_ubatch_512] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=14.2941 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+=== PROBE_DONE tag=a4_a4sub_graphs_on ===
+=== a4_a4sub_graphs_off ===
+=== PROBE tag=a4_a4sub_graphs_off graphs_env=1 threads=2 gpu=CUDA0 desc=Tesla T4 ===
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  [TRACE_MISMATCH] step=4 i=1 sid=1 eng=1293 trace=220 err=
+  [TRACE_MISMATCH] step=4 i=2 sid=2 eng=6722 trace=7772 err=
+  step=4 sid=(0,2) logit_exact_diffs=151936 max_abs=12.8278 max_rel=1.99992 rms=2.46528 | draw_u32=(3177011795,3177011795) f01=(0.739705701,0.739705701) state_eq=1 | tok=(7407,7772) rank=(2,2) margin12=(0.550043,1.736572) dist=(0.104029/0.107185 | 0.0348539/0.0327067)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.125 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE repro_trial_0] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=14.2941 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.125 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE repro_trial_1] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=14.2941 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.125 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE repro_trial_2] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=14.2941 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  [TRACE_MISMATCH] step=4 i=1 sid=1 eng=1293 trace=220 err=
+  [TRACE_MISMATCH] step=4 i=2 sid=2 eng=6722 trace=7772 err=
+  step=4 sid=(0,2) logit_exact_diffs=151936 max_abs=12.8278 max_rel=1.99992 rms=2.46528 | draw_u32=(3177011795,3177011795) f01=(0.739705701,0.739705701) state_eq=1 | tok=(7407,7772) rank=(2,2) margin12=(0.550043,1.736572) dist=(0.104029/0.107185 | 0.0348539/0.0327067)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.125 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE repro_with_node_observer] paged=0 fa=1 shift=0 reset=0 obs=1 temp=0.80 | first_logit_div=1 max_logit_abs=14.2941 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  OBS_FIRST_DIV: step=1 node=__fattn__-0 exact_diffs=896 max_abs=2.930e-05 rms=3.657e-06 first=(0: -0.002396156 vs -0.002395141)
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.117188 first=(L1 pos=3 K byte=0: 0xd1 vs 0xd3)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.134766 first=(L1 pos=3 K byte=0: 0xd1 vs 0xd3)
+[CASE swap_888_777_777] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=0 max_logit_abs=16.9408 | first_tok_div=2 eng_trace_mm=1 replay_mm=0 | pair_a(sid=1)=[12095, 11, 7407, 304, 279, 18494, 949, 315] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.117188 first=(L1 pos=3 K byte=0: 0xd3 vs 0xd1)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.125 first=(L1 pos=3 K byte=0: 0xd3 vs 0xd1)
+[CASE swap_777_777_888] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=0 max_logit_abs=16.04 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=1)=[12095, 11, 7407, 304, 279, 18494, 949, 315]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.125 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE reverse_create_2_1_0] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=14.2941 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.125 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE reverse_batch_2_1_0] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=15.592 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374] pair_b(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.117188 first=(L1 pos=3 K byte=0: 0xd3 vs 0xd1)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.155762 first=(L1 pos=3 K byte=0: 0xd3 vs 0xd1)
+[CASE batched_2seq_0_2] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=0 max_logit_abs=15.6416 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+[CASE solo_sid0] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=-1 max_logit_abs=0 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | solo(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283]
+[CASE solo_sid2] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=-1 max_logit_abs=0 | first_tok_div=-1 eng_trace_mm=1 replay_mm=0 | solo(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE paged_3seq] paged=1 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=2 max_logit_abs=15.6992 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 3460, 3283] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE paged_3seq_shifted] paged=1 fa=1 shift=1 reset=0 obs=0 temp=0.80 | first_logit_div=2 max_logit_abs=15.6992 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 3460, 3283] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.170898 first=(L1 pos=1 K byte=2: 0x04 vs 0x05)
+  [TRACE_MISMATCH] step=4 i=1 sid=1 eng=2415 trace=220 err=
+  [TRACE_MISMATCH] step=4 i=2 sid=2 eng=6722 trace=7772 err=
+  step=4 sid=(0,2) logit_exact_diffs=151936 max_abs=12.872 max_rel=1.99998 rms=2.4605 | draw_u32=(3177011795,3177011795) f01=(0.739705701,0.739705701) state_eq=1 | tok=(7407,7772) rank=(2,2) margin12=(0.458317,1.867485) dist=(0.0931368/0.121339 | 0.0217753/0.038031)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.170898 first=(L1 pos=1 K byte=2: 0x04 vs 0x05)
+[CASE contig_3seq_shifted] paged=0 fa=1 shift=1 reset=0 obs=0 temp=0.80 | first_logit_div=0 max_logit_abs=14.1567 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.170898 first=(L1 pos=1 K byte=2: 0x04 vs 0x05)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.170898 first=(L1 pos=1 K byte=2: 0x04 vs 0x05)
+[CASE contig_3seq_shifted_obs] paged=0 fa=1 shift=1 reset=0 obs=1 temp=0.80 | first_logit_div=0 max_logit_abs=14.1567 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  OBS_FIRST_DIV: step=0 node=__fattn__-0 exact_diffs=3458 max_abs=4.879e-05 rms=4.291e-06 first=(896: 0.005803266 vs 0.005804693)
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE contig_3seq_shifted_fa0] paged=0 fa=0 shift=1 reset=0 obs=0 temp=0.80 | first_logit_div=2 max_logit_abs=15.589 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.125 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE reset_reused_ctx] paged=0 fa=1 shift=0 reset=1 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=14.2941 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  [TRACE_MISMATCH] step=4 i=1 sid=1 eng=1293 trace=6722 err=
+  [TRACE_MISMATCH] step=4 i=2 sid=2 eng=6722 trace=3283 err=
+  step=4 sid=(0,2) logit_exact_diffs=151936 max_abs=12.9526 max_rel=2 rms=2.46163 | draw_u32=(3177011795,3177011795) f01=(0.739705701,0.739705701) state_eq=1 | tok=(264,3283) rank=(2,2) margin12=(0.486866,1.734854) dist=(0.099131/0.117518 | 0.0183432/0.045915)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE standard_attn_fa0] paged=0 fa=0 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=2 max_logit_abs=15.589 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+[CASE standard_attn_fa0_obs] paged=0 fa=0 shift=0 reset=0 obs=1 temp=0.80 | first_logit_div=2 max_logit_abs=15.589 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 264, 1602, 2310, 3283] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+  OBS_FIRST_DIV: step=0 node=node_25 exact_diffs=420 max_abs=1.000e+00 rms=7.144e-02 first=(0: 1 vs 0)
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.185547 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE greedy_3seq] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.00 | first_logit_div=1 max_logit_abs=0.398055 | first_tok_div=-1 eng_trace_mm=0 replay_mm=0 | pair_a(sid=0)=[12095, 11, 323, 432, 374, 279, 6722, 315] pair_b(sid=2)=[12095, 11, 323, 432, 374, 279, 6722, 315]
+  kv_diff_after_prefill: layers=24 diff_k=0 diff_v=0 max_f16_abs=0 first=(L-1 pos=-1 K byte=0: 0x00 vs 0x00)
+  kv_diff_pre_div: layers=24 diff_k=23 diff_v=23 max_f16_abs=0.125 first=(L1 pos=5 K byte=2: 0x05 vs 0x03)
+[CASE n_ctx_2048_ubatch_512] paged=0 fa=1 shift=0 reset=0 obs=0 temp=0.80 | first_logit_div=1 max_logit_abs=14.2941 | first_tok_div=1 eng_trace_mm=1 replay_mm=0 | pair_a(sid=0)=[12095, 13, 1084, 374, 7407, 304, 892, 3146] pair_b(sid=2)=[12095, 11, 323, 279, 6722, 315, 9625, 374]
+=== PROBE_DONE tag=a4_a4sub_graphs_off ===

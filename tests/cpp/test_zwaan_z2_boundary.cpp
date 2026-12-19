@@ -271,9 +271,21 @@ SweepRow eval_point(
 } // namespace
 
 int main(int argc, char ** argv) {
-    const char * model_path = argc > 1 ? argv[1] : "scratch/models/qwen2.5-0.5b/qwen2.5-0.5b-instruct-q4_0.gguf";
-    const char * out_json   = argc > 2 ? argv[2] : "";
-    const bool force_cpu    = (argc > 3 && std::strcmp(argv[3], "--cpu-only") == 0);
+    const char * model_path = "scratch/models/qwen2.5-0.5b/qwen2.5-0.5b-instruct-q4_0.gguf";
+    const char * out_json   = "";
+    bool force_cpu = false;
+    bool force_gpu = false;
+    int pos_arg = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--cpu-only") == 0) { force_cpu = true; }
+        else if (std::strcmp(argv[i], "--gpu-only") == 0) { force_gpu = true; }
+        else if (pos_arg == 0) { model_path = argv[i]; ++pos_arg; }
+        else if (pos_arg == 1) { out_json = argv[i]; ++pos_arg; }
+    }
+    if (force_cpu && force_gpu) {
+        std::fprintf(stderr, "cannot combine --cpu-only and --gpu-only\n");
+        return 2;
+    }
 
     const char * ggml_dir = std::getenv("ZWAAN_GGML_BIN");
     ggml_backend_load_all_from_path((ggml_dir && ggml_dir[0]) ? ggml_dir : "/tmp/z2-ggml-bin");
@@ -289,6 +301,10 @@ int main(int argc, char ** argv) {
                 break;
             }
         }
+    }
+    if (force_gpu && !gpu_dev) {
+        std::fprintf(stderr, "--gpu-only requested but no GPU device discovered\n");
+        return 2;
     }
 
     std::vector<SweepRow> rows;
@@ -356,8 +372,8 @@ int main(int argc, char ** argv) {
         }
     };
 
-    run_backend(false);
-    if (gpu_dev) { run_backend(true); }
+    if (!force_gpu) { run_backend(false); }
+    if (!force_cpu && gpu_dev) { run_backend(true); }
 
     std::ostringstream js;
     js << "{\n  \"neg_detected\": " << neg_detected

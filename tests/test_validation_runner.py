@@ -76,29 +76,135 @@ def test_matched_warm_matrix_requires_exact_logits(monkeypatch):
 @pytest.mark.parametrize("exit_code", [RUNNER.EXIT_CODES["FAIL"], RUNNER.EXIT_CODES["SKIP"]])
 def test_colab_preserves_remote_outcome(tmp_path, exit_code):
     fake = tmp_path / "colab"
+    store = tmp_path / "remote_fs"
+    store.mkdir()
     remote = {"schema_version": 1, "outcome": "FAIL" if exit_code == 1 else "SKIP", "exit_code": exit_code}
+    remote_json = json.dumps(remote)
+    remote_sha = __import__("hashlib").sha256(remote_json.encode("utf-8")).hexdigest()
     fake.write_text(
         "#!/usr/bin/env python3\n"
-        "import ast, json, pathlib, sys\n"
-        "if sys.argv[1] == 'exec':\n"
-        "    code = ast.parse(pathlib.Path(sys.argv[-1]).read_text())\n"
+        "import ast, hashlib, json, pathlib, shutil, sys\n"
+        f"store = pathlib.Path({str(store)!r})\n"
+        "cmd = sys.argv[1]\n"
+        "if cmd == 'upload':\n"
+        "    src, dst = pathlib.Path(sys.argv[-2]), sys.argv[-1]\n"
+        "    code = ast.parse(src.read_text())\n"
         "    entry = next(n for n in ast.walk(code) if isinstance(n, ast.Assign)\n"
         "                 and isinstance(n.targets[0], ast.Name) and n.targets[0].id == 'args')\n"
         "    assert ast.literal_eval(entry.value)[:2] == ['--backend', 'cuda']\n"
-        "else:\n"
-        f"    report = {remote!r}\n"
-        "    pathlib.Path(sys.argv[-1]).write_text(json.dumps(report))\n"
+        "    shutil.copy2(src, store / pathlib.Path(dst).name)\n"
+        "elif cmd == 'exec':\n"
+        "    launcher = pathlib.Path(sys.argv[-1]).read_text()\n"
+        "    assert 'DETACHED_PID=' in launcher and 'SHA256 mismatch' in launcher\n"
+        "    # Execute the SHA check against the uploaded fake worker.\n"
+        "    ns = {}\n"
+        "    code = launcher.replace('/tmp/', str(store) + '/').replace('subprocess.Popen', 'type(\"P\", (), {\"pid\": 1}) or (lambda *a, **kw: None)')\n"
+        "    exec(compile(code, 'launcher', 'exec'), ns)\n"
+        "elif cmd == 'download':\n"
+        "    rpath, lpath = sys.argv[-2], pathlib.Path(sys.argv[-1])\n"
+        "    if rpath.endswith('.done'):\n"
+        f"        lpath.write_text(json.dumps({{'rc': {exit_code}, 'elapsed_s': 0.1, 'report_sha256': {remote_sha!r}}}))\n"
+        "    elif rpath.endswith('.hb'):\n"
+        "        lpath.write_text(json.dumps({'ts': 1.0, 'elapsed_s': 0.1, 'pid': 1, 'log_bytes': 0, 'alive': False}))\n"
+        "    else:\n"
+        f"        lpath.write_text({remote_json!r})\n"
     )
     fake.chmod(0o755)
     out = tmp_path / "report.json"
     result = subprocess.run(
         [sys.executable, str(TOOLS / "colab.py"), "--session", "test", "--out", str(out),
-         "--", "--backend", "cuda"],
+         "--poll-interval", "1", "--", "--backend", "cuda"],
         env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}"),
         check=False,
     )
     assert result.returncode == exit_code
-    assert json.loads(out.read_text())["exit_code"] == exit_code
+    data = json.loads(out.read_text())
+    assert data["exit_code"] == exit_code
+    assert data["transport"] == "colab_cli_detached"
+    assert out.with_suffix(out.suffix + ".colab-state.json").exists()
+
+
+def test_colab_resume_and_checksum_mismatch(tmp_path):
+    fake = tmp_path / "colab"
+    state = tmp_path / "job.colab-state.json"
+    state.write_text(json.dumps({
+        "schema_version": 1,
+        "session": "s1",
+        "remote_stem": "/tmp/zwaan-validation-abc",
+        "remote_worker": "/tmp/zwaan-validation-abc.py",
+        "remote_report": "/tmp/zwaan-validation-abc.json",
+        "remote_log": "/tmp/zwaan-validation-abc.log",
+        "remote_done": "/tmp/zwaan-validation-abc.done",
+        "remote_heartbeat": "/tmp/zwaan-validation-abc.hb",
+        "worker_sha256": "0" * 64,
+        "launched": True,
+    }))
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        "cmd = sys.argv[1]\n"
+        "if cmd in ('upload', 'exec'):\n"
+        "    raise SystemExit(99)\n"
+        "rpath, lpath = sys.argv[-2], pathlib.Path(sys.argv[-1])\n"
+        "if rpath.endswith('.done'):\n"
+        "    lpath.write_text(json.dumps({'rc': 0, 'elapsed_s': 0.5, 'report_sha256': 'deadbeef'}))\n"
+        "elif rpath.endswith('.json'):\n"
+        "    lpath.write_text(json.dumps({'schema_version': 1, 'outcome': 'PASS', 'exit_code': 0}))\n"
+        "else:\n"
+        "    lpath.write_text('partial log line')\n"
+    )
+    fake.chmod(0o755)
+    out = tmp_path / "resumed.json"
+    result = subprocess.run(
+        [sys.executable, str(TOOLS / "colab.py"), "--resume", str(state), "--out", str(out),
+         "--retries", "1", "--poll-interval", "1"],
+        env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}"),
+        check=False,
+    )
+    data = json.loads(out.read_text())
+    assert result.returncode == RUNNER.EXIT_CODES["INFRASTRUCTURE_ERROR"]
+    assert "SHA256 mismatch" in data["tests"]["colab_transport"]["detail"]
+    assert "partial log line" in data["tests"]["colab_transport"]["partial_log_tail"]
+
+
+def test_colab_heartbeat_stall_aborts_with_infrastructure_error(tmp_path):
+    fake = tmp_path / "colab"
+    state = tmp_path / "stall.colab-state.json"
+    state.write_text(json.dumps({
+        "schema_version": 1,
+        "session": "s1",
+        "remote_stem": "/tmp/zwaan-validation-stall",
+        "remote_worker": "/tmp/zwaan-validation-stall.py",
+        "remote_report": "/tmp/zwaan-validation-stall.json",
+        "remote_log": "/tmp/zwaan-validation-stall.log",
+        "remote_done": "/tmp/zwaan-validation-stall.done",
+        "remote_heartbeat": "/tmp/zwaan-validation-stall.hb",
+        "worker_sha256": "0" * 64,
+        "launched": True,
+    }))
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, pathlib, sys\n"
+        "rpath, lpath = sys.argv[-2], pathlib.Path(sys.argv[-1])\n"
+        "if rpath.endswith('.done'):\n"
+        "    raise SystemExit(1)\n"
+        "elif rpath.endswith('.hb'):\n"
+        "    lpath.write_text(json.dumps({'ts': 10.0, 'elapsed_s': 1.0, 'pid': 1, 'log_bytes': 0, 'alive': True}))\n"
+        "else:\n"
+        "    lpath.write_text('still building')\n"
+    )
+    fake.chmod(0o755)
+    out = tmp_path / "stalled.json"
+    result = subprocess.run(
+        [sys.executable, str(TOOLS / "colab.py"), "--resume", str(state), "--out", str(out),
+         "--heartbeat-timeout", "2", "--poll-interval", "1", "--transport-timeout", "15"],
+        env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}"),
+        check=False,
+    )
+    data = json.loads(out.read_text())
+    assert result.returncode == RUNNER.EXIT_CODES["INFRASTRUCTURE_ERROR"]
+    assert "heartbeat stalled" in data["tests"]["colab_transport"]["detail"]
+    assert "still building" in data["tests"]["colab_transport"]["partial_log_tail"]
 
 
 def test_invalid_source_artifact_produces_infrastructure_error(tmp_path):

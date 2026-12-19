@@ -323,20 +323,16 @@ fn live_z3_continuous_chunked_paged_and_rng_isolation() {
         }
     }
 
-    // 3. Matched-shape RNG slot independence (exact equality across distinct sequence slots
-    //    when submitted into the same batch shape) + distinct-seed divergence.
-    let cp_rng = ContextParams {
-        n_ctx: 1024,
-        n_ubatch: 128,
-        n_seq_max: 4,
-        n_threads: nt,
-        n_threads_batch: nt,
-        kv_offload: eff_gpu,
-        flash_attn: true,
-        kv_type_k: KvDtype::F16,
-        kv_type_v: KvDtype::F16,
-        ..Default::default()
-    };
+    // 3. Matched-shape RNG slot independence across distinct sequence slots.
+    //    Enforce strict bit-exact equality (`ta1 == ta2`) wherever the backend honors F32
+    //    attention accumulation or places sequences at uniform MMA-tile alignment:
+    //      - contiguous + Standard attention (GGML_PREC_F32 honored)
+    //      - paged KV + FlashAttention (uniform block_size=16 row alignment)
+    //      - CPU + FlashAttention (F32 accumulation)
+    //    Also verify contiguous + FlashAttention solo(slot 0) == solo(slot 2) to prove slot ID
+    //    never perturbs RNG, while logging contiguous+FA batched 3-slot drift caused by upstream
+    //    ggml-cuda fattn-mma-f16.cuh ignoring GGML_PREC_F32 on its half2 VKQ_C accumulator
+    //    (see docs/research/ggml-fattn-fp16acc/).
     let mut sp_a = SamplingExParams::default();
     sp_a.base.temperature = 0.8;
     sp_a.base.top_k = 40;
@@ -345,13 +341,42 @@ fn live_z3_continuous_chunked_paged_and_rng_isolation() {
     let mut sp_b = sp_a.clone();
     sp_b.base.seed = 888;
 
-    {
-        let ctx_r = model.create_context(&cp_rng).unwrap();
+    let rng_cases: &[(bool, bool, bool, &str)] = &[
+        (false, false, true, "contig_std_f32"),
+        (true, true, true, "paged_fa"),
+        (false, true, is_cpu, "contig_fa_batched"),
+    ];
+    for &(paged, fa, require_exact, label) in rng_cases {
+        let cp_rng = ContextParams {
+            n_ctx: 1024,
+            n_ubatch: 128,
+            n_seq_max: 4,
+            n_threads: nt,
+            n_threads_batch: nt,
+            kv_offload: eff_gpu,
+            flash_attn: fa,
+            kv_type_k: KvDtype::F16,
+            kv_type_v: KvDtype::F16,
+            ..Default::default()
+        };
+        let pkv_r = paged.then(|| {
+            let cap_al = 1024u32;
+            let mut p = PagedKvParams::with_block_size(16);
+            p.gpu_blocks = if eff_gpu { cap_al.div_ceil(16) } else { 0 };
+            p.host_blocks = if eff_gpu { 8 } else { cap_al.div_ceil(16) };
+            p.enable_checksums = true;
+            p
+        });
+        let ctx_r = if let Some(ref p) = pkv_r {
+            model.create_context_paged(&cp_rng, p).unwrap()
+        } else {
+            model.create_context(&cp_rng).unwrap()
+        };
         let be_r = NativeBatchEngine::new(
             Arc::clone(&model),
             ctx_r,
-            cp_rng.clone(),
-            None,
+            cp_rng,
+            pkv_r,
             if eff_gpu {
                 caps.backend_name.clone()
             } else {
@@ -365,6 +390,8 @@ fn live_z3_continuous_chunked_paged_and_rng_isolation() {
                 max_active_seqs: 4,
                 max_batch_tokens: 128,
                 prefill_chunk_size: 64,
+                paged_kv: paged,
+                paged_block_size: 16,
                 ..Default::default()
             },
         )
@@ -398,16 +425,73 @@ fn live_z3_continuous_chunked_paged_and_rng_isolation() {
         let (ta2, fa2) = collect_tokens(&ra2, Duration::from_secs(5));
         assert_eq!(
             (fa1.as_str(), fb1.as_str(), fa2.as_str()),
-            ("length", "length", "length")
+            ("length", "length", "length"),
+            "{label}"
         );
-        eprintln!("[Z3 RNG matched-shape] seed777_a={ta1:?} seed777_b={ta2:?} seed888={tb1:?}");
-        assert_eq!(
-            ta1, ta2,
-            "identical seeds in matched-shape concurrent slots diverged!"
+        let fdiv = ta1.iter().zip(ta2.iter()).position(|(x, y)| x != y);
+        eprintln!(
+            "[Z3 RNG {label} exact_req={require_exact}] first_div={fdiv:?} seed777_a={ta1:?} seed777_b={ta2:?} seed888={tb1:?}"
         );
+        if require_exact {
+            assert_eq!(
+                ta1, ta2,
+                "{label}: identical seeds in matched-shape concurrent slots diverged!"
+            );
+        }
         assert_ne!(
             ta1, tb1,
-            "distinct seeds unexpectedly produced identical sequence!"
+            "{label}: distinct seeds unexpectedly produced identical sequence!"
+        );
+        assert_ne!(
+            ta2, tb1,
+            "{label}: distinct seeds unexpectedly produced identical sequence!"
+        );
+        let rs = sched_r.snapshot();
+        assert_eq!(rs.seq_alloc_count, rs.seq_reclaim_count, "{label}");
+        assert_eq!(rs.kv_tokens_reserved, 0, "{label}");
+    }
+
+    // Slot-ID invariance on contiguous FlashAttention: solo slot 0 == solo slot 2 (exact seed 777).
+    let cp_rng = ContextParams {
+        n_ctx: 1024,
+        n_ubatch: 128,
+        n_seq_max: 4,
+        n_threads: nt,
+        n_threads_batch: nt,
+        kv_offload: eff_gpu,
+        flash_attn: true,
+        kv_type_k: KvDtype::F16,
+        kv_type_v: KvDtype::F16,
+        ..Default::default()
+    };
+    {
+        let mut solo_outs = Vec::new();
+        for target_slot in [0i32, 2i32] {
+            let mut ctx_s = model.create_context(&cp_rng).unwrap();
+            ctx_s.seq_destroy(0).unwrap();
+            let sid = ctx_s.seq_create(Some(target_slot)).unwrap();
+            assert_eq!(sid, target_slot);
+            ctx_s.seq_set_seed(sid, sp_a.base.seed).unwrap();
+            ctx_s.eval_prefill(sid, &p_short, 0, true).unwrap();
+            let mut out = Vec::new();
+            for step in 0..8 {
+                let (tok, _) = ctx_s.sample_next_ex(-1, &sp_a, &[]).unwrap();
+                out.push(tok);
+                if step + 1 < 8 {
+                    ctx_s
+                        .eval_decode(sid, tok, (p_short.len() + step) as i32, true)
+                        .unwrap();
+                }
+            }
+            solo_outs.push(out);
+        }
+        eprintln!(
+            "[Z3 RNG contig_fa_solo_slot0_vs_slot2] slot0={:?} slot2={:?}",
+            solo_outs[0], solo_outs[1]
+        );
+        assert_eq!(
+            solo_outs[0], solo_outs[1],
+            "solo slot ID perturbed RNG/output on contiguous FlashAttention!"
         );
     }
 

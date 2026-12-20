@@ -13,10 +13,28 @@ namespace zwaan::native {
 
 namespace {
 
-inline size_t align_up_sz(size_t v, size_t a) {
-    if (a <= 1) { return v; }
+inline bool checked_add_u64(uint64_t a, uint64_t b, uint64_t & out) {
+    if (a > std::numeric_limits<uint64_t>::max() - b) { return false; }
+    out = a + b; return true;
+}
+inline bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t & out) {
+    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) { return false; }
+    out = a * b; return true;
+}
+inline bool checked_add_sz(size_t a, size_t b, size_t & out) {
+    if (a > std::numeric_limits<size_t>::max() - b) { return false; }
+    out = a + b; return true;
+}
+inline bool checked_align_up_sz(size_t v, size_t a, size_t & out) {
+    if (a <= 1) { out = v; return true; }
     const size_t r = v % a;
-    return r == 0 ? v : (v + (a - r));
+    return r == 0 ? (out = v, true) : checked_add_sz(v, a - r, out);
+}
+inline uint64_t sat_add_u64(uint64_t a, uint64_t b) {
+    uint64_t out = 0; return checked_add_u64(a, b, out) ? out : std::numeric_limits<uint64_t>::max();
+}
+inline uint64_t sat_mul_u64(uint64_t a, uint64_t b) {
+    uint64_t out = 0; return checked_mul_u64(a, b, out) ? out : std::numeric_limits<uint64_t>::max();
 }
 
 inline uint64_t now_ns() {
@@ -136,19 +154,21 @@ NativeMemoryEstimate estimate_native_memory(
         const uint64_t hkv = static_cast<uint64_t>(arch.head_kv_at(il));
         const uint64_t dk = static_cast<uint64_t>(arch.head_dim_k_at(il)) * hkv;
         const uint64_t dv = static_cast<uint64_t>(arch.head_dim_v_at(il)) * hkv;
-        const uint64_t k_row = ((dk + bsk - 1) / bsk) * bk;
-        const uint64_t v_row = ((dv + bsv - 1) / bsv) * bv;
-        est.kv_cache_bytes += static_cast<uint64_t>(std::max<int32_t>(0, n_ctx)) * (k_row + v_row);
+        const uint64_t k_row = sat_mul_u64((dk + bsk - 1) / bsk, bk);
+        const uint64_t v_row = sat_mul_u64((dv + bsv - 1) / bsv, bv);
+        est.kv_cache_bytes = sat_add_u64(
+            est.kv_cache_bytes,
+            sat_mul_u64(static_cast<uint64_t>(std::max<int32_t>(0, n_ctx)), sat_add_u64(k_row, v_row)));
     }
 
     // Recurrent, conv, PLE, and QSA kpool state estimate.
-    est.recurrent_state_bytes = arch.recurrent.state_bytes_seq * static_cast<uint64_t>(std::max<int32_t>(0, n_seq_max));
+    est.recurrent_state_bytes = sat_mul_u64(arch.recurrent.state_bytes_seq, static_cast<uint64_t>(std::max<int32_t>(0, n_seq_max)));
     if (arch.indexer.enabled && arch.indexer.kpool > 0 && n_ctx > arch.indexer.top_k) {
         for (int64_t il = 0; il < arch.n_layers; ++il) {
             if (il < static_cast<int64_t>(arch.indexer.compress_ratios.size()) &&
                 arch.indexer.compress_ratios[static_cast<size_t>(il)] > 0) {
-                est.qsa_kpool_bytes += static_cast<uint64_t>(2 * arch.indexer.head_size) *
-                                       static_cast<uint64_t>(n_ctx) * sizeof(float);
+                const uint64_t row_bytes = sat_mul_u64(static_cast<uint64_t>(2 * arch.indexer.head_size), sizeof(float));
+                est.qsa_kpool_bytes = sat_add_u64(est.qsa_kpool_bytes, sat_mul_u64(row_bytes, static_cast<uint64_t>(n_ctx)));
             }
         }
     }
@@ -225,6 +245,7 @@ void NativeMoEStreamer::release_ring_and_pins() {
     mmap_stage_cap_ = 0;
     ext_stats_.active_ring_slots = 0;
     ext_stats_.vram_stage_bytes_alloc = 0;
+    ext_stats_.vram_pinned_bytes_alloc = 0;
     ext_stats_.host_pin_bytes_alloc = 0;
 }
 
@@ -345,43 +366,70 @@ MoEStreamStatus NativeMoEStreamer::plan_layers(
     size_t max_stream_bytes = 0;
     uint32_t n_stream_layers = 0;
     uint64_t total_pinned_req = 0;
+    std::vector<uint8_t> seen_layer(layer_src_.size(), 0u);
     for (const auto & p : plans) {
         if (p.layer_idx < 0 || static_cast<size_t>(p.layer_idx) >= layer_src_.size()) {
             if (err_out) { *err_out = "layer_idx out of range in MoEStreamLayerPlan"; }
             return MoEStreamStatus::InvalidLayer;
         }
+        if (seen_layer[static_cast<size_t>(p.layer_idx)]) {
+            if (err_out) { *err_out = "duplicate layer_idx in MoEStreamLayerPlan"; }
+            return MoEStreamStatus::InvalidLayer;
+        }
+        seen_layer[static_cast<size_t>(p.layer_idx)] = 1u;
         const auto & src = layer_src_[static_cast<size_t>(p.layer_idx)];
         layer_plans_[static_cast<size_t>(p.layer_idx)] = p;
         if (!src.is_moe) { continue; }
         if (p.residence == MoEStreamTier::VramPinned) {
-            ext_stats_.vram_pinned_bytes_alloc += src.total_bytes;
+            if (!checked_add_u64(ext_stats_.vram_pinned_bytes_alloc, src.total_bytes, ext_stats_.vram_pinned_bytes_alloc)) {
+                ext_stats_.vram_pinned_bytes_alloc = 0;
+                if (err_out) { *err_out = "VRAM pinned byte sum overflow"; }
+                return MoEStreamStatus::OutOfBudget;
+            }
             continue;
         }
         n_stream_layers++;
         size_t padded = 0;
+        bool ovf = false;
         auto acc = [&](const ggml_tensor * t) {
-            if (!t) { return; }
-            padded = align_up_sz(padded, align);
-            padded = align_up_sz(padded + ggml_backend_buft_get_alloc_size(gpu_buft, t), align);
+            if (!t || ovf) { return; }
+            if (!checked_align_up_sz(padded, align, padded)) { ovf = true; return; }
+            const size_t sz = ggml_backend_buft_get_alloc_size(gpu_buft, t);
+            if (!checked_add_sz(padded, sz, padded)) { ovf = true; return; }
+            if (!checked_align_up_sz(padded, align, padded)) { ovf = true; return; }
         };
         acc(src.gate_up_exps);
         acc(src.gate_exps);
         acc(src.up_exps);
         acc(src.down_exps);
         acc(src.down_scale);
+        if (ovf) {
+            ext_stats_.vram_pinned_bytes_alloc = 0;
+            if (err_out) { *err_out = "MoE expert layer allocation size overflow"; }
+            return MoEStreamStatus::OutOfBudget;
+        }
         max_stream_bytes = std::max(max_stream_bytes, padded);
         if (p.residence == MoEStreamTier::HostPinned) {
-            total_pinned_req += src.total_bytes;
+            if (!checked_add_u64(total_pinned_req, src.total_bytes, total_pinned_req)) {
+                ext_stats_.vram_pinned_bytes_alloc = 0;
+                if (err_out) { *err_out = "HostPinned request byte sum overflow"; }
+                return MoEStreamStatus::OutOfBudget;
+            }
         }
     }
 
-    if (n_stream_layers == 0 || cfg_.ring_slots == 0 || cfg_.vram_stage_budget_bytes == 0) {
+    if (n_stream_layers == 0 || cfg_.ring_slots == 0 || cfg_.vram_stage_budget_bytes == 0 || max_stream_bytes == 0) {
         // Valid plan with zero streaming ring (e.g. all VramPinned or pure CPU experts).
         return MoEStreamStatus::Ok;
     }
 
     max_layer_bytes_ = max_stream_bytes;
-    const uint64_t need_ring_vram = static_cast<uint64_t>(cfg_.ring_slots) * static_cast<uint64_t>(max_layer_bytes_);
+    uint64_t need_ring_vram = 0;
+    if (!checked_mul_u64(static_cast<uint64_t>(cfg_.ring_slots), static_cast<uint64_t>(max_layer_bytes_), need_ring_vram)) {
+        ext_stats_.vram_pinned_bytes_alloc = 0;
+        if (err_out) { *err_out = "MoE streaming ring size overflow (ring_slots * max_layer_bytes)"; }
+        return MoEStreamStatus::OutOfBudget;
+    }
     if (need_ring_vram > cfg_.vram_stage_budget_bytes) {
         if (err_out) {
             std::ostringstream oss;
@@ -440,18 +488,35 @@ MoEStreamStatus NativeMoEStreamer::plan_layers(
     }
     ext_stats_.active_ring_slots = cfg_.ring_slots;
 
-    // Allocate per-slot pinned host staging buffers so async H2D DMA never races on a shared scratch buffer.
-    if (ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(gpu_device_)) {
-        const uint64_t total_stage = static_cast<uint64_t>(cfg_.ring_slots) * static_cast<uint64_t>(max_layer_bytes_);
-        const bool can_per_slot = (cfg_.host_pin_budget_bytes == 0 || cfg_.host_pin_budget_bytes >= total_stage) &&
-                                  check_swap_pressure(total_stage, nullptr);
-        if (can_per_slot) {
-            for (auto & slot : ring_) {
-                slot.host_stage_buf = ggml_backend_buft_alloc_buffer(host_buft, max_layer_bytes_);
-                if (slot.host_stage_buf) {
+    // Allocate per-slot pinned host staging buffers ONLY when explicitly budgeted by host_pin_budget_bytes.
+    // On partial failure, free all staging buffers so slots stay symmetric.
+    if (cfg_.host_pin_budget_bytes > 0) {
+        if (ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(gpu_device_)) {
+            uint64_t total_stage = 0;
+            const bool fit_budget = checked_mul_u64(static_cast<uint64_t>(cfg_.ring_slots),
+                                                    static_cast<uint64_t>(max_layer_bytes_), total_stage) &&
+                                    cfg_.host_pin_budget_bytes >= total_stage;
+            if (fit_budget && check_swap_pressure(total_stage, nullptr)) {
+                bool all_ok = true;
+                for (auto & slot : ring_) {
+                    slot.host_stage_buf = ggml_backend_buft_alloc_buffer(host_buft, max_layer_bytes_);
+                    if (!slot.host_stage_buf) { all_ok = false; break; }
                     slot.host_stage_ptr = static_cast<uint8_t *>(ggml_backend_buffer_get_base(slot.host_stage_buf));
                     slot.host_stage_cap = max_layer_bytes_;
+                    host_pin_used_bytes_ += slot.host_stage_cap;
                     ext_stats_.host_pin_bytes_alloc += slot.host_stage_cap;
+                }
+                if (!all_ok) {
+                    for (auto & slot : ring_) {
+                        if (slot.host_stage_buf) {
+                            ggml_backend_buffer_free(slot.host_stage_buf);
+                            slot.host_stage_buf = nullptr;
+                        }
+                        slot.host_stage_ptr = nullptr;
+                        slot.host_stage_cap = 0;
+                    }
+                    host_pin_used_bytes_ = 0;
+                    ext_stats_.host_pin_bytes_alloc = 0;
                 }
             }
         }
@@ -530,8 +595,8 @@ MoEStreamStatus NativeMoEStreamer::bind_slot_tensors(
             return MoEStreamStatus::OutOfBudget;
         }
         const size_t sz = ggml_backend_buft_get_alloc_size(gpu_buft, out_t);
-        off = align_up_sz(off, align);
-        if (off + sz > slot.capacity) {
+        size_t end_off = 0;
+        if (!checked_align_up_sz(off, align, off) || !checked_add_sz(off, sz, end_off) || end_off > slot.capacity) {
             if (err_out) { *err_out = "MoE expert tensor exceeds VRAM ring slot capacity"; }
             return MoEStreamStatus::OutOfBudget;
         }
@@ -539,7 +604,10 @@ MoEStreamStatus NativeMoEStreamer::bind_slot_tensors(
             if (err_out) { *err_out = "ggml_backend_tensor_alloc failed in MoE VRAM ring slot"; }
             return MoEStreamStatus::TransferFailed;
         }
-        off = align_up_sz(off + sz, align);
+        if (!checked_align_up_sz(end_off, align, off)) {
+            if (err_out) { *err_out = "MoE expert tensor aligned offset overflow"; }
+            return MoEStreamStatus::OutOfBudget;
+        }
         return MoEStreamStatus::Ok;
     };
 
@@ -561,8 +629,21 @@ MoEStreamStatus NativeMoEStreamer::stage_host_pinned_bytes(
             return MoEStreamStatus::Ok;
         }
     }
-    if (cfg_.host_pin_budget_bytes == 0 || host_pin_used_bytes_ + src.total_bytes > cfg_.host_pin_budget_bytes) {
-        return MoEStreamStatus::Ok; // gracefully fall through to mmap_stage_ptr_ / direct source pointer
+    uint64_t next_pin_used = 0;
+    if (cfg_.host_pin_budget_bytes == 0 ||
+        !checked_add_u64(host_pin_used_bytes_, src.total_bytes, next_pin_used) ||
+        next_pin_used > cfg_.host_pin_budget_bytes) {
+        return MoEStreamStatus::Ok; // gracefully fall through to per-slot staging / direct sync copy
+    }
+    // Fail cleanly before allocating if any source expert tensor lacks host data.
+    const ggml_tensor * src_tensors[5] = {
+        src.gate_up_exps, src.gate_exps, src.up_exps, src.down_exps, src.down_scale
+    };
+    for (const ggml_tensor * t : src_tensors) {
+        if (t && !t->data) {
+            if (err_out) { *err_out = "source MoE expert tensor data pointer is null"; }
+            return MoEStreamStatus::TransferFailed;
+        }
     }
     if (!check_swap_pressure(src.total_bytes, err_out)) {
         return MoEStreamStatus::SwapPressure;
@@ -577,18 +658,19 @@ MoEStreamStatus NativeMoEStreamer::stage_host_pinned_bytes(
     hp.capacity = src.total_bytes;
     hp.layer_idx = layer_idx;
     size_t cur_off = 0;
-    auto copy_in = [&](const ggml_tensor * t) {
-        if (!t || !t->data) { return; }
+    for (const ggml_tensor * t : src_tensors) {
+        if (!t) { continue; }
         const size_t nb = ggml_nbytes(t);
+        size_t end_off = 0;
+        if (!checked_add_sz(cur_off, nb, end_off) || end_off > hp.capacity) {
+            ggml_backend_buffer_free(hp.buffer);
+            if (err_out) { *err_out = "HostPinned staging copy overflow"; }
+            return MoEStreamStatus::OutOfBudget;
+        }
         std::memcpy(hp.base + cur_off, t->data, nb);
-        cur_off += nb;
-    };
-    copy_in(src.gate_up_exps);
-    copy_in(src.gate_exps);
-    copy_in(src.up_exps);
-    copy_in(src.down_exps);
-    copy_in(src.down_scale);
-    host_pin_used_bytes_ += hp.capacity;
+        cur_off = end_off;
+    }
+    host_pin_used_bytes_ = next_pin_used;
     ext_stats_.host_pin_bytes_alloc += hp.capacity;
     out_ptr = hp.base;
     host_pins_.push_back(hp);
@@ -645,7 +727,7 @@ MoEStreamStatus NativeMoEStreamer::prefetch_layer(int32_t layer_idx, std::string
     uint8_t * pin_ptr = nullptr;
     if (layer_plans_[static_cast<size_t>(layer_idx)].residence == MoEStreamTier::HostPinned) {
         const MoEStreamStatus pst = stage_host_pinned_bytes(layer_idx, src, pin_ptr, err_out);
-        if (pst == MoEStreamStatus::SwapPressure) { return pst; }
+        if (pst != MoEStreamStatus::Ok) { return pst; }
     }
 
     // Also wait for any prior async DMA on this slot to complete before overwriting its per-slot host_stage_ptr.
@@ -659,6 +741,7 @@ MoEStreamStatus NativeMoEStreamer::prefetch_layer(int32_t layer_idx, std::string
     size_t pin_off = 0;
     size_t stage_off = 0;
     uint64_t xfer_bytes = 0;
+    bool async_queued = false;
 
     auto upload_one = [&](const ggml_tensor * st_src, ggml_tensor * st_dst) -> MoEStreamStatus {
         if (!st_src || !st_dst) { return MoEStreamStatus::Ok; }
@@ -667,13 +750,17 @@ MoEStreamStatus NativeMoEStreamer::prefetch_layer(int32_t layer_idx, std::string
             if (err_out) { *err_out = "source MoE expert tensor data pointer is null"; }
             return MoEStreamStatus::TransferFailed;
         }
-        if (pin_ptr) {
+        size_t end_off = 0;
+        if (pin_ptr && checked_add_sz(pin_off, nb, end_off) && end_off <= src.total_bytes) {
             ggml_backend_tensor_set_async(transfer_backend_, st_dst, pin_ptr + pin_off, 0, nb);
-            pin_off += nb;
-        } else if (slot.host_stage_ptr && owns_xfer_backend_ && stage_off + nb <= slot.host_stage_cap) {
+            pin_off = end_off;
+            async_queued = true;
+        } else if (slot.host_stage_ptr && owns_xfer_backend_ &&
+                   checked_add_sz(stage_off, nb, end_off) && end_off <= slot.host_stage_cap) {
             std::memcpy(slot.host_stage_ptr + stage_off, st_src->data, nb);
             ggml_backend_tensor_set_async(transfer_backend_, st_dst, slot.host_stage_ptr + stage_off, 0, nb);
-            stage_off += nb;
+            stage_off = end_off;
+            async_queued = true;
         } else {
             // Safe synchronous copy when no per-slot pinned staging buffer is available.
             ggml_backend_tensor_set(st_dst, st_src->data, 0, nb);
@@ -682,11 +769,19 @@ MoEStreamStatus NativeMoEStreamer::prefetch_layer(int32_t layer_idx, std::string
         return MoEStreamStatus::Ok;
     };
 
-    if ((st = upload_one(src.gate_up_exps, slot.gate_up_exps)) != MoEStreamStatus::Ok) { return st; }
-    if ((st = upload_one(src.gate_exps, slot.gate_exps)) != MoEStreamStatus::Ok) { return st; }
-    if ((st = upload_one(src.up_exps, slot.up_exps)) != MoEStreamStatus::Ok) { return st; }
-    if ((st = upload_one(src.down_exps, slot.down_exps)) != MoEStreamStatus::Ok) { return st; }
-    if ((st = upload_one(src.down_scale, slot.down_scale)) != MoEStreamStatus::Ok) { return st; }
+    auto abort_partial_upload = [&]() {
+        if (async_queued && owns_xfer_backend_ && transfer_backend_) {
+            ggml_backend_synchronize(transfer_backend_);
+        }
+        slot.state = SlotState::Free;
+        slot.layer_idx = -1;
+        slot.xfer_pending = false;
+    };
+    if ((st = upload_one(src.gate_up_exps, slot.gate_up_exps)) != MoEStreamStatus::Ok) { abort_partial_upload(); return st; }
+    if ((st = upload_one(src.gate_exps, slot.gate_exps)) != MoEStreamStatus::Ok) { abort_partial_upload(); return st; }
+    if ((st = upload_one(src.up_exps, slot.up_exps)) != MoEStreamStatus::Ok) { abort_partial_upload(); return st; }
+    if ((st = upload_one(src.down_exps, slot.down_exps)) != MoEStreamStatus::Ok) { abort_partial_upload(); return st; }
+    if ((st = upload_one(src.down_scale, slot.down_scale)) != MoEStreamStatus::Ok) { abort_partial_upload(); return st; }
 
     ggml_backend_event_record(slot.xfer_done, transfer_backend_);
     ext_stats_.sync_events_recorded++;

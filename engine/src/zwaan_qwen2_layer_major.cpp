@@ -227,7 +227,11 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
             // Immediately overlap DMA of the NEXT streamed MoE layer with this layer's compute!
             if (cfg_.moe_async_prefetch) {
                 if (const int32_t next_moe = find_next_stream_moe(il); next_moe >= 0) {
-                    (void)moe_streamer_->prefetch_layer(next_moe, nullptr);
+                    const MoEStreamStatus npst = moe_streamer_->prefetch_layer(next_moe, nullptr);
+                    if (npst == MoEStreamStatus::Cancelled) {
+                        moe_streamer_->release_layer(layer_idx);
+                        return {ExecStatus::Cancelled, "layer-major prefetch cancelled"};
+                    }
                 }
             }
         }

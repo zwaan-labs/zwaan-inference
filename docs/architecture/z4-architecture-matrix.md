@@ -1,7 +1,7 @@
-# Zwaan Inference — Comprehensive Architecture Capability Matrix (v2.2, Z4.3)
+# Zwaan Inference — Comprehensive Architecture Capability Matrix (v2.3, Z4.3b)
 
-> **Version:** `2.2` (`2026-12-20`)
-> **Baseline:** `v0.1.0-alpha.5` (`c64b411`), Z4.2 audited `f74e845527e15a16554bc53bdb612293358bf38e`, Z4.3 `851f4ad79cc61c3acb91428f0cc3e9774db33d7c`, pinned GGML/reference substrate `1579b02545274244eb159d204218d8dfab37baf0`
+> **Version:** `2.3` (`2026-12-20`)
+> **Baseline:** `v0.1.0-alpha.5` (`c64b411`), Z4.2 audited `f74e845527e15a16554bc53bdb612293358bf38e`, Z4.3 `851f4ad79cc61c3acb91428f0cc3e9774db33d7c`, Z4.3b correctness closure on `sprint/z4.3-native-moe-streaming`, pinned GGML/reference substrate `1579b02545274244eb159d204218d8dfab37baf0`
 > **Branch:** `sprint/z4.3-native-moe-streaming` (branched from `sprint/z4.2-hybrid-recurrent-state` @ `f74e845`)
 > **Policy:** Support is tracked **independently** per model variant, backend, quantization format, tokenizer, KV mode, and execution feature. Synthetic graph parity alone is **never** advertised as full model support. No inference is made from marketing names or parameter counts; every architectural claim is grounded in actual GGUF headers or `1579b02/src/models/*.cpp`. Zero `libllama` in native execution.
 
@@ -26,12 +26,14 @@
 | `gemma-3-270m-it` | `gemma3` | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (`0.000e+00` FA+STD) | `Q4_0` | `UNSUPPORTED` (SPM pending `#54`) | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (FA `0.000e+00`; STD matched-bs256 `0.000e+00`†) | Dense, 5:1 SWA, Q/K norm, sandwich norm, `sqrt(d)` embd scale |
 | `olmoe-1b-7b-0924-instruct` | `olmoe` | `VERIFIED_REAL_MODEL` (`0.000e+00`) | `VERIFIED_REAL_MODEL` (`0.000e+00` full; Z4.3 `Mixed` `146.94`/`40.90 t/s`, `16/16` vs oracle) | `VERIFIED_REAL_MODEL` (`0.000e+00` FA+STD) | `Q2_K` (mixed `Q2_K`/`Q3_K`/`Q6_K`/`F32`) | `UNSUPPORTED` (`olmo` pre-tok pending `#54`) | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (FA `0.000e+00`; STD matched-bs256 `0.000e+00`†) | 64-exp / top-8 MoE, full-width Q/K norm, NeoX RoPE, Z4.3 layer-major streaming |
 | `gemma-4-E4B-it` (4.7 GB) | `gemma4` (dense) | `VERIFIED_REAL_MODEL` (`0.000e+00` unpruned‡) | `PARTIAL` (partial offload `ngl=8` matched-`bs256` paged-vs-contig `0.000e+00`; `ngl=24` FA `15.06 tok/s`, `ngl=18` STD `12.49 tok/s`) | `UNSUPPORTED` / untested (fits T4 16 GB; not run in Z4.3) | `Q4_K_M` (mixed `Q4_K`/`Q5_K`/`Q6_K`/`BF16`/`F32`) | `VERIFIED_REAL_MODEL` (`gemma4` raw UTF-8 SPM-style BPE, `9/9`) | `VERIFIED_REAL_MODEL` (hetero 256/512 + 18 shared KV layers) | `VERIFIED_REAL_MODEL` (`#52`: CPU `0.000e+00`, SM86 `ngl=8` matched-`bs256` `0.000e+00`, `cross_shape bs16/256=2.519`, prefix seal/attach PASS; pre-shared pruning still open) | PLE, hetero SWA/full KV, `shared_kv_layers`, proportional `rope_freqs`, unscaled V RMSNorm, `layer_output_scale`, final softcap `30.0` |
-| `gemma-4-26B_q4_0-it` (14 GB) | `gemma4` (MoE) | `PARTIAL` (`cos=0.999739`, `max_abs=7.436e-01`, `greedy_prefix=2/4` at `pp=20` vs `1579b02` CPU) | `PARTIAL` (all 3 Z4.3 modes match internally `cos=0.999985`, `Mixed` `26.17`/`19.89 t/s`; `pp=128` vs CPU oracle `cos=0.988668`) | `IMPLEMENTED_UNVERIFIED` (synthetic arch suite passes; real 14 GB checkpoint not run on T4) | `Q4_0` (mixed `Q4_0`/`Q6_K`/`F32`) | `VERIFIED_REAL_MODEL` (`gemma4`) | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (`head_count_kv` array `[8..2]`) | Dual parallel dense+128-exp GeGLU MoE, `ffn_gate_inp.scale`, `ffn_down_exps.scale` (`ggml_mul_mat_id_ext`), Z4.3 streaming |
+| `gemma-4-26B_q4_0-it` (14 GB) | `gemma4` (MoE) | `VERIFIED_REAL_MODEL` (**`0.000000e+00`** vs `1579b02` plain CPU, 30/30 layers, 262,144 logits, `8/8` free-run§) | `PARTIAL` (all 3 Z4.3 modes match internally `cos=0.999985`, `Mixed` `26.17`/`19.89 t/s`; `pp=128` vs CPU oracle `cos=0.988668`) | `IMPLEMENTED_UNVERIFIED` (synthetic arch suite passes; real 14 GB checkpoint not run on T4) | `Q4_0` (mixed `Q4_0`/`Q6_K`/`F32`) | `VERIFIED_REAL_MODEL` (`gemma4`) | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (`head_count_kv` array `[8..2]`) | Dual parallel dense+128-exp GeGLU MoE, `ffn_gate_inp.scale`, `ffn_down_exps.scale` (`ggml_mul_mat_id_ext`), Z4.3 streaming |
+| `Qwen3.5-0.8B-Q4_0` (537 MB) | `qwen35` (dense hybrid) | `VERIFIED_REAL_MODEL` (`0.000000e+00`, `16/16` greedy, `paged_vs_contig=0.000e+00`) | `VERIFIED_REAL_MODEL` (FA `0.000e+00`, STD `0.000e+00`, `16/16` greedy) | `VERIFIED_SYNTHETIC` (real checkpoint not run on T4) | `Q4_0` | `PARTIAL` (`qwen2` BPE) | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (FA `0.000e+00`; STD cross-shape `bs16/256=2.454e-01`) | 24L (18 DeltaNet + 6 Gated Attn), `IMRoPE [11,11,10,0]`, O(1) recurrent state |
 | `Qwen4-35B-A3B-Q4_K_M` (31.6 GB, 3 shards) | `qwen4exp` | `VERIFIED_REAL_MODEL` (3-shard load, lazy `IQ4_NL` PLE mmap) | `VERIFIED_REAL_MODEL` (`ngl=40`, `qsa=1`, `n_ctx=4096`: all 3 modes + `ORACLE-CPU-PURE` `8/8` exact greedy, `Mixed` `9.63`/`4.33 t/s`, `QSA` ctx `2K..32K` alloc PASS) | `VERIFIED_SYNTHETIC` (QSA `2K..32K` & hybrid `314/314` native parity on T4; real 31.6 GB checkpoint not run on T4) | `Q4_K_M` (mixed `Q4_K`/`Q8_0`/`IQ4_NL`/`BF16`/`F32`) | `VERIFIED_REAL_MODEL` (`gpt2`/`qwen4`) | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (`10` QSA attn + `30` recr skipped, `63.09 MiB/seq`) | DeltaNet + HC=4 + QSA (`kpool=4`, `top_k=2048`) + PLE dilated conv + IMRoPE + 256-exp MoE + Z4.3 streaming |
 
 - \*`Qwen3-0.6B` CPU root-cause **closed** in Z4.1b: Z4.1's `4.279e-01` diff was test-harness contamination (`llama.cpp` kept `Kcur_normed-0`/`Qcur_normed-0`/`Kcur-0` on `CUDA0` because `cp.offload_kqv` / `cp.op_offload` weren't forced `false`). With true CPU-vs-CPU, `repack=ON`, `repack=OFF`, and `CPU FA repack=OFF` are all **`0.000000e+00`**.
 - †GPU Standard attention `paged_vs_contig` root-cause **closed** in Z4.1b: `NativeKvCache` pads `active_kv_pad` to `kKvPadQuantum = 256`, while `PagedKvCache` with `use_gpu_fa=false` used `block_size=16`. Matching `bs=256 / n_kv=256` collapses `Qwen3-0.6B`, `gemma-3-270m`, and `olmoe-1b-7b` GPU STD `paged_vs_contig` to **`0.000000e+00`**. No tolerances relaxed; FA not forced.
 - ‡`gemma-4-E4B-it` CPU diff vs `llama.cpp` `prune_shared` prefill (`n_rows=1` vs `6` for layers 24–41) was `1.145` (`first_div=-1`, `16/16` greedy match). When `llama.cpp` runs unpruned (`eval_tokens_masked`, identical `n_rows=6`), **every layer `0..41` and all `1,572,864` logits match at `0.000000e+00`**. Pre-shared-layer pruning is tracked in `#52`.
+- §`gemma-4-26B_q4_0-it` CPU-vs-CPU root-cause **closed** in Z4.3b: Z4.3's `7.436e-01` residual (`greedy_prefix=2/4`) was `mp.use_extra_bufts=true` in the oracle harness (`llama.cpp` repacked `Q4_0` weights to `CPU_REPACK`, while Zwaan uses plain `CPU` mmap buffers). With matched `use_extra_bufts=false`, all 30 layers, all `262,144` logits, and `8/8` free-running tokens match at **`0.000000e+00`**. Zero Gemma4 graph bug.
 
 ## 3. Comprehensive Model-Family Coverage Matrix (Dependency-Ordered)
 
@@ -43,14 +45,15 @@ Every upstream file reference was audited directly in `scratch/llama.cpp-v240/sr
 | **Qwen** | `qwen2moe` | `qwen2moe.cpp` (183L) | `qwen2` + routed MoE (`norm_w=false`) + sigmoid shared exp | `VERIFIED_SYNTHETIC` | Real checkpoint test (`#26`) |
 | **Qwen** | `qwen3` (dense) | `qwen3.cpp` (159L) | `qwen2` + per-head Q/K RMSNorm | `VERIFIED_REAL_MODEL` (`0.6B Q4_0`) | Tokenizer pre-tok audit (`#54`) |
 | **Qwen** | `qwen3moe` | `qwen3moe.cpp` (165L) | `qwen3` + routed MoE (`norm_w=true`) | `VERIFIED_SYNTHETIC` | Real checkpoint test (`#26`) |
-| **Qwen** | `qwen35`, `qwen35moe`, `qwen3next` | `qwen35*.cpp`, `qwen3next.cpp` | Hybrid DeltaNet/SSM + Gated Attn + IMRoPE/NeoX + MoE + O(1) atomic KV+recurrent state | `VERIFIED_SYNTHETIC` (CPU `0.000e+00`, SM86 & SM75 paged-vs-contig `0.000e+00`, 14-point prefix sweep PASS) | Real checkpoint test (`#27`), P3 MoE (`#28`) |
+| **Qwen** | `qwen35` (dense) | `qwen35.cpp` | Hybrid DeltaNet + Gated Attn + IMRoPE `[11,11,10,0]` + O(1) atomic KV+recurrent state | `VERIFIED_REAL_MODEL` (`Qwen3.5-0.8B-Q4_0`: CPU, SM86 FA, SM86 STD all `0.000e+00`, `16/16` greedy) | SM75 real-checkpoint run |
+| **Qwen** | `qwen35moe`, `qwen3next` | `qwen35moe.cpp`, `qwen3next.cpp` | Hybrid DeltaNet/SSM + Gated Attn + IMRoPE/NeoX + MoE + O(1) atomic KV+recurrent state | `VERIFIED_SYNTHETIC` (no small official `Qwen3-Next` GGUF; only `80B-A3B` exists) | Real checkpoint test (`#27`), P3 MoE (`#28`) |
 | **Qwen** | `qwen3.8` | _not in `1579b02`_ | Unverified — await released GGUF metadata | `UNSUPPORTED` | Checkpoint tracking (`#55`) |
 | **Qwen** | `qwen4exp` (`Qwen4-35B-A3B`) | `qwen4exp.cpp` (1621L) | DeltaNet (sigmoid gate) + HyperConn + QSA + n-gram PLE dilated conv + IMRoPE + MoE | `VERIFIED_REAL_MODEL` (`ngl=40`, `qsa=1`, `n_ctx=4096`: `8/8` exact greedy vs `1579b02` CPU oracle, `Mixed` `9.63`/`4.33 t/s`, QSA `2K..32K` alloc PASS; SM75 synthetic QSA `92/92`) | `CpuExperts` prefill split optimization (`#29`), real checkpoint SM75 run |
 | **Qwen** | `Qwen Flash Next` | _not in `1579b02`_ (`hy-v4-flash.cpp` exists — lineage unverified) | Unverified — do not infer from marketing name | `UNSUPPORTED` | Checkpoint tracking (`#55`) |
 | **Gemma** | `gemma`, `gemma2` (dense) | `gemma.cpp`, `gemma2.cpp` | `sqrt(d)` embd, GeGLU, sandwich norm, softcap, SWA | `gemma2`: `VERIFIED_SYNTHETIC`; `gemma`: `UNSUPPORTED` | SPM tokenizer (`#54`), real model (`#26`) |
 | **Gemma** | `gemma3` (dense), `gemma3n` | `gemma3.cpp`, `gemma3n.cpp` | 5:1 SWA, Q/K norm, `freq_base_swa=1e4`; `3n` adds PLE | `gemma3`: `VERIFIED_REAL_MODEL` (`270M Q4_0`); `gemma3n`: `UNSUPPORTED` | SPM tokenizer (`#54`), PLE reuse (`#52`) |
 | **Gemma** | `gemma4` (dense: E2B/E4B/12B/31B) | `gemma4.cpp` (744L) | PLE, hetero 256/512 KV, `shared_kv_layers`, proportional `rope_freqs`, unscaled V norm, `layer_output_scale`, `gemma4` tok | `VERIFIED_REAL_MODEL` (`E4B` CPU contig & paged `0.000e+00`, SM86 `ngl=8` matched-`bs256` `0.000e+00`) | Pre-shared pruning (`#52`) |
-| **Gemma** | `gemma4` (MoE: 26B-A4B) | `gemma4.cpp` (lines 383–452) | `gemma4` + parallel dense MLP + 128-exp GeGLU MoE + `head_count_kv` array + `ffn_down_exps.scale` | `PARTIAL` (all 3 Z4.3 modes match `cos=0.999985`, `Mixed` `26.17`/`19.89 t/s`; CPU-vs-CPU `cos=0.999739`, `max_abs=7.436e-01`, `greedy_prefix=2/4`) | Layer-by-layer residual isolation vs `1579b02` (`#26`/`#28`) |
+| **Gemma** | `gemma4` (MoE: 26B-A4B) | `gemma4.cpp` (lines 383–452) | `gemma4` + parallel dense MLP + 128-exp GeGLU MoE + `head_count_kv` array + `ffn_down_exps.scale` | `VERIFIED_REAL_MODEL` CPU (`0.000000e+00` matched `use_extra_bufts=false`, `8/8` free-run§); SM86 `PARTIAL` (`Mixed` `26.17`/`19.89 t/s`, modes match `cos=0.999985`) | Real checkpoint SM75 run |
 | **Llama** | `llama` (1/2/3/3.1/3.2 dense) | `llama.cpp` (232L) | RMSNorm, Normal RoPE, GQA, SwiGLU | `VERIFIED_REAL_MODEL` (`SmolLM2-135M Q4_0` only; Llama 3 not yet tested) | `llama-bpe`/SPM tokenizer (`#54`), Llama 3 real checkpoint (`#26`) |
 | **Llama** | `llama` (MoE: Mixtral) | `llama.cpp` | `llama` + routed MoE (`norm_w=true`) | `VERIFIED_SYNTHETIC` | Real Mixtral checkpoint (`#26`) |
 | **Llama** | `llama4` (MoE) | `llama4.cpp` (260L) | SWA/global, Q/K L2 norm, sigmoid post-top-k MoE, shared exp | `UNSUPPORTED` | Specialized MoE/norm primitives (`#53`) |
@@ -183,6 +186,72 @@ Aspirational targets (`35–40 tok/s` decode, `500+ tok/s` prefill on `Qwen4-35B
 ### Basalt Research Addendum (`RESEARCH_ONLY`, `jesdga95/basalt` @ `709fb5c`, MIT)
 
 Blackwell-only (`sm_120`/`sm_121`, CUDA 13, custom `.basalt` pack, zero `sm_75`). No Basalt backend imported; GGUF retained (Basalt's own table shows Unsloth GGUF `UD-Q4_K_XL` `KLD 0.0675 / 93.30% top-1` beats calibrated NVFP4 `0.0966 / 91.86%`). Transferable concepts routed to: `Z5` (`#29`: decayed-freq LRU + `admit_margin`, `Homes` planner, `recall_`, profile persistence, `host_plan`), `Z6` (`#34`: bounded event waits, host-VMM probe), `Z7` (`#31`/`#45`: speculative drafting caveats), `Z8` (`#37`: calibrated quant / variable-bitrate packing), `Z9` (`#44`: multi-GPU `peer`/`split` + double-buffered `staged_copy`).
+
+## 4.4 Z4.3b Native MoE Correctness Closure (`2026-12-20`)
+
+### 1. `Gemma4-26B-A4B-Q4_0` CPU-vs-CPU Residual — **CLOSED (0 graph bug)**
+
+Probe: `gemma26_probe` (`pp=20, n_ctx=64, F16 KV, Standard attn, 4 threads`) vs pinned `llama.cpp` `1579b02`.
+
+| Config | First Divergent Tensor | `max_abs` | `result_output` | Top-5 Margin (ZW vs RF) | First Divergent Free-Run Token |
+| --- | --- | ---: | ---: | ---: | --- |
+| `use_extra_bufts=true` (`CPU_REPACK` ON in RF, 368 tensors) | `Qcur_normed-0` (`3.815e-06`) → `attn_post_norm-0` (`1.606e-02`) → `ffn_moe_topk-1` (`2/160` mism) | `3.567e+00` | `cos=0.99414130` | `0.63548` vs `0.35135` | idx `2`: `9340` vs `4925` (ZW `10241 236772 9340 ...`, RF `10241 236772 4925 ...`) |
+| `use_extra_bufts=false` (matched plain CPU vs plain CPU) | _none_ (30/30 layers exact) | **`0.000000e+00`** | **`cos=1.00000000`** (`262,144` logits) | **`0.63548` vs `0.63548`** | _none_ (`8/8` exact: `10241 236772 9340 236772 9340 236772 9340 236772`) |
+
+Matched top-5 logits: `[10241]=20.38812 [15106]=19.75265 [236772]=18.34971 [5700]=16.42840 [497]=15.43320`. Harness fixed in `tests/cpp/bench_zwaan_z43.cpp` (`mp.use_extra_bufts = !force_cpu_ops`) and `tests/cpp/test_zwaan_z43_moe_qsa.cpp` (`mp.use_extra_bufts = (n_gpu_layers > 0)`, `offload_kqv/op_offload = (n_gpu_layers > 0)`).
+
+### 2. `NativeMoEStreamer`, `PagedKvCache` & `QSA` Audit Fixes
+
+- `engine/src/zwaan_moe_streamer.cpp` (`988` lines — under 1000-line ceiling; flag for Z5 split):
+  - Overflow-safe checked arithmetic (`checked_add_u64`/`checked_mul_u64`/`checked_add_sz`/`checked_align_up_sz`, saturating `estimate_native_memory`).
+  - Reset `ext_stats_.vram_pinned_bytes_alloc = 0` in `release_ring_and_pins()` (fixed double-counting on re-plan).
+  - Rejected duplicate `layer_idx` and `max_stream_bytes == 0` in `plan_layers()`, with symmetric rollback on mid-loop `host_stage_buf` alloc failure.
+  - Respected `cfg_.host_pin_budget_bytes == 0` as zero pinned host staging (previously allocated `2 * max_layer_bytes_`).
+  - **Budget fix:** charged per-slot `slot.host_stage_cap` against `host_pin_used_bytes_` (verified on `OLMoE` `host_pin_budget=512 MiB`: `pin_alloc` dropped from **`695.0 MiB`** over-budget to **`417.0 MiB`** within budget).
+  - `stage_host_pinned_bytes()` checks budget before alloc, rejects null `t->data` before offset shift, bounds-checks `memcpy`; `prefetch_layer()` propagates non-`Ok`, bounds-checks offsets, and calls `abort_partial_upload()` (`ggml_backend_synchronize`) on mid-layer failure.
+- `engine/include_internal/zwaan_paged_kv.h`, `engine/src/zwaan_paged_kv_share.cpp`: single-lock two-phase `can_seal_seq_prefix_locked()` + `can_seal_seq_prefix()` so failed seals never leave partial block seals or a lock-drop TOCTOU window.
+- `engine/src/zwaan_qwen2_lifecycle_seq.cpp`: pre-validate `pkv_.can_seal_seq_prefix()` before `recr_.seal_prefix_checkpoint()` (prevents orphan recurrent checkpoint); restored `ExecStatus::Unsupported` on `NoCheckpoint`; mark `qsa_dirty_ = true` on `seq_fork_prefix()` (and `abort_active_plan()` in `zwaan_qwen2_eval.cpp`).
+- `engine/src/zwaan_qwen2_layer_major.cpp`: propagate `MoEStreamStatus::Cancelled` from `next_moe` `prefetch_layer()`.
+- `engine/src/zwaan_qwen2_runner.cpp`: **P0 fix** — sized `qsa_kpool_slab` rows to `max(cfg.n_ctx, kv_tier_row_capacity())` when `qsa_active_` (previously `GGML_ASSERT(i1 < ne1)` in `ggml_compute_forward_set_rows` when `PagedKV` physical slot count exceeded `n_ctx`); guarded `top_k >= kpool`; checked `strm->init(...)` in `CpuExperts` branch.
+
+### 3. `Qwen3.5-0.8B-Q4_0` Real-Model Verification (`z4_arch_verify`, `n_ctx=512, n_gen=16`)
+
+Official `ggml-org/Qwen3.5-0.8B-Q4_0.gguf` (`537 MB`, 24L: 18 DeltaNet + 6 Gated Attn + `IMRoPE [11,11,10,0]`):
+
+| Backend / Attn | Load (ms) | TTFT (ms) | Prefill (`t/s`) | Decode (`t/s`) | VRAM Δ (MiB) | KV (MiB) | `max_abs` vs `1579b02` | Greedy | Paged vs Contig |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| CPU / STD (`--no-repack`) | 42.16 | 97.03 | 51.53 | 15.26 | 0 | 6.0 | **`0.000000e+00`** | `16/16` (`11751`) | `0.000000e+00` |
+| SM86 / FA | — | — | 96.47 | 20.28 | 586 | 6.0 | **`0.000000e+00`** | `16/16` (`11751`) | `0.000000e+00` |
+| SM86 / STD | — | — | 95.28 | 20.65 | 586 | 6.0 | **`0.000000e+00`** | `16/16` (`11751`) | `2.454e-01` (cross-shape `bs16/256`) |
+
+`Qwen3-Next`: no small official GGUF (<10 GB) exists on Hugging Face (only `80B-A3B` checkpoints); remains `VERIFIED_SYNTHETIC`.
+
+### 4. Qwen4 Long-Context QSA Status (Execution vs Allocation vs Retrieval)
+
+- **Synthetic + `1579b02` CPU oracle (matched `use_extra_bufts=false`):** `n_ctx=16, pp=12 (qsa=0)` `max_abs=2.831e-07`, `argmax 58==58`; `n_ctx=17, pp=15 (qsa=1)` `max_abs=1.788e-07`, `argmax 5==5`; `n_ctx=64, pp=48 (qsa=1)` `max_abs=2.980e-07`, `argmax 28==28`. Prefix attach + COW + `kv_migrate_seq` + continuation logit parity (`<1e-5`) PASS; `2K..32K` scale sweep (`prompt=300 > top_k=16`) CPU+SM86 `10/10` PASS.
+- **Real `Qwen4-35B-A3B-Q4_K_M` (`n_ctx=4096, pp=2080 > indexer.top_k=2048` needle `"739154"`):** **Hardware-limited (`NOT_COMPLETED`)** on 31 GiB RAM box. Cold `31.6 GB` mmap exceeded `~24 GiB` available page cache and thrashed SSD (`D<sl+` state, `9.25 GB` read in `4m59s`, chunk 0/9 incomplete); killed cleanly. Real `pp=64` execution parity (`8/8` greedy vs `ORACLE-CPU-PURE`) and `2K..32K` allocation remain verified, while real `pp > 2048` needle retrieval requires a `>=48 GB` RAM host (or faster high-RAM VM).
+
+### 5. Performance Bottleneck Attribution (`olmoe_attrib`, `OLMoE-1B-7B-Q2_K`, `pp=128, gen=16`)
+
+| Mode | Prefill (`t/s` / `ms`) | Decode (`t/s` / `ms`) | Avg Decode Comp (`ms`) | Splits (`pp` / `dec`) | Syncs (`pp`) | Streamer Telemetry |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `RESIDENT (offload_exp=1)` | **622.86** / 205.5 | **193.37** / 77.6 | 5.10 | `1` / `1` | `1` | `0 MiB` (beats `ORACLE-ARGUS-HYBRID` `190.82 t/s`) |
+| `CpuExperts (offload_exp=0)` | 168.55 / 759.4 | 58.91 / 254.6 | 16.88 | `48` / `33` | `1` | `0 MiB` (prior `20.42 t/s` was ~8× `RoutingCollector` `node_observer` artifact) |
+| `Mixed (offload_exp=0, ring=512M)` | 136.67 / 936.6 | 34.98 / 428.8 | 28.39 | `0` / `33` | `16` | `h2d=2224 MiB`, `xfer=867.0 ms` (**92.6%**), `wait=0.05 ms`, `bw=2.69 GB/s`, `hits=0 misses=16`, **`pin_alloc=417.0 MiB`** |
+| `PURE-CPU (ngl=0)` | 166.53 / 768.6 | 41.64 / 360.2 | 23.88 | `1` / `1` | `1` | `0 MiB` |
+
+- **Why `OLMoE` native `Mixed` trails resident reference:** PCIe H2D streaming of `2224 MiB` across Gen3 x4 (`2.69 GB/s`) takes `867.0 ms` (**92.6%** of prefill), and decode falls back to `CpuExperts` with `33` CUDA↔CPU graph splits vs `1` resident split.
+- **Why `Qwen4` native `Mixed` (`9.63`/`4.33 t/s`) trails prior `v2.4.0` ref (`20.4–20.8 t/s`) & `ORACLE-CPU-PURE` (`24.83`/`7.54 t/s`):** (1) `offload_routed_experts=false` streams all `17,280 MiB`/chunk across PCIe (`~5.8 s` floor) plus CPU `std::memcpy` into pinned staging (`upload_one`); (2) `eval_ubatch_layer_major` rebuilds/resets/allocs/syncs a separate `ggml_cgraph` 40× per chunk and round-trips pageable `h_cur` D2H+H2D each layer alongside unchanged metadata/QSA inputs; (3) decode (`n_tokens=1`) falls back to `CpuExperts` with `80+` splits and no `argus_moe_split_opt`/`argus_hetero_overlap`/`CPU_REPACK`/hot-expert cache. Deferred to Z5 (`#29`) / Z6 (`#34`).
+
+### 6. Z4.3b Regression & Sanitizer Evidence (Post-Fix)
+
+- `test_zwaan_z43_moe_qsa --only-olmoe --oracle` (SM86): **`42 PASS, 0 FAIL`** (native + `1579b02` CPU oracle `argmax 187==187`).
+- `test_zwaan_z43_moe_qsa --only-qsa --oracle` (CPU+SM86): **`119 PASS, 0 FAIL`** (`max_abs <= 2.980e-07` vs `1579b02` CPU oracle; `2K..32K` CPU+SM86 native parity).
+- `compute-sanitizer --tool memcheck` `--only-olmoe` (SM86): **`41 PASS, 0 FAIL, 0 errors`**; `--only-qsa` (CPU+SM86, pre-lock-rename): **`119/119, 0 errors`**.
+- `test_zwaan_z2_integration` (CPU+SM86): **`1043 passed, 0 failed`** (`0.000e+00` all 10 cells).
+- `test_zwaan_z4_hybrid` (CPU): **`314 PASS, 0 FAIL`** (`0.000e+00` all 5 variants + prefix sweep).
+- Pre-final 2-line `host_pin_used_bytes_` suites (unchanged codepaths): `test_zwaan_c99_abi` PASS, `test_zwaan_z4_architectures` CPU `143/143` + SM86 `264/264`, `test_zwaan_z4_hetero_kv --gpu` `50/50` (`gemma-4-E4B`), `test_zwaan_native_z1` `332/332`, Rust `daemon_integration` `3/3` (outside sandbox), Python `44/44`.
+- **SM75 post-Z4.3b status:** `PENDING` (updating matrix after T4 run on committed SHA).
 
 ## 5. GitHub Roadmap Mapping (Reusable Architectural Dependencies)
 

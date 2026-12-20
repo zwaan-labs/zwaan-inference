@@ -245,6 +245,7 @@ bool run_llama_oracle_tokens(
         double &             out_ms) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = n_gpu_layers;
+    mp.use_extra_bufts = (n_gpu_layers > 0);
     llama_model * lm = llama_model_load_from_file(model_path.c_str(), mp);
     if (!lm) { return false; }
     llama_context_params cp = llama_context_default_params();
@@ -253,6 +254,8 @@ bool run_llama_oracle_tokens(
     cp.n_ubatch = static_cast<uint32_t>(n_batch);
     cp.n_threads = 4;
     cp.n_threads_batch = 4;
+    cp.offload_kqv = (n_gpu_layers > 0);
+    cp.op_offload = (n_gpu_layers > 0);
     cp.flash_attn_type = flash_attn ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
     llama_context * lc = llama_init_from_model(lm, cp);
     if (!lc) { llama_model_free(lm); return false; }
@@ -304,6 +307,10 @@ void test_qsa_long_context(bool use_gpu, ggml_backend_dev_t gpu_dev) {
     for (int32_t n_ctx : {15, 16, 17, 64, 256, 2048}) {
         Qwen2ContextConfig cc{};
         cc.n_ctx = n_ctx;
+        cc.n_seq_max = (n_ctx == 64) ? 2 : 1;
+        if (n_ctx == 64) {
+            if (use_gpu) { cc.paged_gpu_blocks = 8; } else { cc.paged_host_blocks = 8; }
+        }
         cc.n_ubatch = std::min<int32_t>(n_ctx, 256);
         cc.paged_kv = true;
         cc.paged_block_size = 16;
@@ -315,6 +322,9 @@ void test_qsa_long_context(bool use_gpu, ggml_backend_dev_t gpu_dev) {
         const bool expect_qsa = (n_ctx > 16);
         check(runner->qsa_active() == expect_qsa, "qsa_active exact boundary n_ctx=" + std::to_string(n_ctx));
         check(runner->state_compat().attn_semantics.qsa_enabled == expect_qsa, "compat qsa_enabled matches n_ctx=" + std::to_string(n_ctx));
+        if (n_ctx == 64) {
+            check(runner->seq_set_isolation_domain(0, "qsa-dom").ok(), "QSA set seq0 isolation domain");
+        }
 
         const int32_t prompt_len = std::min<int32_t>(n_ctx - 2, n_ctx > 16 ? 48 : 12);
         std::vector<int32_t> toks(static_cast<size_t>(prompt_len));
@@ -328,31 +338,67 @@ void test_qsa_long_context(bool use_gpu, ggml_backend_dev_t gpu_dev) {
         int32_t greedy_tok = -1;
         check(runner->sample_greedy(-1, greedy_tok).ok(), "sample greedy QSA n_ctx=" + std::to_string(n_ctx));
 
-        // Verify rollback/seal + single-backup dedup on QSA context.
+        // Verify rollback/seal + single-backup dedup + prefix attach/migration on QSA context.
         if (n_ctx == 64) {
             const uint64_t bk_before = runner->recurrent_state().stats().tx_backups;
             std::vector<int32_t> pos2(4), sid2(4, 0), tok2 = {5, 6, 7, 8};
             for (int i = 0; i < 4; ++i) { pos2[i] = prompt_len + i; }
             uint8_t lm[4] = {0, 0, 0, 1};
+            // Atomic seal negative control: partial sub-range inside longer block must fail WITHOUT orphan checkpoint.
+            check(!runner->seq_seal_prefix(0, prompt_len - 1).ok(), "QSA invalid partial sub-range seal rejected");
             check(runner->seq_seal_prefix(0, prompt_len).ok(), "QSA seq_seal_prefix");
             auto eb = runner->eval_batch(tok2.data(), pos2.data(), sid2.data(), lm, 4);
             check(eb.ok(), "QSA eval_batch single-ubatch: " + eb.error);
             const uint64_t bk_after = runner->recurrent_state().stats().tx_backups;
             check((bk_after - bk_before) == 1u,
                   "backup dedup: single-ubatch eval_batch took " + std::to_string(bk_after - bk_before) + " backup (expect 1)");
+            // Injected cancellation during single-ubatch eval_batch must take 1 backup and leave state intact.
+            const uint64_t bk_pre_c = runner->recurrent_state().stats().tx_backups;
+            runner->set_abort_callback([](void *) -> bool { return true; }, nullptr);
+            std::vector<int32_t> pos3(2), sid3(2, 0), tok3 = {9, 10};
+            pos3[0] = prompt_len + 4; pos3[1] = prompt_len + 5;
+            uint8_t lm3[2] = {0, 1};
+            auto ebc = runner->eval_batch(tok3.data(), pos3.data(), sid3.data(), lm3, 2);
+            runner->set_abort_callback(nullptr, nullptr);
+            check(ebc.status == ExecStatus::Cancelled, "QSA eval_batch injected cancel returns Cancelled");
+            const uint64_t bk_post_c = runner->recurrent_state().stats().tx_backups;
+            check((bk_post_c - bk_pre_c) == 1u, "backup dedup on cancelled single-ubatch (expect 1)");
             check(runner->kv_rollback_seq(0, prompt_len, -1).ok(), "QSA rollback to sealed checkpoint");
+            check(runner->logits_data() == nullptr, "logits invalidated after rollback");
+            // Verify QSA prefix reuse on seq 1 produces matching logits on continuation token.
+            int32_t s1 = -1, reused = 0;
+            check(runner->seq_create(1, s1).ok(), "QSA seq_create for prefix reuse");
+            check(runner->seq_set_isolation_domain(s1, "qsa-dom").ok(), "QSA set seq1 isolation domain");
+            check(runner->seq_attach_prefix(s1, toks, reused).ok() && reused == prompt_len,
+                  "QSA prefix attach reused exact prompt_len");
+            // Continue seq 1 by 1 token and compare against seq 0 continuation after migrate_seq!
+            const int32_t cont_tok = 11;
+            check(runner->eval_seq_tokens(s1, &cont_tok, 1, prompt_len, true).ok(),
+                  "QSA continuation after prefix attach");
+            const std::vector<float> s1_lg(runner->logits_data(), runner->logits_data() + nv);
+            if (!use_gpu) {
+                auto mr = runner->kv_migrate_seq(0, KvTier::Host, false);
+                check(mr.ok(), "QSA migrate_seq Host->Host: " + mr.error);
+                auto c0 = runner->eval_seq_tokens(0, &cont_tok, 1, prompt_len, true);
+                check(c0.ok(), "QSA continuation after migrate_seq: " + c0.error);
+                if (c0.ok() && runner->logits_data()) {
+                    const float mad_reuse = max_abs_diff(s1_lg.data(), runner->logits_data(), static_cast<size_t>(nv));
+                    check(mad_reuse < 1e-5f, "QSA prefix attach vs migrate_seq logits match max_abs=" + std::to_string(mad_reuse));
+                }
+            }
         }
 
 #ifdef ZWAAN_Z4_WITH_LLAMA_REF
-        if (n_ctx == 64 && !use_gpu) {
+        if ((n_ctx == 16 || n_ctx == 17 || n_ctx == 64) && !use_gpu) {
             std::vector<float> ref_logits;
             double ref_ms = 0.0;
             if (run_llama_oracle_tokens(fpath, toks, n_ctx, 0, 256, false, ref_logits, ref_ms)) {
                 const float mad = max_abs_diff(z_logits.data(), ref_logits.data(), static_cast<size_t>(nv));
-                std::printf("[DIFF QSA n_ctx=64 prompt=%d top_k=16 kpool=4 CPU] max_abs=%.3e argmax zw=%d ref=%d\n",
-                            prompt_len, mad, greedy_tok, argmax_f32(ref_logits.data(), static_cast<size_t>(nv)));
-                check(mad < 1e-3f, "QSA CPU vs llama.cpp 1579b02 oracle max_abs=" + std::to_string(mad));
-                check(greedy_tok == argmax_f32(ref_logits.data(), static_cast<size_t>(nv)), "QSA greedy token matches oracle");
+                std::printf("[DIFF QSA n_ctx=%d prompt=%d top_k=16 kpool=4 CPU] max_abs=%.3e argmax zw=%d ref=%d\n",
+                            n_ctx, prompt_len, mad, greedy_tok, argmax_f32(ref_logits.data(), static_cast<size_t>(nv)));
+                check(mad < 1e-3f, "QSA CPU vs llama.cpp 1579b02 oracle n_ctx=" + std::to_string(n_ctx) + " max_abs=" + std::to_string(mad));
+                check(greedy_tok == argmax_f32(ref_logits.data(), static_cast<size_t>(nv)),
+                      "QSA greedy token matches oracle n_ctx=" + std::to_string(n_ctx));
             }
         }
 #else
@@ -424,34 +470,59 @@ void test_moe_streamer_gates(const std::string & model_path, ggml_backend_dev_t 
     std::string err;
     check(strm.plan_layers(plans, tiny_cfg, &err) == MoEStreamStatus::OutOfBudget, "reject OutOfBudget ring: " + err);
 
-    // 2. InvalidLayer fail-closed check
+    // 2. InvalidLayer & duplicate layer_idx fail-closed checks
     auto bad_plans = plans;
     bad_plans[0].layer_idx = 9999;
     check(strm.plan_layers(bad_plans, tiny_cfg, &err) == MoEStreamStatus::InvalidLayer, "reject InvalidLayer");
+    auto dup_plans = plans;
+    dup_plans.push_back(plans[0]);
+    check(strm.plan_layers(dup_plans, tiny_cfg, &err) == MoEStreamStatus::InvalidLayer, "reject duplicate layer_idx");
 
-    // 3. Valid double-buffered ring + cancel + injected transfer failure
+    // 2b. Overflow-safe ring_slots * max_layer_bytes check
+    MoEStreamConfig ovf_cfg{};
+    ovf_cfg.vram_stage_budget_bytes = UINT64_MAX;
+    ovf_cfg.ring_slots = UINT32_MAX;
+    check(strm.plan_layers(plans, ovf_cfg, &err) == MoEStreamStatus::OutOfBudget, "reject overflow ring_slots");
+
+    // 2c. Explicit host_pin_budget_bytes == 0 allocates ZERO pinned host staging bytes
+    MoEStreamConfig nopin_cfg{};
+    nopin_cfg.vram_stage_budget_bytes = 1024ULL << 20;
+    nopin_cfg.host_pin_budget_bytes = 0;
+    nopin_cfg.ring_slots = 2;
+    check(strm.plan_layers(plans, nopin_cfg, &err) == MoEStreamStatus::Ok, "plan valid ring without host pinning");
+    check(strm.extended_stats().host_pin_bytes_alloc == 0, "host_pin_budget=0 allocates 0 pinned staging bytes");
+
+    // 3. Valid double-buffered ring with explicit pinned host budget + cancel + injected transfer failure
     MoEStreamConfig ok_cfg{};
     ok_cfg.vram_stage_budget_bytes = 1024ULL << 20;
+    ok_cfg.host_pin_budget_bytes = 1024ULL << 20;
     ok_cfg.ring_slots = 2;
     ok_cfg.async_prefetch = true;
     check(strm.plan_layers(plans, ok_cfg, &err) == MoEStreamStatus::Ok, "plan valid double-buffered ring: " + err);
     check(strm.enabled(), "streamer enabled");
+    const uint64_t pin_once = strm.extended_stats().vram_pinned_bytes_alloc;
+    check(strm.plan_layers(plans, ok_cfg, &err) == MoEStreamStatus::Ok, "re-plan valid double-buffered ring");
+    check(strm.extended_stats().vram_pinned_bytes_alloc == pin_once, "re-plan resets vram_pinned_bytes_alloc");
 
     strm.set_fail_next_transfer_for_test(true);
     check(strm.prefetch_layer(0, &err) == MoEStreamStatus::TransferFailed, "injected transfer failure returns TransferFailed");
 
     strm.cancel();
     check(strm.prefetch_layer(0, &err) == MoEStreamStatus::Cancelled, "cancel returns Cancelled");
+    ggml_tensor * g = nullptr, * u = nullptr, * d = nullptr, * gu = nullptr;
+    check(strm.wait_layer(0, g, u, d, gu, &err) == MoEStreamStatus::Cancelled, "cancel during wait_layer returns Cancelled");
     strm.reset_cancel();
 
-    // 4. Prefetch + wait + release roundtrip
-    check(strm.prefetch_layer(0, &err) == MoEStreamStatus::Ok, "prefetch layer 0");
-    check(strm.prefetch_layer(1, &err) == MoEStreamStatus::Ok, "prefetch layer 1 (double-buffered)");
-    ggml_tensor * g = nullptr, * u = nullptr, * d = nullptr, * gu = nullptr;
-    check(strm.wait_layer(0, g, u, d, gu, &err) == MoEStreamStatus::Ok && d != nullptr, "wait layer 0 returns GPU tensor");
-    strm.release_layer(0);
-    check(strm.wait_layer(1, g, u, d, gu, &err) == MoEStreamStatus::Ok && d != nullptr, "wait layer 1 returns GPU tensor");
-    strm.release_layer(1);
+    // 4. Prefetch + wait + eviction + slot reuse roundtrip across 6 layers on 2-slot ring
+    for (int32_t li = 0; li < 6; ++li) {
+        check(strm.prefetch_layer(li, &err) == MoEStreamStatus::Ok, "prefetch layer " + std::to_string(li));
+        if (li + 1 < 6) {
+            check(strm.prefetch_layer(li + 1, &err) == MoEStreamStatus::Ok, "overlap prefetch layer " + std::to_string(li + 1));
+        }
+        check(strm.wait_layer(li, g, u, d, gu, &err) == MoEStreamStatus::Ok && d != nullptr,
+              "wait layer " + std::to_string(li) + " returns GPU tensor");
+        strm.release_layer(li);
+    }
 
     auto xs = strm.extended_stats();
     std::printf("[STREAMER GATES] ring_slots=%u vram_stage=%llu MiB h2d=%llu MiB xfer_us=%llu wait_us=%llu overlap_us=%llu bw=%.2f GB/s events_rec=%llu events_wait=%llu\n",
@@ -465,8 +536,9 @@ void test_moe_streamer_gates(const std::string & model_path, ggml_backend_dev_t 
                 static_cast<unsigned long long>(xs.sync_events_recorded),
                 static_cast<unsigned long long>(xs.sync_events_waited));
     check(xs.base.dma_bytes_h2d > 0 && xs.sync_events_recorded >= 4, "DMA bytes & sync events recorded");
-
+    strm.reset();
     strm.destroy();
+    strm.destroy(); // idempotent double-destroy check
     ggml_backend_free(cbe);
 }
 
@@ -547,6 +619,7 @@ void bench_real_moe_model(
         cc.attn_dispatch = AttentionDispatch::Auto;
         cc.moe_policy = policy;
         cc.moe_vram_stage_budget_bytes = stage_bytes;
+        cc.moe_host_pin_budget_bytes = stage_bytes;
         cc.moe_ring_slots = 2;
         cc.moe_async_prefetch = true;
         cc.vram_reserve_bytes = 256ULL << 20;

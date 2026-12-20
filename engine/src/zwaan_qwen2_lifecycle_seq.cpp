@@ -340,6 +340,7 @@ ExecResult Qwen2Runner::seq_fork_prefix(int32_t src_seq_id, int32_t dst_seq_id, 
         }
         return {st == PagedKvStatus::OutOfMemory ? ExecStatus::OutOfMemory : ExecStatus::InvalidArgument, err};
     }
+    if (qsa_active_) { qsa_dirty_ = true; }
     return {ExecStatus::Ok, {}};
 }
 
@@ -390,7 +391,13 @@ ExecResult Qwen2Runner::seq_seal_prefix(int32_t seq_id, int32_t prefix_len) {
         if (cur_used != kv_used) {
             return {ExecStatus::InternalError, "KV/recurrent boundary mismatch on seq_seal_prefix"};
         }
-        // Seal recurrent checkpoint before mutating KV prefix flags so OOM cannot leave an orphaned KV seal.
+        // Pre-validate KV blocks before creating the recurrent checkpoint so invalid KV state
+        // never leaves an orphaned recurrent checkpoint, and seal recurrent before KV so OOM
+        // never leaves an orphaned KV seal.
+        const PagedKvStatus pre_kv = pkv_.can_seal_seq_prefix(seq_id, prefix_len, &err);
+        if (pre_kv != PagedKvStatus::Ok) {
+            return {ExecStatus::InvalidArgument, err};
+        }
         const RecurrentStatus rst = recr_.seal_prefix_checkpoint(seq_id, prefix_len, &err);
         if (rst != RecurrentStatus::Ok) {
             return {rst == RecurrentStatus::OutOfMemory ? ExecStatus::OutOfMemory :

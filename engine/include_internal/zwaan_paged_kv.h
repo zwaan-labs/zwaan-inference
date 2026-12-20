@@ -284,6 +284,7 @@ public:
     uint32_t      reclaim_unused_blocks(KvTier tier, uint32_t max_count = std::numeric_limits<uint32_t>::max());
 
     // Prefix sharing, sealing & COW (Z2.2).
+    PagedKvStatus can_seal_seq_prefix(int32_t seq_id, int32_t prefix_len, std::string * err_out = nullptr) const;
     PagedKvStatus seal_seq_prefix(int32_t seq_id, int32_t prefix_len, std::string * err_out = nullptr);
     PagedKvStatus fork_seq_prefix(int32_t src_seq_id, int32_t dst_seq_id, int32_t prefix_len, int32_t & out_reused_tokens, std::string * err_out = nullptr);
     PagedKvStatus attach_cached_prefix(int32_t seq_id, const std::vector<int32_t> & tokens, int32_t & out_reused_tokens, std::string * err_out = nullptr);
@@ -372,6 +373,7 @@ private:
     PagedKvStatus release_block_locked(BlockHandle h, std::string * err_out);
     PagedKvStatus evict_or_demote_for_tier_locked(KvTier target_tier, std::string * err_out);
     PagedKvStatus copy_all_layers_locked(KvTier src_tier, uint32_t src_slot, KvTier dst_tier, uint32_t dst_slot, uint32_t n_rows, bool async_transfer, ggml_backend_event_t * out_event, std::string * err_out);
+    PagedKvStatus can_seal_seq_prefix_locked(int32_t seq_id, int32_t prefix_len, std::string * err_out) const;
     PagedKvStatus seal_block_locked(BlockHandle h, const PrefixIdentity & id, std::string * err_out);
     bool          try_get_slab_offset_locked(KvTier tier, uint32_t slot, int32_t il, bool is_k, size_t & out_off, size_t & out_bytes) const;
     void          unindex_prefix_locked(uint32_t block_id);

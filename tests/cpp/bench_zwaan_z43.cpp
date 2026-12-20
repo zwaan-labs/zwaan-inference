@@ -185,6 +185,7 @@ void run_oracle(const std::string & model_path, const std::vector<int32_t> & pro
 #ifdef ZWAAN_Z4_WITH_LLAMA_REF
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = ngl;
+    mp.use_extra_bufts = !force_cpu_ops;
     llama_model * lmodel = llama_model_load_from_file(model_path.c_str(), mp);
     if (!lmodel) { std::printf("[%s] llama_model_load failed\n", label.c_str()); return; }
 
@@ -320,6 +321,7 @@ void bench_one(const std::string & name, const std::string & path,
         cc.attn_dispatch = AttentionDispatch::Auto;
         cc.moe_policy = pol;
         cc.moe_vram_stage_budget_bytes = sb;
+        cc.moe_host_pin_budget_bytes = sb;
         cc.moe_ring_slots = 2;
         cc.moe_async_prefetch = true;
         cc.vram_reserve_bytes = 256ULL << 20;

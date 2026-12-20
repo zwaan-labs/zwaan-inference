@@ -377,9 +377,10 @@ ExecResult Qwen2Runner::create(
         if (!is_swa) { r->has_global_attn_ = true; break; }
     }
     if (r->is_hybrid_ && arch.indexer.enabled && arch.indexer.kpool > 0 && cfg.n_ctx > arch.indexer.top_k) {
-        if (arch.indexer.kpool < 2 || (arch.indexer.top_k % arch.indexer.kpool) != 0) {
+        if (arch.indexer.kpool < 2 || arch.indexer.top_k < arch.indexer.kpool ||
+            (arch.indexer.top_k % arch.indexer.kpool) != 0) {
             return {ExecStatus::Unsupported,
-                    "qwen4exp QSA requires kpool >= 2 dividing indexer.top_k (fail-closed)"};
+                    "qwen4exp QSA requires kpool >= 2 dividing indexer.top_k (top_k >= kpool, fail-closed)"};
         }
         r->qsa_active_ = true;
         ggml_backend_t qsa_be = (r->gpu_backend_ && cfg.kv_offload) ? r->gpu_backend_ : r->cpu_backend_;
@@ -548,7 +549,11 @@ ExecResult Qwen2Runner::create(
         RecurrentStoreConfig rcfg{};
         rcfg.schema               = arch.recurrent;
         rcfg.n_seq_max            = cfg.n_seq_max;
-        rcfg.n_ctx                = cfg.n_ctx;
+        // QSA kpool rows are indexed by physical KV slot (kv_idxs), which can exceed cfg.n_ctx
+        // when PagedKV pads GPU slabs to 256 rows or allocates extra blocks for multi-seq COW/reuse.
+        rcfg.n_ctx                = r->qsa_active_
+            ? std::max<int32_t>(cfg.n_ctx, r->kv_tier_row_capacity())
+            : cfg.n_ctx;
         rcfg.offload_to_gpu       = cfg.kv_offload && (gpu_dev != nullptr);
         rcfg.use_pinned_host      = cfg.paged_pinned_host;
         rcfg.enable_tx_backups    = cfg.enable_recurrent_tx_backups;
@@ -776,8 +781,10 @@ ExecResult Qwen2Runner::create(
         r->moe_streamer_ = std::move(strm);
     } else if (arch.moe.enabled && r->gpu_backend_ && cfg.moe_policy == MoEPlacementPolicy::CpuExperts) {
         auto strm = std::make_unique<NativeMoEStreamer>();
-        strm->init(model, gpu_dev, r->gpu_backend_, cfg.vram_reserve_bytes, nullptr);
-        r->moe_streamer_ = std::move(strm);
+        std::string serr;
+        if (strm->init(model, gpu_dev, r->gpu_backend_, cfg.vram_reserve_bytes, &serr) == MoEStreamStatus::Ok) {
+            r->moe_streamer_ = std::move(strm);
+        }
     }
     r->samplers_.resize(static_cast<size_t>(cfg.n_seq_max));
     for (int32_t s = 0; s < cfg.n_seq_max; ++s) {

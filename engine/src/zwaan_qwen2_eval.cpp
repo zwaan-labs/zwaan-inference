@@ -162,6 +162,7 @@ ExecResult Qwen2Runner::eval_ubatch(
                 stats_.context_invalid = true;
             }
         }
+        if (qsa_active_) { qsa_dirty_ = true; }
     };
     auto release_pins_only = [&]() {
         plan_settled = true;

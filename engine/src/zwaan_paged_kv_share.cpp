@@ -235,8 +235,7 @@ PagedKvStatus PagedKvCache::seal_block_locked(BlockHandle h, const PrefixIdentit
     return PagedKvStatus::Ok;
 }
 
-PagedKvStatus PagedKvCache::seal_seq_prefix(int32_t seq_id, int32_t prefix_len, std::string * err_out) {
-    std::lock_guard<std::mutex> lk(mu_);
+PagedKvStatus PagedKvCache::can_seal_seq_prefix_locked(int32_t seq_id, int32_t prefix_len, std::string * err_out) const {
     if (!allocated_ || seq_id < 0 || seq_id >= cfg_.n_seq_max || !seqs_[static_cast<size_t>(seq_id)].active) {
         set_err(err_out, "invalid or inactive seq_id");
         return PagedKvStatus::InactiveSequence;
@@ -255,21 +254,52 @@ PagedKvStatus PagedKvCache::seal_seq_prefix(int32_t seq_id, int32_t prefix_len, 
         const BlockHandle h = sq.blocks[lb];
         PagedKvStatus st = PagedKvStatus::Ok;
         const BlockEntry * b = lookup_block_locked(h, st);
-        if (!b) { return st; }
-        // Only seal a block whose valid_tokens matches the exact sealed prefix end (or full block).
+        if (!b) {
+            set_err(err_out, paged_kv_status_name(st));
+            return st;
+        }
+        if (b->state == BlockState::Migrating && b->mig_pending) {
+            set_err(err_out, "cannot seal block while migration is incomplete");
+            return PagedKvStatus::TransferIncomplete;
+        }
         if (b->valid_tokens < n_valid) {
             set_err(err_out, "block valid_tokens smaller than requested seal prefix");
             return PagedKvStatus::InvalidArgument;
         }
         const bool is_full = (n_valid == cfg_.block_size);
         if (!is_full && b->valid_tokens != n_valid) {
-            // Partial block still contains trailing unsealed tokens: cannot index it under a shorter key
-            // without sealing its exact state. Callers wanting partial-block sharing seal at seq.n_used.
             set_err(err_out, "cannot seal strict sub-range inside a longer partial block");
             return PagedKvStatus::InvalidArgument;
         }
+        if (b->sealed_prefix && b->has_prefix_key) {
+            const PrefixIdentity pid = make_block_prefix_id_locked(seq_id, lb, n_valid);
+            if (!(b->prefix_key == pid)) {
+                set_err(err_out, "block already sealed with different prefix identity");
+                return PagedKvStatus::InvalidArgument;
+            }
+        }
+    }
+    return PagedKvStatus::Ok;
+}
+
+PagedKvStatus PagedKvCache::can_seal_seq_prefix(int32_t seq_id, int32_t prefix_len, std::string * err_out) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return can_seal_seq_prefix_locked(seq_id, prefix_len, err_out);
+}
+
+PagedKvStatus PagedKvCache::seal_seq_prefix(int32_t seq_id, int32_t prefix_len, std::string * err_out) {
+    // Two-phase validation under a single lock before mutating any block so failure never leaves partial seals.
+    std::lock_guard<std::mutex> lk(mu_);
+    const PagedKvStatus pre = can_seal_seq_prefix_locked(seq_id, prefix_len, err_out);
+    if (pre != PagedKvStatus::Ok || prefix_len == 0) { return pre; }
+    const SeqState & sq = seqs_[static_cast<size_t>(seq_id)];
+    const uint32_t n_blocks = (static_cast<uint32_t>(prefix_len) + cfg_.block_size - 1u) / cfg_.block_size;
+    for (uint32_t lb = 0; lb < n_blocks; ++lb) {
+        const uint32_t b_start = lb * cfg_.block_size;
+        const uint32_t n_valid = std::min<uint32_t>(cfg_.block_size, static_cast<uint32_t>(prefix_len) - b_start);
+        const BlockHandle h = sq.blocks[lb];
         PrefixIdentity pid = make_block_prefix_id_locked(seq_id, lb, n_valid);
-        st = seal_block_locked(h, pid, err_out);
+        const PagedKvStatus st = seal_block_locked(h, pid, err_out);
         if (st != PagedKvStatus::Ok) { return st; }
     }
     return PagedKvStatus::Ok;

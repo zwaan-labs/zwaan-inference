@@ -58,7 +58,15 @@ Qwen2Runner::~Qwen2Runner() {
     pinned_rs_read_.release();
     pinned_rs_write_.release();
     pinned_ple_rows_.release();
+    pinned_qsa_pool_cells_.release();
+    pinned_qsa_pool_idxs_.release();
+    pinned_qsa_pool_mask_.release();
+    pinned_qsa_tail_idxs_.release();
+    pinned_qsa_new_idxs_.release();
+    pinned_qsa_new_rep_.release();
+    pinned_qsa_new_pos_.release();
     pinned_scalars_.release();
+    moe_streamer_.reset();
     recr_.destroy();
     pkv_.destroy();
     kv_.destroy();
@@ -175,16 +183,24 @@ bool Qwen2Runner::can_use_host_embd(bool need_eval_cb) const {
 bool Qwen2Runner::dequant_tokens_to_host(const int32_t * tokens, int32_t n_tokens, float * dst) const {
     const ggml_tensor * te = model_->tok_embd();
     if (!te || !te->data || !dst) { return false; }
-    const int64_t n_embd = model_->arch().n_embd;
-    const size_t  row_nb = te->nb[1];
-    const uint8_t * base = static_cast<const uint8_t *>(te->data);
+    const int64_t n_embd  = model_->arch().n_embd;
+    const int64_t n_vocab = model_->arch().n_vocab;
+    const size_t  row_nb  = te->nb[1];
+    const float   sc      = model_->arch().embd_scale;
+    const bool    on_host = !te->buffer || ggml_backend_buffer_is_host(te->buffer);
+    const uint8_t * base  = on_host ? static_cast<const uint8_t *>(te->data) : nullptr;
 
     if (te->type == GGML_TYPE_F32) {
         const size_t row_bytes = static_cast<size_t>(n_embd) * sizeof(float);
-        const float sc = model_->arch().embd_scale;
         for (int32_t i = 0; i < n_tokens; ++i) {
+            if (tokens[i] < 0 || tokens[i] >= n_vocab) { return false; }
             float * row = dst + static_cast<size_t>(i) * n_embd;
-            std::memcpy(row, base + static_cast<size_t>(tokens[i]) * row_nb, row_bytes);
+            const size_t off = static_cast<size_t>(tokens[i]) * row_nb;
+            if (on_host) {
+                std::memcpy(row, base + off, row_bytes);
+            } else {
+                ggml_backend_tensor_get(te, row, off, row_bytes);
+            }
             if (sc != 1.0f) {
                 for (int64_t j = 0; j < n_embd; ++j) { row[j] *= sc; }
             }
@@ -194,11 +210,21 @@ bool Qwen2Runner::dequant_tokens_to_host(const int32_t * tokens, int32_t n_token
 
     const ggml_type_traits * traits = ggml_get_type_traits(te->type);
     if (!traits || !traits->to_float) { return false; }
+    std::vector<uint8_t> row_buf;
+    if (!on_host) { row_buf.resize(row_nb); }
     for (int32_t i = 0; i < n_tokens; ++i) {
+        if (tokens[i] < 0 || tokens[i] >= n_vocab) { return false; }
         float * row = dst + static_cast<size_t>(i) * n_embd;
-        traits->to_float(base + static_cast<size_t>(tokens[i]) * row_nb, row, n_embd);
-        if (model_->arch().embd_scale != 1.0f) {
-            const float sc = model_->arch().embd_scale;
+        const size_t off = static_cast<size_t>(tokens[i]) * row_nb;
+        const void * src_row = nullptr;
+        if (on_host) {
+            src_row = base + off;
+        } else {
+            ggml_backend_tensor_get(te, row_buf.data(), off, row_nb);
+            src_row = row_buf.data();
+        }
+        traits->to_float(src_row, row, n_embd);
+        if (sc != 1.0f) {
             for (int64_t j = 0; j < n_embd; ++j) { row[j] *= sc; }
         }
     }
@@ -212,14 +238,14 @@ bool Qwen2Runner::resolve_attention_dispatch(std::string & err_out) {
 
     auto backend_supports_fa = [&](ggml_backend_t be) -> bool {
         if (!be || kv_is_f32) { return false; }
-        auto probe_hd = [&](int64_t hd_k, int64_t hd_v) -> bool {
+        auto probe_hd = [&](int64_t hkv, int64_t hd_k, int64_t hd_v) -> bool {
             std::vector<uint8_t> tmp(ggml_tensor_overhead() * 16 + 2048);
             ggml_init_params gp{tmp.size(), tmp.data(), true};
             ggml_context * pctx = ggml_init(gp);
             if (!pctx) { return false; }
             ggml_tensor * q = ggml_new_tensor_4d(pctx, GGML_TYPE_F32, hd_k, 1, arch.n_head, 1);
-            ggml_tensor * k = ggml_new_tensor_4d(pctx, cfg_.kv_type_k, hd_k, 256, arch.n_head_kv, 1);
-            ggml_tensor * v = ggml_new_tensor_4d(pctx, cfg_.kv_type_v, hd_v, 256, arch.n_head_kv, 1);
+            ggml_tensor * k = ggml_new_tensor_4d(pctx, cfg_.kv_type_k, hd_k, 256, hkv, 1);
+            ggml_tensor * v = ggml_new_tensor_4d(pctx, cfg_.kv_type_v, hd_v, 256, hkv, 1);
             ggml_tensor * m = ggml_new_tensor_4d(pctx, GGML_TYPE_F16, 256, 1, 1, 1);
             ggml_tensor * fa = ggml_flash_attn_ext(
                 pctx, q, k, v, m, 1.0f / std::sqrt(static_cast<float>(hd_k)), 0.0f, 0.0f);
@@ -228,11 +254,12 @@ bool Qwen2Runner::resolve_attention_dispatch(std::string & err_out) {
             ggml_free(pctx);
             return ok;
         };
-        if (!probe_hd(arch.head_dim_k, arch.head_dim_v)) { return false; }
+        if (!probe_hd(arch.n_head_kv, arch.head_dim_k, arch.head_dim_v)) { return false; }
         for (int64_t il = 0; il < arch.n_layers; ++il) {
+            const int64_t hkv = arch.head_kv_at(il);
             const int64_t hk = arch.head_dim_k_at(il);
             const int64_t hv = arch.head_dim_v_at(il);
-            if ((hk != arch.head_dim_k || hv != arch.head_dim_v) && !probe_hd(hk, hv)) {
+            if ((hkv != arch.n_head_kv || hk != arch.head_dim_k || hv != arch.head_dim_v) && !probe_hd(hkv, hk, hv)) {
                 return false;
             }
         }
@@ -350,9 +377,17 @@ ExecResult Qwen2Runner::create(
         if (!is_swa) { r->has_global_attn_ = true; break; }
     }
     if (r->is_hybrid_ && arch.indexer.enabled && arch.indexer.kpool > 0 && cfg.n_ctx > arch.indexer.top_k) {
-        return {ExecStatus::Unsupported,
-                "qwen4exp QSA sparse top-k selection for n_ctx > indexer.top_k (" +
-                std::to_string(arch.indexer.top_k) + ") is not yet enabled (fail-closed; no silent dense fallback)"};
+        if (arch.indexer.kpool < 2 || (arch.indexer.top_k % arch.indexer.kpool) != 0) {
+            return {ExecStatus::Unsupported,
+                    "qwen4exp QSA requires kpool >= 2 dividing indexer.top_k (fail-closed)"};
+        }
+        r->qsa_active_ = true;
+        ggml_backend_t qsa_be = (r->gpu_backend_ && cfg.kv_offload) ? r->gpu_backend_ : r->cpu_backend_;
+        r->qsa_use_li_op_ = qsa::backend_supports_lightning_indexer(
+            qsa_be, arch.indexer.head_size, arch.indexer.n_head);
+        r->qsa_use_topk_mask_op_ = qsa::backend_supports_top_k_mask(
+            qsa_be, r->use_flash_attn_ ? GGML_TYPE_F16 : GGML_TYPE_F32,
+            cfg.n_ctx, arch.indexer.kpool, std::max<int64_t>(1, arch.indexer.top_k / arch.indexer.kpool));
     }
 
     // Build canonical StateCompatDescriptor (covers identity, KV layout, effective attention & recurrent schema).
@@ -366,7 +401,7 @@ ExecResult Qwen2Runner::create(
         mix(static_cast<uint64_t>(src + 2));
         mix(static_cast<uint64_t>(arch.head_dim_k_at(il)));
         mix(static_cast<uint64_t>(arch.head_dim_v_at(il)));
-        mix(static_cast<uint64_t>(arch.n_head_kv));
+        mix(static_cast<uint64_t>(arch.head_kv_at(il)));
     }
     const char * env_rd_compat = getenv_zwaan_or_argus("ZWAAN_KV_ROT_DISABLE", "ARGUS_KV_ROT_DISABLE");
     const bool kv_rot_on = !(env_rd_compat && std::strcmp(env_rd_compat, "1") == 0) &&
@@ -404,7 +439,7 @@ ExecResult Qwen2Runner::create(
     cd.attn_semantics.flash_attn_on   = r->use_flash_attn_;
     cd.attn_semantics.kv_rotation_on  = kv_rot_on;
     cd.attn_semantics.swa_enabled     = arch.any_swa_layer;
-    cd.attn_semantics.qsa_enabled     = false;
+    cd.attn_semantics.qsa_enabled     = r->qsa_active_;
     cd.attn_semantics.numerical_flags = "paged=" + std::string(cfg.paged_kv ? "1" : "0") +
                                         ",kv_offload=" + (use_gpu_kv_eff ? "1" : "0");
     cd.recurrent_schema = arch.recurrent;
@@ -442,6 +477,7 @@ ExecResult Qwen2Runner::create(
         PagedKvConfig pcfg{};
         pcfg.n_layers            = arch.n_layers;
         pcfg.n_head_kv           = arch.n_head_kv;
+        pcfg.n_head_kv_per_layer = arch.n_head_kv_per_layer;
         pcfg.head_dim_k          = arch.head_dim_k;
         pcfg.head_dim_v          = arch.head_dim_v;
         pcfg.head_dim_k_per_layer = arch.head_dim_k_per_layer;
@@ -482,6 +518,7 @@ ExecResult Qwen2Runner::create(
         KvCacheConfig kv_cfg{};
         kv_cfg.n_layers   = arch.n_layers;
         kv_cfg.n_head_kv  = arch.n_head_kv;
+        kv_cfg.n_head_kv_per_layer = arch.n_head_kv_per_layer;
         kv_cfg.head_dim_k = arch.head_dim_k;
         kv_cfg.head_dim_v = arch.head_dim_v;
         kv_cfg.head_dim_k_per_layer = arch.head_dim_k_per_layer;
@@ -536,6 +573,11 @@ ExecResult Qwen2Runner::create(
                 ls.is_ple_conv   = true;
                 ls.ple_hist_cols = (arch.ple_ngram.conv_kernel - 1) * arch.ple_ngram.ngram_size;
                 ls.ple_channels  = arch.hc.count * arch.n_embd;
+            }
+            if (r->qsa_active_ && il < static_cast<int64_t>(arch.indexer.compress_ratios.size()) &&
+                arch.indexer.compress_ratios[static_cast<size_t>(il)] > 0) {
+                ls.is_qsa_kpool  = true;
+                ls.qsa_kpool_dim = 2 * arch.indexer.head_size;
             }
         }
         std::string rerr;
@@ -594,6 +636,13 @@ ExecResult Qwen2Runner::create(
     r->pinned_rs_read_.set_host_buft(host_buft);
     r->pinned_rs_write_.set_host_buft(host_buft);
     r->pinned_ple_rows_.set_host_buft(host_buft);
+    r->pinned_qsa_pool_cells_.set_host_buft(host_buft);
+    r->pinned_qsa_pool_idxs_.set_host_buft(host_buft);
+    r->pinned_qsa_pool_mask_.set_host_buft(host_buft);
+    r->pinned_qsa_tail_idxs_.set_host_buft(host_buft);
+    r->pinned_qsa_new_idxs_.set_host_buft(host_buft);
+    r->pinned_qsa_new_rep_.set_host_buft(host_buft);
+    r->pinned_qsa_new_pos_.set_host_buft(host_buft);
     r->pinned_scalars_.set_host_buft(host_buft);
 
     const size_t ubatch_sz = static_cast<size_t>(r->cfg_.n_ubatch);
@@ -658,8 +707,16 @@ ExecResult Qwen2Runner::create(
     for (int32_t i = 0; i < n_measure_out; ++i) {
         measure_out.push_back(r->cfg_.n_ubatch - n_measure_out + i);
     }
+    qsa::QsaKpoolPlan measure_qsa{};
+    const qsa::QsaKpoolPlan * measure_qsa_ptr = nullptr;
+    if (r->qsa_active_) {
+        measure_qsa.kpool = static_cast<uint32_t>(arch.indexer.kpool);
+        measure_qsa.n_pool = std::max<uint32_t>(1u, static_cast<uint32_t>(max_kv_rows / arch.indexer.kpool));
+        measure_qsa.n_new = std::max<uint32_t>(1u, static_cast<uint32_t>(r->cfg_.n_ubatch / arch.indexer.kpool + r->cfg_.n_seq_max));
+        measure_qsa_ptr = &measure_qsa;
+    }
     if (!r->build_graph(r->cfg_.n_ubatch, max_kv_rows, measure_out,
-                        r->host_embd_cap_, r->gpu_argmax_cap_, measure)) {
+                        r->host_embd_cap_, r->gpu_argmax_cap_, measure, 1, measure_qsa_ptr)) {
         return {ExecStatus::InternalError, "failed to construct worst-case measure graph"};
     }
     r->pin_graph_inputs_to_gpu(measure);
@@ -685,6 +742,43 @@ ExecResult Qwen2Runner::create(
         r->stats_.recurrent_bytes_seq   = rs.state_bytes_seq;
     }
     r->stats_.using_flash_attn      = r->use_flash_attn_;
+    if (arch.moe.enabled && r->gpu_backend_ &&
+        (cfg.moe_policy == MoEPlacementPolicy::GpuStreamLayerMajor || cfg.moe_policy == MoEPlacementPolicy::Mixed)) {
+        auto strm = std::make_unique<NativeMoEStreamer>();
+        std::string serr;
+        if (strm->init(model, gpu_dev, r->gpu_backend_, cfg.vram_reserve_bytes, &serr) != MoEStreamStatus::Ok) {
+            return {ExecStatus::InternalError, serr};
+        }
+        std::vector<MoEStreamLayerPlan> plans(static_cast<size_t>(arch.n_layers));
+        for (int64_t il = 0; il < arch.n_layers; ++il) {
+            auto & lp = plans[static_cast<size_t>(il)];
+            lp.layer_idx = static_cast<int32_t>(il);
+            if (strm->is_layer_pinned_on_gpu(static_cast<int32_t>(il))) {
+                lp.residence = MoEStreamTier::VramPinned;
+            } else if (cfg.moe_host_pin_budget_bytes > 0) {
+                lp.residence = MoEStreamTier::HostPinned;
+            } else {
+                lp.residence = MoEStreamTier::HostMmap;
+            }
+        }
+        MoEStreamConfig scfg{};
+        scfg.vram_stage_budget_bytes = cfg.moe_vram_stage_budget_bytes;
+        scfg.host_pin_budget_bytes   = cfg.moe_host_pin_budget_bytes;
+        scfg.ring_slots              = cfg.moe_ring_slots;
+        scfg.async_prefetch          = cfg.moe_async_prefetch;
+        scfg.enforce_swap_guard      = cfg.moe_enforce_swap_guard;
+        const MoEStreamStatus pst = strm->plan_layers(plans, scfg, &serr);
+        if (pst != MoEStreamStatus::Ok) {
+            return {pst == MoEStreamStatus::OutOfBudget || pst == MoEStreamStatus::SwapPressure
+                        ? ExecStatus::OutOfMemory : ExecStatus::InternalError,
+                    serr};
+        }
+        r->moe_streamer_ = std::move(strm);
+    } else if (arch.moe.enabled && r->gpu_backend_ && cfg.moe_policy == MoEPlacementPolicy::CpuExperts) {
+        auto strm = std::make_unique<NativeMoEStreamer>();
+        strm->init(model, gpu_dev, r->gpu_backend_, cfg.vram_reserve_bytes, nullptr);
+        r->moe_streamer_ = std::move(strm);
+    }
     r->samplers_.resize(static_cast<size_t>(cfg.n_seq_max));
     for (int32_t s = 0; s < cfg.n_seq_max; ++s) {
         r->samplers_[static_cast<size_t>(s)].reset(42u, static_cast<uint64_t>(s) + 1u);
@@ -694,5 +788,17 @@ ExecResult Qwen2Runner::create(
     return {ExecStatus::Ok, {}};
 }
 
+NativeMemoryEstimate Qwen2Runner::memory_estimate() const {
+    if (!model_) { return {}; }
+    auto est = estimate_native_memory(
+        *model_, cfg_.n_ctx, cfg_.n_seq_max, cfg_.kv_type_k, cfg_.kv_type_v,
+        cfg_.moe_vram_stage_budget_bytes, cfg_.moe_host_pin_budget_bytes,
+        cfg_.recurrent_max_checkpoint_bytes, cfg_.enable_recurrent_tx_backups,
+        cfg_.vram_reserve_bytes);
+    est.compute_workspace_gpu = stats_.compute_workspace_gpu;
+    est.compute_workspace_cpu = stats_.compute_workspace_cpu;
+    est.kv_cache_bytes = stats_.kv_cache_bytes > 0 ? stats_.kv_cache_bytes : est.kv_cache_bytes;
+    return est;
+}
 
 } // namespace zwaan::native

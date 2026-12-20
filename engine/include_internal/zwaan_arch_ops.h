@@ -76,9 +76,8 @@ ggml_tensor * build_dense_ffn(
     FfnActivation  act,
     int32_t        layer_idx);
 
-// Routed MoE FFN (+ optional shared expert) via ggml_mul_mat_id.
-// Matches pinned llama.cpp (1579b02) routing math:
-//   softmax / sigmoid / softmax_weight / sqrt_softplus -> top-k -> gather -> optional norm_w (clamp 2^-16) -> w_scale.
+// Routed MoE FFN (+ optional shared expert) via ggml_mul_mat_id / ggml_mul_mat_id_ext.
+// Supports optional pre-computed router logits (Gemma 4 MoE) and per-layer expert overrides (Z4.3 streaming).
 ggml_tensor * build_moe_ffn(
     ggml_context * ctx,
     ggml_cgraph *  gf,
@@ -86,6 +85,12 @@ ggml_tensor * build_moe_ffn(
     const LayerWeights & lw,
     const MoeSpec &      moe,
     FfnActivation        act,
-    int32_t              layer_idx);
+    int32_t              layer_idx,
+    ggml_tensor *        logits_in          = nullptr,
+    ggml_tensor *        override_gate_exps = nullptr,
+    ggml_tensor *        override_up_exps   = nullptr,
+    ggml_tensor *        override_down_exps = nullptr,
+    ggml_tensor *        override_gu_exps   = nullptr,
+    ggml_tensor *        override_down_s    = nullptr);
 
 } // namespace zwaan::native::ops

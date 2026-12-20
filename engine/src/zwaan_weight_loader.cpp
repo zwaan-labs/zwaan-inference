@@ -278,17 +278,32 @@ MaterializeResult NativeWeightModel::materialize(
             if (auto r = register_tensor(p + "ffn_norm.weight", lgpu, lw.ffn_norm); !r) { return r; }
         }
         if (bf.has_moe) {
+            const bool exp_gpu = lgpu && options.offload_routed_experts;
             if (auto r = register_tensor(p + "ffn_gate_inp.weight", lgpu, lw.ffn_gate_inp); !r) { return r; }
             if (bf.has_moe_router_bias) {
                 if (auto r = register_tensor(p + "ffn_gate_inp.bias", lgpu, lw.ffn_gate_inp_b); !r) { return r; }
             }
-            if (bf.has_fused_gate_up_exps) {
-                if (auto r = register_tensor(p + "ffn_gate_up_exps.weight", lgpu, lw.ffn_gate_up_exps); !r) { return r; }
-            } else {
-                if (auto r = register_tensor(p + "ffn_gate_exps.weight", lgpu, lw.ffn_gate_exps); !r) { return r; }
-                if (auto r = register_tensor(p + "ffn_up_exps.weight", lgpu, lw.ffn_up_exps); !r) { return r; }
+            if (bf.has_moe_router_scale) {
+                if (auto r = register_tensor(p + "ffn_gate_inp.scale", lgpu, lw.ffn_gate_inp_s); !r) { return r; }
             }
-            if (auto r = register_tensor(p + "ffn_down_exps.weight", lgpu, lw.ffn_down_exps); !r) { return r; }
+            if (bf.has_fused_gate_up_exps) {
+                if (auto r = register_tensor(p + "ffn_gate_up_exps.weight", exp_gpu, lw.ffn_gate_up_exps); !r) { return r; }
+            } else {
+                if (auto r = register_tensor(p + "ffn_gate_exps.weight", exp_gpu, lw.ffn_gate_exps); !r) { return r; }
+                if (auto r = register_tensor(p + "ffn_up_exps.weight", exp_gpu, lw.ffn_up_exps); !r) { return r; }
+            }
+            if (auto r = register_tensor(p + "ffn_down_exps.weight", exp_gpu, lw.ffn_down_exps); !r) { return r; }
+            if (bf.has_down_exps_scale) {
+                if (auto r = register_tensor(p + "ffn_down_exps.scale", exp_gpu, lw.ffn_down_exps_s); !r) { return r; }
+            }
+            if (bf.has_gemma4_moe_norms) {
+                if (auto r = register_tensor(p + "pre_ffw_norm_2.weight", lgpu, lw.ffn_pre_norm_2); !r) { return r; }
+                if (auto r = register_tensor(p + "post_ffw_norm_1.weight", lgpu, lw.ffn_post_norm_1); !r) { return r; }
+                if (auto r = register_tensor(p + "post_ffw_norm_2.weight", lgpu, lw.ffn_post_norm_2); !r) { return r; }
+                if (auto r = register_tensor(p + "ffn_gate.weight", lgpu, lw.ffn_gate); !r) { return r; }
+                if (auto r = register_tensor(p + "ffn_up.weight", lgpu, lw.ffn_up); !r) { return r; }
+                if (auto r = register_tensor(p + "ffn_down.weight", lgpu, lw.ffn_down); !r) { return r; }
+            }
             if (bf.has_shared_expert) {
                 if (auto r = register_tensor(p + "ffn_gate_shexp.weight", lgpu, lw.ffn_gate_shexp); !r) { return r; }
                 if (auto r = register_tensor(p + "ffn_up_shexp.weight", lgpu, lw.ffn_up_shexp); !r) { return r; }

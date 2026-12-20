@@ -54,10 +54,15 @@ struct Qwen2LayerWeights {
     // MoE tensors (nullptr on dense layers)
     ggml_tensor * ffn_gate_inp       = nullptr;
     ggml_tensor * ffn_gate_inp_b     = nullptr;
+    ggml_tensor * ffn_gate_inp_s     = nullptr; // Gemma 4 MoE router input scale
     ggml_tensor * ffn_gate_exps      = nullptr;
     ggml_tensor * ffn_up_exps        = nullptr;
     ggml_tensor * ffn_down_exps      = nullptr;
+    ggml_tensor * ffn_down_exps_s    = nullptr; // Gemma 4 per-expert down scale
     ggml_tensor * ffn_gate_up_exps   = nullptr;
+    ggml_tensor * ffn_pre_norm_2     = nullptr; // Gemma 4 MoE expert branch pre-norm
+    ggml_tensor * ffn_post_norm_1    = nullptr; // Gemma 4 MoE shared dense post-norm
+    ggml_tensor * ffn_post_norm_2    = nullptr; // Gemma 4 MoE expert branch post-norm
     ggml_tensor * ffn_gate_shexp     = nullptr;
     ggml_tensor * ffn_up_shexp       = nullptr;
     ggml_tensor * ffn_down_shexp     = nullptr;
@@ -106,8 +111,9 @@ struct WeightMaterializeOptions {
     uint64_t            vram_budget_bytes  = 0;       // 0 = auto check against live free VRAM - reserve
     uint64_t            vram_reserve_bytes = 256ULL << 20; // minimum safety headroom for KV + compute workspace
     bool                use_mmap           = true;    // true = lazy mmap zero-copy on CPU; false = host alloc + pread
-    bool                offload_tok_embd   = false;   // kept on CPU by default unless tied & full offload
-    bool                reclaim_offloaded  = true;    // advise OS to drop host page-cache after GPU upload
+    bool                offload_tok_embd       = false; // kept on CPU by default unless tied & full offload
+    bool                offload_routed_experts = true;  // false = keep routed *_exps tensors zero-copy on CPU mmap (for CPU-expert/streaming modes)
+    bool                reclaim_offloaded      = true;  // advise OS to drop host page-cache after GPU upload
 };
 
 struct WeightMaterializeStats {

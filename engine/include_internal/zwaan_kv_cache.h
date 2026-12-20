@@ -38,6 +38,7 @@ struct KvCacheConfig {
     bool      enable_kv_rotation = true;  // Walsh-Hadamard orthogonal rotation for quantized KV (P8)
     // Optional heterogeneous per-layer KV dimensions & layer-sharing map (e.g. Gemma 4).
     // Empty = uniform n_head_kv/head_dim_k/head_dim_v across all independent layers.
+    std::vector<int64_t> n_head_kv_per_layer;
     std::vector<int64_t> head_dim_k_per_layer;
     std::vector<int64_t> head_dim_v_per_layer;
     std::vector<int32_t> kv_source_layer; // -1 = owns slab, >=0 = reuses earlier layer's slab
@@ -158,6 +159,10 @@ public:
     // Direct per-layer cache tensor accessors (used with ggml_set_rows for invariant decode graphs).
     ggml_tensor * k_layer(int32_t il) const { return k_layers_[static_cast<size_t>(il)]; }
     ggml_tensor * v_layer(int32_t il) const { return v_layers_[static_cast<size_t>(il)]; }
+    int64_t n_head_kv_at(int32_t il) const {
+        return (il >= 0 && il < static_cast<int32_t>(cfg_.n_head_kv_per_layer.size()))
+            ? cfg_.n_head_kv_per_layer[static_cast<size_t>(il)] : cfg_.n_head_kv;
+    }
     int64_t head_dim_k_at(int32_t il) const {
         return (il >= 0 && il < static_cast<int32_t>(cfg_.head_dim_k_per_layer.size()))
             ? cfg_.head_dim_k_per_layer[static_cast<size_t>(il)] : cfg_.head_dim_k;

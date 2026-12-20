@@ -33,6 +33,7 @@ enum class ArchKind : uint8_t {
     Qwen35Moe   = 13,
     Qwen3Next   = 14,
     Qwen4Exp    = 15,
+    Gemma4Moe   = 16,
 };
 
 const char * arch_kind_name(ArchKind kind);
@@ -157,6 +158,9 @@ struct LayerTensorFlags {
     bool has_rope_freqs         = false;
     bool has_moe                = false;
     bool has_moe_router_bias    = false;
+    bool has_moe_router_scale   = false;
+    bool has_down_exps_scale    = false;
+    bool has_gemma4_moe_norms   = false;
     bool has_fused_gate_up_exps = false;
     bool has_shared_expert      = false;
     bool has_shared_expert_gate = false;
@@ -227,8 +231,14 @@ struct ModelArchDesc {
     std::vector<uint8_t>          is_swa_layer;
     std::vector<int64_t>          head_dim_k_per_layer;
     std::vector<int64_t>          head_dim_v_per_layer;
+    std::vector<int64_t>          n_head_kv_per_layer;
     std::vector<int32_t>          kv_source_layer; // -1 = owns KV, >=0 = reuses earlier layer's KV, -2 = no attention KV (recurrent)
     std::vector<LayerTensorFlags> layer_biases;    // per-layer tensor presence flags
+
+    int64_t head_kv_at(int64_t il) const {
+        return (il >= 0 && il < static_cast<int64_t>(n_head_kv_per_layer.size()))
+            ? n_head_kv_per_layer[static_cast<size_t>(il)] : n_head_kv;
+    }
 
     int64_t head_dim_k_at(int64_t il) const {
         return (il >= 0 && il < static_cast<int64_t>(head_dim_k_per_layer.size()))

@@ -58,7 +58,8 @@ ggml_tensor * build_qwen_gated_attention(
     ggml_tensor *        v_rot,
     bool                 use_flash_attn,
     int32_t              n_tokens,
-    int32_t              layer_idx);
+    int32_t              layer_idx,
+    ggml_tensor *        qsa_sel_mask = nullptr);
 
 // Qwen4 Hyper-Connection stream mixer & residual combiner (1579b02 qwen4exp.cpp:366-464).
 HcMixResult build_hc_mix(

@@ -133,6 +133,7 @@ ExecResult Qwen2Runner::reset() {
         }
         recr_.clear_checkpoints();
     }
+    if (qsa_active_) { qsa_dirty_ = true; }
     for (size_t s = 0; s < samplers_.size(); ++s) {
         samplers_[s].reset(42u, static_cast<uint64_t>(s) + 1u);
     }
@@ -175,6 +176,7 @@ ExecResult Qwen2Runner::kv_rollback_seq(int32_t seq_id, int32_t pos_min, int32_t
                     rerr.empty() ? recurrent_status_name(rst) : rerr};
         }
     }
+    if (qsa_active_) { qsa_dirty_ = true; }
     if (cfg_.paged_kv) {
         std::string err;
         const PagedKvStatus st = pkv_.rollback_seq_range(seq_id, pos_min, pos_max, &err);
@@ -249,6 +251,7 @@ ExecResult Qwen2Runner::seq_destroy(int32_t seq_id) {
             return {ExecStatus::ContextInvalid, rerr.empty() ? "recurrent destroy_seq failed; context invalidated" : rerr};
         }
     }
+    if (qsa_active_) { qsa_dirty_ = true; }
     release_last_temp_graph();
     invalidate_cached_graph();
     logits_generation_++;
@@ -279,6 +282,7 @@ ExecResult Qwen2Runner::seq_reset(int32_t seq_id) {
             return {ExecStatus::ContextInvalid, rerr};
         }
     }
+    if (qsa_active_) { qsa_dirty_ = true; }
     release_last_temp_graph();
     invalidate_cached_graph();
     logits_generation_++;
@@ -370,27 +374,33 @@ ExecResult Qwen2Runner::seq_seal_prefix(int32_t seq_id, int32_t prefix_len) {
     }
     std::string err;
     if (is_hybrid_) {
-        const int32_t cur_used = recr_.seq_n_used(seq_id);
-        if (!recr_.is_seq_active(seq_id)) {
+        if (!recr_.is_seq_active(seq_id) || !pkv_.is_seq_active(seq_id)) {
             return {ExecStatus::InvalidArgument, "inactive or invalid seq_id"};
+        }
+        const int32_t cur_used = recr_.seq_n_used(seq_id);
+        const int32_t kv_used  = pkv_.seq_n_used(seq_id);
+        if (prefix_len < 0 || prefix_len > kv_used) {
+            return {ExecStatus::InvalidArgument, "prefix_len out of sequence bounds"};
         }
         if (prefix_len > 0 && prefix_len != cur_used) {
             return {ExecStatus::Unsupported,
                     "recurrent checkpoint can only be sealed at the sequence's exact current boundary (" +
                     std::to_string(cur_used) + "), got " + std::to_string(prefix_len)};
         }
-    }
-    const PagedKvStatus st = pkv_.seal_seq_prefix(seq_id, prefix_len, &err);
-    if (st != PagedKvStatus::Ok) {
-        return {ExecStatus::InvalidArgument, err};
-    }
-    if (is_hybrid_) {
+        if (cur_used != kv_used) {
+            return {ExecStatus::InternalError, "KV/recurrent boundary mismatch on seq_seal_prefix"};
+        }
+        // Seal recurrent checkpoint before mutating KV prefix flags so OOM cannot leave an orphaned KV seal.
         const RecurrentStatus rst = recr_.seal_prefix_checkpoint(seq_id, prefix_len, &err);
         if (rst != RecurrentStatus::Ok) {
             return {rst == RecurrentStatus::OutOfMemory ? ExecStatus::OutOfMemory :
                     rst == RecurrentStatus::NoCheckpoint ? ExecStatus::Unsupported : ExecStatus::InvalidArgument,
                     err.empty() ? recurrent_status_name(rst) : err};
         }
+    }
+    const PagedKvStatus st = pkv_.seal_seq_prefix(seq_id, prefix_len, &err);
+    if (st != PagedKvStatus::Ok) {
+        return {ExecStatus::InvalidArgument, err};
     }
     return {ExecStatus::Ok, {}};
 }
@@ -418,6 +428,7 @@ ExecResult Qwen2Runner::seq_attach_prefix(int32_t seq_id, const std::vector<int3
             return {st == PagedKvStatus::IntegrityMismatch ? ExecStatus::InternalError : ExecStatus::Unsupported,
                     err.empty() ? "atomic hybrid prefix attach failed (KV/recurrent boundary mismatch)" : err};
         }
+        if (qsa_active_) { qsa_dirty_ = true; }
         return {ExecStatus::Ok, {}};
     }
     const PagedKvStatus st = pkv_.attach_cached_prefix(seq_id, tokens, out_reused_tokens, &err);
@@ -463,6 +474,7 @@ ExecResult Qwen2Runner::kv_migrate_seq(int32_t seq_id, KvTier dst_tier, bool asy
                     rerr.empty() ? recurrent_status_name(rst) : rerr};
         }
     }
+    if (qsa_active_) { qsa_dirty_ = true; }
     release_last_temp_graph();
     invalidate_cached_graph();
     n_outputs_ = 0;
@@ -612,11 +624,26 @@ ExecResult Qwen2Runner::eval_batch(
                 g.out_global_slot.push_back(total_out++);
             }
         }
-        std::vector<RecurrentStateSnapshot> pre_snaps(groups.size());
-        for (size_t gi = 0; gi < groups.size(); ++gi) {
-            std::string serr;
-            if (recr_.save_seq_snapshot(groups[gi].seq_id, pre_snaps[gi], &serr) != RecurrentStatus::Ok) {
-                return {ExecStatus::InternalError, serr};
+        bool uniform = (groups.size() > 1);
+        const size_t n_st0 = groups[0].toks.size();
+        for (size_t gi = 1; gi < groups.size(); ++gi) {
+            if (groups[gi].toks.size() != n_st0) { uniform = false; break; }
+        }
+        const bool single_ubatch_call =
+            (uniform && n_tokens <= static_cast<size_t>(cfg_.n_ubatch)) ||
+            (groups.size() == 1 && n_tokens <= static_cast<size_t>(cfg_.n_ubatch));
+
+        // Z4.3 memory optimization: NEVER take redundant double backups.
+        // - Single-ubatch calls rely solely on eval_ubatch()'s internal rplan.backups.
+        // - Multi-chunk / non-uniform calls take pre_snaps ONCE here and pass skip_tx_backups=true.
+        std::vector<RecurrentStateSnapshot> pre_snaps;
+        if (!single_ubatch_call) {
+            pre_snaps.resize(groups.size());
+            for (size_t gi = 0; gi < groups.size(); ++gi) {
+                std::string serr;
+                if (recr_.save_seq_snapshot(groups[gi].seq_id, pre_snaps[gi], &serr) != RecurrentStatus::Ok) {
+                    return {ExecStatus::InternalError, serr};
+                }
             }
         }
         auto rollback_all_hybrid = [&]() {
@@ -625,6 +652,7 @@ ExecResult Qwen2Runner::eval_batch(
             logits_generation_++;
             n_outputs_ = 0;
             output_seq_ids_.clear();
+            if (single_ubatch_call) { return; } // already rolled back atomically by eval_ubatch
             bool ok_rb = true;
             for (size_t gi = 0; gi < groups.size(); ++gi) {
                 const int32_t s = groups[gi].seq_id;
@@ -643,17 +671,13 @@ ExecResult Qwen2Runner::eval_batch(
                     ok_rb = false;
                 }
             }
+            if (qsa_active_) { qsa_dirty_ = true; }
             if (!ok_rb) {
                 invalidated_.store(true, std::memory_order_release);
                 stats_.context_invalid = true;
             }
         };
 
-        bool uniform = (groups.size() > 1);
-        const size_t n_st0 = groups[0].toks.size();
-        for (size_t gi = 1; gi < groups.size(); ++gi) {
-            if (groups[gi].toks.size() != n_st0) { uniform = false; break; }
-        }
         if (uniform && (n_tokens <= static_cast<size_t>(cfg_.n_ubatch))) {
             std::vector<int32_t> packed_toks, packed_pos, packed_sids, rs_slots, packed_out_ids;
             packed_toks.reserve(n_tokens); packed_pos.reserve(n_tokens); packed_sids.reserve(n_tokens);
@@ -718,7 +742,7 @@ ExecResult Qwen2Runner::eval_batch(
                     }
                     const int32_t sid_arr[1] = {g.seq_id};
                     auto r = eval_ubatch(g.toks.data() + goff, g.pos.data() + goff, g.sids.data() + goff,
-                                         chunk, c_outs, 1, sid_arr);
+                                         chunk, c_outs, 1, sid_arr, /*skip_tx_backups=*/!single_ubatch_call);
                     if (!r.ok()) {
                         if (!invalidated_.load(std::memory_order_acquire)) { rollback_all_hybrid(); }
                         return r;

@@ -22,6 +22,7 @@ const char * arch_kind_name(ArchKind kind) {
         case ArchKind::Qwen3Moe:    return "qwen3_moe";
         case ArchKind::Olmoe:       return "olmoe";
         case ArchKind::Gemma4Dense: return "gemma4_dense";
+        case ArchKind::Gemma4Moe:   return "gemma4_moe";
         case ArchKind::Qwen35Dense: return "qwen35_dense";
         case ArchKind::Qwen35Moe:   return "qwen35_moe";
         case ArchKind::Qwen3Next:   return "qwen3next";
@@ -282,11 +283,7 @@ bool map_arch_profile(const ModelMetadata & meta, ModelArchDesc & d, std::string
     }
 
     if (a == "gemma4") {
-        if (is_moe) {
-            err = "gemma4 MoE (e.g. 26B-A4B) requires Z4.3 native layer-major MoE streaming (#28)";
-            return false;
-        }
-        d.kind                = ArchKind::Gemma4Dense;
+        d.kind                = is_moe ? ArchKind::Gemma4Moe : ArchKind::Gemma4Dense;
         d.rope_mode           = RopeMode::Neox;
         d.ffn_act             = FfnActivation::GeGlu;
         d.residual_style      = ResidualStyle::SandwichNorm;
@@ -294,6 +291,14 @@ bool map_arch_profile(const ModelMetadata & meta, ModelArchDesc & d, std::string
         d.v_unscaled_rms_norm = true;
         d.prescale_q          = false; // gemma4.cpp:18 uses self.scaling = 1.0
         d.final_logit_softcap = meta.final_logit_softcap;
+        if (is_moe) {
+            d.moe.enabled                = true;
+            d.moe.gating                 = MoeGatingFunc::Softmax;
+            d.moe.norm_weights           = true;
+            d.moe.weights_scale          = 1.0f;
+            d.moe.has_shared_expert      = false;
+            d.moe.has_shared_expert_gate = false;
+        }
         return true;
     }
     if (a == "qwen35") {
@@ -402,14 +407,15 @@ ArchValidationResult extract_and_validate_arch(
         return fail(map_err);
     }
 
-    if (!meta.head_count_kv_per_layer.empty()) {
+    const bool is_gemma4_any = (out_desc.kind == ArchKind::Gemma4Dense || out_desc.kind == ArchKind::Gemma4Moe);
+    if (!meta.head_count_kv_per_layer.empty() && !is_gemma4_any) {
         for (size_t i = 1; i < meta.head_count_kv_per_layer.size(); ++i) {
             if (meta.head_count_kv_per_layer[i] != meta.head_count_kv_per_layer[0]) {
-                return fail("heterogeneous per-layer head_count_kv is unsupported in Z4.1");
+                return fail("heterogeneous per-layer head_count_kv is unsupported for " + meta.architecture);
             }
         }
     }
-    if (meta.key_length_swa > 0 && meta.key_length_swa != meta.key_length && out_desc.kind != ArchKind::Gemma4Dense) {
+    if (meta.key_length_swa > 0 && meta.key_length_swa != meta.key_length && !is_gemma4_any) {
         return fail("heterogeneous SWA head_dim is unsupported for " + meta.architecture + " in Z4.1b");
     }
 
@@ -529,13 +535,13 @@ ArchValidationResult extract_and_validate_arch(
     // Match llama-hparams.h:171 default rope_freq_base_train_swa = 10000.0f for Gemma when omitted.
     const float default_swa_base =
         (out_desc.kind == ArchKind::Gemma2Dense || out_desc.kind == ArchKind::Gemma3Dense ||
-         out_desc.kind == ArchKind::Gemma4Dense)
+         is_gemma4_any)
             ? 10000.0f
             : freq_base;
     out_desc.rope_freq_base_swa = (meta.rope_freq_base_swa > 0.0f) ? meta.rope_freq_base_swa : default_swa_base;
     out_desc.rope_dim_swa = (meta.rope_dim_count_swa > 0) ? meta.rope_dim_count_swa
         : (meta.key_length_swa > 0 ? meta.key_length_swa : rope_dim);
-    const int64_t hd_k_swa_eff = (out_desc.kind == ArchKind::Gemma4Dense && meta.key_length_swa > 0)
+    const int64_t hd_k_swa_eff = (is_gemma4_any && meta.key_length_swa > 0)
         ? meta.key_length_swa
         : out_desc.head_dim_k;
     if (out_desc.rope_dim_swa <= 0 || out_desc.rope_dim_swa > hd_k_swa_eff ||
@@ -549,10 +555,10 @@ ArchValidationResult extract_and_validate_arch(
     out_desc.sliding_window     = meta.sliding_window;
 
     if (out_desc.kind == ArchKind::Gemma2Dense || out_desc.kind == ArchKind::Gemma3Dense ||
-        out_desc.kind == ArchKind::Gemma4Dense) {
+        is_gemma4_any) {
         out_desc.embd_scale = std::sqrt(static_cast<float>(out_desc.n_embd));
     }
-    out_desc.attn_scale = (out_desc.kind == ArchKind::Gemma4Dense)
+    out_desc.attn_scale = is_gemma4_any
         ? 1.0f
         : (1.0f / std::sqrt(static_cast<float>(out_desc.head_dim_k)));
 
@@ -572,7 +578,7 @@ ArchValidationResult extract_and_validate_arch(
                 out_desc.is_swa_layer[static_cast<size_t>(il)] = (il % 2 == 0) ? 1u : 0u;
             }
             out_desc.any_swa_layer = (out_desc.n_layers > 0);
-        } else if (out_desc.kind == ArchKind::Gemma3Dense || out_desc.kind == ArchKind::Gemma4Dense) {
+        } else if (out_desc.kind == ArchKind::Gemma3Dense || out_desc.kind == ArchKind::Gemma4Dense || out_desc.kind == ArchKind::Gemma4Moe) {
             for (int64_t il = 0; il < out_desc.n_layers; ++il) {
                 out_desc.is_swa_layer[static_cast<size_t>(il)] = (((il + 1) % 6) != 0) ? 1u : 0u;
             }
@@ -583,12 +589,29 @@ ArchValidationResult extract_and_validate_arch(
         }
     }
 
-    // Per-layer heterogeneous KV geometry & layer sharing (Gemma 4).
+    // Per-layer heterogeneous KV geometry & layer sharing (Gemma 4 dense & MoE).
     out_desc.head_dim_k_per_layer.assign(static_cast<size_t>(out_desc.n_layers), out_desc.head_dim_k);
     out_desc.head_dim_v_per_layer.assign(static_cast<size_t>(out_desc.n_layers), out_desc.head_dim_v);
+    out_desc.n_head_kv_per_layer.assign(static_cast<size_t>(out_desc.n_layers), out_desc.n_head_kv);
     out_desc.kv_source_layer.assign(static_cast<size_t>(out_desc.n_layers), -1);
-    out_desc.ple_dim = (out_desc.kind == ArchKind::Gemma4Dense) ? meta.embd_length_per_layer : 0;
-    if (out_desc.kind == ArchKind::Gemma4Dense) {
+    out_desc.ple_dim = is_gemma4_any ? meta.embd_length_per_layer : 0;
+    if (is_gemma4_any) {
+        if (!meta.head_count_kv_per_layer.empty()) {
+            if (static_cast<int64_t>(meta.head_count_kv_per_layer.size()) != out_desc.n_layers) {
+                return fail("gemma4 attention.head_count_kv length mismatch vs block_count");
+            }
+            for (int64_t il = 0; il < out_desc.n_layers; ++il) {
+                const int64_t hkv = meta.head_count_kv_per_layer[static_cast<size_t>(il)];
+                if (hkv <= 0 || hkv > out_desc.n_head || (out_desc.n_head % hkv) != 0) {
+                    return fail("gemma4 invalid per-layer head_count_kv=" + std::to_string(hkv) +
+                                " at layer " + std::to_string(il));
+                }
+                out_desc.n_head_kv_per_layer[static_cast<size_t>(il)] = hkv;
+                if (hkv != out_desc.n_head_kv) {
+                    out_desc.has_hetero_kv = true;
+                }
+            }
+        }
         if (meta.key_length_swa > 0 && meta.key_length_swa != meta.key_length) {
             const int64_t hd_vk_swa = meta.value_length_swa > 0 ? meta.value_length_swa : meta.key_length_swa;
             if (hd_vk_swa != meta.key_length_swa) {
@@ -674,7 +697,7 @@ ArchValidationResult extract_and_validate_arch(
         if (!r) { return r; }
     }
 
-    if (out_desc.kind == ArchKind::Gemma4Dense && model.find_tensor("rope_freqs.weight") != nullptr) {
+    if (is_gemma4_any && model.find_tensor("rope_freqs.weight") != nullptr) {
         r = check_tensor_1d(model, "rope_freqs.weight", out_desc.rope_dim / 2, true, true,
                             present, out_desc.tensor_dtype_counts);
         if (!r) { return r; }
@@ -690,9 +713,10 @@ ArchValidationResult extract_and_validate_arch(
         auto & bf = out_desc.layer_biases[static_cast<size_t>(il)];
         const int64_t hd_k = out_desc.head_dim_k_at(il);
         const int64_t hd_v = out_desc.head_dim_v_at(il);
+        const int64_t hkv_l = out_desc.head_kv_at(il);
         const int64_t q_dim_l = out_desc.n_head * hd_k;
-        const int64_t kv_k_l  = out_desc.n_head_kv * hd_k;
-        const int64_t kv_v_l  = out_desc.n_head_kv * hd_v;
+        const int64_t kv_k_l  = hkv_l * hd_k;
+        const int64_t kv_v_l  = hkv_l * hd_v;
         const bool has_kv_l   = (out_desc.kv_source_at(il) < 0);
         bf.has_kv = has_kv_l;
         const int64_t q_norm_dim = out_desc.qk_norm_full_width ? q_dim_l : hd_k;
@@ -720,7 +744,7 @@ ArchValidationResult extract_and_validate_arch(
             if (!r) { return r; }
 
             r = check_tensor_2d(model, p + "attn_v.weight", out_desc.n_embd, kv_v_l,
-                                out_desc.kind != ArchKind::Gemma4Dense, bf.has_v_weight, dtype_tmp, out_desc.tensor_dtype_counts);
+                                !is_gemma4_any, bf.has_v_weight, dtype_tmp, out_desc.tensor_dtype_counts);
             if (!r) { return r; }
             r = check_tensor_1d(model, p + "attn_v.bias", kv_v_l, false, true,
                                 bf.has_v_bias, out_desc.tensor_dtype_counts);
@@ -747,7 +771,7 @@ ArchValidationResult extract_and_validate_arch(
             }
         }
 
-        if (out_desc.kind == ArchKind::Gemma4Dense) {
+        if (is_gemma4_any) {
             if (!out_desc.is_swa_layer[static_cast<size_t>(il)] && model.find_tensor("rope_freqs.weight") != nullptr) {
                 bf.has_rope_freqs = true;
             }
@@ -802,6 +826,35 @@ ArchValidationResult extract_and_validate_arch(
                                 out_desc.moe.n_ff_exp, out_desc.n_embd, out_desc.moe.n_expert,
                                 true, present, out_desc.tensor_dtype_counts);
             if (!r) { return r; }
+            r = check_tensor_1d(model, p + "ffn_down_exps.scale", out_desc.moe.n_expert,
+                                false, true, bf.has_down_exps_scale, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+
+            if (out_desc.kind == ArchKind::Gemma4Moe) {
+                r = check_tensor_1d(model, p + "ffn_gate_inp.scale", out_desc.n_embd,
+                                    true, true, bf.has_moe_router_scale, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = check_tensor_1d(model, p + "pre_ffw_norm_2.weight", out_desc.n_embd,
+                                    true, true, present, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = check_tensor_1d(model, p + "post_ffw_norm_1.weight", out_desc.n_embd,
+                                    true, true, present, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = check_tensor_1d(model, p + "post_ffw_norm_2.weight", out_desc.n_embd,
+                                    true, true, present, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                bf.has_gemma4_moe_norms = true;
+                // Gemma 4 MoE executes a parallel shared dense FFN alongside routed experts.
+                r = check_tensor_2d(model, p + "ffn_gate.weight", out_desc.n_embd, out_desc.n_ff,
+                                    true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = check_tensor_2d(model, p + "ffn_up.weight", out_desc.n_embd, out_desc.n_ff,
+                                    true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = check_tensor_2d(model, p + "ffn_down.weight", out_desc.n_ff, out_desc.n_embd,
+                                    true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+            }
 
             if (out_desc.moe.has_shared_expert && out_desc.moe.n_ff_shexp > 0) {
                 r = check_tensor_2d(model, p + "ffn_gate_shexp.weight", out_desc.n_embd, out_desc.moe.n_ff_shexp,

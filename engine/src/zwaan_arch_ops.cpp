@@ -168,14 +168,20 @@ ggml_tensor * build_moe_ffn(
         const LayerWeights & lw,
         const MoeSpec &      moe,
         FfnActivation        act,
-        int32_t              layer_idx) {
+        int32_t              layer_idx,
+        ggml_tensor *        logits_in,
+        ggml_tensor *        override_gate_exps,
+        ggml_tensor *        override_up_exps,
+        ggml_tensor *        override_down_exps,
+        ggml_tensor *        override_gu_exps,
+        ggml_tensor *        override_down_s) {
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
     const int64_t n_exp    = moe.n_expert;
     const int64_t n_used   = moe.n_expert_used;
 
-    // 1. Router logits [n_expert, n_tokens]
-    ggml_tensor * logits = ggml_mul_mat(ctx, lw.ffn_gate_inp, cur);
+    // 1. Router logits [n_expert, n_tokens] (or caller-provided logits, e.g. Gemma 4 MoE)
+    ggml_tensor * logits = logits_in ? logits_in : ggml_mul_mat(ctx, lw.ffn_gate_inp, cur);
     set_indexed_name(logits, "ffn_moe_logits", layer_idx);
     if (lw.ffn_gate_inp_b) {
         logits = ggml_add(ctx, logits, lw.ffn_gate_inp_b);
@@ -213,25 +219,34 @@ ggml_tensor * build_moe_ffn(
         weights = ggml_scale(ctx, weights, moe.weights_scale);
     }
     set_indexed_name(weights, "ffn_moe_weights", layer_idx);
+    ggml_build_forward_expand(gf, selected_experts);
     ggml_build_forward_expand(gf, weights);
     ggml_build_forward_expand(gf, cur);
 
-    // 3. Routed expert projections via ggml_mul_mat_id
+    // 3. Routed expert projections via ggml_mul_mat_id / ggml_mul_mat_id_ext
+    ggml_tensor * w_gu   = override_gu_exps   ? override_gu_exps   : lw.ffn_gate_up_exps;
+    ggml_tensor * w_gate = override_gate_exps ? override_gate_exps : lw.ffn_gate_exps;
+    ggml_tensor * w_up   = override_up_exps   ? override_up_exps   : lw.ffn_up_exps;
+    ggml_tensor * w_down = override_down_exps ? override_down_exps : lw.ffn_down_exps;
+    ggml_tensor * w_ds   = override_down_s    ? override_down_s    : lw.ffn_down_exps_s;
+
     ggml_tensor * cur_3d = ggml_reshape_3d(ctx, cur, n_embd, 1, n_tokens);
     ggml_tensor * gate = nullptr;
     ggml_tensor * up   = nullptr;
-    if (lw.ffn_gate_up_exps) {
-        ggml_tensor * gu = ggml_mul_mat_id(ctx, lw.ffn_gate_up_exps, cur_3d, selected_experts);
+    if (w_gu) {
+        ggml_tensor * gu = ggml_mul_mat_id(ctx, w_gu, cur_3d, selected_experts);
         const int64_t n_ff_exp = gu->ne[0] / 2;
         gate = ggml_view_3d(ctx, gu, n_ff_exp, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], 0);
         up   = ggml_view_3d(ctx, gu, n_ff_exp, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2],
                             static_cast<size_t>(n_ff_exp) * gu->nb[0]);
     } else {
-        gate = ggml_mul_mat_id(ctx, lw.ffn_gate_exps, cur_3d, selected_experts);
-        up   = ggml_mul_mat_id(ctx, lw.ffn_up_exps,   cur_3d, selected_experts);
+        gate = ggml_mul_mat_id(ctx, w_gate, cur_3d, selected_experts);
+        up   = ggml_mul_mat_id(ctx, w_up,   cur_3d, selected_experts);
     }
     ggml_tensor * h = build_gated_activation(ctx, gate, up, act);
-    ggml_tensor * experts = ggml_mul_mat_id(ctx, lw.ffn_down_exps, h, selected_experts); // [n_embd, n_used, n_tokens]
+    ggml_tensor * experts = w_ds
+        ? ggml_mul_mat_id_ext(ctx, w_down, h, selected_experts, w_ds, nullptr)
+        : ggml_mul_mat_id(ctx, w_down, h, selected_experts); // [n_embd, n_used, n_tokens]
     set_indexed_name(experts, "ffn_moe_down", layer_idx);
 
     // 4. Weighted sum over selected experts -> [n_embd, n_tokens]

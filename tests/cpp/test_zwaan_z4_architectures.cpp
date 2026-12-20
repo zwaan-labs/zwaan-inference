@@ -379,7 +379,8 @@ void test_negative_controls() {
 
     TinySpec s;
     s.arch = "gemma4"; s.is_moe = true; s.n_expert = 8; s.n_expert_used = 2; s.n_ff_exp = 64;
-    expect_reject(s, "gemma4_moe", "Z4.3");
+    // Z4.3 supports gemma4_moe; a stub fixture without Gemma 4 Q/K norms fails strict tensor validation.
+    expect_reject(s, "gemma4_moe_missing_tensors", "attn_q_norm");
     s.is_moe = false; s.n_expert = 0; s.n_expert_used = 0; s.n_ff_exp = 0;
     s.arch = "qwen4exp";
     expect_reject(s, "qwen4exp_dense_rejected", "expert_count");

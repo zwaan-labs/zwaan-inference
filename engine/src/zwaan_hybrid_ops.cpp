@@ -201,7 +201,8 @@ ggml_tensor * build_qwen_gated_attention(
         ggml_tensor *         v_rot,
         bool                  use_flash_attn,
         int32_t               n_tokens,
-        int32_t               layer_idx) {
+        int32_t               layer_idx,
+        ggml_tensor *         qsa_sel_mask) {
     const int64_t hd = arch.head_dim_k;
     const float kq_scale = (arch.attn_scale > 0.0f) ? arch.attn_scale : (1.0f / std::sqrt(static_cast<float>(hd)));
 
@@ -255,9 +256,10 @@ ggml_tensor * build_qwen_gated_attention(
     ggml_tensor * k_perm = ggml_permute(ctx, k_read, 0, 2, 1, 3);
     ggml_tensor * v_perm = ggml_permute(ctx, v_read, 0, 2, 1, 3);
 
+    ggml_tensor * eff_mask = qsa_sel_mask ? qsa_sel_mask : inp_mask;
     ggml_tensor * attn = nullptr;
     if (use_flash_attn) {
-        attn = ggml_flash_attn_ext(ctx, q_perm, k_perm, v_perm, inp_mask, kq_scale, 0.0f, 0.0f);
+        attn = ggml_flash_attn_ext(ctx, q_perm, k_perm, v_perm, eff_mask, kq_scale, 0.0f, 0.0f);
         ggml_flash_attn_ext_set_n_kv_max(attn, 0);
         ggml_prec_set_acc(attn, GGML_PREC_F32);
         ops::set_indexed_name(attn, "__fattn__", layer_idx);
@@ -266,7 +268,7 @@ ggml_tensor * build_qwen_gated_attention(
     } else {
         ggml_tensor * kq = ggml_mul_mat(ctx, k_perm, q_perm);
         ggml_prec_set_acc(kq, GGML_PREC_F32);
-        kq = ggml_soft_max_ext(ctx, kq, inp_mask, kq_scale, 0.0f);
+        kq = ggml_soft_max_ext(ctx, kq, eff_mask, kq_scale, 0.0f);
         ggml_tensor * kqv = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, v_perm)), kq);
         attn = ggml_cont_2d(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3), hd * arch.n_head, n_tokens);
     }

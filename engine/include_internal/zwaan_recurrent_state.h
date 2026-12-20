@@ -182,7 +182,8 @@ public:
         const int32_t *      seq_ids,
         const int32_t *      positions,
         size_t               n_tokens,
-        RecurrentBatchPlan & plan);
+        RecurrentBatchPlan & plan,
+        bool                 skip_tx_backups = false);
     void            commit_batch_write(RecurrentBatchPlan & plan);
     RecurrentStatus abort_batch_write(RecurrentBatchPlan & plan, std::string * err_out = nullptr);
 

@@ -80,6 +80,9 @@ bool validate_kv_config(const KvCacheConfig & cfg, std::string * err_out) {
     if (blck_v <= 0 || (cfg.head_dim_v % blck_v) != 0) {
         return fail("KV head_dim_v not divisible by V dtype block size");
     }
+    if (!cfg.n_head_kv_per_layer.empty() && static_cast<int64_t>(cfg.n_head_kv_per_layer.size()) != cfg.n_layers) {
+        return fail("n_head_kv_per_layer size mismatch vs n_layers");
+    }
     if (!cfg.head_dim_k_per_layer.empty() && static_cast<int64_t>(cfg.head_dim_k_per_layer.size()) != cfg.n_layers) {
         return fail("head_dim_k_per_layer size mismatch vs n_layers");
     }
@@ -277,8 +280,9 @@ bool NativeKvCache::allocate(
         if (kv_source_at(static_cast<int32_t>(il)) != -1) {
             continue; // shared KV layer aliases earlier layer; -2 = recurrent layer (no KV)
         }
-        const int64_t n_embd_k_l = cfg.n_head_kv * head_dim_k_at(static_cast<int32_t>(il));
-        const int64_t n_embd_v_l = cfg.n_head_kv * head_dim_v_at(static_cast<int32_t>(il));
+        const int64_t hkv_l      = n_head_kv_at(static_cast<int32_t>(il));
+        const int64_t n_embd_k_l = hkv_l * head_dim_k_at(static_cast<int32_t>(il));
+        const int64_t n_embd_v_l = hkv_l * head_dim_v_at(static_cast<int32_t>(il));
         ggml_tensor * tk = ggml_new_tensor_2d(ggml_ctx_, cfg.type_k, n_embd_k_l, kv_size_pad_);
         ggml_tensor * tv = ggml_new_tensor_2d(ggml_ctx_, cfg.type_v, n_embd_v_l, kv_size_pad_);
         if (!tk || !tv) {
@@ -767,11 +771,12 @@ ggml_tensor * NativeKvCache::build_v_write_view(
 ggml_tensor * NativeKvCache::build_k_read_view(ggml_context * ctx, int32_t il, int32_t n_kv) const {
     const int32_t eff = (kv_source_at(il) >= 0) ? kv_source_at(il) : il;
     ggml_tensor * k = k_layers_[static_cast<size_t>(eff)];
+    const int64_t hkv = n_head_kv_at(eff);
     const int64_t hd_k = head_dim_k_at(eff);
-    const int64_t n_embd_k = cfg_.n_head_kv * hd_k;
+    const int64_t n_embd_k = hkv * hd_k;
     return ggml_view_4d(
         ctx, k,
-        hd_k, cfg_.n_head_kv, n_kv, 1,
+        hd_k, hkv, n_kv, 1,
         ggml_row_size(cfg_.type_k, hd_k),
         ggml_row_size(cfg_.type_k, n_embd_k),
         ggml_row_size(cfg_.type_k, n_embd_k * kv_size_pad_),
@@ -781,11 +786,12 @@ ggml_tensor * NativeKvCache::build_k_read_view(ggml_context * ctx, int32_t il, i
 ggml_tensor * NativeKvCache::build_v_read_view(ggml_context * ctx, int32_t il, int32_t n_kv) const {
     const int32_t eff = (kv_source_at(il) >= 0) ? kv_source_at(il) : il;
     ggml_tensor * v = v_layers_[static_cast<size_t>(eff)];
+    const int64_t hkv = n_head_kv_at(eff);
     const int64_t hd_v = head_dim_v_at(eff);
-    const int64_t n_embd_v = cfg_.n_head_kv * hd_v;
+    const int64_t n_embd_v = hkv * hd_v;
     return ggml_view_4d(
         ctx, v,
-        hd_v, cfg_.n_head_kv, n_kv, 1,
+        hd_v, hkv, n_kv, 1,
         ggml_row_size(cfg_.type_v, hd_v),
         ggml_row_size(cfg_.type_v, n_embd_v),
         ggml_row_size(cfg_.type_v, n_embd_v * kv_size_pad_),

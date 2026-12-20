@@ -31,6 +31,57 @@ inline uint16_t f32_to_f16_mask(float v) {
 
 } // namespace
 
+void Qwen2Runner::collect_qsa_seq_cells(
+        const std::vector<int32_t> & plan_seq_ids,
+        const std::vector<int32_t> & plan_positions,
+        const std::vector<int64_t> & plan_kv_idxs,
+        int32_t                      n_tokens,
+        std::vector<std::vector<std::pair<int32_t, int32_t>>> & out_cells) const {
+    const int32_t n_seq_cap = std::max<int32_t>(1, cfg_.n_seq_max);
+    out_cells.assign(static_cast<size_t>(n_seq_cap), {});
+    if (cfg_.paged_kv) {
+        const uint32_t bs = pkv_.block_size();
+        for (int32_t s = 0; s < n_seq_cap; ++s) {
+            if (!pkv_.is_seq_active(s)) { continue; }
+            std::vector<uint32_t> slots;
+            pkv_.seq_block_slots(s, slots);
+            const int32_t used = pkv_.seq_n_used(s);
+            auto & dst = out_cells[static_cast<size_t>(s)];
+            dst.reserve(static_cast<size_t>(std::max<int32_t>(0, used)) + static_cast<size_t>(n_tokens));
+            for (int32_t p = 0; p < used; ++p) {
+                const size_t lb = static_cast<size_t>(p) / bs;
+                if (lb >= slots.size() || slots[lb] == std::numeric_limits<uint32_t>::max()) { continue; }
+                dst.emplace_back(p, static_cast<int32_t>(slots[lb] * bs + (static_cast<uint32_t>(p) % bs)));
+            }
+        }
+    } else {
+        const int32_t cap = kv_.kv_size_padded();
+        for (int32_t c = 0; c < cap; ++c) {
+            const int32_t s = kv_.cell_seq_id(c);
+            const int32_t p = kv_.cell_pos(c);
+            if (s >= 0 && s < n_seq_cap && p >= 0) {
+                out_cells[static_cast<size_t>(s)].emplace_back(p, c);
+            }
+        }
+    }
+    // Merge newly planned batch cells (overwrite pos if already present).
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        const int32_t s = plan_seq_ids[static_cast<size_t>(i)];
+        const int32_t p = plan_positions[static_cast<size_t>(i)];
+        const int32_t c = static_cast<int32_t>(plan_kv_idxs[static_cast<size_t>(i)]);
+        if (s < 0 || s >= n_seq_cap || p < 0 || c < 0) { continue; }
+        auto & dst = out_cells[static_cast<size_t>(s)];
+        bool replaced = false;
+        for (auto & kv : dst) {
+            if (kv.first == p) { kv.second = c; replaced = true; break; }
+        }
+        if (!replaced) { dst.emplace_back(p, c); }
+    }
+    for (auto & dst : out_cells) {
+        std::sort(dst.begin(), dst.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+    }
+}
+
 ExecResult Qwen2Runner::eval_ubatch(
         const int32_t *              tokens,
         const int32_t *              positions,
@@ -38,7 +89,8 @@ ExecResult Qwen2Runner::eval_ubatch(
         int32_t                      n_tokens,
         const std::vector<int32_t> & out_ids,
         int32_t                      n_seqs,
-        const int32_t *              rs_slots) {
+        const int32_t *              rs_slots,
+        bool                         skip_tx_backups) {
     if (invalidated_.load(std::memory_order_acquire)) {
         return {ExecStatus::ContextInvalid, "context is invalidated; destroy and recreate"};
     }
@@ -88,7 +140,7 @@ ExecResult Qwen2Runner::eval_ubatch(
 
     if (is_hybrid_) {
         const RecurrentStatus rst = recr_.prepare_batch_write(
-            tokens, eff_seq_ids, positions, static_cast<size_t>(n_tokens), rplan);
+            tokens, eff_seq_ids, positions, static_cast<size_t>(n_tokens), rplan, skip_tx_backups);
         if (rst != RecurrentStatus::Ok) {
             if (cfg_.paged_kv) { pkv_.abort_batch_write(pplan); }
             else               { kv_.abort_batch_write(plan); }
@@ -152,9 +204,53 @@ ExecResult Qwen2Runner::eval_ubatch(
         last_eval_cb_ = need_eval_cb;
     }
 
+    qsa::QsaKpoolPlan qsa_plan{};
+    const qsa::QsaKpoolPlan * qsa_plan_ptr = nullptr;
+    if (qsa_active_) {
+        std::vector<std::vector<std::pair<int32_t, int32_t>>> seq_cells;
+        collect_qsa_seq_cells(plan_seq_ids, plan_positions, plan_kv_idxs, n_tokens, seq_cells);
+        const bool ok_kp = qsa::build_kpool_plan(
+            static_cast<uint32_t>(arch.indexer.kpool),
+            static_cast<uint32_t>(arch.indexer.top_k),
+            n_kv,
+            kv_tier_row_capacity(),
+            plan_seq_ids.data(),
+            plan_positions.data(),
+            plan_kv_idxs.data(),
+            n_tokens,
+            seq_cells,
+            use_flash_attn_ && qsa_use_li_op_,
+            qsa_dirty_,
+            qsa_plan);
+        if (!ok_kp) {
+            abort_active_plan();
+            return {ExecStatus::InternalError, "failed to construct QSA k-pool plan"};
+        }
+        qsa_plan_ptr = &qsa_plan;
+    }
+
+    // Route MoE layer-major GPU streaming path when enabled and not observing internal monolithic nodes.
+    if (moe_streamer_ && moe_streamer_->enabled() && !need_eval_cb &&
+        (cfg_.moe_policy == MoEPlacementPolicy::GpuStreamLayerMajor ||
+         (cfg_.moe_policy == MoEPlacementPolicy::Mixed && n_tokens > 1))) {
+        auto lm_res = eval_ubatch_layer_major(
+            tokens, positions, eff_seq_ids, n_tokens, out_ids, eff_n_seqs, rs_slots, qsa_plan_ptr);
+        if (!lm_res.ok()) {
+            if (!invalidated_.load(std::memory_order_acquire)) { abort_active_plan(); }
+            return lm_res;
+        }
+        if (cfg_.paged_kv) { pkv_.commit_batch_write(pplan); pkv_.release_exec_pins(pplan); }
+        else               { kv_.commit_batch_write(plan); }
+        if (is_hybrid_) { recr_.commit_batch_write(rplan); }
+        if (qsa_active_) { qsa_dirty_ = false; }
+        plan_settled = true;
+        logits_generation_++;
+        return {ExecStatus::Ok, {}};
+    }
+
     const bool use_host_embd  = can_use_host_embd(need_eval_cb);
     const bool use_gpu_argmax = gpu_argmax_cap_ && (out_ids.size() == 1) && !need_eval_cb;
-    const bool can_cache_decode = (n_tokens == 1 && out_ids.size() == 1 && !need_eval_cb);
+    const bool can_cache_decode = (n_tokens == 1 && out_ids.size() == 1 && !need_eval_cb && !qsa_active_);
     const bool reusing_cached = can_cache_decode && cached_decode_.valid &&
                                 cached_decode_.n_tokens == 1 &&
                                 cached_decode_.n_seqs == eff_n_seqs &&
@@ -178,7 +274,7 @@ ExecResult Qwen2Runner::eval_ubatch(
         invalidate_cached_graph();
         const auto t_build0 = std::chrono::steady_clock::now();
         GraphHandles & target = can_cache_decode ? cached_decode_ : local_gh;
-        if (!build_graph(n_tokens, n_kv, out_ids, use_host_embd, use_gpu_argmax, target, eff_n_seqs)) {
+        if (!build_graph(n_tokens, n_kv, out_ids, use_host_embd, use_gpu_argmax, target, eff_n_seqs, qsa_plan_ptr)) {
             abort_active_plan();
             return {ExecStatus::InternalError, "failed to build Qwen2 compute graph"};
         }
@@ -420,6 +516,26 @@ ExecResult Qwen2Runner::eval_ubatch(
     upload_mask(gh.inp_mask,     pinned_mask_,     0,                   true);
     upload_mask(gh.inp_mask_swa, pinned_mask_swa_, arch.sliding_window, false);
 
+    if (qsa_active_ && qsa_plan_ptr && gh.qsa.pool_cells) {
+        auto copy_qsa = [&](ggml_tensor * dst, PinnedHostBuf & buf, const void * src, size_t nb) {
+            if (!dst || !dst->buffer || nb == 0) { return; }
+            buf.ensure_bytes(nb);
+            std::memcpy(buf.data(), src, nb);
+            set_input_pinned(dst, buf.data(), 0, nb);
+        };
+        copy_qsa(gh.qsa.pool_cells,    pinned_qsa_pool_cells_, qsa_plan.pool_cells.data(),    qsa_plan.pool_cells.size() * sizeof(int32_t));
+        copy_qsa(gh.qsa.pool_idxs,     pinned_qsa_pool_idxs_,  qsa_plan.pool_idxs.data(),     qsa_plan.pool_idxs.size() * sizeof(int32_t));
+        if (gh.qsa.pool_mask->type == GGML_TYPE_F16) {
+            copy_qsa(gh.qsa.pool_mask, pinned_qsa_pool_mask_,  qsa_plan.pool_mask_f16.data(), qsa_plan.pool_mask_f16.size() * sizeof(uint16_t));
+        } else {
+            copy_qsa(gh.qsa.pool_mask, pinned_qsa_pool_mask_,  qsa_plan.pool_mask_f32.data(), qsa_plan.pool_mask_f32.size() * sizeof(float));
+        }
+        copy_qsa(gh.qsa.tail_idxs,     pinned_qsa_tail_idxs_,  qsa_plan.tail_idxs.data(),     qsa_plan.tail_idxs.size() * sizeof(int32_t));
+        copy_qsa(gh.qsa.new_pool_idxs, pinned_qsa_new_idxs_,   qsa_plan.new_pool_idxs.data(), qsa_plan.new_pool_idxs.size() * sizeof(int32_t));
+        copy_qsa(gh.qsa.new_pool_rep,  pinned_qsa_new_rep_,    qsa_plan.new_pool_rep.data(),  qsa_plan.new_pool_rep.size() * sizeof(int64_t));
+        copy_qsa(gh.qsa.new_pool_pos,  pinned_qsa_new_pos_,    qsa_plan.new_pool_pos.data(),  qsa_plan.new_pool_pos.size() * sizeof(int32_t));
+    }
+
     // 4. Launch compute graph + queue async pinned output D2H BEFORE single synchronize!
     // On GPU greedy path (gh.gpu_argmax), transfer ONLY 8 bytes (argmax int32 + finite-guard float)
     // and keep gh.logits resident on GPU for lazy on-demand full logits_data() reads!
@@ -531,6 +647,9 @@ ExecResult Qwen2Runner::eval_ubatch(
     }
     if (is_hybrid_) {
         recr_.commit_batch_write(rplan);
+    }
+    if (qsa_active_) {
+        qsa_dirty_ = false;
     }
     plan_settled = true;
     logits_generation_++;

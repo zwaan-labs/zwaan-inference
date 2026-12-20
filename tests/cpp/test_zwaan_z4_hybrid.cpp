@@ -576,19 +576,33 @@ void test_fail_closed_unsupported() {
         std::filesystem::remove(fp);
     }
 
-    // Fail-closed qwen4exp n_ctx > indexer.top_k
+    // Z4.3 implements QSA: n_ctx > indexer.top_k now succeeds with qsa_active()==true.
     {
         HybridFixtureSpec hs; hs.arch = "qwen4exp"; hs.is_moe = true; hs.enable_hc = true; hs.enable_qsa = true;
         hs.idx_top_k = 16; hs.idx_kpool = 4; hs.n_ctx = 64;
-        const std::string fp = tmp_dir().file("neg_qsa_ctx.gguf");
+        const std::string fp = tmp_dir().file("pos_qsa_ctx.gguf");
         write_hybrid_gguf(hs, fp);
         std::unique_ptr<NativeWeightModel> wm;
         WeightMaterializeOptions wo{};
-        check(NativeWeightModel::load(fp, wo, wm).ok, "load neg_qsa_ctx");
+        check(NativeWeightModel::load(fp, wo, wm).ok, "load pos_qsa_ctx");
         Qwen2ContextConfig cc{}; cc.n_ctx = 64; cc.n_ubatch = 32; cc.kv_offload = false;
         std::unique_ptr<Qwen2Runner> r;
-        check(Qwen2Runner::create(*wm, cc, r).status == ExecStatus::Unsupported,
-              "fail-closed reject qwen4exp n_ctx > indexer.top_k");
+        const ExecResult cr = Qwen2Runner::create(*wm, cc, r);
+        check(cr.status == ExecStatus::Ok && r && r->qsa_active(),
+              "qwen4exp n_ctx > indexer.top_k enables QSA");
+        std::filesystem::remove(fp);
+    }
+    // Fail-closed qwen4exp invalid kpool (3 does not divide top_k=16)
+    {
+        HybridFixtureSpec hs; hs.arch = "qwen4exp"; hs.is_moe = true; hs.enable_hc = true; hs.enable_qsa = true;
+        hs.idx_top_k = 16; hs.idx_kpool = 3; hs.n_ctx = 64;
+        const std::string fp = tmp_dir().file("neg_qsa_kpool.gguf");
+        write_hybrid_gguf(hs, fp);
+        std::unique_ptr<NativeGgufModel> m;
+        if (NativeGgufModel::open(fp, LoaderOptions{}, m).ok()) {
+            ModelArchDesc d;
+            check(!extract_and_validate_arch(*m, d).ok, "fail-closed reject qwen4exp kpool==3");
+        }
         std::filesystem::remove(fp);
     }
 }

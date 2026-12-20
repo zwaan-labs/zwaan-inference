@@ -574,7 +574,8 @@ RecurrentStatus RecurrentStateStore::prepare_batch_write(
         const int32_t *      seq_ids,
         const int32_t *      positions,
         size_t               n_tokens,
-        RecurrentBatchPlan & plan) {
+        RecurrentBatchPlan & plan,
+        bool                 skip_tx_backups) {
     std::lock_guard<std::mutex> lk(mu_);
     plan = RecurrentBatchPlan{};
     if (!allocated_) {
@@ -615,7 +616,7 @@ RecurrentStatus RecurrentStateStore::prepare_batch_write(
         plan.appended_tokens[seq_idx[s]].push_back(tokens[i]);
     }
 
-    if (cfg_.enable_tx_backups) {
+    if (cfg_.enable_tx_backups && !skip_tx_backups) {
         plan.backups.reserve(plan.touched_seqs.size());
         for (int32_t s : plan.touched_seqs) {
             RecurrentBatchBackup bk;

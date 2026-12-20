@@ -12,7 +12,9 @@
 
 #include "zwaan_buffer_pool.h"
 #include "zwaan_kv_cache.h"
+#include "zwaan_moe_streamer.h"
 #include "zwaan_paged_kv.h"
+#include "zwaan_qsa_ops.h"
 #include "zwaan_recurrent_state.h"
 #include "zwaan_sampling.h"
 #include "zwaan_state_compat.h"
@@ -114,6 +116,14 @@ struct Qwen2ContextConfig {
     bool              enable_recurrent_tx_backups    = true;
     uint64_t          recurrent_max_checkpoint_bytes = 256ULL << 20;
     uint32_t          recurrent_max_checkpoints      = 16;
+    // Z4.3 native layer-major MoE streaming options.
+    MoEPlacementPolicy moe_policy                    = MoEPlacementPolicy::Default;
+    uint64_t          moe_vram_stage_budget_bytes    = 0;
+    uint64_t          moe_host_pin_budget_bytes      = 0;
+    uint32_t          moe_ring_slots                 = 2;
+    bool              moe_async_prefetch             = true;
+    bool              moe_enforce_swap_guard         = true;
+    uint64_t          vram_reserve_bytes             = 256ULL << 20;
 };
 
 enum class ExecStatus : int32_t {
@@ -312,6 +322,10 @@ public:
 
     bool                       uses_paged_kv() const { return cfg_.paged_kv; }
     bool                       has_recurrent_state() const { return is_hybrid_; }
+    bool                       qsa_active() const { return qsa_active_; }
+    NativeMoEStreamer *        moe_streamer() { return moe_streamer_.get(); }
+    const NativeMoEStreamer *  moe_streamer() const { return moe_streamer_.get(); }
+    NativeMemoryEstimate       memory_estimate() const;
     const NativeKvCache &      kv_cache() const { return kv_; }
     const PagedKvCache &       paged_kv_cache() const { return pkv_; }
     PagedKvCache &             paged_kv_cache() { return pkv_; }
@@ -336,6 +350,7 @@ private:
         ggml_tensor *  inp_rs_read   = nullptr; // [n_seqs] I32 for recurrent get_rows
         ggml_tensor *  inp_rs_write  = nullptr; // [n_seqs] I64 for recurrent set_rows
         ggml_tensor *  inp_ple_rows  = nullptr; // [ple_n_heads * n_tokens] I32
+        qsa::QsaGraphInputs qsa{};
         ggml_tensor *  logits        = nullptr;
         ggml_tensor *  argmax        = nullptr; // GPU greedy argmax [1] I32
         ggml_tensor *  logits_sum    = nullptr; // GPU finite guard [1] F32 (catches NaN/Inf)
@@ -362,7 +377,8 @@ private:
         bool                         use_host_embd,
         bool                         use_gpu_argmax,
         GraphHandles &               out_h,
-        int32_t                      n_seqs = 1);
+        int32_t                      n_seqs = 1,
+        const qsa::QsaKpoolPlan *    qsa_plan = nullptr);
     void pin_graph_inputs_to_gpu(const GraphHandles & gh);
     ExecResult eval_ubatch(
         const int32_t *              tokens,
@@ -371,7 +387,23 @@ private:
         int32_t                      n_tokens,
         const std::vector<int32_t> & out_ids,
         int32_t                      n_seqs = 1,
-        const int32_t *              rs_slots = nullptr);
+        const int32_t *              rs_slots = nullptr,
+        bool                         skip_tx_backups = false);
+    ExecResult eval_ubatch_layer_major(
+        const int32_t *              tokens,
+        const int32_t *              positions,
+        const int32_t *              seq_ids,
+        int32_t                      n_tokens,
+        const std::vector<int32_t> & out_ids,
+        int32_t                      n_seqs,
+        const int32_t *              rs_slots,
+        const qsa::QsaKpoolPlan *    qsa_plan);
+    void collect_qsa_seq_cells(
+        const std::vector<int32_t> & plan_seq_ids,
+        const std::vector<int32_t> & plan_positions,
+        const std::vector<int64_t> & plan_kv_idxs,
+        int32_t                      n_tokens,
+        std::vector<std::vector<std::pair<int32_t, int32_t>>> & out_cells) const;
     void set_cpu_threads(int32_t n_threads);
     bool check_aborted() const;
     KvTier active_exec_tier() const { return cfg_.paged_kv ? pkv_.default_exec_tier() : (kv_.on_gpu() ? KvTier::Gpu : KvTier::Host); }
@@ -412,6 +444,11 @@ private:
     StateCompatDescriptor     compat_desc_{};
     bool                      is_hybrid_       = false;
     bool                      has_global_attn_ = true;
+    bool                      qsa_active_      = false;
+    bool                      qsa_use_li_op_   = false;
+    bool                      qsa_use_topk_mask_op_ = false;
+    bool                      qsa_dirty_       = false;
+    std::unique_ptr<NativeMoEStreamer> moe_streamer_;
     mutable std::vector<SequenceSamplerState> samplers_;
     std::vector<int32_t>      output_seq_ids_;
     std::vector<std::vector<uint32_t>> pkv_slot_cache_;
@@ -432,6 +469,13 @@ private:
     PinnedHostBuf             pinned_rs_read_;
     PinnedHostBuf             pinned_rs_write_;
     PinnedHostBuf             pinned_ple_rows_;
+    PinnedHostBuf             pinned_qsa_pool_cells_;
+    PinnedHostBuf             pinned_qsa_pool_idxs_;
+    PinnedHostBuf             pinned_qsa_pool_mask_;
+    PinnedHostBuf             pinned_qsa_tail_idxs_;
+    PinnedHostBuf             pinned_qsa_new_idxs_;
+    PinnedHostBuf             pinned_qsa_new_rep_;
+    PinnedHostBuf             pinned_qsa_new_pos_;
     PinnedHostBuf             pinned_scalars_; // [0..3]=int32 argmax, [4..7]=float logits_sum
     int32_t                   cached_mask_pos_ = -2;
     int32_t                   cached_mask_nkv_ = 0;

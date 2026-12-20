@@ -251,7 +251,7 @@ Official `ggml-org/Qwen3.5-0.8B-Q4_0.gguf` (`537 MB`, 24L: 18 DeltaNet + 6 Gated
 - `test_zwaan_z2_integration` (CPU+SM86): **`1043 passed, 0 failed`** (`0.000e+00` all 10 cells).
 - `test_zwaan_z4_hybrid` (CPU): **`314 PASS, 0 FAIL`** (`0.000e+00` all 5 variants + prefix sweep).
 - Pre-final 2-line `host_pin_used_bytes_` suites (unchanged codepaths): `test_zwaan_c99_abi` PASS, `test_zwaan_z4_architectures` CPU `143/143` + SM86 `264/264`, `test_zwaan_z4_hetero_kv --gpu` `50/50` (`gemma-4-E4B`), `test_zwaan_native_z1` `332/332`, Rust `daemon_integration` `3/3` (outside sandbox), Python `44/44`.
-- **SM75 post-Z4.3b status:** `PENDING` (updating matrix after T4 run on committed SHA).
+- **SM75 Tesla T4 (`z43b-t4`, exact commit `3702051`, `Tesla T4, 7.5, 15360 MiB, driver 580.82.07`):** reused `#57` `0.1.0a5` GGML/CUDA substrate (`14.0 s`, zero `libzwaan_*`/`libllama`, zero CUDA recompile), built candidate engine in `66.42 s`, `validation_s=232.37 s`, `total_s=312.88 s`, `exports=47`, `zero_libllama=True`. Gates (**native parity only — no `libllama` oracle on T4**): `test_zwaan_c99_abi` **PASS**, `test_zwaan_z4_architectures` **`264/264`**, `test_zwaan_z4_hybrid` **`314/314`** (`prefix_sweep worst_max_abs=0.000e+00`, matched `0.000e+00`), `test_zwaan_z4_hetero_kv --gpu` **`24/24`** (`qwen35-8L` GPU `F32/F16=0.000e+00`, `prefill_128=5.52 ms` `23,174 tok/s`, `decode=493.3 tok/s`, `mig_D2H=3342.2 us`, `mig_H2D=3561.3 us`), `test_zwaan_z43_moe_qsa --only-qsa` **`113/113`** (`2K..32K` CPU+SM75 + prefix/COW/migrate/seal). Terminated cleanly (`No active sessions found`, `Active assignments: 0`, **`0.11 CU`** spent: `3822.90 -> 3822.79`).
 
 ## 5. GitHub Roadmap Mapping (Reusable Architectural Dependencies)
 

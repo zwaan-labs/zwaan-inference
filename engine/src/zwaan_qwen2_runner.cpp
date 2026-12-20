@@ -801,7 +801,7 @@ NativeMemoryEstimate Qwen2Runner::memory_estimate() const {
         *model_, cfg_.n_ctx, cfg_.n_seq_max, cfg_.kv_type_k, cfg_.kv_type_v,
         cfg_.moe_vram_stage_budget_bytes, cfg_.moe_host_pin_budget_bytes,
         cfg_.recurrent_max_checkpoint_bytes, cfg_.enable_recurrent_tx_backups,
-        cfg_.vram_reserve_bytes);
+        cfg_.vram_reserve_bytes, kv_tier_row_capacity());
     est.compute_workspace_gpu = stats_.compute_workspace_gpu;
     est.compute_workspace_cpu = stats_.compute_workspace_cpu;
     est.kv_cache_bytes = stats_.kv_cache_bytes > 0 ? stats_.kv_cache_bytes : est.kv_cache_bytes;

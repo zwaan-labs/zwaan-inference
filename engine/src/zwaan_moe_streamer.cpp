@@ -70,7 +70,8 @@ NativeMemoryEstimate estimate_native_memory(
         uint64_t                  host_pin_budget_bytes,
         uint64_t                  checkpoint_budget_bytes,
         bool                      enable_tx_backups,
-        uint64_t                  safety_reserve_bytes) {
+        uint64_t                  safety_reserve_bytes,
+        int32_t                   qsa_row_capacity) {
     NativeMemoryEstimate est{};
     const auto & arch = model.arch();
 
@@ -79,11 +80,11 @@ NativeMemoryEstimate estimate_native_memory(
         if (!t) { return; }
         const uint64_t nb = ggml_nbytes(t);
         if (is_ple_table) {
-            est.ple_table_mmap_bytes += nb;
+            est.ple_table_mmap_bytes = sat_add_u64(est.ple_table_mmap_bytes, nb);
         } else if (t->buffer && !ggml_backend_buffer_is_host(t->buffer)) {
-            est.non_expert_gpu_bytes += nb;
+            est.non_expert_gpu_bytes = sat_add_u64(est.non_expert_gpu_bytes, nb);
         } else {
-            est.non_expert_cpu_bytes += nb;
+            est.non_expert_cpu_bytes = sat_add_u64(est.non_expert_cpu_bytes, nb);
         }
     };
     add_global(model.tok_embd(), false);
@@ -106,11 +107,11 @@ NativeMemoryEstimate estimate_native_memory(
             const uint64_t nb = ggml_nbytes(t);
             const bool on_gpu = t->buffer && !ggml_backend_buffer_is_host(t->buffer);
             if (is_expert) {
-                if (on_gpu) { est.resident_experts_gpu += nb; }
-                else        { est.routed_experts_cpu_mmap += nb; }
+                if (on_gpu) { est.resident_experts_gpu = sat_add_u64(est.resident_experts_gpu, nb); }
+                else        { est.routed_experts_cpu_mmap = sat_add_u64(est.routed_experts_cpu_mmap, nb); }
             } else {
-                if (on_gpu) { est.non_expert_gpu_bytes += nb; }
-                else        { est.non_expert_cpu_bytes += nb; }
+                if (on_gpu) { est.non_expert_gpu_bytes = sat_add_u64(est.non_expert_gpu_bytes, nb); }
+                else        { est.non_expert_cpu_bytes = sat_add_u64(est.non_expert_cpu_bytes, nb); }
             }
         };
         add_t(lw.attn_norm, false); add_t(lw.attn_q_norm, false); add_t(lw.attn_k_norm, false);
@@ -164,11 +165,14 @@ NativeMemoryEstimate estimate_native_memory(
     // Recurrent, conv, PLE, and QSA kpool state estimate.
     est.recurrent_state_bytes = sat_mul_u64(arch.recurrent.state_bytes_seq, static_cast<uint64_t>(std::max<int32_t>(0, n_seq_max)));
     if (arch.indexer.enabled && arch.indexer.kpool > 0 && n_ctx > arch.indexer.top_k) {
+        const uint64_t qsa_rows = static_cast<uint64_t>(std::max<int32_t>(std::max<int32_t>(0, n_ctx), qsa_row_capacity));
+        const uint64_t row_bytes = sat_mul_u64(
+            sat_mul_u64(2u, static_cast<uint64_t>(std::max<int64_t>(0, arch.indexer.head_size))),
+            sizeof(float));
         for (int64_t il = 0; il < arch.n_layers; ++il) {
             if (il < static_cast<int64_t>(arch.indexer.compress_ratios.size()) &&
                 arch.indexer.compress_ratios[static_cast<size_t>(il)] > 0) {
-                const uint64_t row_bytes = sat_mul_u64(static_cast<uint64_t>(2 * arch.indexer.head_size), sizeof(float));
-                est.qsa_kpool_bytes = sat_add_u64(est.qsa_kpool_bytes, sat_mul_u64(row_bytes, static_cast<uint64_t>(n_ctx)));
+                est.qsa_kpool_bytes = sat_add_u64(est.qsa_kpool_bytes, sat_mul_u64(row_bytes, qsa_rows));
             }
         }
     }
@@ -431,6 +435,7 @@ MoEStreamStatus NativeMoEStreamer::plan_layers(
         return MoEStreamStatus::OutOfBudget;
     }
     if (need_ring_vram > cfg_.vram_stage_budget_bytes) {
+        ext_stats_.vram_pinned_bytes_alloc = 0;
         if (err_out) {
             std::ostringstream oss;
             oss << "MoE streaming ring requires " << (need_ring_vram >> 20)
@@ -443,9 +448,10 @@ MoEStreamStatus NativeMoEStreamer::plan_layers(
 
     size_t dev_free = 0, dev_total = 0;
     ggml_backend_dev_memory(gpu_device_, &dev_free, &dev_total);
-    if (dev_free > 0) {
+    if (dev_total > 0) {
         const uint64_t usable = (dev_free > vram_reserve_bytes_) ? (dev_free - vram_reserve_bytes_) : 0;
         if (need_ring_vram > usable) {
+            ext_stats_.vram_pinned_bytes_alloc = 0;
             if (err_out) {
                 std::ostringstream oss;
                 oss << "MoE streaming ring requires " << (need_ring_vram >> 20)
@@ -461,6 +467,7 @@ MoEStreamStatus NativeMoEStreamer::plan_layers(
     if (cfg_.host_pin_budget_bytes > 0 && total_pinned_req > 0) {
         const uint64_t cap_pin = std::min<uint64_t>(cfg_.host_pin_budget_bytes, total_pinned_req);
         if (!check_swap_pressure(cap_pin, err_out)) {
+            ext_stats_.vram_pinned_bytes_alloc = 0;
             return MoEStreamStatus::SwapPressure;
         }
     }

@@ -394,6 +394,7 @@ private:
         const int32_t *              positions,
         const int32_t *              seq_ids,
         int32_t                      n_tokens,
+        int32_t                      n_kv,
         const std::vector<int32_t> & out_ids,
         int32_t                      n_seqs,
         const int32_t *              rs_slots,

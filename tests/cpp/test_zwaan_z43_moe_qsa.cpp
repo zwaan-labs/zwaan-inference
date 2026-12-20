@@ -538,6 +538,31 @@ void test_moe_streamer_gates(const std::string & model_path, ggml_backend_dev_t 
     check(xs.base.dma_bytes_h2d > 0 && xs.sync_events_recorded >= 4, "DMA bytes & sync events recorded");
     strm.reset();
     strm.destroy();
+
+    // 5. Zero-usable-VRAM admission guard & vram_pinned_bytes_alloc reset on early OutOfBudget
+    NativeMoEStreamer zero_strm;
+    size_t df = 0, dt = 0;
+    ggml_backend_dev_memory(gpu_dev, &df, &dt);
+    const uint64_t huge_reserve = (dt > 0 ? static_cast<uint64_t>(dt) : (1ULL << 40));
+    check(zero_strm.init(*model, gpu_dev, cbe, huge_reserve, &err) == MoEStreamStatus::Ok, "init zero-usable-VRAM streamer");
+    std::vector<MoEStreamLayerPlan> mixed_plans = plans;
+    if (!mixed_plans.empty()) { mixed_plans[0].residence = MoEStreamTier::VramPinned; }
+    check(zero_strm.plan_layers(mixed_plans, ok_cfg, &err) == MoEStreamStatus::OutOfBudget,
+          "zero-usable-VRAM rejects streaming ring with OutOfBudget");
+    check(zero_strm.extended_stats().vram_pinned_bytes_alloc == 0,
+          "early OutOfBudget resets vram_pinned_bytes_alloc to 0");
+    zero_strm.destroy();
+
+    // 6. NativeMemoryEstimate includes QSA/recurrent bytes and saturates on overflow
+    NativeMemoryEstimate ovf_est{};
+    ovf_est.kv_cache_bytes = UINT64_MAX - 16;
+    ovf_est.qsa_kpool_bytes = 64;
+    ovf_est.recurrent_state_bytes = 32;
+    check(ovf_est.total_vram_required() == UINT64_MAX, "total_vram_required saturates on overflow");
+    NativeMemoryEstimate inc_est{};
+    inc_est.recurrent_state_bytes = 4096;
+    inc_est.qsa_kpool_bytes = 8192;
+    check(inc_est.total_vram_required() == 12288, "total_vram_required includes recurrent + qsa_kpool bytes");
     strm.destroy(); // idempotent double-destroy check
     ggml_backend_free(cbe);
 }

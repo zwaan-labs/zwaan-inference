@@ -41,6 +41,7 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
         const int32_t *              positions,
         const int32_t *              seq_ids,
         int32_t                      n_tokens,
+        int32_t                      n_kv,
         const std::vector<int32_t> & out_ids,
         int32_t                      n_seqs,
         const int32_t *              rs_slots,
@@ -51,11 +52,7 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
     const auto & arch = model_->arch();
     const int32_t eff_n_seqs = is_hybrid_ ? std::max<int32_t>(1, n_seqs) : 1;
     const int32_t n_seq_tokens = is_hybrid_ ? (n_tokens / eff_n_seqs) : n_tokens;
-    const int32_t n_kv = cfg_.paged_kv
-        ? (pkv_.default_exec_tier() == KvTier::Gpu && use_flash_attn_
-            ? std::min(pkv_.tier_slot_capacity(pkv_.default_exec_tier()), ((kv_n_used() + n_tokens + 255) / 256) * 256)
-            : std::max(1, kv_n_used() + n_tokens))
-        : std::max(1, kv_.kv_size_padded());
+    n_kv = std::max<int32_t>(1, n_kv);
     const int32_t n_outputs = static_cast<int32_t>(out_ids.size());
     const bool slice_last_layer = (n_outputs > 0 && n_outputs < n_tokens);
     const bool use_hc = is_hybrid_ && arch.hc.enabled;
@@ -227,10 +224,15 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
             // Immediately overlap DMA of the NEXT streamed MoE layer with this layer's compute!
             if (cfg_.moe_async_prefetch) {
                 if (const int32_t next_moe = find_next_stream_moe(il); next_moe >= 0) {
-                    const MoEStreamStatus npst = moe_streamer_->prefetch_layer(next_moe, nullptr);
-                    if (npst == MoEStreamStatus::Cancelled) {
+                    std::string perr;
+                    const MoEStreamStatus npst = moe_streamer_->prefetch_layer(next_moe, &perr);
+                    if (npst != MoEStreamStatus::Ok) {
                         moe_streamer_->release_layer(layer_idx);
-                        return {ExecStatus::Cancelled, "layer-major prefetch cancelled"};
+                        moe_streamer_->reset();
+                        return {npst == MoEStreamStatus::Cancelled ? ExecStatus::Cancelled :
+                                npst == MoEStreamStatus::OutOfBudget || npst == MoEStreamStatus::SwapPressure ? ExecStatus::OutOfMemory :
+                                ExecStatus::InternalError,
+                                perr.empty() ? "layer-major overlapped prefetch failed" : perr};
                     }
                 }
             }

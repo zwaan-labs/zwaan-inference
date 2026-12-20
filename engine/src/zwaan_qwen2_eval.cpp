@@ -235,7 +235,7 @@ ExecResult Qwen2Runner::eval_ubatch(
         (cfg_.moe_policy == MoEPlacementPolicy::GpuStreamLayerMajor ||
          (cfg_.moe_policy == MoEPlacementPolicy::Mixed && n_tokens > 1))) {
         auto lm_res = eval_ubatch_layer_major(
-            tokens, positions, eff_seq_ids, n_tokens, out_ids, eff_n_seqs, rs_slots, qsa_plan_ptr);
+            tokens, positions, eff_seq_ids, n_tokens, n_kv, out_ids, eff_n_seqs, rs_slots, qsa_plan_ptr);
         if (!lm_res.ok()) {
             if (!invalidated_.load(std::memory_order_acquire)) { abort_active_plan(); }
             return lm_res;

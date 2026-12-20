@@ -85,12 +85,31 @@ struct NativeMemoryEstimate {
     uint64_t compute_workspace_cpu     = 0;
     uint64_t safety_reserve_bytes      = 0;
     uint64_t total_vram_required() const {
-        return non_expert_gpu_bytes + resident_experts_gpu + staging_vram_ring_bytes +
-               kv_cache_bytes + compute_workspace_gpu + safety_reserve_bytes;
+        auto add_sat = [](uint64_t a, uint64_t b) -> uint64_t {
+            return (a > ~uint64_t{0} - b) ? ~uint64_t{0} : (a + b);
+        };
+        uint64_t s = 0;
+        s = add_sat(s, non_expert_gpu_bytes);
+        s = add_sat(s, resident_experts_gpu);
+        s = add_sat(s, staging_vram_ring_bytes);
+        s = add_sat(s, kv_cache_bytes);
+        s = add_sat(s, recurrent_state_bytes);
+        s = add_sat(s, qsa_kpool_bytes);
+        s = add_sat(s, compute_workspace_gpu);
+        s = add_sat(s, safety_reserve_bytes);
+        return s;
     }
     uint64_t total_ram_required() const {
-        return non_expert_cpu_bytes + host_pinned_staging_bytes +
-               checkpoint_budget_bytes + tx_backup_bytes + compute_workspace_cpu;
+        auto add_sat = [](uint64_t a, uint64_t b) -> uint64_t {
+            return (a > ~uint64_t{0} - b) ? ~uint64_t{0} : (a + b);
+        };
+        uint64_t s = 0;
+        s = add_sat(s, non_expert_cpu_bytes);
+        s = add_sat(s, host_pinned_staging_bytes);
+        s = add_sat(s, checkpoint_budget_bytes);
+        s = add_sat(s, tx_backup_bytes);
+        s = add_sat(s, compute_workspace_cpu);
+        return s;
     }
 };
 
@@ -105,7 +124,8 @@ NativeMemoryEstimate estimate_native_memory(
     uint64_t                  host_pin_budget_bytes,
     uint64_t                  checkpoint_budget_bytes,
     bool                      enable_tx_backups,
-    uint64_t                  safety_reserve_bytes);
+    uint64_t                  safety_reserve_bytes,
+    int32_t                   qsa_row_capacity = 0);
 
 class NativeMoEStreamer final : public IMoEWeightStreamer {
 public:

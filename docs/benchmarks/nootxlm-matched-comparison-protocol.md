@@ -1,0 +1,200 @@
+# Zwaan Matched Comparison Protocol (`nootxlm`, Apache-2.0 Attributed Copy)
+
+> **Attribution & License Permission:** Contributed by **`nootxlm`** in the Hugging Face forum discussion ([post #6](https://discuss.huggingface.co/t/zwaan-inference-building-a-native-llm-inference-engine-on-a-4-gb-vram-laptop/194039/6), full protocol & run sheet in [post #12](https://discuss.huggingface.co/t/zwaan-inference-building-a-native-llm-inference-engine-on-a-4-gb-vram-laptop/194039/12)).
+>
+> **Explicit Permission Granted:** In [post #14](https://discuss.huggingface.co/t/zwaan-inference-building-a-native-llm-inference-engine-on-a-4-gb-vram-laptop/194039/14) (`2026-12-19T23:09:39Z`), `nootxlm` explicitly permitted including an attributed copy of this protocol in this Apache-2.0 repository with the original run sheet preserved unchanged.
+>
+> **Independent Reproduction Commitment:** `nootxlm` also committed to performing an independent second-reader reproduction run once the comparison infrastructure is ready, fulfilling the protocol's self-check criterion.
+
+The sections below preserve `nootxlm`'s original protocol and run sheet verbatim. Optional Zwaan-specific instrumentation extensions are isolated at the end under [Optional Zwaan Extensions](#optional-zwaan-extensions-additive--do-not-replace-the-run-sheet) so tables remain directly comparable across readers.
+
+---
+
+# Zwaan — a matched comparison protocol for a 4 GB laptop GPU
+
+One question: on the same laptop, with the same model file and the same
+prompts, how do two inference engines compare — and where they differ, how
+exactly? The protocol holds every input fixed except the engine, so a
+difference in the results can only come from the engine or from the
+machine's state, and the machine's state is controlled and recorded.
+
+The two engines are named Engine Z (the engine under discussion) and
+Engine R (a reference engine the reader already trusts on this machine).
+The protocol is written for a laptop GPU with 4 GB of video memory; the
+model must be one both engines can load within that budget.
+
+## Fixed inputs
+
+**Model bytes.** One model file, used by both engines, byte for byte.
+Before the first run, record the file name, its size in bytes, and its
+SHA-256 hash in the run sheet header. If an engine needs the model in a
+different container format, that conversion is a different comparison and
+is reported as one; a converted file is never described as the same bytes.
+
+**Prompts.** The four prompts below, saved as a plain text file, one
+prompt per line-block separated by a line containing only `%%%`, and fed
+to both engines from that file, never retyped.
+
+- P1: `What is the capital of Norway, and which sea lies to its west?`
+- P2: `A shop sells notebooks in packs of 6 for 4 dollars a pack. A school
+  needs 100 notebooks and has 60 dollars. Can it buy enough, and if not,
+  how many notebooks can it buy? Show the working in three short lines.`
+- P3: `Summarise in two sentences: The town council voted on Tuesday to
+  repair the harbour wall before winter. The work is expected to take six
+  weeks and will close the lower path. Fishermen will use the upper dock
+  while the repairs last. The council said the cost will be met from the
+  reserve fund, and a second vote will decide whether to repaint the
+  lighthouse in spring.`
+- P4: the text of P3 repeated 12 times end to end, joined by a single
+  space, followed by ` In one sentence, what will the second vote
+  decide?` (P4 is the long-context prompt; it is built by this rule, not
+  pasted, so every reader builds the same prompt.)
+
+**Settings, identical for both engines.** Greedy decoding (temperature 0,
+top-p 1, top-k off where the engine exposes them); at most 256 new tokens
+per prompt; context length set to 2048 tokens; batch size 1; the same
+stop rule (end-of-turn marker or the token cap, whichever comes first).
+Where an engine exposes a seed, it is set to 0. Any setting an engine
+cannot match is written in the run sheet before the runs begin, not
+discovered afterwards.
+
+## Machine state
+
+- The laptop is plugged in, on its high-performance power mode, and no
+other program is using the GPU: before each session, `nvidia-smi` must
+show no process other than the desktop basics, and the reading is noted
+in the run sheet.
+- Six sessions in total. The starting engine alternates — Z, R, Z, R, Z,
+R — and the second engine runs after the first finishes, in the same
+session. Alternating the order keeps a slow drift in the machine's
+state from landing on one engine every time.
+- Between engines within a session, the engine process is fully closed
+and `nvidia-smi` shows video memory back at its idle reading before the
+next engine starts.
+
+## Measures, each defined exactly
+
+**Cold start.** At the start of each session, for the engine that runs
+first: reboot the laptop, wait 60 seconds after the desktop appears,
+start the engine, load the model, and submit P1. Cold start is the
+wall-clock time from the moment the engine process is started to the
+moment the first generated token of P1 is produced, model loading
+included. Each engine starts three of the six sessions, so each engine
+gets three cold readings. The second engine's start in a session is a
+warm start and is never reported as cold.
+
+**Sustained decode.** For P2, in every run: count generated tokens from
+token 33 to token 256 (the first 32 are left out, so loading and warm-up
+do not enter the number). Sustained decode = 224 divided by the seconds
+that span takes, in tokens per second. If a run ends before 256 tokens,
+the span is token 33 to the final token, and the shorter span is written
+beside the number. Each engine runs P2 once per session, six readings in
+total; report all six and their middle value.
+
+**Peak host memory.** During each engine's runs, sample the resident set
+size of the engine's whole process tree every 100 ms (on Linux:
+`ps -o rss= --ppid <pid>` plus the process itself, summed; or any sampler
+the reader names in the run sheet). Peak host memory is the largest
+sample, in MB. The sampling method is reported with the number, because a
+100 ms sampler can miss a shorter peak.
+
+**Peak VRAM.** During the same runs, sample
+`nvidia-smi --query-gpu=memory.used --format=csv,noheader` every 100 ms.
+Peak VRAM is the largest sample minus the idle reading taken just before
+the engine started, in MB, reported beside the raw largest sample. The
+same sampling caveat applies.
+
+**Output match.** With greedy decoding, save the full generated text of
+every prompt from every run. For each prompt, compare the two engines'
+texts: exact match, yes or no. Where the answer is no, record the
+position of the first differing token and print both texts' next 20
+tokens from that position. Match is reported per prompt, never merged
+into one figure across prompts, and a mismatch is a result to describe,
+not an error to average away: two engines may both be working as designed
+and still differ, for example through different rounding in the maths.
+
+## Reporting
+
+Per engine: cold start (the three readings and their middle value),
+sustained decode (the six readings and their middle value), peak
+host memory (largest across runs), peak VRAM (largest across runs), and
+the output match lines per prompt. The run sheet header records: laptop
+model, GPU name and total VRAM, driver version, operating system, both
+engines' names, versions, and build or commit identifiers, the model
+file name, size, and SHA-256, and the date.
+
+## What this comparison cannot show
+
+Quality beyond the match lines (a matched output can still be a poor
+answer); behaviour at context lengths other than 2048; behaviour under
+sampling settings; and any model whose bytes are not the recorded file.
+A result at 4 GB says what these two engines did on this machine with
+this file, and the run sheet is written so that a second reader with the
+same class of laptop can repeat it and compare readings.
+
+---
+
+# Zwaan comparison — run sheet
+
+## Header (fill in before the first run)
+
+- Date:
+- Laptop model:
+- GPU name / total VRAM:
+- Driver version:
+- Operating system:
+- Engine Z: name, version, build or commit:
+- Engine R: name, version, build or commit:
+- Model file name:
+- Model file size (bytes):
+- Model file SHA-256:
+- Settings an engine could not match (named before the runs, or "none"):
+- Host-memory sampling method:
+- Idle VRAM reading before each engine start (per session):
+
+## Per session (six sessions; starting engine alternates Z, R, Z, R, Z, R)
+
+| Session | First engine | Cold start (s) | Second engine |
+|---|---|---|---|
+| 1 | Z | | R |
+| 2 | R | | Z |
+| 3 | Z | | R |
+| 4 | R | | Z |
+| 5 | Z | | R |
+| 6 | R | | Z |
+
+## Per engine, per session
+
+| Engine | Session | Decode span (tokens) | Decode seconds | Tokens/s | Peak host memory (MB) | Peak VRAM raw (MB) | Peak VRAM over idle (MB) |
+|---|---|---|---|---|---|---|---|
+| | | | | | | | |
+
+## Output match (one line per prompt, from the saved texts)
+
+| Prompt | Exact match (yes/no) | First differing token position | Notes |
+|---|---|---|---|
+| P1 | | | |
+| P2 | | | |
+| P3 | | | |
+| P4 | | | |
+
+## Summary (middle value = median of the readings)
+
+| Measure | Engine Z | Engine R |
+|---|---|---|
+| Cold start, median of 3 (s) | | |
+| Sustained decode, median of 6 (tokens/s) | | |
+| Peak host memory, largest (MB) | | |
+| Peak VRAM over idle, largest (MB) | | |
+
+---
+
+## Optional Zwaan Extensions (Additive — Do Not Replace the Run Sheet)
+
+As agreed with `nootxlm` in [post #13](https://discuss.huggingface.co/t/zwaan-inference-building-a-native-llm-inference-engine-on-a-4-gb-vram-laptop/194039/13) and [post #14](https://discuss.huggingface.co/t/zwaan-inference-building-a-native-llm-inference-engine-on-a-4-gb-vram-laptop/194039/14), Zwaan tooling may emit the following fields **alongside** (never replacing) the preserved run sheet above:
+
+- Exact token-ID sequences, prompt token IDs, and first-divergence logit/top-k/margin diagnostics.
+- Recursive process-tree RSS/PSS sampling (plus exact sampling interval and PID list).
+- GPU/CPU thermal readings, clock frequencies, and power-limit state per session.
+- Explicit early-EOS handling (`generated_tokens < 256` span count and exact timing boundary timestamps).
+- Independent second-reader run archive links (`docs/measurements/...`) when completed.

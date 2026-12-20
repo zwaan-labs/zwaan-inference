@@ -558,3 +558,187 @@ fn live_z3_continuous_chunked_paged_and_rng_isolation() {
         "distinct seeds unexpectedly produced identical sequence!"
     );
 }
+
+#[test]
+#[ignore = "requires ZWAAN_LIVE_MODEL and built libzwaan_native_engine.so"]
+fn live_z3_batch_order_permutation_and_placeholder_shape() {
+    let model_path = env_model_path();
+    let use_gpu = env_use_gpu();
+    let nt = env_threads();
+    let engine = NativeEngine::open_with_implementation(
+        EngineImplementation::Native,
+        &EngineParams {
+            quiet_logs: true,
+            ..Default::default()
+        },
+    )
+    .expect("open native engine");
+    let caps = engine.capabilities().unwrap();
+    let eff_gpu = use_gpu && caps.backend_name.eq_ignore_ascii_case("cuda");
+    let model = Arc::new(
+        engine
+            .load_model(
+                &model_path,
+                &ModelParams {
+                    n_gpu_layers: if eff_gpu { 99 } else { 0 },
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+    );
+
+    let p_a: Vec<i32> = vec![151644, 872, 198, 785, 6722, 315, 9625, 374];
+    let p_b: Vec<i32> = vec![785, 6722, 315, 4226, 374, 11, 323, 892];
+    let p_c: Vec<i32> = vec![32, 3691, 10870, 52129, 304, 12801, 315, 220];
+    let p_pad: Vec<i32> = vec![151643; 8];
+
+    let mut sp_a = SamplingExParams::default();
+    sp_a.base.temperature = 0.8;
+    sp_a.base.top_k = 40;
+    sp_a.base.top_p = 0.95;
+    sp_a.base.seed = 777;
+    let mut sp_b = sp_a.clone();
+    sp_b.base.seed = 888;
+    let mut sp_c = sp_a.clone();
+    sp_c.base.seed = 999;
+    let sp_pad = SamplingExParams::default();
+
+    // Run a fixed-order batch through Z3 Scheduler (no production placeholder workaround —
+    // placeholder row is strictly a test-only probe sequence).
+    let run_order = |paged: bool, fa: bool, items: &[(&str, &[i32], &SamplingExParams)]| {
+        let cp = ContextParams {
+            n_ctx: 1024,
+            n_ubatch: 128,
+            n_seq_max: 6,
+            n_threads: nt,
+            n_threads_batch: nt,
+            kv_offload: eff_gpu,
+            flash_attn: fa,
+            kv_type_k: KvDtype::F16,
+            kv_type_v: KvDtype::F16,
+            ..Default::default()
+        };
+        let pkv = paged.then(|| {
+            let mut p = PagedKvParams::with_block_size(16);
+            p.gpu_blocks = if eff_gpu { 64 } else { 0 };
+            p.host_blocks = if eff_gpu { 8 } else { 64 };
+            p.enable_checksums = true;
+            p
+        });
+        let ctx = if let Some(ref p) = pkv {
+            model.create_context_paged(&cp, p).unwrap()
+        } else {
+            model.create_context(&cp).unwrap()
+        };
+        let be = NativeBatchEngine::new(
+            Arc::clone(&model),
+            ctx,
+            cp,
+            pkv,
+            if eff_gpu {
+                caps.backend_name.clone()
+            } else {
+                "cpu".into()
+            },
+        )
+        .unwrap();
+        let mut sched = Scheduler::new(
+            be,
+            SchedulerConfig {
+                max_active_seqs: 6,
+                max_batch_tokens: 128,
+                prefill_chunk_size: 64,
+                paged_kv: paged,
+                paged_block_size: 16,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut rxs = Vec::with_capacity(items.len());
+        for &(lbl, prompt, sp) in items {
+            let (sink, rx) = SyncChannelSink::channel(32);
+            let _ = sched
+                .submit(
+                    RequestSpec::new(prompt.to_vec(), sp.clone(), 12),
+                    Box::new(sink),
+                )
+                .unwrap();
+            rxs.push((lbl, rx));
+        }
+        while sched.has_pending_work() {
+            sched.step();
+        }
+        let snap = sched.snapshot();
+        assert_eq!(snap.seq_alloc_count, snap.seq_reclaim_count);
+        assert_eq!(snap.kv_tokens_reserved, 0);
+        rxs.into_iter()
+            .map(|(lbl, rx)| {
+                let (toks, reason) = collect_tokens(&rx, Duration::from_secs(10));
+                assert_eq!(reason, "length", "lbl={lbl} paged={paged} fa={fa}");
+                (lbl.to_string(), toks)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+
+    for (paged, fa, require_perm_exact) in [
+        (true, true, true),
+        (true, false, true),
+        (false, true, !eff_gpu),
+        (false, false, !eff_gpu),
+    ] {
+        let abc = run_order(
+            paged,
+            fa,
+            &[("A", &p_a, &sp_a), ("B", &p_b, &sp_b), ("C", &p_c, &sp_c)],
+        );
+        let cab = run_order(
+            paged,
+            fa,
+            &[("C", &p_c, &sp_c), ("A", &p_a, &sp_a), ("B", &p_b, &sp_b)],
+        );
+        let app = run_order(
+            paged,
+            fa,
+            &[
+                ("A", &p_a, &sp_a),
+                ("P1", &p_pad, &sp_pad),
+                ("P2", &p_pad, &sp_pad),
+            ],
+        );
+        let pap = run_order(
+            paged,
+            fa,
+            &[
+                ("P1", &p_pad, &sp_pad),
+                ("A", &p_a, &sp_a),
+                ("P2", &p_pad, &sp_pad),
+            ],
+        );
+        // Output routing: distinct prompts/seeds must never cross-route token 0 across permutations.
+        assert_eq!(abc["A"][0], cab["A"][0], "routing A paged={paged} fa={fa}");
+        assert_eq!(abc["B"][0], cab["B"][0], "routing B paged={paged} fa={fa}");
+        assert_eq!(abc["C"][0], cab["C"][0], "routing C paged={paged} fa={fa}");
+        let fdiv_perm = abc["A"]
+            .iter()
+            .zip(cab["A"].iter())
+            .position(|(x, y)| x != y);
+        let fdiv_ph = app["A"]
+            .iter()
+            .zip(pap["A"].iter())
+            .position(|(x, y)| x != y);
+        eprintln!(
+            "[Z3 PERM paged={paged} fa={fa} gpu={eff_gpu}] perm_div={fdiv_perm:?} ph_div={fdiv_ph:?} A_abc={:?} A_cab={:?}",
+            abc["A"], cab["A"]
+        );
+        if require_perm_exact {
+            assert_eq!(
+                abc["A"], cab["A"],
+                "batch-order permutation diverged (paged={paged} fa={fa} gpu={eff_gpu})"
+            );
+            assert_eq!(
+                app["A"], pap["A"],
+                "fixed-shape placeholder permutation diverged (paged={paged} fa={fa} gpu={eff_gpu})"
+            );
+        }
+    }
+}

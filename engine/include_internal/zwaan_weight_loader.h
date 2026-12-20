@@ -26,21 +26,84 @@
 namespace zwaan::native {
 
 struct Qwen2LayerWeights {
-    ggml_tensor * attn_norm = nullptr;
-    ggml_tensor * wq        = nullptr;
-    ggml_tensor * bq        = nullptr;
-    ggml_tensor * wk        = nullptr;
-    ggml_tensor * bk        = nullptr;
-    ggml_tensor * wv        = nullptr;
-    ggml_tensor * bv        = nullptr;
-    ggml_tensor * wo        = nullptr;
-    ggml_tensor * bo        = nullptr;
-    ggml_tensor * ffn_norm  = nullptr;
-    ggml_tensor * ffn_gate  = nullptr;
-    ggml_tensor * ffn_up    = nullptr;
-    ggml_tensor * ffn_down  = nullptr;
-    bool          on_gpu    = false;
+    ggml_tensor * attn_norm          = nullptr;
+    ggml_tensor * attn_q_norm        = nullptr;
+    ggml_tensor * attn_k_norm        = nullptr;
+    ggml_tensor * attn_post_norm     = nullptr;
+    ggml_tensor * wq                 = nullptr;
+    ggml_tensor * bq                 = nullptr;
+    ggml_tensor * wk                 = nullptr;
+    ggml_tensor * bk                 = nullptr;
+    ggml_tensor * wv                 = nullptr;
+    ggml_tensor * bv                 = nullptr;
+    ggml_tensor * wo                 = nullptr;
+    ggml_tensor * bo                 = nullptr;
+    ggml_tensor * ffn_norm           = nullptr;
+    ggml_tensor * ffn_post_norm      = nullptr;
+    ggml_tensor * ffn_gate           = nullptr;
+    ggml_tensor * ffn_gate_b         = nullptr;
+    ggml_tensor * ffn_up             = nullptr;
+    ggml_tensor * ffn_up_b           = nullptr;
+    ggml_tensor * ffn_down           = nullptr;
+    ggml_tensor * ffn_down_b         = nullptr;
+    ggml_tensor * rope_freqs          = nullptr;
+    ggml_tensor * layer_out_scale     = nullptr;
+    ggml_tensor * per_layer_inp_gate  = nullptr;
+    ggml_tensor * per_layer_proj      = nullptr;
+    ggml_tensor * per_layer_post_norm = nullptr;
+    // MoE tensors (nullptr on dense layers)
+    ggml_tensor * ffn_gate_inp       = nullptr;
+    ggml_tensor * ffn_gate_inp_b     = nullptr;
+    ggml_tensor * ffn_gate_inp_s     = nullptr; // Gemma 4 MoE router input scale
+    ggml_tensor * ffn_gate_exps      = nullptr;
+    ggml_tensor * ffn_up_exps        = nullptr;
+    ggml_tensor * ffn_down_exps      = nullptr;
+    ggml_tensor * ffn_down_exps_s    = nullptr; // Gemma 4 per-expert down scale
+    ggml_tensor * ffn_gate_up_exps   = nullptr;
+    ggml_tensor * ffn_pre_norm_2     = nullptr; // Gemma 4 MoE expert branch pre-norm
+    ggml_tensor * ffn_post_norm_1    = nullptr; // Gemma 4 MoE shared dense post-norm
+    ggml_tensor * ffn_post_norm_2    = nullptr; // Gemma 4 MoE expert branch post-norm
+    ggml_tensor * ffn_gate_shexp     = nullptr;
+    ggml_tensor * ffn_up_shexp       = nullptr;
+    ggml_tensor * ffn_down_shexp     = nullptr;
+    ggml_tensor * ffn_gate_inp_shexp = nullptr;
+    // Hybrid Gated DeltaNet / HyperConn / QSA / PLE-ngram tensors (Z4.2)
+    ggml_tensor * wqkv_z             = nullptr; // attn_qkv_gate (flat [qkv | z])
+    ggml_tensor * ssm_in             = nullptr; // legacy interleaved [qkvz]
+    ggml_tensor * wqkv               = nullptr; // attn_qkv
+    ggml_tensor * wqkv_gate          = nullptr; // attn_gate
+    ggml_tensor * ssm_conv1d         = nullptr;
+    ggml_tensor * ssm_dt             = nullptr; // ssm_dt.bias
+    ggml_tensor * ssm_a              = nullptr;
+    ggml_tensor * ssm_beta_alpha     = nullptr;
+    ggml_tensor * ssm_beta           = nullptr;
+    ggml_tensor * ssm_alpha          = nullptr;
+    ggml_tensor * ssm_norm           = nullptr;
+    ggml_tensor * ssm_out            = nullptr;
+    ggml_tensor * hc_attn_norm       = nullptr;
+    ggml_tensor * hc_attn_down_inj   = nullptr;
+    ggml_tensor * hc_attn_down       = nullptr;
+    ggml_tensor * hc_attn_inject     = nullptr;
+    ggml_tensor * hc_attn_up         = nullptr;
+    ggml_tensor * hc_ffn_norm        = nullptr;
+    ggml_tensor * hc_ffn_down_inj    = nullptr;
+    ggml_tensor * hc_ffn_down        = nullptr;
+    ggml_tensor * hc_ffn_inject      = nullptr;
+    ggml_tensor * hc_ffn_up          = nullptr;
+    ggml_tensor * indexer_q_proj     = nullptr;
+    ggml_tensor * indexer_k_proj     = nullptr;
+    ggml_tensor * indexer_q_norm     = nullptr;
+    ggml_tensor * indexer_k_norm     = nullptr;
+    ggml_tensor * ple_key            = nullptr;
+    ggml_tensor * ple_value          = nullptr;
+    ggml_tensor * ple_norm_key       = nullptr;
+    ggml_tensor * ple_norm_query     = nullptr;
+    ggml_tensor * ple_norm_conv      = nullptr;
+    ggml_tensor * ple_conv1d         = nullptr;
+    bool          on_gpu             = false;
 };
+
+using LayerWeights = Qwen2LayerWeights;
 
 struct WeightMaterializeOptions {
     int32_t             n_gpu_layers       = 0;       // 0 = pure CPU mmap; >= n_layers offloads layers (+ output if > n_layers)
@@ -48,8 +111,9 @@ struct WeightMaterializeOptions {
     uint64_t            vram_budget_bytes  = 0;       // 0 = auto check against live free VRAM - reserve
     uint64_t            vram_reserve_bytes = 256ULL << 20; // minimum safety headroom for KV + compute workspace
     bool                use_mmap           = true;    // true = lazy mmap zero-copy on CPU; false = host alloc + pread
-    bool                offload_tok_embd   = false;   // kept on CPU by default unless tied & full offload
-    bool                reclaim_offloaded  = true;    // advise OS to drop host page-cache after GPU upload
+    bool                offload_tok_embd       = false; // kept on CPU by default unless tied & full offload
+    bool                offload_routed_experts = true;  // false = keep routed *_exps tensors zero-copy on CPU mmap (for CPU-expert/streaming modes)
+    bool                reclaim_offloaded      = true;  // advise OS to drop host page-cache after GPU upload
 };
 
 struct WeightMaterializeStats {
@@ -108,6 +172,13 @@ public:
     ggml_tensor * output_norm() const { return output_norm_; }
     ggml_tensor * output() const { return output_; }
     ggml_tensor * output_b() const { return output_b_; }
+    ggml_tensor * per_layer_tok_embd() const { return per_layer_tok_embd_; }
+    ggml_tensor * per_layer_tok_embd_scale() const { return per_layer_tok_embd_s_; }
+    ggml_tensor * per_layer_model_proj() const { return per_layer_model_proj_; }
+    ggml_tensor * per_layer_proj_norm() const { return per_layer_proj_norm_; }
+    ggml_tensor * hc_head_norm() const { return hc_head_norm_; }
+    ggml_tensor * hc_head_down() const { return hc_head_down_; }
+    ggml_tensor * hc_head_up() const { return hc_head_up_; }
     const std::vector<Qwen2LayerWeights> & layers() const { return layers_; }
 
 private:
@@ -125,10 +196,17 @@ private:
     ModelArchDesc                        arch_;
     WeightMaterializeStats               stats_{};
 
-    ggml_tensor *                        tok_embd_    = nullptr;
-    ggml_tensor *                        output_norm_ = nullptr;
-    ggml_tensor *                        output_      = nullptr;
-    ggml_tensor *                        output_b_    = nullptr;
+    ggml_tensor *                        tok_embd_             = nullptr;
+    ggml_tensor *                        output_norm_          = nullptr;
+    ggml_tensor *                        output_               = nullptr;
+    ggml_tensor *                        output_b_             = nullptr;
+    ggml_tensor *                        per_layer_tok_embd_   = nullptr;
+    ggml_tensor *                        per_layer_tok_embd_s_ = nullptr;
+    ggml_tensor *                        per_layer_model_proj_ = nullptr;
+    ggml_tensor *                        per_layer_proj_norm_  = nullptr;
+    ggml_tensor *                        hc_head_norm_         = nullptr;
+    ggml_tensor *                        hc_head_down_         = nullptr;
+    ggml_tensor *                        hc_head_up_           = nullptr;
     std::vector<Qwen2LayerWeights>       layers_;
 };
 

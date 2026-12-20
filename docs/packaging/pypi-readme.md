@@ -10,7 +10,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](https://github.com/zwaan-labs/zwaan-inference/blob/main/LICENSE)
 [![C99 ABI](https://img.shields.io/badge/C%20ABI-v1%20(zero%20libllama)-0a1633.svg)](https://github.com/zwaan-labs/zwaan-inference/blob/main/include/zwaan_engine.h)
 
-[GitHub Repository](https://github.com/zwaan-labs/zwaan-inference) · [Building from Source](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/installation/building-from-source.md) · [Hardware Matrix](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/hardware/compatibility.md) · [Release Notes](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/releases/v0.1.0-alpha.5.md)
+[GitHub Repository](https://github.com/zwaan-labs/zwaan-inference) · [Building from Source](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/installation/building-from-source.md) · [Hardware Matrix](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/hardware/compatibility.md) · [Release Notes](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/releases/v0.1.0-beta.1.md)
 
 </div>
 
@@ -25,12 +25,12 @@
   <img src="https://raw.githubusercontent.com/zwaan-labs/zwaan-inference/main/assets/branding/benchmark-overview.svg" alt="Zwaan Native vs Vanilla llama.cpp 1579b02 Decode Throughput and Peak VRAM chart">
 </p>
 
-## Platform & Distribution Scope (`v0.1.0-alpha.5`)
+## Platform & Distribution Scope (`v0.1.0-beta.1`)
 
 | Target Platform | `pip install` Behavior | What Is Included |
 | --- | --- | --- |
-| **Linux `x86_64` (CPU — PyPI default wheel)** | `pip install --pre "zwaan-inference==0.1.0a5"` (`manylinux_2_28_x86_64`, `ZERO libllama`) | In-process `NativeEngine` (`libzwaan_native_{core,runtime,engine}.so.1` + `libggml` CPU AVX2), `zwaan` CLI, `zwaand` daemon, `ZwaanClient` HTTP/SSE SDK |
-| **Linux `x86_64` (NVIDIA CUDA — disjoint plugin)** | `pip install --pre "zwaan-inference[cuda]==0.1.0a5"` (`zwaan-inference-cuda==0.1.0a5`) | Installs `zwaan_cuda/_lib/libggml-cuda.so` in a disjoint namespace (zero file overlap, zero duplicate libs, cleanly uninstallable back to CPU). Dynamically links user's system CUDA runtime or `nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` (proprietary NVIDIA libraries are **never** redistributed inside Apache-2.0 wheels) |
+| **Linux `x86_64` (CPU — PyPI default wheel)** | `pip install --pre "zwaan-inference==0.1.0b1"` (`manylinux_2_28_x86_64`, `ZERO libllama`) | In-process `NativeEngine` (`libzwaan_native_{core,runtime,engine}.so.1` + `libggml` CPU AVX2), `zwaan` CLI, `zwaand` daemon, `ZwaanClient` HTTP/SSE SDK |
+| **Linux `x86_64` (NVIDIA CUDA — disjoint plugin)** | `pip install --pre "zwaan-inference[cuda]==0.1.0b1"` (`zwaan-inference-cuda==0.1.0b1`) | Installs `zwaan_cuda/_lib/libggml-cuda.so` in a disjoint namespace (zero file overlap, zero duplicate libs, cleanly uninstallable back to CPU). Dynamically links user's system CUDA runtime or `nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` (proprietary NVIDIA libraries are **never** redistributed inside Apache-2.0 wheels) |
 | **macOS, Windows, Linux ARM64, ROCm, Metal** | **Unsupported for prebuilt native binaries** (sdist installs pure-Python `ZwaanClient` SDK only) | HTTP/SSE client SDK (`ZwaanClient`) for a remote `zwaand`; native engine & daemon require building from source on supported toolchains |
 
 ## Quick Usage

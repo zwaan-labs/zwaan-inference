@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zwaan-inference"
-version = "0.1.0a5"
+version = "0.1.0b1"
 description = "Zwaan Inference: Hardware-adaptive native LLM inference engine (zero-libllama GGUF runtime, Rust CLI/daemon, and zero-dependency Python API/SDK)."
 readme = "docs/packaging/pypi-readme.md"
 authors = [
@@ -13,7 +13,7 @@ authors = [
 license = "Apache-2.0"
 license-files = ["LICENSE", "THIRD_PARTY_LICENSES.txt"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3",
@@ -55,7 +55,7 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
-cuda = ["zwaan-inference-cuda==0.1.0a5; sys_platform == 'linux' and platform_machine == 'x86_64'"]
+cuda = ["zwaan-inference-cuda==0.1.0b1; sys_platform == 'linux' and platform_machine == 'x86_64'"]
 dev = ["pytest", "ruff"]
 
 [project.scripts]

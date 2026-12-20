@@ -1,6 +1,7 @@
 // Zwaan Native Qwen2 Dense Graph Execution Runtime (G3.4 / G3.5 / G3.7 / G3.8 / G3.10 / G3-P).
 // Zero llama.cpp dependencies (uses libggml compute substrate + Zwaan G2/G3 native components).
 
+#include "zwaan_hybrid_ops.h"
 #include "zwaan_qwen2_runner.h"
 
 #include <algorithm>
@@ -53,7 +54,20 @@ Qwen2Runner::~Qwen2Runner() {
     pinned_kv_idxs_.release();
     pinned_out_ids_.release();
     pinned_mask_.release();
+    pinned_mask_swa_.release();
+    pinned_rs_read_.release();
+    pinned_rs_write_.release();
+    pinned_ple_rows_.release();
+    pinned_qsa_pool_cells_.release();
+    pinned_qsa_pool_idxs_.release();
+    pinned_qsa_pool_mask_.release();
+    pinned_qsa_tail_idxs_.release();
+    pinned_qsa_new_idxs_.release();
+    pinned_qsa_new_rep_.release();
+    pinned_qsa_new_pos_.release();
     pinned_scalars_.release();
+    moe_streamer_.reset();
+    recr_.destroy();
     pkv_.destroy();
     kv_.destroy();
     pool_.destroy_all();
@@ -169,26 +183,50 @@ bool Qwen2Runner::can_use_host_embd(bool need_eval_cb) const {
 bool Qwen2Runner::dequant_tokens_to_host(const int32_t * tokens, int32_t n_tokens, float * dst) const {
     const ggml_tensor * te = model_->tok_embd();
     if (!te || !te->data || !dst) { return false; }
-    const int64_t n_embd = model_->arch().n_embd;
-    const size_t  row_nb = te->nb[1];
-    const uint8_t * base = static_cast<const uint8_t *>(te->data);
+    const int64_t n_embd  = model_->arch().n_embd;
+    const int64_t n_vocab = model_->arch().n_vocab;
+    const size_t  row_nb  = te->nb[1];
+    const float   sc      = model_->arch().embd_scale;
+    const bool    on_host = !te->buffer || ggml_backend_buffer_is_host(te->buffer);
+    const uint8_t * base  = on_host ? static_cast<const uint8_t *>(te->data) : nullptr;
 
     if (te->type == GGML_TYPE_F32) {
         const size_t row_bytes = static_cast<size_t>(n_embd) * sizeof(float);
         for (int32_t i = 0; i < n_tokens; ++i) {
-            std::memcpy(dst + static_cast<size_t>(i) * n_embd,
-                        base + static_cast<size_t>(tokens[i]) * row_nb,
-                        row_bytes);
+            if (tokens[i] < 0 || tokens[i] >= n_vocab) { return false; }
+            float * row = dst + static_cast<size_t>(i) * n_embd;
+            const size_t off = static_cast<size_t>(tokens[i]) * row_nb;
+            if (on_host) {
+                std::memcpy(row, base + off, row_bytes);
+            } else {
+                ggml_backend_tensor_get(te, row, off, row_bytes);
+            }
+            if (sc != 1.0f) {
+                for (int64_t j = 0; j < n_embd; ++j) { row[j] *= sc; }
+            }
         }
         return true;
     }
 
     const ggml_type_traits * traits = ggml_get_type_traits(te->type);
     if (!traits || !traits->to_float) { return false; }
+    std::vector<uint8_t> row_buf;
+    if (!on_host) { row_buf.resize(row_nb); }
     for (int32_t i = 0; i < n_tokens; ++i) {
-        traits->to_float(base + static_cast<size_t>(tokens[i]) * row_nb,
-                         dst + static_cast<size_t>(i) * n_embd,
-                         n_embd);
+        if (tokens[i] < 0 || tokens[i] >= n_vocab) { return false; }
+        float * row = dst + static_cast<size_t>(i) * n_embd;
+        const size_t off = static_cast<size_t>(tokens[i]) * row_nb;
+        const void * src_row = nullptr;
+        if (on_host) {
+            src_row = base + off;
+        } else {
+            ggml_backend_tensor_get(te, row_buf.data(), off, row_nb);
+            src_row = row_buf.data();
+        }
+        traits->to_float(src_row, row, n_embd);
+        if (sc != 1.0f) {
+            for (int64_t j = 0; j < n_embd; ++j) { row[j] *= sc; }
+        }
     }
     return true;
 }
@@ -200,20 +238,32 @@ bool Qwen2Runner::resolve_attention_dispatch(std::string & err_out) {
 
     auto backend_supports_fa = [&](ggml_backend_t be) -> bool {
         if (!be || kv_is_f32) { return false; }
-        std::vector<uint8_t> tmp(ggml_tensor_overhead() * 16 + 2048);
-        ggml_init_params gp{tmp.size(), tmp.data(), true};
-        ggml_context * pctx = ggml_init(gp);
-        if (!pctx) { return false; }
-        ggml_tensor * q = ggml_new_tensor_4d(pctx, GGML_TYPE_F32, arch.head_dim_k, 1, arch.n_head, 1);
-        ggml_tensor * k = ggml_new_tensor_4d(pctx, cfg_.kv_type_k, arch.head_dim_k, 256, arch.n_head_kv, 1);
-        ggml_tensor * v = ggml_new_tensor_4d(pctx, cfg_.kv_type_v, arch.head_dim_v, 256, arch.n_head_kv, 1);
-        ggml_tensor * m = ggml_new_tensor_4d(pctx, GGML_TYPE_F16, 256, 1, 1, 1);
-        ggml_tensor * fa = ggml_flash_attn_ext(
-            pctx, q, k, v, m, 1.0f / std::sqrt(static_cast<float>(arch.head_dim_k)), 0.0f, 0.0f);
-        ggml_prec_set_acc(fa, GGML_PREC_F32);
-        const bool ok = ggml_backend_supports_op(be, fa);
-        ggml_free(pctx);
-        return ok;
+        auto probe_hd = [&](int64_t hkv, int64_t hd_k, int64_t hd_v) -> bool {
+            std::vector<uint8_t> tmp(ggml_tensor_overhead() * 16 + 2048);
+            ggml_init_params gp{tmp.size(), tmp.data(), true};
+            ggml_context * pctx = ggml_init(gp);
+            if (!pctx) { return false; }
+            ggml_tensor * q = ggml_new_tensor_4d(pctx, GGML_TYPE_F32, hd_k, 1, arch.n_head, 1);
+            ggml_tensor * k = ggml_new_tensor_4d(pctx, cfg_.kv_type_k, hd_k, 256, hkv, 1);
+            ggml_tensor * v = ggml_new_tensor_4d(pctx, cfg_.kv_type_v, hd_v, 256, hkv, 1);
+            ggml_tensor * m = ggml_new_tensor_4d(pctx, GGML_TYPE_F16, 256, 1, 1, 1);
+            ggml_tensor * fa = ggml_flash_attn_ext(
+                pctx, q, k, v, m, 1.0f / std::sqrt(static_cast<float>(hd_k)), 0.0f, 0.0f);
+            ggml_prec_set_acc(fa, GGML_PREC_F32);
+            const bool ok = ggml_backend_supports_op(be, fa);
+            ggml_free(pctx);
+            return ok;
+        };
+        if (!probe_hd(arch.n_head_kv, arch.head_dim_k, arch.head_dim_v)) { return false; }
+        for (int64_t il = 0; il < arch.n_layers; ++il) {
+            const int64_t hkv = arch.head_kv_at(il);
+            const int64_t hk = arch.head_dim_k_at(il);
+            const int64_t hv = arch.head_dim_v_at(il);
+            if ((hkv != arch.n_head_kv || hk != arch.head_dim_k || hv != arch.head_dim_v) && !probe_hd(hkv, hk, hv)) {
+                return false;
+            }
+        }
+        return true;
     };
 
     ggml_backend_t attn_be = (gpu_backend_ && cfg_.kv_offload) ? gpu_backend_ : cpu_backend_;
@@ -256,8 +306,9 @@ ExecResult Qwen2Runner::create(
         const Qwen2ContextConfig &     cfg,
         std::unique_ptr<Qwen2Runner> & out_runner) {
     out_runner.reset();
-    if (model.arch().kind != ArchKind::Qwen2Dense) {
-        return {ExecStatus::Unsupported, "Qwen2Runner only supports ArchKind::Qwen2Dense"};
+    if (!is_native_supported_arch(model.arch().kind)) {
+        return {ExecStatus::Unsupported,
+                "native runtime does not support architecture '" + model.arch().arch_name + "'"};
     }
     if (cfg.n_ctx <= 0 || cfg.n_ubatch <= 0) {
         return {ExecStatus::InvalidArgument, "n_ctx and n_ubatch must be positive"};
@@ -317,6 +368,103 @@ ExecResult Qwen2Runner::create(
     }
 
     const auto & arch = model.arch();
+    r->is_hybrid_ = is_hybrid_arch(arch.kind);
+    r->has_global_attn_ = false;
+    for (int64_t il = 0; il < arch.n_layers; ++il) {
+        if (arch.is_recurrent_at(il)) { continue; }
+        const bool is_swa = arch.any_swa_layer && il < static_cast<int64_t>(arch.is_swa_layer.size()) &&
+                            arch.is_swa_layer[static_cast<size_t>(il)] != 0;
+        if (!is_swa) { r->has_global_attn_ = true; break; }
+    }
+    if (r->is_hybrid_ && arch.indexer.enabled && arch.indexer.kpool > 0 && cfg.n_ctx > arch.indexer.top_k) {
+        if (arch.indexer.kpool < 2 || arch.indexer.top_k < arch.indexer.kpool ||
+            (arch.indexer.top_k % arch.indexer.kpool) != 0) {
+            return {ExecStatus::Unsupported,
+                    "qwen4exp QSA requires kpool >= 2 dividing indexer.top_k (top_k >= kpool, fail-closed)"};
+        }
+        r->qsa_active_ = true;
+        ggml_backend_t qsa_be = (r->gpu_backend_ && cfg.kv_offload) ? r->gpu_backend_ : r->cpu_backend_;
+        r->qsa_use_li_op_ = qsa::backend_supports_lightning_indexer(
+            qsa_be, arch.indexer.head_size, arch.indexer.n_head);
+        r->qsa_use_topk_mask_op_ = qsa::backend_supports_top_k_mask(
+            qsa_be, r->use_flash_attn_ ? GGML_TYPE_F16 : GGML_TYPE_F32,
+            cfg.n_ctx, arch.indexer.kpool, std::max<int64_t>(1, arch.indexer.top_k / arch.indexer.kpool));
+    }
+
+    // Build canonical StateCompatDescriptor (covers identity, KV layout, effective attention & recurrent schema).
+    uint64_t kv_dig = 14695981039346656037ULL;
+    uint32_t n_attn_l = 0, n_shared_l = 0;
+    for (int64_t il = 0; il < arch.n_layers; ++il) {
+        const int32_t src = arch.kv_source_at(il);
+        if (src == -1) { n_attn_l++; }
+        else if (src >= 0) { n_attn_l++; n_shared_l++; }
+        auto mix = [&](uint64_t v) { kv_dig ^= v; kv_dig *= 1099511628211ULL; };
+        mix(static_cast<uint64_t>(src + 2));
+        mix(static_cast<uint64_t>(arch.head_dim_k_at(il)));
+        mix(static_cast<uint64_t>(arch.head_dim_v_at(il)));
+        mix(static_cast<uint64_t>(arch.head_kv_at(il)));
+    }
+    const char * env_rd_compat = getenv_zwaan_or_argus("ZWAAN_KV_ROT_DISABLE", "ARGUS_KV_ROT_DISABLE");
+    const bool kv_rot_on = !(env_rd_compat && std::strcmp(env_rd_compat, "1") == 0) &&
+                           (ggml_is_quantized(cfg.kv_type_k) || ggml_is_quantized(cfg.kv_type_v));
+    const bool use_gpu_kv_eff = cfg.kv_offload && (gpu_dev != nullptr);
+    StateCompatDescriptor cd{};
+    cd.model_sha256       = !cfg.model_sha256.empty() ? cfg.model_sha256 : ("gguf_bytes:" + std::to_string(model.gguf().total_tensor_bytes()));
+    cd.model_revision     = cfg.model_revision;
+    cd.arch_name          = arch.arch_name;
+    cd.arch_kind          = arch_kind_name(arch.kind);
+    cd.rope_config        = "mode=" + std::to_string(static_cast<int>(arch.rope_mode)) +
+                            ",dim=" + std::to_string(arch.rope_dim) +
+                            ",base=" + std::to_string(arch.rope_freq_base) +
+                            ",scale=" + std::to_string(arch.rope_freq_scale);
+    if (arch.rope_mode == RopeMode::Imrope) {
+        cd.rope_config += ",sec=" + std::to_string(arch.hybrid.rope_sections[0]) + "/" +
+                          std::to_string(arch.hybrid.rope_sections[1]) + "/" +
+                          std::to_string(arch.hybrid.rope_sections[2]) + "/" +
+                          std::to_string(arch.hybrid.rope_sections[3]);
+    }
+    cd.adapter_id         = cfg.adapter_id;
+    cd.kv_type_k          = cfg.kv_type_k;
+    cd.kv_type_v          = cfg.kv_type_v;
+    cd.kv_block_size      = cfg.paged_kv ? (cfg.paged_block_size > 0 ? cfg.paged_block_size : 16u) : 256u;
+    cd.kv_layout_ver      = cfg.paged_kv ? 2u : 1u;
+    cd.has_hetero_kv      = arch.has_hetero_kv || r->is_hybrid_;
+    cd.n_attn_layers      = n_attn_l;
+    cd.n_shared_kv_layers = n_shared_l;
+    cd.kv_layout_digest   = kv_dig;
+    cd.attn_semantics.impl            = r->use_flash_attn_ ? AttentionImplKind::FlashAttn : AttentionImplKind::Standard;
+    cd.attn_semantics.backend_name    = use_gpu_kv_eff ? (ggml_backend_name(r->gpu_backend_)) : "cpu";
+    cd.attn_semantics.device_arch     = use_gpu_kv_eff ? (ggml_backend_dev_description(gpu_dev)) : "cpu";
+    cd.attn_semantics.kernel_version  = "ggml-1579b02";
+    cd.attn_semantics.effective_accum = r->use_flash_attn_ ? AccumPrecision::F16 : AccumPrecision::F32;
+    cd.attn_semantics.flash_attn_on   = r->use_flash_attn_;
+    cd.attn_semantics.kv_rotation_on  = kv_rot_on;
+    cd.attn_semantics.swa_enabled     = arch.any_swa_layer;
+    cd.attn_semantics.qsa_enabled     = r->qsa_active_;
+    cd.attn_semantics.numerical_flags = "paged=" + std::string(cfg.paged_kv ? "1" : "0") +
+                                        ",kv_offload=" + (use_gpu_kv_eff ? "1" : "0");
+    cd.recurrent_schema = arch.recurrent;
+    r->compat_desc_ = cd;
+
+    uint64_t compat_digest = 14695981039346656037ULL;
+    auto hstr = [&](const std::string & s) {
+        for (unsigned char c : s) { compat_digest ^= c; compat_digest *= 1099511628211ULL; }
+    };
+    auto hu64 = [&](uint64_t v) {
+        compat_digest ^= v + 0x9e3779b97f4a7c15ULL + (compat_digest << 6) + (compat_digest >> 2);
+    };
+    hstr(cd.arch_kind); hstr(cd.rope_config);
+    hstr(cd.attn_semantics.backend_name); hstr(cd.attn_semantics.device_arch);
+    hstr(cd.attn_semantics.kernel_version); hstr(cd.attn_semantics.numerical_flags);
+    hu64(static_cast<uint64_t>(cd.attn_semantics.impl));
+    hu64(static_cast<uint64_t>(cd.attn_semantics.effective_accum));
+    hu64(cd.attn_semantics.kv_rotation_on ? 1u : 0u);
+    hu64(cd.attn_semantics.swa_enabled ? 1u : 0u);
+    hu64(cd.attn_semantics.qsa_enabled ? 1u : 0u);
+    hu64(cd.kv_layout_digest);
+    hu64(cd.recurrent_schema.layer_map_digest);
+    hu64(cd.recurrent_schema.state_bytes_seq);
+
     std::string kv_err;
     if (cfg.paged_kv) {
         const uint32_t bs = cfg.paged_block_size > 0 ? cfg.paged_block_size : 16u;
@@ -330,8 +478,13 @@ ExecResult Qwen2Runner::create(
         PagedKvConfig pcfg{};
         pcfg.n_layers            = arch.n_layers;
         pcfg.n_head_kv           = arch.n_head_kv;
+        pcfg.n_head_kv_per_layer = arch.n_head_kv_per_layer;
         pcfg.head_dim_k          = arch.head_dim_k;
         pcfg.head_dim_v          = arch.head_dim_v;
+        pcfg.head_dim_k_per_layer = arch.head_dim_k_per_layer;
+        pcfg.head_dim_v_per_layer = arch.head_dim_v_per_layer;
+        pcfg.kv_source_layer      = arch.kv_source_layer;
+        pcfg.compat_digest        = compat_digest;
         pcfg.n_ctx               = cfg.n_ctx;
         pcfg.n_seq_max           = cfg.n_seq_max;
         pcfg.block_size          = bs;
@@ -366,8 +519,12 @@ ExecResult Qwen2Runner::create(
         KvCacheConfig kv_cfg{};
         kv_cfg.n_layers   = arch.n_layers;
         kv_cfg.n_head_kv  = arch.n_head_kv;
+        kv_cfg.n_head_kv_per_layer = arch.n_head_kv_per_layer;
         kv_cfg.head_dim_k = arch.head_dim_k;
         kv_cfg.head_dim_v = arch.head_dim_v;
+        kv_cfg.head_dim_k_per_layer = arch.head_dim_k_per_layer;
+        kv_cfg.head_dim_v_per_layer = arch.head_dim_v_per_layer;
+        kv_cfg.kv_source_layer      = arch.kv_source_layer;
         kv_cfg.n_ctx      = cfg.n_ctx;
         kv_cfg.n_seq_max  = cfg.n_seq_max;
         kv_cfg.type_k     = cfg.kv_type_k;
@@ -387,6 +544,56 @@ ExecResult Qwen2Runner::create(
         }
     }
 
+    // Allocate hybrid O(1) recurrent / conv / PLE-conv state store when model has recurrent layers.
+    if (r->is_hybrid_) {
+        RecurrentStoreConfig rcfg{};
+        rcfg.schema               = arch.recurrent;
+        rcfg.n_seq_max            = cfg.n_seq_max;
+        // QSA kpool rows are indexed by physical KV slot (kv_idxs), which can exceed cfg.n_ctx
+        // when PagedKV pads GPU slabs to 256 rows or allocates extra blocks for multi-seq COW/reuse.
+        rcfg.n_ctx                = r->qsa_active_
+            ? std::max<int32_t>(cfg.n_ctx, r->kv_tier_row_capacity())
+            : cfg.n_ctx;
+        rcfg.offload_to_gpu       = cfg.kv_offload && (gpu_dev != nullptr);
+        rcfg.use_pinned_host      = cfg.paged_pinned_host;
+        rcfg.enable_tx_backups    = cfg.enable_recurrent_tx_backups;
+        rcfg.max_checkpoint_bytes = cfg.recurrent_max_checkpoint_bytes;
+        rcfg.max_checkpoints      = cfg.recurrent_max_checkpoints;
+        rcfg.compat               = r->compat_desc_;
+        rcfg.layers.resize(static_cast<size_t>(arch.n_layers));
+        const int64_t head_d   = arch.hybrid.ssm_state_size;
+        const int64_t n_kh     = arch.hybrid.ssm_group_count;
+        const int64_t n_vh     = arch.hybrid.ssm_time_step_rank;
+        const int64_t conv_dim = 2 * head_d * n_kh + head_d * n_vh;
+        for (int64_t il = 0; il < arch.n_layers; ++il) {
+            auto & ls = rcfg.layers[static_cast<size_t>(il)];
+            ls.layer_idx = static_cast<int32_t>(il);
+            if (arch.is_recurrent_at(il)) {
+                ls.is_recurrent  = true;
+                ls.conv_cols     = arch.hybrid.ssm_conv_kernel - 1;
+                ls.conv_channels = conv_dim;
+                ls.ssm_elems     = head_d * head_d * n_vh;
+            }
+            if (arch.is_ple_at(il)) {
+                ls.is_ple_conv   = true;
+                ls.ple_hist_cols = (arch.ple_ngram.conv_kernel - 1) * arch.ple_ngram.ngram_size;
+                ls.ple_channels  = arch.hc.count * arch.n_embd;
+            }
+            if (r->qsa_active_ && il < static_cast<int64_t>(arch.indexer.compress_ratios.size()) &&
+                arch.indexer.compress_ratios[static_cast<size_t>(il)] > 0) {
+                ls.is_qsa_kpool  = true;
+                ls.qsa_kpool_dim = 2 * arch.indexer.head_size;
+            }
+        }
+        std::string rerr;
+        const RecurrentStatus rst = r->recr_.allocate(
+            r->pool_, gpu_dev, r->gpu_backend_, r->cpu_backend_, rcfg, &rerr);
+        if (rst != RecurrentStatus::Ok) {
+            return {rst == RecurrentStatus::OutOfMemory ? ExecStatus::OutOfMemory : ExecStatus::InvalidArgument,
+                    rerr.empty() ? recurrent_status_name(rst) : rerr};
+        }
+    }
+
     // Determine whether single-GPU-split host embedding dequant is safe and beneficial:
     // true when GPU holds all transformer layers + output + KV, while token_embd stays on CPU mmap.
     const auto & ms = model.stats();
@@ -397,6 +604,8 @@ ExecResult Qwen2Runner::create(
          (ggml_get_type_traits(te->type) && ggml_get_type_traits(te->type)->to_float != nullptr));
     r->host_embd_cap_ = (r->gpu_backend_ != nullptr)
                      && kv_on_gpu
+                     && !r->is_hybrid_
+                     && (arch.ple_dim == 0)
                      && !ms.tok_embd_on_gpu
                      && ms.output_on_gpu
                      && (ms.offloaded_layers == static_cast<uint32_t>(arch.n_layers))
@@ -428,6 +637,17 @@ ExecResult Qwen2Runner::create(
     r->pinned_kv_idxs_.set_host_buft(host_buft);
     r->pinned_out_ids_.set_host_buft(host_buft);
     r->pinned_mask_.set_host_buft(host_buft);
+    r->pinned_mask_swa_.set_host_buft(host_buft);
+    r->pinned_rs_read_.set_host_buft(host_buft);
+    r->pinned_rs_write_.set_host_buft(host_buft);
+    r->pinned_ple_rows_.set_host_buft(host_buft);
+    r->pinned_qsa_pool_cells_.set_host_buft(host_buft);
+    r->pinned_qsa_pool_idxs_.set_host_buft(host_buft);
+    r->pinned_qsa_pool_mask_.set_host_buft(host_buft);
+    r->pinned_qsa_tail_idxs_.set_host_buft(host_buft);
+    r->pinned_qsa_new_idxs_.set_host_buft(host_buft);
+    r->pinned_qsa_new_rep_.set_host_buft(host_buft);
+    r->pinned_qsa_new_pos_.set_host_buft(host_buft);
     r->pinned_scalars_.set_host_buft(host_buft);
 
     const size_t ubatch_sz = static_cast<size_t>(r->cfg_.n_ubatch);
@@ -442,6 +662,16 @@ ExecResult Qwen2Runner::create(
     const size_t mask_elem_bytes = r->use_flash_attn_ ? sizeof(uint16_t) : sizeof(float);
     const int32_t max_kv_rows = r->kv_tier_row_capacity();
     r->pinned_mask_.ensure_bytes(ubatch_sz * static_cast<size_t>(max_kv_rows) * mask_elem_bytes);
+    if (arch.any_swa_layer) {
+        r->pinned_mask_swa_.ensure_bytes(ubatch_sz * static_cast<size_t>(max_kv_rows) * mask_elem_bytes);
+    }
+    if (r->is_hybrid_) {
+        r->pinned_rs_read_.ensure_bytes(static_cast<size_t>(cfg.n_seq_max) * sizeof(int32_t));
+        r->pinned_rs_write_.ensure_bytes(static_cast<size_t>(cfg.n_seq_max) * sizeof(int64_t));
+        if (arch.ple_ngram.enabled) {
+            r->pinned_ple_rows_.ensure_bytes(ubatch_sz * static_cast<size_t>(arch.ple_ngram.n_heads) * sizeof(int32_t));
+        }
+    }
     r->pinned_scalars_.ensure_bytes(16);
     r->stats_.using_pinned_host = r->pinned_logits_.is_pinned();
     r->stats_.using_gpu_argmax  = r->gpu_argmax_cap_;
@@ -455,7 +685,10 @@ ExecResult Qwen2Runner::create(
     backends.push_back(r->cpu_backend_);
     bufts.push_back(ggml_backend_get_default_buffer_type(r->cpu_backend_));
 
-    const size_t graph_nodes_cap = std::max<size_t>(4096, static_cast<size_t>(arch.n_layers) * 96 + 512);
+    const size_t nodes_per_layer = arch.moe.enabled
+        ? static_cast<size_t>((r->is_hybrid_ ? 260 : 160) + arch.moe.n_expert_used * 8)
+        : (r->is_hybrid_ ? 240u : (arch.ple_dim > 0 ? 160u : 128u));
+    const size_t graph_nodes_cap = std::max<size_t>(4096, static_cast<size_t>(arch.n_layers) * nodes_per_layer + 512);
     r->sched_ = ggml_backend_sched_new(
         backends.data(), bufts.data(), static_cast<int>(backends.size()),
         graph_nodes_cap, /*parallel=*/false, /*op_offload=*/true);
@@ -479,8 +712,16 @@ ExecResult Qwen2Runner::create(
     for (int32_t i = 0; i < n_measure_out; ++i) {
         measure_out.push_back(r->cfg_.n_ubatch - n_measure_out + i);
     }
+    qsa::QsaKpoolPlan measure_qsa{};
+    const qsa::QsaKpoolPlan * measure_qsa_ptr = nullptr;
+    if (r->qsa_active_) {
+        measure_qsa.kpool = static_cast<uint32_t>(arch.indexer.kpool);
+        measure_qsa.n_pool = std::max<uint32_t>(1u, static_cast<uint32_t>(max_kv_rows / arch.indexer.kpool));
+        measure_qsa.n_new = std::max<uint32_t>(1u, static_cast<uint32_t>(r->cfg_.n_ubatch / arch.indexer.kpool + r->cfg_.n_seq_max));
+        measure_qsa_ptr = &measure_qsa;
+    }
     if (!r->build_graph(r->cfg_.n_ubatch, max_kv_rows, measure_out,
-                        r->host_embd_cap_, r->gpu_argmax_cap_, measure)) {
+                        r->host_embd_cap_, r->gpu_argmax_cap_, measure, 1, measure_qsa_ptr)) {
         return {ExecStatus::InternalError, "failed to construct worst-case measure graph"};
     }
     r->pin_graph_inputs_to_gpu(measure);
@@ -500,7 +741,51 @@ ExecResult Qwen2Runner::create(
     } else {
         r->stats_.kv_cache_bytes = r->kv_.total_bytes();
     }
+    if (r->is_hybrid_) {
+        const auto rs = r->recr_.stats();
+        r->stats_.recurrent_bytes_total = rs.gpu_bytes_total + rs.host_bytes_total;
+        r->stats_.recurrent_bytes_seq   = rs.state_bytes_seq;
+    }
     r->stats_.using_flash_attn      = r->use_flash_attn_;
+    if (arch.moe.enabled && r->gpu_backend_ &&
+        (cfg.moe_policy == MoEPlacementPolicy::GpuStreamLayerMajor || cfg.moe_policy == MoEPlacementPolicy::Mixed)) {
+        auto strm = std::make_unique<NativeMoEStreamer>();
+        std::string serr;
+        if (strm->init(model, gpu_dev, r->gpu_backend_, cfg.vram_reserve_bytes, &serr) != MoEStreamStatus::Ok) {
+            return {ExecStatus::InternalError, serr};
+        }
+        std::vector<MoEStreamLayerPlan> plans(static_cast<size_t>(arch.n_layers));
+        for (int64_t il = 0; il < arch.n_layers; ++il) {
+            auto & lp = plans[static_cast<size_t>(il)];
+            lp.layer_idx = static_cast<int32_t>(il);
+            if (strm->is_layer_pinned_on_gpu(static_cast<int32_t>(il))) {
+                lp.residence = MoEStreamTier::VramPinned;
+            } else if (cfg.moe_host_pin_budget_bytes > 0) {
+                lp.residence = MoEStreamTier::HostPinned;
+            } else {
+                lp.residence = MoEStreamTier::HostMmap;
+            }
+        }
+        MoEStreamConfig scfg{};
+        scfg.vram_stage_budget_bytes = cfg.moe_vram_stage_budget_bytes;
+        scfg.host_pin_budget_bytes   = cfg.moe_host_pin_budget_bytes;
+        scfg.ring_slots              = cfg.moe_ring_slots;
+        scfg.async_prefetch          = cfg.moe_async_prefetch;
+        scfg.enforce_swap_guard      = cfg.moe_enforce_swap_guard;
+        const MoEStreamStatus pst = strm->plan_layers(plans, scfg, &serr);
+        if (pst != MoEStreamStatus::Ok) {
+            return {pst == MoEStreamStatus::OutOfBudget || pst == MoEStreamStatus::SwapPressure
+                        ? ExecStatus::OutOfMemory : ExecStatus::InternalError,
+                    serr};
+        }
+        r->moe_streamer_ = std::move(strm);
+    } else if (arch.moe.enabled && r->gpu_backend_ && cfg.moe_policy == MoEPlacementPolicy::CpuExperts) {
+        auto strm = std::make_unique<NativeMoEStreamer>();
+        std::string serr;
+        if (strm->init(model, gpu_dev, r->gpu_backend_, cfg.vram_reserve_bytes, &serr) == MoEStreamStatus::Ok) {
+            r->moe_streamer_ = std::move(strm);
+        }
+    }
     r->samplers_.resize(static_cast<size_t>(cfg.n_seq_max));
     for (int32_t s = 0; s < cfg.n_seq_max; ++s) {
         r->samplers_[static_cast<size_t>(s)].reset(42u, static_cast<uint64_t>(s) + 1u);
@@ -510,450 +795,17 @@ ExecResult Qwen2Runner::create(
     return {ExecStatus::Ok, {}};
 }
 
-ExecResult Qwen2Runner::eval_ubatch(
-        const int32_t *              tokens,
-        const int32_t *              positions,
-        const int32_t *              seq_ids,
-        int32_t                      n_tokens,
-        const std::vector<int32_t> & out_ids) {
-    if (invalidated_.load(std::memory_order_acquire)) {
-        return {ExecStatus::ContextInvalid, "context is invalidated; destroy and recreate"};
-    }
-    const auto & arch = model_->arch();
-    for (int32_t i = 0; i < n_tokens; ++i) {
-        if (tokens[i] < 0 || tokens[i] >= arch.n_vocab) {
-            return {ExecStatus::InvalidArgument,
-                    "token ID out of vocab range: " + std::to_string(tokens[i])};
-        }
-    }
-
-    BatchKvPlan    plan{};
-    PagedBatchPlan pplan{};
-    std::vector<int32_t> zero_sids;
-    const int32_t * eff_seq_ids = seq_ids;
-    if (cfg_.paged_kv) {
-        if (!eff_seq_ids) {
-            zero_sids.assign(static_cast<size_t>(n_tokens), 0);
-            eff_seq_ids = zero_sids.data();
-        }
-        const PagedKvStatus pst = pkv_.prepare_batch_write(
-            tokens, eff_seq_ids, positions, static_cast<size_t>(n_tokens), pkv_.default_exec_tier(), pplan);
-        if (pst != PagedKvStatus::Ok) {
-            ExecStatus st = ExecStatus::InvalidArgument;
-            if (pst == PagedKvStatus::OutOfMemory) { st = ExecStatus::OutOfMemory; }
-            else if (pst == PagedKvStatus::ContextOverflow) { st = ExecStatus::ContextOverflow; }
-            else if (pst == PagedKvStatus::Unsupported) { st = ExecStatus::Unsupported; }
-            else if (pst == PagedKvStatus::TransferFailed || pst == PagedKvStatus::TransferIncomplete) { st = ExecStatus::InternalError; }
-            return {st, pplan.error.empty() ? paged_kv_status_name(pst) : pplan.error};
-        }
-    } else {
-        if (!kv_.prepare_batch_write(seq_ids, positions, static_cast<size_t>(n_tokens), plan)) {
-            ExecStatus st = ExecStatus::InvalidArgument;
-            if (plan.overflow) {
-                st = (plan.error.find("KV pool capacity exhausted") != std::string::npos)
-                    ? ExecStatus::OutOfMemory
-                    : ExecStatus::ContextOverflow;
-            }
-            return {st, plan.error};
-        }
-    }
-
-    bool plan_settled = false;
-    auto abort_active_plan = [&]() {
-        if (plan_settled) { return; }
-        plan_settled = true;
-        if (cfg_.paged_kv) { pkv_.abort_batch_write(pplan); }
-        else               { kv_.abort_batch_write(plan); }
-    };
-    auto release_pins_only = [&]() {
-        plan_settled = true;
-        if (cfg_.paged_kv) { pkv_.release_exec_pins(pplan); }
-    };
-    // RAII guard ensures exec_pins and staged sequence edits roll back if any allocation throws.
-    struct PlanGuard {
-        bool & settled;
-        const std::function<void()> on_abort;
-        ~PlanGuard() { if (!settled) { on_abort(); } }
-    } plan_guard{plan_settled, abort_active_plan};
-    const bool plan_is_overwrite = cfg_.paged_kv ? pplan.is_overwrite : plan.is_overwrite;
-    const auto & plan_seq_ids    = cfg_.paged_kv ? pplan.seq_ids      : plan.seq_ids;
-    const auto & plan_positions  = cfg_.paged_kv ? pplan.positions    : plan.positions;
-    const auto & plan_kv_idxs    = cfg_.paged_kv ? pplan.kv_idxs      : plan.kv_idxs;
-
-    const auto t_cancel_check = std::chrono::steady_clock::now();
-    if (check_aborted()) {
-        // Nothing has been written to KV prior to graph launch, so rollback is safe even on overwrite.
-        abort_active_plan();
-        stats_.last_cancel_us = elapsed_us(t_cancel_check, std::chrono::steady_clock::now());
-        return {ExecStatus::Cancelled, "execution cancelled before launch"};
-    }
-
-    set_cpu_threads(n_tokens > 1 ? cfg_.n_threads_batch : cfg_.n_threads);
-    eval_aborted_.store(false, std::memory_order_release);
-
-    const bool use_gpu_fa = (pplan.exec_tier == KvTier::Gpu) && use_flash_attn_;
-    const int32_t n_kv = cfg_.paged_kv
-        ? (use_gpu_fa ? std::min(pkv_.tier_slot_capacity(pplan.exec_tier), ((pplan.active_kv_pad + 255) / 256) * 256)
-                      : pplan.active_kv_pad)
-        : plan.active_kv_pad;
-
-    const bool need_eval_cb = static_cast<bool>(node_observer_) || (abort_cb_ != nullptr);
-    if (need_eval_cb != last_eval_cb_) {
-        ggml_backend_sched_set_eval_callback(
-            sched_,
-            need_eval_cb ? &Qwen2Runner::ggml_eval_observe_trampoline : nullptr,
-            need_eval_cb ? this : nullptr);
-        last_eval_cb_ = need_eval_cb;
-    }
-
-    const bool use_host_embd  = can_use_host_embd(need_eval_cb);
-    const bool use_gpu_argmax = gpu_argmax_cap_ && (out_ids.size() == 1) && !need_eval_cb;
-    const bool can_cache_decode = (n_tokens == 1 && out_ids.size() == 1 && !need_eval_cb);
-    const bool reusing_cached = can_cache_decode && cached_decode_.valid &&
-                                cached_decode_.n_tokens == 1 &&
-                                cached_decode_.n_kv == n_kv &&
-                                cached_decode_.host_embd == use_host_embd &&
-                                cached_decode_.gpu_argmax == use_gpu_argmax;
-
-    GraphHandles local_gh{};
-    GraphHandles * gh_ptr = nullptr;
-
-    if (reusing_cached) {
-        gh_ptr = &cached_decode_;
-        logits_host_valid_  = false;
-        gpu_argmax_ready_   = false;
-        last_logits_tensor_ = nullptr;
-        stats_.graph_reuses++;
-        stats_.last_graph_build_us = 0;
-        stats_.last_graph_alloc_us = 0;
-    } else {
-        release_last_temp_graph();
-        invalidate_cached_graph();
-        const auto t_build0 = std::chrono::steady_clock::now();
-        GraphHandles & target = can_cache_decode ? cached_decode_ : local_gh;
-        if (!build_graph(n_tokens, n_kv, out_ids, use_host_embd, use_gpu_argmax, target)) {
-            abort_active_plan();
-            return {ExecStatus::InternalError, "failed to build Qwen2 compute graph"};
-        }
-        const auto t_build1 = std::chrono::steady_clock::now();
-        stats_.graph_builds++;
-        stats_.last_graph_build_us = elapsed_us(t_build0, t_build1);
-
-        const auto t_alloc0 = std::chrono::steady_clock::now();
-        ggml_backend_sched_reset(sched_);
-        pin_graph_inputs_to_gpu(target);
-        const bool alloc_ok = ggml_backend_sched_alloc_graph(sched_, target.gf);
-        const auto t_alloc1 = std::chrono::steady_clock::now();
-        stats_.graph_allocs++;
-        stats_.last_graph_alloc_us = elapsed_us(t_alloc0, t_alloc1);
-        stats_.last_sched_splits = ggml_backend_sched_get_n_splits(sched_);
-
-        if (!alloc_ok) {
-            if (can_cache_decode) { invalidate_cached_graph(); }
-            else { ggml_free(local_gh.gctx); }
-            abort_active_plan();
-            return {ExecStatus::OutOfMemory, "ggml_backend_sched_alloc_graph failed"};
-        }
-        gh_ptr = &target;
-    }
-    GraphHandles & gh = *gh_ptr;
-    auto release_temp_graph_now = [&]() {
-        if (!can_cache_decode && local_gh.gctx) {
-            ggml_free(local_gh.gctx);
-            local_gh.gctx = nullptr;
-        }
-    };
-
-    // Helper: non-blocking async H2D from pinned host memory when tensor is on GPU (zero extra syncs!).
-    auto set_input_pinned = [&](ggml_tensor * t, const void * pinned_src, size_t offset, size_t nbytes) {
-        if (!t || nbytes == 0) { return; }
-        ggml_backend_t be = ggml_backend_sched_get_tensor_backend(sched_, t);
-        if (be && be == gpu_backend_ && pinned_logits_.is_pinned()) {
-            ggml_backend_tensor_set_async(be, t, pinned_src, offset, nbytes);
-        } else {
-            ggml_backend_tensor_set(t, pinned_src, offset, nbytes);
-        }
-    };
-
-    // 1. Upload token embeddings (host-dequantized single GPU split) OR token IDs
-    if (gh.host_embd) {
-        const size_t embd_bytes = static_cast<size_t>(n_tokens) * static_cast<size_t>(arch.n_embd) * sizeof(float);
-        pinned_embd_.ensure_bytes(embd_bytes);
-        float * embd_dst = pinned_embd_.as<float>();
-        if (!dequant_tokens_to_host(tokens, n_tokens, embd_dst)) {
-            release_temp_graph_now();
-            abort_active_plan();
-            return {ExecStatus::InternalError, "host token embedding dequantization failed"};
-        }
-        set_input_pinned(gh.inp_embd, embd_dst, 0, embd_bytes);
-    } else {
-        const size_t tok_bytes = static_cast<size_t>(n_tokens) * sizeof(int32_t);
-        pinned_tokens_.ensure_bytes(tok_bytes);
-        std::memcpy(pinned_tokens_.data(), tokens, tok_bytes);
-        set_input_pinned(gh.inp_tokens, pinned_tokens_.data(), 0, tok_bytes);
-    }
-
-    // 2. Upload positions and KV write indices (I64) from persistent pinned buffers
-    const size_t pos_bytes = static_cast<size_t>(n_tokens) * sizeof(int32_t);
-    const size_t idx_bytes = static_cast<size_t>(n_tokens) * sizeof(int64_t);
-    pinned_pos_.ensure_bytes(pos_bytes);
-    pinned_kv_idxs_.ensure_bytes(idx_bytes);
-    std::memcpy(pinned_pos_.data(), plan_positions.data(), pos_bytes);
-    std::memcpy(pinned_kv_idxs_.data(), plan_kv_idxs.data(), idx_bytes);
-    set_input_pinned(gh.inp_pos, pinned_pos_.data(), 0, pos_bytes);
-    set_input_pinned(gh.inp_kv_idxs, pinned_kv_idxs_.data(), 0, idx_bytes);
-
-    if (gh.inp_out_id) {
-        const size_t oid_bytes = out_ids.size() * sizeof(int32_t);
-        pinned_out_ids_.ensure_bytes(oid_bytes);
-        std::memcpy(pinned_out_ids_.data(), out_ids.data(), oid_bytes);
-        set_input_pinned(gh.inp_out_id, pinned_out_ids_.data(), 0, oid_bytes);
-    }
-
-    // 3. Upload unpadded causal mask (O(1) 2-byte delta update on contiguous single-seq cached decode;
-    //    single-lock coalesced block-slot interval mask in paged mode; per-(seq_id, pos) isolation for multi-seq!)
-    const size_t mask_elems = static_cast<size_t>(n_kv) * static_cast<size_t>(n_tokens);
-    const bool single_seq_fast = !cfg_.paged_kv && kv_.is_contiguous_single_seq();
-    auto fill_paged_mask_rows = [&](auto * mptr, auto ninf_val) {
-        using ElemT = std::remove_pointer_t<decltype(mptr)>;
-        const uint32_t bs = pkv_.block_size();
-        const size_t n_seq_cap = static_cast<size_t>(std::max<int32_t>(1, cfg_.n_seq_max));
-        if (pkv_slot_cache_.size() != n_seq_cap) {
-            pkv_slot_cache_.assign(n_seq_cap, {});
-            pkv_slot_cached_.assign(n_seq_cap, 0u);
-        } else {
-            std::fill(pkv_slot_cached_.begin(), pkv_slot_cached_.end(), 0u);
-        }
-        for (int32_t i = 0; i < n_tokens; ++i) {
-            ElemT * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(n_kv);
-            std::fill_n(row, static_cast<size_t>(n_kv), ninf_val);
-            const int32_t s_i = plan_seq_ids[static_cast<size_t>(i)];
-            const int32_t p_i = plan_positions[static_cast<size_t>(i)];
-            if (s_i < 0 || static_cast<size_t>(s_i) >= n_seq_cap || p_i < 0) { continue; }
-            auto & slots = pkv_slot_cache_[static_cast<size_t>(s_i)];
-            if (!pkv_slot_cached_[static_cast<size_t>(s_i)]) {
-                pkv_.seq_block_slots(s_i, slots);
-                pkv_slot_cached_[static_cast<size_t>(s_i)] = 1u;
-            }
-            const size_t max_lb = static_cast<size_t>(p_i) / bs;
-            int32_t run_start = -1;
-            int32_t run_end = -1;
-            for (size_t lb = 0; lb <= max_lb && lb < slots.size(); ++lb) {
-                const uint32_t slot = slots[lb];
-                if (slot == std::numeric_limits<uint32_t>::max()) { continue; }
-                const int32_t base = static_cast<int32_t>(slot * bs);
-                const int32_t b_start = static_cast<int32_t>(lb * bs);
-                const int32_t valid = std::min<int32_t>(static_cast<int32_t>(bs), p_i - b_start + 1);
-                const int32_t end = std::min<int32_t>(base + valid, n_kv);
-                if (base >= end) { continue; }
-                if (run_start < 0) {
-                    run_start = base;
-                    run_end = end;
-                } else if (base == run_end) {
-                    run_end = end;
-                } else {
-                    std::memset(row + run_start, 0, static_cast<size_t>(run_end - run_start) * sizeof(ElemT));
-                    run_start = base;
-                    run_end = end;
-                }
-            }
-            if (run_start >= 0 && run_start < run_end) {
-                std::memset(row + run_start, 0, static_cast<size_t>(run_end - run_start) * sizeof(ElemT));
-            }
-        }
-    };
-    if (use_flash_attn_) {
-        const uint16_t h_zero = f32_to_f16_mask(0.0f);
-        const uint16_t h_ninf = f32_to_f16_mask(-INFINITY);
-        pinned_mask_.ensure_bytes(mask_elems * sizeof(uint16_t));
-        uint16_t * mptr = pinned_mask_.as<uint16_t>();
-
-        if (single_seq_fast && reusing_cached && n_tokens == 1 &&
-            cached_mask_nkv_ == n_kv && plan_positions[0] == cached_mask_pos_ + 1 &&
-            plan_positions[0] >= 0 && plan_positions[0] < n_kv) {
-            mptr[plan_positions[0]] = h_zero;
-            cached_mask_pos_ = plan_positions[0];
-            set_input_pinned(gh.inp_mask, mptr, 0, mask_elems * sizeof(uint16_t));
-        } else {
-            if (cfg_.paged_kv) {
-                fill_paged_mask_rows(mptr, h_ninf);
-            } else if (single_seq_fast) {
-                for (int32_t i = 0; i < n_tokens; ++i) {
-                    uint16_t * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(n_kv);
-                    const int32_t n_zero = std::min<int32_t>(plan_positions[static_cast<size_t>(i)] + 1, n_kv);
-                    if (n_zero > 0) {
-                        std::memset(row, 0, static_cast<size_t>(n_zero) * sizeof(uint16_t));
-                    }
-                    if (n_zero < n_kv) {
-                        std::fill_n(row + n_zero, static_cast<size_t>(n_kv - n_zero), h_ninf);
-                    }
-                }
-            } else {
-                for (int32_t i = 0; i < n_tokens; ++i) {
-                    uint16_t * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(n_kv);
-                    const int32_t s_i = plan_seq_ids[static_cast<size_t>(i)];
-                    const int32_t p_i = plan_positions[static_cast<size_t>(i)];
-                    for (int32_t c = 0; c < n_kv; ++c) {
-                        const int32_t cs = kv_.cell_seq_id(c);
-                        const int32_t cp = kv_.cell_pos(c);
-                        row[c] = (cs == s_i && cp >= 0 && cp <= p_i) ? h_zero : h_ninf;
-                    }
-                }
-            }
-            if (single_seq_fast && can_cache_decode && n_tokens == 1) {
-                cached_mask_pos_ = plan_positions[0];
-                cached_mask_nkv_ = n_kv;
-            } else {
-                cached_mask_pos_ = -2;
-                cached_mask_nkv_ = 0;
-            }
-            set_input_pinned(gh.inp_mask, mptr, 0, mask_elems * sizeof(uint16_t));
-        }
-    } else {
-        pinned_mask_.ensure_bytes(mask_elems * sizeof(float));
-        float * mptr = pinned_mask_.as<float>();
-        if (cfg_.paged_kv) {
-            fill_paged_mask_rows(mptr, -INFINITY);
-        } else if (single_seq_fast) {
-            for (int32_t i = 0; i < n_tokens; ++i) {
-                float * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(n_kv);
-                const int32_t n_zero = std::min<int32_t>(plan_positions[static_cast<size_t>(i)] + 1, n_kv);
-                if (n_zero > 0) {
-                    std::memset(row, 0, static_cast<size_t>(n_zero) * sizeof(float));
-                }
-                if (n_zero < n_kv) {
-                    std::fill_n(row + n_zero, static_cast<size_t>(n_kv - n_zero), -INFINITY);
-                }
-            }
-        } else {
-            for (int32_t i = 0; i < n_tokens; ++i) {
-                float * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(n_kv);
-                const int32_t s_i = plan_seq_ids[static_cast<size_t>(i)];
-                const int32_t p_i = plan_positions[static_cast<size_t>(i)];
-                for (int32_t c = 0; c < n_kv; ++c) {
-                    const int32_t cs = kv_.cell_seq_id(c);
-                    const int32_t cp = kv_.cell_pos(c);
-                    row[c] = (cs == s_i && cp >= 0 && cp <= p_i) ? 0.0f : -INFINITY;
-                }
-            }
-        }
-        cached_mask_pos_ = -2;
-        cached_mask_nkv_ = 0;
-        set_input_pinned(gh.inp_mask, mptr, 0, mask_elems * sizeof(float));
-    }
-
-    // 4. Launch compute graph + queue async pinned output D2H BEFORE single synchronize!
-    // On GPU greedy path (gh.gpu_argmax), transfer ONLY 8 bytes (argmax int32 + finite-guard float)
-    // and keep gh.logits resident on GPU for lazy on-demand full logits_data() reads!
-    const auto t_comp0 = std::chrono::steady_clock::now();
-    const enum ggml_status st = ggml_backend_sched_graph_compute_async(sched_, gh.gf);
-
-    bool async_scalar_queued = false;
-    bool async_logits_queued = false;
-    size_t logits_bytes = 0;
-    if (st == GGML_STATUS_SUCCESS && gh.logits && gh.n_outputs > 0) {
-        if (gh.gpu_argmax && gh.argmax && gh.logits_sum) {
-            ggml_backend_t be_am = ggml_backend_sched_get_tensor_backend(sched_, gh.argmax);
-            ggml_backend_t be_sm = ggml_backend_sched_get_tensor_backend(sched_, gh.logits_sum);
-            if (be_am && be_sm) {
-                ggml_backend_tensor_get_async(be_am, gh.argmax, pinned_scalars_.data(), 0, sizeof(int32_t));
-                ggml_backend_tensor_get_async(be_sm, gh.logits_sum, pinned_scalars_.data() + 4, 0, sizeof(float));
-                async_scalar_queued = true;
-            }
-        } else {
-            logits_bytes = static_cast<size_t>(gh.n_outputs) * static_cast<size_t>(arch.n_vocab) * sizeof(float);
-            pinned_logits_.ensure_bytes(logits_bytes);
-            ggml_backend_t logits_be = ggml_backend_sched_get_tensor_backend(sched_, gh.logits);
-            if (logits_be) {
-                ggml_backend_tensor_get_async(logits_be, gh.logits, pinned_logits_.data(), 0, logits_bytes);
-                async_logits_queued = true;
-            }
-        }
-    }
-
-    ggml_backend_sched_synchronize(sched_);
-    stats_.sync_calls++;
-    stats_.last_n_outputs = static_cast<uint32_t>(gh.n_outputs);
-    const auto t_comp1 = std::chrono::steady_clock::now();
-    stats_.last_compute_us = elapsed_us(t_comp0, t_comp1);
-
-    const bool aborted = (st == GGML_STATUS_ABORTED) || eval_aborted_.load(std::memory_order_acquire) || check_aborted();
-    if (aborted || st != GGML_STATUS_SUCCESS) {
-        release_temp_graph_now();
-        if (can_cache_decode) { invalidate_cached_graph(); }
-        logits_generation_++;
-        n_outputs_ = 0;
-        output_seq_ids_.clear();
-        if (plan_is_overwrite) {
-            release_pins_only();
-            invalidated_.store(true, std::memory_order_release);
-            stats_.context_invalid = true;
-            return {aborted ? ExecStatus::Cancelled : ExecStatus::InternalError,
-                    "execution aborted/failed during KV overwrite; context invalidated for safety"};
-        }
-        abort_active_plan();
-        if (aborted) {
-            stats_.last_cancel_us = elapsed_us(t_comp0, std::chrono::steady_clock::now());
-            return {ExecStatus::Cancelled, "execution cancelled and KV watermark rolled back cleanly"};
-        }
-        return {ExecStatus::InternalError, "ggml_backend_sched_graph_compute_async failed with status " +
-                                           std::to_string(static_cast<int>(st))};
-    }
-
-    if (gh.logits && gh.n_outputs > 0) {
-        if (async_scalar_queued) {
-            std::memcpy(&gpu_argmax_token_, pinned_scalars_.data(), sizeof(int32_t));
-            std::memcpy(&gpu_logits_sum_, pinned_scalars_.data() + 4, sizeof(float));
-            gpu_argmax_ready_   = true;
-            last_logits_tensor_ = gh.logits;
-            logits_host_valid_  = false;
-            stats_.last_logits_d2h_us = 0;
-            // Keep temp graph metadata alive so lazy logits_data() stays valid until next eval/reset!
-            if (!can_cache_decode) {
-                last_temp_gh_ = local_gh;
-                local_gh.gctx = nullptr;
-            }
-        } else if (async_logits_queued) {
-            gpu_argmax_ready_   = false;
-            last_logits_tensor_ = nullptr;
-            logits_host_valid_  = true;
-            stats_.last_logits_d2h_us = 0;
-            release_temp_graph_now();
-        } else {
-            const auto t_d2h0 = std::chrono::steady_clock::now();
-            logits_bytes = static_cast<size_t>(gh.n_outputs) * static_cast<size_t>(arch.n_vocab) * sizeof(float);
-            pinned_logits_.ensure_bytes(logits_bytes);
-            ggml_backend_tensor_get(gh.logits, pinned_logits_.data(), 0, logits_bytes);
-            stats_.last_logits_d2h_us = elapsed_us(t_d2h0, std::chrono::steady_clock::now());
-            gpu_argmax_ready_   = false;
-            last_logits_tensor_ = nullptr;
-            logits_host_valid_  = true;
-            release_temp_graph_now();
-        }
-        n_outputs_ = gh.n_outputs;
-        output_seq_ids_.clear();
-        output_seq_ids_.reserve(out_ids.size());
-        for (int32_t oid : out_ids) {
-            output_seq_ids_.push_back(plan_seq_ids[static_cast<size_t>(oid)]);
-        }
-    } else {
-        gpu_argmax_ready_   = false;
-        last_logits_tensor_ = nullptr;
-        logits_host_valid_  = false;
-        n_outputs_ = 0;
-        output_seq_ids_.clear();
-        release_temp_graph_now();
-    }
-
-    if (cfg_.paged_kv) {
-        pkv_.commit_batch_write(pplan);
-        pkv_.release_exec_pins(pplan);
-    } else {
-        kv_.commit_batch_write(plan);
-    }
-    plan_settled = true;
-    logits_generation_++;
-    return {ExecStatus::Ok, {}};
+NativeMemoryEstimate Qwen2Runner::memory_estimate() const {
+    if (!model_) { return {}; }
+    auto est = estimate_native_memory(
+        *model_, cfg_.n_ctx, cfg_.n_seq_max, cfg_.kv_type_k, cfg_.kv_type_v,
+        cfg_.moe_vram_stage_budget_bytes, cfg_.moe_host_pin_budget_bytes,
+        cfg_.recurrent_max_checkpoint_bytes, cfg_.enable_recurrent_tx_backups,
+        cfg_.vram_reserve_bytes, kv_tier_row_capacity());
+    est.compute_workspace_gpu = stats_.compute_workspace_gpu;
+    est.compute_workspace_cpu = stats_.compute_workspace_cpu;
+    est.kv_cache_bytes = stats_.kv_cache_bytes > 0 ? stats_.kv_cache_bytes : est.kv_cache_bytes;
+    return est;
 }
 
 } // namespace zwaan::native

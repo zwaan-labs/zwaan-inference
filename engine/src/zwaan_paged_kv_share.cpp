@@ -50,6 +50,7 @@ bool PrefixIdentity::operator==(const PrefixIdentity & o) const {
         && type_v           == o.type_v
         && block_size       == o.block_size
         && pos_start        == o.pos_start
+        && compat_digest    == o.compat_digest
         && token_ids        == o.token_ids;
 }
 
@@ -69,6 +70,7 @@ uint64_t PagedKvCache::hash_prefix_locked(const PrefixIdentity & id) const {
     h = hash_mix(h, static_cast<uint64_t>(id.type_v));
     h = hash_mix(h, id.block_size);
     h = hash_mix(h, static_cast<uint64_t>(static_cast<uint32_t>(id.pos_start)));
+    h = hash_mix(h, id.compat_digest);
     if (!id.token_ids.empty()) {
         h = hash_bytes(h, id.token_ids.data(), id.token_ids.size() * sizeof(int32_t));
     } else {
@@ -91,6 +93,7 @@ PrefixIdentity PagedKvCache::make_block_prefix_id_locked(int32_t seq_id, uint32_
     id.type_v           = cfg_.type_v;
     id.block_size       = cfg_.block_size;
     id.pos_start        = static_cast<int32_t>(logical_blk * cfg_.block_size);
+    id.compat_digest    = cfg_.compat_digest;
     const size_t end_tok = std::min<size_t>(sq.token_ids.size(), static_cast<size_t>(id.pos_start) + n_valid);
     id.token_ids.assign(sq.token_ids.begin(), sq.token_ids.begin() + static_cast<std::ptrdiff_t>(end_tok));
     return id;
@@ -126,6 +129,7 @@ PagedKvStatus PagedKvCache::copy_all_layers_locked(
     const bool use_gpu_stream = (src_tier == KvTier::Gpu || dst_tier == KvTier::Gpu) && gpu_backend_ != nullptr;
 
     for (int32_t il = 0; il < static_cast<int32_t>(cfg_.n_layers); ++il) {
+        if (!owns_kv_at(il)) { continue; }
         for (int is_v = 0; is_v < 2; ++is_v) {
             const bool is_k = (is_v == 0);
             size_t src_off = 0, src_full = 0, dst_off = 0, dst_full = 0;
@@ -134,7 +138,7 @@ PagedKvStatus PagedKvCache::copy_all_layers_locked(
                 set_err(err_out, "KV copy offset overflow");
                 return PagedKvStatus::IntegerOverflow;
             }
-            const size_t nbytes = static_cast<size_t>(n_rows) * (is_k ? k_row_bytes_ : v_row_bytes_);
+            const size_t nbytes = static_cast<size_t>(n_rows) * (is_k ? k_row_bytes_at(il) : v_row_bytes_at(il));
             ggml_tensor * st = is_k ? src.k_layers[static_cast<size_t>(il)] : src.v_layers[static_cast<size_t>(il)];
             ggml_tensor * dt = is_k ? dst.k_layers[static_cast<size_t>(il)] : dst.v_layers[static_cast<size_t>(il)];
 
@@ -231,8 +235,7 @@ PagedKvStatus PagedKvCache::seal_block_locked(BlockHandle h, const PrefixIdentit
     return PagedKvStatus::Ok;
 }
 
-PagedKvStatus PagedKvCache::seal_seq_prefix(int32_t seq_id, int32_t prefix_len, std::string * err_out) {
-    std::lock_guard<std::mutex> lk(mu_);
+PagedKvStatus PagedKvCache::can_seal_seq_prefix_locked(int32_t seq_id, int32_t prefix_len, std::string * err_out) const {
     if (!allocated_ || seq_id < 0 || seq_id >= cfg_.n_seq_max || !seqs_[static_cast<size_t>(seq_id)].active) {
         set_err(err_out, "invalid or inactive seq_id");
         return PagedKvStatus::InactiveSequence;
@@ -251,21 +254,52 @@ PagedKvStatus PagedKvCache::seal_seq_prefix(int32_t seq_id, int32_t prefix_len, 
         const BlockHandle h = sq.blocks[lb];
         PagedKvStatus st = PagedKvStatus::Ok;
         const BlockEntry * b = lookup_block_locked(h, st);
-        if (!b) { return st; }
-        // Only seal a block whose valid_tokens matches the exact sealed prefix end (or full block).
+        if (!b) {
+            set_err(err_out, paged_kv_status_name(st));
+            return st;
+        }
+        if (b->state == BlockState::Migrating && b->mig_pending) {
+            set_err(err_out, "cannot seal block while migration is incomplete");
+            return PagedKvStatus::TransferIncomplete;
+        }
         if (b->valid_tokens < n_valid) {
             set_err(err_out, "block valid_tokens smaller than requested seal prefix");
             return PagedKvStatus::InvalidArgument;
         }
         const bool is_full = (n_valid == cfg_.block_size);
         if (!is_full && b->valid_tokens != n_valid) {
-            // Partial block still contains trailing unsealed tokens: cannot index it under a shorter key
-            // without sealing its exact state. Callers wanting partial-block sharing seal at seq.n_used.
             set_err(err_out, "cannot seal strict sub-range inside a longer partial block");
             return PagedKvStatus::InvalidArgument;
         }
+        if (b->sealed_prefix && b->has_prefix_key) {
+            const PrefixIdentity pid = make_block_prefix_id_locked(seq_id, lb, n_valid);
+            if (!(b->prefix_key == pid)) {
+                set_err(err_out, "block already sealed with different prefix identity");
+                return PagedKvStatus::InvalidArgument;
+            }
+        }
+    }
+    return PagedKvStatus::Ok;
+}
+
+PagedKvStatus PagedKvCache::can_seal_seq_prefix(int32_t seq_id, int32_t prefix_len, std::string * err_out) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return can_seal_seq_prefix_locked(seq_id, prefix_len, err_out);
+}
+
+PagedKvStatus PagedKvCache::seal_seq_prefix(int32_t seq_id, int32_t prefix_len, std::string * err_out) {
+    // Two-phase validation under a single lock before mutating any block so failure never leaves partial seals.
+    std::lock_guard<std::mutex> lk(mu_);
+    const PagedKvStatus pre = can_seal_seq_prefix_locked(seq_id, prefix_len, err_out);
+    if (pre != PagedKvStatus::Ok || prefix_len == 0) { return pre; }
+    const SeqState & sq = seqs_[static_cast<size_t>(seq_id)];
+    const uint32_t n_blocks = (static_cast<uint32_t>(prefix_len) + cfg_.block_size - 1u) / cfg_.block_size;
+    for (uint32_t lb = 0; lb < n_blocks; ++lb) {
+        const uint32_t b_start = lb * cfg_.block_size;
+        const uint32_t n_valid = std::min<uint32_t>(cfg_.block_size, static_cast<uint32_t>(prefix_len) - b_start);
+        const BlockHandle h = sq.blocks[lb];
         PrefixIdentity pid = make_block_prefix_id_locked(seq_id, lb, n_valid);
-        st = seal_block_locked(h, pid, err_out);
+        const PagedKvStatus st = seal_block_locked(h, pid, err_out);
         if (st != PagedKvStatus::Ok) { return st; }
     }
     return PagedKvStatus::Ok;
@@ -445,6 +479,7 @@ PagedKvStatus PagedKvCache::attach_cached_prefix(
         query.type_v           = cfg_.type_v;
         query.block_size       = cfg_.block_size;
         query.pos_start        = static_cast<int32_t>(b_start);
+        query.compat_digest    = cfg_.compat_digest;
         query.token_ids.assign(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(b_start + n_valid));
 
         const uint64_t hval = hash_prefix_locked(query);
@@ -599,7 +634,7 @@ PagedKvStatus PagedKvCache::ensure_writable_locked(
     sq.blocks[logical_blk] = new_h;
     release_block_locked(old_h, nullptr);
     counters_.cow_copies += 1;
-    counters_.cow_bytes += static_cast<uint64_t>(n_valid) * static_cast<uint64_t>(k_row_bytes_ + v_row_bytes_) * static_cast<uint64_t>(cfg_.n_layers);
+    counters_.cow_bytes += static_cast<uint64_t>(n_valid) * row_bytes_all_layers_;
     out_h = new_h;
     return PagedKvStatus::Ok;
 }

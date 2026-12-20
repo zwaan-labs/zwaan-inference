@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.18)
 # Product release version (SemVer) is strictly decoupled from the C ABI SONAME/SOVERSION (1.0.0 / 1).
 project(zwaan_engine VERSION 0.1.0 LANGUAGES C CXX)
-set(ZWAAN_PRODUCT_VERSION "0.1.0-alpha.5")
+set(ZWAAN_PRODUCT_VERSION "0.1.0-beta.1")
 set(ZWAAN_ABI_SO_VERSION "1.0.0")
 set(ZWAAN_ABI_SOVERSION "1")
 
@@ -41,14 +41,23 @@ target_include_directories(zwaan_native_core_objs
 
 add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_arch_desc.cpp
+    src/zwaan_arch_hybrid_desc.cpp
+    src/zwaan_arch_ops.cpp
+    src/zwaan_hybrid_ops.cpp
+    src/zwaan_qsa_ops.cpp
+    src/zwaan_moe_streamer.cpp
     src/zwaan_weight_loader.cpp
     src/zwaan_kv_cache.cpp
+    src/zwaan_recurrent_state.cpp
+    src/zwaan_recurrent_checkpoint.cpp
     src/zwaan_paged_kv_alloc.cpp
     src/zwaan_paged_kv_seq.cpp
     src/zwaan_paged_kv_share.cpp
     src/zwaan_paged_kv_migrate.cpp
     src/zwaan_qwen2_graph.cpp
+    src/zwaan_qwen2_layer_major.cpp
     src/zwaan_qwen2_runner.cpp
+    src/zwaan_qwen2_eval.cpp
     src/zwaan_qwen2_lifecycle_seq.cpp
     src/zwaan_sampling.cpp
     src/zwaan_tokenizer.cpp

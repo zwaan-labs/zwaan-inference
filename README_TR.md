@@ -62,9 +62,9 @@ Veya paketle gelen CLI üzerinden:
 zwaan chat --engine inprocess --engine-backend native --model /yol/qwen2.5-0.5b-instruct-q4_k_m.gguf --temp 0 --max-tokens 64 "KV önbellek sayfalama mantığını 3 cümlede açıkla."
 ```
 
-> **Platform ve CUDA kapsamı (`v0.1.0-alpha.5`):**
-> - **Linux `x86_64` CPU:** Varsayılan PyPI `manylinux_2_28_x86_64` wheel içinde gelir (`pip install --pre "zwaan-inference==0.1.0a5"`; `Apache-2.0` + GGML `MIT`, sıfır `libllama`).
-> - **Linux `x86_64` NVIDIA CUDA:** Dosya çakışması ve tekrar eden kütüphane olmadan ayrı CUDA backend eklenti paketi (`zwaan-inference-cuda==0.1.0a5`, yalnızca `zwaan_cuda/_lib/libggml-cuda.so`) olarak yayımlanır: `pip install --pre "zwaan-inference[cuda]==0.1.0a5"`. Özel mülk NVIDIA CUDA kütüphaneleri Apache-2.0 wheel içinde yeniden dağıtılmaz (`nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` veya sistem CUDA'sı kullanılır).
+> **Platform ve CUDA kapsamı (`v0.1.0-beta.1`):**
+> - **Linux `x86_64` CPU:** Varsayılan PyPI `manylinux_2_28_x86_64` wheel içinde gelir (`pip install --pre "zwaan-inference==0.1.0b1"`; `Apache-2.0` + GGML `MIT`, sıfır `libllama`).
+> - **Linux `x86_64` NVIDIA CUDA:** Dosya çakışması ve tekrar eden kütüphane olmadan ayrı CUDA backend eklenti paketi (`zwaan-inference-cuda==0.1.0b1`, yalnızca `zwaan_cuda/_lib/libggml-cuda.so`) olarak yayımlanır: `pip install --pre "zwaan-inference[cuda]==0.1.0b1"`. Özel mülk NVIDIA CUDA kütüphaneleri Apache-2.0 wheel içinde yeniden dağıtılmaz (`nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` veya sistem CUDA'sı kullanılır).
 > - **macOS, Windows, Linux ARM64, ROCm, Metal:** Ön derlenmiş yerel ikililer desteklenmez — sdist kurulumu yalnızca saf Python `ZwaanClient` HTTP/SSE istemci SDK'sını kurar.
 
 ### 2. Kaynaktan Derleme (CUDA, Referans Backend veya Geliştirme)
@@ -240,7 +240,7 @@ Yürütme **taşıma biçimi** (`--engine subprocess|inprocess`) ile motor **imp
 - [C99 ABI Referansı](docs/api/c-abi.md)
 - [Donanım Uyumluluğu](docs/hardware/compatibility.md)
 - [Benchmark Metodolojisi](docs/benchmarks/methodology.md)
-- [ARGUS'tan Geçiş](docs/development/migration-from-argus.md) · [v0.1.0-alpha.5 Notları](docs/releases/v0.1.0-alpha.5.md) · [v0.1.0-alpha.4 Notları](docs/releases/v0.1.0-alpha.4.md) · [Z2 Denetim ve Doğrulama](docs/development/z2-paged-kv-validation.md) · [Z0.2–Z1 Raporu](docs/development/z02-z03-z1-validation.md) · [Sürüm Stratejisi](docs/roadmap/release-strategy-v3.md)
+- [ARGUS'tan Geçiş](docs/development/migration-from-argus.md) · [v0.1.0-beta.1 Notları](docs/releases/v0.1.0-beta.1.md) · [v0.1.0-alpha.5 Notları](docs/releases/v0.1.0-alpha.5.md) · [v0.1.0-alpha.4 Notları](docs/releases/v0.1.0-alpha.4.md) · [Z2 Denetim ve Doğrulama](docs/development/z2-paged-kv-validation.md) · [Z0.2–Z1 Raporu](docs/development/z02-z03-z1-validation.md) · [Sürüm Stratejisi](docs/roadmap/release-strategy-v3.md)
 - [AI Politikası](AI_POLICY.md) · [Ajan Rehberi](AGENTS.md) · [RFC Şablonu](docs/rfc/0000-template.md)
 
 ## Yol Haritası

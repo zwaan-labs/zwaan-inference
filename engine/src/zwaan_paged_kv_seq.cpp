@@ -463,7 +463,7 @@ bool PagedKvCache::try_get_slab_offset_locked(
     if (il < 0 || static_cast<size_t>(il) >= s.k_layers.size() || slot >= s.total_blocks) {
         return false;
     }
-    const size_t row_bytes = is_k ? k_row_bytes_ : v_row_bytes_;
+    const size_t row_bytes = is_k ? k_row_bytes_at(il) : v_row_bytes_at(il);
     size_t row_start = 0;
     if (!checked_mul_sz(slot, cfg_.block_size, row_start) ||
         !checked_mul_sz(row_start, row_bytes, out_off) ||
@@ -480,10 +480,11 @@ uint64_t PagedKvCache::compute_checksum_locked(const BlockEntry & b) const {
     if (n_rows == 0) { return h; }
     std::vector<uint8_t> tmp;
     for (int32_t il = 0; il < static_cast<int32_t>(cfg_.n_layers); ++il) {
+        if (!owns_kv_at(il)) { continue; }
         for (int is_k = 0; is_k < 2; ++is_k) {
             size_t off = 0, full_bytes = 0;
             if (!try_get_slab_offset_locked(b.tier, b.slot_index, il, is_k == 1, off, full_bytes)) { return 0; }
-            const size_t nbytes = static_cast<size_t>(n_rows) * (is_k ? k_row_bytes_ : v_row_bytes_);
+            const size_t nbytes = static_cast<size_t>(n_rows) * (is_k ? k_row_bytes_at(il) : v_row_bytes_at(il));
             ggml_tensor * t = is_k ? s.k_layers[static_cast<size_t>(il)] : s.v_layers[static_cast<size_t>(il)];
             if (b.tier == KvTier::Host) {
                 const uint8_t * ptr = static_cast<const uint8_t *>(t->data) + off;
@@ -544,8 +545,7 @@ void PagedKvCache::refresh_stats_locked(PagedKvStats & out) const {
         out.active_sequences += 1;
         out.total_logical_tokens += static_cast<uint64_t>(s.n_used);
     }
-    const uint64_t row_all_layers = static_cast<uint64_t>(k_row_bytes_ + v_row_bytes_) * static_cast<uint64_t>(cfg_.n_layers);
-    out.logical_kv_bytes = out.total_logical_tokens * row_all_layers;
+    out.logical_kv_bytes = out.total_logical_tokens * row_bytes_all_layers_;
     out.physical_kv_bytes_used = static_cast<uint64_t>(out.gpu_blocks_used + out.host_blocks_used) * block_bytes_all_layers_;
 }
 

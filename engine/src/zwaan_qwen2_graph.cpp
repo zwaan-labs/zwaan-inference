@@ -1,6 +1,11 @@
-// Zwaan Native Qwen2 Dense Compute Graph Builder (G3.4 / G3.8 / G3-P).
+// Zwaan Native Composable Transformer Compute Graph Builder (Z4.1).
 // Zero llama.cpp dependencies (pure libggml compute substrate).
+//
+// Composes Qwen2, Llama (dense/MoE/SWA), Qwen3 (dense/MoE), Qwen2MoE, Gemma2/3 dense,
+// OLMo2 dense, and OLMoE strictly from metadata-driven ModelArchDesc + reusable ops.
 
+#include "zwaan_arch_ops.h"
+#include "zwaan_hybrid_ops.h"
 #include "zwaan_qwen2_runner.h"
 
 #include <algorithm>
@@ -9,39 +14,23 @@
 
 namespace zwaan::native {
 
-namespace {
-
-void set_indexed_name(ggml_tensor * t, const char * base, int32_t il) {
-    if (!t || !base) { return; }
-    if (il < 0) {
-        ggml_set_name(t, base);
-    } else {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "%s-%d", base, il);
-        ggml_set_name(t, buf);
-    }
-}
-
-// Apply orthogonal Sylvester Walsh-Hadamard transform via GGML FWHT hint (O(d log d) warp kernel on CUDA).
-ggml_tensor * apply_hadamard_rot(ggml_context * ctx, ggml_tensor * x, ggml_tensor * rot) {
-    const int64_t n = rot->ne[0];
-    ggml_tensor * r = ggml_is_contiguous(x)
-        ? ggml_reshape_2d(ctx, x, n, ggml_nelements(x) / n)
-        : ggml_cont_2d(ctx, x, n, ggml_nelements(x) / n);
-    r = ggml_mul_mat(ctx, rot, r);
-    ggml_mul_mat_set_hint(r, GGML_HINT_SRC0_IS_HADAMARD);
-    return ggml_reshape_4d(ctx, r, x->ne[0], x->ne[1], x->ne[2], x->ne[3]);
-}
-
-} // namespace
-
 void Qwen2Runner::pin_graph_inputs_to_gpu(const GraphHandles & gh) {
     if (!sched_ || !gpu_backend_ || !gh.host_embd) { return; }
-    if (gh.inp_embd)    { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_embd,    gpu_backend_); }
-    if (gh.inp_pos)     { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_pos,     gpu_backend_); }
-    if (gh.inp_kv_idxs) { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_kv_idxs, gpu_backend_); }
-    if (gh.inp_mask)    { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_mask,    gpu_backend_); }
-    if (gh.inp_out_id)  { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_out_id,  gpu_backend_); }
+    if (gh.inp_embd)     { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_embd,     gpu_backend_); }
+    if (gh.inp_pos)      { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_pos,      gpu_backend_); }
+    if (gh.inp_kv_idxs)  { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_kv_idxs,  gpu_backend_); }
+    if (gh.inp_mask)     { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_mask,     gpu_backend_); }
+    if (gh.inp_mask_swa) { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_mask_swa, gpu_backend_); }
+    if (gh.inp_out_id)   { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_out_id,   gpu_backend_); }
+    if (gh.inp_rs_read)  { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_rs_read,  gpu_backend_); }
+    if (gh.inp_rs_write) { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_rs_write, gpu_backend_); }
+    if (gh.qsa.pool_cells)    { ggml_backend_sched_set_tensor_backend(sched_, gh.qsa.pool_cells,    gpu_backend_); }
+    if (gh.qsa.pool_idxs)     { ggml_backend_sched_set_tensor_backend(sched_, gh.qsa.pool_idxs,     gpu_backend_); }
+    if (gh.qsa.pool_mask)     { ggml_backend_sched_set_tensor_backend(sched_, gh.qsa.pool_mask,     gpu_backend_); }
+    if (gh.qsa.tail_idxs)     { ggml_backend_sched_set_tensor_backend(sched_, gh.qsa.tail_idxs,     gpu_backend_); }
+    if (gh.qsa.new_pool_idxs) { ggml_backend_sched_set_tensor_backend(sched_, gh.qsa.new_pool_idxs, gpu_backend_); }
+    if (gh.qsa.new_pool_rep)  { ggml_backend_sched_set_tensor_backend(sched_, gh.qsa.new_pool_rep,  gpu_backend_); }
+    if (gh.qsa.new_pool_pos)  { ggml_backend_sched_set_tensor_backend(sched_, gh.qsa.new_pool_pos,  gpu_backend_); }
 }
 
 bool Qwen2Runner::build_graph(
@@ -50,10 +39,18 @@ bool Qwen2Runner::build_graph(
         const std::vector<int32_t> & out_ids,
         bool                         use_host_embd,
         bool                         use_gpu_argmax,
-        GraphHandles &               out_h) {
+        GraphHandles &               out_h,
+        int32_t                      n_seqs,
+        const qsa::QsaKpoolPlan *    qsa_plan) {
     out_h = GraphHandles{};
     const auto & arch = model_->arch();
-    const size_t graph_nodes_cap = std::max<size_t>(4096, static_cast<size_t>(arch.n_layers) * 96 + 512);
+    const int32_t eff_n_seqs = is_hybrid_ ? std::max<int32_t>(1, n_seqs) : 1;
+    const int32_t n_seq_tokens = is_hybrid_ ? (n_tokens / eff_n_seqs) : n_tokens;
+    const size_t nodes_per_layer = arch.moe.enabled
+        ? static_cast<size_t>((is_hybrid_ ? 260 : 160) + arch.moe.n_expert_used * 8)
+        : (is_hybrid_ ? 240u : (arch.ple_dim > 0 ? 160u : 128u));
+    const size_t graph_nodes_cap = std::max<size_t>(
+        4096, static_cast<size_t>(arch.n_layers) * nodes_per_layer + 512);
 
     ggml_init_params gp{};
     gp.mem_size   = graph_meta_buf_.size();
@@ -64,7 +61,7 @@ bool Qwen2Runner::build_graph(
 
     ggml_cgraph * gf = ggml_new_graph_custom(ctx, graph_nodes_cap, false);
 
-    // 1. Graph inputs (all position-dependent indices passed as graph inputs so decode graph is 100% invariant).
+    // 1. Graph inputs (all position-dependent indices passed as graph inputs so decode graph is invariant).
     ggml_tensor * inp_tokens = nullptr;
     ggml_tensor * inp_embd   = nullptr;
     ggml_tensor * inpL       = nullptr;
@@ -79,7 +76,8 @@ bool Qwen2Runner::build_graph(
         ggml_set_input(inp_tokens);
     }
 
-    ggml_tensor * inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
+    const int32_t n_pos_per_embd = (arch.rope_mode == RopeMode::Imrope) ? 4 : 1;
+    ggml_tensor * inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, static_cast<int64_t>(n_tokens) * n_pos_per_embd);
     ggml_set_name(inp_pos, "inp_pos");
     ggml_set_input(inp_pos);
 
@@ -87,12 +85,31 @@ bool Qwen2Runner::build_graph(
     ggml_set_name(inp_kv_idxs, "inp_kv_idxs");
     ggml_set_input(inp_kv_idxs);
 
-    // GGML v1.2.0 FlashAttention and Standard attention both accept exact unpadded mask_rows == n_tokens
-    // (1 row on decode = 1 KiB at n_kv=512 instead of 64 KiB padded!).
     const ggml_type mask_type = use_flash_attn_ ? GGML_TYPE_F16 : GGML_TYPE_F32;
-    ggml_tensor * inp_mask = ggml_new_tensor_4d(ctx, mask_type, n_kv, n_tokens, 1, 1);
-    ggml_set_name(inp_mask, "KQ_mask");
-    ggml_set_input(inp_mask);
+    bool has_global_layer = false;
+    for (int64_t il = 0; il < arch.n_layers; ++il) {
+        const bool is_swa = arch.any_swa_layer && il < static_cast<int64_t>(arch.is_swa_layer.size()) &&
+                            arch.is_swa_layer[static_cast<size_t>(il)] != 0;
+        if (!is_swa) { has_global_layer = true; break; }
+    }
+
+    ggml_tensor * inp_mask = nullptr;
+    if (has_global_layer) {
+        inp_mask = ggml_new_tensor_4d(ctx, mask_type, n_kv, n_tokens, 1, 1);
+        ggml_set_name(inp_mask, "KQ_mask");
+        ggml_set_input(inp_mask);
+        if (qsa_active_) {
+            // Keep allocated even if every attention layer uses QSA sparse mask.
+            ggml_build_forward_expand(gf, inp_mask);
+        }
+    }
+
+    ggml_tensor * inp_mask_swa = nullptr;
+    if (arch.any_swa_layer) {
+        inp_mask_swa = ggml_new_tensor_4d(ctx, mask_type, n_kv, n_tokens, 1, 1);
+        ggml_set_name(inp_mask_swa, "KQ_mask_swa");
+        ggml_set_input(inp_mask_swa);
+    }
 
     const int32_t n_outputs = static_cast<int32_t>(out_ids.size());
     const bool slice_last_layer = (n_outputs > 0 && n_outputs < n_tokens);
@@ -103,70 +120,276 @@ bool Qwen2Runner::build_graph(
         ggml_set_input(inp_out_id);
     }
 
-    // 2. Token embedding lookup (only inside graph when not supplied via direct host-pinned inp_embd)
+    ggml_tensor * inp_rs_read  = nullptr;
+    ggml_tensor * inp_rs_write = nullptr;
+    ggml_tensor * inp_ple_rows = nullptr;
+    if (is_hybrid_) {
+        inp_rs_read = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, eff_n_seqs);
+        ggml_set_name(inp_rs_read, "inp_rs_read");
+        ggml_set_input(inp_rs_read);
+        inp_rs_write = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, eff_n_seqs);
+        ggml_set_name(inp_rs_write, "inp_rs_write");
+        ggml_set_input(inp_rs_write);
+        if (arch.ple_ngram.enabled) {
+            inp_ple_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, arch.ple_ngram.n_heads * n_tokens);
+            ggml_set_name(inp_ple_rows, "inp_ple_rows");
+            ggml_set_input(inp_ple_rows);
+        }
+    }
+    qsa::QsaGraphInputs qsa_inp{};
+    if (qsa_active_ && qsa_plan != nullptr) {
+        qsa_inp = qsa::create_qsa_graph_inputs(
+            ctx, gf,
+            static_cast<int32_t>(qsa_plan->kpool),
+            static_cast<int32_t>(arch.indexer.top_k),
+            static_cast<int32_t>(qsa_plan->n_pool),
+            static_cast<int32_t>(qsa_plan->n_new),
+            n_kv,
+            n_tokens,
+            use_flash_attn_ && qsa_use_li_op_);
+    }
+
+    // 2. Token embedding lookup (+ optional embedding scale for Gemma2/Gemma3/Gemma4).
     if (!use_host_embd) {
         inpL = ggml_get_rows(ctx, model_->tok_embd(), inp_tokens);
+        if (arch.embd_scale != 1.0f) {
+            inpL = ggml_scale(ctx, inpL, arch.embd_scale);
+        }
         ggml_set_name(inpL, "inp_embd");
     }
 
-    const float kq_scale = 1.0f / std::sqrt(static_cast<float>(arch.head_dim_k));
-    const int32_t rope_type = static_cast<int32_t>(arch.rope_mode);
+    // 2b. Optional Gemma 4 per-layer embeddings (PLE) lookup + projection.
+    // Exact math from llama.cpp gemma4.cpp:198-225, 601-658.
+    ggml_tensor * inp_per_layer = nullptr;
+    if (arch.ple_dim > 0 && model_->per_layer_tok_embd() &&
+        model_->per_layer_model_proj() && model_->per_layer_proj_norm()) {
+        inp_per_layer = ggml_get_rows(ctx, model_->per_layer_tok_embd(), inp_tokens);
+        ggml_build_forward_expand(gf, inp_per_layer); // keep lazy mmap lookup on CPU
+
+        const float ple_tok_scale = std::sqrt(static_cast<float>(arch.ple_dim)) / std::sqrt(2.0f);
+        inp_per_layer = ggml_scale(ctx, inp_per_layer, ple_tok_scale);
+        inp_per_layer = ggml_reshape_3d(ctx, inp_per_layer, arch.ple_dim, arch.n_layers, n_tokens);
+
+        ggml_tensor * proj_norm_w = ggml_scale(ctx, model_->per_layer_proj_norm(), 1.0f / std::sqrt(2.0f));
+        ggml_build_forward_expand(gf, proj_norm_w);
+
+        ggml_tensor * ple_proj = ggml_mul_mat(ctx, model_->per_layer_model_proj(), inpL);
+        ple_proj = ggml_reshape_3d(ctx, ple_proj, arch.ple_dim, arch.n_layers, n_tokens);
+        const float proj_eps = arch.norm_eps * static_cast<float>(arch.n_embd);
+        ple_proj = ggml_rms_norm(ctx, ple_proj, proj_eps);
+        ple_proj = ggml_mul(ctx, ple_proj, proj_norm_w);
+        ggml_set_name(ple_proj, "per_layer_proj");
+
+        inp_per_layer = ggml_add(ctx, ple_proj, inp_per_layer);
+        ggml_set_name(inp_per_layer, "inp_per_layer");
+        inp_per_layer = ggml_permute(ctx, inp_per_layer, 0, 2, 1, 3); // [ple_dim, n_tokens, n_layers]
+    }
 
     // 3. Transformer blocks [0 .. n_layers - 1]
+    ggml_tensor * res_hc = nullptr;
+    ggml_tensor * ple_ngram_emb = nullptr;
+    if (is_hybrid_ && arch.hc.enabled) {
+        if (arch.ple_ngram.enabled && model_->per_layer_tok_embd() && inp_ple_rows) {
+            ple_ngram_emb = ggml_get_rows(ctx, model_->per_layer_tok_embd(), inp_ple_rows);
+            if (model_->per_layer_tok_embd_scale()) {
+                ple_ngram_emb = ggml_mul(ctx, ple_ngram_emb, model_->per_layer_tok_embd_scale());
+            }
+            ple_ngram_emb = ggml_reshape_2d(ctx, ple_ngram_emb, arch.ple_ngram.head_dim * arch.ple_ngram.n_heads, n_tokens);
+            ggml_build_forward_expand(gf, ple_ngram_emb);
+        }
+        res_hc = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, inpL, arch.n_embd, 1, n_tokens),
+                                arch.n_embd, arch.hc.count, n_tokens, 1);
+        ggml_set_name(res_hc, "hc_init");
+    }
+
     for (int64_t il = 0; il < arch.n_layers; ++il) {
         const auto & lw = model_->layers()[static_cast<size_t>(il)];
         const int32_t layer_idx = static_cast<int32_t>(il);
+
+        if (is_hybrid_) {
+            const bool is_recr = arch.is_recurrent_at(il);
+            if (arch.hc.enabled) {
+                if (arch.is_ple_at(il) && ple_ngram_emb) {
+                    res_hc = hybrid::build_ple_ngram_conv(
+                        ctx, gf, ple_ngram_emb, res_hc, lw, arch,
+                        recr_.ple_conv_layer(layer_idx), inp_rs_read, inp_rs_write,
+                        n_seq_tokens, eff_n_seqs, layer_idx);
+                }
+                auto attn_mix = hybrid::build_hc_mix(
+                    ctx, res_hc, lw.hc_attn_norm, lw.hc_attn_down, lw.hc_attn_up,
+                    lw.hc_attn_inject, lw.hc_attn_down_inj, arch.n_embd, arch.hc.count, arch.norm_eps, layer_idx);
+                ggml_tensor * cur = attn_mix.mixed;
+                ggml_build_forward_expand(gf, cur);
+                if (is_recr) {
+                    cur = hybrid::build_gated_delta_net_layer(
+                        ctx, gf, cur, lw, arch, recr_.conv_layer(layer_idx), recr_.ssm_layer(layer_idx),
+                        inp_rs_read, inp_rs_write, n_seq_tokens, eff_n_seqs, layer_idx);
+                } else {
+                    ggml_tensor * qsa_sel = nullptr;
+                    if (qsa_active_ && qsa_plan != nullptr && lw.indexer_q_proj != nullptr) {
+                        qsa_sel = qsa::build_qsa_sel_mask(
+                            ctx, gf, cur, inp_pos, inp_kv_idxs, recr_.qsa_kpool_layer(layer_idx),
+                            qsa_inp, lw, arch, use_flash_attn_, qsa_use_li_op_, qsa_use_topk_mask_op_,
+                            n_tokens, layer_idx);
+                    }
+                    cur = hybrid::build_qwen_gated_attention(
+                        ctx, gf, cur, lw, arch, inp_pos, inp_kv_idxs, inp_mask,
+                        kv_k_layer(layer_idx), kv_v_layer(layer_idx),
+                        kv_build_k_read_view(ctx, layer_idx, n_kv),
+                        kv_build_v_read_view(ctx, layer_idx, n_kv),
+                        kv_k_rot(), kv_v_rot(), use_flash_attn_, n_tokens, layer_idx, qsa_sel);
+                }
+                if (il == arch.n_layers - 1 && slice_last_layer) {
+                    cur = ggml_get_rows(ctx, cur, inp_out_id);
+                    attn_mix.inject = ggml_get_rows(ctx, attn_mix.inject, inp_out_id);
+                    res_hc = ggml_reshape_3d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, res_hc, arch.n_embd * arch.hc.count, res_hc->ne[2]), inp_out_id),
+                                             arch.n_embd, arch.hc.count, n_outputs);
+                }
+                res_hc = hybrid::build_hc_combine(ctx, res_hc, cur, attn_mix.inject, arch.n_embd, arch.hc.count, layer_idx);
+
+                auto ffn_mix = hybrid::build_hc_mix(
+                    ctx, res_hc, lw.hc_ffn_norm, lw.hc_ffn_down, lw.hc_ffn_up,
+                    lw.hc_ffn_inject, lw.hc_ffn_down_inj, arch.n_embd, arch.hc.count, arch.norm_eps, layer_idx);
+                cur = (lw.ffn_gate_inp != nullptr)
+                    ? ops::build_moe_ffn(ctx, gf, ffn_mix.mixed, lw, arch.moe, arch.ffn_act, layer_idx)
+                    : ops::build_dense_ffn(ctx, ffn_mix.mixed, lw.ffn_gate, nullptr, lw.ffn_up, nullptr, lw.ffn_down, nullptr, arch.ffn_act, layer_idx);
+                ops::set_indexed_name(cur, "ffn_out", layer_idx);
+                res_hc = hybrid::build_hc_combine(ctx, res_hc, cur, ffn_mix.inject, arch.n_embd, arch.hc.count, layer_idx);
+                ops::set_indexed_name(res_hc, "l_out", layer_idx);
+            } else {
+                ggml_tensor * inpSA = inpL;
+                ggml_tensor * cur = ops::build_norm(ctx, inpL, lw.attn_norm, nullptr, arch.norm_kind, arch.norm_eps);
+                ops::set_indexed_name(cur, "attn_norm", layer_idx);
+                ggml_build_forward_expand(gf, cur);
+                if (is_recr) {
+                    cur = hybrid::build_gated_delta_net_layer(
+                        ctx, gf, cur, lw, arch, recr_.conv_layer(layer_idx), recr_.ssm_layer(layer_idx),
+                        inp_rs_read, inp_rs_write, n_seq_tokens, eff_n_seqs, layer_idx);
+                } else {
+                    ggml_tensor * qsa_sel = nullptr;
+                    if (qsa_active_ && qsa_plan != nullptr && lw.indexer_q_proj != nullptr) {
+                        qsa_sel = qsa::build_qsa_sel_mask(
+                            ctx, gf, cur, inp_pos, inp_kv_idxs, recr_.qsa_kpool_layer(layer_idx),
+                            qsa_inp, lw, arch, use_flash_attn_, qsa_use_li_op_, qsa_use_topk_mask_op_,
+                            n_tokens, layer_idx);
+                    }
+                    cur = hybrid::build_qwen_gated_attention(
+                        ctx, gf, cur, lw, arch, inp_pos, inp_kv_idxs, inp_mask,
+                        kv_k_layer(layer_idx), kv_v_layer(layer_idx),
+                        kv_build_k_read_view(ctx, layer_idx, n_kv),
+                        kv_build_v_read_view(ctx, layer_idx, n_kv),
+                        kv_k_rot(), kv_v_rot(), use_flash_attn_, n_tokens, layer_idx, qsa_sel);
+                }
+                if (il == arch.n_layers - 1 && slice_last_layer) {
+                    cur = ggml_get_rows(ctx, cur, inp_out_id);
+                    inpSA = ggml_get_rows(ctx, inpSA, inp_out_id);
+                }
+                ggml_tensor * ffn_res = ggml_add(ctx, cur, inpSA);
+                ggml_tensor * pn = ops::build_norm(ctx, ffn_res, lw.attn_post_norm, nullptr, arch.norm_kind, arch.norm_eps);
+                ops::set_indexed_name(pn, "attn_post_norm", layer_idx);
+                cur = (lw.ffn_gate_inp != nullptr)
+                    ? ops::build_moe_ffn(ctx, gf, pn, lw, arch.moe, arch.ffn_act, layer_idx)
+                    : ops::build_dense_ffn(ctx, pn, lw.ffn_gate, nullptr, lw.ffn_up, nullptr, lw.ffn_down, nullptr, arch.ffn_act, layer_idx);
+                ops::set_indexed_name(cur, "ffn_out", layer_idx);
+                inpL = ggml_add(ctx, cur, ffn_res);
+                ops::set_indexed_name(inpL, "l_out", layer_idx);
+            }
+            continue;
+        }
+        const bool is_swa = arch.any_swa_layer && il < static_cast<int64_t>(arch.is_swa_layer.size()) &&
+                            arch.is_swa_layer[static_cast<size_t>(il)] != 0;
+        const int64_t hd_k = arch.head_dim_k_at(il);
+        const int64_t hd_v = arch.head_dim_v_at(il);
+        const int64_t hkv_l = arch.head_kv_at(il);
+        const int64_t rope_dim = (is_swa && arch.rope_dim_swa > 0) ? arch.rope_dim_swa : arch.rope_dim;
+        const float rope_base = is_swa ? arch.rope_freq_base_swa : arch.rope_freq_base;
+        const float attn_scale = (arch.attn_scale > 0.0f)
+            ? arch.attn_scale
+            : (1.0f / std::sqrt(static_cast<float>(hd_k)));
+        const float kq_scale = arch.prescale_q ? 1.0f : attn_scale;
+        const bool has_kv_l = (lw.wk != nullptr);
+        ggml_tensor * layer_mask = is_swa ? inp_mask_swa : inp_mask;
         ggml_tensor * inpSA = inpL;
 
-        // 3a. Attention RMSNorm (fuses RMS_NORM + MUL in ggml-cuda)
-        ggml_tensor * cur = ggml_rms_norm(ctx, inpL, arch.rms_norm_eps);
-        cur = ggml_mul(ctx, cur, lw.attn_norm);
-        set_indexed_name(cur, "attn_norm", layer_idx);
+        // 3a. Attention pre-norm (skipped for PostNorm-only architectures such as OLMo2)
+        ggml_tensor * cur = (lw.attn_norm != nullptr)
+            ? ops::build_norm(ctx, inpL, lw.attn_norm, nullptr, arch.norm_kind, arch.norm_eps)
+            : inpL;
+        if (lw.attn_norm != nullptr) {
+            ops::set_indexed_name(cur, "attn_norm", layer_idx);
+        }
 
-        // 3b. Q / K / V projections + optional biases (fuses MUL_MAT + ADD in MMVQ/MMVF)
+        // 3b. Q projection (+ K/V projections when layer owns KV cache)
         ggml_tensor * Qcur = ggml_mul_mat(ctx, lw.wq, cur);
         if (lw.bq) { Qcur = ggml_add(ctx, Qcur, lw.bq); }
-        set_indexed_name(Qcur, "Qcur_proj", layer_idx);
-        ggml_tensor * Kcur = ggml_mul_mat(ctx, lw.wk, cur);
-        if (lw.bk) { Kcur = ggml_add(ctx, Kcur, lw.bk); }
-        set_indexed_name(Kcur, "Kcur_proj", layer_idx);
-        ggml_tensor * Vcur = ggml_mul_mat(ctx, lw.wv, cur);
-        if (lw.bv) { Vcur = ggml_add(ctx, Vcur, lw.bv); }
+        ops::set_indexed_name(Qcur, "Qcur_proj", layer_idx);
+        Qcur = ggml_reshape_3d(ctx, Qcur, hd_k, arch.n_head, n_tokens);
 
-        Qcur = ggml_reshape_3d(ctx, Qcur, arch.head_dim_k, arch.n_head, n_tokens);
-        Kcur = ggml_reshape_3d(ctx, Kcur, arch.head_dim_k, arch.n_head_kv, n_tokens);
+        ggml_tensor * Kcur = nullptr;
+        ggml_tensor * Vcur = nullptr;
+        if (has_kv_l) {
+            Kcur = ggml_mul_mat(ctx, lw.wk, cur);
+            if (lw.bk) { Kcur = ggml_add(ctx, Kcur, lw.bk); }
+            ops::set_indexed_name(Kcur, "Kcur_proj", layer_idx);
+            // Gemma 4 v_fallback_to_k: when attn_v.weight is absent, V reads raw pre-norm Kcur.
+            Vcur = lw.wv ? ggml_mul_mat(ctx, lw.wv, cur) : Kcur;
+            if (lw.bv) { Vcur = ggml_add(ctx, Vcur, lw.bv); }
+            Kcur = ggml_reshape_3d(ctx, Kcur, hd_k, hkv_l, n_tokens);
+        }
 
-        // 3c. RoPE (NeoX for Qwen2)
-        Qcur = ggml_rope_ext(
-            ctx, Qcur, inp_pos, nullptr,
-            static_cast<int>(arch.rope_dim), rope_type, static_cast<int>(arch.n_ctx_train),
-            arch.rope_freq_base, arch.rope_freq_scale,
-            /*ext_factor=*/0.0f, /*attn_factor=*/1.0f, /*beta_fast=*/32.0f, /*beta_slow=*/1.0f);
-        Kcur = ggml_rope_ext(
-            ctx, Kcur, inp_pos, nullptr,
-            static_cast<int>(arch.rope_dim), rope_type, static_cast<int>(arch.n_ctx_train),
-            arch.rope_freq_base, arch.rope_freq_scale,
-            /*ext_factor=*/0.0f, /*attn_factor=*/1.0f, /*beta_fast=*/32.0f, /*beta_slow=*/1.0f);
+        // 3c. Optional Q/K normalization (Qwen3, Qwen3MoE, Gemma3, Gemma4, OLMo2, OLMoE) + Gemma4 V norm
+        if (arch.use_qk_norm) {
+            Qcur = ops::build_qk_norm(ctx, Qcur, lw.attn_q_norm, arch.norm_kind, arch.norm_eps,
+                                      hd_k, arch.n_head, n_tokens);
+            ops::set_indexed_name(Qcur, "Qcur_normed", layer_idx);
+            if (has_kv_l) {
+                Kcur = ops::build_qk_norm(ctx, Kcur, lw.attn_k_norm, arch.norm_kind, arch.norm_eps,
+                                          hd_k, hkv_l, n_tokens);
+                ops::set_indexed_name(Kcur, "Kcur_normed", layer_idx);
+            }
+        }
+        if (has_kv_l && arch.v_unscaled_rms_norm) {
+            Vcur = ggml_reshape_3d(ctx, Vcur, hd_v, hkv_l, n_tokens);
+            Vcur = ggml_rms_norm(ctx, Vcur, arch.norm_eps);
+            ops::set_indexed_name(Vcur, "Vcur_normed", layer_idx);
+        }
 
-        set_indexed_name(Qcur, "Qcur", layer_idx);
-        set_indexed_name(Kcur, "Kcur", layer_idx);
-        set_indexed_name(Vcur, "Vcur", layer_idx);
+        // 3d. RoPE (Normal / NeoX / optional SWA base / optional proportional rope_freqs)
+        Qcur = ops::build_rope(ctx, Qcur, inp_pos, lw.rope_freqs, arch.rope_mode,
+                               rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale);
+        ops::set_indexed_name(Qcur, "Qcur", layer_idx);
+        if (has_kv_l) {
+            Kcur = ops::build_rope(ctx, Kcur, inp_pos, lw.rope_freqs, arch.rope_mode,
+                                   rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale);
+            ops::set_indexed_name(Kcur, "Kcur", layer_idx);
+            ops::set_indexed_name(Vcur, "Vcur", layer_idx);
+        }
 
-        // 3c-rot. Native Walsh-Hadamard KV rotation for quantized K/V (spreads channel outliers before Q8_0/Q4_0).
+        // 3d-scale. Gemma2/Gemma3 pre-scale Q so attn_logit_softcap applies cleanly to Q*K^T.
+        if (arch.prescale_q) {
+            Qcur = ggml_scale(ctx, Qcur, attn_scale);
+        }
+
+        // 3d-rot. Native Walsh-Hadamard KV rotation for quantized K/V.
         if (ggml_tensor * k_rot = kv_k_rot()) {
-            Qcur = apply_hadamard_rot(ctx, Qcur, k_rot);
-            Kcur = apply_hadamard_rot(ctx, Kcur, k_rot);
+            Qcur = ops::apply_hadamard_rot(ctx, Qcur, k_rot);
+            if (has_kv_l) { Kcur = ops::apply_hadamard_rot(ctx, Kcur, k_rot); }
         }
-        if (ggml_tensor * v_rot = kv_v_rot()) {
-            Vcur = apply_hadamard_rot(ctx, Vcur, v_rot);
+        if (has_kv_l) {
+            if (ggml_tensor * v_rot = kv_v_rot()) {
+                Vcur = ops::apply_hadamard_rot(ctx, Vcur, v_rot);
+            }
         }
 
-        // 3d. Position-invariant KV cache write via ggml_set_rows (fuses ROPE + VIEW + SET_ROWS on F16 KV!)
-        ggml_tensor * k_flat = ggml_view_2d(ctx, Kcur, arch.n_embd_k_gqa, n_tokens, Kcur->nb[2], 0);
-        ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_k_layer(layer_idx), k_flat, inp_kv_idxs));
-        ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_v_layer(layer_idx), Vcur,   inp_kv_idxs));
+        // 3e. Position-invariant KV cache write via ggml_set_rows (skipped on shared-KV layers)
+        if (has_kv_l) {
+            ggml_tensor * k_flat = ggml_view_2d(ctx, Kcur, hd_k * hkv_l, n_tokens, Kcur->nb[2], 0);
+            ggml_tensor * v_flat = ggml_reshape_2d(ctx, Vcur, hd_v * hkv_l, n_tokens);
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_k_layer(layer_idx), k_flat, inp_kv_idxs));
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_v_layer(layer_idx), v_flat, inp_kv_idxs));
+        }
 
-        // 3e. Causal Grouped-Query Attention (FlashAttention or Standard)
+        // 3f. Causal GQA/MQA/MHA Attention (FlashAttention or Standard) + optional softcap
         ggml_tensor * q4 = ggml_view_4d(
             ctx, Qcur, Qcur->ne[0], Qcur->ne[1], n_tokens, 1,
             Qcur->nb[1], Qcur->nb[2], Qcur->nb[2] * n_tokens, 0);
@@ -175,28 +398,35 @@ bool Qwen2Runner::build_graph(
         ggml_tensor * v_perm = ggml_permute(ctx, kv_build_v_read_view(ctx, layer_idx, n_kv), 0, 2, 1, 3);
 
         if (use_flash_attn_) {
-            cur = ggml_flash_attn_ext(ctx, q_perm, k_perm, v_perm, inp_mask, kq_scale, 0.0f, 0.0f);
+            cur = ggml_flash_attn_ext(ctx, q_perm, k_perm, v_perm, layer_mask,
+                                      kq_scale, 0.0f, arch.attn_logit_softcap);
             ggml_flash_attn_ext_set_n_kv_max(cur, 0);
             ggml_prec_set_acc(cur, GGML_PREC_F32);
-            set_indexed_name(cur, "__fattn__", layer_idx);
+            ops::set_indexed_name(cur, "__fattn__", layer_idx);
             if (ggml_tensor * v_rot = kv_v_rot()) {
-                cur = apply_hadamard_rot(ctx, cur, v_rot);
+                cur = ops::apply_hadamard_rot(ctx, cur, v_rot);
             }
-            cur = ggml_reshape_2d(ctx, cur, arch.head_dim_v * arch.n_head, n_tokens);
+            cur = ggml_reshape_2d(ctx, cur, hd_v * arch.n_head, n_tokens);
         } else {
             ggml_tensor * kq = ggml_mul_mat(ctx, k_perm, q_perm);
             ggml_prec_set_acc(kq, GGML_PREC_F32);
-            kq = ggml_soft_max_ext(ctx, kq, inp_mask, kq_scale, 0.0f);
+            if (arch.attn_logit_softcap > 0.0f) {
+                kq = ggml_scale(ctx, kq, kq_scale);
+                kq = ops::build_softcap(ctx, kq, arch.attn_logit_softcap);
+                kq = ggml_soft_max_ext(ctx, kq, layer_mask, 1.0f, 0.0f);
+            } else {
+                kq = ggml_soft_max_ext(ctx, kq, layer_mask, kq_scale, 0.0f);
+            }
             ggml_tensor * v_t = ggml_cont(ctx, ggml_transpose(ctx, v_perm));
             ggml_tensor * kqv = ggml_mul_mat(ctx, v_t, kq);
             cur = ggml_permute(ctx, kqv, 0, 2, 1, 3);
-            cur = ggml_cont_2d(ctx, cur, arch.head_dim_v * arch.n_head, n_tokens);
+            cur = ggml_cont_2d(ctx, cur, hd_v * arch.n_head, n_tokens);
         }
 
-        // 3f. Attention output projection + optional bias
+        // 3g. Attention output projection + optional bias
         cur = ggml_mul_mat(ctx, lw.wo, cur);
         if (lw.bo) { cur = ggml_add(ctx, cur, lw.bo); }
-        set_indexed_name(cur, "attn_out", layer_idx);
+        ops::set_indexed_name(cur, "attn_out", layer_idx);
 
         // On last layer, slice to only the requested output token rows BEFORE running the final FFN!
         if (il == arch.n_layers - 1 && slice_last_layer) {
@@ -204,40 +434,113 @@ bool Qwen2Runner::build_graph(
             inpSA = ggml_get_rows(ctx, inpSA, inp_out_id);
         }
 
-        // 3g. Attention residual
+        // Optional post-attention norm (OLMo2, Gemma2, Gemma3)
+        if (lw.attn_post_norm != nullptr) {
+            cur = ops::build_norm(ctx, cur, lw.attn_post_norm, nullptr, arch.norm_kind, arch.norm_eps);
+            ops::set_indexed_name(cur, "attn_post_norm", layer_idx);
+        }
+
+        // 3h. Attention residual
         ggml_tensor * ffn_inp = ggml_add(ctx, cur, inpSA);
-        set_indexed_name(ffn_inp, "ffn_inp", layer_idx);
+        ops::set_indexed_name(ffn_inp, "ffn_inp", layer_idx);
 
-        // 3h. FFN RMSNorm (fuses RMS_NORM + MUL)
-        cur = ggml_rms_norm(ctx, ffn_inp, arch.rms_norm_eps);
-        cur = ggml_mul(ctx, cur, lw.ffn_norm);
-        set_indexed_name(cur, "ffn_norm", layer_idx);
+        // 3i. FFN pre-norm & 3j. Dense FFN, Gemma4 dual shared+routed MoE, or standard MoE FFN
+        if (arch.kind == ArchKind::Gemma4Moe && lw.ffn_gate_inp != nullptr) {
+            // Exact math from gemma4.cpp:390-452 (parallel shared dense FFN + routed MoE).
+            ggml_tensor * mlp = ops::build_norm(ctx, ffn_inp, lw.ffn_norm, nullptr, arch.norm_kind, arch.norm_eps);
+            ops::set_indexed_name(mlp, "ffn_norm_1", layer_idx);
+            mlp = ops::build_dense_ffn(ctx, mlp, lw.ffn_gate, nullptr, lw.ffn_up, nullptr, lw.ffn_down, nullptr, arch.ffn_act, layer_idx);
+            mlp = ops::build_norm(ctx, mlp, lw.ffn_post_norm_1, nullptr, arch.norm_kind, arch.norm_eps);
+            ops::set_indexed_name(mlp, "ffn_mlp", layer_idx);
 
-        // 3i. SwiGLU FFN: down(silu(gate(x)) * up(x)) (fuses gate + up + swiglu in MMVQ/MMVF/MMQ)
-        ggml_tensor * gate = ggml_mul_mat(ctx, lw.ffn_gate, cur);
-        ggml_tensor * up   = ggml_mul_mat(ctx, lw.ffn_up, cur);
-        cur = ggml_swiglu_split(ctx, gate, up);
-        set_indexed_name(cur, "ffn_swiglu", layer_idx);
-        cur = ggml_mul_mat(ctx, lw.ffn_down, cur);
-        set_indexed_name(cur, "ffn_out", layer_idx);
+            ggml_tensor * cur_moe = ops::build_norm(ctx, ffn_inp, lw.ffn_pre_norm_2, nullptr, arch.norm_kind, arch.norm_eps);
+            ops::set_indexed_name(cur_moe, "ffn_norm_2", layer_idx);
+            ggml_tensor * r_in = ggml_rms_norm(ctx, ffn_inp, arch.norm_eps);
+            r_in = ggml_scale(ctx, r_in, 1.0f / std::sqrt(static_cast<float>(arch.n_embd)));
+            r_in = ggml_mul(ctx, r_in, lw.ffn_gate_inp_s);
+            ggml_tensor * r_logits = ggml_mul_mat(ctx, lw.ffn_gate_inp, r_in);
+            cur_moe = ops::build_moe_ffn(ctx, gf, cur_moe, lw, arch.moe, arch.ffn_act, layer_idx, r_logits);
+            cur_moe = ops::build_norm(ctx, cur_moe, lw.ffn_post_norm_2, nullptr, arch.norm_kind, arch.norm_eps);
+            ops::set_indexed_name(cur_moe, "ffn_moe", layer_idx);
 
-        // 3j. FFN residual
+            cur = ggml_add(ctx, mlp, cur_moe);
+            ops::set_indexed_name(cur, "ffn_moe_combined", layer_idx);
+        } else {
+            cur = (lw.ffn_norm != nullptr)
+                ? ops::build_norm(ctx, ffn_inp, lw.ffn_norm, nullptr, arch.norm_kind, arch.norm_eps)
+                : ffn_inp;
+            if (lw.ffn_norm != nullptr) {
+                ops::set_indexed_name(cur, "ffn_norm", layer_idx);
+            }
+
+            if (lw.ffn_gate_inp != nullptr) {
+                cur = ops::build_moe_ffn(ctx, gf, cur, lw, arch.moe, arch.ffn_act, layer_idx);
+            } else {
+                cur = ops::build_dense_ffn(ctx, cur,
+                                           lw.ffn_gate, lw.ffn_gate_b,
+                                           lw.ffn_up,   lw.ffn_up_b,
+                                           lw.ffn_down, lw.ffn_down_b,
+                                           arch.ffn_act, layer_idx);
+            }
+            ops::set_indexed_name(cur, "ffn_out", layer_idx);
+        }
+
+        // Optional post-FFN norm (OLMo2, Gemma2, Gemma3)
+        if (lw.ffn_post_norm != nullptr) {
+            cur = ops::build_norm(ctx, cur, lw.ffn_post_norm, nullptr, arch.norm_kind, arch.norm_eps);
+            ops::set_indexed_name(cur, "ffn_post_norm", layer_idx);
+        }
+
+        // 3k. FFN residual
         inpL = ggml_add(ctx, cur, ffn_inp);
-        set_indexed_name(inpL, "l_out", layer_idx);
+
+        // 3l. Optional Gemma 4 per-layer embedding (PLE) residual
+        if (inp_per_layer && lw.per_layer_inp_gate && lw.per_layer_proj && lw.per_layer_post_norm) {
+            ggml_tensor * pe_in = inpL;
+            ggml_tensor * pe = ggml_mul_mat(ctx, lw.per_layer_inp_gate, pe_in);
+            pe = ggml_gelu(ctx, pe);
+            ggml_tensor * inp_this = ggml_view_2d(
+                ctx, inp_per_layer, inp_per_layer->ne[0], inp_per_layer->ne[1],
+                inp_per_layer->nb[1], static_cast<size_t>(il) * inp_per_layer->nb[2]);
+            if (il == arch.n_layers - 1 && slice_last_layer) {
+                inp_this = ggml_get_rows(ctx, inp_this, inp_out_id);
+            }
+            pe = ggml_mul(ctx, pe, inp_this);
+            pe = ggml_mul_mat(ctx, lw.per_layer_proj, pe);
+            pe = ops::build_norm(ctx, pe, lw.per_layer_post_norm, nullptr, arch.norm_kind, arch.norm_eps);
+            ops::set_indexed_name(pe, "per_layer_embd_out", layer_idx);
+            inpL = ggml_add(ctx, pe_in, pe);
+        }
+
+        // 3m. Optional per-layer output scalar (Gemma 4)
+        if (lw.layer_out_scale) {
+            inpL = ggml_mul(ctx, inpL, lw.layer_out_scale);
+            ops::set_indexed_name(inpL, "out_scaled", layer_idx);
+        }
+        ops::set_indexed_name(inpL, "l_out", layer_idx);
     }
 
-    // 4. Final RMSNorm + LM Head + optional GPU-side greedy argmax + finite guard
+    // 4. Final norm + LM Head + optional final logit softcap + optional GPU greedy argmax + finite guard
     ggml_tensor * logits     = nullptr;
     ggml_tensor * argmax     = nullptr;
     ggml_tensor * logits_sum = nullptr;
     if (n_outputs > 0) {
-        ggml_tensor * cur = ggml_rms_norm(ctx, inpL, arch.rms_norm_eps);
-        cur = ggml_mul(ctx, cur, model_->output_norm());
+        ggml_tensor * cur = nullptr;
+        if (is_hybrid_ && arch.hc.enabled) {
+            cur = hybrid::build_hc_mix(
+                ctx, res_hc, model_->hc_head_norm(), model_->hc_head_down(), model_->hc_head_up(),
+                nullptr, nullptr, arch.n_embd, arch.hc.count, arch.norm_eps, -1).mixed;
+        } else {
+            cur = ops::build_norm(ctx, inpL, model_->output_norm(), nullptr, arch.norm_kind, arch.norm_eps);
+        }
         ggml_set_name(cur, "result_norm");
 
         logits = ggml_mul_mat(ctx, model_->output(), cur);
         if (model_->output_b()) {
             logits = ggml_add(ctx, logits, model_->output_b());
+        }
+        if (arch.final_logit_softcap > 0.0f) {
+            logits = ops::build_softcap(ctx, logits, arch.final_logit_softcap);
         }
         ggml_set_name(logits, "result_output");
         ggml_set_output(logits);
@@ -249,8 +552,6 @@ bool Qwen2Runner::build_graph(
             ggml_set_output(argmax);
             ggml_build_forward_expand(gf, argmax);
 
-            // 4-byte finite guard: if ANY logit is NaN or +/-Inf, sum_rows produces NaN/+/-Inf
-            // and host transparently falls back to full-logits finite verification (zero OOB risk!).
             logits_sum = ggml_sum_rows(ctx, logits);
             ggml_set_name(logits_sum, "result_logits_sum");
             ggml_set_output(logits_sum);
@@ -260,23 +561,30 @@ bool Qwen2Runner::build_graph(
         ggml_build_forward_expand(gf, inpL);
     }
 
-    out_h.gctx        = ctx;
-    out_h.gf          = gf;
-    out_h.inp_tokens  = inp_tokens;
-    out_h.inp_embd    = inp_embd;
-    out_h.inp_pos     = inp_pos;
-    out_h.inp_kv_idxs = inp_kv_idxs;
-    out_h.inp_mask    = inp_mask;
-    out_h.inp_out_id  = inp_out_id;
-    out_h.logits      = logits;
-    out_h.argmax      = argmax;
-    out_h.logits_sum  = logits_sum;
-    out_h.n_tokens    = n_tokens;
-    out_h.n_kv        = n_kv;
-    out_h.n_outputs   = n_outputs;
-    out_h.host_embd   = use_host_embd;
-    out_h.gpu_argmax  = (argmax != nullptr);
-    out_h.valid       = true;
+    out_h.gctx         = ctx;
+    out_h.gf           = gf;
+    out_h.inp_tokens   = inp_tokens;
+    out_h.inp_embd     = inp_embd;
+    out_h.inp_pos      = inp_pos;
+    out_h.inp_kv_idxs  = inp_kv_idxs;
+    out_h.inp_mask     = inp_mask;
+    out_h.inp_mask_swa = inp_mask_swa;
+    out_h.inp_out_id   = inp_out_id;
+    out_h.inp_rs_read  = inp_rs_read;
+    out_h.inp_rs_write = inp_rs_write;
+    out_h.inp_ple_rows = inp_ple_rows;
+    out_h.qsa          = qsa_inp;
+    out_h.logits       = logits;
+    out_h.argmax       = argmax;
+    out_h.logits_sum   = logits_sum;
+    out_h.n_tokens     = n_tokens;
+    out_h.n_seq_tokens = n_seq_tokens;
+    out_h.n_seqs       = eff_n_seqs;
+    out_h.n_kv         = n_kv;
+    out_h.n_outputs    = n_outputs;
+    out_h.host_embd    = use_host_embd;
+    out_h.gpu_argmax   = (argmax != nullptr);
+    out_h.valid        = true;
     return true;
 }
 

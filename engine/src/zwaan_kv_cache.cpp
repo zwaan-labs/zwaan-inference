@@ -80,6 +80,50 @@ bool validate_kv_config(const KvCacheConfig & cfg, std::string * err_out) {
     if (blck_v <= 0 || (cfg.head_dim_v % blck_v) != 0) {
         return fail("KV head_dim_v not divisible by V dtype block size");
     }
+    if (!cfg.n_head_kv_per_layer.empty() && static_cast<int64_t>(cfg.n_head_kv_per_layer.size()) != cfg.n_layers) {
+        return fail("n_head_kv_per_layer size mismatch vs n_layers");
+    }
+    if (!cfg.head_dim_k_per_layer.empty() && static_cast<int64_t>(cfg.head_dim_k_per_layer.size()) != cfg.n_layers) {
+        return fail("head_dim_k_per_layer size mismatch vs n_layers");
+    }
+    if (!cfg.head_dim_v_per_layer.empty() && static_cast<int64_t>(cfg.head_dim_v_per_layer.size()) != cfg.n_layers) {
+        return fail("head_dim_v_per_layer size mismatch vs n_layers");
+    }
+    if (!cfg.kv_source_layer.empty() && static_cast<int64_t>(cfg.kv_source_layer.size()) != cfg.n_layers) {
+        return fail("kv_source_layer size mismatch vs n_layers");
+    }
+    auto hd_k_for = [&](int64_t il) -> int64_t {
+        return !cfg.head_dim_k_per_layer.empty() ? cfg.head_dim_k_per_layer[static_cast<size_t>(il)] : cfg.head_dim_k;
+    };
+    auto hd_v_for = [&](int64_t il) -> int64_t {
+        return !cfg.head_dim_v_per_layer.empty() ? cfg.head_dim_v_per_layer[static_cast<size_t>(il)] : cfg.head_dim_v;
+    };
+    for (int64_t il = 0; il < cfg.n_layers; ++il) {
+        const int64_t hk = hd_k_for(il);
+        const int64_t hv = hd_v_for(il);
+        if (hk <= 0 || (hk % blck_k) != 0) {
+            return fail("KV head_dim_k not divisible by K dtype block size at layer " + std::to_string(il));
+        }
+        if (hv <= 0 || (hv % blck_v) != 0) {
+            return fail("KV head_dim_v not divisible by V dtype block size at layer " + std::to_string(il));
+        }
+        if (!cfg.kv_source_layer.empty()) {
+            const int32_t src = cfg.kv_source_layer[static_cast<size_t>(il)];
+            if (src == -2) {
+                continue; // recurrent / non-attention layer owns no KV cache
+            }
+            if (src != -1) {
+                if (src < 0 || src >= il || cfg.kv_source_layer[static_cast<size_t>(src)] != -1) {
+                    return fail("invalid kv_source_layer mapping at layer " + std::to_string(il) +
+                                " -> " + std::to_string(src));
+                }
+                if (hd_k_for(src) != hk || hd_v_for(src) != hv) {
+                    return fail("kv_source_layer head_dim mismatch at layer " + std::to_string(il) +
+                                " -> " + std::to_string(src));
+                }
+            }
+        }
+    }
     // Standard attention requires ggml_cont(ggml_transpose(V)) when v_trans=false, which GGML
     // cannot perform on quantized V tensors; FlashAttention supports quantized K/V directly.
     if (!cfg.flash_attn && ggml_is_quantized(cfg.type_v)) {
@@ -168,15 +212,36 @@ bool NativeKvCache::allocate(
     }
 
     // Capability-based Walsh-Hadamard rotation sizing for quantized KV (P8).
-    // Rotates channel outliers across 64-dim (or power-of-2) blocks before Q8_0/Q4_0 block quantization.
-    if (cfg.enable_kv_rotation && ggml_is_quantized(cfg.type_k) && (cfg.head_dim_k % 64) == 0) {
-        n_rot_k_ = 64;
-        while ((cfg.head_dim_k % (2 * n_rot_k_)) == 0) {
-            n_rot_k_ *= 2;
+    // Rotates channel outliers across 64-dim (or power-of-2) blocks dividing every KV-owning layer's head_dim.
+    auto compute_common_rot = [&](bool is_k) -> int32_t {
+        int64_t base_hd = is_k ? cfg.head_dim_k : cfg.head_dim_v;
+        if ((base_hd % 64) != 0) { return 0; }
+        int32_t rot = 64;
+        while ((base_hd % (2 * rot)) == 0) {
+            rot *= 2;
         }
+        while (rot >= 64) {
+            bool all_ok = true;
+            for (int64_t il = 0; il < cfg.n_layers; ++il) {
+                if (kv_source_at(static_cast<int32_t>(il)) != -1) { continue; }
+                const int64_t hd = is_k ? head_dim_k_at(static_cast<int32_t>(il))
+                                        : head_dim_v_at(static_cast<int32_t>(il));
+                if ((hd % rot) != 0) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok) { return rot; }
+            rot /= 2;
+        }
+        return 0;
+    };
+    if (cfg.enable_kv_rotation && ggml_is_quantized(cfg.type_k)) {
+        n_rot_k_ = compute_common_rot(true);
     }
-    if (cfg.enable_kv_rotation && ggml_is_quantized(cfg.type_v) && (cfg.head_dim_v % 64) == 0) {
-        n_rot_v_ = 64;
+    if (cfg.enable_kv_rotation && ggml_is_quantized(cfg.type_v)) {
+        const int32_t common_v = compute_common_rot(false);
+        n_rot_v_ = (common_v >= 64) ? 64 : 0;
     }
 
     size_t rot_total = 0;
@@ -201,8 +266,6 @@ bool NativeKvCache::allocate(
         }
     }
 
-    const int64_t n_embd_k_gqa = cfg.n_head_kv * cfg.head_dim_k;
-    const int64_t n_embd_v_gqa = cfg.n_head_kv * cfg.head_dim_v;
     const size_t  align        = std::max<size_t>(ggml_backend_buft_get_alignment(buft), 32);
 
     k_layers_.resize(static_cast<size_t>(cfg.n_layers), nullptr);
@@ -214,8 +277,14 @@ bool NativeKvCache::allocate(
     size_t v_total = 0;
     char name_buf[64];
     for (int64_t il = 0; il < cfg.n_layers; ++il) {
-        ggml_tensor * tk = ggml_new_tensor_2d(ggml_ctx_, cfg.type_k, n_embd_k_gqa, kv_size_pad_);
-        ggml_tensor * tv = ggml_new_tensor_2d(ggml_ctx_, cfg.type_v, n_embd_v_gqa, kv_size_pad_);
+        if (kv_source_at(static_cast<int32_t>(il)) != -1) {
+            continue; // shared KV layer aliases earlier layer; -2 = recurrent layer (no KV)
+        }
+        const int64_t hkv_l      = n_head_kv_at(static_cast<int32_t>(il));
+        const int64_t n_embd_k_l = hkv_l * head_dim_k_at(static_cast<int32_t>(il));
+        const int64_t n_embd_v_l = hkv_l * head_dim_v_at(static_cast<int32_t>(il));
+        ggml_tensor * tk = ggml_new_tensor_2d(ggml_ctx_, cfg.type_k, n_embd_k_l, kv_size_pad_);
+        ggml_tensor * tv = ggml_new_tensor_2d(ggml_ctx_, cfg.type_v, n_embd_v_l, kv_size_pad_);
         if (!tk || !tv) {
             destroy();
             if (err_out) { *err_out = "failed to allocate KV tensor headers"; }
@@ -268,11 +337,21 @@ bool NativeKvCache::allocate(
 
     for (int64_t il = 0; il < cfg.n_layers; ++il) {
         const size_t i = static_cast<size_t>(il);
+        if (kv_source_at(static_cast<int32_t>(il)) != -1) {
+            continue;
+        }
         if (ggml_backend_tensor_alloc(pool_handles_[0].buffer, k_layers_[i], k_base + k_offs[i]) != GGML_STATUS_SUCCESS ||
             ggml_backend_tensor_alloc(pool_handles_[1].buffer, v_layers_[i], v_base + v_offs[i]) != GGML_STATUS_SUCCESS) {
             destroy();
             if (err_out) { *err_out = "ggml_backend_tensor_alloc failed for KV cache layer " + std::to_string(il); }
             return false;
+        }
+    }
+    for (int64_t il = 0; il < cfg.n_layers; ++il) {
+        const int32_t src = kv_source_at(static_cast<int32_t>(il));
+        if (src >= 0 && src < cfg.n_layers) {
+            k_layers_[static_cast<size_t>(il)] = k_layers_[static_cast<size_t>(src)];
+            v_layers_[static_cast<size_t>(il)] = v_layers_[static_cast<size_t>(src)];
         }
     }
 
@@ -690,24 +769,30 @@ ggml_tensor * NativeKvCache::build_v_write_view(
 }
 
 ggml_tensor * NativeKvCache::build_k_read_view(ggml_context * ctx, int32_t il, int32_t n_kv) const {
-    ggml_tensor * k = k_layers_[static_cast<size_t>(il)];
-    const int64_t n_embd_k = cfg_.n_head_kv * cfg_.head_dim_k;
+    const int32_t eff = (kv_source_at(il) >= 0) ? kv_source_at(il) : il;
+    ggml_tensor * k = k_layers_[static_cast<size_t>(eff)];
+    const int64_t hkv = n_head_kv_at(eff);
+    const int64_t hd_k = head_dim_k_at(eff);
+    const int64_t n_embd_k = hkv * hd_k;
     return ggml_view_4d(
         ctx, k,
-        cfg_.head_dim_k, cfg_.n_head_kv, n_kv, 1,
-        ggml_row_size(cfg_.type_k, cfg_.head_dim_k),
+        hd_k, hkv, n_kv, 1,
+        ggml_row_size(cfg_.type_k, hd_k),
         ggml_row_size(cfg_.type_k, n_embd_k),
         ggml_row_size(cfg_.type_k, n_embd_k * kv_size_pad_),
         0);
 }
 
 ggml_tensor * NativeKvCache::build_v_read_view(ggml_context * ctx, int32_t il, int32_t n_kv) const {
-    ggml_tensor * v = v_layers_[static_cast<size_t>(il)];
-    const int64_t n_embd_v = cfg_.n_head_kv * cfg_.head_dim_v;
+    const int32_t eff = (kv_source_at(il) >= 0) ? kv_source_at(il) : il;
+    ggml_tensor * v = v_layers_[static_cast<size_t>(eff)];
+    const int64_t hkv = n_head_kv_at(eff);
+    const int64_t hd_v = head_dim_v_at(eff);
+    const int64_t n_embd_v = hkv * hd_v;
     return ggml_view_4d(
         ctx, v,
-        cfg_.head_dim_v, cfg_.n_head_kv, n_kv, 1,
-        ggml_row_size(cfg_.type_v, cfg_.head_dim_v),
+        hd_v, hkv, n_kv, 1,
+        ggml_row_size(cfg_.type_v, hd_v),
         ggml_row_size(cfg_.type_v, n_embd_v),
         ggml_row_size(cfg_.type_v, n_embd_v * kv_size_pad_),
         0);

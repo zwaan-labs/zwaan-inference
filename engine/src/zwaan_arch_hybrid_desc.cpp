@@ -1,0 +1,508 @@
+// Zwaan Native Hybrid Architecture Metadata & Tensor Layout Validator (Z4.2 / #27).
+// Zero llama.cpp dependencies (links against zwaan_native_core + libggml-base only).
+//
+// Validates Qwen3.5 dense/MoE, Qwen3-Next, and Qwen4-Exp (HyperConn + Gated DeltaNet +
+// QSA sparse indexer + n-gram PLE dilated conv) strictly from actual GGUF KV metadata
+// and tensor shapes matching pinned llama.cpp (1579b02).
+
+#include "zwaan_arch_desc.h"
+#include "ggml.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <sstream>
+
+namespace zwaan::native::detail {
+
+namespace {
+
+ArchValidationResult fail(const std::string & msg) {
+    return ArchValidationResult{false, msg};
+}
+
+bool valid_weight_dtype(int32_t type_id) {
+    if (type_id < 0 || type_id >= static_cast<int32_t>(GGML_TYPE_COUNT)) { return false; }
+    const auto t = static_cast<ggml_type>(type_id);
+    if (t == GGML_TYPE_MXFP4) { return false; }
+    return ggml_type_size(t) > 0 && ggml_blck_size(t) > 0;
+}
+
+bool valid_norm_dtype(int32_t type_id) {
+    if (!valid_weight_dtype(type_id)) { return false; }
+    const auto t = static_cast<ggml_type>(type_id);
+    return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16;
+}
+
+ArchValidationResult chk1d(
+        const NativeGgufModel & model, const std::string & name, int64_t ne0,
+        bool required, bool dense_float, bool & present, std::map<std::string, uint32_t> & dtypes) {
+    present = false;
+    const TensorDesc * td = model.find_tensor(name);
+    if (!td) { return required ? fail("missing required tensor '" + name + "'") : ArchValidationResult{true, {}}; }
+    if (td->n_dims != 1 || td->ne[0] != ne0) {
+        return fail("tensor '" + name + "' shape mismatch: expected [" + std::to_string(ne0) + "] (1D), got n_dims=" +
+                    std::to_string(td->n_dims) + " [" + std::to_string(td->ne[0]) + "]");
+    }
+    if (dense_float ? !valid_norm_dtype(td->quant.type_id) : !valid_weight_dtype(td->quant.type_id)) {
+        return fail("tensor '" + name + "' has unsupported dtype '" + td->quant.type_name + "'");
+    }
+    present = true;
+    dtypes[td->quant.type_name]++;
+    return {true, {}};
+}
+
+ArchValidationResult chk2d(
+        const NativeGgufModel & model, const std::string & name, int64_t ne0, int64_t ne1,
+        bool required, bool & present, int32_t & out_dtype, std::map<std::string, uint32_t> & dtypes) {
+    present = false;
+    out_dtype = -1;
+    const TensorDesc * td = model.find_tensor(name);
+    if (!td) { return required ? fail("missing required tensor '" + name + "'") : ArchValidationResult{true, {}}; }
+    if (td->n_dims != 2 || td->ne[0] != ne0 || td->ne[1] != ne1) {
+        return fail("tensor '" + name + "' shape mismatch: expected [" + std::to_string(ne0) + ", " +
+                    std::to_string(ne1) + "] (2D), got n_dims=" + std::to_string(td->n_dims) +
+                    " [" + std::to_string(td->ne[0]) + ", " + std::to_string(td->ne[1]) + "]");
+    }
+    if (!valid_weight_dtype(td->quant.type_id)) {
+        return fail("tensor '" + name + "' has unsupported dtype '" + td->quant.type_name + "'");
+    }
+    const int64_t blck = ggml_blck_size(static_cast<ggml_type>(td->quant.type_id));
+    if (blck <= 0 || (ne0 % blck) != 0) {
+        return fail("tensor '" + name + "' ne[0]=" + std::to_string(ne0) + " not divisible by block size " + std::to_string(blck));
+    }
+    present = true;
+    out_dtype = td->quant.type_id;
+    dtypes[td->quant.type_name]++;
+    return {true, {}};
+}
+
+ArchValidationResult chk3d(
+        const NativeGgufModel & model, const std::string & name, int64_t ne0, int64_t ne1, int64_t ne2,
+        bool required, bool & present, std::map<std::string, uint32_t> & dtypes) {
+    present = false;
+    const TensorDesc * td = model.find_tensor(name);
+    if (!td) { return required ? fail("missing required tensor '" + name + "'") : ArchValidationResult{true, {}}; }
+    if (td->n_dims != 3 || td->ne[0] != ne0 || td->ne[1] != ne1 || td->ne[2] != ne2) {
+        return fail("tensor '" + name + "' shape mismatch: expected [" + std::to_string(ne0) + ", " +
+                    std::to_string(ne1) + ", " + std::to_string(ne2) + "] (3D)");
+    }
+    if (!valid_weight_dtype(td->quant.type_id)) {
+        return fail("tensor '" + name + "' has unsupported dtype '" + td->quant.type_name + "'");
+    }
+    const int64_t blck = ggml_blck_size(static_cast<ggml_type>(td->quant.type_id));
+    if (blck <= 0 || (ne0 % blck) != 0) {
+        return fail("tensor '" + name + "' ne[0]=" + std::to_string(ne0) + " not divisible by block size " + std::to_string(blck));
+    }
+    present = true;
+    dtypes[td->quant.type_name]++;
+    return {true, {}};
+}
+
+uint64_t fnv1a_u64(uint64_t h, uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+        h ^= (v >> (i * 8)) & 0xFFu;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+} // namespace
+
+ArchValidationResult validate_hybrid_arch_and_tensors(
+        const NativeGgufModel & model,
+        ModelArchDesc &         d) {
+    const auto & meta = model.metadata();
+    const bool is_qwen4 = (d.kind == ArchKind::Qwen4Exp);
+    const bool is_qwen3next = (d.kind == ArchKind::Qwen3Next);
+
+    // 1. Validate Gated DeltaNet / SSM hyperparameters strictly from metadata.
+    if (meta.ssm_conv_kernel < 2 || meta.ssm_inner_size <= 0 || meta.ssm_state_size <= 0 ||
+        meta.ssm_time_step_rank <= 0 || meta.ssm_group_count <= 0) {
+        return fail(meta.architecture + " requires valid ssm.{conv_kernel>=2,inner_size,state_size,time_step_rank,group_count}");
+    }
+    const int64_t head_k_dim  = meta.ssm_state_size;
+    const int64_t head_v_dim  = meta.ssm_state_size;
+    const int64_t n_k_heads   = meta.ssm_group_count;
+    const int64_t n_v_heads   = meta.ssm_time_step_rank;
+    if (n_v_heads % n_k_heads != 0) {
+        return fail(meta.architecture + " requires ssm.time_step_rank divisible by ssm.group_count");
+    }
+    if (head_v_dim * n_v_heads != meta.ssm_inner_size) {
+        return fail(meta.architecture + " requires ssm.state_size * ssm.time_step_rank == ssm.inner_size");
+    }
+    const int64_t key_dim   = head_k_dim * n_k_heads;
+    const int64_t value_dim = head_v_dim * n_v_heads;
+    const int64_t conv_dim  = key_dim * 2 + value_dim;
+    const int64_t qkvz_dim  = key_dim * 2 + value_dim * 2;
+    const int64_t ba_dim    = n_v_heads * 2;
+
+    d.hybrid.enabled            = true;
+    d.hybrid.gated_q_proj       = true;
+    d.hybrid.interleaved_ba     = is_qwen3next;
+    d.hybrid.ssm_conv_kernel    = meta.ssm_conv_kernel;
+    d.hybrid.ssm_inner_size     = meta.ssm_inner_size;
+    d.hybrid.ssm_state_size     = meta.ssm_state_size;
+    d.hybrid.ssm_time_step_rank = meta.ssm_time_step_rank;
+    d.hybrid.ssm_group_count    = meta.ssm_group_count;
+    d.hybrid.full_attn_interval = meta.full_attention_interval > 0 ? meta.full_attention_interval : 4;
+    if (!meta.rope_dimension_sections.empty()) {
+        for (size_t i = 0; i < 4 && i < meta.rope_dimension_sections.size(); ++i) {
+            d.hybrid.rope_sections[i] = meta.rope_dimension_sections[i];
+        }
+    }
+
+    // Determine per-layer recurrent mask strictly from metadata (never hardcoded).
+    d.hybrid.is_recurrent_layer.assign(static_cast<size_t>(d.n_layers), 0u);
+    if (!meta.recurrent_layers.empty()) {
+        if (static_cast<int64_t>(meta.recurrent_layers.size()) < d.n_layers) {
+            return fail(meta.architecture + " attention.recurrent_layers shorter than block_count");
+        }
+        for (int64_t il = 0; il < d.n_layers; ++il) {
+            d.hybrid.is_recurrent_layer[static_cast<size_t>(il)] = meta.recurrent_layers[static_cast<size_t>(il)] != 0 ? 1u : 0u;
+        }
+    } else {
+        for (int64_t il = 0; il < d.n_layers; ++il) {
+            d.hybrid.is_recurrent_layer[static_cast<size_t>(il)] = (((il + 1) % d.hybrid.full_attn_interval) != 0) ? 1u : 0u;
+        }
+    }
+
+    // Recurrent layers have NO attention KV cache (kv_source_layer = -2).
+    d.kv_source_layer.assign(static_cast<size_t>(d.n_layers), -1);
+    uint32_t n_recr_layers = 0;
+    for (int64_t il = 0; il < d.n_layers; ++il) {
+        if (d.hybrid.is_recurrent_layer[static_cast<size_t>(il)]) {
+            d.kv_source_layer[static_cast<size_t>(il)] = -2;
+            n_recr_layers++;
+        }
+    }
+    if (n_recr_layers == 0) {
+        return fail(meta.architecture + " declares zero recurrent layers");
+    }
+
+    // 2. Optional Qwen4 Hyper-Connections, QSA sparse indexer, and n-gram PLE.
+    int64_t hc = 1;
+    int64_t hc_dim = d.n_embd;
+    int64_t hc_lr = 0;
+    if (is_qwen4) {
+        if (meta.hc_count <= 1 || meta.hc_low_rank <= 0) {
+            return fail("qwen4exp requires hyper_connection.count > 1 and low_rank > 0 (got " +
+                        std::to_string(meta.hc_count) + "/" + std::to_string(meta.hc_low_rank) + ")");
+        }
+        d.hc.enabled = true;
+        d.hc.count = meta.hc_count;
+        d.hc.low_rank = meta.hc_low_rank;
+        hc = meta.hc_count;
+        hc_dim = hc * d.n_embd;
+        hc_lr = meta.hc_low_rank;
+
+        if (meta.indexer_head_count <= 0 || meta.indexer_key_length <= 0 || meta.indexer_top_k <= 0) {
+            return fail("qwen4exp requires positive attention.indexer.{head_count,key_length,top_k}");
+        }
+        d.indexer.enabled = true;
+        d.indexer.n_head = meta.indexer_head_count;
+        d.indexer.head_size = meta.indexer_key_length;
+        d.indexer.top_k = meta.indexer_top_k;
+        d.indexer.compress_ratios.assign(static_cast<size_t>(d.n_layers), 0);
+        int64_t kpool = 0;
+        for (int64_t il = 0; il < d.n_layers && il < static_cast<int64_t>(meta.compress_ratios.size()); ++il) {
+            const int64_t r = meta.compress_ratios[static_cast<size_t>(il)];
+            d.indexer.compress_ratios[static_cast<size_t>(il)] = r;
+            if (r == 0) { continue; }
+            if (kpool != 0 && r != kpool) {
+                return fail("qwen4exp QSA layers must share one compress_ratio");
+            }
+            kpool = r;
+        }
+        if (kpool == 1 || (kpool > 0 && (d.indexer.top_k % kpool) != 0)) {
+            return fail("qwen4exp QSA requires compress_ratio > 1 dividing indexer.top_k (got " +
+                        std::to_string(kpool) + "/" + std::to_string(d.indexer.top_k) + ")");
+        }
+        d.indexer.kpool = kpool;
+
+        // PLE n-gram hash embeddings (optional if absent; validated strictly if present).
+        if (!meta.ple_layers.empty()) {
+            if (meta.ple_layers.size() != 1) {
+                return fail("qwen4exp supports exactly one PLE layer in Z4.2 (got " + std::to_string(meta.ple_layers.size()) + ")");
+            }
+            const int64_t ple_il = meta.ple_layers[0];
+            if (ple_il < 0 || ple_il >= d.n_layers || !d.hybrid.is_recurrent_layer[static_cast<size_t>(ple_il)]) {
+                return fail("qwen4exp PLE layer " + std::to_string(ple_il) + " out of range or not a recurrent layer");
+            }
+            if (meta.ple_ngram_size < 2 || meta.ple_heads_per_ngram <= 0 ||
+                meta.ple_conv_kernel < 2 || meta.embd_length_per_layer <= 0) {
+                return fail("qwen4exp invalid PLE metadata dimensions");
+            }
+            const int64_t n_heads = (meta.ple_ngram_size - 1) * meta.ple_heads_per_ngram;
+            if (static_cast<int64_t>(meta.ple_layer_multipliers.size()) < meta.ple_ngram_size ||
+                static_cast<int64_t>(meta.ple_head_offsets.size()) < n_heads ||
+                static_cast<int64_t>(meta.ple_head_vocab_sizes.size()) < n_heads) {
+                return fail("qwen4exp PLE hash arrays shorter than required");
+            }
+            int64_t min_rows = 0;
+            for (int64_t h = 0; h < n_heads; ++h) {
+                if (meta.ple_head_vocab_sizes[static_cast<size_t>(h)] == 0 ||
+                    meta.ple_head_offsets[static_cast<size_t>(h)] > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
+                    meta.ple_head_vocab_sizes[static_cast<size_t>(h)] > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+                    return fail("qwen4exp PLE head range overflow");
+                }
+                const int64_t end_r = static_cast<int64_t>(meta.ple_head_offsets[static_cast<size_t>(h)]) +
+                                      static_cast<int64_t>(meta.ple_head_vocab_sizes[static_cast<size_t>(h)]);
+                min_rows = std::max(min_rows, end_r);
+            }
+            d.ple_ngram.enabled = true;
+            d.ple_ngram.layer_idx = static_cast<int32_t>(ple_il);
+            d.ple_ngram.ngram_size = meta.ple_ngram_size;
+            d.ple_ngram.heads_per_ngram = meta.ple_heads_per_ngram;
+            d.ple_ngram.n_heads = n_heads;
+            d.ple_ngram.conv_kernel = meta.ple_conv_kernel;
+            d.ple_ngram.head_dim = meta.embd_length_per_layer;
+            d.ple_ngram.eos_token_id = meta.ple_eos_token_id;
+            d.ple_ngram.image_token_id = meta.ple_image_token_id > 0 ? meta.ple_image_token_id : meta.ple_eos_token_id;
+            d.ple_ngram.layer_multipliers = meta.ple_layer_multipliers;
+            d.ple_ngram.head_offsets = meta.ple_head_offsets;
+            d.ple_ngram.head_vocab_sizes = meta.ple_head_vocab_sizes;
+            d.ple_ngram.is_ple_layer.assign(static_cast<size_t>(d.n_layers), 0u);
+            d.ple_ngram.is_ple_layer[static_cast<size_t>(ple_il)] = 1u;
+
+            // Validate lazy n-gram table tensor (rows >= min_rows).
+            const TensorDesc * ple_td = model.find_tensor("per_layer_token_embd.weight");
+            if (!ple_td) { return fail("missing required tensor 'per_layer_token_embd.weight'"); }
+            if (ple_td->n_dims != 2 || ple_td->ne[0] != d.ple_ngram.head_dim || ple_td->ne[1] < min_rows) {
+                return fail("tensor 'per_layer_token_embd.weight' shape mismatch: expected [" +
+                            std::to_string(d.ple_ngram.head_dim) + ", >=" + std::to_string(min_rows) + "]");
+            }
+            if (!valid_weight_dtype(ple_td->quant.type_id)) {
+                return fail("tensor 'per_layer_token_embd.weight' has unsupported dtype '" + ple_td->quant.type_name + "'");
+            }
+            d.tensor_dtype_counts[ple_td->quant.type_name]++;
+            bool present_s = false;
+            auto rs = chk1d(model, "per_layer_token_embd.scale", 1, false, true, present_s, d.tensor_dtype_counts);
+            if (!rs) { return rs; }
+        }
+    }
+
+    // 3. Populate RecurrentStateSchema with exact per-sequence byte costs & map digest.
+    auto & rs = d.recurrent;
+    rs.kind             = RecurrentStateKind::DeltaNet;
+    rs.state_layout_ver = 1;
+    rs.state_dtype      = GGML_TYPE_F32;
+    rs.recurrent_layers = n_recr_layers;
+    rs.conv_kernel      = static_cast<uint64_t>(meta.ssm_conv_kernel);
+    rs.state_size       = static_cast<uint64_t>(meta.ssm_state_size);
+    rs.inner_size       = static_cast<uint64_t>(meta.ssm_inner_size);
+    rs.group_count      = static_cast<uint64_t>(meta.ssm_group_count);
+    rs.time_step_rank   = static_cast<uint64_t>(meta.ssm_time_step_rank);
+    rs.hc_count         = static_cast<uint64_t>(d.hc.enabled ? d.hc.count : 0);
+    rs.qsa_kpool        = static_cast<uint64_t>(d.indexer.enabled ? d.indexer.kpool : 0);
+    rs.qsa_top_k        = static_cast<uint64_t>(d.indexer.enabled ? d.indexer.top_k : 0);
+    rs.conv_bytes_seq   = static_cast<uint64_t>(n_recr_layers) * static_cast<uint64_t>(meta.ssm_conv_kernel - 1) *
+                          static_cast<uint64_t>(conv_dim) * sizeof(float);
+    rs.ssm_bytes_seq    = static_cast<uint64_t>(n_recr_layers) * static_cast<uint64_t>(head_v_dim * head_v_dim * n_v_heads) * sizeof(float);
+    if (d.ple_ngram.enabled) {
+        rs.ple_layers = 1;
+        rs.ple_conv_kernel = static_cast<uint64_t>(d.ple_ngram.conv_kernel);
+        rs.ple_ngram_size = static_cast<uint64_t>(d.ple_ngram.ngram_size);
+        rs.ple_hist_bytes_seq = static_cast<uint64_t>(d.ple_ngram.conv_kernel - 1) *
+                                static_cast<uint64_t>(d.ple_ngram.ngram_size) *
+                                static_cast<uint64_t>(hc_dim) * sizeof(float);
+    }
+    rs.state_bytes_seq = rs.conv_bytes_seq + rs.ssm_bytes_seq + rs.ple_hist_bytes_seq;
+    uint64_t dig = 14695981039346656037ULL;
+    for (int64_t il = 0; il < d.n_layers; ++il) {
+        dig = fnv1a_u64(dig, static_cast<uint64_t>(d.hybrid.is_recurrent_layer[static_cast<size_t>(il)]));
+        dig = fnv1a_u64(dig, static_cast<uint64_t>(d.is_ple_at(il) ? 1 : 0));
+        dig = fnv1a_u64(dig, static_cast<uint64_t>(d.indexer.enabled && il < static_cast<int64_t>(d.indexer.compress_ratios.size())
+                                                   ? d.indexer.compress_ratios[static_cast<size_t>(il)] : 0));
+    }
+    rs.layer_map_digest = dig;
+
+    // 4. Validate global tensors.
+    bool present = false;
+    int32_t dtype_tmp = -1;
+    auto r = chk2d(model, "token_embd.weight", d.n_embd, d.n_vocab, true, present, d.token_embd_dtype, d.tensor_dtype_counts);
+    if (!r) { return r; }
+    if (is_qwen4) {
+        // Real Qwen4-35B-A3B uses output_hc_{norm,down,up}; synthetic fixtures may also use it.
+        const std::string p_hc_n = model.find_tensor("output_hc_norm.weight") ? "output_hc_norm.weight" : "hc_head_norm.weight";
+        const std::string p_hc_d = model.find_tensor("output_hc_down.weight") ? "output_hc_down.weight" : "hc_head_down.weight";
+        const std::string p_hc_u = model.find_tensor("output_hc_up.weight")   ? "output_hc_up.weight"   : "hc_head_up.weight";
+        r = chk1d(model, p_hc_n, hc_dim, true, true, present, d.tensor_dtype_counts);
+        if (!r) { return r; }
+        r = chk2d(model, p_hc_d, hc_dim, hc_lr, true, present, dtype_tmp, d.tensor_dtype_counts);
+        if (!r) { return r; }
+        r = chk2d(model, p_hc_u, hc_lr, hc_dim, true, present, dtype_tmp, d.tensor_dtype_counts);
+        if (!r) { return r; }
+    } else {
+        r = chk1d(model, "output_norm.weight", d.n_embd, true, true, present, d.tensor_dtype_counts);
+        if (!r) { return r; }
+    }
+    bool has_out = false;
+    r = chk2d(model, "output.weight", d.n_embd, d.n_vocab, false, has_out, d.output_dtype, d.tensor_dtype_counts);
+    if (!r) { return r; }
+    if (!has_out) { d.tie_word_embeddings = true; d.output_dtype = d.token_embd_dtype; }
+
+    // 5. Validate every transformer layer.
+    d.layer_biases.resize(static_cast<size_t>(d.n_layers));
+    for (int64_t il = 0; il < d.n_layers; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        auto & bf = d.layer_biases[static_cast<size_t>(il)];
+        const bool is_recr = d.hybrid.is_recurrent_layer[static_cast<size_t>(il)] != 0;
+        bf.is_recurrent = is_recr;
+        bf.has_kv = !is_recr;
+
+        if (is_qwen4) {
+            r = chk1d(model, p + "hc_attn_norm.weight", hc_dim, true, true, present, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = chk2d(model, p + "hc_attn_down_inject.weight", hc_dim, hc_lr + hc, false, bf.has_hc_down_inject, dtype_tmp, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            if (!bf.has_hc_down_inject) {
+                r = chk2d(model, p + "hc_attn_down.weight", hc_dim, hc_lr, true, present, dtype_tmp, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk2d(model, p + "hc_attn_inject.weight", hc_dim, hc, true, present, dtype_tmp, d.tensor_dtype_counts);
+                if (!r) { return r; }
+            }
+            r = chk2d(model, p + "hc_attn_up.weight", hc_lr, hc_dim, true, present, dtype_tmp, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = chk1d(model, p + "hc_ffn_norm.weight", hc_dim, true, true, present, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            bool ffn_di = false;
+            r = chk2d(model, p + "hc_ffn_down_inject.weight", hc_dim, hc_lr + hc, false, ffn_di, dtype_tmp, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            if (!ffn_di) {
+                r = chk2d(model, p + "hc_ffn_down.weight", hc_dim, hc_lr, true, present, dtype_tmp, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk2d(model, p + "hc_ffn_inject.weight", hc_dim, hc, true, present, dtype_tmp, d.tensor_dtype_counts);
+                if (!r) { return r; }
+            }
+            r = chk2d(model, p + "hc_ffn_up.weight", hc_lr, hc_dim, true, present, dtype_tmp, d.tensor_dtype_counts);
+            if (!r) { return r; }
+
+            if (d.is_ple_at(il)) {
+                bf.has_ple_ngram = true;
+                const int64_t ple_in = d.ple_ngram.head_dim * d.ple_ngram.n_heads;
+                r = chk2d(model, p + "ple_key.weight", ple_in, hc_dim, true, present, dtype_tmp, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk2d(model, p + "ple_value.weight", ple_in, d.n_embd, true, present, dtype_tmp, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk1d(model, p + "ple_norm_key.weight", hc_dim, true, true, present, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk1d(model, p + "ple_norm_query.weight", hc_dim, true, true, present, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk1d(model, p + "ple_norm_conv.weight", hc_dim, true, true, present, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk2d(model, p + "ple_conv1d.weight", d.ple_ngram.conv_kernel, hc_dim, true, present, dtype_tmp, d.tensor_dtype_counts);
+                if (!r) { return r; }
+            }
+        } else {
+            r = chk1d(model, p + "attn_norm.weight", d.n_embd, true, true, bf.has_attn_norm, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = chk1d(model, p + "post_attention_norm.weight", d.n_embd, true, true, bf.has_attn_post_norm, d.tensor_dtype_counts);
+            if (!r) { return r; }
+        }
+
+        if (!is_recr) {
+            const int64_t qg_dim = d.n_head * d.head_dim_k * 2;
+            const int64_t kv_dim = d.n_head_kv * d.head_dim_k;
+            r = chk2d(model, p + "attn_q.weight", d.n_embd, qg_dim, true, present, dtype_tmp, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = chk2d(model, p + "attn_k.weight", d.n_embd, kv_dim, true, present, dtype_tmp, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = chk2d(model, p + "attn_v.weight", d.n_embd, kv_dim, true, present, dtype_tmp, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = chk2d(model, p + "attn_output.weight", d.n_head * d.head_dim_k, d.n_embd, true, present, dtype_tmp, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = chk1d(model, p + "attn_q_norm.weight", d.head_dim_k, true, true, bf.has_q_norm, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = chk1d(model, p + "attn_k_norm.weight", d.head_dim_k, true, true, bf.has_k_norm, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            if (is_qwen4 && d.indexer.enabled && d.indexer.compress_ratios[static_cast<size_t>(il)] > 0) {
+                bf.has_qsa_indexer = true;
+                r = chk2d(model, p + "indexer.q_proj.weight", d.n_embd, d.indexer.n_head * d.indexer.head_size, true, present, dtype_tmp, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk2d(model, p + "indexer.k_proj.weight", d.n_embd, d.indexer.head_size, true, present, dtype_tmp, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk1d(model, p + "indexer.q_norm.weight", d.indexer.head_size, true, true, present, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk1d(model, p + "indexer.k_norm.weight", d.indexer.head_size, true, true, present, d.tensor_dtype_counts);
+                if (!r) { return r; }
+            }
+        } else {
+            // QKV+Z projections: merged attn_qkv_gate OR legacy ssm_in OR separate attn_qkv + attn_gate.
+            r = chk2d(model, p + "attn_qkv_gate.weight", d.n_embd, qkvz_dim, false, bf.has_fused_qkv_gate, dtype_tmp, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            if (!bf.has_fused_qkv_gate) {
+                r = chk2d(model, p + "ssm_in.weight", d.n_embd, qkvz_dim, false, bf.has_ssm_in, dtype_tmp, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                if (!bf.has_ssm_in) {
+                    r = chk2d(model, p + "attn_qkv.weight", d.n_embd, conv_dim, true, present, dtype_tmp, d.tensor_dtype_counts);
+                    if (!r) { return r; }
+                    r = chk2d(model, p + "attn_gate.weight", d.n_embd, value_dim, true, present, dtype_tmp, d.tensor_dtype_counts);
+                    if (!r) { return r; }
+                }
+            }
+            r = chk2d(model, p + "ssm_conv1d.weight", meta.ssm_conv_kernel, conv_dim, true, present, dtype_tmp, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = chk1d(model, p + "ssm_dt.bias", n_v_heads, true, true, present, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = chk1d(model, p + "ssm_a", n_v_heads, true, true, present, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = chk2d(model, p + "ssm_beta_alpha.weight", d.n_embd, ba_dim, false, bf.has_ssm_beta_alpha, dtype_tmp, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            if (!bf.has_ssm_beta_alpha) {
+                r = chk2d(model, p + "ssm_ba.weight", d.n_embd, ba_dim, false, bf.has_ssm_beta_alpha, dtype_tmp, d.tensor_dtype_counts);
+                if (!r) { return r; }
+            }
+            if (!bf.has_ssm_beta_alpha) {
+                r = chk2d(model, p + "ssm_beta.weight", d.n_embd, n_v_heads, true, present, dtype_tmp, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk2d(model, p + "ssm_alpha.weight", d.n_embd, n_v_heads, true, present, dtype_tmp, d.tensor_dtype_counts);
+                if (!r) { return r; }
+            }
+            r = chk1d(model, p + "ssm_norm.weight", head_v_dim, true, true, present, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = chk2d(model, p + "ssm_out.weight", value_dim, d.n_embd, true, present, dtype_tmp, d.tensor_dtype_counts);
+            if (!r) { return r; }
+        }
+
+        // FFN (MoE or dense).
+        if (d.moe.enabled) {
+            bf.has_moe = true;
+            r = chk2d(model, p + "ffn_gate_inp.weight", d.n_embd, d.moe.n_expert, true, present, dtype_tmp, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = chk3d(model, p + "ffn_gate_up_exps.weight", d.n_embd, d.moe.n_ff_exp * 2, d.moe.n_expert, false, bf.has_fused_gate_up_exps, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            if (!bf.has_fused_gate_up_exps) {
+                r = chk3d(model, p + "ffn_gate_exps.weight", d.n_embd, d.moe.n_ff_exp, d.moe.n_expert, true, present, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk3d(model, p + "ffn_up_exps.weight", d.n_embd, d.moe.n_ff_exp, d.moe.n_expert, true, present, d.tensor_dtype_counts);
+                if (!r) { return r; }
+            }
+            r = chk3d(model, p + "ffn_down_exps.weight", d.moe.n_ff_exp, d.n_embd, d.moe.n_expert, true, present, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            if (d.moe.has_shared_expert && d.moe.n_ff_shexp > 0) {
+                r = chk2d(model, p + "ffn_gate_shexp.weight", d.n_embd, d.moe.n_ff_shexp, true, present, dtype_tmp, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk2d(model, p + "ffn_up_shexp.weight", d.n_embd, d.moe.n_ff_shexp, true, present, dtype_tmp, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk2d(model, p + "ffn_down_shexp.weight", d.moe.n_ff_shexp, d.n_embd, true, present, dtype_tmp, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                bf.has_shared_expert = true;
+                if (d.moe.has_shared_expert_gate) {
+                    r = chk1d(model, p + "ffn_gate_inp_shexp.weight", d.n_embd, true, true, bf.has_shared_expert_gate, d.tensor_dtype_counts);
+                    if (!r) { return r; }
+                }
+            }
+        } else {
+            r = chk2d(model, p + "ffn_gate.weight", d.n_embd, d.n_ff, true, present, dtype_tmp, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = chk2d(model, p + "ffn_up.weight", d.n_embd, d.n_ff, true, present, dtype_tmp, d.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = chk2d(model, p + "ffn_down.weight", d.n_ff, d.n_embd, true, present, dtype_tmp, d.tensor_dtype_counts);
+            if (!r) { return r; }
+        }
+    }
+    return {true, {}};
+}
+
+} // namespace zwaan::native::detail

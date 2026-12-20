@@ -81,6 +81,7 @@ struct PrefixIdentity {
     ggml_type            type_v     = GGML_TYPE_F16;
     uint32_t             block_size = 0;
     int32_t              pos_start  = 0;
+    uint64_t             compat_digest = 0;
     std::vector<int32_t> token_ids;
 
     bool operator==(const PrefixIdentity & o) const;
@@ -105,6 +106,13 @@ struct PagedKvConfig {
     bool        enable_prefix_cache = true;
     bool        enable_checksums   = false;
     uint32_t    max_cached_blocks  = 0;    // 0 = bounded by total physical slots (never unbounded)
+    // Optional heterogeneous per-layer KV geometry & ownership map (#52 + Z4.2 hybrids):
+    // kv_source_layer[il]: -1 = owns slab, >=0 = aliases earlier layer's slab, -2 = no KV (recurrent layer).
+    std::vector<int64_t> n_head_kv_per_layer;
+    std::vector<int64_t> head_dim_k_per_layer;
+    std::vector<int64_t> head_dim_v_per_layer;
+    std::vector<int32_t> kv_source_layer;
+    uint64_t             compat_digest = 0;
     std::string model_sha256;
     std::string model_revision;
     std::string arch_kind;
@@ -224,6 +232,19 @@ public:
     int32_t tier_slot_capacity(KvTier tier) const;
     size_t k_row_bytes() const { return k_row_bytes_; }
     size_t v_row_bytes() const { return v_row_bytes_; }
+    size_t k_row_bytes_at(int32_t il) const {
+        return (il >= 0 && static_cast<size_t>(il) < k_row_bytes_layer_.size())
+            ? k_row_bytes_layer_[static_cast<size_t>(il)] : k_row_bytes_;
+    }
+    size_t v_row_bytes_at(int32_t il) const {
+        return (il >= 0 && static_cast<size_t>(il) < v_row_bytes_layer_.size())
+            ? v_row_bytes_layer_[static_cast<size_t>(il)] : v_row_bytes_;
+    }
+    int32_t kv_source_at(int32_t il) const {
+        return (il >= 0 && static_cast<size_t>(il) < cfg_.kv_source_layer.size())
+            ? cfg_.kv_source_layer[static_cast<size_t>(il)] : -1;
+    }
+    bool owns_kv_at(int32_t il) const { return kv_source_at(il) == -1; }
     uint64_t block_bytes_all_layers() const { return block_bytes_all_layers_; }
 
     // Test-only fault injection control.
@@ -263,6 +284,7 @@ public:
     uint32_t      reclaim_unused_blocks(KvTier tier, uint32_t max_count = std::numeric_limits<uint32_t>::max());
 
     // Prefix sharing, sealing & COW (Z2.2).
+    PagedKvStatus can_seal_seq_prefix(int32_t seq_id, int32_t prefix_len, std::string * err_out = nullptr) const;
     PagedKvStatus seal_seq_prefix(int32_t seq_id, int32_t prefix_len, std::string * err_out = nullptr);
     PagedKvStatus fork_seq_prefix(int32_t src_seq_id, int32_t dst_seq_id, int32_t prefix_len, int32_t & out_reused_tokens, std::string * err_out = nullptr);
     PagedKvStatus attach_cached_prefix(int32_t seq_id, const std::vector<int32_t> & tokens, int32_t & out_reused_tokens, std::string * err_out = nullptr);
@@ -351,6 +373,7 @@ private:
     PagedKvStatus release_block_locked(BlockHandle h, std::string * err_out);
     PagedKvStatus evict_or_demote_for_tier_locked(KvTier target_tier, std::string * err_out);
     PagedKvStatus copy_all_layers_locked(KvTier src_tier, uint32_t src_slot, KvTier dst_tier, uint32_t dst_slot, uint32_t n_rows, bool async_transfer, ggml_backend_event_t * out_event, std::string * err_out);
+    PagedKvStatus can_seal_seq_prefix_locked(int32_t seq_id, int32_t prefix_len, std::string * err_out) const;
     PagedKvStatus seal_block_locked(BlockHandle h, const PrefixIdentity & id, std::string * err_out);
     bool          try_get_slab_offset_locked(KvTier tier, uint32_t slot, int32_t il, bool is_k, size_t & out_off, size_t & out_bytes) const;
     void          unindex_prefix_locked(uint32_t block_id);
@@ -379,6 +402,9 @@ private:
     bool                 has_gpu_      = false;
     size_t               k_row_bytes_  = 0;
     size_t               v_row_bytes_  = 0;
+    uint64_t             row_bytes_all_layers_ = 0;
+    std::vector<size_t>  k_row_bytes_layer_;
+    std::vector<size_t>  v_row_bytes_layer_;
     uint64_t             block_bytes_all_layers_ = 0;
     uint64_t             tick_         = 1;
     int32_t              alloc_calls_  = 0;

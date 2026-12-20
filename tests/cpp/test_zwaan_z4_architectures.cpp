@@ -333,8 +333,9 @@ void test_negative_controls() {
     };
 
     TinySpec s;
-    s.arch = "gemma4";
-    expect_reject(s, "gemma4", "gemma4");
+    s.arch = "gemma4"; s.is_moe = true; s.n_expert = 8; s.n_expert_used = 2; s.n_ff_exp = 64;
+    expect_reject(s, "gemma4_moe", "Z4.3");
+    s.is_moe = false; s.n_expert = 0; s.n_expert_used = 0; s.n_ff_exp = 0;
     s.arch = "qwen4exp";
     expect_reject(s, "qwen4exp", "Z4.2");
     s.arch = "deepseek2"; s.kv_lora_rank = 64;

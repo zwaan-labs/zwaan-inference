@@ -98,4 +98,24 @@ Measured on **RTX 3050 Ti (`SM86`)**, `ggml` `1579b02`:
 | `FA_contig` | 128 | 8/2 | 3 | 512 | 6 | 22/70 | `3.604e-04` (`o=3`) | `0.000e+00` | `0.000e+00` | 31.1 |
 | `FA_align16` | 128 | 8/2 | 3 | 512 | 6 | 70/70 | `0.000e+00` | `0.000e+00` | `0.000e+00` | 30.4 |
 
-**Interpretation (SM86 only; NOT generalized across all GPUs/kernels):** Aligning contiguous sequence KV row starts to multiples of the measured MMA tile boundary (`8` rows here, `1.90%` padding) eliminates row-offset divergence (`0.000e+00`) across all 5 tested shapes without sacrificing latency. Targeted FP32 `VKQ_C` accumulation (`#35`) remains a separate Z6 kernel experiment to isolate accumulation-precision effects from tile-partition effects; production GGML kernels were NOT modified. Saved-state compatibility contract (incl. effective attention semantics) is implemented in `engine/include_internal/zwaan_state_compat.h`.
+**Interpretation (SM86 only; NOT generalized across all GPUs/kernels):** Aligning contiguous sequence KV row starts to multiples of the measured MMA tile boundary (`8` rows here, `1.90%` padding) eliminates row-offset divergence (`0.000e+00`) across all 5 short-sequence shapes without sacrificing latency. Targeted FP32 `VKQ_C` accumulation (`#35`) remains a separate Z6 kernel experiment to isolate accumulation-precision effects from tile-partition effects; production GGML kernels were NOT modified. Saved-state compatibility contract (incl. effective attention semantics) is implemented in `engine/include_internal/zwaan_state_compat.h`.
+
+### 7.1 Extended Z4.1b Distributions, Shapes & Batch-Permutation Check (SM86, `2026-12-20`)
+
+Added 4 realistic 64-sequence distributions, 2 extra shapes (`hd=128` `16/8`, `hd=256` `4/1`), and a batch-permutation test (`{13,37,7,25}` vs reversed order) in [`repro_tile_aligned_kv.cpp`](repro_tile_aligned_kv.cpp):
+
+| Distribution | `t=8` | `t=16` | `t=32` | `t=64` | `t=128` | `t=256` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `canary_8` | 1.90% | 5.06% | 11.39% | 21.52% | 51.90% | 102.53% |
+| `short_chat_64` (`U[8,64]`) | 8.65% | 16.26% | 35.64% | 77.16% | 254.33% | 608.65% |
+| `bimodal_rag_64` | 1.08% | 2.30% | 5.13% | 9.86% | 25.28% | 51.09% |
+| `longtail_64` (`[4,1024]`) | 1.94% | 4.25% | 9.00% | 18.52% | 43.53% | 95.72% |
+| `uniform_1k_64` (`U[1,1024]`) | 0.80% | 1.53% | 2.95% | 6.48% | 13.15% | 28.51% |
+
+- All 7 tested single-sequence shapes (`hd=64,128,256`) gave `0.000e+00` at `a=8` and `a=16`, with `FA_align16` slightly faster than unaligned `FA_contig` on every shape (`28.4 vs 29.8`, `42.1 vs 44.4`, `27.8 vs 28.8`, `29.7 vs 31.1 µs`).
+- **Key Z4.1b finding (Batch Permutation, FA `hd=64`, `14/2`, `n_q=1`, `n_kv=256`, `{13,37,7,25}` vs reversed):**
+  - `perm_tile=1`: `worst_max_abs = 1.785e-04`
+  - `perm_tile=8`: `worst_max_abs = 6.299e-05` (**non-zero** for longer sequences!)
+  - `perm_tile=16`: `worst_max_abs = 1.490e-08` (4,200× reduction, single F32 ULP)
+  - `perm_tile=32`: `worst_max_abs = 1.490e-08`
+- This proves **`tile=8` cannot be hardcoded globally**: longer sequences hit an additional partition boundary between 8 and 16 rows. Remains research-only until cross-architecture validation completes.

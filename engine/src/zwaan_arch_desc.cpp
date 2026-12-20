@@ -21,6 +21,7 @@ const char * arch_kind_name(ArchKind kind) {
         case ArchKind::Qwen2Moe:    return "qwen2_moe";
         case ArchKind::Qwen3Moe:    return "qwen3_moe";
         case ArchKind::Olmoe:       return "olmoe";
+        case ArchKind::Gemma4Dense: return "gemma4_dense";
         case ArchKind::Unsupported: return "unsupported";
     }
     return "unsupported";
@@ -273,10 +274,20 @@ bool map_arch_profile(const ModelMetadata & meta, ModelArchDesc & d, std::string
         return true;
     }
 
-    // Explicit informative diagnostics for tracked upcoming architectures.
     if (a == "gemma4") {
-        err = "unsupported native architecture 'gemma4' in Z4.1 (requires Z4.1b PLE + heterogeneous SWA/full KV + shared_kv_layers + gemma4 tokenizer; Z4.3 for 26B MoE streaming)";
-        return false;
+        if (is_moe) {
+            err = "gemma4 MoE (e.g. 26B-A4B) requires Z4.3 native layer-major MoE streaming (#28)";
+            return false;
+        }
+        d.kind                = ArchKind::Gemma4Dense;
+        d.rope_mode           = RopeMode::Neox;
+        d.ffn_act             = FfnActivation::GeGlu;
+        d.residual_style      = ResidualStyle::SandwichNorm;
+        d.use_qk_norm         = true;
+        d.v_unscaled_rms_norm = true;
+        d.prescale_q          = false; // gemma4.cpp:18 uses self.scaling = 1.0
+        d.final_logit_softcap = meta.final_logit_softcap;
+        return true;
     }
     if (a == "qwen35" || a == "qwen35moe" || a == "qwen4exp" || a == "mamba" || a == "mamba2" ||
         a == "rwkv6" || a == "rwkv7" || a == "jamba" || a == "falcon-h1" || a == "nemotron-h") {
@@ -327,12 +338,12 @@ ArchValidationResult extract_and_validate_arch(
     if (meta.has_sparse_indexer) {
         return fail(meta.architecture + " model declares sparse attention indexer; outside Z4.1 scope");
     }
-    if (meta.has_per_layer_embd) {
-        return fail(meta.architecture + " model declares per-layer embeddings (PLE); tracked for Z4.1b/Z4.2");
+    if (meta.has_per_layer_embd && meta.architecture != "gemma4") {
+        return fail(meta.architecture + " model declares per-layer embeddings (PLE); outside Z4.1b scope");
     }
-    if (meta.shared_kv_layers > 0) {
+    if (meta.shared_kv_layers > 0 && meta.architecture != "gemma4") {
         return fail(meta.architecture + " model declares shared_kv_layers=" +
-                    std::to_string(meta.shared_kv_layers) + "; tracked for Z4.1b");
+                    std::to_string(meta.shared_kv_layers) + "; only gemma4 dense supported in Z4.1b");
     }
     if (meta.expert_group_count > 1) {
         return fail(meta.architecture + " model declares grouped MoE routing (expert_group_count=" +
@@ -351,8 +362,8 @@ ArchValidationResult extract_and_validate_arch(
             }
         }
     }
-    if (meta.key_length_swa > 0 && meta.key_length_swa != meta.key_length) {
-        return fail("heterogeneous SWA head_dim is unsupported in Z4.1 (tracked for Z4.1b)");
+    if (meta.key_length_swa > 0 && meta.key_length_swa != meta.key_length && out_desc.kind != ArchKind::Gemma4Dense) {
+        return fail("heterogeneous SWA head_dim is unsupported for " + meta.architecture + " in Z4.1b");
     }
 
     // Validate required scalar hyperparameters from GGUF metadata (no hardcoded fallback sizes).
@@ -380,8 +391,7 @@ ArchValidationResult extract_and_validate_arch(
         return fail("invalid attention head_dim (key_length=" + std::to_string(meta.key_length) +
                     ", value_length=" + std::to_string(meta.value_length) + ")");
     }
-    // Note: Qwen3, Gemma2/3 allow head_count * key_length != embedding_length.
-    const int64_t q_proj_dim = meta.head_count * meta.key_length;
+    // Note: Qwen3, Gemma2/3/4 allow head_count * key_length != embedding_length.
     if (meta.feed_forward_length <= 0 && !out_desc.moe.enabled) {
         return fail("invalid or missing " + meta.architecture + ".feed_forward_length");
     }
@@ -464,23 +474,27 @@ ArchValidationResult extract_and_validate_arch(
     out_desc.n_ctx_train        = meta.context_length;
     out_desc.rope_dim           = rope_dim;
     out_desc.rope_freq_base     = freq_base;
-    // Match llama-hparams.h:171 default rope_freq_base_train_swa = 10000.0f for Gemma3 when omitted.
+    // Match llama-hparams.h:171 default rope_freq_base_train_swa = 10000.0f for Gemma when omitted.
     const float default_swa_base =
-        (out_desc.kind == ArchKind::Gemma2Dense || out_desc.kind == ArchKind::Gemma3Dense)
+        (out_desc.kind == ArchKind::Gemma2Dense || out_desc.kind == ArchKind::Gemma3Dense ||
+         out_desc.kind == ArchKind::Gemma4Dense)
             ? 10000.0f
             : freq_base;
     out_desc.rope_freq_base_swa = (meta.rope_freq_base_swa > 0.0f) ? meta.rope_freq_base_swa : default_swa_base;
+    out_desc.rope_dim_swa = (meta.rope_dim_count_swa > 0) ? meta.rope_dim_count_swa
+        : (meta.key_length_swa > 0 ? meta.key_length_swa : rope_dim);
     out_desc.rope_freq_scale    = rope_freq_scale;
     out_desc.norm_eps           = eps;
     out_desc.rms_norm_eps       = eps;
     out_desc.sliding_window     = meta.sliding_window;
 
-    if (out_desc.kind == ArchKind::Gemma2Dense || out_desc.kind == ArchKind::Gemma3Dense) {
+    if (out_desc.kind == ArchKind::Gemma2Dense || out_desc.kind == ArchKind::Gemma3Dense ||
+        out_desc.kind == ArchKind::Gemma4Dense) {
         out_desc.embd_scale = std::sqrt(static_cast<float>(out_desc.n_embd));
-        out_desc.attn_scale = 1.0f / std::sqrt(static_cast<float>(out_desc.head_dim_k));
-    } else {
-        out_desc.attn_scale = 1.0f / std::sqrt(static_cast<float>(out_desc.head_dim_k));
     }
+    out_desc.attn_scale = (out_desc.kind == ArchKind::Gemma4Dense)
+        ? 1.0f
+        : (1.0f / std::sqrt(static_cast<float>(out_desc.head_dim_k)));
 
     // Build per-layer sliding-window pattern.
     out_desc.is_swa_layer.assign(static_cast<size_t>(out_desc.n_layers), 0u);
@@ -494,21 +508,49 @@ ArchValidationResult extract_and_validate_arch(
                 if (out_desc.is_swa_layer[static_cast<size_t>(il)]) { out_desc.any_swa_layer = true; }
             }
         } else if (out_desc.kind == ArchKind::Gemma2Dense) {
-            // Gemma2 alternates local (even) / global (odd) layers per gemma2.cpp.
             for (int64_t il = 0; il < out_desc.n_layers; ++il) {
                 out_desc.is_swa_layer[static_cast<size_t>(il)] = (il % 2 == 0) ? 1u : 0u;
             }
             out_desc.any_swa_layer = (out_desc.n_layers > 0);
-        } else if (out_desc.kind == ArchKind::Gemma3Dense) {
-            // Gemma3 default 5:1 local:global pattern (layers where (il+1)%6 != 0 are SWA).
+        } else if (out_desc.kind == ArchKind::Gemma3Dense || out_desc.kind == ArchKind::Gemma4Dense) {
             for (int64_t il = 0; il < out_desc.n_layers; ++il) {
                 out_desc.is_swa_layer[static_cast<size_t>(il)] = (((il + 1) % 6) != 0) ? 1u : 0u;
             }
             out_desc.any_swa_layer = (out_desc.n_layers > 0);
         } else {
-            // Uniform sliding window (e.g. Mistral 7B v0.1).
             std::fill(out_desc.is_swa_layer.begin(), out_desc.is_swa_layer.end(), 1u);
             out_desc.any_swa_layer = true;
+        }
+    }
+
+    // Per-layer heterogeneous KV geometry & layer sharing (Gemma 4).
+    out_desc.head_dim_k_per_layer.assign(static_cast<size_t>(out_desc.n_layers), out_desc.head_dim_k);
+    out_desc.head_dim_v_per_layer.assign(static_cast<size_t>(out_desc.n_layers), out_desc.head_dim_v);
+    out_desc.kv_source_layer.assign(static_cast<size_t>(out_desc.n_layers), -1);
+    out_desc.ple_dim = (out_desc.kind == ArchKind::Gemma4Dense) ? meta.embd_length_per_layer : 0;
+    if (out_desc.kind == ArchKind::Gemma4Dense) {
+        if (meta.key_length_swa > 0 && meta.key_length_swa != meta.key_length) {
+            const int64_t hd_vk_swa = meta.value_length_swa > 0 ? meta.value_length_swa : meta.key_length_swa;
+            if (hd_vk_swa != meta.key_length_swa) {
+                return fail("gemma4 requires key_length_swa == value_length_swa");
+            }
+            for (int64_t il = 0; il < out_desc.n_layers; ++il) {
+                if (out_desc.is_swa_layer[static_cast<size_t>(il)]) {
+                    out_desc.head_dim_k_per_layer[static_cast<size_t>(il)] = meta.key_length_swa;
+                    out_desc.head_dim_v_per_layer[static_cast<size_t>(il)] = hd_vk_swa;
+                    out_desc.has_hetero_kv = true;
+                }
+            }
+        }
+        out_desc.shared_kv_layers = meta.shared_kv_layers;
+        out_desc.n_layer_kv_from_start = out_desc.n_layers - meta.shared_kv_layers;
+        if (out_desc.n_layer_kv_from_start < 2) {
+            return fail("gemma4 requires block_count - shared_kv_layers >= 2");
+        }
+        for (int64_t il = out_desc.n_layer_kv_from_start; il < out_desc.n_layers; ++il) {
+            out_desc.kv_source_layer[static_cast<size_t>(il)] =
+                static_cast<int32_t>(out_desc.n_layer_kv_from_start - (out_desc.is_swa_layer[static_cast<size_t>(il)] ? 2 : 1));
+            out_desc.has_hetero_kv = true;
         }
     }
 
@@ -543,46 +585,70 @@ ArchValidationResult extract_and_validate_arch(
                         out_desc.has_output_bias, out_desc.tensor_dtype_counts);
     if (!r) { return r; }
 
+    if (out_desc.ple_dim > 0) {
+        r = check_tensor_2d(model, "per_layer_token_embd.weight",
+                            out_desc.ple_dim * out_desc.n_layers, out_desc.n_vocab,
+                            true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+        if (!r) { return r; }
+        r = check_tensor_2d(model, "per_layer_model_proj.weight",
+                            out_desc.n_embd, out_desc.ple_dim * out_desc.n_layers,
+                            true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+        if (!r) { return r; }
+        r = check_tensor_1d(model, "per_layer_proj_norm.weight",
+                            out_desc.ple_dim, true, true, present, out_desc.tensor_dtype_counts);
+        if (!r) { return r; }
+    }
+
     // Validate every transformer layer's tensors.
     const bool req_pre_norm  = (out_desc.residual_style != ResidualStyle::PostNorm);
     const bool req_post_norm = (out_desc.residual_style != ResidualStyle::PreNorm);
-    const int64_t q_norm_dim = out_desc.qk_norm_full_width ? q_proj_dim : out_desc.head_dim_k;
-    // olmoe.cpp:29 expects attn_k_norm shape [n_embd] (MHA: n_head == n_head_kv).
-    const int64_t k_norm_dim = (out_desc.kind == ArchKind::Olmoe)
-        ? out_desc.n_embd
-        : (out_desc.qk_norm_full_width ? out_desc.n_embd_k_gqa : out_desc.head_dim_k);
 
     out_desc.layer_biases.resize(static_cast<size_t>(out_desc.n_layers));
     for (int64_t il = 0; il < out_desc.n_layers; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
         auto & bf = out_desc.layer_biases[static_cast<size_t>(il)];
+        const int64_t hd_k = out_desc.head_dim_k_at(il);
+        const int64_t hd_v = out_desc.head_dim_v_at(il);
+        const int64_t q_dim_l = out_desc.n_head * hd_k;
+        const int64_t kv_k_l  = out_desc.n_head_kv * hd_k;
+        const int64_t kv_v_l  = out_desc.n_head_kv * hd_v;
+        const bool has_kv_l   = (out_desc.kv_source_at(il) < 0);
+        bf.has_kv = has_kv_l;
+        const int64_t q_norm_dim = out_desc.qk_norm_full_width ? q_dim_l : hd_k;
+        const int64_t k_norm_dim = (out_desc.kind == ArchKind::Olmoe)
+            ? out_desc.n_embd
+            : (out_desc.qk_norm_full_width ? kv_k_l : hd_k);
 
         r = check_tensor_1d(model, p + "attn_norm.weight", out_desc.n_embd, req_pre_norm, true,
                             bf.has_attn_norm, out_desc.tensor_dtype_counts);
         if (!r) { return r; }
 
-        r = check_tensor_2d(model, p + "attn_q.weight", out_desc.n_embd, q_proj_dim,
+        r = check_tensor_2d(model, p + "attn_q.weight", out_desc.n_embd, q_dim_l,
                             true, present, dtype_tmp, out_desc.tensor_dtype_counts);
         if (!r) { return r; }
-        r = check_tensor_1d(model, p + "attn_q.bias", q_proj_dim, false, true,
+        r = check_tensor_1d(model, p + "attn_q.bias", q_dim_l, false, true,
                             bf.has_q_bias, out_desc.tensor_dtype_counts);
         if (!r) { return r; }
 
-        r = check_tensor_2d(model, p + "attn_k.weight", out_desc.n_embd, out_desc.n_embd_k_gqa,
-                            true, present, dtype_tmp, out_desc.tensor_dtype_counts);
-        if (!r) { return r; }
-        r = check_tensor_1d(model, p + "attn_k.bias", out_desc.n_embd_k_gqa, false, true,
-                            bf.has_k_bias, out_desc.tensor_dtype_counts);
-        if (!r) { return r; }
+        if (has_kv_l) {
+            r = check_tensor_2d(model, p + "attn_k.weight", out_desc.n_embd, kv_k_l,
+                                true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = check_tensor_1d(model, p + "attn_k.bias", kv_k_l, false, true,
+                                bf.has_k_bias, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
 
-        r = check_tensor_2d(model, p + "attn_v.weight", out_desc.n_embd, out_desc.n_embd_v_gqa,
-                            true, present, dtype_tmp, out_desc.tensor_dtype_counts);
-        if (!r) { return r; }
-        r = check_tensor_1d(model, p + "attn_v.bias", out_desc.n_embd_v_gqa, false, true,
-                            bf.has_v_bias, out_desc.tensor_dtype_counts);
-        if (!r) { return r; }
+            r = check_tensor_2d(model, p + "attn_v.weight", out_desc.n_embd, kv_v_l,
+                                out_desc.kind != ArchKind::Gemma4Dense, bf.has_v_weight, dtype_tmp, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = check_tensor_1d(model, p + "attn_v.bias", kv_v_l, false, true,
+                                bf.has_v_bias, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+        } else {
+            bf.has_v_weight = false;
+        }
 
-        r = check_tensor_2d(model, p + "attn_output.weight", q_proj_dim, out_desc.n_embd,
+        r = check_tensor_2d(model, p + "attn_output.weight", q_dim_l, out_desc.n_embd,
                             true, present, dtype_tmp, out_desc.tensor_dtype_counts);
         if (!r) { return r; }
         r = check_tensor_1d(model, p + "attn_output.bias", out_desc.n_embd, false, true,
@@ -593,8 +659,19 @@ ArchValidationResult extract_and_validate_arch(
             r = check_tensor_1d(model, p + "attn_q_norm.weight", q_norm_dim, true, true,
                                 bf.has_q_norm, out_desc.tensor_dtype_counts);
             if (!r) { return r; }
-            r = check_tensor_1d(model, p + "attn_k_norm.weight", k_norm_dim, true, true,
-                                bf.has_k_norm, out_desc.tensor_dtype_counts);
+            if (has_kv_l) {
+                r = check_tensor_1d(model, p + "attn_k_norm.weight", k_norm_dim, true, true,
+                                    bf.has_k_norm, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+            }
+        }
+
+        if (out_desc.kind == ArchKind::Gemma4Dense) {
+            if (!out_desc.is_swa_layer[static_cast<size_t>(il)] && model.find_tensor("rope_freqs.weight") != nullptr) {
+                bf.has_rope_freqs = true;
+            }
+            r = check_tensor_1d(model, p + "layer_output_scale.weight", 1, false, true,
+                                bf.has_out_scale, out_desc.tensor_dtype_counts);
             if (!r) { return r; }
         }
 
@@ -689,6 +766,19 @@ ArchValidationResult extract_and_validate_arch(
             r = check_tensor_1d(model, p + "post_ffw_norm.weight", out_desc.n_embd, true, true,
                                 bf.has_ffn_post_norm, out_desc.tensor_dtype_counts);
             if (!r) { return r; }
+        }
+
+        if (out_desc.ple_dim > 0) {
+            r = check_tensor_2d(model, p + "inp_gate.weight", out_desc.n_embd, out_desc.ple_dim,
+                                true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = check_tensor_2d(model, p + "proj.weight", out_desc.ple_dim, out_desc.n_embd,
+                                true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = check_tensor_1d(model, p + "post_norm.weight", out_desc.n_embd,
+                                true, true, present, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+            bf.has_ple = true;
         }
 
         if (bf.has_q_bias || bf.has_k_bias || bf.has_v_bias) {

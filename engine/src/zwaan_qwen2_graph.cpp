@@ -34,7 +34,7 @@ bool Qwen2Runner::build_graph(
     const auto & arch = model_->arch();
     const size_t nodes_per_layer = arch.moe.enabled
         ? static_cast<size_t>(160 + arch.moe.n_expert_used * 8)
-        : 128u;
+        : (arch.ple_dim > 0 ? 160u : 128u);
     const size_t graph_nodes_cap = std::max<size_t>(
         4096, static_cast<size_t>(arch.n_layers) * nodes_per_layer + 512);
 
@@ -101,7 +101,7 @@ bool Qwen2Runner::build_graph(
         ggml_set_input(inp_out_id);
     }
 
-    // 2. Token embedding lookup (+ optional embedding scale for Gemma2/Gemma3).
+    // 2. Token embedding lookup (+ optional embedding scale for Gemma2/Gemma3/Gemma4).
     if (!use_host_embd) {
         inpL = ggml_get_rows(ctx, model_->tok_embd(), inp_tokens);
         if (arch.embd_scale != 1.0f) {
@@ -110,10 +110,32 @@ bool Qwen2Runner::build_graph(
         ggml_set_name(inpL, "inp_embd");
     }
 
-    const float attn_scale = (arch.attn_scale > 0.0f)
-        ? arch.attn_scale
-        : (1.0f / std::sqrt(static_cast<float>(arch.head_dim_k)));
-    const float kq_scale = arch.prescale_q ? 1.0f : attn_scale;
+    // 2b. Optional Gemma 4 per-layer embeddings (PLE) lookup + projection.
+    // Exact math from llama.cpp gemma4.cpp:198-225, 601-658.
+    ggml_tensor * inp_per_layer = nullptr;
+    if (arch.ple_dim > 0 && model_->per_layer_tok_embd() &&
+        model_->per_layer_model_proj() && model_->per_layer_proj_norm()) {
+        inp_per_layer = ggml_get_rows(ctx, model_->per_layer_tok_embd(), inp_tokens);
+        ggml_build_forward_expand(gf, inp_per_layer); // keep lazy mmap lookup on CPU
+
+        const float ple_tok_scale = std::sqrt(static_cast<float>(arch.ple_dim)) / std::sqrt(2.0f);
+        inp_per_layer = ggml_scale(ctx, inp_per_layer, ple_tok_scale);
+        inp_per_layer = ggml_reshape_3d(ctx, inp_per_layer, arch.ple_dim, arch.n_layers, n_tokens);
+
+        ggml_tensor * proj_norm_w = ggml_scale(ctx, model_->per_layer_proj_norm(), 1.0f / std::sqrt(2.0f));
+        ggml_build_forward_expand(gf, proj_norm_w);
+
+        ggml_tensor * ple_proj = ggml_mul_mat(ctx, model_->per_layer_model_proj(), inpL);
+        ple_proj = ggml_reshape_3d(ctx, ple_proj, arch.ple_dim, arch.n_layers, n_tokens);
+        const float proj_eps = arch.norm_eps * static_cast<float>(arch.n_embd);
+        ple_proj = ggml_rms_norm(ctx, ple_proj, proj_eps);
+        ple_proj = ggml_mul(ctx, ple_proj, proj_norm_w);
+        ggml_set_name(ple_proj, "per_layer_proj");
+
+        inp_per_layer = ggml_add(ctx, ple_proj, inp_per_layer);
+        ggml_set_name(inp_per_layer, "inp_per_layer");
+        inp_per_layer = ggml_permute(ctx, inp_per_layer, 0, 2, 1, 3); // [ple_dim, n_tokens, n_layers]
+    }
 
     // 3. Transformer blocks [0 .. n_layers - 1]
     for (int64_t il = 0; il < arch.n_layers; ++il) {
@@ -121,7 +143,15 @@ bool Qwen2Runner::build_graph(
         const int32_t layer_idx = static_cast<int32_t>(il);
         const bool is_swa = arch.any_swa_layer && il < static_cast<int64_t>(arch.is_swa_layer.size()) &&
                             arch.is_swa_layer[static_cast<size_t>(il)] != 0;
+        const int64_t hd_k = arch.head_dim_k_at(il);
+        const int64_t hd_v = arch.head_dim_v_at(il);
+        const int64_t rope_dim = (is_swa && arch.rope_dim_swa > 0) ? arch.rope_dim_swa : arch.rope_dim;
         const float rope_base = is_swa ? arch.rope_freq_base_swa : arch.rope_freq_base;
+        const float attn_scale = (arch.attn_scale > 0.0f)
+            ? arch.attn_scale
+            : (1.0f / std::sqrt(static_cast<float>(hd_k)));
+        const float kq_scale = arch.prescale_q ? 1.0f : attn_scale;
+        const bool has_kv_l = (lw.wk != nullptr);
         ggml_tensor * layer_mask = is_swa ? inp_mask_swa : inp_mask;
         ggml_tensor * inpSA = inpL;
 
@@ -133,38 +163,51 @@ bool Qwen2Runner::build_graph(
             ops::set_indexed_name(cur, "attn_norm", layer_idx);
         }
 
-        // 3b. Q / K / V projections + optional biases
+        // 3b. Q projection (+ K/V projections when layer owns KV cache)
         ggml_tensor * Qcur = ggml_mul_mat(ctx, lw.wq, cur);
         if (lw.bq) { Qcur = ggml_add(ctx, Qcur, lw.bq); }
         ops::set_indexed_name(Qcur, "Qcur_proj", layer_idx);
-        ggml_tensor * Kcur = ggml_mul_mat(ctx, lw.wk, cur);
-        if (lw.bk) { Kcur = ggml_add(ctx, Kcur, lw.bk); }
-        ops::set_indexed_name(Kcur, "Kcur_proj", layer_idx);
-        ggml_tensor * Vcur = ggml_mul_mat(ctx, lw.wv, cur);
-        if (lw.bv) { Vcur = ggml_add(ctx, Vcur, lw.bv); }
+        Qcur = ggml_reshape_3d(ctx, Qcur, hd_k, arch.n_head, n_tokens);
 
-        Qcur = ggml_reshape_3d(ctx, Qcur, arch.head_dim_k, arch.n_head, n_tokens);
-        Kcur = ggml_reshape_3d(ctx, Kcur, arch.head_dim_k, arch.n_head_kv, n_tokens);
-
-        // 3c. Optional Q/K normalization (Qwen3, Qwen3MoE, Gemma3, OLMo2, OLMoE) BEFORE RoPE
-        if (arch.use_qk_norm) {
-            Qcur = ops::build_qk_norm(ctx, Qcur, lw.attn_q_norm, arch.norm_kind, arch.norm_eps,
-                                      arch.head_dim_k, arch.n_head, n_tokens);
-            ops::set_indexed_name(Qcur, "Qcur_normed", layer_idx);
-            Kcur = ops::build_qk_norm(ctx, Kcur, lw.attn_k_norm, arch.norm_kind, arch.norm_eps,
-                                      arch.head_dim_k, arch.n_head_kv, n_tokens);
-            ops::set_indexed_name(Kcur, "Kcur_normed", layer_idx);
+        ggml_tensor * Kcur = nullptr;
+        ggml_tensor * Vcur = nullptr;
+        if (has_kv_l) {
+            Kcur = ggml_mul_mat(ctx, lw.wk, cur);
+            if (lw.bk) { Kcur = ggml_add(ctx, Kcur, lw.bk); }
+            ops::set_indexed_name(Kcur, "Kcur_proj", layer_idx);
+            // Gemma 4 v_fallback_to_k: when attn_v.weight is absent, V reads raw pre-norm Kcur.
+            Vcur = lw.wv ? ggml_mul_mat(ctx, lw.wv, cur) : Kcur;
+            if (lw.bv) { Vcur = ggml_add(ctx, Vcur, lw.bv); }
+            Kcur = ggml_reshape_3d(ctx, Kcur, hd_k, arch.n_head_kv, n_tokens);
         }
 
-        // 3d. RoPE (Normal / NeoX / optional SWA base)
-        Qcur = ops::build_rope(ctx, Qcur, inp_pos, nullptr, arch.rope_mode,
-                               arch.rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale);
-        Kcur = ops::build_rope(ctx, Kcur, inp_pos, nullptr, arch.rope_mode,
-                               arch.rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale);
+        // 3c. Optional Q/K normalization (Qwen3, Qwen3MoE, Gemma3, Gemma4, OLMo2, OLMoE) + Gemma4 V norm
+        if (arch.use_qk_norm) {
+            Qcur = ops::build_qk_norm(ctx, Qcur, lw.attn_q_norm, arch.norm_kind, arch.norm_eps,
+                                      hd_k, arch.n_head, n_tokens);
+            ops::set_indexed_name(Qcur, "Qcur_normed", layer_idx);
+            if (has_kv_l) {
+                Kcur = ops::build_qk_norm(ctx, Kcur, lw.attn_k_norm, arch.norm_kind, arch.norm_eps,
+                                          hd_k, arch.n_head_kv, n_tokens);
+                ops::set_indexed_name(Kcur, "Kcur_normed", layer_idx);
+            }
+        }
+        if (has_kv_l && arch.v_unscaled_rms_norm) {
+            Vcur = ggml_reshape_3d(ctx, Vcur, hd_v, arch.n_head_kv, n_tokens);
+            Vcur = ggml_rms_norm(ctx, Vcur, arch.norm_eps);
+            ops::set_indexed_name(Vcur, "Vcur_normed", layer_idx);
+        }
 
+        // 3d. RoPE (Normal / NeoX / optional SWA base / optional proportional rope_freqs)
+        Qcur = ops::build_rope(ctx, Qcur, inp_pos, lw.rope_freqs, arch.rope_mode,
+                               rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale);
         ops::set_indexed_name(Qcur, "Qcur", layer_idx);
-        ops::set_indexed_name(Kcur, "Kcur", layer_idx);
-        ops::set_indexed_name(Vcur, "Vcur", layer_idx);
+        if (has_kv_l) {
+            Kcur = ops::build_rope(ctx, Kcur, inp_pos, lw.rope_freqs, arch.rope_mode,
+                                   rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale);
+            ops::set_indexed_name(Kcur, "Kcur", layer_idx);
+            ops::set_indexed_name(Vcur, "Vcur", layer_idx);
+        }
 
         // 3d-scale. Gemma2/Gemma3 pre-scale Q so attn_logit_softcap applies cleanly to Q*K^T.
         if (arch.prescale_q) {
@@ -174,16 +217,21 @@ bool Qwen2Runner::build_graph(
         // 3d-rot. Native Walsh-Hadamard KV rotation for quantized K/V.
         if (ggml_tensor * k_rot = kv_k_rot()) {
             Qcur = ops::apply_hadamard_rot(ctx, Qcur, k_rot);
-            Kcur = ops::apply_hadamard_rot(ctx, Kcur, k_rot);
+            if (has_kv_l) { Kcur = ops::apply_hadamard_rot(ctx, Kcur, k_rot); }
         }
-        if (ggml_tensor * v_rot = kv_v_rot()) {
-            Vcur = ops::apply_hadamard_rot(ctx, Vcur, v_rot);
+        if (has_kv_l) {
+            if (ggml_tensor * v_rot = kv_v_rot()) {
+                Vcur = ops::apply_hadamard_rot(ctx, Vcur, v_rot);
+            }
         }
 
-        // 3e. Position-invariant KV cache write via ggml_set_rows
-        ggml_tensor * k_flat = ggml_view_2d(ctx, Kcur, arch.n_embd_k_gqa, n_tokens, Kcur->nb[2], 0);
-        ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_k_layer(layer_idx), k_flat, inp_kv_idxs));
-        ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_v_layer(layer_idx), Vcur,   inp_kv_idxs));
+        // 3e. Position-invariant KV cache write via ggml_set_rows (skipped on shared-KV layers)
+        if (has_kv_l) {
+            ggml_tensor * k_flat = ggml_view_2d(ctx, Kcur, hd_k * arch.n_head_kv, n_tokens, Kcur->nb[2], 0);
+            ggml_tensor * v_flat = ggml_reshape_2d(ctx, Vcur, hd_v * arch.n_head_kv, n_tokens);
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_k_layer(layer_idx), k_flat, inp_kv_idxs));
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_v_layer(layer_idx), v_flat, inp_kv_idxs));
+        }
 
         // 3f. Causal GQA/MQA/MHA Attention (FlashAttention or Standard) + optional softcap
         ggml_tensor * q4 = ggml_view_4d(
@@ -202,7 +250,7 @@ bool Qwen2Runner::build_graph(
             if (ggml_tensor * v_rot = kv_v_rot()) {
                 cur = ops::apply_hadamard_rot(ctx, cur, v_rot);
             }
-            cur = ggml_reshape_2d(ctx, cur, arch.head_dim_v * arch.n_head, n_tokens);
+            cur = ggml_reshape_2d(ctx, cur, hd_v * arch.n_head, n_tokens);
         } else {
             ggml_tensor * kq = ggml_mul_mat(ctx, k_perm, q_perm);
             ggml_prec_set_acc(kq, GGML_PREC_F32);
@@ -216,7 +264,7 @@ bool Qwen2Runner::build_graph(
             ggml_tensor * v_t = ggml_cont(ctx, ggml_transpose(ctx, v_perm));
             ggml_tensor * kqv = ggml_mul_mat(ctx, v_t, kq);
             cur = ggml_permute(ctx, kqv, 0, 2, 1, 3);
-            cur = ggml_cont_2d(ctx, cur, arch.head_dim_v * arch.n_head, n_tokens);
+            cur = ggml_cont_2d(ctx, cur, hd_v * arch.n_head, n_tokens);
         }
 
         // 3g. Attention output projection + optional bias
@@ -268,6 +316,30 @@ bool Qwen2Runner::build_graph(
 
         // 3k. FFN residual
         inpL = ggml_add(ctx, cur, ffn_inp);
+
+        // 3l. Optional Gemma 4 per-layer embedding (PLE) residual
+        if (inp_per_layer && lw.per_layer_inp_gate && lw.per_layer_proj && lw.per_layer_post_norm) {
+            ggml_tensor * pe_in = inpL;
+            ggml_tensor * pe = ggml_mul_mat(ctx, lw.per_layer_inp_gate, pe_in);
+            pe = ggml_gelu(ctx, pe);
+            ggml_tensor * inp_this = ggml_view_2d(
+                ctx, inp_per_layer, inp_per_layer->ne[0], inp_per_layer->ne[1],
+                inp_per_layer->nb[1], static_cast<size_t>(il) * inp_per_layer->nb[2]);
+            if (il == arch.n_layers - 1 && slice_last_layer) {
+                inp_this = ggml_get_rows(ctx, inp_this, inp_out_id);
+            }
+            pe = ggml_mul(ctx, pe, inp_this);
+            pe = ggml_mul_mat(ctx, lw.per_layer_proj, pe);
+            pe = ops::build_norm(ctx, pe, lw.per_layer_post_norm, nullptr, arch.norm_kind, arch.norm_eps);
+            ops::set_indexed_name(pe, "per_layer_embd_out", layer_idx);
+            inpL = ggml_add(ctx, pe_in, pe);
+        }
+
+        // 3m. Optional per-layer output scalar (Gemma 4)
+        if (lw.layer_out_scale) {
+            inpL = ggml_mul(ctx, inpL, lw.layer_out_scale);
+            ops::set_indexed_name(inpL, "out_scaled", layer_idx);
+        }
         ops::set_indexed_name(inpL, "l_out", layer_idx);
     }
 

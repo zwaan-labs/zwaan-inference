@@ -201,8 +201,6 @@ bool NativeKvCache::allocate(
         }
     }
 
-    const int64_t n_embd_k_gqa = cfg.n_head_kv * cfg.head_dim_k;
-    const int64_t n_embd_v_gqa = cfg.n_head_kv * cfg.head_dim_v;
     const size_t  align        = std::max<size_t>(ggml_backend_buft_get_alignment(buft), 32);
 
     k_layers_.resize(static_cast<size_t>(cfg.n_layers), nullptr);
@@ -214,8 +212,13 @@ bool NativeKvCache::allocate(
     size_t v_total = 0;
     char name_buf[64];
     for (int64_t il = 0; il < cfg.n_layers; ++il) {
-        ggml_tensor * tk = ggml_new_tensor_2d(ggml_ctx_, cfg.type_k, n_embd_k_gqa, kv_size_pad_);
-        ggml_tensor * tv = ggml_new_tensor_2d(ggml_ctx_, cfg.type_v, n_embd_v_gqa, kv_size_pad_);
+        if (kv_source_at(static_cast<int32_t>(il)) >= 0) {
+            continue; // shared KV layer reuses earlier layer's tensor
+        }
+        const int64_t n_embd_k_l = cfg.n_head_kv * head_dim_k_at(static_cast<int32_t>(il));
+        const int64_t n_embd_v_l = cfg.n_head_kv * head_dim_v_at(static_cast<int32_t>(il));
+        ggml_tensor * tk = ggml_new_tensor_2d(ggml_ctx_, cfg.type_k, n_embd_k_l, kv_size_pad_);
+        ggml_tensor * tv = ggml_new_tensor_2d(ggml_ctx_, cfg.type_v, n_embd_v_l, kv_size_pad_);
         if (!tk || !tv) {
             destroy();
             if (err_out) { *err_out = "failed to allocate KV tensor headers"; }
@@ -268,11 +271,21 @@ bool NativeKvCache::allocate(
 
     for (int64_t il = 0; il < cfg.n_layers; ++il) {
         const size_t i = static_cast<size_t>(il);
+        if (kv_source_at(static_cast<int32_t>(il)) >= 0) {
+            continue;
+        }
         if (ggml_backend_tensor_alloc(pool_handles_[0].buffer, k_layers_[i], k_base + k_offs[i]) != GGML_STATUS_SUCCESS ||
             ggml_backend_tensor_alloc(pool_handles_[1].buffer, v_layers_[i], v_base + v_offs[i]) != GGML_STATUS_SUCCESS) {
             destroy();
             if (err_out) { *err_out = "ggml_backend_tensor_alloc failed for KV cache layer " + std::to_string(il); }
             return false;
+        }
+    }
+    for (int64_t il = 0; il < cfg.n_layers; ++il) {
+        const int32_t src = kv_source_at(static_cast<int32_t>(il));
+        if (src >= 0 && src < cfg.n_layers) {
+            k_layers_[static_cast<size_t>(il)] = k_layers_[static_cast<size_t>(src)];
+            v_layers_[static_cast<size_t>(il)] = v_layers_[static_cast<size_t>(src)];
         }
     }
 
@@ -690,24 +703,28 @@ ggml_tensor * NativeKvCache::build_v_write_view(
 }
 
 ggml_tensor * NativeKvCache::build_k_read_view(ggml_context * ctx, int32_t il, int32_t n_kv) const {
-    ggml_tensor * k = k_layers_[static_cast<size_t>(il)];
-    const int64_t n_embd_k = cfg_.n_head_kv * cfg_.head_dim_k;
+    const int32_t eff = (kv_source_at(il) >= 0) ? kv_source_at(il) : il;
+    ggml_tensor * k = k_layers_[static_cast<size_t>(eff)];
+    const int64_t hd_k = head_dim_k_at(eff);
+    const int64_t n_embd_k = cfg_.n_head_kv * hd_k;
     return ggml_view_4d(
         ctx, k,
-        cfg_.head_dim_k, cfg_.n_head_kv, n_kv, 1,
-        ggml_row_size(cfg_.type_k, cfg_.head_dim_k),
+        hd_k, cfg_.n_head_kv, n_kv, 1,
+        ggml_row_size(cfg_.type_k, hd_k),
         ggml_row_size(cfg_.type_k, n_embd_k),
         ggml_row_size(cfg_.type_k, n_embd_k * kv_size_pad_),
         0);
 }
 
 ggml_tensor * NativeKvCache::build_v_read_view(ggml_context * ctx, int32_t il, int32_t n_kv) const {
-    ggml_tensor * v = v_layers_[static_cast<size_t>(il)];
-    const int64_t n_embd_v = cfg_.n_head_kv * cfg_.head_dim_v;
+    const int32_t eff = (kv_source_at(il) >= 0) ? kv_source_at(il) : il;
+    ggml_tensor * v = v_layers_[static_cast<size_t>(eff)];
+    const int64_t hd_v = head_dim_v_at(eff);
+    const int64_t n_embd_v = cfg_.n_head_kv * hd_v;
     return ggml_view_4d(
         ctx, v,
-        cfg_.head_dim_v, cfg_.n_head_kv, n_kv, 1,
-        ggml_row_size(cfg_.type_v, cfg_.head_dim_v),
+        hd_v, cfg_.n_head_kv, n_kv, 1,
+        ggml_row_size(cfg_.type_v, hd_v),
         ggml_row_size(cfg_.type_v, n_embd_v),
         ggml_row_size(cfg_.type_v, n_embd_v * kv_size_pad_),
         0);

@@ -91,9 +91,9 @@ MaterializeResult NativeWeightModel::materialize(
     model->gpu_device_ = (options.n_gpu_layers > 0) ? options.gpu_device : nullptr;
 
     // Count exact tensor metadata objects required (no_alloc ggml_context).
-    // Global: tok_embd + output_norm + optional output + optional output_b (<= 4)
-    // Per layer: up to 24 tensors (dense + Q/K norms + post-norms + biases + MoE + shared expert)
-    const size_t max_tensors = 8 + static_cast<size_t>(arch.n_layers) * 24;
+    // Global: tok_embd + output_norm + optional output + optional output_b + PLE (<= 8)
+    // Per layer: up to 28 tensors (dense + Q/K norms + post-norms + biases + PLE + out_scale + MoE)
+    const size_t max_tensors = 16 + static_cast<size_t>(arch.n_layers) * 28;
     ggml_init_params gparams{};
     gparams.mem_size   = ggml_tensor_overhead() * max_tensors + 4096;
     gparams.mem_buffer = nullptr;
@@ -145,6 +145,17 @@ MaterializeResult NativeWeightModel::materialize(
     if (arch.has_output_bias) {
         if (auto r = register_tensor("output.bias", offload_output, model->output_b_); !r) { return r; }
     }
+    if (arch.ple_dim > 0) {
+        // Keep large per_layer_token_embd lazily mmapped on CPU (matches gemma4.cpp:72 TENSOR_READ_LAZY).
+        if (auto r = register_tensor("per_layer_token_embd.weight", false, model->per_layer_tok_embd_); !r) { return r; }
+        if (auto r = register_tensor("per_layer_model_proj.weight", offload_output, model->per_layer_model_proj_); !r) { return r; }
+        if (auto r = register_tensor("per_layer_proj_norm.weight", offload_output, model->per_layer_proj_norm_); !r) { return r; }
+    }
+    ggml_tensor * shared_rope_freqs = nullptr;
+    if (model->gguf_->find_tensor("rope_freqs.weight") != nullptr) {
+        // Placed on CPU or first GPU layer so ggml_rope_ext reads it directly.
+        if (auto r = register_tensor("rope_freqs.weight", gpu_layers > 0, shared_rope_freqs); !r) { return r; }
+    }
 
     // Per-layer tensors
     model->layers_.resize(static_cast<size_t>(arch.n_layers));
@@ -162,13 +173,17 @@ MaterializeResult NativeWeightModel::materialize(
         if (bf.has_q_bias) {
             if (auto r = register_tensor(p + "attn_q.bias", lgpu, lw.bq); !r) { return r; }
         }
-        if (auto r = register_tensor(p + "attn_k.weight", lgpu, lw.wk); !r) { return r; }
-        if (bf.has_k_bias) {
-            if (auto r = register_tensor(p + "attn_k.bias", lgpu, lw.bk); !r) { return r; }
-        }
-        if (auto r = register_tensor(p + "attn_v.weight", lgpu, lw.wv); !r) { return r; }
-        if (bf.has_v_bias) {
-            if (auto r = register_tensor(p + "attn_v.bias", lgpu, lw.bv); !r) { return r; }
+        if (bf.has_kv) {
+            if (auto r = register_tensor(p + "attn_k.weight", lgpu, lw.wk); !r) { return r; }
+            if (bf.has_k_bias) {
+                if (auto r = register_tensor(p + "attn_k.bias", lgpu, lw.bk); !r) { return r; }
+            }
+            if (bf.has_v_weight) {
+                if (auto r = register_tensor(p + "attn_v.weight", lgpu, lw.wv); !r) { return r; }
+                if (bf.has_v_bias) {
+                    if (auto r = register_tensor(p + "attn_v.bias", lgpu, lw.bv); !r) { return r; }
+                }
+            }
         }
         if (auto r = register_tensor(p + "attn_output.weight", lgpu, lw.wo); !r) { return r; }
         if (bf.has_o_bias) {
@@ -179,6 +194,12 @@ MaterializeResult NativeWeightModel::materialize(
         }
         if (bf.has_k_norm) {
             if (auto r = register_tensor(p + "attn_k_norm.weight", lgpu, lw.attn_k_norm); !r) { return r; }
+        }
+        if (bf.has_rope_freqs && shared_rope_freqs) {
+            lw.rope_freqs = shared_rope_freqs;
+        }
+        if (bf.has_out_scale) {
+            if (auto r = register_tensor(p + "layer_output_scale.weight", lgpu, lw.layer_out_scale); !r) { return r; }
         }
         if (bf.has_attn_post_norm) {
             if (auto r = register_tensor(p + "post_attention_norm.weight", lgpu, lw.attn_post_norm); !r) { return r; }
@@ -222,6 +243,11 @@ MaterializeResult NativeWeightModel::materialize(
         }
         if (bf.has_ffn_post_norm) {
             if (auto r = register_tensor(p + "post_ffw_norm.weight", lgpu, lw.ffn_post_norm); !r) { return r; }
+        }
+        if (bf.has_ple) {
+            if (auto r = register_tensor(p + "inp_gate.weight", lgpu, lw.per_layer_inp_gate); !r) { return r; }
+            if (auto r = register_tensor(p + "proj.weight", lgpu, lw.per_layer_proj); !r) { return r; }
+            if (auto r = register_tensor(p + "post_norm.weight", lgpu, lw.per_layer_post_norm); !r) { return r; }
         }
     }
 

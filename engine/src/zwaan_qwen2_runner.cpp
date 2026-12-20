@@ -207,20 +207,31 @@ bool Qwen2Runner::resolve_attention_dispatch(std::string & err_out) {
 
     auto backend_supports_fa = [&](ggml_backend_t be) -> bool {
         if (!be || kv_is_f32) { return false; }
-        std::vector<uint8_t> tmp(ggml_tensor_overhead() * 16 + 2048);
-        ggml_init_params gp{tmp.size(), tmp.data(), true};
-        ggml_context * pctx = ggml_init(gp);
-        if (!pctx) { return false; }
-        ggml_tensor * q = ggml_new_tensor_4d(pctx, GGML_TYPE_F32, arch.head_dim_k, 1, arch.n_head, 1);
-        ggml_tensor * k = ggml_new_tensor_4d(pctx, cfg_.kv_type_k, arch.head_dim_k, 256, arch.n_head_kv, 1);
-        ggml_tensor * v = ggml_new_tensor_4d(pctx, cfg_.kv_type_v, arch.head_dim_v, 256, arch.n_head_kv, 1);
-        ggml_tensor * m = ggml_new_tensor_4d(pctx, GGML_TYPE_F16, 256, 1, 1, 1);
-        ggml_tensor * fa = ggml_flash_attn_ext(
-            pctx, q, k, v, m, 1.0f / std::sqrt(static_cast<float>(arch.head_dim_k)), 0.0f, 0.0f);
-        ggml_prec_set_acc(fa, GGML_PREC_F32);
-        const bool ok = ggml_backend_supports_op(be, fa);
-        ggml_free(pctx);
-        return ok;
+        auto probe_hd = [&](int64_t hd_k, int64_t hd_v) -> bool {
+            std::vector<uint8_t> tmp(ggml_tensor_overhead() * 16 + 2048);
+            ggml_init_params gp{tmp.size(), tmp.data(), true};
+            ggml_context * pctx = ggml_init(gp);
+            if (!pctx) { return false; }
+            ggml_tensor * q = ggml_new_tensor_4d(pctx, GGML_TYPE_F32, hd_k, 1, arch.n_head, 1);
+            ggml_tensor * k = ggml_new_tensor_4d(pctx, cfg_.kv_type_k, hd_k, 256, arch.n_head_kv, 1);
+            ggml_tensor * v = ggml_new_tensor_4d(pctx, cfg_.kv_type_v, hd_v, 256, arch.n_head_kv, 1);
+            ggml_tensor * m = ggml_new_tensor_4d(pctx, GGML_TYPE_F16, 256, 1, 1, 1);
+            ggml_tensor * fa = ggml_flash_attn_ext(
+                pctx, q, k, v, m, 1.0f / std::sqrt(static_cast<float>(hd_k)), 0.0f, 0.0f);
+            ggml_prec_set_acc(fa, GGML_PREC_F32);
+            const bool ok = ggml_backend_supports_op(be, fa);
+            ggml_free(pctx);
+            return ok;
+        };
+        if (!probe_hd(arch.head_dim_k, arch.head_dim_v)) { return false; }
+        for (int64_t il = 0; il < arch.n_layers; ++il) {
+            const int64_t hk = arch.head_dim_k_at(il);
+            const int64_t hv = arch.head_dim_v_at(il);
+            if ((hk != arch.head_dim_k || hv != arch.head_dim_v) && !probe_hd(hk, hv)) {
+                return false;
+            }
+        }
+        return true;
     };
 
     ggml_backend_t attn_be = (gpu_backend_ && cfg_.kv_offload) ? gpu_backend_ : cpu_backend_;
@@ -327,6 +338,10 @@ ExecResult Qwen2Runner::create(
     const auto & arch = model.arch();
     std::string kv_err;
     if (cfg.paged_kv) {
+        if (arch.has_hetero_kv) {
+            return {ExecStatus::Unsupported,
+                    "paged KV cache does not yet support heterogeneous per-layer KV / shared_kv_layers (use contiguous KV)"};
+        }
         const uint32_t bs = cfg.paged_block_size > 0 ? cfg.paged_block_size : 16u;
         const bool use_gpu_kv = cfg.kv_offload && (gpu_dev != nullptr);
         // Pad auto-sized GPU FlashAttention slabs to GGML's FATTN_KQ_STRIDE (256 rows) so
@@ -376,6 +391,9 @@ ExecResult Qwen2Runner::create(
         kv_cfg.n_head_kv  = arch.n_head_kv;
         kv_cfg.head_dim_k = arch.head_dim_k;
         kv_cfg.head_dim_v = arch.head_dim_v;
+        kv_cfg.head_dim_k_per_layer = arch.head_dim_k_per_layer;
+        kv_cfg.head_dim_v_per_layer = arch.head_dim_v_per_layer;
+        kv_cfg.kv_source_layer      = arch.kv_source_layer;
         kv_cfg.n_ctx      = cfg.n_ctx;
         kv_cfg.n_seq_max  = cfg.n_seq_max;
         kv_cfg.type_k     = cfg.kv_type_k;
@@ -405,6 +423,7 @@ ExecResult Qwen2Runner::create(
          (ggml_get_type_traits(te->type) && ggml_get_type_traits(te->type)->to_float != nullptr));
     r->host_embd_cap_ = (r->gpu_backend_ != nullptr)
                      && kv_on_gpu
+                     && (arch.ple_dim == 0)
                      && !ms.tok_embd_on_gpu
                      && ms.output_on_gpu
                      && (ms.offloaded_layers == static_cast<uint32_t>(arch.n_layers))
@@ -469,7 +488,7 @@ ExecResult Qwen2Runner::create(
 
     const size_t nodes_per_layer = arch.moe.enabled
         ? static_cast<size_t>(160 + arch.moe.n_expert_used * 8)
-        : 128u;
+        : (arch.ple_dim > 0 ? 160u : 128u);
     const size_t graph_nodes_cap = std::max<size_t>(4096, static_cast<size_t>(arch.n_layers) * nodes_per_layer + 512);
     r->sched_ = ggml_backend_sched_new(
         backends.data(), bufts.data(), static_cast<int>(backends.size()),
@@ -510,6 +529,10 @@ ExecResult Qwen2Runner::create(
     }
     r->stats_.compute_workspace_cpu = ggml_backend_sched_get_buffer_size(r->sched_, r->cpu_backend_);
     if (cfg.paged_kv) {
+        if (arch.has_hetero_kv) {
+            return {ExecStatus::Unsupported,
+                    "paged KV cache does not yet support heterogeneous per-layer KV / shared_kv_layers (use contiguous KV)"};
+        }
         const auto pst = r->pkv_.stats();
         r->stats_.kv_cache_bytes = pst.gpu_bytes_total + pst.host_bytes_total;
     } else {

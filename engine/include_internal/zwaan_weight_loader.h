@@ -46,6 +46,11 @@ struct Qwen2LayerWeights {
     ggml_tensor * ffn_up_b           = nullptr;
     ggml_tensor * ffn_down           = nullptr;
     ggml_tensor * ffn_down_b         = nullptr;
+    ggml_tensor * rope_freqs          = nullptr;
+    ggml_tensor * layer_out_scale     = nullptr;
+    ggml_tensor * per_layer_inp_gate  = nullptr;
+    ggml_tensor * per_layer_proj      = nullptr;
+    ggml_tensor * per_layer_post_norm = nullptr;
     // MoE tensors (nullptr on dense layers)
     ggml_tensor * ffn_gate_inp       = nullptr;
     ggml_tensor * ffn_gate_inp_b     = nullptr;
@@ -128,6 +133,9 @@ public:
     ggml_tensor * output_norm() const { return output_norm_; }
     ggml_tensor * output() const { return output_; }
     ggml_tensor * output_b() const { return output_b_; }
+    ggml_tensor * per_layer_tok_embd() const { return per_layer_tok_embd_; }
+    ggml_tensor * per_layer_model_proj() const { return per_layer_model_proj_; }
+    ggml_tensor * per_layer_proj_norm() const { return per_layer_proj_norm_; }
     const std::vector<Qwen2LayerWeights> & layers() const { return layers_; }
 
 private:
@@ -145,10 +153,13 @@ private:
     ModelArchDesc                        arch_;
     WeightMaterializeStats               stats_{};
 
-    ggml_tensor *                        tok_embd_    = nullptr;
-    ggml_tensor *                        output_norm_ = nullptr;
-    ggml_tensor *                        output_      = nullptr;
-    ggml_tensor *                        output_b_    = nullptr;
+    ggml_tensor *                        tok_embd_             = nullptr;
+    ggml_tensor *                        output_norm_          = nullptr;
+    ggml_tensor *                        output_               = nullptr;
+    ggml_tensor *                        output_b_             = nullptr;
+    ggml_tensor *                        per_layer_tok_embd_   = nullptr;
+    ggml_tensor *                        per_layer_model_proj_ = nullptr;
+    ggml_tensor *                        per_layer_proj_norm_  = nullptr;
     std::vector<Qwen2LayerWeights>       layers_;
 };
 

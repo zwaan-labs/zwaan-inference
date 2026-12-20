@@ -28,6 +28,7 @@ enum class ArchKind : uint8_t {
     Qwen2Moe    = 8,
     Qwen3Moe    = 9,
     Olmoe       = 10,
+    Gemma4Dense = 11,
 };
 
 const char * arch_kind_name(ArchKind kind);
@@ -108,6 +109,10 @@ struct LayerTensorFlags {
     bool has_fused_gate_up_exps = false;
     bool has_shared_expert      = false;
     bool has_shared_expert_gate = false;
+    bool has_kv                 = true;
+    bool has_v_weight           = true;
+    bool has_out_scale          = false;
+    bool has_ple                = false;
 };
 
 using LayerBiasFlags = LayerTensorFlags;
@@ -135,6 +140,7 @@ struct ModelArchDesc {
     FfnActivation ffn_act               = FfnActivation::SwiGlu;
     ResidualStyle residual_style        = ResidualStyle::PreNorm;
     int64_t       rope_dim              = 0;
+    int64_t       rope_dim_swa          = 0;
     float         rope_freq_base        = 10000.0f;
     float         rope_freq_base_swa    = 0.0f;
     float         rope_freq_scale       = 1.0f;
@@ -143,10 +149,15 @@ struct ModelArchDesc {
     float         embd_scale            = 1.0f;
     float         attn_scale            = 0.0f;  // 0 = 1/sqrt(head_dim_k)
     bool          prescale_q            = false; // true for Gemma2/3: Q *= attn_scale, kq_scale=1.0
+    bool          v_unscaled_rms_norm   = false; // true for Gemma4: rms_norm(Vcur, eps)
     float         attn_logit_softcap    = 0.0f;
     float         final_logit_softcap   = 0.0f;
     int64_t       sliding_window        = 0;
+    int64_t       shared_kv_layers      = 0;
+    int64_t       n_layer_kv_from_start = 0;
+    int64_t       ple_dim               = 0;     // Gemma4 per-layer embedding dim (0 = none)
     bool          any_swa_layer         = false;
+    bool          has_hetero_kv         = false;
     bool          use_qk_norm           = false;
     bool          qk_norm_full_width    = false; // true for OLMo2/OLMoE ([n_embd] instead of [head_dim])
 
@@ -156,7 +167,23 @@ struct ModelArchDesc {
     bool          any_qkv_bias          = false;
     bool          any_wo_bias           = false;
     std::vector<uint8_t>          is_swa_layer;
-    std::vector<LayerTensorFlags> layer_biases; // per-layer tensor presence flags
+    std::vector<int64_t>          head_dim_k_per_layer;
+    std::vector<int64_t>          head_dim_v_per_layer;
+    std::vector<int32_t>          kv_source_layer; // -1 = owns KV, >=0 = reuses earlier layer's KV
+    std::vector<LayerTensorFlags> layer_biases;    // per-layer tensor presence flags
+
+    int64_t head_dim_k_at(int64_t il) const {
+        return (il >= 0 && il < static_cast<int64_t>(head_dim_k_per_layer.size()))
+            ? head_dim_k_per_layer[static_cast<size_t>(il)] : head_dim_k;
+    }
+    int64_t head_dim_v_at(int64_t il) const {
+        return (il >= 0 && il < static_cast<int64_t>(head_dim_v_per_layer.size()))
+            ? head_dim_v_per_layer[static_cast<size_t>(il)] : head_dim_v;
+    }
+    int32_t kv_source_at(int64_t il) const {
+        return (il >= 0 && il < static_cast<int64_t>(kv_source_layer.size()))
+            ? kv_source_layer[static_cast<size_t>(il)] : -1;
+    }
 
     // Composable subsystem specs
     MoeSpec              moe;

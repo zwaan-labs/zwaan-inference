@@ -112,6 +112,7 @@ public:
 private:
     void init_byte_tables();
     void pretokenize_qwen2(const std::string & text, std::vector<std::string> & out_words) const;
+    void pretokenize_gemma4(const std::string & text, std::vector<std::string> & out_words) const;
     void bpe_encode_word(const std::string & raw_word, std::vector<int32_t> & out_ids) const;
 
     std::string                              tokenizer_model_;
@@ -129,8 +130,10 @@ private:
     int32_t                                  bos_token_id_  = -1;
     int32_t                                  eos_token_id_  = -1;
     int32_t                                  pad_token_id_  = -1;
-    bool                                     add_bos_token_ = false;
-    bool                                     add_eos_token_ = false;
+    bool                                     add_bos_token_   = false;
+    bool                                     add_eos_token_   = false;
+    bool                                     is_raw_spm_bpe_  = false;
+    bool                                     add_space_prefix_ = false;
 
     std::array<std::string, 256>             byte_to_gpt2_;
     std::array<int16_t, 512>                 gpt2_cp_to_byte_{};

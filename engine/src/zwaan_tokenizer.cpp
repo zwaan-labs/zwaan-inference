@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <list>
 #include <queue>
 #include <utility>
@@ -214,9 +215,11 @@ TokenizerResult ZwaanTokenizer::load(
         std::unique_ptr<ZwaanTokenizer> & out_tok) {
     out_tok.reset();
     const std::string tok_model = model.kv_string("tokenizer.ggml.model").value_or("");
-    if (tok_model != "gpt2") {
+    const std::string pre_hint  = model.kv_string("tokenizer.ggml.pre").value_or("");
+    const bool raw_spm = (tok_model == "gemma4" || pre_hint == "gemma4");
+    if (tok_model != "gpt2" && tok_model != "gemma4") {
         return {false, "unsupported tokenizer.ggml.model '" + tok_model +
-                       "' (G3 native tokenizer supports byte-level BPE 'gpt2' only)"};
+                       "' (native tokenizer supports 'gpt2' BPE and 'gemma4' raw SPM-style BPE)"};
     }
 
     auto tokens_opt = model.kv_string_array("tokenizer.ggml.tokens");
@@ -230,9 +233,11 @@ TokenizerResult ZwaanTokenizer::load(
 
     auto tok = std::make_unique<ZwaanTokenizer>();
     tok->init_byte_tables();
-    tok->tokenizer_model_ = tok_model;
-    tok->pre_type_        = model.kv_string("tokenizer.ggml.pre").value_or("qwen2");
-    tok->chat_template_   = model.kv_string("tokenizer.chat_template").value_or("");
+    tok->tokenizer_model_  = tok_model;
+    tok->pre_type_         = pre_hint.empty() ? (raw_spm ? "gemma4" : "qwen2") : pre_hint;
+    tok->is_raw_spm_bpe_   = raw_spm;
+    tok->add_space_prefix_ = model.kv_bool("tokenizer.ggml.add_space_prefix").value_or(false);
+    tok->chat_template_    = model.kv_string("tokenizer.chat_template").value_or("");
     tok->id_to_token_     = std::move(*tokens_opt);
 
     const size_t n_vocab = tok->id_to_token_.size();
@@ -247,7 +252,16 @@ TokenizerResult ZwaanTokenizer::load(
     tok->token_to_id_.reserve(n_vocab * 2);
     for (size_t i = 0; i < n_vocab; ++i) {
         tok->token_to_id_.emplace(tok->id_to_token_[i], static_cast<int32_t>(i));
-        const uint8_t tt = tok->token_types_[i];
+        uint8_t tt = tok->token_types_[i];
+        // Match llama.cpp control-looking token override for Gemma 4 GGUFs where <eos>/<|tool_response>
+        // were serialized with NORMAL type instead of CONTROL.
+        if (tok->is_raw_spm_bpe_ && tt == static_cast<uint8_t>(TokenAttr::Normal)) {
+            const std::string & s = tok->id_to_token_[i];
+            if (s == "<eos>" || s == "<|tool_response>") {
+                tt = static_cast<uint8_t>(TokenAttr::Control);
+                tok->token_types_[i] = tt;
+            }
+        }
         if ((tt == static_cast<uint8_t>(TokenAttr::Control) ||
              tt == static_cast<uint8_t>(TokenAttr::UserDefined)) &&
             !tok->id_to_token_[i].empty()) {
@@ -272,6 +286,10 @@ TokenizerResult ZwaanTokenizer::load(
     tok->eos_token_id_  = static_cast<int32_t>(model.kv_i64("tokenizer.ggml.eos_token_id").value_or(-1));
     tok->pad_token_id_  = static_cast<int32_t>(model.kv_i64("tokenizer.ggml.padding_token_id").value_or(-1));
     tok->add_bos_token_ = model.kv_bool("tokenizer.ggml.add_bos_token").value_or(false);
+    // Match llama-vocab.cpp:3023 workaround for Gemma 4 GGUFs missing add_bos_token=true.
+    if (tok->is_raw_spm_bpe_ && !tok->add_bos_token_) {
+        tok->add_bos_token_ = true;
+    }
     tok->add_eos_token_ = model.kv_bool("tokenizer.ggml.add_eos_token").value_or(false);
 
     // Populate EOG token set strictly from GGUF metadata + known ChatML/GPT-2 EOG control markers.
@@ -283,7 +301,7 @@ TokenizerResult ZwaanTokenizer::load(
     add_eog(tok->eos_token_id_);
     if (auto eot = model.kv_i64("tokenizer.ggml.eot_token_id")) { add_eog(static_cast<int32_t>(*eot)); }
     if (auto eom = model.kv_i64("tokenizer.ggml.eom_token_id")) { add_eog(static_cast<int32_t>(*eom)); }
-    for (const char * marker : {"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>"}) {
+    for (const char * marker : {"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>", "<end_of_turn>", "<eos>", "<|tool_response>"}) {
         auto it = tok->token_to_id_.find(marker);
         if (it != tok->token_to_id_.end() &&
             tok->token_types_[static_cast<size_t>(it->second)] == static_cast<uint8_t>(TokenAttr::Control)) {
@@ -388,12 +406,45 @@ void ZwaanTokenizer::pretokenize_qwen2(
     }
 }
 
+void ZwaanTokenizer::pretokenize_gemma4(
+        const std::string &        text,
+        std::vector<std::string> & out_words) const {
+    // Matches llama-vocab.cpp:554-563: replace spaces with U+2581 ('▁'), split on [^\n]+|[\n]+.
+    std::string norm;
+    norm.reserve(text.size() + 8);
+    if (add_space_prefix_ && !text.empty()) {
+        norm.append("\xE2\x96\x81");
+    }
+    for (char ch : text) {
+        if (ch == ' ') { norm.append("\xE2\x96\x81"); }
+        else           { norm.push_back(ch); }
+    }
+    size_t i = 0;
+    const size_t n = norm.size();
+    while (i < n) {
+        const bool nl = (norm[i] == '\n');
+        size_t j = i + 1;
+        while (j < n && (norm[j] == '\n') == nl) { ++j; }
+        out_words.emplace_back(norm.data() + i, j - i);
+        i = j;
+    }
+}
+
 void ZwaanTokenizer::bpe_encode_word(
         const std::string &    raw_word,
         std::vector<int32_t> & out_ids) const {
     if (raw_word.empty()) { return; }
 
-    // Convert raw bytes to GPT-2 byte-unicode strings (one symbol per byte).
+    // Gemma 4 newline-only fast path (matches llama-vocab.cpp:743-750).
+    if (is_raw_spm_bpe_ && raw_word.find_first_not_of('\n') == std::string::npos) {
+        auto it = token_to_id_.find(raw_word);
+        if (it != token_to_id_.end()) {
+            out_ids.push_back(it->second);
+            return;
+        }
+    }
+
+    // Build initial symbols: raw UTF-8 codepoints for gemma4, GPT-2 byte-unicode for gpt2.
     struct Sym {
         std::string text;
         int32_t     prev  = -1;
@@ -401,13 +452,27 @@ void ZwaanTokenizer::bpe_encode_word(
         bool        alive = true;
     };
     std::vector<Sym> syms;
-    syms.reserve(raw_word.size());
-    for (size_t i = 0; i < raw_word.size(); ++i) {
-        Sym s{};
-        s.text = byte_to_gpt2_[static_cast<uint8_t>(raw_word[i])];
-        s.prev = static_cast<int32_t>(i) - 1;
-        s.next = (i + 1 < raw_word.size()) ? static_cast<int32_t>(i + 1) : -1;
-        syms.push_back(std::move(s));
+    if (is_raw_spm_bpe_) {
+        std::vector<uint32_t> cpts;
+        std::vector<size_t>   offs;
+        decode_utf8_with_offsets(raw_word, cpts, offs);
+        syms.reserve(cpts.size());
+        for (size_t i = 0; i < cpts.size(); ++i) {
+            Sym s{};
+            s.text.assign(raw_word.data() + offs[i], offs[i + 1] - offs[i]);
+            s.prev = static_cast<int32_t>(i) - 1;
+            s.next = (i + 1 < cpts.size()) ? static_cast<int32_t>(i + 1) : -1;
+            syms.push_back(std::move(s));
+        }
+    } else {
+        syms.reserve(raw_word.size());
+        for (size_t i = 0; i < raw_word.size(); ++i) {
+            Sym s{};
+            s.text = byte_to_gpt2_[static_cast<uint8_t>(raw_word[i])];
+            s.prev = static_cast<int32_t>(i) - 1;
+            s.next = (i + 1 < raw_word.size()) ? static_cast<int32_t>(i + 1) : -1;
+            syms.push_back(std::move(s));
+        }
     }
 
     if (syms.size() > 1) {
@@ -467,6 +532,16 @@ void ZwaanTokenizer::bpe_encode_word(
         auto it = token_to_id_.find(s.text);
         if (it != token_to_id_.end()) {
             out_ids.push_back(it->second);
+        } else if (is_raw_spm_bpe_) {
+            // Byte fallback: emit <0xXX> token for each raw byte when UTF-8 piece is absent.
+            for (unsigned char b : s.text) {
+                char hex_tok[8];
+                std::snprintf(hex_tok, sizeof(hex_tok), "<0x%02X>", static_cast<unsigned>(b));
+                auto bit = token_to_id_.find(hex_tok);
+                if (bit != token_to_id_.end()) {
+                    out_ids.push_back(bit->second);
+                }
+            }
         } else {
             // Fallback: emit constituent GPT-2 single-byte tokens if a merged symbol wasn't in vocab.
             std::vector<uint32_t> cpts;
@@ -545,7 +620,8 @@ std::vector<int32_t> ZwaanTokenizer::encode(
             out.push_back(f.token_id);
         } else {
             words.clear();
-            pretokenize_qwen2(f.text, words);
+            if (is_raw_spm_bpe_) { pretokenize_gemma4(f.text, words); }
+            else                 { pretokenize_qwen2(f.text, words); }
             for (const auto & w : words) {
                 bpe_encode_word(w, out);
             }
@@ -574,6 +650,37 @@ std::string ZwaanTokenizer::token_to_piece(int32_t token_id, bool special) const
     }
     if (tt == static_cast<uint8_t>(TokenAttr::UserDefined)) {
         return raw;
+    }
+
+    if (is_raw_spm_bpe_) {
+        if (tt == static_cast<uint8_t>(TokenAttr::Byte) && raw.size() == 6 &&
+            raw[0] == '<' && raw[1] == '0' && raw[2] == 'x' && raw[5] == '>') {
+            auto hex_val = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                return -1;
+            };
+            const int hi = hex_val(raw[3]);
+            const int lo = hex_val(raw[4]);
+            if (hi >= 0 && lo >= 0) {
+                return std::string(1, static_cast<char>((hi << 4) | lo));
+            }
+        }
+        std::string out;
+        out.reserve(raw.size());
+        for (size_t i = 0; i < raw.size(); ) {
+            if (i + 3 <= raw.size() &&
+                static_cast<uint8_t>(raw[i]) == 0xE2u &&
+                static_cast<uint8_t>(raw[i + 1]) == 0x96u &&
+                static_cast<uint8_t>(raw[i + 2]) == 0x81u) {
+                out.push_back(' ');
+                i += 3;
+            } else {
+                out.push_back(raw[i++]);
+            }
+        }
+        return out;
     }
 
     // Normal GPT-2 byte-level BPE token: invert GPT-2 byte-unicode codepoints back to raw bytes.

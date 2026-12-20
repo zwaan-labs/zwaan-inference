@@ -210,18 +210,40 @@ int main() {
     std::printf("# Tile-Aligned Contiguous KV Experiment (%s: %s)\n", label, ggml_backend_dev_name(dev));
 
     const std::vector<int32_t> batch_lens = {5, 13, 37, 64, 129, 200, 311, 505};
-    std::printf("# Padding overhead on representative batch {5,13,37,64,129,200,311,505}:\n");
-    for (int32_t t : {8, 16, 32, 64, 128, 256}) {
-        std::printf("#   tile=%3d: %.2f%%\n", t, padding_overhead_pct(batch_lens, t));
+    std::printf("# Padding overhead by realistic sequence-length distribution:\n");
+    auto make_dist = [](int kind, int n) {
+        std::vector<int32_t> v;
+        v.reserve(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            const float u = (det_val(static_cast<int64_t>(kind * 10000 + i + 1), 1.0f) + 1.0f) * 0.5f;
+            if (kind == 0) { v.push_back(8 + static_cast<int32_t>(u * 56.0f)); } // Short chat U[8,64]
+            else if (kind == 1) { v.push_back((i & 1) ? (384 + static_cast<int32_t>(u * 384.0f)) : (16 + static_cast<int32_t>(u * 32.0f))); } // Bimodal RAG
+            else if (kind == 2) { v.push_back(std::max<int32_t>(4, static_cast<int32_t>(4.0f * std::pow(256.0f, u)))); } // Log-uniform / long-tail [4,1024]
+            else { v.push_back(1 + static_cast<int32_t>(u * 1023.0f)); } // Uniform [1,1024]
+        }
+        return v;
+    };
+    const char * dist_names[5] = {"canary_8", "short_chat_64", "bimodal_rag_64", "longtail_64", "uniform_1k_64"};
+    std::printf("\n| Distribution | t=8 | t=16 | t=32 | t=64 | t=128 | t=256 |\n");
+    std::printf("|---|---:|---:|---:|---:|---:|---:|\n");
+    for (int d = 0; d < 5; ++d) {
+        const auto lens = (d == 0) ? batch_lens : make_dist(d - 1, 64);
+        std::printf("| %s | %.2f%% | %.2f%% | %.2f%% | %.2f%% | %.2f%% | %.2f%% |\n",
+                    dist_names[d],
+                    padding_overhead_pct(lens, 8), padding_overhead_pct(lens, 16),
+                    padding_overhead_pct(lens, 32), padding_overhead_pct(lens, 64),
+                    padding_overhead_pct(lens, 128), padding_overhead_pct(lens, 256));
     }
 
     struct Shape { int32_t hd, nh, nkv_h, nq, nkv, seq; };
     const Shape shapes[] = {
-        {64, 14, 2, 1,  256, 5},
-        {64, 14, 2, 3,  256, 5},
-        {64, 14, 2, 15, 256, 5},
-        {64, 14, 2, 3,  512, 6},
-        {128, 8, 2, 3,  512, 6},
+        {64,  14, 2, 1,  256, 5},
+        {64,  14, 2, 3,  256, 5},
+        {64,  14, 2, 15, 256, 5},
+        {64,  14, 2, 3,  512, 6},
+        {128, 16, 8, 3,  512, 6},
+        {128, 8,  2, 3,  512, 6},
+        {256, 4,  1, 3,  512, 6},
     };
     const int32_t aligns[7] = {1, 8, 16, 32, 64, 128, 256};
 
@@ -241,6 +263,64 @@ int main() {
                         sr.worst_align[4], sr.worst_align[6], sr.mean_us);
             (void)aligns;
         }
+    }
+
+    // Batch-permutation check: 4 sequences {13, 37, 7, 25} placed in reversed order at tile boundaries {1, 8, 16, 32}.
+    std::printf("\n# Batch permutation max_abs (FA, hd=64, 14/2, n_q=1, n_kv=256, seqs={13,37,7,25} vs reversed):\n");
+    for (int32_t tile : {1, 8, 16, 32}) {
+        const int32_t fwd[4] = {13, 37, 7, 25};
+        const int32_t rev[4] = {25, 7, 37, 13};
+        const int32_t n_kv = 256, hd = 64, nh = 14, nkv_h = 2;
+        auto eval_target = [&](const int32_t order[4], int target_len) -> std::vector<float> {
+            int32_t off = 0, target_off = 0;
+            for (int k = 0; k < 4; ++k) {
+                if (order[k] == target_len) { target_off = off; }
+                off += align_up(order[k], tile);
+            }
+            ggml_init_params gp{ggml_tensor_overhead() * 32 + ggml_graph_overhead() + 4096, nullptr, true};
+            ggml_context * ctx = ggml_init(gp);
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hd, 1, nh, 1);
+            ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hd, n_kv, nkv_h, 1);
+            ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hd, n_kv, nkv_h, 1);
+            ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, 1, 1, 1);
+            ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f / std::sqrt(static_cast<float>(hd)), 0.0f, 0.0f);
+            ggml_prec_set_acc(out, GGML_PREC_F32);
+            ggml_build_forward_expand(gf, out);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+            std::vector<float> qd(static_cast<size_t>(hd * nh));
+            for (size_t i = 0; i < qd.size(); ++i) qd[i] = det_val(static_cast<int64_t>(i + 77), 0.5f);
+            ggml_backend_tensor_set(q, qd.data(), 0, qd.size() * sizeof(float));
+            std::vector<ggml_fp16_t> kb(static_cast<size_t>(hd * n_kv * nkv_h), 0);
+            std::vector<ggml_fp16_t> vb(static_cast<size_t>(hd * n_kv * nkv_h), 0);
+            for (int h = 0; h < nkv_h; ++h) {
+                for (int r = 0; r < target_len; ++r) {
+                    for (int c = 0; c < hd; ++c) {
+                        const size_t di = static_cast<size_t>((h * n_kv + target_off + r) * hd + c);
+                        kb[di] = ggml_fp32_to_fp16(det_val(static_cast<int64_t>(h * 10000 + r * hd + c + 1), 0.5f));
+                        vb[di] = ggml_fp32_to_fp16(det_val(static_cast<int64_t>(h * 10000 + r * hd + c + 50001), 0.5f));
+                    }
+                }
+            }
+            ggml_backend_tensor_set(k, kb.data(), 0, kb.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(v, vb.data(), 0, vb.size() * sizeof(ggml_fp16_t));
+            std::vector<ggml_fp16_t> mb(static_cast<size_t>(n_kv), 0xFC00u);
+            for (int r = 0; r < target_len; ++r) mb[static_cast<size_t>(target_off + r)] = 0x0000u;
+            ggml_backend_tensor_set(m, mb.data(), 0, mb.size() * sizeof(ggml_fp16_t));
+            ggml_backend_graph_compute(be, gf);
+            std::vector<float> res(static_cast<size_t>(ggml_nelements(out)));
+            ggml_backend_tensor_get(out, res.data(), 0, res.size() * sizeof(float));
+            ggml_backend_buffer_free(buf);
+            ggml_free(ctx);
+            return res;
+        };
+        float worst = 0.0f;
+        for (int tlen : {13, 37, 7, 25}) {
+            auto a = eval_target(fwd, tlen);
+            auto b = eval_target(rev, tlen);
+            for (size_t i = 0; i < a.size(); ++i) worst = std::max(worst, std::fabs(a[i] - b[i]));
+        }
+        std::printf("#   perm_tile=%2d: worst_max_abs=%.6e\n", tile, worst);
     }
     ggml_backend_free(be);
     return 0;

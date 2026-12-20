@@ -84,28 +84,39 @@ DiffStats compare_logits(const float * nat, const float * ref, int32_t n) {
 
 int main(int argc, char ** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: %s <model.gguf> [--gpu] [--fa] [--n-gen N] [--n-ctx N]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s <model.gguf> [--gpu] [--fa] [--no-repack] [--n-gen N] [--n-ctx N] [--trace-nodes] [--paged-diag]\n", argv[0]);
         return 2;
     }
     const std::string model_path = argv[1];
     bool use_gpu = false;
     bool use_fa  = false;
+    bool no_repack = false;
+    bool trace_nodes = false;
+    bool paged_diag = false;
     int32_t n_gen = 16;
     int32_t n_ctx = 512;
+    int32_t n_gpu_layers = -1; // -1 = auto (99 if --gpu else 0)
     for (int i = 2; i < argc; ++i) {
         if (std::strcmp(argv[i], "--gpu") == 0) { use_gpu = true; }
         else if (std::strcmp(argv[i], "--fa") == 0) { use_fa = true; }
+        else if (std::strcmp(argv[i], "--no-repack") == 0) { no_repack = true; }
+        else if (std::strcmp(argv[i], "--trace-nodes") == 0) { trace_nodes = true; }
+        else if (std::strcmp(argv[i], "--paged-diag") == 0) { paged_diag = true; }
         else if (std::strcmp(argv[i], "--n-gen") == 0 && i + 1 < argc) { n_gen = std::atoi(argv[++i]); }
         else if (std::strcmp(argv[i], "--n-ctx") == 0 && i + 1 < argc) { n_ctx = std::atoi(argv[++i]); }
+        else if (std::strcmp(argv[i], "--ngl") == 0 && i + 1 < argc) { n_gpu_layers = std::atoi(argv[++i]); }
     }
+    const int32_t eff_ngl = use_gpu ? (n_gpu_layers >= 0 ? n_gpu_layers : 99) : 0;
 
     llama_backend_init();
     ensure_ggml_backends_loaded();
 
-    // 1. Load pinned llama.cpp reference & tokenize canonical test prompt
+    // 1. Load pinned llama.cpp reference, tokenize, run prefill + greedy decode, then FREE before loading Zwaan
+    //    so GPU VRAM admission and peak VRAM measurements are uncontended on 4 GB cards.
     const std::string prompt_text = "The capital of France is";
     llama_model_params mp = llama_model_default_params();
-    mp.n_gpu_layers = use_gpu ? 99 : 0;
+    mp.n_gpu_layers = eff_ngl;
+    mp.use_extra_bufts = !no_repack;
     llama_model * lm = llama_model_load_from_file(model_path.c_str(), mp);
     if (!lm) {
         std::fprintf(stderr, "REF: failed to load %s\n", model_path.c_str());
@@ -129,6 +140,8 @@ int main(int argc, char ** argv) {
     cp.n_threads = 4;
     cp.n_threads_batch = 4;
     cp.flash_attn_type = use_fa ? LLAMA_FLASH_ATTN_TYPE_ENABLED : LLAMA_FLASH_ATTN_TYPE_DISABLED;
+    cp.offload_kqv = use_gpu;
+    cp.op_offload  = use_gpu;
     llama_context * lc = llama_init_from_model(lm, cp);
     if (!lc) {
         std::fprintf(stderr, "REF: init_from_model failed\n");
@@ -136,21 +149,58 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    // 2. Load Zwaan native runtime
+    const int32_t ref_n_vocab = llama_vocab_n_tokens(vocab);
+    llama_batch batch = llama_batch_init(128, 0, 1);
+    for (int32_t i = 0; i < n_tok; ++i) {
+        batch.token[i] = prompt[static_cast<size_t>(i)];
+        batch.pos[i] = i;
+        batch.n_seq_id[i] = 1;
+        batch.seq_id[i][0] = 0;
+        batch.logits[i] = (i == n_tok - 1) ? 1 : 0;
+    }
+    batch.n_tokens = n_tok;
+    if (llama_decode(lc, batch) != 0) {
+        std::fprintf(stderr, "REF: prefill failed\n");
+        return 1;
+    }
+    std::vector<float> ref_pp_lg(static_cast<size_t>(ref_n_vocab));
+    std::memcpy(ref_pp_lg.data(), llama_get_logits_ith(lc, -1), static_cast<size_t>(ref_n_vocab) * sizeof(float));
+
+    std::vector<int32_t> ref_gen;
+    int32_t ref_tok = top5(ref_pp_lg.data(), ref_n_vocab)[0].id;
+    int32_t pos = n_tok;
+    for (int32_t step = 0; step < n_gen; ++step) {
+        ref_gen.push_back(ref_tok);
+        if (step + 1 >= n_gen) { break; }
+        batch.token[0] = ref_tok;
+        batch.pos[0] = pos;
+        batch.n_seq_id[0] = 1;
+        batch.seq_id[0][0] = 0;
+        batch.logits[0] = 1;
+        batch.n_tokens = 1;
+        if (llama_decode(lc, batch) != 0) { std::fprintf(stderr, "REF: decode failed\n"); return 1; }
+        const float * rlg = llama_get_logits_ith(lc, -1);
+        ref_tok = top5(rlg, ref_n_vocab)[0].id;
+        pos++;
+    }
+    llama_batch_free(batch);
+    llama_free(lc);
+    llama_model_free(lm);
+    llama_backend_free();
+
+    // 2. Load Zwaan native runtime (uncontended VRAM/RAM)
     ggml_backend_dev_t gpu_dev = use_gpu ? ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) : nullptr;
     size_t vram_free_before = 0, vram_total = 0;
     if (gpu_dev) { ggml_backend_dev_memory(gpu_dev, &vram_free_before, &vram_total); }
 
     const auto t_load0 = std::chrono::steady_clock::now();
     WeightMaterializeOptions wopt{};
-    wopt.n_gpu_layers = gpu_dev ? 99 : 0;
+    wopt.n_gpu_layers = gpu_dev ? eff_ngl : 0;
     wopt.gpu_device   = gpu_dev;
     std::unique_ptr<NativeWeightModel> nm;
     auto mr = NativeWeightModel::load(model_path, wopt, nm);
     if (!mr) {
         std::fprintf(stderr, "NATIVE: load failed: %s\n", mr.error.c_str());
-        llama_free(lc);
-        llama_model_free(lm);
         return 1;
     }
     Qwen2ContextConfig rcfg{};
@@ -165,8 +215,6 @@ int main(int argc, char ** argv) {
     auto cr = Qwen2Runner::create(*nm, rcfg, runner);
     if (!cr) {
         std::fprintf(stderr, "NATIVE: runner create failed: %s\n", cr.error.c_str());
-        llama_free(lc);
-        llama_model_free(lm);
         return 1;
     }
     const double load_ms = ms_since(t_load0);
@@ -184,34 +232,18 @@ int main(int argc, char ** argv) {
     }
     std::vector<float> nat_pp_lg(static_cast<size_t>(n_vocab));
     std::memcpy(nat_pp_lg.data(), runner->logits_data(-1), static_cast<size_t>(n_vocab) * sizeof(float));
-
-    llama_batch batch = llama_batch_init(128, 0, 1);
-    for (int32_t i = 0; i < n_tok; ++i) {
-        batch.token[i] = prompt[static_cast<size_t>(i)];
-        batch.pos[i] = i;
-        batch.n_seq_id[i] = 1;
-        batch.seq_id[i][0] = 0;
-        batch.logits[i] = (i == n_tok - 1) ? 1 : 0;
-    }
-    batch.n_tokens = n_tok;
-    if (llama_decode(lc, batch) != 0) {
-        std::fprintf(stderr, "REF: prefill failed\n");
-        return 1;
-    }
-    const DiffStats pp_diff = compare_logits(nat_pp_lg.data(), llama_get_logits_ith(lc, -1), n_vocab);
+    const DiffStats pp_diff = compare_logits(nat_pp_lg.data(), ref_pp_lg.data(), std::min(n_vocab, ref_n_vocab));
 
     // 4. Greedy autoregressive decode comparison + speed
-    std::vector<int32_t> nat_gen, ref_gen;
+    std::vector<int32_t> nat_gen;
     int32_t first_div = -1;
-    int32_t pos = n_tok;
+    pos = n_tok;
     int32_t cur_tok = pp_diff.top1_nat;
-    int32_t ref_tok = pp_diff.top1_ref;
-    if (cur_tok != ref_tok) { first_div = 0; }
+    if (!ref_gen.empty() && cur_tok != ref_gen[0]) { first_div = 0; }
 
     double nat_dec_ms = 0.0;
     for (int32_t step = 0; step < n_gen; ++step) {
         nat_gen.push_back(cur_tok);
-        ref_gen.push_back(ref_tok);
         if (step + 1 >= n_gen) { break; }
 
         const auto td0 = std::chrono::steady_clock::now();
@@ -221,25 +253,14 @@ int main(int argc, char ** argv) {
         nat_dec_ms += ms_since(td0);
         if (!dr) { std::fprintf(stderr, "NATIVE: decode failed at step %d: %s\n", step, dr.error.c_str()); return 1; }
 
-        batch.token[0] = ref_tok;
-        batch.pos[0] = pos;
-        batch.n_seq_id[0] = 1;
-        batch.seq_id[0][0] = 0;
-        batch.logits[0] = 1;
-        batch.n_tokens = 1;
-        if (llama_decode(lc, batch) != 0) { std::fprintf(stderr, "REF: decode failed\n"); return 1; }
-        const float * rlg = llama_get_logits_ith(lc, -1);
-        int32_t next_ref = top5(rlg, n_vocab)[0].id;
-
-        if (first_div < 0 && next_nat != next_ref) {
+        if (first_div < 0 && static_cast<size_t>(step + 1) < ref_gen.size() && next_nat != ref_gen[static_cast<size_t>(step + 1)]) {
             first_div = step + 1;
         }
         cur_tok = next_nat;
-        ref_tok = next_ref;
         pos++;
     }
 
-    // 5. Paged KV parity check on identical prefill
+    // 5. Paged KV parity check on identical prefill (+ optional matched-capacity diagnostic)
     rcfg.paged_kv = true;
     rcfg.paged_block_size = 16;
     std::unique_ptr<Qwen2Runner> prunner;
@@ -251,6 +272,26 @@ int main(int argc, char ** argv) {
         p_vs_c_max = compare_logits(plg, nat_pp_lg.data(), n_vocab).max_abs;
         p_top1 = top5(plg, n_vocab)[0].id;
     }
+    if (paged_diag) {
+        std::fprintf(stderr, "[PAGED_DIAG] contig_kv_padded=%d paged_tier_cap=%d n_ctx=%d fa=%d max_abs=%.6e\n",
+                     runner->kv_cache().kv_size_padded(),
+                     prunner ? prunner->paged_kv_cache().tier_slot_capacity(prunner->paged_kv_cache().default_exec_tier()) : -1,
+                     n_ctx, runner->stats().using_flash_attn ? 1 : 0, p_vs_c_max);
+        // Compare against paged with block_size=256 so active_kv_pad matches contig's kKvPadQuantum=256.
+        Qwen2ContextConfig pcfg2 = rcfg;
+        pcfg2.paged_kv = true;
+        pcfg2.paged_block_size = 256;
+        pcfg2.paged_gpu_blocks = static_cast<uint32_t>(runner->kv_cache().kv_size_padded() / 256);
+        pcfg2.paged_host_blocks = 0;
+        std::unique_ptr<Qwen2Runner> pr2;
+        if (Qwen2Runner::create(*nm, pcfg2, pr2) && pr2->eval_tokens(prompt.data(), prompt.size(), 0, true)) {
+            const auto d2 = compare_logits(pr2->logits_data(-1), nat_pp_lg.data(), n_vocab);
+            std::fprintf(stderr, "[PAGED_DIAG] matched_bs256_nkv256 (cap=%d) max_abs=%.6e top1=%d/%d\n",
+                         pr2->paged_kv_cache().tier_slot_capacity(pr2->paged_kv_cache().default_exec_tier()),
+                         d2.max_abs, d2.top1_nat, d2.top1_ref);
+        }
+    }
+    (void)trace_nodes;
 
     const auto rstats = runner->stats();
     const double prefill_tps = (ttft_ms > 0.0) ? (1000.0 * n_tok / ttft_ms) : 0.0;
@@ -284,15 +325,15 @@ int main(int argc, char ** argv) {
     std::printf("  \"first_div_step\": %d,\n", first_div);
     std::printf("  \"paged_vs_contig_max_abs\": %.6e,\n", p_vs_c_max);
     std::printf("  \"paged_top1\": %d,\n", p_top1);
+    std::printf("  \"paged_supported\": %s,\n", nm->arch().has_hetero_kv ? "false" : "true");
+    std::printf("  \"ngl\": %d,\n", eff_ngl);
     std::printf("  \"nat_tokens\": [");
     for (size_t i = 0; i < nat_gen.size(); ++i) { std::printf("%s%d", i ? "," : "", nat_gen[i]); }
     std::printf("],\n  \"ref_tokens\": [");
     for (size_t i = 0; i < ref_gen.size(); ++i) { std::printf("%s%d", i ? "," : "", ref_gen[i]); }
     std::printf("]\n}\n");
+    std::fflush(stdout);
 
-    llama_batch_free(batch);
-    llama_free(lc);
-    llama_model_free(lm);
-    llama_backend_free();
-    return (pp_diff.top1_nat == pp_diff.top1_ref && p_top1 == pp_diff.top1_nat) ? 0 : 1;
+    const bool paged_ok = nm->arch().has_hetero_kv ? (p_top1 == -1) : (p_top1 == pp_diff.top1_nat);
+    return (pp_diff.top1_nat == pp_diff.top1_ref && paged_ok) ? 0 : 1;
 }

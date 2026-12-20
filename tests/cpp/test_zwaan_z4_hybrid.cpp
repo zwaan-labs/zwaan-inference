@@ -762,6 +762,33 @@ void test_hybrid_variant(const HybridFixtureSpec & hs, const std::string & label
         check(runner->eval_seq_tokens(s1, extra, 4, static_cast<int32_t>(prompt.size()), true).ok(), label + " advance s1");
         check(runner->recurrent_state().verify_seq_integrity(s0, cs_before_seal) == RecurrentStatus::Ok, label + " s0 isolated from s1");
 
+        // Audit regression: relabeling isolation domain on non-empty sequence must fail closed.
+        check(!runner->seq_set_isolation_domain(s0, "other_dom").ok(), label + " reject relabel non-empty seq domain");
+        check(runner->seq_set_isolation_domain(s0, "shared").ok(), label + " allow no-op same domain on non-empty seq");
+
+        // Audit regression: mismatched seal_prefix boundary leaves zero orphan checkpoint and rejects.
+        check(!runner->seq_seal_prefix(s0, static_cast<int32_t>(prompt.size()) - 1).ok(), label + " reject misaligned seal_prefix");
+
+        // Audit regression: stale generation plan rejected on abort_batch_write & commit_batch_write.
+        {
+            auto & rs_store = runner->recurrent_state();
+            RecurrentBatchPlan stale_plan{};
+            const int32_t s_toks[1] = {1};
+            const int32_t s_sids[1] = {s0};
+            const int32_t s_pos[1]  = {rs_store.seq_n_used(s0)};
+            check(rs_store.prepare_batch_write(s_toks, s_sids, s_pos, 1, stale_plan) == RecurrentStatus::Ok,
+                  label + " prepare plan before reset");
+            check(rs_store.reset_seq(s0) == RecurrentStatus::Ok, label + " reset bumps seq gen");
+            check(rs_store.abort_batch_write(stale_plan) == RecurrentStatus::InternalError,
+                  label + " stale gen abort rejected");
+            // Restore s0 sequence state for subsequent tests (we reset s0 above).
+            check(runner->paged_kv_cache().reset_seq(s0) == PagedKvStatus::Ok, label + " align kv reset after stale gen test");
+            check(runner->seq_set_isolation_domain(s0, "shared").ok(), label + " re-apply shared domain");
+            check(runner->eval_seq_tokens(s0, prompt.data(), prompt.size(), 0, true).ok(), label + " re-prefill s0");
+            check(runner->recurrent_state().compute_seq_checksum(s0, cs_before_seal) == RecurrentStatus::Ok, label + " recompute csum s0");
+            check(runner->seq_seal_prefix(s0, static_cast<int32_t>(prompt.size())).ok(), label + " re-seal s0");
+        }
+
         // Advance s0, then roll back to sealed checkpoint boundary -> bit-exact match!
         check(runner->eval_seq_tokens(s0, extra, 4, static_cast<int32_t>(prompt.size()), true).ok(), label + " advance s0");
         check(runner->kv_rollback_seq(s0, static_cast<int32_t>(prompt.size()), -1).ok(), label + " rollback s0 to checkpoint");

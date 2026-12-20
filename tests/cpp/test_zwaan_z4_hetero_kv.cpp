@@ -218,7 +218,6 @@ struct DetRng {
 };
 
 std::string write_tiny_qwen35_fixture() {
-    std::string tmpl = (std::filesystem::temp_directory_path() / "zwaan_perf_XXXXXX.gguf").string();
     // Create unique path via mkdtemp
     std::string dtmpl = (std::filesystem::temp_directory_path() / "zwaan_perf_XXXXXX").string();
     std::vector<char> buf(dtmpl.begin(), dtmpl.end()); buf.push_back('\0');

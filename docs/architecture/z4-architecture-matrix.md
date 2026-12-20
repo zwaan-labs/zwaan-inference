@@ -112,24 +112,29 @@ Session `z41b-t4` terminated cleanly (`No active sessions found`, `1.85 CU` spen
 
 ## 4.2 Z4.2 Hybrid, Recurrent State & `#52` Hetero PagedKV Evidence (`2026-12-20`)
 
-Suites: `tests/cpp/test_zwaan_z4_hybrid.cpp` (linked against `llama.cpp 1579b02` differential oracle locally) and `tests/cpp/test_zwaan_z4_hetero_kv.cpp`.
+Suites: `tests/cpp/test_zwaan_z4_hybrid.cpp` (linked against `llama.cpp 1579b02` differential oracle on CPU/SM86; **SM75 runs native parity only** — `paged vs contig`, empirical prefix sweep, and lifecycle checks, NOT independent `1579b02` oracle differential) and `tests/cpp/test_zwaan_z4_hetero_kv.cpp`.
 
-| Variant / Suite | Backend | Differential vs `1579b02` (matched shape) | Paged vs Contig (`bs16` / `bs256`) | State Bytes / Seq | Notes |
+| Variant / Suite | Backend | Differential vs `1579b02` (CPU/SM86 matched shape) | Native Paged vs Contig (`bs16` / `bs256`) | State Bytes / Seq | Notes |
 | --- | --- | ---: | ---: | ---: | --- |
-| `qwen35_fused` (`IMRoPE`, fused `qkvz`/`ba`) | CPU / SM86 / SM75 | CPU `0.000e+00`, SM86 `3.890e-04` | `0.000e+00` / `0.000e+00` (all 3) | `9,600 B` | KV allocates `1/4` layers only (`3/4` recurrent skipped) |
-| `qwen35_sep` (`IMRoPE`, sep `qkv`/`gate`/`beta`/`alpha`) | CPU / SM86 / SM75 | CPU `0.000e+00`, SM86 `3.890e-04` | `0.000e+00` / `0.000e+00` (all 3) | `9,600 B` | Exact parity across layouts |
-| `qwen35moe` (`IMRoPE`, MoE + shared exp) | CPU / SM86 / SM75 | CPU `0.000e+00`, SM86 `6.769e-04` | `0.000e+00` / `0.000e+00` (all 3) | `9,600 B` | CPU/SM86/SM75 batch-perm exact `0.0` |
-| `qwen3next_gqa` (`NeoX`, legacy `ssm_in`, interleaved `ssm_ba`, GQA) | CPU / SM86 / SM75 | CPU `0.000e+00`, SM86 `6.647e-04` | `0.000e+00` / `0.000e+00` (all 3) | `16,896 B` | `n_k=2, n_v=4` repeat interleave |
-| `qwen4exp_full` (`IMRoPE`, HC=4, QSA, PLE dilated conv, sigmoid GDN gate) | CPU / SM86 / SM75 | CPU `3.651e-07`, SM86 `2.660e-05` | `0.000e+00` / `0.000e+00` (all 3) | `18,816 B` | Real 3-shard `Qwen4-35B-A3B` header: `40L` (`30 recr + 10 qsa_attn`), `63.09 MiB/seq`; `n_ctx > 2048` fail-closed |
-| Empirical Prefix Sweep (14 lengths: `1..800`, incl. `783/784/785`) | CPU / SM86 / SM75 | — | — | — | CPU `0.000e+00`, SM86 `2.231e-05`, SM75 `1.892e-06` (`cs_sealed` exact on all 14; zero hardcoded `784`) |
+| `qwen35_fused` (`IMRoPE`, fused `qkvz`/`ba`) | CPU / SM86 / SM75\* | CPU `0.000e+00`, SM86 `3.890e-04` | `0.000e+00` / `0.000e+00` (all 3) | `9,600 B` | KV allocates `1/4` layers only (`3/4` recurrent skipped) |
+| `qwen35_sep` (`IMRoPE`, sep `qkv`/`gate`/`beta`/`alpha`) | CPU / SM86 / SM75\* | CPU `0.000e+00`, SM86 `3.890e-04` | `0.000e+00` / `0.000e+00` (all 3) | `9,600 B` | Exact parity across layouts |
+| `qwen35moe` (`IMRoPE`, MoE + shared exp) | CPU / SM86 / SM75\* | CPU `0.000e+00`, SM86 `6.769e-04` | `0.000e+00` / `0.000e+00` (all 3) | `9,600 B` | CPU/SM86/SM75 batch-perm exact `0.0` |
+| `qwen3next_gqa` (`NeoX`, legacy `ssm_in`, interleaved `ssm_ba`, GQA) | CPU / SM86 / SM75\* | CPU `0.000e+00`, SM86 `6.647e-04` | `0.000e+00` / `0.000e+00` (all 3) | `16,896 B` | `n_k=2, n_v=4` repeat interleave |
+| `qwen4exp_full` (`IMRoPE`, HC=4, QSA, PLE dilated conv, sigmoid GDN gate) | CPU / SM86 / SM75\* | CPU `3.651e-07`, SM86 `2.660e-05` | `0.000e+00` / `0.000e+00` (all 3) | `18,816 B` | Real 3-shard `Qwen4-35B-A3B` header: `40L` (`30 recr + 10 qsa_attn`), `63.09 MiB/seq`; `n_ctx > 2048` fail-closed |
+| Empirical Prefix Sweep (14 lengths: `1..800`, incl. `783/784/785`) | CPU / SM86 / SM75\* | — | — | — | CPU `0.000e+00`, SM86 `2.231e-05`, SM75 `1.892e-06` (`cs_sealed` exact on all 14; zero hardcoded `784`) |
 | `qwen35-8L` Telemetry (`128` prefill + `16` decode) | CPU (`i5-11300H`) | — | `F32/F16=0.000e+00` | `448,512 B` | `prefill_128=12.87 ms` (`9,949 tok/s`), `decode=400.2 tok/s` |
 | `qwen35-8L` Telemetry (`128` prefill + `16` decode) | SM86 (RTX 3050 Ti) | — | `F32/F16=0.000e+00` | `448,512 B` | `prefill_128=4.32 ms` (`29,648 tok/s`), `decode=375.9 tok/s`, `D2H=3.78 ms`, `H2D=4.41 ms` |
 | `qwen35-8L` Telemetry (`128` prefill + `16` decode) | SM75 (Tesla T4) | — | `F32/F16=0.000e+00` | `448,512 B` | `prefill_128=6.49 ms` (`19,710 tok/s`), `decode=337.7 tok/s`, `D2H=3.31 ms`, `H2D=3.80 ms` |
 | `#52` `gemma-4-E4B-it-Q4_K_M` (`paged_kv=true`, `owns=24, alias=18`) | CPU / SM86 (`ngl=8`) | `cross_shape` pruned ref: CPU `1.315`, SM86 `2.158` | CPU `0.000e+00`; SM86 `bs16=2.519` (cross-shape), `bs256=0.000e+00` (matched) | `29,360,128 B` KV | Hetero prefix seal/attach PASS; pre-shared pruning remains open |
 
-Colab Tesla T4 (`SM75`, `15360 MiB`, driver `580.82.07`): reused verified `#57` `0.1.0a5` substrate (`3.65 s`, CUDA substrate NOT recompiled, `cu12` runtime resolved from `ldd`), rebuilt candidate engine in `53.46 s`, `47` C99 ABI exports, `ZERO_FORBIDDEN` deps, `backend=cuda devices=2`, `Z4.1 264/264`, `Z4.2_hybrid 515/515`, `Z4.2_telemetry 24/24`. Session `z42-t4` terminated cleanly (`No active sessions found`, `0.08 CU` spent, balance `3823.08 CU`).
+Colab Tesla T4 (`SM75\*`, `15360 MiB`, driver `580.82.07`): reused verified `#57` `0.1.0a5` substrate (`3.65 s`, CUDA substrate NOT recompiled, `cu12` runtime resolved from `ldd`), rebuilt candidate engine in `53.46 s`, `47` C99 ABI exports, `ZERO_FORBIDDEN` deps, `backend=cuda devices=2`, `Z4.1 264/264`, `Z4.2_hybrid 515/515`, `Z4.2_telemetry 24/24`. Session `z42-t4` terminated cleanly (`No active sessions found`, `0.08 CU` spent, balance `3823.08 CU`). \*SM75 Z4.2 cells are **native parity** (`paged vs contig`, prefix sweep, lifecycle), not independent `1579b02` oracle differential.
 
-Local sanitizers: `ASan+UBSan` CPU `test_zwaan_z4_hybrid` **`268/268 PASS`** (`0` errors); `compute-sanitizer --tool memcheck` SM86 **`0` memory errors** (`18` benign CUDA Graph error `910` update-rejection notices inside `ggml_cuda_graph_launch_chunk`).
+Local sanitizers: `ASan+UBSan` CPU `test_zwaan_z4_hybrid` **`268/268 PASS`** (`0` errors); `compute-sanitizer --tool memcheck` SM86 **`0` memory errors** (`18` recoverable `cudaErrorGraphExecUpdateFailure` error `910` update-rejection notices inside `ggml_cuda_graph_launch_chunk` — `ggml-cuda.cu:3296-3309` clears the sticky error, destroys the old exec, and re-instantiates cleanly; any other status triggers `GGML_ASSERT(stat == cudaSuccess)`).
+
+Z4.2 Closure Audit Notes (`2026-12-20`):
+- **SM75 post-audit validation status:** `PENDING` (Colab T4 HTTP 503 capacity failure on 2026-12-20; `0` active sessions, `3823.08 CU` unchanged). Previous `ea1dcb6` SM75 results do **not** validate this post-audit commit; rerun required when T4 capacity is available via `#57` substrate reuse.
+- **QSA long-context (`n_ctx > indexer.top_k`):** Intentionally fail-closed in `Qwen2Runner::create`. Full `n_ctx > 2048` Qwen4 requires wiring per-layer `qsa_kpool` slabs in `Qwen2Runner::create`, `llm_graph_input_kpool` inputs (`pool_cells`/`pool_idxs`/`pool_mask`/`tail_idxs`/`new_pool_*`), `indexer` Q/K+norm+IMRoPE scoring, `ggml_top_k` + `ggml_top_k_mask`, and `attn_semantics.qsa_enabled = true`.
+- **Recurrent checkpoint admission & memory growth:** `max_checkpoint_bytes` defaults to `256 MiB` (`max_checkpoints=16`); on `Qwen4-35B-A3B` (`63.09 MiB/seq`) that caps host checkpoint retention at 4 checkpoints (LRU-evicted). Note: `eval_batch` takes a snapshot per group in addition to `prepare_batch_write` tx backups when `enable_tx_backups=true` (double-backup in RAM; acceptable for small fixtures, candidate for dedup in Z4.3).
 
 ## 5. GitHub Roadmap Mapping (Reusable Architectural Dependencies)
 

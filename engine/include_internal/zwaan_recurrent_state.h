@@ -104,6 +104,7 @@ struct RecurrentBatchPlan {
     bool                              committed      = false;
     bool                              aborted        = false;
     std::vector<int32_t>              touched_seqs;
+    std::vector<uint32_t>             touched_gens;
     std::vector<std::vector<int32_t>> appended_tokens;
     std::vector<RecurrentBatchBackup> backups;
     std::string                       error;

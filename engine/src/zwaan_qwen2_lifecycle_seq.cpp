@@ -179,10 +179,11 @@ ExecResult Qwen2Runner::kv_rollback_seq(int32_t seq_id, int32_t pos_min, int32_t
         std::string err;
         const PagedKvStatus st = pkv_.rollback_seq_range(seq_id, pos_min, pos_max, &err);
         if (st == PagedKvStatus::Ok) { return {ExecStatus::Ok, {}}; }
-        if (err.find("interior deletion") != std::string::npos) {
+        if (is_hybrid_ || err.find("interior deletion") != std::string::npos) {
             invalidated_.store(true, std::memory_order_release);
             stats_.context_invalid = true;
-            return {ExecStatus::ContextInvalid, err};
+            return {ExecStatus::ContextInvalid,
+                    is_hybrid_ ? ("KV rollback failed after recurrent rollback; context invalidated: " + err) : err};
         }
         return {ExecStatus::InvalidArgument, err};
     }
@@ -190,11 +191,13 @@ ExecResult Qwen2Runner::kv_rollback_seq(int32_t seq_id, int32_t pos_min, int32_t
     if (st == KvRollbackStatus::Ok) {
         return {ExecStatus::Ok, {}};
     }
-    if (st == KvRollbackStatus::NonContiguousHole) {
+    if (is_hybrid_ || st == KvRollbackStatus::NonContiguousHole) {
         invalidated_.store(true, std::memory_order_release);
         stats_.context_invalid = true;
         return {ExecStatus::ContextInvalid,
-                "interior KV range deletion leaves a non-contiguous hole; context invalidated"};
+                is_hybrid_
+                    ? "KV rollback failed after recurrent rollback; context invalidated"
+                    : "interior KV range deletion leaves a non-contiguous hole; context invalidated"};
     }
     return {ExecStatus::InvalidArgument, "invalid KV rollback range or inactive seq_id"};
 }
@@ -239,7 +242,12 @@ ExecResult Qwen2Runner::seq_destroy(int32_t seq_id) {
         return {ExecStatus::InvalidArgument, err};
     }
     if (is_hybrid_) {
-        (void)recr_.destroy_seq(seq_id, nullptr);
+        std::string rerr;
+        if (recr_.destroy_seq(seq_id, &rerr) != RecurrentStatus::Ok) {
+            invalidated_.store(true, std::memory_order_release);
+            stats_.context_invalid = true;
+            return {ExecStatus::ContextInvalid, rerr.empty() ? "recurrent destroy_seq failed; context invalidated" : rerr};
+        }
     }
     release_last_temp_graph();
     invalidate_cached_graph();
@@ -311,8 +319,21 @@ ExecResult Qwen2Runner::seq_fork_prefix(int32_t src_seq_id, int32_t dst_seq_id, 
         }
     }
     const PagedKvStatus st = pkv_.fork_seq_prefix(src_seq_id, dst_seq_id, prefix_len, out_reused_tokens, &err);
-    if (st != PagedKvStatus::Ok) {
-        if (is_hybrid_) { (void)recr_.reset_seq(dst_seq_id, nullptr); }
+    if (st != PagedKvStatus::Ok || (is_hybrid_ && out_reused_tokens != prefix_len)) {
+        if (is_hybrid_) {
+            std::string rerr;
+            if (recr_.reset_seq(dst_seq_id, &rerr) != RecurrentStatus::Ok) {
+                invalidated_.store(true, std::memory_order_release);
+                stats_.context_invalid = true;
+                return {ExecStatus::ContextInvalid,
+                        rerr.empty() ? "recurrent rollback failed after KV fork failure; context invalidated" : rerr};
+            }
+            if (st == PagedKvStatus::Ok) {
+                (void)pkv_.reset_seq(dst_seq_id, nullptr);
+                out_reused_tokens = 0;
+                return {ExecStatus::Unsupported, "atomic hybrid fork failed (KV/recurrent boundary mismatch)"};
+            }
+        }
         return {st == PagedKvStatus::OutOfMemory ? ExecStatus::OutOfMemory : ExecStatus::InvalidArgument, err};
     }
     return {ExecStatus::Ok, {}};
@@ -323,12 +344,22 @@ ExecResult Qwen2Runner::seq_set_isolation_domain(int32_t seq_id, const std::stri
         return {ExecStatus::Unsupported, "isolation_domain requires paged_kv=true"};
     }
     std::string err;
+    if (is_hybrid_) {
+        const std::string prev_domain = pkv_.seq_isolation_domain(seq_id);
+        const PagedKvStatus st = pkv_.set_seq_isolation_domain(seq_id, domain, &err);
+        if (st != PagedKvStatus::Ok) {
+            return {ExecStatus::InvalidArgument, err};
+        }
+        std::string rerr;
+        if (recr_.set_seq_isolation_domain(seq_id, domain, &rerr) != RecurrentStatus::Ok) {
+            (void)pkv_.set_seq_isolation_domain(seq_id, prev_domain, nullptr);
+            return {ExecStatus::InvalidArgument, rerr.empty() ? "recurrent set_seq_isolation_domain failed" : rerr};
+        }
+        return {ExecStatus::Ok, {}};
+    }
     const PagedKvStatus st = pkv_.set_seq_isolation_domain(seq_id, domain, &err);
     if (st != PagedKvStatus::Ok) {
         return {ExecStatus::InvalidArgument, err};
-    }
-    if (is_hybrid_) {
-        (void)recr_.set_seq_isolation_domain(seq_id, domain, nullptr);
     }
     return {ExecStatus::Ok, {}};
 }
@@ -339,6 +370,21 @@ ExecResult Qwen2Runner::seq_seal_prefix(int32_t seq_id, int32_t prefix_len) {
     }
     std::string err;
     if (is_hybrid_) {
+        const int32_t cur_used = recr_.seq_n_used(seq_id);
+        if (!recr_.is_seq_active(seq_id)) {
+            return {ExecStatus::InvalidArgument, "inactive or invalid seq_id"};
+        }
+        if (prefix_len > 0 && prefix_len != cur_used) {
+            return {ExecStatus::Unsupported,
+                    "recurrent checkpoint can only be sealed at the sequence's exact current boundary (" +
+                    std::to_string(cur_used) + "), got " + std::to_string(prefix_len)};
+        }
+    }
+    const PagedKvStatus st = pkv_.seal_seq_prefix(seq_id, prefix_len, &err);
+    if (st != PagedKvStatus::Ok) {
+        return {ExecStatus::InvalidArgument, err};
+    }
+    if (is_hybrid_) {
         const RecurrentStatus rst = recr_.seal_prefix_checkpoint(seq_id, prefix_len, &err);
         if (rst != RecurrentStatus::Ok) {
             return {rst == RecurrentStatus::OutOfMemory ? ExecStatus::OutOfMemory :
@@ -346,8 +392,7 @@ ExecResult Qwen2Runner::seq_seal_prefix(int32_t seq_id, int32_t prefix_len) {
                     err.empty() ? recurrent_status_name(rst) : err};
         }
     }
-    const PagedKvStatus st = pkv_.seal_seq_prefix(seq_id, prefix_len, &err);
-    return st == PagedKvStatus::Ok ? ExecResult{ExecStatus::Ok, {}} : ExecResult{ExecStatus::InvalidArgument, err};
+    return {ExecStatus::Ok, {}};
 }
 
 ExecResult Qwen2Runner::seq_attach_prefix(int32_t seq_id, const std::vector<int32_t> & tokens, int32_t & out_reused_tokens) {
@@ -390,6 +435,7 @@ ExecResult Qwen2Runner::kv_migrate_seq(int32_t seq_id, KvTier dst_tier, bool asy
         return {ExecStatus::Unsupported, "kv_migrate_seq requires paged_kv=true"};
     }
     std::string err;
+    const KvTier prev_recr_tier = is_hybrid_ ? recr_.active_tier() : dst_tier;
     const PagedKvStatus st = pkv_.migrate_seq(seq_id, dst_tier, async_transfer, &err);
     if (st != PagedKvStatus::Ok) {
         if (st == PagedKvStatus::OutOfMemory) { return {ExecStatus::OutOfMemory, err}; }
@@ -404,6 +450,14 @@ ExecResult Qwen2Runner::kv_migrate_seq(int32_t seq_id, KvTier dst_tier, bool asy
         std::string rerr;
         const RecurrentStatus rst = recr_.migrate_all_tier(dst_tier, /*verify_checksum=*/true, &rerr);
         if (rst != RecurrentStatus::Ok) {
+            std::string rb_err;
+            const PagedKvStatus rb_st = pkv_.migrate_seq(seq_id, prev_recr_tier, async_transfer, &rb_err);
+            if (rb_st != PagedKvStatus::Ok) {
+                invalidated_.store(true, std::memory_order_release);
+                stats_.context_invalid = true;
+                return {ExecStatus::ContextInvalid,
+                        "recurrent migration failed and KV rollback failed; context invalidated"};
+            }
             return {rst == RecurrentStatus::Unsupported ? ExecStatus::Unsupported :
                     rst == RecurrentStatus::OutOfMemory ? ExecStatus::OutOfMemory : ExecStatus::InternalError,
                     rerr.empty() ? recurrent_status_name(rst) : rerr};
@@ -574,8 +628,15 @@ ExecResult Qwen2Runner::eval_batch(
             bool ok_rb = true;
             for (size_t gi = 0; gi < groups.size(); ++gi) {
                 const int32_t s = groups[gi].seq_id;
-                if (cfg_.paged_kv) { (void)pkv_.rollback_seq_range(s, saved_used[static_cast<size_t>(s)], -1); }
-                else               { (void)kv_.rollback_seq_range(s, saved_used[static_cast<size_t>(s)], -1); }
+                if (cfg_.paged_kv) {
+                    if (pkv_.rollback_seq_range(s, saved_used[static_cast<size_t>(s)], -1) != PagedKvStatus::Ok) {
+                        ok_rb = false;
+                    }
+                } else {
+                    if (kv_.rollback_seq_range(s, saved_used[static_cast<size_t>(s)], -1) != KvRollbackStatus::Ok) {
+                        ok_rb = false;
+                    }
+                }
                 std::string rerr;
                 if (recr_.restore_seq_snapshot(s, pre_snaps[gi], compat_desc_,
                         StateTransitionKind::ReuseInPlace, false, &rerr) != RecurrentStatus::Ok) {

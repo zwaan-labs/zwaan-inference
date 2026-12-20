@@ -217,6 +217,7 @@ RecurrentStatus RecurrentStateStore::rollback_seq_to_checkpoint(
         if (it->prefix_len != target_len) { continue; }
         if (it->isolation_domain != cur.isolation_domain) { continue; }
         if (!evaluate_state_compatibility(it->compat, cur, StateTransitionKind::ReuseInPlace).compatible()) { continue; }
+        if (it->token_ids.size() != static_cast<size_t>(target_len) || sq.token_ids.size() < it->token_ids.size()) { continue; }
         if (!std::equal(it->token_ids.begin(), it->token_ids.end(), sq.token_ids.begin())) { continue; }
         const uint64_t actual = hash_seq_payload_locked(it->conv_bytes, it->ssm_bytes, it->ple_bytes);
         if (actual != it->checksum) {
@@ -346,14 +347,16 @@ RecurrentStatus RecurrentStateStore::migrate_all_tier(
         moved_bytes += sr.c.size() + sr.m.size() + sr.p.size();
         rows.push_back(std::move(sr));
     }
-    std::vector<std::pair<size_t, std::vector<uint8_t>>> saved_qsa;
+    struct SavedQsa { size_t layer_idx; std::vector<uint8_t> buf; uint64_t csum; };
+    std::vector<SavedQsa> saved_qsa;
     for (size_t i = 0; i < layers_.size(); ++i) {
         if (layers_[i].qsa_kpool) {
             const size_t nb = ggml_nbytes(layers_[i].qsa_kpool);
             std::vector<uint8_t> buf(nb);
             ggml_backend_tensor_get(layers_[i].qsa_kpool, buf.data(), 0, nb);
+            const uint64_t csum = hash_seq_payload_locked(buf, {}, {});
             moved_bytes += nb;
-            saved_qsa.emplace_back(i, std::move(buf));
+            saved_qsa.push_back({i, std::move(buf), csum});
         }
     }
 
@@ -393,7 +396,15 @@ RecurrentStatus RecurrentStateStore::migrate_all_tier(
         }
     }
     for (const auto & sq : saved_qsa) {
-        ggml_backend_tensor_set(layers_[sq.first].qsa_kpool, sq.second.data(), 0, sq.second.size());
+        ggml_backend_tensor_set(layers_[sq.layer_idx].qsa_kpool, sq.buf.data(), 0, sq.buf.size());
+        if (verify_checksum) {
+            std::vector<uint8_t> vbuf(sq.buf.size());
+            ggml_backend_tensor_get(layers_[sq.layer_idx].qsa_kpool, vbuf.data(), 0, vbuf.size());
+            if (hash_seq_payload_locked(vbuf, {}, {}) != sq.csum) {
+                set_err(err_out, "post-migration QSA k-pool checksum mismatch; source preserved");
+                goto rollback_mig;
+            }
+        }
     }
 
     for (const auto & h : old_handles) {

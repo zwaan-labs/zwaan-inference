@@ -145,7 +145,7 @@ def build_worker_source(runner_src: str, matrix_src: str, runner_args, remote_re
         "                whl_p = pathlib.Path(rel_cuda_wheel)\n"
         "                so_p = cs.extract_substrate_only_from_wheel(whl_p, sub_stage)\n"
         "                run_env['ZWAAN_SUBSTRATE_DIR'] = str(sub_stage)\n"
-        "                run_env['ZWAAN_BACKEND_DIR'] = str(sub_stage) + (':' + run_env['ZWAAN_BACKEND_DIR'] if run_env.get('ZWAAN_BACKEND_DIR') else '')\n"
+        "                run_env = cs.discover_cuda_runtime_env(sub_stage, run_env)\n"
         "                sub_tel = {'source': 'release_wheel', 'cache_hit': True, 'so_path': str(so_p), 'so_sha256': hashlib.sha256(so_p.read_bytes()).hexdigest(), 'substrate_resolve_s': round(time.monotonic() - ts0, 3)}\n"
         "            elif sub_cache_dir:\n"
         "                run_env['ZWAAN_SUBSTRATE_CACHE_DIR'] = str(sub_cache_dir)\n"

@@ -535,7 +535,13 @@ RecurrentStatus RecurrentStateStore::set_seq_isolation_domain(int32_t seq_id, co
     if (!allocated_ || seq_id < 0 || seq_id >= cfg_.n_seq_max || !seqs_[static_cast<size_t>(seq_id)].active) {
         set_err(err_out, "inactive or invalid seq_id"); return RecurrentStatus::InactiveSequence;
     }
-    seqs_[static_cast<size_t>(seq_id)].isolation_domain = domain;
+    auto & sq = seqs_[static_cast<size_t>(seq_id)];
+    const std::string cur_dom = sq.isolation_domain.empty() ? default_domain_locked(seq_id, sq.gen) : sq.isolation_domain;
+    if (sq.n_used != 0 && domain != cur_dom) {
+        set_err(err_out, "cannot relabel isolation domain on non-empty recurrent sequence");
+        return RecurrentStatus::InvalidArgument;
+    }
+    sq.isolation_domain = domain;
     return RecurrentStatus::Ok;
 }
 
@@ -597,6 +603,7 @@ RecurrentStatus RecurrentStateStore::prepare_batch_write(
             }
             seq_idx[s] = plan.touched_seqs.size();
             plan.touched_seqs.push_back(s);
+            plan.touched_gens.push_back(seqs_[static_cast<size_t>(s)].gen);
             plan.appended_tokens.emplace_back();
             expected_pos[static_cast<size_t>(s)] = cur_used;
         }
@@ -638,6 +645,7 @@ void RecurrentStateStore::commit_batch_write(RecurrentBatchPlan & plan) {
         const int32_t s = plan.touched_seqs[i];
         if (s < 0 || s >= cfg_.n_seq_max || !seqs_[static_cast<size_t>(s)].active) { continue; }
         auto & sq = seqs_[static_cast<size_t>(s)];
+        if (i < plan.touched_gens.size() && sq.gen != plan.touched_gens[i]) { continue; }
         const auto & toks = plan.appended_tokens[i];
         sq.token_ids.insert(sq.token_ids.end(), toks.begin(), toks.end());
         sq.n_used = static_cast<int32_t>(sq.token_ids.size());
@@ -654,16 +662,23 @@ RecurrentStatus RecurrentStateStore::abort_batch_write(RecurrentBatchPlan & plan
         set_err(err_out, "recurrent batch aborted without pre-step backup; context must be invalidated");
         return RecurrentStatus::InternalError;
     }
-    for (const auto & bk : plan.backups) {
+    for (size_t i = 0; i < plan.backups.size(); ++i) {
+        const auto & bk = plan.backups[i];
+        if (bk.seq_id < 0 || bk.seq_id >= cfg_.n_seq_max) {
+            set_err(err_out, "invalid seq_id in recurrent batch backup");
+            return RecurrentStatus::InternalError;
+        }
+        auto & sq = seqs_[static_cast<size_t>(bk.seq_id)];
+        if (i < plan.touched_gens.size() && (!sq.active || sq.gen != plan.touched_gens[i])) {
+            set_err(err_out, "stale sequence generation during recurrent batch rollback");
+            return RecurrentStatus::InternalError;
+        }
         if (!write_seq_bytes_locked(bk.seq_id, bk.conv_bytes, bk.ssm_bytes, bk.ple_bytes, err_out)) {
             return RecurrentStatus::InternalError;
         }
-        if (bk.seq_id >= 0 && bk.seq_id < cfg_.n_seq_max) {
-            auto & sq = seqs_[static_cast<size_t>(bk.seq_id)];
-            sq.n_used = bk.prev_n_used;
-            if (sq.token_ids.size() > bk.prev_tok_len) {
-                sq.token_ids.resize(bk.prev_tok_len);
-            }
+        sq.n_used = bk.prev_n_used;
+        if (sq.token_ids.size() > bk.prev_tok_len) {
+            sq.token_ids.resize(bk.prev_tok_len);
         }
         counters_.tx_rollbacks += 1;
     }

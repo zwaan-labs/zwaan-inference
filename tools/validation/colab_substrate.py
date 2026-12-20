@@ -255,6 +255,64 @@ def json_dumps(obj: Any) -> str:
     return json.dumps(obj, indent=2, sort_keys=True) + "\n"
 
 
+def discover_cuda_runtime_env(
+    backend_dir: Path,
+    base_env: dict[str, str] | None = None,
+    *,
+    extra_search_roots: tuple[Path, ...] = (),
+) -> dict[str, str]:
+    """Centralized CUDA runtime & GGML backend discovery for Colab/Linux runners.
+
+    Returns a copy of `base_env` with `ZWAAN_BACKEND_DIR` and `LD_LIBRARY_PATH`
+    augmented so split `cu12`/`cu13` wheels and `libggml-cuda.so` resolve cleanly
+    without manual per-script env hacks.
+    """
+    env = dict(os.environ if base_env is None else base_env)
+    bdir = str(backend_dir)
+    cur_bdir = env.get("ZWAAN_BACKEND_DIR", "")
+    bdirs = [p for p in cur_bdir.split(":") if p]
+    if bdir not in bdirs:
+        bdirs.insert(0, bdir)
+    env["ZWAAN_BACKEND_DIR"] = ":".join(bdirs)
+
+    lib_dirs: list[str] = []
+    # Check ldd for missing CUDA runtime shared objects (e.g. cu12 PyPI wheel on CUDA 13 Colab).
+    so_path = backend_dir / csc.ARTIFACT_NAME
+    missing_cuda = False
+    if so_path.is_file() and shutil.which("ldd"):
+        try:
+            out = subprocess.check_output(["ldd", str(so_path)], text=True, stderr=subprocess.DEVNULL)
+            for line in out.splitlines():
+                if "not found" in line and any(k in line for k in ("libcudart", "libcublas", "libcuda")):
+                    missing_cuda = True
+                    break
+        except Exception:
+            pass
+
+    if missing_cuda or extra_search_roots:
+        roots: list[Path] = list(extra_search_roots)
+        for sp in sys.path:
+            if not sp:
+                continue
+            sp_p = Path(sp)
+            for sub in ("nvidia/cuda_runtime/lib", "nvidia/cublas/lib", "nvidia/cuda_nvrtc/lib"):
+                cand = sp_p / sub
+                if cand.is_dir():
+                    roots.append(cand)
+        for r in roots:
+            rs = str(r)
+            if r.is_dir() and rs not in lib_dirs:
+                lib_dirs.append(rs)
+
+    if lib_dirs:
+        cur_ld = [p for p in env.get("LD_LIBRARY_PATH", "").split(":") if p]
+        for d in reversed(lib_dirs):
+            if d not in cur_ld:
+                cur_ld.insert(0, d)
+        env["LD_LIBRARY_PATH"] = ":".join(cur_ld)
+    return env
+
+
 def parse_compute_units(usage_stdout: str) -> float | None:
     """Parse 'Current balance: 3825.30 compute units' from `colab usage` output."""
     m = re.search(r"Current balance:\s*([0-9]+(?:\.[0-9]+)?)\s*compute units", usage_stdout, re.IGNORECASE)

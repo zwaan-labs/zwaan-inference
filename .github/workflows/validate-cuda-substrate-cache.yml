@@ -177,11 +177,11 @@ jobs:
           docker run --rm -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
             dnf -y -q install dnf-plugins-core
             dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
-            dnf -y -q install cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8
+            dnf -y -q install cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8
             export PATH="/usr/local/cuda-12.8/bin:$PATH"
             nvcc --version | tail -n2 | tr "\n" " " > /work/.cuda-cache-meta/nvcc_version.txt
             g++ --version | head -n1 > /work/.cuda-cache-meta/host_cxx_version.txt
-            rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 | sort > /work/.cuda-cache-meta/cuda_rpms.txt
+            rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8 | sort > /work/.cuda-cache-meta/cuda_rpms.txt
             chmod -R a+rX /work/.cuda-cache-meta
           '
           CACHE_KEY="$(python tools/packaging/cuda_substrate_cache.py key \
@@ -251,7 +251,7 @@ jobs:
             dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
             mapfile -t PINNED_RPMS < /work/.cuda-cache-meta/cuda_rpms.txt
             dnf -y -q install "${PINNED_RPMS[@]}"
-            rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 | sort > /tmp/installed_cuda_rpms.txt
+            rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8 | sort > /tmp/installed_cuda_rpms.txt
             diff -u /work/.cuda-cache-meta/cuda_rpms.txt /tmp/installed_cuda_rpms.txt
             T_INSTALL1="$(date +%s)"
             export PATH="/usr/local/cuda-12.8/bin:/opt/python/cp312-cp312/bin:$PATH"
@@ -395,11 +395,11 @@ jobs:
           docker run --rm -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
             dnf -y -q install dnf-plugins-core
             dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
-            dnf -y -q install cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8
+            dnf -y -q install cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8
             export PATH="/usr/local/cuda-12.8/bin:$PATH"
             nvcc --version | tail -n2 | tr "\n" " " > /work/.cuda-cache-meta/nvcc_version.txt
             g++ --version | head -n1 > /work/.cuda-cache-meta/host_cxx_version.txt
-            rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 | sort > /work/.cuda-cache-meta/cuda_rpms.txt
+            rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8 | sort > /work/.cuda-cache-meta/cuda_rpms.txt
             chmod -R a+rX /work/.cuda-cache-meta
           '
           CACHE_KEY="$(python tools/packaging/cuda_substrate_cache.py key \
@@ -525,11 +525,16 @@ jobs:
           test "${{ steps.changed-key-restore.outputs.cache-hit }}" != "true"
           echo "PASS Scenario 3: changed-key exact lookup missed as expected"
 
-          python - <<'EOF'
+          docker run --rm -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
+            dnf -y -q install dnf-plugins-core
+            dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
+            dnf -y -q install cuda-cuobjdump-12-8
+            export PATH="/usr/local/cuda-12.8/bin:$PATH"
+            python3 - <<'\''EOF'\''
           import json, shutil, subprocess, sys
           from pathlib import Path
 
-          work = Path.cwd()
+          work = Path("/work")
           ident_path = work / ".cuda-cache-meta" / "identity.json"
           orig_ident = json.loads(ident_path.read_text(encoding="utf-8"))
           cache_dir = work / ".cuda-substrate-cache"
@@ -542,16 +547,17 @@ jobs:
           raw[-1] ^= 0x01
           so.write_bytes(bytes(raw))
           rc = subprocess.run(
-              [sys.executable, "tools/packaging/cuda_substrate_cache.py", "verify",
+              [sys.executable, "/work/tools/packaging/cuda_substrate_cache.py", "verify",
                "--identity", str(ident_path),
                "--so-path", str(so),
                "--manifest", str(corrupt_dir / "manifest.json")],
               capture_output=True, text=True,
           )
           assert rc.returncode == 1 and "sha256 mismatch" in rc.stderr, (rc.returncode, rc.stderr)
+          assert "cuobjdump architecture inspection failed" not in rc.stderr, rc.stderr
           shutil.rmtree(corrupt_dir)
           assert not corrupt_dir.exists()
-          print("PASS Scenario 4: corrupted artifact rejected and cache dir cleaned for rebuild")
+          print("PASS Scenario 4: corrupted artifact rejected (live cuobjdump active) and cache dir cleaned for rebuild")
 
           # Scenario 5: Incompatible CPU substrate SHA256 rejected
           incompat_ident = dict(orig_ident)
@@ -559,15 +565,17 @@ jobs:
           incompat_path = work / ".cuda-cache-meta" / "incompat_identity.json"
           incompat_path.write_text(json.dumps(incompat_ident), encoding="utf-8")
           rc2 = subprocess.run(
-              [sys.executable, "tools/packaging/cuda_substrate_cache.py", "verify",
+              [sys.executable, "/work/tools/packaging/cuda_substrate_cache.py", "verify",
                "--identity", str(incompat_path),
                "--so-path", str(cache_dir / "libggml-cuda.so"),
                "--manifest", str(cache_dir / "manifest.json")],
               capture_output=True, text=True,
           )
           assert rc2.returncode == 1 and "cpu_substrate_sha256 mismatch" in rc2.stderr, (rc2.returncode, rc2.stderr)
-          print("PASS Scenario 5: incompatible CPU substrate rejected")
+          assert "cuobjdump architecture inspection failed" not in rc2.stderr, rc2.stderr
+          print("PASS Scenario 5: incompatible CPU substrate rejected (live cuobjdump active)")
           EOF
+          '
 
       - name: "Scenario 6: Verify production save gate rejects untrusted ref/event"
         if: >-

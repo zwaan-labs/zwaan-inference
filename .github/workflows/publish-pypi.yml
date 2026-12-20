@@ -233,11 +233,11 @@ jobs:
           docker run --rm -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
             dnf -y -q install dnf-plugins-core
             dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
-            dnf -y -q install cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8
+            dnf -y -q install cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8
             export PATH="/usr/local/cuda-12.8/bin:$PATH"
             nvcc --version | tail -n2 | tr "\n" " " > /work/.cuda-cache-meta/nvcc_version.txt
             g++ --version | head -n1 > /work/.cuda-cache-meta/host_cxx_version.txt
-            rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 | sort > /work/.cuda-cache-meta/cuda_rpms.txt
+            rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8 | sort > /work/.cuda-cache-meta/cuda_rpms.txt
             chmod -R a+rX /work/.cuda-cache-meta
           '
           CACHE_KEY="$(python tools/packaging/cuda_substrate_cache.py key \
@@ -333,7 +333,7 @@ jobs:
               dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
               mapfile -t PINNED_RPMS < /work/.cuda-cache-meta/cuda_rpms.txt
               dnf -y -q install "${PINNED_RPMS[@]}"
-              rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 | sort > /tmp/installed_cuda_rpms.txt
+              rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8 | sort > /tmp/installed_cuda_rpms.txt
               diff -u /work/.cuda-cache-meta/cuda_rpms.txt /tmp/installed_cuda_rpms.txt
               export CUDAToolkit_ROOT="/usr/local/cuda-12.8"
               cmake -S engine/cmake/ggml_substrate -B /tmp/ggml-cuda-build \

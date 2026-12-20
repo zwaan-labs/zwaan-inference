@@ -183,6 +183,8 @@ def test_publish_pypi_cuda_substrate_cache_invariants():
     cuda_build = steps["Build manylinux_2_28_x86_64 CUDA 12 plugin wheel (ZERO libllama, ZERO redistributed NVIDIA libs)"]
     assert "PINNED_RPMS" in cuda_build["run"], "build-cuda must pin CUDA RPM NEVRAs from cuda-key"
     assert "diff -u /work/.cuda-cache-meta/cuda_rpms.txt" in cuda_build["run"]
+    assert "cuda-cuobjdump-12-8" in cuda_build["run"], "build-cuda must include cuda-cuobjdump-12-8 for manifest"
+    assert "cuda-cuobjdump-12-8" in steps["Compute content-addressed CUDA substrate cache identity"]["run"]
     assert "--source-sha" in cuda_build["run"]
     assert "--run-id" in cuda_build["run"]
 
@@ -208,6 +210,37 @@ def test_validate_cuda_substrate_cache_workflow_isolation():
         perms = job.get("permissions", {})
         assert perms.get("id-token") is None, f"{job_name} must not request id-token"
     assert "restore-keys" not in code_lines, "Validation workflow must use exact-key restore only"
+
+
+def test_cuda_substrate_cache_main_workflow_invariants():
+    wf = WORKFLOWS_DIR / "cuda-substrate-cache.yml"
+    text = wf.read_text(encoding="utf-8")
+    data = yaml.safe_load(text)
+    code_lines = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+
+    assert data.get("permissions") == {"contents": "read"}
+    assert "id-token" not in code_lines
+    assert "gh-action-pypi-publish" not in code_lines
+    assert "restore-keys" not in code_lines
+
+    ml_img = data["env"]["MANYLINUX_IMAGE"]
+    assert re.search(r"@sha256:[0-9a-f]{64}$", ml_img)
+    pub_data = yaml.safe_load((WORKFLOWS_DIR / "publish-pypi.yml").read_text(encoding="utf-8"))
+    assert data["env"]["LLAMA_CPP_REV"] == pub_data["env"]["LLAMA_CPP_REV"]
+    assert data["env"]["CUDA_ARCHITECTURES"] == pub_data["env"]["CUDA_ARCHITECTURES"]
+    assert data["env"]["MANYLINUX_IMAGE"] == pub_data["env"]["MANYLINUX_IMAGE"]
+
+    job = data["jobs"]["warm-cuda-substrate"]
+    assert "environment" not in job
+    assert "github.ref == 'refs/heads/main'" in str(job.get("if", ""))
+    steps = {s["name"]: s for s in job["steps"] if "name" in s}
+    save = steps["Save verified CUDA substrate cache on main (for cross-release reuse)"]
+    assert save["uses"].startswith("actions/cache/save@")
+    cond = str(save.get("if", ""))
+    assert "github.ref == 'refs/heads/main'" in cond
+    assert "cache_valid != 'true'" in cond
+    assert "cuda-cuobjdump-12-8" in steps["Compute content-addressed CUDA substrate cache identity"]["run"]
+    assert "cuda-cuobjdump-12-8" in steps["Build and verify libggml-cuda.so (when cache miss/rejected)"]["run"]
 
 
 def test_pr_template_contains_ai_disclosure_and_responsibility_checklist():

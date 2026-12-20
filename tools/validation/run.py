@@ -706,7 +706,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.pypi and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+(?:a[0-9]+|b[0-9]+|rc[0-9]+)?", args.pypi):
-        parser.error("--pypi requires an exact version such as 0.1.0a4")
+        parser.error("--pypi requires an exact version such as 0.1.0a5")
     if args.cuda_wheel and not args.wheel:
         parser.error("--cuda-wheel requires --wheel")
     if (args.plugin_cycle and not (args.pypi or args.cuda_wheel)

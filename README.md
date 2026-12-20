@@ -41,7 +41,7 @@ Consumer GPUs (4–8 GB VRAM) sit awkwardly between small models that fit easily
 The prebuilt Linux `x86_64` `zwaan-inference` wheel (`manylinux_2_28_x86_64`) bundles the `libzwaan_native_{core,runtime,engine}` C++/GGML CPU runtime (`ZERO libllama`), the `zwaan` CLI, the `zwaand` daemon, and both `NativeEngine` and `ZwaanClient` Python APIs with zero third-party Python dependencies:
 
 ```bash
-pip install --pre "zwaan-inference==0.1.0a4"
+pip install --pre "zwaan-inference==0.1.0a5"
 zwaan --version
 zwaan plan --model /path/to/qwen2.5-0.5b-instruct-q4_k_m.gguf
 ```
@@ -62,9 +62,9 @@ Or from the bundled CLI:
 zwaan chat --engine inprocess --engine-backend native --model /path/to/qwen2.5-0.5b-instruct-q4_k_m.gguf --temp 0 --max-tokens 64 "Explain KV cache paging in 3 sentences."
 ```
 
-> **Platform & CUDA scope (`v0.1.0-alpha.4`):**
-> - **Linux `x86_64` CPU:** ships in the default PyPI `manylinux_2_28_x86_64` wheel (`pip install --pre "zwaan-inference==0.1.0a4"`; `Apache-2.0` + GGML `MIT`, zero `libllama`).
-> - **Linux `x86_64` NVIDIA CUDA:** packaged as a separate, disjoint CUDA backend plugin distribution (`zwaan-inference-cuda==0.1.0a4`, owning only `zwaan_cuda/_lib/libggml-cuda.so` with zero file overlap and zero duplicate libraries): `pip install --pre "zwaan-inference[cuda]==0.1.0a4"`. Proprietary NVIDIA CUDA runtime libraries are never redistributed inside Apache-2.0 wheels (`nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` are resolved from PyPI or system CUDA).
+> **Platform & CUDA scope (`v0.1.0-alpha.5`):**
+> - **Linux `x86_64` CPU:** ships in the default PyPI `manylinux_2_28_x86_64` wheel (`pip install --pre "zwaan-inference==0.1.0a5"`; `Apache-2.0` + GGML `MIT`, zero `libllama`).
+> - **Linux `x86_64` NVIDIA CUDA:** packaged as a separate, disjoint CUDA backend plugin distribution (`zwaan-inference-cuda==0.1.0a5`, owning only `zwaan_cuda/_lib/libggml-cuda.so` with zero file overlap and zero duplicate libraries): `pip install --pre "zwaan-inference[cuda]==0.1.0a5"`. Proprietary NVIDIA CUDA runtime libraries are never redistributed inside Apache-2.0 wheels (`nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` are resolved from PyPI or system CUDA).
 > - **macOS, Windows, Linux ARM64, ROCm, Metal:** unsupported for prebuilt native binaries — installing from sdist provides the pure-Python `ZwaanClient` HTTP/SSE client SDK only.
 
 ### 2. Build from Source (CUDA, Reference Backend, or Development)
@@ -240,13 +240,14 @@ See [Building from Source](docs/installation/building-from-source.md) for:
 - [Public C99 ABI Reference](docs/api/c-abi.md)
 - [Hardware Compatibility Matrix](docs/hardware/compatibility.md)
 - [Benchmark Methodology](docs/benchmarks/methodology.md)
-- [Migration from ARGUS](docs/development/migration-from-argus.md) · [v0.1.0-alpha.4 Notes](docs/releases/v0.1.0-alpha.4.md) · [Z2 Audit & Validation](docs/development/z2-paged-kv-validation.md) · [Z0.2–Z1 Report](docs/development/z02-z03-z1-validation.md) · [Release Strategy](docs/roadmap/release-strategy-v3.md)
+- [Migration from ARGUS](docs/development/migration-from-argus.md) · [v0.1.0-alpha.5 Notes](docs/releases/v0.1.0-alpha.5.md) · [v0.1.0-alpha.4 Notes](docs/releases/v0.1.0-alpha.4.md) · [Z2 Audit & Validation](docs/development/z2-paged-kv-validation.md) · [Z0.2–Z1 Report](docs/development/z02-z03-z1-validation.md) · [Release Strategy](docs/roadmap/release-strategy-v3.md)
 - [AI Policy](AI_POLICY.md) · [Coding Agent Guide](AGENTS.md) · [RFC Template](docs/rfc/0000-template.md)
 
 ## Roadmap
 
 - **G0–G3 (Completed):** Correctness/safety gates, backend-independent C99 ABI, native GGUF loader & buffer pool, first zero-`libllama` native inference on Qwen2 dense (`F16`/`Q4_0`/`Q4_K_M`).
 - **G3-P (Completed):** Single-split pure-GPU decode, pinned async staging, GPU-side greedy argmax + lazy logits, Walsh-Hadamard quantized KV rotation, and pressure-gated page-cache reclaim (`+4.3%` to `+11.5%` decode vs. vanilla `1579b02`, `19/19` parity on `Qwen2.5-0.5B-Instruct`; see [`G3P_FINAL_REPORT.md`](docs/measurements/g3p-perf-sprint/G3P_FINAL_REPORT.md)).
+- **Z3 (`v0.1.0-alpha.5`, Completed, independently audited):** Continuous batching and adaptive request scheduler (`zwaan_core::scheduler`, 8-state lifecycle, generation-safe `SeqSlot`, chunked prefill, mixed/staged batching, bounded output buffers, per-request cancellation), additive read-only `zwaan_context_get_exec_stats` (`47` C ABI v1 symbols), and teacher-forced batch-order verification across CPU, SM 8.6, and SM 7.5 (`0` Z3-vs-`alpha.4` mismatches). See [`docs/releases/v0.1.0-alpha.5.md`](docs/releases/v0.1.0-alpha.5.md) for documented limitations (GGML FA FP16 accumulation `#35`, MMQ `initcheck` `#36`, long-prompt/staggered trade-offs).
 - **Z2 (`v0.1.0-alpha.4`, Completed, opt-in):** Independently audited heterogeneous paged KV (`paged_kv=false` default), explicit sequence-to-sequence prefix forking (`zwaan_seq_fork_prefix`), full/partial-block COW, strictly synchronous `Host<->Gpu` tier migration (`zwaan_kv_migrate_seq`), direct slab-row scatter (not block-table paged attention), real-byte-flip Z2.4 boundary controls, and additive C ABI v1 (`46` symbols). Verified on CPU, SM 8.6, and SM 7.5.
 - **Z3 (`sprint/z3-continuous-batching`, Implemented — Awaiting Independent Review):** Single authoritative Rust `zwaan_core::scheduler` continuous-batching scheduler (8-state lifecycle, conservative admission, chunked prefill, mixed/staged batching, bounded output buffers + backpressure, per-request `zwaand` SSE disconnect cancel, exact prefix/generation/domain `fork_from_req` guard, and `47` C ABI v1 symbols). Not yet merged or released as `alpha.5`.
 - **Z4+ / G4 (Planned):** Native MoE & hybrid architecture support (Gemma 4, Qwen4) with atomic hybrid-state reuse compatibility, Z5 adaptive planner & long-context reuse bench (`2K–64K`), Z6 CUDA Graph dynamic-shape optimization, Z7 persistent state serialization, Z8 packed cache research, and native P3 layer-major streaming.

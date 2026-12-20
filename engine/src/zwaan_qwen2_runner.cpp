@@ -53,6 +53,7 @@ Qwen2Runner::~Qwen2Runner() {
     pinned_kv_idxs_.release();
     pinned_out_ids_.release();
     pinned_mask_.release();
+    pinned_mask_swa_.release();
     pinned_scalars_.release();
     pkv_.destroy();
     kv_.destroy();
@@ -175,10 +176,13 @@ bool Qwen2Runner::dequant_tokens_to_host(const int32_t * tokens, int32_t n_token
 
     if (te->type == GGML_TYPE_F32) {
         const size_t row_bytes = static_cast<size_t>(n_embd) * sizeof(float);
+        const float sc = model_->arch().embd_scale;
         for (int32_t i = 0; i < n_tokens; ++i) {
-            std::memcpy(dst + static_cast<size_t>(i) * n_embd,
-                        base + static_cast<size_t>(tokens[i]) * row_nb,
-                        row_bytes);
+            float * row = dst + static_cast<size_t>(i) * n_embd;
+            std::memcpy(row, base + static_cast<size_t>(tokens[i]) * row_nb, row_bytes);
+            if (sc != 1.0f) {
+                for (int64_t j = 0; j < n_embd; ++j) { row[j] *= sc; }
+            }
         }
         return true;
     }
@@ -186,9 +190,12 @@ bool Qwen2Runner::dequant_tokens_to_host(const int32_t * tokens, int32_t n_token
     const ggml_type_traits * traits = ggml_get_type_traits(te->type);
     if (!traits || !traits->to_float) { return false; }
     for (int32_t i = 0; i < n_tokens; ++i) {
-        traits->to_float(base + static_cast<size_t>(tokens[i]) * row_nb,
-                         dst + static_cast<size_t>(i) * n_embd,
-                         n_embd);
+        float * row = dst + static_cast<size_t>(i) * n_embd;
+        traits->to_float(base + static_cast<size_t>(tokens[i]) * row_nb, row, n_embd);
+        if (model_->arch().embd_scale != 1.0f) {
+            const float sc = model_->arch().embd_scale;
+            for (int64_t j = 0; j < n_embd; ++j) { row[j] *= sc; }
+        }
     }
     return true;
 }
@@ -256,8 +263,9 @@ ExecResult Qwen2Runner::create(
         const Qwen2ContextConfig &     cfg,
         std::unique_ptr<Qwen2Runner> & out_runner) {
     out_runner.reset();
-    if (model.arch().kind != ArchKind::Qwen2Dense) {
-        return {ExecStatus::Unsupported, "Qwen2Runner only supports ArchKind::Qwen2Dense"};
+    if (!is_native_supported_arch(model.arch().kind)) {
+        return {ExecStatus::Unsupported,
+                "native runtime does not support architecture '" + model.arch().arch_name + "'"};
     }
     if (cfg.n_ctx <= 0 || cfg.n_ubatch <= 0) {
         return {ExecStatus::InvalidArgument, "n_ctx and n_ubatch must be positive"};
@@ -428,6 +436,7 @@ ExecResult Qwen2Runner::create(
     r->pinned_kv_idxs_.set_host_buft(host_buft);
     r->pinned_out_ids_.set_host_buft(host_buft);
     r->pinned_mask_.set_host_buft(host_buft);
+    r->pinned_mask_swa_.set_host_buft(host_buft);
     r->pinned_scalars_.set_host_buft(host_buft);
 
     const size_t ubatch_sz = static_cast<size_t>(r->cfg_.n_ubatch);
@@ -442,6 +451,9 @@ ExecResult Qwen2Runner::create(
     const size_t mask_elem_bytes = r->use_flash_attn_ ? sizeof(uint16_t) : sizeof(float);
     const int32_t max_kv_rows = r->kv_tier_row_capacity();
     r->pinned_mask_.ensure_bytes(ubatch_sz * static_cast<size_t>(max_kv_rows) * mask_elem_bytes);
+    if (arch.any_swa_layer) {
+        r->pinned_mask_swa_.ensure_bytes(ubatch_sz * static_cast<size_t>(max_kv_rows) * mask_elem_bytes);
+    }
     r->pinned_scalars_.ensure_bytes(16);
     r->stats_.using_pinned_host = r->pinned_logits_.is_pinned();
     r->stats_.using_gpu_argmax  = r->gpu_argmax_cap_;
@@ -455,7 +467,10 @@ ExecResult Qwen2Runner::create(
     backends.push_back(r->cpu_backend_);
     bufts.push_back(ggml_backend_get_default_buffer_type(r->cpu_backend_));
 
-    const size_t graph_nodes_cap = std::max<size_t>(4096, static_cast<size_t>(arch.n_layers) * 96 + 512);
+    const size_t nodes_per_layer = arch.moe.enabled
+        ? static_cast<size_t>(160 + arch.moe.n_expert_used * 8)
+        : 128u;
+    const size_t graph_nodes_cap = std::max<size_t>(4096, static_cast<size_t>(arch.n_layers) * nodes_per_layer + 512);
     r->sched_ = ggml_backend_sched_new(
         backends.data(), bufts.data(), static_cast<int>(backends.size()),
         graph_nodes_cap, /*parallel=*/false, /*op_offload=*/true);
@@ -710,11 +725,11 @@ ExecResult Qwen2Runner::eval_ubatch(
         set_input_pinned(gh.inp_out_id, pinned_out_ids_.data(), 0, oid_bytes);
     }
 
-    // 3. Upload unpadded causal mask (O(1) 2-byte delta update on contiguous single-seq cached decode;
-    //    single-lock coalesced block-slot interval mask in paged mode; per-(seq_id, pos) isolation for multi-seq!)
+    // 3. Upload unpadded causal (+ optional sliding-window) masks (contiguous single-seq fast path,
+    //    coalesced paged block-slot interval fill, and per-(seq_id, pos) multi-seq isolation).
     const size_t mask_elems = static_cast<size_t>(n_kv) * static_cast<size_t>(n_tokens);
     const bool single_seq_fast = !cfg_.paged_kv && kv_.is_contiguous_single_seq();
-    auto fill_paged_mask_rows = [&](auto * mptr, auto ninf_val) {
+    auto fill_paged_mask_rows = [&](auto * mptr, auto ninf_val, int64_t swa_window) {
         using ElemT = std::remove_pointer_t<decltype(mptr)>;
         const uint32_t bs = pkv_.block_size();
         const size_t n_seq_cap = static_cast<size_t>(std::max<int32_t>(1, cfg_.n_seq_max));
@@ -730,31 +745,29 @@ ExecResult Qwen2Runner::eval_ubatch(
             const int32_t s_i = plan_seq_ids[static_cast<size_t>(i)];
             const int32_t p_i = plan_positions[static_cast<size_t>(i)];
             if (s_i < 0 || static_cast<size_t>(s_i) >= n_seq_cap || p_i < 0) { continue; }
+            const int32_t p_min = (swa_window > 0) ? std::max<int32_t>(0, p_i - static_cast<int32_t>(swa_window) + 1) : 0;
             auto & slots = pkv_slot_cache_[static_cast<size_t>(s_i)];
             if (!pkv_slot_cached_[static_cast<size_t>(s_i)]) {
                 pkv_.seq_block_slots(s_i, slots);
                 pkv_slot_cached_[static_cast<size_t>(s_i)] = 1u;
             }
+            const size_t min_lb = static_cast<size_t>(p_min) / bs;
             const size_t max_lb = static_cast<size_t>(p_i) / bs;
-            int32_t run_start = -1;
-            int32_t run_end = -1;
-            for (size_t lb = 0; lb <= max_lb && lb < slots.size(); ++lb) {
+            int32_t run_start = -1, run_end = -1;
+            for (size_t lb = min_lb; lb <= max_lb && lb < slots.size(); ++lb) {
                 const uint32_t slot = slots[lb];
                 if (slot == std::numeric_limits<uint32_t>::max()) { continue; }
-                const int32_t base = static_cast<int32_t>(slot * bs);
                 const int32_t b_start = static_cast<int32_t>(lb * bs);
-                const int32_t valid = std::min<int32_t>(static_cast<int32_t>(bs), p_i - b_start + 1);
-                const int32_t end = std::min<int32_t>(base + valid, n_kv);
+                const int32_t off_lo  = std::max<int32_t>(0, p_min - b_start);
+                const int32_t off_hi  = std::min<int32_t>(static_cast<int32_t>(bs), p_i - b_start + 1);
+                const int32_t base    = static_cast<int32_t>(slot * bs) + off_lo;
+                const int32_t end     = std::min<int32_t>(static_cast<int32_t>(slot * bs) + off_hi, n_kv);
                 if (base >= end) { continue; }
-                if (run_start < 0) {
-                    run_start = base;
-                    run_end = end;
-                } else if (base == run_end) {
-                    run_end = end;
-                } else {
+                if (run_start < 0) { run_start = base; run_end = end; }
+                else if (base == run_end) { run_end = end; }
+                else {
                     std::memset(row + run_start, 0, static_cast<size_t>(run_end - run_start) * sizeof(ElemT));
-                    run_start = base;
-                    run_end = end;
+                    run_start = base; run_end = end;
                 }
             }
             if (run_start >= 0 && run_start < run_end) {
@@ -762,85 +775,61 @@ ExecResult Qwen2Runner::eval_ubatch(
             }
         }
     };
-    if (use_flash_attn_) {
-        const uint16_t h_zero = f32_to_f16_mask(0.0f);
-        const uint16_t h_ninf = f32_to_f16_mask(-INFINITY);
-        pinned_mask_.ensure_bytes(mask_elems * sizeof(uint16_t));
-        uint16_t * mptr = pinned_mask_.as<uint16_t>();
-
-        if (single_seq_fast && reusing_cached && n_tokens == 1 &&
-            cached_mask_nkv_ == n_kv && plan_positions[0] == cached_mask_pos_ + 1 &&
-            plan_positions[0] >= 0 && plan_positions[0] < n_kv) {
-            mptr[plan_positions[0]] = h_zero;
-            cached_mask_pos_ = plan_positions[0];
-            set_input_pinned(gh.inp_mask, mptr, 0, mask_elems * sizeof(uint16_t));
-        } else {
-            if (cfg_.paged_kv) {
-                fill_paged_mask_rows(mptr, h_ninf);
-            } else if (single_seq_fast) {
-                for (int32_t i = 0; i < n_tokens; ++i) {
-                    uint16_t * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(n_kv);
-                    const int32_t n_zero = std::min<int32_t>(plan_positions[static_cast<size_t>(i)] + 1, n_kv);
-                    if (n_zero > 0) {
-                        std::memset(row, 0, static_cast<size_t>(n_zero) * sizeof(uint16_t));
-                    }
-                    if (n_zero < n_kv) {
-                        std::fill_n(row + n_zero, static_cast<size_t>(n_kv - n_zero), h_ninf);
-                    }
-                }
+    auto fill_contig_mask_rows = [&](auto * mptr, auto zero_val, auto ninf_val, int64_t swa_window) {
+        using ElemT = std::remove_pointer_t<decltype(mptr)>;
+        for (int32_t i = 0; i < n_tokens; ++i) {
+            ElemT * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(n_kv);
+            const int32_t p_i = plan_positions[static_cast<size_t>(i)];
+            const int32_t p_min = (swa_window > 0) ? std::max<int32_t>(0, p_i - static_cast<int32_t>(swa_window) + 1) : 0;
+            if (single_seq_fast) {
+                const int32_t lo = std::min<int32_t>(std::max<int32_t>(0, p_min), n_kv);
+                const int32_t hi = std::min<int32_t>(std::max<int32_t>(lo, p_i + 1), n_kv);
+                if (lo > 0) { std::fill_n(row, static_cast<size_t>(lo), ninf_val); }
+                if (hi > lo) { std::memset(row + lo, 0, static_cast<size_t>(hi - lo) * sizeof(ElemT)); }
+                if (hi < n_kv) { std::fill_n(row + hi, static_cast<size_t>(n_kv - hi), ninf_val); }
             } else {
-                for (int32_t i = 0; i < n_tokens; ++i) {
-                    uint16_t * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(n_kv);
-                    const int32_t s_i = plan_seq_ids[static_cast<size_t>(i)];
-                    const int32_t p_i = plan_positions[static_cast<size_t>(i)];
-                    for (int32_t c = 0; c < n_kv; ++c) {
-                        const int32_t cs = kv_.cell_seq_id(c);
-                        const int32_t cp = kv_.cell_pos(c);
-                        row[c] = (cs == s_i && cp >= 0 && cp <= p_i) ? h_zero : h_ninf;
-                    }
-                }
-            }
-            if (single_seq_fast && can_cache_decode && n_tokens == 1) {
-                cached_mask_pos_ = plan_positions[0];
-                cached_mask_nkv_ = n_kv;
-            } else {
-                cached_mask_pos_ = -2;
-                cached_mask_nkv_ = 0;
-            }
-            set_input_pinned(gh.inp_mask, mptr, 0, mask_elems * sizeof(uint16_t));
-        }
-    } else {
-        pinned_mask_.ensure_bytes(mask_elems * sizeof(float));
-        float * mptr = pinned_mask_.as<float>();
-        if (cfg_.paged_kv) {
-            fill_paged_mask_rows(mptr, -INFINITY);
-        } else if (single_seq_fast) {
-            for (int32_t i = 0; i < n_tokens; ++i) {
-                float * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(n_kv);
-                const int32_t n_zero = std::min<int32_t>(plan_positions[static_cast<size_t>(i)] + 1, n_kv);
-                if (n_zero > 0) {
-                    std::memset(row, 0, static_cast<size_t>(n_zero) * sizeof(float));
-                }
-                if (n_zero < n_kv) {
-                    std::fill_n(row + n_zero, static_cast<size_t>(n_kv - n_zero), -INFINITY);
-                }
-            }
-        } else {
-            for (int32_t i = 0; i < n_tokens; ++i) {
-                float * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(n_kv);
                 const int32_t s_i = plan_seq_ids[static_cast<size_t>(i)];
-                const int32_t p_i = plan_positions[static_cast<size_t>(i)];
                 for (int32_t c = 0; c < n_kv; ++c) {
                     const int32_t cs = kv_.cell_seq_id(c);
                     const int32_t cp = kv_.cell_pos(c);
-                    row[c] = (cs == s_i && cp >= 0 && cp <= p_i) ? 0.0f : -INFINITY;
+                    row[c] = (cs == s_i && cp >= p_min && cp <= p_i) ? zero_val : ninf_val;
                 }
             }
         }
-        cached_mask_pos_ = -2;
-        cached_mask_nkv_ = 0;
-        set_input_pinned(gh.inp_mask, mptr, 0, mask_elems * sizeof(float));
-    }
+    };
+    auto upload_mask = [&](ggml_tensor * target, PinnedHostBuf & buf, int64_t swa_window, bool allow_delta) {
+        if (!target) { return; }
+        if (use_flash_attn_) {
+            const uint16_t h_zero = f32_to_f16_mask(0.0f);
+            const uint16_t h_ninf = f32_to_f16_mask(-INFINITY);
+            buf.ensure_bytes(mask_elems * sizeof(uint16_t));
+            uint16_t * mptr = buf.as<uint16_t>();
+            if (allow_delta && single_seq_fast && reusing_cached && n_tokens == 1 &&
+                cached_mask_nkv_ == n_kv && plan_positions[0] == cached_mask_pos_ + 1 &&
+                plan_positions[0] >= 0 && plan_positions[0] < n_kv) {
+                mptr[plan_positions[0]] = h_zero;
+                cached_mask_pos_ = plan_positions[0];
+            } else {
+                if (cfg_.paged_kv) { fill_paged_mask_rows(mptr, h_ninf, swa_window); }
+                else { fill_contig_mask_rows(mptr, h_zero, h_ninf, swa_window); }
+                if (allow_delta) {
+                    if (single_seq_fast && can_cache_decode && n_tokens == 1) {
+                        cached_mask_pos_ = plan_positions[0]; cached_mask_nkv_ = n_kv;
+                    } else { cached_mask_pos_ = -2; cached_mask_nkv_ = 0; }
+                }
+            }
+            set_input_pinned(target, mptr, 0, mask_elems * sizeof(uint16_t));
+        } else {
+            buf.ensure_bytes(mask_elems * sizeof(float));
+            float * mptr = buf.as<float>();
+            if (cfg_.paged_kv) { fill_paged_mask_rows(mptr, -INFINITY, swa_window); }
+            else { fill_contig_mask_rows(mptr, 0.0f, -INFINITY, swa_window); }
+            if (allow_delta) { cached_mask_pos_ = -2; cached_mask_nkv_ = 0; }
+            set_input_pinned(target, mptr, 0, mask_elems * sizeof(float));
+        }
+    };
+    upload_mask(gh.inp_mask,     pinned_mask_,     0,                   true);
+    upload_mask(gh.inp_mask_swa, pinned_mask_swa_, arch.sliding_window, false);
 
     // 4. Launch compute graph + queue async pinned output D2H BEFORE single synchronize!
     // On GPU greedy path (gh.gpu_argmax), transfer ONLY 8 bytes (argmax int32 + finite-guard float)

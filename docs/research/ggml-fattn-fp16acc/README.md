@@ -72,3 +72,30 @@ In multi-sequence continuous batching with contiguous KV packing (where sequence
 > - `ggml-cuda` `fattn-mma-f16.cuh` (`d2413cefa`) never checks `ggml_prec_get_acc(dst)` and hardcodes `T_C_VKQ` as `half2` (`mma.sync.aligned.m16n8k16/k8...f16`).
 > - Attach minimal standalone `repro_ggml_fattn_row_offset.cpp` (zero external deps) showing `0.000e+00` on CPU FA, `0–1.2e-7` on CUDA standard attention, and `1.04e-3..1.33e-3` on both SM75 (T4) and SM86 (RTX 3050 Ti) whenever contiguous KV rows straddle an 8-row MMA tile boundary.
 > - Proposed fix direction: either dispatch `T_C_VKQ = float` (or fall back to `tile`/`vec`/F32-accum path) when `ggml_prec_get_acc(dst) == GGML_PREC_F32`, or explicitly document / return `false` from `ggml_prec_set_acc` / `supports_op` if FP16 `VKQ_C` is the only intended MMA contract.
+
+## 7. Controlled Tile-Aligned Contiguous KV Experiment (`2026-12-20`, Benny Labs HF Topic 194039 #17)
+
+Standalone reproducer: [`repro_tile_aligned_kv.cpp`](repro_tile_aligned_kv.cpp) (zero Zwaan runtime deps; production GGML kernels unmodified).
+
+**Attribution:** Experiment proposed by Benny Labs ([HF topic 194039 post #17](https://discuss.huggingface.co/t/zwaan-inference-building-a-native-llm-inference-engine-on-a-4-gb-vram-laptop/194039/17), `2026-12-20T12:33:36Z`).
+
+Measured on **RTX 3050 Ti (`SM86`)**, `ggml` `1579b02`:
+
+- **Representative batch padding overhead** (`seq_lens = {5, 13, 37, 64, 129, 200, 311, 505}`):
+  `tile=8`: **`1.90%`**, `tile=16`: **`5.06%`**, `tile=32`: `11.39%`, `tile=64`: `21.52%`, `tile=128`: `51.90%`, `tile=256`: `102.53%`.
+
+| Mode | `hd` | `nh/nkv` | `n_q` | `n_kv` | `seq` | Exact / Total | Worst Unaligned | `align=8` | `align=16` | Mean (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `FA_contig` | 64 | 14/2 | 1 | 256 | 5 | 37/69 | `3.211e-04` (`o=14`) | `0.000e+00` | `0.000e+00` | 30.1 |
+| `STD_contig` | 64 | 14/2 | 1 | 256 | 5 | 69/69 | `0.000e+00` | `0.000e+00` | `0.000e+00` | 44.1 |
+| `FA_align16` | 64 | 14/2 | 1 | 256 | 5 | 68/68 | `0.000e+00` | `0.000e+00` | `0.000e+00` | 28.6 |
+| `FA_contig` | 64 | 14/2 | 3 | 256 | 5 | 21/69 | `3.211e-04` (`o=14`) | `0.000e+00` | `0.000e+00` | 30.4 |
+| `FA_align16` | 64 | 14/2 | 3 | 256 | 5 | 68/68 | `0.000e+00` | `0.000e+00` | `0.000e+00` | 30.1 |
+| `FA_contig` | 64 | 14/2 | 15 | 256 | 5 | 21/69 | `4.206e-04` (`o=4`) | `0.000e+00` | `0.000e+00` | 38.7 |
+| `FA_align16` | 64 | 14/2 | 15 | 256 | 5 | 68/68 | `0.000e+00` | `0.000e+00` | `0.000e+00` | 37.8 |
+| `FA_contig` | 64 | 14/2 | 3 | 512 | 6 | 22/70 | `2.210e-04` (`o=11`) | `0.000e+00` | `0.000e+00` | 32.3 |
+| `FA_align16` | 64 | 14/2 | 3 | 512 | 6 | 70/70 | `0.000e+00` | `0.000e+00` | `0.000e+00` | 31.7 |
+| `FA_contig` | 128 | 8/2 | 3 | 512 | 6 | 22/70 | `3.604e-04` (`o=3`) | `0.000e+00` | `0.000e+00` | 31.1 |
+| `FA_align16` | 128 | 8/2 | 3 | 512 | 6 | 70/70 | `0.000e+00` | `0.000e+00` | `0.000e+00` | 30.4 |
+
+**Interpretation (SM86 only; NOT generalized across all GPUs/kernels):** Aligning contiguous sequence KV row starts to multiples of the measured MMA tile boundary (`8` rows here, `1.90%` padding) eliminates row-offset divergence (`0.000e+00`) across all 5 tested shapes without sacrificing latency. Targeted FP32 `VKQ_C` accumulation (`#35`) remains a separate Z6 kernel experiment to isolate accumulation-precision effects from tile-partition effects; production GGML kernels were NOT modified. Saved-state compatibility contract (incl. effective attention semantics) is implemented in `engine/include_internal/zwaan_state_compat.h`.

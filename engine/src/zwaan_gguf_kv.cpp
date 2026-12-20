@@ -180,14 +180,41 @@ void populate_model_metadata(const gguf_context * gctx, uint32_t split_count, Mo
     }
 
     const int64_t default_hd = (m.embedding_length > 0 && m.head_count > 0) ? (m.embedding_length / m.head_count) : 0;
-    m.key_length   = safe_kv_i64(gctx, arch_key("attention.key_length").c_str()).value_or(default_hd);
-    m.value_length = safe_kv_i64(gctx, arch_key("attention.value_length").c_str()).value_or(m.key_length);
-    m.sliding_window    = safe_kv_i64(gctx, arch_key("attention.sliding_window").c_str()).value_or(0);
+    m.key_length       = safe_kv_i64(gctx, arch_key("attention.key_length").c_str()).value_or(default_hd);
+    m.value_length     = safe_kv_i64(gctx, arch_key("attention.value_length").c_str()).value_or(m.key_length);
+    m.key_length_swa   = safe_kv_i64(gctx, arch_key("attention.key_length_swa").c_str()).value_or(0);
+    m.value_length_swa = safe_kv_i64(gctx, arch_key("attention.value_length_swa").c_str()).value_or(0);
+    m.sliding_window   = safe_kv_i64(gctx, arch_key("attention.sliding_window").c_str()).value_or(0);
+    if (auto swa_pat = safe_kv_i64_array(gctx, arch_key("attention.sliding_window_pattern").c_str())) {
+        m.sliding_window_pattern = std::move(*swa_pat);
+    }
+    m.shared_kv_layers = safe_kv_i64(gctx, arch_key("attention.shared_kv_layers").c_str()).value_or(0);
     m.expert_count      = safe_kv_i64(gctx, arch_key("expert_count").c_str()).value_or(0);
     m.expert_used_count = safe_kv_i64(gctx, arch_key("expert_used_count").c_str()).value_or(0);
-    m.rms_norm_eps      = static_cast<float>(safe_kv_f64(gctx, arch_key("attention.layer_norm_rms_epsilon").c_str()).value_or(0.0));
-    m.rope_freq_base    = static_cast<float>(safe_kv_f64(gctx, arch_key("rope.freq_base").c_str()).value_or(0.0));
-    m.rope_dim_count    = safe_kv_i64(gctx, arch_key("rope.dimension_count").c_str()).value_or(m.key_length);
+    m.expert_ffn_length = safe_kv_i64(gctx, arch_key("expert_feed_forward_length").c_str()).value_or(0);
+    m.expert_shared_ffn_length = safe_kv_i64(gctx, arch_key("expert_shared_feed_forward_length").c_str()).value_or(0);
+    m.expert_group_count      = safe_kv_i64(gctx, arch_key("expert_group_count").c_str()).value_or(0);
+    m.expert_group_used_count = safe_kv_i64(gctx, arch_key("expert_group_used_count").c_str()).value_or(0);
+    m.expert_weights_scale    = static_cast<float>(safe_kv_f64(gctx, arch_key("expert_weights_scale").c_str()).value_or(0.0));
+    if (auto ew_norm = safe_kv_bool(gctx, arch_key("expert_weights_norm").c_str())) {
+        m.has_expert_weights_norm = true;
+        m.expert_weights_norm = *ew_norm;
+    }
+    m.expert_gating_func = safe_kv_i64(gctx, arch_key("expert_gating_func").c_str()).value_or(0);
+    m.leading_dense_block_count = safe_kv_i64(gctx, arch_key("leading_dense_block_count").c_str()).value_or(0);
+    m.kv_lora_rank = safe_kv_i64(gctx, arch_key("attention.kv_lora_rank").c_str()).value_or(0);
+    m.q_lora_rank  = safe_kv_i64(gctx, arch_key("attention.q_lora_rank").c_str()).value_or(0);
+
+    m.rms_norm_eps        = static_cast<float>(safe_kv_f64(gctx, arch_key("attention.layer_norm_rms_epsilon").c_str()).value_or(0.0));
+    m.layer_norm_eps      = static_cast<float>(safe_kv_f64(gctx, arch_key("attention.layer_norm_epsilon").c_str()).value_or(0.0));
+    m.rope_freq_base      = static_cast<float>(safe_kv_f64(gctx, arch_key("rope.freq_base").c_str()).value_or(0.0));
+    m.rope_freq_base_swa  = static_cast<float>(safe_kv_f64(gctx, arch_key("rope.freq_base_swa").c_str()).value_or(0.0));
+    m.rope_dim_count      = safe_kv_i64(gctx, arch_key("rope.dimension_count").c_str()).value_or(m.key_length);
+    m.rope_dim_count_swa  = safe_kv_i64(gctx, arch_key("rope.dimension_count_swa").c_str()).value_or(0);
+    m.attn_logit_softcap  = static_cast<float>(safe_kv_f64(gctx, arch_key("attn_logit_softcapping").c_str()).value_or(0.0));
+    m.final_logit_softcap = static_cast<float>(safe_kv_f64(gctx, arch_key("final_logit_softcapping").c_str()).value_or(0.0));
+    m.embd_length_per_layer = safe_kv_i64(gctx, arch_key("embedding_length_per_layer").c_str())
+                                .value_or(safe_kv_i64(gctx, arch_key("embedding_length_per_layer_input").c_str()).value_or(0));
 
     const bool has_ssm = safe_kv_i64(gctx, arch_key("ssm.state_size").c_str()).value_or(0) > 0
                       || safe_kv_i64(gctx, arch_key("ssm.inner_size").c_str()).value_or(0) > 0
@@ -197,8 +224,7 @@ void populate_model_metadata(const gguf_context * gctx, uint32_t split_count, Mo
     m.has_recurrent      = has_ssm;
     m.has_sparse_indexer = safe_kv_i64(gctx, arch_key("attention.indexer.head_count").c_str()).value_or(0) > 0
                         || safe_kv_i64(gctx, arch_key("attention.indexer.key_length").c_str()).value_or(0) > 0;
-    m.has_per_layer_embd = safe_kv_i64(gctx, arch_key("embedding_length_per_layer").c_str()).value_or(0) > 0
-                        || safe_kv_i64(gctx, arch_key("embedding_length_per_layer_input").c_str()).value_or(0) > 0;
+    m.has_per_layer_embd = m.embd_length_per_layer > 0;
 }
 
 } // namespace detail

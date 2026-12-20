@@ -319,6 +319,7 @@ private:
         ggml_tensor *  inp_pos       = nullptr;
         ggml_tensor *  inp_kv_idxs   = nullptr;
         ggml_tensor *  inp_mask      = nullptr;
+        ggml_tensor *  inp_mask_swa  = nullptr;
         ggml_tensor *  inp_out_id    = nullptr;
         ggml_tensor *  logits        = nullptr;
         ggml_tensor *  argmax        = nullptr; // GPU greedy argmax [1] I32
@@ -403,6 +404,7 @@ private:
     PinnedHostBuf             pinned_kv_idxs_;
     PinnedHostBuf             pinned_out_ids_;
     PinnedHostBuf             pinned_mask_;
+    PinnedHostBuf             pinned_mask_swa_;
     PinnedHostBuf             pinned_scalars_; // [0..3]=int32 argmax, [4..7]=float logits_sum
     int32_t                   cached_mask_pos_ = -2;
     int32_t                   cached_mask_nkv_ = 0;

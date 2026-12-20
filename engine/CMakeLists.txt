@@ -41,6 +41,7 @@ target_include_directories(zwaan_native_core_objs
 
 add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_arch_desc.cpp
+    src/zwaan_arch_ops.cpp
     src/zwaan_weight_loader.cpp
     src/zwaan_kv_cache.cpp
     src/zwaan_paged_kv_alloc.cpp

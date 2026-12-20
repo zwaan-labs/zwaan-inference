@@ -26,21 +26,41 @@
 namespace zwaan::native {
 
 struct Qwen2LayerWeights {
-    ggml_tensor * attn_norm = nullptr;
-    ggml_tensor * wq        = nullptr;
-    ggml_tensor * bq        = nullptr;
-    ggml_tensor * wk        = nullptr;
-    ggml_tensor * bk        = nullptr;
-    ggml_tensor * wv        = nullptr;
-    ggml_tensor * bv        = nullptr;
-    ggml_tensor * wo        = nullptr;
-    ggml_tensor * bo        = nullptr;
-    ggml_tensor * ffn_norm  = nullptr;
-    ggml_tensor * ffn_gate  = nullptr;
-    ggml_tensor * ffn_up    = nullptr;
-    ggml_tensor * ffn_down  = nullptr;
-    bool          on_gpu    = false;
+    ggml_tensor * attn_norm          = nullptr;
+    ggml_tensor * attn_q_norm        = nullptr;
+    ggml_tensor * attn_k_norm        = nullptr;
+    ggml_tensor * attn_post_norm     = nullptr;
+    ggml_tensor * wq                 = nullptr;
+    ggml_tensor * bq                 = nullptr;
+    ggml_tensor * wk                 = nullptr;
+    ggml_tensor * bk                 = nullptr;
+    ggml_tensor * wv                 = nullptr;
+    ggml_tensor * bv                 = nullptr;
+    ggml_tensor * wo                 = nullptr;
+    ggml_tensor * bo                 = nullptr;
+    ggml_tensor * ffn_norm           = nullptr;
+    ggml_tensor * ffn_post_norm      = nullptr;
+    ggml_tensor * ffn_gate           = nullptr;
+    ggml_tensor * ffn_gate_b         = nullptr;
+    ggml_tensor * ffn_up             = nullptr;
+    ggml_tensor * ffn_up_b           = nullptr;
+    ggml_tensor * ffn_down           = nullptr;
+    ggml_tensor * ffn_down_b         = nullptr;
+    // MoE tensors (nullptr on dense layers)
+    ggml_tensor * ffn_gate_inp       = nullptr;
+    ggml_tensor * ffn_gate_inp_b     = nullptr;
+    ggml_tensor * ffn_gate_exps      = nullptr;
+    ggml_tensor * ffn_up_exps        = nullptr;
+    ggml_tensor * ffn_down_exps      = nullptr;
+    ggml_tensor * ffn_gate_up_exps   = nullptr;
+    ggml_tensor * ffn_gate_shexp     = nullptr;
+    ggml_tensor * ffn_up_shexp       = nullptr;
+    ggml_tensor * ffn_down_shexp     = nullptr;
+    ggml_tensor * ffn_gate_inp_shexp = nullptr;
+    bool          on_gpu             = false;
 };
+
+using LayerWeights = Qwen2LayerWeights;
 
 struct WeightMaterializeOptions {
     int32_t             n_gpu_layers       = 0;       // 0 = pure CPU mmap; >= n_layers offloads layers (+ output if > n_layers)

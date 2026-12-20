@@ -1,0 +1,226 @@
+"""Tests for content-addressed CUDA substrate cache helper (#48 Layer 1)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools" / "packaging"))
+import cuda_substrate_cache as csc  # noqa: E402
+
+REV = "1579b02545274244eb159d204218d8dfab37baf0"
+CPU_SHA = hashlib.sha256(b"fake-libggml-base-so-1").hexdigest()
+ARCHS = "75-virtual;80-virtual;86-real;89-real"
+CONTAINER = "quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7"
+CMAKE_FLAGS = [
+    "-DCMAKE_BUILD_TYPE=Release",
+    "-DBUILD_SHARED_LIBS=ON",
+    "-DGGML_OPENMP=OFF",
+    "-DGGML_BACKEND_DL=ON",
+    "-DGGML_CUDA=ON",
+    "-DGGML_CUDA_COMPRESSION_MODE=size",
+]
+RPMS = [
+    "cuda-cudart-devel-12-8-12.8.90-1.x86_64",
+    "cuda-driver-devel-12-8-12.8.90-1.x86_64",
+    "cuda-nvcc-12-8-12.8.93-1.x86_64",
+    "cuda-nvml-devel-12-8-12.8.90-1.x86_64",
+    "libcublas-devel-12-8-12.8.4.1-1.x86_64",
+]
+VALID_NEEDED = ["libggml-base.so.1", "libcudart.so.12", "libcublas.so.12", "libcuda.so.1"]
+VALID_RUNPATH = ["$ORIGIN", "$ORIGIN/../../zwaan/_lib"]
+VALID_SYMS = ["ggml_backend_init", "ggml_backend_cuda_init", "ggml_backend_cuda_reg"]
+VALID_ELF = ["sm_86", "sm_89"]
+VALID_PTX = ["sm_75", "sm_80"]
+
+
+def _make_src_dir(tmp_path: Path, text: str = "cmake_minimum_required(VERSION 3.18)\n") -> Path:
+    d = tmp_path / "substrate_src"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "CMakeLists.txt").write_text(text, encoding="utf-8")
+    return d
+
+
+def _base_identity(tmp_path: Path, **overrides) -> dict:
+    src = overrides.pop("substrate_src_dir", _make_src_dir(tmp_path))
+    kwargs = {
+        "upstream_rev": REV,
+        "substrate_src_dir": src,
+        "cpu_substrate_sha256": CPU_SHA,
+        "cuda_architectures": ARCHS,
+        "cmake_flags": list(CMAKE_FLAGS),
+        "container_digest": CONTAINER,
+        "nvcc_version": "12.8.93",
+        "host_cxx_version": "g++ (GCC) 14.2.1",
+        "cuda_rpm_nevras": list(RPMS),
+    }
+    kwargs.update(overrides)
+    return csc.build_identity(**kwargs)
+
+
+def _write_artifact(tmp_path: Path, ident: dict) -> tuple[Path, Path]:
+    so = tmp_path / "libggml-cuda.so"
+    so.write_bytes(b"\x7fELFfake-cuda-substrate-payload-0123456789")
+    man = csc.create_manifest(
+        identity=ident,
+        so_path=so,
+        source_ref="refs/tags/v0.1.0-alpha.5",
+        elf_needed=VALID_NEEDED,
+        elf_runpath=VALID_RUNPATH,
+        exported_symbols=VALID_SYMS,
+        arch_elf=VALID_ELF,
+        arch_ptx=VALID_PTX,
+    )
+    man_path = tmp_path / "manifest.json"
+    man_path.write_text(json.dumps(man, indent=2), encoding="utf-8")
+    return so, man_path
+
+
+def test_cold_build_and_warm_cache_hit(tmp_path: Path):
+    ident = _base_identity(tmp_path)
+    so = tmp_path / "libggml-cuda.so"
+    man_path = tmp_path / "manifest.json"
+
+    # Cold miss before artifact exists
+    miss_errs = csc.verify_cached_artifact(identity=ident, so_path=so, manifest_path=man_path, live_inspect=False)
+    assert miss_errs and "missing cached artifact" in miss_errs[0]
+
+    # Cold build produces artifact + manifest -> warm hit passes
+    so, man_path = _write_artifact(tmp_path, ident)
+    assert csc.verify_cached_artifact(identity=ident, so_path=so, manifest_path=man_path, live_inspect=False) == []
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("upstream_rev", "a" * 40),
+        ("cpu_substrate_sha256", "b" * 64),
+        ("cuda_architectures", "75-virtual;80-virtual;86-real"),
+        ("cmake_flags", [*CMAKE_FLAGS, "-DGGML_CUDA_FA_ALL_QUANTS=ON"]),
+        ("container_digest", "quay.io/pypa/manylinux_2_28_x86_64@sha256:" + "c" * 64),
+        ("nvcc_version", "12.8.94"),
+        ("host_cxx_version", "g++ (GCC) 14.3.0"),
+        ("cuda_rpm_nevras", [*RPMS[:-1], "libcublas-devel-12-8-12.8.4.2-1.x86_64"]),
+    ],
+)
+def test_changed_key_invalidates_cache(tmp_path: Path, field: str, value):
+    ident_a = _base_identity(tmp_path)
+    so, man_path = _write_artifact(tmp_path, ident_a)
+    ident_b = _base_identity(tmp_path, **{field: value})
+
+    assert csc.compute_cache_key(ident_a) != csc.compute_cache_key(ident_b)
+    errs = csc.verify_cached_artifact(identity=ident_b, so_path=so, manifest_path=man_path, live_inspect=False)
+    assert any("cache_key mismatch" in e for e in errs)
+
+
+def test_substrate_source_hash_change_invalidates_cache(tmp_path: Path):
+    src_a = _make_src_dir(tmp_path / "a", "project(a)\n")
+    src_b = _make_src_dir(tmp_path / "b", "project(b)\n")
+    ident_a = _base_identity(tmp_path, substrate_src_dir=src_a)
+    ident_b = _base_identity(tmp_path, substrate_src_dir=src_b)
+    assert csc.compute_cache_key(ident_a) != csc.compute_cache_key(ident_b)
+
+
+def test_corrupted_artifact_and_manifest_rejected(tmp_path: Path):
+    ident = _base_identity(tmp_path)
+    so, man_path = _write_artifact(tmp_path, ident)
+
+    # Flip 1 byte in artifact
+    raw = bytearray(so.read_bytes())
+    raw[-1] ^= 0x01
+    so.write_bytes(bytes(raw))
+    errs = csc.verify_cached_artifact(identity=ident, so_path=so, manifest_path=man_path, live_inspect=False)
+    assert any("sha256 mismatch" in e for e in errs)
+
+    # Corrupt manifest JSON
+    man_path.write_text("{not-json", encoding="utf-8")
+    errs = csc.verify_cached_artifact(identity=ident, so_path=so, manifest_path=man_path, live_inspect=False)
+    assert any("corrupt manifest JSON" in e for e in errs)
+
+
+def test_incompatible_cpu_substrate_elf_symbols_and_archs_rejected(tmp_path: Path):
+    ident = _base_identity(tmp_path)
+    so = tmp_path / "libggml-cuda.so"
+    so.write_bytes(b"\x7fELFfake")
+
+    with pytest.raises(ValueError, match="forbidden NEEDED dependency"):
+        csc.create_manifest(
+            identity=ident,
+            so_path=so,
+            source_ref="main",
+            elf_needed=[*VALID_NEEDED, "libllama.so.0"],
+            elf_runpath=VALID_RUNPATH,
+            exported_symbols=VALID_SYMS,
+            arch_elf=VALID_ELF,
+            arch_ptx=VALID_PTX,
+        )
+    with pytest.raises(ValueError, match="missing NEEDED libggml-base.so.1"):
+        csc.create_manifest(
+            identity=ident,
+            so_path=so,
+            source_ref="main",
+            elf_needed=["libcudart.so.12"],
+            elf_runpath=VALID_RUNPATH,
+            exported_symbols=VALID_SYMS,
+            arch_elf=VALID_ELF,
+            arch_ptx=VALID_PTX,
+        )
+    with pytest.raises(ValueError, match="missing required exported symbol"):
+        csc.create_manifest(
+            identity=ident,
+            so_path=so,
+            source_ref="main",
+            elf_needed=VALID_NEEDED,
+            elf_runpath=VALID_RUNPATH,
+            exported_symbols=["ggml_backend_cuda_init"],
+            arch_elf=VALID_ELF,
+            arch_ptx=VALID_PTX,
+        )
+    with pytest.raises(ValueError, match="missing embedded SASS/ELF architectures"):
+        csc.create_manifest(
+            identity=ident,
+            so_path=so,
+            source_ref="main",
+            elf_needed=VALID_NEEDED,
+            elf_runpath=VALID_RUNPATH,
+            exported_symbols=VALID_SYMS,
+            arch_elf=["sm_86"],
+            arch_ptx=VALID_PTX,
+        )
+    with pytest.raises(ValueError, match="missing embedded PTX architectures"):
+        csc.create_manifest(
+            identity=ident,
+            so_path=so,
+            source_ref="main",
+            elf_needed=VALID_NEEDED,
+            elf_runpath=VALID_RUNPATH,
+            exported_symbols=VALID_SYMS,
+            arch_elf=VALID_ELF,
+            arch_ptx=["sm_80"],
+        )
+
+    # Manifest forged with wrong cpu_substrate_sha256 is rejected
+    so, man_path = _write_artifact(tmp_path, ident)
+    man = json.loads(man_path.read_text(encoding="utf-8"))
+    man["cpu_substrate_sha256"] = "d" * 64
+    man_path.write_text(json.dumps(man), encoding="utf-8")
+    errs = csc.verify_cached_artifact(identity=ident, so_path=so, manifest_path=man_path, live_inspect=False)
+    assert any("cpu_substrate_sha256 mismatch" in e for e in errs)
+
+
+def test_extract_cpu_base_sha256_from_wheel(tmp_path: Path):
+    whl = tmp_path / "zwaan_inference-0.1.0a5-py3-none-manylinux_2_28_x86_64.whl"
+    payload = b"real-base-bytes"
+    with zipfile.ZipFile(whl, "w") as zf:
+        zf.writestr("zwaan/_lib/libggml-base.so.1", payload)
+    assert csc.extract_cpu_base_sha256(whl) == hashlib.sha256(payload).hexdigest()
+
+
+def test_container_digest_must_be_pinned(tmp_path: Path):
+    with pytest.raises(ValueError, match="pinned with @sha256"):
+        _base_identity(tmp_path, container_digest="quay.io/pypa/manylinux_2_28_x86_64:latest")

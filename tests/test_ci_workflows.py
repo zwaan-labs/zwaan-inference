@@ -159,6 +159,31 @@ def test_publish_pypi_trusted_publishing_invariants():
         assert forbidden not in text, f"Forbidden secret/token pattern {forbidden!r} in publish-pypi.yml"
 
 
+def test_publish_pypi_cuda_substrate_cache_invariants():
+    wf = WORKFLOWS_DIR / "publish-pypi.yml"
+    text = wf.read_text(encoding="utf-8")
+    data = yaml.safe_load(text)
+
+    # Container image must be pinned by immutable sha256 digest.
+    ml_img = data["env"]["MANYLINUX_IMAGE"]
+    assert re.search(r"@sha256:[0-9a-f]{64}$", ml_img), f"Unpinned MANYLINUX_IMAGE: {ml_img!r}"
+
+    steps = {s["name"]: s for s in data["jobs"]["build-cuda"]["steps"] if "name" in s}
+    restore = steps["Restore content-addressed CUDA substrate cache (exact key only)"]
+    assert "restore-keys" not in restore["with"], "Loose restore-keys must not be used for release CUDA substrate cache"
+    assert restore["uses"].startswith("actions/cache/restore@")
+
+    verify = steps["Verify restored CUDA substrate cache (fail-closed)"]
+    assert "cuda_substrate_cache.py verify" in verify["run"]
+    assert "rm -rf .cuda-substrate-cache" in verify["run"]
+
+    save = steps["Save verified CUDA substrate cache (trusted release workflows only)"]
+    assert save["uses"].startswith("actions/cache/save@")
+    cond = str(save.get("if", ""))
+    assert "github.event_name == 'release'" in cond
+    assert "cache_valid != 'true'" in cond
+
+
 def test_pr_template_contains_ai_disclosure_and_responsibility_checklist():
     tpl = (REPO / ".github" / "PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
     for opt in (

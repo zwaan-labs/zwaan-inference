@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from uuid import uuid4
 
+from colab_substrate import parse_compute_units, stop_and_verify_session
 from run import EXIT_CODES, write_report
 
 
@@ -171,6 +172,14 @@ def main():
     parser.add_argument("--detached", action="store_true", help="Kept for compatibility; detached mode is always enabled")
     parser.add_argument("--state-file", type=Path, help="Path for resumable remote state metadata")
     parser.add_argument("--resume", type=Path, help="Resume polling/downloading from an existing state JSON")
+    parser.add_argument("--auto-stop", action=argparse.BooleanOptionalAction, default=True,
+                        help="Terminate the Colab session after validation and evidence collection (default: enabled)")
+    parser.add_argument("--substrate-cache-dir", default=None,
+                        help="Optional persistent remote cache dir for #48 content-addressed GGML/CUDA substrate")
+    parser.add_argument("--release-cuda-wheel", default=None,
+                        help="Optional compatible official release CUDA wheel (substrate-only reuse)")
+    parser.add_argument("--release-cpu-wheel", default=None,
+                        help="Optional compatible official release CPU wheel (for cpu_substrate_sha256 check)")
     parser.add_argument("runner_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
 
@@ -209,6 +218,15 @@ def main():
         remote_worker = f"{remote_stem}.py"
         worker_sha = None
         state = None
+
+    compute_units_before = None
+    compute_units_after = None
+    session_terminated = None
+    if not args.resume:
+        try:
+            compute_units_before = parse_compute_units(invoke(min(20, args.io_timeout), "usage"))
+        except Exception:
+            compute_units_before = None
 
     with tempfile.TemporaryDirectory(prefix="zwaan-colab-") as temp:
         tdir = Path(temp)
@@ -306,7 +324,31 @@ def main():
                 "tests": {"colab_transport": detail},
             }
 
+    if args.auto_stop and session:
+        session_terminated = stop_and_verify_session(session, invoke, timeout=min(30, args.io_timeout))
+    try:
+        compute_units_after = parse_compute_units(invoke(min(20, args.io_timeout), "usage"))
+    except Exception:
+        compute_units_after = None
+
     report["transport"] = "colab_cli_detached"
+    report["session_terminated"] = session_terminated
+    report["substrate_policy"] = {
+        "cache_module": "tools/packaging/cuda_substrate_cache.py",
+        "substrate_cache_dir": args.substrate_cache_dir,
+        "release_cuda_wheel": args.release_cuda_wheel,
+        "release_cpu_wheel": args.release_cpu_wheel,
+        "engine_rebuild_required": True,
+    }
+    report["compute_units"] = {
+        "before": compute_units_before,
+        "after": compute_units_after,
+        "delta": (
+            round(compute_units_before - compute_units_after, 4)
+            if compute_units_before is not None and compute_units_after is not None
+            else None
+        ),
+    }
     write_report(args.out, report)
     print(f"{outcome}: {args.out}")
     return EXIT_CODES[outcome]

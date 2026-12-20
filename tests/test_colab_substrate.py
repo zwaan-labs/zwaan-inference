@@ -182,3 +182,46 @@ def test_parse_compute_units_and_auto_stop_helper():
         return "stopped"
 
     assert cs.stop_and_verify_session("z41b-t4", failing_sessions_invoke) is False
+
+
+def test_build_worker_source_executes_release_wheel_substrate_reuse(tmp_path: Path):
+    import colab  # noqa: E402
+
+    whl = _make_cuda_wheel(tmp_path / "zwaan_inference_cuda-0.1.0a5.whl")
+    remote_report = tmp_path / "report.json"
+    remote_log = tmp_path / "remote.log"
+    remote_done = tmp_path / "done.json"
+    remote_hb = tmp_path / "hb.json"
+    runner_src = (
+        "import json, os, pathlib, sys\n"
+        "out = pathlib.Path(sys.argv[sys.argv.index('--out') + 1])\n"
+        "sub_dir = pathlib.Path(os.environ['ZWAAN_SUBSTRATE_DIR'])\n"
+        "assert (sub_dir / 'libggml-cuda.so').is_file()\n"
+        "assert not list(sub_dir.rglob('libzwaan_*'))\n"
+        "out.write_text(json.dumps({'schema_version': 1, 'outcome': 'PASS', 'exit_code': 0, "
+        "'backend_dir': os.environ['ZWAAN_BACKEND_DIR']}), encoding='utf-8')\n"
+    )
+    sub_src = (TOOLS / "validation" / "colab_substrate.py").read_text(encoding="utf-8")
+    cache_src = (TOOLS / "packaging" / "cuda_substrate_cache.py").read_text(encoding="utf-8")
+    worker = colab.build_worker_source(
+        runner_src,
+        "",
+        [],
+        str(remote_report),
+        str(remote_log),
+        str(remote_done),
+        str(remote_hb),
+        0.5,
+        substrate_src=sub_src,
+        cache_src=cache_src,
+        release_cuda_wheel=str(whl),
+    )
+    ns: dict = {}
+    exec(compile(worker, "<worker>", "exec"), ns)
+    done = json.loads(remote_done.read_text(encoding="utf-8"))
+    assert done["rc"] == 0
+    rep = json.loads(remote_report.read_text(encoding="utf-8"))
+    assert rep["substrate_telemetry"]["source"] == "release_wheel"
+    assert rep["substrate_telemetry"]["cache_hit"] is True
+    assert len(rep["substrate_telemetry"]["so_sha256"]) == 64
+    assert hashlib.sha256(remote_report.read_bytes()).hexdigest() == done["report_sha256"]

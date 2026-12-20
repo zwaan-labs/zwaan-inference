@@ -85,7 +85,11 @@ def invoke_retry(timeout, retries, backoff_s, *args):
 
 def build_worker_source(runner_src: str, matrix_src: str, runner_args, remote_report: str,
                         remote_log: str, remote_done: str, remote_heartbeat: str,
-                        heartbeat_interval: float) -> str:
+                        heartbeat_interval: float,
+                        substrate_src: str = "", cache_src: str = "",
+                        substrate_cache_dir: str | None = None,
+                        release_cuda_wheel: str | None = None,
+                        release_cpu_wheel: str | None = None) -> str:
     return (
         "import hashlib, json, os, pathlib, subprocess, sys, tempfile, threading, time\n"
         f"args = {list(runner_args)!r}\n"
@@ -94,6 +98,9 @@ def build_worker_source(runner_src: str, matrix_src: str, runner_args, remote_re
         f"remote_done = {remote_done!r}\n"
         f"remote_hb = {remote_heartbeat!r}\n"
         f"hb_interval = {float(heartbeat_interval)!r}\n"
+        f"sub_cache_dir = {substrate_cache_dir!r}\n"
+        f"rel_cuda_wheel = {release_cuda_wheel!r}\n"
+        f"rel_cpu_wheel = {release_cpu_wheel!r}\n"
         "def write_atomic(path, payload):\n"
         "    tmp = path + '.tmp'\n"
         "    pathlib.Path(tmp).write_text(json.dumps(payload), encoding='utf-8')\n"
@@ -116,21 +123,49 @@ def build_worker_source(runner_src: str, matrix_src: str, runner_args, remote_re
         "hb_thread = threading.Thread(target=hb_loop, daemon=True)\n"
         "hb_thread.start()\n"
         "rc = 2\n"
+        "sub_tel = {'source': 'none', 'cache_hit': False, 'substrate_resolve_s': 0.0}\n"
         "try:\n"
         "    with tempfile.TemporaryDirectory(prefix='zwaan-validation-') as directory:\n"
-        "        runner = pathlib.Path(directory) / 'run.py'\n"
+        "        dpath = pathlib.Path(directory)\n"
+        "        runner = dpath / 'run.py'\n"
         f"        runner.write_text({runner_src!r}, encoding='utf-8')\n"
-        "        matrix = pathlib.Path(directory) / 'z02_matrix.py'\n"
+        "        matrix = dpath / 'z02_matrix.py'\n"
         f"        matrix.write_text({matrix_src!r}, encoding='utf-8')\n"
+        f"        if {bool(substrate_src)!r}:\n"
+        f"            (dpath / 'colab_substrate.py').write_text({substrate_src!r}, encoding='utf-8')\n"
+        f"        if {bool(cache_src)!r}:\n"
+        f"            (dpath / 'cuda_substrate_cache.py').write_text({cache_src!r}, encoding='utf-8')\n"
+        "        run_env = dict(os.environ, COLAB_RELEASE_TAG='cli', PYTHONUNBUFFERED='1')\n"
+        "        if rel_cuda_wheel or sub_cache_dir:\n"
+        "            ts0 = time.monotonic()\n"
+        "            sys.path.insert(0, str(dpath))\n"
+        "            import colab_substrate as cs\n"
+        "            sub_stage = dpath / 'substrate'\n"
+        "            if rel_cuda_wheel:\n"
+        "                whl_p = pathlib.Path(rel_cuda_wheel)\n"
+        "                so_p = cs.extract_substrate_only_from_wheel(whl_p, sub_stage)\n"
+        "                run_env['ZWAAN_SUBSTRATE_DIR'] = str(sub_stage)\n"
+        "                run_env['ZWAAN_BACKEND_DIR'] = str(sub_stage) + (':' + run_env['ZWAAN_BACKEND_DIR'] if run_env.get('ZWAAN_BACKEND_DIR') else '')\n"
+        "                sub_tel = {'source': 'release_wheel', 'cache_hit': True, 'so_path': str(so_p), 'so_sha256': hashlib.sha256(so_p.read_bytes()).hexdigest(), 'substrate_resolve_s': round(time.monotonic() - ts0, 3)}\n"
+        "            elif sub_cache_dir:\n"
+        "                run_env['ZWAAN_SUBSTRATE_CACHE_DIR'] = str(sub_cache_dir)\n"
+        "                sub_tel = {'source': 'persistent_cache_dir', 'cache_hit': False, 'cache_dir': str(sub_cache_dir), 'substrate_resolve_s': round(time.monotonic() - ts0, 3)}\n"
+        "        if rel_cpu_wheel:\n"
+        "            run_env['ZWAAN_RELEASE_CPU_WHEEL'] = str(rel_cpu_wheel)\n"
         "        full_args = [*args, '--out', remote_report]\n"
         "        with open(remote_log, 'w', encoding='utf-8', buffering=1) as lf:\n"
-        "            lf.write(f'[start] args={full_args!r}\\n')\n"
+        "            lf.write(f'[start] args={full_args!r} substrate={sub_tel!r}\\n')\n"
         "            lf.flush()\n"
         "            proc = subprocess.run([sys.executable, '-u', str(runner), *full_args], stdout=lf, stderr=subprocess.STDOUT,\n"
-        "                                  check=False, env=dict(os.environ, COLAB_RELEASE_TAG='cli', PYTHONUNBUFFERED='1'))\n"
+        "                                  check=False, env=run_env)\n"
         "            rc = proc.returncode\n"
         "            elapsed = round(time.monotonic() - t0, 2)\n"
         "            lf.write(f'[end] rc={rc} elapsed_s={elapsed}\\n')\n"
+        "        rp = pathlib.Path(remote_report)\n"
+        "        if rp.exists():\n"
+        "            rdata = json.loads(rp.read_text(encoding='utf-8'))\n"
+        "            rdata['substrate_telemetry'] = sub_tel\n"
+        "            write_atomic(remote_report, rdata)\n"
         "finally:\n"
         "    stop_evt.set()\n"
         "    hb_thread.join(timeout=2.0)\n"
@@ -240,9 +275,16 @@ def main():
                 if not args.resume:
                     runner = Path(__file__).with_name("run.py").read_text(encoding="utf-8")
                     matrix_mod = Path(__file__).with_name("z02_matrix.py").read_text(encoding="utf-8")
+                    substrate_mod = Path(__file__).with_name("colab_substrate.py").read_text(encoding="utf-8")
+                    cache_mod = (Path(__file__).resolve().parents[1] / "packaging" / "cuda_substrate_cache.py").read_text(encoding="utf-8")
                     worker_src = build_worker_source(
                         runner, matrix_mod, runner_args, remote_report, remote_log,
                         remote_done, remote_hb, args.heartbeat_interval,
+                        substrate_src=substrate_mod,
+                        cache_src=cache_mod,
+                        substrate_cache_dir=args.substrate_cache_dir,
+                        release_cuda_wheel=args.release_cuda_wheel,
+                        release_cpu_wheel=args.release_cpu_wheel,
                     )
                     worker = tdir / "worker.py"
                     worker.write_text(worker_src, encoding="utf-8")

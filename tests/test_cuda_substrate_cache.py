@@ -272,3 +272,12 @@ def test_extract_cpu_base_sha256_from_wheel(tmp_path: Path):
 def test_container_digest_must_be_pinned(tmp_path: Path):
     with pytest.raises(ValueError, match="pinned with @sha256"):
         _base_identity(tmp_path, container_digest="quay.io/pypa/manylinux_2_28_x86_64:latest")
+
+
+def test_preflight_passes_and_catches_missing_executable():
+    # Minimal stdlib/host tools that exist in every test environment.
+    errs = csc.run_preflight(required_bins=("python3", "diff"), require_packaging=False)
+    assert errs == []
+
+    missing_errs = csc.run_preflight(required_bins=("definitely-nonexistent-zwaan-bin",), require_packaging=False)
+    assert any("missing required executable" in e for e in missing_errs)

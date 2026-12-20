@@ -14,13 +14,6 @@ on:
         description: Optional isolated cache namespace prefix (must not equal ggml-cuda-v1)
         required: false
         default: ""
-  push:
-    branches:
-      - perf/cuda-substrate-cache
-    paths:
-      - .github/workflows/validate-cuda-substrate-cache.yml
-      - tools/packaging/cuda_substrate_cache.py
-      - .github/workflows/publish-pypi.yml
 
 permissions:
   contents: read
@@ -256,6 +249,7 @@ jobs:
             T_INSTALL1="$(date +%s)"
             export PATH="/usr/local/cuda-12.8/bin:/opt/python/cp312-cp312/bin:$PATH"
             export CUDAToolkit_ROOT="/usr/local/cuda-12.8"
+            python3 /work/tools/packaging/cuda_substrate_cache.py preflight --require-packaging
             T_CFG0="$(date +%s)"
             cmake -S engine/cmake/ggml_substrate -B /tmp/ggml-cuda-build \
               -DZWAAN_GGML_SRC_DIR=/work/ggml-substrate/ggml \

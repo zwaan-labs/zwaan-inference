@@ -185,6 +185,8 @@ def test_publish_pypi_cuda_substrate_cache_invariants():
     assert "diff -u /work/.cuda-cache-meta/cuda_rpms.txt" in cuda_build["run"]
     assert "cuda-cuobjdump-12-8" in cuda_build["run"], "build-cuda must include cuda-cuobjdump-12-8 for manifest"
     assert "cuda-cuobjdump-12-8" in steps["Compute content-addressed CUDA substrate cache identity"]["run"]
+    assert "cuda_substrate_cache.py preflight --require-packaging" in cuda_build["run"]
+    assert cuda_build["run"].index("preflight") < cuda_build["run"].index("cmake --build")
     assert "--source-sha" in cuda_build["run"]
     assert "--run-id" in cuda_build["run"]
 
@@ -210,6 +212,10 @@ def test_validate_cuda_substrate_cache_workflow_isolation():
         perms = job.get("permissions", {})
         assert perms.get("id-token") is None, f"{job_name} must not request id-token"
     assert "restore-keys" not in code_lines, "Validation workflow must use exact-key restore only"
+    cold_steps = {s["name"]: s for s in data["jobs"]["cold-run"]["steps"] if "name" in s}
+    cold_build = cold_steps["Clean CUDA substrate build, manifest, verify & wheel packaging (with timing)"]["run"]
+    assert "cuda_substrate_cache.py preflight --require-packaging" in cold_build
+    assert cold_build.index("preflight") < cold_build.index("cmake --build")
 
 
 def test_cuda_substrate_cache_main_workflow_invariants():
@@ -241,6 +247,9 @@ def test_cuda_substrate_cache_main_workflow_invariants():
     assert "cache_valid != 'true'" in cond
     assert "cuda-cuobjdump-12-8" in steps["Compute content-addressed CUDA substrate cache identity"]["run"]
     assert "cuda-cuobjdump-12-8" in steps["Build and verify libggml-cuda.so (when cache miss/rejected)"]["run"]
+    main_build = steps["Build and verify libggml-cuda.so (when cache miss/rejected)"]["run"]
+    assert "cuda_substrate_cache.py preflight" in main_build
+    assert main_build.index("preflight") < main_build.index("cmake --build")
 
 
 def test_pr_template_contains_ai_disclosure_and_responsibility_checklist():

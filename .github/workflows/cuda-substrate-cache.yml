@@ -191,6 +191,7 @@ jobs:
             diff -u /work/.cuda-cache-meta/cuda_rpms.txt /tmp/installed_cuda_rpms.txt
             export PATH="/usr/local/cuda-12.8/bin:/opt/python/cp312-cp312/bin:$PATH"
             export CUDAToolkit_ROOT="/usr/local/cuda-12.8"
+            python3 /work/tools/packaging/cuda_substrate_cache.py preflight
             cmake -S engine/cmake/ggml_substrate -B /tmp/ggml-cuda-build \
               -DZWAAN_GGML_SRC_DIR=/work/ggml-substrate/ggml \
               -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \

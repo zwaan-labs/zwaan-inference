@@ -13,8 +13,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -323,6 +325,120 @@ def verify_cached_artifact(
     return errs
 
 
+def run_preflight(
+    *,
+    required_bins: tuple[str, ...] = (
+        "nvcc",
+        "g++",
+        "cmake",
+        "make",
+        "readelf",
+        "nm",
+        "cuobjdump",
+        "python3",
+        "rpm",
+        "diff",
+    ),
+    require_packaging: bool = False,
+    packaging_script: Path | None = None,
+    smoke_so: Path | None = None,
+) -> list[str]:
+    """Fail-fast toolchain and manifest/verify smoke check before expensive CUDA compilation."""
+    errs: list[str] = []
+    versions: dict[str, str] = {}
+    for tool in required_bins:
+        resolved = shutil.which(tool)
+        if not resolved:
+            errs.append(f"missing required executable: {tool}")
+            continue
+        try:
+            out = subprocess.check_output(
+                [resolved, "--version"],
+                text=True,
+                stderr=subprocess.STDOUT,
+                env=_c_env(),
+            )
+            first = next((ln.strip() for ln in out.splitlines() if ln.strip()), "")
+            versions[tool] = first
+        except Exception as exc:
+            errs.append(f"failed to run '{tool} --version': {exc}")
+
+    if require_packaging:
+        script = packaging_script or (Path(__file__).resolve().parent / "build_native_wheel.py")
+        if not script.is_file():
+            errs.append(f"missing packaging script: {script}")
+        else:
+            try:
+                subprocess.check_output(
+                    [sys.executable, str(script), "--help"],
+                    text=True,
+                    stderr=subprocess.STDOUT,
+                    env=_c_env(),
+                )
+            except Exception as exc:
+                errs.append(f"packaging script preflight failed ({script}): {exc}")
+
+    if smoke_so is not None:
+        if not smoke_so.is_file():
+            errs.append(f"smoke artifact not found: {smoke_so}")
+        else:
+            try:
+                inspect_elf(smoke_so)
+                inspect_cuda_archs(smoke_so)
+            except Exception as exc:
+                errs.append(f"live ELF/CUDA smoke inspection failed on {smoke_so}: {exc}")
+
+    # Lightweight manifest/verify roundtrip smoke check (catches serialization/schema regressions pre-build).
+    if not errs:
+        with tempfile.TemporaryDirectory(prefix="zwaan-cuda-preflight-") as td:
+            tmp = Path(td)
+            src = tmp / "src"
+            src.mkdir()
+            (src / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.18)\n", encoding="utf-8")
+            dummy_so = tmp / ARTIFACT_NAME
+            dummy_so.write_bytes(b"\x7fELFpreflight")
+            dummy_man = tmp / "manifest.json"
+            ident = build_identity(
+                upstream_rev="0" * 40,
+                substrate_src_dir=src,
+                cpu_substrate_sha256="0" * 64,
+                cuda_architectures="75-virtual;80-virtual;86-real;89-real",
+                cmake_flags=["-DGGML_CUDA=ON"],
+                container_digest="preflight@sha256:" + "0" * 64,
+                nvcc_version=versions.get("nvcc", "preflight"),
+                host_cxx_version=versions.get("g++", "preflight"),
+                cuda_rpm_nevras=["preflight-0-1.x86_64"],
+            )
+            man = create_manifest(
+                identity=ident,
+                so_path=dummy_so,
+                source_ref="preflight",
+                elf_needed=[REQUIRED_NEEDED_SONAME],
+                elf_runpath=list(REQUIRED_RUNPATH_TOKENS),
+                exported_symbols=list(REQUIRED_EXPORTED_SYMBOLS),
+                arch_elf=["sm_86", "sm_89"],
+                arch_ptx=["sm_75", "sm_80"],
+                source_sha="0" * 40,
+                run_id="0",
+                workflow="preflight",
+                event_name="preflight",
+            )
+            dummy_man.write_text(json.dumps(man), encoding="utf-8")
+            rt_errs = verify_cached_artifact(
+                identity=ident,
+                so_path=dummy_so,
+                manifest_path=dummy_man,
+                live_inspect=False,
+            )
+            if rt_errs:
+                errs.extend(f"preflight manifest/verify roundtrip failed: {e}" for e in rt_errs)
+
+    if not errs:
+        for tool in required_bins:
+            print(f"PREFLIGHT_OK {tool}: {versions.get(tool, '')}")
+    return errs
+
+
 def _load_lines(path: Path) -> list[str]:
     return [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
 
@@ -360,6 +476,12 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--identity", type=Path, required=True)
     p_ver.add_argument("--so-path", type=Path, required=True)
     p_ver.add_argument("--manifest", type=Path, required=True)
+
+    p_pre = sub.add_parser("preflight")
+    p_pre.add_argument("--require-packaging", action="store_true")
+    p_pre.add_argument("--packaging-script", type=Path, default=None)
+    p_pre.add_argument("--smoke-so", type=Path, default=None)
+    p_pre.add_argument("--bin", action="append", default=None)
 
     args = ap.parse_args(argv)
 
@@ -420,6 +542,22 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"CACHE_REJECT: {e}", file=sys.stderr)
             return 1
         print(f"CACHE_OK: {compute_cache_key(ident)} ({args.so_path})")
+        return 0
+
+    if args.cmd == "preflight":
+        kwargs: dict[str, Any] = {
+            "require_packaging": args.require_packaging,
+            "packaging_script": args.packaging_script,
+            "smoke_so": args.smoke_so,
+        }
+        if args.bin:
+            kwargs["required_bins"] = tuple(args.bin)
+        errs = run_preflight(**kwargs)
+        if errs:
+            for e in errs:
+                print(f"PREFLIGHT_FAIL: {e}", file=sys.stderr)
+            return 1
+        print("PREFLIGHT_PASS: toolchain and manifest/verify smoke checks OK")
         return 0
 
     return 2

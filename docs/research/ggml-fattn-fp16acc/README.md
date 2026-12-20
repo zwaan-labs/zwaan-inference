@@ -119,3 +119,15 @@ Added 4 realistic 64-sequence distributions, 2 extra shapes (`hd=128` `16/8`, `h
   - `perm_tile=16`: `worst_max_abs = 1.490e-08` (4,200× reduction, single F32 ULP)
   - `perm_tile=32`: `worst_max_abs = 1.490e-08`
 - This proves **`tile=8` cannot be hardcoded globally**: longer sequences hit an additional partition boundary between 8 and 16 rows. Remains research-only until cross-architecture validation completes.
+
+### 7.2 Cross-Architecture Confirmation on Tesla T4 (`SM75`, `2026-12-20`)
+
+Exact same standalone reproducer (`repro_tile_aligned_kv.cpp`, production GGML unmodified) executed on Colab **Tesla T4 (`SM75`, `15360 MiB`, CUDA `13.0`)**:
+
+- All 7 single-sequence shapes (`hd=64,128,256`) matched SM86 identically (`0.000e+00` at `a=8/16/32/64/256`; unaligned `FA_contig` worst `2.210e-04 .. 4.206e-04`), with `FA_align16` faster than unaligned `FA_contig` on 6/7 shapes (`33.9 vs 47.9`, `38.6 vs 45.5`, `46.0 vs 46.8`, `38.5 vs 39.4`, `44.7 vs 44.9 µs`).
+- **Batch permutation (`{13,37,7,25}` vs reversed, `hd=64`, `14/2`, `n_q=1`, `n_kv=256`):**
+  - `perm_tile=1`: `1.785e-04`
+  - `perm_tile=8`: `6.299e-05`
+  - `perm_tile=16`: `1.490e-08`
+  - `perm_tile=32`: `1.490e-08`
+- Identical bit-for-bit drift magnitudes across **both Turing (`SM75`) and Ampere (`SM86`)** confirm the effect is deterministic MMA tile partitioning inside `ggml-cuda` `fattn-mma-f16`, not architecture-specific noise. Remains research-only pending isolated Z6 FP32 `VKQ_C` accumulation evaluation (`#35`).

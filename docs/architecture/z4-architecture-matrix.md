@@ -20,12 +20,12 @@
 
 | Model Variant (Real GGUF) | `general.architecture` | CPU (`i5-11300H`) | CUDA `SM86` (RTX 3050 Ti) | CUDA `SM75` (Tesla T4) | Quant Verified | Native Tokenizer | Contig KV | Paged KV | Execution Features |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `qwen2.5-0.5b-instruct` | `qwen2` | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` | _pending T4 run_ | `Q4_0` | `VERIFIED_REAL_MODEL` (`gpt2`/`qwen2`) | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (`F16`/`Q8_0`; `Q4_0` `EXPERIMENTAL`) | Dense, QKV bias, Z1 batching, Z3 scheduler |
-| `Qwen3-0.6B` | `qwen3` | `VERIFIED_REAL_MODEL` (`0.000e+00`*) | `VERIFIED_REAL_MODEL` | _pending T4 run_ | `Q4_0` | `PARTIAL` (`qwen2` BPE, no `qwen3`-specific audit) | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (FA `0.000e+00`; STD matched-bs256 `0.000e+00`†) | Dense, per-head Q/K RMSNorm |
-| `SmolLM2-135M-Instruct` | `llama` | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` | _pending T4 run_ | `Q4_0` | `UNSUPPORTED` (`llama-bpe` pre-tok pending `#54`) | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` | Dense, Normal RoPE, GQA |
-| `gemma-3-270m-it` | `gemma3` | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` | _pending T4 run_ | `Q4_0` | `UNSUPPORTED` (SPM pending `#54`) | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (FA `0.000e+00`; STD matched-bs256 `0.000e+00`†) | Dense, 5:1 SWA, Q/K norm, sandwich norm, `sqrt(d)` embd scale |
-| `olmoe-1b-7b-0924-instruct` | `olmoe` | `VERIFIED_REAL_MODEL` (`0.000e+00`) | `VERIFIED_REAL_MODEL` (`0.000e+00` FA+STD) | _pending T4 run_ | `Q2_K` (mixed `Q2_K`/`Q3_K`/`Q6_K`/`F32`) | `UNSUPPORTED` (`olmo` pre-tok pending `#54`) | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (FA `0.000e+00`; STD matched-bs256 `0.000e+00`†) | 64-exp / top-8 MoE, full-width Q/K norm, NeoX RoPE |
-| `gemma-4-E4B-it` (4.7 GB) | `gemma4` (dense) | `VERIFIED_REAL_MODEL` (`0.000e+00` unpruned‡) | `PARTIAL` (partial offload `ngl=24` FA `15.06 tok/s`, `ngl=18` STD `12.49 tok/s`, `first_div=-1`) | `UNSUPPORTED` / untested (> VRAM? fits T4 16 GB; not yet tested) | `Q4_K_M` (mixed `Q4_K`/`Q5_K`/`Q6_K`/`BF16`/`F32`) | `VERIFIED_REAL_MODEL` (`gemma4` raw UTF-8 SPM-style BPE, `9/9`) | `VERIFIED_REAL_MODEL` (hetero 256/512 + 18 shared KV layers) | `UNSUPPORTED` (fail-closed; tracked `#52`) | PLE, hetero SWA/full KV, `shared_kv_layers`, proportional `rope_freqs`, unscaled V RMSNorm, `layer_output_scale`, final softcap `30.0` |
+| `qwen2.5-0.5b-instruct` | `qwen2` | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (`0.000e+00` FA+STD) | `Q4_0` | `VERIFIED_REAL_MODEL` (`gpt2`/`qwen2`) | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (`F16`/`Q8_0`; `Q4_0` `EXPERIMENTAL`) | Dense, QKV bias, Z1 batching, Z3 scheduler |
+| `Qwen3-0.6B` | `qwen3` | `VERIFIED_REAL_MODEL` (`0.000e+00`*) | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (`0.000e+00` FA+STD) | `Q4_0` | `PARTIAL` (`qwen2` BPE, no `qwen3`-specific audit) | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (FA `0.000e+00`; STD matched-bs256 `0.000e+00`†) | Dense, per-head Q/K RMSNorm |
+| `SmolLM2-135M-Instruct` | `llama` | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (`0.000e+00` FA+STD) | `Q4_0` | `UNSUPPORTED` (`llama-bpe` pre-tok pending `#54`) | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` | Dense, Normal RoPE, GQA |
+| `gemma-3-270m-it` | `gemma3` | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (`0.000e+00` FA+STD) | `Q4_0` | `UNSUPPORTED` (SPM pending `#54`) | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (FA `0.000e+00`; STD matched-bs256 `0.000e+00`†) | Dense, 5:1 SWA, Q/K norm, sandwich norm, `sqrt(d)` embd scale |
+| `olmoe-1b-7b-0924-instruct` | `olmoe` | `VERIFIED_REAL_MODEL` (`0.000e+00`) | `VERIFIED_REAL_MODEL` (`0.000e+00` FA+STD) | `VERIFIED_REAL_MODEL` (`0.000e+00` FA+STD) | `Q2_K` (mixed `Q2_K`/`Q3_K`/`Q6_K`/`F32`) | `UNSUPPORTED` (`olmo` pre-tok pending `#54`) | `VERIFIED_REAL_MODEL` | `VERIFIED_REAL_MODEL` (FA `0.000e+00`; STD matched-bs256 `0.000e+00`†) | 64-exp / top-8 MoE, full-width Q/K norm, NeoX RoPE |
+| `gemma-4-E4B-it` (4.7 GB) | `gemma4` (dense) | `VERIFIED_REAL_MODEL` (`0.000e+00` unpruned‡) | `PARTIAL` (partial offload `ngl=24` FA `15.06 tok/s`, `ngl=18` STD `12.49 tok/s`, `first_div=-1`) | `UNSUPPORTED` / untested (fits T4 16 GB; not run in Z4.1b) | `Q4_K_M` (mixed `Q4_K`/`Q5_K`/`Q6_K`/`BF16`/`F32`) | `VERIFIED_REAL_MODEL` (`gemma4` raw UTF-8 SPM-style BPE, `9/9`) | `VERIFIED_REAL_MODEL` (hetero 256/512 + 18 shared KV layers) | `UNSUPPORTED` (fail-closed; tracked `#52`) | PLE, hetero SWA/full KV, `shared_kv_layers`, proportional `rope_freqs`, unscaled V RMSNorm, `layer_output_scale`, final softcap `30.0` |
 
 - \*`Qwen3-0.6B` CPU root-cause **closed** in Z4.1b: Z4.1's `4.279e-01` diff was test-harness contamination (`llama.cpp` kept `Kcur_normed-0`/`Qcur_normed-0`/`Kcur-0` on `CUDA0` because `cp.offload_kqv` / `cp.op_offload` weren't forced `false`). With true CPU-vs-CPU, `repack=ON`, `repack=OFF`, and `CPU FA repack=OFF` are all **`0.000000e+00`**.
 - †GPU Standard attention `paged_vs_contig` root-cause **closed** in Z4.1b: `NativeKvCache` pads `active_kv_pad` to `kKvPadQuantum = 256`, while `PagedKvCache` with `use_gpu_fa=false` used `block_size=16`. Matching `bs=256 / n_kv=256` collapses `Qwen3-0.6B`, `gemma-3-270m`, and `olmoe-1b-7b` GPU STD `paged_vs_contig` to **`0.000000e+00`**. No tolerances relaxed; FA not forced.
@@ -92,6 +92,23 @@ Tool: `tools/validation/z4_arch_verify.cpp` (uncontended VRAM: frees pinned `lla
 | `gemma-4-E4B-it-Q4_K_M` | `gemma4_dense` | CPU / STD (unpruned ref) | 59.39 | 322.37 | 18.61 | 9.07 | 0 | 28.0 | `0.000e+00`‡ | `16/16` | `UNSUPPORTED` |
 | `gemma-4-E4B-it-Q4_K_M` | `gemma4_dense` | SM86 / STD (`ngl=18`) | 438.75 | 208.46 | 28.78 | 12.49 | 1156 | 28.0 | `1.838` (pruned ref) | `4/4` | `UNSUPPORTED` |
 | `gemma-4-E4B-it-Q4_K_M` | `gemma4_dense` | SM86 / FA (`ngl=24`) | — | — | — | 15.06 | 1500 | 28.0 | — | `4/4` | `UNSUPPORTED` |
+
+### 4.1 Colab Tesla T4 (`SM75`, 15360 MiB, driver `580.82.07`, CUDA `13.0`) Verification (`2026-12-20`)
+
+Session `z41b-t4` terminated cleanly (`No active sessions found`, `1.85 CU` spent). Gates: `exports=47`, `ZERO_FORBIDDEN` deps, `test_zwaan_c99_abi` PASS, `test_zwaan_z4_architectures` **`259/259`**, `test_zwaan_native_z1` **`332/332`** (`B=1x4` `252.0 tok/s`, `B=4` `813.4 tok/s`), `test_zwaan_z2_integration` **`1043/1043`** (`0.000e+00` all 7 CPU+CUDA parity cells).
+
+| Model Variant (`SM75` T4) | Attn | Load (ms) | TTFT (ms) | Prefill tok/s | Decode tok/s | VRAM Δ (MiB) | `max_abs` vs `1579b02` | Greedy | FA Paged vs Contig |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `qwen2.5-0.5b-instruct-q4_0` | STD | 134.8 | 9.55 | 523.4 | 185.8 | 350 | `0.000e+00` | `16/16` | (bs16/256: `0.413`) |
+| `qwen2.5-0.5b-instruct-q4_0` | FA | 164.2 | 7.81 | 640.5 | 239.3 | 350 | `0.000e+00` | `16/16` | `0.000e+00` |
+| `SmolLM2-135M-Instruct-Q4_0` | STD | 46.5 | 7.52 | 665.0 | 233.8 | 102 | `0.000e+00` | `16/16` | (bs16/256: `0.619`) |
+| `SmolLM2-135M-Instruct-Q4_0` | FA | 45.6 | 5.41 | 923.9 | 347.6 | 102 | `0.000e+00` | `16/16` | `0.000e+00` |
+| `Qwen3-0.6B-Q4_0` | STD | 173.6 | 12.62 | 396.3 | 134.4 | 426 | `0.000e+00` | `16/16` | (bs16/256: `0.376`) |
+| `Qwen3-0.6B-Q4_0` | FA | 178.6 | 7.56 | 661.8 | 241.0 | 424 | `0.000e+00` | `16/16` | `0.000e+00` |
+| `gemma-3-270m-it-Q4_0` | STD | 106.9 | 6.90 | 869.9 | 242.4 | 244 | `0.000e+00` | `16/16` | (bs16/256: `1.086`) |
+| `gemma-3-270m-it-Q4_0` | FA | 108.0 | 5.69 | 1053.7 | 315.6 | 244 | `0.000e+00` | `16/16` | `0.000e+00` |
+| `olmoe-1b-7b-0924-instruct-q2_k` | STD | 786.9 | 13.27 | 376.8 | 197.7 | 2496 | `0.000e+00` | `16/16` | (bs16/256: `0.186`) |
+| `olmoe-1b-7b-0924-instruct-q2_k` | FA | 734.0 | 12.05 | 415.1 | 235.4 | 2496 | `0.000e+00` | `16/16` | `0.000e+00` |
 
 ## 5. GitHub Roadmap Mapping (Reusable Architectural Dependencies)
 

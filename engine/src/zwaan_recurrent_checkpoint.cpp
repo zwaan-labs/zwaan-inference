@@ -1,0 +1,454 @@
+// Zwaan Native Hybrid Recurrent State — Snapshots, Checkpoints, Fork & Tier Migration (Z4.2 / #27).
+// Zero llama.cpp dependencies (wraps ZwaanBufferPool + libggml directly).
+
+#include "zwaan_recurrent_state.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+
+namespace zwaan::native {
+
+namespace {
+
+inline bool set_err(std::string * err_out, const std::string & msg) {
+    if (err_out) { *err_out = msg; }
+    return false;
+}
+
+inline bool checked_align_up(size_t v, size_t align, size_t & out) {
+    if (align <= 1) { out = v; return true; }
+    const size_t r = v % align;
+    if (r == 0) { out = v; return true; }
+    const size_t pad = align - r;
+    if (v > std::numeric_limits<size_t>::max() - pad) { return false; }
+    out = v + pad;
+    return true;
+}
+
+} // namespace
+
+RecurrentStatus RecurrentStateStore::save_seq_snapshot(
+        int32_t                  seq_id,
+        RecurrentStateSnapshot & out_snap,
+        std::string *            err_out) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    out_snap = RecurrentStateSnapshot{};
+    if (!allocated_ || seq_id < 0 || seq_id >= cfg_.n_seq_max || !seqs_[static_cast<size_t>(seq_id)].active) {
+        set_err(err_out, "inactive or invalid seq_id"); return RecurrentStatus::InactiveSequence;
+    }
+    const auto & sq = seqs_[static_cast<size_t>(seq_id)];
+    if (!read_seq_bytes_locked(seq_id, out_snap.conv_bytes, out_snap.ssm_bytes, out_snap.ple_bytes, err_out)) {
+        return RecurrentStatus::InternalError;
+    }
+    out_snap.prefix_len = sq.n_used;
+    out_snap.seq_gen = sq.gen;
+    out_snap.isolation_domain = sq.isolation_domain.empty() ? default_domain_locked(seq_id, sq.gen) : sq.isolation_domain;
+    out_snap.token_ids = sq.token_ids;
+    out_snap.compat = cfg_.compat;
+    out_snap.compat.isolation_domain = out_snap.isolation_domain;
+    out_snap.checksum = hash_seq_payload_locked(out_snap.conv_bytes, out_snap.ssm_bytes, out_snap.ple_bytes);
+    out_snap.valid = true;
+    return RecurrentStatus::Ok;
+}
+
+RecurrentStatus RecurrentStateStore::restore_seq_snapshot(
+        int32_t                        seq_id,
+        const RecurrentStateSnapshot & snap,
+        const StateCompatDescriptor &  current_compat,
+        StateTransitionKind            transition,
+        bool                           physical_move_checksum_verified,
+        std::string *                  err_out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!allocated_ || seq_id < 0 || seq_id >= cfg_.n_seq_max || !seqs_[static_cast<size_t>(seq_id)].active) {
+        set_err(err_out, "inactive or invalid seq_id"); return RecurrentStatus::InactiveSequence;
+    }
+    if (!snap.valid) {
+        set_err(err_out, "cannot restore invalid recurrent snapshot");
+        return RecurrentStatus::InvalidArgument;
+    }
+    StateCompatDescriptor cur = current_compat;
+    if (cur.isolation_domain.empty()) {
+        const auto & sq = seqs_[static_cast<size_t>(seq_id)];
+        cur.isolation_domain = sq.isolation_domain.empty() ? default_domain_locked(seq_id, sq.gen) : sq.isolation_domain;
+    }
+    const StateCompatResult cr = evaluate_state_compatibility(
+        snap.compat, cur, transition, physical_move_checksum_verified);
+    if (!cr.compatible()) {
+        set_err(err_out, cr.reason);
+        return RecurrentStatus::IncompatibleState;
+    }
+    const uint64_t actual = hash_seq_payload_locked(snap.conv_bytes, snap.ssm_bytes, snap.ple_bytes);
+    if (actual != snap.checksum) {
+        set_err(err_out, "recurrent snapshot checksum mismatch; live state untouched");
+        return RecurrentStatus::IntegrityMismatch;
+    }
+    if (!write_seq_bytes_locked(seq_id, snap.conv_bytes, snap.ssm_bytes, snap.ple_bytes, err_out)) {
+        return RecurrentStatus::InternalError;
+    }
+    auto & sq = seqs_[static_cast<size_t>(seq_id)];
+    sq.n_used = snap.prefix_len;
+    sq.token_ids = snap.token_ids;
+    return RecurrentStatus::Ok;
+}
+
+void RecurrentStateStore::evict_checkpoints_locked() {
+    while (!checkpoints_.empty() &&
+           ((cfg_.max_checkpoints > 0 && checkpoints_.size() > cfg_.max_checkpoints) ||
+            (cfg_.max_checkpoint_bytes > 0 && checkpoint_bytes_ > cfg_.max_checkpoint_bytes))) {
+        const auto & old = checkpoints_.back();
+        const uint64_t b = old.conv_bytes.size() + old.ssm_bytes.size() + old.ple_bytes.size();
+        checkpoint_bytes_ = (checkpoint_bytes_ >= b) ? (checkpoint_bytes_ - b) : 0;
+        checkpoints_.pop_back();
+    }
+}
+
+RecurrentStatus RecurrentStateStore::seal_prefix_checkpoint(int32_t seq_id, int32_t prefix_len, std::string * err_out) {
+    RecurrentStateSnapshot snap;
+    const RecurrentStatus st = save_seq_snapshot(seq_id, snap, err_out);
+    if (st != RecurrentStatus::Ok) { return st; }
+    if (prefix_len > 0 && prefix_len != snap.prefix_len) {
+        set_err(err_out, "recurrent checkpoint can only be sealed at the sequence's exact current boundary (" +
+                         std::to_string(snap.prefix_len) + "), got " + std::to_string(prefix_len));
+        return RecurrentStatus::NoCheckpoint;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    const uint64_t b = snap.conv_bytes.size() + snap.ssm_bytes.size() + snap.ple_bytes.size();
+    if (cfg_.max_checkpoint_bytes > 0 && b > cfg_.max_checkpoint_bytes) {
+        set_err(err_out, "recurrent snapshot exceeds max_checkpoint_bytes");
+        return RecurrentStatus::OutOfMemory;
+    }
+    // Replace exact duplicate if present.
+    for (auto it = checkpoints_.begin(); it != checkpoints_.end(); ) {
+        if (it->prefix_len == snap.prefix_len &&
+            it->isolation_domain == snap.isolation_domain &&
+            it->token_ids == snap.token_ids &&
+            evaluate_state_compatibility(it->compat, snap.compat, StateTransitionKind::ReuseInPlace).compatible()) {
+            const uint64_t ob = it->conv_bytes.size() + it->ssm_bytes.size() + it->ple_bytes.size();
+            checkpoint_bytes_ = (checkpoint_bytes_ >= ob) ? (checkpoint_bytes_ - ob) : 0;
+            it = checkpoints_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    checkpoints_.push_front(std::move(snap));
+    checkpoint_bytes_ += b;
+    evict_checkpoints_locked();
+    return RecurrentStatus::Ok;
+}
+
+RecurrentStatus RecurrentStateStore::find_and_restore_prefix_checkpoint(
+        int32_t                       seq_id,
+        const std::vector<int32_t> &  tokens,
+        const StateCompatDescriptor & current_compat,
+        int32_t &                     out_reused_tokens,
+        std::string *                 err_out) {
+    out_reused_tokens = 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!allocated_ || seq_id < 0 || seq_id >= cfg_.n_seq_max || !seqs_[static_cast<size_t>(seq_id)].active) {
+        set_err(err_out, "inactive or invalid seq_id"); return RecurrentStatus::InactiveSequence;
+    }
+    if (seqs_[static_cast<size_t>(seq_id)].n_used != 0) {
+        set_err(err_out, "prefix checkpoint restore requires empty destination sequence");
+        return RecurrentStatus::InvalidArgument;
+    }
+    const auto & sq = seqs_[static_cast<size_t>(seq_id)];
+    StateCompatDescriptor cur = current_compat;
+    cur.isolation_domain = sq.isolation_domain.empty() ? default_domain_locked(seq_id, sq.gen) : sq.isolation_domain;
+
+    // Pick longest exact-matching compatible checkpoint strictly inside `tokens`.
+    auto best = checkpoints_.end();
+    for (auto it = checkpoints_.begin(); it != checkpoints_.end(); ++it) {
+        if (it->prefix_len <= 0 || static_cast<size_t>(it->prefix_len) > tokens.size()) { continue; }
+        if (it->isolation_domain != cur.isolation_domain) { continue; }
+        if (!evaluate_state_compatibility(it->compat, cur, StateTransitionKind::ReuseInPlace).compatible()) { continue; }
+        if (it->token_ids.size() != static_cast<size_t>(it->prefix_len)) { continue; }
+        if (!std::equal(it->token_ids.begin(), it->token_ids.end(), tokens.begin())) { continue; }
+        if (best == checkpoints_.end() || it->prefix_len > best->prefix_len) {
+            best = it;
+        }
+    }
+    if (best == checkpoints_.end()) {
+        counters_.checkpoint_misses += 1;
+        return RecurrentStatus::NoCheckpoint;
+    }
+    const uint64_t actual = hash_seq_payload_locked(best->conv_bytes, best->ssm_bytes, best->ple_bytes);
+    if (actual != best->checksum) {
+        set_err(err_out, "cached recurrent checkpoint checksum mismatch");
+        return RecurrentStatus::IntegrityMismatch;
+    }
+    if (!write_seq_bytes_locked(seq_id, best->conv_bytes, best->ssm_bytes, best->ple_bytes, err_out)) {
+        return RecurrentStatus::InternalError;
+    }
+    seqs_[static_cast<size_t>(seq_id)].n_used = best->prefix_len;
+    seqs_[static_cast<size_t>(seq_id)].token_ids = best->token_ids;
+    out_reused_tokens = best->prefix_len;
+    counters_.checkpoint_hits += 1;
+    // Promote to MRU.
+    checkpoints_.splice(checkpoints_.begin(), checkpoints_, best);
+    return RecurrentStatus::Ok;
+}
+
+RecurrentStatus RecurrentStateStore::rollback_seq_to_checkpoint(
+        int32_t                       seq_id,
+        int32_t                       target_len,
+        const StateCompatDescriptor & current_compat,
+        std::string *                 err_out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!allocated_ || seq_id < 0 || seq_id >= cfg_.n_seq_max || !seqs_[static_cast<size_t>(seq_id)].active) {
+        set_err(err_out, "inactive or invalid seq_id"); return RecurrentStatus::InactiveSequence;
+    }
+    auto & sq = seqs_[static_cast<size_t>(seq_id)];
+    if (target_len == sq.n_used) { return RecurrentStatus::Ok; }
+    if (target_len == 0) {
+        if (!zero_seq_slot_locked(seq_id, err_out)) { return RecurrentStatus::InternalError; }
+        sq.n_used = 0;
+        sq.token_ids.clear();
+        return RecurrentStatus::Ok;
+    }
+    if (target_len < 0 || target_len > sq.n_used) {
+        set_err(err_out, "invalid recurrent rollback target_len");
+        return RecurrentStatus::InvalidArgument;
+    }
+    StateCompatDescriptor cur = current_compat;
+    cur.isolation_domain = sq.isolation_domain.empty() ? default_domain_locked(seq_id, sq.gen) : sq.isolation_domain;
+    for (auto it = checkpoints_.begin(); it != checkpoints_.end(); ++it) {
+        if (it->prefix_len != target_len) { continue; }
+        if (it->isolation_domain != cur.isolation_domain) { continue; }
+        if (!evaluate_state_compatibility(it->compat, cur, StateTransitionKind::ReuseInPlace).compatible()) { continue; }
+        if (!std::equal(it->token_ids.begin(), it->token_ids.end(), sq.token_ids.begin())) { continue; }
+        const uint64_t actual = hash_seq_payload_locked(it->conv_bytes, it->ssm_bytes, it->ple_bytes);
+        if (actual != it->checksum) {
+            set_err(err_out, "recurrent checkpoint checksum mismatch during rollback");
+            return RecurrentStatus::IntegrityMismatch;
+        }
+        if (!write_seq_bytes_locked(seq_id, it->conv_bytes, it->ssm_bytes, it->ple_bytes, err_out)) {
+            return RecurrentStatus::InternalError;
+        }
+        sq.n_used = target_len;
+        sq.token_ids.resize(static_cast<size_t>(target_len));
+        counters_.tx_rollbacks += 1;
+        return RecurrentStatus::Ok;
+    }
+    set_err(err_out, "no exact recurrent state checkpoint exists at pos=" + std::to_string(target_len));
+    return RecurrentStatus::NoCheckpoint;
+}
+
+void RecurrentStateStore::clear_checkpoints() {
+    std::lock_guard<std::mutex> lk(mu_);
+    checkpoints_.clear();
+    checkpoint_bytes_ = 0;
+}
+
+RecurrentStatus RecurrentStateStore::fork_seq_state(
+        int32_t       src_seq_id,
+        int32_t       dst_seq_id,
+        int32_t       expected_prefix_len,
+        std::string * err_out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!allocated_ ||
+        src_seq_id < 0 || src_seq_id >= cfg_.n_seq_max || !seqs_[static_cast<size_t>(src_seq_id)].active ||
+        dst_seq_id < 0 || dst_seq_id >= cfg_.n_seq_max || !seqs_[static_cast<size_t>(dst_seq_id)].active) {
+        set_err(err_out, "inactive or invalid src/dst seq_id for recurrent fork");
+        return RecurrentStatus::InactiveSequence;
+    }
+    if (src_seq_id == dst_seq_id) {
+        set_err(err_out, "cannot fork sequence onto itself");
+        return RecurrentStatus::InvalidArgument;
+    }
+    auto & src = seqs_[static_cast<size_t>(src_seq_id)];
+    auto & dst = seqs_[static_cast<size_t>(dst_seq_id)];
+    if (dst.n_used != 0) {
+        set_err(err_out, "destination sequence must be empty before recurrent fork");
+        return RecurrentStatus::InvalidArgument;
+    }
+    const std::string sd = src.isolation_domain.empty() ? default_domain_locked(src_seq_id, src.gen) : src.isolation_domain;
+    const std::string dd = dst.isolation_domain.empty() ? default_domain_locked(dst_seq_id, dst.gen) : dst.isolation_domain;
+    if (sd != dd) {
+        set_err(err_out, "cross-domain recurrent state fork denied");
+        return RecurrentStatus::IncompatibleState;
+    }
+    if (expected_prefix_len != src.n_used) {
+        set_err(err_out, "recurrent fork requires exact full prefix match (src=" +
+                         std::to_string(src.n_used) + ", req=" + std::to_string(expected_prefix_len) + ")");
+        return RecurrentStatus::NoCheckpoint;
+    }
+    std::vector<uint8_t> cb, sb, pb;
+    if (!read_seq_bytes_locked(src_seq_id, cb, sb, pb, err_out)) {
+        return RecurrentStatus::InternalError;
+    }
+    if (!write_seq_bytes_locked(dst_seq_id, cb, sb, pb, err_out)) {
+        return RecurrentStatus::InternalError;
+    }
+    dst.n_used = src.n_used;
+    dst.token_ids = src.token_ids;
+    counters_.fork_copies += 1;
+    return RecurrentStatus::Ok;
+}
+
+RecurrentStatus RecurrentStateStore::compute_seq_checksum(
+        int32_t       seq_id,
+        uint64_t &    out_checksum,
+        std::string * err_out) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    out_checksum = 0;
+    if (!allocated_ || seq_id < 0 || seq_id >= cfg_.n_seq_max || !seqs_[static_cast<size_t>(seq_id)].active) {
+        set_err(err_out, "inactive or invalid seq_id"); return RecurrentStatus::InactiveSequence;
+    }
+    std::vector<uint8_t> cb, sb, pb;
+    if (!read_seq_bytes_locked(seq_id, cb, sb, pb, err_out)) {
+        return RecurrentStatus::InternalError;
+    }
+    out_checksum = hash_seq_payload_locked(cb, sb, pb);
+    return RecurrentStatus::Ok;
+}
+
+RecurrentStatus RecurrentStateStore::verify_seq_integrity(
+        int32_t       seq_id,
+        uint64_t      expected_checksum,
+        std::string * err_out) const {
+    uint64_t actual = 0;
+    const RecurrentStatus st = compute_seq_checksum(seq_id, actual, err_out);
+    if (st != RecurrentStatus::Ok) { return st; }
+    if (actual != expected_checksum) {
+        set_err(err_out, "recurrent state integrity checksum mismatch");
+        return RecurrentStatus::IntegrityMismatch;
+    }
+    return RecurrentStatus::Ok;
+}
+
+RecurrentStatus RecurrentStateStore::migrate_all_tier(
+        KvTier        dst_tier,
+        bool          verify_checksum,
+        std::string * err_out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!allocated_) { set_err(err_out, "recurrent store not allocated"); return RecurrentStatus::InternalError; }
+    if (dst_tier == active_tier_) { return RecurrentStatus::Ok; }
+    if (dst_tier == KvTier::Gpu && !gpu_dev_) {
+        set_err(err_out, "GPU tier unavailable for recurrent state migration");
+        return RecurrentStatus::Unsupported;
+    }
+
+    // Snapshot all active sequences (+ QSA k-pool cache bytes if present) before swapping slabs.
+    struct SavedRow { int32_t s; std::vector<uint8_t> c, m, p; uint64_t csum; };
+    std::vector<SavedRow> rows;
+    rows.reserve(seqs_.size());
+    uint64_t moved_bytes = 0;
+    for (int32_t s = 0; s < cfg_.n_seq_max; ++s) {
+        SavedRow sr;
+        sr.s = s;
+        if (!read_seq_bytes_locked(s, sr.c, sr.m, sr.p, err_out)) {
+            counters_.mig_failures += 1;
+            return RecurrentStatus::TransferFailed;
+        }
+        sr.csum = hash_seq_payload_locked(sr.c, sr.m, sr.p);
+        moved_bytes += sr.c.size() + sr.m.size() + sr.p.size();
+        rows.push_back(std::move(sr));
+    }
+    std::vector<std::pair<size_t, std::vector<uint8_t>>> saved_qsa;
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        if (layers_[i].qsa_kpool) {
+            const size_t nb = ggml_nbytes(layers_[i].qsa_kpool);
+            std::vector<uint8_t> buf(nb);
+            ggml_backend_tensor_get(layers_[i].qsa_kpool, buf.data(), 0, nb);
+            moved_bytes += nb;
+            saved_qsa.emplace_back(i, std::move(buf));
+        }
+    }
+
+    std::vector<LayerBufs> new_layers;
+    std::vector<BufferHandle> new_handles;
+    ggml_context * new_ctx = nullptr;
+    uint64_t new_bytes = 0;
+    if (!allocate_tier_buffers_locked(dst_tier, new_layers, new_handles, new_ctx, new_bytes, err_out)) {
+        counters_.mig_failures += 1;
+        return RecurrentStatus::OutOfMemory;
+    }
+
+    // Write into destination slab and optionally verify exact byte checksum BEFORE releasing source!
+    auto old_layers = std::move(layers_);
+    auto old_handles = std::move(handles_);
+    ggml_context * old_ctx = ggml_ctx_;
+    const KvTier old_tier = active_tier_;
+    const uint64_t old_bytes = tier_bytes_;
+
+    layers_ = std::move(new_layers);
+    handles_ = std::move(new_handles);
+    ggml_ctx_ = new_ctx;
+    active_tier_ = dst_tier;
+    tier_bytes_ = new_bytes;
+
+    for (const auto & sr : rows) {
+        if (!write_seq_bytes_locked(sr.s, sr.c, sr.m, sr.p, err_out)) {
+            goto rollback_mig;
+        }
+        if (verify_checksum) {
+            std::vector<uint8_t> vc, vm, vp;
+            if (!read_seq_bytes_locked(sr.s, vc, vm, vp, err_out) ||
+                hash_seq_payload_locked(vc, vm, vp) != sr.csum) {
+                set_err(err_out, "post-migration recurrent state checksum mismatch; source preserved");
+                goto rollback_mig;
+            }
+        }
+    }
+    for (const auto & sq : saved_qsa) {
+        ggml_backend_tensor_set(layers_[sq.first].qsa_kpool, sq.second.data(), 0, sq.second.size());
+    }
+
+    for (const auto & h : old_handles) {
+        if (h.valid() && pool_) { pool_->release(h, nullptr); }
+    }
+    if (old_ctx) { ggml_free(old_ctx); }
+    if (dst_tier == KvTier::Gpu) { counters_.mig_h2d_count += 1; }
+    else                         { counters_.mig_d2h_count += 1; }
+    counters_.mig_bytes += moved_bytes;
+    return RecurrentStatus::Ok;
+
+rollback_mig:
+    for (const auto & h : handles_) {
+        if (h.valid() && pool_) { pool_->release(h, nullptr); }
+    }
+    if (ggml_ctx_) { ggml_free(ggml_ctx_); }
+    layers_ = std::move(old_layers);
+    handles_ = std::move(old_handles);
+    ggml_ctx_ = old_ctx;
+    active_tier_ = old_tier;
+    tier_bytes_ = old_bytes;
+    counters_.mig_failures += 1;
+    return RecurrentStatus::IntegrityMismatch;
+}
+
+bool RecurrentStateStore::corrupt_seq_byte_for_test(int32_t seq_id, size_t offset) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!allocated_ || seq_id < 0 || seq_id >= cfg_.n_seq_max) { return false; }
+    for (const auto & lb : layers_) {
+        if (lb.ssm && offset < lb.ssm_row_bytes) {
+            uint8_t b = 0;
+            const size_t pos = static_cast<size_t>(seq_id) * lb.ssm_row_bytes + offset;
+            ggml_backend_tensor_get(lb.ssm, &b, pos, 1);
+            b ^= 0x5Au;
+            ggml_backend_tensor_set(lb.ssm, &b, pos, 1);
+            return true;
+        }
+    }
+    return false;
+}
+
+RecurrentStats RecurrentStateStore::stats() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    RecurrentStats s = counters_;
+    s.active_tier      = active_tier_;
+    s.gpu_bytes_total  = (active_tier_ == KvTier::Gpu)  ? tier_bytes_ : 0;
+    s.host_bytes_total = (active_tier_ == KvTier::Host) ? tier_bytes_ : 0;
+    s.conv_bytes_seq   = conv_seq_bytes_;
+    s.ssm_bytes_seq    = ssm_seq_bytes_;
+    s.ple_bytes_seq    = ple_seq_bytes_;
+    s.state_bytes_seq  = conv_seq_bytes_ + ssm_seq_bytes_ + ple_seq_bytes_;
+    s.qsa_kpool_bytes  = qsa_bytes_;
+    s.checkpoint_count = checkpoints_.size();
+    s.checkpoint_bytes = checkpoint_bytes_;
+    return s;
+}
+
+} // namespace zwaan::native

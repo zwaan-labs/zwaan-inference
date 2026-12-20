@@ -62,6 +62,39 @@ struct Qwen2LayerWeights {
     ggml_tensor * ffn_up_shexp       = nullptr;
     ggml_tensor * ffn_down_shexp     = nullptr;
     ggml_tensor * ffn_gate_inp_shexp = nullptr;
+    // Hybrid Gated DeltaNet / HyperConn / QSA / PLE-ngram tensors (Z4.2)
+    ggml_tensor * wqkv_z             = nullptr; // attn_qkv_gate (flat [qkv | z])
+    ggml_tensor * ssm_in             = nullptr; // legacy interleaved [qkvz]
+    ggml_tensor * wqkv               = nullptr; // attn_qkv
+    ggml_tensor * wqkv_gate          = nullptr; // attn_gate
+    ggml_tensor * ssm_conv1d         = nullptr;
+    ggml_tensor * ssm_dt             = nullptr; // ssm_dt.bias
+    ggml_tensor * ssm_a              = nullptr;
+    ggml_tensor * ssm_beta_alpha     = nullptr;
+    ggml_tensor * ssm_beta           = nullptr;
+    ggml_tensor * ssm_alpha          = nullptr;
+    ggml_tensor * ssm_norm           = nullptr;
+    ggml_tensor * ssm_out            = nullptr;
+    ggml_tensor * hc_attn_norm       = nullptr;
+    ggml_tensor * hc_attn_down_inj   = nullptr;
+    ggml_tensor * hc_attn_down       = nullptr;
+    ggml_tensor * hc_attn_inject     = nullptr;
+    ggml_tensor * hc_attn_up         = nullptr;
+    ggml_tensor * hc_ffn_norm        = nullptr;
+    ggml_tensor * hc_ffn_down_inj    = nullptr;
+    ggml_tensor * hc_ffn_down        = nullptr;
+    ggml_tensor * hc_ffn_inject      = nullptr;
+    ggml_tensor * hc_ffn_up          = nullptr;
+    ggml_tensor * indexer_q_proj     = nullptr;
+    ggml_tensor * indexer_k_proj     = nullptr;
+    ggml_tensor * indexer_q_norm     = nullptr;
+    ggml_tensor * indexer_k_norm     = nullptr;
+    ggml_tensor * ple_key            = nullptr;
+    ggml_tensor * ple_value          = nullptr;
+    ggml_tensor * ple_norm_key       = nullptr;
+    ggml_tensor * ple_norm_query     = nullptr;
+    ggml_tensor * ple_norm_conv      = nullptr;
+    ggml_tensor * ple_conv1d         = nullptr;
     bool          on_gpu             = false;
 };
 
@@ -134,8 +167,12 @@ public:
     ggml_tensor * output() const { return output_; }
     ggml_tensor * output_b() const { return output_b_; }
     ggml_tensor * per_layer_tok_embd() const { return per_layer_tok_embd_; }
+    ggml_tensor * per_layer_tok_embd_scale() const { return per_layer_tok_embd_s_; }
     ggml_tensor * per_layer_model_proj() const { return per_layer_model_proj_; }
     ggml_tensor * per_layer_proj_norm() const { return per_layer_proj_norm_; }
+    ggml_tensor * hc_head_norm() const { return hc_head_norm_; }
+    ggml_tensor * hc_head_down() const { return hc_head_down_; }
+    ggml_tensor * hc_head_up() const { return hc_head_up_; }
     const std::vector<Qwen2LayerWeights> & layers() const { return layers_; }
 
 private:
@@ -158,8 +195,12 @@ private:
     ggml_tensor *                        output_               = nullptr;
     ggml_tensor *                        output_b_             = nullptr;
     ggml_tensor *                        per_layer_tok_embd_   = nullptr;
+    ggml_tensor *                        per_layer_tok_embd_s_ = nullptr;
     ggml_tensor *                        per_layer_model_proj_ = nullptr;
     ggml_tensor *                        per_layer_proj_norm_  = nullptr;
+    ggml_tensor *                        hc_head_norm_         = nullptr;
+    ggml_tensor *                        hc_head_down_         = nullptr;
+    ggml_tensor *                        hc_head_up_           = nullptr;
     std::vector<Qwen2LayerWeights>       layers_;
 };
 

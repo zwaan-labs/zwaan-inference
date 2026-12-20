@@ -40,7 +40,7 @@ ggml_tensor * build_qk_norm(
     int64_t        n_heads,
     int64_t        n_tokens);
 
-// RoPE supporting Normal, NeoX, optional frequency factors, and None (no-op).
+// RoPE supporting Normal, NeoX, IMRoPE (multi-section interleaved), optional frequency factors, and None (no-op).
 ggml_tensor * build_rope(
     ggml_context * ctx,
     ggml_tensor *  x_3d,
@@ -50,7 +50,8 @@ ggml_tensor * build_rope(
     int64_t        rope_dim,
     int64_t        n_ctx_train,
     float          freq_base,
-    float          freq_scale);
+    float          freq_scale,
+    const int32_t * rope_sections = nullptr);
 
 // Softcapping: cap * tanh(x / cap). Returns x unchanged when cap <= 0.
 ggml_tensor * build_softcap(ggml_context * ctx, ggml_tensor * x, float cap);

@@ -80,9 +80,27 @@ ggml_tensor * build_rope(
         int64_t        rope_dim,
         int64_t        n_ctx_train,
         float          freq_base,
-        float          freq_scale) {
+        float          freq_scale,
+        const int32_t * rope_sections) {
     if (mode == RopeMode::None || rope_dim <= 0) {
         return x_3d;
+    }
+    if (mode == RopeMode::Imrope && rope_sections != nullptr) {
+        int secs[GGML_MROPE_SECTIONS] = {
+            rope_sections[0], rope_sections[1], rope_sections[2], rope_sections[3]
+        };
+        return ggml_rope_multi(
+            ctx, x_3d, inp_pos, rope_freqs,
+            static_cast<int>(rope_dim),
+            secs,
+            static_cast<int>(mode),
+            static_cast<int>(n_ctx_train),
+            freq_base,
+            freq_scale,
+            /*ext_factor=*/0.0f,
+            /*attn_factor=*/1.0f,
+            /*beta_fast=*/32.0f,
+            /*beta_slow=*/1.0f);
     }
     return ggml_rope_ext(
         ctx, x_3d, inp_pos, rope_freqs,

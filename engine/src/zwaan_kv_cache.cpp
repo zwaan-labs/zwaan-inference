@@ -106,6 +106,9 @@ bool validate_kv_config(const KvCacheConfig & cfg, std::string * err_out) {
         }
         if (!cfg.kv_source_layer.empty()) {
             const int32_t src = cfg.kv_source_layer[static_cast<size_t>(il)];
+            if (src == -2) {
+                continue; // recurrent / non-attention layer owns no KV cache
+            }
             if (src != -1) {
                 if (src < 0 || src >= il || cfg.kv_source_layer[static_cast<size_t>(src)] != -1) {
                     return fail("invalid kv_source_layer mapping at layer " + std::to_string(il) +
@@ -217,7 +220,7 @@ bool NativeKvCache::allocate(
         while (rot >= 64) {
             bool all_ok = true;
             for (int64_t il = 0; il < cfg.n_layers; ++il) {
-                if (kv_source_at(static_cast<int32_t>(il)) >= 0) { continue; }
+                if (kv_source_at(static_cast<int32_t>(il)) != -1) { continue; }
                 const int64_t hd = is_k ? head_dim_k_at(static_cast<int32_t>(il))
                                         : head_dim_v_at(static_cast<int32_t>(il));
                 if ((hd % rot) != 0) {
@@ -271,8 +274,8 @@ bool NativeKvCache::allocate(
     size_t v_total = 0;
     char name_buf[64];
     for (int64_t il = 0; il < cfg.n_layers; ++il) {
-        if (kv_source_at(static_cast<int32_t>(il)) >= 0) {
-            continue; // shared KV layer reuses earlier layer's tensor
+        if (kv_source_at(static_cast<int32_t>(il)) != -1) {
+            continue; // shared KV layer aliases earlier layer; -2 = recurrent layer (no KV)
         }
         const int64_t n_embd_k_l = cfg.n_head_kv * head_dim_k_at(static_cast<int32_t>(il));
         const int64_t n_embd_v_l = cfg.n_head_kv * head_dim_v_at(static_cast<int32_t>(il));
@@ -330,7 +333,7 @@ bool NativeKvCache::allocate(
 
     for (int64_t il = 0; il < cfg.n_layers; ++il) {
         const size_t i = static_cast<size_t>(il);
-        if (kv_source_at(static_cast<int32_t>(il)) >= 0) {
+        if (kv_source_at(static_cast<int32_t>(il)) != -1) {
             continue;
         }
         if (ggml_backend_tensor_alloc(pool_handles_[0].buffer, k_layers_[i], k_base + k_offs[i]) != GGML_STATUS_SUCCESS ||

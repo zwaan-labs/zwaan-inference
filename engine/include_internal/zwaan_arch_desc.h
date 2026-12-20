@@ -29,6 +29,10 @@ enum class ArchKind : uint8_t {
     Qwen3Moe    = 9,
     Olmoe       = 10,
     Gemma4Dense = 11,
+    Qwen35Dense = 12,
+    Qwen35Moe   = 13,
+    Qwen3Next   = 14,
+    Qwen4Exp    = 15,
 };
 
 const char * arch_kind_name(ArchKind kind);
@@ -44,6 +48,7 @@ enum class RopeMode : int32_t {
     None   = -1,
     Normal = 0,
     Neox   = 2,
+    Imrope = 40,
 };
 
 enum class FfnActivation : uint8_t {
@@ -89,6 +94,52 @@ struct MlaSpec {
     int64_t q_lora_rank  = 0;
 };
 
+// Reusable hybrid attention / Gated DeltaNet / HyperConn / QSA / PLE-ngram specs (Z4.2).
+struct HybridAttnSpec {
+    bool                 enabled              = false;
+    bool                 gated_q_proj         = false; // attn_q outputs [q, gate] pairs (2 * n_head * hd)
+    bool                 interleaved_ba       = false; // qwen3next interleaved beta/alpha vs flat [beta | alpha]
+    int64_t              full_attn_interval   = 4;
+    int64_t              ssm_conv_kernel      = 0;
+    int64_t              ssm_inner_size       = 0;
+    int64_t              ssm_state_size       = 0;
+    int64_t              ssm_time_step_rank   = 0; // num_v_heads
+    int64_t              ssm_group_count      = 0; // num_k_heads
+    std::array<int64_t, 4> rope_sections      = {0, 0, 0, 0};
+    std::vector<uint8_t> is_recurrent_layer;
+};
+
+struct HyperConnSpec {
+    bool    enabled  = false;
+    int64_t count    = 0;
+    int64_t low_rank = 0;
+};
+
+struct SparseIndexerSpec {
+    bool                 enabled    = false;
+    int64_t              n_head     = 0;
+    int64_t              head_size  = 0;
+    int64_t              top_k      = 0;
+    int64_t              kpool      = 0;
+    std::vector<int64_t> compress_ratios;
+};
+
+struct PleNgramSpec {
+    bool                  enabled         = false;
+    int32_t               layer_idx       = -1;
+    int64_t               ngram_size      = 0;
+    int64_t               heads_per_ngram = 0;
+    int64_t               n_heads         = 0;
+    int64_t               conv_kernel     = 0;
+    int64_t               head_dim        = 0;
+    int64_t               eos_token_id    = 0;
+    int64_t               image_token_id  = 0;
+    std::vector<uint64_t> layer_multipliers;
+    std::vector<uint64_t> head_offsets;
+    std::vector<uint64_t> head_vocab_sizes;
+    std::vector<uint8_t>  is_ple_layer;
+};
+
 struct LayerTensorFlags {
     bool has_q_bias             = false;
     bool has_k_bias             = false;
@@ -113,6 +164,13 @@ struct LayerTensorFlags {
     bool has_v_weight           = true;
     bool has_out_scale          = false;
     bool has_ple                = false;
+    bool is_recurrent           = false;
+    bool has_qsa_indexer        = false;
+    bool has_ple_ngram          = false;
+    bool has_fused_qkv_gate     = false;
+    bool has_ssm_in             = false;
+    bool has_ssm_beta_alpha     = false;
+    bool has_hc_down_inject     = false;
 };
 
 using LayerBiasFlags = LayerTensorFlags;
@@ -169,7 +227,7 @@ struct ModelArchDesc {
     std::vector<uint8_t>          is_swa_layer;
     std::vector<int64_t>          head_dim_k_per_layer;
     std::vector<int64_t>          head_dim_v_per_layer;
-    std::vector<int32_t>          kv_source_layer; // -1 = owns KV, >=0 = reuses earlier layer's KV
+    std::vector<int32_t>          kv_source_layer; // -1 = owns KV, >=0 = reuses earlier layer's KV, -2 = no attention KV (recurrent)
     std::vector<LayerTensorFlags> layer_biases;    // per-layer tensor presence flags
 
     int64_t head_dim_k_at(int64_t il) const {
@@ -184,11 +242,25 @@ struct ModelArchDesc {
         return (il >= 0 && il < static_cast<int64_t>(kv_source_layer.size()))
             ? kv_source_layer[static_cast<size_t>(il)] : -1;
     }
+    bool is_recurrent_at(int64_t il) const {
+        return hybrid.enabled && il >= 0 &&
+               il < static_cast<int64_t>(hybrid.is_recurrent_layer.size()) &&
+               hybrid.is_recurrent_layer[static_cast<size_t>(il)] != 0;
+    }
+    bool is_ple_at(int64_t il) const {
+        return ple_ngram.enabled && il >= 0 &&
+               il < static_cast<int64_t>(ple_ngram.is_ple_layer.size()) &&
+               ple_ngram.is_ple_layer[static_cast<size_t>(il)] != 0;
+    }
 
     // Composable subsystem specs
     MoeSpec              moe;
     MlaSpec              mla;
     RecurrentStateSchema recurrent;
+    HybridAttnSpec       hybrid;
+    HyperConnSpec        hc;
+    SparseIndexerSpec    indexer;
+    PleNgramSpec         ple_ngram;
 
     // Tokenizer metadata summary (for info/validation)
     int32_t       bos_token_id          = -1;
@@ -213,10 +285,19 @@ struct ArchValidationResult {
 
 // Inspect `model` metadata and validate every required tensor shape & dtype for a
 // supported native architecture.
-// Returns ok=false with a clear diagnostic on unsupported architecture, missing metadata,
-// MLA/recurrent/PLE/MXFP4 features outside Z4.1 scope, or shape/dtype mismatch.
 ArchValidationResult extract_and_validate_arch(
     const NativeGgufModel & model,
     ModelArchDesc &         out_desc);
+
+namespace detail {
+ArchValidationResult validate_hybrid_arch_and_tensors(
+    const NativeGgufModel & model,
+    ModelArchDesc &         out_desc);
+} // namespace detail
+
+inline bool is_hybrid_arch(ArchKind kind) {
+    return kind == ArchKind::Qwen35Dense || kind == ArchKind::Qwen35Moe ||
+           kind == ArchKind::Qwen3Next   || kind == ArchKind::Qwen4Exp;
+}
 
 } // namespace zwaan::native

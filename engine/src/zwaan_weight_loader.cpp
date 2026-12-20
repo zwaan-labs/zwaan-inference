@@ -93,7 +93,7 @@ MaterializeResult NativeWeightModel::materialize(
     // Count exact tensor metadata objects required (no_alloc ggml_context).
     // Global: tok_embd + output_norm + optional output + optional output_b + PLE (<= 8)
     // Per layer: up to 28 tensors (dense + Q/K norms + post-norms + biases + PLE + out_scale + MoE)
-    const size_t max_tensors = 16 + static_cast<size_t>(arch.n_layers) * 28;
+    const size_t max_tensors = 24 + static_cast<size_t>(arch.n_layers) * 44;
     ggml_init_params gparams{};
     gparams.mem_size   = ggml_tensor_overhead() * max_tensors + 4096;
     gparams.mem_buffer = nullptr;
@@ -134,7 +134,16 @@ MaterializeResult NativeWeightModel::materialize(
 
     // Global tensors
     if (auto r = register_tensor("token_embd.weight", offload_tok, model->tok_embd_); !r) { return r; }
-    if (auto r = register_tensor("output_norm.weight", offload_output, model->output_norm_); !r) { return r; }
+    if (arch.hc.enabled) {
+        const std::string p_hc_n = model->gguf_->find_tensor("output_hc_norm.weight") ? "output_hc_norm.weight" : "hc_head_norm.weight";
+        const std::string p_hc_d = model->gguf_->find_tensor("output_hc_down.weight") ? "output_hc_down.weight" : "hc_head_down.weight";
+        const std::string p_hc_u = model->gguf_->find_tensor("output_hc_up.weight")   ? "output_hc_up.weight"   : "hc_head_up.weight";
+        if (auto r = register_tensor(p_hc_n, offload_output, model->hc_head_norm_); !r) { return r; }
+        if (auto r = register_tensor(p_hc_d, offload_output, model->hc_head_down_); !r) { return r; }
+        if (auto r = register_tensor(p_hc_u, offload_output, model->hc_head_up_); !r) { return r; }
+    } else {
+        if (auto r = register_tensor("output_norm.weight", offload_output, model->output_norm_); !r) { return r; }
+    }
 
     if (arch.tie_word_embeddings) {
         model->output_ = model->tok_embd_;
@@ -150,6 +159,11 @@ MaterializeResult NativeWeightModel::materialize(
         if (auto r = register_tensor("per_layer_token_embd.weight", false, model->per_layer_tok_embd_); !r) { return r; }
         if (auto r = register_tensor("per_layer_model_proj.weight", offload_output, model->per_layer_model_proj_); !r) { return r; }
         if (auto r = register_tensor("per_layer_proj_norm.weight", offload_output, model->per_layer_proj_norm_); !r) { return r; }
+    } else if (arch.ple_ngram.enabled) {
+        if (auto r = register_tensor("per_layer_token_embd.weight", false, model->per_layer_tok_embd_); !r) { return r; }
+        if (model->gguf_->find_tensor("per_layer_token_embd.scale")) {
+            if (auto r = register_tensor("per_layer_token_embd.scale", false, model->per_layer_tok_embd_s_); !r) { return r; }
+        }
     }
     ggml_tensor * shared_rope_freqs = nullptr;
     if (model->gguf_->find_tensor("rope_freqs.weight") != nullptr) {
@@ -166,28 +180,84 @@ MaterializeResult NativeWeightModel::materialize(
         const auto & bf = arch.layer_biases[static_cast<size_t>(il)];
         lw.on_gpu = lgpu;
 
+        if (arch.hc.enabled) {
+            if (auto r = register_tensor(p + "hc_attn_norm.weight", lgpu, lw.hc_attn_norm); !r) { return r; }
+            if (bf.has_hc_down_inject) {
+                if (auto r = register_tensor(p + "hc_attn_down_inject.weight", lgpu, lw.hc_attn_down_inj); !r) { return r; }
+            } else {
+                if (auto r = register_tensor(p + "hc_attn_down.weight", lgpu, lw.hc_attn_down); !r) { return r; }
+                if (auto r = register_tensor(p + "hc_attn_inject.weight", lgpu, lw.hc_attn_inject); !r) { return r; }
+            }
+            if (auto r = register_tensor(p + "hc_attn_up.weight", lgpu, lw.hc_attn_up); !r) { return r; }
+            if (auto r = register_tensor(p + "hc_ffn_norm.weight", lgpu, lw.hc_ffn_norm); !r) { return r; }
+            if (model->gguf_->find_tensor(p + "hc_ffn_down_inject.weight")) {
+                if (auto r = register_tensor(p + "hc_ffn_down_inject.weight", lgpu, lw.hc_ffn_down_inj); !r) { return r; }
+            } else {
+                if (auto r = register_tensor(p + "hc_ffn_down.weight", lgpu, lw.hc_ffn_down); !r) { return r; }
+                if (auto r = register_tensor(p + "hc_ffn_inject.weight", lgpu, lw.hc_ffn_inject); !r) { return r; }
+            }
+            if (auto r = register_tensor(p + "hc_ffn_up.weight", lgpu, lw.hc_ffn_up); !r) { return r; }
+            if (bf.has_ple_ngram) {
+                if (auto r = register_tensor(p + "ple_key.weight", lgpu, lw.ple_key); !r) { return r; }
+                if (auto r = register_tensor(p + "ple_value.weight", lgpu, lw.ple_value); !r) { return r; }
+                if (auto r = register_tensor(p + "ple_norm_key.weight", lgpu, lw.ple_norm_key); !r) { return r; }
+                if (auto r = register_tensor(p + "ple_norm_query.weight", lgpu, lw.ple_norm_query); !r) { return r; }
+                if (auto r = register_tensor(p + "ple_norm_conv.weight", lgpu, lw.ple_norm_conv); !r) { return r; }
+                if (auto r = register_tensor(p + "ple_conv1d.weight", lgpu, lw.ple_conv1d); !r) { return r; }
+            }
+        }
         if (bf.has_attn_norm) {
             if (auto r = register_tensor(p + "attn_norm.weight", lgpu, lw.attn_norm); !r) { return r; }
         }
-        if (auto r = register_tensor(p + "attn_q.weight", lgpu, lw.wq); !r) { return r; }
-        if (bf.has_q_bias) {
-            if (auto r = register_tensor(p + "attn_q.bias", lgpu, lw.bq); !r) { return r; }
-        }
-        if (bf.has_kv) {
-            if (auto r = register_tensor(p + "attn_k.weight", lgpu, lw.wk); !r) { return r; }
-            if (bf.has_k_bias) {
-                if (auto r = register_tensor(p + "attn_k.bias", lgpu, lw.bk); !r) { return r; }
+        if (bf.is_recurrent) {
+            if (bf.has_fused_qkv_gate) {
+                if (auto r = register_tensor(p + "attn_qkv_gate.weight", lgpu, lw.wqkv_z); !r) { return r; }
+            } else if (bf.has_ssm_in) {
+                if (auto r = register_tensor(p + "ssm_in.weight", lgpu, lw.ssm_in); !r) { return r; }
+            } else {
+                if (auto r = register_tensor(p + "attn_qkv.weight", lgpu, lw.wqkv); !r) { return r; }
+                if (auto r = register_tensor(p + "attn_gate.weight", lgpu, lw.wqkv_gate); !r) { return r; }
             }
-            if (bf.has_v_weight) {
-                if (auto r = register_tensor(p + "attn_v.weight", lgpu, lw.wv); !r) { return r; }
-                if (bf.has_v_bias) {
-                    if (auto r = register_tensor(p + "attn_v.bias", lgpu, lw.bv); !r) { return r; }
+            if (auto r = register_tensor(p + "ssm_conv1d.weight", lgpu, lw.ssm_conv1d); !r) { return r; }
+            if (auto r = register_tensor(p + "ssm_dt.bias", lgpu, lw.ssm_dt); !r) { return r; }
+            if (auto r = register_tensor(p + "ssm_a", lgpu, lw.ssm_a); !r) { return r; }
+            if (bf.has_ssm_beta_alpha) {
+                const std::string ba_name = model->gguf_->find_tensor(p + "ssm_beta_alpha.weight")
+                    ? (p + "ssm_beta_alpha.weight") : (p + "ssm_ba.weight");
+                if (auto r = register_tensor(ba_name, lgpu, lw.ssm_beta_alpha); !r) { return r; }
+            } else {
+                if (auto r = register_tensor(p + "ssm_beta.weight", lgpu, lw.ssm_beta); !r) { return r; }
+                if (auto r = register_tensor(p + "ssm_alpha.weight", lgpu, lw.ssm_alpha); !r) { return r; }
+            }
+            if (auto r = register_tensor(p + "ssm_norm.weight", lgpu, lw.ssm_norm); !r) { return r; }
+            if (auto r = register_tensor(p + "ssm_out.weight", lgpu, lw.ssm_out); !r) { return r; }
+        } else {
+            if (auto r = register_tensor(p + "attn_q.weight", lgpu, lw.wq); !r) { return r; }
+            if (bf.has_q_bias) {
+                if (auto r = register_tensor(p + "attn_q.bias", lgpu, lw.bq); !r) { return r; }
+            }
+            if (bf.has_kv) {
+                if (auto r = register_tensor(p + "attn_k.weight", lgpu, lw.wk); !r) { return r; }
+                if (bf.has_k_bias) {
+                    if (auto r = register_tensor(p + "attn_k.bias", lgpu, lw.bk); !r) { return r; }
+                }
+                if (bf.has_v_weight) {
+                    if (auto r = register_tensor(p + "attn_v.weight", lgpu, lw.wv); !r) { return r; }
+                    if (bf.has_v_bias) {
+                        if (auto r = register_tensor(p + "attn_v.bias", lgpu, lw.bv); !r) { return r; }
+                    }
                 }
             }
-        }
-        if (auto r = register_tensor(p + "attn_output.weight", lgpu, lw.wo); !r) { return r; }
-        if (bf.has_o_bias) {
-            if (auto r = register_tensor(p + "attn_output.bias", lgpu, lw.bo); !r) { return r; }
+            if (auto r = register_tensor(p + "attn_output.weight", lgpu, lw.wo); !r) { return r; }
+            if (bf.has_o_bias) {
+                if (auto r = register_tensor(p + "attn_output.bias", lgpu, lw.bo); !r) { return r; }
+            }
+            if (bf.has_qsa_indexer) {
+                if (auto r = register_tensor(p + "indexer.q_proj.weight", lgpu, lw.indexer_q_proj); !r) { return r; }
+                if (auto r = register_tensor(p + "indexer.k_proj.weight", lgpu, lw.indexer_k_proj); !r) { return r; }
+                if (auto r = register_tensor(p + "indexer.q_norm.weight", lgpu, lw.indexer_q_norm); !r) { return r; }
+                if (auto r = register_tensor(p + "indexer.k_norm.weight", lgpu, lw.indexer_k_norm); !r) { return r; }
+            }
         }
         if (bf.has_q_norm) {
             if (auto r = register_tensor(p + "attn_q_norm.weight", lgpu, lw.attn_q_norm); !r) { return r; }

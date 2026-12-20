@@ -168,22 +168,63 @@ bool validate_paged_kv_config(const PagedKvConfig & cfg, bool has_gpu_device, st
         return set_err(err_out, "paged KV total block count overflow");
     }
 
-    uint64_t n_embd_k = 0;
-    uint64_t n_embd_v = 0;
-    if (!checked_mul_u64(static_cast<uint64_t>(cfg.n_head_kv), static_cast<uint64_t>(cfg.head_dim_k), n_embd_k) ||
-        !checked_mul_u64(static_cast<uint64_t>(cfg.n_head_kv), static_cast<uint64_t>(cfg.head_dim_v), n_embd_v)) {
-        return set_err(err_out, "paged KV embedding dimension overflow");
+    if (!cfg.head_dim_k_per_layer.empty() && static_cast<int64_t>(cfg.head_dim_k_per_layer.size()) != cfg.n_layers) {
+        return set_err(err_out, "paged KV head_dim_k_per_layer size mismatch");
     }
-    const uint64_t k_row = static_cast<uint64_t>(ggml_type_size(cfg.type_k)) * (n_embd_k / static_cast<uint64_t>(blck_k));
-    const uint64_t v_row = static_cast<uint64_t>(ggml_type_size(cfg.type_v)) * (n_embd_v / static_cast<uint64_t>(blck_v));
-    uint64_t kv_row = 0;
-    uint64_t blk_layer = 0;
+    if (!cfg.head_dim_v_per_layer.empty() && static_cast<int64_t>(cfg.head_dim_v_per_layer.size()) != cfg.n_layers) {
+        return set_err(err_out, "paged KV head_dim_v_per_layer size mismatch");
+    }
+    if (!cfg.n_head_kv_per_layer.empty() && static_cast<int64_t>(cfg.n_head_kv_per_layer.size()) != cfg.n_layers) {
+        return set_err(err_out, "paged KV n_head_kv_per_layer size mismatch");
+    }
+    if (!cfg.kv_source_layer.empty() && static_cast<int64_t>(cfg.kv_source_layer.size()) != cfg.n_layers) {
+        return set_err(err_out, "paged KV kv_source_layer size mismatch");
+    }
+    auto hd_k_for = [&](int64_t il) -> int64_t {
+        return !cfg.head_dim_k_per_layer.empty() ? cfg.head_dim_k_per_layer[static_cast<size_t>(il)] : cfg.head_dim_k;
+    };
+    auto hd_v_for = [&](int64_t il) -> int64_t {
+        return !cfg.head_dim_v_per_layer.empty() ? cfg.head_dim_v_per_layer[static_cast<size_t>(il)] : cfg.head_dim_v;
+    };
+    auto nh_kv_for = [&](int64_t il) -> int64_t {
+        return !cfg.n_head_kv_per_layer.empty() ? cfg.n_head_kv_per_layer[static_cast<size_t>(il)] : cfg.n_head_kv;
+    };
+
+    uint64_t row_all_layers = 0;
+    for (int64_t il = 0; il < cfg.n_layers; ++il) {
+        const int32_t src = !cfg.kv_source_layer.empty() ? cfg.kv_source_layer[static_cast<size_t>(il)] : -1;
+        if (src == -2) { continue; } // recurrent layer (no attention KV)
+        const int64_t hk = hd_k_for(il);
+        const int64_t hv = hd_v_for(il);
+        const int64_t nh = nh_kv_for(il);
+        if (hk <= 0 || hv <= 0 || nh <= 0 || (hk % blck_k) != 0 || (hv % blck_v) != 0) {
+            return set_err(err_out, "paged KV per-layer geometry invalid or unaligned at layer " + std::to_string(il));
+        }
+        if (src != -1) {
+            if (src < 0 || src >= il || cfg.kv_source_layer[static_cast<size_t>(src)] != -1) {
+                return set_err(err_out, "paged KV invalid kv_source_layer at layer " + std::to_string(il));
+            }
+            if (hd_k_for(src) != hk || hd_v_for(src) != hv || nh_kv_for(src) != nh) {
+                return set_err(err_out, "paged KV shared layer shape mismatch at layer " + std::to_string(il));
+            }
+            continue;
+        }
+        uint64_t n_embd_k = 0, n_embd_v = 0;
+        if (!checked_mul_u64(static_cast<uint64_t>(nh), static_cast<uint64_t>(hk), n_embd_k) ||
+            !checked_mul_u64(static_cast<uint64_t>(nh), static_cast<uint64_t>(hv), n_embd_v)) {
+            return set_err(err_out, "paged KV embedding dimension overflow");
+        }
+        const uint64_t kr = static_cast<uint64_t>(ggml_type_size(cfg.type_k)) * (n_embd_k / static_cast<uint64_t>(blck_k));
+        const uint64_t vr = static_cast<uint64_t>(ggml_type_size(cfg.type_v)) * (n_embd_v / static_cast<uint64_t>(blck_v));
+        uint64_t kvr = 0;
+        if (!checked_add_u64(kr, vr, kvr) || !checked_add_u64(row_all_layers, kvr, row_all_layers)) {
+            return set_err(err_out, "paged KV row byte overflow");
+        }
+    }
     uint64_t blk_all = 0;
     uint64_t gpu_slots = 0;
     uint64_t host_slots = 0;
-    if (!checked_add_u64(k_row, v_row, kv_row) ||
-        !checked_mul_u64(kv_row, cfg.block_size, blk_layer) ||
-        !checked_mul_u64(blk_layer, static_cast<uint64_t>(cfg.n_layers), blk_all) ||
+    if (!checked_mul_u64(row_all_layers, cfg.block_size, blk_all) ||
         !checked_mul_u64(cfg.gpu_blocks, cfg.block_size, gpu_slots) ||
         !checked_mul_u64(cfg.host_blocks, cfg.block_size, host_slots) ||
         gpu_slots > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
@@ -246,6 +287,9 @@ void PagedKvCache::destroy_locked() {
     has_gpu_ = false;
     k_row_bytes_ = 0;
     v_row_bytes_ = 0;
+    row_bytes_all_layers_ = 0;
+    k_row_bytes_layer_.clear();
+    v_row_bytes_layer_.clear();
     block_bytes_all_layers_ = 0;
     alloc_calls_ = 0;
     copy_calls_ = 0;
@@ -287,13 +331,28 @@ PagedKvStatus PagedKvCache::allocate(
     gpu_backend_ = has_gpu_ ? gpu_backend : nullptr;
     cpu_backend_ = cpu_backend;
 
-    const int64_t n_embd_k_gqa = cfg.n_head_kv * cfg.head_dim_k;
-    const int64_t n_embd_v_gqa = cfg.n_head_kv * cfg.head_dim_v;
-    k_row_bytes_ = ggml_row_size(cfg.type_k, n_embd_k_gqa);
-    v_row_bytes_ = ggml_row_size(cfg.type_v, n_embd_v_gqa);
-    block_bytes_all_layers_ = static_cast<uint64_t>(k_row_bytes_ + v_row_bytes_) *
-                              static_cast<uint64_t>(cfg.block_size) *
-                              static_cast<uint64_t>(cfg.n_layers);
+    auto hd_k_at = [&](int64_t il) -> int64_t {
+        return !cfg.head_dim_k_per_layer.empty() ? cfg.head_dim_k_per_layer[static_cast<size_t>(il)] : cfg.head_dim_k;
+    };
+    auto hd_v_at = [&](int64_t il) -> int64_t {
+        return !cfg.head_dim_v_per_layer.empty() ? cfg.head_dim_v_per_layer[static_cast<size_t>(il)] : cfg.head_dim_v;
+    };
+    auto nh_kv_at = [&](int64_t il) -> int64_t {
+        return !cfg.n_head_kv_per_layer.empty() ? cfg.n_head_kv_per_layer[static_cast<size_t>(il)] : cfg.n_head_kv;
+    };
+    k_row_bytes_ = ggml_row_size(cfg.type_k, cfg.n_head_kv * cfg.head_dim_k);
+    v_row_bytes_ = ggml_row_size(cfg.type_v, cfg.n_head_kv * cfg.head_dim_v);
+    k_row_bytes_layer_.assign(static_cast<size_t>(cfg.n_layers), 0);
+    v_row_bytes_layer_.assign(static_cast<size_t>(cfg.n_layers), 0);
+    row_bytes_all_layers_ = 0;
+    for (int64_t il = 0; il < cfg.n_layers; ++il) {
+        const size_t i = static_cast<size_t>(il);
+        if (kv_source_at(static_cast<int32_t>(il)) != -1) { continue; }
+        k_row_bytes_layer_[i] = ggml_row_size(cfg.type_k, nh_kv_at(il) * hd_k_at(il));
+        v_row_bytes_layer_[i] = ggml_row_size(cfg.type_v, nh_kv_at(il) * hd_v_at(il));
+        row_bytes_all_layers_ += static_cast<uint64_t>(k_row_bytes_layer_[i] + v_row_bytes_layer_[i]);
+    }
+    block_bytes_all_layers_ = row_bytes_all_layers_ * static_cast<uint64_t>(cfg.block_size);
 
     const size_t n_tier_tensors = (cfg.gpu_blocks > 0 ? static_cast<size_t>(cfg.n_layers) * 2u : 0u) +
                                   (cfg.host_blocks > 0 ? static_cast<size_t>(cfg.n_layers) * 2u : 0u) + 2u;
@@ -332,8 +391,11 @@ PagedKvStatus PagedKvCache::allocate(
         const char * tag = (tier == KvTier::Gpu) ? "g" : "h";
 
         for (int64_t il = 0; il < cfg.n_layers; ++il) {
-            ggml_tensor * tk = ggml_new_tensor_2d(ggml_ctx_, cfg.type_k, n_embd_k_gqa, static_cast<int64_t>(total_slots));
-            ggml_tensor * tv = ggml_new_tensor_2d(ggml_ctx_, cfg.type_v, n_embd_v_gqa, static_cast<int64_t>(total_slots));
+            if (kv_source_at(static_cast<int32_t>(il)) != -1) { continue; }
+            const int64_t n_embd_k_l = nh_kv_at(il) * hd_k_at(il);
+            const int64_t n_embd_v_l = nh_kv_at(il) * hd_v_at(il);
+            ggml_tensor * tk = ggml_new_tensor_2d(ggml_ctx_, cfg.type_k, n_embd_k_l, static_cast<int64_t>(total_slots));
+            ggml_tensor * tv = ggml_new_tensor_2d(ggml_ctx_, cfg.type_v, n_embd_v_l, static_cast<int64_t>(total_slots));
             if (!tk || !tv) {
                 set_err(err_out, "failed to create paged KV tensor headers");
                 return PagedKvStatus::OutOfMemory;
@@ -362,6 +424,10 @@ PagedKvStatus PagedKvCache::allocate(
             }
         }
 
+        if (k_total == 0 && v_total == 0) {
+            out.total_bytes = 0;
+            return PagedKvStatus::Ok;
+        }
         std::vector<BatchAllocSpec> specs(2);
         specs[0].cls = cls;
         specs[0].buft = buft;
@@ -383,10 +449,18 @@ PagedKvStatus PagedKvCache::allocate(
         uint8_t * v_base = static_cast<uint8_t *>(out.handles[1].base);
         for (int64_t il = 0; il < cfg.n_layers; ++il) {
             const size_t i = static_cast<size_t>(il);
+            if (kv_source_at(static_cast<int32_t>(il)) != -1) { continue; }
             if (ggml_backend_tensor_alloc(out.handles[0].buffer, out.k_layers[i], k_base + k_offs[i]) != GGML_STATUS_SUCCESS ||
                 ggml_backend_tensor_alloc(out.handles[1].buffer, out.v_layers[i], v_base + v_offs[i]) != GGML_STATUS_SUCCESS) {
                 set_err(err_out, "ggml_backend_tensor_alloc failed for paged KV slab");
                 return PagedKvStatus::OutOfMemory;
+            }
+        }
+        for (int64_t il = 0; il < cfg.n_layers; ++il) {
+            const int32_t src = kv_source_at(static_cast<int32_t>(il));
+            if (src >= 0 && src < cfg.n_layers) {
+                out.k_layers[static_cast<size_t>(il)] = out.k_layers[static_cast<size_t>(src)];
+                out.v_layers[static_cast<size_t>(il)] = out.v_layers[static_cast<size_t>(src)];
             }
         }
         out.total_bytes = out.handles[0].capacity + out.handles[1].capacity;
@@ -429,14 +503,26 @@ PagedKvStatus PagedKvCache::allocate(
         }
     }
 
-    // Orthogonal Sylvester Hadamard rotation tensors for quantized KV (shared across layers).
-    if (cfg.enable_kv_rotation && ggml_is_quantized(cfg.type_k) && (cfg.head_dim_k % 64) == 0) {
-        n_rot_k_ = 64;
-        while ((cfg.head_dim_k % (2 * n_rot_k_)) == 0) { n_rot_k_ *= 2; }
-    }
-    if (cfg.enable_kv_rotation && ggml_is_quantized(cfg.type_v) && (cfg.head_dim_v % 64) == 0) {
-        n_rot_v_ = 64;
-    }
+    // Orthogonal Sylvester Hadamard rotation tensors for quantized KV (divides every KV-owning layer).
+    auto common_rot = [&](bool is_k) -> int32_t {
+        int64_t base_hd = is_k ? cfg.head_dim_k : cfg.head_dim_v;
+        if ((base_hd % 64) != 0) { return 0; }
+        int32_t rot = 64;
+        while ((base_hd % (2 * rot)) == 0) { rot *= 2; }
+        while (rot >= 64) {
+            bool ok = true;
+            for (int64_t il = 0; il < cfg.n_layers; ++il) {
+                if (kv_source_at(static_cast<int32_t>(il)) != -1) { continue; }
+                const int64_t hd = is_k ? hd_k_at(il) : hd_v_at(il);
+                if ((hd % rot) != 0) { ok = false; break; }
+            }
+            if (ok) { return rot; }
+            rot /= 2;
+        }
+        return 0;
+    };
+    if (cfg.enable_kv_rotation && ggml_is_quantized(cfg.type_k)) { n_rot_k_ = common_rot(true); }
+    if (cfg.enable_kv_rotation && ggml_is_quantized(cfg.type_v)) { n_rot_v_ = (common_rot(false) >= 64) ? 64 : 0; }
     if (n_rot_k_ > 0 || n_rot_v_ > 0) {
         ggml_backend_buffer_type_t rot_buft = has_gpu_ ? ggml_backend_dev_buffer_type(gpu_dev_) : ggml_backend_cpu_buffer_type();
         const size_t align_rot = std::max<size_t>(ggml_backend_buft_get_alignment(rot_buft), 32);
@@ -552,20 +638,32 @@ ggml_tensor * PagedKvCache::build_k_read_view(ggml_context * ctx, int32_t il, Kv
     std::lock_guard<std::mutex> lk(mu_);
     const TierSlab & s = slab(tier);
     ggml_tensor * base = s.k_layers[static_cast<size_t>(il)];
+    if (!base) { return nullptr; }
+    const int32_t src = (kv_source_at(il) >= 0) ? kv_source_at(il) : il;
+    const int64_t nh = (src >= 0 && static_cast<size_t>(src) < cfg_.n_head_kv_per_layer.size() && cfg_.n_head_kv_per_layer[static_cast<size_t>(src)] > 0)
+        ? cfg_.n_head_kv_per_layer[static_cast<size_t>(src)] : cfg_.n_head_kv;
+    const int64_t hd = (src >= 0 && static_cast<size_t>(src) < cfg_.head_dim_k_per_layer.size() && cfg_.head_dim_k_per_layer[static_cast<size_t>(src)] > 0)
+        ? cfg_.head_dim_k_per_layer[static_cast<size_t>(src)] : cfg_.head_dim_k;
     const int32_t cap = static_cast<int32_t>(s.total_blocks * cfg_.block_size);
     const int32_t rows = std::min(n_kv, cap);
     ggml_tensor * v = ggml_view_2d(ctx, base, base->ne[0], rows, base->nb[1], 0);
-    return ggml_reshape_3d(ctx, v, cfg_.head_dim_k, cfg_.n_head_kv, rows);
+    return ggml_reshape_3d(ctx, v, hd, nh, rows);
 }
 
 ggml_tensor * PagedKvCache::build_v_read_view(ggml_context * ctx, int32_t il, KvTier tier, int32_t n_kv) const {
     std::lock_guard<std::mutex> lk(mu_);
     const TierSlab & s = slab(tier);
     ggml_tensor * base = s.v_layers[static_cast<size_t>(il)];
+    if (!base) { return nullptr; }
+    const int32_t src = (kv_source_at(il) >= 0) ? kv_source_at(il) : il;
+    const int64_t nh = (src >= 0 && static_cast<size_t>(src) < cfg_.n_head_kv_per_layer.size() && cfg_.n_head_kv_per_layer[static_cast<size_t>(src)] > 0)
+        ? cfg_.n_head_kv_per_layer[static_cast<size_t>(src)] : cfg_.n_head_kv;
+    const int64_t hd = (src >= 0 && static_cast<size_t>(src) < cfg_.head_dim_v_per_layer.size() && cfg_.head_dim_v_per_layer[static_cast<size_t>(src)] > 0)
+        ? cfg_.head_dim_v_per_layer[static_cast<size_t>(src)] : cfg_.head_dim_v;
     const int32_t cap = static_cast<int32_t>(s.total_blocks * cfg_.block_size);
     const int32_t rows = std::min(n_kv, cap);
     ggml_tensor * v = ggml_view_2d(ctx, base, base->ne[0], rows, base->nb[1], 0);
-    return ggml_reshape_3d(ctx, v, cfg_.head_dim_v, cfg_.n_head_kv, rows);
+    return ggml_reshape_3d(ctx, v, hd, nh, rows);
 }
 
 std::string PagedKvCache::default_private_domain(int32_t seq_id, uint32_t seq_gen) const {

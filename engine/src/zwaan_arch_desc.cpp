@@ -22,6 +22,10 @@ const char * arch_kind_name(ArchKind kind) {
         case ArchKind::Qwen3Moe:    return "qwen3_moe";
         case ArchKind::Olmoe:       return "olmoe";
         case ArchKind::Gemma4Dense: return "gemma4_dense";
+        case ArchKind::Qwen35Dense: return "qwen35_dense";
+        case ArchKind::Qwen35Moe:   return "qwen35_moe";
+        case ArchKind::Qwen3Next:   return "qwen3next";
+        case ArchKind::Qwen4Exp:    return "qwen4exp";
         case ArchKind::Unsupported: return "unsupported";
     }
     return "unsupported";
@@ -292,9 +296,47 @@ bool map_arch_profile(const ModelMetadata & meta, ModelArchDesc & d, std::string
         d.final_logit_softcap = meta.final_logit_softcap;
         return true;
     }
-    if (a == "qwen35" || a == "qwen35moe" || a == "qwen4exp" || a == "mamba" || a == "mamba2" ||
+    if (a == "qwen35") {
+        if (is_moe) {
+            err = "qwen35 model declares MoE experts; use architecture 'qwen35moe' instead";
+            return false;
+        }
+        d.kind      = ArchKind::Qwen35Dense;
+        d.rope_mode = RopeMode::Imrope;
+        d.use_qk_norm = true;
+        return true;
+    }
+    if (a == "qwen35moe" || a == "qwen3next") {
+        if (!is_moe) {
+            err = a + " requires expert_count > 0 and expert_used_count > 0";
+            return false;
+        }
+        d.kind                      = (a == "qwen3next") ? ArchKind::Qwen3Next : ArchKind::Qwen35Moe;
+        d.rope_mode                 = (a == "qwen3next") ? RopeMode::Neox : RopeMode::Imrope;
+        d.use_qk_norm               = true;
+        d.moe.enabled               = true;
+        d.moe.norm_weights          = true;
+        d.moe.has_shared_expert     = true;
+        d.moe.has_shared_expert_gate = true;
+        return true;
+    }
+    if (a == "qwen4exp") {
+        if (!is_moe) {
+            err = "qwen4exp requires expert_count > 0 and expert_used_count > 0";
+            return false;
+        }
+        d.kind                      = ArchKind::Qwen4Exp;
+        d.rope_mode                 = RopeMode::Imrope;
+        d.use_qk_norm               = true;
+        d.moe.enabled               = true;
+        d.moe.norm_weights          = true;
+        d.moe.has_shared_expert     = true;
+        d.moe.has_shared_expert_gate = true;
+        return true;
+    }
+    if (a == "mamba" || a == "mamba2" ||
         a == "rwkv6" || a == "rwkv7" || a == "jamba" || a == "falcon-h1" || a == "nemotron-h") {
-        err = "unsupported hybrid/recurrent architecture '" + a + "' in Z4.1 (tracked for Z4.2 / #27)";
+        err = "unsupported hybrid/recurrent architecture '" + a + "' in Z4.2 (only Qwen DeltaNet hybrids supported)";
         return false;
     }
     if (a == "deepseek2" || a == "deepseek32" || a == "deepseek4" || a == "kimi-linear") {
@@ -330,19 +372,21 @@ ArchValidationResult extract_and_validate_arch(
         out_desc.mla.kv_lora_rank = meta.kv_lora_rank;
         out_desc.mla.q_lora_rank  = meta.q_lora_rank;
     }
-    if (meta.has_recurrent) {
+    const bool is_qwen_hybrid = (meta.architecture == "qwen35" || meta.architecture == "qwen35moe" ||
+                                 meta.architecture == "qwen3next" || meta.architecture == "qwen4exp");
+    if (meta.has_recurrent && !is_qwen_hybrid) {
         out_desc.recurrent.kind = RecurrentStateKind::Other;
-        return fail(meta.architecture + " model declares recurrent/SSM layers; tracked for Z4.2 (#27)");
+        return fail(meta.architecture + " model declares recurrent/SSM layers; unsupported outside Qwen DeltaNet hybrids");
     }
     if (out_desc.mla.present) {
         return fail(meta.architecture + " model declares MLA latent attention (kv_lora_rank=" +
-                    std::to_string(meta.kv_lora_rank) + "); outside Z4.1 scope");
+                    std::to_string(meta.kv_lora_rank) + "); outside Z4.2 scope");
     }
-    if (meta.has_sparse_indexer) {
-        return fail(meta.architecture + " model declares sparse attention indexer; outside Z4.1 scope");
+    if (meta.has_sparse_indexer && meta.architecture != "qwen4exp") {
+        return fail(meta.architecture + " model declares sparse attention indexer; only qwen4exp QSA supported in Z4.2");
     }
-    if (meta.has_per_layer_embd && meta.architecture != "gemma4") {
-        return fail(meta.architecture + " model declares per-layer embeddings (PLE); outside Z4.1b scope");
+    if (meta.has_per_layer_embd && meta.architecture != "gemma4" && meta.architecture != "qwen4exp") {
+        return fail(meta.architecture + " model declares per-layer embeddings (PLE); outside Z4.2 scope");
     }
     if (meta.shared_kv_layers > 0 && meta.architecture != "gemma4") {
         return fail(meta.architecture + " model declares shared_kv_layers=" +
@@ -444,7 +488,12 @@ ArchValidationResult extract_and_validate_arch(
 
     const float freq_base = meta.rope_freq_base > 0.0f ? meta.rope_freq_base : 10000.0f;
     const int64_t rope_dim = meta.rope_dim_count > 0 ? meta.rope_dim_count : meta.key_length;
-    if (rope_dim != meta.key_length) {
+    if (is_hybrid_arch(out_desc.kind)) {
+        if (rope_dim <= 0 || rope_dim > meta.key_length || (rope_dim % 2) != 0) {
+            return fail("invalid partial RoPE rope_dim=" + std::to_string(rope_dim) +
+                        " for head_dim=" + std::to_string(meta.key_length));
+        }
+    } else if (rope_dim != meta.key_length) {
         return fail("partial RoPE (rope_dim=" + std::to_string(rope_dim) +
                     " != head_dim=" + std::to_string(meta.key_length) + ") is unsupported in Z4.1");
     }
@@ -582,6 +631,10 @@ ArchValidationResult extract_and_validate_arch(
     out_desc.add_bos_token   = model.kv_bool("tokenizer.ggml.add_bos_token").value_or(false);
     out_desc.tokenizer_model = model.kv_string("tokenizer.ggml.model").value_or("");
     out_desc.tokenizer_pre   = model.kv_string("tokenizer.ggml.pre").value_or("");
+
+    if (is_hybrid_arch(out_desc.kind)) {
+        return detail::validate_hybrid_arch_and_tensors(model, out_desc);
+    }
 
     // Validate global tensors before any allocation.
     bool present = false;

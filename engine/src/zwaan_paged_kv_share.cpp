@@ -50,6 +50,7 @@ bool PrefixIdentity::operator==(const PrefixIdentity & o) const {
         && type_v           == o.type_v
         && block_size       == o.block_size
         && pos_start        == o.pos_start
+        && compat_digest    == o.compat_digest
         && token_ids        == o.token_ids;
 }
 
@@ -69,6 +70,7 @@ uint64_t PagedKvCache::hash_prefix_locked(const PrefixIdentity & id) const {
     h = hash_mix(h, static_cast<uint64_t>(id.type_v));
     h = hash_mix(h, id.block_size);
     h = hash_mix(h, static_cast<uint64_t>(static_cast<uint32_t>(id.pos_start)));
+    h = hash_mix(h, id.compat_digest);
     if (!id.token_ids.empty()) {
         h = hash_bytes(h, id.token_ids.data(), id.token_ids.size() * sizeof(int32_t));
     } else {
@@ -91,6 +93,7 @@ PrefixIdentity PagedKvCache::make_block_prefix_id_locked(int32_t seq_id, uint32_
     id.type_v           = cfg_.type_v;
     id.block_size       = cfg_.block_size;
     id.pos_start        = static_cast<int32_t>(logical_blk * cfg_.block_size);
+    id.compat_digest    = cfg_.compat_digest;
     const size_t end_tok = std::min<size_t>(sq.token_ids.size(), static_cast<size_t>(id.pos_start) + n_valid);
     id.token_ids.assign(sq.token_ids.begin(), sq.token_ids.begin() + static_cast<std::ptrdiff_t>(end_tok));
     return id;
@@ -126,6 +129,7 @@ PagedKvStatus PagedKvCache::copy_all_layers_locked(
     const bool use_gpu_stream = (src_tier == KvTier::Gpu || dst_tier == KvTier::Gpu) && gpu_backend_ != nullptr;
 
     for (int32_t il = 0; il < static_cast<int32_t>(cfg_.n_layers); ++il) {
+        if (!owns_kv_at(il)) { continue; }
         for (int is_v = 0; is_v < 2; ++is_v) {
             const bool is_k = (is_v == 0);
             size_t src_off = 0, src_full = 0, dst_off = 0, dst_full = 0;
@@ -134,7 +138,7 @@ PagedKvStatus PagedKvCache::copy_all_layers_locked(
                 set_err(err_out, "KV copy offset overflow");
                 return PagedKvStatus::IntegerOverflow;
             }
-            const size_t nbytes = static_cast<size_t>(n_rows) * (is_k ? k_row_bytes_ : v_row_bytes_);
+            const size_t nbytes = static_cast<size_t>(n_rows) * (is_k ? k_row_bytes_at(il) : v_row_bytes_at(il));
             ggml_tensor * st = is_k ? src.k_layers[static_cast<size_t>(il)] : src.v_layers[static_cast<size_t>(il)];
             ggml_tensor * dt = is_k ? dst.k_layers[static_cast<size_t>(il)] : dst.v_layers[static_cast<size_t>(il)];
 
@@ -445,6 +449,7 @@ PagedKvStatus PagedKvCache::attach_cached_prefix(
         query.type_v           = cfg_.type_v;
         query.block_size       = cfg_.block_size;
         query.pos_start        = static_cast<int32_t>(b_start);
+        query.compat_digest    = cfg_.compat_digest;
         query.token_ids.assign(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(b_start + n_valid));
 
         const uint64_t hval = hash_prefix_locked(query);
@@ -599,7 +604,7 @@ PagedKvStatus PagedKvCache::ensure_writable_locked(
     sq.blocks[logical_blk] = new_h;
     release_block_locked(old_h, nullptr);
     counters_.cow_copies += 1;
-    counters_.cow_bytes += static_cast<uint64_t>(n_valid) * static_cast<uint64_t>(k_row_bytes_ + v_row_bytes_) * static_cast<uint64_t>(cfg_.n_layers);
+    counters_.cow_bytes += static_cast<uint64_t>(n_valid) * row_bytes_all_layers_;
     out_h = new_h;
     return PagedKvStatus::Ok;
 }

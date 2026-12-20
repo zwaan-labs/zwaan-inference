@@ -142,6 +142,33 @@ struct ModelMetadata {
     bool                 has_recurrent      = false;
     bool                 has_sparse_indexer = false;
     bool                 has_per_layer_embd = false;
+    // Hybrid / SSM / DeltaNet / Conv / HyperConn / SparseIdx / PLE metadata (Z4.2)
+    int64_t              ssm_conv_kernel    = 0;
+    int64_t              ssm_inner_size     = 0;
+    int64_t              ssm_state_size     = 0;
+    int64_t              ssm_time_step_rank = 0;
+    int64_t              ssm_group_count    = 0;
+    int64_t              full_attention_interval = 0;
+    std::vector<int64_t> recurrent_layers;
+    std::vector<int64_t> rope_dimension_sections;
+    int64_t              hc_count           = 0;
+    int64_t              hc_low_rank        = 0;
+    int64_t              indexer_head_count = 0;
+    int64_t              indexer_key_length = 0;
+    int64_t              indexer_top_k      = 0;
+    std::vector<int64_t> compress_ratios;
+    std::vector<int64_t> ple_layers;
+    int64_t              ple_ngram_size     = 0;
+    int64_t              ple_heads_per_ngram = 0;
+    int64_t              ple_conv_kernel    = 0;
+    int64_t              ple_eos_token_id   = 0;
+    int64_t              ple_image_token_id = 0;
+    std::vector<uint64_t> ple_layer_multipliers;
+    std::vector<uint64_t> ple_head_offsets;
+    std::vector<uint64_t> ple_head_vocab_sizes;
+    int64_t              shortconv_l_cache  = 0;
+    int64_t              wkv_head_size      = 0;
+    int64_t              pad_token_id       = -1;
     uint64_t             total_kv_pairs     = 0;
 };
 

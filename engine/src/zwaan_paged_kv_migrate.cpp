@@ -143,9 +143,7 @@ PagedKvStatus PagedKvCache::complete_migration_locked(BlockHandle h, std::string
     b->last_access_tick = ++tick_;
     free_tier_slot_locked(old_tier, old_slot);
 
-    const uint64_t bytes = static_cast<uint64_t>(b->valid_tokens) *
-                           static_cast<uint64_t>(k_row_bytes_ + v_row_bytes_) *
-                           static_cast<uint64_t>(cfg_.n_layers);
+    const uint64_t bytes = static_cast<uint64_t>(b->valid_tokens) * row_bytes_all_layers_;
     if (new_tier == KvTier::Gpu) { counters_.mig_h2d_count += 1; }
     else                         { counters_.mig_d2h_count += 1; }
     counters_.mig_bytes += bytes;
@@ -427,7 +425,7 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
             target_h = nh;
             pin_once(nh);
             counters_.cow_copies += 1;
-            counters_.cow_bytes += static_cast<uint64_t>(n_valid) * static_cast<uint64_t>(k_row_bytes_ + v_row_bytes_) * static_cast<uint64_t>(cfg_.n_layers);
+            counters_.cow_bytes += static_cast<uint64_t>(n_valid) * row_bytes_all_layers_;
         }
 
         BlockEntry & wb = blocks_[target_h.id];

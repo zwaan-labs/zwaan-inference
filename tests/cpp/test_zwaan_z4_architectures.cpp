@@ -314,7 +314,12 @@ void test_state_compat_contract() {
     base.kv_type_k        = GGML_TYPE_F16;
     base.kv_type_v        = GGML_TYPE_F16;
     base.kv_block_size    = 16;
-    base.attn_semantics   = {AttentionImplKind::FlashAttn, "ggml-1579b02", AccumPrecision::F16, true, false, false, ""};
+    base.attn_semantics.impl            = AttentionImplKind::FlashAttn;
+    base.attn_semantics.backend_name    = "cuda";
+    base.attn_semantics.device_arch     = "sm_86";
+    base.attn_semantics.kernel_version  = "ggml-1579b02";
+    base.attn_semantics.effective_accum = AccumPrecision::F16;
+    base.attn_semantics.flash_attn_on   = true;
 
     check(evaluate_state_compatibility(base, base, StateTransitionKind::ReuseInPlace).compatible(),
           "state_compat: identical in-place reuse");
@@ -339,7 +344,14 @@ void test_state_compat_contract() {
           "state_compat: FlashAttn vs Standard invalidates");
 
     auto diff_rec = base;
-    diff_rec.recurrent_schema = {RecurrentStateKind::DeltaNet, 3, 4, 128, 4096, 16, 32, 0, 0, 1024};
+    diff_rec.recurrent_schema.kind             = RecurrentStateKind::DeltaNet;
+    diff_rec.recurrent_schema.recurrent_layers = 3;
+    diff_rec.recurrent_schema.conv_kernel      = 4;
+    diff_rec.recurrent_schema.state_size       = 128;
+    diff_rec.recurrent_schema.inner_size       = 4096;
+    diff_rec.recurrent_schema.group_count      = 16;
+    diff_rec.recurrent_schema.time_step_rank   = 32;
+    diff_rec.recurrent_schema.state_bytes_seq  = 1024;
     check(evaluate_state_compatibility(base, diff_rec, StateTransitionKind::ReuseInPlace).verdict ==
               StateCompatVerdict::IncompatibleRecurrent,
           "state_compat: recurrent schema mismatch invalidates");
@@ -370,7 +382,7 @@ void test_negative_controls() {
     expect_reject(s, "gemma4_moe", "Z4.3");
     s.is_moe = false; s.n_expert = 0; s.n_expert_used = 0; s.n_ff_exp = 0;
     s.arch = "qwen4exp";
-    expect_reject(s, "qwen4exp", "Z4.2");
+    expect_reject(s, "qwen4exp_dense_rejected", "expert_count");
     s.arch = "deepseek2"; s.kv_lora_rank = 64;
     expect_reject(s, "deepseek2_mla", "MLA");
     s.kv_lora_rank = 0; s.arch = "openai-moe";

@@ -81,6 +81,7 @@ struct PrefixIdentity {
     ggml_type            type_v     = GGML_TYPE_F16;
     uint32_t             block_size = 0;
     int32_t              pos_start  = 0;
+    uint64_t             compat_digest = 0;
     std::vector<int32_t> token_ids;
 
     bool operator==(const PrefixIdentity & o) const;
@@ -105,6 +106,13 @@ struct PagedKvConfig {
     bool        enable_prefix_cache = true;
     bool        enable_checksums   = false;
     uint32_t    max_cached_blocks  = 0;    // 0 = bounded by total physical slots (never unbounded)
+    // Optional heterogeneous per-layer KV geometry & ownership map (#52 + Z4.2 hybrids):
+    // kv_source_layer[il]: -1 = owns slab, >=0 = aliases earlier layer's slab, -2 = no KV (recurrent layer).
+    std::vector<int64_t> n_head_kv_per_layer;
+    std::vector<int64_t> head_dim_k_per_layer;
+    std::vector<int64_t> head_dim_v_per_layer;
+    std::vector<int32_t> kv_source_layer;
+    uint64_t             compat_digest = 0;
     std::string model_sha256;
     std::string model_revision;
     std::string arch_kind;
@@ -224,6 +232,19 @@ public:
     int32_t tier_slot_capacity(KvTier tier) const;
     size_t k_row_bytes() const { return k_row_bytes_; }
     size_t v_row_bytes() const { return v_row_bytes_; }
+    size_t k_row_bytes_at(int32_t il) const {
+        return (il >= 0 && static_cast<size_t>(il) < k_row_bytes_layer_.size())
+            ? k_row_bytes_layer_[static_cast<size_t>(il)] : k_row_bytes_;
+    }
+    size_t v_row_bytes_at(int32_t il) const {
+        return (il >= 0 && static_cast<size_t>(il) < v_row_bytes_layer_.size())
+            ? v_row_bytes_layer_[static_cast<size_t>(il)] : v_row_bytes_;
+    }
+    int32_t kv_source_at(int32_t il) const {
+        return (il >= 0 && static_cast<size_t>(il) < cfg_.kv_source_layer.size())
+            ? cfg_.kv_source_layer[static_cast<size_t>(il)] : -1;
+    }
+    bool owns_kv_at(int32_t il) const { return kv_source_at(il) == -1; }
     uint64_t block_bytes_all_layers() const { return block_bytes_all_layers_; }
 
     // Test-only fault injection control.
@@ -379,6 +400,9 @@ private:
     bool                 has_gpu_      = false;
     size_t               k_row_bytes_  = 0;
     size_t               v_row_bytes_  = 0;
+    uint64_t             row_bytes_all_layers_ = 0;
+    std::vector<size_t>  k_row_bytes_layer_;
+    std::vector<size_t>  v_row_bytes_layer_;
     uint64_t             block_bytes_all_layers_ = 0;
     uint64_t             tick_         = 1;
     int32_t              alloc_calls_  = 0;

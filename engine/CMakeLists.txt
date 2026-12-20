@@ -41,15 +41,20 @@ target_include_directories(zwaan_native_core_objs
 
 add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_arch_desc.cpp
+    src/zwaan_arch_hybrid_desc.cpp
     src/zwaan_arch_ops.cpp
+    src/zwaan_hybrid_ops.cpp
     src/zwaan_weight_loader.cpp
     src/zwaan_kv_cache.cpp
+    src/zwaan_recurrent_state.cpp
+    src/zwaan_recurrent_checkpoint.cpp
     src/zwaan_paged_kv_alloc.cpp
     src/zwaan_paged_kv_seq.cpp
     src/zwaan_paged_kv_share.cpp
     src/zwaan_paged_kv_migrate.cpp
     src/zwaan_qwen2_graph.cpp
     src/zwaan_qwen2_runner.cpp
+    src/zwaan_qwen2_eval.cpp
     src/zwaan_qwen2_lifecycle_seq.cpp
     src/zwaan_sampling.cpp
     src/zwaan_tokenizer.cpp

@@ -179,14 +179,51 @@ struct SeqTrace {
 struct DiffStats {
     int first_div_tok = -1;
     int first_div_logit_step = -1;
-    float max_logit_abs = 0.0f;
+    float max_logit_abs = 0.0f;        // Free-running all steps (kept for backward comparison)
+    float pre_div_max_logit_abs = 0.0f; // Max abs diff strictly before first_div_tok
+    float at_div_max_logit_abs = 0.0f;  // Max abs diff at first_div_tok (same history)
+    float at_div_max_logit_rel = 0.0f;  // Max rel diff at first_div_tok (|a-b|/max(|a|,|b|,1e-6))
+    float tf_max_logit_abs = 0.0f;      // Teacher-forced identical history across all steps
+    float tf_max_logit_rel = 0.0f;
+    double tf_rms_logit_err = 0.0;
+    int tf_first_div_step = -1;
     double rms_logit_err = 0.0;
     int step0_div_exact = 0;
+    uint64_t rng_state_before_draw = 0;
     TopInfo ref_info;
     TopInfo cand_info;
 };
 
-static DiffStats compare_traces(const SeqTrace & ref, const SeqTrace & cand, float temp, int32_t top_k, float top_p, uint32_t seed, uint64_t stream_seq) {
+static void accumulate_step_diff(
+        const std::vector<float> & a,
+        const std::vector<float> & b,
+        float & out_max_abs,
+        float & out_max_rel,
+        double & out_sum_sq,
+        size_t & out_count,
+        int * out_exact_diff_count) {
+    const size_t v = std::min(a.size(), b.size());
+    for (size_t i = 0; i < v; ++i) {
+        const float d = std::fabs(a[i] - b[i]);
+        if (d > out_max_abs) out_max_abs = d;
+        const float denom = std::max({std::fabs(a[i]), std::fabs(b[i]), 1e-6f});
+        const float rel = d / denom;
+        if (rel > out_max_rel) out_max_rel = rel;
+        if (d > 0.0f && out_exact_diff_count) ++(*out_exact_diff_count);
+        out_sum_sq += static_cast<double>(d) * static_cast<double>(d);
+    }
+    out_count += v;
+}
+
+static DiffStats compare_traces(
+        const SeqTrace & ref,
+        const SeqTrace & cand,
+        const SeqTrace * cand_tf,
+        float temp,
+        int32_t top_k,
+        float top_p,
+        uint32_t seed,
+        uint64_t stream_seq) {
     DiffStats ds;
     const size_t n = std::min(ref.toks.size(), cand.toks.size());
     for (size_t s = 0; s < n; ++s) {
@@ -196,29 +233,50 @@ static DiffStats compare_traces(const SeqTrace & ref, const SeqTrace & cand, flo
     double sum_sq = 0.0;
     size_t total_el = 0;
     for (size_t s = 0; s < ns; ++s) {
-        const auto & a = ref.logits_by_step[s];
-        const auto & b = cand.logits_by_step[s];
-        const size_t v = std::min(a.size(), b.size());
-        bool any_step_diff = false;
-        for (size_t i = 0; i < v; ++i) {
-            const float d = std::fabs(a[i] - b[i]);
-            if (d > ds.max_logit_abs) ds.max_logit_abs = d;
-            if (d > 0.0f) {
-                any_step_diff = true;
-                if (s == 0) ++ds.step0_div_exact;
-            }
-            sum_sq += static_cast<double>(d) * static_cast<double>(d);
+        float step_abs = 0.0f, step_rel = 0.0f;
+        int step_exact = 0;
+        accumulate_step_diff(
+            ref.logits_by_step[s], cand.logits_by_step[s],
+            step_abs, step_rel, sum_sq, total_el, &step_exact);
+        if (step_abs > ds.max_logit_abs) ds.max_logit_abs = step_abs;
+        if (s == 0) ds.step0_div_exact = step_exact;
+        if (step_exact > 0 && ds.first_div_logit_step < 0) ds.first_div_logit_step = (int)s;
+        if (ds.first_div_tok < 0 || (int)s < ds.first_div_tok) {
+            if (step_abs > ds.pre_div_max_logit_abs) ds.pre_div_max_logit_abs = step_abs;
+        } else if ((int)s == ds.first_div_tok) {
+            ds.at_div_max_logit_abs = step_abs;
+            ds.at_div_max_logit_rel = step_rel;
         }
-        total_el += v;
-        if (any_step_diff && ds.first_div_logit_step < 0) ds.first_div_logit_step = (int)s;
     }
     ds.rms_logit_err = total_el > 0 ? std::sqrt(sum_sq / static_cast<double>(total_el)) : 0.0;
+
+    // Separate teacher-forced comparison with identical token history across all steps.
+    if (cand_tf) {
+        const size_t ntf = std::min(ref.logits_by_step.size(), cand_tf->logits_by_step.size());
+        double tf_sum_sq = 0.0;
+        size_t tf_el = 0;
+        for (size_t s = 0; s < ntf; ++s) {
+            float step_abs = 0.0f, step_rel = 0.0f;
+            int step_exact = 0;
+            accumulate_step_diff(
+                ref.logits_by_step[s], cand_tf->logits_by_step[s],
+                step_abs, step_rel, tf_sum_sq, tf_el, &step_exact);
+            if (step_abs > ds.tf_max_logit_abs) ds.tf_max_logit_abs = step_abs;
+            if (step_rel > ds.tf_max_logit_rel) ds.tf_max_logit_rel = step_rel;
+            if (step_exact > 0 && ds.tf_first_div_step < 0) ds.tf_first_div_step = (int)s;
+        }
+        ds.tf_rms_logit_err = tf_el > 0 ? std::sqrt(tf_sum_sq / static_cast<double>(tf_el)) : 0.0;
+    }
+
     const int inspect_step = ds.first_div_tok >= 0 ? ds.first_div_tok : (ns > 0 ? 0 : -1);
     if (inspect_step >= 0 && (size_t)inspect_step < ns) {
         Pcg32 rng;
         rng.seed(seed, stream_seq);
         double draw = 0.0;
-        for (int i = 0; i <= inspect_step; ++i) draw = rng.next_f01();
+        for (int i = 0; i <= inspect_step; ++i) {
+            if (i == inspect_step) ds.rng_state_before_draw = rng.state;
+            draw = rng.next_f01();
+        }
         ds.ref_info  = analyze_logits(ref.logits_by_step[inspect_step],  temp, top_k, top_p, draw, ref.toks[inspect_step]);
         ds.cand_info = analyze_logits(cand.logits_by_step[inspect_step], temp, top_k, top_p, draw, cand.toks[inspect_step]);
     }
@@ -261,7 +319,8 @@ static zwaan_context_t * make_ctx(Api & api, zwaan_model_t * model, bool paged, 
 static bool run_scenario(
         Api & api, zwaan_model_t * model, bool paged, bool fa, bool use_gpu, int nt,
         const std::vector<SeqCfg> & seqs, int n_gen, float temp, int32_t top_k, float top_p,
-        int dummy_prefix_shift, std::vector<SeqTrace> & out_traces) {
+        int dummy_prefix_shift, std::vector<SeqTrace> & out_traces,
+        const std::vector<zwaan_token_t> * forced_toks_A = nullptr) {
     out_traces.clear();
     zwaan_context_t * ctx = make_ctx(api, model, paged, fa, use_gpu, nt);
     if (!ctx) return false;
@@ -335,7 +394,9 @@ static bool run_scenario(
             zwaan_token_t t = 0;
             if (api.sample_ex(ctx, out_idx[i], &sp, nullptr, 0, &t) != ZWAAN_STATUS_OK) { api.ctx_free(ctx); return false; }
             out_traces[i].toks.push_back(t);
-            last_tok[i] = t;
+            last_tok[i] = (forced_toks_A && seqs[i].label == "A" && (size_t)step < forced_toks_A->size())
+                ? (*forced_toks_A)[(size_t)step]
+                : t;
         }
         if (step + 1 == n_gen) break;
         toks.clear(); poss.clear(); sids.clear(); mask.clear();
@@ -358,7 +419,8 @@ static bool run_scenario(
 static bool run_changing_shape(
         Api & api, zwaan_model_t * model, bool paged, bool fa, bool use_gpu, int nt,
         const SeqCfg & sA, const SeqCfg & sB, const SeqCfg & sC,
-        float temp, int32_t top_k, float top_p, std::vector<SeqTrace> & out_traces) {
+        float temp, int32_t top_k, float top_p, std::vector<SeqTrace> & out_traces,
+        const std::vector<zwaan_token_t> * forced_toks_A = nullptr) {
     out_traces.clear();
     out_traces.resize(3);
     out_traces[0].label = "A"; out_traces[0].sid = sA.sid;
@@ -420,7 +482,9 @@ static bool run_changing_shape(
             zwaan_token_t t = 0;
             if (api.sample_ex(ctx, oids[idx], &sp, nullptr, 0, &t) != ZWAAN_STATUS_OK) { api.ctx_free(ctx); return false; }
             out_traces[idx].toks.push_back(t);
-            last_tok[idx] = t;
+            last_tok[idx] = (forced_toks_A && idx == 0 && (size_t)step < forced_toks_A->size())
+                ? (*forced_toks_A)[(size_t)step]
+                : t;
         }
     }
     api.ctx_free(ctx);
@@ -517,6 +581,7 @@ int main(int argc, char ** argv) {
             first_cell = false;
 
             std::vector<SeqTrace> soloA, soloB, soloC, permABC, permCAB, permCBA, phABP, phBAP, phAPP, phPAP, chg, shiftedA, soloAslot2;
+            std::vector<SeqTrace> tfCAB, tfCBA, tfBAP, tfPAP, tfABC_vs_solo, tfChg_vs_solo, tfShift5_vs_solo;
             SeqCfg sAslot2 = sA; sAslot2.sid = 2;
             bool ok = true;
             ok &= run_scenario(api, model, paged, fa, use_gpu, nt, {sA}, n_gen, temp, top_k, top_p, 0, soloA);
@@ -532,6 +597,20 @@ int main(int argc, char ** argv) {
             ok &= run_changing_shape(api, model, paged, fa, use_gpu, nt, sA, sB, sC, temp, top_k, top_p, chg);
             ok &= run_scenario(api, model, paged, fa, use_gpu, nt, {sA}, n_gen, temp, top_k, top_p, 5, shiftedA);
             ok &= run_scenario(api, model, paged, fa, use_gpu, nt, {sAslot2}, n_gen, temp, top_k, top_p, 0, soloAslot2);
+            // Teacher-forced identical-history replays (separating true kernel drift from post-divergence tokens).
+            if (ok) {
+                const auto & ref_abc  = find_label(permABC, "A")->toks;
+                const auto & ref_abp  = find_label(phABP, "A")->toks;
+                const auto & ref_app  = find_label(phAPP, "A")->toks;
+                const auto & ref_solo = soloA[0].toks;
+                ok &= run_scenario(api, model, paged, fa, use_gpu, nt, {sC, sA, sB}, n_gen, temp, top_k, top_p, 0, tfCAB, &ref_abc);
+                ok &= run_scenario(api, model, paged, fa, use_gpu, nt, {sC, sB, sA}, n_gen, temp, top_k, top_p, 0, tfCBA, &ref_abc);
+                ok &= run_scenario(api, model, paged, fa, use_gpu, nt, {sB, sA, sP}, n_gen, temp, top_k, top_p, 0, tfBAP, &ref_abp);
+                ok &= run_scenario(api, model, paged, fa, use_gpu, nt, {sP, sA, sP2}, n_gen, temp, top_k, top_p, 0, tfPAP, &ref_app);
+                ok &= run_scenario(api, model, paged, fa, use_gpu, nt, {sA, sB, sC}, n_gen, temp, top_k, top_p, 0, tfABC_vs_solo, &ref_solo);
+                ok &= run_changing_shape(api, model, paged, fa, use_gpu, nt, sA, sB, sC, temp, top_k, top_p, tfChg_vs_solo, &ref_solo);
+                ok &= run_scenario(api, model, paged, fa, use_gpu, nt, {sA}, n_gen, temp, top_k, top_p, 5, tfShift5_vs_solo, &ref_solo);
+            }
             if (!ok) {
                 std::fprintf(stderr, "scenario failed paged=%d fa=%d\n", (int)paged, (int)fa);
                 api.model_free(model); api.engine_free(eng);
@@ -559,34 +638,42 @@ int main(int argc, char ** argv) {
             if (!routing_ok) ++routing_failures;
 
             const uint64_t ssA = 1u;
-            const auto d_abc_cab  = compare_traces(*find_label(permABC, "A"), *find_label(permCAB, "A"), temp, top_k, top_p, sA.seed, ssA);
-            const auto d_abc_cba  = compare_traces(*find_label(permABC, "A"), *find_label(permCBA, "A"), temp, top_k, top_p, sA.seed, ssA);
-            const auto d_abp_bap  = compare_traces(*find_label(phABP,   "A"), *find_label(phBAP,   "A"), temp, top_k, top_p, sA.seed, ssA);
-            const auto d_app_pap  = compare_traces(*find_label(phAPP,   "A"), *find_label(phPAP,   "A"), temp, top_k, top_p, sA.seed, ssA);
-            const auto d_solo_abc = compare_traces(soloA[0], *find_label(permABC, "A"), temp, top_k, top_p, sA.seed, ssA);
-            const auto d_solo_chg = compare_traces(soloA[0], *find_label(chg,     "A"), temp, top_k, top_p, sA.seed, ssA);
-            const auto d_solo_shf = compare_traces(soloA[0], shiftedA[0],               temp, top_k, top_p, sA.seed, ssA);
-            const auto d_solo_s2  = compare_traces(soloA[0], soloAslot2[0],             temp, top_k, top_p, sA.seed, is_alpha4 ? 3u : 1u);
+            const auto d_abc_cab  = compare_traces(*find_label(permABC, "A"), *find_label(permCAB, "A"), find_label(tfCAB, "A"),           temp, top_k, top_p, sA.seed, ssA);
+            const auto d_abc_cba  = compare_traces(*find_label(permABC, "A"), *find_label(permCBA, "A"), find_label(tfCBA, "A"),           temp, top_k, top_p, sA.seed, ssA);
+            const auto d_abp_bap  = compare_traces(*find_label(phABP,   "A"), *find_label(phBAP,   "A"), find_label(tfBAP, "A"),           temp, top_k, top_p, sA.seed, ssA);
+            const auto d_app_pap  = compare_traces(*find_label(phAPP,   "A"), *find_label(phPAP,   "A"), find_label(tfPAP, "A"),           temp, top_k, top_p, sA.seed, ssA);
+            const auto d_solo_abc = compare_traces(soloA[0], *find_label(permABC, "A"),                  find_label(tfABC_vs_solo, "A"),   temp, top_k, top_p, sA.seed, ssA);
+            const auto d_solo_chg = compare_traces(soloA[0], *find_label(chg,     "A"),                  find_label(tfChg_vs_solo, "A"),   temp, top_k, top_p, sA.seed, ssA);
+            const auto d_solo_shf = compare_traces(soloA[0], shiftedA[0],                                &tfShift5_vs_solo[0],             temp, top_k, top_p, sA.seed, ssA);
+            const auto d_solo_s2  = compare_traces(soloA[0], soloAslot2[0],                              &soloAslot2[0],                   temp, top_k, top_p, sA.seed, is_alpha4 ? 3u : 1u);
 
             std::printf("[%s gpu=%d gdis=%s paged=%d fa=%d] route=%d greedy=(%d,%d,%d) | "
-                        "A_perm(ABC/CAB)=div:%d/%.3e A_perm(ABC/CBA)=div:%d/%.3e | "
-                        "A_ph(ABP/BAP)=div:%d/%.3e A_ph(APP/PAP)=div:%d/%.3e | "
-                        "A_chg=div:%d/%.3e A_shift5=div:%d/%.3e A_s0_vs_s2=div:%d/%.3e\n",
+                        "A_perm(ABC/CAB)=div:%d/tf:%.3e/free:%.3e A_perm(ABC/CBA)=div:%d/tf:%.3e/free:%.3e | "
+                        "A_ph(ABP/BAP)=div:%d/tf:%.3e/free:%.3e A_ph(APP/PAP)=div:%d/tf:%.3e/free:%.3e | "
+                        "A_chg=div:%d/tf:%.3e/free:%.3e A_shift5=div:%d/tf:%.3e/free:%.3e A_s0_vs_s2=div:%d/tf:%.3e/free:%.3e\n",
                         tag, (int)use_gpu, gdis ? gdis : "-", (int)paged, (int)fa, (int)routing_ok, gA, gB, gC,
-                        d_abc_cab.first_div_tok, d_abc_cab.max_logit_abs,
-                        d_abc_cba.first_div_tok, d_abc_cba.max_logit_abs,
-                        d_abp_bap.first_div_tok, d_abp_bap.max_logit_abs,
-                        d_app_pap.first_div_tok, d_app_pap.max_logit_abs,
-                        d_solo_chg.first_div_tok, d_solo_chg.max_logit_abs,
-                        d_solo_shf.first_div_tok, d_solo_shf.max_logit_abs,
-                        d_solo_s2.first_div_tok, d_solo_s2.max_logit_abs);
+                        d_abc_cab.first_div_tok, d_abc_cab.tf_max_logit_abs, d_abc_cab.max_logit_abs,
+                        d_abc_cba.first_div_tok, d_abc_cba.tf_max_logit_abs, d_abc_cba.max_logit_abs,
+                        d_abp_bap.first_div_tok, d_abp_bap.tf_max_logit_abs, d_abp_bap.max_logit_abs,
+                        d_app_pap.first_div_tok, d_app_pap.tf_max_logit_abs, d_app_pap.max_logit_abs,
+                        d_solo_chg.first_div_tok, d_solo_chg.tf_max_logit_abs, d_solo_chg.max_logit_abs,
+                        d_solo_shf.first_div_tok, d_solo_shf.tf_max_logit_abs, d_solo_shf.max_logit_abs,
+                        d_solo_s2.first_div_tok, d_solo_s2.tf_max_logit_abs, d_solo_s2.max_logit_abs);
 
             auto emit_ds = [&](const char * name, const DiffStats & d) {
                 js << "        \"" << name << "\": {\"first_div_tok\":" << d.first_div_tok
                    << ",\"first_div_logit_step\":" << d.first_div_logit_step
                    << ",\"max_logit_abs\":" << d.max_logit_abs
+                   << ",\"pre_div_max_logit_abs\":" << d.pre_div_max_logit_abs
+                   << ",\"at_div_max_logit_abs\":" << d.at_div_max_logit_abs
+                   << ",\"at_div_max_logit_rel\":" << d.at_div_max_logit_rel
+                   << ",\"tf_max_logit_abs\":" << d.tf_max_logit_abs
+                   << ",\"tf_max_logit_rel\":" << d.tf_max_logit_rel
+                   << ",\"tf_rms_logit_err\":" << d.tf_rms_logit_err
+                   << ",\"tf_first_div_step\":" << d.tf_first_div_step
                    << ",\"rms_logit_err\":" << d.rms_logit_err
                    << ",\"step0_div_exact\":" << d.step0_div_exact
+                   << ",\"rng_state_before_draw\":" << d.rng_state_before_draw
                    << ",\"ref\":" << json_topinfo(d.ref_info)
                    << ",\"cand\":" << json_topinfo(d.cand_info) << "}";
             };

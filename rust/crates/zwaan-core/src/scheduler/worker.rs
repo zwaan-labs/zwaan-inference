@@ -147,11 +147,36 @@ pub fn start_scheduler_worker<E: BatchEngine + 'static>(
         Condvar::new(),
     ));
     let shutting_down = Arc::new(AtomicBool::new(false));
+    let shutting_down_bg = Arc::clone(&shutting_down);
     let ctrl_bg = Arc::clone(&ctrl);
+
+    struct WorkerExitGuard {
+        ctrl: Arc<(Mutex<SharedControl>, Condvar)>,
+        shutting_down: Arc<AtomicBool>,
+    }
+
+    impl Drop for WorkerExitGuard {
+        fn drop(&mut self) {
+            // Ensure callers never deadlock in submit() if the worker thread panics or exits unexpectedly.
+            self.shutting_down.store(true, Ordering::Release);
+            let (lock, cv) = &*self.ctrl;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.shutdown = true;
+            g.cancel_all = true;
+            for t in g.inbox.drain(..) {
+                let _ = t.reply.send(Err(SubmitError::Shutdown));
+            }
+            cv.notify_all();
+        }
+    }
 
     let join = thread::Builder::new()
         .name("zwaan-sched".to_string())
         .spawn(move || {
+            let _exit_guard = WorkerExitGuard {
+                ctrl: Arc::clone(&ctrl_bg),
+                shutting_down: shutting_down_bg,
+            };
             loop {
                 let (tickets, cancels, cancel_all, shutdown) = {
                     let (lock, cv) = &*ctrl_bg;

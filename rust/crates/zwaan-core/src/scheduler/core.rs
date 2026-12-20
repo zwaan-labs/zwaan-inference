@@ -319,6 +319,24 @@ impl<E: BatchEngine> Scheduler<E> {
                 self.snap.rejected_total += 1;
                 return Err(AdmissionError::EngineInvalid(e.to_string()));
             }
+            let now = Instant::now();
+            let stale_active: Vec<RequestId> = self
+                .requests
+                .values()
+                .filter(|r| r.seq_slot.is_some())
+                .map(|r| r.id)
+                .collect();
+            for rid in stale_active {
+                self.finish_and_reclaim(
+                    rid,
+                    RequestState::Failed,
+                    FinishReason::Error("context recreated after invalidation".to_string()),
+                    now,
+                    true,
+                );
+            }
+            self.seq_owner_gen.clear();
+            self.admission.reset_all();
             self.snap.context_recreations += 1;
             self.prev_exec_stats = self.engine.exec_stats();
         }
@@ -585,6 +603,58 @@ impl<E: BatchEngine> Scheduler<E> {
         let sched_overhead_us = t_sched0.elapsed().as_micros() as u64;
         self.snap.total_scheduling_overhead_us += sched_overhead_us;
 
+        // Guard non-conservative output reservation before running `eval_batch` so active
+        // requests can never silently over-commit `kv_token_capacity`.
+        if !self.cfg.conservative_output_reservation {
+            let mut over_budget: Vec<(RequestId, usize)> = Vec::new();
+            let mut pending_extra = 0usize;
+            let adm_snap = self.admission.snapshot();
+            for item in &plan {
+                if let Some(req) = self.requests.get(&item.req_id) {
+                    let target_committed = req.committed_kv_tokens.saturating_add(item.tokens_len);
+                    let extra = target_committed.saturating_sub(req.reserved_tokens);
+                    if extra > 0 {
+                        if adm_snap
+                            .kv_tokens_reserved
+                            .saturating_add(pending_extra)
+                            .saturating_add(extra)
+                            > adm_snap.kv_tokens_capacity
+                        {
+                            over_budget.push((item.req_id, extra));
+                        } else {
+                            pending_extra = pending_extra.saturating_add(extra);
+                        }
+                    }
+                }
+            }
+            if !over_budget.is_empty() {
+                for (rid, _) in over_budget {
+                    self.finish_and_reclaim(
+                        rid,
+                        RequestState::Failed,
+                        FinishReason::Error(
+                            "kv_token_capacity exhausted during non-conservative output growth"
+                                .to_string(),
+                        ),
+                        t_sched0,
+                        false,
+                    );
+                }
+                return true;
+            }
+            // Grow reservations atomically now that all items in `plan` fit.
+            for item in &plan {
+                if let Some(req) = self.requests.get_mut(&item.req_id) {
+                    let target_committed = req.committed_kv_tokens.saturating_add(item.tokens_len);
+                    let extra = target_committed.saturating_sub(req.reserved_tokens);
+                    if extra > 0 {
+                        self.admission
+                            .grow_reservation_only(extra, &mut req.reserved_tokens);
+                    }
+                }
+            }
+        }
+
         // 8. Execute single shared native graph evaluation.
         let t_eval0 = Instant::now();
         let eval_res = if self.faults.fail_eval_on_step == Some(self.snap.steps_executed) {
@@ -713,10 +783,8 @@ impl<E: BatchEngine> Scheduler<E> {
             };
             match req.enqueue_event(ev.clone(), self.cfg.output_buffer_capacity) {
                 PushResult::Sent => {
-                    let at_waterline = req.pending_events.len() + 1
-                        >= self.cfg.output_buffer_capacity
-                        || (self.cfg.output_buffer_capacity == 1 && !req.pending_events.is_empty());
-                    if at_waterline {
+                    let watermark = self.cfg.output_buffer_capacity.saturating_sub(1).max(1);
+                    if req.pending_events.len() >= watermark {
                         req.paused_since.get_or_insert(after_exec);
                     }
                 }
@@ -890,10 +958,8 @@ impl<E: BatchEngine> Scheduler<E> {
                     }
                 }
             }
-            if (req.pending_events.len() + 1 < self.cfg.output_buffer_capacity
-                || (self.cfg.output_buffer_capacity == 1 && req.pending_events.is_empty()))
-                && req.paused_since.is_some()
-            {
+            let watermark = self.cfg.output_buffer_capacity.saturating_sub(1).max(1);
+            if req.pending_events.len() < watermark && req.paused_since.is_some() {
                 req.paused_since = None;
                 did_work = true;
             }
@@ -945,7 +1011,12 @@ impl<E: BatchEngine> Scheduler<E> {
                     SlowConsumerPolicy::PauseScheduling {
                         max_wait_ms: Some(ms),
                     } => now.saturating_duration_since(since).as_millis() as u64 >= ms,
-                    SlowConsumerPolicy::CancelOnFull => true,
+                    // Already-reclaimed tails hold zero VRAM; allow a bounded drain grace under
+                    // CancelOnFull so a healthy consumer reading one tick behind never loses its
+                    // terminal event while a stalled reader still expires promptly.
+                    SlowConsumerPolicy::CancelOnFull => {
+                        now.saturating_duration_since(since).as_millis() as u64 >= 500
+                    }
                     _ => false,
                 };
                 if !expired {
@@ -1181,11 +1252,9 @@ impl<E: BatchEngine> Scheduler<E> {
         let mut decoding_ids: Vec<RequestId> = Vec::new();
         let mut prefill_ids: Vec<RequestId> = Vec::new();
 
+        let watermark = self.cfg.output_buffer_capacity.saturating_sub(1).max(1);
         for req in self.requests.values() {
-            if req.paused_since.is_some()
-                || req.pending_events.len() + 1 >= self.cfg.output_buffer_capacity
-                || (self.cfg.output_buffer_capacity == 1 && !req.pending_events.is_empty())
-            {
+            if req.paused_since.is_some() || req.pending_events.len() >= watermark {
                 continue;
             }
             match req.state {

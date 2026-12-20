@@ -96,6 +96,19 @@ pub struct NativeBatchEngine {
     caps: EngineCapsSnapshot,
 }
 
+fn release_default_seq0(ctx: &mut NativeContext) -> EngineResult<()> {
+    // Release the engine's default pre-active seq_id=0 so the scheduler owns all
+    // `n_seq_max` slots cleanly (including n_seq_max==1); ignore Unsupported on older libs.
+    match ctx.seq_destroy(0) {
+        Ok(()) => Ok(()),
+        Err(EngineError::Native {
+            status: EngineStatus::InvalidArgument | EngineStatus::Unsupported,
+            ..
+        }) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 impl NativeBatchEngine {
     pub fn new(
         model: Arc<NativeModel>,
@@ -105,16 +118,7 @@ impl NativeBatchEngine {
         backend_name: String,
     ) -> EngineResult<Self> {
         let info = model.info()?;
-        // Release the engine's default pre-active seq_id=0 so the scheduler owns all
-        // `n_seq_max` slots cleanly (including n_seq_max==1); ignore Unsupported on older libs.
-        match ctx.seq_destroy(0) {
-            Ok(()) => {}
-            Err(EngineError::Native {
-                status: EngineStatus::InvalidArgument | EngineStatus::Unsupported,
-                ..
-            }) => {}
-            Err(e) => return Err(e),
-        }
+        release_default_seq0(&mut ctx)?;
         let exec = ctx.exec_stats().unwrap_or_default();
         let pstats = paged_params
             .as_ref()
@@ -361,11 +365,12 @@ impl BatchEngine for NativeBatchEngine {
     }
 
     fn recreate_context(&mut self) -> EngineResult<()> {
-        let fresh = if let Some(ref pkv) = self.paged_params {
+        let mut fresh = if let Some(ref pkv) = self.paged_params {
             self.model.create_context_paged(&self.ctx_params, pkv)?
         } else {
             self.model.create_context(&self.ctx_params)?
         };
+        release_default_seq0(&mut fresh)?;
         self.ctx = fresh;
         Ok(())
     }

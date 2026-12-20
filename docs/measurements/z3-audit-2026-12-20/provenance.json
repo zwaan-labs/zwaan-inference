@@ -1,0 +1,29 @@
+{
+  "started_ts": 1797761168.5428648,
+  "steps": {},
+  "gpu": "Tesla T4, 7.5, 580.82.07, 15360 MiB, 14913 MiB",
+  "tools": "/usr/local/cuda/bin/nvcc\n/usr/local/cuda/bin/compute-sanitizer\n/usr/local/bin/cmake\n/usr/bin/g++\nBuild cuda_13.0.r13.0/compiler.36424714_0\nNVIDIA (R) Compute Sanitizer",
+  "a4_lib": "/content/z3_audit/venv_a4/lib/python3.13/site-packages/zwaan/_lib",
+  "a4_cuda_lib": "/content/z3_audit/venv_a4/lib/python3.13/site-packages/zwaan_cuda/_lib",
+  "substrate_sha256": {
+    "libggml.so.1": "65b8f2f68642512b4fd47455762f6527354d4eeaf7d7e171933e1adcdcb4cf33",
+    "libggml-base.so.1": "caf1ec0aaed7c0dbddb9631d4b7b4ca5058382c5b13ae404e4ed87300e2c70bb",
+    "libggml-cpu.so": "93ec3da7dc9220ebb8f6fcc6d11c1903db63b0019b0759da8e75ae042b44e11d",
+    "libggml-cuda.so": "a969f540d353ae4fc318784688359e658f57e70faff76f30f4a42d561b99ecd0"
+  },
+  "alpha4_engine_sha256": "c29ce63ba49a24da7978a55cf6183eddfa52a62026f954c595a04d71d78f0f45",
+  "model_sha256": "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed",
+  "src_tar_sha256": "4d391d1070261b250ffae2405aa73deb8cc264d492fb854412dcc92158dff73d",
+  "z3_candidate_sha256": {
+    "libzwaan_native_core.so.1.0.0": "1ef0b1991d6085f57208d55719fa5fa4659f3d14b529860f96005e49d86f78e5",
+    "libzwaan_native_runtime.so.1.0.0": "7f105d2932cb261f8be950b9658f13cf73516fb1212252c1f59616a2cac32822",
+    "libzwaan_native_engine.so.1.0.0": "bad7bc21b4b12afac5054ebe23dc122430e02e4e9e9886f29f35905dc5335933"
+  },
+  "nv_libs": [
+    "/content/z3_audit/venv_a4/lib/python3.13/site-packages/nvidia/cublas/lib",
+    "/content/z3_audit/venv_a4/lib/python3.13/site-packages/nvidia/cuda_nvrtc/lib",
+    "/content/z3_audit/venv_a4/lib/python3.13/site-packages/nvidia/cuda_runtime/lib"
+  ],
+  "outcome": "ERROR: Command '/content/z3_audit/test_zwaan_batch_order_audit_v2 /content/z3_audit/z3_out/libzwaan_native_engine.so /content/z3_audit/qwen2.5-0.5b-instruct-q4_0.gguf 1 z3_sm75_gon /content/z3_audit/out/z3_sm75_gon.json' timed out after 300 seconds",
+  "elapsed_s": 394.07
+}

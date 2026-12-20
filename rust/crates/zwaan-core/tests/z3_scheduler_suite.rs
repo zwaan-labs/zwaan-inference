@@ -807,7 +807,8 @@ fn deterministic_randomized_stress_10k_plus_transitions() {
         cancel_flag: Arc<AtomicBool>,
         acc: Collected,
     }
-    let mut oracle: HashMap<RequestId, OracleReq> = HashMap::new();
+    let mut oracle: std::collections::BTreeMap<RequestId, OracleReq> =
+        std::collections::BTreeMap::new();
     let mut total_submitted = 0u64;
     let mut total_rejected = 0u64;
     let mut total_completed = 0u64;

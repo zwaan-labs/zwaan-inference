@@ -233,6 +233,11 @@ impl AdmissionController {
         true
     }
 
+    pub fn grow_reservation_only(&mut self, delta: usize, reserved_for_req: &mut usize) {
+        self.kv_tokens_reserved = self.kv_tokens_reserved.saturating_add(delta);
+        *reserved_for_req = reserved_for_req.saturating_add(delta);
+    }
+
     pub fn record_committed(&mut self, delta: usize) {
         self.kv_tokens_committed = self.kv_tokens_committed.saturating_add(delta);
     }

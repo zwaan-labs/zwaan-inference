@@ -234,6 +234,80 @@ pub struct zwaan_telemetry_t {
     pub vram_total_bytes: u64,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct zwaan_paged_kv_params_t {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub block_size: u32,
+    pub gpu_blocks: u32,
+    pub host_blocks: u32,
+    pub enable_prefix_cache: bool,
+    pub use_pinned_host: bool,
+    pub enable_checksums: bool,
+    pub _pad: u8,
+    pub max_cached_blocks: u32,
+    pub _pad2: u32,
+    pub model_revision: *const c_char,
+    pub adapter_id: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct zwaan_paged_kv_stats_t {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub block_size: u32,
+    pub gpu_blocks_total: u32,
+    pub gpu_blocks_used: u32,
+    pub gpu_blocks_pinned: u32,
+    pub host_blocks_total: u32,
+    pub host_blocks_used: u32,
+    pub host_blocks_pinned: u32,
+    pub shared_blocks: u32,
+    pub cached_unreferenced: u32,
+    pub migrating_blocks: u32,
+    pub _pad: u32,
+    pub gpu_bytes_total: u64,
+    pub host_bytes_total: u64,
+    pub logical_kv_bytes: u64,
+    pub physical_kv_bytes_used: u64,
+    pub prefix_hits: u64,
+    pub prefix_misses: u64,
+    pub cow_copies: u64,
+    pub cow_bytes: u64,
+    pub mig_h2d_count: u64,
+    pub mig_d2h_count: u64,
+    pub mig_bytes: u64,
+    pub evictions: u64,
+    pub reclaims: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct zwaan_exec_stats_t {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub graph_builds: u64,
+    pub graph_allocs: u64,
+    pub graph_reuses: u64,
+    pub sync_calls: u64,
+    pub last_graph_build_us: u64,
+    pub last_graph_alloc_us: u64,
+    pub last_compute_us: u64,
+    pub last_logits_d2h_us: u64,
+    pub compute_workspace_gpu: u64,
+    pub compute_workspace_cpu: u64,
+    pub kv_cache_bytes: u64,
+    pub last_sched_splits: i32,
+    pub last_n_outputs: u32,
+    pub using_flash_attn: bool,
+    pub using_gpu_argmax: bool,
+    pub using_pinned_host: bool,
+    pub paged_kv_active: bool,
+    pub _pad: [u8; 4],
+}
+
 /// Resolved raw C ABI function pointers kept alive alongside `_lib`.
 pub struct ZwaanEngineSymbols {
     pub engine_default_params: unsafe extern "C" fn() -> zwaan_engine_params_t,
@@ -350,6 +424,32 @@ pub struct ZwaanEngineSymbols {
         Option<unsafe extern "C" fn(*mut zwaan_context_t, zwaan_seq_id_t, u32) -> zwaan_status_t>,
     pub context_get_telemetry:
         unsafe extern "C" fn(*const zwaan_context_t, *mut zwaan_telemetry_t) -> zwaan_status_t,
+    pub paged_kv_default_params: Option<unsafe extern "C" fn() -> zwaan_paged_kv_params_t>,
+    pub context_create_paged: Option<
+        unsafe extern "C" fn(
+            *mut zwaan_model_t,
+            *const zwaan_context_params_t,
+            *const zwaan_paged_kv_params_t,
+            *mut *mut zwaan_context_t,
+        ) -> zwaan_status_t,
+    >,
+    pub seq_fork_prefix: Option<
+        unsafe extern "C" fn(
+            *mut zwaan_context_t,
+            zwaan_seq_id_t,
+            zwaan_seq_id_t,
+            i32,
+            *mut i32,
+        ) -> zwaan_status_t,
+    >,
+    pub kv_get_paged_stats: Option<
+        unsafe extern "C" fn(*const zwaan_context_t, *mut zwaan_paged_kv_stats_t) -> zwaan_status_t,
+    >,
+    pub kv_migrate_seq:
+        Option<unsafe extern "C" fn(*mut zwaan_context_t, zwaan_seq_id_t, u32) -> zwaan_status_t>,
+    pub context_get_exec_stats: Option<
+        unsafe extern "C" fn(*const zwaan_context_t, *mut zwaan_exec_stats_t) -> zwaan_status_t,
+    >,
     pub tokenize: unsafe extern "C" fn(
         *const zwaan_model_t,
         *const c_char,
@@ -533,6 +633,12 @@ impl ZwaanEngineSymbols {
                 b"zwaan_context_get_telemetry\0",
                 b"argus_context_get_telemetry\0"
             ),
+            paged_kv_default_params: opt_sym!(b"zwaan_paged_kv_default_params\0"),
+            context_create_paged: opt_sym!(b"zwaan_context_create_paged\0"),
+            seq_fork_prefix: opt_sym!(b"zwaan_seq_fork_prefix\0"),
+            kv_get_paged_stats: opt_sym!(b"zwaan_kv_get_paged_stats\0"),
+            kv_migrate_seq: opt_sym!(b"zwaan_kv_migrate_seq\0"),
+            context_get_exec_stats: opt_sym!(b"zwaan_context_get_exec_stats\0"),
             tokenize: sym!(b"zwaan_tokenize\0", b"argus_tokenize\0"),
             token_to_piece: sym!(b"zwaan_token_to_piece\0", b"zwaan_token_to_piece\0"),
             detokenize: sym!(b"zwaan_detokenize\0", b"argus_detokenize\0"),
@@ -643,5 +749,8 @@ mod layout_tests {
         assert_eq!(size_of::<zwaan_sampling_ex_params_t>(), 80);
         assert_eq!(size_of::<zwaan_chat_message_t>(), 16);
         assert_eq!(size_of::<zwaan_telemetry_t>(), 120);
+        assert_eq!(size_of::<zwaan_paged_kv_params_t>(), 48);
+        assert_eq!(size_of::<zwaan_paged_kv_stats_t>(), 160);
+        assert_eq!(size_of::<zwaan_exec_stats_t>(), 112);
     }
 }

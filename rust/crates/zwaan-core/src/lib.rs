@@ -12,6 +12,7 @@ pub mod model_registry;
 pub mod npz;
 pub mod p3_profiles;
 pub mod planner;
+pub mod scheduler;
 pub mod telemetry;
 pub mod vram_planner;
 

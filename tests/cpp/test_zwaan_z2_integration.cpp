@@ -23,11 +23,21 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace zwaan::native;
 
 namespace {
+
+int32_t default_test_threads() {
+    if (const char * env = std::getenv("ZWAAN_TEST_THREADS"); env && env[0] != '\0') {
+        const int v = std::atoi(env);
+        if (v > 0) { return std::min<int32_t>(64, v); }
+    }
+    const unsigned hc = std::thread::hardware_concurrency();
+    return static_cast<int32_t>(std::min<unsigned>(4u, std::max<unsigned>(1u, hc)));
+}
 
 int g_pass = 0;
 int g_fail = 0;
@@ -113,8 +123,8 @@ void run_oracle_parity_suite(
     c_cfg.n_ctx = 512;
     c_cfg.n_ubatch = 128;
     c_cfg.n_seq_max = 4;
-    c_cfg.n_threads = 4;
-    c_cfg.n_threads_batch = 4;
+    c_cfg.n_threads = default_test_threads();
+    c_cfg.n_threads_batch = c_cfg.n_threads;
     c_cfg.kv_type_k = kv_type;
     c_cfg.kv_type_v = kv_type;
     c_cfg.kv_offload = use_gpu;
@@ -197,8 +207,8 @@ void run_fork_cow_batch_migration_suite(
     p_cfg.n_ctx = 512;
     p_cfg.n_ubatch = 128;
     p_cfg.n_seq_max = 4;
-    p_cfg.n_threads = 4;
-    p_cfg.n_threads_batch = 4;
+    p_cfg.n_threads = default_test_threads();
+    p_cfg.n_threads_batch = p_cfg.n_threads;
     p_cfg.kv_type_k = GGML_TYPE_F16;
     p_cfg.kv_type_v = GGML_TYPE_F16;
     p_cfg.kv_offload = use_gpu;

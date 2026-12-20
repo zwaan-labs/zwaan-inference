@@ -1,0 +1,74 @@
+# Research Note: `ggml-cuda` `fattn-mma-f16` `VKQ_C` FP16 Accumulation & Row-Offset Sensitivity
+
+> **Status:** Separate upstream GGML research track (not part of Z3 release-critical fixes; production GGML substrate `1579b02` is intentionally unmodified during Z3 closure; draft issue below has NOT been posted externally).
+
+## 1. Summary
+
+When `ggml_flash_attn_ext` runs on NVIDIA Tensor Core GPUs (`BEST_FATTN_KERNEL_MMA_F16` on SM75 Turing and SM86 Ampere), shifting an identical contiguous sequence of KV rows across an **8-row MMA tile boundary** changes attention output by up to **`1.330e-03`** (`max_abs`) — roughly **8,700×–11,000×** larger than `ggml_mul_mat + ggml_soft_max_ext` with `GGML_PREC_F32` (`0.000e+00` to `1.192e-07`), even when the caller sets `ggml_prec_set_acc(fa, GGML_PREC_F32)`.
+
+In multi-sequence continuous batching with contiguous KV packing (where sequences occupy arbitrary row offsets such as `[0..4]`, `[5..9]`, `[10..14]`), this Layer-0 error (`2.930e-05` in `__fattn__-0` on Qwen2.5-0.5B-Instruct Q4_0) propagates through 24 layers to `~0.32–0.40` logit drift. Under stochastic sampling (`seed=777, temp=0.8`), on Tesla T4 SM75 step 4, a `0.0055` rank swap between `#1` (`264`: `18.066` vs `18.109`) and `#2` (`7407`: `18.060` vs `18.150`) exchanged their CDF intervals across the identical PCG32 draw `0.739705701` (`7407` vs `264`).
+
+## 2. Standalone Reproducer (Zero Zwaan Dependencies)
+
+- File: [`repro_ggml_fattn_row_offset.cpp`](repro_ggml_fattn_row_offset.cpp)
+- SHA256: `128fd175b0a76ea253a155b984e40d189836abefcf31e1c3885e444013d12464`
+- Build & run:
+  ```bash
+  g++ -std=c++17 -O2 -Wall -Wextra -I<ggml>/include \
+    repro_ggml_fattn_row_offset.cpp -L<ggml-bin> -Wl,-rpath,<ggml-bin> \
+    -lggml -lggml-base -o /tmp/repro_ggml_fattn_row_offset
+  ZWAAN_GGML_BIN=<ggml-bin> /tmp/repro_ggml_fattn_row_offset
+  ```
+- Keeps `Q`, `K`, `V`, mask semantics, `n_kv`, tensor dimensions, and strides identical; sweeps physical KV row offsets `[0..64] ∪ {96, 128, 192, 240, 248, 250}`.
+
+## 3. Measured Results (`ggml` `1579b02545274244eb159d204218d8dfab37baf0`)
+
+| Backend | Mode | `n_q` | `n_kv` | `seq` | Exact-Zero Offsets | Worst Offset | Worst `max_abs` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| CPU (i5-11300H) | FA (`F16`) | 1 / 3 / 15 | 256 / 512 | 5 / 6 | 71/71 | — | `0.000e+00` |
+| CPU (Xeon Colab) | FA (`F16`) | 1 / 3 / 15 | 256 / 512 | 5 / 6 | 71/71 | — | `0.000e+00` |
+| CPU (i5-11300H) | STD (`F16`) | 1 / 3 / 15 | 256 / 512 | 5 / 6 | 51–55/71 | 12 / 14 | `3.576e-07` |
+| SM86 (RTX 3050 Ti) | FA (`MMA_F16`) | 1 | 256 | 5 | 39/71 (`off%8 ∈ {0..3}`) | 4 | **`1.224e-03`** |
+| SM86 (RTX 3050 Ti) | STD (`F16`) | 1 | 256 | 5 | 71/71 | — | `0.000e+00` |
+| SM86 (RTX 3050 Ti) | FA (`MMA_F16`) | 3 | 256 | 5 | `off%8 ∈ {0,2}` exact (`{1,3}`: `2.38e-7`) | 4 | **`1.330e-03`** |
+| SM86 (RTX 3050 Ti) | FA (`MMA_F16`) | 15 | 256 | 5 | 23/71 | 5 | **`1.283e-03`** |
+| SM86 (RTX 3050 Ti) | STD (`F16`) | 15 | 256 | 5 | 39/71 | 4 | `1.192e-07` |
+| SM86 (RTX 3050 Ti) | FA (`MMA_F16`) | 3 | 64 (`gqa_opt=false`) | 5 | 32/65 | 4 | **`1.330e-03`** |
+| SM86 (RTX 3050 Ti) | FA (`MMA_F16`) | 3 | 512 | 6 | 23/71 (`off%8 ∈ {0,2}`) | 3 | **`1.037e-03`** |
+| SM86 (RTX 3050 Ti) | STD (`F16`) | 3 | 512 | 6 | 31/71 | 3 | `1.192e-07` |
+| SM75 (Tesla T4) | FA (`MMA_F16`) | 1 | 256 | 5 | 39/71 (`off%8 ∈ {0..3}`) | 4 | **`1.224e-03`** |
+| SM75 (Tesla T4) | STD (`F16`) | 1 | 256 | 5 | 71/71 | — | `0.000e+00` |
+| SM75 (Tesla T4) | FA (`MMA_F16`) | 3 | 256 | 5 | 23/71 | 4 | **`1.330e-03`** |
+| SM75 (Tesla T4) | STD (`F16`) | 3 | 256 | 5 | 69/71 | 62 | `5.960e-08` |
+| SM75 (Tesla T4) | FA (`MMA_F16`) | 15 | 256 | 5 | 23/71 | 5 | **`1.283e-03`** |
+| SM75 (Tesla T4) | STD (`F16`) | 15 | 256 | 5 | 39/71 | 4 | `1.192e-07` |
+| SM75 (Tesla T4) | FA (`MMA_F16`) | 3 | 64 (`gqa_opt=false`) | 5 | 32/65 | 4 | **`1.330e-03`** |
+| SM75 (Tesla T4) | FA (`MMA_F16`) | 3 | 512 | 6 | 23/71 | 3 | **`1.037e-03`** |
+| SM75 (Tesla T4) | STD (`F16`) | 3 | 512 | 6 | 71/71 | — | `0.000e+00` |
+
+## 4. Source-Level Root Cause & Precision-Contract Assessment
+
+- `ggml/include/ggml.h:1275` documents:
+  > `GGML_PREC_F32 - requires accumulation of the results in F32`
+- `ggml/src/ggml-vulkan/ggml-vulkan.cpp:9501` honors this for FlashAttention:
+  `const bool f32acc = !ctx->device->fp16 || !ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(dst)) || k->type == GGML_TYPE_BF16;`
+- `ggml/src/ggml-cuda/fattn-mma-f16.cuh:1016-1032` (and upstream `ggml-org/llama.cpp` `master` commit `d2413cefa`, 2026-12-19T17:14:41Z, lines `1090-1130`) hardcodes `T_C_VKQ = tile<16, 8, half2>` / `tile<16, 4, half2>` for NVIDIA Tensor Cores. `ggml_prec_get_acc` has **zero references** across `fattn.cu`, `fattn-common.cuh`, and `fattn-mma-f16.cuh` in both `1579b02` and `master` `d2413cefa`.
+- Instruction comparison (`ggml/src/ggml-cuda/mma.cuh:1126-1172`):
+  - **SM86 (`__CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE`)**: `KQ` uses `m16n8k16.row.col.f32.f16.f16.f32`; `VKQ` uses `m16n8k16.row.col.f16.f16.f16.f16` (FP16 accumulator `half2`).
+  - **SM75 (Turing)**: `m16n8k16` is unavailable, so `mma.cuh` emits `2×` or `4× m16n8k8.row.col.f16.f16.f16.f16` (intermediate FP16 rounding every 8 KV rows).
+- **Assessment:** **Precision-contract violation / undocumented backend limitation** relative to `ggml.h:1275` and `ggml-vulkan.cpp:9501`. FP16 `VKQ_C` accumulation is clearly an intentional throughput/register optimization for default `GGML_PREC_UNDEFINED`/`GGML_PREC_F16`, but silently ignoring explicit `GGML_PREC_F32` breaks the documented contract.
+
+## 5. Status of Upstream Research & Follow-Up
+
+- Verified **still present** on `ggml-org/llama.cpp` `master` @ `d2413cefa` (2026-12-19); GitHub search found no open issue specifically covering `VKQ_C` `half2` ignoring `GGML_PREC_F32` in `fattn-mma-f16.cuh`.
+- **Isolated FP32-accumulator experiment (`NOT_RUN` during Z3 closure):** In a separate research worktree, evaluate templating `T_C_VKQ` on `float` (`m16n8k16.f32.f16.f16.f32` / `2× m16n8k8.f32.f16.f16.f32`) when `ggml_prec_get_acc(dst) == GGML_PREC_F32`, measuring numerical error across row offsets, `ptxas` register count, occupancy, tok/s throughput, and VRAM overhead.
+
+## 6. Draft Upstream Issue Candidate (NOT Posted)
+
+> **Title:** `CUDA: ggml_flash_attn_ext (fattn-mma-f16) ignores GGML_PREC_F32 on VKQ_C accumulator (up to 1.3e-3 row-offset drift)`
+>
+> **Body summary:**
+> - `ggml.h` defines `GGML_PREC_F32` as requiring F32 accumulation, and `ggml-vulkan` checks `ggml_prec_get_acc(dst)` in FlashAttention.
+> - `ggml-cuda` `fattn-mma-f16.cuh` (`d2413cefa`) never checks `ggml_prec_get_acc(dst)` and hardcodes `T_C_VKQ` as `half2` (`mma.sync.aligned.m16n8k16/k8...f16`).
+> - Attach minimal standalone `repro_ggml_fattn_row_offset.cpp` (zero external deps) showing `0.000e+00` on CPU FA, `0–1.2e-7` on CUDA standard attention, and `1.04e-3..1.33e-3` on both SM75 (T4) and SM86 (RTX 3050 Ti) whenever contiguous KV rows straddle an 8-row MMA tile boundary.
+> - Proposed fix direction: either dispatch `T_C_VKQ = float` (or fall back to `tile`/`vec`/F32-accum path) when `ggml_prec_get_acc(dst) == GGML_PREC_F32`, or explicitly document / return `false` from `ggml_prec_set_acc` / `supports_op` if FP16 `VKQ_C` is the only intended MMA contract.

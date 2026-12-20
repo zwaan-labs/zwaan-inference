@@ -1,0 +1,6 @@
+========= COMPUTE-SANITIZER
+exec paged=0 fa=1 graph_builds=3 graph_reuses=0 last_n_outputs=2 using_fa=1 paged_active=0
+mode paged=1 fa=1 gpu_used=0 host_used=3 shared=0 cow=2
+exec paged=1 fa=1 graph_builds=4 graph_reuses=0 last_n_outputs=3 using_fa=1 paged_active=1
+========= LEAK SUMMARY: 0 bytes leaked in 0 allocations
+========= ERROR SUMMARY: 0 errors

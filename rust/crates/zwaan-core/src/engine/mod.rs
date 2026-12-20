@@ -25,8 +25,8 @@ use ffi::{ZwaanEngineSymbols, ZWAAN_ENGINE_ABI_VERSION};
 pub use types::{
     BackendKind, ChatMessage, ContextParams, DeviceInfo, DeviceKind, EngineCapabilities,
     EngineError, EngineImplementation, EngineParams, EngineStatus, EngineTelemetry, KvDtype,
-    LazyMode, LoadMode, ModelInfo, ModelParams, PrefillMode, SamplingExParams, SamplingParams,
-    StreamTextFilter,
+    LazyMode, LoadMode, ModelInfo, ModelParams, NativeExecStats, PagedKvParams, PagedKvStats,
+    PrefillMode, SamplingExParams, SamplingParams, StreamTextFilter,
 };
 
 pub type EngineResult<T> = std::result::Result<T, EngineError>;
@@ -347,6 +347,22 @@ impl NativeModel {
     }
 
     pub fn create_context(&self, params: &ContextParams) -> EngineResult<NativeContext> {
+        self.create_context_inner(params, None)
+    }
+
+    pub fn create_context_paged(
+        &self,
+        params: &ContextParams,
+        paged: &PagedKvParams,
+    ) -> EngineResult<NativeContext> {
+        self.create_context_inner(params, Some(paged))
+    }
+
+    fn create_context_inner(
+        &self,
+        params: &ContextParams,
+        paged: Option<&PagedKvParams>,
+    ) -> EngineResult<NativeContext> {
         let c_pci = match &params.pci_bus_id {
             Some(s) if !s.trim().is_empty() => Some(to_cstring(s)?),
             _ => None,
@@ -385,13 +401,54 @@ impl NativeModel {
         raw_params.p3_min_tokens_by_k = c_curve.as_ref().map_or(ptr::null(), |s| s.as_ptr());
 
         let mut raw_ctx: *mut ffi::zwaan_context_t = ptr::null_mut();
-        let st = unsafe {
-            (self.syms().context_create)(self.inner.raw.as_ptr(), &raw_params, &mut raw_ctx)
+        let st = if let Some(pkv) = paged {
+            let create_paged =
+                self.syms()
+                    .context_create_paged
+                    .ok_or_else(|| EngineError::Native {
+                        status: EngineStatus::Unsupported,
+                        message: "loaded engine library does not export zwaan_context_create_paged"
+                            .to_string(),
+                    })?;
+            let def_fn =
+                self.syms()
+                    .paged_kv_default_params
+                    .ok_or_else(|| EngineError::Native {
+                        status: EngineStatus::Unsupported,
+                        message:
+                            "loaded engine library does not export zwaan_paged_kv_default_params"
+                                .to_string(),
+                    })?;
+            let c_rev = match &pkv.model_revision {
+                Some(s) if !s.trim().is_empty() => Some(to_cstring(s)?),
+                _ => None,
+            };
+            let c_adp = match &pkv.adapter_id {
+                Some(s) if !s.trim().is_empty() => Some(to_cstring(s)?),
+                _ => None,
+            };
+            let mut raw_pkv = unsafe { def_fn() };
+            if pkv.block_size > 0 {
+                raw_pkv.block_size = pkv.block_size;
+            }
+            raw_pkv.gpu_blocks = pkv.gpu_blocks;
+            raw_pkv.host_blocks = pkv.host_blocks;
+            raw_pkv.enable_prefix_cache = pkv.enable_prefix_cache;
+            raw_pkv.use_pinned_host = pkv.use_pinned_host;
+            raw_pkv.enable_checksums = pkv.enable_checksums;
+            raw_pkv.max_cached_blocks = pkv.max_cached_blocks;
+            raw_pkv.model_revision = c_rev.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+            raw_pkv.adapter_id = c_adp.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+            unsafe { create_paged(self.inner.raw.as_ptr(), &raw_params, &raw_pkv, &mut raw_ctx) }
+        } else {
+            unsafe {
+                (self.syms().context_create)(self.inner.raw.as_ptr(), &raw_params, &mut raw_ctx)
+            }
         };
         check_status(self.syms(), st)?;
         let raw = NonNull::new(raw_ctx).ok_or_else(|| EngineError::Native {
             status: EngineStatus::InternalError,
-            message: "argus_context_create returned NULL handle with OK status".to_string(),
+            message: "context create returned NULL handle with OK status".to_string(),
         })?;
         let cancel = Arc::new(CancelState {
             cancelled: AtomicBool::new(false),
@@ -933,6 +990,160 @@ impl NativeContext {
             context_invalid: raw.context_invalid,
             vram_free_bytes: raw.vram_free_bytes,
             vram_total_bytes: raw.vram_total_bytes,
+        })
+    }
+
+    pub fn seq_fork_prefix(
+        &mut self,
+        src_seq_id: i32,
+        dst_seq_id: i32,
+        prefix_len: i32,
+    ) -> EngineResult<i32> {
+        let f = self
+            .syms()
+            .seq_fork_prefix
+            .ok_or_else(|| EngineError::Native {
+                status: EngineStatus::Unsupported,
+                message: "loaded engine library does not export zwaan_seq_fork_prefix".to_string(),
+            })?;
+        let mut reused: i32 = 0;
+        let st = unsafe {
+            f(
+                self.raw.as_ptr(),
+                src_seq_id,
+                dst_seq_id,
+                prefix_len,
+                &mut reused,
+            )
+        };
+        check_status(self.syms(), st)?;
+        Ok(reused)
+    }
+
+    pub fn paged_kv_stats(&self) -> EngineResult<PagedKvStats> {
+        let f = self
+            .syms()
+            .kv_get_paged_stats
+            .ok_or_else(|| EngineError::Native {
+                status: EngineStatus::Unsupported,
+                message: "loaded engine library does not export zwaan_kv_get_paged_stats"
+                    .to_string(),
+            })?;
+        let mut raw = ffi::zwaan_paged_kv_stats_t {
+            struct_size: size_of::<ffi::zwaan_paged_kv_stats_t>() as u32,
+            abi_version: ZWAAN_ENGINE_ABI_VERSION,
+            block_size: 0,
+            gpu_blocks_total: 0,
+            gpu_blocks_used: 0,
+            gpu_blocks_pinned: 0,
+            host_blocks_total: 0,
+            host_blocks_used: 0,
+            host_blocks_pinned: 0,
+            shared_blocks: 0,
+            cached_unreferenced: 0,
+            migrating_blocks: 0,
+            _pad: 0,
+            gpu_bytes_total: 0,
+            host_bytes_total: 0,
+            logical_kv_bytes: 0,
+            physical_kv_bytes_used: 0,
+            prefix_hits: 0,
+            prefix_misses: 0,
+            cow_copies: 0,
+            cow_bytes: 0,
+            mig_h2d_count: 0,
+            mig_d2h_count: 0,
+            mig_bytes: 0,
+            evictions: 0,
+            reclaims: 0,
+        };
+        let st = unsafe { f(self.raw.as_ptr(), &mut raw) };
+        check_status(self.syms(), st)?;
+        Ok(PagedKvStats {
+            block_size: raw.block_size,
+            gpu_blocks_total: raw.gpu_blocks_total,
+            gpu_blocks_used: raw.gpu_blocks_used,
+            gpu_blocks_pinned: raw.gpu_blocks_pinned,
+            host_blocks_total: raw.host_blocks_total,
+            host_blocks_used: raw.host_blocks_used,
+            host_blocks_pinned: raw.host_blocks_pinned,
+            shared_blocks: raw.shared_blocks,
+            cached_unreferenced: raw.cached_unreferenced,
+            migrating_blocks: raw.migrating_blocks,
+            gpu_bytes_total: raw.gpu_bytes_total,
+            host_bytes_total: raw.host_bytes_total,
+            logical_kv_bytes: raw.logical_kv_bytes,
+            physical_kv_bytes_used: raw.physical_kv_bytes_used,
+            prefix_hits: raw.prefix_hits,
+            prefix_misses: raw.prefix_misses,
+            cow_copies: raw.cow_copies,
+            cow_bytes: raw.cow_bytes,
+            mig_h2d_count: raw.mig_h2d_count,
+            mig_d2h_count: raw.mig_d2h_count,
+            mig_bytes: raw.mig_bytes,
+            evictions: raw.evictions,
+            reclaims: raw.reclaims,
+        })
+    }
+
+    pub fn kv_migrate_seq(&mut self, seq_id: i32, target_tier: u32) -> EngineResult<()> {
+        let f = self
+            .syms()
+            .kv_migrate_seq
+            .ok_or_else(|| EngineError::Native {
+                status: EngineStatus::Unsupported,
+                message: "loaded engine library does not export zwaan_kv_migrate_seq".to_string(),
+            })?;
+        let st = unsafe { f(self.raw.as_ptr(), seq_id, target_tier) };
+        check_status(self.syms(), st)
+    }
+
+    pub fn exec_stats(&self) -> Option<NativeExecStats> {
+        let f = self.syms().context_get_exec_stats?;
+        let mut raw = ffi::zwaan_exec_stats_t {
+            struct_size: size_of::<ffi::zwaan_exec_stats_t>() as u32,
+            abi_version: ZWAAN_ENGINE_ABI_VERSION,
+            graph_builds: 0,
+            graph_allocs: 0,
+            graph_reuses: 0,
+            sync_calls: 0,
+            last_graph_build_us: 0,
+            last_graph_alloc_us: 0,
+            last_compute_us: 0,
+            last_logits_d2h_us: 0,
+            compute_workspace_gpu: 0,
+            compute_workspace_cpu: 0,
+            kv_cache_bytes: 0,
+            last_sched_splits: 0,
+            last_n_outputs: 0,
+            using_flash_attn: false,
+            using_gpu_argmax: false,
+            using_pinned_host: false,
+            paged_kv_active: false,
+            _pad: [0; 4],
+        };
+        let st = unsafe { f(self.raw.as_ptr(), &mut raw) };
+        if EngineStatus::from_raw(st) != EngineStatus::Ok {
+            return None;
+        }
+        Some(NativeExecStats {
+            graph_builds: raw.graph_builds,
+            graph_allocs: raw.graph_allocs,
+            graph_reuses: raw.graph_reuses,
+            sync_calls: raw.sync_calls,
+            last_graph_build_us: raw.last_graph_build_us,
+            last_graph_alloc_us: raw.last_graph_alloc_us,
+            last_compute_us: raw.last_compute_us,
+            last_logits_d2h_us: raw.last_logits_d2h_us,
+            compute_workspace_gpu: raw.compute_workspace_gpu,
+            compute_workspace_cpu: raw.compute_workspace_cpu,
+            kv_cache_bytes: raw.kv_cache_bytes,
+            last_sched_splits: raw.last_sched_splits,
+            last_n_outputs: raw.last_n_outputs,
+            using_flash_attn: raw.using_flash_attn,
+            using_gpu_argmax: raw.using_gpu_argmax,
+            using_pinned_host: raw.using_pinned_host,
+            paged_kv_active: raw.paged_kv_active,
         })
     }
 }

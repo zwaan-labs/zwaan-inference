@@ -34,6 +34,7 @@ static int check_static_abi(void) {
     zwaan_telemetry_t tel;
     zwaan_paged_kv_params_t pkp;
     zwaan_paged_kv_stats_t pks;
+    zwaan_exec_stats_t exs;
 
     memset(&ep, 0, sizeof(ep));
     memset(&mp, 0, sizeof(mp));
@@ -45,6 +46,7 @@ static int check_static_abi(void) {
     memset(&tel, 0, sizeof(tel));
     memset(&pkp, 0, sizeof(pkp));
     memset(&pks, 0, sizeof(pks));
+    memset(&exs, 0, sizeof(exs));
 
     ep.struct_size = (uint32_t) sizeof(ep);
     ep.abi_version = ZWAAN_ENGINE_ABI_VERSION;
@@ -54,12 +56,14 @@ static int check_static_abi(void) {
     pkp.abi_version = ZWAAN_ENGINE_ABI_VERSION;
     pks.struct_size = (uint32_t) sizeof(pks);
     pks.abi_version = ZWAAN_ENGINE_ABI_VERSION;
+    exs.struct_size = (uint32_t) sizeof(exs);
+    exs.abi_version = ZWAAN_ENGINE_ABI_VERSION;
     if (ep.struct_size == 0 || ep.abi_version != 1u || sep.struct_size <= sizeof(sp) ||
-        pkp.struct_size == 0 || pks.struct_size == 0) {
+        pkp.struct_size == 0 || pks.struct_size == 0 || exs.struct_size != 112u) {
         fprintf(stderr, "FAIL: invalid engine_params ABI header\n");
         return 1;
     }
-    if (strcmp(ZWAAN_PRODUCT_VERSION, "0.1.0-alpha.4") != 0) {
+    if (strcmp(ZWAAN_PRODUCT_VERSION, "0.1.0-alpha.5") != 0) {
         fprintf(stderr, "FAIL: unexpected ZWAAN_PRODUCT_VERSION: %s\n", ZWAAN_PRODUCT_VERSION);
         return 1;
     }
@@ -95,10 +99,11 @@ static int check_runtime_dlopen(const char * lib_path) {
     void * p_seq_fork = dlsym(h, "zwaan_seq_fork_prefix");
     void * p_pkv_stats = dlsym(h, "zwaan_kv_get_paged_stats");
     void * p_kv_mig = dlsym(h, "zwaan_kv_migrate_seq");
+    void * p_exec_stats = dlsym(h, "zwaan_context_get_exec_stats");
 
     if (!p_abi || !p_name || !p_def || !p_create || !p_free || !p_caps || !p_disc ||
         !p_sex_def || !p_sex_next || !p_seq_create || !p_seq_destroy || !p_seq_reset || !p_seq_seed ||
-        !p_pkv_def || !p_ctx_paged || !p_seq_fork || !p_pkv_stats || !p_kv_mig) {
+        !p_pkv_def || !p_ctx_paged || !p_seq_fork || !p_pkv_stats || !p_kv_mig || !p_exec_stats) {
         fprintf(stderr, "FAIL: missing canonical zwaan_* ABI symbols in %s\n", lib_path);
         dlclose(h);
         return 1;

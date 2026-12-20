@@ -206,6 +206,8 @@ PagedKvCache::~PagedKvCache() {
 void PagedKvCache::destroy_locked() {
     for (auto & b : blocks_) {
         if (b.mig_event) {
+            // Production destruction always synchronizes pending DMA before freeing slab buffers.
+            // `skip_transfer_completion` is a test-only negative-control bypass (never set in production ABI).
             if (b.mig_pending && !fault_.skip_transfer_completion) {
                 ggml_backend_event_synchronize(b.mig_event);
             }
@@ -660,6 +662,7 @@ uint32_t PagedKvCache::reclaim_unused_locked(KvTier tier, uint32_t max_count) {
         b.state = BlockState::Free;
         b.sealed_prefix = false;
         b.valid_tokens = 0;
+        b.has_checksum = false;
         b.checksum = 0;
         b.slot_index = 0;
         b.generation = next_generation(b.generation);

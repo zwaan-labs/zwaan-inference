@@ -192,6 +192,7 @@ struct PagedBlockInfo {
     uint32_t    valid_tokens     = 0;
     bool        sealed_prefix    = false;
     bool        migration_active = false;
+    bool        has_checksum     = false;
     uint64_t    checksum         = 0;
     uint64_t    last_access_tick = 0;
 };
@@ -293,6 +294,8 @@ public:
     bool write_block_k_from_host(BlockHandle h, int32_t il, const std::vector<uint8_t> & src);
     bool write_block_v_from_host(BlockHandle h, int32_t il, const std::vector<uint8_t> & src);
     std::vector<BlockHandle> seq_block_handles(int32_t seq_id) const;
+    // Single-lock physical slot snapshot for a sequence's logical blocks (UINT32_MAX on invalid handle).
+    bool seq_block_slots(int32_t seq_id, std::vector<uint32_t> & out_slots) const;
     PagedKvStats stats() const;
     bool check_invariants(std::string * err_out = nullptr) const;
 
@@ -307,6 +310,7 @@ private:
         uint32_t       valid_tokens      = 0;
         bool           sealed_prefix     = false;
         bool           has_prefix_key    = false;
+        bool           has_checksum      = false;
         uint64_t       prefix_hash       = 0;
         PrefixIdentity prefix_key;
         uint64_t       checksum          = 0;

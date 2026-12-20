@@ -1,0 +1,1 @@
+PASS: zwaan C99 ABI runtime check ok (impl=zwaan_native backend=cuda devices=2)

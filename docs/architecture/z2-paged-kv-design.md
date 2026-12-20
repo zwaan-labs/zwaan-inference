@@ -49,15 +49,31 @@
 
 ## 5. Minimal Additive Public C ABI v1 Contract
 
-Keep `ZWAAN_ENGINE_ABI_VERSION = 1u`, SONAME `1.0.0`, and all `41` existing `zwaan_*` symbols/struct layouts completely unchanged. Add opt-in paged KV APIs only (zero `llama_*` / `ggml_*` types):
+Keep `ZWAAN_ENGINE_ABI_VERSION = 1u`, SONAME `1.0.0`, and all `41` existing `zwaan_*` symbols/struct layouts completely unchanged (`46` symbols in `v0.1.0-alpha.4`; `47` on `sprint/z3-continuous-batching` adding read-only `zwaan_context_get_exec_stats`). Add opt-in paged KV APIs only (zero `llama_*` / `ggml_*` types):
 
 - `zwaan_paged_kv_params_t` + `zwaan_paged_kv_default_params()`
 - `zwaan_context_create_paged(model, ctx_params, paged_params, out_ctx)`
 - `zwaan_seq_fork_prefix(ctx, src_seq_id, dst_seq_id, prefix_len, out_reused_tokens)` (explicit seq-to-seq fork; `prefix_len == -1` forks full source; no automatic cross-request prefix caching)
 - `zwaan_paged_kv_stats_t` + `zwaan_kv_get_paged_stats(ctx, out_stats)`
 - `zwaan_kv_migrate_seq(ctx, seq_id, target_tier)` (`0 = host`, `1 = gpu`; **strictly synchronous**)
+- `zwaan_exec_stats_t` (`112` B) + `zwaan_context_get_exec_stats(ctx, out_stats)` (Z3 read-only additive export: workspace, graph builds/reuses, sync calls, last outputs)
 
-## 6. Deferred / Non-Goals
+## 6. Compatibility Matrix & Physical-Tier Invariance (Z3 Addendum Audit)
 
-- Contiguous `NativeKvCache` remains the default until Z2 correctness, memory-safety, and performance gates pass.
-- No `Z3` continuous batching scheduler, no `Z4` native Gemma4/Qwen4 hybrid graphs, no `Z5`–`Z9`, no `ARGUS_*` shims, and `Q4_0` KV stays strictly `EXPERIMENTAL`.
+| Dimension | Enforcement | Notes |
+| --- | --- | --- |
+| Model instance & weight identity | Structural (single `NativeModel` context) + `PrefixIdentity.model_sha256`/`model_revision` | Impossible to mix weights inside one context; explicit fields required for future Z7 persistence |
+| Architecture & RoPE config | Structural + `PrefixIdentity.arch_kind`/`rope_config` | Checked field-by-field in `operator==` |
+| Tokenizer identity | Structural (immutable tokenizer attached to `NativeModel`) | Must be explicitly encoded in future Z7 persistent manifest |
+| Exact prefix token IDs | Explicit (`PrefixIdentity.token_ids` + `core.rs` `fork_from_req` slice equality) | Hash used only as bucket key; never hash-only equality |
+| KV dtype / layout / context / adapter | Structural (immutable context slab) + `PrefixIdentity.{type_k,type_v,block_size,exec_config,adapter_id}` | Zero silent precision downgrade; incompatible layout rejected |
+| Sequence generation & lifetime | Explicit (`BlockHandle.generation`, `SeqSlot.generation`, `seq_owner_gen`) | Stale handles / reclaimed parents rejected |
+| Isolation domain | Explicit (`"__private_seq_"` reserved; `fork_from_req` requires matching `isolation_domain`) | Cross-tenant automatic caching disabled by default |
+| Physical placement (`Gpu` vs `Host`) | Intentionally **excluded** from `PrefixIdentity` | Lossless `Gpu<->Host` migration preserves seal validity & checksum (`test_zwaan_paged_kv` verified) |
+
+Z3 follow-up fixes landed on `sprint/z3-continuous-batching`: explicit `PagedBlockInfo.has_checksum` flag (replacing `checksum != 0` sentinel), duplicate `(seq_id, pos)` rejection in `PagedKvCache::prepare_batch_write`, single-lock `seq_block_slots` snapshot + coalesced `std::memset` mask fill in `Qwen2Runner::fill_paged_mask_rows`, canonical explicit-seed PCG32 `stream_seq = 1u`, and dynamic `default_test_threads()`. Note: `zwaan_qwen2_graph.cpp` still performs direct slab-row scatter with dense `KQ_mask` (NOT block-table paged attention); `zwaan_kv_migrate_seq` remains strictly synchronous; `paged_kv=false` stays default.
+
+## 7. Deferred / Non-Goals
+
+- Contiguous `NativeKvCache` remains the default differential oracle; `paged_kv=false` default.
+- Automatic global cross-request prefix caching, block-table paged attention, async request-level migration, `Z4` hybrid/recurrent state graphs, `Z5` adaptive planner, `Z6` CUDA Graph dynamic-shape bucketization, `Z7` persistent state serialization, `Z8` packed cache formats, and `ARGUS_*` shims remain deferred. `Q4_0` KV stays strictly `EXPERIMENTAL`.

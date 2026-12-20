@@ -1,0 +1,126 @@
+{
+  "target": "colab_t4_sm75_part2",
+  "tests": {
+    "z2_bench_gpu": {
+      "rc": 0,
+      "tail": [
+        "load_backend: loaded CPU backend from /tmp/z3-t4/ggml-bin/libggml-cpu.so",
+        "thermal_start=unknown gpu=Tesla T4 trials=3",
+        "[BENCH] p200_s1_cont                 PASS   ttft=  16.62ms[16.6..28.8] fork= 0.00ms dec=  327.7[235.0..331.1] vram= 46.0MiB rss=  4.0MiB resv= 6.00MiB live= 2.72MiB log= 2.72MiB ws_g= 32.5MiB hits=0 cow=0 h=19df1f20319f148b",
+        "[BENCH] p200_s1_paged_B16            PASS   ttft=  16.21ms[16.1..16.2] fork= 0.00ms dec=  334.4[333.6..334.7] vram= 46.0MiB rss=  6.0MiB resv= 7.50MiB live= 2.81MiB log= 2.72MiB ws_g= 32.5MiB hits=0 cow=0 h=19df1f20319f148b",
+        "[BENCH] p2000_s1_paged_B16           PASS   ttft= 145.40ms[144.9..145.4] fork= 0.00ms dec=  311.7[311.2..312.1] vram= 66.0MiB rss=  8.0MiB resv=25.50MiB live=23.81MiB log=23.81MiB ws_g= 34.0MiB hits=0 cow=0 h=2e3873b7b42e0e78",
+        "[BENCH] p2000_s1_cont                PASS   ttft= 145.53ms[144.9..145.8] fork= 0.00ms dec=  314.2[313.6..314.4] vram= 66.0MiB rss=  6.0MiB resv=24.00MiB live=23.81MiB log=23.81MiB ws_g= 34.0MiB hits=0 cow=0 h=2e3873b7b42e0e78",
+        "[BENCH] p8000_s1_cont                PASS   ttft= 740.12ms[739.7..742.7] fork= 0.00ms dec=  267.8[266.0..273.7] vram=144.0MiB rss= 12.0MiB resv=96.00MiB live=93.94MiB log=93.94MiB ws_g= 40.0MiB hits=0 cow=0 h=a17cc518c84440ca",
+        "[BENCH] p8000_s1_paged_B16           PASS   ttft= 747.54ms[746.9..748.4] fork= 0.00ms dec=  266.2[264.9..267.2] vram=144.0MiB rss= 14.0MiB resv=97.50MiB live=93.94MiB log=93.94MiB ws_g= 40.0MiB hits=0 cow=0 h=a17cc518c84440ca",
+        "[BENCH] p200_s2_div_paged_B16        PASS   ttft=  33.61ms[33.0..34.1] fork= 0.00ms dec=  371.9[358.3..402.8] vram= 46.0MiB rss=  6.0MiB resv= 7.50MiB live= 5.62MiB log= 5.44MiB ws_g= 32.5MiB hits=0 cow=0 h=c9bc634c4afc73c6",
+        "[BENCH] p200_s2_div_cont             PASS   ttft=  34.16ms[34.1..34.2] fork= 0.00ms dec=  370.5[341.5..374.7] vram= 46.0MiB rss=  6.0MiB resv= 6.00MiB live= 5.44MiB log= 5.44MiB ws_g= 32.5MiB hits=0 cow=0 h=b1b252dfac8ef3d8",
+        "[BENCH] p200_s4_div_cont             PASS   ttft=  71.04ms[70.3..71.3] fork= 0.00ms dec=  662.8[617.9..665.2] vram= 50.0MiB rss=  6.3MiB resv=12.00MiB live=10.88MiB log=10.88MiB ws_g= 33.0MiB hits=0 cow=0 h=e04798900e3b1367",
+        "[BENCH] p200_s4_div_paged_B16        PASS   ttft=  69.58ms[69.4..69.6] fork= 0.00ms dec=  649.2[646.0..649.2] vram= 50.0MiB rss=  8.3MiB resv=13.50MiB live=11.25MiB log=10.88MiB ws_g= 33.0MiB hits=0 cow=0 h=e04798900e3b1367",
+        "[BENCH] p200_s4_partial50_paged_B16  PASS   ttft=  59.22ms[59.1..60.5] fork= 0.03ms dec=  746.6[735.9..747.7] vram= 50.0MiB rss=  8.3MiB resv=10.50MiB live= 8.06MiB log=10.88MiB ws_g= 32.8MiB hits=21 cow=4 h=e04798900e3b1367",
+        "[BENCH] p200_s4_partial50_cont       PASS   ttft=  68.61ms[68.4..68.8] fork= 0.00ms dec=  732.9[726.5..734.2] vram= 50.0MiB rss=  6.3MiB resv=12.00MiB live=10.88MiB log=10.88MiB ws_g= 33.0MiB hits=0 cow=0 h=e04798900e3b1367",
+        "[BENCH] p200_s4_shared_cont          PASS   ttft=  68.63ms[68.6..69.0] fork= 0.00ms dec=  724.8[723.0..738.7] vram= 50.0MiB rss=  6.3MiB resv=12.00MiB live=10.88MiB log=10.88MiB ws_g= 33.0MiB hits=0 cow=0 h=d75285d37427eb8d",
+        "[BENCH] p200_s4_shared_paged_B16     PASS   ttft=  16.60ms[16.6..16.8] fork= 0.04ms dec=  744.5[738.4..745.4] vram= 46.0MiB rss=  6.3MiB resv= 7.50MiB live= 4.69MiB log=10.88MiB ws_g= 32.5MiB hits=39 cow=4 h=d75285d37427eb8d",
+        "[BENCH] p200_s8_shared_paged_B16     PASS   ttft=  16.80ms[16.7..16.9] fork= 0.07ms dec= 1065.3[1055.3..1067.1] vram= 50.0MiB rss= 10.6MiB resv=10.50MiB live= 6.94MiB log=21.75MiB ws_g= 32.8MiB hits=91 cow=8 h=cd2f94dc503132f5",
+        "[BENCH] p200_s8_shared_cont          PASS   ttft= 144.04ms[143.6..145.3] fork= 0.00ms dec= 1037.9[1035.3..1043.5] vram= 64.0MiB rss=  8.6MiB resv=24.00MiB live=21.75MiB log=21.75MiB ws_g= 34.0MiB hits=0 cow=0 h=cd2f94dc503132f5"
+      ]
+    },
+    "cuda_memcheck_paged_kv": {
+      "rc": 0,
+      "tail": [
+        "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):",
+        "  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB",
+        "load_backend: loaded CUDA backend from /tmp/z3-t4/ggml-bin/libggml-cuda.so",
+        "load_backend: loaded CPU backend from /tmp/z3-t4/ggml-bin/libggml-cpu.so",
+        "test_zwaan_paged_kv: 485 passed, 0 failed",
+        "========= ERROR SUMMARY: 0 errors"
+      ]
+    },
+    "z3_scheduler_suite": {
+      "rc": 101,
+      "tail": [
+        "    all_scheduler_policy_combinations_make_bounded_progress",
+        "",
+        "test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s",
+        "",
+        "error: test failed, to rerun pass `-p zwaan-core --test z3_scheduler_suite`"
+      ]
+    },
+    "z3_native_live_gpu": {
+      "rc": 101,
+      "tail": [
+        "assertion `left == right` failed: identical seeds in matched-shape concurrent slots diverged!",
+        "  left: [12095, 13, 1084, 374, 7407, 304, 892, 3146]",
+        " right: [12095, 13, 1084, 374, 264, 1602, 2310, 3283]",
+        "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+        "test live_z3_continuous_chunked_paged_and_rng_isolation ... FAILED",
+        "",
+        "failures:",
+        "",
+        "failures:",
+        "    live_z3_continuous_chunked_paged_and_rng_isolation",
+        "",
+        "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.65s",
+        "",
+        "error: test failed, to rerun pass `-p zwaan-core --test z3_native_live`"
+      ]
+    },
+    "z3_bench_t4_graphs_on": {
+      "rc": 0,
+      "tail": [
+        "p= 200 c= 4 mixed_short_long static     | wall=  122.3ms agg= 523.2tok/s ttft_p50=  34.0ms e2e_p95=  131.0ms gexec= 16 mix= 0 occ=0.07 good=100.0%",
+        "p= 200 c= 4 mixed_short_long z3_cont    | wall=  124.2ms agg= 515.3tok/s ttft_p50=  41.2ms e2e_p95=  137.1ms gexec= 17 mix= 1 occ=0.06 good=100.0%",
+        "p= 200 c= 4 mixed_short_long z3_staged  | wall=  154.1ms agg= 415.2tok/s ttft_p50=  54.2ms e2e_p95=  154.1ms gexec= 26 mix= 0 occ=0.04 good=100.0%",
+        "p= 200 c= 4 mixed_short_long z3_chunked | wall=  133.6ms agg= 479.1tok/s ttft_p50=  53.6ms e2e_p95=  133.7ms gexec= 19 mix= 3 occ=0.06 good=100.0%",
+        "p= 200 c= 4 mixed_short_long z3_paged   | wall=  124.2ms agg= 515.5tok/s ttft_p50=  41.3ms e2e_p95=  129.2ms gexec= 17 mix= 1 occ=0.06 good=100.0%",
+        "p=2000 c= 2 staggered        serial     | wall=  397.0ms agg=  80.6tok/s ttft_p50= 275.9ms e2e_p95=  332.9ms gexec= 38 mix= 0 occ=0.21 good=100.0%",
+        "p=2000 c= 2 staggered        static     | wall=  413.1ms agg=  77.5tok/s ttft_p50= 270.3ms e2e_p95=  426.7ms gexec= 25 mix= 0 occ=0.31 good=100.0%",
+        "p=2000 c= 2 staggered        z3_cont    | wall=  451.8ms agg=  70.8tok/s ttft_p50= 357.7ms e2e_p95=  470.9ms gexec= 33 mix= 2 occ=0.24 good=100.0%",
+        "p=2000 c= 2 staggered        z3_staged  | wall=  471.8ms agg=  67.8tok/s ttft_p50= 383.7ms e2e_p95=  473.5ms gexec= 41 mix= 0 occ=0.19 good=100.0%",
+        "p=2000 c= 2 staggered        z3_chunked | wall=  539.3ms agg=  59.3tok/s ttft_p50= 455.0ms e2e_p95=  547.0ms gexec= 49 mix= 2 occ=0.16 good=100.0%",
+        "p=2000 c= 2 staggered        z3_paged   | wall=  445.1ms agg=  71.9tok/s ttft_p50= 350.4ms e2e_p95=  439.4ms gexec= 33 mix= 2 occ=0.24 good=100.0%",
+        "Wrote benchmark report to /tmp/z3-t4/t4-z3bench-on.json"
+      ]
+    },
+    "z3_bench_t4_graphs_off": {
+      "rc": 0,
+      "tail": [
+        "p= 200 c= 4 mixed_short_long static     | wall=  128.9ms agg= 496.4tok/s ttft_p50=  35.0ms e2e_p95=  129.7ms gexec= 16 mix= 0 occ=0.07 good=100.0%",
+        "p= 200 c= 4 mixed_short_long z3_cont    | wall=  127.3ms agg= 502.6tok/s ttft_p50=  41.3ms e2e_p95=  135.2ms gexec= 17 mix= 1 occ=0.06 good=100.0%",
+        "p= 200 c= 4 mixed_short_long z3_staged  | wall=  159.8ms agg= 400.6tok/s ttft_p50=  53.8ms e2e_p95=  159.9ms gexec= 26 mix= 0 occ=0.04 good=100.0%",
+        "p= 200 c= 4 mixed_short_long z3_chunked | wall=  149.5ms agg= 428.1tok/s ttft_p50=  53.6ms e2e_p95=  149.2ms gexec= 19 mix= 3 occ=0.06 good=100.0%",
+        "p= 200 c= 4 mixed_short_long z3_paged   | wall=  134.8ms agg= 474.7tok/s ttft_p50=  41.9ms e2e_p95=  136.1ms gexec= 17 mix= 1 occ=0.06 good=100.0%",
+        "p=2000 c= 2 staggered        serial     | wall=  403.1ms agg=  79.4tok/s ttft_p50= 279.1ms e2e_p95=  333.2ms gexec= 38 mix= 0 occ=0.21 good=100.0%",
+        "p=2000 c= 2 staggered        static     | wall=  417.7ms agg=  76.6tok/s ttft_p50= 274.2ms e2e_p95=  410.4ms gexec= 25 mix= 0 occ=0.31 good=100.0%",
+        "p=2000 c= 2 staggered        z3_cont    | wall=  456.0ms agg=  70.2tok/s ttft_p50= 360.5ms e2e_p95=  450.2ms gexec= 33 mix= 2 occ=0.24 good=100.0%",
+        "p=2000 c= 2 staggered        z3_staged  | wall=  474.6ms agg=  67.4tok/s ttft_p50= 386.5ms e2e_p95=  449.3ms gexec= 41 mix= 0 occ=0.19 good=100.0%",
+        "p=2000 c= 2 staggered        z3_chunked | wall=  547.3ms agg=  58.5tok/s ttft_p50= 458.8ms e2e_p95=  556.7ms gexec= 49 mix= 2 occ=0.16 good=100.0%",
+        "p=2000 c= 2 staggered        z3_paged   | wall=  450.5ms agg=  71.0tok/s ttft_p50= 354.5ms e2e_p95=  465.3ms gexec= 33 mix= 2 occ=0.24 good=100.0%",
+        "Wrote benchmark report to /tmp/z3-t4/t4-z3bench-off.json"
+      ]
+    },
+    "z3_http_live_paged_0": {
+      "rc": 0,
+      "tail": [
+        "",
+        "running 1 test",
+        "[Z3 HTTP paged=false] steps=39 mixed=4 decode=33 prefill=2 completed=5 cancelled=1 rejected=1",
+        "test live_z3_http_concurrent_sse_and_isolated_cancel ... ok",
+        "",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.50s"
+      ]
+    },
+    "z3_http_live_paged_1": {
+      "rc": 0,
+      "tail": [
+        "",
+        "running 1 test",
+        "[Z3 HTTP paged=true] steps=40 mixed=3 decode=34 prefill=3 completed=5 cancelled=1 rejected=0",
+        "test live_z3_http_concurrent_sse_and_isolated_cancel ... ok",
+        "",
+        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.45s"
+      ]
+    }
+  },
+  "outcome": "FAIL",
+  "elapsed_s": 264.28
+}

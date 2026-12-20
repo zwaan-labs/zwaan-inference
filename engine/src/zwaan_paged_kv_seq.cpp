@@ -97,6 +97,7 @@ PagedKvStatus PagedKvCache::allocate_block_locked(KvTier tier, BlockHandle & out
     b.valid_tokens = 0;
     b.sealed_prefix = false;
     b.has_prefix_key = false;
+    b.has_checksum = false;
     b.prefix_hash = 0;
     b.prefix_key = {};
     b.checksum = 0;
@@ -185,6 +186,7 @@ PagedKvStatus PagedKvCache::release_block_locked(BlockHandle h, std::string * er
         b->state = BlockState::Free;
         b->sealed_prefix = false;
         b->valid_tokens = 0;
+        b->has_checksum = false;
         b->checksum = 0;
         b->slot_index = 0;
         b->generation = next_generation(b->generation);
@@ -246,6 +248,7 @@ PagedKvStatus PagedKvCache::inspect_block(BlockHandle h, PagedBlockInfo & out_in
     out_info.valid_tokens = b->valid_tokens;
     out_info.sealed_prefix = b->sealed_prefix;
     out_info.migration_active = (b->state == BlockState::Migrating);
+    out_info.has_checksum = b->has_checksum;
     out_info.checksum = b->checksum;
     out_info.last_access_tick = b->last_access_tick;
     return PagedKvStatus::Ok;
@@ -401,6 +404,22 @@ std::vector<BlockHandle> PagedKvCache::seq_block_handles(int32_t seq_id) const {
     std::lock_guard<std::mutex> lk(mu_);
     if (!allocated_ || seq_id < 0 || seq_id >= cfg_.n_seq_max || !seqs_[static_cast<size_t>(seq_id)].active) { return {}; }
     return seqs_[static_cast<size_t>(seq_id)].blocks;
+}
+
+bool PagedKvCache::seq_block_slots(int32_t seq_id, std::vector<uint32_t> & out_slots) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    out_slots.clear();
+    if (!allocated_ || seq_id < 0 || seq_id >= cfg_.n_seq_max || !seqs_[static_cast<size_t>(seq_id)].active) {
+        return false;
+    }
+    const auto & blks = seqs_[static_cast<size_t>(seq_id)].blocks;
+    out_slots.reserve(blks.size());
+    for (const auto & h : blks) {
+        PagedKvStatus st = PagedKvStatus::Ok;
+        const BlockEntry * b = lookup_block_locked(h, st);
+        out_slots.push_back(b ? b->slot_index : std::numeric_limits<uint32_t>::max());
+    }
+    return true;
 }
 
 PagedKvStatus PagedKvCache::resolve_position(

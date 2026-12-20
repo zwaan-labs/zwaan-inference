@@ -121,7 +121,7 @@ PagedKvStatus PagedKvCache::complete_migration_locked(BlockHandle h, std::string
     const uint32_t new_slot = b->mig_dst_slot;
 
     // Verify destination checksum BEFORE committing tier/slot switch or freeing old_slot.
-    if (cfg_.enable_checksums && b->checksum != 0) {
+    if (cfg_.enable_checksums && b->has_checksum) {
         BlockEntry probe = *b;
         probe.tier = new_tier;
         probe.slot_index = new_slot;
@@ -203,7 +203,7 @@ PagedKvStatus PagedKvCache::verify_block_integrity(BlockHandle h, std::string * 
         set_err(err_out, "injected block corruption detected");
         return PagedKvStatus::IntegrityMismatch;
     }
-    if (cfg_.enable_checksums && b->valid_tokens > 0 && b->checksum != 0) {
+    if (cfg_.enable_checksums && b->valid_tokens > 0 && b->has_checksum) {
         if (compute_checksum_locked(*b) != b->checksum) {
             set_err(err_out, "block checksum mismatch");
             return PagedKvStatus::IntegrityMismatch;
@@ -293,8 +293,11 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
         return st;
     };
 
-    // Track unique active sequences so we promote and pin all their read blocks first.
+    // Track unique active sequences so we promote and pin all their read blocks first,
+    // and reject duplicate (seq_id, pos) pairs within a single batch (matching NativeKvCache).
     std::unordered_set<int32_t> batch_seqs;
+    std::unordered_set<uint64_t> seen_seq_pos;
+    seen_seq_pos.reserve(n_tokens * 2u);
     for (size_t i = 0; i < n_tokens; ++i) {
         const int32_t sid = seq_ids[i];
         const int32_t pos = positions[i];
@@ -303,6 +306,12 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
         }
         if (pos < 0 || pos >= cfg_.n_ctx) {
             return fail_plan(PagedKvStatus::ContextOverflow, "batch position exceeds context window");
+        }
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(sid)) << 32) |
+                             static_cast<uint64_t>(static_cast<uint32_t>(pos));
+        if (!seen_seq_pos.insert(key).second) {
+            return fail_plan(PagedKvStatus::InvalidArgument,
+                             "duplicate (seq_id, pos) in paged batch: (" + std::to_string(sid) + ", " + std::to_string(pos) + ")");
         }
         batch_seqs.insert(sid);
     }
@@ -465,6 +474,7 @@ void PagedKvCache::commit_batch_write(PagedBatchPlan & plan) {
             BlockEntry * b = lookup_block_locked(ph, st);
             if (b && b->state == BlockState::PrivateWritable) {
                 b->checksum = compute_checksum_locked(*b);
+                b->has_checksum = true;
             }
         }
     }
@@ -588,6 +598,7 @@ PagedKvStatus PagedKvCache::rollback_seq_range(int32_t seq_id, int32_t pos_min, 
                 lb_entry->valid_tokens = new_valid;
                 if (cfg_.enable_checksums) {
                     lb_entry->checksum = compute_checksum_locked(*lb_entry);
+                    lb_entry->has_checksum = true;
                 }
             }
         }
@@ -644,7 +655,7 @@ bool PagedKvCache::write_block_k_from_host(BlockHandle h, int32_t il, const std:
         ggml_backend_tensor_set(t, src.data(), off, nbytes);
     }
     if (b->valid_tokens == 0) { b->valid_tokens = cfg_.block_size; }
-    if (cfg_.enable_checksums) { b->checksum = compute_checksum_locked(*b); }
+    if (cfg_.enable_checksums) { b->checksum = compute_checksum_locked(*b); b->has_checksum = true; }
     return true;
 }
 
@@ -662,7 +673,7 @@ bool PagedKvCache::write_block_v_from_host(BlockHandle h, int32_t il, const std:
         ggml_backend_tensor_set(t, src.data(), off, nbytes);
     }
     if (b->valid_tokens == 0) { b->valid_tokens = cfg_.block_size; }
-    if (cfg_.enable_checksums) { b->checksum = compute_checksum_locked(*b); }
+    if (cfg_.enable_checksums) { b->checksum = compute_checksum_locked(*b); b->has_checksum = true; }
     return true;
 }
 

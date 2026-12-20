@@ -17,7 +17,7 @@
 
 ---
 
-- **Zero `libllama` native engine:** Independent GGUF loader, contiguous (default) and opt-in paged KV cache (explicit prefix forking, COW, synchronous `Host<->Gpu` migration), BPE tokenizer, seeded stochastic sampling, and single-graph batched multi-sequence execution directly over isolated `libggml` (`46` `zwaan_*` C99 ABI symbols).
+- **Zero `libllama` native engine:** Independent GGUF loader, contiguous (default) and opt-in paged KV cache (heterogeneous per-layer KV, prefix sealing/forking, COW, synchronous `Host<->Gpu` migration), hybrid DeltaNet/HC/QSA/PLE recurrent state, opt-in layer-major MoE streaming, BPE/`gemma4` tokenizers, seeded stochastic sampling, and continuous batching directly over isolated `libggml` (`47` `zwaan_*` C99 ABI symbols).
 - **Up to `331.8 tok/s` (`+11.5%` decode vs. vanilla `llama.cpp` `1579b02`):** Measured on RTX 3050 Ti 4 GB (`Qwen2.5-0.5B-Instruct`, `Q4_0`, `n=5`, `7/7` exact greedy hash parity).
 - **`~268 MiB` lower peak VRAM & `1.30–1.55×` faster warm load:** Dynamic `n_outputs=1` logits workspace on tested `Q4` configs (allocation breakdown and prefill trade-offs disclosed below).
 - **Single-command Linux `x86_64` wheels:** `pip install --pre zwaan-inference` (`6.36 MiB`, zero Python deps) or `pip install --pre "zwaan-inference[cuda]"` (disjoint CUDA 12.8 plugin, zero bundled NVIDIA binaries).
@@ -41,7 +41,7 @@ Consumer GPUs (4–8 GB VRAM) sit awkwardly between small models that fit easily
 The prebuilt Linux `x86_64` `zwaan-inference` wheel (`manylinux_2_28_x86_64`) bundles the `libzwaan_native_{core,runtime,engine}` C++/GGML CPU runtime (`ZERO libllama`), the `zwaan` CLI, the `zwaand` daemon, and both `NativeEngine` and `ZwaanClient` Python APIs with zero third-party Python dependencies:
 
 ```bash
-pip install --pre "zwaan-inference==0.1.0a5"
+pip install --pre "zwaan-inference==0.1.0b1"
 zwaan --version
 zwaan plan --model /path/to/qwen2.5-0.5b-instruct-q4_k_m.gguf
 ```
@@ -62,9 +62,9 @@ Or from the bundled CLI:
 zwaan chat --engine inprocess --engine-backend native --model /path/to/qwen2.5-0.5b-instruct-q4_k_m.gguf --temp 0 --max-tokens 64 "Explain KV cache paging in 3 sentences."
 ```
 
-> **Platform & CUDA scope (`v0.1.0-alpha.5`):**
-> - **Linux `x86_64` CPU:** ships in the default PyPI `manylinux_2_28_x86_64` wheel (`pip install --pre "zwaan-inference==0.1.0a5"`; `Apache-2.0` + GGML `MIT`, zero `libllama`).
-> - **Linux `x86_64` NVIDIA CUDA:** packaged as a separate, disjoint CUDA backend plugin distribution (`zwaan-inference-cuda==0.1.0a5`, owning only `zwaan_cuda/_lib/libggml-cuda.so` with zero file overlap and zero duplicate libraries): `pip install --pre "zwaan-inference[cuda]==0.1.0a5"`. Proprietary NVIDIA CUDA runtime libraries are never redistributed inside Apache-2.0 wheels (`nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` are resolved from PyPI or system CUDA).
+> **Platform & CUDA scope (`v0.1.0-beta.1`):**
+> - **Linux `x86_64` CPU:** ships in the default PyPI `manylinux_2_28_x86_64` wheel (`pip install --pre "zwaan-inference==0.1.0b1"`; `Apache-2.0` + GGML `MIT`, zero `libllama`).
+> - **Linux `x86_64` NVIDIA CUDA:** packaged as a separate, disjoint CUDA backend plugin distribution (`zwaan-inference-cuda==0.1.0b1`, owning only `zwaan_cuda/_lib/libggml-cuda.so` with zero file overlap and zero duplicate libraries): `pip install --pre "zwaan-inference[cuda]==0.1.0b1"`. Proprietary NVIDIA CUDA runtime libraries are never redistributed inside Apache-2.0 wheels (`nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` are resolved from PyPI or system CUDA).
 > - **macOS, Windows, Linux ARM64, ROCm, Metal:** unsupported for prebuilt native binaries — installing from sdist provides the pure-Python `ZwaanClient` HTTP/SSE client SDK only.
 
 ### 2. Build from Source (CUDA, Reference Backend, or Development)
@@ -240,7 +240,7 @@ See [Building from Source](docs/installation/building-from-source.md) for:
 - [Public C99 ABI Reference](docs/api/c-abi.md)
 - [Hardware Compatibility Matrix](docs/hardware/compatibility.md)
 - [Benchmark Methodology](docs/benchmarks/methodology.md)
-- [Migration from ARGUS](docs/development/migration-from-argus.md) · [v0.1.0-alpha.5 Notes](docs/releases/v0.1.0-alpha.5.md) · [v0.1.0-alpha.4 Notes](docs/releases/v0.1.0-alpha.4.md) · [Z2 Audit & Validation](docs/development/z2-paged-kv-validation.md) · [Z0.2–Z1 Report](docs/development/z02-z03-z1-validation.md) · [Release Strategy](docs/roadmap/release-strategy-v3.md)
+- [Migration from ARGUS](docs/development/migration-from-argus.md) · [v0.1.0-beta.1 Notes](docs/releases/v0.1.0-beta.1.md) · [v0.1.0-alpha.5 Notes](docs/releases/v0.1.0-alpha.5.md) · [v0.1.0-alpha.4 Notes](docs/releases/v0.1.0-alpha.4.md) · [Z2 Audit & Validation](docs/development/z2-paged-kv-validation.md) · [Z0.2–Z1 Report](docs/development/z02-z03-z1-validation.md) · [Release Strategy](docs/roadmap/release-strategy-v3.md)
 - [AI Policy](AI_POLICY.md) · [Coding Agent Guide](AGENTS.md) · [RFC Template](docs/rfc/0000-template.md)
 
 ## Roadmap

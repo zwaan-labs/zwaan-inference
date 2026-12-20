@@ -151,7 +151,7 @@ pub async fn handle_openai_inprocess(
         .get("max_tokens")
         .or_else(|| obj.get("max_completion_tokens"))
         .and_then(|v| v.as_u64())
-        .map(|v| v as u32)
+        .map(|v| v.min(u32::MAX as u64) as u32)
         .unwrap_or(512);
     let sampling = parse_sampling(&obj);
     let stop_sequences = parse_stop_sequences(obj.get("stop"));

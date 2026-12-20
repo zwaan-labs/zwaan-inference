@@ -371,3 +371,44 @@ fn cancel_on_full_does_not_drop_terminal_event_for_reclaimed_tail() {
     assert!(matches!(ev2, SchedulerEvent::Completed(_)));
     assert!(!sched.has_pending_work());
 }
+
+#[test]
+fn draining_tails_is_bounded_when_max_wait_is_none() {
+    use zwaan_core::scheduler::SlowConsumerPolicy;
+    let eng = AuditMockEngine::new(32, 1);
+    let cfg = SchedulerConfig {
+        max_active_seqs: 1,
+        max_batch_tokens: 16,
+        prefill_chunk_size: 16,
+        output_buffer_capacity: 1,
+        slow_consumer_policy: SlowConsumerPolicy::PauseScheduling { max_wait_ms: None },
+        ..SchedulerConfig::default()
+    };
+    let mut sched = Scheduler::new(eng, cfg).expect("scheduler");
+    // Hold receivers open without ever reading (cap is max_active_seqs * 4, floored to 16).
+    let mut rxs = Vec::new();
+    for _ in 0..24 {
+        let (sink, rx) = SyncChannelSink::channel(1);
+        rxs.push(rx);
+        let _ = sched
+            .submit(
+                RequestSpec::new(vec![1, 2], SamplingExParams::default(), 1),
+                Box::new(sink),
+            )
+            .expect("submit");
+        assert!(sched.step());
+    }
+    let snap = sched.snapshot();
+    assert_eq!(snap.completed_total, 24);
+    assert_eq!(snap.reclaimed_total, 24);
+    assert_eq!(snap.active_reqs, 0);
+    // Oldest 8 tails were evicted at cap=16; draining the newest 16 clears pending work.
+    for rx in &rxs[8..] {
+        let _ = rx.try_recv();
+    }
+    while sched.step() {}
+    for rx in &rxs[8..] {
+        let _ = rx.try_recv();
+    }
+    assert!(!sched.has_pending_work());
+}

@@ -1614,6 +1614,11 @@ impl<E: BatchEngine> Scheduler<E> {
 
         if !req.pending_events.is_empty() {
             // Drain any remaining buffered tokens + terminal event asynchronously without holding VRAM.
+            // Cap retained tails even when `max_wait_ms: None` so stalled readers cannot grow memory unboundedly.
+            let max_draining = self.cfg.max_active_seqs.saturating_mul(4).max(16);
+            while self.draining_tails.len() >= max_draining {
+                self.draining_tails.pop_front();
+            }
             self.draining_tails
                 .push_back((req.sink, req.pending_events, now));
         }

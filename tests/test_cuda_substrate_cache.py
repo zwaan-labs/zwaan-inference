@@ -213,6 +213,54 @@ def test_incompatible_cpu_substrate_elf_symbols_and_archs_rejected(tmp_path: Pat
     assert any("cpu_substrate_sha256 mismatch" in e for e in errs)
 
 
+def test_symlinks_rejected_and_provenance_recorded(tmp_path: Path):
+    ident = _base_identity(tmp_path)
+    so, man_path = _write_artifact(tmp_path, ident)
+
+    so_link = tmp_path / "libggml-cuda-link.so"
+    so_link.symlink_to(so)
+    errs = csc.verify_cached_artifact(identity=ident, so_path=so_link, manifest_path=man_path, live_inspect=False)
+    assert any("must not be a symlink" in e for e in errs)
+
+    man_link = tmp_path / "manifest-link.json"
+    man_link.symlink_to(man_path)
+    errs = csc.verify_cached_artifact(identity=ident, so_path=so, manifest_path=man_link, live_inspect=False)
+    assert any("must not be a symlink" in e for e in errs)
+
+    with pytest.raises(FileNotFoundError, match="regular file"):
+        csc.create_manifest(
+            identity=ident,
+            so_path=so_link,
+            source_ref="refs/heads/main",
+            elf_needed=VALID_NEEDED,
+            elf_runpath=VALID_RUNPATH,
+            exported_symbols=VALID_SYMS,
+            arch_elf=VALID_ELF,
+            arch_ptx=VALID_PTX,
+        )
+
+    man = csc.create_manifest(
+        identity=ident,
+        so_path=so,
+        source_ref="refs/heads/main",
+        elf_needed=VALID_NEEDED,
+        elf_runpath=VALID_RUNPATH,
+        exported_symbols=VALID_SYMS,
+        arch_elf=VALID_ELF,
+        arch_ptx=VALID_PTX,
+        source_sha="1" * 40,
+        run_id="123456",
+        workflow="publish-pypi",
+        event_name="release",
+    )
+    assert man["provenance"] == {
+        "source_sha": "1" * 40,
+        "run_id": "123456",
+        "workflow": "publish-pypi",
+        "event_name": "release",
+    }
+
+
 def test_extract_cpu_base_sha256_from_wheel(tmp_path: Path):
     whl = tmp_path / "zwaan_inference-0.1.0a5-py3-none-manylinux_2_28_x86_64.whl"
     payload = b"real-base-bytes"

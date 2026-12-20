@@ -116,7 +116,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist-cpu
-          docker run --rm -v "$PWD:/work" -w /work quay.io/pypa/manylinux_2_28_x86_64 bash -euo pipefail -c '
+          docker run --rm -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
             curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
             export PATH="$HOME/.cargo/bin:/opt/python/cp312-cp312/bin:$PATH"
             python3 -m pip install -q build setuptools wheel
@@ -307,6 +307,10 @@ jobs:
         env:
           CACHE_VALID: ${{ steps.cuda-verify.outputs.cache_valid }}
           SOURCE_REF: ${{ github.ref }}
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           mkdir -p dist-cuda .cuda-substrate-cache
@@ -314,6 +318,10 @@ jobs:
             -e CACHE_VALID="$CACHE_VALID" \
             -e CUDA_ARCHITECTURES="$CUDA_ARCHITECTURES" \
             -e SOURCE_REF="$SOURCE_REF" \
+            -e SOURCE_SHA="$SOURCE_SHA" \
+            -e RUN_ID="$RUN_ID" \
+            -e WORKFLOW_NAME="$WORKFLOW_NAME" \
+            -e EVENT_NAME="$EVENT_NAME" \
             -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
             export PATH="/usr/local/cuda-12.8/bin:/opt/python/cp312-cp312/bin:$PATH"
             if [ "$CACHE_VALID" = "true" ]; then
@@ -323,7 +331,10 @@ jobs:
             else
               dnf -y -q install dnf-plugins-core
               dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
-              dnf -y -q install cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8
+              mapfile -t PINNED_RPMS < /work/.cuda-cache-meta/cuda_rpms.txt
+              dnf -y -q install "${PINNED_RPMS[@]}"
+              rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 | sort > /tmp/installed_cuda_rpms.txt
+              diff -u /work/.cuda-cache-meta/cuda_rpms.txt /tmp/installed_cuda_rpms.txt
               export CUDAToolkit_ROOT="/usr/local/cuda-12.8"
               cmake -S engine/cmake/ggml_substrate -B /tmp/ggml-cuda-build \
                 -DZWAAN_GGML_SRC_DIR=/work/ggml-substrate/ggml \
@@ -341,6 +352,10 @@ jobs:
                 --identity /work/.cuda-cache-meta/identity.json \
                 --so-path /work/.cuda-substrate-cache/libggml-cuda.so \
                 --source-ref "$SOURCE_REF" \
+                --source-sha "$SOURCE_SHA" \
+                --run-id "$RUN_ID" \
+                --workflow "$WORKFLOW_NAME" \
+                --event-name "$EVENT_NAME" \
                 --out-manifest /work/.cuda-substrate-cache/manifest.json
               chmod -R a+rX /work/.cuda-substrate-cache
             fi

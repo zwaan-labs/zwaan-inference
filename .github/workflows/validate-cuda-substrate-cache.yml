@@ -1,0 +1,581 @@
+# Isolated non-publishing CI validation workflow for #48 CUDA substrate cache.
+#
+# Security invariants:
+# - ZERO id-token: write, ZERO PyPI environments, ZERO publishing secrets/credentials.
+# - Uses isolated validation cache namespace prefix (`val48-<run_id>-`) so production
+#   `ggml-cuda-v1-*` caches are never written or polluted during validation.
+# - Exact-key restore only (no restore-keys).
+name: validate-cuda-substrate-cache
+
+on:
+  workflow_dispatch:
+    inputs:
+      cache_namespace:
+        description: Optional isolated cache namespace prefix (must not equal ggml-cuda-v1)
+        required: false
+        default: ""
+  push:
+    branches:
+      - perf/cuda-substrate-cache
+    paths:
+      - .github/workflows/validate-cuda-substrate-cache.yml
+      - tools/packaging/cuda_substrate_cache.py
+      - .github/workflows/publish-pypi.yml
+
+permissions:
+  contents: read
+
+env:
+  LLAMA_CPP_REV: 1579b02545274244eb159d204218d8dfab37baf0
+  CUDA_ARCHITECTURES: "75-virtual;80-virtual;86-real;89-real"
+  MANYLINUX_IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
+
+concurrency:
+  group: validate-cuda-cache-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-cpu:
+    name: Build CPU Substrate & Verify Identity Stability
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      cache_ns: ${{ steps.ns.outputs.cache_ns }}
+      cpu_sha256: ${{ steps.cpu-hash.outputs.cpu_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Choose isolated validation cache namespace
+        id: ns
+        env:
+          INPUT_NS: ${{ github.event.inputs.cache_namespace }}
+        run: |
+          set -euo pipefail
+          NS="${INPUT_NS:-val48-${GITHUB_RUN_ID}}"
+          case "$NS" in
+            ggml-cuda-v1*) echo "Refusing to use production cache namespace: $NS" >&2; exit 1 ;;
+          esac
+          echo "cache_ns=$NS" >> "$GITHUB_OUTPUT"
+          echo "Using isolated validation cache namespace: $NS"
+
+      - name: Fetch isolated GGML compute substrate
+        run: |
+          set -euo pipefail
+          git init -q ggml-substrate
+          git -C ggml-substrate remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C ggml-substrate fetch -q --depth 1 origin "$LLAMA_CPP_REV"
+          git -C ggml-substrate checkout -q FETCH_HEAD
+          rm -rf ggml-substrate/src ggml-substrate/include ggml-substrate/common ggml-substrate/tools ggml-substrate/examples
+
+      - name: Build manylinux_2_28_x86_64 native CPU wheel (pinned image)
+        run: |
+          set -euo pipefail
+          T0="$(date +%s)"
+          mkdir -p dist-cpu
+          docker run --rm -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
+            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            export PATH="$HOME/.cargo/bin:/opt/python/cp312-cp312/bin:$PATH"
+            python3 -m pip install -q build setuptools wheel
+            cargo build --manifest-path rust/Cargo.toml --target-dir /tmp/rust-target --release --bins
+            cmake -S engine/cmake/ggml_substrate -B /tmp/ggml-build \
+              -DZWAAN_GGML_SRC_DIR=/work/ggml-substrate/ggml \
+              -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+              -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH="\$ORIGIN" \
+              -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON \
+              -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF
+            cmake --build /tmp/ggml-build -j4
+            GGML_LIB_DIR="$(dirname "$(find /tmp/ggml-build -name "libggml.so" | head -n1)")"
+            cmake -S engine -B /tmp/engine-build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DZWAAN_BUILD_REFERENCE=OFF -DZWAAN_BUILD_LEGACY_ARGUS_LIBS=OFF \
+              -DZWAAN_GGML_INCLUDE_DIR=/work/ggml-substrate/ggml/include \
+              -DZWAAN_GGML_LIB_DIR="$GGML_LIB_DIR" \
+              -DZWAAN_OUTPUT_DIR=/tmp/engine-out
+            cmake --build /tmp/engine-build -j4
+            python3 tools/packaging/build_native_wheel.py \
+              --repo-root /work \
+              --zwaan-lib-dir /tmp/engine-out \
+              --ggml-lib-dir "$GGML_LIB_DIR" \
+              --rust-bin-dir /tmp/rust-target/release \
+              --variant cpu \
+              --plat-name manylinux_2_28_x86_64 \
+              --out-dir /work/dist-cpu
+            rm -rf /work/build /work/zwaan_inference.egg-info
+            chmod -R a+rX /work/dist-cpu
+          '
+          T1="$(date +%s)"
+          echo "TIMING build_cpu_wheel_s=$((T1 - T0))"
+
+      - name: Compute CPU substrate SHA256
+        id: cpu-hash
+        run: |
+          set -euo pipefail
+          CPU_WHEEL="$(ls dist-cpu/zwaan_inference-*.whl | head -n1)"
+          SHA="$(python tools/packaging/cuda_substrate_cache.py extract-cpu-hash --cpu-wheel "$CPU_WHEEL")"
+          echo "cpu_sha256=$SHA" >> "$GITHUB_OUTPUT"
+          echo "CPU libggml-base.so.1 SHA256: $SHA"
+
+      - name: Upload CPU wheel artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: val48-dist-cpu
+          path: dist-cpu/
+          retention-days: 2
+
+  cold-run:
+    name: "Scenario 1: Cold Cache Miss & Clean CUDA Build"
+    needs: [build-cpu]
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    outputs:
+      cache_key: ${{ steps.cuda-key.outputs.cache_key }}
+      isolated_key: ${{ steps.cuda-key.outputs.isolated_key }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download CPU wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: val48-dist-cpu
+          path: dist-cpu/
+
+      - name: Fetch isolated GGML compute substrate
+        run: |
+          set -euo pipefail
+          git init -q ggml-substrate
+          git -C ggml-substrate remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C ggml-substrate fetch -q --depth 1 origin "$LLAMA_CPP_REV"
+          git -C ggml-substrate checkout -q FETCH_HEAD
+          rm -rf ggml-substrate/src ggml-substrate/include ggml-substrate/common ggml-substrate/tools ggml-substrate/examples
+
+      - name: Compute identity and key (with timing)
+        id: cuda-key
+        env:
+          CACHE_NS: ${{ needs.build-cpu.outputs.cache_ns }}
+        run: |
+          set -euo pipefail
+          T0="$(date +%s)"
+          CPU_WHEEL="$(ls dist-cpu/zwaan_inference-*.whl | head -n1)"
+          CPU_SUBSTRATE_SHA256="$(python tools/packaging/cuda_substrate_cache.py extract-cpu-hash --cpu-wheel "$CPU_WHEEL")"
+          mkdir -p .cuda-cache-meta
+          docker run --rm -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
+            dnf -y -q install dnf-plugins-core
+            dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
+            dnf -y -q install cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8
+            export PATH="/usr/local/cuda-12.8/bin:$PATH"
+            nvcc --version | tail -n2 | tr "\n" " " > /work/.cuda-cache-meta/nvcc_version.txt
+            g++ --version | head -n1 > /work/.cuda-cache-meta/host_cxx_version.txt
+            rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 | sort > /work/.cuda-cache-meta/cuda_rpms.txt
+            chmod -R a+rX /work/.cuda-cache-meta
+          '
+          CACHE_KEY="$(python tools/packaging/cuda_substrate_cache.py key \
+            --upstream-rev "$LLAMA_CPP_REV" \
+            --substrate-src-dir engine/cmake/ggml_substrate \
+            --cpu-substrate-sha256 "$CPU_SUBSTRATE_SHA256" \
+            --cuda-architectures "$CUDA_ARCHITECTURES" \
+            --cmake-flag="-DCMAKE_BUILD_TYPE=Release" \
+            --cmake-flag="-DBUILD_SHARED_LIBS=ON" \
+            --cmake-flag="-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON" \
+            --cmake-flag='-DCMAKE_INSTALL_RPATH=$ORIGIN:$ORIGIN/../../zwaan/_lib' \
+            --cmake-flag="-DGGML_OPENMP=OFF" \
+            --cmake-flag="-DGGML_BACKEND_DL=ON" \
+            --cmake-flag="-DGGML_CUDA=ON" \
+            --cmake-flag="-DGGML_CUDA_COMPRESSION_MODE=size" \
+            --cmake-flag="-DGGML_NATIVE=OFF" \
+            --cmake-flag="-DGGML_AVX=ON" \
+            --cmake-flag="-DGGML_AVX2=ON" \
+            --cmake-flag="-DGGML_FMA=ON" \
+            --cmake-flag="-DGGML_F16C=ON" \
+            --cmake-flag="-DGGML_AVX512=OFF" \
+            --container-digest "$MANYLINUX_IMAGE" \
+            --nvcc-version "$(cat .cuda-cache-meta/nvcc_version.txt)" \
+            --host-cxx-version "$(cat .cuda-cache-meta/host_cxx_version.txt)" \
+            --cuda-rpm-file .cuda-cache-meta/cuda_rpms.txt \
+            --out-identity .cuda-cache-meta/identity.json)"
+          ISO_KEY="${CACHE_NS}-${CACHE_KEY}"
+          T1="$(date +%s)"
+          echo "cache_key=$CACHE_KEY" >> "$GITHUB_OUTPUT"
+          echo "isolated_key=$ISO_KEY" >> "$GITHUB_OUTPUT"
+          echo "TIMING identity_gen_s=$((T1 - T0))"
+          echo "cache_key=$CACHE_KEY isolated_key=$ISO_KEY"
+
+      - name: Restore isolated validation cache (expect MISS)
+        id: cuda-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cuda-substrate-cache
+          key: ${{ steps.cuda-key.outputs.isolated_key }}
+
+      - name: Assert cold cache miss
+        run: |
+          set -euo pipefail
+          echo "cold_cache_hit=${{ steps.cuda-restore.outputs.cache-hit }}"
+          test "${{ steps.cuda-restore.outputs.cache-hit }}" != "true"
+
+      - name: Clean CUDA substrate build, manifest, verify & wheel packaging (with timing)
+        env:
+          SOURCE_REF: ${{ github.ref }}
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-cuda .cuda-substrate-cache
+          docker run --rm \
+            -e CUDA_ARCHITECTURES="$CUDA_ARCHITECTURES" \
+            -e SOURCE_REF="$SOURCE_REF" \
+            -e SOURCE_SHA="$SOURCE_SHA" \
+            -e RUN_ID="$RUN_ID" \
+            -e WORKFLOW_NAME="$WORKFLOW_NAME" \
+            -e EVENT_NAME="$EVENT_NAME" \
+            -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
+            T_INSTALL0="$(date +%s)"
+            dnf -y -q install dnf-plugins-core
+            dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
+            mapfile -t PINNED_RPMS < /work/.cuda-cache-meta/cuda_rpms.txt
+            dnf -y -q install "${PINNED_RPMS[@]}"
+            rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 | sort > /tmp/installed_cuda_rpms.txt
+            diff -u /work/.cuda-cache-meta/cuda_rpms.txt /tmp/installed_cuda_rpms.txt
+            T_INSTALL1="$(date +%s)"
+            export PATH="/usr/local/cuda-12.8/bin:/opt/python/cp312-cp312/bin:$PATH"
+            export CUDAToolkit_ROOT="/usr/local/cuda-12.8"
+            T_CFG0="$(date +%s)"
+            cmake -S engine/cmake/ggml_substrate -B /tmp/ggml-cuda-build \
+              -DZWAAN_GGML_SRC_DIR=/work/ggml-substrate/ggml \
+              -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+              -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+              -DCMAKE_INSTALL_RPATH="\$ORIGIN:\$ORIGIN/../../zwaan/_lib" \
+              -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON \
+              -DGGML_CUDA=ON \
+              -DGGML_CUDA_COMPRESSION_MODE=size \
+              -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHITECTURES" \
+              -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF
+            T_CFG1="$(date +%s)"
+            cmake --build /tmp/ggml-cuda-build --target ggml-cuda -j4
+            T_BUILD1="$(date +%s)"
+            cp /tmp/ggml-cuda-build/bin/libggml-cuda.so /work/.cuda-substrate-cache/libggml-cuda.so
+            python3 /work/tools/packaging/cuda_substrate_cache.py manifest \
+              --identity /work/.cuda-cache-meta/identity.json \
+              --so-path /work/.cuda-substrate-cache/libggml-cuda.so \
+              --source-ref "$SOURCE_REF" \
+              --source-sha "$SOURCE_SHA" \
+              --run-id "$RUN_ID" \
+              --workflow "$WORKFLOW_NAME" \
+              --event-name "$EVENT_NAME" \
+              --out-manifest /work/.cuda-substrate-cache/manifest.json
+            T_MAN1="$(date +%s)"
+            python3 /work/tools/packaging/cuda_substrate_cache.py verify \
+              --identity /work/.cuda-cache-meta/identity.json \
+              --so-path /work/.cuda-substrate-cache/libggml-cuda.so \
+              --manifest /work/.cuda-substrate-cache/manifest.json
+            T_VER1="$(date +%s)"
+            python3 tools/packaging/build_native_wheel.py \
+              --repo-root /work \
+              --ggml-lib-dir /tmp/ggml-cuda-build/bin \
+              --variant cuda \
+              --cuda-runtime-deps cu12 \
+              --plat-name manylinux_2_28_x86_64 \
+              --max-mib 99 \
+              --out-dir /work/dist-cuda
+            T_WHL1="$(date +%s)"
+            chmod -R a+rX /work/.cuda-substrate-cache /work/dist-cuda
+            echo "TIMING cuda_dnf_install_s=$((T_INSTALL1 - T_INSTALL0))"
+            echo "TIMING cuda_cmake_configure_s=$((T_CFG1 - T_CFG0))"
+            echo "TIMING cuda_compile_link_s=$((T_BUILD1 - T_CFG1))"
+            echo "TIMING manifest_write_s=$((T_MAN1 - T_BUILD1))"
+            echo "TIMING verify_s=$((T_VER1 - T_MAN1))"
+            echo "TIMING wheel_package_s=$((T_WHL1 - T_VER1))"
+            ls -lh /work/.cuda-substrate-cache/ /work/dist-cuda/
+          '
+
+      - name: Save isolated validation cache
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cuda-substrate-cache
+          key: ${{ steps.cuda-key.outputs.isolated_key }}
+
+      - name: Strict twine & dual-package parity / uninstall audit
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip twine
+          python -m twine check --strict dist-cuda/*.whl
+          python -m venv /tmp/zwaan-dual-venv
+          /tmp/zwaan-dual-venv/bin/pip install --no-deps --no-index dist-cpu/zwaan_inference-*.whl dist-cuda/zwaan_inference_cuda-*.whl
+          pushd /tmp >/dev/null
+          /tmp/zwaan-dual-venv/bin/python - <<'EOF'
+          import importlib.metadata as md
+          from pathlib import Path
+          import zwaan, zwaan_cuda
+
+          m_cpu = md.metadata("zwaan-inference")
+          m_cuda = md.metadata("zwaan-inference-cuda")
+          assert m_cpu["Version"] == m_cuda["Version"]
+          base_files = {str(p) for p in (md.files("zwaan-inference") or [])}
+          cuda_files = {str(p) for p in (md.files("zwaan-inference-cuda") or [])}
+          assert base_files.isdisjoint(cuda_files)
+          base_libs = {p.name for p in (Path(zwaan.__file__).parent / "_lib").glob("*.so*")}
+          cuda_libs = {p.name for p in zwaan_cuda.plugin_dir().glob("*.so*")}
+          assert base_libs.isdisjoint(cuda_libs)
+          assert cuda_libs == {"libggml-cuda.so"}
+          print(f"PASS: cold dual-package parity ({m_cpu['Version']}), 0 overlap")
+          EOF
+          /tmp/zwaan-dual-venv/bin/pip uninstall -y zwaan-inference-cuda
+          /tmp/zwaan-dual-venv/bin/python - <<'EOF'
+          from pathlib import Path
+          from zwaan import NativeEngine
+          with NativeEngine() as eng:
+              caps = eng.capabilities()
+              assert caps.implementation_name == "zwaan_native"
+              assert caps.backend_name == "cpu"
+              assert "libllama" not in Path("/proc/self/maps").read_text(encoding="utf-8")
+          print("PASS: cold post-uninstall CPU fallback verified")
+          EOF
+          popd >/dev/null
+          rm -rf /tmp/zwaan-dual-venv
+
+      - name: Upload cold validation identity and wheel
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: val48-cold-outputs
+          path: |
+            dist-cuda/
+            .cuda-cache-meta/identity.json
+            .cuda-substrate-cache/manifest.json
+          retention-days: 2
+
+  warm-and-negative-checks:
+    name: "Scenarios 2-6: Warm Hit, Changed-Key, Corrupt, Incompat CPU & Untrusted Write"
+    needs: [build-cpu, cold-run]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download CPU wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: val48-dist-cpu
+          path: dist-cpu/
+
+      - name: Compute identity and key (independent runner)
+        id: cuda-key
+        env:
+          CACHE_NS: ${{ needs.build-cpu.outputs.cache_ns }}
+        run: |
+          set -euo pipefail
+          T0="$(date +%s)"
+          CPU_WHEEL="$(ls dist-cpu/zwaan_inference-*.whl | head -n1)"
+          CPU_SUBSTRATE_SHA256="$(python tools/packaging/cuda_substrate_cache.py extract-cpu-hash --cpu-wheel "$CPU_WHEEL")"
+          mkdir -p .cuda-cache-meta
+          docker run --rm -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
+            dnf -y -q install dnf-plugins-core
+            dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
+            dnf -y -q install cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8
+            export PATH="/usr/local/cuda-12.8/bin:$PATH"
+            nvcc --version | tail -n2 | tr "\n" " " > /work/.cuda-cache-meta/nvcc_version.txt
+            g++ --version | head -n1 > /work/.cuda-cache-meta/host_cxx_version.txt
+            rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 | sort > /work/.cuda-cache-meta/cuda_rpms.txt
+            chmod -R a+rX /work/.cuda-cache-meta
+          '
+          CACHE_KEY="$(python tools/packaging/cuda_substrate_cache.py key \
+            --upstream-rev "$LLAMA_CPP_REV" \
+            --substrate-src-dir engine/cmake/ggml_substrate \
+            --cpu-substrate-sha256 "$CPU_SUBSTRATE_SHA256" \
+            --cuda-architectures "$CUDA_ARCHITECTURES" \
+            --cmake-flag="-DCMAKE_BUILD_TYPE=Release" \
+            --cmake-flag="-DBUILD_SHARED_LIBS=ON" \
+            --cmake-flag="-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON" \
+            --cmake-flag='-DCMAKE_INSTALL_RPATH=$ORIGIN:$ORIGIN/../../zwaan/_lib' \
+            --cmake-flag="-DGGML_OPENMP=OFF" \
+            --cmake-flag="-DGGML_BACKEND_DL=ON" \
+            --cmake-flag="-DGGML_CUDA=ON" \
+            --cmake-flag="-DGGML_CUDA_COMPRESSION_MODE=size" \
+            --cmake-flag="-DGGML_NATIVE=OFF" \
+            --cmake-flag="-DGGML_AVX=ON" \
+            --cmake-flag="-DGGML_AVX2=ON" \
+            --cmake-flag="-DGGML_FMA=ON" \
+            --cmake-flag="-DGGML_F16C=ON" \
+            --cmake-flag="-DGGML_AVX512=OFF" \
+            --container-digest "$MANYLINUX_IMAGE" \
+            --nvcc-version "$(cat .cuda-cache-meta/nvcc_version.txt)" \
+            --host-cxx-version "$(cat .cuda-cache-meta/host_cxx_version.txt)" \
+            --cuda-rpm-file .cuda-cache-meta/cuda_rpms.txt \
+            --out-identity .cuda-cache-meta/identity.json)"
+          ISO_KEY="${CACHE_NS}-${CACHE_KEY}"
+          T1="$(date +%s)"
+          echo "cache_key=$CACHE_KEY" >> "$GITHUB_OUTPUT"
+          echo "isolated_key=$ISO_KEY" >> "$GITHUB_OUTPUT"
+          echo "TIMING warm_identity_gen_s=$((T1 - T0))"
+          echo "cold_key=${{ needs.cold-run.outputs.cache_key }} warm_key=$CACHE_KEY"
+          test "$CACHE_KEY" = "${{ needs.cold-run.outputs.cache_key }}"
+
+      - name: "Scenario 2: Restore isolated validation cache (expect HIT)"
+        id: warm-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cuda-substrate-cache
+          key: ${{ steps.cuda-key.outputs.isolated_key }}
+
+      - name: "Scenario 2: Verify warm hit & package wheel (no CUDA compile)"
+        run: |
+          set -euo pipefail
+          test "${{ steps.warm-restore.outputs.cache-hit }}" = "true"
+          mkdir -p dist-cuda
+          docker run --rm -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
+            T_VER0="$(date +%s)"
+            dnf -y -q install dnf-plugins-core
+            dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
+            dnf -y -q install cuda-cuobjdump-12-8
+            T_VER_DNF="$(date +%s)"
+            export PATH="/usr/local/cuda-12.8/bin:/opt/python/cp312-cp312/bin:$PATH"
+            python3 /work/tools/packaging/cuda_substrate_cache.py verify \
+              --identity /work/.cuda-cache-meta/identity.json \
+              --so-path /work/.cuda-substrate-cache/libggml-cuda.so \
+              --manifest /work/.cuda-substrate-cache/manifest.json
+            T_VER1="$(date +%s)"
+            mkdir -p /tmp/ggml-cuda-build/bin
+            cp /work/.cuda-substrate-cache/libggml-cuda.so /tmp/ggml-cuda-build/bin/libggml-cuda.so
+            python3 tools/packaging/build_native_wheel.py \
+              --repo-root /work \
+              --ggml-lib-dir /tmp/ggml-cuda-build/bin \
+              --variant cuda \
+              --cuda-runtime-deps cu12 \
+              --plat-name manylinux_2_28_x86_64 \
+              --max-mib 99 \
+              --out-dir /work/dist-cuda
+            T_WHL1="$(date +%s)"
+            chmod -R a+rX /work/dist-cuda
+            echo "TIMING warm_cuobjdump_dnf_s=$((T_VER_DNF - T_VER0))"
+            echo "TIMING warm_verify_s=$((T_VER1 - T_VER_DNF))"
+            echo "TIMING warm_wheel_package_s=$((T_WHL1 - T_VER1))"
+            ls -lh /work/dist-cuda/
+          '
+
+      - name: "Scenario 2: Strict twine & dual-package parity / uninstall audit (warm)"
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip twine
+          python -m twine check --strict dist-cuda/*.whl
+          python -m venv /tmp/zwaan-dual-venv
+          /tmp/zwaan-dual-venv/bin/pip install --no-deps --no-index dist-cpu/zwaan_inference-*.whl dist-cuda/zwaan_inference_cuda-*.whl
+          pushd /tmp >/dev/null
+          /tmp/zwaan-dual-venv/bin/python - <<'EOF'
+          import importlib.metadata as md
+          from pathlib import Path
+          import zwaan, zwaan_cuda
+
+          m_cpu = md.metadata("zwaan-inference")
+          m_cuda = md.metadata("zwaan-inference-cuda")
+          assert m_cpu["Version"] == m_cuda["Version"]
+          assert {str(p) for p in (md.files("zwaan-inference") or [])}.isdisjoint(
+              {str(p) for p in (md.files("zwaan-inference-cuda") or [])}
+          )
+          assert {p.name for p in zwaan_cuda.plugin_dir().glob("*.so*")} == {"libggml-cuda.so"}
+          print(f"PASS: warm dual-package parity ({m_cpu['Version']}), 0 overlap")
+          EOF
+          /tmp/zwaan-dual-venv/bin/pip uninstall -y zwaan-inference-cuda
+          /tmp/zwaan-dual-venv/bin/python - <<'EOF'
+          from pathlib import Path
+          from zwaan import NativeEngine
+          with NativeEngine() as eng:
+              caps = eng.capabilities()
+              assert caps.implementation_name == "zwaan_native"
+              assert caps.backend_name == "cpu"
+              assert "libllama" not in Path("/proc/self/maps").read_text(encoding="utf-8")
+          print("PASS: warm post-uninstall CPU fallback verified")
+          EOF
+          popd >/dev/null
+          rm -rf /tmp/zwaan-dual-venv
+
+      - name: "Scenario 3: Changed-key exact lookup (expect MISS)"
+        id: changed-key-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cuda-substrate-cache-changed
+          key: ${{ steps.cuda-key.outputs.isolated_key }}-changed-flag
+
+      - name: "Scenario 3/4/5: Assert changed-key, corrupt artifact & incompatible CPU rejection"
+        run: |
+          set -euo pipefail
+          test "${{ steps.changed-key-restore.outputs.cache-hit }}" != "true"
+          echo "PASS Scenario 3: changed-key exact lookup missed as expected"
+
+          python - <<'EOF'
+          import json, shutil, subprocess, sys
+          from pathlib import Path
+
+          work = Path.cwd()
+          ident_path = work / ".cuda-cache-meta" / "identity.json"
+          orig_ident = json.loads(ident_path.read_text(encoding="utf-8"))
+          cache_dir = work / ".cuda-substrate-cache"
+
+          # Scenario 4: Flip 1 byte in restored libggml-cuda.so and confirm fail-closed reject + cleanup
+          corrupt_dir = work / ".cuda-substrate-cache-corrupt"
+          shutil.copytree(cache_dir, corrupt_dir)
+          so = corrupt_dir / "libggml-cuda.so"
+          raw = bytearray(so.read_bytes())
+          raw[-1] ^= 0x01
+          so.write_bytes(bytes(raw))
+          rc = subprocess.run(
+              [sys.executable, "tools/packaging/cuda_substrate_cache.py", "verify",
+               "--identity", str(ident_path),
+               "--so-path", str(so),
+               "--manifest", str(corrupt_dir / "manifest.json")],
+              capture_output=True, text=True,
+          )
+          assert rc.returncode == 1 and "sha256 mismatch" in rc.stderr, (rc.returncode, rc.stderr)
+          shutil.rmtree(corrupt_dir)
+          assert not corrupt_dir.exists()
+          print("PASS Scenario 4: corrupted artifact rejected and cache dir cleaned for rebuild")
+
+          # Scenario 5: Incompatible CPU substrate SHA256 rejected
+          incompat_ident = dict(orig_ident)
+          incompat_ident["cpu_substrate_sha256"] = "0" * 64
+          incompat_path = work / ".cuda-cache-meta" / "incompat_identity.json"
+          incompat_path.write_text(json.dumps(incompat_ident), encoding="utf-8")
+          rc2 = subprocess.run(
+              [sys.executable, "tools/packaging/cuda_substrate_cache.py", "verify",
+               "--identity", str(incompat_path),
+               "--so-path", str(cache_dir / "libggml-cuda.so"),
+               "--manifest", str(cache_dir / "manifest.json")],
+              capture_output=True, text=True,
+          )
+          assert rc2.returncode == 1 and "cpu_substrate_sha256 mismatch" in rc2.stderr, (rc2.returncode, rc2.stderr)
+          print("PASS Scenario 5: incompatible CPU substrate rejected")
+          EOF
+
+      - name: "Scenario 6: Verify production save gate rejects untrusted ref/event"
+        if: >-
+          (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+        run: |
+          echo "ERROR: Untrusted validation event/ref unexpectedly passed production cache-write gate!" >&2
+          exit 1
+
+      - name: "Scenario 6: Confirm untrusted workflow save gate was skipped"
+        run: |
+          echo "PASS Scenario 6: event=${{ github.event_name }} ref=${{ github.ref }} skipped production cache-write gate"

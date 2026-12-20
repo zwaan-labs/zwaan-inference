@@ -164,9 +164,12 @@ def test_publish_pypi_cuda_substrate_cache_invariants():
     text = wf.read_text(encoding="utf-8")
     data = yaml.safe_load(text)
 
-    # Container image must be pinned by immutable sha256 digest.
+    # Container image must be pinned by immutable sha256 digest in BOTH build-cpu and build-cuda.
     ml_img = data["env"]["MANYLINUX_IMAGE"]
     assert re.search(r"@sha256:[0-9a-f]{64}$", ml_img), f"Unpinned MANYLINUX_IMAGE: {ml_img!r}"
+    cpu_steps = {s["name"]: s for s in data["jobs"]["build-cpu"]["steps"] if "name" in s}
+    cpu_build_run = cpu_steps["Build manylinux_2_28_x86_64 native CPU wheel (ZERO libllama)"]["run"]
+    assert '"$MANYLINUX_IMAGE"' in cpu_build_run, "build-cpu must use pinned $MANYLINUX_IMAGE"
 
     steps = {s["name"]: s for s in data["jobs"]["build-cuda"]["steps"] if "name" in s}
     restore = steps["Restore content-addressed CUDA substrate cache (exact key only)"]
@@ -177,11 +180,34 @@ def test_publish_pypi_cuda_substrate_cache_invariants():
     assert "cuda_substrate_cache.py verify" in verify["run"]
     assert "rm -rf .cuda-substrate-cache" in verify["run"]
 
+    cuda_build = steps["Build manylinux_2_28_x86_64 CUDA 12 plugin wheel (ZERO libllama, ZERO redistributed NVIDIA libs)"]
+    assert "PINNED_RPMS" in cuda_build["run"], "build-cuda must pin CUDA RPM NEVRAs from cuda-key"
+    assert "diff -u /work/.cuda-cache-meta/cuda_rpms.txt" in cuda_build["run"]
+    assert "--source-sha" in cuda_build["run"]
+    assert "--run-id" in cuda_build["run"]
+
     save = steps["Save verified CUDA substrate cache (trusted release workflows only)"]
     assert save["uses"].startswith("actions/cache/save@")
     cond = str(save.get("if", ""))
     assert "github.event_name == 'release'" in cond
     assert "cache_valid != 'true'" in cond
+
+
+def test_validate_cuda_substrate_cache_workflow_isolation():
+    wf = WORKFLOWS_DIR / "validate-cuda-substrate-cache.yml"
+    text = wf.read_text(encoding="utf-8")
+    data = yaml.safe_load(text)
+    code_lines = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+
+    # Validation workflow must never hold OIDC or PyPI publishing permissions/credentials.
+    assert data.get("permissions") == {"contents": "read"}
+    assert "id-token" not in code_lines
+    assert "gh-action-pypi-publish" not in code_lines
+    for job_name, job in data["jobs"].items():
+        assert "environment" not in job, f"{job_name} must not attach a PyPI environment"
+        perms = job.get("permissions", {})
+        assert perms.get("id-token") is None, f"{job_name} must not request id-token"
+    assert "restore-keys" not in code_lines, "Validation workflow must use exact-key restore only"
 
 
 def test_pr_template_contains_ai_disclosure_and_responsibility_checklist():

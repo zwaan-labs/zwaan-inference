@@ -209,15 +209,19 @@ def create_manifest(
     exported_symbols: list[str],
     arch_elf: list[str],
     arch_ptx: list[str],
+    source_sha: str | None = None,
+    run_id: str | None = None,
+    workflow: str | None = None,
+    event_name: str | None = None,
 ) -> dict[str, Any]:
-    if not so_path.is_file():
-        raise FileNotFoundError(f"artifact not found: {so_path}")
+    if so_path.is_symlink() or not so_path.is_file():
+        raise FileNotFoundError(f"artifact must be a regular file: {so_path}")
     errors = verify_elf_contract(elf_needed, elf_runpath, exported_symbols)
     errors.extend(verify_arch_coverage(identity["cuda_architectures"], arch_elf, arch_ptx))
     if errors:
         raise ValueError("refusing to write manifest for invalid artifact: " + "; ".join(errors))
 
-    return {
+    manifest: dict[str, Any] = {
         "schema": CACHE_SCHEMA,
         "cache_key": compute_cache_key(identity),
         "identity": identity,
@@ -233,6 +237,19 @@ def create_manifest(
         "source_ref": source_ref,
         "built_at_utc": datetime.now(timezone.utc).isoformat(),
     }
+    provenance = {
+        k: v.strip()
+        for k, v in (
+            ("source_sha", source_sha),
+            ("run_id", run_id),
+            ("workflow", workflow),
+            ("event_name", event_name),
+        )
+        if v and v.strip()
+    }
+    if provenance:
+        manifest["provenance"] = provenance
+    return manifest
 
 
 def verify_cached_artifact(
@@ -243,8 +260,12 @@ def verify_cached_artifact(
     live_inspect: bool = True,
 ) -> list[str]:
     errs: list[str] = []
+    if so_path.is_symlink():
+        return [f"cached artifact must not be a symlink: {so_path}"]
     if not so_path.is_file():
         return [f"missing cached artifact: {so_path}"]
+    if manifest_path.is_symlink():
+        return [f"cached manifest must not be a symlink: {manifest_path}"]
     if not manifest_path.is_file():
         return [f"missing cached manifest: {manifest_path}"]
     try:
@@ -329,6 +350,10 @@ def main(argv: list[str] | None = None) -> int:
     p_man.add_argument("--identity", type=Path, required=True)
     p_man.add_argument("--so-path", type=Path, required=True)
     p_man.add_argument("--source-ref", required=True)
+    p_man.add_argument("--source-sha", default=None)
+    p_man.add_argument("--run-id", default=None)
+    p_man.add_argument("--workflow", default=None)
+    p_man.add_argument("--event-name", default=None)
     p_man.add_argument("--out-manifest", type=Path, required=True)
 
     p_ver = sub.add_parser("verify")
@@ -372,6 +397,10 @@ def main(argv: list[str] | None = None) -> int:
             exported_symbols=exported,
             arch_elf=arch_elf,
             arch_ptx=arch_ptx,
+            source_sha=args.source_sha,
+            run_id=args.run_id,
+            workflow=args.workflow,
+            event_name=args.event_name,
         )
         args.out_manifest.parent.mkdir(parents=True, exist_ok=True)
         args.out_manifest.write_text(json.dumps(man, indent=2, sort_keys=True) + "\n", encoding="utf-8")

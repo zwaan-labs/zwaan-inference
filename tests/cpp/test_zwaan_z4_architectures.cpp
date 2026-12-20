@@ -32,6 +32,7 @@
 #include <filesystem>
 #include <limits>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace zwaan::native;
@@ -40,6 +41,33 @@ namespace {
 
 int g_pass = 0;
 int g_fail = 0;
+
+struct ScopedTempDir {
+    std::string path;
+    ScopedTempDir() {
+        std::string tmpl = (std::filesystem::temp_directory_path() / "zwaan_z4_XXXXXX").string();
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        char * created = mkdtemp(buf.data());
+        if (created) {
+            path = created;
+        }
+    }
+    ~ScopedTempDir() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+    std::string file(const std::string & name) const {
+        return (std::filesystem::path(path) / name).string();
+    }
+};
+
+ScopedTempDir & test_tmp_dir() {
+    static ScopedTempDir d;
+    return d;
+}
 
 void check(bool cond, const std::string & msg) {
     if (cond) {
@@ -96,6 +124,7 @@ struct TinySpec {
     int64_t shared_kv_l    = 0;
     bool    add_unexpected_router = false;
     bool    drop_attn_q    = false;
+    bool    bad_rope_freqs = false;
 };
 
 struct GgufFixture {
@@ -216,6 +245,10 @@ bool write_tiny_gguf(const TinySpec & s, const std::string & out_path) {
     gguf_set_val_bool(fx.gctx, "tokenizer.ggml.add_bos_token", false);
 
     DetRng rng;
+    if (s.bad_rope_freqs) {
+        // Deliberately wrong shape (expected head_dim / 2) to test validator rejection.
+        fx.add_1d("rope_freqs.weight", s.head_dim, rng, true);
+    }
     const int64_t q_dim = s.n_head * s.head_dim;
     const int64_t kv_dim = s.n_head_kv * s.head_dim;
 
@@ -320,7 +353,7 @@ void test_state_compat_contract() {
 
 void test_negative_controls() {
     auto expect_reject = [](const TinySpec & s, const std::string & tag, const std::string & substr) {
-        const std::string p = "/tmp/zwaan_z4_neg_" + tag + ".gguf";
+        const std::string p = test_tmp_dir().file("zwaan_z4_neg_" + tag + ".gguf");
         if (!write_tiny_gguf(s, p)) {
             check(false, "neg[" + tag + "]: write_tiny_gguf failed");
             return;
@@ -352,10 +385,54 @@ void test_negative_controls() {
     expect_reject(s, "dense_router", "unexpected MoE router");
     s.add_unexpected_router = false; s.drop_attn_q = true;
     expect_reject(s, "missing_wq", "attn_q.weight");
+
+    // Bad rope_freqs.weight shape rejection for gemma4 dense
+    {
+        TinySpec g4;
+        g4.arch = "gemma4"; g4.pre_norm = true; g4.post_norm = true; g4.qk_norm = true;
+        g4.sliding_window = 4; g4.bad_rope_freqs = true;
+        expect_reject(g4, "gemma4_bad_rope_freqs", "rope_freqs.weight");
+    }
+
+    // Heterogeneous KV validation checks (size mismatch, cyclic/chained kv_source_layer, dim mismatch)
+    {
+        std::string err;
+        KvCacheConfig cfg{};
+        cfg.n_layers = 4;
+        cfg.n_head_kv = 2;
+        cfg.head_dim_k = 512;
+        cfg.head_dim_v = 512;
+        cfg.n_ctx = 64;
+        cfg.type_k = GGML_TYPE_F16;
+        cfg.type_v = GGML_TYPE_F16;
+        cfg.flash_attn = false;
+        cfg.head_dim_k_per_layer = {256, 512, 256, 512};
+        cfg.head_dim_v_per_layer = {256, 512, 256, 512};
+        cfg.kv_source_layer = {-1, -1, 0, 1};
+        check(validate_kv_config(cfg, &err), "kv_cfg: valid hetero shared_kv config");
+
+        auto bad_dim = cfg;
+        bad_dim.kv_source_layer = {-1, -1, 1, 0}; // 256 <- 512 mismatch
+        err.clear();
+        check(!validate_kv_config(bad_dim, &err) && err.find("mismatch") != std::string::npos,
+              "kv_cfg: hetero kv_source_layer dim mismatch rejected");
+
+        auto bad_chain = cfg;
+        bad_chain.kv_source_layer = {-1, -1, 0, 2}; // chained reference
+        err.clear();
+        check(!validate_kv_config(bad_chain, &err),
+              "kv_cfg: chained kv_source_layer rejected");
+
+        auto bad_size = cfg;
+        bad_size.head_dim_k_per_layer = {256, 512};
+        err.clear();
+        check(!validate_kv_config(bad_size, &err),
+              "kv_cfg: head_dim_k_per_layer length mismatch rejected");
+    }
 }
 
 void run_arch_case(const TinySpec & s, const std::string & tag, bool use_gpu) {
-    const std::string p = "/tmp/zwaan_z4_" + tag + ".gguf";
+    const std::string p = test_tmp_dir().file("zwaan_z4_" + tag + ".gguf");
     if (!write_tiny_gguf(s, p)) {
         check(false, tag + ": write_tiny_gguf failed");
         return;

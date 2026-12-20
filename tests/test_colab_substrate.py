@@ -175,3 +175,10 @@ def test_parse_compute_units_and_auto_stop_helper():
     assert cs.stop_and_verify_session("z41b-t4", fake_invoke) is True
     assert calls[0] == ("stop", "-s", "z41b-t4")
     assert calls[1] == ("sessions",)
+
+    def failing_sessions_invoke(timeout, *args):
+        if args[0] == "sessions":
+            raise RuntimeError("network timeout")
+        return "stopped"
+
+    assert cs.stop_and_verify_session("z41b-t4", failing_sessions_invoke) is False

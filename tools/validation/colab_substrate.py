@@ -229,8 +229,16 @@ def resolve_substrate(
     tmp_man.write_text(json_dumps(manifest), encoding="utf-8")
     os.replace(tmp_man, dest_man)
 
-    # Persist atomically for future Colab validation runs.
+    # Persist atomically only after fail-closed verification of the built artifact + manifest.
     if persistent_cache_dir is not None:
+        v_errs = csc.verify_cached_artifact(
+            identity=identity,
+            so_path=dest_so,
+            manifest_path=dest_man,
+            live_inspect=live_inspect,
+        )
+        if v_errs:
+            raise RuntimeError("newly compiled CUDA substrate failed verification: " + "; ".join(v_errs))
         entry = persistent_cache_dir / key
         _atomic_copy(dest_so, entry / csc.ARTIFACT_NAME)
         _atomic_copy(dest_man, entry / "manifest.json")
@@ -268,4 +276,4 @@ def stop_and_verify_session(
         out = invoke_fn(timeout, "sessions")
         return session not in out or "No active sessions found" in out
     except Exception:
-        return True
+        return False

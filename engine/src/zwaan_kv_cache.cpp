@@ -80,6 +80,44 @@ bool validate_kv_config(const KvCacheConfig & cfg, std::string * err_out) {
     if (blck_v <= 0 || (cfg.head_dim_v % blck_v) != 0) {
         return fail("KV head_dim_v not divisible by V dtype block size");
     }
+    if (!cfg.head_dim_k_per_layer.empty() && static_cast<int64_t>(cfg.head_dim_k_per_layer.size()) != cfg.n_layers) {
+        return fail("head_dim_k_per_layer size mismatch vs n_layers");
+    }
+    if (!cfg.head_dim_v_per_layer.empty() && static_cast<int64_t>(cfg.head_dim_v_per_layer.size()) != cfg.n_layers) {
+        return fail("head_dim_v_per_layer size mismatch vs n_layers");
+    }
+    if (!cfg.kv_source_layer.empty() && static_cast<int64_t>(cfg.kv_source_layer.size()) != cfg.n_layers) {
+        return fail("kv_source_layer size mismatch vs n_layers");
+    }
+    auto hd_k_for = [&](int64_t il) -> int64_t {
+        return !cfg.head_dim_k_per_layer.empty() ? cfg.head_dim_k_per_layer[static_cast<size_t>(il)] : cfg.head_dim_k;
+    };
+    auto hd_v_for = [&](int64_t il) -> int64_t {
+        return !cfg.head_dim_v_per_layer.empty() ? cfg.head_dim_v_per_layer[static_cast<size_t>(il)] : cfg.head_dim_v;
+    };
+    for (int64_t il = 0; il < cfg.n_layers; ++il) {
+        const int64_t hk = hd_k_for(il);
+        const int64_t hv = hd_v_for(il);
+        if (hk <= 0 || (hk % blck_k) != 0) {
+            return fail("KV head_dim_k not divisible by K dtype block size at layer " + std::to_string(il));
+        }
+        if (hv <= 0 || (hv % blck_v) != 0) {
+            return fail("KV head_dim_v not divisible by V dtype block size at layer " + std::to_string(il));
+        }
+        if (!cfg.kv_source_layer.empty()) {
+            const int32_t src = cfg.kv_source_layer[static_cast<size_t>(il)];
+            if (src != -1) {
+                if (src < 0 || src >= il || cfg.kv_source_layer[static_cast<size_t>(src)] != -1) {
+                    return fail("invalid kv_source_layer mapping at layer " + std::to_string(il) +
+                                " -> " + std::to_string(src));
+                }
+                if (hd_k_for(src) != hk || hd_v_for(src) != hv) {
+                    return fail("kv_source_layer head_dim mismatch at layer " + std::to_string(il) +
+                                " -> " + std::to_string(src));
+                }
+            }
+        }
+    }
     // Standard attention requires ggml_cont(ggml_transpose(V)) when v_trans=false, which GGML
     // cannot perform on quantized V tensors; FlashAttention supports quantized K/V directly.
     if (!cfg.flash_attn && ggml_is_quantized(cfg.type_v)) {
@@ -168,15 +206,36 @@ bool NativeKvCache::allocate(
     }
 
     // Capability-based Walsh-Hadamard rotation sizing for quantized KV (P8).
-    // Rotates channel outliers across 64-dim (or power-of-2) blocks before Q8_0/Q4_0 block quantization.
-    if (cfg.enable_kv_rotation && ggml_is_quantized(cfg.type_k) && (cfg.head_dim_k % 64) == 0) {
-        n_rot_k_ = 64;
-        while ((cfg.head_dim_k % (2 * n_rot_k_)) == 0) {
-            n_rot_k_ *= 2;
+    // Rotates channel outliers across 64-dim (or power-of-2) blocks dividing every KV-owning layer's head_dim.
+    auto compute_common_rot = [&](bool is_k) -> int32_t {
+        int64_t base_hd = is_k ? cfg.head_dim_k : cfg.head_dim_v;
+        if ((base_hd % 64) != 0) { return 0; }
+        int32_t rot = 64;
+        while ((base_hd % (2 * rot)) == 0) {
+            rot *= 2;
         }
+        while (rot >= 64) {
+            bool all_ok = true;
+            for (int64_t il = 0; il < cfg.n_layers; ++il) {
+                if (kv_source_at(static_cast<int32_t>(il)) >= 0) { continue; }
+                const int64_t hd = is_k ? head_dim_k_at(static_cast<int32_t>(il))
+                                        : head_dim_v_at(static_cast<int32_t>(il));
+                if ((hd % rot) != 0) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok) { return rot; }
+            rot /= 2;
+        }
+        return 0;
+    };
+    if (cfg.enable_kv_rotation && ggml_is_quantized(cfg.type_k)) {
+        n_rot_k_ = compute_common_rot(true);
     }
-    if (cfg.enable_kv_rotation && ggml_is_quantized(cfg.type_v) && (cfg.head_dim_v % 64) == 0) {
-        n_rot_v_ = 64;
+    if (cfg.enable_kv_rotation && ggml_is_quantized(cfg.type_v)) {
+        const int32_t common_v = compute_common_rot(false);
+        n_rot_v_ = (common_v >= 64) ? 64 : 0;
     }
 
     size_t rot_total = 0;

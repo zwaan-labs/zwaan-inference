@@ -43,6 +43,9 @@ bool is_valid_ggml_weight_type(int32_t type_id) {
     }
     // Track MXFP4 (39) explicitly as unsupported in Z4.1 until kernel verification lands.
     const auto t = static_cast<ggml_type>(type_id);
+    if (t == GGML_TYPE_MXFP4) {
+        return false;
+    }
     if (ggml_type_size(t) == 0 || ggml_blck_size(t) <= 0) {
         return false;
     }
@@ -304,7 +307,7 @@ bool map_arch_profile(const ModelMetadata & meta, ModelArchDesc & d, std::string
     }
 
     err = "unsupported native architecture '" + a +
-          "' (Z4.1 native runtime supports: qwen2, llama, qwen3, gemma2, gemma3, olmo2, llama_moe, qwen2moe, qwen3moe, olmoe)";
+          "' (Z4.1b native runtime supports: qwen2, llama, qwen3, gemma2, gemma3, gemma4 dense, olmo2, llama_moe, qwen2moe, qwen3moe, olmoe)";
     return false;
 }
 
@@ -483,6 +486,14 @@ ArchValidationResult extract_and_validate_arch(
     out_desc.rope_freq_base_swa = (meta.rope_freq_base_swa > 0.0f) ? meta.rope_freq_base_swa : default_swa_base;
     out_desc.rope_dim_swa = (meta.rope_dim_count_swa > 0) ? meta.rope_dim_count_swa
         : (meta.key_length_swa > 0 ? meta.key_length_swa : rope_dim);
+    const int64_t hd_k_swa_eff = (out_desc.kind == ArchKind::Gemma4Dense && meta.key_length_swa > 0)
+        ? meta.key_length_swa
+        : out_desc.head_dim_k;
+    if (out_desc.rope_dim_swa <= 0 || out_desc.rope_dim_swa > hd_k_swa_eff ||
+        (out_desc.rope_dim_swa % 2) != 0) {
+        return fail("invalid rope_dim_swa=" + std::to_string(out_desc.rope_dim_swa) +
+                    " for swa head_dim=" + std::to_string(hd_k_swa_eff));
+    }
     out_desc.rope_freq_scale    = rope_freq_scale;
     out_desc.norm_eps           = eps;
     out_desc.rms_norm_eps       = eps;
@@ -548,8 +559,19 @@ ArchValidationResult extract_and_validate_arch(
             return fail("gemma4 requires block_count - shared_kv_layers >= 2");
         }
         for (int64_t il = out_desc.n_layer_kv_from_start; il < out_desc.n_layers; ++il) {
-            out_desc.kv_source_layer[static_cast<size_t>(il)] =
+            const int32_t src =
                 static_cast<int32_t>(out_desc.n_layer_kv_from_start - (out_desc.is_swa_layer[static_cast<size_t>(il)] ? 2 : 1));
+            if (src < 0 || src >= il || out_desc.kv_source_layer[static_cast<size_t>(src)] >= 0) {
+                return fail("gemma4 shared_kv_layers maps layer " + std::to_string(il) +
+                            " to invalid KV source layer " + std::to_string(src));
+            }
+            if (out_desc.is_swa_layer[static_cast<size_t>(src)] != out_desc.is_swa_layer[static_cast<size_t>(il)] ||
+                out_desc.head_dim_k_per_layer[static_cast<size_t>(src)] != out_desc.head_dim_k_per_layer[static_cast<size_t>(il)] ||
+                out_desc.head_dim_v_per_layer[static_cast<size_t>(src)] != out_desc.head_dim_v_per_layer[static_cast<size_t>(il)]) {
+                return fail("gemma4 shared_kv_layers source/target mismatch at layer " + std::to_string(il) +
+                            " -> " + std::to_string(src));
+            }
+            out_desc.kv_source_layer[static_cast<size_t>(il)] = src;
             out_desc.has_hetero_kv = true;
         }
     }
@@ -596,6 +618,12 @@ ArchValidationResult extract_and_validate_arch(
         if (!r) { return r; }
         r = check_tensor_1d(model, "per_layer_proj_norm.weight",
                             out_desc.ple_dim, true, true, present, out_desc.tensor_dtype_counts);
+        if (!r) { return r; }
+    }
+
+    if (out_desc.kind == ArchKind::Gemma4Dense && model.find_tensor("rope_freqs.weight") != nullptr) {
+        r = check_tensor_1d(model, "rope_freqs.weight", out_desc.rope_dim / 2, true, true,
+                            present, out_desc.tensor_dtype_counts);
         if (!r) { return r; }
     }
 

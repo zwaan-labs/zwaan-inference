@@ -529,10 +529,6 @@ ExecResult Qwen2Runner::create(
     }
     r->stats_.compute_workspace_cpu = ggml_backend_sched_get_buffer_size(r->sched_, r->cpu_backend_);
     if (cfg.paged_kv) {
-        if (arch.has_hetero_kv) {
-            return {ExecStatus::Unsupported,
-                    "paged KV cache does not yet support heterogeneous per-layer KV / shared_kv_layers (use contiguous KV)"};
-        }
         const auto pst = r->pkv_.stats();
         r->stats_.kv_cache_bytes = pst.gpu_bytes_total + pst.host_bytes_total;
     } else {
@@ -629,7 +625,7 @@ ExecResult Qwen2Runner::eval_ubatch(
     set_cpu_threads(n_tokens > 1 ? cfg_.n_threads_batch : cfg_.n_threads);
     eval_aborted_.store(false, std::memory_order_release);
 
-    const bool use_gpu_fa = (pplan.exec_tier == KvTier::Gpu) && use_flash_attn_;
+    const bool use_gpu_fa = cfg_.paged_kv && (pplan.exec_tier == KvTier::Gpu) && use_flash_attn_;
     const int32_t n_kv = cfg_.paged_kv
         ? (use_gpu_fa ? std::min(pkv_.tier_slot_capacity(pplan.exec_tier), ((pplan.active_kv_pad + 255) / 256) * 256)
                       : pplan.active_kv_pad)

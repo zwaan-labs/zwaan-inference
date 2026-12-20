@@ -222,114 +222,133 @@ def main():
     compute_units_before = None
     compute_units_after = None
     session_terminated = None
-    if not args.resume:
-        try:
-            compute_units_before = parse_compute_units(invoke(min(20, args.io_timeout), "usage"))
-        except Exception:
-            compute_units_before = None
-
-    with tempfile.TemporaryDirectory(prefix="zwaan-colab-") as temp:
-        tdir = Path(temp)
-        downloaded = tdir / "report.json"
-        downloaded_log = tdir / "remote.log"
-        downloaded_done = tdir / "done.json"
-        downloaded_hb = tdir / "hb.json"
-        try:
-            if not args.resume:
-                runner = Path(__file__).with_name("run.py").read_text(encoding="utf-8")
-                matrix_mod = Path(__file__).with_name("z02_matrix.py").read_text(encoding="utf-8")
-                worker_src = build_worker_source(
-                    runner, matrix_mod, runner_args, remote_report, remote_log,
-                    remote_done, remote_hb, args.heartbeat_interval,
-                )
-                worker = tdir / "worker.py"
-                worker.write_text(worker_src, encoding="utf-8")
-                worker_sha = sha256_file(worker)
-                launcher = tdir / "launcher.py"
-                launcher.write_text(build_launcher_source(remote_worker, worker_sha), encoding="utf-8")
-
-                invoke_retry(args.io_timeout, args.retries, 2.0, "upload", "-s", session, str(worker), remote_worker)
-                state = {
-                    "schema_version": 1,
-                    "session": session,
-                    "remote_stem": remote_stem,
-                    "remote_worker": remote_worker,
-                    "remote_report": remote_report,
-                    "remote_log": remote_log,
-                    "remote_done": remote_done,
-                    "remote_heartbeat": remote_hb,
-                    "worker_sha256": worker_sha,
-                    "launched": False,
-                    "created_at": time.time(),
-                }
-                write_report(state_path, state)
-                invoke_retry(
-                    args.exec_timeout, args.retries, 2.0,
-                    "exec", "--timeout", str(max(1, args.exec_timeout - 5)), "-s", session, "-f", str(launcher),
-                )
-                state["launched"] = True
-                write_report(state_path, state)
-
-            deadline = time.monotonic() + args.transport_timeout
-            last_hb_progress = time.monotonic()
-            last_hb_marker = None
-            done_info = None
-            while True:
-                if time.monotonic() > deadline:
-                    raise subprocess.TimeoutExpired("colab detached poll", args.transport_timeout)
-                try:
-                    invoke(min(30, args.io_timeout), "download", "-s", session, remote_done, str(downloaded_done))
-                    if downloaded_done.exists():
-                        done_info = json.loads(downloaded_done.read_text(encoding="utf-8"))
-                        break
-                except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
-                    pass
-                try:
-                    invoke(min(30, args.io_timeout), "download", "-s", session, remote_hb, str(downloaded_hb))
-                    if downloaded_hb.exists():
-                        hb = json.loads(downloaded_hb.read_text(encoding="utf-8"))
-                        marker = (hb.get("ts"), hb.get("elapsed_s"), hb.get("log_bytes"))
-                        if marker != last_hb_marker:
-                            last_hb_marker = marker
-                            last_hb_progress = time.monotonic()
-                except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
-                    pass
-                if time.monotonic() - last_hb_progress > args.heartbeat_timeout:
-                    raise RuntimeError(f"remote heartbeat stalled for >{args.heartbeat_timeout}s; resume with --resume {state_path}")
-                time.sleep(args.poll_interval)
-
-            invoke_retry(args.io_timeout, args.retries, 2.0, "download", "-s", session, remote_report, str(downloaded))
-            raw_report = downloaded.read_bytes()
-            expected_sha = done_info.get("report_sha256") if isinstance(done_info, dict) else None
-            if expected_sha and sha256_bytes(raw_report) != expected_sha:
-                raise RuntimeError("downloaded remote report SHA256 mismatch")
-            report = json.loads(raw_report.decode("utf-8"))
-            outcome = report["outcome"]
-            if report["schema_version"] != 1 or report["exit_code"] != EXIT_CODES[outcome]:
-                raise ValueError("inconsistent remote report schema or outcome")
-            if state is not None:
-                state["completed"] = True
-                state["report_sha256"] = sha256_bytes(raw_report)
-                write_report(state_path, state)
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
-            outcome = "INFRASTRUCTURE_ERROR"
-            detail = {"outcome": outcome, "detail": str(exc), "state_file": str(state_path)}
-            try:
-                invoke(min(20, args.io_timeout), "download", "-s", session, remote_log, str(downloaded_log))
-                detail["partial_log_tail"] = downloaded_log.read_text(encoding="utf-8", errors="replace")[-4096:]
-            except Exception:
-                pass
-            report = {
-                "schema_version": 1, "outcome": outcome, "exit_code": EXIT_CODES[outcome],
-                "tests": {"colab_transport": detail},
-            }
-
-    if args.auto_stop and session:
-        session_terminated = stop_and_verify_session(session, invoke, timeout=min(30, args.io_timeout))
+    remote_cleanup_ok = False
     try:
-        compute_units_after = parse_compute_units(invoke(min(20, args.io_timeout), "usage"))
-    except Exception:
-        compute_units_after = None
+        if not args.resume:
+            try:
+                compute_units_before = parse_compute_units(invoke(min(20, args.io_timeout), "usage"))
+            except Exception:
+                compute_units_before = None
+
+        with tempfile.TemporaryDirectory(prefix="zwaan-colab-") as temp:
+            tdir = Path(temp)
+            downloaded = tdir / "report.json"
+            downloaded_log = tdir / "remote.log"
+            downloaded_done = tdir / "done.json"
+            downloaded_hb = tdir / "hb.json"
+            try:
+                if not args.resume:
+                    runner = Path(__file__).with_name("run.py").read_text(encoding="utf-8")
+                    matrix_mod = Path(__file__).with_name("z02_matrix.py").read_text(encoding="utf-8")
+                    worker_src = build_worker_source(
+                        runner, matrix_mod, runner_args, remote_report, remote_log,
+                        remote_done, remote_hb, args.heartbeat_interval,
+                    )
+                    worker = tdir / "worker.py"
+                    worker.write_text(worker_src, encoding="utf-8")
+                    worker_sha = sha256_file(worker)
+                    launcher = tdir / "launcher.py"
+                    launcher.write_text(build_launcher_source(remote_worker, worker_sha), encoding="utf-8")
+
+                    invoke_retry(args.io_timeout, args.retries, 2.0, "upload", "-s", session, str(worker), remote_worker)
+                    state = {
+                        "schema_version": 1,
+                        "session": session,
+                        "remote_stem": remote_stem,
+                        "remote_worker": remote_worker,
+                        "remote_report": remote_report,
+                        "remote_log": remote_log,
+                        "remote_done": remote_done,
+                        "remote_heartbeat": remote_hb,
+                        "worker_sha256": worker_sha,
+                        "launched": False,
+                        "created_at": time.time(),
+                    }
+                    write_report(state_path, state)
+                    invoke_retry(
+                        args.exec_timeout, args.retries, 2.0,
+                        "exec", "--timeout", str(max(1, args.exec_timeout - 5)), "-s", session, "-f", str(launcher),
+                    )
+                    state["launched"] = True
+                    write_report(state_path, state)
+
+                deadline = time.monotonic() + args.transport_timeout
+                last_hb_progress = time.monotonic()
+                last_hb_marker = None
+                done_info = None
+                while True:
+                    if time.monotonic() > deadline:
+                        raise subprocess.TimeoutExpired("colab detached poll", args.transport_timeout)
+                    try:
+                        invoke(min(30, args.io_timeout), "download", "-s", session, remote_done, str(downloaded_done))
+                        if downloaded_done.exists():
+                            done_info = json.loads(downloaded_done.read_text(encoding="utf-8"))
+                            break
+                    except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
+                        pass
+                    try:
+                        invoke(min(30, args.io_timeout), "download", "-s", session, remote_hb, str(downloaded_hb))
+                        if downloaded_hb.exists():
+                            hb = json.loads(downloaded_hb.read_text(encoding="utf-8"))
+                            marker = (hb.get("ts"), hb.get("elapsed_s"), hb.get("log_bytes"))
+                            if marker != last_hb_marker:
+                                last_hb_marker = marker
+                                last_hb_progress = time.monotonic()
+                    except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired):
+                        pass
+                    if time.monotonic() - last_hb_progress > args.heartbeat_timeout:
+                        raise RuntimeError(f"remote heartbeat stalled for >{args.heartbeat_timeout}s; resume with --resume {state_path}")
+                    time.sleep(args.poll_interval)
+
+                invoke_retry(args.io_timeout, args.retries, 2.0, "download", "-s", session, remote_report, str(downloaded))
+                raw_report = downloaded.read_bytes()
+                expected_sha = done_info.get("report_sha256") if isinstance(done_info, dict) else None
+                if expected_sha and sha256_bytes(raw_report) != expected_sha:
+                    raise RuntimeError("downloaded remote report SHA256 mismatch")
+                report = json.loads(raw_report.decode("utf-8"))
+                outcome = report["outcome"]
+                if report["schema_version"] != 1 or report["exit_code"] != EXIT_CODES[outcome]:
+                    raise ValueError("inconsistent remote report schema or outcome")
+                if state is not None:
+                    state["completed"] = True
+                    state["report_sha256"] = sha256_bytes(raw_report)
+                    write_report(state_path, state)
+                remote_cleanup_ok = True
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+                outcome = "INFRASTRUCTURE_ERROR"
+                detail = {"outcome": outcome, "detail": str(exc), "state_file": str(state_path)}
+                try:
+                    invoke(min(20, args.io_timeout), "download", "-s", session, remote_log, str(downloaded_log))
+                    detail["partial_log_tail"] = downloaded_log.read_text(encoding="utf-8", errors="replace")[-4096:]
+                except Exception:
+                    pass
+                report = {
+                    "schema_version": 1, "outcome": outcome, "exit_code": EXIT_CODES[outcome],
+                    "tests": {"colab_transport": detail},
+                }
+            if remote_cleanup_ok:
+                cleanup_script = tdir / "cleanup.py"
+                cleanup_targets = [remote_worker, remote_report, remote_log, remote_done, remote_hb, remote_done + ".tmp", remote_hb + ".tmp"]
+                cleanup_script.write_text(
+                    "import pathlib\n"
+                    f"for p in {cleanup_targets!r}:\n"
+                    "    try:\n"
+                    "        pathlib.Path(p).unlink(missing_ok=True)\n"
+                    "    except OSError:\n"
+                    "        pass\n",
+                    encoding="utf-8",
+                )
+                try:
+                    invoke(min(20, args.io_timeout), "exec", "--timeout", "15", "-s", session, "-f", str(cleanup_script))
+                except Exception:
+                    pass
+    finally:
+        if args.auto_stop and session:
+            session_terminated = stop_and_verify_session(session, invoke, timeout=min(30, args.io_timeout))
+        try:
+            compute_units_after = parse_compute_units(invoke(min(20, args.io_timeout), "usage"))
+        except Exception:
+            compute_units_after = None
 
     report["transport"] = "colab_cli_detached"
     report["session_terminated"] = session_terminated

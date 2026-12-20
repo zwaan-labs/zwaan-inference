@@ -28,6 +28,8 @@ permissions:
 
 env:
   LLAMA_CPP_REV: 1579b02545274244eb159d204218d8dfab37baf0
+  CUDA_ARCHITECTURES: "75-virtual;80-virtual;86-real;89-real"
+  MANYLINUX_IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
 
 concurrency:
   group: publish-pypi-${{ github.ref }}
@@ -114,7 +116,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist-cpu
-          docker run --rm -v "$PWD:/work" -w /work quay.io/pypa/manylinux_2_28_x86_64 bash -euo pipefail -c '
+          docker run --rm -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
             curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
             export PATH="$HOME/.cargo/bin:/opt/python/cp312-cp312/bin:$PATH"
             python3 -m pip install -q build setuptools wheel
@@ -221,27 +223,143 @@ jobs:
           git -C ggml-substrate checkout -q FETCH_HEAD
           rm -rf ggml-substrate/src ggml-substrate/include ggml-substrate/common ggml-substrate/tools ggml-substrate/examples
 
-      - name: Build manylinux_2_28_x86_64 CUDA 12 plugin wheel (ZERO libllama, ZERO redistributed NVIDIA libs)
+      - name: Compute content-addressed CUDA substrate cache identity
+        id: cuda-key
         run: |
           set -euo pipefail
-          mkdir -p dist-cuda
-          docker run --rm -v "$PWD:/work" -w /work quay.io/pypa/manylinux_2_28_x86_64 bash -euo pipefail -c '
+          CPU_WHEEL="$(ls dist-cpu/zwaan_inference-*.whl | head -n1)"
+          CPU_SUBSTRATE_SHA256="$(python tools/packaging/cuda_substrate_cache.py extract-cpu-hash --cpu-wheel "$CPU_WHEEL")"
+          mkdir -p .cuda-cache-meta
+          docker run --rm -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
             dnf -y -q install dnf-plugins-core
             dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
-            dnf -y -q install cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8
+            dnf -y -q install cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8
+            export PATH="/usr/local/cuda-12.8/bin:$PATH"
+            nvcc --version | tail -n2 | tr "\n" " " > /work/.cuda-cache-meta/nvcc_version.txt
+            g++ --version | head -n1 > /work/.cuda-cache-meta/host_cxx_version.txt
+            rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8 | sort > /work/.cuda-cache-meta/cuda_rpms.txt
+            chmod -R a+rX /work/.cuda-cache-meta
+          '
+          CACHE_KEY="$(python tools/packaging/cuda_substrate_cache.py key \
+            --upstream-rev "$LLAMA_CPP_REV" \
+            --substrate-src-dir engine/cmake/ggml_substrate \
+            --cpu-substrate-sha256 "$CPU_SUBSTRATE_SHA256" \
+            --cuda-architectures "$CUDA_ARCHITECTURES" \
+            --cmake-flag="-DCMAKE_BUILD_TYPE=Release" \
+            --cmake-flag="-DBUILD_SHARED_LIBS=ON" \
+            --cmake-flag="-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON" \
+            --cmake-flag='-DCMAKE_INSTALL_RPATH=$ORIGIN:$ORIGIN/../../zwaan/_lib' \
+            --cmake-flag="-DGGML_OPENMP=OFF" \
+            --cmake-flag="-DGGML_BACKEND_DL=ON" \
+            --cmake-flag="-DGGML_CUDA=ON" \
+            --cmake-flag="-DGGML_CUDA_COMPRESSION_MODE=size" \
+            --cmake-flag="-DGGML_NATIVE=OFF" \
+            --cmake-flag="-DGGML_AVX=ON" \
+            --cmake-flag="-DGGML_AVX2=ON" \
+            --cmake-flag="-DGGML_FMA=ON" \
+            --cmake-flag="-DGGML_F16C=ON" \
+            --cmake-flag="-DGGML_AVX512=OFF" \
+            --container-digest "$MANYLINUX_IMAGE" \
+            --nvcc-version "$(cat .cuda-cache-meta/nvcc_version.txt)" \
+            --host-cxx-version "$(cat .cuda-cache-meta/host_cxx_version.txt)" \
+            --cuda-rpm-file .cuda-cache-meta/cuda_rpms.txt \
+            --out-identity .cuda-cache-meta/identity.json)"
+          echo "cache_key=$CACHE_KEY" >> "$GITHUB_OUTPUT"
+          echo "Computed CUDA substrate cache key: $CACHE_KEY"
+
+      - name: Restore content-addressed CUDA substrate cache (exact key only)
+        id: cuda-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cuda-substrate-cache
+          key: ${{ steps.cuda-key.outputs.cache_key }}
+
+      - name: Verify restored CUDA substrate cache (fail-closed)
+        id: cuda-verify
+        env:
+          CACHE_HIT: ${{ steps.cuda-restore.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [ "$CACHE_HIT" != "true" ]; then
+            echo "cache_valid=false" >> "$GITHUB_OUTPUT"
+            echo "CUDA substrate cache miss — will perform clean rebuild."
+            exit 0
+          fi
+          if docker run --rm -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
+            dnf -y -q install dnf-plugins-core
+            dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
+            dnf -y -q install cuda-cuobjdump-12-8
+            export PATH="/usr/local/cuda-12.8/bin:$PATH"
+            python3 /work/tools/packaging/cuda_substrate_cache.py verify \
+              --identity /work/.cuda-cache-meta/identity.json \
+              --so-path /work/.cuda-substrate-cache/libggml-cuda.so \
+              --manifest /work/.cuda-substrate-cache/manifest.json
+          '; then
+            echo "cache_valid=true" >> "$GITHUB_OUTPUT"
+            echo "CUDA substrate cache verified — reusing libggml-cuda.so."
+          else
+            echo "cache_valid=false" >> "$GITHUB_OUTPUT"
+            rm -rf .cuda-substrate-cache
+            echo "CUDA substrate cache rejected — falling back to clean rebuild."
+          fi
+
+      - name: Build manylinux_2_28_x86_64 CUDA 12 plugin wheel (ZERO libllama, ZERO redistributed NVIDIA libs)
+        env:
+          CACHE_VALID: ${{ steps.cuda-verify.outputs.cache_valid }}
+          SOURCE_REF: ${{ github.ref }}
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-cuda .cuda-substrate-cache
+          docker run --rm \
+            -e CACHE_VALID="$CACHE_VALID" \
+            -e CUDA_ARCHITECTURES="$CUDA_ARCHITECTURES" \
+            -e SOURCE_REF="$SOURCE_REF" \
+            -e SOURCE_SHA="$SOURCE_SHA" \
+            -e RUN_ID="$RUN_ID" \
+            -e WORKFLOW_NAME="$WORKFLOW_NAME" \
+            -e EVENT_NAME="$EVENT_NAME" \
+            -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
             export PATH="/usr/local/cuda-12.8/bin:/opt/python/cp312-cp312/bin:$PATH"
-            export CUDAToolkit_ROOT="/usr/local/cuda-12.8"
-            cmake -S engine/cmake/ggml_substrate -B /tmp/ggml-cuda-build \
-              -DZWAAN_GGML_SRC_DIR=/work/ggml-substrate/ggml \
-              -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
-              -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
-              -DCMAKE_INSTALL_RPATH="\$ORIGIN:\$ORIGIN/../../zwaan/_lib" \
-              -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON \
-              -DGGML_CUDA=ON \
-              -DGGML_CUDA_COMPRESSION_MODE=size \
-              -DCMAKE_CUDA_ARCHITECTURES="75-virtual;80-virtual;86-real;89-real" \
-              -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF
-            cmake --build /tmp/ggml-cuda-build --target ggml-cuda -j4
+            if [ "$CACHE_VALID" = "true" ]; then
+              mkdir -p /tmp/ggml-cuda-build/bin
+              cp /work/.cuda-substrate-cache/libggml-cuda.so /tmp/ggml-cuda-build/bin/libggml-cuda.so
+              echo "Reusing verified cached libggml-cuda.so"
+            else
+              dnf -y -q install dnf-plugins-core
+              dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
+              mapfile -t PINNED_RPMS < /work/.cuda-cache-meta/cuda_rpms.txt
+              dnf -y -q install "${PINNED_RPMS[@]}"
+              rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8 | sort > /tmp/installed_cuda_rpms.txt
+              diff -u /work/.cuda-cache-meta/cuda_rpms.txt /tmp/installed_cuda_rpms.txt
+              export CUDAToolkit_ROOT="/usr/local/cuda-12.8"
+              python3 /work/tools/packaging/cuda_substrate_cache.py preflight --require-packaging
+              cmake -S engine/cmake/ggml_substrate -B /tmp/ggml-cuda-build \
+                -DZWAAN_GGML_SRC_DIR=/work/ggml-substrate/ggml \
+                -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+                -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+                -DCMAKE_INSTALL_RPATH="\$ORIGIN:\$ORIGIN/../../zwaan/_lib" \
+                -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON \
+                -DGGML_CUDA=ON \
+                -DGGML_CUDA_COMPRESSION_MODE=size \
+                -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHITECTURES" \
+                -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF
+              cmake --build /tmp/ggml-cuda-build --target ggml-cuda -j4
+              cp /tmp/ggml-cuda-build/bin/libggml-cuda.so /work/.cuda-substrate-cache/libggml-cuda.so
+              python3 /work/tools/packaging/cuda_substrate_cache.py manifest \
+                --identity /work/.cuda-cache-meta/identity.json \
+                --so-path /work/.cuda-substrate-cache/libggml-cuda.so \
+                --source-ref "$SOURCE_REF" \
+                --source-sha "$SOURCE_SHA" \
+                --run-id "$RUN_ID" \
+                --workflow "$WORKFLOW_NAME" \
+                --event-name "$EVENT_NAME" \
+                --out-manifest /work/.cuda-substrate-cache/manifest.json
+              chmod -R a+rX /work/.cuda-substrate-cache
+            fi
             python3 tools/packaging/build_native_wheel.py \
               --repo-root /work \
               --ggml-lib-dir /tmp/ggml-cuda-build/bin \
@@ -253,6 +371,15 @@ jobs:
             auditwheel show /work/dist-cuda/zwaan_inference_cuda-*.whl || true
             chmod -R a+rX /work/dist-cuda
           '
+
+      - name: Save verified CUDA substrate cache (trusted release workflows only)
+        if: >-
+          steps.cuda-verify.outputs.cache_valid != 'true' &&
+          (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cuda-substrate-cache
+          key: ${{ steps.cuda-key.outputs.cache_key }}
 
       - name: Strict twine check & clean-venv dual-package parity / uninstall audit
         run: |

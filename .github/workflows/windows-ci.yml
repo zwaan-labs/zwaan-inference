@@ -89,13 +89,13 @@ jobs:
       - name: Compile and run C99 ABI test (static + LoadLibraryExW smoke) and verify 47 DLL exports
         shell: cmd
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          dumpbin /exports build-native\out\zwaan_native_engine.dll > build-native\exports.txt
-          python -c "import re, pathlib; txt=pathlib.Path('build-native/exports.txt').read_text(); syms=sorted(set(re.findall(r'\bzwaan_[a-z0-9_]+\b', txt))); print('Exported zwaan_* symbols:', len(syms)); assert len(syms)==47, syms"
-          cl /nologo /W4 /WX /TC /Iinclude tests\cpp\test_zwaan_c99_abi.c /Fe:build-native\test_zwaan_c99_abi.exe /Fo:build-native\test_zwaan_c99_abi.obj
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          dumpbin /exports build-native\out\zwaan_native_engine.dll > build-native\exports.txt || exit /b 1
+          python -c "import re, pathlib; txt=pathlib.Path('build-native/exports.txt').read_text(); syms=sorted(set(re.findall(r'^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(zwaan_[a-z0-9_]+)\s*$', txt, re.M))); print('Exported zwaan_* symbols:', len(syms)); assert len(syms)==47, syms" || exit /b 1
+          cl /nologo /W4 /WX /TC /Iinclude tests\cpp\test_zwaan_c99_abi.c /Fe:build-native\test_zwaan_c99_abi.exe /Fo:build-native\test_zwaan_c99_abi.obj || exit /b 1
           set "ZWAAN_BACKEND_DIR=%CD%\build-ggml\bin"
           set "PATH=%CD%\build-native\out;%CD%\build-ggml\bin;%PATH%"
-          build-native\test_zwaan_c99_abi.exe build-native\out\zwaan_native_engine.dll
+          build-native\test_zwaan_c99_abi.exe build-native\out\zwaan_native_engine.dll || exit /b 1
 
       - name: Build and test Rust workspace (x86_64-pc-windows-msvc)
         shell: pwsh

@@ -113,7 +113,10 @@ static int check_static_abi(void) {
         fprintf(stderr, "FAIL: unexpected ZWAAN_PRODUCT_VERSION: %s\n", ZWAAN_PRODUCT_VERSION);
         return 1;
     }
-    if (ZWAAN_STATUS_OK != 0 || ZWAAN_STATUS_ABI_MISMATCH != 3 || ZWAAN_STATUS_CONTEXT_INVALID != 7) {
+    const int s_ok = (int) ZWAAN_STATUS_OK;
+    const int s_abi = (int) ZWAAN_STATUS_ABI_MISMATCH;
+    const int s_inv = (int) ZWAAN_STATUS_CONTEXT_INVALID;
+    if (s_ok != 0 || s_abi != 3 || s_inv != 7) {
         fprintf(stderr, "FAIL: enum ordinals drifted\n");
         return 1;
     }

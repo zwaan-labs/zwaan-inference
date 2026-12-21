@@ -758,6 +758,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    #[cfg(unix)]
     fn d3cold_multi_gpu_never_invokes_nvml_or_nvidia_smi() {
         let tmp = TempDir::new().unwrap();
         for slot in ["0000:01:00.0", "0000:65:00.0"] {
@@ -777,6 +778,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn amd_mi300x_sysfs_reports_192gb_vram_and_rocm_telemetry() {
         let tmp = TempDir::new().unwrap();
         let pci = tmp.path().join("pci");
@@ -819,6 +821,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn intel_igpu_without_vulkan_icd_falls_back_cpu_and_with_icd_reports_vulkan_uma() {
         let tmp = TempDir::new().unwrap();
         let pci = tmp.path().join("pci");

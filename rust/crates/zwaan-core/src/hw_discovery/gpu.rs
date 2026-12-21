@@ -520,6 +520,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    #[cfg(unix)]
     fn separates_nvidia_d3cold_amd_rocm_and_intel_igpu_honestly_with_icd_checks() {
         let tmp = TempDir::new().unwrap();
         let pci = tmp.path().join("pci");

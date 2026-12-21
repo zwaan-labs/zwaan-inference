@@ -110,7 +110,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          python -m pip install --upgrade pip pytest pyyaml
+          python -m pip install --upgrade pip pytest pyyaml setuptools
           python -m pytest -q tests/test_import_hygiene.py tests/test_python_client.py tests/test_pr_policy.py tests/test_gpu_impact.py
 
       - name: Package portable Windows CPU ZIP and verify checksum

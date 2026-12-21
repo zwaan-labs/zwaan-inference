@@ -45,12 +45,12 @@ def _quick_start_text(version: str, variant: str) -> str:
         "\nExternal Runtime Requirements (NOT bundled in this Apache-2.0 archive):\n"
         "  This CUDA ZIP is NOT fully standalone. You need:\n"
         "    1. NVIDIA display driver compatible with CUDA 12.8.\n"
-        "    2. Microsoft Visual C++ Redistributable (x64) — vcruntime140.dll / msvcp140.dll.\n"
+        "    2. Microsoft Visual C++ Redistributable (x64) -- vcruntime140.dll / msvcp140.dll.\n"
         "    3. CUDA 12.8 runtime DLLs (cudart64_12.dll, cublas64_12.dll, cublasLt64_12.dll)\n"
         "       on PATH or under CUDA_PATH\\bin (full developer Toolkit/nvcc is NOT required).\n"
         if variant == "cuda"
         else "\nExternal Runtime Requirement:\n"
-        "  Requires Microsoft Visual C++ Redistributable (x64) — vcruntime140.dll / msvcp140.dll.\n"
+        "  Requires Microsoft Visual C++ Redistributable (x64) -- vcruntime140.dll / msvcp140.dll.\n"
     )
     return (
         f"Zwaan Inference {version} (windows-x86_64-{variant})\n"
@@ -73,25 +73,42 @@ def _launcher_ps1(variant: str) -> str:
     cuda_probe = ""
     if variant == "cuda":
         cuda_probe = (
+            "function Test-Cuda12Bin([string]$dir) {\n"
+            "    if (-not $dir -or -not (Test-Path $dir)) { return $false }\n"
+            "    return (Test-Path (Join-Path $dir 'cudart64_12.dll')) -and\n"
+            "           (Test-Path (Join-Path $dir 'cublas64_12.dll')) -and\n"
+            "           (Test-Path (Join-Path $dir 'cublasLt64_12.dll'))\n"
+            "}\n"
             "$cudaBin = $null\n"
             "if ($env:CUDA_PATH) {\n"
             "    $cand = Join-Path $env:CUDA_PATH 'bin'\n"
-            "    if (Test-Path (Join-Path $cand 'cublas64_12.dll')) { $cudaBin = $cand }\n"
+            "    if (Test-Cuda12Bin $cand) { $cudaBin = $cand }\n"
+            "}\n"
+            "if (-not $cudaBin -and $env:PATH) {\n"
+            "    foreach ($seg in ($env:PATH -split ';')) {\n"
+            "        if (Test-Cuda12Bin $seg.Trim()) { $cudaBin = $seg.Trim(); break }\n"
+            "    }\n"
             "}\n"
             "if (-not $cudaBin) {\n"
             "    $cudaRoot = 'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA'\n"
             "    if (Test-Path $cudaRoot) {\n"
-            "        $dirs = Get-ChildItem $cudaRoot -Directory -Filter 'v12.*' | Sort-Object Name -Descending\n"
-            "        foreach ($d in $dirs) {\n"
-            "            $cand = Join-Path $d.FullName 'bin'\n"
-            "            if (Test-Path (Join-Path $cand 'cublas64_12.dll')) { $cudaBin = $cand; break }\n"
+            "        $dirs = Get-ChildItem $cudaRoot -Directory -Filter 'v12.*' |\n"
+            "            ForEach-Object {\n"
+            "                $raw = $_.Name.TrimStart('v','V')\n"
+            "                if ($raw -match '^(\\d+)\\.(\\d+)(?:\\.(\\d+))?$') {\n"
+            "                    [pscustomobject]@{ Major=[int]$Matches[1]; Minor=[int]$Matches[2]; Patch=$(if ($Matches[3]) { [int]$Matches[3] } else { 0 }); Dir=$_ }\n"
+            "                }\n"
+            "            } | Sort-Object Major,Minor,Patch -Descending\n"
+            "        foreach ($item in $dirs) {\n"
+            "            $cand = Join-Path $item.Dir.FullName 'bin'\n"
+            "            if (Test-Cuda12Bin $cand) { $cudaBin = $cand; break }\n"
             "        }\n"
             "    }\n"
             "}\n"
             "if ($cudaBin) {\n"
             "    $env:PATH = \"$cudaBin;$env:PATH\"\n"
             "} else {\n"
-            "    Write-Warning 'CUDA 12.x runtime bin containing cublas64_12.dll not found. Install CUDA 12.8 runtime or set CUDA_PATH.'\n"
+            "    Write-Warning 'CUDA 12.x runtime bin containing cudart64_12.dll, cublas64_12.dll, and cublasLt64_12.dll not found. Install CUDA 12.8 runtime or set CUDA_PATH.'\n"
             "}\n"
         )
     return (
@@ -118,19 +135,26 @@ def _launcher_cmd(variant: str) -> str:
         cuda_probe = (
             "set \"CUDA_BIN=\"\r\n"
             "if defined CUDA_PATH (\r\n"
-            "  if exist \"%CUDA_PATH%\\bin\\cublas64_12.dll\" set \"CUDA_BIN=%CUDA_PATH%\\bin\"\r\n"
+            "  if exist \"%CUDA_PATH%\\bin\\cudart64_12.dll\" if exist \"%CUDA_PATH%\\bin\\cublas64_12.dll\" if exist \"%CUDA_PATH%\\bin\\cublasLt64_12.dll\" set \"CUDA_BIN=%CUDA_PATH%\\bin\"\r\n"
             ")\r\n"
             "if not defined CUDA_BIN (\r\n"
-            "  for /f \"delims=\" %%D in ('dir /b /ad /o-n \"C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.*\" 2^>nul') do (\r\n"
-            "    if not defined CUDA_BIN (\r\n"
-            "      if exist \"C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\%%D\\bin\\cublas64_12.dll\" set \"CUDA_BIN=C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\%%D\\bin\"\r\n"
+            "  set \"BEST_KEY=000000000\"\r\n"
+            "  for /f \"delims=\" %%D in ('dir /b /ad \"C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.*\" 2^>nul') do (\r\n"
+            "    if exist \"C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\%%D\\bin\\cudart64_12.dll\" if exist \"C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\%%D\\bin\\cublas64_12.dll\" if exist \"C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\%%D\\bin\\cublasLt64_12.dll\" (\r\n"
+            "      for /f \"tokens=1-3 delims=.vV\" %%A in (\"%%D\") do (\r\n"
+            "        set \"MAJ=000%%A\"\r\n"
+            "        set \"MIN=000%%B\"\r\n"
+            "        set \"PAT=000%%C\"\r\n"
+            "        call set \"VERKEY=%%MAJ:~-3%%%%MIN:~-3%%%%PAT:~-3%%\"\r\n"
+            "        call if \"%%VERKEY%%\" gtr \"%%BEST_KEY%%\" (set \"BEST_KEY=%%VERKEY%%\" & set \"CUDA_BIN=C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\%%D\\bin\")\r\n"
+            "      )\r\n"
             "    )\r\n"
             "  )\r\n"
             ")\r\n"
             "if defined CUDA_BIN (\r\n"
             "  set \"PATH=%CUDA_BIN%;%PATH%\"\r\n"
             ") else (\r\n"
-            "  echo WARNING: CUDA 12.x runtime bin containing cublas64_12.dll not found. Install CUDA 12.8 runtime or set CUDA_PATH. 1>&2\r\n"
+            "  echo WARNING: CUDA 12.x runtime bin containing cudart64_12.dll, cublas64_12.dll, and cublasLt64_12.dll not found. Install CUDA 12.8 runtime or set CUDA_PATH. 1>&2\r\n"
             ")\r\n"
         )
     return (
@@ -249,7 +273,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cuda-toolkit", default=None)
     ap.add_argument("--cuda-archs", default=None)
     ap.add_argument("--msvc-toolset", default=None)
+    ap.add_argument("--require-provenance", action="store_true", help="Fail if git-sha or msvc-toolset is missing")
     args = ap.parse_args(argv)
+
+    if args.require_provenance:
+        if not args.git_sha or args.git_sha == "unknown":
+            ap.error("--require-provenance requires a valid --git-sha")
+        if not args.msvc_toolset or args.msvc_toolset == "unknown":
+            ap.error("--require-provenance requires the activated --msvc-toolset")
 
     path = build_zip(
         repo_root=args.repo_root,

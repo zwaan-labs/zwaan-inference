@@ -87,10 +87,12 @@ jobs:
             -DZWAAN_OUTPUT_DIR="%CD%\build-native\out" || exit /b 1
           cmake --build build-native || exit /b 1
 
-      - name: Compile and run C99 ABI test (static + LoadLibraryExW smoke) and verify 47 DLL exports
+      - name: Compile and run C99 ABI test (static + LoadLibraryExW smoke), Win32 platform tests, and verify 47 DLL exports
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          if not defined VCToolsVersion (echo ERROR: VCToolsVersion not set by vcvars64.bat & exit /b 1)
+          echo %VCToolsVersion%> build-native\msvc_toolset.txt
           dumpbin /exports build-native\out\zwaan_native_engine.dll > build-native\exports.txt || exit /b 1
           python -c "import re, pathlib; txt=pathlib.Path('build-native/exports.txt').read_text(); syms=sorted(set(re.findall(r'^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(zwaan_[a-z0-9_]+)\s*$', txt, re.M))); print('Exported zwaan_* symbols:', len(syms)); assert len(syms)==47, syms" || exit /b 1
           dumpbin /dependents build-native\out\zwaan_native_engine.dll || exit /b 1
@@ -98,13 +100,15 @@ jobs:
           set "ZWAAN_BACKEND_DIR=%CD%\build-ggml\bin"
           set "PATH=%CD%\build-native\out;%CD%\build-ggml\bin;%PATH%"
           build-native\test_zwaan_c99_abi.exe build-native\out\zwaan_native_engine.dll || exit /b 1
+          cl /nologo /std:c++17 /EHsc /W4 /utf-8 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Iengine\include_internal tests\cpp\test_win32_platform.cpp /Fe:build-native\test_win32_platform.exe /Fo:build-native\test_win32_platform.obj || exit /b 1
+          build-native\test_win32_platform.exe || exit /b 1
 
       - name: Build and test Rust workspace (x86_64-pc-windows-msvc)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo test --manifest-path rust/Cargo.toml --workspace --lib
+          cargo test --manifest-path rust/Cargo.toml --workspace
           cargo build --manifest-path rust/Cargo.toml --release --bins
           .\rust\target\release\zwaan.exe --version
           .\rust\target\release\zwaand.exe --version
@@ -123,14 +127,15 @@ jobs:
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           $ver = (Get-Content include/zwaan_engine.h | Select-String 'ZWAAN_PRODUCT_VERSION "([^"]+)"').Matches[0].Groups[1].Value
-          $msvcDir = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC" -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          $msvcVer = (Get-Content build-native/msvc_toolset.txt -Raw).Trim()
           python tools/packaging/build_windows_zip.py `
             --version $ver --variant cpu `
             --rust-bin-dir rust/target/release `
             --engine-lib-dir build-native/out `
             --ggml-lib-dir build-ggml/bin `
-            --msvc-toolset $msvcDir.Name `
+            --msvc-toolset $msvcVer `
             --git-sha $env:GITHUB_SHA `
+            --require-provenance `
             --out-dir dist-windows-cpu
 
       - name: Upload portable Windows CPU artifact
@@ -141,8 +146,8 @@ jobs:
           retention-days: 7
 
   windows-cuda-cache-key:
-    name: Windows x86_64 CUDA Cache Identity Check (no GPU, compile runs in release-windows.yml)
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
+    name: Windows x86_64 CUDA Cache Identity Check (shared win-v1 config)
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: windows-2022
     timeout-minutes: 10
     steps:
@@ -154,20 +159,14 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Compute content-addressed Windows CUDA cache key (win-v1)
-        shell: pwsh
+      - name: Compute authoritative Windows CUDA cache key (win-v1 via shared config)
+        shell: cmd
         run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          $msvcDir = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC" -Directory | Sort-Object Name -Descending | Select-Object -First 1
-          $key = python tools/packaging/windows_cuda_cache.py key `
-            --upstream-rev $env:LLAMA_CPP_REV `
-            --substrate-src-dir engine/cmake/ggml_substrate `
-            --msvc-toolset $msvcDir.Name `
-            --cuda-toolkit-version $env:CUDA_VERSION `
-            --cuda-architectures $env:CUDA_ARCHITECTURES `
-            --cmake-flag="-DCMAKE_BUILD_TYPE=Release" `
-            --cmake-flag="-DGGML_CUDA=ON" `
-            --out-identity .cuda-win-identity.json
-          Write-Host "Computed Windows CUDA substrate cache key: $key"
-          Write-Host "NOTE: Hosted windows-2022 runners have NO physical GPU. Full ggml-cuda.dll compile runs in release-windows.yml."
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          if not defined VCToolsVersion (echo ERROR: VCToolsVersion not set by vcvars64.bat & exit /b 1)
+          python tools\packaging\windows_cuda_cache.py key ^
+            --config tools\packaging\windows_cuda_build_config.json ^
+            --msvc-toolset "%VCToolsVersion%" ^
+            --out-identity .cuda-win-identity.json || exit /b 1
+          echo Activated MSVC toolset: %VCToolsVersion%
+          echo NOTE: Hosted windows-2022 runners have NO physical GPU. Full ggml-cuda.dll compile runs in release-windows.yml.

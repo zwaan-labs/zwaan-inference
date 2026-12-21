@@ -176,3 +176,98 @@ def test_windows_cuda_cache_roundtrip_and_tamper_rejection(tmp_path: Path) -> No
     dll.write_bytes(b"MZ-tampered!!")
     errs = windows_cuda_cache.verify_cached_artifact(identity=ident, dll_path=dll, manifest_path=man_path)
     assert any("sha256" in e for e in errs)
+
+
+def test_classifier_preserves_dot_github_prefix() -> None:
+    report = classify_gpu_impact.classify_paths(
+        [".github/workflows/windows-ci.yml", ".github/workflows/release-windows.yml", "tools/packaging/windows_cuda_cache.py", "tools/packaging/windows_cuda_build_config.json"]
+    )
+    assert report["gpu_validation_required"] is True
+    assert report["unknown_files"] == []
+    assert len(report["impacting_files"]) == 4
+
+    non_gpu = classify_gpu_impact.classify_paths([".github/ISSUE_TEMPLATE/bug.yml", "./docs/installation/windows.md"])
+    assert non_gpu["gpu_validation_required"] is False
+    assert non_gpu["unknown_files"] == []
+
+
+def test_python_cuda12_selection_coexistence_and_numeric_sort(tmp_path: Path) -> None:
+    import os
+    if os.name != "nt":
+        pytest.skip("Windows CUDA 12 DLL selection test")
+    from zwaan import native as zwaan_native
+
+    root = tmp_path / "CUDA"
+    v13 = root / "v13.0" / "bin"
+    v13.mkdir(parents=True)
+    (v13 / "cublas64_13.dll").write_bytes(b"MZ")
+    (v13 / "cudart64_13.dll").write_bytes(b"MZ")
+
+    v12_9_partial = root / "v12.9" / "bin"
+    v12_9_partial.mkdir(parents=True)
+    (v12_9_partial / "cudart64_12.dll").write_bytes(b"MZ")
+
+    v12_8 = root / "v12.8" / "bin"
+    v12_8.mkdir(parents=True)
+    for dll in zwaan_native._REQUIRED_CUDA12_DLLS:
+        (v12_8 / dll).write_bytes(b"MZ")
+
+    # Even when CUDA_PATH and PATH point to CUDA 13.0, only CUDA 12.8 is returned.
+    dirs = zwaan_native._discover_cuda_runtime_dirs(
+        cuda_root=root,
+        cuda_path_env=str(root / "v13.0"),
+        path_env=str(v13),
+    )
+    assert dirs == [v12_8]
+
+    # Numeric sort: v12.10 must beat v12.8.
+    v12_10 = root / "v12.10" / "bin"
+    v12_10.mkdir(parents=True)
+    for dll in zwaan_native._REQUIRED_CUDA12_DLLS:
+        (v12_10 / dll).write_bytes(b"MZ")
+    dirs2 = zwaan_native._discover_cuda_runtime_dirs(
+        cuda_root=root,
+        cuda_path_env=str(root / "v13.0"),
+        path_env="",
+    )
+    assert dirs2[0] == v12_10 and dirs2[1] == v12_8
+    assert v13 not in dirs2 and v12_9_partial not in dirs2
+
+    # Unicode path + invalid path handling.
+    uni = tmp_path / "Türkçe CUDA Yol" / "v12.8" / "bin"
+    uni.mkdir(parents=True)
+    for dll in zwaan_native._REQUIRED_CUDA12_DLLS:
+        (uni / dll).write_bytes(b"MZ")
+    dirs3 = zwaan_native._discover_cuda_runtime_dirs(
+        cuda_root=tmp_path / "missing",
+        cuda_path_env=str(tmp_path / "Türkçe CUDA Yol" / "v12.8"),
+        path_env=str(tmp_path / "invalid"),
+    )
+    assert dirs3 == [uni]
+
+
+def test_shared_windows_cuda_build_config_key() -> None:
+    cfg_path = REPO_ROOT / "tools" / "packaging" / "windows_cuda_build_config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    ident = windows_cuda_cache.build_identity(
+        upstream_rev=cfg["upstream_rev"],
+        substrate_src_dir=REPO_ROOT / cfg["substrate_src_dir"],
+        msvc_toolset="14.44.35207",
+        cuda_toolkit_version=cfg["cuda_toolkit_version"],
+        cuda_architectures=cfg["cuda_architectures"],
+        cmake_flags=cfg["cmake_flags"],
+        runtime_linkage=cfg["runtime_linkage"],
+    )
+    key = windows_cuda_cache.compute_cache_key(ident)
+    assert key.startswith("ggml-cuda-win-v1-windows-x86_64-")
+    assert cfg["cuda_toolkit_version"] == "12.8.0"
+
+
+def test_quickstart_is_ascii_and_cuda_launchers_check_all_three_dlls() -> None:
+    qs = build_windows_zip._quick_start_text("0.1.0-beta.2", "cuda")
+    qs.encode("ascii")
+    ps1 = build_windows_zip._launcher_ps1("cuda")
+    cmd = build_windows_zip._launcher_cmd("cuda")
+    for dll in ("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll"):
+        assert dll in ps1
+        assert dll in cmd

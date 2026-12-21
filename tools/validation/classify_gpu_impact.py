@@ -38,16 +38,21 @@ GPU_IMPACT_RULES: tuple[tuple[str, str], ...] = (
     ("engine/src/*weight_loader*", "Tensor loading & placement"),
     ("engine/src/*sampling*", "Sampling / numerical behavior"),
     ("engine/src/*native_abi*", "Native C ABI execution boundary"),
+    ("engine/src/*gguf_loader*", "GGUF loader / Win32 positional I/O & UTF-8 path handling"),
     ("engine/include_internal/*", "Native engine internal headers / platform abstraction"),
     ("engine/CMakeLists.txt", "Engine compiler flags, linkage, or DLL exports"),
     ("include/zwaan_engine.h", "Public C ABI contract"),
     ("zwaan/native.py", "Python native engine / CUDA plugin loader"),
     ("zwaan/_cli.py", "CLI wrapper CUDA runtime search path"),
     ("tools/packaging/cuda_substrate_cache.py", "CUDA substrate cache identity"),
+    ("tools/packaging/windows_cuda_cache.py", "Windows CUDA substrate cache identity"),
+    ("tools/packaging/windows_cuda_build_config.json", "Authoritative Windows CUDA build configuration"),
     ("tools/packaging/build_native_wheel.py", "Native/CUDA wheel packaging"),
     ("tools/packaging/build_windows_zip.py", "Windows CPU/CUDA ZIP packaging"),
     (".github/workflows/publish-pypi.yml", "Release packaging / CUDA wheel build"),
     (".github/workflows/cuda-substrate-cache.yml", "CUDA substrate cache workflow"),
+    (".github/workflows/windows-ci.yml", "Windows CI build & validation workflow"),
+    (".github/workflows/release-windows.yml", "Windows CPU/CUDA release packaging workflow"),
     ("rust/crates/zwaan-core/src/engine/*", "Rust FFI execution bindings"),
     ("rust/crates/zwaan-core/src/planner/*", "Resource & VRAM admission planner"),
     ("rust/crates/zwaan-core/src/vram_planner.rs", "VRAM admission planner"),
@@ -89,7 +94,10 @@ NON_GPU_PATTERNS: tuple[str, ...] = (
 
 
 def _norm(path: str) -> str:
-    return path.replace("\\", "/").lstrip("./").strip()
+    p = path.replace("\\", "/").strip()
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/")
 
 
 def classify_paths(paths: Iterable[str]) -> dict[str, object]:

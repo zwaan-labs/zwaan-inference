@@ -164,13 +164,14 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     pk = sub.add_parser("key")
-    pk.add_argument("--upstream-rev", required=True)
-    pk.add_argument("--substrate-src-dir", type=Path, required=True)
+    pk.add_argument("--config", type=Path, default=None, help="Authoritative JSON build config (windows_cuda_build_config.json)")
+    pk.add_argument("--upstream-rev", default=None)
+    pk.add_argument("--substrate-src-dir", type=Path, default=None)
     pk.add_argument("--msvc-toolset", required=True)
-    pk.add_argument("--cuda-toolkit-version", required=True)
-    pk.add_argument("--cuda-architectures", required=True)
+    pk.add_argument("--cuda-toolkit-version", default=None)
+    pk.add_argument("--cuda-architectures", default=None)
     pk.add_argument("--cmake-flag", action="append", default=[])
-    pk.add_argument("--runtime-linkage", default="dynamic-MD")
+    pk.add_argument("--runtime-linkage", default=None)
     pk.add_argument("--patch-sha256", default="")
     pk.add_argument("--out-identity", type=Path, required=True)
 
@@ -190,14 +191,25 @@ def main(argv: list[str] | None = None) -> int:
 
     args = ap.parse_args(argv)
     if args.cmd == "key":
+        cfg: dict[str, Any] = {}
+        if args.config is not None:
+            cfg = json.loads(args.config.read_text(encoding="utf-8"))
+        upstream_rev = args.upstream_rev or cfg.get("upstream_rev")
+        sub_dir = args.substrate_src_dir or (Path(cfg["substrate_src_dir"]) if cfg.get("substrate_src_dir") else None)
+        cuda_ver = args.cuda_toolkit_version or cfg.get("cuda_toolkit_version")
+        cuda_archs = args.cuda_architectures or cfg.get("cuda_architectures")
+        cmake_flags = args.cmake_flag if args.cmake_flag else list(cfg.get("cmake_flags") or [])
+        runtime_linkage = args.runtime_linkage or cfg.get("runtime_linkage") or "dynamic-MD"
+        if not upstream_rev or sub_dir is None or not cuda_ver or not cuda_archs:
+            ap.error("key requires --config or all of --upstream-rev, --substrate-src-dir, --cuda-toolkit-version, --cuda-architectures")
         ident = build_identity(
-            upstream_rev=args.upstream_rev,
-            substrate_src_dir=args.substrate_src_dir,
+            upstream_rev=upstream_rev,
+            substrate_src_dir=sub_dir,
             msvc_toolset=args.msvc_toolset,
-            cuda_toolkit_version=args.cuda_toolkit_version,
-            cuda_architectures=args.cuda_architectures,
-            cmake_flags=args.cmake_flag,
-            runtime_linkage=args.runtime_linkage,
+            cuda_toolkit_version=cuda_ver,
+            cuda_architectures=cuda_archs,
+            cmake_flags=cmake_flags,
+            runtime_linkage=runtime_linkage,
             patch_sha256=args.patch_sha256,
         )
         args.out_identity.parent.mkdir(parents=True, exist_ok=True)

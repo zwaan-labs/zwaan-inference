@@ -346,10 +346,93 @@ def _cuda_plugin_lib_dirs(lib_dir: Path) -> List[Path]:
     return dirs
 
 
-def _discover_cuda_runtime_dirs() -> List[Path]:
-    """Locate user-installed NVIDIA CUDA runtime dirs (pip runtime wheels or system CUDA toolkit)."""
+_REQUIRED_CUDA12_DLLS: Tuple[str, ...] = (
+    "cudart64_12.dll",
+    "cublasLt64_12.dll",
+    "cublas64_12.dll",
+)
+
+
+def _parse_cuda_version_tuple(dirname: str) -> Optional[Tuple[int, ...]]:
+    """Parse directory names like 'v12.8' or 'v12.10.1' into numeric tuples."""
+    raw = dirname.strip()
+    if raw.startswith(("v", "V")):
+        raw = raw[1:]
+    parts = raw.split(".")
+    if not parts or not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def _has_required_cuda12_dlls(directory: Path) -> bool:
+    return directory.is_dir() and all((directory / name).is_file() for name in _REQUIRED_CUDA12_DLLS)
+
+
+def _discover_cuda_runtime_dirs(
+    cuda_root: Optional[Path] = None,
+    cuda_path_env: Optional[str] = None,
+    path_env: Optional[str] = None,
+) -> List[Path]:
+    """Locate compatible user-installed NVIDIA CUDA runtime dirs.
+
+    On Windows, strictly validates all required CUDA 12.x DLLs (cudart64_12.dll,
+    cublasLt64_12.dll, cublas64_12.dll) so CUDA 13.x or incomplete directories
+    are never added to AddDllDirectory/PATH.
+    """
     search_dirs: List[Path] = []
-    sub_dir = "bin" if _IS_WINDOWS else "lib"
+    if _IS_WINDOWS:
+        # 1. pip runtime wheels that ship CUDA 12 DLLs.
+        for mod_name in ("nvidia.cuda_runtime", "nvidia.cublas"):
+            try:
+                spec = importlib.util.find_spec(mod_name)
+            except ModuleNotFoundError:
+                spec = None
+            if spec and spec.submodule_search_locations:
+                for loc in spec.submodule_search_locations:
+                    cand = Path(loc) / "bin"
+                    if (
+                        cand.is_dir()
+                        and any((cand / name).is_file() for name in _REQUIRED_CUDA12_DLLS)
+                        and cand not in search_dirs
+                    ):
+                        search_dirs.append(cand)
+
+        # 2. CUDA_PATH\bin only when all required CUDA 12 DLLs are present.
+        env_cuda = (os.environ.get("CUDA_PATH", "") if cuda_path_env is None else cuda_path_env).strip()
+        if env_cuda:
+            cand = Path(env_cuda) / "bin"
+            if _has_required_cuda12_dlls(cand) and cand not in search_dirs:
+                search_dirs.append(cand)
+
+        # 3. Valid CUDA 12 entries already on PATH.
+        env_path = os.environ.get("PATH", "") if path_env is None else path_env
+        for seg in env_path.split(";"):
+            seg = seg.strip()
+            if not seg:
+                continue
+            cand = Path(seg)
+            if _has_required_cuda12_dlls(cand) and cand not in search_dirs:
+                search_dirs.append(cand)
+
+        # 4. Standard NVIDIA Toolkit install root: strictly v12.*, numeric descending.
+        root = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA") if cuda_root is None else cuda_root
+        if root.is_dir():
+            candidates: List[Tuple[Tuple[int, ...], Path]] = []
+            for child in root.iterdir():
+                if not child.is_dir():
+                    continue
+                ver = _parse_cuda_version_tuple(child.name)
+                if ver is None or ver[0] != 12:
+                    continue
+                cand = child / "bin"
+                if _has_required_cuda12_dlls(cand):
+                    candidates.append((ver, cand))
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            for _, cand in candidates:
+                if cand not in search_dirs:
+                    search_dirs.append(cand)
+        return search_dirs
+
     for mod_name in ("nvidia.cuda_runtime", "nvidia.cublas"):
         try:
             spec = importlib.util.find_spec(mod_name)
@@ -357,26 +440,13 @@ def _discover_cuda_runtime_dirs() -> List[Path]:
             spec = None
         if spec and spec.submodule_search_locations:
             for loc in spec.submodule_search_locations:
-                cand = Path(loc) / sub_dir
+                cand = Path(loc) / "lib"
                 if cand.is_dir() and cand not in search_dirs:
                     search_dirs.append(cand)
-    if _IS_WINDOWS:
-        cuda_path = os.environ.get("CUDA_PATH", "").strip()
-        if cuda_path:
-            p = Path(cuda_path) / "bin"
-            if p.is_dir() and p not in search_dirs:
-                search_dirs.append(p)
-        cuda_root = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
-        if cuda_root.is_dir():
-            for child in sorted(cuda_root.iterdir(), reverse=True):
-                p = child / "bin"
-                if p.is_dir() and p not in search_dirs:
-                    search_dirs.append(p)
-    else:
-        for sys_dir in ("/usr/local/cuda/lib64", "/opt/cuda/lib64"):
-            p = Path(sys_dir)
-            if p.is_dir() and p not in search_dirs:
-                search_dirs.append(p)
+    for sys_dir in ("/usr/local/cuda/lib64", "/opt/cuda/lib64"):
+        p = Path(sys_dir)
+        if p.is_dir() and p not in search_dirs:
+            search_dirs.append(p)
     return search_dirs
 
 
@@ -388,19 +458,15 @@ def _preload_optional_cuda_runtime(lib_dir: Path) -> None:
     if _IS_WINDOWS:
         for d in search_dirs:
             _add_dll_search_dir(d)
-        for lib_pattern in ("cudart64_12*.dll", "cublasLt64_12*.dll", "cublas64_12*.dll"):
-            loaded = False
+        for dll_name in _REQUIRED_CUDA12_DLLS:
             for d in search_dirs:
-                for cand in sorted(d.glob(lib_pattern), reverse=True):
-                    if cand.is_file():
-                        try:
-                            ctypes.CDLL(str(cand))
-                            loaded = True
-                            break
-                        except OSError:
-                            continue
-                if loaded:
-                    break
+                cand = d / dll_name
+                if cand.is_file():
+                    try:
+                        ctypes.CDLL(str(cand))
+                        break
+                    except OSError:
+                        continue
         return
     rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
     for lib_base in ("libcudart.so", "libcublasLt.so", "libcublas.so"):

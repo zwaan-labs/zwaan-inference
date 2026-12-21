@@ -282,7 +282,8 @@ pub fn inspect_binary_backends(
                         && !compiled.contains(&GpuBackendKind::Metal)
                     {
                         compiled.push(GpuBackendKind::Metal);
-                    } else if (fname.starts_with("libllama-common.so") || fname == "llama-common.dll")
+                    } else if (fname.starts_with("libllama-common.so")
+                        || fname == "llama-common.dll")
                         && (llama_common_so.is_none() || (p.is_file() && !p.is_symlink()))
                     {
                         llama_common_so = Some(p.clone());

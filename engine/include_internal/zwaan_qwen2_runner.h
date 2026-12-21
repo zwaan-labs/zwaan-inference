@@ -50,22 +50,59 @@ namespace zwaan::native {
 // via FindFirstFileW and registering via LoadLibraryExW + ggml_backend_register.
 inline void load_ggml_backend_dll_win32(const std::wstring & full_path) {
     using init_fn = ggml_backend_reg_t (*)(void);
+    using score_fn = int (*)(void);
+
+    // Canonicalize path and reject empty or relative paths.
+    if (full_path.empty()) { return; }
+    wchar_t canon[32768]{};
+    const DWORD canon_len = GetFullPathNameW(full_path.c_str(), 32768, canon, nullptr);
+    if (canon_len == 0 || canon_len >= 32768) { return; }
+    const std::wstring key(canon, canon_len);
+
+    // Track loaded paths & HMODULEs for process lifetime (prevents double init / premature unload).
+    static std::mutex s_mod_mu;
+    static std::vector<std::wstring> s_loaded_paths;
+    static std::vector<HMODULE> s_loaded_mods;
+    {
+        std::lock_guard<std::mutex> lk(s_mod_mu);
+        for (const auto & p : s_loaded_paths) {
+            if (_wcsicmp(p.c_str(), key.c_str()) == 0) { return; }
+        }
+    }
+
     HMODULE mod = LoadLibraryExW(
-        full_path.c_str(),
+        key.c_str(),
         nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!mod) {
         return;
     }
+    if (auto * score = reinterpret_cast<score_fn>(GetProcAddress(mod, "ggml_backend_score"))) {
+        if (score() == 0) {
+            FreeLibrary(mod);
+            return;
+        }
+    }
     auto * init = reinterpret_cast<init_fn>(GetProcAddress(mod, "ggml_backend_init"));
     if (!init) {
+        FreeLibrary(mod);
         return;
     }
-    if (ggml_backend_reg_t reg = init()) {
-        const char * name = ggml_backend_reg_name(reg);
-        if (!name || !ggml_backend_reg_by_name(name)) {
-            ggml_backend_register(reg);
-        }
+    ggml_backend_reg_t reg = init();
+    if (!reg) {
+        FreeLibrary(mod);
+        return;
+    }
+    const char * name = ggml_backend_reg_name(reg);
+    if (!name || ggml_backend_reg_by_name(name)) {
+        FreeLibrary(mod);
+        return;
+    }
+    ggml_backend_register(reg);
+    {
+        std::lock_guard<std::mutex> lk(s_mod_mu);
+        s_loaded_paths.push_back(key);
+        s_loaded_mods.push_back(mod);
     }
 }
 

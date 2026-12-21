@@ -134,6 +134,7 @@ def build_zip(
     git_sha: str | None = None,
     cuda_toolkit: str | None = None,
     cuda_archs: str | None = None,
+    msvc_toolset: str | None = None,
 ) -> Path:
     if variant not in ("cpu", "cuda"):
         raise ValueError(f"variant must be 'cpu' or 'cuda', got {variant!r}")
@@ -187,6 +188,7 @@ def build_zip(
         "built_at_utc": datetime.now(timezone.utc).isoformat(),
         "cuda_toolkit": cuda_toolkit if variant == "cuda" else None,
         "cuda_architectures": cuda_archs if variant == "cuda" else None,
+        "msvc_toolset": msvc_toolset,
         "files": [
             {"name": arc, "size_bytes": src.stat().st_size, "sha256": sha256_file(src)}
             for src, arc in files
@@ -219,6 +221,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--git-sha", default=None)
     ap.add_argument("--cuda-toolkit", default=None)
     ap.add_argument("--cuda-archs", default=None)
+    ap.add_argument("--msvc-toolset", default=None)
     args = ap.parse_args(argv)
 
     path = build_zip(
@@ -232,6 +235,7 @@ def main(argv: list[str] | None = None) -> int:
         git_sha=args.git_sha,
         cuda_toolkit=args.cuda_toolkit,
         cuda_archs=args.cuda_archs,
+        msvc_toolset=args.msvc_toolset,
     )
     print(f"WROTE {path} ({path.stat().st_size} bytes)")
     return 0

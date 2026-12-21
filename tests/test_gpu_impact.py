@@ -104,6 +104,13 @@ def test_build_windows_zip_cpu_and_cuda_isolation(tmp_path: Path) -> None:
     with zipfile.ZipFile(cuda_zip) as zf:
         names = zf.namelist()
         assert any("ggml-cuda.dll" in n for n in names)
+        ps1 = zf.read("zwaan-inference-0.1.0-beta.2-windows-x86_64-cuda/start-zwaan.ps1").decode("utf-8")
+        cmd = zf.read("zwaan-inference-0.1.0-beta.2-windows-x86_64-cuda/start-zwaan.cmd").decode("utf-8")
+        qs = zf.read("zwaan-inference-0.1.0-beta.2-windows-x86_64-cuda/QUICKSTART.txt").decode("utf-8")
+        assert "cublas64_12.dll" in ps1
+        assert "cublas64_12.dll" in cmd
+        assert "Visual C++ Redistributable" in qs
+        assert "NOT fully standalone" in qs
 
 
 def test_build_windows_zip_rejects_forbidden_binaries(tmp_path: Path) -> None:

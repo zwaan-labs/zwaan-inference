@@ -92,7 +92,10 @@ if ($Profile -eq "changed" -and (Get-Command python -ErrorAction SilentlyContinu
 }
 
 # --- 3. Artifact Identity & Forbidden Dependency Audit ---
-if ($ArtifactDir -and (Test-Path $ArtifactDir)) {
+$isFull = ($Profile -eq "full")
+if (-not $ArtifactDir -or -not (Test-Path $ArtifactDir)) {
+    Add-CheckResult "artifact_audit" $(if ($isFull) { "FAIL" } else { "NOT_TESTED" }) "Missing or invalid -ArtifactDir ('$ArtifactDir')" $isFull
+} else {
     $engineDll = Join-Path $ArtifactDir "zwaan_native_engine.dll"
     $cudaDll   = Join-Path $ArtifactDir "ggml-cuda.dll"
     $zwaanExe  = Join-Path $ArtifactDir "zwaan.exe"
@@ -114,9 +117,9 @@ if ($ArtifactDir -and (Test-Path $ArtifactDir)) {
 
     if (Test-Path $cudaDll) {
         $hash = (Get-FileHash -Algorithm SHA256 $cudaDll).Hash.ToLowerInvariant()
-        Add-CheckResult "cuda_plugin_dll" "PASS" "Found ggml-cuda.dll (sha256=$hash)" $false
+        Add-CheckResult "cuda_plugin_dll" "PASS" "Found ggml-cuda.dll (sha256=$hash)" $isFull
     } else {
-        Add-CheckResult "cuda_plugin_dll" "SKIPPED" "ggml-cuda.dll not present (CPU-only artifact)" $false
+        Add-CheckResult "cuda_plugin_dll" $(if ($isFull) { "FAIL" } else { "SKIPPED" }) "ggml-cuda.dll not present in $ArtifactDir" $isFull
     }
 
     if (Test-Path $zwaanExe) {
@@ -127,23 +130,36 @@ if ($ArtifactDir -and (Test-Path $ArtifactDir)) {
             Add-CheckResult "cli_version_smoke" "FAIL" "zwaan.exe --version failed (exit=$LASTEXITCODE)" $true
         }
     } else {
-        Add-CheckResult "cli_version_smoke" "NOT_TESTED" "zwaan.exe not found in $ArtifactDir" $false
+        Add-CheckResult "cli_version_smoke" $(if ($isFull) { "FAIL" } else { "NOT_TESTED" }) "zwaan.exe not found in $ArtifactDir" $isFull
     }
-} else {
-    Add-CheckResult "artifact_audit" "NOT_TESTED" "No -ArtifactDir provided" $false
 }
 
 # --- 4. Physical CUDA Inference & Sanitizers ---
-if ($ModelDir -and (Test-Path $ModelDir)) {
+if (-not $ModelDir -or -not (Test-Path $ModelDir)) {
+    Add-CheckResult "model_discovery" $(if ($isFull) { "FAIL" } else { "NOT_TESTED" }) "Missing or invalid -ModelDir ('$ModelDir')" $isFull
+    Add-CheckResult "cuda_real_model_inference" $(if ($isFull) { "FAIL" } else { "NOT_TESTED" }) "Real CUDA inference is required for -Profile full" $isFull
+} else {
     $models = Get-ChildItem -Path $ModelDir -Filter "*.gguf" -File
     if ($models.Count -eq 0) {
-        Add-CheckResult "model_discovery" "INFRASTRUCTURE_ERROR" "No .gguf models found in $ModelDir" $false
+        Add-CheckResult "model_discovery" $(if ($isFull) { "FAIL" } else { "INFRASTRUCTURE_ERROR" }) "No .gguf models found in $ModelDir" $isFull
+        Add-CheckResult "cuda_real_model_inference" $(if ($isFull) { "FAIL" } else { "NOT_TESTED" }) "No model available for CUDA inference" $isFull
     } else {
-        Add-CheckResult "model_discovery" "PASS" ("Found {0} GGUF model(s)" -f $models.Count) $false
+        Add-CheckResult "model_discovery" "PASS" ("Found {0} GGUF model(s)" -f $models.Count) $isFull
+        $firstModel = $models[0].FullName
+        $zwaanExe = if ($ArtifactDir) { Join-Path $ArtifactDir "zwaan.exe" } else { "" }
+        if ($isFull -and $zwaanExe -and (Test-Path $zwaanExe) -and (Test-Path (Join-Path $ArtifactDir "ggml-cuda.dll"))) {
+            $env:ZWAAN_BACKEND_DIR = $ArtifactDir
+            $env:ZWAAN_NATIVE_ENGINE_LIB = Join-Path $ArtifactDir "zwaan_native_engine.dll"
+            $out = & $zwaanExe chat --engine inprocess --engine-backend native --model $firstModel --temp 0 --max-tokens 16 "The capital of France is" 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                Add-CheckResult "cuda_real_model_inference" "PASS" ("Ran CUDA inference on $($models[0].Name): " + (($out -join " ").Trim())) $true
+            } else {
+                Add-CheckResult "cuda_real_model_inference" "FAIL" ("Inference failed (exit=$LASTEXITCODE): " + (($out -join " ").Trim())) $true
+            }
+        } else {
+            Add-CheckResult "cuda_real_model_inference" $(if ($isFull) { "FAIL" } else { "NOT_TESTED" }) "Full CUDA inference requires valid -ArtifactDir with ggml-cuda.dll + zwaan.exe" $isFull
+        }
     }
-    Add-CheckResult "cuda_real_model_inference" "NOT_TESTED" "Run compiled validation binary against $($models.Count) model(s) once built with CUDA 12.8" $false
-} else {
-    Add-CheckResult "cuda_real_model_inference" "NOT_TESTED" "No -ModelDir provided; physical GPU inference not executed" $false
 }
 
 if (Get-Command compute-sanitizer -ErrorAction SilentlyContinue) {

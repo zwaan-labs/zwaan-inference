@@ -57,6 +57,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           git init -q ggml-substrate
           git -C ggml-substrate remote add origin https://github.com/ggml-org/llama.cpp.git
           git -C ggml-substrate fetch -q --depth 1 origin $env:LLAMA_CPP_REV
@@ -66,25 +67,25 @@ jobs:
       - name: Build standalone GGML CPU (MSVC + Ninja, portable AVX2)
         shell: cmd
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           cmake -S engine\cmake\ggml_substrate -B build-ggml -G Ninja ^
             -DZWAAN_GGML_SRC_DIR="%CD%\ggml-substrate\ggml" ^
             -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON ^
             -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON ^
-            -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF
-          cmake --build build-ggml
+            -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF || exit /b 1
+          cmake --build build-ggml || exit /b 1
 
       - name: Build Zwaan native engine DLLs (ZERO libllama)
         shell: cmd
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           cmake -S engine -B build-native -G Ninja ^
             -DCMAKE_BUILD_TYPE=Release ^
             -DZWAAN_BUILD_REFERENCE=OFF -DZWAAN_BUILD_LEGACY_ARGUS_LIBS=OFF ^
             -DZWAAN_GGML_INCLUDE_DIR="%CD%\ggml-substrate\ggml\include" ^
             -DZWAAN_GGML_LIB_DIR="%CD%\build-ggml\bin" ^
-            -DZWAAN_OUTPUT_DIR="%CD%\build-native\out"
-          cmake --build build-native
+            -DZWAAN_OUTPUT_DIR="%CD%\build-native\out" || exit /b 1
+          cmake --build build-native || exit /b 1
 
       - name: Compile and run C99 ABI test (static + LoadLibraryExW smoke) and verify 47 DLL exports
         shell: cmd
@@ -92,6 +93,7 @@ jobs:
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           dumpbin /exports build-native\out\zwaan_native_engine.dll > build-native\exports.txt || exit /b 1
           python -c "import re, pathlib; txt=pathlib.Path('build-native/exports.txt').read_text(); syms=sorted(set(re.findall(r'^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(zwaan_[a-z0-9_]+)\s*$', txt, re.M))); print('Exported zwaan_* symbols:', len(syms)); assert len(syms)==47, syms" || exit /b 1
+          dumpbin /dependents build-native\out\zwaan_native_engine.dll || exit /b 1
           cl /nologo /W4 /WX /TC /Iinclude tests\cpp\test_zwaan_c99_abi.c /Fe:build-native\test_zwaan_c99_abi.exe /Fo:build-native\test_zwaan_c99_abi.obj || exit /b 1
           set "ZWAAN_BACKEND_DIR=%CD%\build-ggml\bin"
           set "PATH=%CD%\build-native\out;%CD%\build-ggml\bin;%PATH%"
@@ -101,6 +103,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo test --manifest-path rust/Cargo.toml --workspace --lib
           cargo build --manifest-path rust/Cargo.toml --release --bins
           .\rust\target\release\zwaan.exe --version
@@ -110,6 +113,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           python -m pip install --upgrade pip pytest pyyaml setuptools
           python -m pytest -q tests/test_import_hygiene.py tests/test_python_client.py tests/test_pr_policy.py tests/test_gpu_impact.py
 
@@ -117,12 +121,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $ver = (Get-Content include/zwaan_engine.h | Select-String 'ZWAAN_PRODUCT_VERSION "([^"]+)"').Matches[0].Groups[1].Value
+          $msvcDir = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC" -Directory | Sort-Object Name -Descending | Select-Object -First 1
           python tools/packaging/build_windows_zip.py `
             --version $ver --variant cpu `
             --rust-bin-dir rust/target/release `
             --engine-lib-dir build-native/out `
             --ggml-lib-dir build-ggml/bin `
+            --msvc-toolset $msvcDir.Name `
             --git-sha $env:GITHUB_SHA `
             --out-dir dist-windows-cpu
 
@@ -133,11 +140,11 @@ jobs:
           path: dist-windows-cpu/
           retention-days: 7
 
-  windows-cuda-compile:
-    name: Windows x86_64 CUDA Compile-Only (no physical GPU)
+  windows-cuda-cache-key:
+    name: Windows x86_64 CUDA Cache Identity Check (no GPU, compile runs in release-windows.yml)
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'push'
     runs-on: windows-2022
-    timeout-minutes: 90
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -147,22 +154,20 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Compute Windows CUDA substrate cache key
-        id: cuda-key
+      - name: Compute content-addressed Windows CUDA cache key (win-v1)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $cmakeHash = (Get-FileHash -Algorithm SHA256 engine/cmake/ggml_substrate/CMakeLists.txt).Hash.ToLowerInvariant().Substring(0, 16)
-          $raw = "$($env:CACHE_SCHEMA)|windows-x86_64|msvc2022|cuda-$($env:CUDA_VERSION)|rev-$($env:LLAMA_CPP_REV)|arch-$($env:CUDA_ARCHITECTURES)|cmake-$cmakeHash"
-          $sha = [System.Security.Cryptography.SHA256]::Create()
-          $bytes = [System.Text.Encoding]::UTF8.GetBytes($raw)
-          $digest = -join ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString("x2") })
-          "cache_key=ggml-cuda-$($env:CACHE_SCHEMA)-$($digest.Substring(0, 24))" >> $env:GITHUB_OUTPUT
-
-      - name: Report CUDA compile-only boundary
-        shell: pwsh
-        run: |
-          Write-Host "NOTE: Hosted windows-2022 runners have NO physical GPU."
-          Write-Host "CUDA runtime execution is NOT verified by this job."
-          Write-Host "Computed Windows CUDA cache key: ${{ steps.cuda-key.outputs.cache_key }}"
-          Write-Host "Install pinned CUDA Toolkit $env:CUDA_VERSION via Jimver/cuda-toolkit once action SHA is pinned."
+          $PSNativeCommandUseErrorActionPreference = $true
+          $msvcDir = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC" -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          $key = python tools/packaging/windows_cuda_cache.py key `
+            --upstream-rev $env:LLAMA_CPP_REV `
+            --substrate-src-dir engine/cmake/ggml_substrate `
+            --msvc-toolset $msvcDir.Name `
+            --cuda-toolkit-version $env:CUDA_VERSION `
+            --cuda-architectures $env:CUDA_ARCHITECTURES `
+            --cmake-flag="-DCMAKE_BUILD_TYPE=Release" `
+            --cmake-flag="-DGGML_CUDA=ON" `
+            --out-identity .cuda-win-identity.json
+          Write-Host "Computed Windows CUDA substrate cache key: $key"
+          Write-Host "NOTE: Hosted windows-2022 runners have NO physical GPU. Full ggml-cuda.dll compile runs in release-windows.yml."

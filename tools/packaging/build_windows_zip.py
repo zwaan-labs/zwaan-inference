@@ -42,12 +42,15 @@ def _check_allowed(name: str) -> None:
 
 def _quick_start_text(version: str, variant: str) -> str:
     cuda_note = (
-        "\nCUDA Runtime Requirement:\n"
-        "  This archive does NOT redistribute proprietary NVIDIA DLLs.\n"
-        "  Install NVIDIA CUDA Toolkit 12.8 runtime (cudart64_12.dll, cublas64_12.dll,\n"
-        "  cublasLt64_12.dll) and ensure its bin\\ directory is on PATH.\n"
+        "\nExternal Runtime Requirements (NOT bundled in this Apache-2.0 archive):\n"
+        "  This CUDA ZIP is NOT fully standalone. You need:\n"
+        "    1. NVIDIA display driver compatible with CUDA 12.8.\n"
+        "    2. Microsoft Visual C++ Redistributable (x64) — vcruntime140.dll / msvcp140.dll.\n"
+        "    3. CUDA 12.8 runtime DLLs (cudart64_12.dll, cublas64_12.dll, cublasLt64_12.dll)\n"
+        "       on PATH or under CUDA_PATH\\bin (full developer Toolkit/nvcc is NOT required).\n"
         if variant == "cuda"
-        else ""
+        else "\nExternal Runtime Requirement:\n"
+        "  Requires Microsoft Visual C++ Redistributable (x64) — vcruntime140.dll / msvcp140.dll.\n"
     )
     return (
         f"Zwaan Inference {version} (windows-x86_64-{variant})\n"
@@ -71,21 +74,24 @@ def _launcher_ps1(variant: str) -> str:
     if variant == "cuda":
         cuda_probe = (
             "$cudaBin = $null\n"
-            "if ($env:CUDA_PATH -and (Test-Path (Join-Path $env:CUDA_PATH 'bin'))) {\n"
-            "    $cudaBin = Join-Path $env:CUDA_PATH 'bin'\n"
-            "} else {\n"
+            "if ($env:CUDA_PATH) {\n"
+            "    $cand = Join-Path $env:CUDA_PATH 'bin'\n"
+            "    if (Test-Path (Join-Path $cand 'cublas64_12.dll')) { $cudaBin = $cand }\n"
+            "}\n"
+            "if (-not $cudaBin) {\n"
             "    $cudaRoot = 'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA'\n"
             "    if (Test-Path $cudaRoot) {\n"
-            "        $latest = Get-ChildItem $cudaRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1\n"
-            "        if ($latest -and (Test-Path (Join-Path $latest.FullName 'bin'))) {\n"
-            "            $cudaBin = Join-Path $latest.FullName 'bin'\n"
+            "        $dirs = Get-ChildItem $cudaRoot -Directory -Filter 'v12.*' | Sort-Object Name -Descending\n"
+            "        foreach ($d in $dirs) {\n"
+            "            $cand = Join-Path $d.FullName 'bin'\n"
+            "            if (Test-Path (Join-Path $cand 'cublas64_12.dll')) { $cudaBin = $cand; break }\n"
             "        }\n"
             "    }\n"
             "}\n"
             "if ($cudaBin) {\n"
             "    $env:PATH = \"$cudaBin;$env:PATH\"\n"
             "} else {\n"
-            "    Write-Warning 'CUDA runtime bin directory not found. Install CUDA Toolkit 12.8 runtime or set CUDA_PATH.'\n"
+            "    Write-Warning 'CUDA 12.x runtime bin containing cublas64_12.dll not found. Install CUDA 12.8 runtime or set CUDA_PATH.'\n"
             "}\n"
         )
     return (
@@ -106,7 +112,27 @@ def _launcher_ps1(variant: str) -> str:
     )
 
 
-def _launcher_cmd() -> str:
+def _launcher_cmd(variant: str) -> str:
+    cuda_probe = ""
+    if variant == "cuda":
+        cuda_probe = (
+            "set \"CUDA_BIN=\"\r\n"
+            "if defined CUDA_PATH (\r\n"
+            "  if exist \"%CUDA_PATH%\\bin\\cublas64_12.dll\" set \"CUDA_BIN=%CUDA_PATH%\\bin\"\r\n"
+            ")\r\n"
+            "if not defined CUDA_BIN (\r\n"
+            "  for /f \"delims=\" %%D in ('dir /b /ad /o-n \"C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.*\" 2^>nul') do (\r\n"
+            "    if not defined CUDA_BIN (\r\n"
+            "      if exist \"C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\%%D\\bin\\cublas64_12.dll\" set \"CUDA_BIN=C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\%%D\\bin\"\r\n"
+            "    )\r\n"
+            "  )\r\n"
+            ")\r\n"
+            "if defined CUDA_BIN (\r\n"
+            "  set \"PATH=%CUDA_BIN%;%PATH%\"\r\n"
+            ") else (\r\n"
+            "  echo WARNING: CUDA 12.x runtime bin containing cublas64_12.dll not found. Install CUDA 12.8 runtime or set CUDA_PATH. 1>&2\r\n"
+            ")\r\n"
+        )
     return (
         "@echo off\r\n"
         "setlocal\r\n"
@@ -114,6 +140,7 @@ def _launcher_cmd() -> str:
         "set \"PATH=%HERE%;%PATH%\"\r\n"
         "set \"ZWAAN_BACKEND_DIR=%HERE%\"\r\n"
         "set \"ZWAAN_NATIVE_ENGINE_LIB=%HERE%zwaan_native_engine.dll\"\r\n"
+        f"{cuda_probe}"
         "if \"%~1\"==\"\" (\r\n"
         "  \"%HERE%zwaan.exe\" --help\r\n"
         ") else (\r\n"
@@ -199,7 +226,7 @@ def build_zip(
         for src, arc in files:
             zf.write(src, f"{root_folder}/{arc}")
         zf.writestr(f"{root_folder}/start-zwaan.ps1", _launcher_ps1(variant))
-        zf.writestr(f"{root_folder}/start-zwaan.cmd", _launcher_cmd())
+        zf.writestr(f"{root_folder}/start-zwaan.cmd", _launcher_cmd(variant))
         zf.writestr(f"{root_folder}/QUICKSTART.txt", _quick_start_text(version, variant))
         zf.writestr(f"{root_folder}/BUILD_PROVENANCE.json", json.dumps(provenance, indent=2) + "\n")
 

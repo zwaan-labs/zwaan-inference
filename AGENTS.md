@@ -19,6 +19,8 @@ This file provides concise, repository-specific rules for automated coding agent
 - `tools/` — Packaging (`packaging/build_native_wheel.py`), differential diagnostics (`diff_diag/`), benchmarks (`bench/`), GitHub config (`github/`).
 - `tests/` — Python hygiene/SDK/CI/PR-policy tests and C/C++ ABI/loader tests (`tests/cpp/`).
 - `docs/` — Architecture, installation, release notes, and immutable historical measurements (`docs/measurements/`).
+- `docs/architecture/windows-compatibility-matrix.md` — Native Windows x86_64 compatibility matrix (`Z4.4`).
+- `docs/installation/windows.md` — Windows x86_64 MSVC/CMake/Ninja/CUDA build & release workflow guide.
 
 ## 3. Build and Test Commands
 
@@ -41,6 +43,19 @@ cmake -S engine -B build-native -DCMAKE_BUILD_TYPE=Release \
   -DZWAAN_GGML_INCLUDE_DIR="$GGML_SRC/include" -DZWAAN_GGML_LIB_DIR="$GGML_BUILD/bin" \
   -DZWAAN_OUTPUT_DIR="$PWD/build-native/out"
 cmake --build build-native -j"$(nproc)"
+```
+
+## 3b. Windows x86_64 Commands (MSVC + Ninja)
+
+```powershell
+# Strict C99 header compile check (from x64 Native Tools prompt / vcvars64.bat)
+cl /nologo /W4 /WX /TC /Iinclude tests\cpp\test_zwaan_c99_abi.c /Fe:test_zwaan_c99_abi.exe
+
+# GPU-impact classification (conservative fail-closed)
+python tools\validation\classify_gpu_impact.py --base origin/main
+
+# Maintainer physical GPU validation (quick / full / changed)
+powershell -ExecutionPolicy Bypass -File tools\validation\validate-windows-gpu.ps1 -Profile quick
 ```
 
 ## 4. Coding, Minimal Diff, and Comment Standards

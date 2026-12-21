@@ -1,0 +1,78 @@
+# Installing & Building Zwaan Inference on Windows x86_64
+
+> **Status:** Sprint `Z4.4` (`sprint/z4.4-windows-support`) — Native Windows CPU/CUDA infrastructure implemented. Prebuilt release ZIPs are produced by CI starting with the next authorized release (`v0.1.0-beta.2`). Physical CUDA runtime validation must be executed on target hardware before marking CUDA cells `VERIFIED`.
+
+## Prerequisites (Building from Source)
+
+- **Windows 10/11 x86_64**
+- **Visual Studio 2022 / 2026** with **Desktop development with C++** (MSVC x64 toolset + Windows 10/11 SDK)
+- **CMake >= 3.18** and **Ninja** (bundled with Visual Studio or standalone)
+- **Rust** (`x86_64-pc-windows-msvc` target via `rustup`)
+- **Python >= 3.10** (optional, for `NativeEngine` / `ZwaanClient` bindings)
+- **NVIDIA CUDA Toolkit 12.8** (optional, CUDA builds only; **not** redistributed inside Zwaan ZIPs)
+
+## Build Steps (CPU-Only, Zero `libllama`)
+
+Open **x64 Native Tools Command Prompt for VS** (or run `vcvars64.bat`):
+
+```powershell
+# 1. Fetch isolated GGML compute substrate (delete llama.cpp sources/headers)
+git init ggml-substrate
+git -C ggml-substrate remote add origin https://github.com/ggml-org/llama.cpp.git
+git -C ggml-substrate fetch --depth 1 origin 1579b02545274244eb159d204218d8dfab37baf0
+git -C ggml-substrate checkout FETCH_HEAD
+Remove-Item -Recurse -Force ggml-substrate\src, ggml-substrate\include, ggml-substrate\common, ggml-substrate\tools, ggml-substrate\examples
+
+# 2. Build standalone GGML (portable AVX2)
+cmake -S engine\cmake\ggml_substrate -B build-ggml -G Ninja `
+  -DZWAAN_GGML_SRC_DIR="$PWD\ggml-substrate\ggml" `
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON `
+  -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON `
+  -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF
+cmake --build build-ggml
+
+# 3. Build Zwaan native engine DLLs (ZERO libllama)
+cmake -S engine -B build-native -G Ninja `
+  -DCMAKE_BUILD_TYPE=Release `
+  -DZWAAN_BUILD_REFERENCE=OFF -DZWAAN_BUILD_LEGACY_ARGUS_LIBS=OFF `
+  -DZWAAN_GGML_INCLUDE_DIR="$PWD\ggml-substrate\ggml\include" `
+  -DZWAAN_GGML_LIB_DIR="$PWD\build-ggml\bin" `
+  -DZWAAN_OUTPUT_DIR="$PWD\build-native\out"
+cmake --build build-native
+
+# 4. Build Rust CLI and daemon
+cargo build --manifest-path rust\Cargo.toml --release --bins
+```
+
+## Build Steps (CUDA 12.8)
+
+Add `-DGGML_CUDA=ON -DGGML_CUDA_COMPRESSION_MODE=size -DCMAKE_CUDA_ARCHITECTURES="75-virtual;80-virtual;86-real;89-real"` when configuring `build-ggml` (with `CUDA_PATH` pointing to CUDA Toolkit 12.8). Ensure `cudart64_12.dll`, `cublas64_12.dll`, and `cublasLt64_12.dll` are discoverable via `PATH` at runtime.
+
+## Packaging Portable Release ZIPs
+
+```powershell
+python tools\packaging\build_windows_zip.py `
+  --version 0.1.0-beta.2 --variant cpu `
+  --rust-bin-dir rust\target\release `
+  --engine-lib-dir build-native\out `
+  --ggml-lib-dir build-ggml\bin `
+  --out-dir dist-windows
+```
+
+Produces `zwaan-inference-{version}-windows-x86_64-cpu.zip` (or `-cuda.zip`) plus a `.sha256` checksum and embedded `BUILD_PROVENANCE.json`.
+
+## Physical GPU Validation (Maintainer)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\validation\validate-windows-gpu.ps1 `
+  -ArtifactDir dist-unpacked -ModelDir C:\models -Profile full
+```
+
+## Permanent Release Workflow
+
+1. CI builds Linux and Windows distributions automatically.
+2. CI executes platform-appropriate automated tests (hosted Windows runners validate CPU + CUDA compilation only, never runtime CUDA).
+3. `tools/validation/classify_gpu_impact.py` determines whether fresh physical GPU validation is required (conservative fail-closed).
+4. Maintainer runs `tools/validation/validate-windows-gpu.ps1` on physical RTX 3050 Ti when required.
+5. Validation evidence is attached to the release candidate.
+6. Authorized release publication emits separate platform artifacts with SHA256 checksums.

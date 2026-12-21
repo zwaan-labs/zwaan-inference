@@ -258,20 +258,20 @@ inline ProcessMemoryInfo probe_process_memory() {
         out.rss_bytes      = static_cast<uint64_t>(pmc.WorkingSetSize);
         out.pss_bytes      = static_cast<uint64_t>(pmc.WorkingSetSize);
         out.rss_anon_bytes = static_cast<uint64_t>(pmc.PrivateUsage);
-        out.swap_bytes     = pmc.PrivateUsage > pmc.WorkingSetSize
-            ? static_cast<uint64_t>(pmc.PrivateUsage - pmc.WorkingSetSize)
-            : 0;
+        // Do NOT treat (PrivateUsage - WorkingSetSize) as swap: Windows private committed
+        // pages include untouched/standby/shared allocations and would trigger false MoE rejections.
+        out.swap_bytes     = 0;
         out.major_faults   = static_cast<uint64_t>(pmc.PageFaultCount);
     }
     return out;
 }
 
 struct HostMemoryInfo {
-    uint64_t total_phys_bytes      = 0;
-    uint64_t avail_phys_bytes      = 0;
-    uint64_t total_pagefile_bytes  = 0;
-    uint64_t avail_pagefile_bytes  = 0;
-    bool     valid                 = false;
+    uint64_t total_phys_bytes   = 0;
+    uint64_t avail_phys_bytes   = 0;
+    uint64_t total_commit_bytes = 0; // ullTotalPageFile = RAM + pagefile commit limit (NOT swap)
+    uint64_t avail_commit_bytes = 0; // ullAvailPageFile = remaining commit headroom
+    bool     valid              = false;
 };
 
 inline HostMemoryInfo probe_host_memory() {
@@ -279,11 +279,11 @@ inline HostMemoryInfo probe_host_memory() {
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof(ms);
     if (GlobalMemoryStatusEx(&ms)) {
-        out.total_phys_bytes     = static_cast<uint64_t>(ms.ullTotalPhys);
-        out.avail_phys_bytes     = static_cast<uint64_t>(ms.ullAvailPhys);
-        out.total_pagefile_bytes = static_cast<uint64_t>(ms.ullTotalPageFile);
-        out.avail_pagefile_bytes = static_cast<uint64_t>(ms.ullAvailPageFile);
-        out.valid                = true;
+        out.total_phys_bytes   = static_cast<uint64_t>(ms.ullTotalPhys);
+        out.avail_phys_bytes   = static_cast<uint64_t>(ms.ullAvailPhys);
+        out.total_commit_bytes = static_cast<uint64_t>(ms.ullTotalPageFile);
+        out.avail_commit_bytes = static_cast<uint64_t>(ms.ullAvailPageFile);
+        out.valid              = true;
     }
     return out;
 }

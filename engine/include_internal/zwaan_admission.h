@@ -55,6 +55,10 @@ struct ZwaanHostMemorySnapshot {
     size_t cgroup_current_bytes       = 0;
     size_t cgroup_inactive_file_bytes = 0;
 
+    // Windows commit limit (ullTotalPageFile / ullAvailPageFile); 0 on non-Windows.
+    size_t win_commit_limit_bytes     = 0;
+    size_t win_commit_avail_bytes     = 0;
+
     // Linux PSI (/proc/pressure/memory) stall percentages (0.0 .. 100.0).
     double psi_some_avg10             = 0.0;
     double psi_full_avg10             = 0.0;
@@ -99,11 +103,14 @@ struct ZwaanHostMemorySnapshot {
         const bool psi_elev    = psi_available && (psi_full_avg10 >= 5.0 || psi_some_avg10 >= 15.0);
         const bool swap_crit   = swap_total_bytes > 0 && swap_free_bytes < (swap_total_bytes / 8) && proc_vmswap_bytes > 0;
         const bool swap_elev   = proc_vmswap_bytes > (mem_total_bytes > 0 ? std::max<size_t>(size_t(32) << 20, mem_total_bytes / 256) : (size_t(64) << 20));
+        // Windows-specific pressure rule using commit headroom rather than fabricated swap metrics.
+        const bool commit_crit = win_commit_limit_bytes > 0 && win_commit_avail_bytes < reserve;
+        const bool commit_elev = win_commit_limit_bytes > 0 && win_commit_avail_bytes < (reserve * 7) / 4;
 
-        if (psi_crit || swap_crit || (eff_avail > 0 && eff_avail < reserve)) {
+        if (psi_crit || swap_crit || commit_crit || (eff_avail > 0 && eff_avail < reserve)) {
             return ZWAAN_PRESSURE_CRITICAL;
         }
-        if (psi_elev || swap_elev || (eff_avail > 0 && eff_avail < (reserve * 7) / 4)) {
+        if (psi_elev || swap_elev || commit_elev || (eff_avail > 0 && eff_avail < (reserve * 7) / 4)) {
             return ZWAAN_PRESSURE_ELEVATED;
         }
         return ZWAAN_PRESSURE_NORMAL;
@@ -247,10 +254,10 @@ inline ZwaanHostMemorySnapshot zwaan_probe_host_memory() {
 #elif defined(_WIN32)
     const auto host = zwaan::native::platform::probe_host_memory();
     if (host.valid) {
-        snap.mem_total_bytes     = static_cast<size_t>(host.total_phys_bytes);
-        snap.mem_available_bytes = static_cast<size_t>(host.avail_phys_bytes);
-        snap.swap_total_bytes    = static_cast<size_t>(host.total_pagefile_bytes);
-        snap.swap_free_bytes     = static_cast<size_t>(host.avail_pagefile_bytes);
+        snap.mem_total_bytes        = static_cast<size_t>(host.total_phys_bytes);
+        snap.mem_available_bytes    = static_cast<size_t>(host.avail_phys_bytes);
+        snap.win_commit_limit_bytes = static_cast<size_t>(host.total_commit_bytes);
+        snap.win_commit_avail_bytes = static_cast<size_t>(host.avail_commit_bytes);
     }
     const auto pm = zwaan::native::platform::probe_process_memory();
     snap.proc_rss_bytes      = static_cast<size_t>(pm.rss_bytes);

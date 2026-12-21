@@ -45,9 +45,65 @@ namespace zwaan::native {
 //   3. Sibling CUDA plugin package (<lib_dir>/../../zwaan_cuda/_lib/{ggml-cuda.dll,libggml-cuda.so})
 // so GGML_BACKEND_DL=ON split CPU + CUDA layouts work without LD_LIBRARY_PATH/PATH hacks.
 #if defined(_WIN32)
+inline bool dir_contains_file_win32(const std::wstring & dir, const wchar_t * filename) {
+    if (dir.empty()) { return false; }
+    std::wstring path = dir;
+    if (path.back() != L'\\' && path.back() != L'/') {
+        path.push_back(L'\\');
+    }
+    path += filename;
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+// Discover a CUDA 12.x bin directory that actually contains cublas64_12.dll
+// (never blindly trusts CUDA_PATH or selects CUDA 13.x when both coexist).
+inline std::wstring find_cuda12_bin_dir_win32() {
+    auto check_dir = [](const std::wstring & d) -> bool {
+        return dir_contains_file_win32(d, L"cublas64_12.dll");
+    };
+    if (const wchar_t * env_cuda = _wgetenv(L"CUDA_PATH"); env_cuda && env_cuda[0] != L'\0') {
+        std::wstring cand(env_cuda);
+        if (cand.back() != L'\\' && cand.back() != L'/') { cand.push_back(L'\\'); }
+        cand += L"bin";
+        if (check_dir(cand)) { return cand; }
+    }
+    if (const wchar_t * env_path = _wgetenv(L"PATH"); env_path && env_path[0] != L'\0') {
+        std::wstring all(env_path);
+        size_t start = 0;
+        while (start <= all.size()) {
+            const size_t sep = all.find(L';', start);
+            std::wstring seg = (sep == std::wstring::npos)
+                ? all.substr(start)
+                : all.substr(start, sep - start);
+            if (check_dir(seg)) { return seg; }
+            if (sep == std::wstring::npos) { break; }
+            start = sep + 1;
+        }
+    }
+    const std::wstring root = L"C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA";
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((root + L"\\v12.*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        std::vector<std::wstring> matches;
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) { continue; }
+            std::wstring cand = root + L"\\" + fd.cFileName + L"\\bin";
+            if (check_dir(cand)) { matches.push_back(cand); }
+        } while (FindNextFileW(h, &fd) != 0);
+        FindClose(h);
+        if (!matches.empty()) {
+            std::sort(matches.begin(), matches.end(), std::greater<std::wstring>());
+            return matches.front();
+        }
+    }
+    return {};
+}
+
 // Permanent, 8.3-independent Unicode DLL backend loader for Windows:
 // bypasses GGML's narrow ANSI std::filesystem::path conversion by enumerating
-// via FindFirstFileW and registering via LoadLibraryExW + ggml_backend_register.
+// via FindFirstFileW, registering the CUDA 12.x bin dir via AddDllDirectory,
+// and loading via LoadLibraryExW + ggml_backend_register.
 inline void load_ggml_backend_dll_win32(const std::wstring & full_path) {
     using init_fn = ggml_backend_reg_t (*)(void);
     using score_fn = int (*)(void);
@@ -59,14 +115,42 @@ inline void load_ggml_backend_dll_win32(const std::wstring & full_path) {
     if (canon_len == 0 || canon_len >= 32768) { return; }
     const std::wstring key(canon, canon_len);
 
-    // Track loaded paths & HMODULEs for process lifetime (prevents double init / premature unload).
+    // Track loaded paths, HMODULEs, and AddDllDirectory cookies for process lifetime
+    // (prevents double init / premature unload).
     static std::mutex s_mod_mu;
     static std::vector<std::wstring> s_loaded_paths;
     static std::vector<HMODULE> s_loaded_mods;
+    static std::vector<DLL_DIRECTORY_COOKIE> s_dll_dir_cookies;
+    static bool s_cuda_dir_registered = false;
     {
         std::lock_guard<std::mutex> lk(s_mod_mu);
         for (const auto & p : s_loaded_paths) {
             if (_wcsicmp(p.c_str(), key.c_str()) == 0) { return; }
+        }
+    }
+
+    const bool is_cuda = (key.find(L"ggml-cuda.dll") != std::wstring::npos) ||
+                         (key.find(L"GGML-CUDA.DLL") != std::wstring::npos);
+    if (is_cuda) {
+        std::lock_guard<std::mutex> lk(s_mod_mu);
+        if (!s_cuda_dir_registered) {
+            s_cuda_dir_registered = true;
+            const std::wstring cuda_bin = find_cuda12_bin_dir_win32();
+            if (!cuda_bin.empty()) {
+                if (DLL_DIRECTORY_COOKIE cookie = AddDllDirectory(cuda_bin.c_str())) {
+                    s_dll_dir_cookies.push_back(cookie);
+                }
+            }
+        }
+    }
+
+    // Also register the DLL's own directory so sibling ggml-base.dll resolves deterministically.
+    const size_t slash = key.find_last_of(L"\\/");
+    if (slash != std::wstring::npos && slash > 0) {
+        const std::wstring dll_dir = key.substr(0, slash);
+        std::lock_guard<std::mutex> lk(s_mod_mu);
+        if (DLL_DIRECTORY_COOKIE cookie = AddDllDirectory(dll_dir.c_str())) {
+            s_dll_dir_cookies.push_back(cookie);
         }
     }
 
@@ -75,6 +159,17 @@ inline void load_ggml_backend_dll_win32(const std::wstring & full_path) {
         nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!mod) {
+        const DWORD err = GetLastError();
+        if (is_cuda) {
+            std::fprintf(
+                stderr,
+                "zwaan: failed to load CUDA backend '%s' (Win32 error %lu: %s). "
+                "Verify CUDA 12.x runtime DLLs (cudart64_12.dll, cublas64_12.dll, cublasLt64_12.dll) "
+                "and Visual C++ Redistributable (vcruntime140.dll, msvcp140.dll) are installed.\n",
+                platform::wide_to_utf8(key).c_str(),
+                static_cast<unsigned long>(err),
+                platform::last_error_string(err).c_str());
+        }
         return;
     }
     if (auto * score = reinterpret_cast<score_fn>(GetProcAddress(mod, "ggml_backend_score"))) {

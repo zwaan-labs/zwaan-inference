@@ -1,0 +1,171 @@
+"""Tests for conservative GPU-impact classifier and Windows ZIP packager (Z4.4)."""
+
+from __future__ import annotations
+
+import json
+import sys
+import zipfile
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "tools" / "validation"))
+sys.path.insert(0, str(REPO_ROOT / "tools" / "packaging"))
+
+import build_windows_zip  # noqa: E402
+import classify_gpu_impact  # noqa: E402
+import windows_cuda_cache  # noqa: E402
+
+
+def test_docs_only_does_not_require_gpu_validation() -> None:
+    report = classify_gpu_impact.classify_paths(
+        ["docs/installation/windows.md", "README.md", "AGENTS.md"]
+    )
+    assert report["gpu_validation_required"] is False
+    assert report["recommended_profile"] == "none"
+
+
+def test_cuda_and_engine_paths_require_gpu_validation() -> None:
+    for path in (
+        "engine/cmake/ggml_substrate/CMakeLists.txt",
+        "engine/src/zwaan_moe_streamer.cpp",
+        "engine/src/zwaan_qwen2_eval.cpp",
+        "engine/CMakeLists.txt",
+        "include/zwaan_engine.h",
+        "zwaan/native.py",
+        "tools/packaging/cuda_substrate_cache.py",
+    ):
+        report = classify_gpu_impact.classify_paths([path])
+        assert report["gpu_validation_required"] is True, f"Expected GPU impact for {path}"
+        assert report["recommended_profile"] == "full"
+
+
+def test_unknown_path_fails_closed() -> None:
+    report = classify_gpu_impact.classify_paths(["some/new_subsystem/foo.rs"])
+    assert report["gpu_validation_required"] is True
+    assert report["unknown_files"] == ["some/new_subsystem/foo.rs"]
+
+
+def test_empty_change_set_fails_closed() -> None:
+    report = classify_gpu_impact.classify_paths([])
+    assert report["gpu_validation_required"] is True
+
+
+def test_build_windows_zip_cpu_and_cuda_isolation(tmp_path: Path) -> None:
+    rust_bin = tmp_path / "rust"
+    eng_lib = tmp_path / "eng"
+    ggml_lib = tmp_path / "ggml"
+    out = tmp_path / "out"
+    for d in (rust_bin, eng_lib, ggml_lib):
+        d.mkdir()
+    (rust_bin / "zwaan.exe").write_bytes(b"MZ-zwaan")
+    (rust_bin / "zwaand.exe").write_bytes(b"MZ-zwaand")
+    (eng_lib / "zwaan_native_core.dll").write_bytes(b"MZ-core")
+    (eng_lib / "zwaan_native_runtime.dll").write_bytes(b"MZ-rt")
+    (eng_lib / "zwaan_native_engine.dll").write_bytes(b"MZ-eng")
+    (ggml_lib / "ggml-base.dll").write_bytes(b"MZ-base")
+    (ggml_lib / "ggml-cpu.dll").write_bytes(b"MZ-cpu")
+    (ggml_lib / "ggml-cuda.dll").write_bytes(b"MZ-cuda")
+
+    cpu_zip = build_windows_zip.build_zip(
+        repo_root=REPO_ROOT,
+        version="0.1.0-beta.2",
+        variant="cpu",
+        rust_bin_dir=rust_bin,
+        engine_lib_dir=eng_lib,
+        ggml_lib_dir=ggml_lib,
+        out_dir=out,
+        git_sha="deadbeef",
+    )
+    assert cpu_zip.name == "zwaan-inference-0.1.0-beta.2-windows-x86_64-cpu.zip"
+    assert (out / f"{cpu_zip.name}.sha256").is_file()
+    with zipfile.ZipFile(cpu_zip) as zf:
+        names = zf.namelist()
+        assert not any("ggml-cuda.dll" in n for n in names)
+        assert "zwaan-inference-0.1.0-beta.2-windows-x86_64-cpu/start-zwaan.ps1" in names
+        assert "zwaan-inference-0.1.0-beta.2-windows-x86_64-cpu/start-zwaan.cmd" in names
+        prov = json.loads(zf.read("zwaan-inference-0.1.0-beta.2-windows-x86_64-cpu/BUILD_PROVENANCE.json"))
+        assert prov["variant"] == "cpu"
+
+    cuda_zip = build_windows_zip.build_zip(
+        repo_root=REPO_ROOT,
+        version="0.1.0-beta.2",
+        variant="cuda",
+        rust_bin_dir=rust_bin,
+        engine_lib_dir=eng_lib,
+        ggml_lib_dir=ggml_lib,
+        out_dir=out,
+        git_sha="deadbeef",
+        cuda_toolkit="12.8",
+        cuda_archs="75-virtual;80-virtual;86-real;89-real",
+    )
+    assert cuda_zip.name == "zwaan-inference-0.1.0-beta.2-windows-x86_64-cuda.zip"
+    with zipfile.ZipFile(cuda_zip) as zf:
+        names = zf.namelist()
+        assert any("ggml-cuda.dll" in n for n in names)
+
+
+def test_build_windows_zip_rejects_forbidden_binaries(tmp_path: Path) -> None:
+    rust_bin = tmp_path / "rust"
+    eng_lib = tmp_path / "eng"
+    ggml_lib = tmp_path / "ggml"
+    out = tmp_path / "out"
+    for d in (rust_bin, eng_lib, ggml_lib):
+        d.mkdir()
+    (rust_bin / "zwaan.exe").write_bytes(b"MZ")
+    (rust_bin / "zwaand.exe").write_bytes(b"MZ")
+    (eng_lib / "zwaan_native_engine.dll").write_bytes(b"MZ")
+    (ggml_lib / "ggml-base.dll").write_bytes(b"MZ")
+    (ggml_lib / "cudart64_12.dll").write_bytes(b"MZ-forbidden")
+
+    with pytest.raises(ValueError, match="forbidden"):
+        build_windows_zip.build_zip(
+            repo_root=REPO_ROOT,
+            version="0.1.0-beta.2",
+            variant="cpu",
+            rust_bin_dir=rust_bin,
+            engine_lib_dir=eng_lib,
+            ggml_lib_dir=ggml_lib,
+            out_dir=out,
+        )
+
+
+def test_windows_cuda_cache_roundtrip_and_tamper_rejection(tmp_path: Path) -> None:
+    sub_src = tmp_path / "substrate"
+    sub_src.mkdir()
+    (sub_src / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.18)\n", encoding="utf-8")
+    dll = tmp_path / "ggml-cuda.dll"
+    dll.write_bytes(b"MZ-cuda-payload")
+    man_path = tmp_path / "manifest.json"
+
+    ident = windows_cuda_cache.build_identity(
+        upstream_rev="1579b02545274244eb159d204218d8dfab37baf0",
+        substrate_src_dir=sub_src,
+        msvc_toolset="14.52.37025",
+        cuda_toolkit_version="12.8.0",
+        cuda_architectures="75-virtual;80-virtual;86-real;89-real",
+        cmake_flags=["-DGGML_CUDA=ON", "-DCMAKE_BUILD_TYPE=Release"],
+    )
+    key = windows_cuda_cache.compute_cache_key(ident)
+    assert key.startswith("ggml-cuda-win-v1-windows-x86_64-")
+
+    man = windows_cuda_cache.create_manifest(identity=ident, dll_path=dll, source_ref="refs/heads/main")
+    man_path.write_text(json.dumps(man), encoding="utf-8")
+    assert windows_cuda_cache.verify_cached_artifact(identity=ident, dll_path=dll, manifest_path=man_path) == []
+
+    # Different MSVC toolset MUST invalidate cache key
+    ident_other = windows_cuda_cache.build_identity(
+        upstream_rev="1579b02545274244eb159d204218d8dfab37baf0",
+        substrate_src_dir=sub_src,
+        msvc_toolset="14.44.35207",
+        cuda_toolkit_version="12.8.0",
+        cuda_architectures="75-virtual;80-virtual;86-real;89-real",
+        cmake_flags=["-DGGML_CUDA=ON", "-DCMAKE_BUILD_TYPE=Release"],
+    )
+    assert windows_cuda_cache.verify_cached_artifact(identity=ident_other, dll_path=dll, manifest_path=man_path)
+
+    # Tampered DLL MUST fail closed
+    dll.write_bytes(b"MZ-tampered!!")
+    errs = windows_cuda_cache.verify_cached_artifact(identity=ident, dll_path=dll, manifest_path=man_path)
+    assert any("sha256" in e for e in errs)

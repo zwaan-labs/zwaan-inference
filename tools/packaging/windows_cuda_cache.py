@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Content-addressed cache identity, manifest, and fail-closed verifier for Windows ggml-cuda.dll.
+
+Mirrors the principles of Linux Layer 1 caching (#48) with a strictly separate
+Windows schema (`win-v1`) so Linux and Windows binary caches can never collide.
+Stdlib-only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+CACHE_SCHEMA = "win-v1"
+ARTIFACT_NAME = "ggml-cuda.dll"
+OS_ARCH = "windows-x86_64"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def hash_directory(root: Path) -> str:
+    if not root.is_dir():
+        raise FileNotFoundError(f"substrate source directory not found: {root}")
+    h = hashlib.sha256()
+    files = sorted(p for p in root.rglob("*") if p.is_file())
+    if not files:
+        raise ValueError(f"substrate source directory is empty: {root}")
+    for p in files:
+        rel = p.relative_to(root).as_posix()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(sha256_file(p).encode("ascii"))
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def canonical_json_bytes(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def build_identity(
+    *,
+    upstream_rev: str,
+    substrate_src_dir: Path,
+    msvc_toolset: str,
+    cuda_toolkit_version: str,
+    cuda_architectures: str,
+    cmake_flags: list[str],
+    runtime_linkage: str = "dynamic-MD",
+    patch_sha256: str = "",
+) -> dict[str, Any]:
+    if not re.fullmatch(r"[0-9a-f]{40}", upstream_rev):
+        raise ValueError(f"upstream_rev must be a 40-char git SHA, got {upstream_rev!r}")
+    if not msvc_toolset.strip():
+        raise ValueError("msvc_toolset must be non-empty")
+    if not cuda_toolkit_version.strip():
+        raise ValueError("cuda_toolkit_version must be non-empty")
+    if not cuda_architectures.strip():
+        raise ValueError("cuda_architectures must be non-empty")
+    if not runtime_linkage.strip():
+        raise ValueError("runtime_linkage must be non-empty")
+    if patch_sha256 and not re.fullmatch(r"[0-9a-f]{64}", patch_sha256):
+        raise ValueError(f"patch_sha256 must be empty or 64-char hex, got {patch_sha256!r}")
+
+    return {
+        "schema": CACHE_SCHEMA,
+        "os_arch": OS_ARCH,
+        "upstream_rev": upstream_rev,
+        "substrate_src_sha256": hash_directory(substrate_src_dir),
+        "patch_sha256": patch_sha256,
+        "msvc_toolset": msvc_toolset.strip(),
+        "cuda_toolkit_version": cuda_toolkit_version.strip(),
+        "cuda_architectures": cuda_architectures.strip(),
+        "cmake_flags": sorted(f.strip() for f in cmake_flags if f.strip()),
+        "runtime_linkage": runtime_linkage.strip(),
+    }
+
+
+def compute_cache_key(identity: dict[str, Any]) -> str:
+    digest = hashlib.sha256(canonical_json_bytes(identity)).hexdigest()
+    return f"ggml-cuda-{CACHE_SCHEMA}-{OS_ARCH}-{digest[:24]}"
+
+
+def create_manifest(
+    *,
+    identity: dict[str, Any],
+    dll_path: Path,
+    source_ref: str,
+    source_sha: str | None = None,
+    run_id: str | None = None,
+    workflow: str | None = None,
+) -> dict[str, Any]:
+    if dll_path.is_symlink() or not dll_path.is_file():
+        raise FileNotFoundError(f"artifact must be a regular file: {dll_path}")
+    manifest: dict[str, Any] = {
+        "schema": CACHE_SCHEMA,
+        "os_arch": OS_ARCH,
+        "cache_key": compute_cache_key(identity),
+        "identity": identity,
+        "artifact_name": ARTIFACT_NAME,
+        "artifact_sha256": sha256_file(dll_path),
+        "artifact_size_bytes": dll_path.stat().st_size,
+        "source_ref": source_ref,
+        "built_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    prov = {k: v for k, v in (("source_sha", source_sha), ("run_id", run_id), ("workflow", workflow)) if v}
+    if prov:
+        manifest["provenance"] = prov
+    return manifest
+
+
+def verify_cached_artifact(
+    *,
+    identity: dict[str, Any],
+    dll_path: Path,
+    manifest_path: Path,
+) -> list[str]:
+    errs: list[str] = []
+    if dll_path.is_symlink() or not dll_path.is_file():
+        return [f"missing or non-regular cached artifact: {dll_path}"]
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        return [f"missing or non-regular cached manifest: {manifest_path}"]
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return [f"corrupt manifest JSON: {exc}"]
+    if not isinstance(manifest, dict):
+        return ["manifest root must be a JSON object"]
+
+    expected_key = compute_cache_key(identity)
+    if manifest.get("schema") != CACHE_SCHEMA:
+        errs.append(f"schema mismatch: {manifest.get('schema')!r} != {CACHE_SCHEMA!r}")
+    if manifest.get("os_arch") != OS_ARCH:
+        errs.append(f"os_arch mismatch: {manifest.get('os_arch')!r} != {OS_ARCH!r}")
+    if manifest.get("cache_key") != expected_key:
+        errs.append(f"cache_key mismatch: {manifest.get('cache_key')!r} != {expected_key!r}")
+    if manifest.get("identity") != identity:
+        errs.append("identity mismatch against expected Windows build inputs")
+    if manifest.get("artifact_name") != ARTIFACT_NAME:
+        errs.append(f"unexpected artifact_name: {manifest.get('artifact_name')!r}")
+    actual_size = dll_path.stat().st_size
+    if actual_size <= 0 or actual_size != manifest.get("artifact_size_bytes"):
+        errs.append(f"artifact size mismatch: {actual_size} != {manifest.get('artifact_size_bytes')}")
+    actual_sha = sha256_file(dll_path)
+    if actual_sha != manifest.get("artifact_sha256"):
+        errs.append(f"artifact sha256 mismatch: {actual_sha} != {manifest.get('artifact_sha256')}")
+    return errs
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    pk = sub.add_parser("key")
+    pk.add_argument("--upstream-rev", required=True)
+    pk.add_argument("--substrate-src-dir", type=Path, required=True)
+    pk.add_argument("--msvc-toolset", required=True)
+    pk.add_argument("--cuda-toolkit-version", required=True)
+    pk.add_argument("--cuda-architectures", required=True)
+    pk.add_argument("--cmake-flag", action="append", default=[])
+    pk.add_argument("--runtime-linkage", default="dynamic-MD")
+    pk.add_argument("--patch-sha256", default="")
+    pk.add_argument("--out-identity", type=Path, required=True)
+
+    pm = sub.add_parser("manifest")
+    pm.add_argument("--identity", type=Path, required=True)
+    pm.add_argument("--dll-path", type=Path, required=True)
+    pm.add_argument("--source-ref", required=True)
+    pm.add_argument("--source-sha", default=None)
+    pm.add_argument("--run-id", default=None)
+    pm.add_argument("--workflow", default=None)
+    pm.add_argument("--out-manifest", type=Path, required=True)
+
+    pv = sub.add_parser("verify")
+    pv.add_argument("--identity", type=Path, required=True)
+    pv.add_argument("--dll-path", type=Path, required=True)
+    pv.add_argument("--manifest", type=Path, required=True)
+
+    args = ap.parse_args(argv)
+    if args.cmd == "key":
+        ident = build_identity(
+            upstream_rev=args.upstream_rev,
+            substrate_src_dir=args.substrate_src_dir,
+            msvc_toolset=args.msvc_toolset,
+            cuda_toolkit_version=args.cuda_toolkit_version,
+            cuda_architectures=args.cuda_architectures,
+            cmake_flags=args.cmake_flag,
+            runtime_linkage=args.runtime_linkage,
+            patch_sha256=args.patch_sha256,
+        )
+        args.out_identity.parent.mkdir(parents=True, exist_ok=True)
+        args.out_identity.write_text(json.dumps(ident, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(compute_cache_key(ident))
+        return 0
+    if args.cmd == "manifest":
+        ident = json.loads(args.identity.read_text(encoding="utf-8"))
+        man = create_manifest(
+            identity=ident,
+            dll_path=args.dll_path,
+            source_ref=args.source_ref,
+            source_sha=args.source_sha,
+            run_id=args.run_id,
+            workflow=args.workflow,
+        )
+        args.out_manifest.parent.mkdir(parents=True, exist_ok=True)
+        args.out_manifest.write_text(json.dumps(man, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"WROTE manifest {args.out_manifest} key={man['cache_key']} sha256={man['artifact_sha256']}")
+        return 0
+    if args.cmd == "verify":
+        ident = json.loads(args.identity.read_text(encoding="utf-8"))
+        errs = verify_cached_artifact(identity=ident, dll_path=args.dll_path, manifest_path=args.manifest)
+        if errs:
+            for e in errs:
+                print(f"CACHE_REJECT: {e}", file=sys.stderr)
+            return 1
+        print(f"CACHE_OK: {compute_cache_key(ident)} ({args.dll_path})")
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

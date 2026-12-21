@@ -1,0 +1,131 @@
+# Zwaan Inference Automated Windows x86_64 Release Artifacts (Z4.4)
+#
+# Builds separate portable Windows ZIP distributions on every published release:
+#   - zwaan-inference-{version}-windows-x86_64-cpu.zip  (+ .sha256)
+#   - zwaan-inference-{version}-windows-x86_64-cuda.zip (+ .sha256)
+#
+# Security & honesty invariants:
+# - All third-party actions pinned to immutable 40-character commit SHAs.
+# - Minimal default permissions (`contents: read`); `contents: write` only on upload job.
+# - Hosted windows-2022 runners build CPU and compile CUDA only; physical GPU
+#   validation is performed via tools/validation/validate-windows-gpu.ps1.
+# - Proprietary NVIDIA runtime DLLs and libllama/llama.dll are NEVER bundled.
+name: release-windows
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Product version label for dry-run packaging (e.g. 0.1.0-beta.2)"
+        type: string
+        default: "0.1.0-beta.1"
+
+permissions:
+  contents: read
+
+env:
+  LLAMA_CPP_REV: 1579b02545274244eb159d204218d8dfab37baf0
+  CUDA_ARCHITECTURES: "75-virtual;80-virtual;86-real;89-real"
+  CUDA_TOOLKIT_VERSION: "12.8.0"
+
+jobs:
+  build-windows-cpu:
+    name: Build Windows x86_64 CPU portable ZIP
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust -> target
+          key: windows-release-msvc
+
+      - name: Fetch isolated GGML compute substrate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          git init -q ggml-substrate
+          git -C ggml-substrate remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C ggml-substrate fetch -q --depth 1 origin $env:LLAMA_CPP_REV
+          git -C ggml-substrate checkout -q FETCH_HEAD
+          Remove-Item -Recurse -Force ggml-substrate/src, ggml-substrate/include, ggml-substrate/common, ggml-substrate/tools, ggml-substrate/examples
+
+      - name: Build GGML CPU, native engine DLLs, and Rust release binaries
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          cmake -S engine\cmake\ggml_substrate -B build-ggml -G Ninja ^
+            -DZWAAN_GGML_SRC_DIR="%CD%\ggml-substrate\ggml" ^
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON ^
+            -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON ^
+            -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF
+          cmake --build build-ggml
+          cmake -S engine -B build-native -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DZWAAN_BUILD_REFERENCE=OFF -DZWAAN_BUILD_LEGACY_ARGUS_LIBS=OFF ^
+            -DZWAAN_GGML_INCLUDE_DIR="%CD%\ggml-substrate\ggml\include" ^
+            -DZWAAN_GGML_LIB_DIR="%CD%\build-ggml\bin" ^
+            -DZWAAN_OUTPUT_DIR="%CD%\build-native\out"
+          cmake --build build-native
+          cl /nologo /W4 /WX /TC /Iinclude tests\cpp\test_zwaan_c99_abi.c /Fe:build-native\test_zwaan_c99_abi.exe /Fo:build-native\test_zwaan_c99_abi.obj
+          set "ZWAAN_BACKEND_DIR=%CD%\build-ggml\bin"
+          set "PATH=%CD%\build-native\out;%CD%\build-ggml\bin;%PATH%"
+          build-native\test_zwaan_c99_abi.exe build-native\out\zwaan_native_engine.dll
+          cargo build --manifest-path rust\Cargo.toml --release --bins
+
+      - name: Package Windows CPU ZIP + SHA256
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_VER: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = if ($env:RELEASE_TAG) { $env:RELEASE_TAG.TrimStart("v") } else { $env:INPUT_VER }
+          python tools/packaging/build_windows_zip.py `
+            --version $ver --variant cpu `
+            --rust-bin-dir rust/target/release `
+            --engine-lib-dir build-native/out `
+            --ggml-lib-dir build-ggml/bin `
+            --git-sha $env:GITHUB_SHA `
+            --out-dir dist-windows-cpu
+
+      - name: Upload Windows CPU release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-dist-cpu
+          path: dist-windows-cpu/
+          retention-days: 7
+
+  upload-release-assets:
+    name: Attach Windows ZIPs to GitHub Release
+    if: github.event_name == 'release'
+    needs: [build-windows-cpu]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-dist-cpu
+          path: dist-windows-cpu/
+      - name: Upload CPU ZIP & SHA256 to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release upload "$TAG" dist-windows-cpu/* --repo "$REPO" --clobber

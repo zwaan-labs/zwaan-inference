@@ -324,11 +324,15 @@ jobs:
           Write-Host "CUDA_CACHE_MODE=$(if ($cudaValid) { 'WARM_HIT' } else { 'COLD_BUILD' })"
 
           if (-not $cudaValid) {
-            if (-not (Test-Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin\nvcc.exe")) {
-              Write-Host "Installing CUDA Toolkit 12.8 (minimal nvcc/cudart/cublas)..."
+            if (-not (Test-Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin\nvcc.exe") -or
+                -not (Test-Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\include\nvml.h")) {
+              Write-Host "Installing CUDA Toolkit 12.8 (minimal nvcc/cudart/cublas/nvml_dev)..."
               $url = "https://developer.download.nvidia.com/compute/cuda/12.8.0/network_installers/cuda_12.8.0_windows_network.exe"
               curl.exe --proto '=https' --fail --location --retry 3 -o "$env:RUNNER_TEMP\cuda_12.8_net.exe" $url
-              & "$env:RUNNER_TEMP\cuda_12.8_net.exe" -s nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8 | Out-Null
+              & "$env:RUNNER_TEMP\cuda_12.8_net.exe" -s nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8 nvml_dev_12.8 | Out-Null
+            }
+            if (-not (Test-Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\include\nvml.h")) {
+              throw "CUDA Toolkit 12.8 install missing include\nvml.h"
             }
           }
 

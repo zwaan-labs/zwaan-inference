@@ -86,10 +86,12 @@ jobs:
             -DZWAAN_OUTPUT_DIR="%CD%\build-native\out"
           cmake --build build-native
 
-      - name: Compile and run C99 ABI test (static + LoadLibraryW smoke)
+      - name: Compile and run C99 ABI test (static + LoadLibraryExW smoke) and verify 47 DLL exports
         shell: cmd
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          dumpbin /exports build-native\out\zwaan_native_engine.dll > build-native\exports.txt
+          python -c "import re, pathlib; txt=pathlib.Path('build-native/exports.txt').read_text(); syms=sorted(set(re.findall(r'\bzwaan_[a-z0-9_]+\b', txt))); print('Exported zwaan_* symbols:', len(syms)); assert len(syms)==47, syms"
           cl /nologo /W4 /WX /TC /Iinclude tests\cpp\test_zwaan_c99_abi.c /Fe:build-native\test_zwaan_c99_abi.exe /Fo:build-native\test_zwaan_c99_abi.obj
           set "ZWAAN_BACKEND_DIR=%CD%\build-ggml\bin"
           set "PATH=%CD%\build-native\out;%CD%\build-ggml\bin;%PATH%"

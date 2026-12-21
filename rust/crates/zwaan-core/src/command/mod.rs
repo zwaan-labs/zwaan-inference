@@ -687,6 +687,9 @@ fn plan_launch_once(
     let mut p3_calibrated = false;
     if is_local_argus_bin {
         if let Some(ld_path) = build_runtime_ld_library_path(bin_p) {
+            #[cfg(windows)]
+            env.insert("PATH".into(), ld_path);
+            #[cfg(not(windows))]
             env.insert("LD_LIBRARY_PATH".into(), ld_path);
         }
     }

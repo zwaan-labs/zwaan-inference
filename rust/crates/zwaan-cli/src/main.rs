@@ -61,14 +61,85 @@ fn with_legacy_env(explicit: Option<String>, legacy_key: &str) -> Option<String>
     })
 }
 
+#[cfg(windows)]
+mod win_proc {
+    use std::ffi::c_void;
+
+    type Handle = *mut c_void;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const STILL_ACTIVE: u32 = 259;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
+        fn GetExitCodeProcess(process: Handle, exit_code: *mut u32) -> i32;
+        fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
+        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    pub fn is_pid_alive(pid: u32) -> bool {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(h, &mut code);
+            CloseHandle(h);
+            ok != 0 && code == STILL_ACTIVE
+        }
+    }
+
+    pub fn terminate_pid(pid: u32, wait_ms: u32) -> bool {
+        unsafe {
+            let h = OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                0,
+                pid,
+            );
+            if h.is_null() {
+                return false;
+            }
+            let mut code: u32 = 0;
+            if GetExitCodeProcess(h, &mut code) == 0 || code != STILL_ACTIVE {
+                CloseHandle(h);
+                return false;
+            }
+            let _ = TerminateProcess(h, 1);
+            let _ = WaitForSingleObject(h, wait_ms);
+            CloseHandle(h);
+            true
+        }
+    }
+}
+
 pub(crate) fn read_live_pid(pid_file: &Path) -> Option<i32> {
     let raw = fs::read_to_string(pid_file).ok()?;
     let pid = raw.trim().parse::<i32>().ok()?;
-    if pid > 1 && unsafe { libc::kill(pid, 0) == 0 } {
-        Some(pid)
-    } else {
+    if pid <= 1 {
         let _ = fs::remove_file(pid_file);
-        None
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        if unsafe { libc::kill(pid, 0) == 0 } {
+            Some(pid)
+        } else {
+            let _ = fs::remove_file(pid_file);
+            None
+        }
+    }
+    #[cfg(windows)]
+    {
+        if win_proc::is_pid_alive(pid as u32) {
+            Some(pid)
+        } else {
+            let _ = fs::remove_file(pid_file);
+            None
+        }
     }
 }
 
@@ -76,18 +147,27 @@ pub(crate) fn stop_pid_file(pid_file: &Path) -> bool {
     let Some(pid) = read_live_pid(pid_file) else {
         return false;
     };
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
-    for _ in 0..60 {
-        std::thread::sleep(Duration::from_millis(100));
-        if unsafe { libc::kill(pid, 0) != 0 } {
-            let _ = fs::remove_file(pid_file);
-            return true;
+    #[cfg(unix)]
+    {
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(100));
+            if unsafe { libc::kill(pid, 0) != 0 } {
+                let _ = fs::remove_file(pid_file);
+                return true;
+            }
+        }
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
         }
     }
-    unsafe {
-        libc::kill(pid, libc::SIGKILL);
+    #[cfg(windows)]
+    {
+        // Note: Windows console daemon shutdown should ideally use Ctrl-C or HTTP drain;
+        // TerminateProcess via kernel32 avoids locale-dependent tasklist/taskkill parsing.
+        let _ = win_proc::terminate_pid(pid as u32, 5000);
     }
     let _ = fs::remove_file(pid_file);
     true

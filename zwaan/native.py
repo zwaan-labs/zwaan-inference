@@ -286,12 +286,38 @@ class ModelInfo:
     model_size_bytes: int
 
 
+_IS_WINDOWS = os.name == "nt" or platform.system().lower().startswith("win")
+_NATIVE_LIB_NAMES: Tuple[str, ...] = (
+    ("zwaan_native_engine.dll",)
+    if _IS_WINDOWS
+    else ("libzwaan_native_engine.so", "libzwaan_native_engine.so.1")
+)
+_CUDA_PLUGIN_NAMES: Tuple[str, ...] = (
+    ("ggml-cuda.dll",)
+    if _IS_WINDOWS
+    else ("libggml-cuda.so", "libggml-cuda.so.1")
+)
+_DLL_DIR_HANDLES: List[object] = []
+
+
+def _add_dll_search_dir(path: Path) -> None:
+    if not _IS_WINDOWS or not path.is_dir():
+        return
+    add_dir = getattr(os, "add_dll_directory", None)
+    if add_dir is None:
+        return
+    try:
+        _DLL_DIR_HANDLES.append(add_dir(str(path)))
+    except OSError:
+        pass
+
+
 def _bundled_lib_dir() -> Path:
     return Path(__file__).resolve().parent / "_lib"
 
 
 def native_library_path(explicit_path: Optional[Union[str, Path]] = None) -> Optional[Path]:
-    """Return the first discovered path to `libzwaan_native_engine.so`, or `None`."""
+    """Return the first discovered path to the native engine library, or `None`."""
     if explicit_path is not None:
         return Path(explicit_path)
     for var in ("ZWAAN_NATIVE_ENGINE_LIB", "ARGUS_NATIVE_ENGINE_LIB"):
@@ -299,7 +325,7 @@ def native_library_path(explicit_path: Optional[Union[str, Path]] = None) -> Opt
         if val:
             return Path(val)
     lib_dir = _bundled_lib_dir()
-    for name in ("libzwaan_native_engine.so", "libzwaan_native_engine.so.1"):
+    for name in _NATIVE_LIB_NAMES:
         cand = lib_dir / name
         if cand.is_file():
             return cand
@@ -307,7 +333,7 @@ def native_library_path(explicit_path: Optional[Union[str, Path]] = None) -> Opt
 
 
 def _cuda_plugin_lib_dirs(lib_dir: Path) -> List[Path]:
-    """Return directories that contain `libggml-cuda.so*` (either bundled or `zwaan-inference-cuda`)."""
+    """Return directories that contain the GGML CUDA plugin (either bundled or `zwaan-inference-cuda`)."""
     dirs: List[Path] = []
     candidates: List[Path] = [lib_dir, lib_dir.parent.parent / "zwaan_cuda" / "_lib"]
     spec = importlib.util.find_spec("zwaan_cuda")
@@ -315,7 +341,7 @@ def _cuda_plugin_lib_dirs(lib_dir: Path) -> List[Path]:
         for loc in spec.submodule_search_locations:
             candidates.append(Path(loc) / "_lib")
     for cand in candidates:
-        if cand.is_dir() and cand not in dirs and any((cand / n).exists() for n in ("libggml-cuda.so", "libggml-cuda.so.1")):
+        if cand.is_dir() and cand not in dirs and any((cand / n).exists() for n in _CUDA_PLUGIN_NAMES):
             dirs.append(cand)
     return dirs
 
@@ -323,6 +349,7 @@ def _cuda_plugin_lib_dirs(lib_dir: Path) -> List[Path]:
 def _discover_cuda_runtime_dirs() -> List[Path]:
     """Locate user-installed NVIDIA CUDA runtime dirs (pip runtime wheels or system CUDA toolkit)."""
     search_dirs: List[Path] = []
+    sub_dir = "bin" if _IS_WINDOWS else "lib"
     for mod_name in ("nvidia.cuda_runtime", "nvidia.cublas"):
         try:
             spec = importlib.util.find_spec(mod_name)
@@ -330,21 +357,51 @@ def _discover_cuda_runtime_dirs() -> List[Path]:
             spec = None
         if spec and spec.submodule_search_locations:
             for loc in spec.submodule_search_locations:
-                cand = Path(loc) / "lib"
+                cand = Path(loc) / sub_dir
                 if cand.is_dir() and cand not in search_dirs:
                     search_dirs.append(cand)
-    for sys_dir in ("/usr/local/cuda/lib64", "/opt/cuda/lib64"):
-        p = Path(sys_dir)
-        if p.is_dir() and p not in search_dirs:
-            search_dirs.append(p)
+    if _IS_WINDOWS:
+        cuda_path = os.environ.get("CUDA_PATH", "").strip()
+        if cuda_path:
+            p = Path(cuda_path) / "bin"
+            if p.is_dir() and p not in search_dirs:
+                search_dirs.append(p)
+        cuda_root = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+        if cuda_root.is_dir():
+            for child in sorted(cuda_root.iterdir(), reverse=True):
+                p = child / "bin"
+                if p.is_dir() and p not in search_dirs:
+                    search_dirs.append(p)
+    else:
+        for sys_dir in ("/usr/local/cuda/lib64", "/opt/cuda/lib64"):
+            p = Path(sys_dir)
+            if p.is_dir() and p not in search_dirs:
+                search_dirs.append(p)
     return search_dirs
 
 
 def _preload_optional_cuda_runtime(lib_dir: Path) -> None:
-    """Best-effort preload of user-installed NVIDIA CUDA runtime libraries when libggml-cuda is present."""
+    """Best-effort preload of user-installed NVIDIA CUDA runtime libraries when ggml-cuda is present."""
     if not _cuda_plugin_lib_dirs(lib_dir):
         return
     search_dirs = _discover_cuda_runtime_dirs()
+    if _IS_WINDOWS:
+        for d in search_dirs:
+            _add_dll_search_dir(d)
+        for lib_pattern in ("cudart64_12*.dll", "cublasLt64_12*.dll", "cublas64_12*.dll"):
+            loaded = False
+            for d in search_dirs:
+                for cand in sorted(d.glob(lib_pattern), reverse=True):
+                    if cand.is_file():
+                        try:
+                            ctypes.CDLL(str(cand))
+                            loaded = True
+                            break
+                        except OSError:
+                            continue
+                if loaded:
+                    break
+        return
     rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
     for lib_base in ("libcudart.so", "libcublasLt.so", "libcublas.so"):
         loaded = False
@@ -475,10 +532,11 @@ class NativeEngine:
         self._handle = ctypes.c_void_p()
         resolved = native_library_path(library_path)
         if resolved is not None:
+            _add_dll_search_dir(resolved.parent)
             _preload_optional_cuda_runtime(resolved.parent)
             candidates = [str(resolved)]
         else:
-            candidates = ["libzwaan_native_engine.so.1", "libzwaan_native_engine.so"]
+            candidates = list(reversed(_NATIVE_LIB_NAMES))
 
         lib = None
         last_err: Optional[OSError] = None
@@ -491,10 +549,11 @@ class NativeEngine:
                 last_err = exc
         if lib is None:
             sys_desc = f"{platform.system()} {platform.machine()}"
+            expected = _NATIVE_LIB_NAMES[0]
             raise NativeEngineError(
-                f"Unable to load libzwaan_native_engine.so on {sys_desc} ({last_err}). "
-                "Prebuilt native wheels currently target Linux x86_64; on other platforms build "
-                "from source or set ZWAAN_NATIVE_ENGINE_LIB. See "
+                f"Unable to load {expected} on {sys_desc} ({last_err}). "
+                "Prebuilt native wheels target Linux x86_64; portable Windows x86_64 ZIP releases "
+                "include zwaan_native_engine.dll. Build from source or set ZWAAN_NATIVE_ENGINE_LIB. See "
                 "https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/installation/building-from-source.md"
             ) from last_err
 

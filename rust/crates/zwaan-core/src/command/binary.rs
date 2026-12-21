@@ -3,6 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -95,7 +96,16 @@ pub struct BinaryBackendInfo {
 
 fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .map(|m| {
+            #[cfg(unix)]
+            {
+                m.is_file() && (m.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(not(unix))]
+            {
+                m.is_file()
+            }
+        })
         .unwrap_or(false)
 }
 
@@ -255,15 +265,15 @@ pub fn inspect_binary_backends(
                         .and_then(|s| s.to_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    if fname.starts_with("libggml-cuda.so")
+                    if (fname.starts_with("libggml-cuda.so") || fname == "ggml-cuda.dll")
                         && !compiled.contains(&GpuBackendKind::Cuda)
                     {
                         compiled.push(GpuBackendKind::Cuda);
-                    } else if fname.starts_with("libggml-hip.so")
+                    } else if (fname.starts_with("libggml-hip.so") || fname == "ggml-hip.dll")
                         && !compiled.contains(&GpuBackendKind::Rocm)
                     {
                         compiled.push(GpuBackendKind::Rocm);
-                    } else if fname.starts_with("libggml-vulkan.so")
+                    } else if (fname.starts_with("libggml-vulkan.so") || fname == "ggml-vulkan.dll")
                         && !compiled.contains(&GpuBackendKind::Vulkan)
                     {
                         compiled.push(GpuBackendKind::Vulkan);
@@ -272,11 +282,11 @@ pub fn inspect_binary_backends(
                         && !compiled.contains(&GpuBackendKind::Metal)
                     {
                         compiled.push(GpuBackendKind::Metal);
-                    } else if fname.starts_with("libllama-common.so")
+                    } else if (fname.starts_with("libllama-common.so") || fname == "llama-common.dll")
                         && (llama_common_so.is_none() || (p.is_file() && !p.is_symlink()))
                     {
                         llama_common_so = Some(p.clone());
-                    } else if fname.starts_with("libllama.so")
+                    } else if (fname.starts_with("libllama.so") || fname == "llama.dll")
                         && (llama_so.is_none() || (p.is_file() && !p.is_symlink()))
                     {
                         llama_so = Some(p.clone());
@@ -345,27 +355,51 @@ pub fn binary_has_ref_extensions(binary_path: &Path, expected_argus_bin: Option<
     inspect_binary_backends(binary_path, expected_argus_bin).has_ref_extensions
 }
 
-/// Build multi-distro `LD_LIBRARY_PATH` covering local `bin/`, CUDA (`/opt/cuda`, `/usr/local/cuda`),
-/// and ROCm (`/opt/rocm`) runtime libraries without adding non-existent paths.
+/// Build dynamic library search path (`LD_LIBRARY_PATH` on Unix, `PATH` on Windows)
+/// covering local `bin/` and CUDA/ROCm toolkit directories without adding non-existent paths.
 pub fn build_runtime_ld_library_path(binary_path: &Path) -> Option<String> {
     let bin_dir = binary_path.parent()?.to_str()?;
     let mut parts: Vec<String> = vec![bin_dir.to_string()];
-    for candidate in [
-        "/opt/cuda/lib64",
-        "/usr/local/cuda/lib64",
-        "/opt/rocm/lib",
-        "/opt/rocm/lib64",
-    ] {
-        if Path::new(candidate).is_dir() && !parts.iter().any(|p| p == candidate) {
-            parts.push(candidate.to_string());
-        }
-    }
-    if let Ok(cur_ld) = std::env::var("LD_LIBRARY_PATH") {
-        for seg in cur_ld.split(':').filter(|s| !s.trim().is_empty()) {
-            if !parts.iter().any(|p| p == seg) {
-                parts.push(seg.to_string());
+    #[cfg(windows)]
+    {
+        if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
+            let bin = Path::new(&cuda_path).join("bin");
+            if bin.is_dir() {
+                if let Some(s) = bin.to_str() {
+                    if !parts.iter().any(|p| p == s) {
+                        parts.push(s.to_string());
+                    }
+                }
             }
         }
+        if let Ok(cur_path) = std::env::var("PATH") {
+            for seg in cur_path.split(';').filter(|s| !s.trim().is_empty()) {
+                if !parts.iter().any(|p| p == seg) {
+                    parts.push(seg.to_string());
+                }
+            }
+        }
+        Some(parts.join(";"))
     }
-    Some(parts.join(":"))
+    #[cfg(not(windows))]
+    {
+        for candidate in [
+            "/opt/cuda/lib64",
+            "/usr/local/cuda/lib64",
+            "/opt/rocm/lib",
+            "/opt/rocm/lib64",
+        ] {
+            if Path::new(candidate).is_dir() && !parts.iter().any(|p| p == candidate) {
+                parts.push(candidate.to_string());
+            }
+        }
+        if let Ok(cur_ld) = std::env::var("LD_LIBRARY_PATH") {
+            for seg in cur_ld.split(':').filter(|s| !s.trim().is_empty()) {
+                if !parts.iter().any(|p| p == seg) {
+                    parts.push(seg.to_string());
+                }
+            }
+        }
+        Some(parts.join(":"))
+    }
 }

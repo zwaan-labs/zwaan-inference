@@ -2,9 +2,11 @@
 //! from racing over the same runtime directory, gateway port, or `llama-server` backend.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Guard holding an exclusive OS-level advisory lock on `<runtime_dir>/zwaand.lock`.
@@ -23,24 +25,37 @@ impl InstanceLock {
                 .map_err(|e| format!("failed creating runtime dir {}: {e}", parent.display()))?;
         }
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(path)
-            .map_err(|e| format!("failed opening lock file {}: {e}", path.display()))?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        #[cfg(windows)]
+        {
+            // share_mode(0) grants an exclusive OS-level handle lock released automatically on crash/exit.
+            opts.share_mode(0);
+        }
+        let mut file = opts.open(path).map_err(|e| {
+            #[cfg(windows)]
+            {
+                // ERROR_SHARING_VIOLATION (32) indicates another zwaand process holds the lock.
+                if e.raw_os_error() == Some(32) {
+                    return format!(
+                        "another zwaand instance already holds {}; refusing to start duplicate daemon",
+                        path.display()
+                    );
+                }
+            }
+            format!("failed opening lock file {}: {e}", path.display())
+        })?;
 
         #[cfg(unix)]
         {
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc != 0 {
-                let err = io::Error::last_os_error();
+                let err = std::io::Error::last_os_error();
                 let holder = fs::read_to_string(path)
                     .ok()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
-                if err.kind() == io::ErrorKind::WouldBlock
+                if err.kind() == std::io::ErrorKind::WouldBlock
                     || err.raw_os_error() == Some(libc::EWOULDBLOCK)
                 {
                     let detail = holder

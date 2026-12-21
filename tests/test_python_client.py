@@ -122,4 +122,6 @@ def test_native_bindings_import_and_missing_library_error(monkeypatch):
 
     with pytest.raises(NativeEngineError) as exc_info:
         NativeEngine(library_path="/nonexistent/libzwaan_native_engine.so")
-    assert "Unable to load libzwaan_native_engine.so" in str(exc_info.value)
+    import os
+    expected_lib = "zwaan_native_engine.dll" if os.name == "nt" else "libzwaan_native_engine.so"
+    assert f"Unable to load {expected_lib}" in str(exc_info.value)

@@ -82,11 +82,14 @@ fn rollback_and_report(args: &mut WaitReadyArgs<'_>, reason: &str) -> i32 {
     let _ = stop_pid_file(&args.rt_dir.join("gateway.pid"));
     let _ = stop_pid_file(&args.rt_dir.join("backend.pid"));
     if matches!(args.daemon.try_wait(), Ok(None)) {
-        let pid = args.daemon.id();
-        unsafe {
-            libc::kill(pid as i32, libc::SIGTERM);
+        #[cfg(unix)]
+        {
+            let pid = args.daemon.id();
+            unsafe {
+                libc::kill(pid as i32, libc::SIGTERM);
+            }
+            std::thread::sleep(Duration::from_millis(300));
         }
-        std::thread::sleep(Duration::from_millis(300));
         if matches!(args.daemon.try_wait(), Ok(None)) {
             let _ = args.daemon.kill();
             let _ = args.daemon.wait();

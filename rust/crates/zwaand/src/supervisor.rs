@@ -145,33 +145,38 @@ impl ProcessSupervisor {
             return;
         }
         // Only terminate if the process actually looks like llama-server (avoid killing recycled PIDs).
-        let is_llama = fs::read_to_string(format!("/proc/{pid}/cmdline"))
-            .map(|c| c.contains("llama-server"))
-            .unwrap_or(false);
-        if is_llama {
-            warn!(
-                pid,
-                "cleaning up orphan llama-server process from previous session"
-            );
-            unsafe {
-                if libc::kill(-pid, libc::SIGTERM) != 0 {
-                    libc::kill(pid, libc::SIGTERM);
-                }
-            }
-            for _ in 0..30 {
-                std::thread::sleep(Duration::from_millis(100));
-                let alive = unsafe { libc::kill(pid, 0) == 0 };
-                if !alive {
-                    break;
-                }
-            }
-            if unsafe { libc::kill(pid, 0) == 0 } {
+        #[cfg(unix)]
+        {
+            let is_llama = fs::read_to_string(format!("/proc/{pid}/cmdline"))
+                .map(|c| c.contains("llama-server"))
+                .unwrap_or(false);
+            if is_llama {
+                warn!(
+                    pid,
+                    "cleaning up orphan llama-server process from previous session"
+                );
                 unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                    libc::kill(pid, libc::SIGKILL);
+                    if libc::kill(-pid, libc::SIGTERM) != 0 {
+                        libc::kill(pid, libc::SIGTERM);
+                    }
+                }
+                for _ in 0..30 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let alive = unsafe { libc::kill(pid, 0) == 0 };
+                    if !alive {
+                        break;
+                    }
+                }
+                if unsafe { libc::kill(pid, 0) == 0 } {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                        libc::kill(pid, libc::SIGKILL);
+                    }
                 }
             }
         }
+        #[cfg(not(unix))]
+        let _ = pid;
         let _ = fs::remove_file(&pid_file);
     }
 
@@ -235,6 +240,7 @@ impl ProcessSupervisor {
             .stderr(Stdio::from(stderr_file));
 
         let nice_val = nice_level.clamp(0, 19);
+        #[cfg(unix)]
         unsafe {
             cmd.pre_exec(move || {
                 // New process group for clean teardown + automatic SIGTERM if argusd dies.
@@ -249,6 +255,8 @@ impl ProcessSupervisor {
                 Ok(())
             });
         }
+        #[cfg(not(unix))]
+        let _ = nice_val;
 
         let child = cmd
             .spawn()
@@ -274,6 +282,7 @@ impl ProcessSupervisor {
     pub async fn stop_child(&self) {
         let mut guard = self.child.lock().await;
         if let Some(mut child) = guard.take() {
+            #[cfg(unix)]
             if let Some(pid) = child.id() {
                 info!(pid, "stopping managed llama-server");
                 unsafe {
@@ -284,9 +293,14 @@ impl ProcessSupervisor {
                     }
                 }
             }
+            #[cfg(not(unix))]
+            {
+                let _ = child.kill().await;
+            }
             let waited = tokio::time::timeout(Duration::from_secs(12), child.wait()).await;
             if waited.is_err() {
-                warn!("managed llama-server did not exit after SIGTERM; sending SIGKILL");
+                warn!("managed llama-server did not exit cleanly; forcing termination");
+                #[cfg(unix)]
                 if let Some(pid) = child.id() {
                     unsafe {
                         libc::kill(-(pid as i32), libc::SIGKILL);

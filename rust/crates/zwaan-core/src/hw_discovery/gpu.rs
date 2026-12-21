@@ -537,6 +537,7 @@ fn discover_nvidia_gpus_via_smi() -> Vec<GpuProfile> {
             5 => 32.0,
             _ => 0.0,
         };
+        let pcie_max_bw_gbs = estimate_pcie_bw_gbs(max_speed_gts, max_width);
         gpus.push(GpuProfile {
             index: idx,
             bus_id,
@@ -562,7 +563,7 @@ fn discover_nvidia_gpus_via_smi() -> Vec<GpuProfile> {
             pcie_max_width: max_width,
             pcie_current_speed_gts: max_speed_gts,
             pcie_current_width: max_width,
-            pcie_max_bw_gbs: 0.0,
+            pcie_max_bw_gbs,
         });
     }
     gpus

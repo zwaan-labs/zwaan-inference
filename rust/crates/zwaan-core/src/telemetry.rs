@@ -772,8 +772,10 @@ pub fn collect_gpu_telemetry_with_paths(
         return GpuTelemetry::cpu_only();
     }
 
-    // Non-sysfs fallback (e.g. containerized cloud GPU without mounted /sys/bus/pci/devices).
-    if allow_wake {
+    // Non-sysfs fallback (e.g. containerized cloud GPU without /sys/bus/pci/devices).
+    // Preserve strict D3cold no-wake gating on Unix; on Windows, /sys/bus/pci/devices never
+    // exists, so align telemetry with hw_discovery's nvidia-smi discovery.
+    if allow_wake || cfg!(windows) {
         if let Some(smi_devs) = query_nvidia_smi_fallback() {
             let metrics: Vec<GpuDeviceMetrics> = smi_devs
                 .iter()

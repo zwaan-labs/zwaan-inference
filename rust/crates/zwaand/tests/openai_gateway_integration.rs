@@ -463,75 +463,78 @@ async fn openai_backpressure_cancellation_and_internal_backend_key_isolation() {
     assert!(!text1.contains("w24 "));
 
     // Managed supervisor must emit 0600 backend.key and pass --api-key-file to llama-server
-    let tmp_mgr = TempDir::new().unwrap();
-    let args_out = tmp_mgr.path().join("captured_args.txt");
-    let fake_bin = tmp_mgr.path().join("fake-llama-server");
-    fs::write(
-        &fake_bin,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nsleep 10\n",
-            args_out.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let model_a = tmp_mgr.path().join("m.gguf");
-    fs::write(
-        &model_a,
-        b"GGUF\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
-    )
-    .unwrap();
-    let mcfg = ZwaanConfig {
-        llama_server_bin: Some(fake_bin.to_string_lossy().into_owned()),
-        llama_server_model: Some(model_a.to_string_lossy().into_owned()),
-        ..Default::default()
-    };
-    let mgr_state = AppState::new(DaemonOptions {
-        config: mcfg.clone(),
-        config_path: tmp_mgr.path().join("config.json"),
-        runtime_dir: tmp_mgr.path().to_path_buf(),
-        repo_root: None,
-        upstream_v1: "http://127.0.0.1:19991/v1".into(),
-        manage_backend: true,
-        disable_live_telemetry: true,
-        switch_ready_timeout: Duration::from_secs(2),
-    });
-    let key = mgr_state
-        .supervisor
-        .backend_api_key()
-        .expect("managed supervisor must generate internal backend key")
-        .to_string();
-    assert_eq!(key.len(), 64);
-
-    let plan = zwaan_core::command::plan_llama_server_launch(
-        &mcfg,
-        &zwaan_core::telemetry::GpuTelemetry::cpu_only(),
-        Some(16384.0),
-        None,
-    )
-    .unwrap();
-    mgr_state
-        .supervisor
-        .spawn_from_plan(&plan, 0)
-        .await
+    #[cfg(unix)]
+    {
+        let tmp_mgr = TempDir::new().unwrap();
+        let args_out = tmp_mgr.path().join("captured_args.txt");
+        let fake_bin = tmp_mgr.path().join("fake-llama-server");
+        fs::write(
+            &fake_bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nsleep 10\n",
+                args_out.display()
+            ),
+        )
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let key_file = mgr_state.supervisor.backend_key_path();
-    assert!(key_file.is_file());
-    let mode = fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
-    assert_eq!(fs::read_to_string(&key_file).unwrap().trim(), key);
-    let captured = fs::read_to_string(&args_out).unwrap();
-    assert!(captured.contains("--api-key-file"));
-    assert!(captured.contains(&key_file.to_string_lossy().into_owned()));
+        let model_a = tmp_mgr.path().join("m.gguf");
+        fs::write(
+            &model_a,
+            b"GGUF\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        )
+        .unwrap();
+        let mcfg = ZwaanConfig {
+            llama_server_bin: Some(fake_bin.to_string_lossy().into_owned()),
+            llama_server_model: Some(model_a.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let mgr_state = AppState::new(DaemonOptions {
+            config: mcfg.clone(),
+            config_path: tmp_mgr.path().join("config.json"),
+            runtime_dir: tmp_mgr.path().to_path_buf(),
+            repo_root: None,
+            upstream_v1: "http://127.0.0.1:19991/v1".into(),
+            manage_backend: true,
+            disable_live_telemetry: true,
+            switch_ready_timeout: Duration::from_secs(2),
+        });
+        let key = mgr_state
+            .supervisor
+            .backend_api_key()
+            .expect("managed supervisor must generate internal backend key")
+            .to_string();
+        assert_eq!(key.len(), 64);
 
-    mgr_state.supervisor.shutdown().await;
-    assert!(
-        !key_file.exists(),
-        "backend.key must be removed on shutdown"
-    );
+        let plan = zwaan_core::command::plan_llama_server_launch(
+            &mcfg,
+            &zwaan_core::telemetry::GpuTelemetry::cpu_only(),
+            Some(16384.0),
+            None,
+        )
+        .unwrap();
+        mgr_state
+            .supervisor
+            .spawn_from_plan(&plan, 0)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let key_file = mgr_state.supervisor.backend_key_path();
+        assert!(key_file.is_file());
+        let mode = fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read_to_string(&key_file).unwrap().trim(), key);
+        let captured = fs::read_to_string(&args_out).unwrap();
+        assert!(captured.contains("--api-key-file"));
+        assert!(captured.contains(&key_file.to_string_lossy().into_owned()));
+
+        mgr_state.supervisor.shutdown().await;
+        assert!(
+            !key_file.exists(),
+            "backend.key must be removed on shutdown"
+        );
+    }
 }
 
 fn write_synthetic_dense_gguf(path: &std::path::Path) {

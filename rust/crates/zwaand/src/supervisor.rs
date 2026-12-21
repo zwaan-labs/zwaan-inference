@@ -320,9 +320,14 @@ impl ProcessSupervisor {
                     let mut len = buf.len() as u32;
                     let is_llama = alive
                         && QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0
-                        && String::from_utf16_lossy(&buf[..len as usize])
-                            .to_ascii_lowercase()
-                            .contains("llama-server");
+                        && {
+                            let full = String::from_utf16_lossy(&buf[..len as usize]);
+                            full.rsplit(['\\', '/'])
+                                .next()
+                                .unwrap_or(&full)
+                                .to_ascii_lowercase()
+                                .contains("llama-server")
+                        };
                     if is_llama {
                         warn!(
                             pid,

@@ -23,6 +23,16 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
+# Platform compiler/linker defaults (preserve Linux flags; add MSVC compatibility).
+if(MSVC)
+    set(ZWAAN_WARN_FLAGS /W4 /utf-8 /permissive-)
+    set(ZWAAN_ABI_VIS_FLAGS /W4 /utf-8 /permissive-)
+    add_compile_definitions(WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+else()
+    set(ZWAAN_WARN_FLAGS -Wall -Wextra)
+    set(ZWAAN_ABI_VIS_FLAGS -Wall -Wextra -fvisibility=hidden)
+endif()
+
 # ---------- Shared Object Libraries (compile once, ZERO argus_cache/csrc dependency) ----------
 
 add_library(zwaan_native_core_objs OBJECT
@@ -31,7 +41,7 @@ add_library(zwaan_native_core_objs OBJECT
     src/zwaan_buffer_pool.cpp
     src/zwaan_residency.cpp
 )
-target_compile_options(zwaan_native_core_objs PRIVATE -Wall -Wextra)
+target_compile_options(zwaan_native_core_objs PRIVATE ${ZWAAN_WARN_FLAGS})
 target_include_directories(zwaan_native_core_objs
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
@@ -62,7 +72,7 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_sampling.cpp
     src/zwaan_tokenizer.cpp
 )
-target_compile_options(zwaan_native_runtime_objs PRIVATE -Wall -Wextra)
+target_compile_options(zwaan_native_runtime_objs PRIVATE ${ZWAAN_WARN_FLAGS})
 target_include_directories(zwaan_native_runtime_objs
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
@@ -75,7 +85,7 @@ add_library(zwaan_native_abi_objs OBJECT
     src/zwaan_native_abi_exec.cpp
 )
 target_compile_definitions(zwaan_native_abi_objs PRIVATE ZWAAN_ENGINE_BUILD=1)
-target_compile_options(zwaan_native_abi_objs PRIVATE -Wall -Wextra -fvisibility=hidden)
+target_compile_options(zwaan_native_abi_objs PRIVATE ${ZWAAN_ABI_VIS_FLAGS})
 target_include_directories(zwaan_native_abi_objs
     PUBLIC
         "${ZWAAN_REPO_ROOT}/include"
@@ -86,42 +96,48 @@ target_include_directories(zwaan_native_abi_objs
 
 # ---------- Canonical Zwaan Native Shared Libraries (ZERO libllama dependency) ----------
 
+set(ZWAAN_PLATFORM_LIBS "")
+if(WIN32)
+    list(APPEND ZWAAN_PLATFORM_LIBS psapi)
+endif()
+
+function(zwaan_configure_shared_target target_name export_all)
+    if(WIN32)
+        set_target_properties(${target_name} PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${ZWAAN_OUTPUT_DIR}"
+            ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+            LIBRARY_OUTPUT_DIRECTORY "${ZWAAN_OUTPUT_DIR}"
+            WINDOWS_EXPORT_ALL_SYMBOLS ${export_all}
+        )
+    else()
+        set_target_properties(${target_name} PROPERTIES
+            VERSION ${ZWAAN_ABI_SO_VERSION}
+            SOVERSION ${ZWAAN_ABI_SOVERSION}
+            LIBRARY_OUTPUT_DIRECTORY "${ZWAAN_OUTPUT_DIR}"
+            BUILD_RPATH "$ORIGIN"
+            INSTALL_RPATH "$ORIGIN"
+            BUILD_WITH_INSTALL_RPATH TRUE
+        )
+    endif()
+endfunction()
+
 add_library(zwaan_native_core SHARED $<TARGET_OBJECTS:zwaan_native_core_objs>)
 target_link_directories(zwaan_native_core PRIVATE "${ZWAAN_GGML_LIB_DIR}")
-target_link_libraries(zwaan_native_core PRIVATE ggml-base)
-set_target_properties(zwaan_native_core PROPERTIES
-    VERSION ${ZWAAN_ABI_SO_VERSION}
-    SOVERSION ${ZWAAN_ABI_SOVERSION}
-    LIBRARY_OUTPUT_DIRECTORY "${ZWAAN_OUTPUT_DIR}"
-    BUILD_RPATH "$ORIGIN"
-    INSTALL_RPATH "$ORIGIN"
-    BUILD_WITH_INSTALL_RPATH TRUE
-)
+target_link_libraries(zwaan_native_core PRIVATE ggml-base ${ZWAAN_PLATFORM_LIBS})
+zwaan_configure_shared_target(zwaan_native_core TRUE)
 
 add_library(zwaan_native_runtime SHARED $<TARGET_OBJECTS:zwaan_native_runtime_objs>)
 target_link_directories(zwaan_native_runtime PRIVATE "${ZWAAN_GGML_LIB_DIR}")
-target_link_libraries(zwaan_native_runtime PUBLIC zwaan_native_core PRIVATE ggml ggml-base ${CMAKE_DL_LIBS})
-set_target_properties(zwaan_native_runtime PROPERTIES
-    VERSION ${ZWAAN_ABI_SO_VERSION}
-    SOVERSION ${ZWAAN_ABI_SOVERSION}
-    LIBRARY_OUTPUT_DIRECTORY "${ZWAAN_OUTPUT_DIR}"
-    BUILD_RPATH "$ORIGIN"
-    INSTALL_RPATH "$ORIGIN"
-    BUILD_WITH_INSTALL_RPATH TRUE
-)
+target_link_libraries(zwaan_native_runtime PUBLIC zwaan_native_core PRIVATE ggml ggml-base ${CMAKE_DL_LIBS} ${ZWAAN_PLATFORM_LIBS})
+zwaan_configure_shared_target(zwaan_native_runtime TRUE)
 
 add_library(zwaan_native_engine SHARED $<TARGET_OBJECTS:zwaan_native_abi_objs>)
-target_link_options(zwaan_native_engine PRIVATE -Wl,--allow-shlib-undefined)
+if(NOT MSVC)
+    target_link_options(zwaan_native_engine PRIVATE -Wl,--allow-shlib-undefined)
+endif()
 target_link_directories(zwaan_native_engine PRIVATE "${ZWAAN_GGML_LIB_DIR}")
-target_link_libraries(zwaan_native_engine PRIVATE zwaan_native_runtime zwaan_native_core ggml ggml-base ${CMAKE_DL_LIBS})
-set_target_properties(zwaan_native_engine PROPERTIES
-    VERSION ${ZWAAN_ABI_SO_VERSION}
-    SOVERSION ${ZWAAN_ABI_SOVERSION}
-    LIBRARY_OUTPUT_DIRECTORY "${ZWAAN_OUTPUT_DIR}"
-    BUILD_RPATH "$ORIGIN"
-    INSTALL_RPATH "$ORIGIN"
-    BUILD_WITH_INSTALL_RPATH TRUE
-)
+target_link_libraries(zwaan_native_engine PRIVATE zwaan_native_runtime zwaan_native_core ggml ggml-base ${CMAKE_DL_LIBS} ${ZWAAN_PLATFORM_LIBS})
+zwaan_configure_shared_target(zwaan_native_engine FALSE)
 
 # ---------- Legacy ARGUS Compatibility Shared Libraries (transition) ----------
 

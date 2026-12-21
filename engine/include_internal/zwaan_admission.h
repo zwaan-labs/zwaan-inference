@@ -17,6 +17,8 @@
 #include <sstream>
 #include <string>
 
+#include "zwaan_platform.h"
+
 #ifdef __linux__
 #include <unistd.h>
 #endif
@@ -242,6 +244,19 @@ inline ZwaanHostMemorySnapshot zwaan_probe_host_memory() {
             dir.resize(slash);
         }
     }
+#elif defined(_WIN32)
+    const auto host = zwaan::native::platform::probe_host_memory();
+    if (host.valid) {
+        snap.mem_total_bytes     = static_cast<size_t>(host.total_phys_bytes);
+        snap.mem_available_bytes = static_cast<size_t>(host.avail_phys_bytes);
+        snap.swap_total_bytes    = static_cast<size_t>(host.total_pagefile_bytes);
+        snap.swap_free_bytes     = static_cast<size_t>(host.avail_pagefile_bytes);
+    }
+    const auto pm = zwaan::native::platform::probe_process_memory();
+    snap.proc_rss_bytes      = static_cast<size_t>(pm.rss_bytes);
+    snap.proc_rss_anon_bytes = static_cast<size_t>(pm.rss_anon_bytes);
+    snap.proc_vmswap_bytes   = static_cast<size_t>(pm.swap_bytes);
+    snap.psi_available       = false;
 #endif
     return snap;
 }

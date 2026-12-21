@@ -14,6 +14,7 @@
 #include "zwaan_kv_cache.h"
 #include "zwaan_moe_streamer.h"
 #include "zwaan_paged_kv.h"
+#include "zwaan_platform.h"
 #include "zwaan_qsa_ops.h"
 #include "zwaan_recurrent_state.h"
 #include "zwaan_sampling.h"
@@ -39,10 +40,10 @@
 namespace zwaan::native {
 
 // Loads GGML dynamic backends (CPU / CUDA / etc.) from:
-//   1. `ZWAAN_BACKEND_DIR` (supports `:`-separated directories)
-//   2. The shared library's own directory ($ORIGIN, e.g. site-packages/zwaan/_lib)
-//   3. Sibling CUDA plugin package (<so_dir>/../../zwaan_cuda/_lib/libggml-cuda.so)
-// so GGML_BACKEND_DL=ON split CPU + CUDA wheels work without LD_LIBRARY_PATH.
+//   1. `ZWAAN_BACKEND_DIR` (supports `;` on Windows / `:` on POSIX)
+//   2. The shared library's own directory (e.g. site-packages/zwaan/_lib)
+//   3. Sibling CUDA plugin package (<lib_dir>/../../zwaan_cuda/_lib/{ggml-cuda.dll,libggml-cuda.so})
+// so GGML_BACKEND_DL=ON split CPU + CUDA layouts work without LD_LIBRARY_PATH/PATH hacks.
 inline void ensure_ggml_backends_loaded() {
     static std::once_flag once;
     std::call_once(once, []() {
@@ -50,7 +51,7 @@ inline void ensure_ggml_backends_loaded() {
             std::string dirs(env_dir);
             size_t start = 0;
             while (start <= dirs.size()) {
-                const size_t sep = dirs.find(':', start);
+                const size_t sep = dirs.find(platform::kPathListSep, start);
                 const std::string item = (sep == std::string::npos)
                     ? dirs.substr(start)
                     : dirs.substr(start, sep - start);
@@ -61,22 +62,19 @@ inline void ensure_ggml_backends_loaded() {
                 start = sep + 1;
             }
         }
-#if !defined(_WIN32)
-        Dl_info info{};
-        if (dladdr(reinterpret_cast<const void *>(&ensure_ggml_backends_loaded), &info) != 0 &&
-            info.dli_fname && info.dli_fname[0] != '\0') {
-            std::string path(info.dli_fname);
-            const size_t slash = path.find_last_of('/');
-            if (slash != std::string::npos && slash > 0) {
-                const std::string dir = path.substr(0, slash);
-                ggml_backend_load_all_from_path(dir.c_str());
-                const std::string cuda_plugin = dir + "/../../zwaan_cuda/_lib/libggml-cuda.so";
-                if (access(cuda_plugin.c_str(), R_OK) == 0) {
-                    ggml_backend_load(cuda_plugin.c_str());
-                }
+        const std::string dir = platform::module_dir_from_address(
+            reinterpret_cast<const void *>(&ensure_ggml_backends_loaded));
+        if (!dir.empty()) {
+            ggml_backend_load_all_from_path(dir.c_str());
+#if defined(_WIN32)
+            const std::string cuda_plugin = dir + "\\..\\..\\zwaan_cuda\\_lib\\ggml-cuda.dll";
+#else
+            const std::string cuda_plugin = dir + "/../../zwaan_cuda/_lib/libggml-cuda.so";
+#endif
+            if (platform::path_exists_utf8(cuda_plugin)) {
+                ggml_backend_load(cuda_plugin.c_str());
             }
         }
-#endif
         if (ggml_backend_reg_count() == 0) {
             ggml_backend_load_all();
         }

@@ -2,6 +2,7 @@
 // Links ONLY against libggml-base (ZERO libllama dependency, ZERO global singletons).
 
 #include "zwaan_residency.h"
+#include "zwaan_platform.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -41,12 +42,7 @@ bool is_moe_expert_tensor(const std::string & name) {
 }
 
 size_t host_page_size() {
-#ifdef __linux__
-    static const size_t ps = static_cast<size_t>(sysconf(_SC_PAGESIZE));
-    return ps > 0 ? ps : 4096u;
-#else
-    return 4096u;
-#endif
+    return platform::page_size();
 }
 
 // Reclaim strictly interior whole pages of a file-backed mmap range (never spills onto neighboring
@@ -153,6 +149,15 @@ ProcessMemoryProbe probe_process_memory() {
         out.minor_faults = static_cast<uint64_t>(ru.ru_minflt);
         out.major_faults = static_cast<uint64_t>(ru.ru_majflt);
     }
+#elif defined(_WIN32)
+    const platform::ProcessMemoryInfo pm = platform::probe_process_memory();
+    out.rss_bytes      = pm.rss_bytes;
+    out.pss_bytes      = pm.pss_bytes;
+    out.rss_anon_bytes = pm.rss_anon_bytes;
+    out.rss_file_bytes = pm.rss_file_bytes;
+    out.swap_bytes     = pm.swap_bytes;
+    out.minor_faults   = pm.minor_faults;
+    out.major_faults   = pm.major_faults;
 #endif
     return out;
 }

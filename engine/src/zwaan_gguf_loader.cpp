@@ -2,6 +2,7 @@
 // Links ONLY against libggml-base (ZERO libllama dependency).
 
 #include "zwaan_gguf_internal.h"
+#include "zwaan_platform.h"
 
 #include "ggml.h"
 
@@ -12,40 +13,9 @@
 #include <limits>
 #include <unordered_set>
 
-#ifdef __linux__
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
-
 namespace zwaan::native {
 
-struct MappedShard {
-    int      fd     = -1;
-    uint8_t * base  = nullptr;
-    size_t   length = 0;
-
-    MappedShard() = default;
-    ~MappedShard() { release(); }
-
-    MappedShard(const MappedShard &) = delete;
-    MappedShard & operator=(const MappedShard &) = delete;
-
-    void release() {
-#ifdef __linux__
-        if (base && base != MAP_FAILED && length > 0) {
-            (void) munmap(base, length);
-        }
-        base = nullptr;
-        length = 0;
-        if (fd >= 0) {
-            (void) close(fd);
-            fd = -1;
-        }
-#endif
-    }
-};
+struct MappedShard : platform::FileMapping {};
 
 namespace {
 using namespace detail;
@@ -91,13 +61,13 @@ uint64_t read_le64(const uint8_t * p) {
 }
 
 struct PreadState {
-    int      fd            = -1;
+    const platform::FileMapping * mapping = nullptr;
     uint64_t file_size     = 0;
     uint64_t max_bytes     = 0;
     uint64_t bytes_read    = 0;
     bool     hit_cap       = false;
     bool     io_error      = false;
-    // 64 KiB read-ahead cache eliminates ~500k per-token pread() syscalls on 262K vocabs.
+    // 64 KiB read-ahead cache eliminates ~500k per-token positional read syscalls on 262K vocabs.
     uint64_t cache_off     = 0;
     size_t   cache_len     = 0;
     uint8_t  cache_buf[65536]{};
@@ -105,7 +75,7 @@ struct PreadState {
 
 size_t pread_callback(void * userdata, void * output, uint64_t offset, size_t len) {
     auto * st = static_cast<PreadState *>(userdata);
-    if (!st || st->fd < 0 || !output || len == 0) {
+    if (!st || !st->mapping || !st->mapping->is_open() || !output || len == 0) {
         return 0;
     }
     if (offset >= st->file_size) {
@@ -120,7 +90,6 @@ size_t pread_callback(void * userdata, void * output, uint64_t offset, size_t le
     size_t done = 0;
     auto * dst = static_cast<uint8_t *>(output);
 
-#ifdef __linux__
     while (done < to_read) {
         const uint64_t cur = offset + done;
         const size_t rem = to_read - done;
@@ -132,9 +101,8 @@ size_t pread_callback(void * userdata, void * output, uint64_t offset, size_t le
             continue;
         }
         if (rem >= sizeof(st->cache_buf)) {
-            const ssize_t n = pread(st->fd, dst + done, rem, static_cast<off_t>(cur));
+            const int64_t n = st->mapping->pread_exact(dst + done, rem, cur);
             if (n < 0) {
-                if (errno == EINTR) { continue; }
                 st->io_error = true;
                 return done;
             }
@@ -143,9 +111,8 @@ size_t pread_callback(void * userdata, void * output, uint64_t offset, size_t le
         } else {
             const size_t fill_want = static_cast<size_t>(
                 std::min<uint64_t>(sizeof(st->cache_buf), st->file_size - cur));
-            const ssize_t n = pread(st->fd, st->cache_buf, fill_want, static_cast<off_t>(cur));
+            const int64_t n = st->mapping->pread_exact(st->cache_buf, fill_want, cur);
             if (n < 0) {
-                if (errno == EINTR) { continue; }
                 st->io_error = true;
                 return done;
             }
@@ -154,9 +121,6 @@ size_t pread_callback(void * userdata, void * output, uint64_t offset, size_t le
             st->cache_len = static_cast<size_t>(n);
         }
     }
-#else
-    return 0;
-#endif
     st->bytes_read += done;
     return done;
 }
@@ -176,32 +140,25 @@ LoaderError open_and_validate_shard(
     out_info = ShardInfo{};
     out_info.path = path;
 
-#ifndef __linux__
-    return make_err(LoaderErrorCode::IoError, "POSIX file/mmap loader requires Linux");
-#else
     auto mapping = std::make_unique<MappedShard>();
-    mapping->fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (mapping->fd < 0) {
-        return make_err(LoaderErrorCode::IoError, "failed to open GGUF shard '" + path + "': " + std::strerror(errno));
+    uint64_t file_size = 0;
+    bool is_regular = false;
+    std::string io_err;
+    if (!mapping->open_readonly(path, file_size, is_regular, io_err)) {
+        return make_err(LoaderErrorCode::IoError, std::move(io_err));
     }
-
-    struct stat st{};
-    if (fstat(mapping->fd, &st) != 0) {
-        return make_err(LoaderErrorCode::IoError, "fstat failed for '" + path + "': " + std::strerror(errno));
-    }
-    if (!S_ISREG(st.st_mode)) {
+    if (!is_regular) {
         return make_err(LoaderErrorCode::IoError, "path is not a regular file: '" + path + "'");
     }
-    if (st.st_size < 24) {
+    if (file_size < 24) {
         return make_err(LoaderErrorCode::TruncatedFile,
-            "GGUF file '" + path + "' truncated (" + std::to_string(st.st_size) + " < 24 bytes)");
+            "GGUF file '" + path + "' truncated (" + std::to_string(file_size) + " < 24 bytes)");
     }
-    const uint64_t file_size = static_cast<uint64_t>(st.st_size);
     out_info.file_size = file_size;
 
     // Step 1: Bounded 24-byte header pre-flight BEFORE handing untrusted bytes to libggml.
     uint8_t hdr[24]{};
-    if (pread(mapping->fd, hdr, sizeof(hdr), 0) != static_cast<ssize_t>(sizeof(hdr))) {
+    if (mapping->pread_exact(hdr, sizeof(hdr), 0) != static_cast<int64_t>(sizeof(hdr))) {
         return make_err(LoaderErrorCode::TruncatedFile, "failed to read 24-byte GGUF header from '" + path + "'");
     }
     if (std::memcmp(hdr, "GGUF", 4) != 0) {
@@ -225,7 +182,7 @@ LoaderError open_and_validate_shard(
 
     // Step 2: Reuse libggml-base's GGUF parser through our bounded pread callback.
     PreadState pst{};
-    pst.fd        = mapping->fd;
+    pst.mapping   = mapping.get();
     pst.file_size = file_size;
     pst.max_bytes = std::min<uint64_t>(file_size, std::max<uint64_t>(options.max_header_bytes, 4096ULL));
 
@@ -399,16 +356,16 @@ LoaderError open_and_validate_shard(
         if (file_size > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
             return make_err(LoaderErrorCode::MappingFailed, "shard exceeds virtual address space");
         }
-        void * ptr = mmap(nullptr, static_cast<size_t>(file_size), PROT_READ, MAP_PRIVATE, mapping->fd, 0);
-        if (ptr == MAP_FAILED) {
+        std::string map_err;
+        if (!mapping->map_readonly(file_size, map_err)) {
             return make_err(LoaderErrorCode::MappingFailed,
-                "mmap failed for '" + path + "': " + std::strerror(errno));
+                "mmap failed for '" + path + "': " + map_err);
         }
-        mapping->base   = static_cast<uint8_t *>(ptr);
-        mapping->length = static_cast<size_t>(file_size);
+#ifdef __linux__
         if (options.advise_random) {
             (void) posix_madvise(mapping->base, mapping->length, POSIX_MADV_RANDOM);
         }
+#endif
         out_info.mapped_bytes = file_size;
         out_info.is_mapped    = true;
     }
@@ -427,7 +384,6 @@ LoaderError open_and_validate_shard(
     out_gguf    = std::move(gctx);
     out_mapping = std::move(mapping);
     return {};
-#endif
 }
 
 } // namespace
@@ -692,7 +648,7 @@ const uint8_t * NativeGgufModel::shard_base(uint32_t shard_index) const {
 
 int NativeGgufModel::shard_fd(uint32_t shard_index) const {
     if (shard_index >= mappings_.size() || !mappings_[shard_index]) { return -1; }
-    return mappings_[shard_index]->fd;
+    return mappings_[shard_index]->compat_fd();
 }
 
 LoaderError NativeGgufModel::read_tensor_bytes(const TensorDesc & desc, void * dst, size_t max_bytes) const {
@@ -706,19 +662,16 @@ LoaderError NativeGgufModel::read_tensor_bytes(const TensorDesc & desc, void * d
         std::memcpy(dst, ptr, static_cast<size_t>(desc.nbytes));
         return {};
     }
-#ifdef __linux__
-    const int fd = shard_fd(desc.shard_index);
-    if (fd < 0) {
-        return make_err(LoaderErrorCode::IoError, "shard fd closed; cannot read tensor bytes");
+    if (desc.shard_index >= mappings_.size() || !mappings_[desc.shard_index] || !mappings_[desc.shard_index]->is_open()) {
+        return make_err(LoaderErrorCode::IoError, "shard handle closed; cannot read tensor bytes");
     }
+    const MappedShard * ms = mappings_[desc.shard_index].get();
     auto * out = static_cast<uint8_t *>(dst);
     size_t done = 0;
     while (done < desc.nbytes) {
-        const ssize_t n = pread(fd, out + done, static_cast<size_t>(desc.nbytes) - done,
-                                static_cast<off_t>(desc.file_offset + done));
+        const int64_t n = ms->pread_exact(out + done, static_cast<size_t>(desc.nbytes) - done, desc.file_offset + done);
         if (n < 0) {
-            if (errno == EINTR) { continue; }
-            return make_err(LoaderErrorCode::IoError, std::string("pread failed: ") + std::strerror(errno));
+            return make_err(LoaderErrorCode::IoError, "positional read failed for tensor '" + desc.name + "'");
         }
         if (n == 0) {
             return make_err(LoaderErrorCode::TruncatedFile, "unexpected EOF reading tensor '" + desc.name + "'");
@@ -726,9 +679,6 @@ LoaderError NativeGgufModel::read_tensor_bytes(const TensorDesc & desc, void * d
         done += static_cast<size_t>(n);
     }
     return {};
-#else
-    return make_err(LoaderErrorCode::IoError, "read_tensor_bytes unsupported on this OS");
-#endif
 }
 
 LoaderError NativeGgufModel::tensor_content_hash64(const TensorDesc & desc, uint64_t & out_hash) const {
@@ -744,11 +694,10 @@ LoaderError NativeGgufModel::tensor_content_hash64(const TensorDesc & desc, uint
         out_hash = h;
         return {};
     }
-#ifdef __linux__
-    const int fd = shard_fd(desc.shard_index);
-    if (fd < 0) {
-        return make_err(LoaderErrorCode::IoError, "shard fd unavailable for tensor hash");
+    if (desc.shard_index >= mappings_.size() || !mappings_[desc.shard_index] || !mappings_[desc.shard_index]->is_open()) {
+        return make_err(LoaderErrorCode::IoError, "shard handle unavailable for tensor hash");
     }
+    const MappedShard * ms = mappings_[desc.shard_index].get();
     std::vector<uint8_t> chunk(1ULL << 20);
     uint64_t remaining = desc.nbytes;
     uint64_t off = desc.file_offset;
@@ -756,10 +705,9 @@ LoaderError NativeGgufModel::tensor_content_hash64(const TensorDesc & desc, uint
         const size_t want = static_cast<size_t>(std::min<uint64_t>(remaining, chunk.size()));
         size_t got = 0;
         while (got < want) {
-            const ssize_t n = pread(fd, chunk.data() + got, want - got, static_cast<off_t>(off + got));
+            const int64_t n = ms->pread_exact(chunk.data() + got, want - got, off + got);
             if (n < 0) {
-                if (errno == EINTR) { continue; }
-                return make_err(LoaderErrorCode::IoError, std::string("pread failed during hash: ") + std::strerror(errno));
+                return make_err(LoaderErrorCode::IoError, "positional read failed during hash for tensor '" + desc.name + "'");
             }
             if (n == 0) {
                 return make_err(LoaderErrorCode::TruncatedFile, "unexpected EOF hashing tensor '" + desc.name + "'");
@@ -772,9 +720,6 @@ LoaderError NativeGgufModel::tensor_content_hash64(const TensorDesc & desc, uint
     }
     out_hash = h;
     return {};
-#else
-    return make_err(LoaderErrorCode::IoError, "tensor_content_hash64 unsupported on this OS");
-#endif
 }
 
 } // namespace zwaan::native

@@ -11,9 +11,55 @@
 
 #include "zwaan_engine.h"
 
-#include <dlfcn.h>
 #include <stdio.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+typedef HMODULE zwaan_dl_handle_t;
+static zwaan_dl_handle_t zwaan_dl_open(const char * path) {
+    int needed = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
+    if (needed <= 0) return NULL;
+    wchar_t wpath[4096];
+    if (needed > 4096) return NULL;
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, needed);
+    /* Deterministic DLL search: resolve sibling deps from DLL dir without untrusted CWD. */
+    HMODULE h = LoadLibraryExW(
+        wpath, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!h) {
+        h = LoadLibraryW(wpath);
+    }
+    return h;
+}
+static void * zwaan_dl_sym(zwaan_dl_handle_t h, const char * name) {
+    return (void *) GetProcAddress(h, name);
+}
+static void zwaan_dl_close(zwaan_dl_handle_t h) {
+    if (h) FreeLibrary(h);
+}
+static const char * zwaan_dl_error(void) {
+    return "LoadLibraryW failed";
+}
+#else
+#  include <dlfcn.h>
+typedef void * zwaan_dl_handle_t;
+static zwaan_dl_handle_t zwaan_dl_open(const char * path) {
+    return dlopen(path, RTLD_NOW | RTLD_LOCAL);
+}
+static void * zwaan_dl_sym(zwaan_dl_handle_t h, const char * name) {
+    return dlsym(h, name);
+}
+static void zwaan_dl_close(zwaan_dl_handle_t h) {
+    if (h) dlclose(h);
+}
+static const char * zwaan_dl_error(void) {
+    const char * e = dlerror();
+    return e ? e : "dlopen failed";
+}
+#endif
 
 typedef uint32_t (*fn_abi_version)(void);
 typedef const char * (*fn_status_name)(zwaan_status_t);
@@ -75,48 +121,48 @@ static int check_static_abi(void) {
 }
 
 static int check_runtime_dlopen(const char * lib_path) {
-    void * h = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+    zwaan_dl_handle_t h = zwaan_dl_open(lib_path);
     if (!h) {
-        fprintf(stderr, "FAIL: dlopen(%s): %s\n", lib_path, dlerror());
+        fprintf(stderr, "FAIL: load(%s): %s\n", lib_path, zwaan_dl_error());
         return 1;
     }
 
-    fn_abi_version p_abi = (fn_abi_version) dlsym(h, "zwaan_engine_abi_version");
-    fn_status_name p_name = (fn_status_name) dlsym(h, "zwaan_status_name");
-    fn_engine_default_params p_def = (fn_engine_default_params) dlsym(h, "zwaan_engine_default_params");
-    fn_engine_create p_create = (fn_engine_create) dlsym(h, "zwaan_engine_create");
-    fn_engine_free p_free = (fn_engine_free) dlsym(h, "zwaan_engine_free");
-    fn_engine_get_caps p_caps = (fn_engine_get_caps) dlsym(h, "zwaan_engine_get_capabilities");
-    fn_discover_devices p_disc = (fn_discover_devices) dlsym(h, "zwaan_engine_discover_devices");
-    void * p_sex_def = dlsym(h, "zwaan_sampling_ex_default_params");
-    void * p_sex_next = dlsym(h, "zwaan_sample_next_ex");
-    void * p_seq_create = dlsym(h, "zwaan_seq_create");
-    void * p_seq_destroy = dlsym(h, "zwaan_seq_destroy");
-    void * p_seq_reset = dlsym(h, "zwaan_seq_reset");
-    void * p_seq_seed = dlsym(h, "zwaan_seq_set_seed");
-    void * p_pkv_def = dlsym(h, "zwaan_paged_kv_default_params");
-    void * p_ctx_paged = dlsym(h, "zwaan_context_create_paged");
-    void * p_seq_fork = dlsym(h, "zwaan_seq_fork_prefix");
-    void * p_pkv_stats = dlsym(h, "zwaan_kv_get_paged_stats");
-    void * p_kv_mig = dlsym(h, "zwaan_kv_migrate_seq");
-    void * p_exec_stats = dlsym(h, "zwaan_context_get_exec_stats");
+    fn_abi_version p_abi = (fn_abi_version) zwaan_dl_sym(h, "zwaan_engine_abi_version");
+    fn_status_name p_name = (fn_status_name) zwaan_dl_sym(h, "zwaan_status_name");
+    fn_engine_default_params p_def = (fn_engine_default_params) zwaan_dl_sym(h, "zwaan_engine_default_params");
+    fn_engine_create p_create = (fn_engine_create) zwaan_dl_sym(h, "zwaan_engine_create");
+    fn_engine_free p_free = (fn_engine_free) zwaan_dl_sym(h, "zwaan_engine_free");
+    fn_engine_get_caps p_caps = (fn_engine_get_caps) zwaan_dl_sym(h, "zwaan_engine_get_capabilities");
+    fn_discover_devices p_disc = (fn_discover_devices) zwaan_dl_sym(h, "zwaan_engine_discover_devices");
+    void * p_sex_def = zwaan_dl_sym(h, "zwaan_sampling_ex_default_params");
+    void * p_sex_next = zwaan_dl_sym(h, "zwaan_sample_next_ex");
+    void * p_seq_create = zwaan_dl_sym(h, "zwaan_seq_create");
+    void * p_seq_destroy = zwaan_dl_sym(h, "zwaan_seq_destroy");
+    void * p_seq_reset = zwaan_dl_sym(h, "zwaan_seq_reset");
+    void * p_seq_seed = zwaan_dl_sym(h, "zwaan_seq_set_seed");
+    void * p_pkv_def = zwaan_dl_sym(h, "zwaan_paged_kv_default_params");
+    void * p_ctx_paged = zwaan_dl_sym(h, "zwaan_context_create_paged");
+    void * p_seq_fork = zwaan_dl_sym(h, "zwaan_seq_fork_prefix");
+    void * p_pkv_stats = zwaan_dl_sym(h, "zwaan_kv_get_paged_stats");
+    void * p_kv_mig = zwaan_dl_sym(h, "zwaan_kv_migrate_seq");
+    void * p_exec_stats = zwaan_dl_sym(h, "zwaan_context_get_exec_stats");
 
     if (!p_abi || !p_name || !p_def || !p_create || !p_free || !p_caps || !p_disc ||
         !p_sex_def || !p_sex_next || !p_seq_create || !p_seq_destroy || !p_seq_reset || !p_seq_seed ||
         !p_pkv_def || !p_ctx_paged || !p_seq_fork || !p_pkv_stats || !p_kv_mig || !p_exec_stats) {
         fprintf(stderr, "FAIL: missing canonical zwaan_* ABI symbols in %s\n", lib_path);
-        dlclose(h);
+        zwaan_dl_close(h);
         return 1;
     }
 
     if (p_abi() != ZWAAN_ENGINE_ABI_VERSION) {
         fprintf(stderr, "FAIL: abi version mismatch: got %u\n", p_abi());
-        dlclose(h);
+        zwaan_dl_close(h);
         return 1;
     }
     if (strcmp(p_name(ZWAAN_STATUS_OK), "ZWAAN_STATUS_OK") != 0) {
         fprintf(stderr, "FAIL: status name unexpected: %s\n", p_name(ZWAAN_STATUS_OK));
-        dlclose(h);
+        zwaan_dl_close(h);
         return 1;
     }
 
@@ -126,7 +172,7 @@ static int check_runtime_dlopen(const char * lib_path) {
     zwaan_engine_t * eng = NULL;
     if (p_create(&bad, &eng) != ZWAAN_STATUS_ABI_MISMATCH || eng != NULL) {
         fprintf(stderr, "FAIL: bad abi_version was not rejected\n");
-        dlclose(h);
+        zwaan_dl_close(h);
         return 1;
     }
 
@@ -136,7 +182,7 @@ static int check_runtime_dlopen(const char * lib_path) {
     zwaan_status_t st = p_create(&good, &eng);
     if (st != ZWAAN_STATUS_OK || eng == NULL) {
         fprintf(stderr, "FAIL: zwaan_engine_create returned %d\n", (int) st);
-        dlclose(h);
+        zwaan_dl_close(h);
         return 1;
     }
 
@@ -148,7 +194,7 @@ static int check_runtime_dlopen(const char * lib_path) {
     if (st != ZWAAN_STATUS_OK || caps.implementation_name[0] == '\0') {
         fprintf(stderr, "FAIL: zwaan_engine_get_capabilities returned %d\n", (int) st);
         p_free(eng);
-        dlclose(h);
+        zwaan_dl_close(h);
         return 1;
     }
 
@@ -163,7 +209,7 @@ static int check_runtime_dlopen(const char * lib_path) {
     if (st != ZWAAN_STATUS_OK) {
         fprintf(stderr, "FAIL: zwaan_engine_discover_devices returned %d\n", (int) st);
         p_free(eng);
-        dlclose(h);
+        zwaan_dl_close(h);
         return 1;
     }
 
@@ -171,7 +217,7 @@ static int check_runtime_dlopen(const char * lib_path) {
            caps.implementation_name, caps.backend_name, n_devs);
 
     p_free(eng);
-    dlclose(h);
+    zwaan_dl_close(h);
     return 0;
 }
 

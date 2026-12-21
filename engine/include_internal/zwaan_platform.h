@@ -1,0 +1,390 @@
+#pragma once
+// Small, reusable OS platform abstraction shared across Linux and Windows.
+// Isolates Win32 vs POSIX file I/O (64-bit offsets, UTF-8/Unicode paths),
+// read-only memory mapping, process/host memory probes, and shared library path lookup.
+// Zero llama.cpp dependencies.
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <string>
+
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#  include <psapi.h>
+#else
+#  include <cerrno>
+#  include <cstring>
+#  include <dlfcn.h>
+#  include <fcntl.h>
+#  include <sys/mman.h>
+#  include <sys/resource.h>
+#  include <sys/stat.h>
+#  include <unistd.h>
+#endif
+
+namespace zwaan::native::platform {
+
+#if defined(_WIN32)
+inline constexpr char kPathListSep = ';';
+inline constexpr char kPathSep = '\\';
+
+inline std::wstring utf8_to_wide(const std::string & s) {
+    if (s.empty()) { return {}; }
+    const int needed = MultiByteToWideChar(
+        CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0) { return {}; }
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(
+        CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
+    return out;
+}
+
+inline std::string wide_to_utf8(const std::wstring & ws) {
+    if (ws.empty()) { return {}; }
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) { return {}; }
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+inline std::string last_error_string(DWORD code) {
+    LPSTR buf = nullptr;
+    const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER |
+                        FORMAT_MESSAGE_FROM_SYSTEM |
+                        FORMAT_MESSAGE_IGNORE_INSERTS;
+    const DWORD n = FormatMessageA(
+        flags, nullptr, code, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+        reinterpret_cast<LPSTR>(&buf), 0, nullptr);
+    std::string msg;
+    if (n > 0 && buf) {
+        msg.assign(buf, n);
+        while (!msg.empty() && (msg.back() == '\r' || msg.back() == '\n' || msg.back() == ' ')) {
+            msg.pop_back();
+        }
+        LocalFree(buf);
+    } else {
+        msg = "Win32 error " + std::to_string(code);
+    }
+    return msg;
+}
+
+inline bool path_exists_utf8(const std::string & path) {
+    const std::wstring w = utf8_to_wide(path);
+    if (w.empty()) { return false; }
+    return GetFileAttributesW(w.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+inline std::string module_dir_from_address(const void * addr) {
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(addr), &mod) || !mod) {
+        return {};
+    }
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD n = GetModuleFileNameW(mod, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n == 0) { return {}; }
+        if (n < buf.size() - 1) {
+            buf.resize(n);
+            break;
+        }
+        if (buf.size() >= 32768) { return {}; }
+        buf.resize(buf.size() * 2);
+    }
+    const size_t slash = buf.find_last_of(L"\\/");
+    if (slash == std::wstring::npos || slash == 0) { return {}; }
+    return wide_to_utf8(buf.substr(0, slash));
+}
+
+inline size_t page_size() {
+    static const size_t ps = []() -> size_t {
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        return si.dwPageSize > 0 ? static_cast<size_t>(si.dwPageSize) : 4096u;
+    }();
+    return ps;
+}
+
+struct FileMapping {
+    HANDLE    file_handle = INVALID_HANDLE_VALUE;
+    HANDLE    map_handle  = nullptr;
+    uint8_t * base        = nullptr;
+    size_t    length      = 0;
+
+    FileMapping() = default;
+    ~FileMapping() { release(); }
+
+    FileMapping(const FileMapping &) = delete;
+    FileMapping & operator=(const FileMapping &) = delete;
+
+    bool is_open() const { return file_handle != INVALID_HANDLE_VALUE; }
+    int  compat_fd() const { return -1; }
+
+    void release() {
+        if (base) {
+            (void) UnmapViewOfFile(base);
+            base = nullptr;
+        }
+        length = 0;
+        if (map_handle) {
+            (void) CloseHandle(map_handle);
+            map_handle = nullptr;
+        }
+        if (file_handle != INVALID_HANDLE_VALUE) {
+            (void) CloseHandle(file_handle);
+            file_handle = INVALID_HANDLE_VALUE;
+        }
+    }
+
+    // Opens a regular disk file for read-only access (supports UTF-8/Unicode paths and >4 GiB files).
+    bool open_readonly(const std::string & path, uint64_t & out_size, bool & out_is_regular, std::string & out_err) {
+        release();
+        out_size = 0;
+        out_is_regular = false;
+        const std::wstring wpath = utf8_to_wide(path);
+        if (wpath.empty()) {
+            out_err = "invalid UTF-8 path: '" + path + "'";
+            return false;
+        }
+        HANDLE h = CreateFileW(
+            wpath.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            out_err = "failed to open GGUF shard '" + path + "': " + last_error_string(GetLastError());
+            return false;
+        }
+        const DWORD ftype = GetFileType(h);
+        if (ftype != FILE_TYPE_DISK) {
+            (void) CloseHandle(h);
+            out_is_regular = false;
+            out_err = "path is not a regular file: '" + path + "'";
+            return false;
+        }
+        LARGE_INTEGER sz{};
+        if (!GetFileSizeEx(h, &sz) || sz.QuadPart < 0) {
+            const DWORD code = GetLastError();
+            (void) CloseHandle(h);
+            out_err = "GetFileSizeEx failed for '" + path + "': " + last_error_string(code);
+            return false;
+        }
+        file_handle = h;
+        out_size = static_cast<uint64_t>(sz.QuadPart);
+        out_is_regular = true;
+        return true;
+    }
+
+    // Thread-safe positional read with 64-bit offset (does not mutate file pointer).
+    int64_t pread_exact(void * dst, size_t len, uint64_t offset) const {
+        if (file_handle == INVALID_HANDLE_VALUE || !dst || len == 0) { return 0; }
+        OVERLAPPED ov{};
+        ov.Offset     = static_cast<DWORD>(offset & 0xFFFFFFFFULL);
+        ov.OffsetHigh = static_cast<DWORD>((offset >> 32) & 0xFFFFFFFFULL);
+        const DWORD chunk = len > 0x7FFFFFFFU ? 0x7FFFFFFFU : static_cast<DWORD>(len);
+        DWORD read_bytes = 0;
+        if (!ReadFile(file_handle, dst, chunk, &read_bytes, &ov)) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_HANDLE_EOF) { return 0; }
+            return -1;
+        }
+        return static_cast<int64_t>(read_bytes);
+    }
+
+    bool map_readonly(uint64_t file_size, std::string & out_err) {
+        if (file_handle == INVALID_HANDLE_VALUE) {
+            out_err = "cannot map unopened file";
+            return false;
+        }
+        if (file_size == 0) {
+            out_err = "cannot map 0-byte file";
+            return false;
+        }
+        if (file_size > static_cast<uint64_t>(std::numeric_limits<SIZE_T>::max())) {
+            out_err = "file exceeds process virtual address space";
+            return false;
+        }
+        HANDLE mh = CreateFileMappingW(file_handle, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!mh) {
+            out_err = "CreateFileMappingW failed: " + last_error_string(GetLastError());
+            return false;
+        }
+        void * ptr = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, static_cast<SIZE_T>(file_size));
+        if (!ptr) {
+            const DWORD code = GetLastError();
+            (void) CloseHandle(mh);
+            out_err = "MapViewOfFile failed: " + last_error_string(code);
+            return false;
+        }
+        map_handle = mh;
+        base       = static_cast<uint8_t *>(ptr);
+        length     = static_cast<size_t>(file_size);
+        return true;
+    }
+};
+
+struct ProcessMemoryInfo {
+    uint64_t rss_bytes      = 0;
+    uint64_t rss_anon_bytes = 0;
+    uint64_t rss_file_bytes = 0;
+    uint64_t pss_bytes      = 0;
+    uint64_t swap_bytes     = 0;
+    uint64_t minor_faults   = 0;
+    uint64_t major_faults   = 0;
+};
+
+inline ProcessMemoryInfo probe_process_memory() {
+    ProcessMemoryInfo out{};
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof(pmc);
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(),
+                                reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&pmc),
+                                sizeof(pmc))) {
+        out.rss_bytes      = static_cast<uint64_t>(pmc.WorkingSetSize);
+        out.pss_bytes      = static_cast<uint64_t>(pmc.WorkingSetSize);
+        out.rss_anon_bytes = static_cast<uint64_t>(pmc.PrivateUsage);
+        out.swap_bytes     = pmc.PrivateUsage > pmc.WorkingSetSize
+            ? static_cast<uint64_t>(pmc.PrivateUsage - pmc.WorkingSetSize)
+            : 0;
+        out.major_faults   = static_cast<uint64_t>(pmc.PageFaultCount);
+    }
+    return out;
+}
+
+struct HostMemoryInfo {
+    uint64_t total_phys_bytes      = 0;
+    uint64_t avail_phys_bytes      = 0;
+    uint64_t total_pagefile_bytes  = 0;
+    uint64_t avail_pagefile_bytes  = 0;
+    bool     valid                 = false;
+};
+
+inline HostMemoryInfo probe_host_memory() {
+    HostMemoryInfo out{};
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        out.total_phys_bytes     = static_cast<uint64_t>(ms.ullTotalPhys);
+        out.avail_phys_bytes     = static_cast<uint64_t>(ms.ullAvailPhys);
+        out.total_pagefile_bytes = static_cast<uint64_t>(ms.ullTotalPageFile);
+        out.avail_pagefile_bytes = static_cast<uint64_t>(ms.ullAvailPageFile);
+        out.valid                = true;
+    }
+    return out;
+}
+
+#else // POSIX / Linux
+
+inline constexpr char kPathListSep = ':';
+inline constexpr char kPathSep = '/';
+
+inline bool path_exists_utf8(const std::string & path) {
+    return access(path.c_str(), R_OK) == 0;
+}
+
+inline std::string module_dir_from_address(const void * addr) {
+    Dl_info info{};
+    if (dladdr(addr, &info) == 0 || !info.dli_fname || info.dli_fname[0] == '\0') {
+        return {};
+    }
+    std::string path(info.dli_fname);
+    const size_t slash = path.find_last_of('/');
+    if (slash == std::string::npos || slash == 0) { return {}; }
+    return path.substr(0, slash);
+}
+
+inline size_t page_size() {
+    static const size_t ps = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    return ps > 0 ? ps : 4096u;
+}
+
+struct FileMapping {
+    int       fd     = -1;
+    uint8_t * base   = nullptr;
+    size_t    length = 0;
+
+    FileMapping() = default;
+    ~FileMapping() { release(); }
+
+    FileMapping(const FileMapping &) = delete;
+    FileMapping & operator=(const FileMapping &) = delete;
+
+    bool is_open() const { return fd >= 0; }
+    int  compat_fd() const { return fd; }
+
+    void release() {
+        if (base && base != MAP_FAILED && length > 0) {
+            (void) munmap(base, length);
+        }
+        base = nullptr;
+        length = 0;
+        if (fd >= 0) {
+            (void) close(fd);
+            fd = -1;
+        }
+    }
+
+    bool open_readonly(const std::string & path, uint64_t & out_size, bool & out_is_regular, std::string & out_err) {
+        release();
+        out_size = 0;
+        out_is_regular = false;
+        fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            out_err = "failed to open GGUF shard '" + path + "': " + std::strerror(errno);
+            return false;
+        }
+        struct stat st{};
+        if (fstat(fd, &st) != 0) {
+            out_err = "fstat failed for '" + path + "': " + std::strerror(errno);
+            release();
+            return false;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            out_err = "path is not a regular file: '" + path + "'";
+            release();
+            return false;
+        }
+        out_is_regular = true;
+        out_size = static_cast<uint64_t>(st.st_size);
+        return true;
+    }
+
+    int64_t pread_exact(void * dst, size_t len, uint64_t offset) const {
+        if (fd < 0 || !dst || len == 0) { return 0; }
+        for (;;) {
+            const ssize_t n = pread(fd, dst, len, static_cast<off_t>(offset));
+            if (n < 0 && errno == EINTR) { continue; }
+            return static_cast<int64_t>(n);
+        }
+    }
+
+    bool map_readonly(uint64_t file_size, std::string & out_err) {
+        void * ptr = mmap(nullptr, static_cast<size_t>(file_size), PROT_READ, MAP_PRIVATE, fd, 0);
+        if (ptr == MAP_FAILED) {
+            out_err = std::string("mmap failed: ") + std::strerror(errno);
+            return false;
+        }
+        base   = static_cast<uint8_t *>(ptr);
+        length = static_cast<size_t>(file_size);
+        return true;
+    }
+};
+
+#endif
+
+} // namespace zwaan::native::platform

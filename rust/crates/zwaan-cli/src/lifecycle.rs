@@ -22,16 +22,24 @@ pub fn spawn_daemon_background(
         .open(rt_dir.join("gateway.log"))
         .map_err(|e| e.to_string())?;
     let err_log = log.try_clone().map_err(|e| e.to_string())?;
-    Command::new(daemon_bin)
-        .arg("--manage-backend")
+    let mut cmd = Command::new(daemon_bin);
+    cmd.arg("--manage-backend")
         .arg("--config")
         .arg(cfg_path)
         .arg("--runtime-dir")
         .arg(rt_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
-        .stderr(Stdio::from(err_log))
-        .spawn()
+        .stderr(Stdio::from(err_log));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Detach from caller's console so Ctrl-C or closing the terminal does not kill zwaand.
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    }
+    cmd.spawn()
         .map_err(|e| format!("zwaand çalıştırılamadı ({}): {e}", daemon_bin.display()))
 }
 

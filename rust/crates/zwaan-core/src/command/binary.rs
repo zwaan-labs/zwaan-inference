@@ -163,9 +163,14 @@ pub fn default_ref_llama_server_for_backend(
     }
     let rr = repo_root?;
     let dirs = build_dir_order(preferred);
+    let exe_name = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
     for tree in ["scratch/llama.cpp-v240", "scratch/llama.cpp-next"] {
         for bdir in &dirs {
-            let p = rr.join(tree).join(bdir).join("bin/llama-server");
+            let p = rr.join(tree).join(bdir).join("bin").join(exe_name);
             if is_executable_file(&p) {
                 return Some(p);
             }
@@ -193,15 +198,20 @@ pub fn resolve_llama_server_binary_for_backend(
             return local.to_string_lossy().into_owned();
         }
     }
+    let exe_name = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
     if let Ok(path_env) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_env) {
-            let cand = dir.join("llama-server");
+            let cand = dir.join(exe_name);
             if is_executable_file(&cand) {
                 return cand.to_string_lossy().into_owned();
             }
         }
     }
-    "llama-server".into()
+    exe_name.into()
 }
 
 pub fn resolve_llama_server_binary(explicit: Option<&str>, repo_root: Option<&Path>) -> String {

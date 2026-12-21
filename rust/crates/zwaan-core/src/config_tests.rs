@@ -169,18 +169,32 @@ fn env_overrides_precedence_and_validation() {
 
     let home_tmp = TempDir::new().unwrap();
     let hstr = home_tmp.path().to_string_lossy().to_string();
-    assert_eq!(
-        resolve_runtime_dir_with(|k| (k == "HOME").then(|| hstr.clone())),
-        home_tmp.path().join(".config").join("zwaan")
-    );
-    fs::create_dir_all(home_tmp.path().join(".argus_runtime")).unwrap();
-    assert_eq!(
-        resolve_runtime_dir_with(|k| (k == "HOME").then(|| hstr.clone())),
-        home_tmp.path().join(".argus_runtime")
-    );
-    fs::create_dir_all(home_tmp.path().join(".config/zwaan")).unwrap();
-    assert_eq!(
-        resolve_runtime_dir_with(|k| (k == "HOME").then(|| hstr.clone())),
-        home_tmp.path().join(".config").join("zwaan")
-    );
+    #[cfg(not(windows))]
+    {
+        assert_eq!(
+            resolve_runtime_dir_with(|k| (k == "HOME").then(|| hstr.clone())),
+            home_tmp.path().join(".config").join("zwaan")
+        );
+        fs::create_dir_all(home_tmp.path().join(".argus_runtime")).unwrap();
+        assert_eq!(
+            resolve_runtime_dir_with(|k| (k == "HOME").then(|| hstr.clone())),
+            home_tmp.path().join(".argus_runtime")
+        );
+        fs::create_dir_all(home_tmp.path().join(".config/zwaan")).unwrap();
+        assert_eq!(
+            resolve_runtime_dir_with(|k| (k == "HOME").then(|| hstr.clone())),
+            home_tmp.path().join(".config").join("zwaan")
+        );
+    }
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            resolve_runtime_dir_with(|k| (k == "LOCALAPPDATA").then(|| hstr.clone())),
+            home_tmp.path().join("zwaan")
+        );
+        assert_eq!(
+            resolve_runtime_dir_with(|k| (k == "USERPROFILE").then(|| hstr.clone())),
+            home_tmp.path().join("zwaan")
+        );
+    }
 }

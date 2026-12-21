@@ -373,10 +373,20 @@ where
             }
         }
     }
+    if cfg!(windows) {
+        let base = get("LOCALAPPDATA")
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| get("USERPROFILE").filter(|v| !v.trim().is_empty()))
+            .or_else(|| get("HOME").filter(|v| !v.trim().is_empty()))
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        return base.join("zwaan");
+    }
     let home = get("HOME")
         .filter(|h| !h.trim().is_empty())
+        .or_else(|| get("USERPROFILE").filter(|u| !u.trim().is_empty()))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"));
+        .unwrap_or_else(std::env::temp_dir);
     let zwaan_dir = get("XDG_CONFIG_HOME")
         .filter(|x| !x.trim().is_empty())
         .map(|x| PathBuf::from(x).join("zwaan"))
@@ -401,14 +411,23 @@ pub fn cache_dir() -> PathBuf {
             return PathBuf::from(explicit);
         }
     }
+    if cfg!(windows) {
+        if let Some(base) = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        {
+            return PathBuf::from(base).join("zwaan").join("cache");
+        }
+    }
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
         if !xdg.trim().is_empty() {
             return PathBuf::from(xdg).join("zwaan");
         }
     }
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .unwrap_or_else(std::env::temp_dir)
         .join(".cache")
         .join("zwaan")
 }

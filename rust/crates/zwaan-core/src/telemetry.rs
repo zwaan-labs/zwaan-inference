@@ -447,18 +447,76 @@ pub fn read_ram_metrics_from(meminfo_path: &Path) -> Option<RamMetrics> {
     })
 }
 
-pub fn read_ram_metrics() -> Option<RamMetrics> {
-    let mut m = read_ram_metrics_from(Path::new("/proc/meminfo"))?;
-    let (cg_lim, cg_avail) =
-        read_cgroup_v2_memory_from(Path::new("/proc/self/cgroup"), Path::new("/sys/fs/cgroup"));
-    m.cgroup_limit_mib = cg_lim;
-    m.cgroup_available_mib = cg_avail;
-    if let Ok(psi_text) = fs::read_to_string("/proc/pressure/memory") {
-        let (s10, f10) = parse_psi_memory_text(&psi_text);
-        m.psi_some_avg10 = s10;
-        m.psi_full_avg10 = f10;
+#[cfg(windows)]
+fn read_ram_metrics_windows() -> Option<RamMetrics> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
     }
-    Some(m)
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut ms = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut ms) } == 0 {
+        return None;
+    }
+    let total_mib = (ms.ull_total_phys as f64) / (1024.0 * 1024.0);
+    let avail_mib = (ms.ull_avail_phys as f64) / (1024.0 * 1024.0);
+    let used_mib = (total_mib - avail_mib).max(0.0);
+    Some(RamMetrics {
+        total_mib: round1(total_mib),
+        available_mib: round1(avail_mib),
+        used_mib: round1(used_mib),
+        total_gib: round1(total_mib / 1024.0),
+        used_gib: round1(used_mib / 1024.0),
+        // Windows ullTotalPageFile is commit limit (RAM + pagefile), not swap; keep swap 0.
+        swap_total_mib: 0.0,
+        swap_free_mib: 0.0,
+        cgroup_limit_mib: None,
+        cgroup_available_mib: None,
+        psi_some_avg10: None,
+        psi_full_avg10: None,
+    })
+}
+
+pub fn read_ram_metrics() -> Option<RamMetrics> {
+    #[cfg(windows)]
+    {
+        read_ram_metrics_windows()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut m = read_ram_metrics_from(Path::new("/proc/meminfo"))?;
+        let (cg_lim, cg_avail) =
+            read_cgroup_v2_memory_from(Path::new("/proc/self/cgroup"), Path::new("/sys/fs/cgroup"));
+        m.cgroup_limit_mib = cg_lim;
+        m.cgroup_available_mib = cg_avail;
+        if let Ok(psi_text) = fs::read_to_string("/proc/pressure/memory") {
+            let (s10, f10) = parse_psi_memory_text(&psi_text);
+            m.psi_some_avg10 = s10;
+            m.psi_full_avg10 = f10;
+        }
+        Some(m)
+    }
 }
 
 pub fn read_available_ram_mib() -> Option<f64> {

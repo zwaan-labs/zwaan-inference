@@ -729,10 +729,42 @@ pub fn candidate_library_paths_for(
             }
         }
     }
-    for name in so_names.iter().rev() {
+    for name in so_names {
         out.push(PathBuf::from(name));
     }
     out
+}
+
+#[cfg(test)]
+mod load_order_tests {
+    use super::*;
+
+    #[test]
+    fn zwaan_library_names_precede_legacy_argus_names() {
+        let cands = candidate_library_paths_for(EngineImplementation::Native, None);
+        let tail: Vec<String> = cands
+            .iter()
+            .filter_map(|p| {
+                if p.components().count() == 1 {
+                    p.file_name().and_then(|s| s.to_str()).map(String::from)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let first_zwaan = tail
+            .iter()
+            .position(|n| n.contains("zwaan"))
+            .expect("zwaan name");
+        let first_argus = tail
+            .iter()
+            .position(|n| n.contains("argus"))
+            .expect("argus name");
+        assert!(
+            first_zwaan < first_argus,
+            "zwaan library must be tried before legacy argus: {tail:?}"
+        );
+    }
 }
 
 #[cfg(test)]

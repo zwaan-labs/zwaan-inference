@@ -75,9 +75,35 @@ mod win_proc {
     extern "system" {
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
         fn GetExitCodeProcess(process: Handle, exit_code: *mut u32) -> i32;
+        fn QueryFullProcessImageNameW(
+            process: Handle,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
         fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
         fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
         fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    fn process_image_name(h: Handle) -> Option<String> {
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) };
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        Some(
+            full.rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&full)
+                .to_ascii_lowercase(),
+        )
+    }
+
+    fn matches_expected_zwaan_exe(name: &str) -> bool {
+        name.contains("zwaan") || name.contains("llama-server")
     }
 
     pub fn is_pid_alive(pid: u32) -> bool {
@@ -88,12 +114,17 @@ mod win_proc {
             }
             let mut code: u32 = 0;
             let ok = GetExitCodeProcess(h, &mut code);
+            let matched = process_image_name(h)
+                .map(|n| matches_expected_zwaan_exe(&n))
+                .unwrap_or(false);
             CloseHandle(h);
-            ok != 0 && code == STILL_ACTIVE
+            ok != 0 && code == STILL_ACTIVE && matched
         }
     }
 
-    pub fn terminate_pid(pid: u32, wait_ms: u32) -> bool {
+    /// Terminate only if executable identity matches zwaan/zwaand/llama-server.
+    /// Returns true strictly when termination succeeded and the process exited.
+    pub fn terminate_verified_pid(pid: u32, wait_ms: u32) -> bool {
         unsafe {
             let h = OpenProcess(
                 PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
@@ -108,10 +139,17 @@ mod win_proc {
                 CloseHandle(h);
                 return false;
             }
-            let _ = TerminateProcess(h, 1);
-            let _ = WaitForSingleObject(h, wait_ms);
+            let matched = process_image_name(h)
+                .map(|n| matches_expected_zwaan_exe(&n))
+                .unwrap_or(false);
+            if !matched {
+                CloseHandle(h);
+                return false;
+            }
+            let term_ok = TerminateProcess(h, 1) != 0;
+            let wait_res = WaitForSingleObject(h, wait_ms);
             CloseHandle(h);
-            true
+            term_ok && wait_res == 0
         }
     }
 }
@@ -165,9 +203,9 @@ pub(crate) fn stop_pid_file(pid_file: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        // Note: Windows console daemon shutdown should ideally use Ctrl-C or HTTP drain;
-        // TerminateProcess via kernel32 avoids locale-dependent tasklist/taskkill parsing.
-        let _ = win_proc::terminate_pid(pid as u32, 5000);
+        if !win_proc::terminate_verified_pid(pid as u32, 5000) {
+            return false;
+        }
     }
     let _ = fs::remove_file(pid_file);
     true

@@ -22,9 +22,18 @@
 typedef HMODULE zwaan_dl_handle_t;
 static char g_win32_err[128];
 static zwaan_dl_handle_t zwaan_dl_open_wide(const wchar_t * wpath) {
+    /* LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR requires a fully qualified path (else error 87). */
+    wchar_t full[4096];
+    DWORD full_len = GetFullPathNameW(wpath, 4096, full, NULL);
+    if (full_len == 0 || full_len >= 4096) {
+        DWORD err = GetLastError();
+        (void) _snprintf_s(g_win32_err, sizeof(g_win32_err), _TRUNCATE,
+                           "GetFullPathNameW failed (Win32 error %lu)", (unsigned long) err);
+        return NULL;
+    }
     /* Deterministic DLL search: resolve sibling deps from DLL dir without untrusted CWD. */
     HMODULE h = LoadLibraryExW(
-        wpath, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        full, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!h) {
         DWORD err = GetLastError();
         (void) _snprintf_s(g_win32_err, sizeof(g_win32_err), _TRUNCATE,

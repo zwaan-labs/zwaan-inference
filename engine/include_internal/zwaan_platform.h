@@ -37,12 +37,15 @@ inline constexpr char kPathSep = '\\';
 
 inline std::wstring utf8_to_wide(const std::string & s) {
     if (s.empty()) { return {}; }
+    if (s.size() > static_cast<size_t>(std::numeric_limits<int>::max())) { return {}; }
+    // MB_ERR_INVALID_CHARS rejects malformed UTF-8 instead of silently substituting U+FFFD.
     const int needed = MultiByteToWideChar(
-        CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+        CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
     if (needed <= 0) { return {}; }
     std::wstring out(static_cast<size_t>(needed), L'\0');
-    MultiByteToWideChar(
-        CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
+    const int written = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), out.data(), needed);
+    if (written != needed) { return {}; }
     return out;
 }
 
@@ -118,10 +121,14 @@ inline size_t page_size() {
 }
 
 struct FileMapping {
-    HANDLE    file_handle = INVALID_HANDLE_VALUE;
-    HANDLE    map_handle  = nullptr;
-    uint8_t * base        = nullptr;
-    size_t    length      = 0;
+    HANDLE           file_handle = INVALID_HANDLE_VALUE;
+    HANDLE           map_handle  = nullptr;
+    uint8_t *        base        = nullptr;
+    size_t           length      = 0;
+    // Serializes synchronous Win32 OVERLAPPED positional reads (which update the kernel
+    // file pointer) so concurrent pread_exact() calls on one handle remain race-free
+    // without allocating per-read kernel event handles.
+    mutable SRWLOCK  read_lock   = SRWLOCK_INIT;
 
     FileMapping() = default;
     ~FileMapping() { release(); }
@@ -190,7 +197,8 @@ struct FileMapping {
         return true;
     }
 
-    // Thread-safe positional read with 64-bit offset (does not mutate file pointer).
+    // Thread-safe positional read with 64-bit offset (serialized via SRWLOCK on Windows
+    // because synchronous ReadFile with OVERLAPPED mutates the handle's file pointer).
     int64_t pread_exact(void * dst, size_t len, uint64_t offset) const {
         if (file_handle == INVALID_HANDLE_VALUE || !dst || len == 0) { return 0; }
         OVERLAPPED ov{};
@@ -198,8 +206,11 @@ struct FileMapping {
         ov.OffsetHigh = static_cast<DWORD>((offset >> 32) & 0xFFFFFFFFULL);
         const DWORD chunk = len > 0x7FFFFFFFU ? 0x7FFFFFFFU : static_cast<DWORD>(len);
         DWORD read_bytes = 0;
-        if (!ReadFile(file_handle, dst, chunk, &read_bytes, &ov)) {
-            const DWORD err = GetLastError();
+        AcquireSRWLockExclusive(&read_lock);
+        const BOOL ok = ReadFile(file_handle, dst, chunk, &read_bytes, &ov);
+        const DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+        ReleaseSRWLockExclusive(&read_lock);
+        if (!ok) {
             if (err == ERROR_HANDLE_EOF) { return 0; }
             return -1;
         }
@@ -255,11 +266,14 @@ inline ProcessMemoryInfo probe_process_memory() {
     if (K32GetProcessMemoryInfo(GetCurrentProcess(),
                                 reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&pmc),
                                 sizeof(pmc))) {
+        // Windows semantics differ from Linux /proc/self/smaps_rollup & getrusage:
+        // - WorkingSetSize includes shared pages (true PSS is not exposed by Win32).
+        // - PrivateUsage is private committed virtual bytes (not strictly resident anon).
+        // - PageFaultCount combines soft (minor) and hard (major) page faults.
+        // - Do NOT treat (PrivateUsage - WorkingSetSize) as swap; keep swap_bytes = 0.
         out.rss_bytes      = static_cast<uint64_t>(pmc.WorkingSetSize);
         out.pss_bytes      = static_cast<uint64_t>(pmc.WorkingSetSize);
         out.rss_anon_bytes = static_cast<uint64_t>(pmc.PrivateUsage);
-        // Do NOT treat (PrivateUsage - WorkingSetSize) as swap: Windows private committed
-        // pages include untouched/standby/shared allocations and would trigger false MoE rejections.
         out.swap_bytes     = 0;
         out.major_faults   = static_cast<uint64_t>(pmc.PageFaultCount);
     }

@@ -20,19 +20,34 @@
 #  endif
 #  include <windows.h>
 typedef HMODULE zwaan_dl_handle_t;
-static zwaan_dl_handle_t zwaan_dl_open(const char * path) {
-    int needed = MultiByteToWideChar(CP_UTF8, 0, path, -1, NULL, 0);
-    if (needed <= 0) return NULL;
-    wchar_t wpath[4096];
-    if (needed > 4096) return NULL;
-    MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, needed);
+static char g_win32_err[128];
+static zwaan_dl_handle_t zwaan_dl_open_wide(const wchar_t * wpath) {
     /* Deterministic DLL search: resolve sibling deps from DLL dir without untrusted CWD. */
     HMODULE h = LoadLibraryExW(
         wpath, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!h) {
-        h = LoadLibraryW(wpath);
+        DWORD err = GetLastError();
+        (void) _snprintf_s(g_win32_err, sizeof(g_win32_err), _TRUNCATE,
+                           "LoadLibraryExW failed (Win32 error %lu)", (unsigned long) err);
     }
     return h;
+}
+static zwaan_dl_handle_t zwaan_dl_open(const char * path) {
+    int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    if (needed <= 0) {
+        (void) _snprintf_s(g_win32_err, sizeof(g_win32_err), _TRUNCATE, "invalid UTF-8 DLL path");
+        return NULL;
+    }
+    wchar_t wpath[4096];
+    if (needed > 4096) {
+        (void) _snprintf_s(g_win32_err, sizeof(g_win32_err), _TRUNCATE, "DLL path too long");
+        return NULL;
+    }
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wpath, needed) != needed) {
+        (void) _snprintf_s(g_win32_err, sizeof(g_win32_err), _TRUNCATE, "UTF-8 conversion failed");
+        return NULL;
+    }
+    return zwaan_dl_open_wide(wpath);
 }
 static void * zwaan_dl_sym(zwaan_dl_handle_t h, const char * name) {
     return (void *) GetProcAddress(h, name);
@@ -41,7 +56,7 @@ static void zwaan_dl_close(zwaan_dl_handle_t h) {
     if (h) FreeLibrary(h);
 }
 static const char * zwaan_dl_error(void) {
-    return "LoadLibraryW failed";
+    return g_win32_err[0] ? g_win32_err : "LoadLibraryExW failed";
 }
 #else
 #  include <dlfcn.h>
@@ -224,6 +239,24 @@ static int check_runtime_dlopen(const char * lib_path) {
     return 0;
 }
 
+#if defined(_WIN32)
+int wmain(int argc, wchar_t ** argv) {
+    if (check_static_abi() != 0) {
+        return 1;
+    }
+    if (argc >= 2 && argv[1][0] != L'\0') {
+        char utf8_buf[4096];
+        int n = WideCharToMultiByte(CP_UTF8, 0, argv[1], -1, utf8_buf, (int) sizeof(utf8_buf), NULL, NULL);
+        if (n <= 0) {
+            fprintf(stderr, "FAIL: WideCharToMultiByte failed for argv[1]\n");
+            return 1;
+        }
+        return check_runtime_dlopen(utf8_buf);
+    }
+    printf("PASS: zwaan C99 static ABI check ok\n");
+    return 0;
+}
+#else
 int main(int argc, char ** argv) {
     if (check_static_abi() != 0) {
         return 1;
@@ -234,3 +267,4 @@ int main(int argc, char ** argv) {
     printf("PASS: zwaan C99 static ABI check ok\n");
     return 0;
 }
+#endif

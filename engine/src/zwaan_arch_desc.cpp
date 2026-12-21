@@ -584,7 +584,7 @@ ArchValidationResult extract_and_validate_arch(
             }
             out_desc.any_swa_layer = (out_desc.n_layers > 0);
         } else {
-            std::fill(out_desc.is_swa_layer.begin(), out_desc.is_swa_layer.end(), 1u);
+            std::fill(out_desc.is_swa_layer.begin(), out_desc.is_swa_layer.end(), uint8_t{1});
             out_desc.any_swa_layer = true;
         }
     }

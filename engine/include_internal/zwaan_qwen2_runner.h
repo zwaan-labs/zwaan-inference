@@ -56,19 +56,58 @@ inline bool dir_contains_file_win32(const std::wstring & dir, const wchar_t * fi
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
-// Discover a CUDA 12.x bin directory that actually contains cublas64_12.dll
-// (never blindly trusts CUDA_PATH or selects CUDA 13.x when both coexist).
-inline std::wstring find_cuda12_bin_dir_win32() {
-    auto check_dir = [](const std::wstring & d) -> bool {
-        return dir_contains_file_win32(d, L"cublas64_12.dll");
-    };
-    if (const wchar_t * env_cuda = _wgetenv(L"CUDA_PATH"); env_cuda && env_cuda[0] != L'\0') {
+// Parse directory names like L"v12.8" or L"v12.10.1" into numeric (major, minor, patch).
+inline bool parse_cuda_version_win32(const std::wstring & name, uint32_t & maj, uint32_t & min, uint32_t & pat) {
+    maj = min = pat = 0;
+    size_t i = 0;
+    if (i < name.size() && (name[i] == L'v' || name[i] == L'V')) { ++i; }
+    if (i >= name.size()) { return false; }
+    uint32_t parts[3]{};
+    int count = 0;
+    while (i < name.size() && count < 3) {
+        if (name[i] < L'0' || name[i] > L'9') { return false; }
+        uint64_t val = 0;
+        while (i < name.size() && name[i] >= L'0' && name[i] <= L'9') {
+            val = val * 10 + static_cast<uint64_t>(name[i] - L'0');
+            if (val > 999999ULL) { return false; }
+            ++i;
+        }
+        parts[count++] = static_cast<uint32_t>(val);
+        if (i < name.size()) {
+            if (name[i] != L'.') { return false; }
+            ++i;
+            if (i >= name.size()) { return false; }
+        }
+    }
+    if (i != name.size() || count == 0) { return false; }
+    maj = parts[0];
+    min = parts[1];
+    pat = parts[2];
+    return true;
+}
+
+inline bool has_required_cuda12_dlls_win32(const std::wstring & dir) {
+    return dir_contains_file_win32(dir, L"cudart64_12.dll") &&
+           dir_contains_file_win32(dir, L"cublas64_12.dll") &&
+           dir_contains_file_win32(dir, L"cublasLt64_12.dll");
+}
+
+// Discover a CUDA 12.x bin directory that actually contains cudart64_12.dll,
+// cublas64_12.dll, and cublasLt64_12.dll (never trusts CUDA_PATH blindly or
+// selects CUDA 13.x when both coexist).
+inline std::wstring find_cuda12_bin_dir_win32(
+    const wchar_t * cuda_root_override = nullptr,
+    const wchar_t * cuda_path_override = nullptr,
+    const wchar_t * path_override = nullptr) {
+    const wchar_t * env_cuda = cuda_path_override ? cuda_path_override : _wgetenv(L"CUDA_PATH");
+    if (env_cuda && env_cuda[0] != L'\0') {
         std::wstring cand(env_cuda);
         if (cand.back() != L'\\' && cand.back() != L'/') { cand.push_back(L'\\'); }
         cand += L"bin";
-        if (check_dir(cand)) { return cand; }
+        if (has_required_cuda12_dlls_win32(cand)) { return cand; }
     }
-    if (const wchar_t * env_path = _wgetenv(L"PATH"); env_path && env_path[0] != L'\0') {
+    const wchar_t * env_path = path_override ? path_override : _wgetenv(L"PATH");
+    if (env_path && env_path[0] != L'\0') {
         std::wstring all(env_path);
         size_t start = 0;
         while (start <= all.size()) {
@@ -76,25 +115,39 @@ inline std::wstring find_cuda12_bin_dir_win32() {
             std::wstring seg = (sep == std::wstring::npos)
                 ? all.substr(start)
                 : all.substr(start, sep - start);
-            if (check_dir(seg)) { return seg; }
+            if (!seg.empty() && has_required_cuda12_dlls_win32(seg)) { return seg; }
             if (sep == std::wstring::npos) { break; }
             start = sep + 1;
         }
     }
-    const std::wstring root = L"C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA";
+    const std::wstring root = cuda_root_override
+        ? std::wstring(cuda_root_override)
+        : std::wstring(L"C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA");
     WIN32_FIND_DATAW fd{};
     HANDLE h = FindFirstFileW((root + L"\\v12.*").c_str(), &fd);
     if (h != INVALID_HANDLE_VALUE) {
-        std::vector<std::wstring> matches;
+        struct VerCand {
+            uint32_t maj, min, pat;
+            std::wstring bin;
+        };
+        std::vector<VerCand> matches;
         do {
             if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) { continue; }
+            uint32_t maj = 0, min = 0, pat = 0;
+            if (!parse_cuda_version_win32(fd.cFileName, maj, min, pat) || maj != 12) { continue; }
             std::wstring cand = root + L"\\" + fd.cFileName + L"\\bin";
-            if (check_dir(cand)) { matches.push_back(cand); }
+            if (has_required_cuda12_dlls_win32(cand)) {
+                matches.push_back({maj, min, pat, std::move(cand)});
+            }
         } while (FindNextFileW(h, &fd) != 0);
         FindClose(h);
         if (!matches.empty()) {
-            std::sort(matches.begin(), matches.end(), std::greater<std::wstring>());
-            return matches.front();
+            std::sort(matches.begin(), matches.end(), [](const VerCand & a, const VerCand & b) {
+                if (a.maj != b.maj) return a.maj > b.maj;
+                if (a.min != b.min) return a.min > b.min;
+                return a.pat > b.pat;
+            });
+            return matches.front().bin;
         }
     }
     return {};
@@ -114,14 +167,29 @@ inline void load_ggml_backend_dll_win32(const std::wstring & full_path) {
     const DWORD canon_len = GetFullPathNameW(full_path.c_str(), 32768, canon, nullptr);
     if (canon_len == 0 || canon_len >= 32768) { return; }
     const std::wstring key(canon, canon_len);
+    const size_t slash = key.find_last_of(L"\\/");
+    const std::wstring fname = (slash == std::wstring::npos) ? key : key.substr(slash + 1);
 
-    // Track loaded paths, HMODULEs, and AddDllDirectory cookies for process lifetime
-    // (prevents double init / premature unload).
+    // Track loaded paths, registered DLL directories, HMODULEs, and AddDllDirectory
+    // cookies for process lifetime (prevents double init / duplicate cookies / premature unload).
     static std::mutex s_mod_mu;
     static std::vector<std::wstring> s_loaded_paths;
+    static std::vector<std::wstring> s_registered_dirs;
     static std::vector<HMODULE> s_loaded_mods;
     static std::vector<DLL_DIRECTORY_COOKIE> s_dll_dir_cookies;
     static bool s_cuda_dir_registered = false;
+    auto register_dir_once = [&](const std::wstring & dir) -> bool {
+        if (dir.empty()) { return false; }
+        std::lock_guard<std::mutex> lk(s_mod_mu);
+        for (const auto & d : s_registered_dirs) {
+            if (_wcsicmp(d.c_str(), dir.c_str()) == 0) { return true; }
+        }
+        DLL_DIRECTORY_COOKIE cookie = AddDllDirectory(dir.c_str());
+        if (!cookie) { return false; }
+        s_registered_dirs.push_back(dir);
+        s_dll_dir_cookies.push_back(cookie);
+        return true;
+    };
     {
         std::lock_guard<std::mutex> lk(s_mod_mu);
         for (const auto & p : s_loaded_paths) {
@@ -129,29 +197,25 @@ inline void load_ggml_backend_dll_win32(const std::wstring & full_path) {
         }
     }
 
-    const bool is_cuda = (key.find(L"ggml-cuda.dll") != std::wstring::npos) ||
-                         (key.find(L"GGML-CUDA.DLL") != std::wstring::npos);
+    const bool is_cuda = (_wcsicmp(fname.c_str(), L"ggml-cuda.dll") == 0);
     if (is_cuda) {
-        std::lock_guard<std::mutex> lk(s_mod_mu);
-        if (!s_cuda_dir_registered) {
-            s_cuda_dir_registered = true;
+        bool need_cuda_dir = false;
+        {
+            std::lock_guard<std::mutex> lk(s_mod_mu);
+            need_cuda_dir = !s_cuda_dir_registered;
+        }
+        if (need_cuda_dir) {
             const std::wstring cuda_bin = find_cuda12_bin_dir_win32();
-            if (!cuda_bin.empty()) {
-                if (DLL_DIRECTORY_COOKIE cookie = AddDllDirectory(cuda_bin.c_str())) {
-                    s_dll_dir_cookies.push_back(cookie);
-                }
+            if (!cuda_bin.empty() && register_dir_once(cuda_bin)) {
+                std::lock_guard<std::mutex> lk(s_mod_mu);
+                s_cuda_dir_registered = true;
             }
         }
     }
 
-    // Also register the DLL's own directory so sibling ggml-base.dll resolves deterministically.
-    const size_t slash = key.find_last_of(L"\\/");
+    // Also register the DLL's own directory once so sibling ggml-base.dll resolves deterministically.
     if (slash != std::wstring::npos && slash > 0) {
-        const std::wstring dll_dir = key.substr(0, slash);
-        std::lock_guard<std::mutex> lk(s_mod_mu);
-        if (DLL_DIRECTORY_COOKIE cookie = AddDllDirectory(dll_dir.c_str())) {
-            s_dll_dir_cookies.push_back(cookie);
-        }
+        (void) register_dir_once(key.substr(0, slash));
     }
 
     HMODULE mod = LoadLibraryExW(
@@ -166,6 +230,13 @@ inline void load_ggml_backend_dll_win32(const std::wstring & full_path) {
                 "zwaan: failed to load CUDA backend '%s' (Win32 error %lu: %s). "
                 "Verify CUDA 12.x runtime DLLs (cudart64_12.dll, cublas64_12.dll, cublasLt64_12.dll) "
                 "and Visual C++ Redistributable (vcruntime140.dll, msvcp140.dll) are installed.\n",
+                platform::wide_to_utf8(key).c_str(),
+                static_cast<unsigned long>(err),
+                platform::last_error_string(err).c_str());
+        } else {
+            std::fprintf(
+                stderr,
+                "zwaan: failed to load backend '%s' (Win32 error %lu: %s).\n",
                 platform::wide_to_utf8(key).c_str(),
                 static_cast<unsigned long>(err),
                 platform::last_error_string(err).c_str());

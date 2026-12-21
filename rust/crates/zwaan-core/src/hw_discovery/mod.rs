@@ -484,15 +484,26 @@ pub fn read_system_health_from(meminfo_path: &Path, psi_path: &Path) -> SystemHe
         }
     }
 
-    let mut ram_total_mib = round1(mem_total_kb as f64 / 1024.0);
-    let mut ram_available_mib = round1(mem_avail_kb as f64 / 1024.0);
-    #[cfg(windows)]
-    if mem_total_kb == 0 {
-        if let Some(m) = crate::telemetry::read_ram_metrics() {
-            ram_total_mib = round1(m.total_mib);
-            ram_available_mib = round1(m.available_mib);
+    let (ram_total_mib, ram_available_mib) = {
+        let total = round1(mem_total_kb as f64 / 1024.0);
+        let avail = round1(mem_avail_kb as f64 / 1024.0);
+        #[cfg(windows)]
+        {
+            if mem_total_kb == 0 {
+                if let Some(m) = crate::telemetry::read_ram_metrics() {
+                    (round1(m.total_mib), round1(m.available_mib))
+                } else {
+                    (total, avail)
+                }
+            } else {
+                (total, avail)
+            }
         }
-    }
+        #[cfg(not(windows))]
+        {
+            (total, avail)
+        }
+    };
     let ram_used_mib = round1((ram_total_mib - ram_available_mib).max(0.0));
     let swap_total_mib = round1(swap_total_kb as f64 / 1024.0);
     let swap_free_mib = round1(swap_free_kb as f64 / 1024.0);

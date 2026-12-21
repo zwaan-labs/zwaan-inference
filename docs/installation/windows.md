@@ -46,7 +46,9 @@ cargo build --manifest-path rust\Cargo.toml --release --bins
 
 ## Build Steps (CUDA 12.8)
 
-Add `-DGGML_CUDA=ON -DGGML_CUDA_COMPRESSION_MODE=size -DCMAKE_CUDA_ARCHITECTURES="75-virtual;80-virtual;86-real;89-real"` when configuring `build-ggml` (with `CUDA_PATH` pointing to CUDA Toolkit 12.8). Ensure `cudart64_12.dll`, `cublas64_12.dll`, and `cublasLt64_12.dll` are discoverable via `PATH` at runtime.
+Add `-DGGML_CUDA=ON -DGGML_CUDA_COMPRESSION_MODE=size -DCMAKE_CUDA_ARCHITECTURES="75-virtual;80-virtual;86-real;89-real"` when configuring `build-ggml` (with `CUDA_PATH` pointing to CUDA Toolkit 12.8; canonical flags live in `tools/packaging/windows_cuda_build_config.json`). Ensure all three CUDA 12.8 runtime DLLs (`cudart64_12.dll`, `cublas64_12.dll`, and `cublasLt64_12.dll`) are discoverable via `CUDA_PATH\bin`, `PATH`, or `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.*\bin` at runtime. When CUDA 12.8 and 13.x coexist, Zwaan's C++, Rust, Python, PowerShell, and CMD loaders validate all three CUDA 12 DLLs and select the highest numeric `v12.*` directory (never CUDA 13.x).
+
+Native-only portable ZIPs intentionally omit `llama-server.exe`; `zwaan.exe doctor --json` validates the native engine (`zwaan_native_engine.dll`) directly and reports optional `llama-server.exe` as non-fatal.
 
 ## Packaging Portable Release ZIPs
 

@@ -21,6 +21,28 @@
 #  include <windows.h>
 typedef HMODULE zwaan_dl_handle_t;
 static char g_win32_err[128];
+static void zwaan_register_backend_dirs_win32(void) {
+    /* Register explicit ZWAAN_BACKEND_DIR entries so LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+     * resolves split build-dir deps (e.g. ggml-base.dll) without weakening CWD isolation. */
+    wchar_t buf[32768];
+    DWORD n = GetEnvironmentVariableW(L"ZWAAN_BACKEND_DIR", buf, 32768);
+    if (n == 0 || n >= 32768) return;
+    wchar_t * cur = buf;
+    while (*cur != L'\0') {
+        wchar_t * sep = wcschr(cur, L';');
+        if (sep) *sep = L'\0';
+        if (*cur != L'\0') {
+            wchar_t full[4096];
+            DWORD fl = GetFullPathNameW(cur, 4096, full, NULL);
+            if (fl > 0 && fl < 4096) {
+                (void) AddDllDirectory(full);
+            }
+        }
+        if (!sep) break;
+        cur = sep + 1;
+    }
+}
+
 static zwaan_dl_handle_t zwaan_dl_open_wide(const wchar_t * wpath) {
     /* LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR requires a fully qualified path (else error 87). */
     wchar_t full[4096];
@@ -31,7 +53,8 @@ static zwaan_dl_handle_t zwaan_dl_open_wide(const wchar_t * wpath) {
                            "GetFullPathNameW failed (Win32 error %lu)", (unsigned long) err);
         return NULL;
     }
-    /* Deterministic DLL search: resolve sibling deps from DLL dir without untrusted CWD. */
+    zwaan_register_backend_dirs_win32();
+    /* Deterministic DLL search: resolve sibling deps from DLL dir + ZWAAN_BACKEND_DIR without untrusted CWD. */
     HMODULE h = LoadLibraryExW(
         full, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!h) {

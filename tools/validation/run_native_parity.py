@@ -65,6 +65,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--flash-attn", choices=("true", "false"), default="true")
     ap.add_argument("--git-sha", default="unknown")
     ap.add_argument("--dump-logits", type=Path, default=None, help="Optional path to write raw step-0 float32 logits")
+    ap.add_argument("--dump-step-logits-dir", type=Path, default=None, help="Optional dir to write raw step-N float32 logits")
     ap.add_argument("--compare-manifest", type=Path, default=None, help="Optional golden JSON manifest to compare against")
     ap.add_argument("--compare-variant", default=None, help="Variant key (e.g. q4_0) when comparing against g3 manifest")
     ap.add_argument("--compare-logits", type=Path, default=None, help="Optional reference raw step-0 float32 logits")
@@ -130,6 +131,10 @@ def main(argv: list[str] | None = None) -> int:
 
                 greedy_params = SamplingParams(temperature=0.0)
                 gen_ids: list[int] = []
+                step_logits_sha256: list[str] = [logits_sha]
+                if args.dump_step_logits_dir is not None:
+                    args.dump_step_logits_dir.mkdir(parents=True, exist_ok=True)
+                    (args.dump_step_logits_dir / "step_00.bin").write_bytes(logits_raw)
                 td0 = time.perf_counter()
                 pos = len(prompt_ids)
                 for step in range(args.decode_steps):
@@ -138,6 +143,17 @@ def main(argv: list[str] | None = None) -> int:
                     if step + 1 < args.decode_steps:
                         ctx.decode(tok, pos=pos, compute_logits=True)
                         pos += 1
+                        lv_s = _LogitsView(
+                            struct_size=ctypes.sizeof(_LogitsView),
+                            abi_version=ZWAAN_ENGINE_ABI_VERSION,
+                        )
+                        rc_s = int(get_logits_fn(ctx._handle, -1, ctypes.byref(lv_s)))
+                        if rc_s != 0:
+                            raise RuntimeError(f"zwaan_context_get_logits_view step={step + 1} failed: {rc_s}")
+                        raw_s = ctypes.string_at(lv_s.data, int(lv_s.vocab_size) * 4)
+                        step_logits_sha256.append(hashlib.sha256(raw_s).hexdigest())
+                        if args.dump_step_logits_dir is not None:
+                            (args.dump_step_logits_dir / f"step_{step + 1:02d}.bin").write_bytes(raw_s)
                 decode_ms = (time.perf_counter() - td0) * 1000.0
                 gen_text = model.detokenize(gen_ids)
     finally:
@@ -192,6 +208,7 @@ def main(argv: list[str] | None = None) -> int:
             "greedy_text": gen_text,
             "logits_step0_bytes": len(logits_raw),
             "logits_step0_sha256": logits_sha,
+            "step_logits_sha256": step_logits_sha256,
         },
         "timings_ms": {
             "load_ms": round(load_ms, 2),

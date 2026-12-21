@@ -47,6 +47,7 @@ GPU_IMPACT_RULES: tuple[tuple[str, str], ...] = (
     ("tools/packaging/cuda_substrate_cache.py", "CUDA substrate cache identity"),
     ("tools/packaging/windows_cuda_cache.py", "Windows CUDA substrate cache identity"),
     ("tools/packaging/windows_cuda_build_config.json", "Authoritative Windows CUDA build configuration"),
+    ("tools/packaging/build_windows_cuda.cmd", "Authoritative Windows CUDA/native build & ABI script"),
     ("tools/packaging/build_native_wheel.py", "Native/CUDA wheel packaging"),
     ("tools/packaging/build_windows_zip.py", "Windows CPU/CUDA ZIP packaging"),
     (".github/workflows/publish-pypi.yml", "Release packaging / CUDA wheel build"),

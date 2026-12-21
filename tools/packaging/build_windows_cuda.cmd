@@ -1,0 +1,70 @@
+@echo off
+setlocal enabledelayedexpansion
+REM Single authoritative Windows x86_64 CUDA/native build + ABI verification script.
+REM Invoked identically by windows-ci.yml (dry-run) and release-windows.yml (release).
+REM Args:
+REM   %1 = mode ("cold" | "warm")
+REM   %2 = CUDA architectures (e.g. "75-virtual;80-virtual;86-real;89-real")
+REM   %3 = vcvars64.bat path
+REM   %4 = CUDA_PATH (e.g. "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8")
+
+set "MODE=%~1"
+set "CUDA_ARCHS=%~2"
+set "VCVARS=%~3"
+set "CUDA_PATH=%~4"
+
+if "%MODE%"=="" (echo ERROR: mode arg missing & exit /b 1)
+if "%VCVARS%"=="" (echo ERROR: vcvars arg missing & exit /b 1)
+
+call "%VCVARS%" || exit /b 1
+if not defined VCToolsVersion (echo ERROR: VCToolsVersion not set by vcvars64.bat & exit /b 1)
+echo ACTIVATED_MSVC=%VCToolsVersion%
+
+if not "%CUDA_PATH%"=="" (
+  set "PATH=%CUDA_PATH%\bin;%PATH%"
+)
+
+if /I "%MODE%"=="warm" (
+  cmake -S engine\cmake\ggml_substrate -B build-ggml -G Ninja ^
+    -DZWAAN_GGML_SRC_DIR="%CD%\ggml-substrate\ggml" ^
+    -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON ^
+    -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON ^
+    -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF || exit /b 1
+  cmake --build build-ggml || exit /b 1
+  copy /Y ".cuda-win-cache\ggml-cuda.dll" "build-ggml\bin\ggml-cuda.dll" || exit /b 1
+) else if /I "%MODE%"=="cold" (
+  if "%CUDA_ARCHS%"=="" (echo ERROR: CUDA_ARCHS arg missing for cold build & exit /b 1)
+  if not exist "%CUDA_PATH%\bin\nvcc.exe" (echo ERROR: nvcc.exe not found at %CUDA_PATH%\bin\nvcc.exe & exit /b 1)
+  cmake -S engine\cmake\ggml_substrate -B build-ggml -G Ninja ^
+    -DZWAAN_GGML_SRC_DIR="%CD%\ggml-substrate\ggml" ^
+    -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON ^
+    -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON ^
+    -DGGML_CUDA=ON -DGGML_CUDA_COMPRESSION_MODE=size ^
+    -DCMAKE_CUDA_ARCHITECTURES="%CUDA_ARCHS%" ^
+    -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF || exit /b 1
+  cmake --build build-ggml || exit /b 1
+  if not exist "build-ggml\bin\ggml-cuda.dll" (echo ERROR: build-ggml\bin\ggml-cuda.dll was not produced & exit /b 1)
+) else (
+  echo ERROR: invalid mode '%MODE%' (expected cold or warm)
+  exit /b 1
+)
+
+cmake -S engine -B build-native -G Ninja ^
+  -DCMAKE_BUILD_TYPE=Release ^
+  -DZWAAN_BUILD_REFERENCE=OFF -DZWAAN_BUILD_LEGACY_ARGUS_LIBS=OFF ^
+  -DZWAAN_GGML_INCLUDE_DIR="%CD%\ggml-substrate\ggml\include" ^
+  -DZWAAN_GGML_LIB_DIR="%CD%\build-ggml\bin" ^
+  -DZWAAN_OUTPUT_DIR="%CD%\build-native\out" || exit /b 1
+cmake --build build-native || exit /b 1
+
+dumpbin /exports build-native\out\zwaan_native_engine.dll > build-native\exports.txt || exit /b 1
+python -c "import re, pathlib; txt=pathlib.Path('build-native/exports.txt').read_text(); syms=sorted(set(re.findall(r'^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(zwaan_[a-z0-9_]+)\s*$', txt, re.M))); print('Exported zwaan_* symbols:', len(syms)); assert len(syms)==47, syms" || exit /b 1
+
+cl /nologo /W4 /WX /TC /Iinclude tests\cpp\test_zwaan_c99_abi.c /Fe:build-native\test_zwaan_c99_abi.exe /Fo:build-native\test_zwaan_c99_abi.obj || exit /b 1
+set "ZWAAN_BACKEND_DIR=%CD%\build-ggml\bin"
+build-native\test_zwaan_c99_abi.exe build-native\out\zwaan_native_engine.dll || exit /b 1
+
+cl /nologo /std:c++17 /EHsc /W4 /WX /utf-8 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Iengine\include_internal tests\cpp\test_win32_platform.cpp /Fe:build-native\test_win32_platform.exe /Fo:build-native\test_win32_platform.obj || exit /b 1
+build-native\test_win32_platform.exe || exit /b 1
+
+cargo build --manifest-path rust\Cargo.toml --release --bins || exit /b 1

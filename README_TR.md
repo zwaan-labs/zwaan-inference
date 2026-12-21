@@ -17,7 +17,7 @@
 
 ---
 
-- **`libllama`'sız yerel motor:** Bağımsız GGUF yükleyici, bitişik (varsayılan) ve isteğe bağlı sayfalı KV önbellek (açık prefix fork, COW, senkron `Host<->Gpu` taşıma), BPE tokenizer, tohumlu stokastik örnekleme ve izole `libggml` üzerinde tek-graf toplu çoklu dizi yürütme (`46` `zwaan_*` C99 ABI sembolü).
+- **`libllama`'sız yerel motor:** Bağımsız GGUF yükleyici, bitişik (varsayılan) ve isteğe bağlı sayfalı KV önbellek (heterojen katman başı KV, açık prefix fork, COW, senkron `Host<->Gpu` taşıma), hibrit DeltaNet/HC/QSA/PLE durumu, isteğe bağlı katman öncelikli MoE streaming, BPE/`gemma4` tokenizer'lar, tohumlu stokastik örnekleme ve izole `libggml` üzerinde sürekli batching (`47` `zwaan_*` C99 ABI sembolü).
 - **`331.8 tok/s`'ye kadar (`+11.5%` daha hızlı decode — vanilla `llama.cpp` `1579b02`'ye karşı):** RTX 3050 Ti 4 GB üzerinde (`Qwen2.5-0.5B-Instruct`, `Q4_0`, `n=5`, `7/7` birebir greedy hash eşitliği).
 - **`~268 MiB` daha az tepe VRAM ve `1.30–1.55×` daha hızlı sıcak yükleme:** Test edilen `Q4` konfigürasyonlarında dinamik `n_outputs=1` logits alanı (bellek dökümü ve prefill kısıtları aşağıda açıkça paylaşılmıştır).
 - **Tek komutla Linux `x86_64` kurulumu:** `pip install --pre zwaan-inference` (`6.36 MiB`, sıfır Python bağımlılığı) veya `pip install --pre "zwaan-inference[cuda]"` (ayrık CUDA 12.8 eklentisi, gömülü NVIDIA ikilisi yok).
@@ -41,7 +41,7 @@ Tüketici sınıfı ekran kartları (4–8 GB VRAM), kolayca sığan küçük mo
 Ön derlenmiş Linux `x86_64` `zwaan-inference` wheel paketi (`manylinux_2_28_x86_64`); `libzwaan_native_{core,runtime,engine}` C++/GGML CPU çalışma zamanını (`ZERO libllama`), `zwaan` CLI'ını, `zwaand` daemon'ını ve sıfır dış bağımlılıklı `NativeEngine` / `ZwaanClient` Python API'lerini tek pakette sunar:
 
 ```bash
-pip install --pre "zwaan-inference==0.1.0a5"
+pip install --pre "zwaan-inference==0.1.0b1"
 zwaan --version
 zwaan plan --model /yol/qwen2.5-0.5b-instruct-q4_k_m.gguf
 ```
@@ -62,10 +62,11 @@ Veya paketle gelen CLI üzerinden:
 zwaan chat --engine inprocess --engine-backend native --model /yol/qwen2.5-0.5b-instruct-q4_k_m.gguf --temp 0 --max-tokens 64 "KV önbellek sayfalama mantığını 3 cümlede açıkla."
 ```
 
-> **Platform ve CUDA kapsamı (`v0.1.0-beta.1`):**
-> - **Linux `x86_64` CPU:** Varsayılan PyPI `manylinux_2_28_x86_64` wheel içinde gelir (`pip install --pre "zwaan-inference==0.1.0b1"`; `Apache-2.0` + GGML `MIT`, sıfır `libllama`).
-> - **Linux `x86_64` NVIDIA CUDA:** Dosya çakışması ve tekrar eden kütüphane olmadan ayrı CUDA backend eklenti paketi (`zwaan-inference-cuda==0.1.0b1`, yalnızca `zwaan_cuda/_lib/libggml-cuda.so`) olarak yayımlanır: `pip install --pre "zwaan-inference[cuda]==0.1.0b1"`. Özel mülk NVIDIA CUDA kütüphaneleri Apache-2.0 wheel içinde yeniden dağıtılmaz (`nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` veya sistem CUDA'sı kullanılır).
-> - **macOS, Windows, Linux ARM64, ROCm, Metal:** Ön derlenmiş yerel ikililer desteklenmez — sdist kurulumu yalnızca saf Python `ZwaanClient` HTTP/SSE istemci SDK'sını kurar.
+> **Platform ve CUDA kapsamı:**
+> - **Linux `x86_64` CPU (`v0.1.0-beta.1`, yayımlandı):** Varsayılan PyPI `manylinux_2_28_x86_64` wheel içinde gelir (`pip install --pre "zwaan-inference==0.1.0b1"`; `Apache-2.0` + GGML `MIT`, sıfır `libllama`).
+> - **Linux `x86_64` NVIDIA CUDA (`v0.1.0-beta.1`, yayımlandı):** Dosya çakışması ve tekrar eden kütüphane olmadan ayrı CUDA backend eklenti paketi (`zwaan-inference-cuda==0.1.0b1`, yalnızca `zwaan_cuda/_lib/libggml-cuda.so`) olarak yayımlanır: `pip install --pre "zwaan-inference[cuda]==0.1.0b1"`. Özel mülk NVIDIA CUDA kütüphaneleri Apache-2.0 wheel içinde yeniden dağıtılmaz (`nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` veya sistem CUDA'sı kullanılır).
+> - **Windows `x86_64` (yaklaşan `v0.1.0-beta.2`, `sprint/z4.4-windows-support`):** Ayrı taşınabilir CPU ve CUDA 12.8 ZIP arşivleri GitHub Releases üzerinden otomatik üretilir (`v0.1.0-beta.1` içinde henüz yayımlanmadı). CUDA ZIP; NVIDIA sürücüsü, Visual C++ Redistributable (`vc_redist.x64.exe`) ve CUDA 12.8 runtime DLL'leri (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`) gerektirir.
+> - **macOS, Linux ARM64, ROCm, Metal:** Ön derlenmiş yerel ikililer desteklenmez — sdist kurulumu yalnızca saf Python `ZwaanClient` HTTP/SSE istemci SDK'sını kurar.
 
 ### 2. Kaynaktan Derleme (CUDA, Referans Backend veya Geliştirme)
 
@@ -95,12 +96,17 @@ for ev in client.chat_stream([{"role": "user", "content": "KV önbellek sayfalam
 
 ## Desteklenen Mimariler
 
-| Mimari / Aile | Yerel Motor (`libzwaan_native_engine`) | Referans Adaptör (`llama.cpp` geçiş) | Notlar |
+| Mimari / Aile | Yerel Motor (`libzwaan_native_engine` / `zwaan_native_engine.dll`) | Referans Adaptör (`llama.cpp` geçiş) | Notlar (`v0.1.0-beta.1` matrisi) |
 | --- | --- | --- | --- |
-| **Qwen2 Dense** (`F16`, `Q4_0`, `Q4_K_M`) | **Destekleniyor (`VERIFIED`)** | Destekleniyor | İlk yerel dikey dilim; `Qwen2.5-0.5B-Instruct` üzerinde `801/801` bit-birebir (`F16`/`Q8_0` KV doğrulandı; `Q4_0` KV **deneysel**, varsayılan değil) |
-| **Gemma 4 Dense / MoE** (`26B`, `E4B`) | **Desteklenmiyor** (Planlandı G4+) | **Destekleniyor (`VERIFIED`)** | Referans backend üzerinde P3 katman öncelikli prefill ve S1/K1 KV kademeleri |
-| **Qwen4 Hibrit MoE** (`35B-A3B`, DeltaNet + QSA + PLE) | **Desteklenmiyor** (Planlandı G4+) | **Destekleniyor (`VERIFIED`)** | Tembel PLE tabloları + QSA GPU indeksleyici; Qwen4 oto-P3 isteğe bağlı |
-| **Llama / Mistral / Phi / DeepSeek / SSM / Embedding GGUF** | **Desteklenmiyor** (Planlandı G4+) | Destekleniyor | Geçiş süresince referans adaptör üzerinden geniş GGUF kapsamı |
+| **Qwen2 Dense** (`qwen2`, `Q4_0`/`F16`/`Q4_K_M`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Destekleniyor | Yerel tokenizer (`gpt2`/`qwen2`), bitişik & sayfalı KV (`F16`/`Q8_0`; `Q4_0` KV deneysel), Z1/Z3 scheduler |
+| **Qwen3 Dense** (`qwen3`, `Q4_0`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Destekleniyor | Head başı Q/K RMSNorm; tokenizer `PARTIAL` (`qwen2` BPE, `qwen3` denetimi yok) |
+| **Llama Dense** (`llama`, `SmolLM2-135M Q4_0`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Destekleniyor | `llama-bpe`/SPM tokenizer `#54`'te bekleniyor |
+| **Gemma 3 Dense** (`gemma3`, `270M Q4_0`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Destekleniyor | 5:1 SWA, Q/K ve sandwich norm; SPM tokenizer `#54`'te bekleniyor |
+| **OLMoE MoE** (`olmoe`, `1B-7B Q2_K`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Destekleniyor | 64-exp/top-8 MoE, Z4.3 streaming; `olmo` pre-tok `#54`'te bekleniyor |
+| **Gemma 4 Dense / MoE** (`gemma4`, `E4B Q4_K_M`, `26B Q4_0`) | **`VERIFIED_REAL_MODEL`** CPU / **`PARTIAL`** SM 8.6 | Destekleniyor | `gemma4` tokenizer (`9/9`), heterojen SWA/full KV, PLE, paylaşılan KV; SM 7.5 gerçek checkpoint henüz koşulmadı |
+| **Qwen3.5 Dense Hibrit** (`qwen35`, `0.8B Q4_0`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6) | Destekleniyor | 18 DeltaNet + 6 Gated Attn, IMRoPE, O(1) tekrarlayan durum; SM 7.5 `VERIFIED_SYNTHETIC` |
+| **Qwen4 Hibrit MoE** (`qwen4exp`, `35B-A3B Q4_K_M`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6) | Destekleniyor | DeltaNet + HC=4 + QSA + PLE + 256-exp MoE + Z4.3 streaming; 32 GB RAM'de `pp > 2048` iğne testi donanım sınırlı |
+| **Diğer Aileler** (`deepseek*`, `phi*`, `mistral3/4`, `mamba*`, `rwkv*`, `bitnet` vb.) | **`UNSUPPORTED`** (fail-closed) | Destekleniyor (alt küme) | Tam matris: [`docs/architecture/z4-architecture-matrix.md`](docs/architecture/z4-architecture-matrix.md) |
 
 > Yerel yürütme hiçbir zaman sessizce referans backend'e düşmez. Desteklenmeyen mimariler açık hata mesajıyla `ZWAAN_STATUS_UNSUPPORTED` döndürür.
 
@@ -180,9 +186,9 @@ flowchart TD
     end
 
     subgraph NativeEngine["Zwaan Yerel Motoru (libllama YOK)"]
-        NABI["libzwaan_native_engine.so (41 C ABI sembolü)"]
-        NRT["libzwaan_native_runtime.so (Graf, KV, Tokenizer)"]
-        NCORE["libzwaan_native_core.so (GGUF Yükleyici, BufferPool, Residency)"]
+        NABI["libzwaan_native_engine.so / zwaan_native_engine.dll (47 C ABI sembolü)"]
+        NRT["libzwaan_native_runtime.so / zwaan_native_runtime.dll (Graf, KV, Tokenizer)"]
+        NCORE["libzwaan_native_core.so / zwaan_native_core.dll (GGUF Yükleyici, BufferPool, Residency)"]
         NABI --> NRT --> NCORE
     end
 
@@ -248,9 +254,9 @@ Yürütme **taşıma biçimi** (`--engine subprocess|inprocess`) ile motor **imp
 - **G0–G3 (Tamamlandı):** Doğruluk/güvenlik kapıları, backend-bağımsız C99 ABI, yerel GGUF yükleyici ve buffer pool, Qwen2 dense (`F16`/`Q4_0`/`Q4_K_M`) üzerinde ilk `libllama`-bağımsız yerel çıkarım.
 - **G3-P (Tamamlandı):** Tek-bölümlü saf-GPU decode, sabitlenmiş asenkron aktarım, GPU-tarafı greedy argmax + tembel logitler, Walsh-Hadamard kuantize KV rotasyonu ve basınç-kapılı page-cache yönetimi (`Qwen2.5-0.5B-Instruct` üzerinde ham `1579b02`'ye göre `+%4,3` – `+%11,5` decode, `19/19` eşlik; bkz. [`G3P_FINAL_REPORT.md`](docs/measurements/g3p-perf-sprint/G3P_FINAL_REPORT.md)).
 - **Z3 (`v0.1.0-alpha.5`, Tamamlandı, bağımsız denetlendi):** Sürekli batching ve uyarlanabilir istek zamanlayıcı (`zwaan_core::scheduler`, 8 durumlu yaşam döngüsü, nesil güvenli `SeqSlot`, parçalı prefill, karma/aşamalı batching, sınırlı çıkış tamponları, istek başına iptal), eklemeli salt-okunur `zwaan_context_get_exec_stats` (`47` C ABI v1 sembolü) ve CPU, SM 8.6 ve SM 7.5 üzerinde teacher-forced batch-order doğrulaması (`0` Z3-vs-`alpha.4` uyuşmazlığı). Belgelenmiş kısıtlar (GGML FA FP16 birikimi `#35`, MMQ `initcheck` `#36`, uzun prompt/staggered ödünleşimleri) için [`docs/releases/v0.1.0-alpha.5.md`](docs/releases/v0.1.0-alpha.5.md) dosyasına bakın.
-- **Z2 (`v0.1.0-alpha.4`, Tamamlandı, isteğe bağlı):** Bağımsız denetlenmiş heterojen sayfalı KV (`paged_kv=false` varsayılan), açık diziden diziye prefix fork (`zwaan_seq_fork_prefix`), tam/kısmi blok COW, kesinlikle senkron `Host<->Gpu` katman taşıma (`zwaan_kv_migrate_seq`), doğrudan slab-row scatter (block-table paged attention değil), gerçek byte-bozma Z2.4 sınır kontrolleri ve eklemeli C ABI v1 (`46` sembol). CPU, SM 8.6 ve SM 7.5 üzerinde doğrulandı.
-- **Z3+ / G4 (Planlandı):** Sürekli toplu işleme zamanlayıcısı (Z3), yerel MoE ve hibrit mimari desteği (Gemma 4, Qwen4) ve yerel P3 katman öncelikli aktarım.
-- **G5 (Planlandı):** Üretim derlemelerinden `llama.cpp` bağımlılığının tamamen çıkarılması.
+- **Z4.1–Z4.3b (`v0.1.0-beta.1`, Tamamlandı ve Yayımlandı):** Çoklu mimari yerel graflar (`qwen2`, `qwen3`, `llama`, `gemma3`, `olmoe`, `gemma4` dense/MoE), hibrit DeltaNet/HC/QSA/PLE tekrarlayan durum (`qwen35`, `qwen4exp`), heterojen PagedKV (`#52`) ve isteğe bağlı katman öncelikli MoE streaming. Bkz. [`docs/releases/v0.1.0-beta.1.md`](docs/releases/v0.1.0-beta.1.md) ve [`docs/architecture/z4-architecture-matrix.md`](docs/architecture/z4-architecture-matrix.md).
+- **Z4.4 (`v0.1.0-beta.2`, Devam Ediyor — `sprint/z4.4-windows-support`):** Native Windows x86_64 CPU/CUDA desteği, otomatik Windows CI ve taşınabilir ZIP release pipeline'ları, izole `win-v1` CUDA cache kimliği, GPU-impact sınıflandırıcısı ve doğrulama scripti. Takip: `#64` (ilgili `#42`).
+- **Z5+ (Planlandı):** Uyarlanabilir planlayıcı ve DDR ölçümü (`#29`), dinamik şekilli CUDA Graph'ları (`#34`), üçlü/paketli KV araştırması (`#37`), spekülatif decode / çoklu GPU (`#44`) ve üretim derlemelerinden `llama.cpp` bağımlılığının tamamen çıkarılması.
 
 *Gelecek Zwaan Labs ekosistem fikirleri* (henüz aktif repo değildir): `Feather` (quantization), `Wing` (donanım kernelleri), `Beak` (tokenization/sampling), `Nest` (model depolama), `Flock` (dağıtık çıkarım), `Pond` (benchmark), `Glide` (hafif sunum), `Cygnet` (uç cihazlar). Bileşenler yalnızca yeniden kullanım ve bakım maliyeti gerekçelendirdiğinde ayrılacaktır.
 

@@ -62,10 +62,11 @@ Or from the bundled CLI:
 zwaan chat --engine inprocess --engine-backend native --model /path/to/qwen2.5-0.5b-instruct-q4_k_m.gguf --temp 0 --max-tokens 64 "Explain KV cache paging in 3 sentences."
 ```
 
-> **Platform & CUDA scope (`v0.1.0-beta.1`):**
-> - **Linux `x86_64` CPU:** ships in the default PyPI `manylinux_2_28_x86_64` wheel (`pip install --pre "zwaan-inference==0.1.0b1"`; `Apache-2.0` + GGML `MIT`, zero `libllama`).
-> - **Linux `x86_64` NVIDIA CUDA:** packaged as a separate, disjoint CUDA backend plugin distribution (`zwaan-inference-cuda==0.1.0b1`, owning only `zwaan_cuda/_lib/libggml-cuda.so` with zero file overlap and zero duplicate libraries): `pip install --pre "zwaan-inference[cuda]==0.1.0b1"`. Proprietary NVIDIA CUDA runtime libraries are never redistributed inside Apache-2.0 wheels (`nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` are resolved from PyPI or system CUDA).
-> - **macOS, Windows, Linux ARM64, ROCm, Metal:** unsupported for prebuilt native binaries — installing from sdist provides the pure-Python `ZwaanClient` HTTP/SSE client SDK only.
+> **Platform & CUDA scope:**
+> - **Linux `x86_64` CPU (`v0.1.0-beta.1`, published):** ships in the default PyPI `manylinux_2_28_x86_64` wheel (`pip install --pre "zwaan-inference==0.1.0b1"`; `Apache-2.0` + GGML `MIT`, zero `libllama`).
+> - **Linux `x86_64` NVIDIA CUDA (`v0.1.0-beta.1`, published):** packaged as a separate, disjoint CUDA backend plugin distribution (`zwaan-inference-cuda==0.1.0b1`, owning only `zwaan_cuda/_lib/libggml-cuda.so` with zero file overlap and zero duplicate libraries): `pip install --pre "zwaan-inference[cuda]==0.1.0b1"`. Proprietary NVIDIA CUDA runtime libraries are never redistributed inside Apache-2.0 wheels (`nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` are resolved from PyPI or system CUDA).
+> - **Windows `x86_64` (upcoming `v0.1.0-beta.2`, branch `sprint/z4.4-windows-support`):** portable CPU and CUDA 12.8 ZIP releases are automated via GitHub Releases (not yet published in `v0.1.0-beta.1`). CUDA ZIP requires external NVIDIA display driver, MSVC runtime (`vc_redist.x64.exe`), and CUDA 12.8 runtime DLLs (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`).
+> - **macOS, Linux ARM64, ROCm, Metal:** unsupported for prebuilt native binaries — installing from sdist provides the pure-Python `ZwaanClient` HTTP/SSE client SDK only.
 
 ### 2. Build from Source (CUDA, Reference Backend, or Development)
 
@@ -95,12 +96,17 @@ for ev in client.chat_stream([{"role": "user", "content": "Explain KV cache pagi
 
 ## Supported Architectures
 
-| Architecture / Family | Native Engine (`libzwaan_native_engine`) | Reference Adapter (`llama.cpp` transition) | Notes |
+| Architecture / Family | Native Engine (`libzwaan_native_engine` / `zwaan_native_engine.dll`) | Reference Adapter (`llama.cpp` transition) | Notes (`v0.1.0-beta.1` matrix) |
 | --- | --- | --- | --- |
-| **Qwen2 Dense** (`F16`, `Q4_0`, `Q4_K_M`) | **Supported (`VERIFIED`)** | Supported | First native vertical slice; `801/801` bit-exact stages on `Qwen2.5-0.5B-Instruct` (`F16`/`Q8_0` KV verified; `Q4_0` KV **experimental**, not default) |
-| **Gemma 4 Dense / MoE** (`26B`, `E4B`) | **Unsupported** (Planned G4+) | **Supported (`VERIFIED`)** | Includes P3 layer-major prefill and S1/K1 KV tiers on reference backend |
-| **Qwen4 Hybrid MoE** (`35B-A3B`, DeltaNet + QSA + PLE) | **Unsupported** (Planned G4+) | **Supported (`VERIFIED`)** | Lazy PLE tables + QSA GPU indexer; Qwen4 auto-P3 opt-in |
-| **Llama / Mistral / Phi / DeepSeek / SSM / Embedding GGUFs** | **Unsupported** (Planned G4+) | Supported | Broad GGUF coverage via temporary reference backend |
+| **Qwen2 Dense** (`qwen2`, `Q4_0`/`F16`/`Q4_K_M`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Supported | Native tokenizer (`gpt2`/`qwen2`), contig & paged KV (`F16`/`Q8_0`; `Q4_0` KV experimental), Z1/Z3 scheduler |
+| **Qwen3 Dense** (`qwen3`, `Q4_0`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Supported | Per-head Q/K RMSNorm; tokenizer `PARTIAL` (`qwen2` BPE, no `qwen3` audit) |
+| **Llama Dense** (`llama`, `SmolLM2-135M Q4_0`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Supported | `llama-bpe`/SPM tokenizer pending `#54` |
+| **Gemma 3 Dense** (`gemma3`, `270M Q4_0`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Supported | 5:1 SWA, Q/K & sandwich norm; SPM tokenizer pending `#54` |
+| **OLMoE MoE** (`olmoe`, `1B-7B Q2_K`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Supported | 64-exp/top-8 MoE, Z4.3 streaming; `olmo` pre-tok pending `#54` |
+| **Gemma 4 Dense / MoE** (`gemma4`, `E4B Q4_K_M`, `26B Q4_0`) | **`VERIFIED_REAL_MODEL`** CPU / **`PARTIAL`** SM 8.6 | Supported | `gemma4` tokenizer (`9/9`), hetero SWA/full KV, PLE, shared KV layers; SM 7.5 real checkpoint not yet run |
+| **Qwen3.5 Dense Hybrid** (`qwen35`, `0.8B Q4_0`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6) | Supported | 18 DeltaNet + 6 Gated Attn, IMRoPE, O(1) recurrent state; SM 7.5 `VERIFIED_SYNTHETIC` |
+| **Qwen4 Hybrid MoE** (`qwen4exp`, `35B-A3B Q4_K_M`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6) | Supported | DeltaNet + HC=4 + QSA + PLE + 256-exp MoE + Z4.3 streaming; real `pp > 2048` needle retrieval HW-limited on 32 GB RAM |
+| **Other Families** (`deepseek*`, `phi*`, `mistral3/4`, `mamba*`, `rwkv*`, `bitnet`, etc.) | **`UNSUPPORTED`** (fail-closed) | Supported (subset) | See full matrix in [`docs/architecture/z4-architecture-matrix.md`](docs/architecture/z4-architecture-matrix.md) |
 
 > Native execution never silently falls back to the reference backend. Unsupported architectures return `ZWAAN_STATUS_UNSUPPORTED` with an explicit diagnostic message.
 
@@ -180,9 +186,9 @@ flowchart TD
     end
 
     subgraph NativeEngine["Zwaan Native Engine (ZERO libllama)"]
-        NABI["libzwaan_native_engine.so (41 C ABI symbols)"]
-        NRT["libzwaan_native_runtime.so (Graph, KV, Tokenizer)"]
-        NCORE["libzwaan_native_core.so (GGUF Loader, BufferPool, Residency)"]
+        NABI["libzwaan_native_engine.so / zwaan_native_engine.dll (47 C ABI symbols)"]
+        NRT["libzwaan_native_runtime.so / zwaan_native_runtime.dll (Graph, KV, Tokenizer)"]
+        NCORE["libzwaan_native_core.so / zwaan_native_core.dll (GGUF Loader, BufferPool, Residency)"]
         NABI --> NRT --> NCORE
     end
 
@@ -248,10 +254,9 @@ See [Building from Source](docs/installation/building-from-source.md) for:
 - **G0–G3 (Completed):** Correctness/safety gates, backend-independent C99 ABI, native GGUF loader & buffer pool, first zero-`libllama` native inference on Qwen2 dense (`F16`/`Q4_0`/`Q4_K_M`).
 - **G3-P (Completed):** Single-split pure-GPU decode, pinned async staging, GPU-side greedy argmax + lazy logits, Walsh-Hadamard quantized KV rotation, and pressure-gated page-cache reclaim (`+4.3%` to `+11.5%` decode vs. vanilla `1579b02`, `19/19` parity on `Qwen2.5-0.5B-Instruct`; see [`G3P_FINAL_REPORT.md`](docs/measurements/g3p-perf-sprint/G3P_FINAL_REPORT.md)).
 - **Z3 (`v0.1.0-alpha.5`, Completed, independently audited):** Continuous batching and adaptive request scheduler (`zwaan_core::scheduler`, 8-state lifecycle, generation-safe `SeqSlot`, chunked prefill, mixed/staged batching, bounded output buffers, per-request cancellation), additive read-only `zwaan_context_get_exec_stats` (`47` C ABI v1 symbols), and teacher-forced batch-order verification across CPU, SM 8.6, and SM 7.5 (`0` Z3-vs-`alpha.4` mismatches). See [`docs/releases/v0.1.0-alpha.5.md`](docs/releases/v0.1.0-alpha.5.md) for documented limitations (GGML FA FP16 accumulation `#35`, MMQ `initcheck` `#36`, long-prompt/staggered trade-offs).
-- **Z2 (`v0.1.0-alpha.4`, Completed, opt-in):** Independently audited heterogeneous paged KV (`paged_kv=false` default), explicit sequence-to-sequence prefix forking (`zwaan_seq_fork_prefix`), full/partial-block COW, strictly synchronous `Host<->Gpu` tier migration (`zwaan_kv_migrate_seq`), direct slab-row scatter (not block-table paged attention), real-byte-flip Z2.4 boundary controls, and additive C ABI v1 (`46` symbols). Verified on CPU, SM 8.6, and SM 7.5.
-- **Z3 (`sprint/z3-continuous-batching`, Implemented — Awaiting Independent Review):** Single authoritative Rust `zwaan_core::scheduler` continuous-batching scheduler (8-state lifecycle, conservative admission, chunked prefill, mixed/staged batching, bounded output buffers + backpressure, per-request `zwaand` SSE disconnect cancel, exact prefix/generation/domain `fork_from_req` guard, and `47` C ABI v1 symbols). Not yet merged or released as `alpha.5`.
-- **Z4+ / G4 (Planned):** Native MoE & hybrid architecture support (Gemma 4, Qwen4) with atomic hybrid-state reuse compatibility, Z5 adaptive planner & long-context reuse bench (`2K–64K`), Z6 CUDA Graph dynamic-shape optimization, Z7 persistent state serialization, Z8 packed cache research, and native P3 layer-major streaming.
-- **G5 (Planned):** Full removal of `llama.cpp` from production builds.
+- **Z4.1–Z4.3b (`v0.1.0-beta.1`, Completed & Published):** Multi-architecture native graphs (`qwen2`, `qwen3`, `llama`, `gemma3`, `olmoe`, `gemma4` dense/MoE), hybrid DeltaNet/HC/QSA/PLE recurrent state (`qwen35`, `qwen4exp`), heterogeneous PagedKV (`#52`), and opt-in layer-major MoE streaming. See [`docs/releases/v0.1.0-beta.1.md`](docs/releases/v0.1.0-beta.1.md) and [`docs/architecture/z4-architecture-matrix.md`](docs/architecture/z4-architecture-matrix.md).
+- **Z4.4 (`v0.1.0-beta.2`, In Progress — `sprint/z4.4-windows-support`):** Native Windows x86_64 CPU/CUDA support, automated Windows CI & portable ZIP release pipelines, isolated `win-v1` CUDA cache identity, GPU-impact classifier, and maintainer validation script. Tracked in `#64` (related `#42`).
+- **Z5+ (Planned):** Adaptive execution planner & DDR probing (`#29`), dynamic-shape CUDA Graphs (`#34`), ternary/packed KV research (`#37`), speculative decoding / multi-GPU (`#44`), and full removal of `llama.cpp` from production builds.
 
 *Future Zwaan Labs ecosystem concepts* (not active repositories yet): `Feather` (quantization), `Wing` (hardware kernels), `Beak` (tokenization/sampling), `Nest` (model storage), `Flock` (distributed), `Pond` (benchmarking), `Glide` (serving), `Cygnet` (edge). Components will only be extracted if reuse and maintenance justify separation.
 

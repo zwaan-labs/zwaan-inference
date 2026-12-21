@@ -44,18 +44,63 @@ namespace zwaan::native {
 //   2. The shared library's own directory (e.g. site-packages/zwaan/_lib)
 //   3. Sibling CUDA plugin package (<lib_dir>/../../zwaan_cuda/_lib/{ggml-cuda.dll,libggml-cuda.so})
 // so GGML_BACKEND_DL=ON split CPU + CUDA layouts work without LD_LIBRARY_PATH/PATH hacks.
+#if defined(_WIN32)
+// Permanent, 8.3-independent Unicode DLL backend loader for Windows:
+// bypasses GGML's narrow ANSI std::filesystem::path conversion by enumerating
+// via FindFirstFileW and registering via LoadLibraryExW + ggml_backend_register.
+inline void load_ggml_backend_dll_win32(const std::wstring & full_path) {
+    using init_fn = ggml_backend_reg_t (*)(void);
+    HMODULE mod = LoadLibraryExW(
+        full_path.c_str(),
+        nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!mod) {
+        return;
+    }
+    auto * init = reinterpret_cast<init_fn>(GetProcAddress(mod, "ggml_backend_init"));
+    if (!init) {
+        return;
+    }
+    if (ggml_backend_reg_t reg = init()) {
+        const char * name = ggml_backend_reg_name(reg);
+        if (!name || !ggml_backend_reg_by_name(name)) {
+            ggml_backend_register(reg);
+        }
+    }
+}
+
+inline void load_ggml_backends_dir_win32(const std::string & utf8_dir) {
+    const std::wstring wdir = platform::utf8_to_wide(utf8_dir);
+    if (wdir.empty()) { return; }
+    std::wstring pattern = wdir;
+    if (pattern.back() != L'\\' && pattern.back() != L'/') {
+        pattern.push_back(L'\\');
+    }
+    const std::wstring base = pattern;
+    pattern += L"ggml-*.dll";
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) { return; }
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) { continue; }
+        const std::wstring fname(fd.cFileName);
+        if (fname == L"ggml-base.dll" || fname == L"ggml.dll") { continue; }
+        load_ggml_backend_dll_win32(base + fname);
+    } while (FindNextFileW(h, &fd) != 0);
+    FindClose(h);
+}
+#endif
+
 inline void ensure_ggml_backends_loaded() {
     static std::once_flag once;
     std::call_once(once, []() {
         auto try_load_dir = [](const std::string & raw_dir) {
             if (raw_dir.empty()) { return; }
-            const std::string safe_dir = platform::ggml_safe_path_utf8(raw_dir);
-            try {
-                ggml_backend_load_all_from_path(safe_dir.c_str());
-            } catch (...) {
-                // Swallow narrow-path filesystem exceptions on non-ASCII Windows volumes
-                // so fallback loading or caller diagnostics can proceed cleanly.
-            }
+#if defined(_WIN32)
+            load_ggml_backends_dir_win32(raw_dir);
+#else
+            ggml_backend_load_all_from_path(raw_dir.c_str());
+#endif
         };
         if (const char * env_dir = std::getenv("ZWAAN_BACKEND_DIR"); env_dir && env_dir[0] != '\0') {
             std::string dirs(env_dir);
@@ -76,22 +121,20 @@ inline void ensure_ggml_backends_loaded() {
             try_load_dir(dir);
 #if defined(_WIN32)
             const std::string cuda_plugin = dir + "\\..\\..\\zwaan_cuda\\_lib\\ggml-cuda.dll";
+            if (platform::path_exists_utf8(cuda_plugin)) {
+                load_ggml_backend_dll_win32(platform::utf8_to_wide(cuda_plugin));
+            }
 #else
             const std::string cuda_plugin = dir + "/../../zwaan_cuda/_lib/libggml-cuda.so";
-#endif
             if (platform::path_exists_utf8(cuda_plugin)) {
-                const std::string safe_plugin = platform::ggml_safe_path_utf8(cuda_plugin);
-                try {
-                    ggml_backend_load(safe_plugin.c_str());
-                } catch (...) {
-                }
+                ggml_backend_load(cuda_plugin.c_str());
             }
+#endif
         }
         if (ggml_backend_reg_count() == 0) {
-            try {
-                ggml_backend_load_all();
-            } catch (...) {
-            }
+#if !defined(_WIN32)
+            ggml_backend_load_all();
+#endif
         }
     });
 }

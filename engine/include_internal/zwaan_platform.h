@@ -84,22 +84,6 @@ inline bool path_exists_utf8(const std::string & path) {
     return GetFileAttributesW(w.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-// Convert a UTF-8 Windows path to an 8.3 short path when available so third-party
-// libraries using narrow std::filesystem::path (ANSI codepage on Windows) never
-// fail on non-ASCII / Unicode directory names.
-inline std::string ggml_safe_path_utf8(const std::string & path) {
-    const std::wstring w = utf8_to_wide(path);
-    if (w.empty()) { return path; }
-    const DWORD needed = GetShortPathNameW(w.c_str(), nullptr, 0);
-    if (needed == 0) { return path; }
-    std::wstring short_w(static_cast<size_t>(needed), L'\0');
-    const DWORD written = GetShortPathNameW(w.c_str(), short_w.data(), needed);
-    if (written == 0 || written >= needed) { return path; }
-    short_w.resize(static_cast<size_t>(written));
-    const std::string narrow = wide_to_utf8(short_w);
-    return narrow.empty() ? path : narrow;
-}
-
 inline std::string module_dir_from_address(const void * addr) {
     HMODULE mod = nullptr;
     if (!GetModuleHandleExW(
@@ -311,10 +295,6 @@ inline constexpr char kPathSep = '/';
 
 inline bool path_exists_utf8(const std::string & path) {
     return access(path.c_str(), R_OK) == 0;
-}
-
-inline std::string ggml_safe_path_utf8(const std::string & path) {
-    return path;
 }
 
 inline std::string module_dir_from_address(const void * addr) {

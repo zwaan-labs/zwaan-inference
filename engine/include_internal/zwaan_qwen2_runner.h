@@ -47,6 +47,16 @@ namespace zwaan::native {
 inline void ensure_ggml_backends_loaded() {
     static std::once_flag once;
     std::call_once(once, []() {
+        auto try_load_dir = [](const std::string & raw_dir) {
+            if (raw_dir.empty()) { return; }
+            const std::string safe_dir = platform::ggml_safe_path_utf8(raw_dir);
+            try {
+                ggml_backend_load_all_from_path(safe_dir.c_str());
+            } catch (...) {
+                // Swallow narrow-path filesystem exceptions on non-ASCII Windows volumes
+                // so fallback loading or caller diagnostics can proceed cleanly.
+            }
+        };
         if (const char * env_dir = std::getenv("ZWAAN_BACKEND_DIR"); env_dir && env_dir[0] != '\0') {
             std::string dirs(env_dir);
             size_t start = 0;
@@ -55,9 +65,7 @@ inline void ensure_ggml_backends_loaded() {
                 const std::string item = (sep == std::string::npos)
                     ? dirs.substr(start)
                     : dirs.substr(start, sep - start);
-                if (!item.empty()) {
-                    ggml_backend_load_all_from_path(item.c_str());
-                }
+                try_load_dir(item);
                 if (sep == std::string::npos) break;
                 start = sep + 1;
             }
@@ -65,18 +73,25 @@ inline void ensure_ggml_backends_loaded() {
         const std::string dir = platform::module_dir_from_address(
             reinterpret_cast<const void *>(&ensure_ggml_backends_loaded));
         if (!dir.empty()) {
-            ggml_backend_load_all_from_path(dir.c_str());
+            try_load_dir(dir);
 #if defined(_WIN32)
             const std::string cuda_plugin = dir + "\\..\\..\\zwaan_cuda\\_lib\\ggml-cuda.dll";
 #else
             const std::string cuda_plugin = dir + "/../../zwaan_cuda/_lib/libggml-cuda.so";
 #endif
             if (platform::path_exists_utf8(cuda_plugin)) {
-                ggml_backend_load(cuda_plugin.c_str());
+                const std::string safe_plugin = platform::ggml_safe_path_utf8(cuda_plugin);
+                try {
+                    ggml_backend_load(safe_plugin.c_str());
+                } catch (...) {
+                }
             }
         }
         if (ggml_backend_reg_count() == 0) {
-            ggml_backend_load_all();
+            try {
+                ggml_backend_load_all();
+            } catch (...) {
+            }
         }
     });
 }

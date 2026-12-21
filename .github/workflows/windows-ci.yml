@@ -335,7 +335,7 @@ jobs:
           $env:CUDA_PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
           $vcvars = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
           $mode = if ($cudaValid) { "warm" } else { "cold" }
-          & cmd.exe /c "tools\packaging\build_windows_cuda.cmd" $mode "$env:CUDA_ARCHITECTURES" "$vcvars" "$env:CUDA_PATH"
+          & cmd.exe /c "tools\packaging\build_windows_cuda.cmd" $mode "$vcvars" "$env:CUDA_PATH"
           if ($LASTEXITCODE -ne 0) { throw "build_windows_cuda.cmd failed with exit code $LASTEXITCODE" }
 
           if (-not $cudaValid) {

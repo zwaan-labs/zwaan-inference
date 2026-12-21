@@ -4,14 +4,16 @@ REM Single authoritative Windows x86_64 CUDA/native build + ABI verification scr
 REM Invoked identically by windows-ci.yml (dry-run) and release-windows.yml (release).
 REM Args:
 REM   %1 = mode ("cold" | "warm")
-REM   %2 = CUDA architectures (e.g. "75-virtual;80-virtual;86-real;89-real")
-REM   %3 = vcvars64.bat path
-REM   %4 = CUDA_PATH (e.g. "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8")
+REM   %2 = vcvars64.bat path
+REM   %3 = CUDA_PATH (e.g. "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8")
+REM Env:
+REM   CUDA_ARCHITECTURES (e.g. "75-virtual;80-virtual;86-real;89-real") — read from env
+REM   so cmd.exe never splits on semicolons.
 
 set "MODE=%~1"
-set "CUDA_ARCHS=%~2"
-set "VCVARS=%~3"
-set "CUDA_PATH=%~4"
+set "VCVARS=%~2"
+set "CUDA_PATH=%~3"
+set "CUDA_ARCHS=%CUDA_ARCHITECTURES%"
 
 if "%MODE%"=="" (echo ERROR: mode arg missing & exit /b 1)
 if "%VCVARS%"=="" (echo ERROR: vcvars arg missing & exit /b 1)

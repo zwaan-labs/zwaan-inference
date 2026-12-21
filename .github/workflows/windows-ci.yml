@@ -169,4 +169,267 @@ jobs:
             --msvc-toolset "%VCToolsVersion%" ^
             --out-identity .cuda-win-identity.json || exit /b 1
           echo Activated MSVC toolset: %VCToolsVersion%
-          echo NOTE: Hosted windows-2022 runners have NO physical GPU. Full ggml-cuda.dll compile runs in release-windows.yml.
+
+  linux-cpu-golden:
+    name: Linux x86_64 pure-CPU golden (Qwen2.5-0.5B Q4_0, ngl=0)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PINNED_MODEL_URL: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_0.gguf"
+      PINNED_MODEL_BYTES: "428730208"
+      PINNED_MODEL_SHA256: "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Fetch isolated GGML compute substrate
+        run: |
+          set -euo pipefail
+          git init -q ggml-substrate
+          git -C ggml-substrate remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C ggml-substrate fetch -q --depth 1 origin "$LLAMA_CPP_REV"
+          git -C ggml-substrate checkout -q FETCH_HEAD
+          rm -rf ggml-substrate/src ggml-substrate/include ggml-substrate/common ggml-substrate/tools ggml-substrate/examples
+
+      - name: Build standalone Linux CPU native engine (portable AVX2, zero libllama)
+        run: |
+          set -euo pipefail
+          cmake -S engine/cmake/ggml_substrate -B build-ggml -G Ninja \
+            -DZWAAN_GGML_SRC_DIR="$PWD/ggml-substrate/ggml" \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+            -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF
+          cmake --build build-ggml -j"$(nproc)"
+          cmake -S engine -B build-native -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DZWAAN_BUILD_REFERENCE=OFF -DZWAAN_BUILD_LEGACY_ARGUS_LIBS=OFF \
+            -DZWAAN_GGML_INCLUDE_DIR="$PWD/ggml-substrate/ggml/include" \
+            -DZWAAN_GGML_LIB_DIR="$PWD/build-ggml/bin" \
+            -DZWAAN_OUTPUT_DIR="$PWD/build-native/out"
+          cmake --build build-native -j"$(nproc)"
+
+      - name: Download pinned Qwen2.5-0.5B-Instruct Q4_0 and verify SHA256
+        run: |
+          set -euo pipefail
+          mkdir -p models
+          curl --proto '=https' --fail --location --retry 3 -sS -o models/qwen2.5-0.5b-instruct-q4_0.gguf "$PINNED_MODEL_URL"
+          echo "$PINNED_MODEL_SHA256  models/qwen2.5-0.5b-instruct-q4_0.gguf" | sha256sum -c -
+          ACTUAL_BYTES="$(stat -c%s models/qwen2.5-0.5b-instruct-q4_0.gguf)"
+          test "$ACTUAL_BYTES" = "$PINNED_MODEL_BYTES"
+
+      - name: Run matched Linux pure-CPU golden (ngl=0, n_ctx=512, n_threads=4, f16 KV)
+        run: |
+          set -euo pipefail
+          mkdir -p out-linux-golden
+          ZWAAN_BACKEND_DIR="$PWD/build-ggml/bin" \
+          LD_LIBRARY_PATH="$PWD/build-native/out:$PWD/build-ggml/bin" \
+          python3 tools/validation/run_native_parity.py \
+            --lib "$PWD/build-native/out/libzwaan_native_engine.so" \
+            --model "$PWD/models/qwen2.5-0.5b-instruct-q4_0.gguf" \
+            --expected-sha256 "$PINNED_MODEL_SHA256" \
+            --expected-bytes "$PINNED_MODEL_BYTES" \
+            --ngl 0 --n-ctx 512 --n-ubatch 256 --n-threads 4 \
+            --decode-steps 16 --kv-type f16 --kv-offload false --flash-attn true \
+            --git-sha "$GITHUB_SHA" \
+            --dump-logits out-linux-golden/logits_step0.bin \
+            --out-json out-linux-golden/linux-cpu-golden.json
+          (cd out-linux-golden && sha256sum linux-cpu-golden.json logits_step0.bin > SHA256SUMS)
+
+      - name: Upload Linux pure-CPU golden artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-cpu-golden
+          path: out-linux-golden/
+          retention-days: 7
+
+  windows-cuda-dryrun:
+    name: Windows x86_64 multi-arch CUDA 12.8 dry-run ZIP (no publish, branch-scoped cache)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust -> target
+          key: windows-release-msvc
+
+      - name: Compute authoritative Windows CUDA cache key (win-v1 via shared config)
+        id: cuda-key
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          if not defined VCToolsVersion (echo ERROR: VCToolsVersion not set by vcvars64.bat & exit /b 1)
+          for /f "delims=" %%K in ('python tools\packaging\windows_cuda_cache.py key --config tools\packaging\windows_cuda_build_config.json --msvc-toolset "%VCToolsVersion%" --out-identity .cuda-win-identity.json') do set "CACHE_KEY=%%K"
+          if not defined CACHE_KEY (echo ERROR: failed computing CUDA cache key & exit /b 1)
+          echo cache_key=%CACHE_KEY%>> "%GITHUB_OUTPUT%"
+          echo msvc_toolset=%VCToolsVersion%>> "%GITHUB_OUTPUT%"
+          echo Windows CUDA dry-run cache key: %CACHE_KEY% (MSVC %VCToolsVersion%)
+
+      - name: Restore Windows CUDA substrate cache (exact key only)
+        id: cuda-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cuda-win-cache
+          key: ${{ steps.cuda-key.outputs.cache_key }}
+
+      - name: Fetch isolated GGML compute substrate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          git init -q ggml-substrate
+          git -C ggml-substrate remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C ggml-substrate fetch -q --depth 1 origin $env:LLAMA_CPP_REV
+          git -C ggml-substrate checkout -q FETCH_HEAD
+          Remove-Item -Recurse -Force ggml-substrate/src, ggml-substrate/include, ggml-substrate/common, ggml-substrate/tools, ggml-substrate/examples
+
+      - name: Build multi-arch CUDA 12.8 ggml-cuda.dll, verify 47-symbol ABI, and build Rust bins
+        env:
+          CACHE_HIT: ${{ steps.cuda-restore.outputs.cache-hit }}
+          SOURCE_REF: ${{ github.ref }}
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $cudaValid = $false
+          if ($env:CACHE_HIT -eq "true" -and (Test-Path ".cuda-win-cache/ggml-cuda.dll") -and (Test-Path ".cuda-win-cache/manifest.json")) {
+            python tools/packaging/windows_cuda_cache.py verify `
+              --identity .cuda-win-identity.json `
+              --dll-path .cuda-win-cache/ggml-cuda.dll `
+              --manifest .cuda-win-cache/manifest.json
+            if ($LASTEXITCODE -eq 0) { $cudaValid = $true }
+          }
+          Write-Host "CUDA_CACHE_MODE=$(if ($cudaValid) { 'WARM_HIT' } else { 'COLD_BUILD' })"
+
+          if (-not $cudaValid) {
+            if (-not (Test-Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin\nvcc.exe")) {
+              Write-Host "Installing CUDA Toolkit 12.8 (minimal nvcc/cudart/cublas)..."
+              $url = "https://developer.download.nvidia.com/compute/cuda/12.8.0/network_installers/cuda_12.8.0_windows_network.exe"
+              curl.exe --proto '=https' --fail --location --retry 3 -o "$env:RUNNER_TEMP\cuda_12.8_net.exe" $url
+              & "$env:RUNNER_TEMP\cuda_12.8_net.exe" -s nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8 | Out-Null
+            }
+          }
+
+          $env:CUDA_PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          $env:PATH = "$env:CUDA_PATH\bin;$env:PATH"
+          $vcvars = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+
+          if ($cudaValid) {
+            cmd /c "call `"$vcvars`" || exit /b 1 && cmake -S engine\cmake\ggml_substrate -B build-ggml -G Ninja -DZWAAN_GGML_SRC_DIR=`"$PWD\ggml-substrate\ggml`" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF || exit /b 1 && cmake --build build-ggml || exit /b 1"
+            Copy-Item -Force ".cuda-win-cache\ggml-cuda.dll" "build-ggml\bin\ggml-cuda.dll"
+          } else {
+            cmd /c "call `"$vcvars`" || exit /b 1 && cmake -S engine\cmake\ggml_substrate -B build-ggml -G Ninja -DZWAAN_GGML_SRC_DIR=`"$PWD\ggml-substrate\ggml`" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON -DGGML_CUDA=ON -DGGML_CUDA_COMPRESSION_MODE=size -DCMAKE_CUDA_ARCHITECTURES=`"$env:CUDA_ARCHITECTURES`" -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF || exit /b 1 && cmake --build build-ggml || exit /b 1"
+            New-Item -ItemType Directory -Force -Path ".cuda-win-cache" | Out-Null
+            Copy-Item -Force "build-ggml\bin\ggml-cuda.dll" ".cuda-win-cache\ggml-cuda.dll"
+            python tools/packaging/windows_cuda_cache.py manifest `
+              --identity .cuda-win-identity.json `
+              --dll-path .cuda-win-cache/ggml-cuda.dll `
+              --source-ref $env:SOURCE_REF `
+              --source-sha $env:SOURCE_SHA `
+              --run-id $env:RUN_ID `
+              --workflow $env:WORKFLOW_NAME `
+              --out-manifest .cuda-win-cache/manifest.json
+          }
+
+          cmd /c "call `"$vcvars`" || exit /b 1 && cmake -S engine -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DZWAAN_BUILD_REFERENCE=OFF -DZWAAN_BUILD_LEGACY_ARGUS_LIBS=OFF -DZWAAN_GGML_INCLUDE_DIR=`"$PWD\ggml-substrate\ggml\include`" -DZWAAN_GGML_LIB_DIR=`"$PWD\build-ggml\bin`" -DZWAAN_OUTPUT_DIR=`"$PWD\build-native\out`" || exit /b 1 && cmake --build build-native || exit /b 1 && dumpbin /exports build-native\out\zwaan_native_engine.dll > build-native\exports.txt || exit /b 1 && python -c `"import re, pathlib; txt=pathlib.Path('build-native/exports.txt').read_text(); syms=sorted(set(re.findall(r'^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(zwaan_[a-z0-9_]+)\s*$', txt, re.M))); print('Exported zwaan_* symbols:', len(syms)); assert len(syms)==47, syms`" || exit /b 1 && cl /nologo /W4 /WX /TC /Iinclude tests\cpp\test_zwaan_c99_abi.c /Fe:build-native\test_zwaan_c99_abi.exe /Fo:build-native\test_zwaan_c99_abi.obj || exit /b 1 && set `"ZWAAN_BACKEND_DIR=$PWD\build-ggml\bin`" && set `"PATH=$PWD\build-native\out;$PWD\build-ggml\bin;%PATH%`" && build-native\test_zwaan_c99_abi.exe build-native\out\zwaan_native_engine.dll || exit /b 1"
+          cargo build --manifest-path rust\Cargo.toml --release --bins
+
+      - name: Save branch-scoped Windows CUDA substrate cache (isolated from main)
+        if: steps.cuda-restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cuda-win-cache
+          key: ${{ steps.cuda-key.outputs.cache_key }}
+
+      - name: Package dry-run Windows CUDA ZIP + SHA256
+        shell: pwsh
+        env:
+          MSVC_VER: ${{ steps.cuda-key.outputs.msvc_toolset }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ver = (Get-Content include/zwaan_engine.h | Select-String 'ZWAAN_PRODUCT_VERSION "([^"]+)"').Matches[0].Groups[1].Value
+          python tools/packaging/build_windows_zip.py `
+            --version $ver --variant cuda `
+            --rust-bin-dir rust/target/release `
+            --engine-lib-dir build-native/out `
+            --ggml-lib-dir build-ggml/bin `
+            --cuda-toolkit $env:CUDA_VERSION `
+            --cuda-archs $env:CUDA_ARCHITECTURES `
+            --msvc-toolset $env:MSVC_VER `
+            --git-sha $env:GITHUB_SHA `
+            --require-provenance `
+            --out-dir dist-windows-cuda
+
+      - name: Upload dry-run Windows CUDA ZIP artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-dist-cuda-dryrun
+          path: dist-windows-cuda/
+          retention-days: 7
+
+  windows-cuda-warm-verify:
+    name: Verify warm Windows CUDA cache restoration (win-v1)
+    needs: windows-cuda-dryrun
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Compute authoritative Windows CUDA cache key (win-v1)
+        id: cuda-key
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          if not defined VCToolsVersion (echo ERROR: VCToolsVersion not set by vcvars64.bat & exit /b 1)
+          for /f "delims=" %%K in ('python tools\packaging\windows_cuda_cache.py key --config tools\packaging\windows_cuda_build_config.json --msvc-toolset "%VCToolsVersion%" --out-identity .cuda-win-identity.json') do set "CACHE_KEY=%%K"
+          echo cache_key=%CACHE_KEY%>> "%GITHUB_OUTPUT%"
+
+      - name: Restore Windows CUDA substrate cache (exact key only)
+        id: cuda-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cuda-win-cache
+          key: ${{ steps.cuda-key.outputs.cache_key }}
+
+      - name: Fail closed unless warm cache hit and manifest verify succeed
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ("${{ steps.cuda-restore.outputs.cache-hit }}" -ne "true") {
+            throw "Expected warm cache hit on key ${{ steps.cuda-key.outputs.cache_key }}"
+          }
+          python tools/packaging/windows_cuda_cache.py verify `
+            --identity .cuda-win-identity.json `
+            --dll-path .cuda-win-cache/ggml-cuda.dll `
+            --manifest .cuda-win-cache/manifest.json
+          Write-Host "WARM_CACHE_VERIFIED_OK key=${{ steps.cuda-key.outputs.cache_key }}"

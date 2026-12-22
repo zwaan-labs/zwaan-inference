@@ -750,8 +750,10 @@ private:
     std::vector<int32_t>      output_seq_ids_;
     std::vector<std::vector<uint32_t>> pkv_slot_cache_;
     std::vector<uint8_t>      pkv_slot_cached_;
-    static constexpr size_t   kGraphBucketSlots  = 64;
+    static constexpr size_t   kGraphBucketSlots  = 256;
     static constexpr size_t   kGraphBucketStride = 64;
+    static_assert(kGraphBucketStride % alignof(std::max_align_t) == 0,
+                  "graph bucket stride must preserve max_align_t alignment");
     struct GraphShapeKey {
         int32_t n_tokens = 0;
         int32_t n_seqs   = 0;
@@ -763,9 +765,14 @@ private:
                    n_kv == o.n_kv && n_out == o.n_out && flags == o.flags;
         }
     };
+    struct GraphBucketSlot {
+        GraphShapeKey key{};
+        uint64_t      last_used_ns = 0;
+    };
     size_t graph_bucket_slot(const GraphShapeKey & key);
-    std::vector<GraphShapeKey> graph_bucket_keys_;
-    size_t                    graph_bucket_next_ = 0;
+    std::vector<GraphBucketSlot> graph_buckets_;
+    uint64_t                  graph_bucket_wraparounds_ = 0;
+    size_t                    graph_meta_min_bytes_ = 0;
     std::vector<uint8_t>      graph_meta_buf_;
     GraphHandles              cached_decode_{};
     GraphHandles              last_temp_gh_{};

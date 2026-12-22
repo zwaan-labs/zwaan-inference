@@ -23,6 +23,7 @@ zwaan_add_native_cpp_test(test_zwaan_z4_hybrid "${ZWAAN_REPO_ROOT}/tests/cpp/tes
 zwaan_add_native_cpp_test(test_zwaan_z43_moe_qsa "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z43_moe_qsa.cpp")
 zwaan_add_native_cpp_test(test_zwaan_z4_hetero_kv "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z4_hetero_kv.cpp")
 zwaan_add_native_cpp_test(test_zwaan_z4_architectures "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z4_architectures.cpp")
+zwaan_add_native_cpp_test(test_zwaan_cuda_graph_stress "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_cuda_graph_stress.cpp")
 zwaan_add_native_cpp_test(z5_native_bench "${ZWAAN_REPO_ROOT}/tools/bench/z5_native_bench.cpp")
 
 add_executable(test_zwaan_c99_abi "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_c99_abi.c")

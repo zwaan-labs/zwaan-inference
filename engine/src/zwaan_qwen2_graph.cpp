@@ -9,6 +9,7 @@
 #include "zwaan_qwen2_runner.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 
@@ -34,20 +35,30 @@ void Qwen2Runner::pin_graph_inputs_to_gpu(const GraphHandles & gh) {
 }
 
 size_t Qwen2Runner::graph_bucket_slot(const GraphShapeKey & key) {
-    for (size_t i = 0; i < graph_bucket_keys_.size(); ++i) {
-        if (graph_bucket_keys_[i] == key) {
+    const uint64_t now_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    for (size_t i = 0; i < graph_buckets_.size(); ++i) {
+        if (graph_buckets_[i].key == key) {
+            graph_buckets_[i].last_used_ns = now_ns;
             return i;
         }
     }
-    if (graph_bucket_keys_.size() < kGraphBucketSlots) {
-        const size_t slot = graph_bucket_keys_.size();
-        graph_bucket_keys_.push_back(key);
+    if (graph_buckets_.size() < kGraphBucketSlots) {
+        const size_t slot = graph_buckets_.size();
+        graph_buckets_.push_back(GraphBucketSlot{key, now_ns});
         return slot;
     }
-    const size_t slot = graph_bucket_next_ % kGraphBucketSlots;
-    graph_bucket_keys_[slot] = key;
-    graph_bucket_next_ = (slot + 1) % kGraphBucketSlots;
-    return slot;
+    // Prefer the least-recently-used slot so ggml-cuda's 10s graph sweep has likely evicted it.
+    size_t lru = 0;
+    for (size_t i = 1; i < graph_buckets_.size(); ++i) {
+        if (graph_buckets_[i].last_used_ns < graph_buckets_[lru].last_used_ns) {
+            lru = i;
+        }
+    }
+    graph_buckets_[lru] = GraphBucketSlot{key, now_ns};
+    graph_bucket_wraparounds_++;
+    return lru;
 }
 
 bool Qwen2Runner::build_graph(
@@ -77,7 +88,12 @@ bool Qwen2Runner::build_graph(
     const size_t slot = graph_bucket_slot(GraphShapeKey{
         n_tokens, eff_n_seqs, n_kv, static_cast<int32_t>(out_ids.size()), bflags});
     const size_t slot_off = slot * kGraphBucketStride;
-    const size_t usable_sz = (graph_meta_buf_.size() > slot_off) ? (graph_meta_buf_.size() - slot_off) : 0;
+    if (slot >= kGraphBucketSlots ||
+        graph_meta_min_bytes_ > graph_meta_buf_.size() ||
+        slot_off > graph_meta_buf_.size() - graph_meta_min_bytes_) {
+        return false;
+    }
+    const size_t usable_sz = graph_meta_buf_.size() - slot_off;
     ggml_init_params gp{};
     gp.mem_size   = usable_sz;
     gp.mem_buffer = graph_meta_buf_.data() + slot_off;

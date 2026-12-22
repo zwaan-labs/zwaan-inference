@@ -159,6 +159,18 @@ pub enum Commands {
         /// Quality boundary (`exact`, `balanced_kv`, `fast_k`).
         #[arg(long)]
         quality_mode: Option<String>,
+        /// Run Z5 explainable adaptive planner instead of legacy launch simulation.
+        #[arg(long, default_value_t = false)]
+        adaptive: bool,
+        /// Measure multi-threaded L3-exceeding DDR read bandwidth curve for adaptive planning.
+        #[arg(long, default_value_t = false)]
+        probe_ddr: bool,
+        /// Measured pinned PCIe H2D bandwidth (GB/s) for adaptive cost calibration.
+        #[arg(long)]
+        pcie_h2d_gbs: Option<f64>,
+        /// Optional decode throughput target (tokens/s) evaluated against per-token budget.
+        #[arg(long)]
+        target_decode_tok_s: Option<f64>,
         #[arg(long, default_value_t = false)]
         json: bool,
     },

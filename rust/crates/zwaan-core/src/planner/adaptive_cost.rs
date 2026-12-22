@@ -457,14 +457,20 @@ pub(super) fn evaluate_moe_cpu_experts(
     let feasible = reasons.is_empty();
     let vbw = gpu.est_vram_bw_gbs.max(10.0);
     let ddr = hw.ddr_peak_gbs.max(1.0);
-    let dec_non_exp = ((model.gpu_non_moe_bytes as f64) / (vbw * 1e9)) * 1000.0;
+    let cpu_rem = model.non_moe_bytes.saturating_sub(model.gpu_non_moe_bytes);
+    let host_mmap_total = model
+        .moe_total_bytes
+        .saturating_add(model.ple_bytes)
+        .saturating_add(cpu_rem);
+    let dec_non_exp = ((model.gpu_non_moe_bytes as f64) / (vbw * 1e9)) * 1000.0
+        + ((cpu_rem as f64) / (ddr * 1e9)) * 1000.0;
     let dec_exp = ((model.active_moe_bytes_per_token as f64) / (ddr * 1e9)) * 1000.0;
     let dec_storage = est_storage_penalty_ms(
-        model.moe_total_bytes,
+        host_mmap_total,
         hw.ram_available_bytes
             .saturating_sub(DEFAULT_CPU_RUNTIME_OVERHEAD_BYTES),
         hw.storage_seq_read_gbs,
-        model.active_moe_bytes_per_token,
+        model.active_moe_bytes_per_token.saturating_add(cpu_rem),
     );
     let dec_sync = (model.moe_layers as f64) * (DEFAULT_CPU_DISPATCH_US / 1000.0) * 0.35;
     let pp_chunk = req.prefill_chunk_tokens.max(1);
@@ -669,6 +675,11 @@ pub(super) fn evaluate_moe_hybrid_hot_cache(
     {
         reasons
             .push("Insufficient leftover VRAM headroom for at least 4 cached expert slots".into());
+    } else if hot_cache_bytes >= model.moe_total_bytes {
+        reasons.push(
+            "100% of routed experts fit in VRAM; FullGpuResident strictly dominates hybrid hot cache"
+                .into(),
+        );
     }
     let ram_req = add_checked(
         add_checked(
@@ -700,18 +711,25 @@ pub(super) fn evaluate_moe_hybrid_hot_cache(
 
     let vbw = gpu.est_vram_bw_gbs.max(10.0);
     let ddr = hw.ddr_peak_gbs.max(1.0);
-    let dec_non_exp = ((model.gpu_non_moe_bytes as f64) / (vbw * 1e9)) * 1000.0;
+    let cpu_rem = model.non_moe_bytes.saturating_sub(model.gpu_non_moe_bytes);
+    let host_mmap_total = model
+        .moe_total_bytes
+        .saturating_sub(hot_cache_bytes)
+        .saturating_add(model.ple_bytes)
+        .saturating_add(cpu_rem);
+    let dec_non_exp = ((model.gpu_non_moe_bytes as f64) / (vbw * 1e9)) * 1000.0
+        + ((cpu_rem as f64) / (ddr * 1e9)) * 1000.0;
     let hot_active = (model.active_moe_bytes_per_token as f64) * est_hit_rate;
     let miss_active = (model.active_moe_bytes_per_token as f64) * (1.0 - est_hit_rate);
     // Split-tier hybrid: cached hot experts execute on GPU VRAM; misses compute in-place on CPU DDR (zero PCIe stall!).
     let dec_exp = (hot_active / (vbw * 1e9)) * 1000.0 + (miss_active / (ddr * 1e9)) * 1000.0;
     let dec_sync = (model.moe_layers as f64) * (DEFAULT_CPU_DISPATCH_US / 1000.0) * 0.25;
     let dec_storage = est_storage_penalty_ms(
-        model.moe_total_bytes.saturating_sub(hot_cache_bytes),
+        host_mmap_total,
         hw.ram_available_bytes
             .saturating_sub(DEFAULT_CPU_RUNTIME_OVERHEAD_BYTES),
         hw.storage_seq_read_gbs,
-        miss_active as u64,
+        (miss_active as u64).saturating_add(cpu_rem),
     );
     let pp_chunk = req.prefill_chunk_tokens.max(1);
     let pp_ms_tok = (dec_non_exp + dec_exp) / (pp_chunk.min(32) as f64);

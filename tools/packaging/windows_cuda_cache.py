@@ -20,7 +20,68 @@ from typing import Any
 CACHE_SCHEMA = "win-v1"
 ARTIFACT_NAME = "ggml-cuda.dll"
 OS_ARCH = "windows-x86_64"
+REQUIRED_PROVENANCE_KEYS = ("source_sha", "run_id", "workflow")
+REQUIRED_CUDA_DLL_EXPORTS = ("ggml_backend_init", "ggml_backend_cuda_init", "ggml_backend_cuda_reg")
 SUPPORTED_TARGET_OS = ("linux", "windows", "macos")
+
+
+def _is_clean_str(val: Any) -> bool:
+    return isinstance(val, str) and bool(val.strip()) and val == val.strip() and all(ch.isprintable() for ch in val)
+
+
+def _validate_provenance(
+    manifest: dict[str, Any],
+    *,
+    require_provenance: bool,
+    expected_source_ref: str | None = None,
+    expected_source_sha: str | None = None,
+    expected_run_id: str | None = None,
+    expected_workflow: str | None = None,
+) -> list[str]:
+    errs: list[str] = []
+    source_ref = manifest.get("source_ref")
+    if require_provenance or expected_source_ref is not None:
+        if not _is_clean_str(source_ref):
+            errs.append(f"corrupted or missing manifest source_ref: {source_ref!r}")
+        elif expected_source_ref is not None and source_ref != expected_source_ref:
+            errs.append(f"provenance source_ref mismatch: {source_ref!r} != {expected_source_ref!r}")
+
+    if "provenance" not in manifest:
+        if require_provenance or any(v is not None for v in (expected_source_sha, expected_run_id, expected_workflow)):
+            errs.append("missing required manifest provenance metadata")
+        return errs
+    prov = manifest.get("provenance")
+    if not isinstance(prov, dict) or not prov or not all(_is_clean_str(k) and _is_clean_str(v) for k, v in prov.items()):
+        return errs + ["malformed manifest provenance metadata"]
+    if require_provenance:
+        missing = [k for k in REQUIRED_PROVENANCE_KEYS if k not in prov]
+        if missing:
+            errs.append(f"missing required manifest provenance fields: {missing}")
+    if "source_sha" in prov and not re.fullmatch(r"[0-9a-f]{40}", prov["source_sha"]):
+        errs.append(f"corrupted manifest provenance source_sha: {prov['source_sha']!r}")
+    if "run_id" in prov and not re.fullmatch(r"[1-9][0-9]*", prov["run_id"]):
+        errs.append(f"corrupted manifest provenance run_id: {prov['run_id']!r}")
+    for field, expected in (
+        ("source_sha", expected_source_sha),
+        ("run_id", expected_run_id),
+        ("workflow", expected_workflow),
+    ):
+        if expected is not None and prov.get(field) != expected:
+            errs.append(f"provenance {field} mismatch: {prov.get(field)!r} != {expected!r}")
+    return errs
+
+
+def verify_dll_exports(dll_path: Path) -> list[str]:
+    """Verify ggml-cuda.dll exports required backend entrypoints via dumpbin (Windows)."""
+    import subprocess
+
+    try:
+        out = subprocess.check_output(["dumpbin", "/exports", str(dll_path)], text=True, errors="replace")
+    except Exception as exc:
+        return [f"dumpbin export inspection failed: {exc}"]
+    found = set(re.findall(r"^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(ggml_backend_[a-z0-9_]+)\s*$", out, re.M))
+    missing = [s for s in REQUIRED_CUDA_DLL_EXPORTS if s not in found]
+    return [f"missing required DLL exports: {missing}"] if missing else []
 
 
 def _is_excluded_for_target_os(rel_posix: str, target_os: str | None) -> bool:
@@ -165,6 +226,12 @@ def verify_cached_artifact(
     identity: dict[str, Any],
     dll_path: Path,
     manifest_path: Path,
+    require_provenance: bool = False,
+    expected_source_ref: str | None = None,
+    expected_source_sha: str | None = None,
+    expected_run_id: str | None = None,
+    expected_workflow: str | None = None,
+    verify_exports: bool = False,
 ) -> list[str]:
     errs: list[str] = []
     if dll_path.is_symlink() or not dll_path.is_file():
@@ -189,19 +256,24 @@ def verify_cached_artifact(
         errs.append("identity mismatch against expected Windows build inputs")
     if manifest.get("artifact_name") != ARTIFACT_NAME:
         errs.append(f"unexpected artifact_name: {manifest.get('artifact_name')!r}")
-    if "provenance" in manifest:
-        prov = manifest.get("provenance")
-        if not isinstance(prov, dict) or not prov or not all(
-            isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
-            for k, v in prov.items()
-        ):
-            errs.append("malformed manifest provenance metadata")
+    errs.extend(
+        _validate_provenance(
+            manifest,
+            require_provenance=require_provenance,
+            expected_source_ref=expected_source_ref,
+            expected_source_sha=expected_source_sha,
+            expected_run_id=expected_run_id,
+            expected_workflow=expected_workflow,
+        )
+    )
     actual_size = dll_path.stat().st_size
     if actual_size <= 0 or actual_size != manifest.get("artifact_size_bytes"):
         errs.append(f"artifact size mismatch: {actual_size} != {manifest.get('artifact_size_bytes')}")
     actual_sha = sha256_file(dll_path)
     if actual_sha != manifest.get("artifact_sha256"):
         errs.append(f"artifact sha256 mismatch: {actual_sha} != {manifest.get('artifact_sha256')}")
+    if verify_exports:
+        errs.extend(verify_dll_exports(dll_path))
     return errs
 
 
@@ -235,6 +307,12 @@ def main(argv: list[str] | None = None) -> int:
     pv.add_argument("--identity", type=Path, required=True)
     pv.add_argument("--dll-path", type=Path, required=True)
     pv.add_argument("--manifest", type=Path, required=True)
+    pv.add_argument("--require-provenance", action="store_true")
+    pv.add_argument("--expected-source-ref", default=None)
+    pv.add_argument("--expected-source-sha", default=None)
+    pv.add_argument("--expected-run-id", default=None)
+    pv.add_argument("--expected-workflow", default=None)
+    pv.add_argument("--verify-exports", action="store_true")
 
     args = ap.parse_args(argv)
     if args.cmd == "key":
@@ -281,7 +359,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "verify":
         ident = json.loads(args.identity.read_text(encoding="utf-8"))
-        errs = verify_cached_artifact(identity=ident, dll_path=args.dll_path, manifest_path=args.manifest)
+        errs = verify_cached_artifact(
+            identity=ident,
+            dll_path=args.dll_path,
+            manifest_path=args.manifest,
+            require_provenance=args.require_provenance,
+            expected_source_ref=args.expected_source_ref,
+            expected_source_sha=args.expected_source_sha,
+            expected_run_id=args.expected_run_id,
+            expected_workflow=args.expected_workflow,
+            verify_exports=args.verify_exports,
+        )
         if errs:
             for e in errs:
                 print(f"CACHE_REJECT: {e}", file=sys.stderr)

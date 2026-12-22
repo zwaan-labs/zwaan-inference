@@ -30,6 +30,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   LLAMA_CPP_REV: 1579b02545274244eb159d204218d8dfab37baf0
   CUDA_ARCHITECTURES: "75-virtual;80-virtual;86-real;89-real"
@@ -264,10 +268,13 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $cudaValid = $false
           if ($env:CACHE_HIT -eq "true" -and (Test-Path ".cuda-win-cache/ggml-cuda.dll") -and (Test-Path ".cuda-win-cache/manifest.json")) {
-            python tools/packaging/windows_cuda_cache.py verify `
-              --identity .cuda-win-identity.json `
-              --dll-path .cuda-win-cache/ggml-cuda.dll `
-              --manifest .cuda-win-cache/manifest.json
+            $verifyCmd = Join-Path $env:RUNNER_TEMP "zwaan_verify_win_cuda.cmd"
+            @(
+              "@echo off",
+              "call `"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat`" >nul || exit /b 1",
+              "python tools\packaging\windows_cuda_cache.py verify --identity .cuda-win-identity.json --dll-path .cuda-win-cache\ggml-cuda.dll --manifest .cuda-win-cache\manifest.json --require-provenance --verify-exports || exit /b 1"
+            ) | Set-Content -Path $verifyCmd -Encoding ascii
+            & cmd.exe /d /c $verifyCmd
             if ($LASTEXITCODE -eq 0) { $cudaValid = $true }
           }
           "cache_valid=$($cudaValid.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
@@ -302,6 +309,14 @@ jobs:
               --run-id $env:RUN_ID `
               --workflow $env:WORKFLOW_NAME `
               --out-manifest .cuda-win-cache/manifest.json
+            $postVerifyCmd = Join-Path $env:RUNNER_TEMP "zwaan_post_verify_win_cuda.cmd"
+            @(
+              "@echo off",
+              "call `"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat`" >nul || exit /b 1",
+              "python tools\packaging\windows_cuda_cache.py verify --identity .cuda-win-identity.json --dll-path .cuda-win-cache\ggml-cuda.dll --manifest .cuda-win-cache\manifest.json --require-provenance --expected-source-ref `"$env:SOURCE_REF`" --expected-source-sha `"$env:SOURCE_SHA`" --expected-run-id `"$env:RUN_ID`" --expected-workflow `"$env:WORKFLOW_NAME`" --verify-exports || exit /b 1"
+            ) | Set-Content -Path $postVerifyCmd -Encoding ascii
+            & cmd.exe /d /c $postVerifyCmd
+            if ($LASTEXITCODE -ne 0) { throw "Post-build Windows CUDA cache verification failed" }
           }
 
       - name: Save verified Windows CUDA substrate cache

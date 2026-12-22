@@ -23,7 +23,7 @@ from typing import Iterable
 
 # Ordered rules: GPU-impacting always wins over non-GPU patterns.
 GPU_IMPACT_RULES: tuple[tuple[str, str], ...] = (
-    ("engine/cmake/ggml_substrate/*", "GGML/CUDA substrate build configuration"),
+    ("engine/cmake/*", "Engine/GGML/CUDA CMake build configuration"),
     ("engine/src/*cuda*", "CUDA execution path"),
     ("engine/src/*moe*", "MoE streaming / expert placement"),
     ("engine/src/*paged_kv*", "Paged KV cache GPU path"),
@@ -39,21 +39,23 @@ GPU_IMPACT_RULES: tuple[tuple[str, str], ...] = (
     ("engine/src/*sampling*", "Sampling / numerical behavior"),
     ("engine/src/*native_abi*", "Native C ABI execution boundary"),
     ("engine/src/*gguf_loader*", "GGUF loader / Win32 positional I/O & UTF-8 path handling"),
+    ("engine/src/*", "Native engine C/C++ source"),
     ("engine/include_internal/*", "Native engine internal headers / platform abstraction"),
     ("engine/CMakeLists.txt", "Engine compiler flags, linkage, or DLL exports"),
-    ("include/zwaan_engine.h", "Public C ABI contract"),
+    ("include/*", "Public C ABI headers"),
     ("zwaan/native.py", "Python native engine / CUDA plugin loader"),
     ("zwaan/_cli.py", "CLI wrapper CUDA runtime search path"),
-    ("tools/packaging/cuda_substrate_cache.py", "CUDA substrate cache identity"),
-    ("tools/packaging/windows_cuda_cache.py", "Windows CUDA substrate cache identity"),
-    ("tools/packaging/windows_cuda_build_config.json", "Authoritative Windows CUDA build configuration"),
-    ("tools/packaging/build_windows_cuda.cmd", "Authoritative Windows CUDA/native build & ABI script"),
-    ("tools/packaging/build_native_wheel.py", "Native/CUDA wheel packaging"),
-    ("tools/packaging/build_windows_zip.py", "Windows CPU/CUDA ZIP packaging"),
-    (".github/workflows/publish-pypi.yml", "Release packaging / CUDA wheel build"),
-    (".github/workflows/cuda-substrate-cache.yml", "CUDA substrate cache workflow"),
-    (".github/workflows/windows-ci.yml", "Windows CI build & validation workflow"),
-    (".github/workflows/release-windows.yml", "Windows CPU/CUDA release packaging workflow"),
+    ("pyproject.toml", "Python packaging and toolchain configuration"),
+    ("MANIFEST.in", "Python sdist packaging configuration"),
+    ("tools/packaging/*", "Packaging, build, and cache scripts"),
+    ("tools/validation/classify_gpu_impact.py", "Change classifier implementation"),
+    ("scripts/*", "Build and runtime scripts"),
+    (".github/workflows/*", "CI/CD workflow definition"),
+    ("rust/Cargo.toml", "Rust workspace dependencies and toolchain config"),
+    ("rust/Cargo.lock", "Rust dependency lockfile"),
+    ("rust/.cargo/*", "Rust toolchain/linker config"),
+    ("rust/crates/*/Cargo.toml", "Rust crate manifest"),
+    ("rust/crates/*/build.rs", "Rust native build script"),
     ("rust/crates/zwaan-core/src/engine/*", "Rust FFI execution bindings"),
     ("rust/crates/zwaan-core/src/planner/*", "Resource & VRAM admission planner"),
     ("rust/crates/zwaan-core/src/vram_planner.rs", "VRAM admission planner"),
@@ -64,7 +66,7 @@ GPU_IMPACT_RULES: tuple[tuple[str, str], ...] = (
     ("argus_cache/csrc/*", "Legacy reference CUDA sources"),
 )
 
-NON_GPU_PATTERNS: tuple[str, ...] = (
+DOCS_ONLY_PATTERNS: tuple[str, ...] = (
     "docs/*",
     "README*.md",
     "CHANGELOG.md",
@@ -83,12 +85,38 @@ NON_GPU_PATTERNS: tuple[str, ...] = (
     ".github/labeler.yml",
     ".github/release-drafter.yml",
     "assets/*",
+)
+
+DOCS_ALLOWED_SUFFIXES: tuple[str, ...] = (
+    ".md",
+    ".txt",
+    ".rst",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".svg",
+    ".webp",
+    ".gif",
+    ".pdf",
+    ".json",
+    ".jsonl",
+    ".csv",
+)
+
+DOCS_GITHUB_YAML_PREFIXES: tuple[str, ...] = (
+    ".github/ISSUE_TEMPLATE/",
+    ".github/DISCUSSION_TEMPLATE/",
+    ".github/labeler.yml",
+    ".github/release-drafter.yml",
+)
+
+NON_GPU_PATTERNS: tuple[str, ...] = (
+    *DOCS_ONLY_PATTERNS,
     "tests/test_pr_policy.py",
     "tests/test_ci_workflows.py",
     "tests/test_python_client.py",
     "tests/test_import_hygiene.py",
     "tests/test_gpu_impact.py",
-    "tools/validation/classify_gpu_impact.py",
     "tools/validation/validate-windows-gpu.ps1",
     "tools/github/*",
 )
@@ -101,11 +129,26 @@ def _norm(path: str) -> str:
     return p.lstrip("/")
 
 
+def _is_docs_only_path(path: str) -> bool:
+    if not any(fnmatch.fnmatch(path, pat) for pat in DOCS_ONLY_PATTERNS):
+        return False
+    low = path.lower()
+    basename = path.rsplit("/", 1)[-1]
+    if basename in ("LICENSE",):
+        return True
+    if low.endswith(DOCS_ALLOWED_SUFFIXES):
+        return True
+    if low.endswith((".yml", ".yaml")) and any(path.startswith(pref) for pref in DOCS_GITHUB_YAML_PREFIXES):
+        return True
+    return False
+
+
 def classify_paths(paths: Iterable[str]) -> dict[str, object]:
     cleaned = sorted({_norm(p) for p in paths if _norm(p)})
     if not cleaned:
         return {
             "gpu_validation_required": True,
+            "docs_only": False,
             "reason": "empty change set (conservative fail-closed)",
             "impacting_files": [],
             "non_gpu_files": [],
@@ -116,6 +159,7 @@ def classify_paths(paths: Iterable[str]) -> dict[str, object]:
     impacting: list[dict[str, str]] = []
     non_gpu: list[str] = []
     unknown: list[str] = []
+    docs_only = True
 
     for p in cleaned:
         matched_reason = None
@@ -125,24 +169,33 @@ def classify_paths(paths: Iterable[str]) -> dict[str, object]:
                 break
         if matched_reason is not None:
             impacting.append({"path": p, "reason": matched_reason})
+            docs_only = False
             continue
         if any(fnmatch.fnmatch(p, pat) for pat in NON_GPU_PATTERNS):
             non_gpu.append(p)
+            if not _is_docs_only_path(p):
+                docs_only = False
         else:
             unknown.append(p)
+            docs_only = False
 
     required = bool(impacting or unknown)
+    if required:
+        docs_only = False
     if impacting and unknown:
         reason = "GPU-impacting and unclassifiable files changed"
     elif impacting:
         reason = "GPU-impacting files changed"
     elif unknown:
         reason = "unclassifiable files changed (conservative fail-closed)"
+    elif docs_only:
+        reason = "all changed files are strictly documentation or metadata"
     else:
         reason = "all changed files are demonstrably GPU-independent"
 
     return {
         "gpu_validation_required": required,
+        "docs_only": docs_only,
         "reason": reason,
         "impacting_files": impacting,
         "non_gpu_files": non_gpu,
@@ -152,31 +205,55 @@ def classify_paths(paths: Iterable[str]) -> dict[str, object]:
 
 
 def _git_changed_files(base_ref: str, head_ref: str) -> list[str]:
+    # --no-renames ensures both old and new paths of any rename/deletion are classified.
     out = subprocess.check_output(
-        ["git", "diff", "--name-only", f"{base_ref}...{head_ref}"],
-        text=True,
+        ["git", "diff", "--name-only", "--no-renames", "-z", f"{base_ref}...{head_ref}"],
+        stderr=subprocess.PIPE,
     )
-    return [line.strip() for line in out.splitlines() if line.strip()]
+    return [tok.decode("utf-8", errors="surrogateescape") for tok in out.split(b"\0") if tok]
 
 
 def main(argv: list[str] | None = None) -> int:
+    import os
+
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--base", default=None, help="Base git ref (e.g. origin/main)")
     ap.add_argument("--head", default="HEAD", help="Head git ref")
     ap.add_argument("--paths", nargs="*", default=None, help="Explicit changed paths")
     ap.add_argument("--out", type=Path, default=None, help="Optional JSON output path")
+    ap.add_argument("--github-output", action="store_true", help="Write classifier outputs to $GITHUB_OUTPUT")
     ap.add_argument("--fail-if-required", action="store_true", help="Exit 2 when GPU validation is required")
     args = ap.parse_args(argv)
 
-    if args.paths is not None:
-        paths = args.paths
-    elif args.base:
-        paths = _git_changed_files(args.base, args.head)
-    else:
-        out = subprocess.check_output(["git", "status", "--porcelain"], text=True)
-        paths = [ln[3:].strip() for ln in out.splitlines() if len(ln) > 3]
+    try:
+        if args.paths is not None:
+            paths = args.paths
+        elif args.base:
+            paths = _git_changed_files(args.base, args.head)
+        else:
+            out = subprocess.check_output(["git", "status", "--porcelain", "-z", "--no-renames"])
+            paths = [tok[3:].decode("utf-8", errors="surrogateescape") for tok in out.split(b"\0") if len(tok) > 3]
+        report = classify_paths(paths)
+    except Exception as exc:
+        report = {
+            "gpu_validation_required": True,
+            "docs_only": False,
+            "reason": f"classifier error (conservative fail-closed): {exc}",
+            "impacting_files": [],
+            "non_gpu_files": [],
+            "unknown_files": [],
+            "recommended_profile": "full",
+        }
 
-    report = classify_paths(paths)
+    if args.github_output:
+        gh_out = os.environ.get("GITHUB_OUTPUT")
+        if gh_out:
+            safe_reason = str(report["reason"]).replace("\r", " ").replace("\n", " ")
+            with Path(gh_out).open("a", encoding="utf-8") as f:
+                f.write(f"gpu_validation_required={'true' if report['gpu_validation_required'] else 'false'}\n")
+                f.write(f"docs_only={'true' if report['docs_only'] else 'false'}\n")
+                f.write(f"reason={safe_reason}\n")
+
     rendered = json.dumps(report, indent=2) + "\n"
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)

@@ -311,6 +311,32 @@ def test_cuda_substrate_cache_main_workflow_invariants():
     assert 'test "$CANON_SHA" = "$WHL_SHA"' in val_text
 
 
+def test_persistent_cuda_containers_cleaned_up_after_all_exec_steps():
+    for wf_name in ("cuda-substrate-cache.yml", "publish-pypi.yml", "validate-cuda-substrate-cache.yml"):
+        data = yaml.safe_load((WORKFLOWS_DIR / wf_name).read_text(encoding="utf-8"))
+        for jname, job in (data.get("jobs") or {}).items():
+            steps = job.get("steps") or []
+            started: dict[str, int] = {}
+            last_exec: dict[str, int] = {}
+            cleaned: dict[str, int] = {}
+            for idx, step in enumerate(steps):
+                run = str(step.get("run", ""))
+                for m in re.finditer(r"docker run -d --name ([\w-]+)", run):
+                    started[m.group(1)] = idx
+                for m in re.finditer(r"docker exec (?:[^\n]*?\s)?(zwaan-cuda-[\w-]+)\b", run):
+                    last_exec[m.group(1)] = idx
+                for m in re.finditer(r"docker rm -f ([\w-]+)", run):
+                    if idx != started.get(m.group(1), -1):
+                        cleaned[m.group(1)] = idx
+                        assert step.get("if") == "always()", f"{wf_name}:{jname} cleanup must use if: always()"
+            for cname, start_idx in started.items():
+                assert cname in cleaned, f"{wf_name}:{jname} missing cleanup for {cname}"
+                assert cleaned[cname] > start_idx
+                assert cleaned[cname] > last_exec.get(cname, -1), (
+                    f"{wf_name}:{jname} cleans up {cname} before its last docker exec!"
+                )
+
+
 def test_pr_template_contains_ai_disclosure_and_responsibility_checklist():
     tpl = (REPO / ".github" / "PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
     for opt in (

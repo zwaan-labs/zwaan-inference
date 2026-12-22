@@ -13,7 +13,7 @@ name: macos-ci
 
 on:
   push:
-    branches: [main, "sprint/**"]
+    branches: [main]
     tags: ["v*"]
     paths:
       - 'engine/**'
@@ -183,8 +183,14 @@ jobs:
             fi
           done
           echo "=== Metal plugin check ==="
-          METAL_PLUGIN="$(ls build-ggml-metal/bin/libggml-metal.so build-ggml-metal/bin/libggml-metal.dylib 2>/dev/null | head -n1)"
-          test -n "$METAL_PLUGIN"
+          if [ -f build-ggml-metal/bin/libggml-metal.so ]; then
+            METAL_PLUGIN="build-ggml-metal/bin/libggml-metal.so"
+          elif [ -f build-ggml-metal/bin/libggml-metal.dylib ]; then
+            METAL_PLUGIN="build-ggml-metal/bin/libggml-metal.dylib"
+          else
+            echo "ERROR: Metal backend plugin not found in build-ggml-metal/bin" >&2
+            exit 1
+          fi
           lipo -archs "$METAL_PLUGIN"
           otool -L "$METAL_PLUGIN"
           echo "=== CPU/BLAS plugin check ==="

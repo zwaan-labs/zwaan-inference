@@ -102,7 +102,7 @@ def mapped_libraries():
             if not raw:
                 continue
             name = Path(raw.decode("utf-8", "replace")).name
-            if re.search(r"^lib(?:ggml|llama|cuda|cublas|zwaan)[^/]*\.dylib", name):
+            if re.search(r"^lib(?:ggml|llama|cuda|cublas|zwaan)[^/]*\.(?:dylib|so)", name):
                 found.add(name)
         return sorted(found)
     return []

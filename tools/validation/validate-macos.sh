@@ -31,7 +31,7 @@ Options:
   --model PATH              Path to local GGUF model (reported by basename only)
   --expected-sha256 SHA256  Optional SHA256 verification for --model
   --lib PATH                Path to libzwaan_native_engine.dylib
-  --backend-dir PATH        Directory containing libggml-*.dylib
+  --backend-dir PATH        Directory containing libggml-*.{so,dylib}
   --out PATH                Output JSON report path (default: zwaan-macos-validation-report.json)
   --dry-run                 Collect privacy-safe hardware inventory only (no model inference)
   -h, --help                Show this help text

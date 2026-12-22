@@ -199,27 +199,35 @@ def build_tarball(
         bins.append((p, exe))
 
     for scan_dir in (engine_lib_dir, ggml_lib_dir):
-        for p in sorted(scan_dir.glob("*.dylib")):
-            if variant == "cpu" and "metal" in p.name.lower():
-                continue
-            _check_allowed_name(p.name, variant)
+        for pat in ("*.dylib", "*.so"):
+            for p in sorted(scan_dir.glob(pat)):
+                if variant == "cpu" and "metal" in p.name.lower():
+                    continue
+                _check_allowed_name(p.name, variant)
 
     engine_dylibs = _collect_real_dylibs(engine_lib_dir, "libzwaan_native_*.dylib", variant)
     if not engine_dylibs:
         raise FileNotFoundError(f"no libzwaan_native_*.dylib found in {engine_lib_dir}")
 
+    # On macOS, CMake emits SHARED libraries as libggml*.dylib and GGML_BACKEND_DL
+    # MODULE backend plugins (cpu, blas, metal) as libggml-*.so.
     ggml_dylibs: list[tuple[Path, str]] = []
-    for p in sorted(ggml_lib_dir.glob("libggml*.dylib")):
-        if not p.is_file():
-            continue
-        if variant == "cpu" and "metal" in p.name.lower():
-            continue
-        _check_allowed_name(p.name, variant)
-        ggml_dylibs.append((p.resolve(), p.name))
+    seen_ggml: set[str] = set()
+    for pat in ("libggml*.dylib", "libggml*.so"):
+        for p in sorted(ggml_lib_dir.glob(pat)):
+            if not p.is_file():
+                continue
+            if variant == "cpu" and "metal" in p.name.lower():
+                continue
+            _check_allowed_name(p.name, variant)
+            if p.name in seen_ggml:
+                continue
+            ggml_dylibs.append((p.resolve(), p.name))
+            seen_ggml.add(p.name)
     if not ggml_dylibs:
-        raise FileNotFoundError(f"no libggml*.dylib found in {ggml_lib_dir}")
+        raise FileNotFoundError(f"no libggml*.dylib or libggml*.so found in {ggml_lib_dir}")
     if variant == "metal" and not any("libggml-metal" in name.lower() for _, name in ggml_dylibs):
-        raise FileNotFoundError(f"variant='metal' requires libggml-metal.dylib in {ggml_lib_dir}")
+        raise FileNotFoundError(f"variant='metal' requires libggml-metal.{{so,dylib}} in {ggml_lib_dir}")
 
     # Deduplicate archive filenames (keep first occurrence).
     files: list[tuple[Path, str, int]] = []
@@ -236,7 +244,7 @@ def build_tarball(
     macho_audits: list[dict[str, object]] = []
     if not skip_macho_audit:
         for src, name, _ in files:
-            is_dylib = name.endswith(".dylib")
+            is_dylib = name.endswith((".dylib", ".so"))
             macho_audits.append(audit_macho(src, arch, variant, is_dylib=is_dylib))
 
     doc_files: list[tuple[Path, str, int]] = []
@@ -260,7 +268,7 @@ def build_tarball(
         "notarized": False,
         "validation_status": validation_status,
         "backend_capabilities": ["cpu", "metal_experimental"] if variant == "metal" else ["cpu"],
-        "metal_shader_packaging": "embedded_in_dylib" if variant == "metal" else None,
+        "metal_shader_packaging": "embedded_in_plugin" if variant == "metal" else None,
         "macho_audits": macho_audits,
         "files": [
             {"name": arc, "size_bytes": src.stat().st_size, "sha256": sha256_file(src)}

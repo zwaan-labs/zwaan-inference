@@ -26,10 +26,10 @@ def _make_fake_inputs(tmp_path: Path, *, with_metal: bool = False) -> tuple[Path
         (rust_bin / exe).write_bytes(b"fake-bin")
     for lib in ("libzwaan_native_core.dylib", "libzwaan_native_runtime.dylib", "libzwaan_native_engine.dylib"):
         (eng_lib / lib).write_bytes(b"fake-dylib")
-    for lib in ("libggml.dylib", "libggml-base.dylib", "libggml-cpu.dylib"):
+    for lib in ("libggml.dylib", "libggml-base.dylib", "libggml-cpu.so", "libggml-blas.so"):
         (ggml_lib / lib).write_bytes(b"fake-ggml")
     if with_metal:
-        (ggml_lib / "libggml-metal.dylib").write_bytes(b"fake-metal")
+        (ggml_lib / "libggml-metal.so").write_bytes(b"fake-metal")
     return rust_bin, eng_lib, ggml_lib
 
 
@@ -80,10 +80,10 @@ def test_build_macos_tarball_cpu_and_metal(tmp_path: Path):
     )
     with tarfile.open(metal_tar, "r:gz") as tf:
         names = tf.getnames()
-        assert any(n.endswith("/libggml-metal.dylib") for n in names)
+        assert any(n.endswith("/libggml-metal.so") for n in names)
         prov_member = next(n for n in names if n.endswith("/BUILD_PROVENANCE.json"))
         prov = json.loads(tf.extractfile(prov_member).read().decode("utf-8"))  # type: ignore[union-attr]
-        assert prov["metal_shader_packaging"] == "embedded_in_dylib"
+        assert prov["metal_shader_packaging"] == "embedded_in_plugin"
         assert "metal_experimental" in prov["backend_capabilities"]
 
 

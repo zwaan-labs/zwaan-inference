@@ -306,7 +306,7 @@ _CUDA_PLUGIN_NAMES: Tuple[str, ...] = (
         else ("libggml-cuda.so", "libggml-cuda.so.1")
     )
 )
-_METAL_PLUGIN_NAMES: Tuple[str, ...] = ("libggml-metal.dylib",) if _IS_MACOS else ()
+_METAL_PLUGIN_NAMES: Tuple[str, ...] = ("libggml-metal.so", "libggml-metal.dylib") if _IS_MACOS else ()
 _DLL_DIR_HANDLES: List[object] = []
 
 

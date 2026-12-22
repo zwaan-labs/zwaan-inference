@@ -183,8 +183,17 @@ jobs:
             fi
           done
           echo "=== Metal plugin check ==="
-          lipo -archs build-ggml-metal/bin/libggml-metal.dylib
-          otool -L build-ggml-metal/bin/libggml-metal.dylib
+          METAL_PLUGIN="$(ls build-ggml-metal/bin/libggml-metal.so build-ggml-metal/bin/libggml-metal.dylib 2>/dev/null | head -n1)"
+          test -n "$METAL_PLUGIN"
+          lipo -archs "$METAL_PLUGIN"
+          otool -L "$METAL_PLUGIN"
+          echo "=== CPU/BLAS plugin check ==="
+          for plug in build-ggml-cpu/bin/libggml-*.so; do
+            test -f "$plug" || continue
+            echo "--- $plug ---"
+            lipo -archs "$plug"
+            otool -L "$plug"
+          done
           SYM_COUNT="$(nm -gU build-native/out/libzwaan_native_engine.dylib | awk '$3 ~ /^_zwaan_/ {print $3}' | sort -u | wc -l | tr -d ' ')"
           echo "Exported zwaan_* symbols: $SYM_COUNT"
           test "$SYM_COUNT" -eq 47

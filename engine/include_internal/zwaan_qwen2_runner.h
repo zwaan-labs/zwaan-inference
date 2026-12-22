@@ -307,13 +307,15 @@ inline void ensure_ggml_backends_loaded() {
             load_ggml_backends_dir_win32(raw_dir);
 #elif defined(__APPLE__)
             // On macOS, honor ZWAAN_DISABLE_METAL=1 so CPU-only operation never touches Metal.framework.
+            // CMake GGML_BACKEND_DL MODULE plugins are emitted as libggml-*.so even on macOS.
             if (skip_metal) {
                 DIR * dp = opendir(raw_dir.c_str());
                 if (!dp) { return; }
                 while (struct dirent * ent = readdir(dp)) {
                     std::string name(ent->d_name);
                     if (name.rfind("libggml-", 0) != 0) { continue; }
-                    if (name.find(".dylib") == std::string::npos) { continue; }
+                    if (name.find(".dylib") == std::string::npos &&
+                        name.find(".so") == std::string::npos) { continue; }
                     if (name.find("metal") != std::string::npos) { continue; }
                     const std::string full = raw_dir + "/" + name;
                     ggml_backend_load(full.c_str());
@@ -351,9 +353,13 @@ inline void ensure_ggml_backends_loaded() {
             }
 #elif defined(__APPLE__)
             if (!skip_metal) {
-                const std::string metal_plugin = dir + "/../../zwaan_metal/_lib/libggml-metal.dylib";
-                if (platform::path_exists_utf8(metal_plugin)) {
-                    ggml_backend_load(metal_plugin.c_str());
+                for (const char * rel : { "/../../zwaan_metal/_lib/libggml-metal.so",
+                                          "/../../zwaan_metal/_lib/libggml-metal.dylib" }) {
+                    const std::string metal_plugin = dir + rel;
+                    if (platform::path_exists_utf8(metal_plugin)) {
+                        ggml_backend_load(metal_plugin.c_str());
+                        break;
+                    }
                 }
             }
 #else

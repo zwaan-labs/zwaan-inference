@@ -104,6 +104,7 @@ struct RecurrentBatchPlan {
     bool                              is_overwrite   = false;
     bool                              committed      = false;
     bool                              aborted        = false;
+    uint64_t                          tier_epoch     = 0;
     std::vector<int32_t>              touched_seqs;
     std::vector<uint32_t>             touched_gens;
     std::vector<std::vector<int32_t>> appended_tokens;
@@ -251,6 +252,7 @@ private:
         size_t        ple_row_bytes  = 0;
     };
 
+    void sync_gpu_locked() const;
     bool copy_seq_shadow_locked(int32_t seq_id, bool save_to_shadow, std::string * err_out);
 
     std::string default_domain_locked(int32_t seq_id, uint32_t gen) const;
@@ -268,7 +270,8 @@ private:
                                       std::vector<BufferHandle> & out_handles,
                                       ggml_context *& out_ctx, uint64_t & out_bytes,
                                       std::string * err_out,
-                                      bool * out_has_shadow = nullptr);
+                                      bool * out_has_shadow = nullptr,
+                                      bool allow_gpu_shadow = true);
     void evict_checkpoints_locked();
     void destroy_locked();
 
@@ -284,6 +287,7 @@ private:
     bool                         d2d_backup_active_ = false;
     KvTier                       active_tier_ = KvTier::Host;
     uint64_t                     tier_bytes_  = 0;
+    uint64_t                     tier_epoch_  = 0;
     uint64_t                     qsa_bytes_   = 0;
     size_t                       conv_seq_bytes_ = 0;
     size_t                       ssm_seq_bytes_  = 0;

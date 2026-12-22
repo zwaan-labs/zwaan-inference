@@ -133,6 +133,28 @@ BufferHandle ModelWeightStore::allocate_weight_buffer(
     return h;
 }
 
+void ModelWeightStore::release(const BufferHandle & handle) {
+    if (!handle.valid()) { return; }
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+        if (it->id != handle.id) { continue; }
+        if (it->cls == BufferClass::ModelWeightGpu && gpu_bytes_ >= it->size) {
+            gpu_bytes_ -= it->size;
+        } else if (it->cls == BufferClass::ModelWeightHost && host_bytes_ >= it->size) {
+            host_bytes_ -= it->size;
+        } else if (it->cls == BufferClass::FileMappedImmutable && file_mapped_bytes_ >= it->size) {
+            file_mapped_bytes_ -= it->size;
+        }
+        if (it->buffer) {
+            ggml_backend_buffer_free(it->buffer);
+            it->buffer = nullptr;
+        }
+        it->base = nullptr;
+        entries_.erase(it);
+        return;
+    }
+}
+
 void ModelWeightStore::release_all() {
     std::lock_guard<std::mutex> lk(mu_);
     for (auto & e : entries_) {

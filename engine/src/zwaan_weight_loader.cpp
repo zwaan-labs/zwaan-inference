@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <sstream>
 #include <unordered_set>
 
@@ -487,19 +488,37 @@ MaterializeResult NativeWeightModel::materialize(
         std::vector<PendingTensor *> repack_list;
         std::vector<PendingTensor *> std_cpu_list;
         uint64_t total_repack_bytes = 0;
+        uint64_t max_source_bytes = 0;
+        bool repack_overflow = false;
         if (repack_buft) {
             for (PendingTensor * pt : cpu_list) {
                 if (is_repack_candidate(pt)) {
+                    const uint64_t rsz = static_cast<uint64_t>(ggml_backend_buft_get_alloc_size(repack_buft, pt->tensor));
+                    if (rsz > std::numeric_limits<uint64_t>::max() - total_repack_bytes) {
+                        repack_overflow = true;
+                        break;
+                    }
                     repack_list.push_back(pt);
-                    total_repack_bytes += ggml_backend_buft_get_alloc_size(repack_buft, pt->tensor);
+                    total_repack_bytes += rsz;
+                    max_source_bytes = std::max<uint64_t>(max_source_bytes, pt->desc->nbytes);
                 } else {
                     std_cpu_list.push_back(pt);
                 }
             }
             const ZwaanHostMemorySnapshot hsnap = zwaan_probe_host_memory();
-            const uint64_t min_free = total_repack_bytes + (4ULL << 30);
-            if (repack_list.empty() || hsnap.pressure_level() != ZWAAN_PRESSURE_NORMAL ||
-                (hsnap.mem_available_bytes > 0 && hsnap.mem_available_bytes < min_free)) {
+            const uint64_t eff_avail = static_cast<uint64_t>(hsnap.effective_available_bytes());
+            constexpr uint64_t kRepackReserveBytes = 4ULL << 30;
+            const bool min_free_overflow =
+                repack_overflow ||
+                max_source_bytes > std::numeric_limits<uint64_t>::max() - total_repack_bytes ||
+                kRepackReserveBytes > std::numeric_limits<uint64_t>::max() - (total_repack_bytes + max_source_bytes);
+            const uint64_t min_free = min_free_overflow
+                ? std::numeric_limits<uint64_t>::max()
+                : (total_repack_bytes + max_source_bytes + kRepackReserveBytes);
+            // Fail closed when host/cgroup available memory is unknown (0) or under swap/PSI pressure.
+            if (repack_list.empty() || min_free_overflow ||
+                hsnap.pressure_level() != ZWAAN_PRESSURE_NORMAL ||
+                eff_avail == 0 || eff_avail < min_free) {
                 repack_list.clear();
                 std_cpu_list = cpu_list;
                 total_repack_bytes = 0;
@@ -510,25 +529,47 @@ MaterializeResult NativeWeightModel::materialize(
         if (!repack_list.empty()) {
             const size_t align = std::max<size_t>(ggml_backend_buft_get_alignment(repack_buft), 32);
             std::vector<std::pair<PendingTensor *, size_t>> placements;
+            placements.reserve(repack_list.size());
             size_t total_rp = 0;
+            bool layout_ok = true;
             for (PendingTensor * pt : repack_list) {
                 const size_t sz = ggml_backend_buft_get_alloc_size(repack_buft, pt->tensor);
-                const size_t off = align_up(total_rp, align);
+                const size_t r = total_rp % align;
+                const size_t pad = (r == 0) ? 0 : (align - r);
+                if (total_rp > std::numeric_limits<size_t>::max() - pad ||
+                    sz > std::numeric_limits<size_t>::max() - (total_rp + pad)) {
+                    layout_ok = false;
+                    break;
+                }
+                const size_t off = total_rp + pad;
+                const size_t end = off + sz;
+                const size_t r2 = end % align;
+                const size_t pad2 = (r2 == 0) ? 0 : (align - r2);
+                if (end > std::numeric_limits<size_t>::max() - pad2) {
+                    layout_ok = false;
+                    break;
+                }
                 placements.emplace_back(pt, off);
-                total_rp = align_up(off + sz, align);
+                total_rp = end + pad2;
             }
             std::string alloc_err;
-            BufferHandle h = model->weight_store_.allocate_weight_buffer(
-                BufferClass::ModelWeightHost, repack_buft, total_rp, &alloc_err);
+            BufferHandle h{};
+            if (layout_ok && total_rp > 0) {
+                h = model->weight_store_.allocate_weight_buffer(
+                    BufferClass::ModelWeightHost, repack_buft, total_rp, &alloc_err);
+            }
             if (h.valid()) {
                 uint8_t * rp_base = static_cast<uint8_t *>(h.base);
                 std::vector<uint8_t> tmp_read;
+                std::vector<PendingTensor *> touched;
+                touched.reserve(placements.size());
                 bool ok_rp = true;
                 for (const auto & [pt, off] : placements) {
                     if (ggml_backend_tensor_alloc(h.buffer, pt->tensor, rp_base + off) != GGML_STATUS_SUCCESS) {
                         ok_rp = false;
                         break;
                     }
+                    touched.push_back(pt);
                     const uint8_t * src = model->gguf_->tensor_data(*pt->desc);
                     if (src) {
                         ggml_backend_tensor_set(pt->tensor, src, 0, pt->desc->nbytes);
@@ -540,16 +581,24 @@ MaterializeResult NativeWeightModel::materialize(
                         }
                         ggml_backend_tensor_set(pt->tensor, tmp_read.data(), 0, pt->desc->nbytes);
                     }
-                    anon_host_names.insert(pt->desc->name);
-                    model->stats_.cpu_copied_tensors++;
-                    model->stats_.cpu_copied_bytes += pt->desc->nbytes;
                 }
-                if (!ok_rp) {
-                    model->weight_store_.release_all();
-                    return {false, "CPU_REPACK materialization failed"};
+                if (ok_rp) {
+                    for (const auto & [pt, _] : placements) {
+                        anon_host_names.insert(pt->desc->name);
+                        model->stats_.cpu_copied_tensors++;
+                        model->stats_.cpu_copied_bytes += ggml_backend_buft_get_alloc_size(repack_buft, pt->tensor);
+                    }
+                } else {
+                    // Roll back only the CPU_REPACK buffer and fall back cleanly to zero-copy mmap.
+                    for (PendingTensor * pt : touched) {
+                        pt->tensor->buffer = nullptr;
+                        pt->tensor->data   = nullptr;
+                    }
+                    model->weight_store_.release(h);
+                    std_cpu_list.insert(std_cpu_list.end(), repack_list.begin(), repack_list.end());
                 }
             } else {
-                // Non-fatal fallback to standard mmap when CPU_REPACK buffer allocation fails.
+                // Non-fatal fallback to standard mmap when CPU_REPACK layout/allocation fails.
                 std_cpu_list = cpu_list;
             }
         }

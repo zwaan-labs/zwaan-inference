@@ -924,6 +924,144 @@ void test_empirical_prefix_boundary_sweep(ggml_backend_dev_t gpu_dev, bool use_g
     std::filesystem::remove(fp);
 }
 
+void test_e1_d2d_shadow_fault_injection(ggml_backend_dev_t gpu_dev, bool use_gpu) {
+    const std::string tag = use_gpu ? "E1_GPU" : "E1_CPU";
+    // 1. Fresh process with exhausted host swap must classify CRITICAL (guards CPU_REPACK).
+    {
+        ZwaanHostMemorySnapshot hs{};
+        hs.mem_total_bytes     = 32ULL << 30;
+        hs.mem_available_bytes = 20ULL << 30;
+        hs.swap_total_bytes    = 4ULL << 30;
+        hs.swap_free_bytes     = 1ULL << 20;
+        hs.proc_vmswap_bytes   = 0;
+        check(hs.pressure_level() == ZWAAN_PRESSURE_CRITICAL, tag + " exhausted swap with proc_vmswap=0 is CRITICAL");
+    }
+
+    HybridFixtureSpec hs;
+    hs.arch = "qwen35"; hs.n_layers = 4; hs.n_embd = 32; hs.n_ff = 64;
+    hs.n_head = 2; hs.n_head_kv = 1; hs.head_dim = 16; hs.rope_dim = 16;
+    hs.ssm_state_size = 16; hs.ssm_n_group = 1; hs.ssm_dt_rank = 1; hs.n_ctx = 128;
+    const std::string fp = tmp_dir().file("e1_fault_qwen35.gguf");
+    write_hybrid_gguf(hs, fp);
+
+    std::unique_ptr<NativeWeightModel> wm;
+    WeightMaterializeOptions wo{};
+    wo.gpu_device = use_gpu ? gpu_dev : nullptr;
+    wo.n_gpu_layers = use_gpu ? 99 : 0;
+    if (!NativeWeightModel::load(fp, wo, wm).ok) {
+        check(false, tag + " load fixture");
+        std::filesystem::remove(fp);
+        return;
+    }
+
+    // 2. Multi-chunk hybrid cancel (n_tokens > n_ubatch) must roll back via pre_snaps WITHOUT invalidating context!
+    {
+        Qwen2ContextConfig cc{};
+        cc.n_ctx = 128; cc.n_ubatch = 8; cc.n_seq_max = 3;
+        cc.kv_offload = use_gpu; cc.paged_kv = true; cc.paged_block_size = 16;
+        std::unique_ptr<Qwen2Runner> r;
+        if (!Qwen2Runner::create(*wm, cc, r).ok()) {
+            check(false, tag + " create runner");
+            std::filesystem::remove(fp);
+            return;
+        }
+        int32_t s1 = -1, s2 = -1;
+        check(r->seq_create(1, s1).ok() && r->seq_create(2, s2).ok(), tag + " create s1/s2");
+        const std::vector<int32_t> init_p = {2, 3, 4, 5};
+        check(r->eval_seq_tokens(0, init_p.data(), init_p.size(), 0, true).ok(), tag + " prefill s0");
+        check(r->eval_seq_tokens(s1, init_p.data(), init_p.size(), 0, true).ok(), tag + " prefill s1");
+        check(r->eval_seq_tokens(s2, init_p.data(), init_p.size(), 0, true).ok(), tag + " prefill s2");
+        uint64_t cs0 = 0, cs1 = 0, cs2 = 0;
+        check(r->recurrent_state().compute_seq_checksum(0, cs0) == RecurrentStatus::Ok &&
+              r->recurrent_state().compute_seq_checksum(s1, cs1) == RecurrentStatus::Ok &&
+              r->recurrent_state().compute_seq_checksum(s2, cs2) == RecurrentStatus::Ok, tag + " base checksums");
+
+        // Trigger cancel after chunk 0 executes (tests multi-chunk rollback with skip_tx_backups=true).
+        struct AbortAfter { int calls = 0; int limit = 0; };
+        AbortAfter aa{0, 20};
+        r->set_abort_callback([](void * ud) -> bool {
+            auto * a = static_cast<AbortAfter *>(ud);
+            return (++a->calls) >= a->limit;
+        }, &aa);
+        std::vector<int32_t> long_tail(24), pos(24), sids(24, 0);
+        std::vector<uint8_t> lmask(24, 0);
+        for (size_t i = 0; i < long_tail.size(); ++i) {
+            long_tail[i] = static_cast<int32_t>((i * 7 + 1) % hs.n_vocab);
+            pos[i] = static_cast<int32_t>(init_p.size() + i);
+        }
+        lmask.back() = 1u;
+        auto cr = r->eval_batch(long_tail.data(), pos.data(), sids.data(), lmask.data(), long_tail.size());
+        r->set_abort_callback(nullptr, nullptr);
+        check(cr.status == ExecStatus::Cancelled, tag + " multi-chunk cancel returned Cancelled");
+        check(!r->stats().context_invalid, tag + " multi-chunk cancel did NOT invalidate context");
+        check(r->seq_n_used(0) == static_cast<int32_t>(init_p.size()), tag + " multi-chunk cancel rolled back KV");
+        check(r->recurrent_state().verify_seq_integrity(0, cs0) == RecurrentStatus::Ok, tag + " multi-chunk cancel rolled back s0 recurrent bytes");
+
+        // 3. Multi-sequence isolation under D2D shadow backup: prepare {0, s1}, corrupt both, abort -> s0/s1 restored, s2 untouched.
+        auto & rs = r->recurrent_state();
+        const int32_t btoks[2] = {11, 13};
+        const int32_t bsids[2] = {0, s1};
+        const int32_t bpos[2]  = {static_cast<int32_t>(init_p.size()), static_cast<int32_t>(init_p.size())};
+        RecurrentBatchPlan bplan{};
+        check(rs.prepare_batch_write(btoks, bsids, bpos, 2, bplan) == RecurrentStatus::Ok, tag + " multi-seq shadow prepare");
+        rs.corrupt_seq_byte_for_test(0, 0);
+        rs.corrupt_seq_byte_for_test(s1, 0);
+        check(rs.abort_batch_write(bplan) == RecurrentStatus::Ok, tag + " multi-seq shadow abort");
+        check(rs.verify_seq_integrity(0, cs0) == RecurrentStatus::Ok, tag + " multi-seq s0 exact rollback");
+        check(rs.verify_seq_integrity(s1, cs1) == RecurrentStatus::Ok, tag + " multi-seq s1 exact rollback");
+        check(rs.verify_seq_integrity(s2, cs2) == RecurrentStatus::Ok, tag + " multi-seq s2 untouched");
+
+        // 4. Async save immediately followed by migrate GPU->Host->GPU, reset, clear_all (sync ordering check).
+        if (use_gpu) {
+            RecurrentBatchPlan mp{};
+            check(rs.prepare_batch_write(btoks, bsids, bpos, 1, mp) == RecurrentStatus::Ok, tag + " pending shadow before migrate");
+            check(rs.migrate_all_tier(KvTier::Host, true) == RecurrentStatus::Ok, tag + " migrate GPU->Host with pending shadow");
+            check(rs.verify_seq_integrity(0, cs0) == RecurrentStatus::Ok, tag + " checksum preserved after GPU->Host");
+            check(rs.migrate_all_tier(KvTier::Gpu, true) == RecurrentStatus::Ok, tag + " migrate Host->GPU");
+            check(rs.verify_seq_integrity(0, cs0) == RecurrentStatus::Ok, tag + " checksum preserved after Host->GPU");
+            check(rs.abort_batch_write(mp) == RecurrentStatus::InternalError, tag + " stale cross-migration shadow abort rejected");
+            check(rs.verify_seq_integrity(0, cs0) == RecurrentStatus::Ok, tag + " live state intact after rejected stale abort");
+            check(rs.clear_all() == RecurrentStatus::Ok, tag + " clear_all synced cleanly");
+        }
+    }
+
+    // 5. Shadow-buffer OOM fallback: budget fits 1x live GPU state but rejects 2x shadow -> falls back to host tx backup.
+    if (use_gpu) {
+        ggml_backend_t gbe = ggml_backend_dev_init(gpu_dev, nullptr);
+        ggml_backend_t cbe = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+        RecurrentStoreConfig rcfg{};
+        rcfg.n_seq_max = 2;
+        rcfg.offload_to_gpu = true;
+        rcfg.enable_tx_backups = true;
+        rcfg.layers.resize(1);
+        rcfg.layers[0].layer_idx = 0;
+        rcfg.layers[0].is_recurrent = true;
+        rcfg.layers[0].conv_cols = 3;
+        rcfg.layers[0].conv_channels = 128;
+        rcfg.layers[0].ssm_elems = 16384;
+        // Live = (3*128 + 16384) * 4 * 2 = 134,144 B (+ alignment < 256 KiB); 2x shadow > 268 KiB.
+        ZwaanBufferPool tight_pool(200ULL << 10);
+        RecurrentStateStore store;
+        const RecurrentStatus st = store.allocate(tight_pool, gpu_dev, gbe, cbe, rcfg);
+        check(st == RecurrentStatus::Ok, tag + " shadow OOM falls back to non-shadow GPU tier");
+        if (st == RecurrentStatus::Ok) {
+            uint64_t cs_init = 0;
+            check(store.compute_seq_checksum(0, cs_init) == RecurrentStatus::Ok, tag + " fallback checksum");
+            RecurrentBatchPlan fp_plan{};
+            const int32_t ft[1] = {1}, fs[1] = {0}, fp_pos[1] = {0};
+            check(store.prepare_batch_write(ft, fs, fp_pos, 1, fp_plan) == RecurrentStatus::Ok, tag + " fallback prepare");
+            check(!fp_plan.backups.empty() && !fp_plan.backups[0].on_gpu_shadow, tag + " fallback uses host backup");
+            store.corrupt_seq_byte_for_test(0, 0);
+            check(store.abort_batch_write(fp_plan) == RecurrentStatus::Ok, tag + " fallback abort");
+            check(store.verify_seq_integrity(0, cs_init) == RecurrentStatus::Ok, tag + " fallback exact rollback");
+            store.destroy();
+        }
+        if (gbe) { ggml_backend_free(gbe); }
+        if (cbe) { ggml_backend_free(cbe); }
+    }
+    std::filesystem::remove(fp);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -971,6 +1109,7 @@ int main(int argc, char ** argv) {
             test_hybrid_variant(s, "qwen4exp_full", gpu_dev, ug);
         }
         test_empirical_prefix_boundary_sweep(gpu_dev, ug);
+        test_e1_d2d_shadow_fault_injection(gpu_dev, ug);
     };
 
     run_suite(false);

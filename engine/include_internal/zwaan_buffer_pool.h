@@ -128,6 +128,7 @@ public:
     uint64_t file_mapped_bytes() const { return file_mapped_bytes_; }
     size_t   buffer_count() const { return entries_.size(); }
 
+    void release(const BufferHandle & handle);
     void release_all();
 
 private:

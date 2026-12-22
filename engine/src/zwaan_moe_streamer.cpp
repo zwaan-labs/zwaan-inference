@@ -76,12 +76,17 @@ NativeMemoryEstimate estimate_native_memory(
     const auto & arch = model.arch();
 
     // Global tensors
+    auto is_device_tensor = [](const ggml_tensor * t) -> bool {
+        ggml_backend_buffer_type_t buft = (t && t->buffer) ? ggml_backend_buffer_get_type(t->buffer) : nullptr;
+        ggml_backend_dev_t dev = buft ? ggml_backend_buft_get_device(buft) : nullptr; // CPU_REPACK lacks is_host
+        return dev ? (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) : (t && t->buffer && !ggml_backend_buffer_is_host(t->buffer));
+    };
     auto add_global = [&](const ggml_tensor * t, bool is_ple_table) {
         if (!t) { return; }
         const uint64_t nb = ggml_nbytes(t);
         if (is_ple_table) {
             est.ple_table_mmap_bytes = sat_add_u64(est.ple_table_mmap_bytes, nb);
-        } else if (t->buffer && !ggml_backend_buffer_is_host(t->buffer)) {
+        } else if (is_device_tensor(t)) {
             est.non_expert_gpu_bytes = sat_add_u64(est.non_expert_gpu_bytes, nb);
         } else {
             est.non_expert_cpu_bytes = sat_add_u64(est.non_expert_cpu_bytes, nb);
@@ -105,7 +110,7 @@ NativeMemoryEstimate estimate_native_memory(
         auto add_t = [&](const ggml_tensor * t, bool is_expert) {
             if (!t) { return; }
             const uint64_t nb = ggml_nbytes(t);
-            const bool on_gpu = t->buffer && !ggml_backend_buffer_is_host(t->buffer);
+            const bool on_gpu = is_device_tensor(t);
             if (is_expert) {
                 if (on_gpu) { est.resident_experts_gpu = sat_add_u64(est.resident_experts_gpu, nb); }
                 else        { est.routed_experts_cpu_mmap = sat_add_u64(est.routed_experts_cpu_mmap, nb); }

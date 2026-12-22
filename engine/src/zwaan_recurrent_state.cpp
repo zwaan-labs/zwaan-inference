@@ -77,7 +77,15 @@ RecurrentStateStore::~RecurrentStateStore() {
     destroy();
 }
 
+void RecurrentStateStore::sync_gpu_locked() const {
+    if (active_tier_ == KvTier::Gpu && gpu_backend_) {
+        ggml_backend_synchronize(gpu_backend_);
+    }
+}
+
 void RecurrentStateStore::destroy_locked() {
+    // Ensure queued async D2D shadow copies complete before buffers are released to the pool.
+    sync_gpu_locked();
     if (pool_) {
         for (const auto & h : handles_) {
             if (h.valid()) { pool_->release(h, nullptr); }
@@ -124,7 +132,8 @@ bool RecurrentStateStore::allocate_tier_buffers_locked(
         ggml_context *&           out_ctx,
         uint64_t &                out_bytes,
         std::string *             err_out,
-        bool *                    out_has_shadow) {
+        bool *                    out_has_shadow,
+        bool                      allow_gpu_shadow) {
     out_layers.assign(cfg_.layers.size(), LayerBufs{});
     out_handles.clear();
     out_ctx = nullptr;
@@ -148,7 +157,7 @@ bool RecurrentStateStore::allocate_tier_buffers_locked(
         return set_err(err_out, "null buffer type for recurrent state allocation");
     }
 
-    const bool use_gpu_shadow = use_gpu && cfg_.enable_tx_backups && gpu_backend_ && d2d_backup_env_enabled();
+    const bool use_gpu_shadow = allow_gpu_shadow && use_gpu && cfg_.enable_tx_backups && gpu_backend_ && d2d_backup_env_enabled();
     size_t n_tensors = 0;
     for (const auto & ls : cfg_.layers) {
         if (ls.is_recurrent) { n_tensors += use_gpu_shadow ? 4 : 2; }
@@ -307,7 +316,7 @@ bool RecurrentStateStore::copy_seq_shadow_locked(int32_t seq_id, bool save_to_sh
         return set_err(err_out, "ggml_init failed for recurrent shadow view");
     }
     auto copy_pair = [&](ggml_tensor * live, ggml_tensor * bak, size_t row_bytes) {
-        if (!live || !bak || row_bytes == 0) { return; }
+        if (!live || !bak || !live->data || !bak->data || row_bytes == 0) { return; }
         const size_t row_off = static_cast<size_t>(seq_id) * row_bytes;
         const int64_t ne0 = live->ne[0];
         ggml_tensor * s_live = ggml_view_1d(vctx, live, ne0, row_off);
@@ -405,12 +414,18 @@ RecurrentStatus RecurrentStateStore::allocate(
 
     std::string aerr;
     bool has_shadow = false;
-    if (!allocate_tier_buffers_locked(active_tier_, layers_, handles_, ggml_ctx_, tier_bytes_, &aerr, &has_shadow)) {
-        destroy_locked();
-        set_err(err_out, aerr);
-        return aerr.find("overflow") != std::string::npos
-            ? RecurrentStatus::IntegerOverflow
-            : RecurrentStatus::OutOfMemory;
+    if (!allocate_tier_buffers_locked(active_tier_, layers_, handles_, ggml_ctx_, tier_bytes_, &aerr, &has_shadow, /*allow_gpu_shadow=*/true)) {
+        const bool can_retry_no_shadow =
+            active_tier_ == KvTier::Gpu && cfg_.enable_tx_backups && gpu_backend_ && d2d_backup_env_enabled() &&
+            aerr.find("overflow") == std::string::npos;
+        if (!can_retry_no_shadow ||
+            !allocate_tier_buffers_locked(active_tier_, layers_, handles_, ggml_ctx_, tier_bytes_, &aerr, &has_shadow, /*allow_gpu_shadow=*/false)) {
+            destroy_locked();
+            set_err(err_out, aerr);
+            return aerr.find("overflow") != std::string::npos
+                ? RecurrentStatus::IntegerOverflow
+                : RecurrentStatus::OutOfMemory;
+        }
     }
     d2d_backup_active_ = has_shadow;
 
@@ -448,6 +463,7 @@ bool RecurrentStateStore::zero_seq_slot_locked(int32_t seq_id, std::string * err
     if (seq_id < 0 || seq_id >= cfg_.n_seq_max) {
         return set_err(err_out, "seq_id out of range");
     }
+    sync_gpu_locked();
     std::vector<uint8_t> zeros;
     for (const auto & lb : layers_) {
         if (lb.conv && lb.conv_row_bytes > 0) {
@@ -475,6 +491,7 @@ bool RecurrentStateStore::read_seq_bytes_locked(
     if (seq_id < 0 || seq_id >= cfg_.n_seq_max) {
         return set_err(err_out, "seq_id out of range");
     }
+    sync_gpu_locked();
     conv_out.resize(conv_seq_bytes_);
     ssm_out.resize(ssm_seq_bytes_);
     ple_out.resize(ple_seq_bytes_);
@@ -508,6 +525,7 @@ bool RecurrentStateStore::write_seq_bytes_locked(
     if (conv_in.size() != conv_seq_bytes_ || ssm_in.size() != ssm_seq_bytes_ || ple_in.size() != ple_seq_bytes_) {
         return set_err(err_out, "recurrent snapshot payload byte size mismatch");
     }
+    sync_gpu_locked();
     size_t co = 0, so = 0, po = 0;
     for (const auto & lb : layers_) {
         if (lb.conv && lb.conv_row_bytes > 0) {
@@ -594,6 +612,7 @@ RecurrentStatus RecurrentStateStore::reset_seq(int32_t seq_id, std::string * err
 RecurrentStatus RecurrentStateStore::clear_all(std::string * err_out) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!allocated_) { return RecurrentStatus::Ok; }
+    sync_gpu_locked();
     for (const auto & h : handles_) {
         if (h.valid() && h.buffer) {
             ggml_backend_buffer_clear(h.buffer, 0);
@@ -704,6 +723,8 @@ RecurrentStatus RecurrentStateStore::prepare_batch_write(
             std::string rerr;
             if (active_tier_ == KvTier::Gpu && d2d_backup_active_ && gpu_backend_) {
                 if (!copy_seq_shadow_locked(s, /*save_to_shadow=*/true, &rerr)) {
+                    sync_gpu_locked();
+                    plan.backups.clear();
                     plan.error = rerr;
                     return RecurrentStatus::InternalError;
                 }
@@ -721,6 +742,7 @@ RecurrentStatus RecurrentStateStore::prepare_batch_write(
         plan.has_backups = true;
     }
 
+    plan.tier_epoch = tier_epoch_;
     plan.ok = true;
     return RecurrentStatus::Ok;
 }
@@ -747,6 +769,10 @@ RecurrentStatus RecurrentStateStore::abort_batch_write(RecurrentBatchPlan & plan
     plan.aborted = true;
     if (!plan.has_backups) {
         set_err(err_out, "recurrent batch aborted without pre-step backup; context must be invalidated");
+        return RecurrentStatus::InternalError;
+    }
+    if (plan.tier_epoch != tier_epoch_) {
+        set_err(err_out, "recurrent tier migrated during active batch; shadow backup invalidated");
         return RecurrentStatus::InternalError;
     }
     for (size_t i = 0; i < plan.backups.size(); ++i) {

@@ -696,8 +696,9 @@ ExecResult Qwen2Runner::create(
     const size_t meta_bytes = ggml_tensor_overhead() * graph_nodes_cap
                             + ggml_graph_overhead_custom(graph_nodes_cap, false)
                             + 65536;
-    // Extra headroom gives distinct graph shape buckets distinct first_node_ptr keys in ggml-cuda
-    // so incompatible multi-dim memcpy shapes never collide on cudaGraphExecUpdate (#34).
+    // Extra headroom (256 x 64 B = 16 KiB) gives distinct graph shape buckets distinct first_node_ptr
+    // keys in ggml-cuda so incompatible multi-dim memcpy shapes do not collide on cudaGraphExecUpdate (#34).
+    r->graph_meta_min_bytes_ = meta_bytes;
     r->graph_meta_buf_.resize(meta_bytes + Qwen2Runner::kGraphBucketSlots * Qwen2Runner::kGraphBucketStride);
 
     // Pre-reserve compute workspace from worst-case measure graph (n_ubatch tokens, full KV row capacity,

@@ -29,6 +29,16 @@ pub(super) fn validate_request_kv(req: &AdaptivePlanRequest) -> Result<()> {
     Ok(())
 }
 
+fn resolve_moe_ddr_efficiency(hw: &AdaptiveHwSnapshot) -> Result<f64> {
+    match hw.moe_ddr_efficiency {
+        Some(v) if v.is_finite() && (0.05..=1.0).contains(&v) => Ok(v),
+        Some(v) => Err(ZwaanError::InvalidConfig(format!(
+            "invalid moe_ddr_efficiency {v:?}; expected finite value in [0.05, 1.0]"
+        ))),
+        None => Ok(DEFAULT_MOE_DDR_EFFICIENCY),
+    }
+}
+
 fn est_storage_penalty_ms(
     working_set_bytes: u64,
     ram_avail_bytes: u64,
@@ -164,7 +174,7 @@ pub(super) fn evaluate_cpu_only(
     let feasible = reasons.is_empty();
     let ddr = hw.ddr_peak_gbs.max(1.0);
     let dec_non_exp = ((model.non_moe_bytes as f64) / (ddr * 1e9)) * 1000.0;
-    let ddr_moe = (ddr * DEFAULT_MOE_DDR_EFFICIENCY).max(0.5);
+    let ddr_moe = (ddr * resolve_moe_ddr_efficiency(hw)?).max(0.5);
     let dec_exp = ((model.active_moe_bytes_per_token as f64) / (ddr_moe * 1e9)) * 1000.0;
     let dec_storage = est_storage_penalty_ms(
         model.total_model_bytes,
@@ -496,7 +506,7 @@ pub(super) fn evaluate_moe_cpu_experts(
         .saturating_add(cpu_rem);
     let dec_non_exp = ((model.gpu_non_moe_bytes as f64) / (vbw * 1e9)) * 1000.0
         + ((cpu_rem as f64) / (ddr * 1e9)) * 1000.0;
-    let ddr_moe = (ddr * DEFAULT_MOE_DDR_EFFICIENCY).max(0.5);
+    let ddr_moe = (ddr * resolve_moe_ddr_efficiency(hw)?).max(0.5);
     let dec_exp = ((model.active_moe_bytes_per_token as f64) / (ddr_moe * 1e9)) * 1000.0;
     let dec_storage = est_storage_penalty_ms(
         host_mmap_total,

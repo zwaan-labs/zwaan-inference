@@ -522,19 +522,8 @@ fn read_ram_metrics_macos() -> Option<RamMetrics> {
         ) -> i32;
     }
 
-    let cname = std::ffi::CString::new("hw.memsize").ok()?;
-    let mut total_bytes: u64 = 0;
-    let mut size = std::mem::size_of::<u64>();
-    let rc = unsafe {
-        libc::sysctlbyname(
-            cname.as_ptr(),
-            (&mut total_bytes as *mut u64).cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 || total_bytes == 0 {
+    let total_bytes = crate::hw_discovery::macos_cpu::sysctl_u64("hw.memsize")?;
+    if total_bytes == 0 {
         return None;
     }
 
@@ -554,28 +543,14 @@ fn read_ram_metrics_macos() -> Option<RamMetrics> {
         }
     }
 
-    let pressure_name = std::ffi::CString::new("kern.memorystatus_vm_pressure_level").ok();
-    let memory_pressure_level = pressure_name.and_then(|pn| {
-        let mut level: i32 = -1;
-        let mut plen = std::mem::size_of::<i32>();
-        let prc = unsafe {
-            libc::sysctlbyname(
-                pn.as_ptr(),
-                (&mut level as *mut i32).cast(),
-                &mut plen,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if prc != 0 {
-            return None;
-        }
-        Some(match level {
-            1 => "normal".to_string(),
-            2 => "warn".to_string(),
-            4 => "critical".to_string(),
-            other => format!("unknown({other})"),
-        })
+    let memory_pressure_level = crate::hw_discovery::macos_cpu::sysctl_u64(
+        "kern.memorystatus_vm_pressure_level",
+    )
+    .map(|level| match level {
+        1 => "normal".to_string(),
+        2 => "warn".to_string(),
+        4 => "critical".to_string(),
+        other => format!("unknown({other})"),
     });
 
     let total_mib = (total_bytes as f64) / (1024.0 * 1024.0);
@@ -1055,6 +1030,27 @@ mod tests {
         assert_eq!(tel_vk.primary_backend(), GpuBackendKind::Vulkan);
         assert!(tel_vk.is_unified_memory());
         assert!(tel_vk.total_mib > 15_000.0);
+    }
+
+    #[test]
+    fn discovers_nvidia_pci_compute_controller_class_0380() {
+        let tmp = TempDir::new().unwrap();
+        let pci = tmp.path().join("pci");
+        for (slot, vendor, cls) in [
+            ("0000:01:00.0", "0x10de\n", "0x038000\n"),
+            ("0000:02:00.0", "0x10de\n", "0x020000\n"),
+            ("0000:03:00.0", "0x1002\n", "0x038000\n"),
+        ] {
+            let p = pci.join(slot);
+            fs::create_dir_all(p.join("power")).unwrap();
+            fs::write(p.join("vendor"), vendor).unwrap();
+            fs::write(p.join("class"), cls).unwrap();
+            fs::write(p.join("power/runtime_status"), "suspended\n").unwrap();
+        }
+        let devs = discover_nvidia_pci_devices(&pci);
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].bus_id, "0000:01:00.0");
+        assert_eq!(devs[0].pci_class, "0x038000");
     }
 
     #[test]

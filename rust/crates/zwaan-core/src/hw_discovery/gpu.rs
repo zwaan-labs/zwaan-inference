@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::providers::{
-    detect_vulkan_icds_from, estimate_uma_vram_from_meminfo, is_gpu_pci_class, normalize_pci_bus_id,
-    query_nvml_by_bus_ids, read_amd_sysfs_info, read_pci_hwmon_metrics,
+    detect_vulkan_icds_from, estimate_uma_vram_from_meminfo, is_gpu_pci_class,
+    normalize_pci_bus_id, query_nvml_by_bus_ids, read_amd_sysfs_info, read_pci_hwmon_metrics,
 };
 
 fn is_integrated_pci_bus(bus_id: &str) -> bool {
@@ -693,7 +693,10 @@ mod tests {
             &tmp.path().join("no_kfd"),
             false,
         );
-        let amd_no_rocm = gpus_no_rocm.iter().find(|g| g.vendor_id == "0x1002").unwrap();
+        let amd_no_rocm = gpus_no_rocm
+            .iter()
+            .find(|g| g.vendor_id == "0x1002")
+            .unwrap();
         assert!(!amd_no_rocm.usable);
         assert!(amd_no_rocm.supported_backends.is_empty());
         assert!(is_integrated_pci_bus("0001:00:02.0"));

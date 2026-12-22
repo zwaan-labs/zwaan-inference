@@ -91,6 +91,42 @@ int main() {
     assert(!zwaan_is_metal_plugin_filename("libggml-cpu.so"));
     assert(!zwaan_is_metal_plugin_filename("libggml-blas.so"));
 
-    std::printf("test_zwaan_hardware_discovery: ALL 6 CASES PASS\n");
+    // 7. Shared backend kind/name mapping across HAL and C ABI lifecycle
+    assert(zwaan_backend_kind_from_name("CUDA0") == ZWAAN_BACKEND_CUDA);
+    assert(zwaan_backend_kind_from_name("ROCm0") == ZWAAN_BACKEND_ROCM);
+    assert(zwaan_backend_kind_from_name("HIP") == ZWAAN_BACKEND_ROCM);
+    assert(zwaan_backend_kind_from_name("Vulkan0") == ZWAAN_BACKEND_VULKAN);
+    assert(zwaan_backend_kind_from_name("MTL0") == ZWAAN_BACKEND_METAL);
+    assert(zwaan_backend_kind_from_name("Metal") == ZWAAN_BACKEND_METAL);
+    assert(zwaan_backend_kind_from_name("CPU") == ZWAAN_BACKEND_CPU);
+    assert(zwaan_backend_kind_from_name(nullptr) == ZWAAN_BACKEND_UNKNOWN);
+    assert(zwaan_backend_kind_from_name("") == ZWAAN_BACKEND_UNKNOWN);
+    assert(std::string(zwaan_backend_kind_name(ZWAAN_BACKEND_METAL)) == "metal");
+    assert(std::string(zwaan_backend_kind_name(ZWAAN_BACKEND_UNKNOWN)) == "unknown");
+
+    // 8. Attention capability negotiation matrix (strict modes never silently override)
+    // Strict FlashAttn
+    assert(zwaan_resolve_attention_policy(ZWAAN_ATTN_FLASH_ATTN, true, false).ok);
+    assert(zwaan_resolve_attention_policy(ZWAAN_ATTN_FLASH_ATTN, true, false).use_flash_attn);
+    assert(zwaan_resolve_attention_policy(ZWAAN_ATTN_FLASH_ATTN, true, true).ok);
+    assert(!zwaan_resolve_attention_policy(ZWAAN_ATTN_FLASH_ATTN, false, false).ok);
+    assert(std::string(zwaan_resolve_attention_policy(ZWAAN_ATTN_FLASH_ATTN, false, false).reason) == "flash_attn_unsupported");
+    assert(!zwaan_resolve_attention_policy(ZWAAN_ATTN_FLASH_ATTN, false, true).ok);
+    // Strict Standard
+    assert(zwaan_resolve_attention_policy(ZWAAN_ATTN_STANDARD, true, false).ok);
+    assert(!zwaan_resolve_attention_policy(ZWAAN_ATTN_STANDARD, true, false).use_flash_attn);
+    assert(zwaan_resolve_attention_policy(ZWAAN_ATTN_STANDARD, false, false).ok);
+    assert(!zwaan_resolve_attention_policy(ZWAAN_ATTN_STANDARD, false, false).fell_back_to_std);
+    assert(!zwaan_resolve_attention_policy(ZWAAN_ATTN_STANDARD, true, true).ok);
+    assert(!zwaan_resolve_attention_policy(ZWAAN_ATTN_STANDARD, false, true).ok);
+    // Auto (capability-aware fallback only when V is non-quantized)
+    assert(zwaan_resolve_attention_policy(ZWAAN_ATTN_AUTO, true, false).use_flash_attn);
+    assert(!zwaan_resolve_attention_policy(ZWAAN_ATTN_AUTO, true, false).fell_back_to_std);
+    assert(zwaan_resolve_attention_policy(ZWAAN_ATTN_AUTO, true, true).use_flash_attn);
+    const auto auto_fb = zwaan_resolve_attention_policy(ZWAAN_ATTN_AUTO, false, false);
+    assert(auto_fb.ok && !auto_fb.use_flash_attn && auto_fb.fell_back_to_std);
+    assert(!zwaan_resolve_attention_policy(ZWAAN_ATTN_AUTO, false, true).ok);
+
+    std::printf("test_zwaan_hardware_discovery: ALL 8 CASES PASS\n");
     return 0;
 }

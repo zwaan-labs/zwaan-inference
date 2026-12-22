@@ -882,11 +882,7 @@ mod tests {
             fs::write(&proc_cg, "0::/job\n").unwrap();
             let cg_root = tmp.path().join("cg");
             fs::create_dir_all(cg_root.join("job")).unwrap();
-            fs::write(
-                cg_root.join("job/memory.max"),
-                format!("{}\n", 8u64 << 30),
-            )
-            .unwrap();
+            fs::write(cg_root.join("job/memory.max"), format!("{}\n", 8u64 << 30)).unwrap();
             fs::write(
                 cg_root.join("job/memory.current"),
                 format!("{}\n", 2u64 << 30),

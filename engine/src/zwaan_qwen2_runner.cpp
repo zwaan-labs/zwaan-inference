@@ -263,9 +263,16 @@ bool Qwen2Runner::resolve_attention_dispatch(std::string & err_out) {
 
     ggml_backend_t attn_be = (gpu_backend_ && cfg_.kv_offload) ? gpu_backend_ : cpu_backend_;
     const bool fa_supported = backend_supports_fa(attn_be);
+    const bool v_quantized  = kv_quantized && ggml_is_quantized(cfg_.kv_type_v);
+    const ZwaanAttentionMode req_mode =
+        (cfg_.attn_dispatch == AttentionDispatch::FlashAttn) ? ZWAAN_ATTN_FLASH_ATTN :
+        (cfg_.attn_dispatch == AttentionDispatch::Standard)  ? ZWAAN_ATTN_STANDARD :
+                                                               ZWAAN_ATTN_AUTO;
+    const ZwaanAttentionDecision decision =
+        zwaan_resolve_attention_policy(req_mode, fa_supported, v_quantized);
 
-    if (cfg_.attn_dispatch == AttentionDispatch::FlashAttn) {
-        if (!fa_supported) {
+    if (!decision.ok) {
+        if (req_mode == ZWAAN_ATTN_FLASH_ATTN) {
             ggml_backend_dev_t attn_dev = attn_be ? ggml_backend_get_device(attn_be) : nullptr;
             const char * be_name = attn_be ? ggml_backend_name(attn_be) : "unknown";
             const char * dev_desc = attn_dev ? ggml_backend_dev_description(attn_dev) : "";
@@ -275,32 +282,24 @@ bool Qwen2Runner::resolve_attention_dispatch(std::string & err_out) {
                       "' for head_dim=" + std::to_string(arch.head_dim_k) + " / KV types (" +
                       ggml_type_name(cfg_.kv_type_k) + "/" + ggml_type_name(cfg_.kv_type_v) + ")";
             if (attn_dev && zwaan_backend_dev_is_metal(attn_dev)) {
-                err_out += "; ggml-metal requires simdgroup_mm support (unavailable on Metal 2 / paravirtual GPUs)";
+                err_out += "; ggml-metal requires simdgroup_mm support (Apple7+; unavailable on Metal 2 / Intel / paravirtual GPUs)";
             }
-            return false;
-        }
-        use_flash_attn_ = true;
-        return true;
-    }
-    if (cfg_.attn_dispatch == AttentionDispatch::Standard) {
-        if (kv_quantized && ggml_is_quantized(cfg_.kv_type_v)) {
+        } else if (req_mode == ZWAAN_ATTN_STANDARD) {
             err_out = "Standard attention unsupported with quantized V KV cache (" +
                       std::string(ggml_type_name(cfg_.kv_type_v)) + "); enable FlashAttention";
-            return false;
+        } else {
+            err_out = "No supported attention path for quantized V KV cache on target backend";
         }
-        use_flash_attn_ = false;
-        return true;
-    }
-
-    if (fa_supported) {
-        use_flash_attn_ = true;
-        return true;
-    }
-    if (kv_quantized && ggml_is_quantized(cfg_.kv_type_v)) {
-        err_out = "No supported attention path for quantized V KV cache on target backend";
         return false;
     }
-    use_flash_attn_ = false;
+    if (decision.fell_back_to_std) {
+        std::fprintf(stderr,
+            "[zwaan-native] Auto attention fell back to Standard (FlashAttention unsupported for head_dim=%lld, KV=%s/%s)\n",
+            static_cast<long long>(arch.head_dim_k),
+            ggml_type_name(cfg_.kv_type_k),
+            ggml_type_name(cfg_.kv_type_v));
+    }
+    use_flash_attn_ = decision.use_flash_attn;
     return true;
 }
 

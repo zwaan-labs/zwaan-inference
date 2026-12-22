@@ -2,6 +2,7 @@
 //! (`zwaan bench --share`) designed for zero-friction community hardware data collection
 //! on GitHub Discussions (strictly local & offline: nothing is ever uploaded automatically).
 
+mod native;
 pub mod sanitize;
 
 use std::fs;
@@ -161,7 +162,14 @@ pub async fn run_share_bench(opts: ShareBenchOptions) -> i32 {
     let mut is_embedding_only = false;
     let mut active_url = opts.url.clone();
     let mut active_token = opts.api_token.clone();
+    let mut native_meta = Value::Null;
+    let mut effective_kv_override: Option<String> = opts.kv_cache_type.clone();
+    let mut precomputed_benchmark: Option<Value> = None;
+    let mut precomputed_ctx: Option<u32> = None;
     let run_mode: &'static str;
+
+    let explicit_subprocess = cfg_loaded.engine_mode.eq_ignore_ascii_case("subprocess")
+        || cfg_loaded.engine_backend.eq_ignore_ascii_case("reference");
 
     if opts.hardware_only {
         run_mode = "hardware_only";
@@ -200,83 +208,106 @@ pub async fn run_share_bench(opts: ShareBenchOptions) -> i32 {
             is_embedding_only = l.capabilities.embedding.is_embedding_only;
             layout = Some(l);
 
-            let port = match pick_ephemeral_port() {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("Geçici port seçilemedi: {e}");
-                    return 1;
-                }
-            };
-            let mut ephem_cfg = cfg_loaded.clone();
-            ephem_cfg.llama_server_model = Some(mp.to_string_lossy().into_owned());
-            ephem_cfg.llama_server_port = port;
-            ephem_cfg.num_ctx = opts.num_ctx.unwrap_or(AUTO_NUM_CTX);
-            ephem_cfg.kv_cache_type = opts.kv_cache_type.clone().unwrap_or_else(|| "auto".into());
-            ephem_cfg.memory_fit_preflight = true;
-            ephem_cfg.decode_profile = 1;
-            ephem_cfg.vision_enabled = false;
-            ephem_cfg.mmproj = None;
-
-            let tel_now = collect_host_telemetry(true);
-            let ram_mib = read_ram_metrics().map(|r| r.available_mib);
-            let plan = match plan_llama_server_launch(
-                &ephem_cfg,
-                &tel_now.gpu,
-                ram_mib,
-                opts.repo_root.as_deref(),
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("Zwaan bellek/yerleşim planı reddedildi: {e}");
-                    return 1;
-                }
-            };
-
-            let log_path = std::env::temp_dir().join(format!(
-                "zwaan-share-bench-{}-{port}.log",
-                std::process::id()
-            ));
-            let mut guard = match TempServerGuard::spawn(&plan, log_path.clone()) {
-                Ok(g) => g,
-                Err(e) => {
-                    eprintln!("Geçici llama-server başlatılamadı: {e}");
-                    return 1;
-                }
-            };
-            let ephem_url = format!("http://127.0.0.1:{port}");
-            let health_url = format!("{ephem_url}/health");
-            let deadline = Instant::now() + Duration::from_secs(180);
-            let mut ready = false;
-            while Instant::now() < deadline {
-                if let Some(reason) = guard.try_exited() {
-                    let tail = crate::tail_file(&log_path, 20);
-                    eprintln!("Geçici llama-server erken sonlandı ({reason}):\n{tail}");
-                    return 1;
-                }
-                if let Ok(r) = client
-                    .get(&health_url)
-                    .timeout(Duration::from_millis(800))
-                    .send()
-                    .await
-                {
-                    if r.status().is_success() {
-                        ready = true;
-                        break;
+            if !explicit_subprocess {
+                let workload = match opts.mode.as_str() {
+                    "embeddings" => "embeddings",
+                    "chat" => "chat",
+                    _ if is_embedding_only => "embeddings",
+                    _ => "chat",
+                };
+                match native::run_native_share_bench(&opts, &cfg_loaded, mp, workload) {
+                    Ok(out) => {
+                        precomputed_ctx = Some(out.allocated_ctx);
+                        effective_kv_override = Some(out.kv_dtype);
+                        native_meta = out.native_meta;
+                        precomputed_benchmark = Some(out.benchmark_val);
+                        run_mode = "native_inprocess";
+                    }
+                    Err(e) => {
+                        eprintln!("Native in-process benchmark failed: {e}");
+                        return 1;
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(250)).await;
+            } else {
+                let port = match pick_ephemeral_port() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("Geçici port seçilemedi: {e}");
+                        return 1;
+                    }
+                };
+                let mut ephem_cfg = cfg_loaded.clone();
+                ephem_cfg.llama_server_model = Some(mp.to_string_lossy().into_owned());
+                ephem_cfg.llama_server_port = port;
+                ephem_cfg.num_ctx = opts.num_ctx.unwrap_or(AUTO_NUM_CTX);
+                ephem_cfg.kv_cache_type =
+                    opts.kv_cache_type.clone().unwrap_or_else(|| "auto".into());
+                ephem_cfg.memory_fit_preflight = true;
+                ephem_cfg.decode_profile = 1;
+                ephem_cfg.vision_enabled = false;
+                ephem_cfg.mmproj = None;
+
+                let tel_now = collect_host_telemetry(true);
+                let ram_mib = read_ram_metrics().map(|r| r.available_mib);
+                let plan = match plan_llama_server_launch(
+                    &ephem_cfg,
+                    &tel_now.gpu,
+                    ram_mib,
+                    opts.repo_root.as_deref(),
+                ) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("Zwaan bellek/yerleşim planı reddedildi: {e}");
+                        return 1;
+                    }
+                };
+
+                let log_path = std::env::temp_dir().join(format!(
+                    "zwaan-share-bench-{}-{port}.log",
+                    std::process::id()
+                ));
+                let mut guard = match TempServerGuard::spawn(&plan, log_path.clone()) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        eprintln!("Geçici llama-server başlatılamadı: {e}");
+                        return 1;
+                    }
+                };
+                let ephem_url = format!("http://127.0.0.1:{port}");
+                let health_url = format!("{ephem_url}/health");
+                let deadline = Instant::now() + Duration::from_secs(180);
+                let mut ready = false;
+                while Instant::now() < deadline {
+                    if let Some(reason) = guard.try_exited() {
+                        let tail = crate::tail_file(&log_path, 20);
+                        eprintln!("Geçici llama-server erken sonlandı ({reason}):\n{tail}");
+                        return 1;
+                    }
+                    if let Ok(r) = client
+                        .get(&health_url)
+                        .timeout(Duration::from_millis(800))
+                        .send()
+                        .await
+                    {
+                        if r.status().is_success() {
+                            ready = true;
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                if !ready {
+                    let tail = crate::tail_file(&log_path, 20);
+                    guard.stop_now();
+                    eprintln!("Geçici llama-server 180s içinde hazır olmadı:\n{tail}");
+                    return 1;
+                }
+                active_url = ephem_url;
+                active_token = None;
+                launch_plan = Some(plan);
+                ephemeral_guard = Some(guard);
+                run_mode = "standalone_ephemeral";
             }
-            if !ready {
-                let tail = crate::tail_file(&log_path, 20);
-                guard.stop_now();
-                eprintln!("Geçici llama-server 180s içinde hazır olmadı:\n{tail}");
-                return 1;
-            }
-            active_url = ephem_url;
-            active_token = None;
-            launch_plan = Some(plan);
-            ephemeral_guard = Some(guard);
-            run_mode = "standalone_ephemeral";
         } else {
             run_mode = "hardware_only";
         }
@@ -284,11 +315,17 @@ pub async fn run_share_bench(opts: ShareBenchOptions) -> i32 {
 
     let mut effective_workload = "hardware_only";
     let mut benchmark_val = Value::Null;
-    let mut allocated_ctx: Option<u32> = launch_plan
-        .as_ref()
-        .and_then(|p| p.effective_memory_config.as_ref().map(|e| e.num_ctx));
+    let mut allocated_ctx: Option<u32> = precomputed_ctx.or_else(|| {
+        launch_plan
+            .as_ref()
+            .and_then(|p| p.effective_memory_config.as_ref().map(|e| e.num_ctx))
+    });
 
-    if run_mode != "hardware_only" {
+    if let Some(native_bench) = precomputed_benchmark {
+        effective_workload = "chat";
+        benchmark_val = native_bench;
+        hw = discover_hardware_profile(true);
+    } else if run_mode != "hardware_only" {
         if allocated_ctx.is_none() {
             allocated_ctx =
                 fetch_allocated_ctx(&client, &active_url, active_token.as_deref()).await;
@@ -599,8 +636,9 @@ pub async fn run_share_bench(opts: ShareBenchOptions) -> i32 {
         "plan": sanitize_plan(
             launch_plan.as_ref(),
             allocated_ctx,
-            opts.kv_cache_type.as_deref(),
+            effective_kv_override.as_deref(),
         ),
+        "native": native_meta,
         "benchmark": benchmark_val,
     });
 

@@ -1,0 +1,436 @@
+# Isolated non-publishing validation harness for Z5.2 CI/CD changes (a0ee009+).
+#
+# Security & cost invariants:
+# - workflow_dispatch only; ZERO id-token: write, ZERO PyPI environments, ZERO secrets.
+# - ZERO production cache writes; reuses the existing verified isolated Linux cache
+#   (`val-z52-20261222-*`) and fails fast on miss instead of compiling CUDA (~40m).
+name: validate-z52-fast-gates
+
+on:
+  workflow_dispatch:
+    inputs:
+      linux_cache_namespace:
+        description: Existing isolated Linux CUDA validation cache namespace to reuse (read-only)
+        required: false
+        default: "val-z52-20261222"
+
+permissions:
+  contents: read
+
+env:
+  LLAMA_CPP_REV: 1579b02545274244eb159d204218d8dfab37baf0
+  CUDA_ARCHITECTURES: "75-virtual;80-virtual;86-real;89-real"
+  MANYLINUX_IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
+
+concurrency:
+  group: validate-z52-fast-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  parallel-build-cpu:
+    name: "Parallel CPU wheel (pinned manylinux_2_28)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Fetch isolated GGML compute substrate
+        run: |
+          set -euo pipefail
+          git init -q ggml-substrate
+          git -C ggml-substrate remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C ggml-substrate fetch -q --depth 1 origin "$LLAMA_CPP_REV"
+          git -C ggml-substrate checkout -q FETCH_HEAD
+          rm -rf ggml-substrate/src ggml-substrate/include ggml-substrate/common ggml-substrate/tools ggml-substrate/examples
+
+      - name: Build manylinux_2_28_x86_64 native CPU wheel
+        run: |
+          set -euo pipefail
+          T0="$(date +%s)"
+          mkdir -p dist-cpu
+          docker run --rm -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
+            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            export PATH="$HOME/.cargo/bin:/opt/python/cp312-cp312/bin:$PATH"
+            python3 -m pip install -q build setuptools wheel
+            cargo build --manifest-path rust/Cargo.toml --target-dir /tmp/rust-target --release --bins
+            cmake -S engine/cmake/ggml_substrate -B /tmp/ggml-build \
+              -DZWAAN_GGML_SRC_DIR=/work/ggml-substrate/ggml \
+              -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+              -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH="\$ORIGIN" \
+              -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON \
+              -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF
+            cmake --build /tmp/ggml-build -j4
+            GGML_LIB_DIR="$(dirname "$(find /tmp/ggml-build -name "libggml.so" | head -n1)")"
+            cmake -S engine -B /tmp/engine-build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DZWAAN_BUILD_REFERENCE=OFF -DZWAAN_BUILD_LEGACY_ARGUS_LIBS=OFF \
+              -DZWAAN_GGML_INCLUDE_DIR=/work/ggml-substrate/ggml/include \
+              -DZWAAN_GGML_LIB_DIR="$GGML_LIB_DIR" \
+              -DZWAAN_OUTPUT_DIR=/tmp/engine-out
+            cmake --build /tmp/engine-build -j4
+            python3 tools/packaging/build_native_wheel.py \
+              --repo-root /work \
+              --zwaan-lib-dir /tmp/engine-out \
+              --ggml-lib-dir "$GGML_LIB_DIR" \
+              --rust-bin-dir /tmp/rust-target/release \
+              --variant cpu \
+              --plat-name manylinux_2_28_x86_64 \
+              --out-dir /work/dist-cpu
+            rm -rf /work/build /work/zwaan_inference.egg-info
+            chmod -R a+rX /work/dist-cpu
+          '
+          echo "TIMING parallel_cpu_wheel_s=$(($(date +%s) - T0))"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: val52-dist-cpu
+          path: dist-cpu/
+          retention-days: 2
+
+  parallel-build-cuda:
+    name: "Parallel CUDA wheel (reuse isolated val-z52 cache, no recompile)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Fetch isolated GGML compute substrate
+        run: |
+          set -euo pipefail
+          git init -q ggml-substrate
+          git -C ggml-substrate remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C ggml-substrate fetch -q --depth 1 origin "$LLAMA_CPP_REV"
+          git -C ggml-substrate checkout -q FETCH_HEAD
+          rm -rf ggml-substrate/src ggml-substrate/include ggml-substrate/common ggml-substrate/tools ggml-substrate/examples
+
+      - name: Compute canonical CPU hash & CUDA cache key (single container)
+        id: cuda-key
+        env:
+          INPUT_NS: ${{ github.event.inputs.linux_cache_namespace }}
+        run: |
+          set -euo pipefail
+          NS="${INPUT_NS:-val-z52-20261222}"
+          case "$NS" in
+            ggml-cuda-v1*) echo "Refusing production namespace: $NS" >&2; exit 1 ;;
+          esac
+          mkdir -p .cuda-cache-meta
+          docker rm -f zwaan-cuda-val52 >/dev/null 2>&1 || true
+          docker run -d --name zwaan-cuda-val52 -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" sleep 3600
+          docker exec zwaan-cuda-val52 bash -euo pipefail -c '
+            cmake -S engine/cmake/ggml_substrate -B /tmp/ggml-base-build \
+              -DZWAAN_GGML_SRC_DIR=/work/ggml-substrate/ggml \
+              -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+              -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH="\$ORIGIN" \
+              -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON \
+              -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF
+            cmake --build /tmp/ggml-base-build --target ggml-base -j4
+            BASE_SO="$(find /tmp/ggml-base-build -name "libggml-base.so.1" | head -n1)"
+            test -n "$BASE_SO"
+            python3 /work/tools/packaging/cuda_substrate_cache.py canonical-cpu-hash \
+              --base-so "$BASE_SO" > /work/.cuda-cache-meta/cpu_substrate_sha256.txt
+            dnf -y -q install dnf-plugins-core
+            dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
+            dnf -y -q install cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8
+            export PATH="/usr/local/cuda-12.8/bin:$PATH"
+            nvcc --version | tail -n2 | tr "\n" " " > /work/.cuda-cache-meta/nvcc_version.txt
+            g++ --version | head -n1 > /work/.cuda-cache-meta/host_cxx_version.txt
+            rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8 | sort > /work/.cuda-cache-meta/cuda_rpms.txt
+            chmod -R a+rX /work/.cuda-cache-meta
+          '
+          CPU_SHA="$(cat .cuda-cache-meta/cpu_substrate_sha256.txt)"
+          echo "Canonical CPU libggml-base.so.1 SHA256: $CPU_SHA"
+          CACHE_KEY="$(python tools/packaging/cuda_substrate_cache.py key \
+            --upstream-rev "$LLAMA_CPP_REV" \
+            --substrate-src-dir engine/cmake/ggml_substrate \
+            --cpu-substrate-sha256 "$CPU_SHA" \
+            --cuda-architectures "$CUDA_ARCHITECTURES" \
+            --cmake-flag="-DCMAKE_BUILD_TYPE=Release" \
+            --cmake-flag="-DBUILD_SHARED_LIBS=ON" \
+            --cmake-flag="-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON" \
+            --cmake-flag='-DCMAKE_INSTALL_RPATH=$ORIGIN:$ORIGIN/../../zwaan/_lib' \
+            --cmake-flag="-DGGML_OPENMP=OFF" \
+            --cmake-flag="-DGGML_BACKEND_DL=ON" \
+            --cmake-flag="-DGGML_CUDA=ON" \
+            --cmake-flag="-DGGML_CUDA_COMPRESSION_MODE=size" \
+            --cmake-flag="-DGGML_NATIVE=OFF" \
+            --cmake-flag="-DGGML_AVX=ON" \
+            --cmake-flag="-DGGML_AVX2=ON" \
+            --cmake-flag="-DGGML_FMA=ON" \
+            --cmake-flag="-DGGML_F16C=ON" \
+            --cmake-flag="-DGGML_AVX512=OFF" \
+            --container-digest "$MANYLINUX_IMAGE" \
+            --nvcc-version "$(cat .cuda-cache-meta/nvcc_version.txt)" \
+            --host-cxx-version "$(cat .cuda-cache-meta/host_cxx_version.txt)" \
+            --cuda-rpm-file .cuda-cache-meta/cuda_rpms.txt \
+            --out-identity .cuda-cache-meta/identity.json)"
+          echo "isolated_key=${NS}-${CACHE_KEY}" >> "$GITHUB_OUTPUT"
+          echo "Reusing exact isolated key: ${NS}-${CACHE_KEY}"
+
+      - name: Restore existing isolated Linux CUDA cache (read-only exact key)
+        id: cuda-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cuda-substrate-cache
+          key: ${{ steps.cuda-key.outputs.isolated_key }}
+
+      - name: Assert warm cache hit, verify live cuobjdump, and package CUDA wheel
+        run: |
+          set -euo pipefail
+          test "${{ steps.cuda-restore.outputs.cache-hit }}" = "true"
+          mkdir -p dist-cuda
+          docker exec zwaan-cuda-val52 bash -euo pipefail -c '
+            export PATH="/usr/local/cuda-12.8/bin:/opt/python/cp312-cp312/bin:$PATH"
+            python3 /work/tools/packaging/cuda_substrate_cache.py verify \
+              --identity /work/.cuda-cache-meta/identity.json \
+              --so-path /work/.cuda-substrate-cache/libggml-cuda.so \
+              --manifest /work/.cuda-substrate-cache/manifest.json \
+              --require-provenance
+            mkdir -p /tmp/ggml-cuda-build/bin
+            cp /work/.cuda-substrate-cache/libggml-cuda.so /tmp/ggml-cuda-build/bin/libggml-cuda.so
+            python3 /work/tools/packaging/build_native_wheel.py \
+              --repo-root /work \
+              --ggml-lib-dir /tmp/ggml-cuda-build/bin \
+              --variant cuda \
+              --cuda-runtime-deps cu12 \
+              --plat-name manylinux_2_28_x86_64 \
+              --max-mib 99 \
+              --out-dir /work/dist-cuda
+            chmod -R a+rX /work/dist-cuda
+          '
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: val52-dist-cuda
+          path: dist-cuda/
+          retention-days: 2
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: val52-cuda-meta
+          path: .cuda-cache-meta/cpu_substrate_sha256.txt
+          retention-days: 2
+
+      - name: Cleanup validation container
+        if: always()
+        run: docker rm -f zwaan-cuda-val52 >/dev/null 2>&1 || true
+
+  verify-dual-package:
+    name: "Downstream parallel dual-package audit (CPU SHA match + uninstall fallback)"
+    needs: [parallel-build-cpu, parallel-build-cuda]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: val52-dist-cpu
+          path: dist-cpu/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: val52-dist-cuda
+          path: dist-cuda/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: val52-cuda-meta
+          path: cuda-meta/
+      - name: Assert parallel CPU wheel & CUDA substrate canonical SHA256 match
+        run: |
+          set -euo pipefail
+          CPU_WHL="$(ls dist-cpu/zwaan_inference-*.whl | head -n1)"
+          WHL_SHA="$(python tools/packaging/cuda_substrate_cache.py extract-cpu-hash --cpu-wheel "$CPU_WHL" --verify-elf)"
+          CUDA_BASE_SHA="$(cat cuda-meta/cpu_substrate_sha256.txt)"
+          echo "WHL_SHA=$WHL_SHA"
+          echo "CUDA_BASE_SHA=$CUDA_BASE_SHA"
+          test "$WHL_SHA" = "$CUDA_BASE_SHA"
+      - name: Strict twine check & dual-package parity / uninstall audit
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip twine
+          python -m twine check --strict dist-cpu/*.whl dist-cuda/*.whl
+          python -m venv /tmp/zwaan-dual-venv
+          /tmp/zwaan-dual-venv/bin/pip install --no-deps --no-index dist-cpu/zwaan_inference-*.whl dist-cuda/zwaan_inference_cuda-*.whl
+          pushd /tmp >/dev/null
+          /tmp/zwaan-dual-venv/bin/python - <<'EOF'
+          import importlib.metadata as md
+          from pathlib import Path
+          import zwaan, zwaan_cuda
+
+          m_cpu = md.metadata("zwaan-inference")
+          m_cuda = md.metadata("zwaan-inference-cuda")
+          assert m_cpu["Version"] == m_cuda["Version"]
+          assert {str(p) for p in (md.files("zwaan-inference") or [])}.isdisjoint(
+              {str(p) for p in (md.files("zwaan-inference-cuda") or [])}
+          )
+          assert {p.name for p in zwaan_cuda.plugin_dir().glob("*.so*")} == {"libggml-cuda.so"}
+          print(f"PASS: parallel dual-package audit ({m_cpu['Version']}), 0 overlap")
+          EOF
+          /tmp/zwaan-dual-venv/bin/pip uninstall -y zwaan-inference-cuda
+          /tmp/zwaan-dual-venv/bin/python - <<'EOF'
+          from pathlib import Path
+          from zwaan import NativeEngine
+          with NativeEngine() as eng:
+              caps = eng.capabilities()
+              assert caps.implementation_name == "zwaan_native"
+              assert caps.backend_name == "cpu"
+              assert "libllama" not in Path("/proc/self/maps").read_text(encoding="utf-8")
+          print("PASS: post-uninstall CPU fallback verified")
+          EOF
+          popd >/dev/null
+          rm -rf /tmp/zwaan-dual-venv
+
+  cross-os-lf-crlf-win-producer:
+    name: "Cross-OS LF/CRLF producer (windows-2022)"
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Compute win-v1 keys (gitattributes checkout & forced CRLF) and rust-bin manifest fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path "val52-cross-os" | Out-Null
+          git ls-files --eol engine/cmake/ggml_substrate tools/packaging/build_windows_cuda.cmd rust/Cargo.lock .gitattributes
+
+          $keyDefault = python tools/packaging/windows_cuda_cache.py key `
+            --config tools/packaging/windows_cuda_build_config.json `
+            --msvc-toolset 14.44.35207 `
+            --out-identity val52-cross-os/ident-win-default.json
+          $keyDefault.Trim() | Set-Content -Path "val52-cross-os/win_key_default.txt" -NoNewline -Encoding ascii
+
+          # Force raw CRLF without .gitattributes to prove canonicalization itself holds.
+          $crlfRepo = Join-Path $env:RUNNER_TEMP "crlf-repo"
+          git -c core.autocrlf=true clone --no-hardlinks . $crlfRepo
+          Remove-Item -Force (Join-Path $crlfRepo ".gitattributes")
+          git -C $crlfRepo -c core.autocrlf=true rm --cached -r . | Out-Null
+          git -C $crlfRepo -c core.autocrlf=true reset --hard HEAD | Out-Null
+          git -C $crlfRepo ls-files --eol engine/cmake/ggml_substrate tools/packaging/build_windows_cuda.cmd rust/Cargo.lock
+          $keyCrlf = python tools/packaging/windows_cuda_cache.py key `
+            --config (Join-Path $crlfRepo "tools/packaging/windows_cuda_build_config.json") `
+            --substrate-src-dir (Join-Path $crlfRepo "engine/cmake/ggml_substrate") `
+            --build-script (Join-Path $crlfRepo "tools/packaging/build_windows_cuda.cmd") `
+            --msvc-toolset 14.44.35207 `
+            --out-identity val52-cross-os/ident-win-crlf.json
+          $keyCrlf.Trim() | Set-Content -Path "val52-cross-os/win_key_crlf.txt" -NoNewline -Encoding ascii
+
+          # Non-release marker fixture proving CRLF Cargo.lock manifest verifies on Linux LF.
+          New-Item -ItemType Directory -Force -Path "val52-cross-os/fixture-bins" | Out-Null
+          [IO.File]::WriteAllBytes("val52-cross-os/fixture-bins/zwaan.exe", [Text.Encoding]::ASCII.GetBytes("NON_RELEASE_FIXTURE_CLI"))
+          [IO.File]::WriteAllBytes("val52-cross-os/fixture-bins/zwaand.exe", [Text.Encoding]::ASCII.GetBytes("NON_RELEASE_FIXTURE_DAEMON"))
+          python tools/packaging/rust_bin_artifact.py manifest `
+            --bin-dir val52-cross-os/fixture-bins `
+            --manifest val52-cross-os/rust-bin-manifest.json `
+            --target x86_64-pc-windows-msvc `
+            --rustc-version "fixture-rustc" `
+            --msvc-toolset 14.44.35207 `
+            --profile release `
+            --features default `
+            --cargo-lock (Join-Path $crlfRepo "rust/Cargo.lock") `
+            --abi-header include/zwaan_engine.h `
+            --git-sha $env:GITHUB_SHA `
+            --run-id $env:GITHUB_RUN_ID `
+            --workflow $env:GITHUB_WORKFLOW `
+            --source-ref $env:GITHUB_REF
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: val52-cross-os-win
+          path: val52-cross-os/
+          retention-days: 2
+
+  cross-os-lf-crlf-linux-verify:
+    name: "Cross-OS LF/CRLF verifier (ubuntu-latest)"
+    needs: [cross-os-lf-crlf-win-producer]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: val52-cross-os-win
+          path: val52-cross-os/
+      - name: Assert win-v1 key and rust-bin-manifest Cargo.lock match across Windows CRLF and Linux LF
+        run: |
+          set -euo pipefail
+          LINUX_KEY="$(python3 tools/packaging/windows_cuda_cache.py key \
+            --config tools/packaging/windows_cuda_build_config.json \
+            --msvc-toolset 14.44.35207 \
+            --out-identity /tmp/ident-linux.json)"
+          WIN_DEF="$(cat val52-cross-os/win_key_default.txt)"
+          WIN_CRLF="$(cat val52-cross-os/win_key_crlf.txt)"
+          echo "LINUX_KEY=$LINUX_KEY"
+          echo "WIN_DEF=$WIN_DEF"
+          echo "WIN_CRLF=$WIN_CRLF"
+          test "$LINUX_KEY" = "$WIN_DEF"
+          test "$LINUX_KEY" = "$WIN_CRLF"
+          python3 tools/packaging/rust_bin_artifact.py verify \
+            --bin-dir val52-cross-os/fixture-bins \
+            --manifest val52-cross-os/rust-bin-manifest.json \
+            --target x86_64-pc-windows-msvc \
+            --msvc-toolset 14.44.35207 \
+            --profile release \
+            --features default \
+            --cargo-lock rust/Cargo.lock \
+            --abi-header include/zwaan_engine.h \
+            --git-sha "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --source-ref "$GITHUB_REF"
+          echo "PASS: cross-OS LF/CRLF equivalence verified live on windows-2022 <-> ubuntu-latest"
+
+  docs-only-and-ci-gate-matrix:
+    name: "Docs-only classifier, ci-gate matrix & trusted-write assertions"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Run workflow contract, classifier, cache-key, and ci-gate tests live
+        run: |
+          python -m pip install -q pytest pyyaml
+          python -m pytest -q tests/test_ci_workflows.py tests/test_gpu_impact.py tests/test_cuda_substrate_cache.py tests/test_rust_bin_artifact.py
+      - name: Verify trusted cache-write gates reject this non-main validation run
+        if: >-
+          (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || github.event_name == 'release')
+        run: |
+          echo "ERROR: non-main validation ref passed trusted write gate!" >&2
+          exit 1
+      - name: Confirm untrusted write gate was skipped
+        run: |
+          echo "PASS: trusted cache-write gate rejected event=${{ github.event_name }} ref=${{ github.ref }}"

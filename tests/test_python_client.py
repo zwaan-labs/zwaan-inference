@@ -115,7 +115,8 @@ def test_native_bindings_import_and_missing_library_error(monkeypatch):
     assert isinstance(_discover_cuda_runtime_dirs(), list)
 
     monkeypatch.delenv("ZWAAN_NATIVE_ENGINE_LIB", raising=False)
-    monkeypatch.delenv("ARGUS_NATIVE_ENGINE_LIB", raising=False)
+    monkeypatch.setenv("ARGUS_NATIVE_ENGINE_LIB", "/legacy/should_be_ignored.so")
+    assert native_library_path() != Path("/legacy/should_be_ignored.so")
     assert native_library_path("/nonexistent/libzwaan_native_engine.so") == Path(
         "/nonexistent/libzwaan_native_engine.so"
     )

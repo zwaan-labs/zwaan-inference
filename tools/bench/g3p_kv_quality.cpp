@@ -3,9 +3,9 @@
 //
 // Evaluates all 5 KV configurations on the exact same model & corpora:
 //   1. F16 KV (ground truth reference)
-//   2. Q8_0 unrotated (ARGUS_KV_ROT_DISABLE=1)
+//   2. Q8_0 unrotated (ZWAAN_KV_ROT_DISABLE=1)
 //   3. Q8_0 rotated   (ARGUS native Walsh-Hadamard FWHT)
-//   4. Q4_0 unrotated (ARGUS_KV_ROT_DISABLE=1)
+//   4. Q4_0 unrotated (ZWAAN_KV_ROT_DISABLE=1)
 //   5. Q4_0 rotated   (ARGUS native Walsh-Hadamard FWHT)
 //
 // Metrics per mode:
@@ -213,8 +213,8 @@ int main(int argc, char ** argv) {
 
     for (size_t mi = 0; mi < 5; ++mi) {
         const auto & ms = modes[mi];
-        if (ms.rot_enable) { ::unsetenv("ARGUS_KV_ROT_DISABLE"); }
-        else               { ::setenv("ARGUS_KV_ROT_DISABLE", "1", 1); }
+        if (ms.rot_enable) { ::unsetenv("ZWAAN_KV_ROT_DISABLE"); }
+        else               { ::setenv("ZWAAN_KV_ROT_DISABLE", "1", 1); }
 
         Qwen2ContextConfig ccfg{};
         ccfg.n_ctx         = 2048;

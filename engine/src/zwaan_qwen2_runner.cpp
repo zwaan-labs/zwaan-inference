@@ -25,11 +25,6 @@ inline uint64_t elapsed_us(
         std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
 }
 
-inline const char * getenv_zwaan_or_argus(const char * zwaan_key, const char * argus_key) {
-    if (const char * v = std::getenv(zwaan_key); v && v[0] != '\0') { return v; }
-    return std::getenv(argus_key);
-}
-
 // IEEE-754 float32 -> float16 conversion for causal mask values (0.0f and -INF).
 inline uint16_t f32_to_f16_mask(float v) {
     if (v == 0.0f) { return 0x0000u; }
@@ -404,7 +399,7 @@ ExecResult Qwen2Runner::create(
         mix(static_cast<uint64_t>(arch.head_dim_v_at(il)));
         mix(static_cast<uint64_t>(arch.head_kv_at(il)));
     }
-    const char * env_rd_compat = getenv_zwaan_or_argus("ZWAAN_KV_ROT_DISABLE", "ARGUS_KV_ROT_DISABLE");
+    const char * env_rd_compat = std::getenv("ZWAAN_KV_ROT_DISABLE");
     const bool kv_rot_on = !(env_rd_compat && std::strcmp(env_rd_compat, "1") == 0) &&
                            (ggml_is_quantized(cfg.kv_type_k) || ggml_is_quantized(cfg.kv_type_v));
     const bool use_gpu_kv_eff = cfg.kv_offload && (gpu_dev != nullptr);
@@ -532,7 +527,7 @@ ExecResult Qwen2Runner::create(
         kv_cfg.kv_offload = cfg.kv_offload && (gpu_dev != nullptr);
         kv_cfg.flash_attn = r->use_flash_attn_;
         {
-            const char * env_rd = getenv_zwaan_or_argus("ZWAAN_KV_ROT_DISABLE", "ARGUS_KV_ROT_DISABLE");
+            const char * env_rd = std::getenv("ZWAAN_KV_ROT_DISABLE");
             kv_cfg.enable_kv_rotation = !(env_rd && std::strcmp(env_rd, "1") == 0);
         }
         if (!r->kv_.allocate(r->pool_, gpu_dev, kv_cfg, &kv_err)) {
@@ -613,7 +608,7 @@ ExecResult Qwen2Runner::create(
 
     // Capability check for GPU-side greedy argmax + finite guard (eliminates 608 KB D2H + CPU scan).
     if (r->gpu_backend_ && ms.output_on_gpu) {
-        const char * env_ga = getenv_zwaan_or_argus("ZWAAN_NATIVE_GPU_ARGMAX", "ARGUS_NATIVE_GPU_ARGMAX");
+        const char * env_ga = std::getenv("ZWAAN_NATIVE_GPU_ARGMAX");
         if (!env_ga || std::strcmp(env_ga, "0") != 0) {
             std::vector<uint8_t> tmp(ggml_tensor_overhead() * 8 + 1024);
             ggml_init_params gp{tmp.size(), tmp.data(), true};

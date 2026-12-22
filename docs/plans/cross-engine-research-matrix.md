@@ -1,6 +1,6 @@
 # ARGUS Cross-Engine Technology Evaluation Matrix & Staged Integration Roadmap
 
-> **Status:** Research & Architecture Compatibility Analysis ONLY (`NOT IMPLEMENTED`).
+> **Status:** Research & Architecture Compatibility Analysis ONLY (`NOT IMPLEMENTED`). For the Z5 FerrousLLM (`e0fa06ac`) source-level audit and updated competitive decision matrix (`#72`), see [`docs/research/z5-competitive-architecture-study.md`](../research/z5-competitive-architecture-study.md).
 > **Scope:** Evaluates 12 core inference technologies across 8 reference engines (`llama.cpp/GGML`, `vLLM`, `SGLang`, `FlashAttention`, `FlashInfer`, `ExLlamaV2`, `PowerInfer`, `TensorRT-LLM`) for both **Low-VRAM Consumer (4–8 GB discrete + UMA)** and **High-VRAM Server (24–192 GB)** hardware.
 > **Hard Constraints:** Zero mandatory Python/PyTorch/vLLM/SGLang runtime dependencies in ARGUS production engine; never import a full framework to reuse one kernel; every optimization must be capability-based and disableable; inspect existing GGML kernels before writing a second implementation.
 

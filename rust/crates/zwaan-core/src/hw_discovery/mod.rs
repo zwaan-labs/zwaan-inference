@@ -3,6 +3,8 @@
 
 pub mod bandwidth;
 pub mod gpu;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_cpu;
 pub mod providers;
 #[cfg(any(windows, test))]
 mod windows_cpu;
@@ -405,7 +407,12 @@ pub fn discover_cpu_topology_from(
     e_core_logical_ids.sort_unstable();
 
     let mut caches = CpuCacheHierarchy::default();
-    if let Ok(entries) = fs::read_dir(cpu_sysfs.join("cpu0/cache")) {
+    let cache_dir = cpu_ids
+        .iter()
+        .map(|id| cpu_sysfs.join(format!("cpu{id}/cache")))
+        .find(|p| p.is_dir())
+        .unwrap_or_else(|| cpu_sysfs.join("cpu0/cache"));
+    if let Ok(entries) = fs::read_dir(cache_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
             let level = fs::read_to_string(p.join("level"))
@@ -496,125 +503,10 @@ pub fn discover_cpu_topology_from(
     }
 }
 
-#[cfg(target_os = "macos")]
-fn sysctl_u64(name: &str) -> Option<u64> {
-    let cname = std::ffi::CString::new(name).ok()?;
-    let mut val: u64 = 0;
-    let mut size = std::mem::size_of::<u64>();
-    let rc = unsafe {
-        libc::sysctlbyname(
-            cname.as_ptr(),
-            (&mut val as *mut u64).cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc == 0 {
-        // Handle 32-bit int sysctls cleanly on little-endian macOS hosts.
-        if size == std::mem::size_of::<u32>() {
-            Some(val & 0xFFFF_FFFF)
-        } else {
-            Some(val)
-        }
-    } else {
-        None
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn sysctl_string(name: &str) -> Option<String> {
-    let cname = std::ffi::CString::new(name).ok()?;
-    let mut size: libc::size_t = 0;
-    let rc = unsafe {
-        libc::sysctlbyname(
-            cname.as_ptr(),
-            std::ptr::null_mut(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 || size == 0 || size > 4096 {
-        return None;
-    }
-    let mut buf = vec![0u8; size];
-    let rc2 = unsafe {
-        libc::sysctlbyname(
-            cname.as_ptr(),
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc2 != 0 {
-        return None;
-    }
-    while buf.last() == Some(&0) {
-        buf.pop();
-    }
-    String::from_utf8(buf)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-#[cfg(target_os = "macos")]
-fn discover_cpu_topology_macos() -> CpuTopology {
-    let logical_cores = sysctl_u64("hw.logicalcpu")
-        .or_else(|| sysctl_u64("hw.ncpu"))
-        .map(|v| v as usize)
-        .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
-        .unwrap_or(1)
-        .max(1);
-    let physical_cores = sysctl_u64("hw.physicalcpu")
-        .map(|v| v as usize)
-        .unwrap_or(logical_cores)
-        .max(1);
-    let smt_enabled = logical_cores > physical_cores;
-
-    // Apple Silicon exposes perflevel0 (P-cores) and perflevel1 (E-cores) without hardcoding chip names.
-    let perf0 = sysctl_u64("hw.perflevel0.physicalcpu").unwrap_or(0) as usize;
-    let perf1 = sysctl_u64("hw.perflevel1.physicalcpu").unwrap_or(0) as usize;
-    let is_hybrid_pe = perf0 > 0 && perf1 > 0;
-    let p_phys = if is_hybrid_pe { perf0 } else { physical_cores };
-    let caches = CpuCacheHierarchy {
-        l1d_kib: sysctl_u64("hw.l1dcachesize").unwrap_or(0) / 1024,
-        l1i_kib: sysctl_u64("hw.l1icachesize").unwrap_or(0) / 1024,
-        l2_kib: sysctl_u64("hw.l2cachesize").unwrap_or(0) / 1024,
-        l3_kib: sysctl_u64("hw.l3cachesize").unwrap_or(0) / 1024,
-    };
-    let model_name = sysctl_string("machdep.cpu.brand_string")
-        .or_else(|| sysctl_string("hw.model"))
-        .unwrap_or_else(|| std::env::consts::ARCH.to_string());
-
-    CpuTopology {
-        model_name,
-        arch: std::env::consts::ARCH.to_string(),
-        logical_cores,
-        physical_cores,
-        smt_enabled,
-        is_hybrid_pe,
-        p_core_logical_ids: Vec::new(),
-        e_core_logical_ids: Vec::new(),
-        numa_nodes: 1,
-        caches,
-        isa: detect_cpu_isa(),
-        recommended_decode_threads: p_phys.max(1),
-        recommended_batch_threads: if is_hybrid_pe {
-            physical_cores.max(p_phys)
-        } else {
-            logical_cores.max(p_phys)
-        },
-        p_core_cpu_mask: None,
-    }
-}
-
 pub fn discover_cpu_topology() -> CpuTopology {
     #[cfg(target_os = "macos")]
     {
-        discover_cpu_topology_macos()
+        macos_cpu::discover_cpu_topology_macos()
     }
     #[cfg(windows)]
     {
@@ -816,8 +708,40 @@ pub fn discover_hardware_profile_from(
     }
 }
 
+pub fn read_system_health_with_cgroup(
+    meminfo_path: &Path,
+    psi_path: &Path,
+    proc_cgroup_path: &Path,
+    cgroup_root: &Path,
+) -> SystemHealth {
+    let mut health = read_system_health_from(meminfo_path, psi_path);
+    #[cfg(target_os = "linux")]
+    {
+        let (cg_lim, cg_avail) =
+            crate::telemetry::read_cgroup_v2_memory_from(proc_cgroup_path, cgroup_root);
+        if let Some(lim) = cg_lim {
+            if health.ram_total_mib <= 0.0 || lim < health.ram_total_mib {
+                health.ram_total_mib = round1(lim);
+            }
+        }
+        if let Some(avail) = cg_avail {
+            if health.ram_available_mib <= 0.0 || avail < health.ram_available_mib {
+                health.ram_available_mib = round1(avail);
+            }
+        }
+        health.ram_available_mib = health.ram_available_mib.min(health.ram_total_mib);
+        health.ram_used_mib = round1((health.ram_total_mib - health.ram_available_mib).max(0.0));
+        health.recommended_ram_reserve_mib = round1((health.ram_total_mib * 0.12).max(3584.0));
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (proc_cgroup_path, cgroup_root);
+    }
+    health
+}
+
 pub fn discover_hardware_profile(allow_wake: bool) -> HardwareProfile {
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(unused_mut))]
     let mut profile = discover_hardware_profile_from(
         Path::new(DEFAULT_CPU_SYSFS),
         Path::new(DEFAULT_NODE_SYSFS),
@@ -827,10 +751,21 @@ pub fn discover_hardware_profile(allow_wake: bool) -> HardwareProfile {
         Path::new(DEFAULT_PSI_MEMORY),
         allow_wake,
     );
+    #[cfg(target_os = "linux")]
+    {
+        profile.system = read_system_health_with_cgroup(
+            Path::new(DEFAULT_MEMINFO),
+            Path::new(DEFAULT_PSI_MEMORY),
+            Path::new("/proc/self/cgroup"),
+            Path::new("/sys/fs/cgroup"),
+        );
+        profile.fingerprint =
+            compute_hardware_fingerprint(&profile.cpu, &profile.gpus, &profile.system);
+    }
     #[cfg(target_os = "macos")]
     {
         // Use macOS sysctl topology instead of missing Linux /sys/devices/system/cpu.
-        profile.cpu = discover_cpu_topology_macos();
+        profile.cpu = macos_cpu::discover_cpu_topology_macos();
         profile.fingerprint =
             compute_hardware_fingerprint(&profile.cpu, &profile.gpus, &profile.system);
     }
@@ -909,5 +844,62 @@ mod tests {
         assert!((health.swap_used_mib - 1000.0).abs() < 0.2);
         assert_eq!(health.psi_some_avg10, Some(1.25));
         assert_eq!(health.psi_full_avg10, Some(0.15));
+    }
+
+    #[test]
+    fn discovers_cache_when_cpu0_is_offline_and_caps_system_health_by_cgroup() {
+        let tmp = TempDir::new().unwrap();
+        let cpu_root = tmp.path().join("cpu");
+        let node_root = tmp.path().join("node");
+
+        let d0 = cpu_root.join("cpu0");
+        fs::create_dir_all(&d0).unwrap();
+        fs::write(d0.join("online"), "0\n").unwrap();
+
+        let d1 = cpu_root.join("cpu1");
+        fs::create_dir_all(d1.join("topology")).unwrap();
+        fs::create_dir_all(d1.join("cache/index0")).unwrap();
+        fs::write(d1.join("online"), "1\n").unwrap();
+        fs::write(d1.join("topology/physical_package_id"), "0\n").unwrap();
+        fs::write(d1.join("topology/core_id"), "1\n").unwrap();
+        fs::write(d1.join("cache/index0/level"), "1\n").unwrap();
+        fs::write(d1.join("cache/index0/type"), "Data\n").unwrap();
+        fs::write(d1.join("cache/index0/size"), "64K\n").unwrap();
+
+        let topo = discover_cpu_topology_from(&cpu_root, &node_root, &tmp.path().join("cpuinfo"));
+        assert_eq!(topo.logical_cores, 1);
+        assert_eq!(topo.caches.l1d_kib, 64);
+
+        #[cfg(target_os = "linux")]
+        {
+            let meminfo = tmp.path().join("meminfo");
+            fs::write(
+                &meminfo,
+                "MemTotal: 32768000 kB\nMemAvailable: 24576000 kB\n",
+            )
+            .unwrap();
+            let proc_cg = tmp.path().join("proc_cg");
+            fs::write(&proc_cg, "0::/job\n").unwrap();
+            let cg_root = tmp.path().join("cg");
+            fs::create_dir_all(cg_root.join("job")).unwrap();
+            fs::write(
+                cg_root.join("job/memory.max"),
+                format!("{}\n", 8u64 << 30),
+            )
+            .unwrap();
+            fs::write(
+                cg_root.join("job/memory.current"),
+                format!("{}\n", 2u64 << 30),
+            )
+            .unwrap();
+            let health = read_system_health_with_cgroup(
+                &meminfo,
+                &tmp.path().join("no_psi"),
+                &proc_cg,
+                &cg_root,
+            );
+            assert!((health.ram_total_mib - 8192.0).abs() < 0.2);
+            assert!((health.ram_available_mib - 6144.0).abs() < 0.2);
+        }
     }
 }

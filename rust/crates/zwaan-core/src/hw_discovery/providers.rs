@@ -110,8 +110,28 @@ pub fn normalize_pci_bus_id(raw: &str) -> String {
     }
 }
 
-/// Inspect standard Linux Vulkan ICD directories without waking any GPU or loading Vulkan drivers.
-pub fn detect_vulkan_icds_from(dirs: &[&Path]) -> VulkanIcdPresence {
+/// True when a Linux PCI sysfs `class` string identifies a display/3D/compute accelerator.
+pub(crate) fn is_gpu_pci_class(cls: &str) -> bool {
+    let c = cls.trim().to_ascii_lowercase();
+    c.starts_with("0x0300") || c.starts_with("0x0302") || c.starts_with("0x0380")
+}
+
+fn vulkan_icd_library_exists(lib_path: &str, icd_dir: &Path, lib_dirs: &[PathBuf]) -> bool {
+    let p = Path::new(lib_path);
+    if p.is_absolute() {
+        return p.is_file();
+    }
+    if lib_path.contains('/') || lib_path.contains('\\') {
+        return icd_dir.join(p).is_file();
+    }
+    lib_dirs.iter().any(|d| d.join(p).is_file())
+}
+
+/// Inspect Vulkan ICD directories and verify each manifest's `ICD.library_path` resolves on disk.
+pub fn detect_vulkan_icds_from_with_lib_dirs(
+    dirs: &[&Path],
+    lib_dirs: &[PathBuf],
+) -> VulkanIcdPresence {
     let mut out = VulkanIcdPresence::default();
     for dir in dirs {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -120,6 +140,23 @@ pub fn detect_vulkan_icds_from(dirs: &[&Path]) -> VulkanIcdPresence {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             if !name.ends_with(".json") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+                continue;
+            };
+            let Some(lib_path) = json
+                .pointer("/ICD/library_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !vulkan_icd_library_exists(lib_path, dir, lib_dirs) {
                 continue;
             }
             if name.contains("intel") {
@@ -134,6 +171,29 @@ pub fn detect_vulkan_icds_from(dirs: &[&Path]) -> VulkanIcdPresence {
         }
     }
     out
+}
+
+/// Inspect standard Linux Vulkan ICD directories without waking any GPU or loading Vulkan drivers.
+pub fn detect_vulkan_icds_from(dirs: &[&Path]) -> VulkanIcdPresence {
+    let mut lib_dirs: Vec<PathBuf> = [
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/usr/local/lib",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
+    if let Ok(ld) = std::env::var("LD_LIBRARY_PATH") {
+        for seg in ld.split(':').filter(|s| !s.trim().is_empty()) {
+            let p = PathBuf::from(seg);
+            if !lib_dirs.contains(&p) {
+                lib_dirs.push(p);
+            }
+        }
+    }
+    detect_vulkan_icds_from_with_lib_dirs(dirs, &lib_dirs)
 }
 
 pub fn detect_vulkan_icds() -> VulkanIcdPresence {
@@ -249,8 +309,8 @@ pub fn read_amd_sysfs_info(
     let name = product_name.unwrap_or_else(|| format!("AMD GPU ({bus_id} {device_id})"));
     let (temperature_c, power_draw_w, power_limit_w) = read_pci_hwmon_metrics(pci_dev_dir);
     let driver_version = detect_rocm_version_from(rocm_version_file, amdgpu_mod_ver);
-    let rocm_runtime_present =
-        kfd_dev_path.exists() || rocm_version_file.is_file() || total_mib > 0.0;
+    // Require HSA (/dev/kfd) or ROCm userspace marker; amdgpu sysfs VRAM alone does not imply ROCm.
+    let rocm_runtime_present = kfd_dev_path.exists() || rocm_version_file.is_file();
 
     AmdSysfsInfo {
         name,
@@ -661,5 +721,44 @@ mod nvidia_smi_parse_tests {
         assert!(devs[0].pcie_max_bw_gbs > 10.0);
         assert_eq!(normalize_nvidia_pci_device_id("[N/A]"), None);
         assert_eq!(normalize_nvidia_pci_device_id("0x25A0").as_deref(), Some("0x25a0"));
+    }
+
+    #[test]
+    fn validates_vulkan_icd_library_path_and_rejects_stale_manifests() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let icd_dir = tmp.path().join("icd.d");
+        let lib_dir = tmp.path().join("lib");
+        fs::create_dir_all(&icd_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        fs::write(icd_dir.join("intel_empty.json"), "{}").unwrap();
+        fs::write(
+            icd_dir.join("amd_stale.json"),
+            r#"{"ICD":{"library_path":"/nonexistent/libvulkan_radeon.so"}}"#,
+        )
+        .unwrap();
+        let stale = detect_vulkan_icds_from_with_lib_dirs(
+            &[icd_dir.as_path()],
+            std::slice::from_ref(&lib_dir),
+        );
+        assert!(!stale.has_intel_icd);
+        assert!(!stale.has_amd_icd);
+
+        let real_so = lib_dir.join("libvulkan_intel.so");
+        fs::write(&real_so, b"").unwrap();
+        fs::write(
+            icd_dir.join("intel_icd.json"),
+            format!(r#"{{"ICD":{{"library_path":"{}"}}}}"#, real_so.display()),
+        )
+        .unwrap();
+        fs::write(
+            icd_dir.join("nvidia_icd.json"),
+            r#"{"ICD":{"library_path":"libvulkan_intel.so"}}"#,
+        )
+        .unwrap();
+        let ok = detect_vulkan_icds_from_with_lib_dirs(&[icd_dir.as_path()], &[lib_dir]);
+        assert!(ok.has_intel_icd);
+        assert!(ok.has_nvidia_icd);
+        assert!(!ok.has_amd_icd);
     }
 }

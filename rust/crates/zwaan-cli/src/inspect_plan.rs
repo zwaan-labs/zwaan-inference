@@ -120,7 +120,143 @@ pub struct PlanArgs {
     pub no_vision: bool,
     pub tuning_mode: Option<String>,
     pub quality_mode: Option<String>,
+    pub adaptive: bool,
+    pub probe_ddr: bool,
+    pub pcie_h2d_gbs: Option<f64>,
+    pub target_decode_tok_s: Option<f64>,
     pub as_json: bool,
+}
+
+fn run_adaptive_plan(
+    cfg: &ZwaanConfig,
+    model_path: &Path,
+    kv_explicit: bool,
+    args: &PlanArgs,
+) -> i32 {
+    use zwaan_core::hw_discovery::{
+        detect_storage_rotational, discover_hardware_profile, probe_ddr_bandwidth,
+    };
+    use zwaan_core::planner::adaptive::{
+        plan_adaptive_execution, AdaptiveHwSnapshot, AdaptivePlanRequest, PcieBandwidthSample,
+    };
+
+    let layout = match inspect_gguf_layout(model_path, false) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("GGUF inceleme hatası: {e}");
+            return 1;
+        }
+    };
+    let force_cpu = cfg.device_mode.eq_ignore_ascii_case("cpu");
+    let mut hw = discover_hardware_profile(!force_cpu);
+    if let Some(fv) = args.free_vram_mib {
+        if let Some(g) = hw.gpus.first_mut() {
+            g.free_vram_mib = fv;
+            g.usable = fv > 0.0;
+        }
+    }
+    if let Some(fr) = args.free_ram_mib {
+        hw.system.ram_available_mib = fr;
+    }
+    let ddr_curve = args.probe_ddr.then(|| {
+        probe_ddr_bandwidth(
+            &hw.cpu,
+            (hw.system.ram_available_mib > 0.0).then_some(hw.system.ram_available_mib),
+        )
+    });
+    let pcie_sample = args.pcie_h2d_gbs.map(|h2d| PcieBandwidthSample {
+        h2d_pinned_gbs: h2d,
+        d2h_pinned_gbs: h2d,
+        h2d_pageable_gbs: h2d * 0.55,
+        d2h_pageable_gbs: h2d * 0.55,
+        measured: true,
+    });
+    let rotational = detect_storage_rotational(model_path);
+    let snap = match AdaptiveHwSnapshot::from_profile(
+        &hw,
+        ddr_curve.as_ref(),
+        pcie_sample.as_ref(),
+        None,
+        rotational,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Donanım modeli hatası: {e}");
+            return 1;
+        }
+    };
+    let is_native = cfg.engine_backend.eq_ignore_ascii_case("native");
+    let eff_kv = if !kv_explicit {
+        "f16".to_string()
+    } else {
+        cfg.kv_cache_type.clone()
+    };
+    let req = AdaptivePlanRequest {
+        n_ctx: cfg.num_ctx,
+        n_seq_max: 1,
+        kv_type: eff_kv.clone(),
+        kv_type_explicit: kv_explicit,
+        allow_experimental_kv: kv_explicit && eff_kv.eq_ignore_ascii_case("q4_0"),
+        vram_reserve_bytes: cfg
+            .vram_reserve_mib
+            .map(|m| (m.max(0.0) * 1_048_576.0).round() as u64),
+        target_decode_tok_s: args.target_decode_tok_s.or(Some(40.0)),
+        cpu_only_requested: force_cpu,
+        native_engine: is_native,
+        ..Default::default()
+    };
+    match plan_adaptive_execution(&layout, &snap, &req) {
+        Ok(rep) => {
+            if args.as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "adaptive": rep,
+                        "ddr_curve": ddr_curve,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!("Z5 Adaptif Plan: {}", rep.explain_summary);
+                println!("Güven düzeyi: {}", rep.confidence);
+                if let Some(ref c) = ddr_curve {
+                    println!(
+                        "DDR Eğrisi: peak={:.2} GB/s (@{} thr), single={:.2} GB/s (ratio={:.2}x), ws={:.1} MiB",
+                        c.peak_gbs, c.optimal_threads, c.single_thread_gbs, c.mt_over_st_ratio, c.working_set_mib
+                    );
+                }
+                if let Some(ref sel) = rep.selected {
+                    println!(
+                        "Seçilen: {} | VRAM={:.1} MiB | RAM={:.1} MiB | HotCache={:.1} MiB | pp={:.1} t/s | dec={:.2} t/s ({:.2} ms/tok)",
+                        sel.strategy.as_str(),
+                        sel.est_vram_required_bytes as f64 / 1_048_576.0,
+                        sel.est_ram_required_bytes as f64 / 1_048_576.0,
+                        sel.hot_expert_cache_bytes as f64 / 1_048_576.0,
+                        sel.cost.prefill_tok_s,
+                        sel.cost.decode_tok_s,
+                        sel.cost.decode_ms_per_tok,
+                    );
+                    println!("  Gerekçe: {}", sel.rationale);
+                }
+                for rej in &rep.rejected {
+                    println!(
+                        "  Reddedilen [{}]: {}",
+                        rej.strategy.as_str(),
+                        rej.rejection_reasons.join("; ")
+                    );
+                }
+            }
+            if rep.selected.is_some() {
+                0
+            } else {
+                2
+            }
+        }
+        Err(e) => {
+            eprintln!("Adaptif plan hatası: {e}");
+            1
+        }
+    }
 }
 
 pub fn run_plan(cfg_path: &Path, repo_root: Option<&Path>, args: PlanArgs) -> i32 {
@@ -135,12 +271,12 @@ pub fn run_plan(cfg_path: &Path, repo_root: Option<&Path>, args: PlanArgs) -> i3
         eprintln!("Env config hatası: {e}");
         return 1;
     }
-    if let Some(m) = args.model {
-        cfg.mmproj = zwaan_core::model_registry::match_mmproj_for_model(&m);
+    if let Some(ref m) = args.model {
+        cfg.mmproj = zwaan_core::model_registry::match_mmproj_for_model(m);
         cfg.llama_server_model = Some(m.to_string_lossy().into_owned());
     }
-    if let Some(p) = args.vram_profile {
-        cfg.vram_profile = p;
+    if let Some(ref p) = args.vram_profile {
+        cfg.vram_profile = p.clone();
     }
     if let Some(r) = args.vram_reserve_mib {
         cfg.vram_reserve_mib = Some(r);
@@ -151,23 +287,25 @@ pub fn run_plan(cfg_path: &Path, repo_root: Option<&Path>, args: PlanArgs) -> i3
     if let Some(c) = args.num_ctx {
         cfg.num_ctx = c;
     }
-    if let Some(kv) = args.kv_cache_type {
+    let mut kv_explicit = cfg.kv_cache_type_explicit;
+    if let Some(kv) = args.kv_cache_type.clone() {
         cfg.kv_cache_type = kv;
+        kv_explicit = true;
     }
-    if let Some(lm) = args.load_mode {
-        cfg.load_mode = Some(lm);
+    if let Some(ref lm) = args.load_mode {
+        cfg.load_mode = Some(lm.clone());
     }
-    if let Some(lz) = args.lazy_mode {
-        cfg.lazy_mode = Some(lz);
+    if let Some(ref lz) = args.lazy_mode {
+        cfg.lazy_mode = Some(lz.clone());
     }
     if let Some(nh) = args.no_host {
         cfg.no_host = Some(nh);
     }
-    if let Some(dev) = args.device {
-        cfg.device_mode = dev;
+    if let Some(ref dev) = args.device {
+        cfg.device_mode = dev.clone();
     }
-    if let Some(gd) = args.gpu_device {
-        cfg.gpu_device = Some(gd);
+    if let Some(ref gd) = args.gpu_device {
+        cfg.gpu_device = Some(gd.clone());
     }
     if args.adaptive_mtp {
         cfg.adaptive_mtp = true;
@@ -178,17 +316,20 @@ pub fn run_plan(cfg_path: &Path, repo_root: Option<&Path>, args: PlanArgs) -> i3
     if args.no_vision {
         cfg.vision_enabled = false;
     }
-    if let Some(tm) = args.tuning_mode {
-        cfg.tuning_mode = tm;
+    if let Some(ref tm) = args.tuning_mode {
+        cfg.tuning_mode = tm.clone();
     }
-    if let Some(qm) = args.quality_mode {
-        cfg.quality_mode = qm;
+    if let Some(ref qm) = args.quality_mode {
+        cfg.quality_mode = qm.clone();
     }
 
     let Some(model_str) = cfg.llama_server_model.clone() else {
         eprintln!("Plan için --model veya config.json içinde llama_server_model gerekli.");
         return 1;
     };
+    if args.adaptive {
+        return run_adaptive_plan(&cfg, Path::new(&model_str), kv_explicit, &args);
+    }
 
     let gpu = if let Some(fv) = args.free_vram_mib {
         let sim_backend =

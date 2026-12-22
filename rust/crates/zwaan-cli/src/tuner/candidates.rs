@@ -1,8 +1,6 @@
 //! Pure candidate generation, DDR bandwidth micro-probe, swap telemetry, and statistical safety gates.
 
 use std::fs;
-use std::hint::black_box;
-use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use zwaan_core::command::LaunchPlan;
@@ -67,35 +65,15 @@ pub fn read_swap_used_mib() -> f64 {
     ((total_kib - free_kib).max(0.0)) / 1024.0
 }
 
-/// Measure effective single-stream host DDR read bandwidth via a 64 MiB streaming sweep
-/// (exceeds desktop/laptop L3 caches so timing reflects main DRAM throughput).
+/// Measure effective sustained multi-threaded host DDR read bandwidth via the L3-exceeding
+/// sweep in `zwaan_core::hw_discovery::bandwidth` (never wakes inactive GPUs).
 pub fn measure_ddr_bandwidth_gbs() -> f64 {
-    const TOTAL_BYTES: usize = 64 * 1024 * 1024;
-    const LEN_U64: usize = TOTAL_BYTES / std::mem::size_of::<u64>();
-    let mut buf = vec![0u64; LEN_U64];
-    for (i, slot) in buf.iter_mut().enumerate() {
-        *slot = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    }
-    let passes = 2usize;
-    let t0 = Instant::now();
-    let mut acc = 0u64;
-    for _ in 0..passes {
-        let mut s0 = 0u64;
-        let mut s1 = 0u64;
-        let mut s2 = 0u64;
-        let mut s3 = 0u64;
-        for chunk in buf.as_chunks::<4>().0 {
-            s0 = s0.wrapping_add(chunk[0]);
-            s1 = s1.wrapping_add(chunk[1]);
-            s2 = s2.wrapping_add(chunk[2]);
-            s3 = s3.wrapping_add(chunk[3]);
-        }
-        acc = acc.wrapping_add(s0 ^ s1 ^ s2 ^ s3);
-    }
-    black_box(acc);
-    let secs = t0.elapsed().as_secs_f64().max(1e-6);
-    let gbs = (TOTAL_BYTES as f64 * passes as f64) / 1e9 / secs;
-    (gbs * 10.0).round() / 10.0
+    let hw = zwaan_core::hw_discovery::discover_hardware_profile(false);
+    let curve = zwaan_core::hw_discovery::probe_ddr_bandwidth(
+        &hw.cpu,
+        (hw.system.ram_available_mib > 0.0).then_some(hw.system.ram_available_mib),
+    );
+    (curve.peak_gbs * 10.0).round() / 10.0
 }
 
 /// Generate architecture-specific, quality-preserving candidate configurations to benchmark.

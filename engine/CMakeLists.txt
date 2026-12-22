@@ -29,6 +29,7 @@ endif()
 
 option(ZWAAN_BUILD_REFERENCE "Build temporary llama.cpp reference adapter libraries" ON)
 option(ZWAAN_BUILD_LEGACY_ARGUS_LIBS "Build legacy libargus_* compatibility shared libraries" OFF)
+option(ZWAAN_BUILD_TESTS "Build standalone C++ verification tests and benches with header dep tracking" OFF)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
@@ -267,4 +268,8 @@ if(ZWAAN_BUILD_REFERENCE)
             INSTALL_RPATH "$ORIGIN"
         )
     endif()
+endif()
+
+if(ZWAAN_BUILD_TESTS)
+    include("${ZWAAN_REPO_ROOT}/tests/cpp/CMakeLists.txt")
 endif()

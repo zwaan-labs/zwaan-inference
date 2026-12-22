@@ -1,0 +1,34 @@
+# Optional C++ verification & benchmark targets (enabled with -DZWAAN_BUILD_TESTS=ON).
+# Ensures Ninja/Make automatically tracks internal header/struct layout changes and rebuilds tests.
+
+function(zwaan_add_native_cpp_test target_name src_file)
+    add_executable(${target_name} "${src_file}")
+    target_include_directories(${target_name} PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${ZWAAN_REPO_ROOT}/include"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(${target_name} PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(${target_name} PRIVATE zwaan_native_runtime zwaan_native_core ggml ggml-base ${CMAKE_DL_LIBS} ${ZWAAN_PLATFORM_LIBS})
+    target_compile_options(${target_name} PRIVATE ${ZWAAN_WARN_FLAGS})
+    if(NOT WIN32)
+        set_target_properties(${target_name} PROPERTIES
+            BUILD_RPATH "${ZWAAN_OUTPUT_DIR};${ZWAAN_GGML_LIB_DIR}"
+            INSTALL_RPATH "$ORIGIN"
+        )
+    endif()
+endfunction()
+
+zwaan_add_native_cpp_test(test_zwaan_z4_hybrid "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z4_hybrid.cpp")
+zwaan_add_native_cpp_test(test_zwaan_z43_moe_qsa "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z43_moe_qsa.cpp")
+zwaan_add_native_cpp_test(test_zwaan_z4_hetero_kv "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z4_hetero_kv.cpp")
+zwaan_add_native_cpp_test(test_zwaan_z4_architectures "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z4_architectures.cpp")
+zwaan_add_native_cpp_test(z5_native_bench "${ZWAAN_REPO_ROOT}/tools/bench/z5_native_bench.cpp")
+
+add_executable(test_zwaan_c99_abi "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_c99_abi.c")
+set_target_properties(test_zwaan_c99_abi PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+target_include_directories(test_zwaan_c99_abi PRIVATE "${ZWAAN_REPO_ROOT}/include")
+target_link_libraries(test_zwaan_c99_abi PRIVATE ${CMAKE_DL_LIBS})
+if(NOT MSVC)
+    target_compile_options(test_zwaan_c99_abi PRIVATE -Wall -Wextra -Werror)
+endif()

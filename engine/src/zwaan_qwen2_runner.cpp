@@ -689,9 +689,11 @@ ExecResult Qwen2Runner::create(
         ? static_cast<size_t>((r->is_hybrid_ ? 260 : 160) + arch.moe.n_expert_used * 8)
         : (r->is_hybrid_ ? 240u : (arch.ple_dim > 0 ? 160u : 128u));
     const size_t graph_nodes_cap = std::max<size_t>(4096, static_cast<size_t>(arch.n_layers) * nodes_per_layer + 512);
+    const char * env_oo = std::getenv("ZWAAN_SCHED_OP_OFFLOAD");
+    const bool sched_op_offload = !(env_oo && std::strcmp(env_oo, "0") == 0);
     r->sched_ = ggml_backend_sched_new(
         backends.data(), bufts.data(), static_cast<int>(backends.size()),
-        graph_nodes_cap, /*parallel=*/false, /*op_offload=*/true);
+        graph_nodes_cap, /*parallel=*/false, /*op_offload=*/sched_op_offload);
     if (!r->sched_) {
         return {ExecStatus::OutOfMemory, "ggml_backend_sched_new failed"};
     }

@@ -364,7 +364,8 @@ RecurrentStatus RecurrentStateStore::migrate_all_tier(
     std::vector<BufferHandle> new_handles;
     ggml_context * new_ctx = nullptr;
     uint64_t new_bytes = 0;
-    if (!allocate_tier_buffers_locked(dst_tier, new_layers, new_handles, new_ctx, new_bytes, err_out)) {
+    bool new_has_shadow = false;
+    if (!allocate_tier_buffers_locked(dst_tier, new_layers, new_handles, new_ctx, new_bytes, err_out, &new_has_shadow)) {
         counters_.mig_failures += 1;
         return RecurrentStatus::OutOfMemory;
     }
@@ -375,12 +376,14 @@ RecurrentStatus RecurrentStateStore::migrate_all_tier(
     ggml_context * old_ctx = ggml_ctx_;
     const KvTier old_tier = active_tier_;
     const uint64_t old_bytes = tier_bytes_;
+    const bool old_has_shadow = d2d_backup_active_;
 
     layers_ = std::move(new_layers);
     handles_ = std::move(new_handles);
     ggml_ctx_ = new_ctx;
     active_tier_ = dst_tier;
     tier_bytes_ = new_bytes;
+    d2d_backup_active_ = new_has_shadow;
 
     for (const auto & sr : rows) {
         if (!write_seq_bytes_locked(sr.s, sr.c, sr.m, sr.p, err_out)) {
@@ -426,6 +429,7 @@ rollback_mig:
     ggml_ctx_ = old_ctx;
     active_tier_ = old_tier;
     tier_bytes_ = old_bytes;
+    d2d_backup_active_ = old_has_shadow;
     counters_.mig_failures += 1;
     return RecurrentStatus::IntegrityMismatch;
 }

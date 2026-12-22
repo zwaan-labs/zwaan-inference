@@ -451,9 +451,110 @@ MaterializeResult NativeWeightModel::materialize(
         }
     }
 
-    // ---- 2. Materialize CPU weights (TRUE zero-copy mmap when mapped; else host alloc) ----
+    // ---- 2. Materialize CPU weights (TRUE zero-copy mmap when mapped; optional CPU_REPACK for routed MoE experts) ----
     if (!cpu_list.empty()) {
-        if (model->gguf_->is_mapped()) {
+        // Optional Z5 Experiment E4: route CPU-resident MoE *_exps tensors through libggml-cpu's
+        // native CPU_REPACK buffer type (e.g. Q4_0_8x8 / Q4_K_8x8) strictly when opted in via
+        // ZWAAN_CPU_REPACK=1 and host RAM headroom stays safe.
+        ggml_backend_buffer_type_t repack_buft = nullptr;
+        const char * env_repack = std::getenv("ZWAAN_CPU_REPACK");
+        const bool want_repack = env_repack && std::strcmp(env_repack, "1") == 0 && !options.offload_routed_experts;
+        if (want_repack) {
+            ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            ggml_backend_reg_t cpu_reg = cpu_dev ? ggml_backend_dev_backend_reg(cpu_dev) : nullptr;
+            auto get_extra = cpu_reg
+                ? reinterpret_cast<ggml_backend_dev_get_extra_bufts_t>(
+                    ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_dev_get_extra_bufts"))
+                : nullptr;
+            if (get_extra) {
+                for (ggml_backend_buffer_type_t * it = get_extra(cpu_dev); it && *it; ++it) {
+                    const char * bname = ggml_backend_buft_name(*it);
+                    if (bname && std::strcmp(bname, "CPU_REPACK") == 0) {
+                        repack_buft = *it;
+                        break;
+                    }
+                }
+            }
+        }
+        auto is_repack_candidate = [&](const PendingTensor * pt) -> bool {
+            if (!repack_buft || pt->tensor->ne[2] <= 1 || (pt->tensor->ne[1] % 8) != 0) { return false; }
+            if (pt->desc->name.find("_exps.weight") == std::string::npos) { return false; }
+            const ggml_type tt = pt->tensor->type;
+            if (tt == GGML_TYPE_Q4_0) { return (pt->tensor->ne[0] % 32) == 0; }
+            if (tt == GGML_TYPE_Q4_K) { return (pt->tensor->ne[0] % 256) == 0; }
+            return false;
+        };
+        std::vector<PendingTensor *> repack_list;
+        std::vector<PendingTensor *> std_cpu_list;
+        uint64_t total_repack_bytes = 0;
+        if (repack_buft) {
+            for (PendingTensor * pt : cpu_list) {
+                if (is_repack_candidate(pt)) {
+                    repack_list.push_back(pt);
+                    total_repack_bytes += ggml_backend_buft_get_alloc_size(repack_buft, pt->tensor);
+                } else {
+                    std_cpu_list.push_back(pt);
+                }
+            }
+            const ZwaanHostMemorySnapshot hsnap = zwaan_probe_host_memory();
+            const uint64_t min_free = total_repack_bytes + (4ULL << 30);
+            if (repack_list.empty() || hsnap.pressure_level() != ZWAAN_PRESSURE_NORMAL ||
+                (hsnap.mem_available_bytes > 0 && hsnap.mem_available_bytes < min_free)) {
+                repack_list.clear();
+                std_cpu_list = cpu_list;
+                total_repack_bytes = 0;
+            }
+        } else {
+            std_cpu_list = cpu_list;
+        }
+        if (!repack_list.empty()) {
+            const size_t align = std::max<size_t>(ggml_backend_buft_get_alignment(repack_buft), 32);
+            std::vector<std::pair<PendingTensor *, size_t>> placements;
+            size_t total_rp = 0;
+            for (PendingTensor * pt : repack_list) {
+                const size_t sz = ggml_backend_buft_get_alloc_size(repack_buft, pt->tensor);
+                const size_t off = align_up(total_rp, align);
+                placements.emplace_back(pt, off);
+                total_rp = align_up(off + sz, align);
+            }
+            std::string alloc_err;
+            BufferHandle h = model->weight_store_.allocate_weight_buffer(
+                BufferClass::ModelWeightHost, repack_buft, total_rp, &alloc_err);
+            if (h.valid()) {
+                uint8_t * rp_base = static_cast<uint8_t *>(h.base);
+                std::vector<uint8_t> tmp_read;
+                bool ok_rp = true;
+                for (const auto & [pt, off] : placements) {
+                    if (ggml_backend_tensor_alloc(h.buffer, pt->tensor, rp_base + off) != GGML_STATUS_SUCCESS) {
+                        ok_rp = false;
+                        break;
+                    }
+                    const uint8_t * src = model->gguf_->tensor_data(*pt->desc);
+                    if (src) {
+                        ggml_backend_tensor_set(pt->tensor, src, 0, pt->desc->nbytes);
+                    } else {
+                        tmp_read.resize(pt->desc->nbytes);
+                        if (!model->gguf_->read_tensor_bytes(*pt->desc, tmp_read.data(), tmp_read.size())) {
+                            ok_rp = false;
+                            break;
+                        }
+                        ggml_backend_tensor_set(pt->tensor, tmp_read.data(), 0, pt->desc->nbytes);
+                    }
+                    anon_host_names.insert(pt->desc->name);
+                    model->stats_.cpu_copied_tensors++;
+                    model->stats_.cpu_copied_bytes += pt->desc->nbytes;
+                }
+                if (!ok_rp) {
+                    model->weight_store_.release_all();
+                    return {false, "CPU_REPACK materialization failed"};
+                }
+            } else {
+                // Non-fatal fallback to standard mmap when CPU_REPACK buffer allocation fails.
+                std_cpu_list = cpu_list;
+            }
+        }
+        cpu_list = std::move(std_cpu_list);
+        if (!cpu_list.empty() && model->gguf_->is_mapped()) {
             // Create one zero-copy ggml_backend_cpu_buffer_from_ptr wrapper per shard that holds CPU tensors.
             const size_t n_shards = model->gguf_->shards().size();
             std::vector<ggml_backend_buffer_t> shard_bufs(n_shards, nullptr);
@@ -494,7 +595,7 @@ MaterializeResult NativeWeightModel::materialize(
                 model->stats_.cpu_zero_copy_tensors++;
                 model->stats_.cpu_zero_copy_bytes += pt->desc->nbytes;
             }
-        } else {
+        } else if (!cpu_list.empty()) {
             // Non-mmap mode: allocate packed CPU host weight buffer and pread directly.
             ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
             const size_t align = std::max<size_t>(ggml_backend_buft_get_alignment(cpu_buft), 32);

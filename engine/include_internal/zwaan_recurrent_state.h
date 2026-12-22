@@ -91,6 +91,7 @@ struct RecurrentBatchBackup {
     int32_t              seq_id        = -1;
     int32_t              prev_n_used   = 0;
     size_t               prev_tok_len  = 0;
+    bool                 on_gpu_shadow = false;
     std::vector<uint8_t> conv_bytes;
     std::vector<uint8_t> ssm_bytes;
     std::vector<uint8_t> ple_bytes;
@@ -242,10 +243,15 @@ private:
         ggml_tensor * ssm       = nullptr;
         ggml_tensor * ple_conv  = nullptr;
         ggml_tensor * qsa_kpool = nullptr;
+        ggml_tensor * conv_bak  = nullptr;
+        ggml_tensor * ssm_bak   = nullptr;
+        ggml_tensor * ple_bak   = nullptr;
         size_t        conv_row_bytes = 0;
         size_t        ssm_row_bytes  = 0;
         size_t        ple_row_bytes  = 0;
     };
+
+    bool copy_seq_shadow_locked(int32_t seq_id, bool save_to_shadow, std::string * err_out);
 
     std::string default_domain_locked(int32_t seq_id, uint32_t gen) const;
     bool zero_seq_slot_locked(int32_t seq_id, std::string * err_out);
@@ -261,7 +267,8 @@ private:
     bool allocate_tier_buffers_locked(KvTier tier, std::vector<LayerBufs> & out_layers,
                                       std::vector<BufferHandle> & out_handles,
                                       ggml_context *& out_ctx, uint64_t & out_bytes,
-                                      std::string * err_out);
+                                      std::string * err_out,
+                                      bool * out_has_shadow = nullptr);
     void evict_checkpoints_locked();
     void destroy_locked();
 
@@ -274,6 +281,7 @@ private:
     RecurrentStoreConfig         cfg_{};
     bool                         allocated_   = false;
     bool                         has_gpu_     = false;
+    bool                         d2d_backup_active_ = false;
     KvTier                       active_tier_ = KvTier::Host;
     uint64_t                     tier_bytes_  = 0;
     uint64_t                     qsa_bytes_   = 0;

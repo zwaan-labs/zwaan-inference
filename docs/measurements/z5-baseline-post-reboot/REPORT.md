@@ -118,3 +118,28 @@ FerrousLLM is Windows-only (`src/tiered.rs` Win32 `CreateFileW`/`VirtualAlloc`/`
 5. **Dynamic-shape CUDA Graphs (`#34`) & `GGML` `fattn`/`mmq` upstream tracking (`#35`, `#36`)**.
 
 **Proposed next version (NOT bumped or published):** **`v0.1.0-beta.4`** (Z5 adaptive planner, E1 `8.1×` hybrid speedup, opt-in E2/E4 MoE levers, `#68` native KV default fix, A1 CUDA cache isolation, A4 release policy, `#72` competitive study).
+
+---
+
+## 9. Phase A Independent Final Audit Corrections Addendum (`2026-12-22`)
+
+Independent code & empirical audit of Draft PR `#74` (`eddd204`) identified and corrected the following items without modifying raw historical `.jsonl` logs:
+
+1. **Adaptive planner honesty (`adaptive.rs`, `adaptive_cost.rs`):**
+   - `plan_gemma26.json`, `plan_olmoe.json`, and `plan_qwen4.json` checked in above are **pre-fix snapshots** (they used host `kv_type="q4_0"` and selected `native_moe_hybrid_hot_cache`, which is NOT implemented in `engine/`; `plan_qwen4.json` also predated the `ple_bytes` storage-penalty fix).
+   - Fixed code adds `ImplementationStatus` (`EstimatedUnimplemented` prevents `native_moe_hybrid_hot_cache` from becoming an executable plan), accounts for E1 `recurrent_shadow_bytes`, `qsa_kpool_bytes` in `partial_gpu_offload`, `ple_bytes`/`cpu_rem` in `native_moe_cpu_experts`, fail-closed `ram_available_bytes == 0`, discloses opt-in `cpu_repack_temp_bytes`, and uses `partially_calibrated_analytical` while VRAM/storage BW remain unmeasured constants.
+2. **Gemma-4-26B `pp=256` divergence reclassification (`NEAR_TIE_CANDIDATE`, NOT resolved as harmless):**
+   - Section 6 (`E4`) previously stated `pp256 near-tie matched llama.cpp 1579b02`. Independent matched comparison (`n_ctx=512`, `n_pp=256`, `f16` KV, `t=4/tb=8`, `fa=1`, `prompt_fnv1a=d0b724e310b5dad6`) between `ZWAAN_SCHED_OP_OFFLOAD=1` (`oo=1`) and `oo=0` shows **step-0 divergence**:
+     - `oo=1`: `argmax=237044` (`18.267834`), `#2=100` (`18.065247`), `#3=67406` (`17.610207`), margin `0.202587`, free-run `[237044,100,100,45518,107,101,107,1]`.
+     - `oo=0`: `argmax=67406` (`17.051268`), `#2=100` (`16.747210`), `#3=236772` (`16.259907`), margin `0.304058`, free-run `[67406,243371,24755,24852,67406,243371,24755,24852]`.
+     - Full 262,144-logit diff at `step=0`: `max_abs=9.710e+00`, `rms=1.876e+00`, `rel_l2=4.131e-01`, `cos=0.91129541` (`tok 237044` delta `+3.160`, `tok 16493` delta `-4.938`).
+     - Intermediate tensors: `attn_out-0` is bit-exact (`max_abs=0.000e+00`, `cos=1.00000000`); drift begins at `l_out-0` (`max_abs=3.558e-02`, `rms=7.511e-04`, `cos=0.99999987`, first offloaded GPU vs CPU `MUL_MAT_ID` MoE FFN), jumps at `l_out-1` (`max_abs=1.265e+00`), and compounds to `result_norm` (`cos=0.91682797`).
+     - Teacher-forced `oo=0` on `oo=1`'s token history `[237044,100,100,45518,107,101,107]` matches steps `1, 3–7` and diverges at step `2` (`45518` vs `100`, where `oo=1` had `margin=0.012667`).
+     - **Classification:** `NEAR_TIE_CANDIDATE` (pending full pure-CPU oracle / `ffn_moe_topk` layer-0..1 attribution; do NOT dismiss solely from `llama.cpp` divergence under a different config). `E4 (rp=1)` live `pp=256` logit dump is **`NOT_TESTED`** in this audit pass due to exhausted host swap (`4.5 GiB / 4.5 GiB`).
+3. **E1 & E4 hardening + telemetry caveats:**
+   - Added GPU sync barriers (`sync_gpu_locked()`) before host reads/writes/clears/destruction/migration, `tier_epoch_` stale-plan rejection across migration, GPU shadow OOM fallback to host backups, multi-chunk hybrid cancel rollback fix (`!skip_tx_backups`), checked `CPU_REPACK` arithmetic + cgroup v2 `effective_available_bytes()` + fail-closed `eff_avail == 0` + `swap_crit` fix for fresh processes + surgical mmap fallback.
+   - `exp_e1..e4.jsonl` record empty `"sha256":""` (file hashes recorded in `z5-checkpoint-2026-12-22.md`).
+   - `exp_e4_cpu_repack.jsonl` misattributed `CPU_REPACK` host tensors to `exp_gpu_mib` (`12,251.2 MiB`) because `ggml` `CPU_REPACK` leaves `iface.is_host == nullptr`; fixed in `zwaan_moe_streamer.cpp`.
+   - `z5_native_bench.cpp` now emits `tx_backup_mib` alongside `recr_mib` (previously omitted E1 `+20 MiB` shadow VRAM).
+   - `llamacpp_1579b02_matched.jsonl` compares Zwaan's C++ harness against `llama-server` HTTP endpoints across all rows (not matched measurement boundary).
+   - Local measurements ran on **CUDA `13.5` / driver `620.85.02`** (local `libggml-cpu.so.1` linked with `libgomp`); release packages target **CUDA `12.8` / `-DGGML_OPENMP=OFF`** and are validated separately by CI.

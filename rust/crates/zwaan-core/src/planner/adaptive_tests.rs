@@ -259,3 +259,28 @@ fn recurrent_shadow_and_unknown_ram_fail_closed() {
         .expect("shadow backup should push FullGpuResident over 1300 MiB VRAM");
     assert!(!fg.feasible);
 }
+
+#[test]
+fn moe_cpu_experts_cost_applies_measured_ddr_efficiency() {
+    // Gemma-4-26B-class profile: ~1504 MiB non-MoE on GPU, ~12251 MiB routed experts (8/128 active => ~766 MiB/tok).
+    let hw = make_hw(3784.0, 27_900.0, 31_868.0, false, 3.13, 36.7, None);
+    let lay = make_layout(30, 1504.0, 30, 12_251.3, 128, 8, 2816);
+    let req = AdaptivePlanRequest {
+        n_ctx: 4096,
+        ..Default::default()
+    };
+    let rep = plan_adaptive_execution(&lay, &hw, &req).unwrap();
+    let sel = rep.selected.expect("should select native_moe_cpu_experts");
+    assert_eq!(sel.strategy, ExecutionStrategy::NativeMoeCpuExperts);
+    // At 36.7 GB/s peak * 0.50 efficiency = 18.35 GB/s, 803 MB active/tok should be ~43.7 ms/tok (>40 ms),
+    // matching measured 44.3–46.8 ms/tok rather than the old optimistic 27.2 ms/tok.
+    assert!(
+        sel.cost.decode_expert_ms > 40.0 && sel.cost.decode_expert_ms < 52.0,
+        "unexpected decode_expert_ms={}",
+        sel.cost.decode_expert_ms
+    );
+    assert!(rep
+        .limitations
+        .iter()
+        .any(|l| l.contains("per-tensor source mmap reclamation")));
+}

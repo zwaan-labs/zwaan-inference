@@ -771,11 +771,23 @@ mod nvidia_smi_parse_tests {
         assert!(!neg.has_intel_icd);
         assert!(!neg.has_amd_icd);
 
-        fs::write(
-            icd_dir.join("intel_icd.json"),
-            format!(r#"{{"ICD":{{"library_path":"{}"}}}}"#, real_so.display()),
-        )
-        .unwrap();
+        let intel_manifest = serde_json::json!({
+            "ICD": { "library_path": real_so.to_string_lossy() }
+        })
+        .to_string();
+        fs::write(icd_dir.join("intel_icd.json"), intel_manifest).unwrap();
+        // Verify JSON escaping handles Windows backslash paths cleanly.
+        let win_escaped = serde_json::json!({
+            "ICD": { "library_path": r"C:\Users\runneradmin\AppData\Local\Temp\libvulkan_intel.so" }
+        })
+        .to_string();
+        let win_parsed: serde_json::Value = serde_json::from_str(&win_escaped).unwrap();
+        assert_eq!(
+            win_parsed
+                .pointer("/ICD/library_path")
+                .and_then(|v| v.as_str()),
+            Some(r"C:\Users\runneradmin\AppData\Local\Temp\libvulkan_intel.so")
+        );
         fs::write(
             icd_dir.join("amd_rel_icd.json"),
             r#"{"ICD":{"library_path":"./sub/libvulkan_radeon.so"}}"#,

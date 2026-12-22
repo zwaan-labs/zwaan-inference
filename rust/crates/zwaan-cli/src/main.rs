@@ -23,17 +23,15 @@ use zwaan_core::model_registry::{default_model_scan_dirs, list_local_models};
 use zwaan_core::telemetry::collect_host_telemetry;
 
 fn detect_repo_root() -> Option<PathBuf> {
-    for key in ["ZWAAN_REPO_ROOT", "ARGUS_REPO_ROOT"] {
-        if let Ok(r) = std::env::var(key) {
-            let p = PathBuf::from(r);
-            if p.is_dir() {
-                return Some(p);
-            }
+    if let Ok(r) = std::env::var("ZWAAN_REPO_ROOT") {
+        let p = PathBuf::from(r);
+        if p.is_dir() {
+            return Some(p);
         }
     }
     let cwd = std::env::current_dir().ok()?;
     for anc in cwd.ancestors() {
-        if anc.join("argus_cache/csrc").is_dir() || anc.join("rust/Cargo.toml").is_dir() {
+        if anc.join("engine/CMakeLists.txt").is_file() || anc.join("rust/Cargo.toml").is_dir() {
             return Some(anc.to_path_buf());
         }
     }
@@ -51,14 +49,6 @@ fn resolve_zwaand_binary() -> PathBuf {
         }
     }
     PathBuf::from("zwaand")
-}
-
-fn with_legacy_env(explicit: Option<String>, legacy_key: &str) -> Option<String> {
-    explicit.or_else(|| {
-        std::env::var(legacy_key)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-    })
 }
 
 #[cfg(windows)]
@@ -433,7 +423,7 @@ async fn main() {
                     repo_root,
                     url: target_url,
                     url_explicit,
-                    api_token: with_legacy_env(api_token, "ARGUS_API_TOKEN").or(cfg.api_token),
+                    api_token: api_token.or(cfg.api_token),
                     model_override: model,
                     num_ctx,
                     kv_cache_type,
@@ -470,7 +460,7 @@ async fn main() {
                     .unwrap_or_default();
                 bench::run_bench(bench::BenchOptions {
                     url: target_url,
-                    api_token: with_legacy_env(api_token, "ARGUS_API_TOKEN").or(cfg.api_token),
+                    api_token: api_token.or(cfg.api_token),
                     model_path: model.or_else(|| cfg.llama_server_model.map(PathBuf::from)),
                     mode,
                     check_parity,
@@ -701,7 +691,7 @@ async fn main() {
                 .as_deref()
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_else(|| cfg.engine_mode.clone());
-            let eff_backend_str = with_legacy_env(engine_backend, "ARGUS_ENGINE_BACKEND")
+            let eff_backend_str = engine_backend
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_else(|| cfg.engine_backend.clone());
             let eff_impl = match zwaan_core::engine::EngineImplementation::parse(&eff_backend_str) {
@@ -736,7 +726,7 @@ async fn main() {
                 let daemon_url = url.unwrap_or_else(|| format!("http://{}:{}", cfg.host, cfg.port));
                 chat::run_chat(chat::ChatOptions {
                     daemon_url,
-                    api_token: with_legacy_env(api_token, "ARGUS_API_TOKEN").or(cfg.api_token),
+                    api_token: api_token.or(cfg.api_token),
                     prompt,
                     system,
                     temperature: temp,
@@ -753,11 +743,17 @@ async fn main() {
         Commands::Stop => {
             let gw = stop_pid_file(&rt_dir.join("gateway.pid"));
             let be = stop_pid_file(&rt_dir.join("backend.pid"));
-            println!(
-                "Zwaan durduruldu (zwaand={}, llama-server={}).",
-                if gw { "stopped" } else { "not-running" },
-                if be { "stopped" } else { "not-running" }
-            );
+            if be {
+                println!(
+                    "Zwaan durduruldu (zwaand={}, legacy-backend=stopped).",
+                    if gw { "stopped" } else { "not-running" }
+                );
+            } else {
+                println!(
+                    "Zwaan durduruldu (zwaand={}).",
+                    if gw { "stopped" } else { "not-running" }
+                );
+            }
             0
         }
 
@@ -915,7 +911,7 @@ async fn main() {
             if allow_remote {
                 cfg.allow_remote = true;
             }
-            if let Some(tok) = with_legacy_env(api_token, "ARGUS_API_TOKEN") {
+            if let Some(tok) = api_token {
                 cfg.api_token = Some(tok);
             }
             if let Some(ps) = poll_secs {
@@ -924,7 +920,7 @@ async fn main() {
             if let Some(eng) = engine {
                 cfg.engine_mode = eng.to_ascii_lowercase();
             }
-            if let Some(eb) = with_legacy_env(engine_backend, "ARGUS_ENGINE_BACKEND") {
+            if let Some(eb) = engine_backend {
                 cfg.engine_backend = eb.to_ascii_lowercase();
             }
             // Keep Q4_0 KV experimental on native (never default from absent legacy v3 config).
@@ -942,8 +938,11 @@ async fn main() {
 
             let daemon_bin = resolve_zwaand_binary();
             if foreground {
-                let status = Command::new(&daemon_bin)
-                    .arg("--manage-backend")
+                let mut cmd = Command::new(&daemon_bin);
+                if cfg.engine_mode == "subprocess" {
+                    cmd.arg("--manage-backend");
+                }
+                let status = cmd
                     .arg("--engine")
                     .arg(&cfg.engine_mode)
                     .arg("--engine-backend")

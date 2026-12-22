@@ -765,17 +765,15 @@ pub fn probe_capabilities_from_props(
 }
 
 pub fn detect_repo_root() -> Option<PathBuf> {
-    for key in ["ZWAAN_REPO_ROOT", "ARGUS_REPO_ROOT"] {
-        if let Ok(env_root) = std::env::var(key) {
-            let p = PathBuf::from(env_root);
-            if p.is_dir() {
-                return Some(p);
-            }
+    if let Ok(env_root) = std::env::var("ZWAAN_REPO_ROOT") {
+        let p = PathBuf::from(env_root);
+        if p.is_dir() {
+            return Some(p);
         }
     }
     let cwd = std::env::current_dir().ok()?;
     for anc in cwd.ancestors() {
-        if anc.join("argus_cache/csrc").is_dir() || anc.join("rust/Cargo.toml").is_dir() {
+        if anc.join("engine/CMakeLists.txt").is_file() || anc.join("rust/Cargo.toml").is_file() {
             return Some(anc.to_path_buf());
         }
     }

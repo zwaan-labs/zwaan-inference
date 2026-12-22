@@ -34,6 +34,15 @@ pub(crate) async fn api_set_loras(
     State(state): State<AppState>,
     Json(req): Json<LoraScaleReq>,
 ) -> Response {
+    if state.inprocess.is_some() {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "detail": "runtime LoRA adapters are not supported in native in-process mode; pass explicit --engine subprocess --engine-backend reference for legacy transition support"
+            })),
+        )
+            .into_response();
+    }
     state.trigger_cancel();
     let _slot = state.slot_lock.lock().await;
     let res = state
@@ -147,8 +156,12 @@ pub(crate) async fn api_profile_reset(
 ) -> Response {
     if state.inprocess.is_some() {
         return (
-            StatusCode::OK,
-            Json(json!({ "ok": true, "engine_mode": "inprocess" })),
+            StatusCode::NOT_IMPLEMENTED,
+            Json(json!({
+                "ok": false,
+                "engine_mode": "inprocess",
+                "detail": "profile/expert counter reset is not implemented for in-process mode yet"
+            })),
         )
             .into_response();
     }

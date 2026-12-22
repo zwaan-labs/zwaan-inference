@@ -162,6 +162,8 @@ async fn sse_chat_lora_isolation_kv_invalidation_and_engine_index() {
     let tmp = TempDir::new().unwrap();
     let (up_addr, up_state) = spawn_mock_upstream(0).await;
     let cfg = ZwaanConfig {
+        engine_mode: "subprocess".into(),
+        engine_backend: "reference".into(),
         api_token: Some("super_secret_token_123456".into()),
         ..Default::default()
     };
@@ -277,6 +279,8 @@ async fn backpressure_queue_limit_and_stop_cancellation() {
     let tmp = TempDir::new().unwrap();
     let (up_addr, _) = spawn_mock_upstream(120).await;
     let cfg = ZwaanConfig {
+        engine_mode: "subprocess".into(),
+        engine_backend: "reference".into(),
         max_queue_depth: 1,
         ..Default::default()
     };
@@ -360,6 +364,8 @@ async fn managed_switch_rollback_and_crash_backoff_limit() {
 
     let cfg_path = tmp.path().join("config.json");
     let cfg = ZwaanConfig {
+        engine_mode: "subprocess".into(),
+        engine_backend: "reference".into(),
         llama_server_bin: Some(failing_bin.to_string_lossy().into_owned()),
         llama_server_model: Some(model_a.to_string_lossy().into_owned()),
         max_restarts: 2,

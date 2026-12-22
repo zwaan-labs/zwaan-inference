@@ -60,11 +60,14 @@ fn live_native_engine_lifecycle_cancel_and_concurrency() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
 
-    let engine = NativeEngine::open(&EngineParams {
-        quiet_logs: true,
-        enable_timing: true,
-    })
-    .expect("open libargus_engine");
+    let engine = NativeEngine::open_with_implementation(
+        zwaan_core::engine::EngineImplementation::Reference,
+        &EngineParams {
+            quiet_logs: true,
+            enable_timing: true,
+        },
+    )
+    .expect("open libzwaan_engine (reference)");
     assert_eq!(engine.abi_version(), 1);
 
     let caps = engine.capabilities().expect("capabilities");
@@ -254,11 +257,14 @@ fn g28_regressions_thread_migration_tls_swa_and_cancel_race() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
 
-    let engine = NativeEngine::open(&EngineParams {
-        quiet_logs: true,
-        enable_timing: true,
-    })
-    .expect("open libargus_engine");
+    let engine = NativeEngine::open_with_implementation(
+        zwaan_core::engine::EngineImplementation::Reference,
+        &EngineParams {
+            quiet_logs: true,
+            enable_timing: true,
+        },
+    )
+    .expect("open libzwaan_engine (reference)");
     let devs = engine.discover_devices().expect("discover_devices");
     let gpu_pci = devs
         .iter()

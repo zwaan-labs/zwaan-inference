@@ -10,25 +10,32 @@ use thiserror::Error;
 #[serde(rename_all = "lowercase")]
 pub enum EngineImplementation {
     #[default]
-    Reference,
     Native,
+    Reference,
 }
 
 impl EngineImplementation {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "" | "reference" | "ref" | "llama_ref" => Ok(Self::Reference),
-            "native" | "zwaan_native" | "argus_native" => Ok(Self::Native),
+            "" | "native" | "zwaan_native" => Ok(Self::Native),
+            "reference" | "ref" | "llama_ref" => Ok(Self::Reference),
             other => Err(format!(
-                "invalid engine implementation {other:?}; expected \"reference\" or \"native\""
+                "invalid engine implementation {other:?}; expected \"native\" or \"reference\""
             )),
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Reference => "reference",
             Self::Native => "native",
+            Self::Reference => "reference",
+        }
+    }
+
+    pub fn lib_label(self) -> &'static str {
+        match self {
+            Self::Native => "libzwaan_native_engine",
+            Self::Reference => "libzwaan_engine",
         }
     }
 }

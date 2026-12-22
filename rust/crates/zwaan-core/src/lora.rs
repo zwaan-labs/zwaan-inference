@@ -218,7 +218,7 @@ pub fn discover_local_loras(
     max_adapters: usize,
 ) -> Vec<DiscoveredLora> {
     let mut roots: Vec<PathBuf> = extra_dirs.to_vec();
-    if let Ok(env_dirs) = std::env::var("ARGUS_LORA_DIRS") {
+    if let Ok(env_dirs) = std::env::var("ZWAAN_LORA_DIRS") {
         for part in std::env::split_paths(&env_dirs) {
             if !part.as_os_str().is_empty() {
                 roots.push(part);

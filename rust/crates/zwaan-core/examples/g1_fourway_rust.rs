@@ -118,11 +118,14 @@ fn main() {
     }
 
     let prompt = fs::read_to_string(&prompt_file).expect("read prompt file");
-    let engine = NativeEngine::open(&EngineParams {
-        quiet_logs: true,
-        enable_timing,
-    })
-    .expect("open libargus_engine");
+    let engine = NativeEngine::open_with_implementation(
+        zwaan_core::engine::EngineImplementation::Reference,
+        &EngineParams {
+            quiet_logs: true,
+            enable_timing,
+        },
+    )
+    .expect("open libzwaan_engine (reference)");
 
     let t_ml0 = Instant::now();
     let model = engine

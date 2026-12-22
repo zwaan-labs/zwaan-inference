@@ -89,7 +89,7 @@ impl AppState {
             opts.repo_root.clone(),
         );
         let eng_impl = zwaan_core::engine::EngineImplementation::parse(&opts.config.engine_backend)
-            .unwrap_or(zwaan_core::engine::EngineImplementation::Reference);
+            .unwrap_or(zwaan_core::engine::EngineImplementation::Native);
         let inprocess =
             is_inprocess.then(|| Arc::new(InProcessRuntime::with_implementation(eng_impl)));
         let mut client_builder =
@@ -349,7 +349,11 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "service": "zwaand",
         "version": zwaan_core::VERSION,
         "engine_mode": engine_mode,
-        "upstream": if state.inprocess.is_some() { "inprocess://libzwaan_engine".to_string() } else { state.upstream_v1.clone() },
+        "upstream": if let Some(ref rt) = state.inprocess {
+            format!("inprocess://{}", rt.implementation().lib_label())
+        } else {
+            state.upstream_v1.clone()
+        },
         "busy": busy,
     }))
 }

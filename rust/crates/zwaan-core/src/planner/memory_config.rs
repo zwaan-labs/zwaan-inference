@@ -18,7 +18,7 @@ pub struct EffectiveMemoryConfig {
     pub reason: String,
 }
 
-pub(super) fn resolve_inputs(
+pub(crate) fn resolve_inputs(
     cfg: &ZwaanConfig,
     caps: &ModelCapabilities,
     free_ram_mib: Option<f64>,
@@ -99,7 +99,7 @@ fn context_candidates(trained: u64) -> Vec<u32> {
     out
 }
 
-pub(super) fn try_contexts<T>(
+pub(crate) fn try_contexts<T>(
     auto_context: bool,
     candidates: Vec<u32>,
     mut plan: impl FnMut(u32) -> Result<T>,

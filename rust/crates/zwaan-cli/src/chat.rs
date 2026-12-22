@@ -369,20 +369,18 @@ pub fn run_chat_inprocess(
     let mut plan_cfg = cfg.clone();
     plan_cfg.llama_server_model = Some(path.to_string_lossy().into_owned());
     let tel = zwaan_core::telemetry::collect_host_telemetry(true);
-    let launch_plan = zwaan_core::command::plan_llama_server_launch(
+    let native_plan = zwaan_core::planner::plan_native_placement(
         &plan_cfg,
         &tel.gpu,
         tel.ram.as_ref().map(|r| r.available_mib),
-        None,
+        &path,
     )
     .ok();
-    let pl = launch_plan.as_ref().and_then(|lp| lp.placement.as_ref());
+    let pl = native_plan.as_ref().map(|np| &np.placement);
     let pci_bus_id = if engine_has_gpu {
-        let host_pci = tel
-            .gpu
-            .select_gpu(plan_cfg.gpu_device.as_deref(), None)
-            .map(|g| g.bus_id.clone())
-            .filter(|s| !s.is_empty());
+        let host_pci = native_plan
+            .as_ref()
+            .and_then(|np| np.selected_gpu_bus_id.clone());
         // Only pin a PCI bus ID that the loaded native engine actually discovered.
         host_pci.filter(|id| {
             engine_devices.is_empty()
@@ -421,38 +419,20 @@ pub fn run_chat_inprocess(
             return 1;
         }
     };
-    let eff_kv = launch_plan
+    let eff_kv = native_plan
         .as_ref()
-        .and_then(|lp| lp.effective_memory_config.as_ref())
-        .map(|e| e.kv_cache_type.as_str())
-        .unwrap_or(cfg.kv_cache_type.as_str());
-    // Keep Q4_0 KV experimental on native (preserve explicit user opt-in; coerce absent legacy default to f16).
-    let kv = if implementation == zwaan_core::engine::EngineImplementation::Native
-        && launch_plan
-            .as_ref()
-            .and_then(|lp| lp.effective_memory_config.as_ref())
-            .is_none()
-    {
-        match KvDtype::parse_strict(cfg.effective_native_kv_cache_type()) {
-            Ok(dt) => dt,
-            Err(err) => {
-                eprintln!("Geçersiz KV cache türü: {err}");
-                return 1;
-            }
-        }
-    } else {
-        match KvDtype::parse_strict(eff_kv) {
-            Ok(dt) => dt,
-            Err(err) => {
-                eprintln!("Geçersiz KV cache türü: {err}");
-                return 1;
-            }
+        .map(|np| np.effective_kv_cache_type.as_str())
+        .unwrap_or(cfg.effective_native_kv_cache_type());
+    let kv = match KvDtype::parse_strict(eff_kv) {
+        Ok(dt) => dt,
+        Err(err) => {
+            eprintln!("Geçersiz KV cache türü: {err}");
+            return 1;
         }
     };
-    let eff_ctx = launch_plan
+    let eff_ctx = native_plan
         .as_ref()
-        .and_then(|lp| lp.effective_memory_config.as_ref())
-        .map(|e| e.num_ctx)
+        .and_then(|np| np.effective_memory_config.as_ref().map(|e| e.num_ctx))
         .unwrap_or(if cfg.num_ctx == AUTO_NUM_CTX {
             8192
         } else {

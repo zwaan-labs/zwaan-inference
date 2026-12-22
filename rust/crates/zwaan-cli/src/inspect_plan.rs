@@ -344,6 +344,63 @@ pub fn run_plan(cfg_path: &Path, repo_root: Option<&Path>, args: PlanArgs) -> i3
         .free_ram_mib
         .or_else(|| read_ram_metrics().map(|r| r.available_mib));
 
+    let explicit_subprocess = cfg.engine_mode.eq_ignore_ascii_case("subprocess")
+        || cfg.engine_backend.eq_ignore_ascii_case("reference");
+    if !explicit_subprocess {
+        match zwaan_core::planner::plan_native_placement(&cfg, &gpu, ram_mib, Path::new(&model_str))
+        {
+            Ok(np) => {
+                if args.as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "budget": np.budget_plan,
+                            "native_plan": np,
+                            "placement": np.placement,
+                            "summary": np.summary,
+                        }))
+                        .unwrap()
+                    );
+                } else {
+                    let pl = &np.placement;
+                    println!(
+                        "Profil: {} | Calibrated: false | Özet: {}",
+                        np.budget_plan.profile, np.summary
+                    );
+                    println!(
+                        "Mod: {:?} ({}|{}) | ngl={}/{} | VRAM idle={:.1} MiB, peak={:.1} MiB, kalan={:.1} MiB | RS={:.1} MiB",
+                        pl.mode,
+                        pl.architecture_class,
+                        pl.memory_regime.as_str(),
+                        pl.n_gpu_layers,
+                        pl.total_layers,
+                        pl.estimated_idle_vram_mib,
+                        pl.estimated_peak_prefill_vram_mib,
+                        pl.remaining_idle_vram_mib,
+                        pl.recurrent_state_mib,
+                    );
+                    println!(
+                        "Detay: ncmoe={:?}, kv_offload={}, p3_buf={}, load_mode={:?}, lazy_mode={:?}, no_host={}",
+                        pl.n_cpu_moe,
+                        pl.kv_offload,
+                        pl.p3_buffers,
+                        pl.load_mode,
+                        pl.lazy_mode,
+                        pl.no_host,
+                    );
+                    if !pl.reason.is_empty() {
+                        println!("  Gerekçe: {}", pl.reason);
+                    }
+                }
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("Plan hatası: {e}");
+                return 1;
+            }
+        }
+    }
+
     let launch = plan_llama_server_launch(&cfg, &gpu, ram_mib, repo_root);
     let budget = if cfg.uses_auto_memory_config() {
         match &launch {

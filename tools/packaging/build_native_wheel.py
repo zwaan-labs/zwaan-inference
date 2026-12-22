@@ -61,19 +61,16 @@ def _extract_runpath(dyn: str) -> List[str]:
     return re.findall(r"\((?:RUNPATH|RPATH)\).*\[([^\]]+)\]", dyn)
 
 
+_PACKAGING_DIR = str(Path(__file__).resolve().parent)
+if _PACKAGING_DIR not in sys.path:
+    sys.path.insert(0, _PACKAGING_DIR)
+import cuda_substrate_cache as _csc  # noqa: E402
+
+
 def _strip_and_patch_elf(
     src: Path, dst: Path, *, is_shared: bool, enforce_origin: bool, rpath: str = "$ORIGIN"
 ) -> None:
-    shutil.copy2(src, dst)
-    os.chmod(dst, 0o755)
-    strip_bin = shutil.which("strip")
-    if strip_bin:
-        flag = "--strip-unneeded" if is_shared else "--strip-all"
-        subprocess.run([strip_bin, flag, str(dst)], check=False)
-    if is_shared and enforce_origin:
-        patchelf = shutil.which("patchelf")
-        if patchelf:
-            subprocess.run([patchelf, "--set-rpath", rpath, str(dst)], check=True)
+    _csc.strip_and_patch_elf(src, dst, is_shared=is_shared, enforce_origin=enforce_origin, rpath=rpath)
 
 
 _CUDA_NEEDED_WHITELIST = (

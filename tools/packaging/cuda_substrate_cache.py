@@ -26,8 +26,10 @@ CACHE_SCHEMA = "v1"
 ARTIFACT_NAME = "libggml-cuda.so"
 SUPPORTED_TARGET_OS = ("linux", "windows", "macos")
 FORBIDDEN_NEEDED_SUBSTRS = ("libllama", "libargus", "libgomp")
+FORBIDDEN_CPU_BASE_NEEDED_SUBSTRS = ("libllama", "libargus", "libgomp", "cuda", "cublas")
 REQUIRED_NEEDED_SONAME = "libggml-base.so.1"
 REQUIRED_RUNPATH_TOKENS = ("$ORIGIN", "$ORIGIN/../../zwaan/_lib")
+CANONICAL_CPU_BASE_RPATH = "$ORIGIN"
 REQUIRED_EXPORTED_SYMBOLS = ("ggml_backend_init", "ggml_backend_cuda_init", "ggml_backend_cuda_reg")
 REQUIRED_PROVENANCE_KEYS = ("source_sha", "run_id", "workflow", "event_name")
 MAX_FUTURE_SKEW_SECONDS = 300.0
@@ -163,17 +165,102 @@ def hash_directory(root: Path, *, target_os: str | None = "linux") -> str:
     return h.hexdigest()
 
 
-def extract_cpu_base_sha256(wheel_path: Path) -> str:
+def strip_and_patch_elf(
+    src: Path,
+    dst: Path,
+    *,
+    is_shared: bool,
+    enforce_origin: bool,
+    rpath: str = CANONICAL_CPU_BASE_RPATH,
+    require_tools: bool = False,
+) -> None:
+    """Single shared ELF strip + RUNPATH normalization step for wheel packaging and cache keys."""
+    if src.is_symlink() or not src.is_file():
+        raise FileNotFoundError(f"ELF input must be a regular file: {src}")
+    shutil.copy2(src, dst)
+    os.chmod(dst, 0o755)
+    strip_bin = shutil.which("strip")
+    if not strip_bin:
+        if require_tools:
+            raise RuntimeError("missing required executable for canonical ELF normalization: strip")
+    else:
+        flag = "--strip-unneeded" if is_shared else "--strip-all"
+        subprocess.run([strip_bin, flag, str(dst)], check=require_tools)
+    if is_shared and enforce_origin:
+        patchelf = shutil.which("patchelf")
+        if not patchelf:
+            if require_tools:
+                raise RuntimeError("missing required executable for canonical ELF normalization: patchelf")
+        else:
+            subprocess.run([patchelf, "--set-rpath", rpath, str(dst)], check=True)
+
+
+def verify_cpu_base_elf(so_path: Path, *, expected_rpath: str = CANONICAL_CPU_BASE_RPATH) -> list[str]:
+    """Validate canonical libggml-base.so.1 SONAME, RPATH/RUNPATH, and forbidden DT_NEEDED."""
+    errs: list[str] = []
+    dyn = subprocess.check_output(["readelf", "-d", str(so_path)], text=True, env=_c_env())
+    m_soname = re.search(r"\(SONAME\)\s+Library soname:\s+\[([^\]]+)\]", dyn)
+    soname = m_soname.group(1) if m_soname else None
+    if soname != REQUIRED_NEEDED_SONAME:
+        errs.append(f"CPU base SONAME mismatch: {soname!r} != {REQUIRED_NEEDED_SONAME!r}")
+    needed = re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", dyn)
+    for lib in needed:
+        low = lib.lower()
+        for bad in FORBIDDEN_CPU_BASE_NEEDED_SUBSTRS:
+            if bad in low:
+                errs.append(f"forbidden CPU base DT_NEEDED {lib!r} (matched {bad!r})")
+    runpaths: list[str] = []
+    for m in re.finditer(r"\((?:RPATH|RUNPATH)\)\s+Library (?:rpath|runpath):\s+\[([^\]]+)\]", dyn):
+        for entry in m.group(1).split(":"):
+            if entry and entry not in runpaths:
+                runpaths.append(entry)
+    if runpaths != [expected_rpath]:
+        errs.append(f"CPU base RUNPATH/RPATH mismatch: {runpaths!r} != [{expected_rpath!r}]")
+    return errs
+
+
+def canonical_cpu_base_sha256(base_so: Path, *, rpath: str = CANONICAL_CPU_BASE_RPATH) -> str:
+    """Hash a non-destructive strip+patchelf normalized copy of libggml-base.so.1 (fail-closed)."""
+    if base_so.is_symlink() or not base_so.is_file():
+        raise FileNotFoundError(f"libggml-base.so.1 input must be a regular file: {base_so}")
+    if not shutil.which("readelf"):
+        raise RuntimeError("missing required executable for canonical ELF verification: readelf")
+    with tempfile.TemporaryDirectory(prefix="zwaan-cpu-base-fp-") as td:
+        norm = Path(td) / REQUIRED_NEEDED_SONAME
+        strip_and_patch_elf(
+            base_so,
+            norm,
+            is_shared=True,
+            enforce_origin=True,
+            rpath=rpath,
+            require_tools=True,
+        )
+        errs = verify_cpu_base_elf(norm, expected_rpath=rpath)
+        if errs:
+            raise ValueError("invalid canonical CPU base substrate: " + "; ".join(errs))
+        return sha256_file(norm)
+
+
+def extract_cpu_base_sha256(wheel_path: Path, *, verify_elf: bool = False) -> str:
     """Hash zwaan/_lib/libggml-base.so.1 directly from the built CPU wheel."""
     with zipfile.ZipFile(wheel_path, "r") as zf:
         matches = [n for n in zf.namelist() if n.endswith("zwaan/_lib/libggml-base.so.1")]
         if len(matches) != 1:
             raise ValueError(f"expected exactly 1 libggml-base.so.1 in {wheel_path}, got {matches}")
-        h = hashlib.sha256()
         with zf.open(matches[0], "r") as f:
-            for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                h.update(chunk)
-        return h.hexdigest()
+            if not verify_elf:
+                h = hashlib.sha256()
+                for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                    h.update(chunk)
+                return h.hexdigest()
+            with tempfile.TemporaryDirectory(prefix="zwaan-cpu-whl-fp-") as td:
+                so = Path(td) / REQUIRED_NEEDED_SONAME
+                with so.open("wb") as out:
+                    shutil.copyfileobj(f, out, length=1024 * 1024)
+                errs = verify_cpu_base_elf(so, expected_rpath=CANONICAL_CPU_BASE_RPATH)
+                if errs:
+                    raise ValueError("invalid wheel CPU base substrate: " + "; ".join(errs))
+                return sha256_file(so)
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
@@ -469,6 +556,8 @@ def run_preflight(
         "make",
         "readelf",
         "nm",
+        "strip",
+        "patchelf",
         "cuobjdump",
         "python3",
         "rpm",
@@ -590,6 +679,11 @@ def main(argv: list[str] | None = None) -> int:
 
     p_cpu = sub.add_parser("extract-cpu-hash")
     p_cpu.add_argument("--cpu-wheel", type=Path, required=True)
+    p_cpu.add_argument("--verify-elf", action="store_true")
+
+    p_canon = sub.add_parser("canonical-cpu-hash")
+    p_canon.add_argument("--base-so", type=Path, required=True)
+    p_canon.add_argument("--rpath", default=CANONICAL_CPU_BASE_RPATH)
 
     p_key = sub.add_parser("key")
     p_key.add_argument("--upstream-rev", required=True)
@@ -636,7 +730,11 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if args.cmd == "extract-cpu-hash":
-        print(extract_cpu_base_sha256(args.cpu_wheel))
+        print(extract_cpu_base_sha256(args.cpu_wheel, verify_elf=args.verify_elf))
+        return 0
+
+    if args.cmd == "canonical-cpu-hash":
+        print(canonical_cpu_base_sha256(args.base_so, rpath=args.rpath))
         return 0
 
     if args.cmd == "key":

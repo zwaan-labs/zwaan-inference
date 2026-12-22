@@ -82,7 +82,8 @@ jobs:
             cmake --build /tmp/ggml-build --target ggml-base -j4
             BASE_SO="$(find /tmp/ggml-build -name "libggml-base.so.1" | head -n1)"
             test -n "$BASE_SO"
-            sha256sum "$BASE_SO" | awk "{print \$1}" > /work/.cuda-cache-meta/cpu_substrate_sha256.txt
+            python3 /work/tools/packaging/cuda_substrate_cache.py canonical-cpu-hash \
+              --base-so "$BASE_SO" > /work/.cuda-cache-meta/cpu_substrate_sha256.txt
             chmod -R a+rX /work/.cuda-cache-meta
           '
           CPU_SHA="$(cat .cuda-cache-meta/cpu_substrate_sha256.txt)"

@@ -29,6 +29,7 @@ concurrency:
 
 env:
   LLAMA_CPP_REV: 1579b02545274244eb159d204218d8dfab37baf0
+  MANYLINUX_IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
 
 jobs:
   changes:
@@ -322,7 +323,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist-wheel
-          docker run --rm -v "$PWD:/work" -w /work quay.io/pypa/manylinux_2_28_x86_64 bash -euo pipefail -c '
+          docker run --rm -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
             curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
             export PATH="$HOME/.cargo/bin:/opt/python/cp312-cp312/bin:$PATH"
             python3 -m pip install -q build setuptools wheel

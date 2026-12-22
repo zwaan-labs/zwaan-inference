@@ -101,6 +101,13 @@ jobs:
               --variant cpu \
               --plat-name manylinux_2_28_x86_64 \
               --out-dir /work/dist-cpu
+            BASE_SO="$(find /tmp/ggml-build -name "libggml-base.so.1" | head -n1)"
+            test -n "$BASE_SO"
+            CANON_SHA="$(python3 /work/tools/packaging/cuda_substrate_cache.py canonical-cpu-hash --base-so "$BASE_SO")"
+            WHL_SHA="$(python3 /work/tools/packaging/cuda_substrate_cache.py extract-cpu-hash --cpu-wheel /work/dist-cpu/zwaan_inference-*.whl --verify-elf)"
+            echo "PRODUCER_CANON_SHA=$CANON_SHA"
+            echo "CONSUMER_WHEEL_SHA=$WHL_SHA"
+            test "$CANON_SHA" = "$WHL_SHA"
             rm -rf /work/build /work/zwaan_inference.egg-info
             chmod -R a+rX /work/dist-cpu
           '

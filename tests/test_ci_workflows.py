@@ -283,6 +283,33 @@ def test_cuda_substrate_cache_main_workflow_invariants():
     assert "--expected-source-sha" in main_build
     assert "--require-provenance" in steps["Verify restored CUDA substrate cache (fail-closed)"]["run"]
 
+    # Producer/consumer canonical CPU substrate fingerprint parity (#48 P0 fix).
+    cpu_hash_run = steps["Build CPU GGML base substrate in pinned image to compute cpu_substrate_sha256"]["run"]
+    assert "cuda_substrate_cache.py canonical-cpu-hash" in cpu_hash_run
+    assert 'sha256sum "$BASE_SO"' not in cpu_hash_run
+    pub_cuda_steps = {s["name"]: s for s in pub_data["jobs"]["build-cuda"]["steps"] if "name" in s}
+    pub_key_run = pub_cuda_steps["Compute content-addressed CUDA substrate cache identity"]["run"]
+    assert "extract-cpu-hash --cpu-wheel" in pub_key_run
+    assert "--verify-elf" in pub_key_run
+    main_key_run = steps["Compute content-addressed CUDA substrate cache identity"]["run"]
+    assert re.findall(r'--cmake-flag="[^"]+"|--cmake-flag=\'[^\']+\'', main_key_run) == re.findall(
+        r'--cmake-flag="[^"]+"|--cmake-flag=\'[^\']+\'', pub_key_run
+    )
+    assert re.findall(r"rpm -q ([^|]+)\|", main_key_run) == re.findall(r"rpm -q ([^|]+)\|", pub_key_run)
+
+    # ci.yml must pin the exact same manylinux_2_28 digest.
+    ci_data = yaml.safe_load((WORKFLOWS_DIR / "ci.yml").read_text(encoding="utf-8"))
+    assert ci_data["env"]["MANYLINUX_IMAGE"] == pub_data["env"]["MANYLINUX_IMAGE"]
+    ci_wheel_run = next(
+        s["run"] for s in ci_data["jobs"]["native-wheel-linux"]["steps"] if "manylinux_2_28" in s.get("name", "")
+    )
+    assert '"$MANYLINUX_IMAGE"' in ci_wheel_run
+
+    # validate-cuda-substrate-cache.yml must assert canonical-cpu-hash == extract-cpu-hash.
+    val_text = (WORKFLOWS_DIR / "validate-cuda-substrate-cache.yml").read_text(encoding="utf-8")
+    assert "canonical-cpu-hash --base-so" in val_text
+    assert 'test "$CANON_SHA" = "$WHL_SHA"' in val_text
+
 
 def test_pr_template_contains_ai_disclosure_and_responsibility_checklist():
     tpl = (REPO / ".github" / "PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")

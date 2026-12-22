@@ -951,7 +951,18 @@ impl ZwaanConfig {
             std::process::id()
         );
         let tmp_path = path.with_file_name(tmp_name);
-        let json = serde_json::to_string_pretty(&to_save)? + "\n";
+        let mut val = serde_json::to_value(&to_save)?;
+        // Never materialize the absent legacy q4_0 default into config.json as an explicit opt-in.
+        if !to_save.kv_cache_type_explicit
+            && to_save
+                .kv_cache_type
+                .eq_ignore_ascii_case(DEFAULT_KV_CACHE_TYPE)
+        {
+            if let Some(obj) = val.as_object_mut() {
+                obj.remove("kv_cache_type");
+            }
+        }
+        let json = serde_json::to_string_pretty(&val)? + "\n";
         {
             let mut file = File::create(&tmp_path)?;
             file.write_all(json.as_bytes())?;

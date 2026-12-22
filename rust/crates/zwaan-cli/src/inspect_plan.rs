@@ -364,7 +364,11 @@ pub fn run_plan(cfg_path: &Path, repo_root: Option<&Path>, args: PlanArgs) -> i3
                 free_vram_mib: gpu.free_mib,
                 free_ram_mib: ram_mib,
                 num_ctx: cfg.num_ctx,
-                kv_cache_type: &cfg.kv_cache_type,
+                kv_cache_type: if cfg.engine_backend.eq_ignore_ascii_case("native") {
+                    cfg.effective_native_kv_cache_type()
+                } else {
+                    cfg.kv_cache_type.as_str()
+                },
                 profile: &cfg.vram_profile,
                 vram_reserve_mib: cfg.vram_reserve_mib,
                 kv_offload: cfg.kv_offload.resolve_explicit(),

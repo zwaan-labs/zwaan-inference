@@ -575,13 +575,30 @@ def test_canonical_cpu_hash_matches_wheel_producer_and_consumer(tmp_path: Path, 
 def test_canonical_cpu_hash_fails_closed_on_missing_tools_symlink_or_bad_elf(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    raw_so = tmp_path / "libggml-base.so.1"
+    raw_so = tmp_path / "libggml-base.so.0.9.5"
     raw_so.write_bytes(b"\x7fELFDEBUGSYM;RPATH=/build;PAYLOAD")
 
-    link = tmp_path / "link.so"
-    link.symlink_to(raw_so)
+    # CMake emits libggml-base.so.1 as a SONAME symlink; canonical hashing must resolve it,
+    # while low-level strip_and_patch_elf still rejects symlinks directly.
+    soname_link = tmp_path / "libggml-base.so.1"
+    soname_link.symlink_to(raw_so.name)
     with pytest.raises(FileNotFoundError, match="regular file"):
-        csc.canonical_cpu_base_sha256(link)
+        csc.strip_and_patch_elf(soname_link, tmp_path / "dst.so", is_shared=True, enforce_origin=True)
+
+    dangling = tmp_path / "dangling.so"
+    dangling.symlink_to(tmp_path / "does-not-exist.so")
+    with pytest.raises(FileNotFoundError, match="broken symlink"):
+        csc.canonical_cpu_base_sha256(dangling)
+
+    dir_link = tmp_path / "dir_link.so"
+    dir_link.symlink_to(tmp_path)
+    with pytest.raises(FileNotFoundError, match="regular file"):
+        csc.canonical_cpu_base_sha256(dir_link)
+
+    ok_symlink_bin = tmp_path / "ok_symlink_bin"
+    _install_fake_elf_tools(ok_symlink_bin)
+    monkeypatch.setenv("PATH", str(ok_symlink_bin))
+    assert csc.canonical_cpu_base_sha256(soname_link) == csc.canonical_cpu_base_sha256(raw_so)
 
     monkeypatch.setenv("PATH", str(tmp_path / "empty_bin"))
     with pytest.raises(RuntimeError, match="missing required executable"):

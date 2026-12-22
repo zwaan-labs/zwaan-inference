@@ -396,7 +396,23 @@ def test_classifier_conservative_rules_mixed_docs_code_and_errors(
 def test_windows_cuda_cache_provenance_and_exports_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import os
     import stat
+
+    def _write_dumpbin_shim(bin_dir: Path, exports: tuple[str, ...]) -> None:
+        bin_dir.mkdir()
+        lines = [f"  {i}   {i - 1} 0000{i}000 {name}" for i, name in enumerate(exports, start=1)]
+        if os.name == "nt":
+            shim = bin_dir / "dumpbin.cmd"
+            shim.write_text(
+                "@echo off\r\n" + "\r\n".join(f"echo {ln}" for ln in lines) + "\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+        else:
+            shim = bin_dir / "dumpbin"
+            shim.write_text("#!/bin/sh\nprintf '" + "\\n".join(lines) + "\\n'\n", encoding="utf-8")
+            shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
 
     sub_src = tmp_path / "substrate"
     sub_src.mkdir()
@@ -425,16 +441,10 @@ def test_windows_cuda_cache_provenance_and_exports_fail_closed(
 
     # Fake dumpbin shim with all required exports.
     ok_bin = tmp_path / "ok_bin"
-    ok_bin.mkdir()
-    db_ok = ok_bin / "dumpbin"
-    db_ok.write_text(
-        "#!/bin/sh\n"
-        "printf '  1   0 00001000 ggml_backend_init\\n"
-        "  2   1 00002000 ggml_backend_cuda_init\\n"
-        "  3   2 00003000 ggml_backend_cuda_reg\\n'\n",
-        encoding="utf-8",
+    _write_dumpbin_shim(
+        ok_bin,
+        ("ggml_backend_init", "ggml_backend_cuda_init", "ggml_backend_cuda_reg"),
     )
-    db_ok.chmod(db_ok.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setenv("PATH", str(ok_bin))
 
     assert (
@@ -454,15 +464,21 @@ def test_windows_cuda_cache_provenance_and_exports_fail_closed(
 
     # Missing export rejected.
     bad_bin = tmp_path / "bad_bin"
-    bad_bin.mkdir()
-    db_bad = bad_bin / "dumpbin"
-    db_bad.write_text("#!/bin/sh\nprintf '  1   0 00001000 ggml_backend_init\\n'\n", encoding="utf-8")
-    db_bad.chmod(db_bad.stat().st_mode | stat.S_IXUSR)
+    _write_dumpbin_shim(bad_bin, ("ggml_backend_init",))
     monkeypatch.setenv("PATH", str(bad_bin))
     errs_exp = windows_cuda_cache.verify_cached_artifact(
         identity=ident, dll_path=dll, manifest_path=man_path, verify_exports=True
     )
     assert any("missing required DLL exports" in e for e in errs_exp)
+
+    # Missing dumpbin binary rejected fail-closed.
+    empty_bin = tmp_path / "empty_bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("PATH", str(empty_bin))
+    errs_missing_db = windows_cuda_cache.verify_cached_artifact(
+        identity=ident, dll_path=dll, manifest_path=man_path, verify_exports=True
+    )
+    assert any("dumpbin executable not found" in e for e in errs_missing_db)
 
     # Mismatched provenance rejected.
     errs_mm = windows_cuda_cache.verify_cached_artifact(

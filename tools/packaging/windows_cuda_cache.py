@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import re
+import shutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -75,8 +76,11 @@ def verify_dll_exports(dll_path: Path) -> list[str]:
     """Verify ggml-cuda.dll exports required backend entrypoints via dumpbin (Windows)."""
     import subprocess
 
+    dumpbin_bin = shutil.which("dumpbin")
+    if not dumpbin_bin:
+        return ["dumpbin executable not found in PATH"]
     try:
-        out = subprocess.check_output(["dumpbin", "/exports", str(dll_path)], text=True, errors="replace")
+        out = subprocess.check_output([dumpbin_bin, "/exports", str(dll_path)], text=True, errors="replace")
     except Exception as exc:
         return [f"dumpbin export inspection failed: {exc}"]
     found = set(re.findall(r"^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(ggml_backend_[a-z0-9_]+)\s*$", out, re.M))

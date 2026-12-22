@@ -220,15 +220,24 @@ def verify_cpu_base_elf(so_path: Path, *, expected_rpath: str = CANONICAL_CPU_BA
 
 
 def canonical_cpu_base_sha256(base_so: Path, *, rpath: str = CANONICAL_CPU_BASE_RPATH) -> str:
-    """Hash a non-destructive strip+patchelf normalized copy of libggml-base.so.1 (fail-closed)."""
-    if base_so.is_symlink() or not base_so.is_file():
-        raise FileNotFoundError(f"libggml-base.so.1 input must be a regular file: {base_so}")
+    """Hash a non-destructive strip+patchelf normalized copy of libggml-base.so.1 (fail-closed).
+
+    CMake emits `libggml-base.so.1` as a SONAME symlink to `libggml-base.so.<ver>`.
+    Resolve it to a regular ELF target first (matching build_native_wheel.py), then
+    verify SONAME, DT_NEEDED, and RUNPATH/RPATH on the normalized copy.
+    """
+    try:
+        real = base_so.resolve(strict=True)
+    except OSError as exc:
+        raise FileNotFoundError(f"libggml-base.so.1 input not found or broken symlink: {base_so}") from exc
+    if not real.is_file():
+        raise FileNotFoundError(f"libggml-base.so.1 input must resolve to a regular file: {base_so}")
     if not shutil.which("readelf"):
         raise RuntimeError("missing required executable for canonical ELF verification: readelf")
     with tempfile.TemporaryDirectory(prefix="zwaan-cpu-base-fp-") as td:
         norm = Path(td) / REQUIRED_NEEDED_SONAME
         strip_and_patch_elf(
-            base_so,
+            real,
             norm,
             is_shared=True,
             enforce_origin=True,

@@ -20,6 +20,7 @@ LIB_PATH=""
 BACKEND_DIR=""
 OUT_PATH="zwaan-macos-validation-report.json"
 DRY_RUN=0
+FLASH_ATTN="true"
 
 usage() {
   cat <<'EOF'
@@ -28,6 +29,7 @@ Usage: validate-macos.sh [options]
 Options:
   --backend cpu|metal       Explicit backend selection (default: cpu)
   --profile quick|full      Validation profile (default: quick)
+  --flash-attn true|false   Explicit FlashAttention mode (default: true; no silent fallback)
   --model PATH              Path to local GGUF model (reported by basename only)
   --expected-sha256 SHA256  Optional SHA256 verification for --model
   --lib PATH                Path to libzwaan_native_engine.dylib
@@ -42,6 +44,7 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     --backend) BACKEND="$2"; shift 2 ;;
     --profile) PROFILE="$2"; shift 2 ;;
+    --flash-attn) FLASH_ATTN="$2"; shift 2 ;;
     --model) MODEL_PATH="$2"; shift 2 ;;
     --expected-sha256) EXPECTED_SHA256="$2"; shift 2 ;;
     --lib) LIB_PATH="$2"; shift 2 ;;
@@ -61,6 +64,11 @@ esac
 case "$PROFILE" in
   quick|full) ;;
   *) echo "ERROR: --profile must be 'quick' or 'full', got '$PROFILE'" >&2; exit 2 ;;
+esac
+
+case "$FLASH_ATTN" in
+  true|false) ;;
+  *) echo "ERROR: --flash-attn must be 'true' or 'false', got '$FLASH_ATTN'" >&2; exit 2 ;;
 esac
 
 if [ "$DRY_RUN" -eq 0 ] && [ -z "$MODEL_PATH" ]; then
@@ -87,6 +95,7 @@ fi
 
 export ZWAAN_VAL_BACKEND="$BACKEND"
 export ZWAAN_VAL_PROFILE="$PROFILE"
+export ZWAAN_VAL_FLASH_ATTN="$FLASH_ATTN"
 export ZWAAN_VAL_MODEL="$MODEL_PATH"
 export ZWAAN_VAL_EXPECTED_SHA="$EXPECTED_SHA256"
 export ZWAAN_VAL_LIB="$LIB_PATH"
@@ -117,6 +126,7 @@ if repo_root.is_dir() and (repo_root / "zwaan").is_dir():
 
 backend = os.environ["ZWAAN_VAL_BACKEND"]
 profile = os.environ["ZWAAN_VAL_PROFILE"]
+flash_attn_enabled = os.environ.get("ZWAAN_VAL_FLASH_ATTN", "true") == "true"
 model_raw = os.environ.get("ZWAAN_VAL_MODEL", "")
 expected_sha = os.environ.get("ZWAAN_VAL_EXPECTED_SHA", "").strip().lower()
 lib_raw = os.environ.get("ZWAAN_VAL_LIB", "")
@@ -225,6 +235,7 @@ report: dict[str, object] = {
     "request": {
         "backend": backend,
         "profile": profile,
+        "flash_attn": flash_attn_enabled,
         "dry_run": dry_run,
         "n_ctx": N_CTX,
         "decode_steps": DECODE_STEPS,
@@ -304,7 +315,7 @@ try:
                 n_threads=max(1, min(4, os.cpu_count() or 1)),
                 kv_type="f16",
                 kv_offload=kv_offload,
-                flash_attn=True,
+                flash_attn=flash_attn_enabled,
             ) as ctx:
                 t_p0 = time.perf_counter()
                 ctx.prefill(prompt_ids, pos_start=0, compute_last_logits=True)
@@ -336,7 +347,12 @@ try:
     report["status"] = "PASS"
 except Exception as exc:
     report["status"] = "FAIL"
-    report["failures"].append(sanitize_text(f"{type(exc).__name__}: {exc}"))  # type: ignore[attr-defined]
+    msg = sanitize_text(f"{type(exc).__name__}: {exc}")
+    if "flashattention requested but unsupported" in msg.lower():
+        caps_missing = report["unsupported_capabilities"]  # type: ignore[assignment]
+        if "flash_attn_unsupported" not in caps_missing:
+            caps_missing.append("flash_attn_unsupported")
+    report["failures"].append(msg)  # type: ignore[attr-defined]
 
 out_path.parent.mkdir(parents=True, exist_ok=True)
 out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

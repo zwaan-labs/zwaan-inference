@@ -121,3 +121,46 @@ def test_macos_workflows_use_supported_runners_and_least_privilege():
 
     assert "macos-ci-gate" in ci_data["jobs"]
     assert ci_data["jobs"]["macos-ci-gate"]["if"] == "always()"
+
+
+def test_metal_plugin_lib_dirs_honors_disable_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.syspath_prepend(str(REPO))
+    from zwaan import native
+
+    lib_dir = tmp_path / "pkg" / "_lib"
+    lib_dir.mkdir(parents=True)
+    (lib_dir / "libggml-metal.so").write_bytes(b"fake")
+    monkeypatch.setattr(native, "_METAL_PLUGIN_NAMES", ("libggml-metal.so",))
+
+    monkeypatch.delenv("ZWAAN_DISABLE_METAL", raising=False)
+    assert native._metal_plugin_lib_dirs(lib_dir) == [lib_dir]
+
+    monkeypatch.setenv("ZWAAN_DISABLE_METAL", "1")
+    assert native._metal_plugin_lib_dirs(lib_dir) == []
+
+
+def test_validate_macos_flash_attn_cli_contract(tmp_path: Path):
+    import subprocess
+
+    script = REPO / "tools" / "validation" / "validate-macos.sh"
+    out = tmp_path / "report.json"
+
+    bad = subprocess.run(
+        ["bash", str(script), "--dry-run", "--flash-attn", "maybe", "--out", str(out)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode == 2
+    assert "--flash-attn must be 'true' or 'false'" in bad.stderr
+
+    ok = subprocess.run(
+        ["bash", str(script), "--dry-run", "--flash-attn", "false", "--out", str(out)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok.returncode == 0, ok.stderr
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["status"] == "DRY_RUN"
+    assert report["request"]["flash_attn"] is False

@@ -108,6 +108,15 @@ inline bool zwaan_backend_dev_is_metal(ggml_backend_dev_t dev) {
            std::strncmp(dname, "mtl", 3) == 0;
 }
 
+inline bool zwaan_is_metal_plugin_filename(const std::string & name) {
+    std::string lower;
+    lower.reserve(name.size());
+    for (unsigned char c : name) {
+        lower.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return lower.find("metal") != std::string::npos;
+}
+
 inline bool zwaan_backend_is_apple_unified_metal(ggml_backend_dev_t dev) {
 #if defined(__APPLE__)
     if (!zwaan_backend_dev_is_metal(dev)) { return false; }

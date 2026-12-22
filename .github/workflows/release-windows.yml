@@ -51,6 +51,7 @@ jobs:
 
       - name: Verify release tag aligns across Python, Rust, CMake, C ABI, and [cuda] extra
         if: github.event_name == 'release'
+        shell: bash
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
@@ -174,6 +175,7 @@ jobs:
 
       - name: Verify release tag aligns across Python, Rust, CMake, C ABI, and [cuda] extra
         if: github.event_name == 'release'
+        shell: bash
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |

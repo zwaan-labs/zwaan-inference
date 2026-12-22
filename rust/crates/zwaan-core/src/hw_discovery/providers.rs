@@ -720,7 +720,10 @@ mod nvidia_smi_parse_tests {
         assert_eq!(devs[0].pcie_max_width, 8);
         assert!(devs[0].pcie_max_bw_gbs > 10.0);
         assert_eq!(normalize_nvidia_pci_device_id("[N/A]"), None);
-        assert_eq!(normalize_nvidia_pci_device_id("0x25A0").as_deref(), Some("0x25a0"));
+        assert_eq!(
+            normalize_nvidia_pci_device_id("0x25A0").as_deref(),
+            Some("0x25a0")
+        );
     }
 
     #[test]

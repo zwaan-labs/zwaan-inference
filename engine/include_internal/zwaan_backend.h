@@ -72,6 +72,71 @@ inline std::string zwaan_normalize_pci_bus_id(const char * raw) {
     return dom + s.substr(first_colon);
 }
 
+// Pure attention-dispatch negotiation independent of live GGML backends.
+// Strict modes (FlashAttn, Standard) never silently override user intent.
+enum ZwaanAttentionMode : uint8_t {
+    ZWAAN_ATTN_AUTO       = 0,
+    ZWAAN_ATTN_FLASH_ATTN = 1,
+    ZWAAN_ATTN_STANDARD   = 2,
+};
+
+struct ZwaanAttentionDecision {
+    bool ok              = false;
+    bool use_flash_attn  = false;
+    bool fell_back_to_std = false;
+    const char * reason  = "";
+};
+
+inline ZwaanAttentionDecision zwaan_resolve_attention_policy(
+        ZwaanAttentionMode requested,
+        bool               fa_supported,
+        bool               v_quantized) {
+    if (requested == ZWAAN_ATTN_FLASH_ATTN) {
+        if (!fa_supported) {
+            return {false, false, false, "flash_attn_unsupported"};
+        }
+        return {true, true, false, ""};
+    }
+    if (requested == ZWAAN_ATTN_STANDARD) {
+        if (v_quantized) {
+            return {false, false, false, "standard_unsupported_quant_v"};
+        }
+        return {true, false, false, ""};
+    }
+    if (fa_supported) {
+        return {true, true, false, ""};
+    }
+    if (v_quantized) {
+        return {false, false, false, "no_supported_path_quant_v"};
+    }
+    return {true, false, true, "auto_fallback_standard"};
+}
+
+inline const char * zwaan_backend_kind_name(ZwaanBackendKind kind) {
+    switch (kind) {
+        case ZWAAN_BACKEND_CUDA:   return "cuda";
+        case ZWAAN_BACKEND_ROCM:   return "rocm";
+        case ZWAAN_BACKEND_VULKAN: return "vulkan";
+        case ZWAAN_BACKEND_METAL:  return "metal";
+        case ZWAAN_BACKEND_CPU:    return "cpu";
+        default:                   return "unknown";
+    }
+}
+
+inline ZwaanBackendKind zwaan_backend_kind_from_name(const char * backend_name) {
+    if (!backend_name || !*backend_name) { return ZWAAN_BACKEND_UNKNOWN; }
+    std::string lower;
+    for (const unsigned char * p = reinterpret_cast<const unsigned char *>(backend_name); *p; ++p) {
+        lower.push_back(static_cast<char>(std::tolower(*p)));
+    }
+    if (lower.find("cuda") != std::string::npos)                                    { return ZWAAN_BACKEND_CUDA; }
+    if (lower.find("rocm") != std::string::npos || lower.find("hip") != std::string::npos) { return ZWAAN_BACKEND_ROCM; }
+    if (lower.find("vulkan") != std::string::npos)                                  { return ZWAAN_BACKEND_VULKAN; }
+    if (lower.find("metal") != std::string::npos || lower.find("mtl") != std::string::npos) { return ZWAAN_BACKEND_METAL; }
+    if (lower.find("cpu") != std::string::npos)                                     { return ZWAAN_BACKEND_CPU; }
+    return ZWAAN_BACKEND_UNKNOWN;
+}
+
 inline const char * zwaan_backend_compiled_name() {
 #if defined(ZWAAN_HIP) || defined(GGML_USE_HIP)
     return "rocm";

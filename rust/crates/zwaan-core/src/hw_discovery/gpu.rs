@@ -493,80 +493,46 @@ pub fn discover_gpus_with_paths(
 /// Discover NVIDIA GPUs via `nvidia-smi` on Windows when Linux `/sys/bus/pci/devices` is absent.
 #[cfg(windows)]
 fn discover_nvidia_gpus_via_smi() -> Vec<GpuProfile> {
-    let out = match std::process::Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=index,name,pci.bus_id,memory.total,memory.free,driver_version,pcie.link.gen.max,pcie.link.width.max",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-    {
-        Ok(o) if o.status.success() => o,
-        _ => return Vec::new(),
+    let Some(devs) = super::providers::query_nvidia_smi_fallback() else {
+        return Vec::new();
     };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut gpus = Vec::new();
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-        if parts.len() < 6 {
-            continue;
-        }
-        let idx = parts[0].parse::<usize>().unwrap_or(gpus.len());
-        let name = parts[1].to_string();
-        let bus_id = normalize_pci_bus_id(parts[2]);
-        let total_mib = parts[3].parse::<f64>().unwrap_or(0.0);
-        let free_mib = parts[4].parse::<f64>().unwrap_or(0.0);
-        let used_mib = (total_mib - free_mib).max(0.0);
-        let driver = if parts[5].is_empty() {
-            None
-        } else {
-            Some(parts[5].to_string())
-        };
-        let max_gen = parts
-            .get(6)
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(0);
-        let max_width = parts
-            .get(7)
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(0);
-        let max_speed_gts = match max_gen {
-            1 => 2.5,
-            2 => 5.0,
-            3 => 8.0,
-            4 => 16.0,
-            5 => 32.0,
-            _ => 0.0,
-        };
-        let pcie_max_bw_gbs = estimate_pcie_bw_gbs(max_speed_gts, max_width);
-        gpus.push(GpuProfile {
-            index: idx,
-            bus_id,
-            uuid: None,
-            vendor_id: "0x10de".into(),
-            device_id: "unknown".into(),
-            vendor_name: "NVIDIA".into(),
-            name,
-            backend: GpuBackendKind::Cuda,
-            usable: total_mib > 0.0,
-            cuda_usable: total_mib > 0.0,
-            supported_backends: vec![GpuBackendKind::Cuda],
-            is_unified_memory: false,
-            runtime_status: "active".into(),
-            total_vram_mib: round1(total_mib),
-            free_vram_mib: round1(free_mib),
-            used_vram_mib: round1(used_mib),
-            driver_version: driver,
-            temperature_c: None,
-            power_draw_w: None,
-            power_limit_w: None,
-            pcie_max_speed_gts: max_speed_gts,
-            pcie_max_width: max_width,
-            pcie_current_speed_gts: max_speed_gts,
-            pcie_current_width: max_width,
-            pcie_max_bw_gbs,
-        });
-    }
-    gpus
+    devs.into_iter()
+        .enumerate()
+        .map(|(idx, d)| {
+            let cuda_ok = d.total_mib > 0.0;
+            GpuProfile {
+                index: idx,
+                bus_id: d.bus_id,
+                uuid: d.uuid,
+                vendor_id: "0x10de".into(),
+                device_id: d.pci_device_id.unwrap_or_else(|| "unknown".into()),
+                vendor_name: "NVIDIA".into(),
+                name: d.name,
+                backend: GpuBackendKind::Cuda,
+                usable: cuda_ok,
+                cuda_usable: cuda_ok,
+                supported_backends: if cuda_ok {
+                    vec![GpuBackendKind::Cuda]
+                } else {
+                    Vec::new()
+                },
+                is_unified_memory: false,
+                runtime_status: "active".into(),
+                total_vram_mib: d.total_mib,
+                free_vram_mib: d.free_mib,
+                used_vram_mib: d.used_mib,
+                driver_version: d.driver_version,
+                temperature_c: d.temperature_c,
+                power_draw_w: d.power_draw_w,
+                power_limit_w: d.power_limit_w,
+                pcie_max_speed_gts: d.pcie_max_speed_gts,
+                pcie_max_width: d.pcie_max_width,
+                pcie_current_speed_gts: d.pcie_max_speed_gts,
+                pcie_current_width: d.pcie_max_width,
+                pcie_max_bw_gbs: d.pcie_max_bw_gbs,
+            }
+        })
+        .collect()
 }
 
 /// Discover all display/3D/compute PCIe GPUs across NVIDIA, AMD, and Intel with strict D3cold safety.

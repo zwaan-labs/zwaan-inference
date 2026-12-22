@@ -696,7 +696,7 @@ fn metrics_from_nvml(idx: usize, d: &NvmlDeviceInfo) -> GpuDeviceMetrics {
         total_mib: d.total_mib,
         utilization_pct: d.utilization_pct,
         temperature_c: d.temperature_c,
-        pcie_max_bw_gbs: 0.0,
+        pcie_max_bw_gbs: d.pcie_max_bw_gbs,
     }
 }
 
@@ -818,7 +818,9 @@ pub fn collect_gpu_telemetry_with_paths(
                 if let Some(nv) = nvml_map.get(&normalize_pci_bus_id(&g.bus_id)) {
                     let mut m = metrics_from_nvml(idx, nv);
                     m.supported_backends = g.supported_backends.clone();
-                    m.pcie_max_bw_gbs = g.pcie_max_bw_gbs;
+                    if g.pcie_max_bw_gbs > 0.0 {
+                        m.pcie_max_bw_gbs = g.pcie_max_bw_gbs;
+                    }
                     devices.push(m);
                     continue;
                 }
@@ -871,7 +873,9 @@ pub fn collect_gpu_telemetry_with_paths(
                             .iter()
                             .find(|g| normalize_pci_bus_id(&g.bus_id) == bus)
                         {
-                            m.pcie_max_bw_gbs = p.pcie_max_bw_gbs;
+                            if p.pcie_max_bw_gbs > 0.0 {
+                                m.pcie_max_bw_gbs = p.pcie_max_bw_gbs;
+                            }
                         }
                         m
                     })

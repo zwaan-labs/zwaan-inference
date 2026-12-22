@@ -86,8 +86,36 @@ inline std::string last_error_string(DWORD code) {
     return msg;
 }
 
+// Extend absolute Windows paths >= 248 UTF-16 chars with \\?\ so CreateFileW succeeds even
+// when LongPathsEnabled=0. Returns input unchanged for short or already-prefixed paths.
+inline std::wstring to_win32_extended_path(const std::wstring & wpath) {
+    if (wpath.size() < 248) { return wpath; }
+    if (wpath.rfind(L"\\\\?\\", 0) == 0 || wpath.rfind(L"\\\\.\\", 0) == 0) {
+        return wpath;
+    }
+    std::wstring norm = wpath;
+    for (wchar_t & ch : norm) {
+        if (ch == L'/') { ch = L'\\'; }
+    }
+    if (norm.rfind(L"\\\\", 0) == 0) {
+        return L"\\\\?\\UNC\\" + norm.substr(2);
+    }
+    if (norm.size() >= 3 && norm[1] == L':' && norm[2] == L'\\') {
+        return L"\\\\?\\" + norm;
+    }
+    const DWORD needed = GetFullPathNameW(norm.c_str(), 0, nullptr, nullptr);
+    if (needed == 0) { return norm; }
+    std::wstring full(needed, L'\0');
+    const DWORD written = GetFullPathNameW(norm.c_str(), needed, full.data(), nullptr);
+    if (written == 0 || written >= needed) { return norm; }
+    full.resize(written);
+    if (full.rfind(L"\\\\?\\", 0) == 0) { return full; }
+    if (full.rfind(L"\\\\", 0) == 0) { return L"\\\\?\\UNC\\" + full.substr(2); }
+    return L"\\\\?\\" + full;
+}
+
 inline bool path_exists_utf8(const std::string & path) {
-    const std::wstring w = utf8_to_wide(path);
+    const std::wstring w = to_win32_extended_path(utf8_to_wide(path));
     if (w.empty()) { return false; }
     return GetFileAttributesW(w.c_str()) != INVALID_FILE_ATTRIBUTES;
 }
@@ -165,7 +193,7 @@ struct FileMapping {
         release();
         out_size = 0;
         out_is_regular = false;
-        const std::wstring wpath = utf8_to_wide(path);
+        const std::wstring wpath = to_win32_extended_path(utf8_to_wide(path));
         if (wpath.empty()) {
             out_err = "invalid UTF-8 path: '" + path + "'";
             return false;

@@ -44,6 +44,7 @@ const NVML_TEMPERATURE_GPU: c_uint = 0;
 pub struct NvmlDeviceInfo {
     pub bus_id: String,
     pub uuid: Option<String>,
+    pub pci_device_id: Option<String>,
     pub name: String,
     pub total_mib: f64,
     pub free_mib: f64,
@@ -53,6 +54,9 @@ pub struct NvmlDeviceInfo {
     pub temperature_c: Option<u32>,
     pub power_draw_w: Option<f64>,
     pub power_limit_w: Option<f64>,
+    pub pcie_max_speed_gts: f64,
+    pub pcie_max_width: u32,
+    pub pcie_max_bw_gbs: f64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -454,6 +458,7 @@ pub fn query_nvml_by_bus_ids(active_bus_ids: &[String]) -> BTreeMap<String, Nvml
                 NvmlDeviceInfo {
                     bus_id: canonical_bus,
                     uuid: uuid.filter(|s| !s.is_empty()),
+                    pci_device_id: None,
                     name,
                     total_mib: round1(total_mib),
                     free_mib: round1(free_mib),
@@ -463,12 +468,70 @@ pub fn query_nvml_by_bus_ids(active_bus_ids: &[String]) -> BTreeMap<String, Nvml
                     temperature_c,
                     power_draw_w,
                     power_limit_w,
+                    pcie_max_speed_gts: 0.0,
+                    pcie_max_width: 0,
+                    pcie_max_bw_gbs: 0.0,
                 },
             );
         }
         let _ = shutdown();
     }
     map
+}
+
+/// Normalize `nvidia-smi`'s `pci.device_id` (`0x25A010DE` -> `0x25a0`, matching Linux sysfs).
+fn normalize_nvidia_pci_device_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("[N/A]") {
+        return None;
+    }
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if hex.len() >= 4 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // nvidia-smi emits 8 hex digits as <device_id><vendor_id> (e.g. 25A010DE).
+        let dev4 = if hex.len() == 8 { &hex[..4] } else { hex };
+        return Some(format!("0x{}", dev4.to_ascii_lowercase()));
+    }
+    None
+}
+
+fn pcie_gen_to_speed_gts(gen: u32) -> f64 {
+    match gen {
+        1 => 2.5,
+        2 => 5.0,
+        3 => 8.0,
+        4 => 16.0,
+        5 => 32.0,
+        _ => 0.0,
+    }
+}
+
+/// Spawn a subprocess and return stdout UTF-8 if it exits 0 before `timeout`; kills and reaps otherwise.
+pub(crate) fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            if !status.success() {
+                return None;
+            }
+            let out = child.wait_with_output().ok()?;
+            return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn parse_nvidia_smi_csv(text: &str) -> Vec<NvmlDeviceInfo> {
@@ -516,18 +579,39 @@ fn parse_nvidia_smi_csv(text: &str) -> Vec<NvmlDeviceInfo> {
             .get(7)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("[N/A]"));
+        let pcie_max_gen = parts
+            .get(8)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let pcie_max_width = parts
+            .get(9)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let pcie_max_speed_gts = pcie_gen_to_speed_gts(pcie_max_gen);
+        let pcie_max_bw_gbs = super::gpu::estimate_pcie_bw_gbs(pcie_max_speed_gts, pcie_max_width);
+        let driver_version = parts
+            .get(10)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("[N/A]"));
+        let pci_device_id = parts
+            .get(11)
+            .and_then(|s| normalize_nvidia_pci_device_id(s));
         devices.push(NvmlDeviceInfo {
             bus_id: normalize_pci_bus_id(parts[0]),
             uuid,
+            pci_device_id,
             name: parts[1].to_string(),
             used_mib: round1(used),
             free_mib: round1(free),
             total_mib: round1(total),
             utilization_pct: round1(util),
-            driver_version: None,
+            driver_version,
             temperature_c: temp,
             power_draw_w: None,
             power_limit_w: None,
+            pcie_max_speed_gts,
+            pcie_max_width,
+            pcie_max_bw_gbs,
         });
     }
     devices
@@ -535,35 +619,14 @@ fn parse_nvidia_smi_csv(text: &str) -> Vec<NvmlDeviceInfo> {
 
 /// Fallback NVIDIA CLI query (invoked ONLY when no NVIDIA GPU is suspended in D3cold).
 pub fn query_nvidia_smi_fallback() -> Option<Vec<NvmlDeviceInfo>> {
-    let mut child = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=pci.bus_id,name,memory.used,memory.free,memory.total,temperature.gpu,utilization.gpu,uuid",
-            "--format=csv,noheader,nounits",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-
-    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
-    loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            if !status.success() {
-                return None;
-            }
-            let out = child.wait_with_output().ok()?;
-            let text = String::from_utf8_lossy(&out.stdout);
-            let devices = parse_nvidia_smi_csv(&text);
-            return (!devices.is_empty()).then_some(devices);
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=pci.bus_id,name,memory.used,memory.free,memory.total,temperature.gpu,utilization.gpu,uuid,pcie.link.gen.max,pcie.link.width.max,driver_version,pci.device_id",
+        "--format=csv,noheader,nounits",
+    ]);
+    let text = run_command_with_timeout(&mut cmd, Duration::from_millis(1500))?;
+    let devices = parse_nvidia_smi_csv(&text);
+    (!devices.is_empty()).then_some(devices)
 }
 
 #[cfg(test)]
@@ -584,5 +647,19 @@ mod nvidia_smi_parse_tests {
         let devs_na = parse_nvidia_smi_csv(na);
         assert_eq!(devs_na[0].used_mib, 1096.0);
         assert_eq!(devs_na[0].temperature_c, None);
+    }
+
+    #[test]
+    fn parses_extended_pcie_driver_and_device_id_columns() {
+        let sample = "00000000:01:00.0, NVIDIA GeForce RTX 3050 Ti Laptop GPU, 131, 3965, 4096, 41, 2, GPU-abc, 4, 8, 621.24, 0x25A010DE\n";
+        let devs = parse_nvidia_smi_csv(sample);
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].pci_device_id.as_deref(), Some("0x25a0"));
+        assert_eq!(devs[0].driver_version.as_deref(), Some("621.24"));
+        assert_eq!(devs[0].pcie_max_speed_gts, 16.0);
+        assert_eq!(devs[0].pcie_max_width, 8);
+        assert!(devs[0].pcie_max_bw_gbs > 10.0);
+        assert_eq!(normalize_nvidia_pci_device_id("[N/A]"), None);
+        assert_eq!(normalize_nvidia_pci_device_id("0x25A0").as_deref(), Some("0x25a0"));
     }
 }

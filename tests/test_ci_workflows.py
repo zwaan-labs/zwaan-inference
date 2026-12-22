@@ -408,6 +408,31 @@ def test_rust_cache_consolidation_and_windows_reuse_invariants():
     assert rwin["jobs"]["upload-release-assets"]["needs"] == ["build-windows-cpu", "package-windows-cuda"]
     assert rmac["jobs"]["build-macos"]["strategy"]["fail-fast"] is False
 
+    # Windows CUDA cache save must happen strictly after substrate verification and BEFORE native/Rust builds.
+    for wf_name, job_name, trusted_token in (
+        ("windows-ci.yml", "windows-cuda-dryrun", "refs/heads/main"),
+        ("release-windows.yml", "build-windows-cuda", "github.event_name == 'release'"),
+    ):
+        wf_data = yaml.safe_load((WORKFLOWS_DIR / wf_name).read_text(encoding="utf-8"))
+        steps = wf_data["jobs"][job_name]["steps"]
+        idx_sub = next(i for i, s in enumerate(steps) if "substrate-cold" in str(s.get("run", "")))
+        idx_ver = next(i for i, s in enumerate(steps) if "--expected-source-sha" in str(s.get("run", "")))
+        idx_save = next(i for i, s in enumerate(steps) if "actions/cache/save@" in str(s.get("uses", "")))
+        idx_nat = next(i for i, s in enumerate(steps) if 'build_windows_cuda.cmd" native' in str(s.get("run", "")))
+        assert idx_sub < idx_ver < idx_save < idx_nat, (wf_name, idx_sub, idx_ver, idx_save, idx_nat)
+        assert "substrate-warm" in str(steps[idx_sub]["run"])
+        assert "--verify-exports" in str(steps[idx_ver]["run"])
+        assert "--require-provenance" in str(steps[idx_ver]["run"])
+        assert "steps.cuda-verify.outputs.cache_valid != 'true'" in str(steps[idx_save].get("if", ""))
+        assert trusted_token in str(steps[idx_save].get("if", ""))
+        assert not any("cargo build" in str(s.get("run", "")) for s in steps)
+
+    cmd_txt = (REPO / "tools" / "packaging" / "build_windows_cuda.cmd").read_text(encoding="utf-8")
+    assert 'if "%SUB_ONLY%"=="1" exit /b 0' in cmd_txt
+    assert cmd_txt.count('if "%SUB_ONLY%"=="1" exit /b 0') == 2
+    assert 'if /I "%MODE%"=="native" exit /b 0' in cmd_txt
+    assert cmd_txt.index('if /I "%MODE%"=="native" exit /b 0') < cmd_txt.index("cargo build")
+
 
 def test_pr_template_contains_ai_disclosure_and_responsibility_checklist():
     tpl = (REPO / ".github" / "PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")

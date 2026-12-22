@@ -278,14 +278,10 @@ jobs:
           git -C ggml-substrate checkout -q FETCH_HEAD
           Remove-Item -Recurse -Force ggml-substrate/src, ggml-substrate/include, ggml-substrate/common, ggml-substrate/tools, ggml-substrate/examples
 
-      - name: Verify or install CUDA Toolkit 12.8 and compile ggml-cuda.dll
+      - name: Verify restored cache or compile ggml-cuda.dll substrate (no native, no Rust)
         id: cuda-verify
         env:
           CACHE_HIT: ${{ steps.cuda-restore.outputs.cache-hit }}
-          SOURCE_REF: ${{ github.ref }}
-          SOURCE_SHA: ${{ github.sha }}
-          RUN_ID: ${{ github.run_id }}
-          WORKFLOW_NAME: ${{ github.workflow }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -317,32 +313,40 @@ jobs:
           }
 
           $env:CUDA_PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
-          $env:ZWAAN_SKIP_RUST_BUILD = "1"
           $vcvars = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          $mode = if ($cudaValid) { "warm" } else { "cold" }
+          $mode = if ($cudaValid) { "substrate-warm" } else { "substrate-cold" }
           & cmd.exe /c "tools\packaging\build_windows_cuda.cmd" $mode "$vcvars" "$env:CUDA_PATH"
-          if ($LASTEXITCODE -ne 0) { throw "build_windows_cuda.cmd failed with exit code $LASTEXITCODE" }
+          if ($LASTEXITCODE -ne 0) { throw "build_windows_cuda.cmd $mode failed with exit code $LASTEXITCODE" }
 
-          if (-not $cudaValid) {
-            New-Item -ItemType Directory -Force -Path ".cuda-win-cache" | Out-Null
-            Copy-Item -Force "build-ggml\bin\ggml-cuda.dll" ".cuda-win-cache\ggml-cuda.dll"
-            python tools/packaging/windows_cuda_cache.py manifest `
-              --identity .cuda-win-identity.json `
-              --dll-path .cuda-win-cache/ggml-cuda.dll `
-              --source-ref $env:SOURCE_REF `
-              --source-sha $env:SOURCE_SHA `
-              --run-id $env:RUN_ID `
-              --workflow $env:WORKFLOW_NAME `
-              --out-manifest .cuda-win-cache/manifest.json
-            $postVerifyCmd = Join-Path $env:RUNNER_TEMP "zwaan_post_verify_win_cuda.cmd"
-            @(
-              "@echo off",
-              "call `"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat`" >nul || exit /b 1",
-              "python tools\packaging\windows_cuda_cache.py verify --identity .cuda-win-identity.json --dll-path .cuda-win-cache\ggml-cuda.dll --manifest .cuda-win-cache\manifest.json --require-provenance --expected-source-ref `"$env:SOURCE_REF`" --expected-source-sha `"$env:SOURCE_SHA`" --expected-run-id `"$env:RUN_ID`" --expected-workflow `"$env:WORKFLOW_NAME`" --verify-exports || exit /b 1"
-            ) | Set-Content -Path $postVerifyCmd -Encoding ascii
-            & cmd.exe /d /c $postVerifyCmd
-            if ($LASTEXITCODE -ne 0) { throw "Post-build Windows CUDA cache verification failed" }
-          }
+      - name: Write manifest and verify compiled CUDA substrate integrity/ABI (fail-closed)
+        if: steps.cuda-verify.outputs.cache_valid != 'true'
+        env:
+          SOURCE_REF: ${{ github.ref }}
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path ".cuda-win-cache" | Out-Null
+          Copy-Item -Force "build-ggml\bin\ggml-cuda.dll" ".cuda-win-cache\ggml-cuda.dll"
+          python tools/packaging/windows_cuda_cache.py manifest `
+            --identity .cuda-win-identity.json `
+            --dll-path .cuda-win-cache/ggml-cuda.dll `
+            --source-ref $env:SOURCE_REF `
+            --source-sha $env:SOURCE_SHA `
+            --run-id $env:RUN_ID `
+            --workflow $env:WORKFLOW_NAME `
+            --out-manifest .cuda-win-cache/manifest.json
+          $postVerifyCmd = Join-Path $env:RUNNER_TEMP "zwaan_post_verify_win_cuda.cmd"
+          @(
+            "@echo off",
+            "call `"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat`" >nul || exit /b 1",
+            "python tools\packaging\windows_cuda_cache.py verify --identity .cuda-win-identity.json --dll-path .cuda-win-cache\ggml-cuda.dll --manifest .cuda-win-cache\manifest.json --require-provenance --expected-source-ref `"$env:SOURCE_REF`" --expected-source-sha `"$env:SOURCE_SHA`" --expected-run-id `"$env:RUN_ID`" --expected-workflow `"$env:WORKFLOW_NAME`" --verify-exports || exit /b 1"
+          ) | Set-Content -Path $postVerifyCmd -Encoding ascii
+          & cmd.exe /d /c $postVerifyCmd
+          if ($LASTEXITCODE -ne 0) { throw "Post-build Windows CUDA cache verification failed" }
 
       - name: Save verified Windows CUDA substrate cache
         if: >-
@@ -352,6 +356,18 @@ jobs:
         with:
           path: .cuda-win-cache
           key: ${{ steps.cuda-key.outputs.cache_key }}
+
+      - name: Build native engine DLLs and verify 47-symbol C ABI / Win32 tests (Rust reused downstream)
+        env:
+          ZWAAN_SKIP_RUST_BUILD: "1"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:CUDA_PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          $vcvars = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          & cmd.exe /c "tools\packaging\build_windows_cuda.cmd" native "$vcvars" "$env:CUDA_PATH"
+          if ($LASTEXITCODE -ne 0) { throw "build_windows_cuda.cmd native failed with exit code $LASTEXITCODE" }
 
       - name: Stage Windows CUDA native & GGML DLLs for verified packaging
         shell: pwsh

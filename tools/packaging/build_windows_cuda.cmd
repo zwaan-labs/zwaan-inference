@@ -3,7 +3,10 @@ setlocal enabledelayedexpansion
 REM Single authoritative Windows x86_64 CUDA/native build + ABI verification script.
 REM Invoked identically by windows-ci.yml (dry-run) and release-windows.yml (release).
 REM Args:
-REM   %1 = mode ("cold" | "warm")
+REM   %1 = mode ("substrate-cold" | "substrate-warm" | "native" | "cold" | "warm")
+REM        substrate-cold / substrate-warm compile/stage ggml-cuda.dll only (no native, no Rust)
+REM        native builds zwaan_native_*.dll and runs 47-export/C99/Win32 checks only (no Rust)
+REM        cold / warm run full sequence for manual local use (Rust skipped if ZWAAN_SKIP_RUST_BUILD=1)
 REM   %2 = vcvars64.bat path
 REM   %3 = CUDA_PATH (e.g. "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8")
 REM Env:
@@ -14,6 +17,7 @@ set "MODE=%~1"
 set "VCVARS=%~2"
 set "CUDA_PATH=%~3"
 set "CUDA_ARCHS=%CUDA_ARCHITECTURES%"
+set "SUB_ONLY=0"
 
 if "%MODE%"=="" (echo ERROR: mode arg missing & exit /b 1)
 if "%VCVARS%"=="" (echo ERROR: vcvars arg missing & exit /b 1)
@@ -26,9 +30,12 @@ if not "%CUDA_PATH%"=="" (
   set "PATH=%CUDA_PATH%\bin;%PATH%"
 )
 
+if /I "%MODE%"=="substrate-warm" (set "SUB_ONLY=1" & goto :do_warm)
+if /I "%MODE%"=="substrate-cold" (set "SUB_ONLY=1" & goto :do_cold)
+if /I "%MODE%"=="native" goto :do_native
 if /I "%MODE%"=="warm" goto :do_warm
 if /I "%MODE%"=="cold" goto :do_cold
-echo ERROR: invalid mode '%MODE%' (expected cold or warm)
+echo ERROR: invalid mode '%MODE%' (expected substrate-cold, substrate-warm, native, cold, or warm)
 exit /b 1
 
 :do_warm
@@ -39,6 +46,7 @@ cmake -S engine\cmake\ggml_substrate -B build-ggml -G Ninja ^
   -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF || goto :fail
 cmake --build build-ggml || goto :fail
 copy /Y ".cuda-win-cache\ggml-cuda.dll" "build-ggml\bin\ggml-cuda.dll" || goto :fail
+if "%SUB_ONLY%"=="1" exit /b 0
 goto :do_native
 
 :do_cold
@@ -54,6 +62,7 @@ cmake -S engine\cmake\ggml_substrate -B build-ggml -G Ninja ^
   -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF || goto :fail
 cmake --build build-ggml || goto :fail
 if not exist "build-ggml\bin\ggml-cuda.dll" (echo ERROR: build-ggml\bin\ggml-cuda.dll was not produced & goto :fail)
+if "%SUB_ONLY%"=="1" exit /b 0
 
 :do_native
 cmake -S engine -B build-native -G Ninja ^
@@ -73,6 +82,7 @@ build-native\test_zwaan_c99_abi.exe build-native\out\zwaan_native_engine.dll || 
 
 cl /nologo /std:c++17 /EHsc /W4 /WX /utf-8 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Iengine\include_internal tests\cpp\test_win32_platform.cpp /Fe:build-native\test_win32_platform.exe /Fo:build-native\test_win32_platform.obj || goto :fail
 build-native\test_win32_platform.exe || goto :fail
+if /I "%MODE%"=="native" exit /b 0
 
 if /I not "%ZWAAN_SKIP_RUST_BUILD%"=="1" (
   cargo build --manifest-path rust\Cargo.toml --release --bins || goto :fail

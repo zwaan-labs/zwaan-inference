@@ -492,3 +492,126 @@ def test_provenance_missing_stale_mismatched_and_corrupted_rejected(tmp_path: Pa
     assert any("corrupted manifest provenance source_sha" in e for e in errs_cf), errs_cf
     assert any("corrupted manifest provenance run_id" in e for e in errs_cf), errs_cf
     assert any("corrupted manifest built_at_utc timestamp" in e for e in errs_cf), errs_cf
+
+
+def _install_fake_elf_tools(
+    bin_dir: Path,
+    *,
+    soname: str = "libggml-base.so.1",
+    needed: tuple[str, ...] = ("libc.so.6", "libm.so.6"),
+    bad_strip: bool = False,
+) -> None:
+    """Create deterministic strip/patchelf/readelf shims for cross-OS canonical hash tests."""
+    import stat
+
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    py = sys.executable
+    if bad_strip:
+        strip_body = "#!/bin/sh\nexit 2\n"
+    else:
+        strip_body = (
+            "#!/bin/sh\n"
+            f'"{py}" -c \'import pathlib,sys; p=pathlib.Path(sys.argv[2]); '
+            "b=p.read_bytes(); p.write_bytes(b.replace(b\"DEBUGSYM\", b\"\"))\' \"$@\"\n"
+        )
+    strip_p = bin_dir / "strip"
+    strip_p.write_text(strip_body, encoding="utf-8")
+    strip_p.chmod(strip_p.stat().st_mode | stat.S_IXUSR)
+
+    patchelf_p = bin_dir / "patchelf"
+    patchelf_p.write_text(
+        "#!/bin/sh\n"
+        f'"{py}" -c \'import pathlib,re,sys; rp=sys.argv[2]; p=pathlib.Path(sys.argv[3]); '
+        "b=p.read_bytes(); p.write_bytes(re.sub(rb\"RPATH=[^;]*;\", b\"RPATH=\"+rp.encode()+b\";\", b))\' \"$@\"\n",
+        encoding="utf-8",
+    )
+    patchelf_p.chmod(patchelf_p.stat().st_mode | stat.S_IXUSR)
+
+    needed_lines = "".join(f" 0x1 (NEEDED) Shared library: [{n}]\\n" for n in needed)
+    readelf_p = bin_dir / "readelf"
+    readelf_p.write_text(
+        "#!/bin/sh\n"
+        f'"{py}" -c \''
+        "import pathlib,re,sys; b=pathlib.Path(sys.argv[2]).read_bytes(); "
+        "m=re.search(rb\"RPATH=([^;]*);\", b); rp=m.group(1).decode() if m else \"\"; "
+        f"print(\" 0x1 (SONAME) Library soname: [{soname}]\\n{needed_lines} 0x1 (RUNPATH) Library runpath: [\"+rp+\"]\")"
+        "' \"$@\"\n",
+        encoding="utf-8",
+    )
+    readelf_p.chmod(readelf_p.stat().st_mode | stat.S_IXUSR)
+
+
+def test_canonical_cpu_hash_matches_wheel_producer_and_consumer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import build_native_wheel as bnw
+
+    fake_bin = tmp_path / "fake_bin"
+    _install_fake_elf_tools(fake_bin)
+    monkeypatch.setenv("PATH", str(fake_bin))
+
+    raw_so = tmp_path / "raw_libggml-base.so.1"
+    raw_so.write_bytes(b"\x7fELFDEBUGSYM;RPATH=/tmp/ggml-build/bin;PAYLOAD")
+    raw_sha = csc.sha256_file(raw_so)
+
+    prod_sha = csc.canonical_cpu_base_sha256(raw_so)
+    assert prod_sha != raw_sha, "canonical hash must reflect strip+patchelf normalization"
+    assert csc.sha256_file(raw_so) == raw_sha, "canonical_cpu_base_sha256 must not mutate input"
+
+    staged = tmp_path / "staged_libggml-base.so.1"
+    bnw._strip_and_patch_elf(raw_so, staged, is_shared=True, enforce_origin=True, rpath="$ORIGIN")
+    whl = tmp_path / "zwaan_inference-0.1.0b4-py3-none-manylinux_2_28_x86_64.whl"
+    with zipfile.ZipFile(whl, "w") as zf:
+        zf.write(staged, "zwaan/_lib/libggml-base.so.1")
+
+    cons_sha = csc.extract_cpu_base_sha256(whl, verify_elf=True)
+    assert prod_sha == cons_sha
+
+    k_prod = csc.compute_cache_key(_base_identity(tmp_path, cpu_substrate_sha256=prod_sha))
+    k_cons = csc.compute_cache_key(_base_identity(tmp_path, cpu_substrate_sha256=cons_sha))
+    k_raw = csc.compute_cache_key(_base_identity(tmp_path, cpu_substrate_sha256=raw_sha))
+    assert k_prod == k_cons
+    assert k_prod != k_raw
+
+
+def test_canonical_cpu_hash_fails_closed_on_missing_tools_symlink_or_bad_elf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    raw_so = tmp_path / "libggml-base.so.1"
+    raw_so.write_bytes(b"\x7fELFDEBUGSYM;RPATH=/build;PAYLOAD")
+
+    link = tmp_path / "link.so"
+    link.symlink_to(raw_so)
+    with pytest.raises(FileNotFoundError, match="regular file"):
+        csc.canonical_cpu_base_sha256(link)
+
+    monkeypatch.setenv("PATH", str(tmp_path / "empty_bin"))
+    with pytest.raises(RuntimeError, match="missing required executable"):
+        csc.canonical_cpu_base_sha256(raw_so)
+
+    bad_strip_bin = tmp_path / "bad_strip_bin"
+    _install_fake_elf_tools(bad_strip_bin, bad_strip=True)
+    monkeypatch.setenv("PATH", str(bad_strip_bin))
+    with pytest.raises(Exception):
+        csc.canonical_cpu_base_sha256(raw_so)
+
+    for idx, (kw, msg) in enumerate(
+        (
+            ({"needed": ("libllama.so.0",)}, "forbidden CPU base DT_NEEDED"),
+            ({"needed": ("libgomp.so.1",)}, "forbidden CPU base DT_NEEDED"),
+            ({"needed": ("libcudart.so.12",)}, "forbidden CPU base DT_NEEDED"),
+            ({"soname": "libwrong.so.1"}, "CPU base SONAME mismatch"),
+        )
+    ):
+        bad_bin = tmp_path / f"bad_elf_{idx}"
+        _install_fake_elf_tools(bad_bin, **kw)
+        monkeypatch.setenv("PATH", str(bad_bin))
+        with pytest.raises(ValueError, match=msg):
+            csc.canonical_cpu_base_sha256(raw_so)
+
+    ok_bin = tmp_path / "ok_bin"
+    _install_fake_elf_tools(ok_bin)
+    monkeypatch.setenv("PATH", str(ok_bin))
+    bad_whl = tmp_path / "bad.whl"
+    with zipfile.ZipFile(bad_whl, "w") as zf:
+        zf.writestr("zwaan/_lib/libggml-base.so.1", b"\x7fELF;RPATH=/tmp/dirty;")
+    with pytest.raises(ValueError, match="CPU base RUNPATH/RPATH mismatch"):
+        csc.extract_cpu_base_sha256(bad_whl, verify_elf=True)

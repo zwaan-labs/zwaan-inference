@@ -228,7 +228,7 @@ jobs:
         run: |
           set -euo pipefail
           CPU_WHEEL="$(ls dist-cpu/zwaan_inference-*.whl | head -n1)"
-          CPU_SUBSTRATE_SHA256="$(python tools/packaging/cuda_substrate_cache.py extract-cpu-hash --cpu-wheel "$CPU_WHEEL")"
+          CPU_SUBSTRATE_SHA256="$(python tools/packaging/cuda_substrate_cache.py extract-cpu-hash --cpu-wheel "$CPU_WHEEL" --verify-elf)"
           mkdir -p .cuda-cache-meta
           docker run --rm -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
             dnf -y -q install dnf-plugins-core

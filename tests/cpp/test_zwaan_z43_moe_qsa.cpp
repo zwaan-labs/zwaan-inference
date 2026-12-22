@@ -540,6 +540,11 @@ void test_moe_streamer_gates(const std::string & model_path, ggml_backend_dev_t 
     strm.destroy();
 
     // 5. Zero-usable-VRAM admission guard & vram_pinned_bytes_alloc reset on early OutOfBudget
+    if (!gpu_dev) {
+        check(false, "test_moe_streamer_gates requires a GPU device");
+        ggml_backend_free(cbe);
+        return;
+    }
     NativeMoEStreamer zero_strm;
     size_t df = 0, dt = 0;
     ggml_backend_dev_memory(gpu_dev, &df, &dt);
@@ -583,10 +588,10 @@ void bench_real_moe_model(
 
     const auto t_load0 = std::chrono::steady_clock::now();
     WeightMaterializeOptions mo{};
-    mo.n_gpu_layers = 999; // all non-expert trunk + output head on GPU
+    mo.n_gpu_layers = gpu_dev ? 999 : 0; // offload non-expert trunk only when a GPU device is present
     mo.offload_routed_experts = false; // routed experts stay zero-copy HostMmap (4 GB VRAM fits trunk!)
     mo.gpu_device = gpu_dev;
-    mo.vram_reserve_bytes = 256ULL << 20;
+    mo.vram_reserve_bytes = gpu_dev ? (256ULL << 20) : 0;
     std::unique_ptr<NativeWeightModel> model;
     auto lr = NativeWeightModel::load(model_path, mo, model);
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
@@ -657,7 +662,9 @@ void bench_real_moe_model(
         }
         auto est = runner->memory_estimate();
         size_t vf = 0, vt = 0;
-        ggml_backend_dev_memory(gpu_dev, &vf, &vt);
+        if (gpu_dev) {
+            ggml_backend_dev_memory(gpu_dev, &vf, &vt);
+        }
         std::printf("[%s %s] MEM non_exp_gpu=%.1fMiB exp_mmap=%.1fMiB ple_mmap=%.1fMiB ring=%.1fMiB kv=%.1fMiB recr=%.1fMiB qsa=%.1fMiB ws_gpu=%.1fMiB free_vram=%.1fMiB qsa_on=%d\n",
                     name.c_str(), mode_label,
                     est.non_expert_gpu_bytes / 1048576.0,
@@ -788,6 +795,8 @@ int main(int argc, char ** argv) {
     ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
     if (gpu_dev) {
         std::printf("[HW] GPU=%s\n", ggml_backend_dev_description(gpu_dev));
+    } else {
+        std::printf("[HW] CPU-only (no GPU device discovered)\n");
     }
 
     if (do_qsa) {

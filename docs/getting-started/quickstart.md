@@ -22,7 +22,7 @@ with NativeEngine() as engine:
         print(model.generate("Explain KV cache paging in one sentence:", max_tokens=64))
 ```
 
-*(Note: `pip install --pre "zwaan-inference==0.1.0b2"` and `pip install --pre "zwaan-inference[cuda]==0.1.0b2"` install the Linux `x86_64` CPU wheel and disjoint CUDA 12 plugin from PyPI. On Windows `x86_64`, download the separate CPU or CUDA 12.8 portable ZIP archives from [GitHub Releases](https://github.com/zwaan-labs/zwaan-inference/releases/tag/v0.1.0-beta.2) — see [Windows Installation](../installation/windows.md); there are no Windows PyPI wheels. macOS, Linux ARM64, ROCm, and Metal receive the pure-Python `ZwaanClient` sdist only.)*
+*(Note: `pip install --pre "zwaan-inference==0.1.0b2"` and `pip install --pre "zwaan-inference[cuda]==0.1.0b2"` install the Linux `x86_64` CPU wheel and disjoint CUDA 12 plugin from PyPI. On Windows `x86_64`, download the separate CPU or CUDA 12.8 portable ZIP archives from [GitHub Releases](https://github.com/zwaan-labs/zwaan-inference/releases/tag/v0.1.0-beta.2) — see [Windows Installation](../installation/windows.md); there are no Windows PyPI wheels. Experimental macOS `arm64`/`x86_64` portable `.tar.gz` archives (unsigned/un-notarized, CPU CI-verified, Metal experimental/`NOT_TESTED`) are documented in [macOS Installation](../installation/macos.md); macOS PyPI wheels are not yet published. Linux ARM64, ROCm, and other unsupported platforms receive the pure-Python `ZwaanClient` sdist only.)*
 
 ## Option A2: Windows `x86_64` Portable ZIPs (GitHub Releases, Zero `libllama`)
 

@@ -66,7 +66,8 @@ zwaan chat --engine inprocess --engine-backend native --model /yol/qwen2.5-0.5b-
 > - **Linux `x86_64` CPU (`v0.1.0-beta.2`, yayımlandı):** Varsayılan PyPI `manylinux_2_28_x86_64` wheel içinde gelir (`pip install --pre "zwaan-inference==0.1.0b2"`; `Apache-2.0` + GGML `MIT`, sıfır `libllama`).
 > - **Linux `x86_64` NVIDIA CUDA (`v0.1.0-beta.2`, yayımlandı):** Dosya çakışması ve tekrar eden kütüphane olmadan ayrı CUDA backend eklenti paketi (`zwaan-inference-cuda==0.1.0b2`, yalnızca `zwaan_cuda/_lib/libggml-cuda.so`) olarak yayımlanır: `pip install --pre "zwaan-inference[cuda]==0.1.0b2"`. Özel mülk NVIDIA CUDA kütüphaneleri Apache-2.0 wheel içinde yeniden dağıtılmaz (`nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` veya sistem CUDA'sı kullanılır).
 > - **Windows `x86_64` (`v0.1.0-beta.2`, GitHub Releases taşınabilir ZIP):** Ayrı CPU ve CUDA 12.8 taşınabilir ZIP arşivleri (PyPI Windows wheel yayımlanmamaktadır). CUDA ZIP; harici NVIDIA sürücüsü, Visual C++ Redistributable (`vc_redist.x64.exe`) ve CUDA 12.8 runtime DLL'leri (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`) gerektirir. Fiziksel olarak **RTX 3050 Ti 4 GB (SM 8.6)** üzerinde `Qwen2.5-0.5B-Instruct Q4_0` ve CUDA 12.8/13.5 birlikte kurulumu ile doğrulandı; gömülü `75-virtual` / `80-virtual` / `89-real` hedefleri Windows donanımında `NOT_TESTED` durumundadır. Bkz. [Windows Kurulumu](docs/installation/windows.md).
-> - **macOS, Linux ARM64, ROCm, Metal:** Ön derlenmiş yerel ikililer desteklenmez — sdist kurulumu yalnızca saf Python `ZwaanClient` HTTP/SSE istemci SDK'sını kurar.
+> - **macOS `arm64` ve `x86_64` (`Z4.5`, deneysel — yalnızca barındırılan CI CPU doğrulandı):** otomatik taşınabilir `.tar.gz` arşivleri (imzasız, notarize edilmemiş; henüz macOS PyPI wheel yok). CPU çıkarımı `macos-15` (`arm64`) ve `macos-15-intel` (`x86_64`, Linux GCC'ye karşı **bit-exact**) üzerinde doğrulandı; Metal gömülü shader'larla (`libggml-metal.so`) derlenir ancak fiziksel Mac donanımında **`EXPERIMENTAL` / `NOT_TESTED`** durumundadır (bakımcıların fiziksel Mac erişimi yoktur). Bkz. [macOS Kurulumu](docs/installation/macos.md) ve [macOS Uyumluluk Matrisi](docs/architecture/macos-compatibility-matrix.md).
+> - **Linux ARM64, ROCm:** ön derlenmiş yerel ikililer desteklenmez — sdist kurulumu yalnızca saf Python `ZwaanClient` HTTP/SSE istemci SDK'sını kurar.
 
 ### 2. Kaynaktan Derleme (CUDA, Referans Backend veya Geliştirme)
 
@@ -123,7 +124,10 @@ for ev in client.chat_stream([{"role": "user", "content": "KV önbellek sayfalam
 | **Intel Dahili GPU (Vulkan UMA)** | **Deneysel (keşif `VERIFIED`)** | UMA sınıflandırma ve PCI tekilleştirme doğrulandı; P3/S1 RAM->RAM kopyaları kapalı |
 | **AMD ROCm / HIP** | **Yalnızca derleme (donanımda `NOT TESTED`)** | HIP uyumluluk katmanı derleniyor; fiziksel donanım doğrulaması bekleniyor |
 | **NVIDIA Blackwell (SM 10.0/12.0)** | **`NOT TESTED`** | Henüz fiziksel donanım erişimi yok |
-| **Apple Silicon (Metal)** | **`NOT TESTED`** | Backend türü tanımlı; macOS/Metal henüz test edilmedi |
+| **Apple Silicon (`arm64` macOS CPU)** | **Deneysel (barındırılan CI CPU `VERIFIED`)** | `macos-15` (`Qwen2.5-0.5B Q4_0`, 47 ABI sembolü, sıfır `libllama`). Linux CPU'ya karşı: `12/13` teacher-forced (`fa=true`, adım-12 farkı `0.02244`, tepe fark `0.678622`), `16/16` (`fa=false`). İmzasız/notarize edilmemiş `.tar.gz`; fiziksel Mac `NOT_TESTED` |
+| **Apple Silicon (`arm64` macOS Metal)** | **`EXPERIMENTAL` / `NOT_TESTED`** | Gömülü shader'larla (`libggml-metal.so`) derlenir; barındırılan CI'da `MTL0` `integrated_uma` keşfi doğrulandı (tavsiye edilen working set), `FlashAttention` (`GGML_PREC_F32`) paravirtual Metal'de fail-closed döndü. Fiziksel Apple Silicon doğrulaması aranıyor |
+| **Intel macOS (`x86_64` CPU)** | **Deneysel (barındırılan CI CPU `VERIFIED`)** | `macos-15-intel` (AVX2 taşınabilir, `Qwen2.5-0.5B Q4_0`, sıfır `libllama`). Linux CPU'ya karşı `fa=true` ve `fa=false`'ta **bit-exact (`0.0`, `16/16`)**. İmzasız `.tar.gz`; fiziksel Mac `NOT_TESTED`; runner Ağu/Kas 2027'de kapanıyor |
+| **Intel macOS (`x86_64` Metal)** | **`EXPERIMENTAL` / `NOT_TESTED`** | Gömülü shader'larla (`libggml-metal.so`) derlenir; paravirtual Metal `FlashAttention` (`GGML_PREC_F32`) üzerinde fail-closed döndü |
 
 Ayrıntılar: [Donanım Uyumluluk Matrisi](docs/hardware/compatibility.md).
 
@@ -243,8 +247,8 @@ Yürütme **taşıma biçimi** (`--engine subprocess|inprocess`) ile motor **imp
 ## Dokümantasyon
 
 - [Hızlı Başlangıç](docs/getting-started/quickstart.md) · [Sorun Giderme](docs/getting-started/troubleshooting.md)
-- [Kaynaktan Derleme](docs/installation/building-from-source.md)
-- [Mimari Genel Bakış](docs/architecture/overview.md) · [Bellek Planlaması](docs/architecture/memory-planning.md)
+- [Kaynaktan Derleme](docs/installation/building-from-source.md) · [Windows Kurulumu](docs/installation/windows.md) · [macOS Kurulumu](docs/installation/macos.md)
+- [Mimari Genel Bakış](docs/architecture/overview.md) · [Bellek Planlaması](docs/architecture/memory-planning.md) · [macOS Matrisi (Z4.5)](docs/architecture/macos-compatibility-matrix.md)
 - [C99 ABI Referansı](docs/api/c-abi.md)
 - [Donanım Uyumluluğu](docs/hardware/compatibility.md)
 - [Benchmark Metodolojisi](docs/benchmarks/methodology.md)
@@ -258,6 +262,7 @@ Yürütme **taşıma biçimi** (`--engine subprocess|inprocess`) ile motor **imp
 - **Z3 (`v0.1.0-alpha.5`, Tamamlandı, bağımsız denetlendi):** Sürekli batching ve uyarlanabilir istek zamanlayıcı (`zwaan_core::scheduler`, 8 durumlu yaşam döngüsü, nesil güvenli `SeqSlot`, parçalı prefill, karma/aşamalı batching, sınırlı çıkış tamponları, istek başına iptal), eklemeli salt-okunur `zwaan_context_get_exec_stats` (`47` C ABI v1 sembolü) ve CPU, SM 8.6 ve SM 7.5 üzerinde teacher-forced batch-order doğrulaması (`0` Z3-vs-`alpha.4` uyuşmazlığı). Belgelenmiş kısıtlar (GGML FA FP16 birikimi `#35`, MMQ `initcheck` `#36`, uzun prompt/staggered ödünleşimleri) için [`docs/releases/v0.1.0-alpha.5.md`](docs/releases/v0.1.0-alpha.5.md) dosyasına bakın.
 - **Z4.1–Z4.3b (`v0.1.0-beta.1`, Tamamlandı ve Yayımlandı):** Çoklu mimari yerel graflar (`qwen2`, `qwen3`, `llama`, `gemma3`, `olmoe`, `gemma4` dense/MoE), hibrit DeltaNet/HC/QSA/PLE tekrarlayan durum (`qwen35`, `qwen4exp`), heterojen PagedKV (`#52`) ve isteğe bağlı katman öncelikli MoE streaming. Bkz. [`docs/releases/v0.1.0-beta.1.md`](docs/releases/v0.1.0-beta.1.md) ve [`docs/architecture/z4-architecture-matrix.md`](docs/architecture/z4-architecture-matrix.md).
 - **Z4.4 (`v0.1.0-beta.2`, Tamamlandı ve Denetlendi):** Native Windows x86_64 CPU/CUDA 12.8 desteği, otomatik Windows CI ve taşınabilir ZIP release pipeline'ları, izole `win-v1` CUDA cache kimliği (`build_windows_cuda.cmd` dahil), sürüm/tag tutarlılık kontrolleri, teacher-forced parity ve top-1/top-2 marj raporlaması, GPU-impact sınıflandırıcısı ve doğrulama scripti. Takip: `#64` (ilgili `#42`). Bkz. [`docs/releases/v0.1.0-beta.2.md`](docs/releases/v0.1.0-beta.2.md).
+- **Z4.5 (İncelemede — Draft PR `#70`, `#67`):** Deneysel macOS `arm64`/`x86_64` CPU çalışma zamanı (barındırılan CI doğrulandı, `x86_64` Linux GCC'ye karşı bit-exact), deneysel Metal entegrasyonu (`MTL0` registry-name sınıflandırması ve Apple Silicon `integrated_uma` temeli; fiziksel Mac'lerde GPU çıkarımı `NOT_TESTED`), imzasız üç platformlu release otomasyonu, gizlilik güvenli `validate-macos.sh` topluluk testi ve küçük takipler (`#46`, `#68` Gap 2, `#69` L1/L3/L5). Bkz. [`docs/architecture/macos-compatibility-matrix.md`](docs/architecture/macos-compatibility-matrix.md).
 - **Z5+ (Planlandı):** Uyarlanabilir planlayıcı ve DDR ölçümü (`#29`), dinamik şekilli CUDA Graph'ları (`#34`), üçlü/paketli KV araştırması (`#37`), spekülatif decode / çoklu GPU (`#44`) ve üretim derlemelerinden `llama.cpp` bağımlılığının tamamen çıkarılması.
 
 *Gelecek Zwaan Labs ekosistem fikirleri* (henüz aktif repo değildir): `Feather` (quantization), `Wing` (donanım kernelleri), `Beak` (tokenization/sampling), `Nest` (model depolama), `Flock` (dağıtık çıkarım), `Pond` (benchmark), `Glide` (hafif sunum), `Cygnet` (uç cihazlar). Bileşenler yalnızca yeniden kullanım ve bakım maliyeti gerekçelendirdiğinde ayrılacaktır.

@@ -66,7 +66,8 @@ zwaan chat --engine inprocess --engine-backend native --model /path/to/qwen2.5-0
 > - **Linux `x86_64` CPU (`v0.1.0-beta.2`, published):** ships in the default PyPI `manylinux_2_28_x86_64` wheel (`pip install --pre "zwaan-inference==0.1.0b2"`; `Apache-2.0` + GGML `MIT`, zero `libllama`).
 > - **Linux `x86_64` NVIDIA CUDA (`v0.1.0-beta.2`, published):** packaged as a separate, disjoint CUDA backend plugin distribution (`zwaan-inference-cuda==0.1.0b2`, owning only `zwaan_cuda/_lib/libggml-cuda.so` with zero file overlap and zero duplicate libraries): `pip install --pre "zwaan-inference[cuda]==0.1.0b2"`. Proprietary NVIDIA CUDA runtime libraries are never redistributed inside Apache-2.0 wheels (`nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` are resolved from PyPI or system CUDA).
 > - **Windows `x86_64` (`v0.1.0-beta.2`, portable ZIPs via GitHub Releases):** separate CPU and CUDA 12.8 portable ZIP archives (not PyPI wheels). CUDA ZIP requires external NVIDIA display driver, MSVC runtime (`vc_redist.x64.exe`), and CUDA 12.8 runtime DLLs (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`). Physically validated on **RTX 3050 Ti 4 GB (SM 8.6)** with `Qwen2.5-0.5B-Instruct Q4_0` and CUDA 12.8/13.5 coexistence; `75-virtual` / `80-virtual` / `89-real` are embedded but `NOT_TESTED` on Windows hardware. See [Windows Installation](docs/installation/windows.md).
-> - **macOS, Linux ARM64, ROCm, Metal:** unsupported for prebuilt native binaries — installing from sdist provides the pure-Python `ZwaanClient` HTTP/SSE client SDK only.
+> - **macOS `arm64` & `x86_64` (`Z4.5`, experimental — hosted CI verified for CPU only):** automated portable `.tar.gz` archives (unsigned, un-notarized; no macOS PyPI wheels yet). CPU inference verified on `macos-15` (`arm64`) and `macos-15-intel` (`x86_64`, **bit-exact** vs Linux GCC); Metal compiles with embedded shaders (`libggml-metal.so`) but remains **`EXPERIMENTAL` / `NOT_TESTED`** on physical Mac hardware (no maintainer Mac access). See [macOS Installation](docs/installation/macos.md) and [macOS Compatibility Matrix](docs/architecture/macos-compatibility-matrix.md).
+> - **Linux ARM64, ROCm:** unsupported for prebuilt native binaries — installing from sdist provides the pure-Python `ZwaanClient` HTTP/SSE client SDK only.
 
 ### 2. Build from Source (CUDA, Reference Backend, or Development)
 
@@ -123,7 +124,10 @@ for ev in client.chat_stream([{"role": "user", "content": "Explain KV cache pagi
 | **Intel Integrated GPU (Vulkan UMA)** | **Experimental (`VERIFIED` discovery)** | UMA classification & PCI dedup verified; P3/S1 RAM->RAM copies disabled |
 | **AMD ROCm / HIP** | **Compile-only (`NOT TESTED` on hardware)** | Compiles via HIP shim; physical MI300X/RDNA validation pending |
 | **NVIDIA Blackwell (SM 10.0/12.0)** | **`NOT TESTED`** | No physical hardware access yet |
-| **Apple Silicon (Metal)** | **`NOT TESTED`** | Backend enum reserved; macOS/Metal not yet tested |
+| **Apple Silicon (`arm64` macOS CPU)** | **Experimental (`VERIFIED` hosted CI CPU)** | `macos-15` (`Qwen2.5-0.5B Q4_0`, 47 ABI symbols, zero `libllama`). vs Linux CPU: `12/13` teacher-forced (`fa=true`, step-12 margin `0.02244`, peak diff `0.678622`), `16/16` (`fa=false`). Unsigned/un-notarized `.tar.gz`; physical Mac `NOT_TESTED` |
+| **Apple Silicon (`arm64` macOS Metal)** | **`EXPERIMENTAL` / `NOT_TESTED`** | Compiles with embedded shaders (`libggml-metal.so`); `MTL0` `integrated_uma` discovery verified on hosted CI (advisory working set), `FlashAttention` (`GGML_PREC_F32`) failed closed on paravirtual Metal. Physical Apple Silicon validation wanted |
+| **Intel macOS (`x86_64` CPU)** | **Experimental (`VERIFIED` hosted CI CPU)** | `macos-15-intel` (AVX2 portable, `Qwen2.5-0.5B Q4_0`, zero `libllama`). **Bit-exact (`0.0`, `16/16`)** vs Linux CPU on both `fa=true` and `fa=false`. Unsigned/un-notarized `.tar.gz`; physical Mac `NOT_TESTED`; runner retires Aug/Nov 2027 |
+| **Intel macOS (`x86_64` Metal)** | **`EXPERIMENTAL` / `NOT_TESTED`** | Compiles with embedded shaders (`libggml-metal.so`); paravirtual Metal failed closed on `FlashAttention` (`GGML_PREC_F32`) |
 
 See [Hardware Compatibility](docs/hardware/compatibility.md) for detailed driver, memory, and regime notes.
 
@@ -243,8 +247,8 @@ See [Building from Source](docs/installation/building-from-source.md) for:
 ## Documentation
 
 - [Quickstart Guide](docs/getting-started/quickstart.md) · [Troubleshooting](docs/getting-started/troubleshooting.md)
-- [Building from Source](docs/installation/building-from-source.md)
-- [Architecture Overview](docs/architecture/overview.md) · [Memory Planning](docs/architecture/memory-planning.md)
+- [Building from Source](docs/installation/building-from-source.md) · [Windows Installation](docs/installation/windows.md) · [macOS Installation](docs/installation/macos.md)
+- [Architecture Overview](docs/architecture/overview.md) · [Memory Planning](docs/architecture/memory-planning.md) · [macOS Matrix (Z4.5)](docs/architecture/macos-compatibility-matrix.md)
 - [Public C99 ABI Reference](docs/api/c-abi.md)
 - [Hardware Compatibility Matrix](docs/hardware/compatibility.md)
 - [Benchmark Methodology](docs/benchmarks/methodology.md)
@@ -258,6 +262,7 @@ See [Building from Source](docs/installation/building-from-source.md) for:
 - **Z3 (`v0.1.0-alpha.5`, Completed, independently audited):** Continuous batching and adaptive request scheduler (`zwaan_core::scheduler`, 8-state lifecycle, generation-safe `SeqSlot`, chunked prefill, mixed/staged batching, bounded output buffers, per-request cancellation), additive read-only `zwaan_context_get_exec_stats` (`47` C ABI v1 symbols), and teacher-forced batch-order verification across CPU, SM 8.6, and SM 7.5 (`0` Z3-vs-`alpha.4` mismatches). See [`docs/releases/v0.1.0-alpha.5.md`](docs/releases/v0.1.0-alpha.5.md) for documented limitations (GGML FA FP16 accumulation `#35`, MMQ `initcheck` `#36`, long-prompt/staggered trade-offs).
 - **Z4.1–Z4.3b (`v0.1.0-beta.1`, Completed & Published):** Multi-architecture native graphs (`qwen2`, `qwen3`, `llama`, `gemma3`, `olmoe`, `gemma4` dense/MoE), hybrid DeltaNet/HC/QSA/PLE recurrent state (`qwen35`, `qwen4exp`), heterogeneous PagedKV (`#52`), and opt-in layer-major MoE streaming. See [`docs/releases/v0.1.0-beta.1.md`](docs/releases/v0.1.0-beta.1.md) and [`docs/architecture/z4-architecture-matrix.md`](docs/architecture/z4-architecture-matrix.md).
 - **Z4.4 (`v0.1.0-beta.2`, Completed & Audited):** Native Windows x86_64 CPU/CUDA 12.8 support, automated Windows CI & portable ZIP release pipelines, isolated `win-v1` CUDA cache identity (including `build_windows_cuda.cmd`), release tag/version consistency checks, teacher-forced parity & margin reporting, GPU-impact classifier, and maintainer validation harness. Tracked in `#64` (related `#42`). See [`docs/releases/v0.1.0-beta.2.md`](docs/releases/v0.1.0-beta.2.md).
+- **Z4.5 (In Review — Draft PR `#70`, `#67`):** Experimental macOS `arm64`/`x86_64` CPU runtime (hosted CI verified, `x86_64` bit-exact vs Linux GCC), experimental Metal integration (`MTL0` registry-name classification & Apple Silicon `integrated_uma` foundation; GPU inference `NOT_TESTED` on physical Macs), unsigned/un-notarized three-platform release automation, privacy-safe `validate-macos.sh` community harness, and scoped follow-ups (`#46`, `#68` Gap 2, `#69` L1/L3/L5). See [`docs/architecture/macos-compatibility-matrix.md`](docs/architecture/macos-compatibility-matrix.md).
 - **Z5+ (Planned):** Adaptive execution planner & DDR probing (`#29`), dynamic-shape CUDA Graphs (`#34`), ternary/packed KV research (`#37`), speculative decoding / multi-GPU (`#44`), and full removal of `llama.cpp` from production builds.
 
 *Future Zwaan Labs ecosystem concepts* (not active repositories yet): `Feather` (quantization), `Wing` (hardware kernels), `Beak` (tokenization/sampling), `Nest` (model storage), `Flock` (distributed), `Pond` (benchmarking), `Glide` (serving), `Cygnet` (edge). Components will only be extracted if reuse and maintenance justify separation.

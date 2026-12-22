@@ -15,7 +15,10 @@ Zwaan selects execution policies via **runtime hardware capabilities** rather th
 | **Intel Integrated GPU (Vulkan UMA)** | Sysfs + Vulkan ICD check + PCI dedup | Experimental | Experimental (P3/S1 RAM->RAM copies disabled) | **`VERIFIED` discovery / Experimental compute** |
 | **AMD ROCm / HIP** | `amdgpu` sysfs/hwmon | Compile-only (`ARGUS_HIP`) | Compile-only (`scripts/rocm_headless_bench.sh`) | **`COMPILE_VERIFIED` / Hardware `NOT TESTED`** |
 | **NVIDIA Blackwell (SM 10.0 / 12.0)** | — | — | — | **`NOT TESTED`** |
-| **Apple Silicon (Metal / macOS)** | Backend enum reserved | — | — | **`NOT TESTED`** |
+| **Apple Silicon (`arm64` macOS CPU)** | `sysctlbyname` + `host_statistics64` + `kern.memorystatus_vm_pressure_level` (PSI/cgroup unavailable) | Verified in hosted CI (`macos-15`, `Qwen2.5-0.5B Q4_0`, 47 ABI symbols, zero `libllama`). vs Linux CPU: `12/13` teacher-forced (`fa=true`, step-12 near-tie margin `0.02244`, peak diff `0.678622`), `16/16` (`fa=false`). Unsigned/un-notarized `.tar.gz` | N/A (native-only archive) | **`VERIFIED` (hosted CI CPU; physical Mac `NOT_TESTED`)** |
+| **Apple Silicon (`arm64` macOS Metal)** | `MTL0` / `Metal` reg-name discovery + `integrated_uma` (`hw.optional.arm64`, advisory `recommendedMaxWorkingSetSize`) | Compiles with embedded shaders (`libggml-metal.so`); hosted paravirtual Metal probe discovered `integrated_uma` and failed closed (`ZWAAN_STATUS_UNSUPPORTED`) on `FlashAttention` (`GGML_PREC_F32`, `head_dim=64 / f16`) | N/A | **`EXPERIMENTAL` / `NOT_TESTED` (physical Mac needed)** |
+| **Intel macOS (`x86_64` CPU)** | `sysctlbyname` + `host_statistics64` + `kern.memorystatus_vm_pressure_level` | Verified in hosted CI (`macos-15-intel`, AVX2 portable, `Qwen2.5-0.5B Q4_0`, 47 ABI symbols, zero `libllama`). **Bit-exact (`0.0`)** vs Linux CPU on both `fa=true` and `fa=false` (`16/16`). Unsigned/un-notarized `.tar.gz`; runner retires Aug/Nov 2027 | N/A (native-only archive) | **`VERIFIED` (hosted CI CPU; physical Mac `NOT_TESTED`)** |
+| **Intel macOS (`x86_64` Metal)** | `MTL0` / `Metal` reg-name discovery (`discrete_gpu`) | Compiles with embedded shaders (`libggml-metal.so`); hosted paravirtual Metal failed closed on `FlashAttention` (`GGML_PREC_F32`) | N/A | **`EXPERIMENTAL` / `NOT_TESTED`** |
 
 ## Physical Device Deduplication
 

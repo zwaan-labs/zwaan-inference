@@ -119,16 +119,24 @@ pub enum KvDtype {
 
 impl KvDtype {
     pub fn parse(name: &str) -> Self {
+        Self::parse_strict(name).unwrap_or(Self::Auto)
+    }
+
+    /// Strict parser rejecting unknown KV cache dtype strings instead of coercing to `Auto`.
+    pub fn parse_strict(name: &str) -> Result<Self, String> {
         match name.trim().to_ascii_lowercase().as_str() {
-            "f32" => Self::F32,
-            "f16" => Self::F16,
-            "bf16" => Self::Bf16,
-            "q8_0" => Self::Q8_0,
-            "q5_0" => Self::Q5_0,
-            "q5_1" => Self::Q5_1,
-            "q4_0" => Self::Q4_0,
-            "q4_1" => Self::Q4_1,
-            _ => Self::Auto,
+            "auto" => Ok(Self::Auto),
+            "f32" => Ok(Self::F32),
+            "f16" => Ok(Self::F16),
+            "bf16" => Ok(Self::Bf16),
+            "q8_0" => Ok(Self::Q8_0),
+            "q5_0" => Ok(Self::Q5_0),
+            "q5_1" => Ok(Self::Q5_1),
+            "q4_0" => Ok(Self::Q4_0),
+            "q4_1" => Ok(Self::Q4_1),
+            other => Err(format!(
+                "unsupported KV dtype {other:?} (supported on native: f16, q8_0, f32; experimental opt-in: q4_0)"
+            )),
         }
     }
 }

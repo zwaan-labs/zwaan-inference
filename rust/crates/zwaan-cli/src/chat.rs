@@ -426,16 +426,28 @@ pub fn run_chat_inprocess(
         .and_then(|lp| lp.effective_memory_config.as_ref())
         .map(|e| e.kv_cache_type.as_str())
         .unwrap_or(cfg.kv_cache_type.as_str());
-    // Native alpha.1 keeps Q4_0 KV experimental (never default from legacy v2 config).
+    // Keep Q4_0 KV experimental on native (preserve explicit user opt-in; coerce absent legacy default to f16).
     let kv = if implementation == zwaan_core::engine::EngineImplementation::Native
-        && eff_kv.eq_ignore_ascii_case(zwaan_core::config::DEFAULT_KV_CACHE_TYPE)
-        && cfg
-            .kv_cache_type
-            .eq_ignore_ascii_case(zwaan_core::config::DEFAULT_KV_CACHE_TYPE)
+        && launch_plan
+            .as_ref()
+            .and_then(|lp| lp.effective_memory_config.as_ref())
+            .is_none()
     {
-        KvDtype::F16
+        match KvDtype::parse_strict(cfg.effective_native_kv_cache_type()) {
+            Ok(dt) => dt,
+            Err(err) => {
+                eprintln!("Geçersiz KV cache türü: {err}");
+                return 1;
+            }
+        }
     } else {
-        KvDtype::parse(eff_kv)
+        match KvDtype::parse_strict(eff_kv) {
+            Ok(dt) => dt,
+            Err(err) => {
+                eprintln!("Geçersiz KV cache türü: {err}");
+                return 1;
+            }
+        }
     };
     let eff_ctx = launch_plan
         .as_ref()

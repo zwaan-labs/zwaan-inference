@@ -51,6 +51,35 @@ fn upgrades_v1_config_and_saves_atomically() {
     cfg.save_atomic(&path).unwrap();
     let reloaded = ZwaanConfig::load_or_default(&path).unwrap();
     assert_eq!(reloaded.schema_version, CONFIG_SCHEMA_VERSION);
+    assert!(reloaded.kv_cache_type_explicit);
+    assert_eq!(reloaded.effective_native_kv_cache_type(), "q4_0");
+
+    // Absent kv_cache_type in legacy config stays schema-compatible while native defaults to f16.
+    let absent_path = dir.path().join("legacy_absent_kv.json");
+    fs::write(
+        &absent_path,
+        r#"{"engine_mode":"inprocess","engine_backend":"native"}"#,
+    )
+    .unwrap();
+    let absent_cfg = ZwaanConfig::load_or_default(&absent_path).unwrap();
+    assert!(!absent_cfg.kv_cache_type_explicit);
+    assert_eq!(absent_cfg.kv_cache_type, "q4_0");
+    assert_eq!(absent_cfg.effective_native_kv_cache_type(), "f16");
+
+    // Env override marks kv_cache_type explicit so intentional experimental opt-in is preserved.
+    let mut env_cfg = ZwaanConfig::default();
+    assert_eq!(env_cfg.effective_native_kv_cache_type(), "f16");
+    env_cfg
+        .apply_env_lookup(|k| (k == "ZWAAN_KV_CACHE_TYPE").then(|| "q4_0".into()))
+        .unwrap();
+    assert!(env_cfg.kv_cache_type_explicit);
+    assert_eq!(env_cfg.effective_native_kv_cache_type(), "q4_0");
+
+    assert!(crate::engine::KvDtype::parse_strict("invalid_kv").is_err());
+    assert_eq!(
+        crate::engine::KvDtype::parse_strict("q4_0"),
+        Ok(crate::engine::KvDtype::Q4_0)
+    );
 }
 
 #[test]

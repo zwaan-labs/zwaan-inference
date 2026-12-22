@@ -115,10 +115,15 @@ pub fn run_doctor(
     let cfg = match ZwaanConfig::load_or_default(cfg_path) {
         Ok(c) => {
             let kv_display = if c.engine_backend == "native"
-                && c.kv_cache_type
-                    .eq_ignore_ascii_case(zwaan_core::config::DEFAULT_KV_CACHE_TYPE)
+                && c.effective_native_kv_cache_type() != c.kv_cache_type
             {
-                format!("{} (cli_native_effective=f16)", c.kv_cache_type)
+                format!(
+                    "{} (native_effective={})",
+                    c.kv_cache_type,
+                    c.effective_native_kv_cache_type()
+                )
+            } else if c.engine_backend == "native" && c.kv_cache_type.eq_ignore_ascii_case("q4_0") {
+                format!("{} (explicit experimental opt-in)", c.kv_cache_type)
             } else {
                 c.kv_cache_type.clone()
             };

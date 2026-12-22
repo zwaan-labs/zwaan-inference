@@ -278,7 +278,13 @@ jobs:
             python3 /work/tools/packaging/cuda_substrate_cache.py verify \
               --identity /work/.cuda-cache-meta/identity.json \
               --so-path /work/.cuda-substrate-cache/libggml-cuda.so \
-              --manifest /work/.cuda-substrate-cache/manifest.json
+              --manifest /work/.cuda-substrate-cache/manifest.json \
+              --require-provenance \
+              --expected-source-ref "$SOURCE_REF" \
+              --expected-source-sha "$SOURCE_SHA" \
+              --expected-run-id "$RUN_ID" \
+              --expected-workflow "$WORKFLOW_NAME" \
+              --expected-event-name "$EVENT_NAME"
             T_VER1="$(date +%s)"
             python3 tools/packaging/build_native_wheel.py \
               --repo-root /work \
@@ -450,7 +456,8 @@ jobs:
             python3 /work/tools/packaging/cuda_substrate_cache.py verify \
               --identity /work/.cuda-cache-meta/identity.json \
               --so-path /work/.cuda-substrate-cache/libggml-cuda.so \
-              --manifest /work/.cuda-substrate-cache/manifest.json
+              --manifest /work/.cuda-substrate-cache/manifest.json \
+              --require-provenance
             T_VER1="$(date +%s)"
             mkdir -p /tmp/ggml-cuda-build/bin
             cp /work/.cuda-substrate-cache/libggml-cuda.so /tmp/ggml-cuda-build/bin/libggml-cuda.so
@@ -544,7 +551,8 @@ jobs:
               [sys.executable, "/work/tools/packaging/cuda_substrate_cache.py", "verify",
                "--identity", str(ident_path),
                "--so-path", str(so),
-               "--manifest", str(corrupt_dir / "manifest.json")],
+               "--manifest", str(corrupt_dir / "manifest.json"),
+               "--require-provenance"],
               capture_output=True, text=True,
           )
           assert rc.returncode == 1 and "sha256 mismatch" in rc.stderr, (rc.returncode, rc.stderr)
@@ -562,7 +570,8 @@ jobs:
               [sys.executable, "/work/tools/packaging/cuda_substrate_cache.py", "verify",
                "--identity", str(incompat_path),
                "--so-path", str(cache_dir / "libggml-cuda.so"),
-               "--manifest", str(cache_dir / "manifest.json")],
+               "--manifest", str(cache_dir / "manifest.json"),
+               "--require-provenance"],
               capture_output=True, text=True,
           )
           assert rc2.returncode == 1 and "cpu_substrate_sha256 mismatch" in rc2.stderr, (rc2.returncode, rc2.stderr)

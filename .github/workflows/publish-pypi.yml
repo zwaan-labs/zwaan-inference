@@ -293,7 +293,8 @@ jobs:
             python3 /work/tools/packaging/cuda_substrate_cache.py verify \
               --identity /work/.cuda-cache-meta/identity.json \
               --so-path /work/.cuda-substrate-cache/libggml-cuda.so \
-              --manifest /work/.cuda-substrate-cache/manifest.json
+              --manifest /work/.cuda-substrate-cache/manifest.json \
+              --require-provenance
           '; then
             echo "cache_valid=true" >> "$GITHUB_OUTPUT"
             echo "CUDA substrate cache verified — reusing libggml-cuda.so."
@@ -358,6 +359,16 @@ jobs:
                 --workflow "$WORKFLOW_NAME" \
                 --event-name "$EVENT_NAME" \
                 --out-manifest /work/.cuda-substrate-cache/manifest.json
+              python3 /work/tools/packaging/cuda_substrate_cache.py verify \
+                --identity /work/.cuda-cache-meta/identity.json \
+                --so-path /work/.cuda-substrate-cache/libggml-cuda.so \
+                --manifest /work/.cuda-substrate-cache/manifest.json \
+                --require-provenance \
+                --expected-source-ref "$SOURCE_REF" \
+                --expected-source-sha "$SOURCE_SHA" \
+                --expected-run-id "$RUN_ID" \
+                --expected-workflow "$WORKFLOW_NAME" \
+                --expected-event-name "$EVENT_NAME"
               chmod -R a+rX /work/.cuda-substrate-cache
             fi
             python3 tools/packaging/build_native_wheel.py \

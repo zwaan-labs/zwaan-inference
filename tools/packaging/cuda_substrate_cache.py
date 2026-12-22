@@ -29,6 +29,88 @@ FORBIDDEN_NEEDED_SUBSTRS = ("libllama", "libargus", "libgomp")
 REQUIRED_NEEDED_SONAME = "libggml-base.so.1"
 REQUIRED_RUNPATH_TOKENS = ("$ORIGIN", "$ORIGIN/../../zwaan/_lib")
 REQUIRED_EXPORTED_SYMBOLS = ("ggml_backend_init", "ggml_backend_cuda_init", "ggml_backend_cuda_reg")
+REQUIRED_PROVENANCE_KEYS = ("source_sha", "run_id", "workflow", "event_name")
+MAX_FUTURE_SKEW_SECONDS = 300.0
+
+
+def _is_clean_str(val: Any) -> bool:
+    return isinstance(val, str) and bool(val.strip()) and val == val.strip() and all(ch.isprintable() for ch in val)
+
+
+def _validate_provenance(
+    manifest: dict[str, Any],
+    *,
+    require_provenance: bool,
+    expected_source_ref: str | None = None,
+    expected_source_sha: str | None = None,
+    expected_run_id: str | None = None,
+    expected_workflow: str | None = None,
+    expected_event_name: str | None = None,
+    max_provenance_age_days: float | None = None,
+) -> list[str]:
+    errs: list[str] = []
+    source_ref = manifest.get("source_ref")
+    if require_provenance or expected_source_ref is not None or "source_ref" in manifest:
+        if not _is_clean_str(source_ref):
+            errs.append(f"corrupted or missing manifest source_ref: {source_ref!r}")
+        elif expected_source_ref is not None and source_ref != expected_source_ref:
+            errs.append(f"provenance source_ref mismatch: {source_ref!r} != {expected_source_ref!r}")
+
+    built_at = manifest.get("built_at_utc")
+    if require_provenance or max_provenance_age_days is not None or "built_at_utc" in manifest:
+        if not _is_clean_str(built_at):
+            errs.append(f"corrupted or missing manifest built_at_utc: {built_at!r}")
+        else:
+            try:
+                ts = datetime.fromisoformat(built_at.replace("Z", "+00:00"))
+                if ts.tzinfo is None:
+                    raise ValueError("timestamp must include timezone")
+                ts_utc = ts.astimezone(timezone.utc)
+                now = datetime.now(timezone.utc)
+                age_s = (now - ts_utc).total_seconds()
+                if age_s < -MAX_FUTURE_SKEW_SECONDS:
+                    errs.append(f"corrupted manifest built_at_utc in future: {built_at!r}")
+                elif max_provenance_age_days is not None:
+                    if max_provenance_age_days <= 0 or age_s > max_provenance_age_days * 86400.0:
+                        errs.append(
+                            f"stale manifest provenance: built_at_utc={built_at!r} exceeds {max_provenance_age_days} days"
+                        )
+            except Exception as exc:
+                errs.append(f"corrupted manifest built_at_utc timestamp {built_at!r}: {exc}")
+
+    if "provenance" not in manifest:
+        if require_provenance or any(
+            v is not None for v in (expected_source_sha, expected_run_id, expected_workflow, expected_event_name)
+        ):
+            errs.append("missing required manifest provenance metadata")
+        return errs
+
+    prov = manifest.get("provenance")
+    if not isinstance(prov, dict) or not prov or not all(
+        _is_clean_str(k) and _is_clean_str(v) for k, v in prov.items()
+    ):
+        errs.append("malformed manifest provenance metadata")
+        return errs
+
+    if require_provenance:
+        missing = [k for k in REQUIRED_PROVENANCE_KEYS if k not in prov]
+        if missing:
+            errs.append(f"missing required manifest provenance fields: {missing}")
+
+    if "source_sha" in prov and not re.fullmatch(r"[0-9a-f]{40}", prov["source_sha"]):
+        errs.append(f"corrupted manifest provenance source_sha: {prov['source_sha']!r}")
+    if "run_id" in prov and not re.fullmatch(r"[1-9][0-9]*", prov["run_id"]):
+        errs.append(f"corrupted manifest provenance run_id: {prov['run_id']!r}")
+
+    for field, expected in (
+        ("source_sha", expected_source_sha),
+        ("run_id", expected_run_id),
+        ("workflow", expected_workflow),
+        ("event_name", expected_event_name),
+    ):
+        if expected is not None and prov.get(field) != expected:
+            errs.append(f"provenance {field} mismatch: {prov.get(field)!r} != {expected!r}")
+    return errs
 
 
 def _is_excluded_for_target_os(rel_posix: str, target_os: str | None) -> bool:
@@ -295,6 +377,12 @@ def verify_cached_artifact(
     manifest_path: Path,
     live_inspect: bool = True,
     require_provenance: bool = False,
+    expected_source_ref: str | None = None,
+    expected_source_sha: str | None = None,
+    expected_run_id: str | None = None,
+    expected_workflow: str | None = None,
+    expected_event_name: str | None = None,
+    max_provenance_age_days: float | None = None,
 ) -> list[str]:
     errs: list[str] = []
     if so_path.is_symlink():
@@ -323,15 +411,18 @@ def verify_cached_artifact(
         errs.append("cpu_substrate_sha256 mismatch (incompatible CPU GGML substrate)")
     if manifest.get("artifact_name") != ARTIFACT_NAME:
         errs.append(f"unexpected artifact_name: {manifest.get('artifact_name')!r}")
-    if "provenance" in manifest:
-        prov = manifest.get("provenance")
-        if not isinstance(prov, dict) or not prov or not all(
-            isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
-            for k, v in prov.items()
-        ):
-            errs.append("malformed manifest provenance metadata")
-    elif require_provenance:
-        errs.append("missing required manifest provenance metadata")
+    errs.extend(
+        _validate_provenance(
+            manifest,
+            require_provenance=require_provenance,
+            expected_source_ref=expected_source_ref,
+            expected_source_sha=expected_source_sha,
+            expected_run_id=expected_run_id,
+            expected_workflow=expected_workflow,
+            expected_event_name=expected_event_name,
+            max_provenance_age_days=max_provenance_age_days,
+        )
+    )
 
     actual_size = so_path.stat().st_size
     if actual_size <= 0 or actual_size != manifest.get("artifact_size_bytes"):
@@ -463,7 +554,7 @@ def run_preflight(
                 arch_elf=["sm_86", "sm_89"],
                 arch_ptx=["sm_75", "sm_80"],
                 source_sha="0" * 40,
-                run_id="0",
+                run_id="1",
                 workflow="preflight",
                 event_name="preflight",
             )
@@ -473,6 +564,12 @@ def run_preflight(
                 so_path=dummy_so,
                 manifest_path=dummy_man,
                 live_inspect=False,
+                require_provenance=True,
+                expected_source_ref="preflight",
+                expected_source_sha="0" * 40,
+                expected_run_id="1",
+                expected_workflow="preflight",
+                expected_event_name="preflight",
             )
             if rt_errs:
                 errs.extend(f"preflight manifest/verify roundtrip failed: {e}" for e in rt_errs)
@@ -523,6 +620,12 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--so-path", type=Path, required=True)
     p_ver.add_argument("--manifest", type=Path, required=True)
     p_ver.add_argument("--require-provenance", action="store_true")
+    p_ver.add_argument("--expected-source-ref", default=None)
+    p_ver.add_argument("--expected-source-sha", default=None)
+    p_ver.add_argument("--expected-run-id", default=None)
+    p_ver.add_argument("--expected-workflow", default=None)
+    p_ver.add_argument("--expected-event-name", default=None)
+    p_ver.add_argument("--max-provenance-age-days", type=float, default=None)
 
     p_pre = sub.add_parser("preflight")
     p_pre.add_argument("--require-packaging", action="store_true")
@@ -586,6 +689,12 @@ def main(argv: list[str] | None = None) -> int:
             manifest_path=args.manifest,
             live_inspect=True,
             require_provenance=args.require_provenance,
+            expected_source_ref=args.expected_source_ref,
+            expected_source_sha=args.expected_source_sha,
+            expected_run_id=args.expected_run_id,
+            expected_workflow=args.expected_workflow,
+            expected_event_name=args.expected_event_name,
+            max_provenance_age_days=args.max_provenance_age_days,
         )
         if errs:
             for e in errs:

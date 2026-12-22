@@ -2,7 +2,7 @@
 
 Loads `libzwaan_native_engine.so` (zero `libllama` dependency) from:
   1. Explicit `library_path` argument
-  2. `ZWAAN_NATIVE_ENGINE_LIB` (fallback `ARGUS_NATIVE_ENGINE_LIB`)
+  2. `ZWAAN_NATIVE_ENGINE_LIB`
   3. Bundled wheel payload `zwaan/_lib/libzwaan_native_engine.so`
   4. System dynamic linker search (`libzwaan_native_engine.so.1`)
 """
@@ -330,10 +330,9 @@ def native_library_path(explicit_path: Optional[Union[str, Path]] = None) -> Opt
     """Return the first discovered path to the native engine library, or `None`."""
     if explicit_path is not None:
         return Path(explicit_path)
-    for var in ("ZWAAN_NATIVE_ENGINE_LIB", "ARGUS_NATIVE_ENGINE_LIB"):
-        val = os.environ.get(var, "").strip()
-        if val:
-            return Path(val)
+    env_val = os.environ.get("ZWAAN_NATIVE_ENGINE_LIB", "").strip()
+    if env_val:
+        return Path(env_val)
     lib_dir = _bundled_lib_dir()
     for name in _NATIVE_LIB_NAMES:
         cand = lib_dir / name

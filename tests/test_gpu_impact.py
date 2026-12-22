@@ -249,6 +249,8 @@ def test_python_cuda12_selection_coexistence_and_numeric_sort(tmp_path: Path) ->
 def test_shared_windows_cuda_build_config_key() -> None:
     cfg_path = REPO_ROOT / "tools" / "packaging" / "windows_cuda_build_config.json"
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    script_path = REPO_ROOT / cfg["build_script"]
+    assert script_path.is_file()
     ident = windows_cuda_cache.build_identity(
         upstream_rev=cfg["upstream_rev"],
         substrate_src_dir=REPO_ROOT / cfg["substrate_src_dir"],
@@ -257,10 +259,25 @@ def test_shared_windows_cuda_build_config_key() -> None:
         cuda_architectures=cfg["cuda_architectures"],
         cmake_flags=cfg["cmake_flags"],
         runtime_linkage=cfg["runtime_linkage"],
+        build_script_path=script_path,
     )
     key = windows_cuda_cache.compute_cache_key(ident)
     assert key.startswith("ggml-cuda-win-v1-windows-x86_64-")
+    assert ident["build_script_sha256"]
     assert cfg["cuda_toolkit_version"] == "12.8.0"
+
+    # Modifying build_windows_cuda.cmd hash MUST invalidate the cache key.
+    ident_changed = windows_cuda_cache.build_identity(
+        upstream_rev=cfg["upstream_rev"],
+        substrate_src_dir=REPO_ROOT / cfg["substrate_src_dir"],
+        msvc_toolset="14.44.35207",
+        cuda_toolkit_version=cfg["cuda_toolkit_version"],
+        cuda_architectures=cfg["cuda_architectures"],
+        cmake_flags=cfg["cmake_flags"],
+        runtime_linkage=cfg["runtime_linkage"],
+        build_script_sha256="0" * 64,
+    )
+    assert windows_cuda_cache.compute_cache_key(ident_changed) != key
 
 
 def test_quickstart_is_ascii_and_cuda_launchers_check_all_three_dlls() -> None:

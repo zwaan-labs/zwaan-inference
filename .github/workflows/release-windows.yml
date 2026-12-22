@@ -21,7 +21,7 @@ on:
       version:
         description: "Product version label for dry-run packaging (e.g. 0.1.0-beta.2)"
         type: string
-        default: "0.1.0-beta.1"
+        default: "0.1.0-beta.2"
       build_cuda:
         description: "Compile ggml-cuda.dll and package CUDA ZIP (compile-only, no physical GPU)"
         type: boolean
@@ -48,6 +48,41 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      - name: Verify release tag aligns across Python, Rust, CMake, C ABI, and [cuda] extra
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python - <<'EOF'
+          import os, re, tomllib
+          from pathlib import Path
+          import zwaan
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          m = re.fullmatch(r"v(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.(\d+))?", tag)
+          assert m, f"Release tag {tag!r} must match vX.Y.Z or vX.Y.Z-(alpha|beta|rc).N"
+          base, pre, num = m.groups()
+          pre_map = {"alpha": "a", "beta": "b", "rc": "rc"}
+          expected_pep440 = f"{base}{pre_map[pre]}{num}" if pre else base
+          expected_semver = tag.lstrip("v")
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          assert pyproject["project"]["name"] == "zwaan-inference"
+          assert pyproject["project"]["version"] == expected_pep440, f"pyproject.toml != {expected_pep440!r}"
+          assert zwaan.__version__ == expected_pep440, f"zwaan.__version__ != {expected_pep440!r}"
+          cuda_reqs = pyproject["project"]["optional-dependencies"]["cuda"]
+          assert any(r.startswith(f"zwaan-inference-cuda=={expected_pep440}") for r in cuda_reqs), cuda_reqs
+
+          cargo_toml = tomllib.loads(Path("rust/Cargo.toml").read_text(encoding="utf-8"))
+          assert cargo_toml["workspace"]["package"]["version"] == expected_semver, "rust/Cargo.toml mismatch"
+          header = Path("include/zwaan_engine.h").read_text(encoding="utf-8")
+          assert f'#define ZWAAN_PRODUCT_VERSION "{expected_semver}"' in header
+          assert "#define ZWAAN_ENGINE_ABI_VERSION 1u" in header
+          cmake = Path("engine/CMakeLists.txt").read_text(encoding="utf-8")
+          assert f'set(ZWAAN_PRODUCT_VERSION "{expected_semver}")' in cmake
+          print(f"PASS: release tag {tag} aligned across Python ({expected_pep440}) and Rust/C/CMake ({expected_semver})")
+          EOF
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -127,7 +162,7 @@ jobs:
     name: Build Windows x86_64 CUDA 12.8 portable ZIP (compile-only, no physical GPU)
     if: github.event_name == 'release' || inputs.build_cuda == true
     runs-on: windows-2022
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -136,6 +171,41 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+
+      - name: Verify release tag aligns across Python, Rust, CMake, C ABI, and [cuda] extra
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python - <<'EOF'
+          import os, re, tomllib
+          from pathlib import Path
+          import zwaan
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          m = re.fullmatch(r"v(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.(\d+))?", tag)
+          assert m, f"Release tag {tag!r} must match vX.Y.Z or vX.Y.Z-(alpha|beta|rc).N"
+          base, pre, num = m.groups()
+          pre_map = {"alpha": "a", "beta": "b", "rc": "rc"}
+          expected_pep440 = f"{base}{pre_map[pre]}{num}" if pre else base
+          expected_semver = tag.lstrip("v")
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          assert pyproject["project"]["name"] == "zwaan-inference"
+          assert pyproject["project"]["version"] == expected_pep440, f"pyproject.toml != {expected_pep440!r}"
+          assert zwaan.__version__ == expected_pep440, f"zwaan.__version__ != {expected_pep440!r}"
+          cuda_reqs = pyproject["project"]["optional-dependencies"]["cuda"]
+          assert any(r.startswith(f"zwaan-inference-cuda=={expected_pep440}") for r in cuda_reqs), cuda_reqs
+
+          cargo_toml = tomllib.loads(Path("rust/Cargo.toml").read_text(encoding="utf-8"))
+          assert cargo_toml["workspace"]["package"]["version"] == expected_semver, "rust/Cargo.toml mismatch"
+          header = Path("include/zwaan_engine.h").read_text(encoding="utf-8")
+          assert f'#define ZWAAN_PRODUCT_VERSION "{expected_semver}"' in header
+          assert "#define ZWAAN_ENGINE_ABI_VERSION 1u" in header
+          cmake = Path("engine/CMakeLists.txt").read_text(encoding="utf-8")
+          assert f'set(ZWAAN_PRODUCT_VERSION "{expected_semver}")' in cmake
+          print(f"PASS: release tag {tag} aligned across Python ({expected_pep440}) and Rust/C/CMake ({expected_semver})")
+          EOF
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -177,6 +247,7 @@ jobs:
           Remove-Item -Recurse -Force ggml-substrate/src, ggml-substrate/include, ggml-substrate/common, ggml-substrate/tools, ggml-substrate/examples
 
       - name: Verify or install CUDA Toolkit 12.8 and compile ggml-cuda.dll
+        id: cuda-verify
         env:
           CACHE_HIT: ${{ steps.cuda-restore.outputs.cache-hit }}
           SOURCE_REF: ${{ github.ref }}
@@ -195,7 +266,7 @@ jobs:
               --manifest .cuda-win-cache/manifest.json
             if ($LASTEXITCODE -eq 0) { $cudaValid = $true }
           }
-          "cuda_cache_valid=$($cudaValid.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "cache_valid=$($cudaValid.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
 
           if (-not $cudaValid) {
             if (-not (Test-Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin\nvcc.exe") -or
@@ -230,7 +301,9 @@ jobs:
           }
 
       - name: Save verified Windows CUDA substrate cache
-        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+        if: >-
+          steps.cuda-verify.outputs.cache_valid != 'true' &&
+          (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cuda-win-cache

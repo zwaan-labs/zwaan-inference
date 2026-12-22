@@ -253,7 +253,7 @@ jobs:
     name: Windows x86_64 multi-arch CUDA 12.8 dry-run ZIP (no publish, branch-scoped cache)
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: windows-2022
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

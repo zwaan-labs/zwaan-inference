@@ -60,6 +60,8 @@ def build_identity(
     cmake_flags: list[str],
     runtime_linkage: str = "dynamic-MD",
     patch_sha256: str = "",
+    build_script_path: Path | None = None,
+    build_script_sha256: str = "",
 ) -> dict[str, Any]:
     if not re.fullmatch(r"[0-9a-f]{40}", upstream_rev):
         raise ValueError(f"upstream_rev must be a 40-char git SHA, got {upstream_rev!r}")
@@ -73,12 +75,22 @@ def build_identity(
         raise ValueError("runtime_linkage must be non-empty")
     if patch_sha256 and not re.fullmatch(r"[0-9a-f]{64}", patch_sha256):
         raise ValueError(f"patch_sha256 must be empty or 64-char hex, got {patch_sha256!r}")
+    resolved_script_sha = build_script_sha256
+    if build_script_path is not None:
+        if not build_script_path.is_file():
+            raise FileNotFoundError(f"build script not found: {build_script_path}")
+        resolved_script_sha = sha256_file(build_script_path)
+    if resolved_script_sha and not re.fullmatch(r"[0-9a-f]{64}", resolved_script_sha):
+        raise ValueError(
+            f"build_script_sha256 must be empty or 64-char hex, got {resolved_script_sha!r}"
+        )
 
     return {
         "schema": CACHE_SCHEMA,
         "os_arch": OS_ARCH,
         "upstream_rev": upstream_rev,
         "substrate_src_sha256": hash_directory(substrate_src_dir),
+        "build_script_sha256": resolved_script_sha,
         "patch_sha256": patch_sha256,
         "msvc_toolset": msvc_toolset.strip(),
         "cuda_toolkit_version": cuda_toolkit_version.strip(),
@@ -172,6 +184,7 @@ def main(argv: list[str] | None = None) -> int:
     pk.add_argument("--cuda-architectures", default=None)
     pk.add_argument("--cmake-flag", action="append", default=[])
     pk.add_argument("--runtime-linkage", default=None)
+    pk.add_argument("--build-script", type=Path, default=None, help="Shared Windows CUDA build script to hash into cache identity")
     pk.add_argument("--patch-sha256", default="")
     pk.add_argument("--out-identity", type=Path, required=True)
 
@@ -200,6 +213,7 @@ def main(argv: list[str] | None = None) -> int:
         cuda_archs = args.cuda_architectures or cfg.get("cuda_architectures")
         cmake_flags = args.cmake_flag if args.cmake_flag else list(cfg.get("cmake_flags") or [])
         runtime_linkage = args.runtime_linkage or cfg.get("runtime_linkage") or "dynamic-MD"
+        build_script = args.build_script or (Path(cfg["build_script"]) if cfg.get("build_script") else None)
         if not upstream_rev or sub_dir is None or not cuda_ver or not cuda_archs:
             ap.error("key requires --config or all of --upstream-rev, --substrate-src-dir, --cuda-toolkit-version, --cuda-architectures")
         ident = build_identity(
@@ -211,6 +225,7 @@ def main(argv: list[str] | None = None) -> int:
             cmake_flags=cmake_flags,
             runtime_linkage=runtime_linkage,
             patch_sha256=args.patch_sha256,
+            build_script_path=build_script,
         )
         args.out_identity.parent.mkdir(parents=True, exist_ok=True)
         args.out_identity.write_text(json.dumps(ident, indent=2, sort_keys=True) + "\n", encoding="utf-8")

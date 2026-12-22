@@ -434,6 +434,21 @@ pub fn render_discussion_markdown(report: &Value) -> String {
             "| **Run Mode** | `{run_mode}` (hardware-only probe) |\n"
         ));
     }
+    if let Some(n) = report.get("native").filter(|v| v.is_object()) {
+        let imp = n
+            .get("implementation_name")
+            .and_then(Value::as_str)
+            .unwrap_or("?");
+        let bk = n.get("backend_name").and_then(Value::as_str).unwrap_or("?");
+        let kv = n.get("kv_dtype").and_then(Value::as_str).unwrap_or("?");
+        let ver = n
+            .get("artifact_version")
+            .and_then(Value::as_str)
+            .unwrap_or(ver);
+        md.push_str(&format!(
+            "| **Native Engine** | `{imp}` (`{bk}`, KV `{kv}`, v`{ver}`) |\n"
+        ));
+    }
 
     if let Some(profiles) = report
         .pointer("/benchmark/profiles")

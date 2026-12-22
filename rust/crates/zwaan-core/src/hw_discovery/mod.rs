@@ -4,6 +4,8 @@
 pub mod bandwidth;
 pub mod gpu;
 pub mod providers;
+#[cfg(any(windows, test))]
+mod windows_cpu;
 pub use bandwidth::{
     build_thread_sweep, probe_ddr_bandwidth, summarize_curve, working_set_bytes_for_l3,
     DdrBandPoint, DdrBandwidthCurve,
@@ -225,21 +227,51 @@ pub fn format_cpu_mask_hex(cpu_ids: &[usize]) -> Option<String> {
 pub fn detect_cpu_isa() -> CpuIsaCapabilities {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let (avx2, avx512f, avx512vnni, avx512bf16, amx) = {
-        let flags = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-        let has_flag = |f: &str| {
-            flags.lines().any(|l| {
-                l.starts_with("flags")
-                    && l.split_once(':')
-                        .map(|(_, v)| v.split_whitespace().any(|tok| tok == f))
-                        .unwrap_or(false)
-            })
+        let avx512f = std::arch::is_x86_feature_detected!("avx512f");
+        #[cfg(target_os = "linux")]
+        let (linux_bf16, amx) = {
+            let flags = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+            let has_flag = |f: &str| {
+                flags.lines().any(|l| {
+                    l.starts_with("flags")
+                        && l.split_once(':')
+                            .map(|(_, v)| v.split_whitespace().any(|tok| tok == f))
+                            .unwrap_or(false)
+                })
+            };
+            (
+                has_flag("avx512_bf16"),
+                has_flag("amx_tile") || has_flag("amx_int8"),
+            )
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (linux_bf16, amx) = (false, false);
+
+        // AVX512_BF16 reuses ZMM state (already OS-enabled when avx512f is true).
+        let cpuid_bf16 = if avx512f {
+            #[cfg(target_arch = "x86")]
+            use std::arch::x86::__cpuid_count;
+            #[cfg(target_arch = "x86_64")]
+            use std::arch::x86_64::__cpuid_count;
+            // Older Rust toolchains mark __cpuid_count unsafe while newer ones make it safe.
+            #[allow(unused_unsafe)]
+            let max_leaf = unsafe { __cpuid_count(0, 0) }.eax;
+            #[allow(unused_unsafe)]
+            let leaf7_1_eax = if max_leaf >= 7 {
+                unsafe { __cpuid_count(7, 1) }.eax
+            } else {
+                0
+            };
+            (leaf7_1_eax & (1 << 5)) != 0
+        } else {
+            false
         };
         (
             std::arch::is_x86_feature_detected!("avx2"),
-            std::arch::is_x86_feature_detected!("avx512f"),
+            avx512f,
             std::arch::is_x86_feature_detected!("avx512vnni"),
-            has_flag("avx512_bf16"),
-            has_flag("amx_tile") || has_flag("amx_int8"),
+            linux_bf16 || cpuid_bf16,
+            amx,
         )
     };
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
@@ -584,7 +616,11 @@ pub fn discover_cpu_topology() -> CpuTopology {
     {
         discover_cpu_topology_macos()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        windows_cpu::discover_cpu_topology_windows()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         discover_cpu_topology_from(
             Path::new(DEFAULT_CPU_SYSFS),

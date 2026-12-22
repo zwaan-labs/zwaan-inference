@@ -250,6 +250,10 @@ pub struct ModelResourceProfile {
     pub kv_cache_bytes: u64,
     pub qsa_kpool_bytes: u64,
     pub recurrent_state_bytes: u64,
+    /// GPU D2D transactional shadow backup bytes (E1 default ON doubles GPU recurrent state).
+    pub recurrent_shadow_bytes: u64,
+    /// Temporary extra host RAM peak when opt-in `ZWAAN_CPU_REPACK=1` materializes Q4_0/Q4_K experts.
+    pub cpu_repack_temp_bytes: u64,
     pub gpu_scratch_bytes: u64,
     pub cpu_scratch_bytes: u64,
     pub total_model_bytes: u64,
@@ -336,6 +340,12 @@ pub fn build_model_resource_profile(
         u64::from(seqs),
         "recurrent_state*n_seq_max",
     )?;
+    let recurrent_shadow_bytes = recurrent_state_bytes;
+    let cpu_repack_temp_bytes = if is_moe && (layout.moe_repack_bytes_ratio > 0.0) {
+        ((moe_total_bytes as f64) * layout.moe_repack_bytes_ratio.clamp(0.0, 1.0)).ceil() as u64
+    } else {
+        0
+    };
     let gpu_scratch_mib = if is_moe { 240.0 } else { 160.0 }
         + (n_ctx.saturating_sub(8_192) as f64) * (32.0 / 32_768.0);
     let gpu_scratch_bytes = mib_to_bytes_checked(gpu_scratch_mib)?;
@@ -363,6 +373,8 @@ pub fn build_model_resource_profile(
         kv_cache_bytes,
         qsa_kpool_bytes,
         recurrent_state_bytes,
+        recurrent_shadow_bytes,
+        cpu_repack_temp_bytes,
         gpu_scratch_bytes,
         cpu_scratch_bytes,
         total_model_bytes,
@@ -404,6 +416,15 @@ impl Default for AdaptivePlanRequest {
             native_engine: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ImplementationStatus {
+    ImplementedExecutable,
+    ImplementedUnverified,
+    EstimatedUnimplemented,
+    Unsupported,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -463,6 +484,7 @@ pub struct CostEstimate {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CandidatePlanEvaluation {
     pub strategy: ExecutionStrategy,
+    pub implementation_status: ImplementationStatus,
     pub feasible: bool,
     pub rejection_reasons: Vec<String>,
     pub n_gpu_layers: usize,
@@ -547,7 +569,7 @@ pub fn plan_adaptive_execution(
     let mut feasible: Vec<CandidatePlanEvaluation> = Vec::new();
     let mut rejected: Vec<CandidatePlanEvaluation> = Vec::new();
     for c in candidates {
-        if c.feasible {
+        if c.feasible && c.implementation_status == ImplementationStatus::ImplementedExecutable {
             feasible.push(c);
         } else {
             rejected.push(c);
@@ -597,8 +619,25 @@ pub fn plan_adaptive_execution(
         limitations.push("Expert cache hit rate uses concave fraction heuristic until workload routing telemetry is provided.".into());
     }
 
-    let confidence = if hw.ddr_bw_measured && hw.gpu.as_ref().is_none_or(|g| g.pcie_bw_measured) {
+    let all_measured = hw.ddr_bw_measured
+        && hw.storage_bw_measured
+        && hw.gpu.as_ref().is_none_or(|g| g.pcie_bw_measured);
+    if hw.gpu.is_some() {
+        limitations.push(
+            "GPU VRAM bandwidth uses class fallback constant rather than a live device memory probe."
+                .into(),
+        );
+    }
+    if model.is_moe && model.cpu_repack_temp_bytes > 0 {
+        limitations.push(format!(
+            "Opt-in ZWAAN_CPU_REPACK=1 adds ~{:.1} MiB temporary/anon host RAM peak plus startup repack time (not enabled by default).",
+            model.cpu_repack_temp_bytes as f64 / BYTES_PER_MIB
+        ));
+    }
+    let confidence = if all_measured && hw.gpu.is_none() {
         "calibrated_analytical"
+    } else if hw.ddr_bw_measured || hw.gpu.as_ref().is_some_and(|g| g.pcie_bw_measured) {
+        "partially_calibrated_analytical"
     } else {
         "uncalibrated_analytical"
     }

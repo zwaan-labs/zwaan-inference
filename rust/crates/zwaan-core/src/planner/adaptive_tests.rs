@@ -135,12 +135,35 @@ fn large_moe_on_pcie_gen3_x4_avoids_full_layer_streaming_for_decode() {
         ..Default::default()
     };
     let rep = plan_adaptive_execution(&lay, &hw, &req).unwrap();
-    let sel = rep.selected.expect("mmap hybrid/cpu should fit");
+    let sel = rep
+        .selected
+        .expect("executable cpu-experts fallback should fit");
     assert_ne!(sel.strategy, ExecutionStrategy::NativeMoeStreamLayerMajor);
-    assert_eq!(sel.strategy, ExecutionStrategy::NativeMoeHybridHotCache);
+    assert_eq!(sel.strategy, ExecutionStrategy::NativeMoeCpuExperts);
+    assert_eq!(
+        sel.implementation_status,
+        ImplementationStatus::ImplementedExecutable
+    );
+    // Unimplemented Z6 hot-expert cache must never be selected as an executable plan.
+    let hot = rep
+        .rejected
+        .iter()
+        .find(|c| c.strategy == ExecutionStrategy::NativeMoeHybridHotCache)
+        .expect("hot cache should appear in rejected/estimated list");
+    assert!(!hot.feasible);
+    assert_eq!(
+        hot.implementation_status,
+        ImplementationStatus::EstimatedUnimplemented
+    );
+    assert!(hot
+        .rejection_reasons
+        .iter()
+        .any(|r| r.contains("not_implemented")));
     // Should honestly acknowledge it cannot hit 25 ms/tok when working set > avail RAM on SATA SSD.
     assert_eq!(sel.cost.meets_target_decode_tok_s, Some(false));
     assert!(sel.cost.decode_storage_ms > 0.0);
+    // VRAM BW and storage BW are not live-probed, so confidence must not overclaim full calibration.
+    assert_eq!(rep.confidence, "partially_calibrated_analytical");
 }
 
 #[test]
@@ -198,4 +221,41 @@ fn uma_and_psi_pressure_rules_enforced() {
 fn checked_arithmetic_rejects_overflowing_kv() {
     let lay = make_layout(1, 100.0, 0, 0.0, 0, 0, u64::MAX / 2);
     assert!(build_model_resource_profile(&lay, 1024, 1, "f16").is_err());
+}
+
+#[test]
+fn recurrent_shadow_and_unknown_ram_fail_closed() {
+    let mut lay = make_layout(4, 200.0, 0, 0.0, 0, 0, 512);
+    lay.capabilities.recurrent.state_bytes_per_seq = 128 * 1024 * 1024;
+    let model = build_model_resource_profile(&lay, 512, 2, "f16").unwrap();
+    assert_eq!(model.recurrent_shadow_bytes, model.recurrent_state_bytes);
+    assert_eq!(model.recurrent_shadow_bytes, 256 * 1024 * 1024);
+
+    // Unknown RAM (0 bytes) must fail closed rather than assuming infinite memory.
+    let zero_ram_hw = make_hw(3784.0, 0.0, 0.0, false, 3.13, 38.5, None);
+    let rep = plan_adaptive_execution(&lay, &zero_ram_hw, &AdaptivePlanRequest::default()).unwrap();
+    assert!(rep.selected.is_none());
+    assert!(rep
+        .rejected
+        .iter()
+        .all(|c| c.rejection_reasons.iter().any(|r| r.contains("unknown"))));
+
+    // Full GPU budget must include E1 recurrent shadow backup (2x state).
+    let tight_vram_hw = make_hw(1300.0, 16_000.0, 32_000.0, false, 3.13, 38.5, None);
+    let rep_fg = plan_adaptive_execution(
+        &lay,
+        &tight_vram_hw,
+        &AdaptivePlanRequest {
+            n_ctx: 512,
+            n_seq_max: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fg = rep_fg
+        .rejected
+        .iter()
+        .find(|c| c.strategy == ExecutionStrategy::FullGpuResident)
+        .expect("shadow backup should push FullGpuResident over 1300 MiB VRAM");
+    assert!(!fg.feasible);
 }

@@ -86,11 +86,31 @@ inline const char * zwaan_backend_compiled_name() {
 #endif
 }
 
+inline const char * zwaan_backend_dev_reg_name(ggml_backend_dev_t dev) {
+    if (!dev) { return ""; }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    const char * rname = reg ? ggml_backend_reg_name(reg) : nullptr;
+    return rname ? rname : "";
+}
+
+inline bool zwaan_backend_dev_is_metal(ggml_backend_dev_t dev) {
+    if (!dev) { return false; }
+    const char * rname = zwaan_backend_dev_reg_name(dev);
+    if (std::strncmp(rname, "Metal", 5) == 0 || std::strncmp(rname, "metal", 5) == 0) {
+        return true;
+    }
+    const char * dname = ggml_backend_dev_name(dev);
+    if (!dname) { return false; }
+    // Upstream ggml-metal (1579b02) uses device name "MTL0" while registry name is "Metal".
+    return std::strncmp(dname, "Metal", 5) == 0 ||
+           std::strncmp(dname, "metal", 5) == 0 ||
+           std::strncmp(dname, "MTL", 3) == 0 ||
+           std::strncmp(dname, "mtl", 3) == 0;
+}
+
 inline bool zwaan_backend_is_apple_unified_metal(ggml_backend_dev_t dev) {
 #if defined(__APPLE__)
-    if (!dev) { return false; }
-    const char * dname = ggml_backend_dev_name(dev);
-    if (!dname || std::strncmp(dname, "Metal", 5) != 0) { return false; }
+    if (!zwaan_backend_dev_is_metal(dev)) { return false; }
     // Upstream ggml-metal (1579b02) reports GGML_BACKEND_DEVICE_TYPE_GPU even on unified-memory
     // Apple Silicon SoCs. Check OS architecture capability rather than hardcoded chip names.
     return zwaan::native::platform::is_apple_silicon_host();
@@ -144,7 +164,7 @@ inline ZwaanBackendCaps zwaan_backend_classify_dev(ggml_backend_dev_t dev) {
     } else if (std::strncmp(dname, "Vulkan", 6) == 0) {
         caps.kind = ZWAAN_BACKEND_VULKAN;
         caps.name = "vulkan";
-    } else if (std::strncmp(dname, "Metal", 5) == 0) {
+    } else if (zwaan_backend_dev_is_metal(dev)) {
         caps.kind = ZWAAN_BACKEND_METAL;
         caps.name = "metal";
     } else if (!caps.is_gpu) {

@@ -41,7 +41,8 @@ uint32_t map_backend_kind(const char * backend_name) {
     if (std::strstr(backend_name, "CUDA") || std::strstr(backend_name, "cuda"))     { return ZWAAN_BACKEND_KIND_CUDA; }
     if (std::strstr(backend_name, "ROCm") || std::strstr(backend_name, "HIP"))      { return ZWAAN_BACKEND_KIND_ROCM; }
     if (std::strstr(backend_name, "Vulkan") || std::strstr(backend_name, "vulkan")) { return ZWAAN_BACKEND_KIND_VULKAN; }
-    if (std::strstr(backend_name, "Metal") || std::strstr(backend_name, "metal"))   { return ZWAAN_BACKEND_KIND_METAL; }
+    if (std::strstr(backend_name, "Metal") || std::strstr(backend_name, "metal") ||
+        std::strstr(backend_name, "MTL")   || std::strstr(backend_name, "mtl"))     { return ZWAAN_BACKEND_KIND_METAL; }
     if (std::strstr(backend_name, "CPU") || std::strstr(backend_name, "cpu"))       { return ZWAAN_BACKEND_KIND_CPU; }
     return ZWAAN_BACKEND_KIND_UNKNOWN;
 }
@@ -216,14 +217,23 @@ ZWAAN_API zwaan_status_t zwaan_engine_create(
 
         ggml_backend_dev_t gpu = select_gpu_device_dynamic(nullptr);
         if (gpu) {
-            const char * nm = ggml_backend_dev_name(gpu);
-            const uint32_t bk = map_backend_kind(nm);
-            switch (bk) {
-                case ZWAAN_BACKEND_KIND_CUDA:   eng->primary_backend_name = "cuda"; break;
-                case ZWAAN_BACKEND_KIND_ROCM:   eng->primary_backend_name = "rocm"; break;
-                case ZWAAN_BACKEND_KIND_VULKAN: eng->primary_backend_name = "vulkan"; break;
-                case ZWAAN_BACKEND_KIND_METAL:  eng->primary_backend_name = "metal"; break;
-                default:                        eng->primary_backend_name = "gpu"; break;
+            const auto gpu_caps = zwaan_backend_classify_dev(gpu);
+            switch (gpu_caps.kind) {
+                case ZWAAN_BACKEND_CUDA:   eng->primary_backend_name = "cuda"; break;
+                case ZWAAN_BACKEND_ROCM:   eng->primary_backend_name = "rocm"; break;
+                case ZWAAN_BACKEND_VULKAN: eng->primary_backend_name = "vulkan"; break;
+                case ZWAAN_BACKEND_METAL:  eng->primary_backend_name = "metal"; break;
+                default: {
+                    const uint32_t bk = map_backend_kind(ggml_backend_dev_name(gpu));
+                    switch (bk) {
+                        case ZWAAN_BACKEND_KIND_CUDA:   eng->primary_backend_name = "cuda"; break;
+                        case ZWAAN_BACKEND_KIND_ROCM:   eng->primary_backend_name = "rocm"; break;
+                        case ZWAAN_BACKEND_KIND_VULKAN: eng->primary_backend_name = "vulkan"; break;
+                        case ZWAAN_BACKEND_KIND_METAL:  eng->primary_backend_name = "metal"; break;
+                        default:                        eng->primary_backend_name = "gpu"; break;
+                    }
+                    break;
+                }
             }
         } else {
             eng->primary_backend_name = "cpu";

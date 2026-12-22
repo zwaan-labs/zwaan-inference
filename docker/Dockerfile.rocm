@@ -1,5 +1,5 @@
-# Zwaan Inference — AMD ROCm/HIP build (MI300X gfx942, MI200 gfx90a, RDNA3 gfx1100/gfx1101)
-# Status: Compile-verified; physical AMD MI300X runtime validation pending hardware access.
+# Zwaan Inference — Native-only AMD ROCm/HIP build (zero libllama, zero argus.patch)
+# Status: Native-only recipe; physical AMD ROCm runtime NOT_TESTED (pending hardware access).
 FROM rocm/dev-ubuntu-24.04:6.3.3-complete AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -19,15 +19,23 @@ COPY . .
 
 RUN cargo build --manifest-path rust/Cargo.toml --release --bins
 
-RUN git init -q /src/llama.cpp \
- && git -C /src/llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git \
- && git -C /src/llama.cpp fetch -q --depth 1 origin "${LLAMA_CPP_REV}" \
- && git -C /src/llama.cpp checkout -q FETCH_HEAD \
- && git -C /src/llama.cpp apply /src/zwaan/integrations/llama.cpp/argus.patch \
- && cmake -S /src/llama.cpp -B /src/llama.cpp/build-rocm \
+# Fetch isolated GGML compute substrate and physically delete llama.cpp sources/headers.
+RUN git init -q /tmp/ggml-substrate \
+ && git -C /tmp/ggml-substrate remote add origin https://github.com/ggml-org/llama.cpp.git \
+ && git -C /tmp/ggml-substrate fetch -q --depth 1 origin "${LLAMA_CPP_REV}" \
+ && git -C /tmp/ggml-substrate checkout -q FETCH_HEAD \
+ && rm -rf /tmp/ggml-substrate/src /tmp/ggml-substrate/include /tmp/ggml-substrate/common \
+           /tmp/ggml-substrate/tools /tmp/ggml-substrate/examples \
+ && cmake -S engine/cmake/ggml_substrate -B /tmp/ggml-build \
+      -DZWAAN_GGML_SRC_DIR=/tmp/ggml-substrate/ggml \
       -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang \
       -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+      -DBUILD_SHARED_LIBS=ON \
+      -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+      -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+      -DGGML_OPENMP=OFF \
+      -DGGML_BACKEND_DL=ON \
       -DGGML_HIP=ON \
       -DGPU_TARGETS="${GPU_TARGETS}" \
       -DAMDGPU_TARGETS="${GPU_TARGETS}" \
@@ -35,24 +43,35 @@ RUN git init -q /src/llama.cpp \
       -DGGML_CUDA_FA=ON \
       -DGGML_CUDA_FA_QUANTS="q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16" \
       -DGGML_NATIVE=OFF \
-      -DLLAMA_CURL=OFF \
-      -DARGUS_CORE_DIR=/src/zwaan/argus_cache/csrc \
- && cmake --build /src/llama.cpp/build-rocm --target llama-server -j"$(nproc)"
+ && cmake --build /tmp/ggml-build -j"$(nproc)" \
+ && cmake -S engine -B /tmp/engine-build \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DZWAAN_BUILD_REFERENCE=OFF \
+      -DZWAAN_BUILD_LEGACY_ARGUS_LIBS=OFF \
+      -DZWAAN_GGML_INCLUDE_DIR=/tmp/ggml-substrate/ggml/include \
+      -DZWAAN_GGML_LIB_DIR=/tmp/ggml-build/bin \
+      -DZWAAN_OUTPUT_DIR=/tmp/engine-out \
+ && cmake --build /tmp/engine-build -j"$(nproc)" \
+ && mkdir -p /opt/zwaan/lib \
+ && cp -a /tmp/ggml-build/bin/. /opt/zwaan/lib/ \
+ && cp -a /tmp/engine-out/. /opt/zwaan/lib/
 
 FROM rocm/dev-ubuntu-24.04:6.3.3-complete AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libgomp1 libssl3 ca-certificates curl \
+    libssl3 ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /src/zwaan/rust/target/release/zwaan /usr/local/bin/zwaan
 COPY --from=builder /src/zwaan/rust/target/release/zwaand /usr/local/bin/zwaand
-COPY --from=builder /src/llama.cpp/build-rocm/bin/ /opt/zwaan/bin/
+COPY --from=builder /opt/zwaan/lib/ /opt/zwaan/lib/
 
 ENV ROCM_PATH="/opt/rocm"
-ENV LD_LIBRARY_PATH="/opt/zwaan/bin:/opt/rocm/lib"
-ENV ZWAAN_LLAMA_SERVER="/opt/zwaan/bin/llama-server"
+ENV LD_LIBRARY_PATH="/opt/zwaan/lib:/opt/rocm/lib"
+ENV ZWAAN_NATIVE_ENGINE_LIB="/opt/zwaan/lib/libzwaan_native_engine.so.1"
+ENV ZWAAN_ENGINE_MODE="inprocess"
+ENV ZWAAN_ENGINE_BACKEND="native"
 ENV ZWAAN_DEVICE_MODE="rocm"
 
 EXPOSE 8899
-ENTRYPOINT ["/usr/local/bin/zwaand", "--host", "0.0.0.0", "--port", "8899", "--manage-backend"]
+ENTRYPOINT ["/usr/local/bin/zwaand", "--host", "0.0.0.0", "--port", "8899", "--engine", "inprocess", "--engine-backend", "native"]

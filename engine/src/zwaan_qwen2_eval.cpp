@@ -155,7 +155,8 @@ ExecResult Qwen2Runner::eval_ubatch(
         plan_settled = true;
         if (cfg_.paged_kv) { pkv_.abort_batch_write(pplan); }
         else               { kv_.abort_batch_write(plan); }
-        if (is_hybrid_) {
+        // When skip_tx_backups is true, eval_batch owns pre_snaps rollback (and invalidates on restore failure).
+        if (is_hybrid_ && !skip_tx_backups) {
             std::string rerr;
             if (recr_.abort_batch_write(rplan, &rerr) != RecurrentStatus::Ok) {
                 invalidated_.store(true, std::memory_order_release);

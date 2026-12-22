@@ -104,7 +104,7 @@ struct ZwaanHostMemorySnapshot {
         const size_t reserve   = dynamic_os_reserve_bytes(explicit_reserve_bytes);
         const bool psi_crit    = psi_available && (psi_full_avg10 >= 20.0 || psi_some_avg10 >= 45.0);
         const bool psi_elev    = psi_available && (psi_full_avg10 >= 5.0 || psi_some_avg10 >= 15.0);
-        const bool swap_crit   = swap_total_bytes > 0 && swap_free_bytes < (swap_total_bytes / 8) && proc_vmswap_bytes > 0;
+        const bool swap_crit   = swap_total_bytes > 0 && swap_free_bytes < (swap_total_bytes / 8);
         const bool swap_elev   = proc_vmswap_bytes > (mem_total_bytes > 0 ? std::max<size_t>(size_t(32) << 20, mem_total_bytes / 256) : (size_t(64) << 20));
         // Windows-specific pressure rule using commit headroom rather than fabricated swap metrics.
         const bool commit_crit = win_commit_limit_bytes > 0 && win_commit_avail_bytes < reserve;

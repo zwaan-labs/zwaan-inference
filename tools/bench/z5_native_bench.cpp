@@ -514,6 +514,7 @@ int main(int argc, char ** argv) {
            << ",\"exp_mmap_mib\":" << (static_cast<double>(mem.routed_experts_cpu_mmap) / (1024.0 * 1024.0))
            << ",\"kv_mib\":" << (static_cast<double>(mem.kv_cache_bytes) / (1024.0 * 1024.0))
            << ",\"recr_mib\":" << (static_cast<double>(mem.recurrent_state_bytes) / (1024.0 * 1024.0))
+           << ",\"tx_backup_mib\":" << (static_cast<double>(mem.tx_backup_bytes) / (1024.0 * 1024.0))
            << ",\"qsa_mib\":" << (static_cast<double>(mem.qsa_kpool_bytes) / (1024.0 * 1024.0))
            << ",\"ws_gpu_mib\":" << (static_cast<double>(mem.compute_workspace_gpu) / (1024.0 * 1024.0))
            << ",\"route_events\":" << route_events

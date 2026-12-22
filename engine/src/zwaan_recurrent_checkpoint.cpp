@@ -349,6 +349,7 @@ RecurrentStatus RecurrentStateStore::migrate_all_tier(
     }
     struct SavedQsa { size_t layer_idx; std::vector<uint8_t> buf; uint64_t csum; };
     std::vector<SavedQsa> saved_qsa;
+    sync_gpu_locked();
     for (size_t i = 0; i < layers_.size(); ++i) {
         if (layers_[i].qsa_kpool) {
             const size_t nb = ggml_nbytes(layers_[i].qsa_kpool);
@@ -365,9 +366,15 @@ RecurrentStatus RecurrentStateStore::migrate_all_tier(
     ggml_context * new_ctx = nullptr;
     uint64_t new_bytes = 0;
     bool new_has_shadow = false;
-    if (!allocate_tier_buffers_locked(dst_tier, new_layers, new_handles, new_ctx, new_bytes, err_out, &new_has_shadow)) {
-        counters_.mig_failures += 1;
-        return RecurrentStatus::OutOfMemory;
+    if (!allocate_tier_buffers_locked(dst_tier, new_layers, new_handles, new_ctx, new_bytes, err_out, &new_has_shadow, /*allow_gpu_shadow=*/true)) {
+        const bool can_retry_no_shadow =
+            dst_tier == KvTier::Gpu && cfg_.enable_tx_backups && gpu_backend_ &&
+            (!err_out || err_out->find("overflow") == std::string::npos);
+        if (!can_retry_no_shadow ||
+            !allocate_tier_buffers_locked(dst_tier, new_layers, new_handles, new_ctx, new_bytes, err_out, &new_has_shadow, /*allow_gpu_shadow=*/false)) {
+            counters_.mig_failures += 1;
+            return RecurrentStatus::OutOfMemory;
+        }
     }
 
     // Write into destination slab and optionally verify exact byte checksum BEFORE releasing source!
@@ -384,6 +391,7 @@ RecurrentStatus RecurrentStateStore::migrate_all_tier(
     active_tier_ = dst_tier;
     tier_bytes_ = new_bytes;
     d2d_backup_active_ = new_has_shadow;
+    tier_epoch_ += 1;
 
     for (const auto & sr : rows) {
         if (!write_seq_bytes_locked(sr.s, sr.c, sr.m, sr.p, err_out)) {

@@ -648,11 +648,18 @@ fn resolve_inprocess_params(
         } else {
             cfg.num_ctx
         });
+    let is_native = caps.implementation_name.contains("native");
     let eff_kv = lp
         .effective_memory_config
         .as_ref()
         .map(|e| e.kv_cache_type.clone())
-        .unwrap_or_else(|| cfg.kv_cache_type.clone());
+        .unwrap_or_else(|| {
+            if is_native {
+                cfg.effective_native_kv_cache_type().to_string()
+            } else {
+                cfg.kv_cache_type.clone()
+            }
+        });
     let summary = lp.summary;
     let placement = lp.placement;
 
@@ -675,7 +682,6 @@ fn resolve_inprocess_params(
         tensor_overrides: cfg.tensor_overrides.clone().unwrap_or_default(),
     };
 
-    let is_native = caps.implementation_name.contains("native");
     let is_cpu_backend = caps.backend_name.eq_ignore_ascii_case("cpu");
     let hw_snap = cached_hardware_snapshot(&caps.backend_name, false);
 
@@ -695,7 +701,7 @@ fn resolve_inprocess_params(
     let n_ctx = eff_ctx.max(512);
     let n_ubatch = cfg.ubatch_size.unwrap_or(512).min(n_ctx);
 
-    let kv_dt = KvDtype::parse(&eff_kv);
+    let kv_dt = KvDtype::parse_strict(&eff_kv)?;
     let mut cp = ContextParams {
         n_ctx,
         n_batch: cfg.batch_size.unwrap_or(n_ctx.clamp(512, 8192)),

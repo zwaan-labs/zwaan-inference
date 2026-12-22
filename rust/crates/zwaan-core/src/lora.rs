@@ -332,7 +332,7 @@ impl<'a> Default for MultiLoraPlanRequest<'a> {
         Self {
             free_vram_mib: None,
             num_ctx: 32_768,
-            kv_cache_type: "q4_0",
+            kv_cache_type: "f16",
             configured_lora_scales: None,
             configured_lora_paths: None,
             extra_dirs: &[],

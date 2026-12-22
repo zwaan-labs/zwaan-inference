@@ -839,9 +839,10 @@ async fn main() {
             if let Some(c) = num_ctx {
                 cfg.num_ctx = c;
             }
-            let kv_explicit = kv_cache_type.is_some();
+            let kv_explicit = kv_cache_type.is_some() || cfg.kv_cache_type_explicit;
             if let Some(kv) = kv_cache_type {
                 cfg.kv_cache_type = kv;
+                cfg.kv_cache_type_explicit = true;
             }
             if let Some(vp) = vram_profile {
                 cfg.vram_profile = vp;
@@ -918,14 +919,9 @@ async fn main() {
             if let Some(eb) = with_legacy_env(engine_backend, "ARGUS_ENGINE_BACKEND") {
                 cfg.engine_backend = eb.to_ascii_lowercase();
             }
-            // Native alpha.1 keeps Q4_0 KV experimental (never default from legacy v2 config).
-            if cfg.engine_backend == "native"
-                && !kv_explicit
-                && cfg
-                    .kv_cache_type
-                    .eq_ignore_ascii_case(zwaan_core::config::DEFAULT_KV_CACHE_TYPE)
-            {
-                cfg.kv_cache_type = "f16".into();
+            // Keep Q4_0 KV experimental on native (never default from absent legacy v3 config).
+            if cfg.engine_backend == "native" && !kv_explicit {
+                cfg.kv_cache_type = cfg.effective_native_kv_cache_type().into();
             }
             if let Err(e) = cfg.validate() {
                 eprintln!("Geçersiz yapılandırma: {e}");

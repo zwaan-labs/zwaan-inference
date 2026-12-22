@@ -171,6 +171,10 @@ pub struct ZwaanConfig {
     /// Opt-in conservative weight-budget check before handing unknown layouts to upstream fit.
     pub memory_fit_preflight: bool,
     pub kv_cache_type: String,
+    /// Tracks whether `kv_cache_type` was explicitly provided by config, env, or CLI
+    /// (distinguishes absent legacy schema-v3 defaults from explicit experimental `q4_0` opt-in).
+    #[serde(skip)]
+    pub kv_cache_type_explicit: bool,
     pub kv_offload: AutoOrBool,
     pub spec_type: Option<String>,
     pub spec_draft_n_max: u32,
@@ -286,6 +290,7 @@ impl Default for ZwaanConfig {
             num_ctx: DEFAULT_NUM_CTX,
             memory_fit_preflight: false,
             kv_cache_type: DEFAULT_KV_CACHE_TYPE.into(),
+            kv_cache_type_explicit: false,
             kv_offload: AutoOrBool::Text("auto".into()),
             spec_type: None,
             spec_draft_n_max: 4,
@@ -472,12 +477,31 @@ impl ZwaanConfig {
         self.num_ctx == AUTO_NUM_CTX || self.kv_cache_type == "auto"
     }
 
+    /// Resolve effective KV dtype for the native engine: absent legacy schema-v3 defaults
+    /// (`q4_0`) coerce to `f16` so experimental `q4_0` KV is never enabled implicitly.
+    pub fn effective_native_kv_cache_type(&self) -> &str {
+        if !self.kv_cache_type_explicit
+            && self
+                .kv_cache_type
+                .eq_ignore_ascii_case(DEFAULT_KV_CACHE_TYPE)
+        {
+            "f16"
+        } else {
+            self.kv_cache_type.as_str()
+        }
+    }
+
     pub fn load_or_default(path: &Path) -> Result<Self> {
         if !path.is_file() {
             return Ok(Self::default());
         }
         let raw = fs::read_to_string(path)?;
-        let mut cfg: Self = serde_json::from_str(&raw)?;
+        let raw_val: serde_json::Value = serde_json::from_str(&raw)?;
+        let kv_explicit = raw_val
+            .as_object()
+            .is_some_and(|obj| obj.contains_key("kv_cache_type"));
+        let mut cfg: Self = serde_json::from_value(raw_val)?;
+        cfg.kv_cache_type_explicit = kv_explicit;
         if cfg.schema_version == 0 {
             cfg.schema_version = 1;
         }
@@ -779,6 +803,7 @@ impl ZwaanConfig {
         }
         if let Some(v) = non_empty("KV_CACHE_TYPE") {
             self.kv_cache_type = v;
+            self.kv_cache_type_explicit = true;
         }
         if let Some(v) = non_empty("VRAM_PROFILE") {
             self.vram_profile = v;

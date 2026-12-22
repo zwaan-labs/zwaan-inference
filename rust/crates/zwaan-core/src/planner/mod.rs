@@ -269,7 +269,7 @@ impl<'a> Default for UniversalPlanRequest<'a> {
             free_ram_mib: None,
             num_ctx: 32_768,
             n_seq_max: 1,
-            kv_cache_type: "q4_0",
+            kv_cache_type: "f16",
             profile: "balanced",
             vram_reserve_mib: None,
             kv_offload: None,

@@ -137,14 +137,16 @@ def test_publish_pypi_trusted_publishing_invariants():
     # Top-level permissions stay minimal; OIDC id-token: write lives ONLY on publish jobs.
     assert data.get("permissions") == {"contents": "read"}
     jobs = data["jobs"]
-    for j in ("build-cpu", "build-cuda", "publish-pypi-cpu", "publish-pypi-cuda"):
+    for j in ("build-cpu", "build-cuda", "verify-dual-package", "publish-pypi-cpu", "publish-pypi-cuda"):
         assert j in jobs, f"Missing job {j!r} in publish-pypi.yml"
     assert jobs["build-cpu"].get("permissions") == {"contents": "read"}
     assert jobs["build-cuda"].get("permissions") == {"contents": "read"}
-    assert jobs["build-cuda"].get("needs") == ["build-cpu"]
+    assert jobs["verify-dual-package"].get("permissions") == {"contents": "read"}
+    assert "needs" not in jobs["build-cuda"], "build-cuda should run in parallel with build-cpu"
+    assert jobs["verify-dual-package"].get("needs") == ["build-cpu", "build-cuda"]
 
     pub_cpu = jobs["publish-pypi-cpu"]
-    assert pub_cpu.get("needs") == ["build-cpu", "build-cuda"]
+    assert pub_cpu.get("needs") == ["build-cpu", "build-cuda", "verify-dual-package"]
     assert pub_cpu.get("permissions") == {"id-token": "write"}
     assert pub_cpu.get("environment") == {
         "name": "pypi",
@@ -156,7 +158,7 @@ def test_publish_pypi_trusted_publishing_invariants():
     assert len(cpu_pub) == 1 and cpu_pub[0]["with"]["packages-dir"] == "dist-cpu/"
 
     pub_cuda = jobs["publish-pypi-cuda"]
-    assert pub_cuda.get("needs") == ["build-cuda", "publish-pypi-cpu"]
+    assert pub_cuda.get("needs") == ["build-cuda", "verify-dual-package", "publish-pypi-cpu"]
     assert pub_cuda.get("permissions") == {"id-token": "write"}
     assert pub_cuda.get("environment") == {
         "name": "pypi-cuda",
@@ -289,8 +291,13 @@ def test_cuda_substrate_cache_main_workflow_invariants():
     assert 'sha256sum "$BASE_SO"' not in cpu_hash_run
     pub_cuda_steps = {s["name"]: s for s in pub_data["jobs"]["build-cuda"]["steps"] if "name" in s}
     pub_key_run = pub_cuda_steps["Compute content-addressed CUDA substrate cache identity"]["run"]
-    assert "extract-cpu-hash --cpu-wheel" in pub_key_run
-    assert "--verify-elf" in pub_key_run
+    assert "cuda_substrate_cache.py canonical-cpu-hash" in pub_key_run
+    assert 'sha256sum "$BASE_SO"' not in pub_key_run
+    pub_audit_steps = {s["name"]: s for s in pub_data["jobs"]["verify-dual-package"]["steps"] if "name" in s}
+    pub_sha_check = pub_audit_steps["Assert parallel CPU wheel & CUDA substrate canonical SHA256 match"]["run"]
+    assert "extract-cpu-hash --cpu-wheel" in pub_sha_check
+    assert "--verify-elf" in pub_sha_check
+    assert 'test "$WHL_SHA" = "$CUDA_BASE_SHA"' in pub_sha_check
     main_key_run = steps["Compute content-addressed CUDA substrate cache identity"]["run"]
     assert re.findall(r'--cmake-flag="[^"]+"|--cmake-flag=\'[^\']+\'', main_key_run) == re.findall(
         r'--cmake-flag="[^"]+"|--cmake-flag=\'[^\']+\'', pub_key_run

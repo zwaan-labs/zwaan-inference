@@ -194,7 +194,6 @@ jobs:
 
   build-cuda:
     name: Build & Verify zwaan-inference-cuda (manylinux_2_28 CUDA 12 plugin wheel)
-    needs: [build-cpu]
     runs-on: ubuntu-latest
     timeout-minutes: 150
     permissions:
@@ -207,12 +206,6 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-
-      - name: Download CPU distributions for dual-package parity & install audit
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: pypi-dist-cpu
-          path: dist-cpu/
 
       - name: Fetch isolated GGML compute substrate (physically delete llama.cpp sources/headers)
         run: |
@@ -227,12 +220,21 @@ jobs:
         id: cuda-key
         run: |
           set -euo pipefail
-          CPU_WHEEL="$(ls dist-cpu/zwaan_inference-*.whl | head -n1)"
-          CPU_SUBSTRATE_SHA256="$(python tools/packaging/cuda_substrate_cache.py extract-cpu-hash --cpu-wheel "$CPU_WHEEL" --verify-elf)"
           mkdir -p .cuda-cache-meta
           docker rm -f zwaan-cuda-builder >/dev/null 2>&1 || true
           docker run -d --name zwaan-cuda-builder -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" sleep 10800
           docker exec zwaan-cuda-builder bash -euo pipefail -c '
+            cmake -S engine/cmake/ggml_substrate -B /tmp/ggml-base-build \
+              -DZWAAN_GGML_SRC_DIR=/work/ggml-substrate/ggml \
+              -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+              -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH="\$ORIGIN" \
+              -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON \
+              -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF
+            cmake --build /tmp/ggml-base-build --target ggml-base -j4
+            BASE_SO="$(find /tmp/ggml-base-build -name "libggml-base.so.1" | head -n1)"
+            test -n "$BASE_SO"
+            python3 /work/tools/packaging/cuda_substrate_cache.py canonical-cpu-hash \
+              --base-so "$BASE_SO" > /work/.cuda-cache-meta/cpu_substrate_sha256.txt
             dnf -y -q install dnf-plugins-core
             dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
             dnf -y -q install cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8
@@ -242,6 +244,8 @@ jobs:
             rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8 | sort > /work/.cuda-cache-meta/cuda_rpms.txt
             chmod -R a+rX /work/.cuda-cache-meta
           '
+          CPU_SUBSTRATE_SHA256="$(cat .cuda-cache-meta/cpu_substrate_sha256.txt)"
+          echo "Canonical CPU libggml-base.so.1 SHA256: $CPU_SUBSTRATE_SHA256"
           CACHE_KEY="$(python tools/packaging/cuda_substrate_cache.py key \
             --upstream-rev "$LLAMA_CPP_REV" \
             --substrate-src-dir engine/cmake/ggml_substrate \
@@ -389,6 +393,69 @@ jobs:
           path: .cuda-substrate-cache
           key: ${{ steps.cuda-key.outputs.cache_key }}
 
+      - name: Upload built CUDA plugin distribution
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pypi-dist-cuda
+          path: dist-cuda/
+          retention-days: 5
+
+      - name: Upload CUDA substrate CPU base fingerprint for cross-package audit
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pypi-cuda-substrate-meta
+          path: .cuda-cache-meta/cpu_substrate_sha256.txt
+          retention-days: 5
+
+      - name: Cleanup CUDA builder container
+        if: always()
+        run: docker rm -f zwaan-cuda-builder >/dev/null 2>&1 || true
+
+  verify-dual-package:
+    name: Audit dual-package parity, CPU base SHA256 match & clean uninstall
+    needs: [build-cpu, build-cuda]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Download CPU distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pypi-dist-cpu
+          path: dist-cpu/
+
+      - name: Download CUDA plugin distribution
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pypi-dist-cuda
+          path: dist-cuda/
+
+      - name: Download CUDA substrate CPU base fingerprint
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pypi-cuda-substrate-meta
+          path: cuda-meta/
+
+      - name: Assert parallel CPU wheel & CUDA substrate canonical SHA256 match
+        run: |
+          set -euo pipefail
+          CPU_WHEEL="$(ls dist-cpu/zwaan_inference-*.whl | head -n1)"
+          WHL_SHA="$(python tools/packaging/cuda_substrate_cache.py extract-cpu-hash --cpu-wheel "$CPU_WHEEL" --verify-elf)"
+          CUDA_BASE_SHA="$(tr -d '[:space:]' < cuda-meta/cpu_substrate_sha256.txt)"
+          echo "CPU_WHEEL_SHA=$WHL_SHA"
+          echo "CUDA_BASE_SHA=$CUDA_BASE_SHA"
+          test -n "$CUDA_BASE_SHA"
+          test "$WHL_SHA" = "$CUDA_BASE_SHA"
+
       - name: Strict twine check & clean-venv dual-package parity / uninstall audit
         run: |
           set -euo pipefail
@@ -441,20 +508,9 @@ jobs:
           popd >/dev/null
           rm -rf /tmp/zwaan-dual-venv
 
-      - name: Upload built CUDA plugin distribution
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: pypi-dist-cuda
-          path: dist-cuda/
-          retention-days: 5
-
-      - name: Cleanup CUDA builder container
-        if: always()
-        run: docker rm -f zwaan-cuda-builder >/dev/null 2>&1 || true
-
   publish-pypi-cpu:
     name: Publish zwaan-inference to PyPI (OIDC Trusted Publishing)
-    needs: [build-cpu, build-cuda]
+    needs: [build-cpu, build-cuda, verify-dual-package]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -478,7 +534,7 @@ jobs:
 
   publish-pypi-cuda:
     name: Publish zwaan-inference-cuda to PyPI (OIDC Trusted Publishing)
-    needs: [build-cuda, publish-pypi-cpu]
+    needs: [build-cuda, verify-dual-package, publish-pypi-cpu]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:

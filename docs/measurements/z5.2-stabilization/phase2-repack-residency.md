@@ -36,3 +36,21 @@
   `PASS [z52_repack_source_reclaim] before_MiB=57.0586 after_MiB=0.308594 reclaimed_MiB=2223.81` (boundary pages preserved, disjoint `domain_sum == total_tensor_bytes()`).
 - Greedy token output unchanged across all 3 arms (`z52_oo0_rp0`: `[67406,243371,24755,24852,...]`, `z52_oo0_rp1`/`z52_oo1_rp1`: `[100,236771,236772,236770,...]`).
 - `Q2_K` repack remains disabled; `ZWAAN_CPU_REPACK=1` remains opt-in and fail-closed on `pressure_level != NORMAL` or `eff_avail == 0`.
+
+## Phase A Hardening — Alignment, Alias Protection & Cold-Reload Follow-up
+
+- **Raw follow-up data:** [`phase2h_cold_reload_check.jsonl`](phase2h_cold_reload_check.jsonl) (`phase2_repack_residency.jsonl` preserved verbatim).
+- **Safety fixes:**
+  1. `engine/src/zwaan_residency.cpp`: added power-of-two page-size and `UINTPTR_MAX`/`UINT64_MAX` overflow guards to `advise_mapped_file_range()`, `reclaim_mapped_file_range()`, and `probe_mapped_file_residency()`, plus live-tensor overlap/alias protection in `ResidencyController::reclaim_repacked_file_sources()` (skips any `AnonRepacked` MoE tensor overlapping a `FileBackedLazy`/`FileBackedStreaming` tensor on the same shard).
+  2. `engine/src/zwaan_weight_loader.cpp`: added `overlaps_non_repacked()` guard against `std_cpu_list`; changed initial `evict_repack_os_cache` from `eff_avail < 2 * total_repack + 4 GiB` to `(pressure_level != NORMAL) || (eff_avail < kRepackReserveBytes)` with a per-tensor live `zwaan_probe_host_memory()` check before firing `POSIX_FADV_DONTNEED`. `MADV_DONTNEED` still always drops process PTEs immediately.
+  3. `tests/cpp/test_zwaan_resource_ownership.cpp`: added sub-page/overflow guards, FNV-1a checksum preservation before/after reclaim, concurrent reader safety during `reclaim_repacked_file_sources(false)`, `evict_os_page_cache=true` `mincore()` drop test, `rss >= rss_anon`/`rss_file` + `pss > 0` accounting checks, and 5× repeated `NativeGgufModel::open` load/unload stress (`ALL PASSED`: `before_MiB=2224.19`, `after_evict_MiB=2.48828`, `reclaimed_MiB=2223.81`, `csum_ok=1`, `concurrent_ok=1`, `cycles=5 rss_delta_MiB=4.60156`, `majflt=0`, `pss_MiB=323.446`, `rss_MiB=409.926`).
+
+### Matched Back-to-Back Reload Check (`Gemma-4-26B pp=256, gen=16, f16 KV, t=4/tb=8, 3 trials`)
+
+| Arm | `load_ms` med | `rss_mib` med | `hwm_mib` med | `pss_mib` | `rss_anon` | `rss_file` | `exp_mmap_res` | `pp` med | `dec` med | `majflt` max | `swap_proc` max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `z52h_oo0_rp0` | `5,465.9` | `8,377.4` | `8,377.4` | `8,291.2` | `449.6` | `7,832.8` | `334.2` | `32.10` | `17.10` | `0` | `0` |
+| `z52h_oo0_rp1` | `27,811.1` | `12,550.0` | `12,560.9` | `12,463.9` | `12,259.4` | `201.5` | `2,704.7` | `50.02` | `21.46` | `131` | `436.53` |
+| `z52h_oo1_rp1` | `33,326.7` | `12,892.8` | `12,892.8` | `12,807.0` | `12,697.9` | `100.1` | `4.9` | `46.79` | `17.41` | `0` | `0.03` |
+
+**Interpretation (unvarnished):** `z52h_oo0_rp0` started cold (`exp_mmap_res=334.2 MiB`), so `z52h_oo0_rp1` read ~`12.25 GiB` from SATA SSD. On this `31.8 GiB` host (`~7 GiB` OS/apps, swap `2,086 → 3,238 MiB` during run), `12.25 GiB` anon `CPU_REPACK` + source file cache still triggers real kernel pressure (`swap_proc=436.53 MiB`, `majflt=131` in `z52h_oo0_rp1`), flipping `live_h.pressure_level()` above `NORMAL` and engaging `POSIX_FADV_DONTNEED` (`exp_mmap_res` fell `2,704.7 → 4.9 MiB` in `z52h_oo1_rp1`, causing `load_ms=33.3 s`). Removing the aggressive `2 * total_repack + 4 GiB` pre-trigger avoids unnecessary eviction on hosts with ample RAM (not tested locally above `31.8 GiB`), while per-tensor pressure checks keep peak HWM `<= 12.89 GiB` (`-51.2%` vs Z5 `26.4 GiB`). `ZWAAN_CPU_REPACK=1` remains opt-in and `Q2_K` repack remains disabled.

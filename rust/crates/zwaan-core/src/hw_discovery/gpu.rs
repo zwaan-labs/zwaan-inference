@@ -12,9 +12,34 @@ use super::providers::{
     normalize_pci_bus_id, query_nvml_by_bus_ids, read_amd_sysfs_info, read_pci_hwmon_metrics,
 };
 
-fn is_integrated_pci_bus(bus_id: &str) -> bool {
-    // Integrated root-complex GPUs sit on PCI bus 00 regardless of PCI domain (e.g. 0000:00: or 0001:00:).
-    // Do not treat missing max_link_speed as integrated because containers/VMs often hide link sysfs.
+fn classify_integrated_gpu(
+    dev_dir: &Path,
+    bus_id: &str,
+    vendor_id: &str,
+    dedicated_vram_mib: f64,
+    max_speed_gts: f64,
+    max_width: u32,
+) -> bool {
+    // 1. Explicit discrete PCIe link + dedicated VRAM overrides bus numbering (e.g. VM passthrough on bus 00).
+    if max_speed_gts > 0.0
+        && max_width >= 4
+        && ((vendor_id == "0x1002" && dedicated_vram_mib >= 4096.0)
+            || (vendor_id == "0x8086" && max_width >= 8))
+    {
+        return false;
+    }
+    // 2. AMD APUs often live off bus 00 (e.g. 0000:c4:00.0) and expose GTT with small/absent VRAM carve-out.
+    if vendor_id == "0x1002" && dedicated_vram_mib <= 512.0 {
+        let gtt_bytes = fs::read_to_string(dev_dir.join("mem_info_gtt_total"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if gtt_bytes > 0 {
+            return true;
+        }
+    }
+    // 3. Fallback: root-complex bus 00 across any PCI domain (0000:00:, 0001:00:, etc.).
+    // Do not treat missing max_link_speed alone as integrated because containers/VMs hide link sysfs.
     normalize_pci_bus_id(bus_id).split(':').nth(1) == Some("00")
 }
 
@@ -270,7 +295,6 @@ pub fn discover_gpus_with_paths(
 
     for (idx, g) in raw_gpus.into_iter().enumerate() {
         let pcie_max_bw_gbs = estimate_pcie_bw_gbs(g.max_speed, g.max_width);
-        let is_integrated = is_integrated_pci_bus(&g.bus_id);
         let profile = match g.vendor_id.as_str() {
             "0x10de" => {
                 let canon_bus = normalize_pci_bus_id(&g.bus_id);
@@ -354,6 +378,14 @@ pub fn discover_gpus_with_paths(
                     amdgpu_mod_ver,
                     kfd_dev_path,
                 );
+                let is_integrated = classify_integrated_gpu(
+                    &g.dev_dir,
+                    &g.bus_id,
+                    &g.vendor_id,
+                    amd.total_mib,
+                    g.max_speed,
+                    g.max_width,
+                );
                 let (total_mib, free_mib, used_mib) = if amd.total_mib > 0.0 {
                     (amd.total_mib, amd.free_mib, amd.used_mib)
                 } else if is_integrated {
@@ -399,6 +431,14 @@ pub fn discover_gpus_with_paths(
                 }
             }
             "0x8086" => {
+                let is_integrated = classify_integrated_gpu(
+                    &g.dev_dir,
+                    &g.bus_id,
+                    &g.vendor_id,
+                    0.0,
+                    g.max_speed,
+                    g.max_width,
+                );
                 let (temperature_c, power_draw_w, power_limit_w) =
                     read_pci_hwmon_metrics(&g.dev_dir);
                 let (total_mib, free_mib, used_mib) = if is_integrated {
@@ -451,33 +491,43 @@ pub fn discover_gpus_with_paths(
                     pcie_max_bw_gbs,
                 }
             }
-            _ => GpuProfile {
-                index: idx,
-                bus_id: normalize_pci_bus_id(&g.bus_id),
-                uuid: None,
-                vendor_id: g.vendor_id,
-                device_id: g.device_id,
-                vendor_name: "Other".into(),
-                name: format!("PCI GPU ({})", g.bus_id),
-                backend: GpuBackendKind::Unknown,
-                usable: false,
-                cuda_usable: false,
-                supported_backends: Vec::new(),
-                is_unified_memory: is_integrated,
-                runtime_status: g.runtime_status,
-                total_vram_mib: 0.0,
-                free_vram_mib: 0.0,
-                used_vram_mib: 0.0,
-                driver_version: None,
-                temperature_c: None,
-                power_draw_w: None,
-                power_limit_w: None,
-                pcie_max_speed_gts: g.max_speed,
-                pcie_max_width: g.max_width,
-                pcie_current_speed_gts: g.cur_speed,
-                pcie_current_width: g.cur_width,
-                pcie_max_bw_gbs,
-            },
+            _ => {
+                let is_integrated = classify_integrated_gpu(
+                    &g.dev_dir,
+                    &g.bus_id,
+                    &g.vendor_id,
+                    0.0,
+                    g.max_speed,
+                    g.max_width,
+                );
+                GpuProfile {
+                    index: idx,
+                    bus_id: normalize_pci_bus_id(&g.bus_id),
+                    uuid: None,
+                    vendor_id: g.vendor_id,
+                    device_id: g.device_id,
+                    vendor_name: "Other".into(),
+                    name: format!("PCI GPU ({})", g.bus_id),
+                    backend: GpuBackendKind::Unknown,
+                    usable: false,
+                    cuda_usable: false,
+                    supported_backends: Vec::new(),
+                    is_unified_memory: is_integrated,
+                    runtime_status: g.runtime_status,
+                    total_vram_mib: 0.0,
+                    free_vram_mib: 0.0,
+                    used_vram_mib: 0.0,
+                    driver_version: None,
+                    temperature_c: None,
+                    power_draw_w: None,
+                    power_limit_w: None,
+                    pcie_max_speed_gts: g.max_speed,
+                    pcie_max_width: g.max_width,
+                    pcie_current_speed_gts: g.cur_speed,
+                    pcie_current_width: g.cur_width,
+                    pcie_max_bw_gbs,
+                }
+            }
         };
         out.push(profile);
     }
@@ -699,7 +749,56 @@ mod tests {
             .unwrap();
         assert!(!amd_no_rocm.usable);
         assert!(amd_no_rocm.supported_backends.is_empty());
-        assert!(is_integrated_pci_bus("0001:00:02.0"));
-        assert!(!is_integrated_pci_bus("0001:03:00.0"));
+
+        // Multi-signal iGPU vs dGPU classification (must not rely solely on PCI bus 00).
+        let no_gtt = tmp.path().join("no_gtt");
+        fs::create_dir_all(&no_gtt).unwrap();
+        let apu_dir = tmp.path().join("amd_apu");
+        fs::create_dir_all(&apu_dir).unwrap();
+        fs::write(apu_dir.join("mem_info_gtt_total"), "17179869184\n").unwrap();
+        // AMD APU off bus 00 (e.g. Ryzen 0000:c4:00.0) -> integrated
+        assert!(classify_integrated_gpu(
+            &apu_dir,
+            "0000:c4:00.0",
+            "0x1002",
+            512.0,
+            0.0,
+            0
+        ));
+        // Discrete AMD passed through on bus 00 in a VM (Gen4 x16, 24 GiB) -> discrete
+        assert!(!classify_integrated_gpu(
+            &no_gtt,
+            "0000:00:04.0",
+            "0x1002",
+            24576.0,
+            16.0,
+            16
+        ));
+        // Discrete Intel Arc passed through on bus 00 (Gen4 x8) -> discrete
+        assert!(!classify_integrated_gpu(
+            &no_gtt,
+            "0000:00:05.0",
+            "0x8086",
+            0.0,
+            16.0,
+            8
+        ));
+        // Non-zero domain Intel iGPU -> integrated
+        assert!(classify_integrated_gpu(
+            &no_gtt,
+            "0001:00:02.0",
+            "0x8086",
+            0.0,
+            0.0,
+            0
+        ));
+        assert!(!classify_integrated_gpu(
+            &no_gtt,
+            "0001:03:00.0",
+            "0x8086",
+            0.0,
+            16.0,
+            8
+        ));
     }
 }

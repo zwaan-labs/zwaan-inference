@@ -226,6 +226,18 @@ pub fn format_cpu_mask_hex(cpu_ids: &[usize]) -> Option<String> {
     (mask != 0).then(|| format!("0x{mask:x}"))
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", test))]
+pub(crate) fn xcr0_supports_avx512_state(xcr0: u64) -> bool {
+    // Intel SDM Vol. 1 §13.3: SSE(1)|AVX(2)|opmask(5)|ZMM_Hi256(6)|Hi16_ZMM(7) = 0xE6.
+    (xcr0 & 0xE6) == 0xE6
+}
+
+#[cfg(test)]
+pub(crate) fn xcr0_supports_amx_state(xcr0: u64) -> bool {
+    // XTILECFG(17)|XTILEDATA(18) = 0x6_0000 (not enabled via CPUID alone outside Linux /proc/cpuinfo).
+    (xcr0 & 0x6_0000) == 0x6_0000
+}
+
 pub fn detect_cpu_isa() -> CpuIsaCapabilities {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     let (avx2, avx512f, avx512vnni, avx512bf16, amx) = {
@@ -249,17 +261,21 @@ pub fn detect_cpu_isa() -> CpuIsaCapabilities {
         #[cfg(not(target_os = "linux"))]
         let (linux_bf16, amx) = (false, false);
 
-        // AVX512_BF16 reuses ZMM state (already OS-enabled when avx512f is true).
+        // AVX512_BF16 reuses ZMM state: require avx512f + OSXSAVE + XCR0[7:5,2:1] before leaf (7,1).
         let cpuid_bf16 = if avx512f {
             #[cfg(target_arch = "x86")]
-            use std::arch::x86::__cpuid_count;
+            use std::arch::x86::{__cpuid_count, _xgetbv};
             #[cfg(target_arch = "x86_64")]
-            use std::arch::x86_64::__cpuid_count;
+            use std::arch::x86_64::{__cpuid_count, _xgetbv};
             // Older Rust toolchains mark __cpuid_count unsafe while newer ones make it safe.
             #[allow(unused_unsafe)]
             let max_leaf = unsafe { __cpuid_count(0, 0) }.eax;
             #[allow(unused_unsafe)]
-            let leaf7_1_eax = if max_leaf >= 7 {
+            let osxsave = max_leaf >= 1 && (unsafe { __cpuid_count(1, 0) }.ecx & (1 << 27)) != 0;
+            // SAFETY: _xgetbv(0) is only invoked after confirming CPUID leaf 1 ECX.OSXSAVE (bit 27).
+            let os_avx512 = osxsave && xcr0_supports_avx512_state(unsafe { _xgetbv(0) });
+            #[allow(unused_unsafe)]
+            let leaf7_1_eax = if os_avx512 && max_leaf >= 7 {
                 unsafe { __cpuid_count(7, 1) }.eax
             } else {
                 0
@@ -773,129 +789,4 @@ pub fn discover_hardware_profile(allow_wake: bool) -> HardwareProfile {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn parses_real_sysfs_hybrid_pe_cpu_numa_caches_and_psi() {
-        let tmp = TempDir::new().unwrap();
-        let cpu_root = tmp.path().join("cpu");
-        let node_root = tmp.path().join("node");
-
-        for (id, core_id, freq) in [
-            (0usize, 0u32, 5000000u64),
-            (1, 0, 5000000),
-            (2, 1, 5000000),
-            (3, 1, 5000000),
-            (4, 2, 3200000),
-            (5, 3, 3200000),
-        ] {
-            let d = cpu_root.join(format!("cpu{id}"));
-            fs::create_dir_all(d.join("topology")).unwrap();
-            fs::create_dir_all(d.join("cpufreq")).unwrap();
-            fs::write(d.join("topology/physical_package_id"), "0\n").unwrap();
-            fs::write(d.join("topology/core_id"), format!("{core_id}\n")).unwrap();
-            fs::write(d.join("cpufreq/cpuinfo_max_freq"), format!("{freq}\n")).unwrap();
-        }
-        for (idx, level, ctype, sz) in [
-            (0, "1", "Data", "48K"),
-            (1, "1", "Instruction", "32K"),
-            (2, "2", "Unified", "1280K"),
-            (3, "3", "Unified", "12M"),
-        ] {
-            let cd = cpu_root.join(format!("cpu0/cache/index{idx}"));
-            fs::create_dir_all(&cd).unwrap();
-            fs::write(cd.join("level"), format!("{level}\n")).unwrap();
-            fs::write(cd.join("type"), format!("{ctype}\n")).unwrap();
-            fs::write(cd.join("size"), format!("{sz}\n")).unwrap();
-        }
-        fs::create_dir_all(node_root.join("node0")).unwrap();
-        fs::write(node_root.join("node0/cpulist"), "0-5\n").unwrap();
-        let cpuinfo = tmp.path().join("cpuinfo");
-        fs::write(&cpuinfo, "model name\t: Test Hybrid CPU\n").unwrap();
-
-        let topo = discover_cpu_topology_from(&cpu_root, &node_root, &cpuinfo);
-        assert_eq!(topo.logical_cores, 6);
-        assert_eq!(topo.physical_cores, 4);
-        assert!(topo.smt_enabled);
-        assert!(topo.is_hybrid_pe);
-        assert_eq!(topo.p_core_logical_ids, vec![0, 1, 2, 3]);
-        assert_eq!(topo.e_core_logical_ids, vec![4, 5]);
-        assert_eq!(topo.recommended_decode_threads, 2);
-        assert_eq!(topo.p_core_cpu_mask.as_deref(), Some("0xf"));
-        assert_eq!(topo.caches.l1d_kib, 48);
-        assert_eq!(topo.caches.l3_kib, 12 * 1024);
-        assert_eq!(topo.numa_nodes, 1);
-
-        let meminfo = tmp.path().join("meminfo");
-        fs::write(
-            &meminfo,
-            "MemTotal: 32768000 kB\nMemAvailable: 24576000 kB\nSwapTotal: 4096000 kB\nSwapFree: 3072000 kB\n",
-        )
-        .unwrap();
-        let psi = tmp.path().join("psi_mem");
-        fs::write(
-            &psi,
-            "some avg10=1.25 avg60=0.50 avg300=0.10 total=100\nfull avg10=0.15 avg60=0.05 avg300=0.00 total=10\n",
-        )
-        .unwrap();
-        let health = read_system_health_from(&meminfo, &psi);
-        assert!((health.swap_used_mib - 1000.0).abs() < 0.2);
-        assert_eq!(health.psi_some_avg10, Some(1.25));
-        assert_eq!(health.psi_full_avg10, Some(0.15));
-    }
-
-    #[test]
-    fn discovers_cache_when_cpu0_is_offline_and_caps_system_health_by_cgroup() {
-        let tmp = TempDir::new().unwrap();
-        let cpu_root = tmp.path().join("cpu");
-        let node_root = tmp.path().join("node");
-
-        let d0 = cpu_root.join("cpu0");
-        fs::create_dir_all(&d0).unwrap();
-        fs::write(d0.join("online"), "0\n").unwrap();
-
-        let d1 = cpu_root.join("cpu1");
-        fs::create_dir_all(d1.join("topology")).unwrap();
-        fs::create_dir_all(d1.join("cache/index0")).unwrap();
-        fs::write(d1.join("online"), "1\n").unwrap();
-        fs::write(d1.join("topology/physical_package_id"), "0\n").unwrap();
-        fs::write(d1.join("topology/core_id"), "1\n").unwrap();
-        fs::write(d1.join("cache/index0/level"), "1\n").unwrap();
-        fs::write(d1.join("cache/index0/type"), "Data\n").unwrap();
-        fs::write(d1.join("cache/index0/size"), "64K\n").unwrap();
-
-        let topo = discover_cpu_topology_from(&cpu_root, &node_root, &tmp.path().join("cpuinfo"));
-        assert_eq!(topo.logical_cores, 1);
-        assert_eq!(topo.caches.l1d_kib, 64);
-
-        #[cfg(target_os = "linux")]
-        {
-            let meminfo = tmp.path().join("meminfo");
-            fs::write(
-                &meminfo,
-                "MemTotal: 32768000 kB\nMemAvailable: 24576000 kB\n",
-            )
-            .unwrap();
-            let proc_cg = tmp.path().join("proc_cg");
-            fs::write(&proc_cg, "0::/job\n").unwrap();
-            let cg_root = tmp.path().join("cg");
-            fs::create_dir_all(cg_root.join("job")).unwrap();
-            fs::write(cg_root.join("job/memory.max"), format!("{}\n", 8u64 << 30)).unwrap();
-            fs::write(
-                cg_root.join("job/memory.current"),
-                format!("{}\n", 2u64 << 30),
-            )
-            .unwrap();
-            let health = read_system_health_with_cgroup(
-                &meminfo,
-                &tmp.path().join("no_psi"),
-                &proc_cg,
-                &cg_root,
-            );
-            assert!((health.ram_total_mib - 8192.0).abs() < 0.2);
-            assert!((health.ram_available_mib - 6144.0).abs() < 0.2);
-        }
-    }
-}
+mod tests;

@@ -230,7 +230,9 @@ jobs:
           CPU_WHEEL="$(ls dist-cpu/zwaan_inference-*.whl | head -n1)"
           CPU_SUBSTRATE_SHA256="$(python tools/packaging/cuda_substrate_cache.py extract-cpu-hash --cpu-wheel "$CPU_WHEEL" --verify-elf)"
           mkdir -p .cuda-cache-meta
-          docker run --rm -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
+          docker rm -f zwaan-cuda-builder >/dev/null 2>&1 || true
+          docker run -d --name zwaan-cuda-builder -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" sleep 10800
+          docker exec zwaan-cuda-builder bash -euo pipefail -c '
             dnf -y -q install dnf-plugins-core
             dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
             dnf -y -q install cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8
@@ -285,10 +287,7 @@ jobs:
             echo "CUDA substrate cache miss — will perform clean rebuild."
             exit 0
           fi
-          if docker run --rm -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
-            dnf -y -q install dnf-plugins-core
-            dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
-            dnf -y -q install cuda-cuobjdump-12-8
+          if docker exec zwaan-cuda-builder bash -euo pipefail -c '
             export PATH="/usr/local/cuda-12.8/bin:$PATH"
             python3 /work/tools/packaging/cuda_substrate_cache.py verify \
               --identity /work/.cuda-cache-meta/identity.json \
@@ -315,7 +314,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist-cuda .cuda-substrate-cache
-          docker run --rm \
+          docker exec \
             -e CACHE_VALID="$CACHE_VALID" \
             -e CUDA_ARCHITECTURES="$CUDA_ARCHITECTURES" \
             -e SOURCE_REF="$SOURCE_REF" \
@@ -323,17 +322,15 @@ jobs:
             -e RUN_ID="$RUN_ID" \
             -e WORKFLOW_NAME="$WORKFLOW_NAME" \
             -e EVENT_NAME="$EVENT_NAME" \
-            -v "$PWD:/work" -w /work "$MANYLINUX_IMAGE" bash -euo pipefail -c '
+            zwaan-cuda-builder bash -euo pipefail -c '
             export PATH="/usr/local/cuda-12.8/bin:/opt/python/cp312-cp312/bin:$PATH"
             if [ "$CACHE_VALID" = "true" ]; then
               mkdir -p /tmp/ggml-cuda-build/bin
               cp /work/.cuda-substrate-cache/libggml-cuda.so /tmp/ggml-cuda-build/bin/libggml-cuda.so
               echo "Reusing verified cached libggml-cuda.so"
             else
-              dnf -y -q install dnf-plugins-core
-              dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
               mapfile -t PINNED_RPMS < /work/.cuda-cache-meta/cuda_rpms.txt
-              dnf -y -q install "${PINNED_RPMS[@]}"
+              rpm -q "${PINNED_RPMS[@]}" >/dev/null
               rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8 | sort > /tmp/installed_cuda_rpms.txt
               diff -u /work/.cuda-cache-meta/cuda_rpms.txt /tmp/installed_cuda_rpms.txt
               export CUDAToolkit_ROOT="/usr/local/cuda-12.8"
@@ -450,6 +447,10 @@ jobs:
           name: pypi-dist-cuda
           path: dist-cuda/
           retention-days: 5
+
+      - name: Cleanup CUDA builder container
+        if: always()
+        run: docker rm -f zwaan-cuda-builder >/dev/null 2>&1 || true
 
   publish-pypi-cpu:
     name: Publish zwaan-inference to PyPI (OIDC Trusted Publishing)

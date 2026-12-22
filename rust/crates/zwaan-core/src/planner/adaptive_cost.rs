@@ -5,8 +5,8 @@ use crate::error::{Result, ZwaanError};
 use super::adaptive::{
     add_checked, mib_to_bytes_checked, mul_checked, round2, AdaptiveGpuCapability,
     AdaptiveHwSnapshot, AdaptivePlanRequest, BottleneckKind, CandidatePlanEvaluation, CostEstimate,
-    ExecutionStrategy, ModelResourceProfile, BYTES_PER_MIB, DEFAULT_CPU_DISPATCH_US,
-    DEFAULT_CPU_RUNTIME_OVERHEAD_BYTES, DEFAULT_GPU_DECODE_LAUNCH_US,
+    ExecutionStrategy, ImplementationStatus, ModelResourceProfile, BYTES_PER_MIB,
+    DEFAULT_CPU_DISPATCH_US, DEFAULT_CPU_RUNTIME_OVERHEAD_BYTES, DEFAULT_GPU_DECODE_LAUNCH_US,
     DEFAULT_GPU_RUNTIME_OVERHEAD_BYTES, DEFAULT_LAYER_SYNC_US, DEFAULT_RING_SLOTS,
     EXPERIMENTAL_KV_TYPES, SUPPORTED_NATIVE_KV_TYPES,
 };
@@ -152,7 +152,9 @@ pub(super) fn evaluate_cpu_only(
     )?;
 
     let mut reasons = Vec::new();
-    if hw.ram_available_bytes > 0 && ram_req > hw.ram_available_bytes {
+    if hw.ram_available_bytes == 0 {
+        reasons.push("Host RAM availability unknown (0 bytes); refusing unverified fit".into());
+    } else if ram_req > hw.ram_available_bytes {
         reasons.push(format!(
             "RAM infeasible: need >= {:.1} MiB (50% mmap ws + state + OS margin), avail {:.1} MiB",
             ram_req as f64 / BYTES_PER_MIB,
@@ -186,6 +188,7 @@ pub(super) fn evaluate_cpu_only(
     });
     Ok(CandidatePlanEvaluation {
         strategy: ExecutionStrategy::CpuOnly,
+        implementation_status: ImplementationStatus::ImplementedExecutable,
         feasible,
         rejection_reasons: reasons,
         n_gpu_layers: 0,
@@ -215,7 +218,11 @@ pub(super) fn evaluate_full_gpu(
     let state_vram = add_checked(
         add_checked(
             model.kv_cache_bytes,
-            model.recurrent_state_bytes,
+            add_checked(
+                model.recurrent_state_bytes,
+                model.recurrent_shadow_bytes,
+                "fg_rs_shadow",
+            )?,
             "fg_kv_rs",
         )?,
         model.qsa_kpool_bytes,
@@ -247,7 +254,9 @@ pub(super) fn evaluate_full_gpu(
             gpu.free_vram_bytes as f64 / BYTES_PER_MIB
         ));
     }
-    if hw.ram_available_bytes > 0 && ram_req > hw.ram_available_bytes {
+    if hw.ram_available_bytes == 0 {
+        reasons.push("Host RAM availability unknown (0 bytes); refusing unverified fit".into());
+    } else if ram_req > hw.ram_available_bytes {
         reasons.push(format!(
             "Host RAM infeasible for residual weights/runtime: need {:.1} MiB, avail {:.1} MiB",
             ram_req as f64 / BYTES_PER_MIB,
@@ -281,6 +290,7 @@ pub(super) fn evaluate_full_gpu(
     });
     Ok(CandidatePlanEvaluation {
         strategy: ExecutionStrategy::FullGpuResident,
+        implementation_status: ImplementationStatus::ImplementedExecutable,
         feasible,
         rejection_reasons: reasons,
         n_gpu_layers: model.n_layers,
@@ -313,8 +323,12 @@ pub(super) fn evaluate_partial_gpu_dense(
 ) -> Result<CandidatePlanEvaluation> {
     let fixed_vram = add_checked(
         add_checked(
-            model.kv_cache_bytes,
-            model.recurrent_state_bytes,
+            add_checked(model.kv_cache_bytes, model.qsa_kpool_bytes, "pg_kv_qsa")?,
+            add_checked(
+                model.recurrent_state_bytes,
+                model.recurrent_shadow_bytes,
+                "pg_rs_shadow",
+            )?,
             "pg_state",
         )?,
         add_checked(
@@ -351,7 +365,9 @@ pub(super) fn evaluate_partial_gpu_dense(
         os_ram_reserve_bytes(hw, cpu_w)?,
         "pg_ram_res",
     )?;
-    if hw.ram_available_bytes > 0 && ram_req > hw.ram_available_bytes {
+    if hw.ram_available_bytes == 0 {
+        reasons.push("Host RAM availability unknown (0 bytes); refusing unverified fit".into());
+    } else if ram_req > hw.ram_available_bytes {
         reasons.push(format!(
             "RAM infeasible for CPU-side layers: need {:.1} MiB, avail {:.1} MiB",
             ram_req as f64 / BYTES_PER_MIB,
@@ -383,6 +399,7 @@ pub(super) fn evaluate_partial_gpu_dense(
     });
     Ok(CandidatePlanEvaluation {
         strategy: ExecutionStrategy::PartialGpuOffload,
+        implementation_status: ImplementationStatus::ImplementedExecutable,
         feasible,
         rejection_reasons: reasons,
         n_gpu_layers,
@@ -413,7 +430,11 @@ pub(super) fn evaluate_moe_cpu_experts(
     let state_vram = add_checked(
         add_checked(
             model.kv_cache_bytes,
-            model.recurrent_state_bytes,
+            add_checked(
+                model.recurrent_state_bytes,
+                model.recurrent_shadow_bytes,
+                "mc_rs_shadow",
+            )?,
             "mc_state",
         )?,
         model.qsa_kpool_bytes,
@@ -432,10 +453,19 @@ pub(super) fn evaluate_moe_cpu_experts(
         )?,
         "mc_tot",
     )?;
+    let cpu_rem = model.non_moe_bytes.saturating_sub(model.gpu_non_moe_bytes);
     let min_exp_ws = ((model.moe_total_bytes as f64) * 0.45).ceil() as u64;
     let ram_req = add_checked(
-        add_checked(min_exp_ws, DEFAULT_CPU_RUNTIME_OVERHEAD_BYTES, "mc_ram")?,
-        os_ram_reserve_bytes(hw, model.moe_total_bytes)?,
+        add_checked(
+            add_checked(min_exp_ws, cpu_rem, "mc_exp_rem")?,
+            add_checked(
+                model.ple_bytes / 2,
+                DEFAULT_CPU_RUNTIME_OVERHEAD_BYTES,
+                "mc_ple_rt",
+            )?,
+            "mc_ram",
+        )?,
+        os_ram_reserve_bytes(hw, model.moe_total_bytes.saturating_add(model.ple_bytes))?,
         "mc_ram_res",
     )?;
 
@@ -447,7 +477,9 @@ pub(super) fn evaluate_moe_cpu_experts(
             gpu.free_vram_bytes as f64 / BYTES_PER_MIB
         ));
     }
-    if hw.ram_available_bytes > 0 && ram_req > hw.ram_available_bytes {
+    if hw.ram_available_bytes == 0 {
+        reasons.push("Host RAM availability unknown (0 bytes); refusing unverified fit".into());
+    } else if ram_req > hw.ram_available_bytes {
         reasons.push(format!(
             "RAM infeasible for zero-copy MoE experts: need >= {:.1} MiB, avail {:.1} MiB",
             ram_req as f64 / BYTES_PER_MIB,
@@ -457,7 +489,6 @@ pub(super) fn evaluate_moe_cpu_experts(
     let feasible = reasons.is_empty();
     let vbw = gpu.est_vram_bw_gbs.max(10.0);
     let ddr = hw.ddr_peak_gbs.max(1.0);
-    let cpu_rem = model.non_moe_bytes.saturating_sub(model.gpu_non_moe_bytes);
     let host_mmap_total = model
         .moe_total_bytes
         .saturating_add(model.ple_bytes)
@@ -495,6 +526,7 @@ pub(super) fn evaluate_moe_cpu_experts(
     });
     Ok(CandidatePlanEvaluation {
         strategy: ExecutionStrategy::NativeMoeCpuExperts,
+        implementation_status: ImplementationStatus::ImplementedExecutable,
         feasible,
         rejection_reasons: reasons,
         n_gpu_layers: model.n_layers,
@@ -534,7 +566,11 @@ pub(super) fn evaluate_moe_stream_layer_major(
     let state_vram = add_checked(
         add_checked(
             model.kv_cache_bytes,
-            model.recurrent_state_bytes,
+            add_checked(
+                model.recurrent_state_bytes,
+                model.recurrent_shadow_bytes,
+                "ms_rs_shadow",
+            )?,
             "ms_state",
         )?,
         model.qsa_kpool_bytes,
@@ -573,7 +609,9 @@ pub(super) fn evaluate_moe_stream_layer_major(
             gpu.free_vram_bytes as f64 / BYTES_PER_MIB
         ));
     }
-    if hw.ram_available_bytes > 0 && ram_req > hw.ram_available_bytes {
+    if hw.ram_available_bytes == 0 {
+        reasons.push("Host RAM availability unknown (0 bytes); refusing unverified fit".into());
+    } else if ram_req > hw.ram_available_bytes {
         reasons.push(format!(
             "RAM infeasible for streaming staging: need {:.1} MiB, avail {:.1} MiB",
             ram_req as f64 / BYTES_PER_MIB,
@@ -623,6 +661,7 @@ pub(super) fn evaluate_moe_stream_layer_major(
     });
     Ok(CandidatePlanEvaluation {
         strategy: ExecutionStrategy::NativeMoeStreamLayerMajor,
+        implementation_status: ImplementationStatus::ImplementedExecutable,
         feasible,
         rejection_reasons: reasons,
         n_gpu_layers: model.n_layers,
@@ -650,11 +689,21 @@ pub(super) fn evaluate_moe_hybrid_hot_cache(
     req: &AdaptivePlanRequest,
     vram_reserve: u64,
 ) -> Result<CandidatePlanEvaluation> {
-    let mut reasons = Vec::new();
+    let mut reasons = vec![
+        "not_implemented: Tier-0 VRAM hot-expert cache (zwaan_expert_cache) is planned for Z6 and is not executable in engine/".into(),
+    ];
     let base_vram = add_checked(
         add_checked(model.gpu_non_moe_bytes, model.kv_cache_bytes, "mh_nb")?,
         add_checked(
-            add_checked(model.recurrent_state_bytes, model.qsa_kpool_bytes, "mh_rq")?,
+            add_checked(
+                add_checked(
+                    model.recurrent_state_bytes,
+                    model.recurrent_shadow_bytes,
+                    "mh_rs_shadow",
+                )?,
+                model.qsa_kpool_bytes,
+                "mh_rq",
+            )?,
             add_checked(
                 add_checked(
                     model.gpu_scratch_bytes,
@@ -690,7 +739,9 @@ pub(super) fn evaluate_moe_hybrid_hot_cache(
         os_ram_reserve_bytes(hw, model.moe_total_bytes)?,
         "mh_ram_res",
     )?;
-    if hw.ram_available_bytes > 0 && ram_req > hw.ram_available_bytes {
+    if hw.ram_available_bytes == 0 {
+        reasons.push("Available RAM unknown; refusing to claim hot-cache feasibility".into());
+    } else if ram_req > hw.ram_available_bytes {
         reasons.push(format!(
             "RAM infeasible for miss-tier CPU experts: need >= {:.1} MiB, avail {:.1} MiB",
             ram_req as f64 / BYTES_PER_MIB,
@@ -748,6 +799,7 @@ pub(super) fn evaluate_moe_hybrid_hot_cache(
     });
     Ok(CandidatePlanEvaluation {
         strategy: ExecutionStrategy::NativeMoeHybridHotCache,
+        implementation_status: ImplementationStatus::EstimatedUnimplemented,
         feasible,
         rejection_reasons: reasons,
         n_gpu_layers: model.n_layers,

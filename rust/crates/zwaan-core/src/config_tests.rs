@@ -66,6 +66,15 @@ fn upgrades_v1_config_and_saves_atomically() {
     assert_eq!(absent_cfg.kv_cache_type, "q4_0");
     assert_eq!(absent_cfg.effective_native_kv_cache_type(), "f16");
 
+    // Saving a config whose kv_cache_type was absent must NOT turn legacy q4_0 into an explicit opt-in.
+    let saved_default_path = dir.path().join("saved_default.json");
+    ZwaanConfig::default()
+        .save_atomic(&saved_default_path)
+        .unwrap();
+    let reloaded_default = ZwaanConfig::load_or_default(&saved_default_path).unwrap();
+    assert!(!reloaded_default.kv_cache_type_explicit);
+    assert_eq!(reloaded_default.effective_native_kv_cache_type(), "f16");
+
     // Env override marks kv_cache_type explicit so intentional experimental opt-in is preserved.
     let mut env_cfg = ZwaanConfig::default();
     assert_eq!(env_cfg.effective_native_kv_cache_type(), "f16");

@@ -10,7 +10,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](https://github.com/zwaan-labs/zwaan-inference/blob/main/LICENSE)
 [![C99 ABI](https://img.shields.io/badge/C%20ABI-v1%20(zero%20libllama)-0a1633.svg)](https://github.com/zwaan-labs/zwaan-inference/blob/main/include/zwaan_engine.h)
 
-[GitHub Repository](https://github.com/zwaan-labs/zwaan-inference) · [Building from Source](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/installation/building-from-source.md) · [Hardware Matrix](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/hardware/compatibility.md) · [Release Notes](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/releases/v0.1.0-beta.3.md)
+[GitHub Repository](https://github.com/zwaan-labs/zwaan-inference) · [Building from Source](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/installation/building-from-source.md) · [Hardware Matrix](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/hardware/compatibility.md) · [Release Notes](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/releases/v0.1.0-beta.4.md)
 
 </div>
 
@@ -25,15 +25,15 @@
   <img src="https://raw.githubusercontent.com/zwaan-labs/zwaan-inference/main/assets/branding/benchmark-overview.svg" alt="Zwaan Native vs Vanilla llama.cpp 1579b02 Decode Throughput and Peak VRAM chart">
 </p>
 
-## Platform & Distribution Scope (`v0.1.0-beta.3`)
+## Platform & Distribution Scope (`v0.1.0-beta.4`)
 
-| Target Platform | `pip install` / Download Behavior | What Is Included |
+| Target Platform | `pip install` / Download Behavior | Verification & Scope |
 | --- | --- | --- |
-| **Linux `x86_64` (CPU — PyPI default wheel)** | `pip install --pre "zwaan-inference==0.1.0b3"` (`manylinux_2_28_x86_64`, `ZERO libllama`) | In-process `NativeEngine` (`libzwaan_native_{core,runtime,engine}.so.1` + `libggml` CPU AVX2), `zwaan` CLI, `zwaand` daemon, `ZwaanClient` HTTP/SSE SDK |
-| **Linux `x86_64` (NVIDIA CUDA — disjoint plugin)** | `pip install --pre "zwaan-inference[cuda]==0.1.0b3"` (`zwaan-inference-cuda==0.1.0b3`) | Installs `zwaan_cuda/_lib/libggml-cuda.so` in a disjoint namespace (zero file overlap, zero duplicate libs, cleanly uninstallable back to CPU). Dynamically links user's system CUDA runtime or `nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` (proprietary NVIDIA libraries are **never** redistributed inside Apache-2.0 wheels) |
-| **Windows `x86_64` (CPU & CUDA 12.8 portable ZIPs)** | Download from [GitHub Releases](https://github.com/zwaan-labs/zwaan-inference/releases/tag/v0.1.0-beta.3) (no Windows PyPI wheels) | Separate `-cpu.zip` and `-cuda.zip` portable archives (`zwaan.exe`, `zwaand.exe`, `zwaan_native_*.dll`, `ggml*.dll`). CUDA ZIP requires external NVIDIA driver, VC++ redist, and CUDA 12.8 runtime DLLs. Physically verified on SM 8.6 RTX 3050 Ti (`SM 7.5`/`8.0`/`8.9` embedded, `NOT_TESTED` on Windows) |
-| **macOS `arm64` & `x86_64` (Experimental portable `.tar.gz`)** | Download from [GitHub Releases](https://github.com/zwaan-labs/zwaan-inference/releases/tag/v0.1.0-beta.3) (no macOS PyPI wheels) | Unsigned, un-notarized `-cpu.tar.gz` and experimental `-metal.tar.gz` archives. CPU inference verified on hosted CI (`macos-15` `arm64` & `macos-15-intel` `x86_64`); physical Mac & Metal runtime remain `EXPERIMENTAL` / `NOT_TESTED` |
-| **Linux ARM64, ROCm** | **Unsupported for prebuilt native binaries** (sdist installs pure-Python `ZwaanClient` SDK only) | HTTP/SSE client SDK (`ZwaanClient`) for a remote `zwaand`; native engine & daemon require building from source on supported toolchains |
+| **Linux `x86_64` (CPU — PyPI default wheel)** | `pip install --pre "zwaan-inference==0.1.0b4"` (`manylinux_2_28_x86_64`, `ZERO libllama`) | Physically tested (`i5-11300H`); release wheel builds with `-DGGML_OPENMP=OFF`. Includes `libzwaan_native_{core,runtime,engine}.so.1` + `libggml` CPU AVX2, `zwaan`, `zwaand`, and `ZwaanClient` |
+| **Linux `x86_64` (NVIDIA CUDA — disjoint plugin)** | `pip install --pre "zwaan-inference[cuda]==0.1.0b4"` (`zwaan-inference-cuda==0.1.0b4`) | Physically tested locally on **RTX 3050 Ti 4 GB (SM 8.6, CUDA `13.5`)**; release plugin builds against **CUDA `12.8`** (`zwaan_cuda/_lib/libggml-cuda.so`, zero file overlap, zero bundled NVIDIA binaries). Prior Colab T4 (SM 7.5) run was `v0.1.0-beta.1` only |
+| **Windows `x86_64` (CPU & CUDA 12.8 portable ZIPs)** | Download from [GitHub Releases](https://github.com/zwaan-labs/zwaan-inference/releases/tag/v0.1.0-beta.4) (no Windows PyPI wheels) | CPU verified on hosted CI (`windows-2022`); CUDA 12.8 ZIP is **compile-only CI** in Z5 (`75-virtual;80-virtual;86-real;89-real`). Prior `v0.1.0-beta.2` physical test covered SM 8.6 + `Qwen2.5-0.5B Q4_0` only. Requires external NVIDIA driver, VC++ redist, and CUDA 12.8 runtime DLLs |
+| **macOS `arm64` & `x86_64` (Experimental portable `.tar.gz`)** | Download from [GitHub Releases](https://github.com/zwaan-labs/zwaan-inference/releases/tag/v0.1.0-beta.4) (no macOS PyPI wheels) | Unsigned, un-notarized `-cpu.tar.gz` (**hosted CI CPU only**, physical Mac `NOT_TESTED`) and experimental `-metal.tar.gz` (**compile-only / `NOT_TESTED`**) |
+| **Linux ARM64, ROCm** | **Unsupported for prebuilt native binaries** (sdist installs pure-Python `ZwaanClient` SDK only) | ROCm/HIP is compile-only (`NOT_TESTED` on hardware); Linux ARM64 native engine requires building from source |
 
 ## Quick Usage
 
@@ -73,9 +73,9 @@ for ev in client.chat_stream([{"role": "user", "content": "Hello!"}], temperatur
 
 ## Supported Native Architectures & Known Limitations
 
-- **Supported native zero-`libllama` runtime (`libzwaan_native_engine`):** **Qwen2 dense (`F16`, `Q4_0`, `Q4_K_M`)** with **greedy argmax, seeded stochastic sampling (`temperature`, `top_k`, `top_p`, `min_p`, penalties, `stop_tokens`/`stop_sequences`), static single-graph batched multi-sequence execution** (`Z1.1`), and **opt-in paged KV (`Z2`: explicit `zwaan_seq_fork_prefix`, partial/full-block COW, synchronous `zwaan_kv_migrate_seq` `Host<->Gpu` tier migration)**. Unsupported architectures explicitly return `ZWAAN_STATUS_UNSUPPORTED` (no silent fallback). Continuous batching, automatic cross-request prefix caching, and true block-table paged attention are not implemented in `alpha.4`; paged KV uses direct slab-row scatter with a contiguous slab-prefix view and dense `KQ_mask`.
-- **MoE & other GGUF families:** Gemma 4, Qwen4 MoE, and other GGUF architectures are **not** yet implemented in the native engine (planned for G4+); they currently require the optional source-built patched `llama.cpp` reference adapter.
-- **`Q4_0` KV cache is experimental (not default):** native execution defaults to `F16` KV; `Q4_0` KV shows small-model quantization drift even with Walsh-Hadamard rotation.
+- **Supported native zero-`libllama` runtime (`libzwaan_native_engine`):** `qwen2`, `qwen3`, `llama`, `gemma3`, `olmoe`, `gemma4` (dense E4B & MoE 26B-A4B), hybrid DeltaNet/HC/QSA/PLE recurrent state (`qwen35`, `qwen4exp`, with E1 GPU D2D recurrent shadow backups default ON), `gemma4` tokenizer, continuous batching (`zwaan_core::scheduler`), adaptive planner (`zwaan plan --adaptive`), opt-in heterogeneous paged KV (direct slab-row scatter, not block-table paged attention), and opt-in layer-major MoE streaming. Unsupported architectures return `ZWAAN_STATUS_UNSUPPORTED` (no silent fallback).
+- **Opt-in Z5 MoE levers & numerical caveats:** `ZWAAN_SCHED_OP_OFFLOAD=0` and `ZWAAN_CPU_REPACK=1` (`Q4_0`/`Q4_K` only; **`Q2_K` repack disabled**) remain opt-in. `CPU_REPACK` can retain ~`2×` expert RAM on RAM-rich hosts (`Gemma-4-26B`: `24.4–25.2 GiB` RSS / `26.3–26.4 GiB` HWM), and `Gemma-4-26B pp=256` shows hybrid-to-CPU oracle divergence across non-repacked and repacked paths (`MOE_ROUTER_CASCADE` remains an evidence-supported hypothesis, not conclusive proof of zero defect); both are tracked for **Z5.2**. Upstream GGML issues (`#34` CUDA Graph `910` retries, `#35` FA FP16 accum, `#36` MMQ `initcheck`) remain open.
+- **`Q4_0` KV cache is experimental (not default):** native execution defaults to `F16` KV; explicit `q4_0` opt-in is preserved.
 - **Zero automatic telemetry:** Zwaan never phones home. To help test additional hardware, run `zwaan bench --share --hardware-only --markdown`, review the anonymized output locally, and paste it manually into [Hardware Reports](https://github.com/zwaan-labs/zwaan-inference/discussions/categories/hardware-reports).
 
 ## Verified Native Benchmark Snapshot (`Qwen2.5-0.5B-Instruct`, CUDA)

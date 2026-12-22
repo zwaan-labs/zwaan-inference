@@ -166,7 +166,9 @@ def abi_position(ctx):
 def abi_context_call(ctx, symbol, *args):
     fn = getattr(ctx._lib, symbol)
     fn.argtypes = [ct.c_void_p, *([ct.c_int32] * len(args))]
-    fn.restype = None if symbol == "zwaan_context_cancel" else ct.c_int32
+    fn.restype = (
+        None if symbol in ("zwaan_context_cancel", "zwaan_context_reset_cancel") else ct.c_int32
+    )
     status = fn(ctx._handle, *args)
     check(status in (0, None), f"{symbol} returned ABI status {status}")
 

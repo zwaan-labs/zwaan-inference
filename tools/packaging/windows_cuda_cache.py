@@ -114,6 +114,14 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def sha256_canonical_text_file(path: Path) -> str:
+    """Hash text inputs identically across LF/CRLF/CR checkouts; hash raw bytes if NUL is present."""
+    raw = path.read_bytes()
+    if b"\x00" not in raw:
+        raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def hash_directory(root: Path, *, target_os: str | None = "windows") -> str:
     if not root.is_dir():
         raise FileNotFoundError(f"substrate source directory not found: {root}")
@@ -130,7 +138,7 @@ def hash_directory(root: Path, *, target_os: str | None = "windows") -> str:
             continue
         h.update(rel.encode("utf-8"))
         h.update(b"\0")
-        h.update(sha256_file(p).encode("ascii"))
+        h.update(sha256_canonical_text_file(p).encode("ascii"))
         h.update(b"\n")
         hashed_count += 1
     if hashed_count == 0:
@@ -171,7 +179,7 @@ def build_identity(
     if build_script_path is not None:
         if not build_script_path.is_file():
             raise FileNotFoundError(f"build script not found: {build_script_path}")
-        resolved_script_sha = sha256_file(build_script_path)
+        resolved_script_sha = sha256_canonical_text_file(build_script_path)
     if resolved_script_sha and not re.fullmatch(r"[0-9a-f]{64}", resolved_script_sha):
         raise ValueError(
             f"build_script_sha256 must be empty or 64-char hex, got {resolved_script_sha!r}"

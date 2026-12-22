@@ -117,7 +117,7 @@ def _cuda_plugin_lib_dirs(lib_dir: Path) -> List[Path]:
 
 def _metal_plugin_lib_dirs(lib_dir: Path) -> List[Path]:
     """Return directories containing the GGML Metal backend plugin on macOS."""
-    if not _METAL_PLUGIN_NAMES:
+    if not _METAL_PLUGIN_NAMES or os.environ.get("ZWAAN_DISABLE_METAL") == "1":
         return []
     dirs: List[Path] = []
     candidates: List[Path] = [lib_dir, lib_dir.parent.parent / "zwaan_metal" / "_lib"]

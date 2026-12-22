@@ -10,6 +10,7 @@
 //   - Optional node observation hook for layer-level differential verification (zero overhead when null)
 //   - Atomic cancellation + abort callback teardown barrier + context invalidation contract
 
+#include "zwaan_backend.h"
 #include "zwaan_buffer_pool.h"
 #include "zwaan_kv_cache.h"
 #include "zwaan_moe_streamer.h"
@@ -317,7 +318,7 @@ inline void ensure_ggml_backends_loaded() {
                     if (name.rfind("libggml-", 0) != 0) { continue; }
                     if (name.find(".dylib") == std::string::npos &&
                         name.find(".so") == std::string::npos) { continue; }
-                    if (name.find("metal") != std::string::npos) { continue; }
+                    if (zwaan_is_metal_plugin_filename(name)) { continue; }
                     const std::string full = raw_dir + "/" + name;
                     ggml_backend_load(full.c_str());
                 }

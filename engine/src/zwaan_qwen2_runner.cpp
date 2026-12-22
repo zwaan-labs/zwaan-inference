@@ -266,9 +266,17 @@ bool Qwen2Runner::resolve_attention_dispatch(std::string & err_out) {
 
     if (cfg_.attn_dispatch == AttentionDispatch::FlashAttn) {
         if (!fa_supported) {
-            err_out = "FlashAttention requested but unsupported by target backend for head_dim=" +
-                      std::to_string(arch.head_dim_k) + " / KV types (" +
+            ggml_backend_dev_t attn_dev = attn_be ? ggml_backend_get_device(attn_be) : nullptr;
+            const char * be_name = attn_be ? ggml_backend_name(attn_be) : "unknown";
+            const char * dev_desc = attn_dev ? ggml_backend_dev_description(attn_dev) : "";
+            err_out = "FlashAttention requested but unsupported by target backend '" +
+                      std::string(be_name ? be_name : "unknown") +
+                      ((dev_desc && dev_desc[0]) ? " (" + std::string(dev_desc) + ")" : "") +
+                      "' for head_dim=" + std::to_string(arch.head_dim_k) + " / KV types (" +
                       ggml_type_name(cfg_.kv_type_k) + "/" + ggml_type_name(cfg_.kv_type_v) + ")";
+            if (attn_dev && zwaan_backend_dev_is_metal(attn_dev)) {
+                err_out += "; ggml-metal requires simdgroup_mm support (unavailable on Metal 2 / paravirtual GPUs)";
+            }
             return false;
         }
         use_flash_attn_ = true;
@@ -628,8 +636,8 @@ ExecResult Qwen2Runner::create(
         }
     }
 
-    // Configure pinned host staging buffers (CUDA_Host when GPU active; pageable fallback on CPU).
-    ggml_backend_buffer_type_t host_buft = gpu_dev ? ggml_backend_dev_host_buffer_type(gpu_dev) : nullptr;
+    // Configure pinned host staging buffers (CUDA_Host on discrete GPUs; UMA/CPU stay unpinned).
+    ggml_backend_buffer_type_t host_buft = zwaan_backend_host_buffer_type(gpu_dev);
     r->pinned_logits_.set_host_buft(host_buft);
     r->pinned_embd_.set_host_buft(host_buft);
     r->pinned_tokens_.set_host_buft(host_buft);

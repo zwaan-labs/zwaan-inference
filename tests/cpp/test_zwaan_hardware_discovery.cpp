@@ -84,6 +84,13 @@ int main() {
     assert(zwaan_select_primary_gpu_index({dgpu_small, dgpu_big}, nullptr) == 1);
     assert(zwaan_select_primary_gpu_index({dgpu_small, dgpu_big}, "0000:01:00.0") == 0);
 
-    std::printf("test_zwaan_hardware_discovery: ALL 5 CASES PASS\n");
+    // 6. Case-insensitive Metal plugin filename matching for ZWAAN_DISABLE_METAL=1 filtering
+    assert(zwaan_is_metal_plugin_filename("libggml-metal.so"));
+    assert(zwaan_is_metal_plugin_filename("libggml-Metal.dylib"));
+    assert(zwaan_is_metal_plugin_filename("LIBGGML-METAL.SO"));
+    assert(!zwaan_is_metal_plugin_filename("libggml-cpu.so"));
+    assert(!zwaan_is_metal_plugin_filename("libggml-blas.so"));
+
+    std::printf("test_zwaan_hardware_discovery: ALL 6 CASES PASS\n");
     return 0;
 }

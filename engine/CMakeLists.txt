@@ -88,6 +88,7 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_arch_ops.cpp
     src/zwaan_hybrid_ops.cpp
     src/zwaan_qsa_ops.cpp
+    src/zwaan_memory_estimate.cpp
     src/zwaan_moe_streamer.cpp
     src/zwaan_weight_loader.cpp
     src/zwaan_kv_cache.cpp

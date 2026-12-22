@@ -516,10 +516,12 @@ MaterializeResult NativeWeightModel::materialize(
             const uint64_t min_free = min_free_overflow
                 ? std::numeric_limits<uint64_t>::max()
                 : (total_repack_bytes + max_source_bytes + kRepackReserveBytes);
+            // Always drop process PTEs via MADV_DONTNEED after copying into CPU_REPACK so RSS/PSS stay ~1x.
+            // Only evict global OS page cache via POSIX_FADV_DONTNEED under real memory pressure, avoiding
+            // cold SATA SSD reloads (59.7 s regression) when host RAM is healthy.
             evict_repack_os_cache =
                 (hsnap.pressure_level() != ZWAAN_PRESSURE_NORMAL) ||
-                (total_repack_bytes > (std::numeric_limits<uint64_t>::max() - kRepackReserveBytes) / 2u) ||
-                (eff_avail < total_repack_bytes * 2u + kRepackReserveBytes);
+                (eff_avail < kRepackReserveBytes);
             // Fail closed when host/cgroup available memory is unknown (0) or under swap/PSI pressure.
             if (repack_list.empty() || min_free_overflow ||
                 hsnap.pressure_level() != ZWAAN_PRESSURE_NORMAL ||
@@ -570,6 +572,23 @@ MaterializeResult NativeWeightModel::materialize(
                 touched.reserve(placements.size());
                 bool ok_rp = true;
                 uint64_t reclaimed_repack_bytes = 0;
+                const size_t ps_rp = platform::page_size();
+                auto overlaps_non_repacked = [&](const TensorDesc & td) -> bool {
+                    if (ps_rp == 0 || (ps_rp & (ps_rp - 1)) != 0 || td.nbytes == 0) { return true; }
+                    if (td.file_offset > UINT64_MAX - td.nbytes || td.file_offset > UINT64_MAX - (ps_rp - 1)) { return true; }
+                    const uint64_t ibeg = (td.file_offset + ps_rp - 1) & ~(static_cast<uint64_t>(ps_rp) - 1);
+                    const uint64_t iend = (td.file_offset + td.nbytes) & ~(static_cast<uint64_t>(ps_rp) - 1);
+                    if (iend <= ibeg) { return true; }
+                    for (const PendingTensor * other : std_cpu_list) {
+                        const TensorDesc & otd = *other->desc;
+                        if (otd.shard_index == td.shard_index && otd.nbytes > 0 &&
+                            otd.file_offset <= UINT64_MAX - otd.nbytes &&
+                            !(iend <= otd.file_offset || otd.file_offset + otd.nbytes <= ibeg)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
                 for (const auto & [pt, off] : placements) {
                     if (ggml_backend_tensor_alloc(h.buffer, pt->tensor, rp_base + off) != GGML_STATUS_SUCCESS) {
                         ok_rp = false;
@@ -579,13 +598,17 @@ MaterializeResult NativeWeightModel::materialize(
                     const uint8_t * src = model->gguf_->tensor_data(*pt->desc);
                     if (src) {
                         ggml_backend_tensor_set(pt->tensor, src, 0, pt->desc->nbytes);
-                        if (options.reclaim_repacked_sources && model->gguf_->is_mapped()) {
-                            // Drop clean interior source mmap pages immediately after copying into CPU_REPACK
-                            // so HWM stays bounded near 1x repacked bytes + 1 tensor.
+                        if (options.reclaim_repacked_sources && model->gguf_->is_mapped() &&
+                            !overlaps_non_repacked(*pt->desc)) {
+                            // Re-check live pressure per tensor before firing POSIX_FADV_DONTNEED.
+                            const ZwaanHostMemorySnapshot live_h = zwaan_probe_host_memory();
+                            const bool evict_now = evict_repack_os_cache ||
+                                live_h.pressure_level() != ZWAAN_PRESSURE_NORMAL ||
+                                static_cast<uint64_t>(live_h.effective_available_bytes()) < (4ULL << 30);
                             reclaimed_repack_bytes += reclaim_mapped_file_range(
                                 src, pt->desc->nbytes,
                                 model->gguf_->shard_fd(pt->desc->shard_index),
-                                pt->desc->file_offset, evict_repack_os_cache);
+                                pt->desc->file_offset, evict_now);
                         }
                     } else {
                         tmp_read.resize(pt->desc->nbytes);

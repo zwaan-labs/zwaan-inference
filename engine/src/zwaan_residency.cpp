@@ -5,11 +5,13 @@
 #include "zwaan_platform.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <tuple>
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <fcntl.h>
@@ -49,7 +51,10 @@ void advise_mapped_file_range(const uint8_t * ptr, uint64_t len, AccessPatternAd
 #if defined(__linux__) || defined(__APPLE__)
     if (!ptr || len == 0) { return; }
     const size_t ps = host_page_size();
+    if (ps == 0 || (ps & (ps - 1)) != 0) { return; }
     const uintptr_t raw = reinterpret_cast<uintptr_t>(ptr);
+    if (len > static_cast<uint64_t>(UINTPTR_MAX - raw) ||
+        raw + static_cast<uintptr_t>(len) > UINTPTR_MAX - (ps - 1)) { return; }
     const uintptr_t beg = raw & ~(ps - 1);
     const uintptr_t end = (raw + static_cast<uintptr_t>(len) + ps - 1) & ~(ps - 1);
     if (end <= beg) { return; }
@@ -73,7 +78,10 @@ uint64_t reclaim_mapped_file_range(const uint8_t * ptr, uint64_t len, int fd, ui
 #if defined(__linux__) || defined(__APPLE__)
     if (!ptr || len == 0) { return 0; }
     const size_t ps = host_page_size();
+    if (ps == 0 || (ps & (ps - 1)) != 0) { return 0; }
     const uintptr_t raw = reinterpret_cast<uintptr_t>(ptr);
+    if (len > static_cast<uint64_t>(UINTPTR_MAX - raw) ||
+        raw > UINTPTR_MAX - (ps - 1)) { return 0; }
     const uintptr_t beg = (raw + ps - 1) & ~(ps - 1);
     const uintptr_t end = (raw + static_cast<uintptr_t>(len)) & ~(ps - 1);
     if (end <= beg) { return 0; }
@@ -85,8 +93,10 @@ uint64_t reclaim_mapped_file_range(const uint8_t * ptr, uint64_t len, int fd, ui
     (void) madvise(reinterpret_cast<void *>(beg), bytes, MADV_DONTNEED);
     if (evict_os_page_cache && fd >= 0) {
         const uint64_t delta = static_cast<uint64_t>(beg - raw);
-        (void) posix_fadvise(fd, static_cast<off_t>(file_offset + delta),
-                             static_cast<off_t>(bytes), POSIX_FADV_DONTNEED);
+        if (file_offset <= UINT64_MAX - delta) {
+            (void) posix_fadvise(fd, static_cast<off_t>(file_offset + delta),
+                                 static_cast<off_t>(bytes), POSIX_FADV_DONTNEED);
+        }
     }
 #  endif
     return static_cast<uint64_t>(bytes);
@@ -100,7 +110,10 @@ void probe_mapped_file_residency(const uint8_t * ptr, uint64_t len, uint64_t & r
 #if defined(__linux__) || defined(__APPLE__)
     if (!ptr || len == 0) { return; }
     const size_t ps = host_page_size();
+    if (ps == 0 || (ps & (ps - 1)) != 0) { return; }
     const uintptr_t raw = reinterpret_cast<uintptr_t>(ptr);
+    if (len > static_cast<uint64_t>(UINTPTR_MAX - raw) ||
+        raw + static_cast<uintptr_t>(len) > UINTPTR_MAX - (ps - 1)) { return; }
     const uintptr_t beg = raw & ~(ps - 1);
     const uintptr_t end = (raw + static_cast<uintptr_t>(len) + ps - 1) & ~(ps - 1);
     if (end <= beg) { return; }
@@ -289,14 +302,43 @@ uint64_t ResidencyController::reclaim_offloaded_file_pages(bool evict_os_page_ca
 
 uint64_t ResidencyController::reclaim_repacked_file_sources(bool evict_os_page_cache) {
     if (!model_.is_mapped()) { return 0; }
-    uint64_t reclaimed = 0;
+    const size_t ps = host_page_size();
+    if (ps == 0 || (ps & (ps - 1)) != 0) { return 0; }
     const auto & tensors = model_.tensors();
+
+    // Collect full page ranges of non-repacked file-backed tensors per shard so aliased/overlapping
+    // ranges are never evicted from a live mmap reader.
+    std::vector<std::tuple<uint32_t, uint64_t, uint64_t>> protected_ranges;
+    protected_ranges.reserve(policies_.size());
+    for (const auto & pol : policies_) {
+        if (pol.domain != TensorMemoryDomain::FileBackedLazy &&
+            pol.domain != TensorMemoryDomain::FileBackedStreaming) {
+            continue;
+        }
+        const TensorDesc & td = tensors[pol.tensor_index];
+        if (td.nbytes == 0 || td.file_offset > UINT64_MAX - td.nbytes) { continue; }
+        protected_ranges.emplace_back(td.shard_index, td.file_offset, td.file_offset + td.nbytes);
+    }
+
+    uint64_t reclaimed = 0;
     for (const auto & pol : policies_) {
         // Reclaim strictly the clean read-only GGUF file-backed source mmap pages of repacked MoE experts
         // (model_.tensor_data(td), NEVER the anonymous CPU_REPACK working buffers).
         if (pol.domain != TensorMemoryDomain::AnonRepacked) { continue; }
         const TensorDesc & td = tensors[pol.tensor_index];
-        if (!is_moe_expert_tensor(td.name)) { continue; }
+        if (!is_moe_expert_tensor(td.name) || td.nbytes == 0) { continue; }
+        if (td.file_offset > UINT64_MAX - td.nbytes || td.file_offset > UINT64_MAX - (ps - 1)) { continue; }
+        const uint64_t ibeg = (td.file_offset + ps - 1) & ~(static_cast<uint64_t>(ps) - 1);
+        const uint64_t iend = (td.file_offset + td.nbytes) & ~(static_cast<uint64_t>(ps) - 1);
+        if (iend <= ibeg) { continue; }
+        bool overlaps_live = false;
+        for (const auto & [sidx, pbeg, pend] : protected_ranges) {
+            if (sidx == td.shard_index && !(iend <= pbeg || pend <= ibeg)) {
+                overlaps_live = true;
+                break;
+            }
+        }
+        if (overlaps_live) { continue; }
         if (const uint8_t * ptr = model_.tensor_data(td)) {
             reclaimed += reclaim_mapped_file_range(
                 ptr, td.nbytes, model_.shard_fd(td.shard_index), td.file_offset, evict_os_page_cache);

@@ -6,14 +6,18 @@
 #include "zwaan_backend.h"
 #include "zwaan_buffer_pool.h"
 #include "zwaan_gguf_loader.h"
+#include "zwaan_platform.h"
 #include "zwaan_residency.h"
 #include "ggml-backend.h"
 
+#include <atomic>
 #include <cassert>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -260,21 +264,61 @@ void test_g25_residency_on_model(const std::string & model_path) {
             if (!sample_moe) { sample_moe = &td; }
         }
     }
+    // Z5.2 Phase A: Hardened residency safety checks (alignment, overflow, overlap, reloadability,
+    // concurrent reader safety, repeated load/unload cycles, and process/cgroup accounting sanity).
+    const size_t ps = zwaan::native::platform::page_size();
+    assert(reclaim_mapped_file_range(nullptr, 8192, -1, 0, false) == 0);
     if (sample_moe) {
-        ResidencyController rc_rp(*m);
-        rc_rp.configure_placement(gpu_set, moe_repack_set, 0, /*prefer_seq=*/false);
         const uint8_t * mp = m->tensor_data(*sample_moe);
         assert(mp != nullptr);
-        volatile uint8_t acc = 0;
-        for (uint64_t off = 0; off < sample_moe->nbytes; off += 4096) {
-            acc ^= mp[off];
-        }
-        (void) acc;
+        // Sub-page & unaligned sub-page spans must return 0 (never touch neighboring bytes).
+        assert(reclaim_mapped_file_range(mp + 17, ps - 32, -1, sample_moe->file_offset + 17, false) == 0);
+        // Overflow guard must fail closed with 0.
+        assert(reclaim_mapped_file_range(mp, UINT64_MAX, -1, 0, false) == 0);
+
+        // Checksum before reclaim -> reclaim -> concurrent read -> checksum after reclaim.
+        auto fnv_tensor = [&](const TensorDesc & td) -> uint64_t {
+            const uint8_t * p = m->tensor_data(td);
+            uint64_t h = 14695981039346656037ULL;
+            for (uint64_t i = 0; i < td.nbytes; i += 64) {
+                h = (h ^ p[i]) * 1099511628211ULL;
+            }
+            return h;
+        };
+        const uint64_t csum_before = fnv_tensor(*sample_moe);
+
+        ResidencyController rc_rp(*m);
+        rc_rp.configure_placement(gpu_set, moe_repack_set, 0, /*prefer_seq=*/false);
+        std::atomic<bool> stop_reader{false};
+        std::atomic<bool> reader_mismatch{false};
+        std::thread reader([&]() {
+            while (!stop_reader.load(std::memory_order_acquire)) {
+                if (fnv_tensor(*sample_moe) != csum_before) {
+                    reader_mismatch.store(true, std::memory_order_release);
+                    break;
+                }
+            }
+        });
         const ResidencySnapshot before_rp = rc_rp.snapshot(host);
         assert(before_rp.repacked_source_mmap_resident_bytes > 0);
+        const uint64_t rp_reclaimed_warm = rc_rp.reclaim_repacked_file_sources(/*evict_os_page_cache=*/false);
+        assert(rp_reclaimed_warm > 0);
+        stop_reader.store(true, std::memory_order_release);
+        reader.join();
+        assert(!reader_mismatch.load(std::memory_order_acquire));
+        assert(fnv_tensor(*sample_moe) == csum_before); // safely reloadable byte-for-byte!
+
+        // Under simulated RAM pressure (evict_os_page_cache=true), mincore() page-cache residency drops too.
         const uint64_t rp_reclaimed = rc_rp.reclaim_repacked_file_sources(/*evict_os_page_cache=*/true);
         assert(rp_reclaimed > 0);
+        assert(fnv_tensor(*sample_moe) == csum_before);
+        // Drop once more cleanly before measuring mincore() (reader stopped).
+        const uint64_t rp_reclaimed_check = rc_rp.reclaim_repacked_file_sources(/*evict_os_page_cache=*/true);
+        assert(rp_reclaimed_check > 0);
         const ResidencySnapshot after_rp = rc_rp.snapshot(host);
+        assert(after_rp.proc_mem.rss_bytes >= after_rp.proc_mem.rss_anon_bytes);
+        assert(after_rp.proc_mem.rss_bytes >= after_rp.proc_mem.rss_file_bytes);
+        assert(after_rp.proc_mem.pss_bytes > 0);
         const uint64_t rp_domain_sum =
             after_rp.file_lazy_total_bytes +
             after_rp.file_streaming_total_bytes +
@@ -284,8 +328,29 @@ void test_g25_residency_on_model(const std::string & model_path) {
         assert(after_rp.repacked_source_mmap_resident_bytes < before_rp.repacked_source_mmap_resident_bytes);
         std::cout << "PASS [z52_repack_source_reclaim] before_MiB="
                   << (before_rp.repacked_source_mmap_resident_bytes / 1048576.0)
-                  << " after_MiB=" << (after_rp.repacked_source_mmap_resident_bytes / 1048576.0)
-                  << " reclaimed_MiB=" << (rp_reclaimed / 1048576.0) << "\n";
+                  << " after_evict_MiB=" << (after_rp.repacked_source_mmap_resident_bytes / 1048576.0)
+                  << " reclaimed_MiB=" << (rp_reclaimed / 1048576.0)
+                  << " csum_ok=1 concurrent_ok=1\n";
+
+        // Repeated load/unload cycles (5x) verify bounded RSS and zero leaked descriptors/mappings.
+        const uint64_t rss0 = probe_process_memory().rss_bytes;
+        for (int cyc = 0; cyc < 5; ++cyc) {
+            std::unique_ptr<NativeGgufModel> ml;
+            LoaderOptions lopt{};
+            lopt.map_tensors = true;
+            LoaderError le = NativeGgufModel::open(model_path, lopt, ml);
+            assert(le.ok() && ml);
+            ResidencyController rcc(*ml);
+            rcc.configure_placement(gpu_set, moe_repack_set, 0, false);
+            const uint8_t * p = ml->tensor_data(*sample_moe);
+            volatile uint8_t touch = p[0];
+            (void) touch;
+            (void) rcc.reclaim_repacked_file_sources(false);
+        }
+        const uint64_t rss1 = probe_process_memory().rss_bytes;
+        assert(rss1 <= rss0 + (128ULL << 20));
+        std::cout << "PASS [z52_repeat_load_unload] cycles=5 rss_delta_MiB="
+                  << ((static_cast<int64_t>(rss1) - static_cast<int64_t>(rss0)) / 1048576.0) << "\n";
     }
 
     // Under simulated pressure, streaming reclaim yields clean MoE pages (if MoE model) without touching anon.

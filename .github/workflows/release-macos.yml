@@ -45,7 +45,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - runner: macos-15
@@ -107,7 +107,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: rust -> target
-          key: macos-release-${{ matrix.arch }}
+          key: macos-${{ matrix.arch }}
+          save-if: "false"
 
       - name: Record compiler and SDK provenance
         run: |

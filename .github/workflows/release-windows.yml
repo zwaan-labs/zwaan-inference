@@ -96,7 +96,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: rust -> target
-          key: windows-release-msvc
+          key: windows-msvc
+          save-if: "false"
 
       - name: Fetch isolated GGML compute substrate
         shell: pwsh
@@ -158,6 +159,38 @@ jobs:
             --require-provenance `
             --out-dir dist-windows-cpu
 
+      - name: Record verified Rust release binary manifest for compatible CUDA packaging reuse
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $msvcVer = (Get-Content build-native/msvc_toolset.txt -Raw).Trim()
+          $rustcVer = (& rustc --version).Trim()
+          New-Item -ItemType Directory -Force -Path "stage-windows-rust-bins" | Out-Null
+          Copy-Item -Force "rust/target/release/zwaan.exe" "stage-windows-rust-bins/zwaan.exe"
+          Copy-Item -Force "rust/target/release/zwaand.exe" "stage-windows-rust-bins/zwaand.exe"
+          python tools/packaging/rust_bin_artifact.py manifest `
+            --bin-dir stage-windows-rust-bins `
+            --manifest stage-windows-rust-bins/rust-bin-manifest.json `
+            --target x86_64-pc-windows-msvc `
+            --rustc-version $rustcVer `
+            --msvc-toolset $msvcVer `
+            --profile release `
+            --features default `
+            --cargo-lock rust/Cargo.lock `
+            --abi-header include/zwaan_engine.h `
+            --git-sha $env:GITHUB_SHA `
+            --run-id $env:GITHUB_RUN_ID `
+            --workflow $env:GITHUB_WORKFLOW `
+            --source-ref $env:GITHUB_REF
+
+      - name: Upload verified Windows Rust release binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x86_64-rust-bins
+          path: stage-windows-rust-bins/
+          retention-days: 2
+
       - name: Upload Windows CPU release artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -214,15 +247,6 @@ jobs:
           assert f'set(ZWAAN_PRODUCT_VERSION "{expected_semver}")' in cmake
           print(f"PASS: release tag {tag} aligned across Python ({expected_pep440}) and Rust/C/CMake ({expected_semver})")
           EOF
-
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: rust -> target
-          key: windows-release-msvc
 
       - name: Compute authoritative Windows CUDA cache key (win-v1 via shared config)
         id: cuda-key
@@ -293,6 +317,7 @@ jobs:
           }
 
           $env:CUDA_PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          $env:ZWAAN_SKIP_RUST_BUILD = "1"
           $vcvars = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
           $mode = if ($cudaValid) { "warm" } else { "cold" }
           & cmd.exe /c "tools\packaging\build_windows_cuda.cmd" $mode "$vcvars" "$env:CUDA_PATH"
@@ -328,28 +353,78 @@ jobs:
           path: .cuda-win-cache
           key: ${{ steps.cuda-key.outputs.cache_key }}
 
-      - name: Package Windows CUDA ZIP + SHA256
+      - name: Stage Windows CUDA native & GGML DLLs for verified packaging
         shell: pwsh
         env:
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-          INPUT_VER: ${{ inputs.version }}
           MSVC_VER: ${{ steps.cuda-key.outputs.msvc_toolset }}
         run: |
           $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          $ver = if ($env:RELEASE_TAG) { $env:RELEASE_TAG.TrimStart("v") } else { $env:INPUT_VER }
-          python tools/packaging/build_windows_zip.py `
-            --version $ver --variant cuda `
-            --rust-bin-dir rust/target/release `
-            --engine-lib-dir build-native/out `
-            --ggml-lib-dir build-ggml/bin `
-            --cuda-toolkit $env:CUDA_TOOLKIT_VERSION `
-            --cuda-archs $env:CUDA_ARCHITECTURES `
-            --msvc-toolset $env:MSVC_VER `
-            --git-sha $env:GITHUB_SHA `
-            --require-provenance `
-            --out-dir dist-windows-cuda
+          New-Item -ItemType Directory -Force -Path "stage-windows-cuda-libs/engine", "stage-windows-cuda-libs/ggml" | Out-Null
+          Copy-Item -Force "build-native/out/zwaan_native_*.dll" "stage-windows-cuda-libs/engine/"
+          Copy-Item -Force "build-ggml/bin/ggml*.dll" "stage-windows-cuda-libs/ggml/"
+          @{ msvc_toolset = $env:MSVC_VER } | ConvertTo-Json | Set-Content -Path "stage-windows-cuda-libs/cuda-build-meta.json" -Encoding utf8
 
+      - name: Upload Windows CUDA DLLs for downstream packaging
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-cuda-libs
+          path: stage-windows-cuda-libs/
+          retention-days: 2
+
+  package-windows-cuda:
+    name: Verify reused Rust bins and package Windows CUDA ZIP
+    if: github.event_name == 'release' || inputs.build_cuda == true
+    needs: [build-windows-cpu, build-windows-cuda]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x86_64-rust-bins
+          path: stage-windows-rust-bins/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-cuda-libs
+          path: stage-windows-cuda-libs/
+      - name: Verify Rust binary provenance, toolset, lockfile, ABI & package CUDA ZIP
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_VER: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          MSVC_VER="$(python3 -c 'import json; print(json.load(open("stage-windows-cuda-libs/cuda-build-meta.json", encoding="utf-8-sig"))["msvc_toolset"])')"
+          python3 tools/packaging/rust_bin_artifact.py verify \
+            --bin-dir stage-windows-rust-bins \
+            --manifest stage-windows-rust-bins/rust-bin-manifest.json \
+            --target x86_64-pc-windows-msvc \
+            --msvc-toolset "$MSVC_VER" \
+            --profile release \
+            --features default \
+            --cargo-lock rust/Cargo.lock \
+            --abi-header include/zwaan_engine.h \
+            --git-sha "$GITHUB_SHA" \
+            --run-id "$GITHUB_RUN_ID" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --source-ref "$GITHUB_REF"
+          VER="${RELEASE_TAG#v}"
+          if [ -z "$VER" ]; then VER="$INPUT_VER"; fi
+          python3 tools/packaging/build_windows_zip.py \
+            --version "$VER" --variant cuda \
+            --rust-bin-dir stage-windows-rust-bins \
+            --engine-lib-dir stage-windows-cuda-libs/engine \
+            --ggml-lib-dir stage-windows-cuda-libs/ggml \
+            --cuda-toolkit "$CUDA_TOOLKIT_VERSION" \
+            --cuda-archs "$CUDA_ARCHITECTURES" \
+            --msvc-toolset "$MSVC_VER" \
+            --git-sha "$GITHUB_SHA" \
+            --require-provenance \
+            --out-dir dist-windows-cuda
       - name: Upload Windows CUDA release artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -360,7 +435,7 @@ jobs:
   upload-release-assets:
     name: Attach Windows CPU & CUDA ZIPs to GitHub Release
     if: github.event_name == 'release'
-    needs: [build-windows-cpu, build-windows-cuda]
+    needs: [build-windows-cpu, package-windows-cuda]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

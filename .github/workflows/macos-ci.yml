@@ -88,6 +88,7 @@ jobs:
         with:
           workspaces: rust -> target
           key: macos-${{ matrix.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Record runner environment, SDK, compiler, and Metal device accessibility
         run: |

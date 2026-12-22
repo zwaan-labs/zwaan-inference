@@ -74,7 +74,11 @@ build-native\test_zwaan_c99_abi.exe build-native\out\zwaan_native_engine.dll || 
 cl /nologo /std:c++17 /EHsc /W4 /WX /utf-8 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Iengine\include_internal tests\cpp\test_win32_platform.cpp /Fe:build-native\test_win32_platform.exe /Fo:build-native\test_win32_platform.obj || goto :fail
 build-native\test_win32_platform.exe || goto :fail
 
-cargo build --manifest-path rust\Cargo.toml --release --bins || goto :fail
+if /I not "%ZWAAN_SKIP_RUST_BUILD%"=="1" (
+  cargo build --manifest-path rust\Cargo.toml --release --bins || goto :fail
+) else (
+  echo SKIP_RUST_BUILD=1 ^(reusing verified artifact in downstream packaging job^)
+)
 exit /b 0
 
 :fail

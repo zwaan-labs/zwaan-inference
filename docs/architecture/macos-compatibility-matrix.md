@@ -3,7 +3,7 @@
 > **Status:** Experimental — Automated GitHub Actions builds and CPU runtime validation verified on `macos-15` (Apple Silicon `arm64`) and `macos-15-intel` (`x86_64`) in workflow run [`51020826225`](https://github.com/zwaan-labs/zwaan-inference/actions/runs/51020826225) (`3246248`). **The maintainer does not have access to physical Mac hardware.** Metal GPU inference remains **`EXPERIMENTAL` / `NOT_TESTED`** at runtime until community validation reports on physical Apple Silicon / Intel Macs are received.
 > **Baseline:** `v0.1.0-beta.2` (`main` at `61d907d`)
 > **Branch:** `sprint/z4.5-macos-support` (Draft PR `#70`, tracking issue `#67`)
-> **Proposed Next Release (pending explicit authorization):** `v0.1.0-beta.3` (C99 ABI version remains `1u`, `47` symbols)
+> **Target Release:** `v0.1.0-beta.3` (C99 ABI version remains `1u`, `47` symbols)
 > **Pinned Upstream Substrate:** `llama.cpp` / `ggml` revision `1579b02545274244eb159d204218d8dfab37baf0`
 > **Pinned Validation Model:** `Qwen/Qwen2.5-0.5B-Instruct-GGUF` rev `9217f5db79a29953eb74d5343926648285ec7e67` (`qwen2.5-0.5b-instruct-q4_0.gguf`, `428730208` bytes, SHA256 `7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed`)
 
@@ -91,7 +91,7 @@ Note on CMake plugin extensions on macOS: `GGML_BACKEND_DL=ON` emits `SHARED` li
 | `zwaan-inference-0.1.0-beta.2-macos-x86_64-cpu.tar.gz` | `6cd3b6375ac1e6209d325adf6bac342480331b2eb9f48dd408103a44bc945070` | Apple clang `17.0.0 (clang-1700.0.13.5)` / macOS SDK `15.5` / target `13.3` | `ci_cpu_runtime_verified` |
 | `zwaan-inference-0.1.0-beta.2-macos-x86_64-metal.tar.gz` | `12e498bae0a250750c1aa3fe10a7e824cd11fdc891212ef1323c239fa0cef5b1` | Apple clang `17.0.0 (clang-1700.0.13.5)` / macOS SDK `15.5` / target `13.3` | `ci_metal_compile_only_experimental` |
 
-*(Note: Archives from PR CI carry the branch version `0.1.0-beta.2`; release automation enforces exact tag/version match when `v0.1.0-beta.3` is authorized.)*
+*(Note: Pre-bump PR CI run `51020826225` packaged branch version `0.1.0-beta.2`; final `v0.1.0-beta.3` release archives are built with exact tag/version alignment by `.github/workflows/release-macos.yml` using the same `tools/packaging/build_macos_tarball.py` implementation.)*
 
 ## 5. Hosted Runner Environment & Limitations
 

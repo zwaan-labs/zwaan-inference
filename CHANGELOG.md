@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased] — Z4.5: macOS Support & Three-Platform Release Automation (Candidate for `v0.1.0-beta.3`)
+## [0.1.0-beta.3] — Z4.5: Experimental macOS Support & Three-Platform Release Automation (`2026-12-22`)
 
 - **macOS Native CPU Support (`arm64` & `x86_64`, `#67`):** Extended portable POSIX platform/residency/admission layers (`MADV_FREE`, `mincore`, `mach_task_basic_info`, `sysctlbyname`, `host_statistics64`, `kern.memorystatus_vm_pressure_level`), `@rpath`/`@loader_path` Mach-O builds (`.dylib` shared libs + CMake `MODULE` `libggml-*.so` plugins incl. Apple Accelerate BLAS), target-gated `libc` in `zwaan-core`, `DYLD_LIBRARY_PATH`, `ps` orphan cleanup, Python `.dylib` discovery, and `ru_maxrss` bytes→KiB normalization. Zero `libllama`, zero Metal linkage in core libs or CPU archives.
 - **Experimental Metal Integration & Apple Silicon Unified Memory Foundation:** Added `zwaan_backend_dev_is_metal()` checking both `ggml_backend_reg_name` (`"Metal"`) and device name (`"MTL*"` / `"Metal*"`, fixing upstream `ggml-metal` `1579b02` `"MTL0"` classification), dynamic `integrated_uma` classification via `hw.optional.arm64` (never double-counting unified RAM + VRAM; treating `recommendedMaxWorkingSetSize` as advisory only), `ZWAAN_DISABLE_METAL=1` guard, and fail-closed `ZWAAN_DEVICE_BACKEND=metal` selection. Metal runtime remains **`EXPERIMENTAL` / `NOT_TESTED`** on physical Mac hardware (hosted paravirtual Metal failed closed with `ZWAAN_STATUS_UNSUPPORTED` on `FlashAttention` with `GGML_PREC_F32`).

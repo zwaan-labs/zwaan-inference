@@ -134,10 +134,11 @@ async fn query_live_status_model(
 
 fn should_wake_gpu_for_share_bench(
     hardware_only: bool,
+    device_mode: &str,
     native_backend: Option<&str>,
     has_live_server: bool,
 ) -> bool {
-    if hardware_only || has_live_server {
+    if hardware_only || has_live_server || device_mode.eq_ignore_ascii_case("cpu") {
         return false;
     }
     !matches!(
@@ -342,7 +343,12 @@ pub async fn run_share_bench(opts: ShareBenchOptions) -> i32 {
         effective_workload = "chat";
         benchmark_val = native_bench;
         let nb = native_meta.get("backend").and_then(Value::as_str);
-        if should_wake_gpu_for_share_bench(opts.hardware_only, nb, live_server_reachable) {
+        if should_wake_gpu_for_share_bench(
+            opts.hardware_only,
+            &cfg_loaded.device_mode,
+            nb,
+            live_server_reachable,
+        ) {
             hw = discover_hardware_profile(true);
         }
     } else if run_mode != "hardware_only" {
@@ -720,11 +726,42 @@ mod wake_tests {
 
     #[test]
     fn share_bench_avoids_d3cold_wake_for_hw_only_cpu_and_live_server() {
-        assert!(!should_wake_gpu_for_share_bench(true, Some("cuda"), false));
-        assert!(!should_wake_gpu_for_share_bench(false, Some("cpu"), false));
-        assert!(!should_wake_gpu_for_share_bench(false, Some("CPU"), false));
-        assert!(!should_wake_gpu_for_share_bench(false, Some("cuda"), true));
-        assert!(should_wake_gpu_for_share_bench(false, Some("cuda"), false));
-        assert!(should_wake_gpu_for_share_bench(false, None, false));
+        assert!(!should_wake_gpu_for_share_bench(
+            true,
+            "auto",
+            Some("cuda"),
+            false
+        ));
+        assert!(!should_wake_gpu_for_share_bench(
+            false,
+            "cpu",
+            Some("cuda"),
+            false
+        ));
+        assert!(!should_wake_gpu_for_share_bench(
+            false,
+            "auto",
+            Some("cpu"),
+            false
+        ));
+        assert!(!should_wake_gpu_for_share_bench(
+            false,
+            "auto",
+            Some("CPU"),
+            false
+        ));
+        assert!(!should_wake_gpu_for_share_bench(
+            false,
+            "auto",
+            Some("cuda"),
+            true
+        ));
+        assert!(should_wake_gpu_for_share_bench(
+            false,
+            "auto",
+            Some("cuda"),
+            false
+        ));
+        assert!(should_wake_gpu_for_share_bench(false, "auto", None, false));
     }
 }

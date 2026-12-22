@@ -37,6 +37,9 @@ def _run_ci_gate(**overrides: str) -> subprocess.CompletedProcess[str]:
     script = _load_ci_gate_script()
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "EVENT_NAME": "pull_request",
+        "RES_CHANGES": "success",
+        "DOCS_ONLY": "false",
         "RES_PY": "success",
         "RES_ABI": "success",
         "RES_RUST": "success",
@@ -66,10 +69,44 @@ def test_ci_gate_passes_when_all_required_succeed_and_conditionals_succeed_or_sk
 
 
 @pytest.mark.parametrize("req_var", ["RES_PY", "RES_ABI", "RES_RUST", "RES_NATIVE", "RES_WHEEL"])
-@pytest.mark.parametrize("bad_status", ["failure", "cancelled", "skipped"])
+@pytest.mark.parametrize("bad_status", ["failure", "cancelled", "skipped", ""])
 def test_ci_gate_fails_on_any_required_job_failure_cancel_or_skip(req_var: str, bad_status: str):
     res = _run_ci_gate(**{req_var: bad_status})
-    assert res.returncode != 0, f"Expected failure when {req_var}={bad_status}, got rc=0"
+    assert res.returncode != 0, f"Expected failure when {req_var}={bad_status!r}, got rc=0"
+
+
+def test_ci_gate_docs_only_fast_path_and_fail_closed_guards():
+    # Verified docs-only PR allows intentionally skipped compute jobs.
+    assert (
+        _run_ci_gate(
+            EVENT_NAME="pull_request",
+            RES_CHANGES="success",
+            DOCS_ONLY="true",
+            RES_PY="skipped",
+            RES_RUST="skipped",
+            RES_NATIVE="skipped",
+            RES_WHEEL="skipped",
+            RES_PATCH="skipped",
+            RES_VULKAN="skipped",
+        ).returncode
+        == 0
+    )
+
+    # Always-required jobs still fail if skipped/failed/cancelled/missing on docs-only PRs.
+    for always_var in ("RES_CHANGES", "RES_ABI"):
+        for bad in ("skipped", "failure", "cancelled", ""):
+            assert _run_ci_gate(DOCS_ONLY="true", **{always_var: bad}).returncode != 0
+
+    # Compute jobs still fail if failed/cancelled/missing even on docs-only PRs.
+    for comp_var in ("RES_PY", "RES_RUST", "RES_NATIVE", "RES_WHEEL"):
+        for bad in ("failure", "cancelled", ""):
+            assert _run_ci_gate(DOCS_ONLY="true", **{comp_var: bad}).returncode != 0
+
+    # Non-PR events or ambiguous/empty classifier outputs NEVER allow skipping compute jobs.
+    for event in ("push", "workflow_dispatch", "release"):
+        assert _run_ci_gate(EVENT_NAME=event, DOCS_ONLY="true", RES_RUST="skipped").returncode != 0
+    for bad_docs_flag in ("", "false", "unknown", "TRUE"):
+        assert _run_ci_gate(EVENT_NAME="pull_request", DOCS_ONLY=bad_docs_flag, RES_RUST="skipped").returncode != 0
 
 
 @pytest.mark.parametrize("opt_var", ["RES_PATCH", "RES_VULKAN", "RES_DEPREV"])

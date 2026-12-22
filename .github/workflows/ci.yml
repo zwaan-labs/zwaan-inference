@@ -37,10 +37,15 @@ jobs:
     timeout-minutes: 5
     outputs:
       reference_patch: ${{ steps.filter.outputs.reference_patch }}
+      docs_only: ${{ steps.classify.outputs.docs_only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
       - id: filter
         uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
         with:
@@ -52,8 +57,24 @@ jobs:
               - 'tests/cpp/test_ggml_decode_attention.cpp'
               - 'tests/cpp/test_argus_adaptive_mtp.cpp'
               - '.github/workflows/ci.yml'
+      - id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "Non-PR event ($EVENT_NAME) or missing SHAs — full validation required."
+            exit 0
+          fi
+          python3 tools/validation/classify_gpu_impact.py \
+            --base "$BASE_SHA" --head "$HEAD_SHA" --github-output
 
   python-packaging:
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -122,6 +143,8 @@ jobs:
           '
 
   rust-ci:
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -179,6 +202,8 @@ jobs:
   # strictly WITHOUT llama.h or libllama.so anywhere on disk, verifies zero libllama linkage,
   # runs C99 dlopen smoke, and executes standalone malformed-GGUF loader security tests.
   native-independence:
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -304,6 +329,8 @@ jobs:
           path: validation-native-model.json
 
   native-wheel-linux:
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -467,6 +494,7 @@ jobs:
   ci-gate:
     if: always()
     needs:
+      - changes
       - python-packaging
       - c99-abi-and-docs
       - rust-ci
@@ -478,6 +506,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
+      EVENT_NAME: ${{ github.event_name }}
+      RES_CHANGES: ${{ needs.changes.result }}
+      DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
       RES_PY: ${{ needs.python-packaging.result }}
       RES_ABI: ${{ needs.c99-abi-and-docs.result }}
       RES_RUST: ${{ needs.rust-ci.result }}
@@ -490,13 +521,31 @@ jobs:
       - name: Verify required and conditional CI results
         run: |
           set -euo pipefail
-          for req in "python-packaging:$RES_PY" "c99-abi-and-docs:$RES_ABI" "rust-ci:$RES_RUST" "native-independence:$RES_NATIVE" "native-wheel-linux:$RES_WHEEL"; do
+          for req in "changes:$RES_CHANGES" "c99-abi-and-docs:$RES_ABI"; do
             name="${req%%:*}"; status="${req#*:}"
-            echo "REQUIRED  $name = $status"
+            echo "ALWAYS    $name = $status"
             if [ "$status" != "success" ]; then
-              echo "FAIL: required job $name ended with status '$status'" >&2
+              echo "FAIL: always-required job $name ended with status '$status'" >&2
               exit 1
             fi
+          done
+          INTENTIONAL_DOCS_SKIP=false
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$RES_CHANGES" = "success" ] && [ "$DOCS_ONLY" = "true" ]; then
+            INTENTIONAL_DOCS_SKIP=true
+          fi
+          echo "CLASSIFY  event=$EVENT_NAME docs_only=$DOCS_ONLY intentional_docs_skip=$INTENTIONAL_DOCS_SKIP"
+          for req in "python-packaging:$RES_PY" "rust-ci:$RES_RUST" "native-independence:$RES_NATIVE" "native-wheel-linux:$RES_WHEEL"; do
+            name="${req%%:*}"; status="${req#*:}"
+            echo "REQUIRED  $name = $status"
+            if [ "$status" = "success" ]; then
+              continue
+            fi
+            if [ "$INTENTIONAL_DOCS_SKIP" = "true" ] && [ "$status" = "skipped" ]; then
+              echo "INFO: $name intentionally skipped for verified docs-only PR"
+              continue
+            fi
+            echo "FAIL: required job $name ended with status '$status' (intentional_docs_skip=$INTENTIONAL_DOCS_SKIP)" >&2
+            exit 1
           done
           for opt in "llama-cpp-patch-build:$RES_PATCH" "vulkan-compile:$RES_VULKAN" "dependency-review:$RES_DEPREV"; do
             name="${opt%%:*}"; status="${opt#*:}"

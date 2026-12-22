@@ -1,4 +1,4 @@
-//! In-process inference runtime for `zwaand --engine inprocess`.
+//! In-process inference runtime for `zwaand --engine inprocess` (default in Z5.1).
 //!
 //! Routes all requests through the single authoritative `zwaan_core::scheduler` worker thread
 //! (`SchedulerWorker` + `NativeBatchEngine`), enabling genuine continuous batching, chunked
@@ -7,7 +7,7 @@
 //!
 //! Safety note: in-process execution shares the `zwaand` process address space with CUDA/GGML;
 //! `libzwaan_native_engine` enforces a C++ exception firewall, but cannot isolate native driver
-//! segfaults (`--engine subprocess` remains the default).
+//! segfaults (pass `--engine subprocess --engine-backend reference` for process isolation).
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -20,16 +20,14 @@ use futures_util::Stream;
 use tokio::sync::{mpsc, RwLock};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::info;
-use zwaan_core::command::{default_cpu_threads, plan_llama_server_launch};
-use zwaan_core::config::{ZwaanConfig, AUTO_NUM_CTX};
+use zwaan_core::config::ZwaanConfig;
 use zwaan_core::engine::ffi::ZWAAN_CAP_P3_LAYER_MAJOR;
 use zwaan_core::engine::{
     ChatMessage, ContextParams, EngineCapabilities, EngineImplementation, EngineParams,
     EngineTelemetry, KvDtype, LazyMode, LoadMode, ModelParams, NativeEngine, NativeModel,
     PagedKvParams, PrefillMode, SamplingExParams, SamplingParams, StreamTextFilter,
 };
-use zwaan_core::hw_discovery::GpuBackendKind;
-use zwaan_core::planner::PlacementMode;
+use zwaan_core::planner::{default_cpu_threads, plan_native_placement, PlacementMode};
 use zwaan_core::scheduler::{
     cached_hardware_snapshot, conservative_defaults_for, start_scheduler_worker, AdmissionError,
     EventSink, HardwareExecutionSnapshot, NativeBatchEngine, PushResult, RequestId, RequestSpec,
@@ -641,46 +639,24 @@ fn resolve_inprocess_params(
     cfg: &ZwaanConfig,
     gpu: &GpuTelemetry,
     free_ram_mib: Option<f64>,
-    repo_root: Option<&Path>,
-    _model_path: &Path,
+    _repo_root: Option<&Path>,
+    model_path: &Path,
     caps: &EngineCapabilities,
 ) -> Result<NativeLoadPlan, String> {
     let (def_threads, def_threads_batch) = default_cpu_threads();
-    let explicit_backend = GpuBackendKind::parse_device_mode(&cfg.device_mode);
-    let selected_gpu = if explicit_backend == Some(GpuBackendKind::CpuOnly) {
-        None
-    } else {
-        gpu.select_gpu(cfg.gpu_device.as_deref(), explicit_backend)
-    };
-    let pci_bus_id = selected_gpu
-        .map(|g| g.bus_id.clone())
-        .filter(|s| !s.is_empty());
-
-    let lp =
-        plan_llama_server_launch(cfg, gpu, free_ram_mib, repo_root).map_err(|e| e.to_string())?;
-    let eff_ctx = lp
-        .effective_memory_config
-        .as_ref()
-        .map(|e| e.num_ctx)
-        .unwrap_or(if cfg.num_ctx == AUTO_NUM_CTX {
-            8192
-        } else {
-            cfg.num_ctx
-        });
     let is_native = caps.implementation_name.contains("native");
-    let eff_kv = lp
-        .effective_memory_config
-        .as_ref()
-        .map(|e| e.kv_cache_type.clone())
-        .unwrap_or_else(|| {
-            if is_native {
-                cfg.effective_native_kv_cache_type().to_string()
-            } else {
-                cfg.kv_cache_type.clone()
-            }
-        });
-    let summary = lp.summary;
-    let placement = lp.placement;
+
+    let np =
+        plan_native_placement(cfg, gpu, free_ram_mib, model_path).map_err(|e| e.to_string())?;
+    let pci_bus_id = np.selected_gpu_bus_id;
+    let eff_ctx = np.effective_num_ctx;
+    let eff_kv = if is_native || np.effective_memory_config.is_some() {
+        np.effective_kv_cache_type
+    } else {
+        cfg.kv_cache_type.clone()
+    };
+    let summary = np.summary;
+    let placement = Some(np.placement);
 
     let mut mp = ModelParams {
         n_gpu_layers: cfg.n_gpu_layers.unwrap_or(99),

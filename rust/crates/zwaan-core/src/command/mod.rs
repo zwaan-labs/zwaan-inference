@@ -3,9 +3,9 @@
 
 pub mod argv;
 pub mod binary;
-mod memory_config;
 
-pub use memory_config::EffectiveMemoryConfig;
+pub use crate::planner::default_cpu_threads;
+pub use crate::planner::EffectiveMemoryConfig;
 
 pub use argv::{build_llama_server_command, sanitize_spec_type, ServerCommandParams};
 pub use binary::{
@@ -33,10 +33,11 @@ use crate::model_registry::match_mtp_for_model;
 use crate::p3_profiles::{
     build_p3_fingerprint, default_p3_profiles_path, format_min_tokens_by_k_env, P3ProfileStore,
 };
+use crate::planner::memory_config;
+use crate::planner::native_plan::{preflight_upstream_weight_budget, resolve_target_gpu_budget};
 use crate::planner::{
-    estimate_required_host_ram_mib, plan_universal_placement, validate_host_ram_admission,
-    MemoryRegime, MtpPlacement, PlacementMode, PlacementPlan, UniversalPlanRequest,
-    MID_VRAM_REGIME_THRESHOLD_MIB,
+    plan_universal_placement, validate_host_ram_admission, MemoryRegime, MtpPlacement,
+    PlacementMode, PlacementPlan, UniversalPlanRequest, MID_VRAM_REGIME_THRESHOLD_MIB,
 };
 use crate::telemetry::{detect_cpu_features, read_ram_metrics, GpuTelemetry, HostTelemetry};
 use crate::vram_planner::VramBudgetPlan;
@@ -75,55 +76,6 @@ pub struct LaunchPlan {
     pub planned_loras: Vec<(String, f64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_memory_config: Option<EffectiveMemoryConfig>,
-}
-
-pub fn default_cpu_threads() -> (usize, usize) {
-    let topo = discover_cpu_topology();
-    (
-        topo.recommended_decode_threads.max(1),
-        topo.recommended_batch_threads.max(1),
-    )
-}
-
-// Reject only an impossible resident-weight budget for an unverified upstream fallback.
-// An allowed budget is not a prediction of success: unknown backends own their KV/compute fit.
-fn preflight_upstream_weight_budget(
-    weight_mib: f64,
-    free_ram_mib: Option<f64>,
-    free_vram_mib: f64,
-    vram_reserve_mib: f64,
-    is_uma: bool,
-) -> Result<()> {
-    let Some(ram) = free_ram_mib.filter(|v| v.is_finite() && *v > 0.0) else {
-        return Err(ZwaanError::InvalidConfig(
-            "Memory Fit preflight: available RAM is unknown; cannot verify a safe upstream fit. \
-             Refresh host telemetry or use a supported model with a measured fit."
-                .into(),
-        ));
-    };
-    if !weight_mib.is_finite() || weight_mib <= 0.0 {
-        return Err(ZwaanError::InvalidConfig(
-            "Memory Fit preflight: model tensor size is unknown; cannot verify a safe upstream fit. \
-             Check that all GGUF shards are present.".into(),
-        ));
-    }
-    // On UMA the GPU uses system RAM, so adding its reported free memory double-counts it.
-    let gpu_for_weights = if is_uma {
-        0.0
-    } else {
-        (free_vram_mib - vram_reserve_mib).max(0.0)
-    };
-    let host_weight_floor = (weight_mib - gpu_for_weights).max(0.0);
-    let host_required = estimate_required_host_ram_mib(host_weight_floor, 0.0, 0.0);
-    if host_required > ram {
-        return Err(ZwaanError::InvalidConfig(format!(
-            "Memory Fit preflight rejected before launch: {weight_mib:.0} MiB of model weights, \
-             {gpu_for_weights:.0} MiB usable discrete VRAM, and at least {host_required:.0} MiB \
-             required RAM (including runtime/OS reserve) versus {ram:.0} MiB available. \
-             No validated streaming plan for this fallback. Try a smaller GGUF quantization."
-        )));
-    }
-    Ok(())
 }
 
 /// Produce the full architecture- and backend-aware launch plan (argv + env + PlacementPlan).
@@ -232,41 +184,8 @@ fn plan_launch_once(
     layout: Option<&GgufLayout>,
 ) -> Result<LaunchPlan> {
     let model_p = Path::new(model_path);
-    // Resolve target backend from explicit `device_mode` (`cuda|rocm|vulkan|cpu`) or live telemetry.
-    let explicit_backend = GpuBackendKind::parse_device_mode(&cfg.device_mode);
-    let selected_gpu = if explicit_backend == Some(GpuBackendKind::CpuOnly) {
-        None
-    } else {
-        gpu.select_gpu(cfg.gpu_device.as_deref(), explicit_backend)
-    };
-    let active_backend = match explicit_backend {
-        Some(GpuBackendKind::CpuOnly) => GpuBackendKind::CpuOnly,
-        Some(b) => b,
-        None => gpu.primary_backend(),
-    };
-    let (effective_free_vram_mib, effective_uma) = if active_backend == GpuBackendKind::CpuOnly {
-        (0.0, false)
-    } else if let Some(dev) = selected_gpu {
-        (dev.free_mib, dev.is_unified_memory)
-    } else if explicit_backend.is_some() {
-        // Explicit backend (e.g. `--device cuda`) had no active matching GPU. Never fall through
-        // to an unrelated iGPU/UMA device's VRAM budget (e.g. Intel Iris Xe 8 GiB for a 4 GiB dGPU).
-        if gpu
-            .gpus
-            .iter()
-            .any(|g| g.backend == active_backend && g.runtime_status == "suspended")
-        {
-            return Err(ZwaanError::InvalidConfig(format!(
-                "Requested backend '{}' GPU is suspended (D3cold) with no live VRAM telemetry; wake the GPU or pass --free-vram-mib.",
-                active_backend.as_str()
-            )));
-        }
-        (0.0, false)
-    } else if gpu.available {
-        (gpu.free_mib, gpu.is_unified_memory())
-    } else {
-        (0.0, false)
-    };
+    let (selected_gpu, active_backend, effective_free_vram_mib, effective_uma) =
+        resolve_target_gpu_budget(cfg, gpu)?;
     let effective_gpu_usable =
         active_backend != GpuBackendKind::CpuOnly && effective_free_vram_mib > 0.0;
 

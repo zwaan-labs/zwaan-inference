@@ -5,9 +5,9 @@
 On Linux `x86_64`, the `zwaan-inference` native wheel bundles the Python API (`NativeEngine`, `ZwaanClient`), `zwaan` CLI, `zwaand` daemon, and `libzwaan_native_{core,runtime,engine}.so.1` + `libggml` CPU libraries with zero `libllama` dependency:
 
 ```bash
-pip install --pre "zwaan-inference==0.1.0b3"
+pip install --pre "zwaan-inference==0.1.0b4"
 # Or with disjoint CUDA 12 backend plugin on Linux x86_64:
-# pip install --pre "zwaan-inference[cuda]==0.1.0b3"
+# pip install --pre "zwaan-inference[cuda]==0.1.0b4"
 zwaan --version
 zwaan plan --model /path/to/qwen2.5-0.5b-instruct-q4_k_m.gguf
 ```
@@ -22,14 +22,14 @@ with NativeEngine() as engine:
         print(model.generate("Explain KV cache paging in one sentence:", max_tokens=64))
 ```
 
-*(Note: `pip install --pre "zwaan-inference==0.1.0b3"` and `pip install --pre "zwaan-inference[cuda]==0.1.0b3"` install the Linux `x86_64` CPU wheel and disjoint CUDA 12 plugin from PyPI. On Windows `x86_64`, download the separate CPU or CUDA 12.8 portable ZIP archives from [GitHub Releases](https://github.com/zwaan-labs/zwaan-inference/releases/tag/v0.1.0-beta.3) — see [Windows Installation](../installation/windows.md); there are no Windows PyPI wheels. Experimental macOS `arm64`/`x86_64` portable `.tar.gz` archives (unsigned/un-notarized, CPU CI-verified, Metal experimental/`NOT_TESTED`) are published on [GitHub Releases](https://github.com/zwaan-labs/zwaan-inference/releases/tag/v0.1.0-beta.3) — see [macOS Installation](../installation/macos.md); macOS PyPI wheels are not yet published. Linux ARM64, ROCm, and other unsupported platforms receive the pure-Python `ZwaanClient` sdist only.)*
+*(Note: `pip install --pre "zwaan-inference==0.1.0b4"` and `pip install --pre "zwaan-inference[cuda]==0.1.0b4"` install the Linux `x86_64` CPU wheel and disjoint CUDA 12.8 plugin from PyPI. On Windows `x86_64`, download the separate CPU or CUDA 12.8 portable ZIP archives from [GitHub Releases](https://github.com/zwaan-labs/zwaan-inference/releases/tag/v0.1.0-beta.4) — see [Windows Installation](../installation/windows.md); there are no Windows PyPI wheels. Experimental macOS `arm64`/`x86_64` portable `.tar.gz` archives (unsigned/un-notarized, hosted CI CPU only, Metal compile-only/`NOT_TESTED`) are published on [GitHub Releases](https://github.com/zwaan-labs/zwaan-inference/releases/tag/v0.1.0-beta.4) — see [macOS Installation](../installation/macos.md); macOS PyPI wheels are not yet published. Linux ARM64, ROCm, and other unsupported platforms receive the pure-Python `ZwaanClient` sdist only.)*
 
 ## Option A2: Windows `x86_64` Portable ZIPs (GitHub Releases, Zero `libllama`)
 
-Download either archive from [GitHub Releases](https://github.com/zwaan-labs/zwaan-inference/releases/tag/v0.1.0-beta.3) and verify its `.sha256` checksum:
+Download either archive from [GitHub Releases](https://github.com/zwaan-labs/zwaan-inference/releases/tag/v0.1.0-beta.4) and verify its `.sha256` checksum:
 
-- `zwaan-inference-0.1.0-beta.3-windows-x86_64-cpu.zip` (requires Microsoft Visual C++ Redistributable x64)
-- `zwaan-inference-0.1.0-beta.3-windows-x86_64-cuda.zip` (requires NVIDIA driver compatible with CUDA 12.8, VC++ Redistributable x64, and CUDA 12.8 runtime DLLs `cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`; CUDA 13.5 coexistence is supported when CUDA 12.8 is also installed)
+- `zwaan-inference-0.1.0-beta.4-windows-x86_64-cpu.zip` (requires Microsoft Visual C++ Redistributable x64)
+- `zwaan-inference-0.1.0-beta.4-windows-x86_64-cuda.zip` (requires NVIDIA driver compatible with CUDA 12.8, VC++ Redistributable x64, and CUDA 12.8 runtime DLLs `cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`; CUDA 13.5 coexistence is supported when CUDA 12.8 is also installed)
 
 ```powershell
 .\start-zwaan.ps1 --version

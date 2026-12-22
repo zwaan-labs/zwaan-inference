@@ -1,8 +1,13 @@
 //! Universal hardware discovery across CPU topology, multi-vendor PCIe/NVML/UMA GPUs,
 //! memory pressure (Linux PSI), swap, storage class, and desktop reserve estimation.
 
+pub mod bandwidth;
 pub mod gpu;
 pub mod providers;
+pub use bandwidth::{
+    build_thread_sweep, probe_ddr_bandwidth, summarize_curve, working_set_bytes_for_l3,
+    DdrBandPoint, DdrBandwidthCurve,
+};
 pub use gpu::{
     discover_gpus_from, discover_gpus_with_paths, estimate_pcie_bw_gbs, gpu_vendor_summary,
     GpuBackendKind, GpuProfile,

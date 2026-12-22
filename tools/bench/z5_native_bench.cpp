@@ -1,0 +1,540 @@
+// Zwaan Z5 Native Benchmark & Critical-Path Attribution Harness.
+// Zero libllama dependency. Keeps profiling flags strictly separate from clean timing runs.
+
+#include "zwaan_arch_desc.h"
+#include "zwaan_moe_streamer.h"
+#include "zwaan_qwen2_runner.h"
+#include "zwaan_weight_loader.h"
+#include "ggml.h"
+#include "ggml-backend.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <numeric>
+#include <sstream>
+#include <string>
+#include <sys/resource.h>
+#include <vector>
+
+using namespace zwaan::native;
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+double ms_since(Clock::time_point t0, Clock::time_point t1) {
+    return std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
+
+uint64_t read_proc_kib(const char * path, const char * key) {
+    std::ifstream f(path);
+    std::string line;
+    const size_t klen = std::strlen(key);
+    while (std::getline(f, line)) {
+        if (line.compare(0, klen, key) == 0) {
+            uint64_t val = 0;
+            std::sscanf(line.c_str() + klen, " %llu", reinterpret_cast<unsigned long long *>(&val));
+            return val;
+        }
+    }
+    return 0;
+}
+
+double read_swap_used_mib() {
+    const uint64_t tot = read_proc_kib("/proc/meminfo", "SwapTotal:");
+    const uint64_t free = read_proc_kib("/proc/meminfo", "SwapFree:");
+    return tot > free ? static_cast<double>(tot - free) / 1024.0 : 0.0;
+}
+
+double pct_sorted(const std::vector<double> & v, double p) {
+    if (v.empty()) { return 0.0; }
+    std::vector<double> s = v;
+    std::sort(s.begin(), s.end());
+    const double idx = (p / 100.0) * static_cast<double>(s.size() - 1);
+    const size_t lo = static_cast<size_t>(std::floor(idx));
+    const size_t hi = std::min(lo + 1, s.size() - 1);
+    const double frac = idx - static_cast<double>(lo);
+    return s[lo] * (1.0 - frac) + s[hi] * frac;
+}
+
+std::string json_escape(const std::string & s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back(c); }
+        else if (c == '\n') { out += "\\n"; }
+        else { out.push_back(c); }
+    }
+    return out;
+}
+
+void query_gpu_mem_mib(double & free_mib, double & total_mib, std::string & gpu_name) {
+    free_mib = total_mib = 0.0;
+    gpu_name = "none";
+    ensure_ggml_backends_loaded();
+    const size_t n = ggml_backend_dev_count();
+    for (size_t i = 0; i < n; ++i) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+        if (!d) { continue; }
+        const auto dt = ggml_backend_dev_type(d);
+        if (dt == GGML_BACKEND_DEVICE_TYPE_GPU || dt == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            size_t f = 0, t = 0;
+            ggml_backend_dev_memory(d, &f, &t);
+            free_mib = static_cast<double>(f) / (1024.0 * 1024.0);
+            total_mib = static_cast<double>(t) / (1024.0 * 1024.0);
+            const char * desc = ggml_backend_dev_description(d);
+            gpu_name = desc ? desc : ggml_backend_dev_name(d);
+            return;
+        }
+    }
+}
+
+void probe_pcie_bw(std::ostream & os) {
+    ensure_ggml_backends_loaded();
+    ggml_backend_dev_t gpu_dev = nullptr;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+        if (d && (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU)) {
+            gpu_dev = d;
+            break;
+        }
+    }
+    if (!gpu_dev) {
+        os << "{\"probe\":\"pcie_bw\",\"error\":\"no_gpu\"}\n";
+        return;
+    }
+    ggml_backend_t gpu = ggml_backend_dev_init(gpu_dev, nullptr);
+    const size_t bytes = 128ULL * 1024ULL * 1024ULL;
+    const int iters = 8;
+
+    // Device buffer
+    ggml_backend_buffer_type_t dev_buft = ggml_backend_dev_buffer_type(gpu_dev);
+    ggml_backend_buffer_t dev_buf = ggml_backend_buft_alloc_buffer(dev_buft, bytes);
+    ggml_init_params gp{ggml_tensor_overhead() * 4, nullptr, true};
+    ggml_context * ctx = ggml_init(gp);
+    ggml_tensor * dt = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, static_cast<int64_t>(bytes));
+    ggml_backend_tensor_alloc(dev_buf, dt, ggml_backend_buffer_get_base(dev_buf));
+
+    // Pinned host buffer
+    ggml_backend_buffer_type_t pin_buft = ggml_backend_dev_host_buffer_type(gpu_dev);
+    ggml_backend_buffer_t pin_buf = pin_buft ? ggml_backend_buft_alloc_buffer(pin_buft, bytes) : nullptr;
+    uint8_t * pin_ptr = pin_buf ? static_cast<uint8_t *>(ggml_backend_buffer_get_base(pin_buf)) : nullptr;
+    if (pin_ptr) { std::memset(pin_ptr, 0x5A, bytes); }
+
+    std::vector<uint8_t> pageable(bytes, 0x3C);
+
+    auto measure_h2d = [&](uint8_t * src, bool async_xfer) -> double {
+        ggml_backend_tensor_set(dt, src, 0, bytes);
+        ggml_backend_synchronize(gpu);
+        const auto t0 = Clock::now();
+        for (int i = 0; i < iters; ++i) {
+            if (async_xfer) { ggml_backend_tensor_set_async(gpu, dt, src, 0, bytes); }
+            else            { ggml_backend_tensor_set(dt, src, 0, bytes); }
+        }
+        ggml_backend_synchronize(gpu);
+        const double s = ms_since(t0, Clock::now()) / 1000.0;
+        return (static_cast<double>(bytes) * iters) / 1e9 / std::max(s, 1e-6);
+    };
+    auto measure_d2h = [&](uint8_t * dst, bool async_xfer) -> double {
+        ggml_backend_tensor_get(dt, dst, 0, bytes);
+        ggml_backend_synchronize(gpu);
+        const auto t0 = Clock::now();
+        for (int i = 0; i < iters; ++i) {
+            if (async_xfer) { ggml_backend_tensor_get_async(gpu, dt, dst, 0, bytes); }
+            else            { ggml_backend_tensor_get(dt, dst, 0, bytes); }
+        }
+        ggml_backend_synchronize(gpu);
+        const double s = ms_since(t0, Clock::now()) / 1000.0;
+        return (static_cast<double>(bytes) * iters) / 1e9 / std::max(s, 1e-6);
+    };
+
+    const double h2d_pin = pin_ptr ? measure_h2d(pin_ptr, true) : 0.0;
+    const double d2h_pin = pin_ptr ? measure_d2h(pin_ptr, true) : 0.0;
+    const double h2d_page = measure_h2d(pageable.data(), false);
+    const double d2h_page = measure_d2h(pageable.data(), false);
+
+    os << "{\"probe\":\"pcie_bw\",\"size_mib\":128,\"iters\":" << iters
+       << ",\"h2d_pinned_gbs\":" << h2d_pin
+       << ",\"d2h_pinned_gbs\":" << d2h_pin
+       << ",\"h2d_pageable_gbs\":" << h2d_page
+       << ",\"d2h_pageable_gbs\":" << d2h_page << "}\n";
+
+    if (pin_buf) { ggml_backend_buffer_free(pin_buf); }
+    ggml_backend_buffer_free(dev_buf);
+    ggml_free(ctx);
+    ggml_backend_free(gpu);
+}
+
+struct Options {
+    std::string model;
+    std::string mode = "gpu"; // cpu|gpu|moe-cpu|moe-stream|moe-mixed
+    std::string tag = "baseline";
+    std::string kv = "f16";
+    std::string attn = "auto"; // auto|fa|std
+    std::string json_out;
+    int32_t ngl = 99;
+    int32_t n_ctx = 512;
+    int32_t n_pp = 64;
+    int32_t n_gen = 32;
+    int32_t threads = 4;
+    int32_t threads_batch = 8;
+    int32_t trials = 3;
+    int32_t ring_mib = 512;
+    int32_t pin_mib = 512;
+    int32_t ring_slots = 2;
+    bool probe_bw = false;
+    bool warmup = true;
+    bool no_prefetch = false;
+    bool profile_routing = false;
+    bool print_prompt_ids = false;
+    bool offload_tok_embd = false;
+    bool paged_kv = false;
+    int32_t vram_budget_mib = 0;
+    std::string model_sha256;
+};
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    Options opt;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto need = [&]() -> std::string {
+            if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); std::exit(2); }
+            return argv[++i];
+        };
+        if      (a == "--model")           opt.model = need();
+        else if (a == "--mode")            opt.mode = need();
+        else if (a == "--tag")             opt.tag = need();
+        else if (a == "--kv")              opt.kv = need();
+        else if (a == "--attn")            opt.attn = need();
+        else if (a == "--json-out")        opt.json_out = need();
+        else if (a == "--ngl")             opt.ngl = std::atoi(need().c_str());
+        else if (a == "--ctx")             opt.n_ctx = std::atoi(need().c_str());
+        else if (a == "--pp")              opt.n_pp = std::atoi(need().c_str());
+        else if (a == "--gen")             opt.n_gen = std::atoi(need().c_str());
+        else if (a == "--threads")         opt.threads = std::atoi(need().c_str());
+        else if (a == "--threads-batch")   opt.threads_batch = std::atoi(need().c_str());
+        else if (a == "--trials")          opt.trials = std::atoi(need().c_str());
+        else if (a == "--ring-mib")        opt.ring_mib = std::atoi(need().c_str());
+        else if (a == "--pin-mib")         opt.pin_mib = std::atoi(need().c_str());
+        else if (a == "--ring-slots")      opt.ring_slots = std::atoi(need().c_str());
+        else if (a == "--vram-budget-mib") opt.vram_budget_mib = std::atoi(need().c_str());
+        else if (a == "--sha256")          opt.model_sha256 = need();
+        else if (a == "--probe-bw")        opt.probe_bw = true;
+        else if (a == "--no-warmup")       opt.warmup = false;
+        else if (a == "--no-prefetch")     opt.no_prefetch = true;
+        else if (a == "--profile-routing") opt.profile_routing = true;
+        else if (a == "--print-ids")       opt.print_prompt_ids = true;
+        else if (a == "--offload-tok-embd") opt.offload_tok_embd = true;
+        else if (a == "--paged-kv")        opt.paged_kv = true;
+        else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); return 2; }
+    }
+
+    std::ofstream fout;
+    if (!opt.json_out.empty()) {
+        fout.open(opt.json_out, std::ios::app);
+        if (!fout) { std::fprintf(stderr, "cannot open %s\n", opt.json_out.c_str()); return 2; }
+    }
+    std::ostream & out = fout.is_open() ? static_cast<std::ostream &>(fout) : static_cast<std::ostream &>(std::cout);
+
+    if (opt.probe_bw) {
+        probe_pcie_bw(out);
+        return 0;
+    }
+    if (opt.model.empty()) {
+        std::fprintf(stderr, "--model is required unless --probe-bw is set\n");
+        return 2;
+    }
+
+    ensure_ggml_backends_loaded();
+    ggml_backend_dev_t gpu_dev = nullptr;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t d = ggml_backend_dev_get(i);
+        if (d && ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+            gpu_dev = d;
+            break;
+        }
+    }
+
+    WeightMaterializeOptions wcfg{};
+    wcfg.use_mmap = true;
+    wcfg.gpu_device = (opt.mode == "cpu") ? nullptr : gpu_dev;
+    wcfg.n_gpu_layers = (opt.mode == "cpu") ? 0 : opt.ngl;
+    wcfg.offload_routed_experts = (opt.mode == "gpu");
+    wcfg.offload_tok_embd = opt.offload_tok_embd;
+    wcfg.vram_budget_bytes = opt.vram_budget_mib > 0
+        ? (static_cast<uint64_t>(opt.vram_budget_mib) << 20) : 0;
+
+    std::string gpu_name;
+    double free0 = 0.0, tot0 = 0.0;
+    query_gpu_mem_mib(free0, tot0, gpu_name);
+
+    const auto tl0 = Clock::now();
+    std::unique_ptr<NativeWeightModel> model;
+    MaterializeResult lr = NativeWeightModel::load(opt.model, wcfg, model);
+    if (!lr.ok) {
+        std::fprintf(stderr, "load failed: %s\n", lr.error.c_str());
+        return 1;
+    }
+    const double load_ms = ms_since(tl0, Clock::now());
+    const auto & arch = model->arch();
+    const auto & wstats = model->stats();
+
+    // Deterministic synthetic prompt token IDs strictly inside vocab (excluding BOS/EOS specials).
+    const int32_t vlim = std::max<int32_t>(128, std::min<int32_t>(static_cast<int32_t>(arch.n_vocab), 50000));
+    std::vector<int32_t> prompt(static_cast<size_t>(opt.n_pp));
+    for (int32_t i = 0; i < opt.n_pp; ++i) {
+        prompt[static_cast<size_t>(i)] = 100 + ((i * 97 + 17) % (vlim - 100));
+    }
+    if (opt.print_prompt_ids) {
+        std::printf("prompt_ids=[");
+        for (size_t i = 0; i < prompt.size(); ++i) { std::printf("%s%d", i ? "," : "", prompt[i]); }
+        std::printf("]\n");
+    }
+
+    Qwen2ContextConfig ccfg{};
+    ccfg.n_ctx = opt.n_ctx;
+    ccfg.n_ubatch = std::min<int32_t>(512, opt.n_ctx);
+    ccfg.n_seq_max = 1;
+    ccfg.n_threads = opt.threads;
+    ccfg.n_threads_batch = opt.threads_batch;
+    ccfg.kv_type_k = (opt.kv == "q8_0") ? GGML_TYPE_Q8_0 : (opt.kv == "q4_0" ? GGML_TYPE_Q4_0 : GGML_TYPE_F16);
+    ccfg.kv_type_v = ccfg.kv_type_k;
+    ccfg.kv_offload = (opt.mode != "cpu");
+    ccfg.paged_kv = opt.paged_kv;
+    ccfg.attn_dispatch = (opt.attn == "fa") ? AttentionDispatch::FlashAttn
+                        : (opt.attn == "std") ? AttentionDispatch::Standard
+                        : AttentionDispatch::Auto;
+    ccfg.moe_async_prefetch = !opt.no_prefetch;
+    ccfg.moe_ring_slots = static_cast<uint32_t>(std::max<int32_t>(1, opt.ring_slots));
+    ccfg.moe_vram_stage_budget_bytes = static_cast<uint64_t>(std::max<int32_t>(0, opt.ring_mib)) << 20;
+    ccfg.moe_host_pin_budget_bytes = static_cast<uint64_t>(std::max<int32_t>(0, opt.pin_mib)) << 20;
+    if      (opt.mode == "moe-cpu")    ccfg.moe_policy = MoEPlacementPolicy::CpuExperts;
+    else if (opt.mode == "moe-stream") ccfg.moe_policy = MoEPlacementPolicy::GpuStreamLayerMajor;
+    else if (opt.mode == "moe-mixed")  ccfg.moe_policy = MoEPlacementPolicy::Mixed;
+    else                               ccfg.moe_policy = MoEPlacementPolicy::Default;
+
+    std::unique_ptr<Qwen2Runner> runner;
+    ExecResult cr = Qwen2Runner::create(*model, ccfg, runner);
+    if (!cr.ok()) {
+        std::fprintf(stderr, "runner create failed: %s\n", cr.error.c_str());
+        return 1;
+    }
+
+    const NativeMemoryEstimate mem = runner->memory_estimate();
+    double free1 = 0.0, tot1 = 0.0;
+    query_gpu_mem_mib(free1, tot1, gpu_name);
+
+    // Optional separate routing observer (OFF by default to prevent distortion).
+    uint64_t route_events = 0, route_unique_sum = 0, route_sel_sum = 0;
+    if (opt.profile_routing && arch.moe.n_expert > 0) {
+        runner->set_node_observer([&](const std::string & name, const ggml_tensor * t) {
+            if (!t || name.rfind("ffn_moe_topk-", 0) != 0 || t->type != GGML_TYPE_I32) { return; }
+            const size_t n = static_cast<size_t>(ggml_nelements(t));
+            std::vector<int32_t> ids(n);
+            if (t->buffer && !ggml_backend_buffer_is_host(t->buffer)) {
+                ggml_backend_tensor_get(t, ids.data(), 0, n * sizeof(int32_t));
+            } else if (t->data) {
+                std::memcpy(ids.data(), t->data, n * sizeof(int32_t));
+            } else { return; }
+            std::vector<uint8_t> seen(static_cast<size_t>(arch.moe.n_expert), 0);
+            uint64_t u = 0;
+            for (int32_t id : ids) {
+                if (id >= 0 && id < arch.moe.n_expert && !seen[static_cast<size_t>(id)]) {
+                    seen[static_cast<size_t>(id)] = 1;
+                    u++;
+                }
+            }
+            route_events++;
+            route_unique_sum += u;
+            route_sel_sum += n;
+        }, [](const std::string & nm) { return nm.rfind("ffn_moe_topk-", 0) == 0; });
+    }
+
+    auto run_once = [&](int32_t trial_idx, bool is_warmup) {
+        runner->reset();
+        if (runner->moe_streamer()) { runner->moe_streamer()->reset(); }
+        route_events = route_unique_sum = route_sel_sum = 0;
+        const double swap0 = read_swap_used_mib();
+        struct rusage ru0{}, ru1{};
+        getrusage(RUSAGE_SELF, &ru0);
+        const RunnerStats st0 = runner->stats();
+        MoEStreamExtendedStats ms0{};
+        if (runner->moe_streamer()) { ms0 = runner->moe_streamer()->extended_stats(); }
+
+        const auto tp0 = Clock::now();
+        ExecResult er = runner->eval_tokens(prompt.data(), prompt.size(), 0, true);
+        if (!er.ok()) {
+            std::fprintf(stderr, "prefill failed: %s\n", er.error.c_str());
+            std::exit(1);
+        }
+        int32_t tok = 0;
+        er = runner->sample_greedy(-1, tok);
+        if (!er.ok()) {
+            std::fprintf(stderr, "sample_greedy failed: %s\n", er.error.c_str());
+            std::exit(1);
+        }
+        const auto tp1 = Clock::now();
+        const double ttft_ms = ms_since(tp0, tp1);
+
+        std::vector<int32_t> gen;
+        std::vector<double> itl_ms;
+        gen.reserve(static_cast<size_t>(opt.n_gen));
+        itl_ms.reserve(static_cast<size_t>(opt.n_gen));
+        gen.push_back(tok);
+
+        int32_t pos = opt.n_pp;
+        const auto td0 = Clock::now();
+        for (int32_t g = 1; g < opt.n_gen; ++g) {
+            const auto ts0 = Clock::now();
+            er = runner->eval_tokens(&tok, 1, pos++, true);
+            if (!er.ok()) {
+                std::fprintf(stderr, "decode failed at %d: %s\n", g, er.error.c_str());
+                std::exit(1);
+            }
+            er = runner->sample_greedy(-1, tok);
+            if (!er.ok()) {
+                std::fprintf(stderr, "sample failed at %d: %s\n", g, er.error.c_str());
+                std::exit(1);
+            }
+            const auto ts1 = Clock::now();
+            itl_ms.push_back(ms_since(ts0, ts1));
+            gen.push_back(tok);
+        }
+        const auto td1 = Clock::now();
+        const double dec_ms = ms_since(td0, td1);
+        getrusage(RUSAGE_SELF, &ru1);
+        const RunnerStats st1 = runner->stats();
+        const double swap1 = read_swap_used_mib();
+
+        if (is_warmup) { return; }
+
+        const double user_ms = (ru1.ru_utime.tv_sec - ru0.ru_utime.tv_sec) * 1000.0 +
+                               (ru1.ru_utime.tv_usec - ru0.ru_utime.tv_usec) / 1000.0;
+        const double sys_ms = (ru1.ru_stime.tv_sec - ru0.ru_stime.tv_sec) * 1000.0 +
+                              (ru1.ru_stime.tv_usec - ru0.ru_stime.tv_usec) / 1000.0;
+        const double prefill_tps = (opt.n_pp * 1000.0) / std::max(ttft_ms, 1e-6);
+        const int32_t dec_steps = std::max<int32_t>(0, opt.n_gen - 1);
+        const double decode_tps = dec_steps > 0 ? (dec_steps * 1000.0) / std::max(dec_ms, 1e-6) : 0.0;
+        const double total_ms = ttft_ms + dec_ms;
+        const double agg_tps = (opt.n_gen * 1000.0) / std::max(total_ms, 1e-6);
+        const double rss_mib = static_cast<double>(read_proc_kib("/proc/self/status", "VmRSS:")) / 1024.0;
+        const double hwm_mib = static_cast<double>(read_proc_kib("/proc/self/status", "VmHWM:")) / 1024.0;
+
+        MoEStreamExtendedStats ms1{};
+        if (runner->moe_streamer()) { ms1 = runner->moe_streamer()->extended_stats(); }
+        const uint64_t d_h2d = ms1.base.dma_bytes_h2d >= ms0.base.dma_bytes_h2d ? (ms1.base.dma_bytes_h2d - ms0.base.dma_bytes_h2d) : ms1.base.dma_bytes_h2d;
+        const uint64_t d_xfer_us = ms1.total_transfer_us >= ms0.total_transfer_us ? (ms1.total_transfer_us - ms0.total_transfer_us) : ms1.total_transfer_us;
+        const uint64_t d_wait_us = ms1.base.dma_wait_us >= ms0.base.dma_wait_us ? (ms1.base.dma_wait_us - ms0.base.dma_wait_us) : ms1.base.dma_wait_us;
+        const uint64_t d_ov_us = ms1.overlap_us >= ms0.overlap_us ? (ms1.overlap_us - ms0.overlap_us) : ms1.overlap_us;
+        const uint64_t d_hits = ms1.base.stage_hits >= ms0.base.stage_hits ? (ms1.base.stage_hits - ms0.base.stage_hits) : ms1.base.stage_hits;
+        const uint64_t d_miss = ms1.base.stage_misses >= ms0.base.stage_misses ? (ms1.base.stage_misses - ms0.base.stage_misses) : ms1.base.stage_misses;
+
+        std::ostringstream js;
+        js << "{"
+           << "\"tag\":\"" << json_escape(opt.tag) << "\""
+           << ",\"trial\":" << trial_idx
+           << ",\"gpu\":\"" << json_escape(gpu_name) << "\""
+           << ",\"sha256\":\"" << json_escape(opt.model_sha256) << "\""
+           << ",\"arch\":\"" << json_escape(arch.arch_name) << "\""
+           << ",\"arch_kind\":\"" << json_escape(arch_kind_name(arch.kind)) << "\""
+           << ",\"n_layers\":" << arch.n_layers
+           << ",\"offloaded_layers\":" << wstats.offloaded_layers
+           << ",\"gpu_alloc_mib\":" << (static_cast<double>(wstats.gpu_alloc_bytes) / (1024.0 * 1024.0))
+           << ",\"cpu_mmap_mib\":" << (static_cast<double>(wstats.cpu_zero_copy_bytes) / (1024.0 * 1024.0))
+           << ",\"n_embd\":" << arch.n_embd
+           << ",\"n_experts\":" << arch.moe.n_expert
+           << ",\"n_experts_used\":" << arch.moe.n_expert_used
+           << ",\"vocab\":" << arch.n_vocab
+           << ",\"mode\":\"" << json_escape(opt.mode) << "\""
+           << ",\"ngl\":" << opt.ngl
+           << ",\"kv\":\"" << json_escape(opt.kv) << "\""
+           << ",\"paged_kv\":" << (opt.paged_kv ? 1 : 0)
+           << ",\"attn\":\"" << json_escape(opt.attn) << "\""
+           << ",\"using_fa\":" << (st1.using_flash_attn ? 1 : 0)
+           << ",\"using_pinned_host\":" << (st1.using_pinned_host ? 1 : 0)
+           << ",\"using_gpu_argmax\":" << (st1.using_gpu_argmax ? 1 : 0)
+           << ",\"qsa_active\":" << (runner->qsa_active() ? 1 : 0)
+           << ",\"n_ctx\":" << opt.n_ctx
+           << ",\"n_pp\":" << opt.n_pp
+           << ",\"n_gen\":" << opt.n_gen
+           << ",\"threads\":" << opt.threads
+           << ",\"threads_batch\":" << opt.threads_batch
+           << ",\"ring_mib\":" << opt.ring_mib
+           << ",\"pin_mib\":" << opt.pin_mib
+           << ",\"ring_slots\":" << opt.ring_slots
+           << ",\"prefetch\":" << (opt.no_prefetch ? 0 : 1)
+           << ",\"load_ms\":" << load_ms
+           << ",\"ttft_ms\":" << ttft_ms
+           << ",\"prefill_tok_s\":" << prefill_tps
+           << ",\"decode_ms\":" << dec_ms
+           << ",\"decode_tok_s\":" << decode_tps
+           << ",\"agg_tok_s\":" << agg_tps
+           << ",\"itl_p50_ms\":" << pct_sorted(itl_ms, 50.0)
+           << ",\"itl_p95_ms\":" << pct_sorted(itl_ms, 95.0)
+           << ",\"itl_p99_ms\":" << pct_sorted(itl_ms, 99.0)
+           << ",\"vram_delta_mib\":" << (free0 - free1)
+           << ",\"vram_free_after_mib\":" << free1
+           << ",\"vram_total_mib\":" << tot1
+           << ",\"rss_mib\":" << rss_mib
+           << ",\"hwm_mib\":" << hwm_mib
+           << ",\"swap_delta_mib\":" << (swap1 - swap0)
+           << ",\"minflt\":" << (ru1.ru_minflt - ru0.ru_minflt)
+           << ",\"majflt\":" << (ru1.ru_majflt - ru0.ru_majflt)
+           << ",\"cpu_user_ms\":" << user_ms
+           << ",\"cpu_sys_ms\":" << sys_ms
+           << ",\"graph_builds\":" << (st1.graph_builds - st0.graph_builds)
+           << ",\"graph_allocs\":" << (st1.graph_allocs - st0.graph_allocs)
+           << ",\"graph_reuses\":" << (st1.graph_reuses - st0.graph_reuses)
+           << ",\"sync_calls\":" << (st1.sync_calls - st0.sync_calls)
+           << ",\"last_graph_build_us\":" << st1.last_graph_build_us
+           << ",\"last_graph_alloc_us\":" << st1.last_graph_alloc_us
+           << ",\"last_logits_d2h_us\":" << st1.last_logits_d2h_us
+           << ",\"dma_h2d_mib\":" << (static_cast<double>(d_h2d) / (1024.0 * 1024.0))
+           << ",\"dma_xfer_us\":" << d_xfer_us
+           << ",\"dma_wait_us\":" << d_wait_us
+           << ",\"dma_overlap_us\":" << d_ov_us
+           << ",\"eff_h2d_gbps\":" << (d_xfer_us > 0 ? static_cast<double>(d_h2d) / 1e3 / static_cast<double>(d_xfer_us) : 0.0)
+           << ",\"stage_hits\":" << d_hits
+           << ",\"stage_misses\":" << d_miss
+           << ",\"vram_stage_alloc_mib\":" << (static_cast<double>(ms1.vram_stage_bytes_alloc) / (1024.0 * 1024.0))
+           << ",\"vram_pinned_alloc_mib\":" << (static_cast<double>(ms1.vram_pinned_bytes_alloc) / (1024.0 * 1024.0))
+           << ",\"host_pin_alloc_mib\":" << (static_cast<double>(ms1.host_pin_bytes_alloc) / (1024.0 * 1024.0))
+           << ",\"non_exp_gpu_mib\":" << (static_cast<double>(mem.non_expert_gpu_bytes) / (1024.0 * 1024.0))
+           << ",\"exp_gpu_mib\":" << (static_cast<double>(mem.resident_experts_gpu) / (1024.0 * 1024.0))
+           << ",\"exp_mmap_mib\":" << (static_cast<double>(mem.routed_experts_cpu_mmap) / (1024.0 * 1024.0))
+           << ",\"kv_mib\":" << (static_cast<double>(mem.kv_cache_bytes) / (1024.0 * 1024.0))
+           << ",\"recr_mib\":" << (static_cast<double>(mem.recurrent_state_bytes) / (1024.0 * 1024.0))
+           << ",\"qsa_mib\":" << (static_cast<double>(mem.qsa_kpool_bytes) / (1024.0 * 1024.0))
+           << ",\"ws_gpu_mib\":" << (static_cast<double>(mem.compute_workspace_gpu) / (1024.0 * 1024.0))
+           << ",\"route_events\":" << route_events
+           << ",\"route_avg_unique\":" << (route_events > 0 ? static_cast<double>(route_unique_sum) / route_events : 0.0)
+           << ",\"gen_tokens\":[";
+        for (size_t k = 0; k < gen.size(); ++k) {
+            if (k) js << ",";
+            js << gen[k];
+        }
+        js << "]}\n";
+        out << js.str();
+        out.flush();
+        if (fout.is_open()) {
+            std::printf("[%s t%d] %s %s pp=%.2f t/s (%.1f ms) dec=%.2f t/s (p50=%.2f p95=%.2f ms) vram=%.0fM rss=%.0fM h2d=%.0fM\n",
+                        opt.tag.c_str(), trial_idx, arch.arch_name.c_str(), opt.mode.c_str(),
+                        prefill_tps, ttft_ms, decode_tps, pct_sorted(itl_ms, 50.0), pct_sorted(itl_ms, 95.0),
+                        free0 - free1, rss_mib, static_cast<double>(d_h2d) / (1024.0 * 1024.0));
+        }
+    };
+
+    if (opt.warmup) { run_once(-1, true); }
+    for (int32_t t = 0; t < opt.trials; ++t) { run_once(t, false); }
+    return 0;
+}

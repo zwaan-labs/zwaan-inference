@@ -2,6 +2,8 @@
 //! for Dense, MoE, Hybrid-Recurrent, Pure-SSM, Multimodal, Embedding, Qwen4 PLE/QSA/MTP,
 //! and Unknown upstream models across CUDA, ROCm, Vulkan, and CPU-only backends.
 
+pub mod adaptive;
+mod adaptive_cost;
 pub mod dense;
 pub mod moe;
 

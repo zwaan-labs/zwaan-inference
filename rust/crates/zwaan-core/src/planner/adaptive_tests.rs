@@ -1,0 +1,201 @@
+use super::*;
+use crate::capabilities::{
+    AttentionTopology, ExpertTopology, ModelCapabilities, RecurrentTopology,
+};
+
+fn make_hw(
+    vram_mib: f64,
+    ram_avail_mib: f64,
+    ram_tot_mib: f64,
+    uma: bool,
+    pcie_pin: f64,
+    ddr_gbs: f64,
+    psi_some: Option<f64>,
+) -> AdaptiveHwSnapshot {
+    AdaptiveHwSnapshot {
+        os: "linux".into(),
+        logical_cores: 8,
+        physical_cores: 4,
+        l3_kib: 8192,
+        isa_summary: "avx512vnni+avx2".into(),
+        ram_total_bytes: mib_to_bytes_checked(ram_tot_mib).unwrap(),
+        ram_available_bytes: mib_to_bytes_checked(ram_avail_mib).unwrap(),
+        swap_used_bytes: 0,
+        psi_some_avg10: psi_some,
+        psi_full_avg10: None,
+        ddr_peak_gbs: ddr_gbs,
+        ddr_optimal_threads: 4,
+        ddr_bw_measured: true,
+        storage_seq_read_gbs: 0.50,
+        storage_is_rotational: Some(false),
+        storage_bw_measured: false,
+        gpu: (vram_mib > 0.0).then(|| AdaptiveGpuCapability {
+            index: 0,
+            name: "Test GPU".into(),
+            bus_id: "0000:01:00.0".into(),
+            backend: GpuBackendKind::Cuda,
+            is_unified_memory: uma,
+            total_vram_bytes: mib_to_bytes_checked(vram_mib).unwrap(),
+            free_vram_bytes: mib_to_bytes_checked(vram_mib).unwrap(),
+            est_vram_bw_gbs: if uma { 100.0 } else { 192.0 },
+            pcie_h2d_pinned_gbs: pcie_pin,
+            pcie_h2d_pageable_gbs: pcie_pin * 0.55,
+            pcie_bw_measured: true,
+        }),
+    }
+}
+
+fn make_layout(
+    layers: usize,
+    non_moe_mib: f64,
+    moe_layers: usize,
+    moe_total_mib: f64,
+    experts: u64,
+    used: u64,
+    kv_elems_tok: u64,
+) -> GgufLayout {
+    let per_layer_moe = if moe_layers > 0 {
+        moe_total_mib / moe_layers as f64
+    } else {
+        0.0
+    };
+    GgufLayout {
+        architecture: "test".into(),
+        is_lora: false,
+        block_count: layers,
+        has_mtp: false,
+        has_output_weight: true,
+        moe_q4_0: false,
+        moe_weight_types: vec![12],
+        moe_repack_bytes_ratio: 1.0,
+        moe_total_mib,
+        non_moe_mib,
+        gpu_non_moe_mib: non_moe_mib,
+        ple_mib: 0.0,
+        mtp_non_moe_mib: 0.0,
+        mtp_moe_mib: 0.0,
+        shard_count: 1,
+        moe_layers_mib: vec![per_layer_moe; moe_layers],
+        p3_arena_mib: 0.0,
+        kv_elems_per_token: kv_elems_tok,
+        swa_kv_elems_fixed: 0,
+        sliding_window: 0,
+        loop_start: 0,
+        loop_end: 0,
+        loop_count: 1,
+        layer_exec_weights: vec![],
+        expert_count: experts,
+        expert_used_count: used,
+        general_name: None,
+        general_basename: None,
+        base_model_name: None,
+        base_model_repo_url: None,
+        tensor_shapes: None,
+        capabilities: ModelCapabilities {
+            attention: AttentionTopology {
+                full_attn_layers: layers,
+                kv_elems_per_token: kv_elems_tok,
+                ..Default::default()
+            },
+            experts: ExpertTopology {
+                routed_moe_layers: moe_layers,
+                expert_count: experts,
+                expert_used_default: used,
+                moe_total_mib,
+                ..Default::default()
+            },
+            recurrent: RecurrentTopology::default(),
+            ..Default::default()
+        },
+    }
+}
+
+#[test]
+fn fits_olmoe_class_model_fully_in_4gb_vram() {
+    let hw = make_hw(3784.0, 25_000.0, 32_000.0, false, 3.13, 38.5, None);
+    let lay = make_layout(16, 186.0, 16, 2224.0, 64, 8, 2048);
+    let req = AdaptivePlanRequest {
+        n_ctx: 2048,
+        ..Default::default()
+    };
+    let rep = plan_adaptive_execution(&lay, &hw, &req).unwrap();
+    let sel = rep.selected.expect("should fit in 4 GB VRAM");
+    assert_eq!(sel.strategy, ExecutionStrategy::FullGpuResident);
+    assert_eq!(sel.cost.meets_target_decode_tok_s, Some(true));
+    assert!(!rep.rejected.is_empty());
+}
+
+#[test]
+fn large_moe_on_pcie_gen3_x4_avoids_full_layer_streaming_for_decode() {
+    let hw = make_hw(3784.0, 25_000.0, 32_000.0, false, 3.13, 38.5, None);
+    let lay = make_layout(40, 1200.0, 40, 30_000.0, 256, 8, 4096);
+    let req = AdaptivePlanRequest {
+        n_ctx: 4096,
+        target_decode_tok_s: Some(40.0),
+        ..Default::default()
+    };
+    let rep = plan_adaptive_execution(&lay, &hw, &req).unwrap();
+    let sel = rep.selected.expect("mmap hybrid/cpu should fit");
+    assert_ne!(sel.strategy, ExecutionStrategy::NativeMoeStreamLayerMajor);
+    assert_eq!(sel.strategy, ExecutionStrategy::NativeMoeHybridHotCache);
+    // Should honestly acknowledge it cannot hit 25 ms/tok when working set > avail RAM on SATA SSD.
+    assert_eq!(sel.cost.meets_target_decode_tok_s, Some(false));
+    assert!(sel.cost.decode_storage_ms > 0.0);
+}
+
+#[test]
+fn rejects_experimental_kv_without_explicit_opt_in() {
+    let hw = make_hw(3784.0, 25_000.0, 32_000.0, false, 3.13, 38.5, None);
+    let lay = make_layout(24, 400.0, 0, 0.0, 0, 0, 2048);
+    let req = AdaptivePlanRequest {
+        kv_type: "q4_0".into(),
+        kv_type_explicit: false,
+        allow_experimental_kv: false,
+        ..Default::default()
+    };
+    assert!(plan_adaptive_execution(&lay, &hw, &req).is_err());
+}
+
+#[test]
+fn rejects_impossible_fit_without_silent_context_truncation() {
+    let hw = make_hw(3784.0, 1024.0, 2048.0, false, 3.13, 25.0, None);
+    let lay = make_layout(40, 2000.0, 40, 30_000.0, 256, 8, 4096);
+    let req = AdaptivePlanRequest {
+        n_ctx: 32_768,
+        ..Default::default()
+    };
+    let rep = plan_adaptive_execution(&lay, &hw, &req).unwrap();
+    assert!(rep.selected.is_none());
+    assert_eq!(rep.model.n_ctx, 32_768);
+    assert_eq!(rep.model.kv_type, "f16");
+    assert!(rep.explain_summary.contains("NOT silently lowered"));
+}
+
+#[test]
+fn uma_and_psi_pressure_rules_enforced() {
+    let uma_hw = make_hw(12_000.0, 12_000.0, 16_000.0, true, 0.0, 100.0, None);
+    let lay = make_layout(30, 1500.0, 30, 13_000.0, 128, 8, 2048);
+    let rep = plan_adaptive_execution(&lay, &uma_hw, &AdaptivePlanRequest::default()).unwrap();
+    let stream_c = rep
+        .rejected
+        .iter()
+        .find(|c| c.strategy == ExecutionStrategy::NativeMoeStreamLayerMajor)
+        .expect("UMA should reject PCIe streaming");
+    assert!(stream_c.rejection_reasons.iter().any(|r| r.contains("UMA")));
+
+    let pressure_hw = make_hw(3784.0, 25_000.0, 32_000.0, false, 3.13, 38.5, Some(12.0));
+    let rep_p =
+        plan_adaptive_execution(&lay, &pressure_hw, &AdaptivePlanRequest::default()).unwrap();
+    let stream_p = rep_p
+        .rejected
+        .iter()
+        .find(|c| c.strategy == ExecutionStrategy::NativeMoeStreamLayerMajor)
+        .unwrap();
+    assert_eq!(stream_p.pinned_host_bytes, 0);
+}
+
+#[test]
+fn checked_arithmetic_rejects_overflowing_kv() {
+    let lay = make_layout(1, 100.0, 0, 0.0, 0, 0, u64::MAX / 2);
+    assert!(build_model_resource_profile(&lay, 1024, 1, "f16").is_err());
+}

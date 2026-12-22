@@ -26,6 +26,7 @@ fn make_hw(
         ddr_peak_gbs: ddr_gbs,
         ddr_optimal_threads: 4,
         ddr_bw_measured: true,
+        moe_ddr_efficiency: None,
         storage_seq_read_gbs: 0.50,
         storage_is_rotational: Some(false),
         storage_bw_measured: false,
@@ -283,4 +284,63 @@ fn moe_cpu_experts_cost_applies_measured_ddr_efficiency() {
         .limitations
         .iter()
         .any(|l| l.contains("per-tensor source mmap reclamation")));
+    assert!(rep
+        .limitations
+        .iter()
+        .any(|l| l.contains("empirical default 0.50")));
+}
+
+#[test]
+fn moe_ddr_efficiency_sensitivity_and_validation() {
+    let lay = make_layout(30, 1504.0, 30, 12_251.3, 128, 8, 2816);
+    let req = AdaptivePlanRequest {
+        n_ctx: 4096,
+        ..Default::default()
+    };
+
+    // Sweep DDR bandwidths (laptop dual-channel -> workstation -> server) without overfitting.
+    let mut prev_ms = f64::INFINITY;
+    for ddr in [18.0, 36.7, 100.0, 400.0] {
+        let hw = make_hw(3784.0, 27_900.0, 31_868.0, false, 3.13, ddr, None);
+        let rep = plan_adaptive_execution(&lay, &hw, &req).unwrap();
+        let sel = rep.selected.unwrap();
+        assert!(
+            sel.cost.decode_expert_ms < prev_ms,
+            "ddr={ddr} must improve decode_expert_ms"
+        );
+        prev_ms = sel.cost.decode_expert_ms;
+    }
+
+    // Sweep explicit moe_ddr_efficiency overrides and verify invalid values fail loudly.
+    let mut ms_by_eff = Vec::new();
+    for eff in [0.25, 0.50, 0.85] {
+        let mut hw = make_hw(3784.0, 27_900.0, 31_868.0, false, 3.13, 36.7, None);
+        hw.moe_ddr_efficiency = Some(eff);
+        let rep = plan_adaptive_execution(&lay, &hw, &req).unwrap();
+        assert!(
+            !rep.limitations
+                .iter()
+                .any(|l| l.contains("empirical default")),
+            "override should clear empirical default warning"
+        );
+        ms_by_eff.push(rep.selected.unwrap().cost.decode_expert_ms);
+    }
+    assert!(ms_by_eff[0] > ms_by_eff[1] && ms_by_eff[1] > ms_by_eff[2]);
+
+    for bad in [0.0, -0.5, 1.05, f64::NAN, f64::INFINITY] {
+        let mut hw = make_hw(3784.0, 27_900.0, 31_868.0, false, 3.13, 36.7, None);
+        hw.moe_ddr_efficiency = Some(bad);
+        assert!(
+            plan_adaptive_execution(&lay, &hw, &req).is_err(),
+            "bad moe_ddr_efficiency={bad} must fail closed"
+        );
+    }
+
+    // Higher VRAM system should still pick FullGpuResident over NativeMoeCpuExperts.
+    let big_vram = make_hw(24_000.0, 64_000.0, 64_000.0, false, 12.0, 80.0, None);
+    let rep_big = plan_adaptive_execution(&lay, &big_vram, &req).unwrap();
+    assert_eq!(
+        rep_big.selected.unwrap().strategy,
+        ExecutionStrategy::FullGpuResident
+    );
 }

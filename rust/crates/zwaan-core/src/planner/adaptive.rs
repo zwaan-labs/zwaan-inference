@@ -109,6 +109,10 @@ pub struct AdaptiveHwSnapshot {
     pub ddr_peak_gbs: f64,
     pub ddr_optimal_threads: usize,
     pub ddr_bw_measured: bool,
+    /// Optional empirical MoE DDR utilization override in `(0.05..=1.0]`.
+    /// When `None`, `DEFAULT_MOE_DDR_EFFICIENCY` (0.50) is used as an empirical starting default.
+    #[serde(default)]
+    pub moe_ddr_efficiency: Option<f64>,
     pub storage_seq_read_gbs: f64,
     pub storage_is_rotational: Option<bool>,
     pub storage_bw_measured: bool,
@@ -162,6 +166,7 @@ impl AdaptiveHwSnapshot {
             ddr_peak_gbs: round2(ddr_peak_gbs),
             ddr_optimal_threads,
             ddr_bw_measured,
+            moe_ddr_efficiency: None,
             storage_seq_read_gbs: round2(storage_gbs),
             storage_is_rotational,
             storage_bw_measured: storage_measured,
@@ -609,6 +614,12 @@ pub fn plan_adaptive_execution(
     let mut limitations = Vec::new();
     if !hw.ddr_bw_measured {
         limitations.push("DDR bandwidth uses fallback constant; run multi-threaded L3-exceeding DDR probe for calibration.".into());
+    }
+    if model.is_moe && hw.moe_ddr_efficiency.is_none() {
+        limitations.push(format!(
+            "MoE DDR utilization uses empirical default {:.2} (not a universal hardware constant; pass moe_ddr_efficiency to calibrate for this CPU/quant).",
+            DEFAULT_MOE_DDR_EFFICIENCY
+        ));
     }
     if hw.gpu.as_ref().is_some_and(|g| !g.pcie_bw_measured) {
         limitations.push("PCIe H2D bandwidth estimated from sysfs link capability; run pinned DMA probe for calibration.".into());

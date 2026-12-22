@@ -4,6 +4,7 @@
 #include "zwaan_arch_desc.h"
 #include "zwaan_moe_streamer.h"
 #include "zwaan_qwen2_runner.h"
+#include "zwaan_residency.h"
 #include "zwaan_weight_loader.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -429,6 +430,7 @@ int main(int argc, char ** argv) {
         const double agg_tps = (opt.n_gen * 1000.0) / std::max(total_ms, 1e-6);
         const double rss_mib = static_cast<double>(read_proc_kib("/proc/self/status", "VmRSS:")) / 1024.0;
         const double hwm_mib = static_cast<double>(read_proc_kib("/proc/self/status", "VmHWM:")) / 1024.0;
+        const ProcessMemoryProbe pmem = probe_process_memory();
 
         MoEStreamExtendedStats ms1{};
         if (runner->moe_streamer()) { ms1 = runner->moe_streamer()->extended_stats(); }
@@ -487,6 +489,10 @@ int main(int argc, char ** argv) {
            << ",\"vram_total_mib\":" << tot1
            << ",\"rss_mib\":" << rss_mib
            << ",\"hwm_mib\":" << hwm_mib
+           << ",\"pss_mib\":" << (static_cast<double>(pmem.pss_bytes) / (1024.0 * 1024.0))
+           << ",\"rss_anon_mib\":" << (static_cast<double>(pmem.rss_anon_bytes) / (1024.0 * 1024.0))
+           << ",\"rss_file_mib\":" << (static_cast<double>(pmem.rss_file_bytes) / (1024.0 * 1024.0))
+           << ",\"swap_proc_mib\":" << (static_cast<double>(pmem.swap_bytes) / (1024.0 * 1024.0))
            << ",\"swap_delta_mib\":" << (swap1 - swap0)
            << ",\"minflt\":" << (ru1.ru_minflt - ru0.ru_minflt)
            << ",\"majflt\":" << (ru1.ru_majflt - ru0.ru_majflt)
@@ -512,6 +518,12 @@ int main(int argc, char ** argv) {
            << ",\"non_exp_gpu_mib\":" << (static_cast<double>(mem.non_expert_gpu_bytes) / (1024.0 * 1024.0))
            << ",\"exp_gpu_mib\":" << (static_cast<double>(mem.resident_experts_gpu) / (1024.0 * 1024.0))
            << ",\"exp_mmap_mib\":" << (static_cast<double>(mem.routed_experts_cpu_mmap) / (1024.0 * 1024.0))
+           << ",\"exp_mmap_logical_mib\":" << (static_cast<double>(mem.exp_mmap_logical_bytes) / (1024.0 * 1024.0))
+           << ",\"exp_mmap_resident_mib\":" << (static_cast<double>(mem.exp_mmap_resident_bytes) / (1024.0 * 1024.0))
+           << ",\"exp_repack_anon_mib\":" << (static_cast<double>(mem.exp_repack_anon_bytes) / (1024.0 * 1024.0))
+           << ",\"repack_anon_mib\":" << (static_cast<double>(wstats.repack_anon_bytes) / (1024.0 * 1024.0))
+           << ",\"repack_reclaimed_mib\":" << (static_cast<double>(wstats.repack_source_reclaimed_bytes) / (1024.0 * 1024.0))
+           << ",\"host_reclaimed_mib\":" << (static_cast<double>(wstats.host_reclaimed_bytes) / (1024.0 * 1024.0))
            << ",\"kv_mib\":" << (static_cast<double>(mem.kv_cache_bytes) / (1024.0 * 1024.0))
            << ",\"recr_mib\":" << (static_cast<double>(mem.recurrent_state_bytes) / (1024.0 * 1024.0))
            << ",\"tx_backup_mib\":" << (static_cast<double>(mem.tx_backup_bytes) / (1024.0 * 1024.0))

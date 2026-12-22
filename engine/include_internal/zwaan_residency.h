@@ -54,6 +54,7 @@ struct ResidencySnapshot {
     uint64_t anon_repacked_bytes         = 0; // CPU_REPACK / non-mmap anonymous weights
     uint64_t mutable_runtime_bytes       = 0; // KV / recurrent / staging / pinned
     uint64_t device_offloaded_bytes      = 0; // Weights copied to discrete GPU
+    uint64_t repacked_source_mmap_resident_bytes = 0; // Clean source GGUF mmap pages still resident for AnonRepacked tensors
     uint64_t reclaimed_file_bytes        = 0; // Cumulative clean file-backed pages reclaimed via madvise/fadvise
 
     double   moe_residency_fraction      = 0.0; // [0.0, 1.0] measured via mincore() on FileBackedStreaming tensors
@@ -70,6 +71,22 @@ struct TensorResidencyPolicy {
 
 // Probe current Linux process RSS, PSS (from /proc/self/smaps_rollup), RssAnon/RssFile, swap, and page faults.
 ProcessMemoryProbe probe_process_memory();
+
+// Reclaim strictly interior whole pages of a read-only file-backed mmap range.
+// Never spills onto neighboring tensors sharing a boundary page and never touches anonymous RAM.
+uint64_t reclaim_mapped_file_range(
+    const uint8_t * ptr,
+    uint64_t        len,
+    int             fd,
+    uint64_t        file_offset,
+    bool            evict_os_page_cache);
+
+// Measure resident bytes within a mapped file range via mincore().
+void probe_mapped_file_residency(
+    const uint8_t * ptr,
+    uint64_t        len,
+    uint64_t &      resident_bytes,
+    uint64_t &      total_page_bytes);
 
 // Pure capability-based classification of a model tensor's residency domain & access advice.
 // Uses structural tensor roles (PLE tables, MoE experts, GPU offload set, repack flag) — zero hardcoded model names.
@@ -104,6 +121,10 @@ public:
     // Only evicts global OS page cache (POSIX_FADV_DONTNEED) when `evict_os_page_cache` is true
     // (e.g., under elevated/critical RAM pressure), preserving warm page-cache reloads otherwise.
     uint64_t reclaim_offloaded_file_pages(bool evict_os_page_cache = false);
+
+    // Reclaim clean read-only file-backed GGUF mmap source pages of repacked MoE expert tensors
+    // (model_.tensor_data(td), NEVER the anonymous CPU_REPACK working buffers).
+    uint64_t reclaim_repacked_file_sources(bool evict_os_page_cache = false);
 
     // Under elevated/critical host RAM, PSI, or swap pressure, shed clean file-backed streaming
     // (MoE) layers starting from highest layer index until `target_reclaim_bytes` are yielded.

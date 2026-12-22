@@ -113,7 +113,8 @@ struct WeightMaterializeOptions {
     bool                use_mmap           = true;    // true = lazy mmap zero-copy on CPU; false = host alloc + pread
     bool                offload_tok_embd       = false; // kept on CPU by default unless tied & full offload
     bool                offload_routed_experts = true;  // false = keep routed *_exps tensors zero-copy on CPU mmap (for CPU-expert/streaming modes)
-    bool                reclaim_offloaded      = true;  // advise OS to drop host page-cache after GPU upload
+    bool                reclaim_offloaded        = true;  // advise OS to drop host page-cache after GPU upload
+    bool                reclaim_repacked_sources = true;  // reclaim clean read-only mmap source pages after CPU_REPACK copy
 };
 
 struct WeightMaterializeStats {
@@ -124,7 +125,9 @@ struct WeightMaterializeStats {
     uint32_t gpu_tensors            = 0;
     uint64_t gpu_alloc_bytes        = 0; // actual padded GPU buffer bytes
     uint64_t gpu_transfer_bytes     = 0; // raw tensor payload bytes copied H2D
-    uint64_t host_reclaimed_bytes   = 0;
+    uint64_t host_reclaimed_bytes           = 0;
+    uint64_t repack_anon_bytes              = 0;
+    uint64_t repack_source_reclaimed_bytes  = 0;
     uint32_t gpu_buffer_count       = 0;
     uint32_t offloaded_layers       = 0;
     bool     output_on_gpu          = false;

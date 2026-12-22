@@ -113,7 +113,26 @@ NativeMemoryEstimate estimate_native_memory(
             const bool on_gpu = is_device_tensor(t);
             if (is_expert) {
                 if (on_gpu) { est.resident_experts_gpu = sat_add_u64(est.resident_experts_gpu, nb); }
-                else        { est.routed_experts_cpu_mmap = sat_add_u64(est.routed_experts_cpu_mmap, nb); }
+                else {
+                    ggml_backend_buffer_type_t buft = t->buffer ? ggml_backend_buffer_get_type(t->buffer) : nullptr;
+                    const char * bname = buft ? ggml_backend_buft_name(buft) : nullptr;
+                    const bool is_rp = bname && std::strcmp(bname, "CPU_REPACK") == 0;
+                    est.exp_mmap_logical_bytes = sat_add_u64(est.exp_mmap_logical_bytes, nb);
+                    if (is_rp) {
+                        est.exp_repack_anon_bytes = sat_add_u64(est.exp_repack_anon_bytes, static_cast<uint64_t>(ggml_backend_buft_get_alloc_size(buft, t)));
+                    } else {
+                        est.routed_experts_cpu_mmap = sat_add_u64(est.routed_experts_cpu_mmap, nb);
+                    }
+                    if (model.gguf().is_mapped() && t->name[0] != '\0') {
+                        if (const TensorDesc * td = model.gguf().find_tensor(t->name)) {
+                            if (const uint8_t * mp = model.gguf().tensor_data(*td)) {
+                                uint64_t r = 0, tot = 0;
+                                probe_mapped_file_residency(mp, td->nbytes, r, tot);
+                                est.exp_mmap_resident_bytes = sat_add_u64(est.exp_mmap_resident_bytes, r);
+                            }
+                        }
+                    }
+                }
             } else {
                 if (on_gpu) { est.non_expert_gpu_bytes = sat_add_u64(est.non_expert_gpu_bytes, nb); }
                 else        { est.non_expert_cpu_bytes = sat_add_u64(est.non_expert_cpu_bytes, nb); }

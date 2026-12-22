@@ -250,6 +250,44 @@ void test_g25_residency_on_model(const std::string & model_path) {
     assert(snap.mutable_runtime_bytes == (64ULL << 20));
     assert(snap.proc_mem.rss_bytes > 0);
 
+    // Z5.2 Phase 2: Verify repacked MoE source mmap reclaim drops clean interior source pages
+    // without touching non-expert tensors or violating disjoint domain accounting.
+    std::unordered_set<std::string> moe_repack_set;
+    const TensorDesc * sample_moe = nullptr;
+    for (const auto & td : m->tensors()) {
+        if (td.name.find("_exps") != std::string::npos && td.nbytes >= (64ULL << 10)) {
+            moe_repack_set.insert(td.name);
+            if (!sample_moe) { sample_moe = &td; }
+        }
+    }
+    if (sample_moe) {
+        ResidencyController rc_rp(*m);
+        rc_rp.configure_placement(gpu_set, moe_repack_set, 0, /*prefer_seq=*/false);
+        const uint8_t * mp = m->tensor_data(*sample_moe);
+        assert(mp != nullptr);
+        volatile uint8_t acc = 0;
+        for (uint64_t off = 0; off < sample_moe->nbytes; off += 4096) {
+            acc ^= mp[off];
+        }
+        (void) acc;
+        const ResidencySnapshot before_rp = rc_rp.snapshot(host);
+        assert(before_rp.repacked_source_mmap_resident_bytes > 0);
+        const uint64_t rp_reclaimed = rc_rp.reclaim_repacked_file_sources(/*evict_os_page_cache=*/true);
+        assert(rp_reclaimed > 0);
+        const ResidencySnapshot after_rp = rc_rp.snapshot(host);
+        const uint64_t rp_domain_sum =
+            after_rp.file_lazy_total_bytes +
+            after_rp.file_streaming_total_bytes +
+            after_rp.anon_repacked_bytes +
+            after_rp.device_offloaded_bytes;
+        assert(rp_domain_sum == m->total_tensor_bytes());
+        assert(after_rp.repacked_source_mmap_resident_bytes < before_rp.repacked_source_mmap_resident_bytes);
+        std::cout << "PASS [z52_repack_source_reclaim] before_MiB="
+                  << (before_rp.repacked_source_mmap_resident_bytes / 1048576.0)
+                  << " after_MiB=" << (after_rp.repacked_source_mmap_resident_bytes / 1048576.0)
+                  << " reclaimed_MiB=" << (rp_reclaimed / 1048576.0) << "\n";
+    }
+
     // Under simulated pressure, streaming reclaim yields clean MoE pages (if MoE model) without touching anon.
     if (snap.file_streaming_total_bytes > 0) {
         const uint64_t yielded = rc.reclaim_streaming_under_pressure(32ULL << 20);

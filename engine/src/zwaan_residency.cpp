@@ -45,8 +45,30 @@ size_t host_page_size() {
     return platform::page_size();
 }
 
-// Reclaim strictly interior whole pages of a file-backed mmap range (never spills onto neighboring
-// tensors sharing a partial boundary page, and never touches anonymous memory).
+void advise_mapped_file_range(const uint8_t * ptr, uint64_t len, AccessPatternAdvice advice) {
+#if defined(__linux__) || defined(__APPLE__)
+    if (!ptr || len == 0) { return; }
+    const size_t ps = host_page_size();
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t beg = raw & ~(ps - 1);
+    const uintptr_t end = (raw + static_cast<uintptr_t>(len) + ps - 1) & ~(ps - 1);
+    if (end <= beg) { return; }
+    int posix_adv = POSIX_MADV_NORMAL;
+    switch (advice) {
+        case AccessPatternAdvice::Random:     posix_adv = POSIX_MADV_RANDOM; break;
+        case AccessPatternAdvice::Sequential: posix_adv = POSIX_MADV_SEQUENTIAL; break;
+        case AccessPatternAdvice::DontNeed:   posix_adv = POSIX_MADV_DONTNEED; break;
+        case AccessPatternAdvice::Normal:
+        default:                              posix_adv = POSIX_MADV_NORMAL; break;
+    }
+    (void) posix_madvise(reinterpret_cast<void *>(beg), static_cast<size_t>(end - beg), posix_adv);
+#else
+    (void) ptr; (void) len; (void) advice;
+#endif
+}
+
+} // namespace
+
 uint64_t reclaim_mapped_file_range(const uint8_t * ptr, uint64_t len, int fd, uint64_t file_offset, bool evict_os_page_cache) {
 #if defined(__linux__) || defined(__APPLE__)
     if (!ptr || len == 0) { return 0; }
@@ -74,29 +96,7 @@ uint64_t reclaim_mapped_file_range(const uint8_t * ptr, uint64_t len, int fd, ui
 #endif
 }
 
-void advise_mapped_file_range(const uint8_t * ptr, uint64_t len, AccessPatternAdvice advice) {
-#if defined(__linux__) || defined(__APPLE__)
-    if (!ptr || len == 0) { return; }
-    const size_t ps = host_page_size();
-    const uintptr_t raw = reinterpret_cast<uintptr_t>(ptr);
-    const uintptr_t beg = raw & ~(ps - 1);
-    const uintptr_t end = (raw + static_cast<uintptr_t>(len) + ps - 1) & ~(ps - 1);
-    if (end <= beg) { return; }
-    int posix_adv = POSIX_MADV_NORMAL;
-    switch (advice) {
-        case AccessPatternAdvice::Random:     posix_adv = POSIX_MADV_RANDOM; break;
-        case AccessPatternAdvice::Sequential: posix_adv = POSIX_MADV_SEQUENTIAL; break;
-        case AccessPatternAdvice::DontNeed:   posix_adv = POSIX_MADV_DONTNEED; break;
-        case AccessPatternAdvice::Normal:
-        default:                              posix_adv = POSIX_MADV_NORMAL; break;
-    }
-    (void) posix_madvise(reinterpret_cast<void *>(beg), static_cast<size_t>(end - beg), posix_adv);
-#else
-    (void) ptr; (void) len; (void) advice;
-#endif
-}
-
-void probe_range_mincore(const uint8_t * ptr, uint64_t len, uint64_t & resident_bytes, uint64_t & total_page_bytes) {
+void probe_mapped_file_residency(const uint8_t * ptr, uint64_t len, uint64_t & resident_bytes, uint64_t & total_page_bytes) {
 #if defined(__linux__) || defined(__APPLE__)
     if (!ptr || len == 0) { return; }
     const size_t ps = host_page_size();
@@ -130,8 +130,6 @@ void probe_range_mincore(const uint8_t * ptr, uint64_t len, uint64_t & resident_
     (void) ptr; (void) len; (void) resident_bytes; (void) total_page_bytes;
 #endif
 }
-
-} // namespace
 
 ProcessMemoryProbe probe_process_memory() {
     ProcessMemoryProbe out{};
@@ -277,9 +275,28 @@ uint64_t ResidencyController::reclaim_offloaded_file_pages(bool evict_os_page_ca
     uint64_t reclaimed = 0;
     const auto & tensors = model_.tensors();
     for (const auto & pol : policies_) {
-        // Strictly reclaim ONLY DeviceOffloaded file-backed mmap pages (NEVER AnonRepacked!).
+        // Strictly reclaim ONLY DeviceOffloaded file-backed mmap pages here.
         if (pol.domain != TensorMemoryDomain::DeviceOffloaded) { continue; }
         const TensorDesc & td = tensors[pol.tensor_index];
+        if (const uint8_t * ptr = model_.tensor_data(td)) {
+            reclaimed += reclaim_mapped_file_range(
+                ptr, td.nbytes, model_.shard_fd(td.shard_index), td.file_offset, evict_os_page_cache);
+        }
+    }
+    reclaimed_file_bytes_ += reclaimed;
+    return reclaimed;
+}
+
+uint64_t ResidencyController::reclaim_repacked_file_sources(bool evict_os_page_cache) {
+    if (!model_.is_mapped()) { return 0; }
+    uint64_t reclaimed = 0;
+    const auto & tensors = model_.tensors();
+    for (const auto & pol : policies_) {
+        // Reclaim strictly the clean read-only GGUF file-backed source mmap pages of repacked MoE experts
+        // (model_.tensor_data(td), NEVER the anonymous CPU_REPACK working buffers).
+        if (pol.domain != TensorMemoryDomain::AnonRepacked) { continue; }
+        const TensorDesc & td = tensors[pol.tensor_index];
+        if (!is_moe_expert_tensor(td.name)) { continue; }
         if (const uint8_t * ptr = model_.tensor_data(td)) {
             reclaimed += reclaim_mapped_file_range(
                 ptr, td.nbytes, model_.shard_fd(td.shard_index), td.file_offset, evict_os_page_cache);
@@ -325,7 +342,7 @@ double ResidencyController::probe_layer_residency(int32_t layer_index) const {
         if (pol.layer_index == layer_index && pol.domain == TensorMemoryDomain::FileBackedStreaming) {
             const TensorDesc & td = tensors[pol.tensor_index];
             if (const uint8_t * ptr = model_.tensor_data(td)) {
-                probe_range_mincore(ptr, td.nbytes, resident, total);
+                probe_mapped_file_residency(ptr, td.nbytes, resident, total);
             }
         }
     }
@@ -350,14 +367,14 @@ ResidencySnapshot ResidencyController::snapshot(const ZwaanHostMemorySnapshot & 
             case TensorMemoryDomain::FileBackedLazy:
                 snap.file_lazy_total_bytes += td.nbytes;
                 if (const uint8_t * p = model_.tensor_data(td)) {
-                    probe_range_mincore(p, td.nbytes, all_file_res, all_file_tot);
+                    probe_mapped_file_residency(p, td.nbytes, all_file_res, all_file_tot);
                 }
                 break;
             case TensorMemoryDomain::FileBackedStreaming:
                 snap.file_streaming_total_bytes += td.nbytes;
                 if (const uint8_t * p = model_.tensor_data(td)) {
                     uint64_t r = 0, t = 0;
-                    probe_range_mincore(p, td.nbytes, r, t);
+                    probe_mapped_file_residency(p, td.nbytes, r, t);
                     moe_res += r;
                     moe_tot += t;
                     all_file_res += r;
@@ -366,6 +383,13 @@ ResidencySnapshot ResidencyController::snapshot(const ZwaanHostMemorySnapshot & 
                 break;
             case TensorMemoryDomain::AnonRepacked:
                 snap.anon_repacked_bytes += td.nbytes;
+                if (model_.is_mapped()) {
+                    if (const uint8_t * p = model_.tensor_data(td)) {
+                        uint64_t r = 0, t = 0;
+                        probe_mapped_file_residency(p, td.nbytes, r, t);
+                        snap.repacked_source_mmap_resident_bytes += r;
+                    }
+                }
                 break;
             case TensorMemoryDomain::DeviceOffloaded:
                 snap.device_offloaded_bytes += td.nbytes;

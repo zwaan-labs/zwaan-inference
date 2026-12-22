@@ -288,3 +288,26 @@ def test_quickstart_is_ascii_and_cuda_launchers_check_all_three_dlls() -> None:
     for dll in ("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll"):
         assert dll in ps1
         assert dll in cmd
+
+
+def test_parity_top2_margin_and_logits_comparison() -> None:
+    import struct
+    sys.path.insert(0, str(REPO_ROOT / "tools" / "validation"))
+    import run_native_parity  # noqa: E402
+
+    ref = struct.pack("<4f", 1.0, 19.118595, 19.096155, -2.0)
+    cand = struct.pack("<4f", 1.0, 19.104872, 19.161524, -2.0)
+    m_ref = run_native_parity.top2_summary(ref)
+    assert m_ref["top1_id"] == 1
+    assert m_ref["top2_id"] == 2
+    assert abs(float(m_ref["margin"]) - 0.02244) < 1e-5
+
+    cmp_res = run_native_parity.compare_logits_bytes(cand, ref)
+    assert cmp_res["argmax_match"] is False
+    assert abs(float(cmp_res["max_abs_diff"]) - 0.065369) < 1e-5
+    assert cmp_res["cand"]["top1_id"] == 2
+    assert cmp_res["ref"]["top1_id"] == 1
+
+    same = run_native_parity.compare_logits_bytes(ref, ref)
+    assert same["argmax_match"] is True
+    assert same["max_abs_diff"] == 0.0

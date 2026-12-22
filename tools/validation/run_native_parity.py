@@ -48,6 +48,73 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def top2_summary(raw_logits: bytes) -> dict[str, object]:
+    """Return top-1 token, top-2 token, logits, and top-1 minus top-2 margin."""
+    n_f = len(raw_logits) // 4
+    if n_f < 2:
+        raise ValueError(f"expected at least 2 logits, got {n_f}")
+    vals = struct.unpack(f"<{n_f}f", raw_logits)
+    top1_id = 0
+    top1_val = vals[0]
+    top2_id = 1
+    top2_val = vals[1]
+    if top2_val > top1_val:
+        top1_id, top2_id = top2_id, top1_id
+        top1_val, top2_val = top2_val, top1_val
+    for idx in range(2, n_f):
+        v = vals[idx]
+        if v > top1_val:
+            top2_id, top2_val = top1_id, top1_val
+            top1_id, top1_val = idx, v
+        elif v > top2_val:
+            top2_id, top2_val = idx, v
+    return {
+        "top1_id": top1_id,
+        "top1_logit": round(top1_val, 6),
+        "top2_id": top2_id,
+        "top2_logit": round(top2_val, 6),
+        "margin": round(top1_val - top2_val, 6),
+    }
+
+
+def compare_logits_bytes(cand_raw: bytes, ref_raw: bytes) -> dict[str, object]:
+    """Compare two float32 logit buffers of identical length and token history."""
+    if len(cand_raw) != len(ref_raw):
+        raise ValueError(f"logits length mismatch: {len(cand_raw)} != {len(ref_raw)}")
+    n_f = len(cand_raw) // 4
+    a = struct.unpack(f"<{n_f}f", cand_raw)
+    b = struct.unpack(f"<{n_f}f", ref_raw)
+    max_abs = 0.0
+    sum_abs = 0.0
+    for x, y in zip(a, b):
+        d = abs(x - y)
+        sum_abs += d
+        if d > max_abs:
+            max_abs = d
+    cand_top = top2_summary(cand_raw)
+    ref_top = top2_summary(ref_raw)
+    return {
+        "argmax_match": cand_top["top1_id"] == ref_top["top1_id"],
+        "max_abs_diff": round(max_abs, 6),
+        "mean_abs_diff": round(sum_abs / n_f, 6) if n_f else 0.0,
+        "cand": cand_top,
+        "ref": ref_top,
+    }
+
+
+def _extract_reference(ref: dict[str, object], compare_variant: str | None) -> tuple[str, list[int], list[int], str]:
+    if ref.get("schema") == "argus_g3_golden_manifest_v1":
+        var_key = compare_variant or "q4_0"
+        v = ref["variants"][var_key]  # type: ignore[index]
+        return v["sha256"], list(v["prompt_token_ids"]), list(v["greedy_token_ids"]), v["logits_step0_sha256"]
+    return (
+        ref["model"]["sha256"],  # type: ignore[index]
+        list(ref["results"]["prompt_token_ids"]),  # type: ignore[index]
+        list(ref["results"]["greedy_token_ids"]),  # type: ignore[index]
+        ref["results"]["logits_step0_sha256"],  # type: ignore[index]
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--lib", required=True, help="Path to libzwaan_native_engine.so or zwaan_native_engine.dll")
@@ -69,8 +136,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--compare-manifest", type=Path, default=None, help="Optional golden JSON manifest to compare against")
     ap.add_argument("--compare-variant", default=None, help="Variant key (e.g. q4_0) when comparing against g3 manifest")
     ap.add_argument("--compare-logits", type=Path, default=None, help="Optional reference raw step-0 float32 logits")
+    ap.add_argument("--compare-steps-dir", type=Path, default=None, help="Optional reference dir with step_XX.bin float32 logits")
+    ap.add_argument(
+        "--teacher-forced",
+        action="store_true",
+        help="Feed reference greedy_token_ids from --compare-manifest after each step so all steps share identical history",
+    )
     ap.add_argument("--out-json", type=Path, required=True)
     args = ap.parse_args(argv)
+
+    ref_data: dict[str, object] | None = None
+    ref_sha: str | None = None
+    ref_prompt: list[int] | None = None
+    ref_gen: list[int] | None = None
+    ref_logits_sha: str | None = None
+    if args.compare_manifest is not None:
+        ref_data = json.loads(args.compare_manifest.read_text(encoding="utf-8"))
+        ref_sha, ref_prompt, ref_gen, ref_logits_sha = _extract_reference(ref_data, args.compare_variant)
+    if args.teacher_forced and ref_gen is None:
+        ap.error("--teacher-forced requires --compare-manifest with greedy_token_ids")
 
     model_path = args.model.resolve()
     if not model_path.is_file():
@@ -131,17 +215,22 @@ def main(argv: list[str] | None = None) -> int:
 
                 greedy_params = SamplingParams(temperature=0.0)
                 gen_ids: list[int] = []
+                fed_ids: list[int] = []
                 step_logits_sha256: list[str] = [logits_sha]
+                step_margins: list[dict[str, object]] = [top2_summary(logits_raw)]
+                step_raw_list: list[bytes] = [logits_raw] if args.compare_steps_dir is not None else []
                 if args.dump_step_logits_dir is not None:
                     args.dump_step_logits_dir.mkdir(parents=True, exist_ok=True)
                     (args.dump_step_logits_dir / "step_00.bin").write_bytes(logits_raw)
                 td0 = time.perf_counter()
                 pos = len(prompt_ids)
                 for step in range(args.decode_steps):
-                    tok = ctx.sample_next(greedy_params, recent_tokens=prompt_ids + gen_ids)
+                    tok = ctx.sample_next(greedy_params, recent_tokens=prompt_ids + fed_ids)
                     gen_ids.append(tok)
+                    next_tok = ref_gen[step] if (args.teacher_forced and ref_gen is not None and step < len(ref_gen)) else tok
+                    fed_ids.append(next_tok)
                     if step + 1 < args.decode_steps:
-                        ctx.decode(tok, pos=pos, compute_logits=True)
+                        ctx.decode(next_tok, pos=pos, compute_logits=True)
                         pos += 1
                         lv_s = _LogitsView(
                             struct_size=ctypes.sizeof(_LogitsView),
@@ -152,6 +241,9 @@ def main(argv: list[str] | None = None) -> int:
                             raise RuntimeError(f"zwaan_context_get_logits_view step={step + 1} failed: {rc_s}")
                         raw_s = ctypes.string_at(lv_s.data, int(lv_s.vocab_size) * 4)
                         step_logits_sha256.append(hashlib.sha256(raw_s).hexdigest())
+                        step_margins.append(top2_summary(raw_s))
+                        if args.compare_steps_dir is not None:
+                            step_raw_list.append(raw_s)
                         if args.dump_step_logits_dir is not None:
                             (args.dump_step_logits_dir / f"step_{step + 1:02d}.bin").write_bytes(raw_s)
                 decode_ms = (time.perf_counter() - td0) * 1000.0
@@ -201,14 +293,17 @@ def main(argv: list[str] | None = None) -> int:
             "kv_offload": kv_offload,
             "flash_attn": flash_attn,
             "add_special": False,
+            "teacher_forced": args.teacher_forced,
         },
         "results": {
             "prompt_token_ids": prompt_ids,
             "greedy_token_ids": gen_ids,
+            "fed_token_ids": fed_ids,
             "greedy_text": gen_text,
             "logits_step0_bytes": len(logits_raw),
             "logits_step0_sha256": logits_sha,
             "step_logits_sha256": step_logits_sha256,
+            "step_top2_margins": step_margins,
         },
         "timings_ms": {
             "load_ms": round(load_ms, 2),
@@ -217,23 +312,10 @@ def main(argv: list[str] | None = None) -> int:
         },
     }
 
-    if args.compare_manifest is not None:
-        ref = json.loads(args.compare_manifest.read_text(encoding="utf-8"))
-        if ref.get("schema") == "argus_g3_golden_manifest_v1":
-            var_key = args.compare_variant or "q4_0"
-            v = ref["variants"][var_key]
-            ref_sha = v["sha256"]
-            ref_prompt = v["prompt_token_ids"]
-            ref_gen = v["greedy_token_ids"]
-            ref_logits_sha = v["logits_step0_sha256"]
-        else:
-            ref_sha = ref["model"]["sha256"]
-            ref_prompt = ref["results"]["prompt_token_ids"]
-            ref_gen = ref["results"]["greedy_token_ids"]
-            ref_logits_sha = ref["results"]["logits_step0_sha256"]
-
+    if ref_data is not None and ref_sha is not None and ref_prompt is not None and ref_gen is not None and ref_logits_sha is not None:
         cmp_obj: dict[str, object] = {
             "reference_manifest": str(args.compare_manifest),
+            "teacher_forced": args.teacher_forced,
             "model_sha256_match": model_sha.lower() == ref_sha.lower(),
             "prompt_tokens_match": prompt_ids == ref_prompt,
             "greedy_tokens_match": gen_ids == ref_gen,
@@ -244,15 +326,31 @@ def main(argv: list[str] | None = None) -> int:
         if args.compare_logits is not None and args.compare_logits.is_file():
             ref_raw = args.compare_logits.read_bytes()
             if len(ref_raw) == len(logits_raw):
-                n_f = len(logits_raw) // 4
-                a = struct.unpack(f"<{n_f}f", logits_raw)
-                b = struct.unpack(f"<{n_f}f", ref_raw)
-                max_abs = 0.0
-                for x, y in zip(a, b):
-                    d = abs(x - y)
-                    if d > max_abs:
-                        max_abs = d
-                cmp_obj["logits_step0_max_abs_diff"] = max_abs
+                s0 = compare_logits_bytes(logits_raw, ref_raw)
+                cmp_obj["logits_step0_max_abs_diff"] = s0["max_abs_diff"]
+                cmp_obj["logits_step0_mean_abs_diff"] = s0["mean_abs_diff"]
+        if args.compare_steps_dir is not None and args.compare_steps_dir.is_dir():
+            step_cmps: list[dict[str, object]] = []
+            peak_matched_max_abs = 0.0
+            first_div_margin: float | None = None
+            for s, cand_raw in enumerate(step_raw_list):
+                ref_step_path = args.compare_steps_dir / f"step_{s:02d}.bin"
+                if not ref_step_path.is_file():
+                    continue
+                matched_history = (s == 0) or (fed_ids[:s] == ref_gen[:s])
+                if not matched_history:
+                    step_cmps.append({"step": s, "matched_history": False, "skipped_reason": "divergent_history"})
+                    continue
+                sc = compare_logits_bytes(cand_raw, ref_step_path.read_bytes())
+                sc["step"] = s
+                sc["matched_history"] = True
+                peak_matched_max_abs = max(peak_matched_max_abs, float(sc["max_abs_diff"]))
+                if first_div_margin is None and not sc["argmax_match"]:
+                    first_div_margin = float(sc["ref"]["margin"])  # type: ignore[index]
+                step_cmps.append(sc)
+            cmp_obj["peak_identical_history_max_abs_diff"] = round(peak_matched_max_abs, 6)
+            cmp_obj["first_divergent_ref_margin"] = first_div_margin
+            cmp_obj["step_comparisons"] = step_cmps
         report["comparison"] = cmp_obj
 
     args.out_json.parent.mkdir(parents=True, exist_ok=True)

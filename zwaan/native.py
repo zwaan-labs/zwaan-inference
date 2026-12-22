@@ -287,16 +287,26 @@ class ModelInfo:
 
 
 _IS_WINDOWS = os.name == "nt" or platform.system().lower().startswith("win")
+_IS_MACOS = platform.system().lower() == "darwin"
 _NATIVE_LIB_NAMES: Tuple[str, ...] = (
     ("zwaan_native_engine.dll",)
     if _IS_WINDOWS
-    else ("libzwaan_native_engine.so", "libzwaan_native_engine.so.1")
+    else (
+        ("libzwaan_native_engine.dylib", "libzwaan_native_engine.1.dylib")
+        if _IS_MACOS
+        else ("libzwaan_native_engine.so", "libzwaan_native_engine.so.1")
+    )
 )
 _CUDA_PLUGIN_NAMES: Tuple[str, ...] = (
     ("ggml-cuda.dll",)
     if _IS_WINDOWS
-    else ("libggml-cuda.so", "libggml-cuda.so.1")
+    else (
+        ()
+        if _IS_MACOS
+        else ("libggml-cuda.so", "libggml-cuda.so.1")
+    )
 )
+_METAL_PLUGIN_NAMES: Tuple[str, ...] = ("libggml-metal.dylib",) if _IS_MACOS else ()
 _DLL_DIR_HANDLES: List[object] = []
 
 
@@ -334,6 +344,8 @@ def native_library_path(explicit_path: Optional[Union[str, Path]] = None) -> Opt
 
 def _cuda_plugin_lib_dirs(lib_dir: Path) -> List[Path]:
     """Return directories that contain the GGML CUDA plugin (either bundled or `zwaan-inference-cuda`)."""
+    if not _CUDA_PLUGIN_NAMES:
+        return []
     dirs: List[Path] = []
     candidates: List[Path] = [lib_dir, lib_dir.parent.parent / "zwaan_cuda" / "_lib"]
     spec = importlib.util.find_spec("zwaan_cuda")
@@ -342,6 +354,18 @@ def _cuda_plugin_lib_dirs(lib_dir: Path) -> List[Path]:
             candidates.append(Path(loc) / "_lib")
     for cand in candidates:
         if cand.is_dir() and cand not in dirs and any((cand / n).exists() for n in _CUDA_PLUGIN_NAMES):
+            dirs.append(cand)
+    return dirs
+
+
+def _metal_plugin_lib_dirs(lib_dir: Path) -> List[Path]:
+    """Return directories containing the GGML Metal backend plugin on macOS."""
+    if not _METAL_PLUGIN_NAMES:
+        return []
+    dirs: List[Path] = []
+    candidates: List[Path] = [lib_dir, lib_dir.parent.parent / "zwaan_metal" / "_lib"]
+    for cand in candidates:
+        if cand.is_dir() and cand not in dirs and any((cand / n).exists() for n in _METAL_PLUGIN_NAMES):
             dirs.append(cand)
     return dirs
 
@@ -618,8 +642,8 @@ class NativeEngine:
             expected = _NATIVE_LIB_NAMES[0]
             raise NativeEngineError(
                 f"Unable to load {expected} on {sys_desc} ({last_err}). "
-                "Prebuilt native wheels target Linux x86_64; portable Windows x86_64 ZIP releases "
-                "include zwaan_native_engine.dll. Build from source or set ZWAAN_NATIVE_ENGINE_LIB. See "
+                "Prebuilt native wheels target Linux x86_64; portable releases are provided for "
+                "Windows x86_64 (ZIP) and macOS (tar.gz). Build from source or set ZWAAN_NATIVE_ENGINE_LIB. See "
                 "https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/installation/building-from-source.md"
             ) from last_err
 

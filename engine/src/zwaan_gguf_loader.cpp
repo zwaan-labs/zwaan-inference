@@ -361,7 +361,7 @@ LoaderError open_and_validate_shard(
             return make_err(LoaderErrorCode::MappingFailed,
                 "mmap failed for '" + path + "': " + map_err);
         }
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
         if (options.advise_random) {
             (void) posix_madvise(mapping->base, mapping->length, POSIX_MADV_RANDOM);
         }

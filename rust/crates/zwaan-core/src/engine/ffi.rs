@@ -668,7 +668,14 @@ pub fn candidate_library_paths_for(
         EngineImplementation::Reference => (
             #[cfg(windows)]
             &["zwaan_engine.dll", "argus_engine.dll"],
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            &[
+                "libzwaan_engine.dylib",
+                "libzwaan_engine.1.dylib",
+                "libargus_engine.dylib",
+                "libargus_engine.1.dylib",
+            ],
+            #[cfg(not(any(windows, target_os = "macos")))]
             &[
                 "libzwaan_engine.so",
                 "libzwaan_engine.so.1",
@@ -680,7 +687,14 @@ pub fn candidate_library_paths_for(
         EngineImplementation::Native => (
             #[cfg(windows)]
             &["zwaan_native_engine.dll", "argus_native_engine.dll"],
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            &[
+                "libzwaan_native_engine.dylib",
+                "libzwaan_native_engine.1.dylib",
+                "libargus_native_engine.dylib",
+                "libargus_native_engine.1.dylib",
+            ],
+            #[cfg(not(any(windows, target_os = "macos")))]
             &[
                 "libzwaan_native_engine.so",
                 "libzwaan_native_engine.so.1",

@@ -1,0 +1,568 @@
+# Zwaan Inference Permanent macOS CI (Z4.5)
+#
+# Notes:
+# - Hosted GitHub macOS runners provide Apple Silicon (arm64, macos-15) and
+#   Intel (x86_64, macos-15-intel) native compilation & CPU runtime validation.
+# - Metal GPU acceleration is NEVER claimed VERIFIED from compilation alone;
+#   if a hosted runner does not expose a usable Metal device, Metal runtime is
+#   explicitly recorded as NOT_TESTED.
+# - Kept outside Linux `ci-gate` required checks until proven reliable across runs.
+# - All third-party actions pinned to immutable 40-character commit SHAs.
+# - Minimal default permissions (`contents: read`).
+name: macos-ci
+
+on:
+  push:
+    branches: [main, "sprint/**"]
+    tags: ["v*"]
+    paths:
+      - 'engine/**'
+      - 'include/**'
+      - 'rust/**'
+      - 'zwaan/**'
+      - 'tools/packaging/**'
+      - 'tools/validation/**'
+      - 'tests/**'
+      - '.github/workflows/macos-ci.yml'
+      - '.github/workflows/release-macos.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'engine/**'
+      - 'include/**'
+      - 'rust/**'
+      - 'zwaan/**'
+      - 'tools/packaging/**'
+      - 'tools/validation/**'
+      - 'tests/**'
+      - '.github/workflows/macos-ci.yml'
+      - '.github/workflows/release-macos.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  LLAMA_CPP_REV: 1579b02545274244eb159d204218d8dfab37baf0
+  MACOS_DEPLOYMENT_TARGET: "13.3"
+  PINNED_MODEL_URL: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_0.gguf"
+  PINNED_MODEL_BYTES: "428730208"
+  PINNED_MODEL_SHA256: "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed"
+
+jobs:
+  macos-native:
+    name: macOS ${{ matrix.arch }} (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            rust_target: aarch64-apple-darwin
+            ggml_cpu_flags: "-DGGML_NATIVE=OFF"
+          - runner: macos-15-intel
+            arch: x86_64
+            rust_target: x86_64-apple-darwin
+            ggml_cpu_flags: "-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.rust_target }}
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust -> target
+          key: macos-${{ matrix.arch }}
+
+      - name: Record runner environment, SDK, compiler, and Metal device accessibility
+        run: |
+          set -euo pipefail
+          sw_vers
+          echo "uname -m: $(uname -m)"
+          echo "sysctl hw.memsize: $(sysctl -n hw.memsize)"
+          echo "sysctl hw.physicalcpu: $(sysctl -n hw.physicalcpu)"
+          echo "sysctl hw.logicalcpu: $(sysctl -n hw.logicalcpu)"
+          echo "sysctl hw.optional.arm64: $(sysctl -n hw.optional.arm64 2>/dev/null || echo n/a)"
+          CLANG_VER="$(clang --version | head -n1)"
+          SDK_VER="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "COMPILER_VERSION=$CLANG_VER" >> "$GITHUB_ENV"
+          echo "SDK_VERSION=$SDK_VER" >> "$GITHUB_ENV"
+          echo "Compiler: $CLANG_VER"
+          echo "macOS SDK: $SDK_VER"
+          xcodebuild -version || true
+          system_profiler SPDisplaysDataType -json 2>/dev/null | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for d in data.get("SPDisplaysDataType", []):
+              print("DISPLAY:", d.get("sppci_model"), "| metal:", d.get("spdisplays_mtlgpufamilysupport"), "| cores:", d.get("sppci_cores"))
+          ' || echo "DISPLAY probe unavailable"
+
+      - name: Fetch isolated GGML compute substrate (physically delete llama.cpp sources/headers)
+        run: |
+          set -euo pipefail
+          git init -q ggml-substrate
+          git -C ggml-substrate remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C ggml-substrate fetch -q --depth 1 origin "$LLAMA_CPP_REV"
+          git -C ggml-substrate checkout -q FETCH_HEAD
+          rm -rf ggml-substrate/src ggml-substrate/include ggml-substrate/common ggml-substrate/tools ggml-substrate/examples
+
+      - name: Build standalone GGML CPU and Metal backends (zero libllama)
+        env:
+          GGML_CPU_FLAGS: ${{ matrix.ggml_cpu_flags }}
+        run: |
+          set -euo pipefail
+          NPROC="$(sysctl -n hw.ncpu)"
+          # 1. CPU-only GGML substrate (zero Metal linkage).
+          cmake -S engine/cmake/ggml_substrate -B build-ggml-cpu \
+            -DZWAAN_GGML_SRC_DIR="$PWD/ggml-substrate/ggml" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_DEPLOYMENT_TARGET" \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_OPENMP=OFF \
+            -DGGML_METAL=OFF \
+            -DGGML_BACKEND_DL=ON \
+            $GGML_CPU_FLAGS
+          cmake --build build-ggml-cpu -j"$NPROC"
+
+          # 2. Metal-enabled GGML substrate (embedded shaders, experimental runtime).
+          cmake -S engine/cmake/ggml_substrate -B build-ggml-metal \
+            -DZWAAN_GGML_SRC_DIR="$PWD/ggml-substrate/ggml" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_DEPLOYMENT_TARGET" \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_OPENMP=OFF \
+            -DGGML_METAL=ON \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DGGML_BACKEND_DL=ON \
+            $GGML_CPU_FLAGS
+          cmake --build build-ggml-metal -j"$NPROC"
+          ls -la build-ggml-cpu/bin build-ggml-metal/bin
+
+      - name: Build Zwaan native engine dylibs (ZERO libllama, ZERO Metal linkage)
+        run: |
+          set -euo pipefail
+          NPROC="$(sysctl -n hw.ncpu)"
+          cmake -S engine -B build-native \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$MACOS_DEPLOYMENT_TARGET" \
+            -DZWAAN_BUILD_REFERENCE=OFF \
+            -DZWAAN_BUILD_LEGACY_ARGUS_LIBS=OFF \
+            -DZWAAN_GGML_INCLUDE_DIR="$PWD/ggml-substrate/ggml/include" \
+            -DZWAAN_GGML_LIB_DIR="$PWD/build-ggml-cpu/bin" \
+            -DZWAAN_OUTPUT_DIR="$PWD/build-native/out"
+          cmake --build build-native -j"$NPROC"
+          ls -la build-native/out
+
+      - name: Verify Mach-O architecture, zero libllama, zero Metal in core, and 47 zwaan_* ABI exports
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          for lib in build-native/out/libzwaan_native_*.dylib; do
+            echo "=== $lib ==="
+            lipo -archs "$lib"
+            otool -L "$lib"
+            if otool -L "$lib" | grep -iqE 'libllama|argus|Metal\.framework'; then
+              echo "ERROR: forbidden linkage in $lib" >&2
+              exit 1
+            fi
+          done
+          echo "=== Metal plugin check ==="
+          lipo -archs build-ggml-metal/bin/libggml-metal.dylib
+          otool -L build-ggml-metal/bin/libggml-metal.dylib
+          SYM_COUNT="$(nm -gU build-native/out/libzwaan_native_engine.dylib | awk '$3 ~ /^_zwaan_/ {print $3}' | sort -u | wc -l | tr -d ' ')"
+          echo "Exported zwaan_* symbols: $SYM_COUNT"
+          test "$SYM_COUNT" -eq 47
+
+      - name: Compile and run C99 ABI, POSIX/macOS platform, loader, sampling, and paged KV tests
+        run: |
+          set -euo pipefail
+          cc -std=c99 -Wall -Wextra -Werror -Iinclude tests/cpp/test_zwaan_c99_abi.c -ldl -o /tmp/test_zwaan_c99_abi
+          ZWAAN_BACKEND_DIR="$PWD/build-ggml-cpu/bin" \
+          DYLD_LIBRARY_PATH="$PWD/build-native/out:$PWD/build-ggml-cpu/bin" \
+            /tmp/test_zwaan_c99_abi "$PWD/build-native/out/libzwaan_native_engine.dylib"
+
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Iengine/include_internal \
+            tests/cpp/test_posix_platform.cpp -o /tmp/test_posix_platform
+          /tmp/test_posix_platform
+
+          c++ -std=c++17 -O2 -Wall -Wextra -Iengine/include_internal -Iggml-substrate/ggml/include \
+            tests/cpp/test_zwaan_native_loader.cpp \
+            -L"$PWD/build-native/out" -L"$PWD/build-ggml-cpu/bin" \
+            -Wl,-rpath,"$PWD/build-native/out" -Wl,-rpath,"$PWD/build-ggml-cpu/bin" \
+            -lzwaan_native_core -lggml-base -o /tmp/test_native_loader
+          DYLD_LIBRARY_PATH="$PWD/build-native/out:$PWD/build-ggml-cpu/bin" /tmp/test_native_loader
+
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Iengine/include_internal \
+            tests/cpp/test_zwaan_sampling.cpp \
+            -L"$PWD/build-native/out" -L"$PWD/build-ggml-cpu/bin" \
+            -Wl,-rpath,"$PWD/build-native/out" -Wl,-rpath,"$PWD/build-ggml-cpu/bin" \
+            -lzwaan_native_runtime -lzwaan_native_core -lggml -lggml-base -o /tmp/test_zwaan_sampling
+          DYLD_LIBRARY_PATH="$PWD/build-native/out:$PWD/build-ggml-cpu/bin" /tmp/test_zwaan_sampling
+
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Iengine/include_internal -Iggml-substrate/ggml/include \
+            tests/cpp/test_zwaan_paged_kv.cpp \
+            -L"$PWD/build-native/out" -L"$PWD/build-ggml-cpu/bin" \
+            -Wl,-rpath,"$PWD/build-native/out" -Wl,-rpath,"$PWD/build-ggml-cpu/bin" \
+            -lzwaan_native_runtime -lzwaan_native_core -lggml -lggml-base -pthread -o /tmp/test_zwaan_paged_kv
+          ZWAAN_GGML_BIN="$PWD/build-ggml-cpu/bin" \
+          DYLD_LIBRARY_PATH="$PWD/build-native/out:$PWD/build-ggml-cpu/bin" \
+            /tmp/test_zwaan_paged_kv
+
+      - name: Rust format, clippy, unit tests, and release binaries
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+          cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo test --manifest-path rust/Cargo.toml --workspace
+          cargo build --manifest-path rust/Cargo.toml --release --bins
+          ./rust/target/release/zwaan --version
+          ./rust/target/release/zwaand --version
+
+      - name: Python SDK, hygiene, macOS packaging, and validate-macos.sh dry-run tests
+        run: |
+          set -euo pipefail
+          python3 -m pip install --upgrade pip pytest pyyaml setuptools
+          python3 -m pytest -q tests/test_import_hygiene.py tests/test_python_client.py tests/test_pr_policy.py tests/test_ci_workflows.py tests/test_macos_packaging.py
+          bash -n tools/validation/validate-macos.sh
+          bash tools/validation/validate-macos.sh --dry-run --backend cpu --out /tmp/macos-val-dryrun.json
+          python3 -c '
+          import json, os, pathlib
+          txt = pathlib.Path("/tmp/macos-val-dryrun.json").read_text(encoding="utf-8")
+          rep = json.loads(txt)
+          assert rep["schema"] == "zwaan_macos_validation_v1"
+          assert rep["privacy"]["auto_uploaded"] is False
+          user = os.environ.get("USER", "")
+          if len(user) >= 4:
+              assert user not in txt, "username leaked into validation report"
+          print("PASS: validate-macos.sh dry-run privacy check ok")
+          '
+
+      - name: Download pinned Qwen2.5-0.5B-Instruct Q4_0 and verify SHA256
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/models/zwaan café model"
+          MODEL_DST="$RUNNER_TEMP/models/zwaan café model/qwen2.5-0.5b-instruct-q4_0.gguf"
+          curl --proto '=https' --fail --location --retry 3 -sS -o "$MODEL_DST" "$PINNED_MODEL_URL"
+          echo "$PINNED_MODEL_SHA256  $MODEL_DST" | shasum -a 256 -c -
+          ACTUAL_BYTES="$(stat -f%z "$MODEL_DST")"
+          test "$ACTUAL_BYTES" = "$PINNED_MODEL_BYTES"
+          echo "PINNED_MODEL_PATH=$MODEL_DST" >> "$GITHUB_ENV"
+
+      - name: Run CPU inference validation, live Rust test (Unicode+space path), and parity dumps
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p "out-macos-${ARCH}"
+          export ZWAAN_DISABLE_METAL=1
+          export ZWAAN_BACKEND_DIR="$PWD/build-ggml-cpu/bin"
+          export DYLD_LIBRARY_PATH="$PWD/build-native/out:$PWD/build-ggml-cpu/bin"
+          export ZWAAN_NATIVE_ENGINE_LIB="$PWD/build-native/out/libzwaan_native_engine.dylib"
+          export ZWAAN_G3_NATIVE_MODEL="$PINNED_MODEL_PATH"
+          export ZWAAN_G3_NATIVE_NGL=0
+
+          python3 tools/validation/run.py \
+            --library "$ZWAAN_NATIVE_ENGINE_LIB" \
+            --artifact-revision "$GITHUB_SHA" \
+            --model "$PINNED_MODEL_PATH" \
+            --model-revision 9217f5db79a29953eb74d5343926648285ec7e67 \
+            --model-sha256 "$PINNED_MODEL_SHA256" \
+            --weight-quantization Q4_0 \
+            --no-flash-attn \
+            --teacher-token-ids 576 37611 2038 \
+            --matrix-ubatches 17 64 128 200 \
+            --out "out-macos-${ARCH}/validation-cpu.json"
+
+          python3 tools/validation/run_native_parity.py \
+            --lib "$ZWAAN_NATIVE_ENGINE_LIB" \
+            --model "$PINNED_MODEL_PATH" \
+            --expected-sha256 "$PINNED_MODEL_SHA256" \
+            --expected-bytes "$PINNED_MODEL_BYTES" \
+            --ngl 0 --n-ctx 512 --n-ubatch 256 --n-threads 4 \
+            --decode-steps 16 --kv-type f16 --kv-offload false --flash-attn true \
+            --git-sha "$GITHUB_SHA" \
+            --dump-logits "out-macos-${ARCH}/logits_fa_true_step0.bin" \
+            --dump-step-logits-dir "out-macos-${ARCH}/steps_fa_true" \
+            --out-json "out-macos-${ARCH}/macos-${ARCH}-cpu-fa-true.json"
+
+          python3 tools/validation/run_native_parity.py \
+            --lib "$ZWAAN_NATIVE_ENGINE_LIB" \
+            --model "$PINNED_MODEL_PATH" \
+            --expected-sha256 "$PINNED_MODEL_SHA256" \
+            --expected-bytes "$PINNED_MODEL_BYTES" \
+            --ngl 0 --n-ctx 512 --n-ubatch 256 --n-threads 4 \
+            --decode-steps 16 --kv-type f16 --kv-offload false --flash-attn false \
+            --git-sha "$GITHUB_SHA" \
+            --dump-logits "out-macos-${ARCH}/logits_fa_false_step0.bin" \
+            --dump-step-logits-dir "out-macos-${ARCH}/steps_fa_false" \
+            --out-json "out-macos-${ARCH}/macos-${ARCH}-cpu-fa-false.json"
+
+          cargo test --locked --manifest-path rust/Cargo.toml -p zwaan-core --test native_engine_live \
+            -- g3_native_engine_end_to_end_zero_libllama --exact --ignored
+
+          bash tools/validation/validate-macos.sh \
+            --backend cpu --profile quick \
+            --model "$PINNED_MODEL_PATH" \
+            --expected-sha256 "$PINNED_MODEL_SHA256" \
+            --lib "$ZWAAN_NATIVE_ENGINE_LIB" \
+            --backend-dir "$ZWAAN_BACKEND_DIR" \
+            --out "out-macos-${ARCH}/validate-macos-cpu.json"
+
+      - name: Probe optional Metal device availability on hosted runner (honest NOT_TESTED if absent)
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          unset ZWAAN_DISABLE_METAL || true
+          export ZWAAN_BACKEND_DIR="$PWD/build-ggml-metal/bin"
+          export DYLD_LIBRARY_PATH="$PWD/build-native/out:$PWD/build-ggml-metal/bin"
+          export ZWAAN_NATIVE_ENGINE_LIB="$PWD/build-native/out/libzwaan_native_engine.dylib"
+          python3 - <<'EOF' > "out-macos-${ARCH}/metal-probe.json"
+          import json, os
+          from zwaan.native import NativeEngine
+          with NativeEngine(library_path=os.environ["ZWAAN_NATIVE_ENGINE_LIB"]) as eng:
+              caps = eng.capabilities()
+              devs = eng.devices()
+              metal_devs = [d for d in devs if d.backend_kind == "metal"]
+              print(json.dumps({
+                  "backend_name": caps.backend_name,
+                  "metal_device_count": len(metal_devs),
+                  "devices": [d.__dict__ for d in devs],
+                  "status": "METAL_DEVICE_FOUND" if metal_devs else "NOT_TESTED_NO_METAL_DEVICE",
+              }, indent=2))
+          EOF
+          cat "out-macos-${ARCH}/metal-probe.json"
+          HAS_METAL="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["metal_device_count"])' "out-macos-${ARCH}/metal-probe.json")"
+          if [ "$HAS_METAL" -gt 0 ]; then
+            echo "Metal device exposed on hosted runner — running experimental Metal validation..."
+            bash tools/validation/validate-macos.sh \
+              --backend metal --profile quick \
+              --model "$PINNED_MODEL_PATH" \
+              --expected-sha256 "$PINNED_MODEL_SHA256" \
+              --lib "$ZWAAN_NATIVE_ENGINE_LIB" \
+              --backend-dir "$ZWAAN_BACKEND_DIR" \
+              --out "out-macos-${ARCH}/validate-macos-metal.json" || true
+          else
+            echo "No usable Metal device on hosted runner; Metal runtime remains NOT_TESTED."
+          fi
+
+      - name: Package portable CPU & Metal tarballs, relocate to Unicode+space dir, and clean-env smoke test
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          VER="$(python3 -c 'import re,pathlib; print(re.search(r"ZWAAN_PRODUCT_VERSION \"([^\"]+)\"", pathlib.Path("include/zwaan_engine.h").read_text()).group(1))')"
+          python3 tools/packaging/build_macos_tarball.py \
+            --version "$VER" --arch "$ARCH" --variant cpu \
+            --rust-bin-dir rust/target/release \
+            --engine-lib-dir build-native/out \
+            --ggml-lib-dir build-ggml-cpu/bin \
+            --git-sha "$GITHUB_SHA" \
+            --compiler-version "$COMPILER_VERSION" \
+            --sdk-version "$SDK_VERSION" \
+            --deployment-target "$MACOS_DEPLOYMENT_TARGET" \
+            --validation-status "ci_cpu_runtime_verified" \
+            --require-provenance \
+            --out-dir "dist-macos-${ARCH}"
+
+          python3 tools/packaging/build_macos_tarball.py \
+            --version "$VER" --arch "$ARCH" --variant metal \
+            --rust-bin-dir rust/target/release \
+            --engine-lib-dir build-native/out \
+            --ggml-lib-dir build-ggml-metal/bin \
+            --git-sha "$GITHUB_SHA" \
+            --compiler-version "$COMPILER_VERSION" \
+            --sdk-version "$SDK_VERSION" \
+            --deployment-target "$MACOS_DEPLOYMENT_TARGET" \
+            --validation-status "ci_metal_compile_only_experimental" \
+            --require-provenance \
+            --out-dir "dist-macos-${ARCH}"
+
+          RELOC_DIR="$RUNNER_TEMP/zwaan reloc — café"
+          rm -rf "$RELOC_DIR"
+          mkdir -p "$RELOC_DIR"
+          TAR_CPU="$(ls "dist-macos-${ARCH}"/zwaan-inference-*-cpu.tar.gz)"
+          tar -xzf "$TAR_CPU" -C "$RELOC_DIR"
+          PKG_DIR="$(find "$RELOC_DIR" -maxdepth 1 -type d -name 'zwaan-inference-*' | head -n1)"
+          env -i HOME="$RUNNER_TEMP" PATH="/usr/bin:/bin" bash -c "cd '$PKG_DIR' && ./start-zwaan.sh --version && ./start-zwaan.sh doctor --json | head -n 40"
+          (cd "dist-macos-${ARCH}" && shasum -a 256 -c *.sha256)
+
+      - name: Upload macOS validation reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-validation-${{ matrix.arch }}
+          path: out-macos-${{ matrix.arch }}/
+          retention-days: 7
+
+      - name: Upload macOS portable archives
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-dist-${{ matrix.arch }}
+          path: dist-macos-${{ matrix.arch }}/
+          retention-days: 7
+
+  macos-parity-compare:
+    name: Cross-Platform CPU Numerical Parity (Linux GCC vs macOS ARM64 & x86_64)
+    needs: [macos-native]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-validation-arm64
+          path: macos-arm64/
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-validation-x86_64
+          path: macos-x86_64/
+
+      - name: Fetch isolated GGML substrate and build Linux CPU golden reference
+        run: |
+          set -euo pipefail
+          git init -q ggml-substrate
+          git -C ggml-substrate remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C ggml-substrate fetch -q --depth 1 origin "$LLAMA_CPP_REV"
+          git -C ggml-substrate checkout -q FETCH_HEAD
+          rm -rf ggml-substrate/src ggml-substrate/include ggml-substrate/common ggml-substrate/tools ggml-substrate/examples
+          cmake -S engine/cmake/ggml_substrate -B build-ggml -G Ninja \
+            -DZWAAN_GGML_SRC_DIR="$PWD/ggml-substrate/ggml" \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+            -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF
+          cmake --build build-ggml -j"$(nproc)"
+          cmake -S engine -B build-native -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DZWAAN_BUILD_REFERENCE=OFF -DZWAAN_BUILD_LEGACY_ARGUS_LIBS=OFF \
+            -DZWAAN_GGML_INCLUDE_DIR="$PWD/ggml-substrate/ggml/include" \
+            -DZWAAN_GGML_LIB_DIR="$PWD/build-ggml/bin" \
+            -DZWAAN_OUTPUT_DIR="$PWD/build-native/out"
+          cmake --build build-native -j"$(nproc)"
+
+      - name: Download pinned model and compare teacher-forced logits
+        run: |
+          set -euo pipefail
+          mkdir -p models parity-report
+          curl --proto '=https' --fail --location --retry 3 -sS -o models/qwen2.5-0.5b-instruct-q4_0.gguf "$PINNED_MODEL_URL"
+          echo "$PINNED_MODEL_SHA256  models/qwen2.5-0.5b-instruct-q4_0.gguf" | sha256sum -c -
+          for FA in true false; do
+            ZWAAN_BACKEND_DIR="$PWD/build-ggml/bin" \
+            LD_LIBRARY_PATH="$PWD/build-native/out:$PWD/build-ggml/bin" \
+            python3 tools/validation/run_native_parity.py \
+              --lib "$PWD/build-native/out/libzwaan_native_engine.so" \
+              --model "$PWD/models/qwen2.5-0.5b-instruct-q4_0.gguf" \
+              --expected-sha256 "$PINNED_MODEL_SHA256" \
+              --expected-bytes "$PINNED_MODEL_BYTES" \
+              --ngl 0 --n-ctx 512 --n-ubatch 256 --n-threads 4 \
+              --decode-steps 16 --kv-type f16 --kv-offload false --flash-attn "$FA" \
+              --git-sha "$GITHUB_SHA" \
+              --dump-step-logits-dir "parity-report/linux_fa_${FA}_steps" \
+              --out-json "parity-report/linux_fa_${FA}.json"
+          done
+          python3 - <<'EOF'
+          import json, pathlib, sys
+          sys.path.insert(0, "tools/validation")
+          from run_native_parity import compare_logits_bytes
+
+          summary = {}
+          for arch in ("arm64", "x86_64"):
+              summary[arch] = {}
+              for fa in ("true", "false"):
+                  ref_dir = pathlib.Path(f"parity-report/linux_fa_{fa}_steps")
+                  cand_dir = pathlib.Path(f"macos-{arch}/steps_fa_{fa}")
+                  cand_json = json.loads(pathlib.Path(f"macos-{arch}/macos-{arch}-cpu-fa-{fa}.json").read_text())
+                  ref_json = json.loads(pathlib.Path(f"parity-report/linux_fa_{fa}.json").read_text())
+                  cand_gen = cand_json["results"]["greedy_token_ids"]
+                  ref_gen = ref_json["results"]["greedy_token_ids"]
+                  first_div = next((i for i, (a, b) in enumerate(zip(cand_gen, ref_gen)) if a != b), None)
+                  max_abs = 0.0
+                  sum_mean = 0.0
+                  count = 0
+                  argmax_ok = 0
+                  step_rows = []
+                  for s in range(len(ref_gen)):
+                      rf = ref_dir / f"step_{s:02d}.bin"
+                      cf = cand_dir / f"step_{s:02d}.bin"
+                      if not rf.is_file() or not cf.is_file():
+                          continue
+                      if first_div is not None and s > first_div:
+                          break
+                      c = compare_logits_bytes(cf.read_bytes(), rf.read_bytes())
+                      max_abs = max(max_abs, float(c["max_abs_diff"]))
+                      sum_mean += float(c["mean_abs_diff"])
+                      count += 1
+                      if c["argmax_match"]:
+                          argmax_ok += 1
+                      step_rows.append({"step": s, **c})
+                  summary[arch][f"fa_{fa}"] = {
+                      "exact_parity": max_abs == 0.0 and cand_gen == ref_gen,
+                      "free_gen_tokens_matched": sum(1 for a, b in zip(cand_gen, ref_gen) if a == b),
+                      "free_gen_tokens_total": len(ref_gen),
+                      "first_autoregressive_divergence": first_div,
+                      "matched_history_steps_compared": count,
+                      "matched_history_argmax_agreement": argmax_ok,
+                      "max_abs_logit_diff": round(max_abs, 6),
+                      "mean_abs_logit_diff": round(sum_mean / count, 6) if count else 0.0,
+                      "step_0_margins": step_rows[0] if step_rows else None,
+                      "steps": step_rows,
+                  }
+          out = pathlib.Path("parity-report/cross-platform-parity-summary.json")
+          out.write_text(json.dumps(summary, indent=2) + "\n")
+          print(json.dumps({a: {k: {fk: fv for fk, fv in v.items() if fk != "steps"} for k, v in av.items()} for a, av in summary.items()}, indent=2))
+          EOF
+
+      - name: Upload cross-platform parity summary
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-linux-parity-summary
+          path: parity-report/cross-platform-parity-summary.json
+          retention-days: 14
+
+  macos-ci-gate:
+    name: macos-ci-gate
+    if: always()
+    needs: [macos-native, macos-parity-compare]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      RES_NATIVE: ${{ needs.macos-native.result }}
+      RES_PARITY: ${{ needs.macos-parity-compare.result }}
+    steps:
+      - name: Fail closed if macOS native or parity job failed, cancelled, or skipped
+        run: |
+          set -euo pipefail
+          for req in "macos-native:$RES_NATIVE" "macos-parity-compare:$RES_PARITY"; do
+            name="${req%%:*}"; status="${req#*:}"
+            echo "REQUIRED  $name = $status"
+            if [ "$status" != "success" ]; then
+              echo "FAIL: required macOS job $name ended with status '$status'" >&2
+              exit 1
+            fi
+          done
+          echo "PASS: macos-ci-gate satisfied"

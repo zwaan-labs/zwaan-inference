@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-platform native engine parity runner (Linux & Windows, stdlib-only).
+"""Cross-platform native engine parity runner (Linux, macOS & Windows, stdlib-only).
 
 Runs deterministic greedy generation via `zwaan.native.NativeEngine` (`ctypes`)
 and `zwaan_context_get_logits_view` over a SHA256-pinned GGUF model, emitting
@@ -332,6 +332,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.compare_steps_dir is not None and args.compare_steps_dir.is_dir():
             step_cmps: list[dict[str, object]] = []
             peak_matched_max_abs = 0.0
+            first_div_step: int | None = None
             first_div_margin: float | None = None
             for s, cand_raw in enumerate(step_raw_list):
                 ref_step_path = args.compare_steps_dir / f"step_{s:02d}.bin"
@@ -345,11 +346,18 @@ def main(argv: list[str] | None = None) -> int:
                 sc["step"] = s
                 sc["matched_history"] = True
                 peak_matched_max_abs = max(peak_matched_max_abs, float(sc["max_abs_diff"]))
-                if first_div_margin is None and not sc["argmax_match"]:
+                if first_div_step is None and not sc["argmax_match"]:
+                    first_div_step = s
                     first_div_margin = float(sc["ref"]["margin"])  # type: ignore[index]
                 step_cmps.append(sc)
             cmp_obj["peak_identical_history_max_abs_diff"] = round(peak_matched_max_abs, 6)
+            cmp_obj["first_divergent_step"] = first_div_step
             cmp_obj["first_divergent_ref_margin"] = first_div_margin
+            cmp_obj["parity_mode"] = (
+                "exact"
+                if peak_matched_max_abs == 0.0 and gen_ids == ref_gen
+                else "tolerance"
+            )
             cmp_obj["step_comparisons"] = step_cmps
         report["comparison"] = cmp_obj
 

@@ -101,7 +101,7 @@ fn write_gguf(
             let mut returned: u32 = 0;
             // Mark synthetic multi-GiB GGUF fixture sparse on NTFS so set_len() consumes ~0 disk bytes.
             unsafe {
-                let _ = DeviceIoControl(
+                let ok = DeviceIoControl(
                     f.as_raw_handle(),
                     FSCTL_SET_SPARSE,
                     std::ptr::null_mut(),
@@ -111,6 +111,13 @@ fn write_gguf(
                     &mut returned,
                     std::ptr::null_mut(),
                 );
+                if ok == 0 {
+                    eprintln!(
+                        "warn: DeviceIoControl(FSCTL_SET_SPARSE) failed for {}: {}",
+                        path.display(),
+                        std::io::Error::last_os_error()
+                    );
+                }
             }
         }
         f.set_len(total_bytes).unwrap();

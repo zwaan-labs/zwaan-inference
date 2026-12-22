@@ -48,12 +48,20 @@ uint32_t map_backend_kind(const char * backend_name) {
 
 ggml_backend_dev_t select_gpu_device_dynamic(const char * pci_bus_id) {
     const size_t n = ggml_backend_dev_count();
+    const char * req_backend = std::getenv("ZWAAN_DEVICE_BACKEND");
+    const bool filter_backend = (req_backend && req_backend[0] != '\0' &&
+                                 std::strcmp(req_backend, "auto") != 0 &&
+                                 std::strcmp(req_backend, "gpu") != 0);
     std::vector<ZwaanBackendCandidate> cands;
     cands.reserve(n);
     for (size_t i = 0; i < n; ++i) {
         ggml_backend_dev_t d = ggml_backend_dev_get(i);
         if (d && zwaan_backend_is_gpu_dev(d)) {
-            cands.push_back({i, zwaan_backend_classify_dev(d)});
+            auto caps = zwaan_backend_classify_dev(d);
+            if (filter_backend && std::strcmp(caps.name, req_backend) != 0) {
+                continue;
+            }
+            cands.push_back({i, std::move(caps)});
         }
     }
     if (cands.empty()) { return nullptr; }
@@ -357,12 +365,23 @@ ZWAAN_API zwaan_status_t zwaan_model_load(
         }
 
         ggml_backend_dev_t gpu_dev = nullptr;
+        const char * req_backend = std::getenv("ZWAAN_DEVICE_BACKEND");
+        const bool explicit_gpu_backend = (req_backend && req_backend[0] != '\0' &&
+                                           std::strcmp(req_backend, "auto") != 0 &&
+                                           std::strcmp(req_backend, "cpu") != 0);
         if (eff.n_gpu_layers > 0) {
             gpu_dev = select_gpu_device_dynamic(eff.pci_bus_id);
             if (eff.pci_bus_id && eff.pci_bus_id[0] && !gpu_dev) {
                 set_last_error(std::string("requested PCI GPU device not found: ") + eff.pci_bus_id);
                 return ZWAAN_STATUS_INVALID_ARGUMENT;
             }
+            if (explicit_gpu_backend && !gpu_dev) {
+                set_last_error(std::string("requested backend '") + req_backend + "' is unavailable (refusing silent CPU fallback)");
+                return ZWAAN_STATUS_UNSUPPORTED;
+            }
+        } else if (explicit_gpu_backend) {
+            set_last_error(std::string("explicit backend '") + req_backend + "' conflicts with n_gpu_layers=0");
+            return ZWAAN_STATUS_INVALID_ARGUMENT;
         }
 
         WeightMaterializeOptions wopt{};

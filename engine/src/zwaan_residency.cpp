@@ -11,7 +11,7 @@
 #include <map>
 #include <sstream>
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -48,7 +48,7 @@ size_t host_page_size() {
 // Reclaim strictly interior whole pages of a file-backed mmap range (never spills onto neighboring
 // tensors sharing a partial boundary page, and never touches anonymous memory).
 uint64_t reclaim_mapped_file_range(const uint8_t * ptr, uint64_t len, int fd, uint64_t file_offset, bool evict_os_page_cache) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     if (!ptr || len == 0) { return 0; }
     const size_t ps = host_page_size();
     const uintptr_t raw = reinterpret_cast<uintptr_t>(ptr);
@@ -56,12 +56,17 @@ uint64_t reclaim_mapped_file_range(const uint8_t * ptr, uint64_t len, int fd, ui
     const uintptr_t end = (raw + static_cast<uintptr_t>(len)) & ~(ps - 1);
     if (end <= beg) { return 0; }
     const size_t bytes = static_cast<size_t>(end - beg);
+#  ifdef __APPLE__
+    (void) madvise(reinterpret_cast<void *>(beg), bytes, MADV_FREE);
+    (void) fd; (void) file_offset; (void) evict_os_page_cache;
+#  else
     (void) madvise(reinterpret_cast<void *>(beg), bytes, MADV_DONTNEED);
     if (evict_os_page_cache && fd >= 0) {
         const uint64_t delta = static_cast<uint64_t>(beg - raw);
         (void) posix_fadvise(fd, static_cast<off_t>(file_offset + delta),
                              static_cast<off_t>(bytes), POSIX_FADV_DONTNEED);
     }
+#  endif
     return static_cast<uint64_t>(bytes);
 #else
     (void) ptr; (void) len; (void) fd; (void) file_offset; (void) evict_os_page_cache;
@@ -70,7 +75,7 @@ uint64_t reclaim_mapped_file_range(const uint8_t * ptr, uint64_t len, int fd, ui
 }
 
 void advise_mapped_file_range(const uint8_t * ptr, uint64_t len, AccessPatternAdvice advice) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     if (!ptr || len == 0) { return; }
     const size_t ps = host_page_size();
     const uintptr_t raw = reinterpret_cast<uintptr_t>(ptr);
@@ -92,7 +97,7 @@ void advise_mapped_file_range(const uint8_t * ptr, uint64_t len, AccessPatternAd
 }
 
 void probe_range_mincore(const uint8_t * ptr, uint64_t len, uint64_t & resident_bytes, uint64_t & total_page_bytes) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
     if (!ptr || len == 0) { return; }
     const size_t ps = host_page_size();
     const uintptr_t raw = reinterpret_cast<uintptr_t>(ptr);
@@ -100,6 +105,17 @@ void probe_range_mincore(const uint8_t * ptr, uint64_t len, uint64_t & resident_
     const uintptr_t end = (raw + static_cast<uintptr_t>(len) + ps - 1) & ~(ps - 1);
     if (end <= beg) { return; }
     const size_t npages = static_cast<size_t>((end - beg) / ps);
+#  ifdef __APPLE__
+    std::vector<char> vec(npages, 0);
+    if (mincore(reinterpret_cast<void *>(beg), static_cast<size_t>(end - beg), vec.data()) == 0) {
+        size_t in_ram = 0;
+        for (char b : vec) {
+            if (static_cast<unsigned char>(b) & MINCORE_INCORE) { ++in_ram; }
+        }
+        resident_bytes   += static_cast<uint64_t>(in_ram) * ps;
+        total_page_bytes += static_cast<uint64_t>(npages) * ps;
+    }
+#  else
     std::vector<unsigned char> vec(npages, 0);
     if (mincore(reinterpret_cast<void *>(beg), static_cast<size_t>(end - beg), vec.data()) == 0) {
         size_t in_ram = 0;
@@ -109,6 +125,7 @@ void probe_range_mincore(const uint8_t * ptr, uint64_t len, uint64_t & resident_
         resident_bytes   += static_cast<uint64_t>(in_ram) * ps;
         total_page_bytes += static_cast<uint64_t>(npages) * ps;
     }
+#  endif
 #else
     (void) ptr; (void) len; (void) resident_bytes; (void) total_page_bytes;
 #endif
@@ -149,7 +166,7 @@ ProcessMemoryProbe probe_process_memory() {
         out.minor_faults = static_cast<uint64_t>(ru.ru_minflt);
         out.major_faults = static_cast<uint64_t>(ru.ru_majflt);
     }
-#elif defined(_WIN32)
+#elif defined(_WIN32) || defined(__APPLE__)
     const platform::ProcessMemoryInfo pm = platform::probe_process_memory();
     out.rss_bytes      = pm.rss_bytes;
     out.pss_bytes      = pm.pss_bytes;

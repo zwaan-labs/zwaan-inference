@@ -59,7 +59,7 @@ pub const LLAMA_KV_CACHE_TYPES: &[&str] = &[
 
 pub const VRAM_PROFILES: &[&str] = &["balanced", "decode", "prefill", "coexist"];
 pub const DYNAMIC_K_POLICIES: &[&str] = &["auto", "fast", "balanced", "deep", "hourglass"];
-pub const DEVICE_MODES: &[&str] = &["auto", "gpu", "cpu", "cuda", "rocm", "vulkan"];
+pub const DEVICE_MODES: &[&str] = &["auto", "gpu", "cpu", "cuda", "rocm", "vulkan", "metal"];
 pub const LAZY_MODES: &[&str] = &["auto", "on", "off"];
 pub const TUNING_MODES: &[&str] = &["safe", "fast", "comprehensive"];
 pub const QUALITY_MODES: &[&str] = &["exact", "balanced_kv", "fast_k"];

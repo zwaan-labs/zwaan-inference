@@ -139,6 +139,17 @@ ExecResult Qwen2Runner::eval_ubatch(
     }
 
     if (is_hybrid_) {
+        if (cfg_.paged_kv && recr_.is_allocated() && recr_.active_tier() != pplan.exec_tier) {
+            std::string merr;
+            const RecurrentStatus mst = recr_.migrate_all_tier(pplan.exec_tier, /*verify_checksum=*/true, &merr);
+            if (mst != RecurrentStatus::Ok) {
+                pkv_.abort_batch_write(pplan);
+                return {mst == RecurrentStatus::OutOfMemory ? ExecStatus::OutOfMemory :
+                        mst == RecurrentStatus::Unsupported ? ExecStatus::Unsupported : ExecStatus::InternalError,
+                        merr.empty() ? recurrent_status_name(mst) : merr};
+            }
+            invalidate_cached_graph();
+        }
         const RecurrentStatus rst = recr_.prepare_batch_write(
             tokens, eff_seq_ids, positions, static_cast<size_t>(n_tokens), rplan, skip_tx_backups);
         if (rst != RecurrentStatus::Ok) {

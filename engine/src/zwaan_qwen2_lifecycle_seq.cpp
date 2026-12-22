@@ -452,8 +452,19 @@ ExecResult Qwen2Runner::kv_migrate_seq(int32_t seq_id, KvTier dst_tier, bool asy
     if (!cfg_.paged_kv) {
         return {ExecStatus::Unsupported, "kv_migrate_seq requires paged_kv=true"};
     }
+    if (!pkv_.is_seq_active(seq_id)) {
+        return {ExecStatus::InvalidArgument, "invalid or inactive seq_id"};
+    }
+    const bool migrate_recr = is_hybrid_ && recr_.is_allocated() && recr_.active_tier() != dst_tier;
+    if (migrate_recr && pkv_.has_other_seq_tier_mismatch(seq_id, dst_tier)) {
+        return {ExecStatus::Unsupported,
+                "hybrid recurrent state is slab-scoped across sequences; cannot migrate single seq_id while another active sequence holds KV on a different tier"};
+    }
+    std::vector<std::pair<BlockHandle, KvTier>> saved_tiers;
+    if (migrate_recr && !pkv_.seq_block_tiers(seq_id, saved_tiers)) {
+        return {ExecStatus::InternalError, "failed to snapshot sequence KV tiers prior to migration"};
+    }
     std::string err;
-    const KvTier prev_recr_tier = is_hybrid_ ? recr_.active_tier() : dst_tier;
     const PagedKvStatus st = pkv_.migrate_seq(seq_id, dst_tier, async_transfer, &err);
     if (st != PagedKvStatus::Ok) {
         if (st == PagedKvStatus::OutOfMemory) { return {ExecStatus::OutOfMemory, err}; }
@@ -464,12 +475,12 @@ ExecResult Qwen2Runner::kv_migrate_seq(int32_t seq_id, KvTier dst_tier, bool asy
         }
         return {ExecStatus::InvalidArgument, err};
     }
-    if (is_hybrid_ && recr_.is_allocated() && recr_.active_tier() != dst_tier) {
+    if (migrate_recr) {
         std::string rerr;
         const RecurrentStatus rst = recr_.migrate_all_tier(dst_tier, /*verify_checksum=*/true, &rerr);
         if (rst != RecurrentStatus::Ok) {
             std::string rb_err;
-            const PagedKvStatus rb_st = pkv_.migrate_seq(seq_id, prev_recr_tier, async_transfer, &rb_err);
+            const PagedKvStatus rb_st = pkv_.restore_block_tiers(saved_tiers, &rb_err);
             if (rb_st != PagedKvStatus::Ok) {
                 invalidated_.store(true, std::memory_order_release);
                 stats_.context_invalid = true;

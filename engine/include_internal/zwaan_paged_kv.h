@@ -294,6 +294,9 @@ public:
     PagedKvStatus migrate_block(BlockHandle h, KvTier dst_tier, bool async_transfer, std::string * err_out = nullptr);
     PagedKvStatus complete_migration(BlockHandle h, std::string * err_out = nullptr);
     PagedKvStatus migrate_seq(int32_t seq_id, KvTier dst_tier, bool async_transfer, std::string * err_out = nullptr);
+    bool          has_other_seq_tier_mismatch(int32_t seq_id, KvTier target_tier) const;
+    bool          seq_block_tiers(int32_t seq_id, std::vector<std::pair<BlockHandle, KvTier>> & out) const;
+    PagedKvStatus restore_block_tiers(const std::vector<std::pair<BlockHandle, KvTier>> & saved, std::string * err_out = nullptr);
     PagedKvStatus verify_block_integrity(BlockHandle h, std::string * err_out = nullptr) const;
     uint64_t      compute_block_checksum(BlockHandle h) const;
 

@@ -168,21 +168,99 @@ PagedKvStatus PagedKvCache::migrate_seq(int32_t seq_id, KvTier dst_tier, bool as
     }
     SeqState & sq = seqs_[static_cast<size_t>(seq_id)];
     std::vector<BlockHandle> handles = sq.blocks;
-    // Pin already-migrated blocks so evict/demote during later blocks cannot undo earlier ones.
+    // Pin already-migrated blocks so evict/demote during later blocks cannot undo earlier ones,
+    // and roll back moved blocks on partial failure in synchronous mode.
     std::vector<BlockHandle> local_pins;
+    std::vector<std::pair<BlockHandle, KvTier>> moved;
+    std::unordered_set<uint32_t> seen_ids;
     for (const auto & h : handles) {
+        if (!seen_ids.insert(h.id).second) { continue; }
+        PagedKvStatus lk_st = PagedKvStatus::Ok;
+        const BlockEntry * b = lookup_block_locked(h, lk_st);
+        if (!b) {
+            for (const auto & p : local_pins) { blocks_[p.id].exec_pins -= 1; }
+            set_err(err_out, paged_kv_status_name(lk_st));
+            return lk_st;
+        }
+        const KvTier prev_tier = b->tier;
         PagedKvStatus st = migrate_block_locked(h, dst_tier, async_transfer, err_out);
         if (st != PagedKvStatus::Ok) {
+            if (!async_transfer) {
+                for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
+                    migrate_block_locked(it->first, it->second, false, nullptr);
+                }
+            }
             for (const auto & p : local_pins) { blocks_[p.id].exec_pins -= 1; }
             return st;
         }
         if (!async_transfer) {
+            if (prev_tier != dst_tier) {
+                moved.emplace_back(h, prev_tier);
+            }
             blocks_[h.id].exec_pins += 1;
             local_pins.push_back(h);
         }
     }
     for (const auto & p : local_pins) { blocks_[p.id].exec_pins -= 1; }
     return PagedKvStatus::Ok;
+}
+
+bool PagedKvCache::has_other_seq_tier_mismatch(int32_t seq_id, KvTier target_tier) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!allocated_) { return false; }
+    for (int32_t s = 0; s < cfg_.n_seq_max; ++s) {
+        if (s == seq_id) { continue; }
+        const SeqState & sq = seqs_[static_cast<size_t>(s)];
+        if (!sq.active) { continue; }
+        for (const auto & h : sq.blocks) {
+            PagedKvStatus st = PagedKvStatus::Ok;
+            const BlockEntry * b = lookup_block_locked(h, st);
+            if (b && b->tier != target_tier) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool PagedKvCache::seq_block_tiers(int32_t seq_id, std::vector<std::pair<BlockHandle, KvTier>> & out) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    out.clear();
+    if (!allocated_ || seq_id < 0 || seq_id >= cfg_.n_seq_max || !seqs_[static_cast<size_t>(seq_id)].active) {
+        return false;
+    }
+    std::unordered_set<uint32_t> seen;
+    for (const auto & h : seqs_[static_cast<size_t>(seq_id)].blocks) {
+        if (!seen.insert(h.id).second) { continue; }
+        PagedKvStatus st = PagedKvStatus::Ok;
+        const BlockEntry * b = lookup_block_locked(h, st);
+        if (!b) { return false; }
+        out.emplace_back(h, b->tier);
+    }
+    return true;
+}
+
+PagedKvStatus PagedKvCache::restore_block_tiers(
+        const std::vector<std::pair<BlockHandle, KvTier>> & saved,
+        std::string * err_out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!allocated_) {
+        set_err(err_out, "paged KV cache not allocated");
+        return PagedKvStatus::InternalError;
+    }
+    std::vector<BlockHandle> local_pins;
+    PagedKvStatus first_err = PagedKvStatus::Ok;
+    for (const auto & [h, tier] : saved) {
+        PagedKvStatus st = migrate_block_locked(h, tier, false, err_out);
+        if (st != PagedKvStatus::Ok) {
+            if (first_err == PagedKvStatus::Ok) { first_err = st; }
+            continue;
+        }
+        blocks_[h.id].exec_pins += 1;
+        local_pins.push_back(h);
+    }
+    for (const auto & p : local_pins) { blocks_[p.id].exec_pins -= 1; }
+    return first_err;
 }
 
 PagedKvStatus PagedKvCache::verify_block_integrity(BlockHandle h, std::string * err_out) const {

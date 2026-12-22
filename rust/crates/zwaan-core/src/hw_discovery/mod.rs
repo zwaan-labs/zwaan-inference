@@ -730,6 +730,7 @@ pub fn read_system_health_with_cgroup(
     proc_cgroup_path: &Path,
     cgroup_root: &Path,
 ) -> SystemHealth {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut health = read_system_health_from(meminfo_path, psi_path);
     #[cfg(target_os = "linux")]
     {

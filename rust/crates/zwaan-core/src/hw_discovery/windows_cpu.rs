@@ -113,7 +113,7 @@ pub(crate) fn discover_cpu_topology_windows() -> super::CpuTopology {
                     }
                     REL_CACHE => {
                         let c = unsafe { entry.info.cache };
-                        let kib = (c.size as usize) / 1024;
+                        let kib = u64::from(c.size) / 1024;
                         match (c.level, c.cache_type) {
                             (1, CACHE_DATA) => caches.l1d_kib = caches.l1d_kib.max(kib),
                             (1, CACHE_INSTRUCTION) => caches.l1i_kib = caches.l1i_kib.max(kib),

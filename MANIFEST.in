@@ -17,6 +17,7 @@ exclude engine/src/argus_abi_compat.cpp
 exclude engine/src/llama_ref_exec.cpp
 exclude engine/src/llama_ref_lifecycle.cpp
 exclude engine/src/llama_ref_internal.h
+exclude tests/test_native_libargus.py
 
 # Never ship build artifacts, worktrees, or local measurement scratch.
 prune build

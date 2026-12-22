@@ -134,6 +134,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: rust -> target
+          shared-key: linux-x64-rust
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Format check
         run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
       - name: Strict Clippy check (workspace all-targets)

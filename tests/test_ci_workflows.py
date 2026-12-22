@@ -337,6 +337,34 @@ def test_persistent_cuda_containers_cleaned_up_after_all_exec_steps():
                 )
 
 
+def test_rust_cache_consolidation_and_windows_reuse_invariants():
+    # Release workflows must reuse main's Rust cache keys and never save tag-scoped duplicates.
+    rwin = yaml.safe_load((WORKFLOWS_DIR / "release-windows.yml").read_text(encoding="utf-8"))
+    rmac = yaml.safe_load((WORKFLOWS_DIR / "release-macos.yml").read_text(encoding="utf-8"))
+    wci = yaml.safe_load((WORKFLOWS_DIR / "windows-ci.yml").read_text(encoding="utf-8"))
+    mci = yaml.safe_load((WORKFLOWS_DIR / "macos-ci.yml").read_text(encoding="utf-8"))
+
+    rwin_cpu_cache = next(s for s in rwin["jobs"]["build-windows-cpu"]["steps"] if "rust-cache" in str(s.get("uses", "")))
+    assert rwin_cpu_cache["with"]["key"] == "windows-msvc"
+    assert str(rwin_cpu_cache["with"]["save-if"]) == "false"
+    assert not any("rust-cache" in str(s.get("uses", "")) for s in rwin["jobs"]["build-windows-cuda"]["steps"])
+    assert not any("rust-cache" in str(s.get("uses", "")) for s in wci["jobs"]["windows-cuda-dryrun"]["steps"])
+
+    rmac_cache = next(s for s in rmac["jobs"]["build-macos"]["steps"] if "rust-cache" in str(s.get("uses", "")))
+    mci_cache = next(s for s in mci["jobs"]["macos-native"]["steps"] if "rust-cache" in str(s.get("uses", "")))
+    assert rmac_cache["with"]["key"] == mci_cache["with"]["key"]
+    assert str(rmac_cache["with"]["save-if"]) == "false"
+    assert "refs/heads/main" in str(mci_cache["with"]["save-if"])
+
+    # Downstream Windows CUDA packagers must verify Rust binary artifact manifest before zipping.
+    assert wci["jobs"]["package-windows-cuda-dryrun"]["needs"] == ["windows-cpu", "windows-cuda-dryrun"]
+    assert "rust_bin_artifact.py verify" in str(wci["jobs"]["package-windows-cuda-dryrun"])
+    assert rwin["jobs"]["package-windows-cuda"]["needs"] == ["build-windows-cpu", "build-windows-cuda"]
+    assert "rust_bin_artifact.py verify" in str(rwin["jobs"]["package-windows-cuda"])
+    assert rwin["jobs"]["upload-release-assets"]["needs"] == ["build-windows-cpu", "package-windows-cuda"]
+    assert rmac["jobs"]["build-macos"]["strategy"]["fail-fast"] is False
+
+
 def test_pr_template_contains_ai_disclosure_and_responsibility_checklist():
     tpl = (REPO / ".github" / "PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
     for opt in (

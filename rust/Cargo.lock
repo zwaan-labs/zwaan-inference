@@ -1431,6 +1431,7 @@ dependencies = [
 name = "zwaan-core"
 version = "0.1.0-beta.2"
 dependencies = [
+ "libc",
  "libloading",
  "serde",
  "serde_json",

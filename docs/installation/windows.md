@@ -1,6 +1,6 @@
 # Installing & Building Zwaan Inference on Windows x86_64
 
-> **Status:** Sprint `Z4.4` (`sprint/z4.4-windows-support`) — Native Windows CPU/CUDA infrastructure implemented. Prebuilt release ZIPs are produced by CI starting with the next authorized release (`v0.1.0-beta.2`). Physical CUDA runtime validation must be executed on target hardware before marking CUDA cells `VERIFIED`.
+> **Status:** `v0.1.0-beta.2` — Native Windows x86_64 CPU and CUDA 12.8 portable ZIP archives are produced by `.github/workflows/release-windows.yml` on GitHub Releases (no Windows PyPI wheels). Physical CUDA runtime validation covers **RTX 3050 Ti 4 GB (SM 8.6)** + `Qwen2.5-0.5B-Instruct Q4_0` only (`SM 7.5`/`8.0`/`8.9` are embedded but `NOT_TESTED` on Windows).
 
 ## Prerequisites (Building from Source)
 

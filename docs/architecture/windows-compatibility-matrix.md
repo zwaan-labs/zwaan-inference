@@ -1,8 +1,8 @@
 # Zwaan Inference — Windows x86_64 Compatibility Matrix (Z4.4)
 
-> **Status:** Active sprint (`sprint/z4.4-windows-support`)
+> **Status:** Completed & independently audited for `v0.1.0-beta.2` (`sprint/z4.4-windows-support`)
 > **Baseline:** `v0.1.0-beta.1` (`3dd452595c771092c13ce7b3c051adfae98ea62a`)
-> **Target:** `v0.1.0-beta.2` (subject to validation & explicit release authorization)
+> **Target:** `v0.1.0-beta.2` (Python `0.1.0b2`; C99 ABI remains `1u`, 47 symbols)
 > **Toolchain Target:** Windows x86_64, MSVC x64, Rust `x86_64-pc-windows-msvc`, CMake + Ninja, CUDA Toolkit 12.8
 
 ## Summary

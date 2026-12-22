@@ -41,7 +41,7 @@ Tüketici sınıfı ekran kartları (4–8 GB VRAM), kolayca sığan küçük mo
 Ön derlenmiş Linux `x86_64` `zwaan-inference` wheel paketi (`manylinux_2_28_x86_64`); `libzwaan_native_{core,runtime,engine}` C++/GGML CPU çalışma zamanını (`ZERO libllama`), `zwaan` CLI'ını, `zwaand` daemon'ını ve sıfır dış bağımlılıklı `NativeEngine` / `ZwaanClient` Python API'lerini tek pakette sunar:
 
 ```bash
-pip install --pre "zwaan-inference==0.1.0b1"
+pip install --pre "zwaan-inference==0.1.0b2"
 zwaan --version
 zwaan plan --model /yol/qwen2.5-0.5b-instruct-q4_k_m.gguf
 ```
@@ -63,9 +63,9 @@ zwaan chat --engine inprocess --engine-backend native --model /yol/qwen2.5-0.5b-
 ```
 
 > **Platform ve CUDA kapsamı:**
-> - **Linux `x86_64` CPU (`v0.1.0-beta.1`, yayımlandı):** Varsayılan PyPI `manylinux_2_28_x86_64` wheel içinde gelir (`pip install --pre "zwaan-inference==0.1.0b1"`; `Apache-2.0` + GGML `MIT`, sıfır `libllama`).
-> - **Linux `x86_64` NVIDIA CUDA (`v0.1.0-beta.1`, yayımlandı):** Dosya çakışması ve tekrar eden kütüphane olmadan ayrı CUDA backend eklenti paketi (`zwaan-inference-cuda==0.1.0b1`, yalnızca `zwaan_cuda/_lib/libggml-cuda.so`) olarak yayımlanır: `pip install --pre "zwaan-inference[cuda]==0.1.0b1"`. Özel mülk NVIDIA CUDA kütüphaneleri Apache-2.0 wheel içinde yeniden dağıtılmaz (`nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` veya sistem CUDA'sı kullanılır).
-> - **Windows `x86_64` (yaklaşan `v0.1.0-beta.2`, `sprint/z4.4-windows-support`):** Ayrı taşınabilir CPU ve CUDA 12.8 ZIP arşivleri GitHub Releases üzerinden otomatik üretilir (`v0.1.0-beta.1` içinde henüz yayımlanmadı). CUDA ZIP; NVIDIA sürücüsü, Visual C++ Redistributable (`vc_redist.x64.exe`) ve CUDA 12.8 runtime DLL'leri (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`) gerektirir.
+> - **Linux `x86_64` CPU (`v0.1.0-beta.2`, yayımlandı):** Varsayılan PyPI `manylinux_2_28_x86_64` wheel içinde gelir (`pip install --pre "zwaan-inference==0.1.0b2"`; `Apache-2.0` + GGML `MIT`, sıfır `libllama`).
+> - **Linux `x86_64` NVIDIA CUDA (`v0.1.0-beta.2`, yayımlandı):** Dosya çakışması ve tekrar eden kütüphane olmadan ayrı CUDA backend eklenti paketi (`zwaan-inference-cuda==0.1.0b2`, yalnızca `zwaan_cuda/_lib/libggml-cuda.so`) olarak yayımlanır: `pip install --pre "zwaan-inference[cuda]==0.1.0b2"`. Özel mülk NVIDIA CUDA kütüphaneleri Apache-2.0 wheel içinde yeniden dağıtılmaz (`nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` veya sistem CUDA'sı kullanılır).
+> - **Windows `x86_64` (`v0.1.0-beta.2`, GitHub Releases taşınabilir ZIP):** Ayrı CPU ve CUDA 12.8 taşınabilir ZIP arşivleri (PyPI Windows wheel yayımlanmamaktadır). CUDA ZIP; harici NVIDIA sürücüsü, Visual C++ Redistributable (`vc_redist.x64.exe`) ve CUDA 12.8 runtime DLL'leri (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`) gerektirir. Fiziksel olarak **RTX 3050 Ti 4 GB (SM 8.6)** üzerinde `Qwen2.5-0.5B-Instruct Q4_0` ve CUDA 12.8/13.5 birlikte kurulumu ile doğrulandı; gömülü `75-virtual` / `80-virtual` / `89-real` hedefleri Windows donanımında `NOT_TESTED` durumundadır. Bkz. [Windows Kurulumu](docs/installation/windows.md).
 > - **macOS, Linux ARM64, ROCm, Metal:** Ön derlenmiş yerel ikililer desteklenmez — sdist kurulumu yalnızca saf Python `ZwaanClient` HTTP/SSE istemci SDK'sını kurar.
 
 ### 2. Kaynaktan Derleme (CUDA, Referans Backend veya Geliştirme)
@@ -96,7 +96,7 @@ for ev in client.chat_stream([{"role": "user", "content": "KV önbellek sayfalam
 
 ## Desteklenen Mimariler
 
-| Mimari / Aile | Yerel Motor (`libzwaan_native_engine` / `zwaan_native_engine.dll`) | Referans Adaptör (`llama.cpp` geçiş) | Notlar (`v0.1.0-beta.1` matrisi) |
+| Mimari / Aile | Yerel Motor (`libzwaan_native_engine` / `zwaan_native_engine.dll`) | Referans Adaptör (`llama.cpp` geçiş) | Notlar (`v0.1.0-beta.2` matrisi; Qwen2 dışı Windows koşuları `NOT_TESTED`) |
 | --- | --- | --- | --- |
 | **Qwen2 Dense** (`qwen2`, `Q4_0`/`F16`/`Q4_K_M`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Destekleniyor | Yerel tokenizer (`gpt2`/`qwen2`), bitişik & sayfalı KV (`F16`/`Q8_0`; `Q4_0` KV deneysel), Z1/Z3 scheduler |
 | **Qwen3 Dense** (`qwen3`, `Q4_0`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Destekleniyor | Head başı Q/K RMSNorm; tokenizer `PARTIAL` (`qwen2` BPE, `qwen3` denetimi yok) |
@@ -118,6 +118,8 @@ for ev in client.chat_stream([{"role": "user", "content": "KV önbellek sayfalam
 | **NVIDIA CUDA (Tesla T4 SM 7.5)** | **Destekleniyor (`VERIFIED`)** | Colab `zwaan-t4`: PyPI CUDA wheel, Z0.2 27-hücre yerel matris, Z1.0/Z1.1 C++/Python/bench, referans koşular |
 | **NVIDIA CUDA (L4 SM 8.9 / A100 SM 8.0)** | **Çoklu mimari derlendi (`alpha.3` için `NOT TESTED`)** | CUDA 12.8 PTX/SASS hedeflerine dahil; fiziksel `alpha.3` yerel doğrulaması beklemede (`NOT TESTED`) |
 | **CPU x86_64 (Linux, AVX2)** | **Destekleniyor (`VERIFIED`)** | Yerel GGUF yükleyici, tokenizer, Qwen2 CPU yürütme, Rust CI |
+| **Windows x86_64 CPU (MSVC, AVX2)** | **Destekleniyor (`VERIFIED` taşınabilir ZIP)** | `zwaan-inference-0.1.0-beta.2-windows-x86_64-cpu.zip` (GitHub Releases; PyPI Windows wheel yok). Qwen2.5-0.5B `Q4_0` teacher-forced Linux CPU karşılaştırması: `15/16` (`fa=true`, tepe fark `0.675467`, adım-12 farkı `0.022440`), `16/16` (`fa=false`) |
+| **Windows x86_64 CUDA 12.8 (RTX 3050 Ti SM 8.6)** | **Destekleniyor (`VERIFIED` yalnızca SM 8.6)** | `zwaan-inference-0.1.0-beta.2-windows-x86_64-cuda.zip` (harici sürücü + VC++ redist + CUDA 12.8 runtime DLL'leri; CUDA 13.5 birlikte kurulum doğrulandı). `Qwen2.5-0.5B Q4_0`: Linux CPU'ya karşı `16/16` teacher-forced eşitlik. Gömülü `SM 7.5`/`8.0`/`8.9` ve Qwen2 dışı Windows koşuları `NOT_TESTED` |
 | **Intel Dahili GPU (Vulkan UMA)** | **Deneysel (keşif `VERIFIED`)** | UMA sınıflandırma ve PCI tekilleştirme doğrulandı; P3/S1 RAM->RAM kopyaları kapalı |
 | **AMD ROCm / HIP** | **Yalnızca derleme (donanımda `NOT TESTED`)** | HIP uyumluluk katmanı derleniyor; fiziksel donanım doğrulaması bekleniyor |
 | **NVIDIA Blackwell (SM 10.0/12.0)** | **`NOT TESTED`** | Henüz fiziksel donanım erişimi yok |
@@ -246,7 +248,7 @@ Yürütme **taşıma biçimi** (`--engine subprocess|inprocess`) ile motor **imp
 - [C99 ABI Referansı](docs/api/c-abi.md)
 - [Donanım Uyumluluğu](docs/hardware/compatibility.md)
 - [Benchmark Metodolojisi](docs/benchmarks/methodology.md)
-- [ARGUS'tan Geçiş](docs/development/migration-from-argus.md) · [v0.1.0-beta.1 Notları](docs/releases/v0.1.0-beta.1.md) · [v0.1.0-alpha.5 Notları](docs/releases/v0.1.0-alpha.5.md) · [v0.1.0-alpha.4 Notları](docs/releases/v0.1.0-alpha.4.md) · [Z2 Denetim ve Doğrulama](docs/development/z2-paged-kv-validation.md) · [Z0.2–Z1 Raporu](docs/development/z02-z03-z1-validation.md) · [Sürüm Stratejisi](docs/roadmap/release-strategy-v3.md)
+- [ARGUS'tan Geçiş](docs/development/migration-from-argus.md) · [v0.1.0-beta.2 Notları](docs/releases/v0.1.0-beta.2.md) · [v0.1.0-beta.1 Notları](docs/releases/v0.1.0-beta.1.md) · [v0.1.0-alpha.5 Notları](docs/releases/v0.1.0-alpha.5.md) · [Z2 Denetim ve Doğrulama](docs/development/z2-paged-kv-validation.md) · [Sürüm Stratejisi](docs/roadmap/release-strategy-v3.md)
 - [AI Politikası](AI_POLICY.md) · [Ajan Rehberi](AGENTS.md) · [RFC Şablonu](docs/rfc/0000-template.md)
 
 ## Yol Haritası
@@ -255,7 +257,7 @@ Yürütme **taşıma biçimi** (`--engine subprocess|inprocess`) ile motor **imp
 - **G3-P (Tamamlandı):** Tek-bölümlü saf-GPU decode, sabitlenmiş asenkron aktarım, GPU-tarafı greedy argmax + tembel logitler, Walsh-Hadamard kuantize KV rotasyonu ve basınç-kapılı page-cache yönetimi (`Qwen2.5-0.5B-Instruct` üzerinde ham `1579b02`'ye göre `+%4,3` – `+%11,5` decode, `19/19` eşlik; bkz. [`G3P_FINAL_REPORT.md`](docs/measurements/g3p-perf-sprint/G3P_FINAL_REPORT.md)).
 - **Z3 (`v0.1.0-alpha.5`, Tamamlandı, bağımsız denetlendi):** Sürekli batching ve uyarlanabilir istek zamanlayıcı (`zwaan_core::scheduler`, 8 durumlu yaşam döngüsü, nesil güvenli `SeqSlot`, parçalı prefill, karma/aşamalı batching, sınırlı çıkış tamponları, istek başına iptal), eklemeli salt-okunur `zwaan_context_get_exec_stats` (`47` C ABI v1 sembolü) ve CPU, SM 8.6 ve SM 7.5 üzerinde teacher-forced batch-order doğrulaması (`0` Z3-vs-`alpha.4` uyuşmazlığı). Belgelenmiş kısıtlar (GGML FA FP16 birikimi `#35`, MMQ `initcheck` `#36`, uzun prompt/staggered ödünleşimleri) için [`docs/releases/v0.1.0-alpha.5.md`](docs/releases/v0.1.0-alpha.5.md) dosyasına bakın.
 - **Z4.1–Z4.3b (`v0.1.0-beta.1`, Tamamlandı ve Yayımlandı):** Çoklu mimari yerel graflar (`qwen2`, `qwen3`, `llama`, `gemma3`, `olmoe`, `gemma4` dense/MoE), hibrit DeltaNet/HC/QSA/PLE tekrarlayan durum (`qwen35`, `qwen4exp`), heterojen PagedKV (`#52`) ve isteğe bağlı katman öncelikli MoE streaming. Bkz. [`docs/releases/v0.1.0-beta.1.md`](docs/releases/v0.1.0-beta.1.md) ve [`docs/architecture/z4-architecture-matrix.md`](docs/architecture/z4-architecture-matrix.md).
-- **Z4.4 (`v0.1.0-beta.2`, Devam Ediyor — `sprint/z4.4-windows-support`):** Native Windows x86_64 CPU/CUDA desteği, otomatik Windows CI ve taşınabilir ZIP release pipeline'ları, izole `win-v1` CUDA cache kimliği, GPU-impact sınıflandırıcısı ve doğrulama scripti. Takip: `#64` (ilgili `#42`).
+- **Z4.4 (`v0.1.0-beta.2`, Tamamlandı ve Denetlendi):** Native Windows x86_64 CPU/CUDA 12.8 desteği, otomatik Windows CI ve taşınabilir ZIP release pipeline'ları, izole `win-v1` CUDA cache kimliği (`build_windows_cuda.cmd` dahil), sürüm/tag tutarlılık kontrolleri, teacher-forced parity ve top-1/top-2 marj raporlaması, GPU-impact sınıflandırıcısı ve doğrulama scripti. Takip: `#64` (ilgili `#42`). Bkz. [`docs/releases/v0.1.0-beta.2.md`](docs/releases/v0.1.0-beta.2.md).
 - **Z5+ (Planlandı):** Uyarlanabilir planlayıcı ve DDR ölçümü (`#29`), dinamik şekilli CUDA Graph'ları (`#34`), üçlü/paketli KV araştırması (`#37`), spekülatif decode / çoklu GPU (`#44`) ve üretim derlemelerinden `llama.cpp` bağımlılığının tamamen çıkarılması.
 
 *Gelecek Zwaan Labs ekosistem fikirleri* (henüz aktif repo değildir): `Feather` (quantization), `Wing` (donanım kernelleri), `Beak` (tokenization/sampling), `Nest` (model depolama), `Flock` (dağıtık çıkarım), `Pond` (benchmark), `Glide` (hafif sunum), `Cygnet` (uç cihazlar). Bileşenler yalnızca yeniden kullanım ve bakım maliyeti gerekçelendirdiğinde ayrılacaktır.

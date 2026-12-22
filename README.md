@@ -41,7 +41,7 @@ Consumer GPUs (4–8 GB VRAM) sit awkwardly between small models that fit easily
 The prebuilt Linux `x86_64` `zwaan-inference` wheel (`manylinux_2_28_x86_64`) bundles the `libzwaan_native_{core,runtime,engine}` C++/GGML CPU runtime (`ZERO libllama`), the `zwaan` CLI, the `zwaand` daemon, and both `NativeEngine` and `ZwaanClient` Python APIs with zero third-party Python dependencies:
 
 ```bash
-pip install --pre "zwaan-inference==0.1.0b1"
+pip install --pre "zwaan-inference==0.1.0b2"
 zwaan --version
 zwaan plan --model /path/to/qwen2.5-0.5b-instruct-q4_k_m.gguf
 ```
@@ -63,9 +63,9 @@ zwaan chat --engine inprocess --engine-backend native --model /path/to/qwen2.5-0
 ```
 
 > **Platform & CUDA scope:**
-> - **Linux `x86_64` CPU (`v0.1.0-beta.1`, published):** ships in the default PyPI `manylinux_2_28_x86_64` wheel (`pip install --pre "zwaan-inference==0.1.0b1"`; `Apache-2.0` + GGML `MIT`, zero `libllama`).
-> - **Linux `x86_64` NVIDIA CUDA (`v0.1.0-beta.1`, published):** packaged as a separate, disjoint CUDA backend plugin distribution (`zwaan-inference-cuda==0.1.0b1`, owning only `zwaan_cuda/_lib/libggml-cuda.so` with zero file overlap and zero duplicate libraries): `pip install --pre "zwaan-inference[cuda]==0.1.0b1"`. Proprietary NVIDIA CUDA runtime libraries are never redistributed inside Apache-2.0 wheels (`nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` are resolved from PyPI or system CUDA).
-> - **Windows `x86_64` (upcoming `v0.1.0-beta.2`, branch `sprint/z4.4-windows-support`):** portable CPU and CUDA 12.8 ZIP releases are automated via GitHub Releases (not yet published in `v0.1.0-beta.1`). CUDA ZIP requires external NVIDIA display driver, MSVC runtime (`vc_redist.x64.exe`), and CUDA 12.8 runtime DLLs (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`).
+> - **Linux `x86_64` CPU (`v0.1.0-beta.2`, published):** ships in the default PyPI `manylinux_2_28_x86_64` wheel (`pip install --pre "zwaan-inference==0.1.0b2"`; `Apache-2.0` + GGML `MIT`, zero `libllama`).
+> - **Linux `x86_64` NVIDIA CUDA (`v0.1.0-beta.2`, published):** packaged as a separate, disjoint CUDA backend plugin distribution (`zwaan-inference-cuda==0.1.0b2`, owning only `zwaan_cuda/_lib/libggml-cuda.so` with zero file overlap and zero duplicate libraries): `pip install --pre "zwaan-inference[cuda]==0.1.0b2"`. Proprietary NVIDIA CUDA runtime libraries are never redistributed inside Apache-2.0 wheels (`nvidia-cuda-runtime-cu12` / `nvidia-cublas-cu12` are resolved from PyPI or system CUDA).
+> - **Windows `x86_64` (`v0.1.0-beta.2`, portable ZIPs via GitHub Releases):** separate CPU and CUDA 12.8 portable ZIP archives (not PyPI wheels). CUDA ZIP requires external NVIDIA display driver, MSVC runtime (`vc_redist.x64.exe`), and CUDA 12.8 runtime DLLs (`cudart64_12.dll`, `cublas64_12.dll`, `cublasLt64_12.dll`). Physically validated on **RTX 3050 Ti 4 GB (SM 8.6)** with `Qwen2.5-0.5B-Instruct Q4_0` and CUDA 12.8/13.5 coexistence; `75-virtual` / `80-virtual` / `89-real` are embedded but `NOT_TESTED` on Windows hardware. See [Windows Installation](docs/installation/windows.md).
 > - **macOS, Linux ARM64, ROCm, Metal:** unsupported for prebuilt native binaries — installing from sdist provides the pure-Python `ZwaanClient` HTTP/SSE client SDK only.
 
 ### 2. Build from Source (CUDA, Reference Backend, or Development)
@@ -96,7 +96,7 @@ for ev in client.chat_stream([{"role": "user", "content": "Explain KV cache pagi
 
 ## Supported Architectures
 
-| Architecture / Family | Native Engine (`libzwaan_native_engine` / `zwaan_native_engine.dll`) | Reference Adapter (`llama.cpp` transition) | Notes (`v0.1.0-beta.1` matrix) |
+| Architecture / Family | Native Engine (`libzwaan_native_engine` / `zwaan_native_engine.dll`) | Reference Adapter (`llama.cpp` transition) | Notes (`v0.1.0-beta.2` matrix; non-Qwen2 Windows runs `NOT_TESTED`) |
 | --- | --- | --- | --- |
 | **Qwen2 Dense** (`qwen2`, `Q4_0`/`F16`/`Q4_K_M`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Supported | Native tokenizer (`gpt2`/`qwen2`), contig & paged KV (`F16`/`Q8_0`; `Q4_0` KV experimental), Z1/Z3 scheduler |
 | **Qwen3 Dense** (`qwen3`, `Q4_0`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Supported | Per-head Q/K RMSNorm; tokenizer `PARTIAL` (`qwen2` BPE, no `qwen3` audit) |
@@ -118,6 +118,8 @@ for ev in client.chat_stream([{"role": "user", "content": "Explain KV cache pagi
 | **NVIDIA CUDA (Tesla T4 SM 7.5)** | **Supported (`VERIFIED`)** | Colab `zwaan-t4`: PyPI CUDA wheel, Z0.2 27-cell native matrix, Z1.0/Z1.1 C++/Python/bench, reference runs |
 | **NVIDIA CUDA (L4 SM 8.9 / A100 SM 8.0)** | **Compiled multi-arch (`NOT TESTED` on `alpha.3`)** | Included in CUDA 12.8 PTX/SASS targets; physical `alpha.3` native matrix deferred (`NOT TESTED`) |
 | **CPU x86_64 (Linux, AVX2)** | **Supported (`VERIFIED`)** | Native GGUF loader, tokenizer, Qwen2 CPU execution, Rust CI |
+| **Windows x86_64 CPU (MSVC, AVX2)** | **Supported (`VERIFIED` portable ZIP)** | `zwaan-inference-0.1.0-beta.2-windows-x86_64-cpu.zip` (GitHub Releases; no Windows PyPI wheel). Qwen2.5-0.5B `Q4_0` teacher-forced vs Linux CPU: `15/16` (`fa=true`, peak diff `0.675467`, step-12 margin `0.022440`), `16/16` (`fa=false`) |
+| **Windows x86_64 CUDA 12.8 (RTX 3050 Ti SM 8.6)** | **Supported (`VERIFIED` SM 8.6 only)** | `zwaan-inference-0.1.0-beta.2-windows-x86_64-cuda.zip` (external driver + VC++ redist + CUDA 12.8 runtime DLLs; CUDA 13.5 coexistence verified). `Qwen2.5-0.5B Q4_0`: `16/16` teacher-forced parity vs Linux CPU. Embedded `SM 7.5`/`8.0`/`8.9` and non-Qwen2 Windows runs remain `NOT_TESTED` |
 | **Intel Integrated GPU (Vulkan UMA)** | **Experimental (`VERIFIED` discovery)** | UMA classification & PCI dedup verified; P3/S1 RAM->RAM copies disabled |
 | **AMD ROCm / HIP** | **Compile-only (`NOT TESTED` on hardware)** | Compiles via HIP shim; physical MI300X/RDNA validation pending |
 | **NVIDIA Blackwell (SM 10.0/12.0)** | **`NOT TESTED`** | No physical hardware access yet |
@@ -246,7 +248,7 @@ See [Building from Source](docs/installation/building-from-source.md) for:
 - [Public C99 ABI Reference](docs/api/c-abi.md)
 - [Hardware Compatibility Matrix](docs/hardware/compatibility.md)
 - [Benchmark Methodology](docs/benchmarks/methodology.md)
-- [Migration from ARGUS](docs/development/migration-from-argus.md) · [v0.1.0-beta.1 Notes](docs/releases/v0.1.0-beta.1.md) · [v0.1.0-alpha.5 Notes](docs/releases/v0.1.0-alpha.5.md) · [v0.1.0-alpha.4 Notes](docs/releases/v0.1.0-alpha.4.md) · [Z2 Audit & Validation](docs/development/z2-paged-kv-validation.md) · [Z0.2–Z1 Report](docs/development/z02-z03-z1-validation.md) · [Release Strategy](docs/roadmap/release-strategy-v3.md)
+- [Migration from ARGUS](docs/development/migration-from-argus.md) · [v0.1.0-beta.2 Notes](docs/releases/v0.1.0-beta.2.md) · [v0.1.0-beta.1 Notes](docs/releases/v0.1.0-beta.1.md) · [v0.1.0-alpha.5 Notes](docs/releases/v0.1.0-alpha.5.md) · [Z2 Audit & Validation](docs/development/z2-paged-kv-validation.md) · [Release Strategy](docs/roadmap/release-strategy-v3.md)
 - [AI Policy](AI_POLICY.md) · [Coding Agent Guide](AGENTS.md) · [RFC Template](docs/rfc/0000-template.md)
 
 ## Roadmap
@@ -255,7 +257,7 @@ See [Building from Source](docs/installation/building-from-source.md) for:
 - **G3-P (Completed):** Single-split pure-GPU decode, pinned async staging, GPU-side greedy argmax + lazy logits, Walsh-Hadamard quantized KV rotation, and pressure-gated page-cache reclaim (`+4.3%` to `+11.5%` decode vs. vanilla `1579b02`, `19/19` parity on `Qwen2.5-0.5B-Instruct`; see [`G3P_FINAL_REPORT.md`](docs/measurements/g3p-perf-sprint/G3P_FINAL_REPORT.md)).
 - **Z3 (`v0.1.0-alpha.5`, Completed, independently audited):** Continuous batching and adaptive request scheduler (`zwaan_core::scheduler`, 8-state lifecycle, generation-safe `SeqSlot`, chunked prefill, mixed/staged batching, bounded output buffers, per-request cancellation), additive read-only `zwaan_context_get_exec_stats` (`47` C ABI v1 symbols), and teacher-forced batch-order verification across CPU, SM 8.6, and SM 7.5 (`0` Z3-vs-`alpha.4` mismatches). See [`docs/releases/v0.1.0-alpha.5.md`](docs/releases/v0.1.0-alpha.5.md) for documented limitations (GGML FA FP16 accumulation `#35`, MMQ `initcheck` `#36`, long-prompt/staggered trade-offs).
 - **Z4.1–Z4.3b (`v0.1.0-beta.1`, Completed & Published):** Multi-architecture native graphs (`qwen2`, `qwen3`, `llama`, `gemma3`, `olmoe`, `gemma4` dense/MoE), hybrid DeltaNet/HC/QSA/PLE recurrent state (`qwen35`, `qwen4exp`), heterogeneous PagedKV (`#52`), and opt-in layer-major MoE streaming. See [`docs/releases/v0.1.0-beta.1.md`](docs/releases/v0.1.0-beta.1.md) and [`docs/architecture/z4-architecture-matrix.md`](docs/architecture/z4-architecture-matrix.md).
-- **Z4.4 (`v0.1.0-beta.2`, In Progress — `sprint/z4.4-windows-support`):** Native Windows x86_64 CPU/CUDA support, automated Windows CI & portable ZIP release pipelines, isolated `win-v1` CUDA cache identity, GPU-impact classifier, and maintainer validation script. Tracked in `#64` (related `#42`).
+- **Z4.4 (`v0.1.0-beta.2`, Completed & Audited):** Native Windows x86_64 CPU/CUDA 12.8 support, automated Windows CI & portable ZIP release pipelines, isolated `win-v1` CUDA cache identity (including `build_windows_cuda.cmd`), release tag/version consistency checks, teacher-forced parity & margin reporting, GPU-impact classifier, and maintainer validation harness. Tracked in `#64` (related `#42`). See [`docs/releases/v0.1.0-beta.2.md`](docs/releases/v0.1.0-beta.2.md).
 - **Z5+ (Planned):** Adaptive execution planner & DDR probing (`#29`), dynamic-shape CUDA Graphs (`#34`), ternary/packed KV research (`#37`), speculative decoding / multi-GPU (`#44`), and full removal of `llama.cpp` from production builds.
 
 *Future Zwaan Labs ecosystem concepts* (not active repositories yet): `Feather` (quantization), `Wing` (hardware kernels), `Beak` (tokenization/sampling), `Nest` (model storage), `Flock` (distributed), `Pond` (benchmarking), `Glide` (serving), `Cygnet` (edge). Components will only be extracted if reuse and maintenance justify separation.

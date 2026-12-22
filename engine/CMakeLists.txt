@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.18)
 # Product release version (SemVer) is strictly decoupled from the C ABI SONAME/SOVERSION (1.0.0 / 1).
 project(zwaan_engine VERSION 0.1.0 LANGUAGES C CXX)
-set(ZWAAN_PRODUCT_VERSION "0.1.0-beta.1")
+set(ZWAAN_PRODUCT_VERSION "0.1.0-beta.2")
 set(ZWAAN_ABI_SO_VERSION "1.0.0")
 set(ZWAAN_ABI_SOVERSION "1")
 

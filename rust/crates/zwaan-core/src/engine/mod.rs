@@ -1,4 +1,4 @@
-//! Safe RAII Rust bindings over `include/zwaan_engine.h` (`libargus_engine.so`).
+//! Safe RAII Rust bindings over `include/zwaan_engine.h` (`libzwaan_native_engine.so`).
 //!
 //! Ownership & Lifetime Guarantees:
 //! - Drop order enforced via `Arc`: `NativeContext` -> `NativeModel` -> `NativeEngine` -> `_lib`.
@@ -69,8 +69,8 @@ struct CancelState {
     engine: Arc<EngineInner>,
 }
 
-// SAFETY: `argus_context_cancel` and `argus_context_reset_cancel` are lock-free atomic operations
-// safe from any thread while `handle` is still `Some` (cleared before `argus_context_free`).
+// SAFETY: `zwaan_context_cancel` and `zwaan_context_reset_cancel` are lock-free atomic operations
+// safe from any thread while `handle` is still `Some` (cleared before `zwaan_context_free`).
 unsafe impl Send for CancelState {}
 unsafe impl Sync for CancelState {}
 
@@ -110,7 +110,7 @@ pub struct NativeEngine {
 
 impl NativeEngine {
     pub fn open(params: &EngineParams) -> EngineResult<Self> {
-        Self::open_internal(EngineImplementation::Reference, None, params)
+        Self::open_internal(EngineImplementation::Native, None, params)
     }
 
     pub fn open_with_implementation(
@@ -121,6 +121,10 @@ impl NativeEngine {
     }
 
     pub fn open_from_path(lib_path: &Path, params: &EngineParams) -> EngineResult<Self> {
+        Self::open_internal(EngineImplementation::Native, Some(lib_path), params)
+    }
+
+    pub fn open_reference_from_path(lib_path: &Path, params: &EngineParams) -> EngineResult<Self> {
         Self::open_internal(EngineImplementation::Reference, Some(lib_path), params)
     }
 
@@ -140,7 +144,7 @@ impl NativeEngine {
         check_status(&syms, st)?;
         let raw = NonNull::new(raw).ok_or_else(|| EngineError::Native {
             status: EngineStatus::InternalError,
-            message: "argus_engine_create returned NULL handle with OK status".to_string(),
+            message: "zwaan_engine_create returned NULL handle with OK status".to_string(),
         })?;
         Ok(Self {
             inner: Arc::new(EngineInner { raw, syms }),
@@ -285,7 +289,7 @@ impl NativeEngine {
         check_status(&self.inner.syms, st)?;
         let raw = NonNull::new(raw_model).ok_or_else(|| EngineError::Native {
             status: EngineStatus::InternalError,
-            message: "argus_model_load returned NULL handle with OK status".to_string(),
+            message: "zwaan_model_load returned NULL handle with OK status".to_string(),
         })?;
         Ok(NativeModel {
             inner: Arc::new(ModelInner {

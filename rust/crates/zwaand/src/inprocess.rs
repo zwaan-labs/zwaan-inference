@@ -202,7 +202,11 @@ impl Default for InProcessRuntime {
 
 impl InProcessRuntime {
     pub fn new() -> Self {
-        Self::with_implementation(EngineImplementation::Reference)
+        Self::with_implementation(EngineImplementation::Native)
+    }
+
+    pub fn implementation(&self) -> EngineImplementation {
+        self.implementation
     }
 
     pub fn with_implementation(implementation: EngineImplementation) -> Self {
@@ -302,6 +306,21 @@ impl InProcessRuntime {
         let model_path = PathBuf::from(&model_path_str);
         if !model_path.is_file() {
             return Err(format!("model file not found: {}", model_path.display()));
+        }
+        // Fail closed on features not yet implemented in native in-process mode (zero silent omission).
+        if self.implementation == EngineImplementation::Native {
+            if cfg.embeddings {
+                return Err("embeddings/pooling mode is not supported in native in-process mode yet; use explicit --engine subprocess --engine-backend reference".into());
+            }
+            if cfg.draft_model.is_some() || cfg.adaptive_mtp {
+                return Err("speculative drafting / Adaptive MTP is not supported in native in-process mode yet; use explicit --engine subprocess --engine-backend reference".into());
+            }
+            if cfg.vision_enabled && cfg.mmproj.is_some() {
+                return Err("multimodal vision projector (mmproj) is not supported in native in-process mode yet; disable vision or use explicit --engine subprocess --engine-backend reference".into());
+            }
+            if cfg.lora_paths.as_ref().is_some_and(|v| !v.is_empty()) {
+                return Err("runtime LoRA adapters are not supported in native in-process mode yet; use explicit --engine subprocess --engine-backend reference".into());
+            }
         }
 
         // Cleanly stop any previous scheduler worker before reloading.

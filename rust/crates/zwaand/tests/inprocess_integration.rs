@@ -16,10 +16,9 @@ use zwaand::{build_router, AppState, DaemonOptions};
 #[tokio::test]
 async fn inprocess_mode_never_enables_subprocess_supervisor() {
     let tmp = tempfile::tempdir().unwrap();
-    let cfg = ZwaanConfig {
-        engine_mode: "inprocess".into(),
-        ..Default::default()
-    };
+    let cfg = ZwaanConfig::default();
+    assert_eq!(cfg.engine_mode, "inprocess");
+    assert_eq!(cfg.engine_backend, "native");
     let state = AppState::new(DaemonOptions {
         config: cfg,
         config_path: tmp.path().join("config.json"),
@@ -60,6 +59,7 @@ async fn live_inprocess_http_sse_stop_and_disconnect_cancel_recovery() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = ZwaanConfig {
         engine_mode: "inprocess".into(),
+        engine_backend: "reference".into(),
         llama_server_model: Some(model_path.to_string_lossy().into_owned()),
         num_ctx: 2048,
         kv_cache_type: "q8_0".into(),

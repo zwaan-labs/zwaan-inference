@@ -68,7 +68,7 @@ pub const ENGINE_MODES: &[&str] = &["subprocess", "inprocess"];
 pub const ENGINE_BACKENDS: &[&str] = &["reference", "native"];
 
 fn default_engine_backend() -> String {
-    "reference".into()
+    "native".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -233,9 +233,9 @@ pub struct ZwaanConfig {
     pub gpu_device: Option<String>,
     /// Lazy tensor loading policy for large PLE/N-gram tables (`auto`, `on`, or `off`).
     pub lazy_mode: Option<String>,
-    /// Opt-in closed-loop Adaptive MTP draft-length controller (`ARGUS_ADAPTIVE_MTP=1`, default OFF).
+    /// Opt-in closed-loop Adaptive MTP draft-length controller (reference backend only, default OFF).
     pub adaptive_mtp: bool,
-    /// Optional P3 H2D chunk size override in MiB (`1..=16`, forwarded as `ARGUS_P3_CHUNK_MIB`).
+    /// Optional P3 H2D chunk size override in MiB (`1..=16`, reference backend only).
     pub p3_chunk_mib: Option<u32>,
     /// Optional explicit `-ngl` override (`0` forces CPU-only).
     pub n_gpu_layers: Option<i32>,
@@ -251,9 +251,9 @@ pub struct ZwaanConfig {
     pub numa_policy: Option<String>,
     /// Optional custom path for universal `calibration_store.json`.
     pub calibration_store_path: Option<String>,
-    /// Execution engine transport (`subprocess` = managed `llama-server` [default], `inprocess` = direct C ABI).
+    /// Execution engine transport (`inprocess` = direct native C ABI [default], `subprocess` = explicit legacy `llama-server`).
     pub engine_mode: String,
-    /// Inference engine implementation (`reference` = `libargus_engine` [default], `native` = zero-`libllama` `libargus_native_engine`).
+    /// Inference engine implementation (`native` = zero-`libllama` `libzwaan_native_engine` [default], `reference` = explicit legacy adapter).
     #[serde(default = "default_engine_backend")]
     pub engine_backend: String,
     /// Opt-in Z2 heterogeneous paged KV for in-process continuous batching (default `false`).
@@ -355,8 +355,8 @@ impl Default for ZwaanConfig {
             cpu_affinity: None,
             numa_policy: None,
             calibration_store_path: None,
-            engine_mode: "subprocess".into(),
-            engine_backend: "reference".into(),
+            engine_mode: "inprocess".into(),
+            engine_backend: "native".into(),
             inprocess_paged_kv: false,
             inprocess_paged_block_size: None,
             inprocess_max_active_seqs: None,
@@ -371,11 +371,9 @@ pub fn resolve_runtime_dir_with<F>(get: F) -> PathBuf
 where
     F: Fn(&str) -> Option<String>,
 {
-    for key in ["ZWAAN_RUNTIME_DIR", "ARGUS_RUNTIME_DIR"] {
-        if let Some(explicit) = get(key) {
-            if !explicit.trim().is_empty() {
-                return PathBuf::from(explicit);
-            }
+    if let Some(explicit) = get("ZWAAN_RUNTIME_DIR") {
+        if !explicit.trim().is_empty() {
+            return PathBuf::from(explicit);
         }
     }
     if cfg!(windows) {
@@ -759,15 +757,9 @@ impl ZwaanConfig {
     {
         let non_empty = |suffix: &str| {
             let zwaan_key = format!("ZWAAN_{suffix}");
-            let argus_key = format!("ARGUS_{suffix}");
             get(&zwaan_key)
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    get(&argus_key)
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                })
         };
         let parse_bool = |name: &str, raw: &str| -> Result<bool> {
             match raw.to_ascii_lowercase().as_str() {

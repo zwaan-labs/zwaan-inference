@@ -96,10 +96,10 @@ pub enum Commands {
         wait_timeout: u64,
         #[arg(long, default_value_t = false)]
         foreground: bool,
-        /// Execution engine transport (`subprocess` = managed llama-server [default], `inprocess` = direct C ABI).
+        /// Execution engine transport (`inprocess` = direct C ABI [default], `subprocess` = explicit legacy llama-server).
         #[arg(long)]
         engine: Option<String>,
-        /// Inference engine implementation (`reference` = libzwaan_engine [default], `native` = zero-libllama libzwaan_native_engine).
+        /// Inference engine implementation (`native` = zero-libllama libzwaan_native_engine [default], `reference` = explicit legacy adapter).
         #[arg(long, env = "ZWAAN_ENGINE_BACKEND")]
         engine_backend: Option<String>,
     },
@@ -313,10 +313,10 @@ pub enum Commands {
         url: Option<String>,
         #[arg(long, env = "ZWAAN_API_TOKEN")]
         api_token: Option<String>,
-        /// Execution engine transport (`subprocess` = talk to zwaand [default], `inprocess` = direct C ABI).
+        /// Execution engine transport (`inprocess` = direct C ABI [default], `subprocess` = talk to zwaand/legacy).
         #[arg(long)]
         engine: Option<String>,
-        /// Inference engine implementation (`reference` = libzwaan_engine [default], `native` = zero-libllama libzwaan_native_engine).
+        /// Inference engine implementation (`native` = zero-libllama libzwaan_native_engine [default], `reference` = explicit legacy adapter).
         #[arg(long, env = "ZWAAN_ENGINE_BACKEND")]
         engine_backend: Option<String>,
         /// Direct GGUF model path when using `zwaan chat --engine inprocess`.

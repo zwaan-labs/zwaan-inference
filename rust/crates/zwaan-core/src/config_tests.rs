@@ -21,10 +21,12 @@ fn auto_memory_settings_are_opt_in_and_round_trip() {
     assert_eq!(parse_num_ctx("512"), Ok(512));
     assert!(parse_num_ctx("4294967295").is_err());
     automatic
-        .apply_env_lookup(|key| (key == "ARGUS_NUM_CTX").then(|| "256".to_string()))
+        .apply_env_lookup(|key| (key == "ZWAAN_NUM_CTX").then(|| "256".to_string()))
         .unwrap();
     assert_eq!(automatic.num_ctx, 256);
     assert_eq!(automatic.kv_cache_type, "auto");
+    assert_eq!(automatic.engine_mode, "inprocess");
+    assert_eq!(automatic.engine_backend, "native");
 }
 
 #[test]
@@ -152,14 +154,14 @@ fn env_overrides_precedence_and_validation() {
     assert_eq!(cfg.decode_profile, 0);
 
     let env = std::collections::HashMap::from([
-        ("ARGUS_NUM_CTX", "32768"),
-        ("ARGUS_UBATCH_SIZE", "256"),
-        ("ARGUS_VOC_DIR", "/tmp/voc"),
-        ("ARGUS_CUDA_GRAPH_EXT", "off"),
-        ("ARGUS_DECODE_PROFILE", "2"),
-        ("ARGUS_P3_UNREPACK_THREADS", "4"),
-        ("ARGUS_P3_COALESCE", "false"),
-        ("ARGUS_DYNAMIC_K_POLICY", "balanced"),
+        ("ZWAAN_NUM_CTX", "32768"),
+        ("ZWAAN_UBATCH_SIZE", "256"),
+        ("ZWAAN_VOC_DIR", "/tmp/voc"),
+        ("ZWAAN_CUDA_GRAPH_EXT", "off"),
+        ("ZWAAN_DECODE_PROFILE", "2"),
+        ("ZWAAN_P3_UNREPACK_THREADS", "4"),
+        ("ZWAAN_P3_COALESCE", "false"),
+        ("ZWAAN_DYNAMIC_K_POLICY", "balanced"),
     ]);
     cfg.apply_env_lookup(|k| env.get(k).map(|v| (*v).to_string()))
         .unwrap();
@@ -175,22 +177,22 @@ fn env_overrides_precedence_and_validation() {
 
     let mut bad = ZwaanConfig::default();
     assert!(bad
-        .apply_env_lookup(|k| (k == "ARGUS_DECODE_PROFILE").then(|| "9".into()))
+        .apply_env_lookup(|k| (k == "ZWAAN_DECODE_PROFILE").then(|| "9".into()))
         .is_err());
     let mut bad2 = ZwaanConfig::default();
     assert!(bad2
-        .apply_env_lookup(|k| (k == "ARGUS_DYNAMIC_K_POLICY").then(|| "turbo".into()))
+        .apply_env_lookup(|k| (k == "ZWAAN_DYNAMIC_K_POLICY").then(|| "turbo".into()))
         .is_err());
     let mut bad3 = ZwaanConfig::default();
     assert!(bad3
-        .apply_env_lookup(|k| (k == "ARGUS_UBATCH_SIZE").then(|| "8".into()))
+        .apply_env_lookup(|k| (k == "ZWAAN_UBATCH_SIZE").then(|| "8".into()))
         .is_err());
     let mut bad4 = ZwaanConfig::default();
     assert!(bad4
-        .apply_env_lookup(|k| (k == "ARGUS_CUDA_GRAPH_EXT").then(|| "maybe".into()))
+        .apply_env_lookup(|k| (k == "ZWAAN_CUDA_GRAPH_EXT").then(|| "maybe".into()))
         .is_err());
 
-    // ZWAAN_* takes precedence over legacy ARGUS_*; legacy runtime dir reused without moving.
+    // Legacy ARGUS_* env vars are ignored in Z5.1; canonical ZWAAN_* applies cleanly.
     let mut zcfg = ZwaanConfig::default();
     let zenv = std::collections::HashMap::from([
         ("ZWAAN_PORT", "9090"),
@@ -203,7 +205,7 @@ fn env_overrides_precedence_and_validation() {
         .unwrap();
     assert_eq!(zcfg.port, 9090);
     assert_eq!(zcfg.num_ctx, 8192);
-    assert_eq!(zcfg.vram_profile, "decode");
+    assert_eq!(zcfg.vram_profile, DEFAULT_VRAM_PROFILE);
 
     let home_tmp = TempDir::new().unwrap();
     let hstr = home_tmp.path().to_string_lossy().to_string();

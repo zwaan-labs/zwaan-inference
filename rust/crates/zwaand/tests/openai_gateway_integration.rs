@@ -220,6 +220,8 @@ async fn openai_v1_endpoints_validation_usage_tools_and_isolation() {
     let tmp = TempDir::new().unwrap();
     let (up_addr, up) = spawn_mock_oai(0).await;
     let cfg = ZwaanConfig {
+        engine_mode: "subprocess".into(),
+        engine_backend: "reference".into(),
         api_token: Some("oai_secret_token_xyz".into()),
         ..Default::default()
     };
@@ -410,6 +412,8 @@ async fn openai_backpressure_cancellation_and_internal_backend_key_isolation() {
     let tmp = TempDir::new().unwrap();
     let (up_addr, _up) = spawn_mock_oai(60).await;
     let cfg = ZwaanConfig {
+        engine_mode: "subprocess".into(),
+        engine_backend: "reference".into(),
         max_queue_depth: 1,
         ..Default::default()
     };
@@ -485,6 +489,8 @@ async fn openai_backpressure_cancellation_and_internal_backend_key_isolation() {
         )
         .unwrap();
         let mcfg = ZwaanConfig {
+            engine_mode: "subprocess".into(),
+            engine_backend: "reference".into(),
             llama_server_bin: Some(fake_bin.to_string_lossy().into_owned()),
             llama_server_model: Some(model_a.to_string_lossy().into_owned()),
             ..Default::default()
@@ -583,6 +589,8 @@ async fn non_moe_model_rejects_moe_params_with_http_400_and_reports_capabilities
 
     let (up_addr, up) = spawn_mock_oai(0).await;
     let cfg = ZwaanConfig {
+        engine_mode: "subprocess".into(),
+        engine_backend: "reference".into(),
         llama_server_model: Some(dense_model.to_string_lossy().into_owned()),
         ..Default::default()
     };

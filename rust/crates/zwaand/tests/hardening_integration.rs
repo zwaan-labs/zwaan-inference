@@ -109,6 +109,8 @@ async fn caches_hit_and_invalidate_on_file_update_lora_mutation_and_model_switch
     let (up_addr, upstream) = spawn_counting_upstream(model_a.clone()).await;
 
     let cfg = ZwaanConfig {
+        engine_mode: "subprocess".into(),
+        engine_backend: "reference".into(),
         llama_server_model: Some(model_a.to_string_lossy().into_owned()),
         llama_server_port: up_addr.port(),
         ..Default::default()
@@ -263,6 +265,8 @@ async fn memory_fit_refusal_does_not_spawn_backend_process() {
 
     let sup = ProcessSupervisor::new(true, tmp.path().join("runtime"), None);
     let cfg = ZwaanConfig {
+        engine_mode: "subprocess".into(),
+        engine_backend: "reference".into(),
         llama_server_model: Some(model.to_string_lossy().into_owned()),
         llama_server_bin: Some(fake_backend.to_string_lossy().into_owned()),
         memory_fit_preflight: true,

@@ -490,7 +490,7 @@ pub struct ZwaanEngineSymbols {
         *mut usize,
     ) -> zwaan_status_t,
     pub loaded_path: PathBuf,
-    // Kept last so `_lib` is dropped only after parent struct drop calls `argus_engine_free`.
+    // Kept last so `_lib` is dropped only after parent struct drop calls `zwaan_engine_free`.
     _lib: Library,
 }
 
@@ -500,7 +500,7 @@ unsafe impl Sync for ZwaanEngineSymbols {}
 
 impl ZwaanEngineSymbols {
     pub fn load(explicit_path: Option<&Path>) -> Result<Self, String> {
-        Self::load_for(EngineImplementation::Reference, explicit_path)
+        Self::load_for(EngineImplementation::Native, explicit_path)
     }
 
     pub fn load_for(
@@ -509,21 +509,18 @@ impl ZwaanEngineSymbols {
     ) -> Result<Self, String> {
         let candidates = candidate_library_paths_for(impl_kind, explicit_path);
         let (lib_label, env_hint) = match impl_kind {
+            EngineImplementation::Native => ("libzwaan_native_engine", "ZWAAN_NATIVE_ENGINE_LIB"),
             EngineImplementation::Reference => (
-                "libzwaan_engine/libargus_engine",
-                "ZWAAN_ENGINE_LIB or ARGUS_ENGINE_LIB",
-            ),
-            EngineImplementation::Native => (
-                "libzwaan_native_engine/libargus_native_engine",
-                "ZWAAN_NATIVE_ENGINE_LIB or ARGUS_NATIVE_ENGINE_LIB",
+                "libzwaan_engine (optional legacy reference adapter)",
+                "ZWAAN_ENGINE_LIB",
             ),
         };
         let mut errors = Vec::new();
         for cand in candidates {
             // SAFETY: loading shared library whose exported symbols strictly match
-            // `include/zwaan_engine.h` (verified against `argus_engine_abi_version()` below).
+            // `include/zwaan_engine.h` (verified against `zwaan_engine_abi_version()` below).
             match unsafe { Library::new(&cand) } {
-                Ok(lib) => match Self::resolve(lib, cand.clone()) {
+                Ok(lib) => match Self::resolve(lib, cand.clone(), impl_kind) {
                     Ok(syms) => return Ok(syms),
                     Err(e) => errors.push(format!("{}: {}", cand.display(), e)),
                 },
@@ -536,18 +533,38 @@ impl ZwaanEngineSymbols {
         ))
     }
 
-    fn resolve(lib: Library, loaded_path: PathBuf) -> Result<Self, String> {
+    fn resolve(
+        lib: Library,
+        loaded_path: PathBuf,
+        impl_kind: EngineImplementation,
+    ) -> Result<Self, String> {
+        let allow_legacy = impl_kind == EngineImplementation::Reference;
         macro_rules! sym {
             ($zwaan:literal, $legacy:literal) => {{
-                // SAFETY: canonical `zwaan_*` and legacy `argus_*` symbols share ABI v1 layout.
-                let found = unsafe { lib.get($zwaan) }.or_else(|_| unsafe { lib.get($legacy) });
+                // SAFETY: `Native` requires canonical `zwaan_*` symbols; legacy `argus_*`
+                // lookup is restricted to explicit opt-in `Reference` transition loads.
+                let found = unsafe { lib.get($zwaan) }.or_else(|e| {
+                    if allow_legacy {
+                        unsafe { lib.get($legacy) }
+                    } else {
+                        Err(e)
+                    }
+                });
                 *found.map_err(|e| {
-                    format!(
-                        "missing symbol {}/{}: {}",
-                        String::from_utf8_lossy($zwaan),
-                        String::from_utf8_lossy($legacy),
-                        e
-                    )
+                    if allow_legacy {
+                        format!(
+                            "missing symbol {}/{}: {}",
+                            String::from_utf8_lossy($zwaan),
+                            String::from_utf8_lossy($legacy),
+                            e
+                        )
+                    } else {
+                        format!(
+                            "missing canonical symbol {}: {}",
+                            String::from_utf8_lossy($zwaan),
+                            e
+                        )
+                    }
                 })?
             }};
         }
@@ -654,7 +671,7 @@ impl ZwaanEngineSymbols {
 }
 
 pub fn candidate_library_paths(explicit_path: Option<&Path>) -> Vec<PathBuf> {
-    candidate_library_paths_for(EngineImplementation::Reference, explicit_path)
+    candidate_library_paths_for(EngineImplementation::Native, explicit_path)
 }
 
 pub fn candidate_library_paths_for(
@@ -664,7 +681,25 @@ pub fn candidate_library_paths_for(
     if let Some(p) = explicit_path {
         return vec![p.to_path_buf()];
     }
-    let (so_names, env_vars): (&[&str], &[&str]) = match impl_kind {
+    let (so_names, env_vars, dev_dirs): (&[&str], &[&str], &[&str]) = match impl_kind {
+        EngineImplementation::Native => (
+            #[cfg(windows)]
+            &["zwaan_native_engine.dll"],
+            #[cfg(target_os = "macos")]
+            &[
+                "libzwaan_native_engine.dylib",
+                "libzwaan_native_engine.1.dylib",
+            ],
+            #[cfg(not(any(windows, target_os = "macos")))]
+            &["libzwaan_native_engine.so", "libzwaan_native_engine.so.1"],
+            &["ZWAAN_NATIVE_ENGINE_LIB"],
+            &[
+                "build-native/out",
+                "build-native-cuda/out",
+                "build/out",
+                "build",
+            ],
+        ),
         EngineImplementation::Reference => (
             #[cfg(windows)]
             &["zwaan_engine.dll", "argus_engine.dll"],
@@ -682,26 +717,12 @@ pub fn candidate_library_paths_for(
                 "libargus_engine.so",
                 "libargus_engine.so.1",
             ],
-            &["ZWAAN_ENGINE_LIB", "ARGUS_ENGINE_LIB"],
-        ),
-        EngineImplementation::Native => (
-            #[cfg(windows)]
-            &["zwaan_native_engine.dll", "argus_native_engine.dll"],
-            #[cfg(target_os = "macos")]
+            &["ZWAAN_ENGINE_LIB"],
             &[
-                "libzwaan_native_engine.dylib",
-                "libzwaan_native_engine.1.dylib",
-                "libargus_native_engine.dylib",
-                "libargus_native_engine.1.dylib",
+                "scratch/llama.cpp-v240/build-cuda/bin",
+                "scratch/llama.cpp-v240/build/bin",
+                "build",
             ],
-            #[cfg(not(any(windows, target_os = "macos")))]
-            &[
-                "libzwaan_native_engine.so",
-                "libzwaan_native_engine.so.1",
-                "libargus_native_engine.so",
-                "libargus_native_engine.so.1",
-            ],
-            &["ZWAAN_NATIVE_ENGINE_LIB", "ARGUS_NATIVE_ENGINE_LIB"],
         ),
     };
     let mut out = Vec::new();
@@ -729,11 +750,7 @@ pub fn candidate_library_paths_for(
     }
     if let Ok(cwd) = std::env::current_dir() {
         for base in cwd.ancestors().take(6) {
-            for rel_dir in [
-                "scratch/llama.cpp-v240/build-cuda/bin",
-                "scratch/llama.cpp-v240/build/bin",
-                "build",
-            ] {
+            for rel_dir in dev_dirs {
                 for name in so_names {
                     let p = base.join(rel_dir).join(name);
                     if p.exists() && !out.contains(&p) {
@@ -754,29 +771,34 @@ mod load_order_tests {
     use super::*;
 
     #[test]
-    fn zwaan_library_names_precede_legacy_argus_names() {
+    fn native_candidates_exclude_legacy_and_reference_paths() {
         let cands = candidate_library_paths_for(EngineImplementation::Native, None);
-        let tail: Vec<String> = cands
-            .iter()
-            .filter_map(|p| {
-                if p.components().count() == 1 {
-                    p.file_name().and_then(|s| s.to_str()).map(String::from)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let first_zwaan = tail
-            .iter()
-            .position(|n| n.contains("zwaan"))
-            .expect("zwaan name");
-        let first_argus = tail
-            .iter()
-            .position(|n| n.contains("argus"))
-            .expect("argus name");
         assert!(
-            first_zwaan < first_argus,
-            "zwaan library must be tried before legacy argus: {tail:?}"
+            cands.iter().any(|p| p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.contains("zwaan_native_engine"))),
+            "Native candidate list must include canonical zwaan_native_engine: {cands:?}"
+        );
+        for p in &cands {
+            let s = p.to_string_lossy().to_ascii_lowercase();
+            assert!(
+                !s.contains("argus"),
+                "Native candidate leaked legacy argus path: {s}"
+            );
+            assert!(
+                !s.contains("llama.cpp"),
+                "Native candidate leaked llama.cpp path: {s}"
+            );
+            assert!(
+                !s.contains("libzwaan_engine.") && !s.contains("zwaan_engine.dll"),
+                "Native candidate leaked reference library: {s}"
+            );
+        }
+        assert_eq!(
+            candidate_library_paths(None),
+            cands,
+            "Default candidate_library_paths must resolve Native"
         );
     }
 }

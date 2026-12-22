@@ -2,14 +2,14 @@
 //!
 //! Thresholds are NEVER hardcoded as universal machine-specific constants in source code.
 //! Instead, measured K2/K4/K8 crossover thresholds are stored in a versioned JSON profile store
-//! (`~/.argus_runtime/p3_profiles.json` or `ARGUS_P3_PROFILES_PATH`) keyed by:
+//! (`~/.config/zwaan/p3_profiles.json`, legacy read-only `~/.argus_runtime/p3_profiles.json`, or `ZWAAN_P3_PROFILES_PATH`) keyed by:
 //!   - model fingerprint (`architecture`, layers, experts, default K, exact file size)
 //!   - quantization fingerprint (sorted MoE tensor GGML type IDs + repack eligibility)
 //!   - hardware fingerprint (GPU model, VRAM GiB bucket, CPU model, SIMD ISA tag)
 //!   - load mode (`repack`, `mmap`, or `none`)
 //!
 //! When no exact fingerprint match exists, `resolve_p3_min_tokens_by_k` returns `None` and
-//! `libargus` falls back to its separate hardware-agnostic `CPU_REPACK` vs `mmap` policies.
+//! the reference backend falls back to its separate hardware-agnostic `CPU_REPACK` vs `mmap` policies.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -60,7 +60,7 @@ impl Default for P3ProfileStore {
 }
 
 pub fn default_p3_profiles_path() -> PathBuf {
-    if let Ok(p) = std::env::var("ARGUS_P3_PROFILES_PATH") {
+    if let Ok(p) = std::env::var("ZWAAN_P3_PROFILES_PATH") {
         let trimmed = p.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);

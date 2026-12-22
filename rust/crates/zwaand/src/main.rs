@@ -29,10 +29,10 @@ struct Cli {
     /// Spawn and supervise `llama-server` directly from config.json.
     #[arg(long, default_value_t = false)]
     manage_backend: bool,
-    /// Explicitly permit binding to a non-loopback address (requires --api-token or ARGUS_API_TOKEN).
+    /// Explicitly permit binding to a non-loopback address (requires --api-token or ZWAAN_API_TOKEN).
     #[arg(long, default_value_t = false)]
     allow_remote: bool,
-    /// Bearer token required for /api/* when exposing remotely (or ZWAAN_API_TOKEN / ARGUS_API_TOKEN).
+    /// Bearer token required for /api/* when exposing remotely (or ZWAAN_API_TOKEN).
     #[arg(long)]
     api_token: Option<String>,
     /// Telemetry polling interval in seconds (off HTTP hot path).
@@ -41,10 +41,10 @@ struct Cli {
     /// Emit structured JSON logs.
     #[arg(long, default_value_t = false)]
     json_logs: bool,
-    /// Execution engine transport (`subprocess` = managed llama-server [default], `inprocess` = direct C ABI).
+    /// Execution engine transport (`inprocess` = direct C ABI [default], `subprocess` = explicit legacy llama-server).
     #[arg(long)]
     engine: Option<String>,
-    /// Inference engine implementation (`reference` = libzwaan_engine [default], `native` = zero-libllama libzwaan_native_engine).
+    /// Inference engine implementation (`native` = zero-libllama libzwaan_native_engine [default], `reference` = explicit legacy adapter).
     #[arg(long)]
     engine_backend: Option<String>,
 }

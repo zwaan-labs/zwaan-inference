@@ -632,3 +632,27 @@ def test_canonical_cpu_hash_fails_closed_on_missing_tools_symlink_or_bad_elf(
         zf.writestr("zwaan/_lib/libggml-base.so.1", b"\x7fELF;RPATH=/tmp/dirty;")
     with pytest.raises(ValueError, match="CPU base RUNPATH/RPATH mismatch"):
         csc.extract_cpu_base_sha256(bad_whl, verify_elf=True)
+
+
+def test_hash_directory_canonicalizes_line_endings_and_preserves_binary(tmp_path: Path):
+    lf_dir = tmp_path / "lf"
+    crlf_dir = tmp_path / "crlf"
+    cr_dir = tmp_path / "cr"
+    for d in (lf_dir, crlf_dir, cr_dir):
+        d.mkdir()
+    (lf_dir / "CMakeLists.txt").write_bytes(b"cmake_minimum_required(VERSION 3.18)\nproject(x)\n")
+    (crlf_dir / "CMakeLists.txt").write_bytes(b"cmake_minimum_required(VERSION 3.18)\r\nproject(x)\r\n")
+    (cr_dir / "CMakeLists.txt").write_bytes(b"cmake_minimum_required(VERSION 3.18)\rproject(x)\r")
+
+    h_lf = csc.hash_directory(lf_dir, target_os="linux")
+    assert h_lf == csc.hash_directory(crlf_dir, target_os="linux")
+    assert h_lf == csc.hash_directory(cr_dir, target_os="linux")
+
+    (crlf_dir / "CMakeLists.txt").write_bytes(b"cmake_minimum_required(VERSION 3.20)\r\nproject(x)\r\n")
+    assert csc.hash_directory(crlf_dir, target_os="linux") != h_lf
+
+    bin_lf = tmp_path / "bin_lf.dat"
+    bin_crlf = tmp_path / "bin_crlf.dat"
+    bin_lf.write_bytes(b"\x00header\nbody")
+    bin_crlf.write_bytes(b"\x00header\r\nbody")
+    assert csc.sha256_canonical_text_file(bin_lf) != csc.sha256_canonical_text_file(bin_crlf)

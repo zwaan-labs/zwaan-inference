@@ -141,6 +141,14 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def sha256_canonical_text_file(path: Path) -> str:
+    """Hash text inputs identically across LF/CRLF/CR checkouts; hash raw bytes if NUL is present."""
+    raw = path.read_bytes()
+    if b"\x00" not in raw:
+        raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def hash_directory(root: Path, *, target_os: str | None = "linux") -> str:
     if not root.is_dir():
         raise FileNotFoundError(f"substrate source directory not found: {root}")
@@ -157,7 +165,7 @@ def hash_directory(root: Path, *, target_os: str | None = "linux") -> str:
             continue
         h.update(rel.encode("utf-8"))
         h.update(b"\0")
-        h.update(sha256_file(p).encode("ascii"))
+        h.update(sha256_canonical_text_file(p).encode("ascii"))
         h.update(b"\n")
         hashed_count += 1
     if hashed_count == 0:

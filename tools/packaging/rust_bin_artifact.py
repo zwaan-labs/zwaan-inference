@@ -31,6 +31,14 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def sha256_canonical_text_file(path: Path) -> str:
+    """Hash text inputs identically across LF/CRLF/CR checkouts; hash raw bytes if NUL is present."""
+    raw = path.read_bytes()
+    if b"\x00" not in raw:
+        raw = raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def read_abi_version(header_path: Path) -> str:
     txt = header_path.read_text(encoding="utf-8")
     m = re.search(r"#define\s+ZWAAN_ENGINE_ABI_VERSION\s+([0-9]+u?)", txt)
@@ -104,7 +112,7 @@ def create_manifest(
             "msvc_toolset": msvc_toolset,
             "profile": profile,
             "features": features,
-            "cargo_lock_sha256": sha256_file(cargo_lock_path),
+            "cargo_lock_sha256": sha256_canonical_text_file(cargo_lock_path),
             "abi_version": abi_version,
         },
         "files": files,
@@ -161,7 +169,7 @@ def verify_manifest(
             errs.append(f"missing Cargo.lock: {cargo_lock_path}")
             exp_lock = ""
         else:
-            exp_lock = sha256_file(cargo_lock_path)
+            exp_lock = sha256_canonical_text_file(cargo_lock_path)
         if not _clean(bld.get("rustc_version")):
             errs.append(f"corrupted or missing build rustc_version: {bld.get('rustc_version')!r}")
         for k, exp in (

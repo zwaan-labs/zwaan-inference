@@ -1,0 +1,6 @@
+# Enforce deterministic line endings across Windows and Linux checkouts.
+*.sh text eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+engine/cmake/ggml_substrate/** text eol=lf
+rust/Cargo.lock text eol=lf

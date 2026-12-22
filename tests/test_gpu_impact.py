@@ -498,3 +498,113 @@ def test_windows_cuda_cache_provenance_and_exports_fail_closed(
         identity=ident, dll_path=dll, manifest_path=man_path, require_provenance=True
     )
     assert any("missing required manifest provenance" in e for e in errs_np)
+
+
+def test_windows_cuda_cache_and_rust_manifest_canonicalize_lf_crlf(tmp_path: Path) -> None:
+    import rust_bin_artifact
+
+    lf_src = tmp_path / "sub_lf"
+    crlf_src = tmp_path / "sub_crlf"
+    lf_src.mkdir()
+    crlf_src.mkdir()
+    (lf_src / "CMakeLists.txt").write_bytes(b"cmake_minimum_required(VERSION 3.18)\nset(FOO 1)\n")
+    (crlf_src / "CMakeLists.txt").write_bytes(b"cmake_minimum_required(VERSION 3.18)\r\nset(FOO 1)\r\n")
+    cmd_lf = tmp_path / "build_lf.cmd"
+    cmd_crlf = tmp_path / "build_crlf.cmd"
+    cmd_lf.write_bytes(b"@echo off\nexit /b 0\n")
+    cmd_crlf.write_bytes(b"@echo off\r\nexit /b 0\r\n")
+
+    id_lf = windows_cuda_cache.build_identity(
+        upstream_rev="1579b02545274244eb159d204218d8dfab37baf0",
+        substrate_src_dir=lf_src,
+        msvc_toolset="14.44.35207",
+        cuda_toolkit_version="12.8.0",
+        cuda_architectures="75-virtual;80-virtual;86-real;89-real",
+        cmake_flags=["-DGGML_CUDA=ON"],
+        build_script_path=cmd_lf,
+    )
+    id_crlf = windows_cuda_cache.build_identity(
+        upstream_rev="1579b02545274244eb159d204218d8dfab37baf0",
+        substrate_src_dir=crlf_src,
+        msvc_toolset="14.44.35207",
+        cuda_toolkit_version="12.8.0",
+        cuda_architectures="75-virtual;80-virtual;86-real;89-real",
+        cmake_flags=["-DGGML_CUDA=ON"],
+        build_script_path=cmd_crlf,
+    )
+    assert id_lf == id_crlf
+    assert windows_cuda_cache.compute_cache_key(id_lf) == windows_cuda_cache.compute_cache_key(id_crlf)
+
+    # Content change still invalidates build script hash.
+    cmd_crlf.write_bytes(b"@echo off\r\nexit /b 1\r\n")
+    id_changed = windows_cuda_cache.build_identity(
+        upstream_rev="1579b02545274244eb159d204218d8dfab37baf0",
+        substrate_src_dir=crlf_src,
+        msvc_toolset="14.44.35207",
+        cuda_toolkit_version="12.8.0",
+        cuda_architectures="75-virtual;80-virtual;86-real;89-real",
+        cmake_flags=["-DGGML_CUDA=ON"],
+        build_script_path=cmd_crlf,
+    )
+    assert windows_cuda_cache.compute_cache_key(id_changed) != windows_cuda_cache.compute_cache_key(id_lf)
+
+    # Windows producer (CRLF Cargo.lock) must verify on Linux consumer (LF Cargo.lock).
+    bin_dir = tmp_path / "bins"
+    bin_dir.mkdir()
+    (bin_dir / "zwaan.exe").write_bytes(b"MZ-cli")
+    (bin_dir / "zwaand.exe").write_bytes(b"MZ-daemon")
+    lock_crlf = tmp_path / "Cargo.crlf.lock"
+    lock_lf = tmp_path / "Cargo.lf.lock"
+    lock_crlf.write_bytes(b"version = 4\r\n[[package]]\r\nname = \"zwaan\"\r\n")
+    lock_lf.write_bytes(b"version = 4\n[[package]]\nname = \"zwaan\"\n")
+    man = rust_bin_artifact.create_manifest(
+        bin_dir=bin_dir,
+        target="x86_64-pc-windows-msvc",
+        rustc_version="rustc 1.100.1",
+        msvc_toolset="14.44.35207",
+        profile="release",
+        features="default",
+        cargo_lock_path=lock_crlf,
+        abi_version="1u",
+        git_sha="a" * 40,
+        run_id="42",
+        workflow="windows-ci",
+        source_ref="refs/heads/main",
+    )
+    man_path = tmp_path / "rust-bin-manifest.json"
+    man_path.write_text(json.dumps(man), encoding="utf-8")
+    assert (
+        rust_bin_artifact.verify_manifest(
+            manifest_path=man_path,
+            bin_dir=bin_dir,
+            expected_target="x86_64-pc-windows-msvc",
+            expected_rustc_version=None,
+            expected_msvc_toolset="14.44.35207",
+            expected_profile="release",
+            expected_features="default",
+            cargo_lock_path=lock_lf,
+            expected_abi_version="1u",
+            expected_git_sha="a" * 40,
+            expected_run_id="42",
+            expected_workflow="windows-ci",
+            expected_source_ref="refs/heads/main",
+        )
+        == []
+    )
+    lock_lf.write_bytes(b"version = 4\n[[package]]\nname = \"zwaan-changed\"\n")
+    errs = rust_bin_artifact.verify_manifest(
+        manifest_path=man_path,
+        bin_dir=bin_dir,
+        expected_target="x86_64-pc-windows-msvc",
+        expected_rustc_version=None,
+        expected_msvc_toolset="14.44.35207",
+        expected_profile="release",
+        expected_features="default",
+        cargo_lock_path=lock_lf,
+        expected_abi_version="1u",
+        expected_git_sha="a" * 40,
+        expected_run_id="42",
+        expected_workflow="windows-ci",
+        expected_source_ref="refs/heads/main",
+    )
+    assert any("cargo_lock_sha256 mismatch" in e for e in errs)

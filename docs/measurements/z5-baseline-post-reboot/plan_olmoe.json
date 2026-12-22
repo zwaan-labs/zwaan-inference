@@ -1,0 +1,277 @@
+{
+  "adaptive": {
+    "confidence": "calibrated_analytical",
+    "explain_summary": "Selected native_moe_hybrid_hot_cache (est. decode 350.31 tok/s / 2.85 ms/tok, prefill 12625.1 tok/s, bottleneck=DdrBandwidthBound; MEETS target budget <= 25.00 ms/tok). Rejected 4 alternatives.",
+    "hardware": {
+      "ddr_bw_measured": true,
+      "ddr_optimal_threads": 4,
+      "ddr_peak_gbs": 39.19,
+      "gpu": {
+        "backend": "cuda",
+        "bus_id": "0000:01:00.0",
+        "est_vram_bw_gbs": 192.0,
+        "free_vram_bytes": 3966867866,
+        "index": 0,
+        "is_unified_memory": false,
+        "name": "NVIDIA GeForce RTX 3050 Ti Laptop GPU",
+        "pcie_bw_measured": true,
+        "pcie_h2d_pageable_gbs": 1.72,
+        "pcie_h2d_pinned_gbs": 3.13,
+        "total_vram_bytes": 4294967296
+      },
+      "isa_summary": "avx512vnni+avx2",
+      "l3_kib": 8192,
+      "logical_cores": 8,
+      "os": "linux",
+      "physical_cores": 4,
+      "psi_full_avg10": 0.0,
+      "psi_some_avg10": 0.04,
+      "ram_available_bytes": 22291677184,
+      "ram_total_bytes": 33416753972,
+      "storage_bw_measured": false,
+      "storage_is_rotational": null,
+      "storage_seq_read_gbs": 0.5,
+      "swap_used_bytes": 2913782989
+    },
+    "limitations": [
+      "Storage sequential read bandwidth uses conservative class default.",
+      "Expert cache hit rate uses concave fraction heuristic until workload routing telemetry is provided."
+    ],
+    "model": {
+      "active_moe_bytes_per_token": 291504128,
+      "architecture": "olmoe",
+      "avg_single_expert_bytes": 2277376,
+      "cpu_scratch_bytes": 201326592,
+      "gpu_non_moe_bytes": 195143680,
+      "gpu_scratch_bytes": 251658240,
+      "has_sparse_indexer": false,
+      "is_hybrid_recurrent": false,
+      "is_moe": true,
+      "kv_cache_bytes": 75497472,
+      "kv_type": "q4_0",
+      "max_moe_layer_bytes": 145752064,
+      "moe_layers": 16,
+      "moe_total_bytes": 2332033024,
+      "n_ctx": 2048,
+      "n_experts": 64,
+      "n_experts_used": 8,
+      "n_layers": 16,
+      "n_seq_max": 1,
+      "non_moe_bytes": 228947968,
+      "ple_bytes": 0,
+      "qsa_kpool_bytes": 0,
+      "recurrent_state_bytes": 0,
+      "total_model_bytes": 2560980992
+    },
+    "rejected": [
+      {
+        "cost": {
+          "bottleneck": "vram_bandwidth_bound",
+          "decode_expert_ms": 1.52,
+          "decode_ms_per_tok": 3.44,
+          "decode_non_expert_ms": 1.88,
+          "decode_storage_ms": 0.0,
+          "decode_sync_ms": 0.05,
+          "decode_tok_s": 290.51,
+          "decode_transfer_ms": 0.0,
+          "dma_overlap_credit_ms": 0.0,
+          "est_expert_cache_hit_rate": 1.0,
+          "meets_target_decode_tok_s": true,
+          "prefill_ms_per_tok": 0.04,
+          "prefill_tok_s": 25250.29,
+          "target_budget_ms_per_tok": 25.0
+        },
+        "est_ram_required_bytes": 302239744,
+        "est_vram_required_bytes": 3659638784,
+        "feasible": true,
+        "hot_expert_cache_bytes": 2332033024,
+        "kv_placement": "gpu",
+        "kv_type": "q4_0",
+        "max_concurrency": 1,
+        "n_gpu_layers": 16,
+        "pinned_host_bytes": 0,
+        "prefill_chunk_tokens": 256,
+        "rationale": "All layers (and experts if MoE) resident in VRAM; avoids per-token PCIe streaming.",
+        "rejection_reasons": [
+          "dominated: est. decode 3.44 ms/tok vs selected native_moe_hybrid_hot_cache (2.85 ms/tok)"
+        ],
+        "ring_slots": 0,
+        "strategy": "full_gpu_resident"
+      },
+      {
+        "cost": {
+          "bottleneck": "ddr_bandwidth_bound",
+          "decode_expert_ms": 7.44,
+          "decode_ms_per_tok": 8.9,
+          "decode_non_expert_ms": 1.02,
+          "decode_storage_ms": 0.0,
+          "decode_sync_ms": 0.45,
+          "decode_tok_s": 112.33,
+          "decode_transfer_ms": 0.0,
+          "dma_overlap_credit_ms": 0.0,
+          "est_expert_cache_hit_rate": 0.0,
+          "meets_target_decode_tok_s": true,
+          "prefill_ms_per_tok": 1.92,
+          "prefill_tok_s": 520.0,
+          "target_budget_ms_per_tok": 25.0
+        },
+        "est_ram_required_bytes": 3322855556,
+        "est_vram_required_bytes": 1327605760,
+        "feasible": true,
+        "hot_expert_cache_bytes": 0,
+        "kv_placement": "gpu",
+        "kv_type": "q4_0",
+        "max_concurrency": 1,
+        "n_gpu_layers": 16,
+        "pinned_host_bytes": 0,
+        "prefill_chunk_tokens": 256,
+        "rationale": "Non-expert layers and KV resident on GPU; routed experts evaluated directly from CPU DDR mmap (avoids PCIe transfer).",
+        "rejection_reasons": [
+          "dominated: est. decode 8.90 ms/tok vs selected native_moe_hybrid_hot_cache (2.85 ms/tok)"
+        ],
+        "ring_slots": 0,
+        "strategy": "native_moe_cpu_experts"
+      },
+      {
+        "cost": {
+          "bottleneck": "ddr_bandwidth_bound",
+          "decode_expert_ms": 7.44,
+          "decode_ms_per_tok": 13.36,
+          "decode_non_expert_ms": 5.84,
+          "decode_storage_ms": 0.0,
+          "decode_sync_ms": 0.08,
+          "decode_tok_s": 74.85,
+          "decode_transfer_ms": 0.0,
+          "dma_overlap_credit_ms": 0.0,
+          "est_expert_cache_hit_rate": 0.0,
+          "meets_target_decode_tok_s": true,
+          "prefill_ms_per_tok": 0.42,
+          "prefill_tok_s": 2409.6,
+          "target_budget_ms_per_tok": 25.0
+        },
+        "est_ram_required_bytes": 3830755255,
+        "est_vram_required_bytes": 0,
+        "feasible": true,
+        "hot_expert_cache_bytes": 0,
+        "kv_placement": "cpu",
+        "kv_type": "q4_0",
+        "max_concurrency": 1,
+        "n_gpu_layers": 0,
+        "pinned_host_bytes": 0,
+        "prefill_chunk_tokens": 256,
+        "rationale": "Pure CPU mmap execution; zero GPU/PCIe usage, bounded by host DDR bandwidth.",
+        "rejection_reasons": [
+          "dominated: est. decode 13.36 ms/tok vs selected native_moe_hybrid_hot_cache (2.85 ms/tok)"
+        ],
+        "ring_slots": 0,
+        "strategy": "cpu_only"
+      },
+      {
+        "cost": {
+          "bottleneck": "pcie_transfer_bound",
+          "decode_expert_ms": 1.52,
+          "decode_ms_per_tok": 747.74,
+          "decode_non_expert_ms": 1.02,
+          "decode_storage_ms": 0.0,
+          "decode_sync_ms": 1.92,
+          "decode_tok_s": 1.34,
+          "decode_transfer_ms": 745.06,
+          "dma_overlap_credit_ms": 1.77,
+          "est_expert_cache_hit_rate": 0.0,
+          "meets_target_decode_tok_s": false,
+          "prefill_ms_per_tok": 2.92,
+          "prefill_tok_s": 342.37,
+          "target_budget_ms_per_tok": 25.0
+        },
+        "est_ram_required_bytes": 2564944823,
+        "est_vram_required_bytes": 1619109888,
+        "feasible": true,
+        "hot_expert_cache_bytes": 0,
+        "kv_placement": "gpu",
+        "kv_type": "q4_0",
+        "max_concurrency": 1,
+        "n_gpu_layers": 16,
+        "pinned_host_bytes": 291504128,
+        "prefill_chunk_tokens": 256,
+        "rationale": "Double-buffered layer-major ring (278.0 MiB, pinned=true); amortizes PCIe across prefill chunk=256 but reloads all experts on decode.",
+        "rejection_reasons": [
+          "dominated: est. decode 747.74 ms/tok vs selected native_moe_hybrid_hot_cache (2.85 ms/tok)"
+        ],
+        "ring_slots": 2,
+        "strategy": "native_moe_stream_layer_major"
+      }
+    ],
+    "selected": {
+      "cost": {
+        "bottleneck": "ddr_bandwidth_bound",
+        "decode_expert_ms": 1.52,
+        "decode_ms_per_tok": 2.85,
+        "decode_non_expert_ms": 1.02,
+        "decode_storage_ms": 0.0,
+        "decode_sync_ms": 0.32,
+        "decode_tok_s": 350.31,
+        "decode_transfer_ms": 0.0,
+        "dma_overlap_credit_ms": 0.0,
+        "est_expert_cache_hit_rate": 1.0,
+        "meets_target_decode_tok_s": true,
+        "prefill_ms_per_tok": 0.08,
+        "prefill_tok_s": 12625.15,
+        "target_budget_ms_per_tok": 25.0
+      },
+      "est_ram_required_bytes": 3322855556,
+      "est_vram_required_bytes": 3659638784,
+      "feasible": true,
+      "hot_expert_cache_bytes": 2332033024,
+      "kv_placement": "gpu",
+      "kv_type": "q4_0",
+      "max_concurrency": 1,
+      "n_gpu_layers": 16,
+      "pinned_host_bytes": 0,
+      "prefill_chunk_tokens": 256,
+      "rationale": "Pins 2224.0 MiB (100% of routed experts) as Tier-0 hot cache in VRAM; misses run in-place on CPU DDR without per-token PCIe stall (est. hit=100%).",
+      "rejection_reasons": [],
+      "ring_slots": 0,
+      "strategy": "native_moe_hybrid_hot_cache"
+    }
+  },
+  "ddr_curve": {
+    "confidence": "medium",
+    "l3_kib_reported": 8192,
+    "mt_over_st_ratio": 1.97,
+    "optimal_threads": 4,
+    "passes_per_point": 3,
+    "peak_gbs": 39.19,
+    "points": [
+      {
+        "max_gbs": 20.64,
+        "median_gbs": 19.87,
+        "min_gbs": 19.79,
+        "spread_pct": 4.31,
+        "threads": 1
+      },
+      {
+        "max_gbs": 34.2,
+        "median_gbs": 33.58,
+        "min_gbs": 30.41,
+        "spread_pct": 11.26,
+        "threads": 2
+      },
+      {
+        "max_gbs": 43.23,
+        "median_gbs": 39.19,
+        "min_gbs": 36.39,
+        "spread_pct": 17.45,
+        "threads": 4
+      },
+      {
+        "max_gbs": 40.76,
+        "median_gbs": 37.58,
+        "min_gbs": 36.86,
+        "spread_pct": 10.37,
+        "threads": 8
+      }
+    ],
+    "single_thread_gbs": 19.87,
+    "working_set_mib": 128.0
+  }
+}

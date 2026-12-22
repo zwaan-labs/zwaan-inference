@@ -1,0 +1,9 @@
+[HW] GPU=NVIDIA GeForce RTX 3050 Ti Laptop GPU
+
+============================================================
+BENCH: OLMoE-1B-7B-Q2_K (ctx=512 pp=64 gen=32 ngl=99 stage=512MiB)
+============================================================
+[META] arch=olmoe L=16 E=64 k=8 gpu_alloc=186.1MiB mmap=2256.2MiB tok_on_gpu=0 out_on_gpu=1
+[OLMoE-1B-7B-Q2_K CpuExperts] pp=64 5957.7ms (10.74 t/s) | dec=32 812.4ms (38.16 t/s) | free_vram=3357MiB rss=2826MiB hwm=2826MiB ring=0MiB qsa=0 | gen=[6485,24749,35689,13,285,23507,4116,45900,2818,253]
+  text: " expert routing skew, and sparse attention pooling affect the performance of a deep learning model on a GPU.  Memory bandwidth, PCIe transfer latency, double buff"
+[ROUTING OLMoE-1B-7B-Q2_K CpuExperts] layers=16 events=512 avg_slots/ev=22.8 avg_uniq/ev=9.6 (15.1% of E=64) touched=97.9% top10pct_mass=21.2% prev_step_reuse=43.8%

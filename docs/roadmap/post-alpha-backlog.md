@@ -53,9 +53,10 @@ The [Sprint 00 audit](../development/sprint-00-audit.md) supersedes the pre-rele
 
 ## 4. Research Backlog & External Community Feedback (`Z2–Z8`, Do Not Implement During `alpha.3`)
 
-- **`Z5` — Adaptive Execution Planner:**
-  - Multi-threaded sustained DRAM bandwidth probing over working sets exceeding the relevant CPU cache hierarchy (`L3`+), plus thread-count scaling curves and model-specific bandwidth/execution cost estimation accounting for actual bytes accessed, cache residency, tensor reuse, and measurement uncertainty rather than hardcoded ceilings.
-  - Investigate the measured discrepancy on Intel `i5-11300H` between Zwaan's single-thread `64 MiB` `measure_ddr_bandwidth_gbs()` (`19.9 GB/s`) and Project Zero's multi-threaded L3-exceeding `bw_probe.c` (`38.1–38.7 GB/s`), alongside empirical `62.1 tok/s` `Q4_K_M` (`469 MiB`) native CPU streaming.
+- **`Z5` — Adaptive Execution Planner (`IMPLEMENTED_IN_REVIEW` on `sprint/z5-adaptive-execution`, base `v0.1.0-beta.3`):**
+  - Multi-threaded L3-exceeding DDR sweep (`rust/crates/zwaan-core/src/hw_discovery/bandwidth.rs`) resolved the `#29` `i5-11300H` gap: `1 thr = 17.62–20.01 GB/s`, `4 thr = 36.05 GB/s` (optimal physical-core point), `8 thr = 36.14–36.71 GB/s` (`1.83×–2.05×` over single-thread).
+  - Checked-arithmetic adaptive planner (`planner/adaptive{,_cost,_tests}.rs`, `zwaan plan --adaptive`) and clean post-reboot baselines, matched `llama.cpp 1579b02` comparison, E1–E4 experiment ledger, and Z6 sequencing are recorded in [`docs/measurements/z5-baseline-post-reboot/REPORT.md`](../measurements/z5-baseline-post-reboot/REPORT.md) and [`docs/research/z5-competitive-architecture-study.md`](../research/z5-competitive-architecture-study.md).
+  - **Next (`Z6`, evidence-ordered):** automated `op_offload` crossover (`pp ≈ 175`), Tier-0 VRAM hot-expert cache (`zwaan_expert_cache`), parallel `CPU_REPACK` init, eliminating per-layer `ggml_cgraph` rebuild/`h_cur` round-trips, dynamic-shape CUDA Graphs (`#34`), and upstream tracking for `#35`/`#36`. Proposed next version (not bumped/published): `v0.1.0-beta.4`.
 - **`Z6` — CPU Kernel Dispatch & Execution Optimization (Preserve GGML Foundation):**
   - Execution-verified runtime ISA detection (`SIGILL`-guarded capability checks where hypervisors advertise unusable `CPUID` bits) and safe handling of unsupported instructions.
   - Evaluate `AVX2`, `AVX-512`, `VNNI`, `VBMI`, shared activation quantization, physical-core/affinity scaling, and isolated PGO/LTO against upstream `ggml-cpu` without introducing a second CPU runtime or hardcoding CPU models/thread counts.

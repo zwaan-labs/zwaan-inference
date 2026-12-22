@@ -268,3 +268,15 @@ Official `ggml-org/Qwen3.5-0.8B-Q4_0.gguf` (`537 MB`, 24L: 18 DeltaNet + 6 Gated
 - **#53** — Specialized attention/activation/RoPE primitives (MXFP4, sinks, SwiGLU-OAI, LongRoPE, relative bias/SiTU, sparse indexer, parallel residual)
 - **#54** — Multi-family tokenizer & chat-template parity (SPM, `gemma4`, `llama-bpe`, `olmo`, etc.)
 - **#55** — Looped/hyper-connection graph primitives & unverified checkpoint tracking (`Qwen 3.8`, `Flash Next`, `Inkling2-Loop`)
+
+## 6. Z5 Adaptive Execution & Performance Closure Addendum (`2026-12-22`)
+
+Full post-reboot baselines, matched `llama.cpp 1579b02` comparison, `nsys` decomposition, adaptive planner calibration, E1–E4 experiment ledger, and Z6 sequence live in [`docs/measurements/z5-baseline-post-reboot/REPORT.md`](../measurements/z5-baseline-post-reboot/REPORT.md) and [`docs/research/z5-competitive-architecture-study.md`](../research/z5-competitive-architecture-study.md) (`sprint/z5-adaptive-execution`, base `v0.1.0-beta.3` @ `6033b69`; contaminated pre-reboot capture quarantined separately).
+
+- **Correctness/default closures:** `#68` (`11dc50b`, native absent default coerced to `f16`; explicit opt-in preserved), `#48` A1 CUDA cache isolation (`53e86fc`), A4 split release-tag ruleset policy (`b144b22`), `#35`/`#36` reproduced as inherited GGML defects on SM86 CUDA 13.5 (no permanent substrate patch).
+- **Verified Z5 optimization deltas (clean post-reboot SM86, 3-round A/B medians):**
+  - **E1 (`ZWAAN_RECR_D2D_BACKUP`, default ON, ACCEPTED):** `Qwen3.5-0.8B` GPU `20.82 → 168.56 tok/s` (**`8.10×`**) decode and `1,161.6 → 4,691.4 tok/s` (**`4.04×`**) prefill, `32/32` bit-exact, `memcheck` `0 errors`, `test_zwaan_z4_hybrid --gpu` `626/626`.
+  - **E2 (`ZWAAN_SCHED_OP_OFFLOAD=0`, env gate, CONDITIONAL):** `Gemma-4-26B pp=64` prefill `15.5 → 40.0 tok/s`, `-5.0 GiB` RSS, `-206 MiB` VRAM, `32/32` bit-exact; crossover near `pp ≈ 175` tokens (`pp=256` favors `oo=1`: `60.9` vs `41.7`).
+  - **E4 (`ZWAAN_CPU_REPACK=1`, opt-in `Q4_0`/`Q4_K` with RAM headroom guard, CONDITIONAL; `Q2_K` REJECTED & removed):** `Gemma-4-26B Q4_0` `pp=64`: `38.4/20.27 → 59.0/22.16 tok/s`, `pp=256`: `34.6/13.86 → 59.6/22.62 tok/s` (`load 33–45 s`).
+- **Physical bandwidth ceiling note:** On `i5-11300H` (`36.7 GB/s` DDR peak, `3.13 GB/s` PCIe Gen3 x4, `19–20 GiB` free host RAM), `Qwen4-35B-A3B` (`29,305 MiB` cpu mmap) is `StorageIoBound` (`0.53 tok/s` cold `t0`, `majflt=4.12M`) — `40 tok/s` requires `48–64 GiB` RAM + avoiding SSD paging.
+- **Unverified / `NOT_TESTED` in Z5:** Windows SM75/80/89, macOS Metal, Colab T4 (`SM75`), L4/A100/Blackwell, ROCm, ARM64, FerrousLLM (Windows-only).

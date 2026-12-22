@@ -1033,6 +1033,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn discovers_nvidia_pci_compute_controller_class_0380() {
         let tmp = TempDir::new().unwrap();
         let pci = tmp.path().join("pci");

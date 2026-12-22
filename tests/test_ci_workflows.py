@@ -309,3 +309,19 @@ def test_only_pr_policy_workflow_can_write_checks_or_name_pr_policy_gate():
             jperms = job.get("permissions") or {}
             if isinstance(jperms, dict):
                 assert jperms.get("checks") != "write", f"Unexpected checks:write in {wf.name}:{jname}"
+
+
+def test_windows_jobs_do_not_use_bash_heredoc_without_shell_bash():
+    for wf in sorted(WORKFLOWS_DIR.glob("*.yml")):
+        data = yaml.safe_load(wf.read_text(encoding="utf-8"))
+        for jname, job in (data.get("jobs") or {}).items():
+            runs_on = str(job.get("runs-on", ""))
+            if "windows" not in runs_on.lower():
+                continue
+            for step in job.get("steps") or []:
+                run = str(step.get("run", ""))
+                shell = str(step.get("shell", "pwsh")).lower()
+                if "<<'EOF'" in run or '<<"EOF"' in run:
+                    assert shell == "bash", (
+                        f"{wf.name}:{jname}:{step.get('name')} uses bash heredoc with shell={shell!r}"
+                    )

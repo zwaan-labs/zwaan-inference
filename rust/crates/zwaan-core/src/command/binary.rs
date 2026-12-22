@@ -3,6 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -95,7 +96,16 @@ pub struct BinaryBackendInfo {
 
 fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path)
-        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .map(|m| {
+            #[cfg(unix)]
+            {
+                m.is_file() && (m.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(not(unix))]
+            {
+                m.is_file()
+            }
+        })
         .unwrap_or(false)
 }
 
@@ -153,9 +163,14 @@ pub fn default_ref_llama_server_for_backend(
     }
     let rr = repo_root?;
     let dirs = build_dir_order(preferred);
+    let exe_name = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
     for tree in ["scratch/llama.cpp-v240", "scratch/llama.cpp-next"] {
         for bdir in &dirs {
-            let p = rr.join(tree).join(bdir).join("bin/llama-server");
+            let p = rr.join(tree).join(bdir).join("bin").join(exe_name);
             if is_executable_file(&p) {
                 return Some(p);
             }
@@ -183,15 +198,20 @@ pub fn resolve_llama_server_binary_for_backend(
             return local.to_string_lossy().into_owned();
         }
     }
+    let exe_name = if cfg!(windows) {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
     if let Ok(path_env) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_env) {
-            let cand = dir.join("llama-server");
+            let cand = dir.join(exe_name);
             if is_executable_file(&cand) {
                 return cand.to_string_lossy().into_owned();
             }
         }
     }
-    "llama-server".into()
+    exe_name.into()
 }
 
 pub fn resolve_llama_server_binary(explicit: Option<&str>, repo_root: Option<&Path>) -> String {
@@ -255,15 +275,15 @@ pub fn inspect_binary_backends(
                         .and_then(|s| s.to_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    if fname.starts_with("libggml-cuda.so")
+                    if (fname.starts_with("libggml-cuda.so") || fname == "ggml-cuda.dll")
                         && !compiled.contains(&GpuBackendKind::Cuda)
                     {
                         compiled.push(GpuBackendKind::Cuda);
-                    } else if fname.starts_with("libggml-hip.so")
+                    } else if (fname.starts_with("libggml-hip.so") || fname == "ggml-hip.dll")
                         && !compiled.contains(&GpuBackendKind::Rocm)
                     {
                         compiled.push(GpuBackendKind::Rocm);
-                    } else if fname.starts_with("libggml-vulkan.so")
+                    } else if (fname.starts_with("libggml-vulkan.so") || fname == "ggml-vulkan.dll")
                         && !compiled.contains(&GpuBackendKind::Vulkan)
                     {
                         compiled.push(GpuBackendKind::Vulkan);
@@ -272,11 +292,12 @@ pub fn inspect_binary_backends(
                         && !compiled.contains(&GpuBackendKind::Metal)
                     {
                         compiled.push(GpuBackendKind::Metal);
-                    } else if fname.starts_with("libllama-common.so")
+                    } else if (fname.starts_with("libllama-common.so")
+                        || fname == "llama-common.dll")
                         && (llama_common_so.is_none() || (p.is_file() && !p.is_symlink()))
                     {
                         llama_common_so = Some(p.clone());
-                    } else if fname.starts_with("libllama.so")
+                    } else if (fname.starts_with("libllama.so") || fname == "llama.dll")
                         && (llama_so.is_none() || (p.is_file() && !p.is_symlink()))
                     {
                         llama_so = Some(p.clone());
@@ -345,27 +366,190 @@ pub fn binary_has_ref_extensions(binary_path: &Path, expected_argus_bin: Option<
     inspect_binary_backends(binary_path, expected_argus_bin).has_ref_extensions
 }
 
-/// Build multi-distro `LD_LIBRARY_PATH` covering local `bin/`, CUDA (`/opt/cuda`, `/usr/local/cuda`),
-/// and ROCm (`/opt/rocm`) runtime libraries without adding non-existent paths.
-pub fn build_runtime_ld_library_path(binary_path: &Path) -> Option<String> {
-    let bin_dir = binary_path.parent()?.to_str()?;
-    let mut parts: Vec<String> = vec![bin_dir.to_string()];
-    for candidate in [
-        "/opt/cuda/lib64",
-        "/usr/local/cuda/lib64",
-        "/opt/rocm/lib",
-        "/opt/rocm/lib64",
-    ] {
-        if Path::new(candidate).is_dir() && !parts.iter().any(|p| p == candidate) {
-            parts.push(candidate.to_string());
+#[cfg(any(windows, test))]
+const REQUIRED_CUDA12_DLLS: &[&str] = &["cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll"];
+
+#[cfg(any(windows, test))]
+fn parse_cuda_version_tuple(dirname: &str) -> Option<Vec<u32>> {
+    let raw = dirname
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| dirname.trim().strip_prefix('V'))
+        .unwrap_or_else(|| dirname.trim());
+    let parts: Vec<&str> = raw.split('.').collect();
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    parts.into_iter().map(|p| p.parse::<u32>().ok()).collect()
+}
+
+#[cfg(any(windows, test))]
+fn has_required_cuda12_dlls(dir: &Path) -> bool {
+    dir.is_dir()
+        && REQUIRED_CUDA12_DLLS
+            .iter()
+            .all(|dll| dir.join(dll).is_file())
+}
+
+#[cfg(any(windows, test))]
+fn find_cuda12_bin_dir_from(
+    cuda_path_env: Option<&str>,
+    path_env: Option<&str>,
+    cuda_root: &Path,
+) -> Option<PathBuf> {
+    if let Some(raw) = cuda_path_env.map(str::trim).filter(|s| !s.is_empty()) {
+        let cand = Path::new(raw).join("bin");
+        if has_required_cuda12_dlls(&cand) {
+            return Some(cand);
         }
     }
-    if let Ok(cur_ld) = std::env::var("LD_LIBRARY_PATH") {
-        for seg in cur_ld.split(':').filter(|s| !s.trim().is_empty()) {
-            if !parts.iter().any(|p| p == seg) {
-                parts.push(seg.to_string());
+    if let Some(raw_path) = path_env {
+        for seg in raw_path.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let cand = Path::new(seg);
+            if has_required_cuda12_dlls(cand) {
+                return Some(cand.to_path_buf());
             }
         }
     }
-    Some(parts.join(":"))
+    if cuda_root.is_dir() {
+        let mut cands: Vec<(Vec<u32>, PathBuf)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(cuda_root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let Some(ver) = parse_cuda_version_tuple(name) else {
+                    continue;
+                };
+                if ver.first().copied() != Some(12) {
+                    continue;
+                }
+                let bin = path.join("bin");
+                if has_required_cuda12_dlls(&bin) {
+                    cands.push((ver, bin));
+                }
+            }
+        }
+        cands.sort_by(|a, b| b.0.cmp(&a.0));
+        if let Some((_, best)) = cands.into_iter().next() {
+            return Some(best);
+        }
+    }
+    None
+}
+
+/// Build dynamic library search path (`LD_LIBRARY_PATH` on Unix, `PATH` on Windows)
+/// covering local `bin/` and validated CUDA/ROCm toolkit directories without adding non-existent paths.
+pub fn build_runtime_ld_library_path(binary_path: &Path) -> Option<String> {
+    let bin_dir = binary_path.parent()?.to_str()?;
+    let mut parts: Vec<String> = vec![bin_dir.to_string()];
+    #[cfg(windows)]
+    {
+        let cuda_path_env = std::env::var("CUDA_PATH").ok();
+        let cur_path = std::env::var("PATH").ok();
+        let cuda_root = Path::new(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA");
+        if let Some(cuda_bin) =
+            find_cuda12_bin_dir_from(cuda_path_env.as_deref(), cur_path.as_deref(), cuda_root)
+        {
+            if let Some(s) = cuda_bin.to_str() {
+                if !parts.iter().any(|p| p == s) {
+                    parts.push(s.to_string());
+                }
+            }
+        }
+        if let Some(ref cur) = cur_path {
+            for seg in cur.split(';').filter(|s| !s.trim().is_empty()) {
+                if !parts.iter().any(|p| p == seg) {
+                    parts.push(seg.to_string());
+                }
+            }
+        }
+        Some(parts.join(";"))
+    }
+    #[cfg(not(windows))]
+    {
+        for candidate in [
+            "/opt/cuda/lib64",
+            "/usr/local/cuda/lib64",
+            "/opt/rocm/lib",
+            "/opt/rocm/lib64",
+        ] {
+            if Path::new(candidate).is_dir() && !parts.iter().any(|p| p == candidate) {
+                parts.push(candidate.to_string());
+            }
+        }
+        if let Ok(cur_ld) = std::env::var("LD_LIBRARY_PATH") {
+            for seg in cur_ld.split(':').filter(|s| !s.trim().is_empty()) {
+                if !parts.iter().any(|p| p == seg) {
+                    parts.push(seg.to_string());
+                }
+            }
+        }
+        Some(parts.join(":"))
+    }
+}
+
+#[cfg(test)]
+mod cuda12_selection_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn touch_cuda12(bin: &Path) {
+        fs::create_dir_all(bin).unwrap();
+        for dll in REQUIRED_CUDA12_DLLS {
+            fs::write(bin.join(dll), b"MZ").unwrap();
+        }
+    }
+
+    #[test]
+    fn skips_cuda13_and_incomplete_dirs_and_sorts_v12_numerically() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("CUDA");
+        let v13 = root.join("v13.0").join("bin");
+        fs::create_dir_all(&v13).unwrap();
+        fs::write(v13.join("cublas64_13.dll"), b"MZ").unwrap();
+        fs::write(v13.join("cudart64_13.dll"), b"MZ").unwrap();
+
+        let v12_9_partial = root.join("v12.9").join("bin");
+        fs::create_dir_all(&v12_9_partial).unwrap();
+        fs::write(v12_9_partial.join("cudart64_12.dll"), b"MZ").unwrap();
+
+        let v12_8 = root.join("v12.8").join("bin");
+        touch_cuda12(&v12_8);
+
+        let v13_str = root.join("v13.0").to_string_lossy().to_string();
+        let picked = find_cuda12_bin_dir_from(Some(&v13_str), Some(v13.to_str().unwrap()), &root);
+        assert_eq!(picked, Some(v12_8.clone()));
+
+        let v12_10 = root.join("v12.10").join("bin");
+        touch_cuda12(&v12_10);
+        let picked_numeric = find_cuda12_bin_dir_from(Some(&v13_str), None, &root);
+        assert_eq!(picked_numeric, Some(v12_10));
+    }
+
+    #[test]
+    fn handles_unicode_path_and_returns_none_for_invalid_root() {
+        let tmp = TempDir::new().unwrap();
+        let uni = tmp.path().join("Türkçe Yol CUDA").join("v12.8").join("bin");
+        touch_cuda12(&uni);
+        let uni_root = tmp.path().join("Türkçe Yol CUDA").join("v12.8");
+        let picked = find_cuda12_bin_dir_from(
+            Some(uni_root.to_str().unwrap()),
+            None,
+            Path::new("/nonexistent"),
+        );
+        assert_eq!(picked, Some(uni));
+        assert_eq!(
+            find_cuda12_bin_dir_from(Some("Z:\\invalid\\cuda"), None, &tmp.path().join("missing")),
+            None
+        );
+    }
 }

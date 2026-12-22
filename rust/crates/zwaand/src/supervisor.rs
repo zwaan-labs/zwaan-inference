@@ -38,12 +38,120 @@ pub struct SupervisorStatus {
     pub capabilities: Option<BackendCapabilities>,
 }
 
+#[cfg(windows)]
+struct WinJobGuard(usize);
+
+#[cfg(windows)]
+impl WinJobGuard {
+    /// Creates a Windows Job Object with KILL_ON_JOB_CLOSE so child llama-server.exe
+    /// cannot survive an abrupt zwaand crash.
+    fn create_and_assign(pid: u32) -> Option<Self> {
+        use std::ffi::c_void;
+        type Handle = *mut c_void;
+        const JOB_OBJECT_EXTENDED_LIMIT_INFO: i32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+        const PROCESS_SET_QUOTA: u32 = 0x0100;
+        const PROCESS_TERMINATE: u32 = 0x0001;
+        #[repr(C)]
+        struct IoCounters {
+            read_op: u64,
+            write_op: u64,
+            other_op: u64,
+            read_tr: u64,
+            write_tr: u64,
+            other_tr: u64,
+        }
+        #[repr(C)]
+        struct BasicLimit {
+            per_proc_user: i64,
+            per_job_user: i64,
+            limit_flags: u32,
+            min_ws: usize,
+            max_ws: usize,
+            active_proc_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            sched_class: u32,
+        }
+        #[repr(C)]
+        struct ExtendedLimit {
+            basic: BasicLimit,
+            io: IoCounters,
+            proc_mem_limit: usize,
+            job_mem_limit: usize,
+            peak_proc_mem: usize,
+            peak_job_mem: usize,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> Handle;
+            fn SetInformationJobObject(
+                job: Handle,
+                info_class: i32,
+                info: *const c_void,
+                len: u32,
+            ) -> i32;
+            fn OpenProcess(desired: u32, inherit: i32, pid: u32) -> Handle;
+            fn AssignProcessToJobObject(job: Handle, proc_h: Handle) -> i32;
+            fn CloseHandle(h: Handle) -> i32;
+        }
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: ExtendedLimit = std::mem::zeroed();
+            info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set_ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFO,
+                &info as *const _ as *const c_void,
+                std::mem::size_of::<ExtendedLimit>() as u32,
+            );
+            if set_ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            let proc_h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if proc_h.is_null() {
+                CloseHandle(job);
+                return None;
+            }
+            let assigned = AssignProcessToJobObject(job, proc_h);
+            CloseHandle(proc_h);
+            if assigned == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self(job as usize))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJobGuard {
+    fn drop(&mut self) {
+        use std::ffi::c_void;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CloseHandle(h: *mut c_void) -> i32;
+        }
+        if self.0 != 0 {
+            unsafe {
+                CloseHandle(self.0 as *mut c_void);
+            }
+        }
+    }
+}
+
 pub struct ProcessSupervisor {
     managed: bool,
     runtime_dir: PathBuf,
     repo_root: Option<PathBuf>,
     backend_api_key: Option<String>,
     child: Mutex<Option<Child>>,
+    #[cfg(windows)]
+    job: Mutex<Option<WinJobGuard>>,
     status: RwLock<SupervisorStatus>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -82,6 +190,8 @@ impl ProcessSupervisor {
             repo_root,
             backend_api_key,
             child: Mutex::new(None),
+            #[cfg(windows)]
+            job: Mutex::new(None),
             status: RwLock::new(SupervisorStatus {
                 managed,
                 state: BackendState::Off,
@@ -145,33 +255,101 @@ impl ProcessSupervisor {
             return;
         }
         // Only terminate if the process actually looks like llama-server (avoid killing recycled PIDs).
-        let is_llama = fs::read_to_string(format!("/proc/{pid}/cmdline"))
-            .map(|c| c.contains("llama-server"))
-            .unwrap_or(false);
-        if is_llama {
-            warn!(
-                pid,
-                "cleaning up orphan llama-server process from previous session"
-            );
-            unsafe {
-                if libc::kill(-pid, libc::SIGTERM) != 0 {
-                    libc::kill(pid, libc::SIGTERM);
-                }
-            }
-            for _ in 0..30 {
-                std::thread::sleep(Duration::from_millis(100));
-                let alive = unsafe { libc::kill(pid, 0) == 0 };
-                if !alive {
-                    break;
-                }
-            }
-            if unsafe { libc::kill(pid, 0) == 0 } {
+        #[cfg(unix)]
+        {
+            let is_llama = fs::read_to_string(format!("/proc/{pid}/cmdline"))
+                .map(|c| c.contains("llama-server"))
+                .unwrap_or(false);
+            if is_llama {
+                warn!(
+                    pid,
+                    "cleaning up orphan llama-server process from previous session"
+                );
                 unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                    libc::kill(pid, libc::SIGKILL);
+                    if libc::kill(-pid, libc::SIGTERM) != 0 {
+                        libc::kill(pid, libc::SIGTERM);
+                    }
+                }
+                for _ in 0..30 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let alive = unsafe { libc::kill(pid, 0) == 0 };
+                    if !alive {
+                        break;
+                    }
+                }
+                if unsafe { libc::kill(pid, 0) == 0 } {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                        libc::kill(pid, libc::SIGKILL);
+                    }
                 }
             }
         }
+        #[cfg(windows)]
+        {
+            use std::ffi::c_void;
+            type Handle = *mut c_void;
+            const PROCESS_TERMINATE: u32 = 0x0001;
+            const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+            const SYNCHRONIZE: u32 = 0x0010_0000;
+            const STILL_ACTIVE: u32 = 259;
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn OpenProcess(desired: u32, inherit: i32, pid: u32) -> Handle;
+                fn GetExitCodeProcess(proc_h: Handle, code: *mut u32) -> i32;
+                fn QueryFullProcessImageNameW(
+                    proc_h: Handle,
+                    flags: u32,
+                    buf: *mut u16,
+                    size: *mut u32,
+                ) -> i32;
+                fn TerminateProcess(proc_h: Handle, exit_code: u32) -> i32;
+                fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
+                fn CloseHandle(h: Handle) -> i32;
+            }
+            unsafe {
+                let h = OpenProcess(
+                    PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+                    0,
+                    pid as u32,
+                );
+                if !h.is_null() {
+                    let mut code: u32 = 0;
+                    let alive = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE;
+                    let mut buf = vec![0u16; 1024];
+                    let mut len = buf.len() as u32;
+                    let is_llama = alive
+                        && QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0
+                        && {
+                            let full = String::from_utf16_lossy(&buf[..len as usize]);
+                            full.rsplit(['\\', '/'])
+                                .next()
+                                .unwrap_or(&full)
+                                .to_ascii_lowercase()
+                                .contains("llama-server")
+                        };
+                    if is_llama {
+                        warn!(
+                            pid,
+                            "cleaning up verified orphan llama-server process from previous session"
+                        );
+                        let term_ok = TerminateProcess(h, 1) != 0;
+                        let waited = WaitForSingleObject(h, 5000);
+                        if !term_ok || waited != 0 {
+                            CloseHandle(h);
+                            warn!(
+                                pid,
+                                "failed to terminate orphan llama-server; keeping PID file"
+                            );
+                            return;
+                        }
+                    }
+                    CloseHandle(h);
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = pid;
         let _ = fs::remove_file(&pid_file);
     }
 
@@ -235,6 +413,7 @@ impl ProcessSupervisor {
             .stderr(Stdio::from(stderr_file));
 
         let nice_val = nice_level.clamp(0, 19);
+        #[cfg(unix)]
         unsafe {
             cmd.pre_exec(move || {
                 // New process group for clean teardown + automatic SIGTERM if argusd dies.
@@ -249,6 +428,8 @@ impl ProcessSupervisor {
                 Ok(())
             });
         }
+        #[cfg(not(unix))]
+        let _ = nice_val;
 
         let child = cmd
             .spawn()
@@ -256,6 +437,10 @@ impl ProcessSupervisor {
         let pid = child.id().unwrap_or(0);
         if pid > 0 {
             let _ = fs::write(self.backend_pid_path(), format!("{pid}\n"));
+            #[cfg(windows)]
+            {
+                *self.job.lock().await = WinJobGuard::create_and_assign(pid);
+            }
         }
 
         *self.child.lock().await = Some(child);
@@ -274,6 +459,7 @@ impl ProcessSupervisor {
     pub async fn stop_child(&self) {
         let mut guard = self.child.lock().await;
         if let Some(mut child) = guard.take() {
+            #[cfg(unix)]
             if let Some(pid) = child.id() {
                 info!(pid, "stopping managed llama-server");
                 unsafe {
@@ -284,9 +470,14 @@ impl ProcessSupervisor {
                     }
                 }
             }
+            #[cfg(not(unix))]
+            {
+                let _ = child.kill().await;
+            }
             let waited = tokio::time::timeout(Duration::from_secs(12), child.wait()).await;
             if waited.is_err() {
-                warn!("managed llama-server did not exit after SIGTERM; sending SIGKILL");
+                warn!("managed llama-server did not exit cleanly; forcing termination");
+                #[cfg(unix)]
                 if let Some(pid) = child.id() {
                     unsafe {
                         libc::kill(-(pid as i32), libc::SIGKILL);
@@ -298,6 +489,10 @@ impl ProcessSupervisor {
         }
         let _ = fs::remove_file(self.backend_pid_path());
         let _ = fs::remove_file(self.backend_key_path());
+        #[cfg(windows)]
+        {
+            *self.job.lock().await = None;
+        }
         let mut st = self.status.write().await;
         st.state = BackendState::Off;
         st.pid = None;

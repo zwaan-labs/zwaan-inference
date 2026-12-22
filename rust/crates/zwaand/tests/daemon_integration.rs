@@ -1,6 +1,8 @@
 use std::convert::Infallible;
+#[cfg(unix)]
 use std::fs;
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,6 +17,7 @@ use tempfile::TempDir;
 use tokio::sync::Mutex;
 use tokio_stream::wrappers::ReceiverStream;
 use zwaan_core::config::ZwaanConfig;
+#[cfg(unix)]
 use zwaand::supervisor::BackendState;
 use zwaand::{build_router, AppState, DaemonOptions};
 
@@ -332,6 +335,7 @@ async fn backpressure_queue_limit_and_stop_cancellation() {
     assert!(body1.contains("\"cancelled\":true"));
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn managed_switch_rollback_and_crash_backoff_limit() {
     let tmp = TempDir::new().unwrap();

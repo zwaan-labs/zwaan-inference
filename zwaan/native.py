@@ -286,12 +286,38 @@ class ModelInfo:
     model_size_bytes: int
 
 
+_IS_WINDOWS = os.name == "nt" or platform.system().lower().startswith("win")
+_NATIVE_LIB_NAMES: Tuple[str, ...] = (
+    ("zwaan_native_engine.dll",)
+    if _IS_WINDOWS
+    else ("libzwaan_native_engine.so", "libzwaan_native_engine.so.1")
+)
+_CUDA_PLUGIN_NAMES: Tuple[str, ...] = (
+    ("ggml-cuda.dll",)
+    if _IS_WINDOWS
+    else ("libggml-cuda.so", "libggml-cuda.so.1")
+)
+_DLL_DIR_HANDLES: List[object] = []
+
+
+def _add_dll_search_dir(path: Path) -> None:
+    if not _IS_WINDOWS or not path.is_dir():
+        return
+    add_dir = getattr(os, "add_dll_directory", None)
+    if add_dir is None:
+        return
+    try:
+        _DLL_DIR_HANDLES.append(add_dir(str(path)))
+    except OSError:
+        pass
+
+
 def _bundled_lib_dir() -> Path:
     return Path(__file__).resolve().parent / "_lib"
 
 
 def native_library_path(explicit_path: Optional[Union[str, Path]] = None) -> Optional[Path]:
-    """Return the first discovered path to `libzwaan_native_engine.so`, or `None`."""
+    """Return the first discovered path to the native engine library, or `None`."""
     if explicit_path is not None:
         return Path(explicit_path)
     for var in ("ZWAAN_NATIVE_ENGINE_LIB", "ARGUS_NATIVE_ENGINE_LIB"):
@@ -299,7 +325,7 @@ def native_library_path(explicit_path: Optional[Union[str, Path]] = None) -> Opt
         if val:
             return Path(val)
     lib_dir = _bundled_lib_dir()
-    for name in ("libzwaan_native_engine.so", "libzwaan_native_engine.so.1"):
+    for name in _NATIVE_LIB_NAMES:
         cand = lib_dir / name
         if cand.is_file():
             return cand
@@ -307,7 +333,7 @@ def native_library_path(explicit_path: Optional[Union[str, Path]] = None) -> Opt
 
 
 def _cuda_plugin_lib_dirs(lib_dir: Path) -> List[Path]:
-    """Return directories that contain `libggml-cuda.so*` (either bundled or `zwaan-inference-cuda`)."""
+    """Return directories that contain the GGML CUDA plugin (either bundled or `zwaan-inference-cuda`)."""
     dirs: List[Path] = []
     candidates: List[Path] = [lib_dir, lib_dir.parent.parent / "zwaan_cuda" / "_lib"]
     spec = importlib.util.find_spec("zwaan_cuda")
@@ -315,14 +341,98 @@ def _cuda_plugin_lib_dirs(lib_dir: Path) -> List[Path]:
         for loc in spec.submodule_search_locations:
             candidates.append(Path(loc) / "_lib")
     for cand in candidates:
-        if cand.is_dir() and cand not in dirs and any((cand / n).exists() for n in ("libggml-cuda.so", "libggml-cuda.so.1")):
+        if cand.is_dir() and cand not in dirs and any((cand / n).exists() for n in _CUDA_PLUGIN_NAMES):
             dirs.append(cand)
     return dirs
 
 
-def _discover_cuda_runtime_dirs() -> List[Path]:
-    """Locate user-installed NVIDIA CUDA runtime dirs (pip runtime wheels or system CUDA toolkit)."""
+_REQUIRED_CUDA12_DLLS: Tuple[str, ...] = (
+    "cudart64_12.dll",
+    "cublasLt64_12.dll",
+    "cublas64_12.dll",
+)
+
+
+def _parse_cuda_version_tuple(dirname: str) -> Optional[Tuple[int, ...]]:
+    """Parse directory names like 'v12.8' or 'v12.10.1' into numeric tuples."""
+    raw = dirname.strip()
+    if raw.startswith(("v", "V")):
+        raw = raw[1:]
+    parts = raw.split(".")
+    if not parts or not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def _has_required_cuda12_dlls(directory: Path) -> bool:
+    return directory.is_dir() and all((directory / name).is_file() for name in _REQUIRED_CUDA12_DLLS)
+
+
+def _discover_cuda_runtime_dirs(
+    cuda_root: Optional[Path] = None,
+    cuda_path_env: Optional[str] = None,
+    path_env: Optional[str] = None,
+) -> List[Path]:
+    """Locate compatible user-installed NVIDIA CUDA runtime dirs.
+
+    On Windows, strictly validates all required CUDA 12.x DLLs (cudart64_12.dll,
+    cublasLt64_12.dll, cublas64_12.dll) so CUDA 13.x or incomplete directories
+    are never added to AddDllDirectory/PATH.
+    """
     search_dirs: List[Path] = []
+    if _IS_WINDOWS:
+        # 1. pip runtime wheels that ship CUDA 12 DLLs.
+        for mod_name in ("nvidia.cuda_runtime", "nvidia.cublas"):
+            try:
+                spec = importlib.util.find_spec(mod_name)
+            except ModuleNotFoundError:
+                spec = None
+            if spec and spec.submodule_search_locations:
+                for loc in spec.submodule_search_locations:
+                    cand = Path(loc) / "bin"
+                    if (
+                        cand.is_dir()
+                        and any((cand / name).is_file() for name in _REQUIRED_CUDA12_DLLS)
+                        and cand not in search_dirs
+                    ):
+                        search_dirs.append(cand)
+
+        # 2. CUDA_PATH\bin only when all required CUDA 12 DLLs are present.
+        env_cuda = (os.environ.get("CUDA_PATH", "") if cuda_path_env is None else cuda_path_env).strip()
+        if env_cuda:
+            cand = Path(env_cuda) / "bin"
+            if _has_required_cuda12_dlls(cand) and cand not in search_dirs:
+                search_dirs.append(cand)
+
+        # 3. Valid CUDA 12 entries already on PATH.
+        env_path = os.environ.get("PATH", "") if path_env is None else path_env
+        for seg in env_path.split(";"):
+            seg = seg.strip()
+            if not seg:
+                continue
+            cand = Path(seg)
+            if _has_required_cuda12_dlls(cand) and cand not in search_dirs:
+                search_dirs.append(cand)
+
+        # 4. Standard NVIDIA Toolkit install root: strictly v12.*, numeric descending.
+        root = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA") if cuda_root is None else cuda_root
+        if root.is_dir():
+            candidates: List[Tuple[Tuple[int, ...], Path]] = []
+            for child in root.iterdir():
+                if not child.is_dir():
+                    continue
+                ver = _parse_cuda_version_tuple(child.name)
+                if ver is None or ver[0] != 12:
+                    continue
+                cand = child / "bin"
+                if _has_required_cuda12_dlls(cand):
+                    candidates.append((ver, cand))
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            for _, cand in candidates:
+                if cand not in search_dirs:
+                    search_dirs.append(cand)
+        return search_dirs
+
     for mod_name in ("nvidia.cuda_runtime", "nvidia.cublas"):
         try:
             spec = importlib.util.find_spec(mod_name)
@@ -341,10 +451,23 @@ def _discover_cuda_runtime_dirs() -> List[Path]:
 
 
 def _preload_optional_cuda_runtime(lib_dir: Path) -> None:
-    """Best-effort preload of user-installed NVIDIA CUDA runtime libraries when libggml-cuda is present."""
+    """Best-effort preload of user-installed NVIDIA CUDA runtime libraries when ggml-cuda is present."""
     if not _cuda_plugin_lib_dirs(lib_dir):
         return
     search_dirs = _discover_cuda_runtime_dirs()
+    if _IS_WINDOWS:
+        for d in search_dirs:
+            _add_dll_search_dir(d)
+        for dll_name in _REQUIRED_CUDA12_DLLS:
+            for d in search_dirs:
+                cand = d / dll_name
+                if cand.is_file():
+                    try:
+                        ctypes.CDLL(str(cand))
+                        break
+                    except OSError:
+                        continue
+        return
     rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
     for lib_base in ("libcudart.so", "libcublasLt.so", "libcublas.so"):
         loaded = False
@@ -475,10 +598,11 @@ class NativeEngine:
         self._handle = ctypes.c_void_p()
         resolved = native_library_path(library_path)
         if resolved is not None:
+            _add_dll_search_dir(resolved.parent)
             _preload_optional_cuda_runtime(resolved.parent)
             candidates = [str(resolved)]
         else:
-            candidates = ["libzwaan_native_engine.so.1", "libzwaan_native_engine.so"]
+            candidates = list(reversed(_NATIVE_LIB_NAMES))
 
         lib = None
         last_err: Optional[OSError] = None
@@ -491,10 +615,11 @@ class NativeEngine:
                 last_err = exc
         if lib is None:
             sys_desc = f"{platform.system()} {platform.machine()}"
+            expected = _NATIVE_LIB_NAMES[0]
             raise NativeEngineError(
-                f"Unable to load libzwaan_native_engine.so on {sys_desc} ({last_err}). "
-                "Prebuilt native wheels currently target Linux x86_64; on other platforms build "
-                "from source or set ZWAAN_NATIVE_ENGINE_LIB. See "
+                f"Unable to load {expected} on {sys_desc} ({last_err}). "
+                "Prebuilt native wheels target Linux x86_64; portable Windows x86_64 ZIP releases "
+                "include zwaan_native_engine.dll. Build from source or set ZWAAN_NATIVE_ENGINE_LIB. See "
                 "https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/installation/building-from-source.md"
             ) from last_err
 

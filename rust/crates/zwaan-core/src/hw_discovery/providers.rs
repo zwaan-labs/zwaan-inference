@@ -471,6 +471,68 @@ pub fn query_nvml_by_bus_ids(active_bus_ids: &[String]) -> BTreeMap<String, Nvml
     map
 }
 
+fn parse_nvidia_smi_csv(text: &str) -> Vec<NvmlDeviceInfo> {
+    let mut devices = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let Ok(free) = parts[3].parse::<f64>() else {
+            continue;
+        };
+        let Ok(total) = parts[4].parse::<f64>() else {
+            continue;
+        };
+        if !total.is_finite() || !free.is_finite() || total <= 0.0 || free < 0.0 {
+            continue;
+        }
+        let derived_used = (total - free).max(0.0);
+        // Windows WDDM drivers frequently report memory.used = 0 or [N/A] while
+        // memory.total - memory.free reflects reserved/driver VRAM (e.g. 131 MiB).
+        let used = match parts[2].parse::<f64>() {
+            Ok(u) if u.is_finite() && u > 0.0 => u,
+            Ok(u) if u.is_finite() && u == 0.0 && derived_used > 0.0 => derived_used,
+            Ok(u) if u.is_finite() && u == 0.0 => 0.0,
+            _ => derived_used,
+        };
+        let temp = parts
+            .get(5)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .map(|t| t.round() as u32);
+        let util = parts
+            .get(6)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|u| u.is_finite() && *u >= 0.0)
+            .unwrap_or_else(|| {
+                if total > 0.0 {
+                    (used / total) * 100.0
+                } else {
+                    0.0
+                }
+            });
+        let uuid = parts
+            .get(7)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("[N/A]"));
+        devices.push(NvmlDeviceInfo {
+            bus_id: normalize_pci_bus_id(parts[0]),
+            uuid,
+            name: parts[1].to_string(),
+            used_mib: round1(used),
+            free_mib: round1(free),
+            total_mib: round1(total),
+            utilization_pct: round1(util),
+            driver_version: None,
+            temperature_c: temp,
+            power_draw_w: None,
+            power_limit_w: None,
+        });
+    }
+    devices
+}
+
 /// Fallback NVIDIA CLI query (invoked ONLY when no NVIDIA GPU is suspended in D3cold).
 pub fn query_nvidia_smi_fallback() -> Option<Vec<NvmlDeviceInfo>> {
     let mut child = Command::new("nvidia-smi")
@@ -492,44 +554,7 @@ pub fn query_nvidia_smi_fallback() -> Option<Vec<NvmlDeviceInfo>> {
             }
             let out = child.wait_with_output().ok()?;
             let text = String::from_utf8_lossy(&out.stdout);
-            let mut devices = Vec::new();
-            for line in text.lines() {
-                let parts: Vec<&str> = line.split(',').map(str::trim).collect();
-                if parts.len() < 5 {
-                    continue;
-                }
-                let used = parts[2].parse::<f64>().ok()?;
-                let free = parts[3].parse::<f64>().ok()?;
-                let total = parts[4].parse::<f64>().ok()?;
-                let temp = parts.get(5).and_then(|s| s.parse::<u32>().ok());
-                let util = parts
-                    .get(6)
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or_else(|| {
-                        if total > 0.0 {
-                            (used / total) * 100.0
-                        } else {
-                            0.0
-                        }
-                    });
-                let uuid = parts
-                    .get(7)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("[N/A]"));
-                devices.push(NvmlDeviceInfo {
-                    bus_id: normalize_pci_bus_id(parts[0]),
-                    uuid,
-                    name: parts[1].to_string(),
-                    used_mib: round1(used),
-                    free_mib: round1(free),
-                    total_mib: round1(total),
-                    utilization_pct: round1(util),
-                    driver_version: None,
-                    temperature_c: temp,
-                    power_draw_w: None,
-                    power_limit_w: None,
-                });
-            }
+            let devices = parse_nvidia_smi_csv(&text);
             return (!devices.is_empty()).then_some(devices);
         }
         if std::time::Instant::now() >= deadline {
@@ -538,5 +563,26 @@ pub fn query_nvidia_smi_fallback() -> Option<Vec<NvmlDeviceInfo>> {
             return None;
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod nvidia_smi_parse_tests {
+    use super::*;
+
+    #[test]
+    fn reconciles_wddm_zero_and_na_used_vram_and_float_temp() {
+        let sample = "00000000:01:00.0, NVIDIA GeForce RTX 3050 Ti Laptop GPU, 0, 3965, 4096, 42.97, 0, GPU-2a47127d\n";
+        let devs = parse_nvidia_smi_csv(sample);
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].used_mib, 131.0);
+        assert_eq!(devs[0].free_mib, 3965.0);
+        assert_eq!(devs[0].total_mib, 4096.0);
+        assert_eq!(devs[0].temperature_c, Some(43));
+
+        let na = "00000000:01:00.0, Test GPU, [N/A], 3000, 4096, [N/A], [N/A], [N/A]\n";
+        let devs_na = parse_nvidia_smi_csv(na);
+        assert_eq!(devs_na[0].used_mib, 1096.0);
+        assert_eq!(devs_na[0].temperature_c, None);
     }
 }

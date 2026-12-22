@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -21,6 +22,17 @@ def _load_ci_gate_script() -> str:
     return str(steps[0]["run"])
 
 
+def _resolve_bash() -> str:
+    if os.name == "nt":
+        for cand in (
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+        ):
+            if Path(cand).is_file():
+                return cand
+    return shutil.which("bash") or "bash"
+
+
 def _run_ci_gate(**overrides: str) -> subprocess.CompletedProcess[str]:
     script = _load_ci_gate_script()
     env = {
@@ -35,7 +47,15 @@ def _run_ci_gate(**overrides: str) -> subprocess.CompletedProcess[str]:
         "RES_DEPREV": "success",
     }
     env.update(overrides)
-    return subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, check=False)
+    return subprocess.run(
+        [_resolve_bash(), "-c", script],
+        env=env,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
 
 
 def test_ci_gate_passes_when_all_required_succeed_and_conditionals_succeed_or_skip():

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use zwaan_core::calibration::{
@@ -8,10 +8,70 @@ use zwaan_core::command::{
     default_ref_llama_server, inspect_binary_backends, resolve_llama_server_binary,
 };
 use zwaan_core::config::ZwaanConfig;
+use zwaan_core::engine::ffi::candidate_library_paths_for;
+use zwaan_core::engine::EngineImplementation;
 use zwaan_core::gguf::inspect_gguf_layout;
 use zwaan_core::hw_discovery::{discover_hardware_profile, HardwareProfile};
 use zwaan_core::lora::verify_lora_compatibility;
 use zwaan_core::telemetry::collect_host_telemetry;
+
+fn discover_native_engine_backends(lib_path: &Path) -> Vec<String> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(env_dir) = std::env::var("ZWAAN_BACKEND_DIR") {
+        for seg in std::env::split_paths(&env_dir) {
+            if seg.is_dir() && !dirs.contains(&seg) {
+                dirs.push(seg);
+            }
+        }
+    }
+    if let Some(parent) = lib_path.parent() {
+        if parent.is_dir() {
+            let p = parent.to_path_buf();
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+            if let Some(root) = parent.parent().and_then(|p| p.parent()) {
+                let cuda_dir = root.join("zwaan_cuda").join("_lib");
+                if cuda_dir.is_dir() && !dirs.contains(&cuda_dir) {
+                    dirs.push(cuda_dir);
+                }
+            }
+        }
+    }
+    let mut backends = Vec::new();
+    for d in dirs {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let tag = if name == "ggml-cuda.dll" || name.starts_with("libggml-cuda.so") {
+                Some("cuda")
+            } else if name == "ggml-cpu.dll" || name.starts_with("libggml-cpu.so") {
+                Some("cpu")
+            } else if name == "ggml-vulkan.dll" || name.starts_with("libggml-vulkan.so") {
+                Some("vulkan")
+            } else if name == "ggml-hip.dll" || name.starts_with("libggml-hip.so") {
+                Some("rocm")
+            } else {
+                None
+            };
+            if let Some(t) = tag {
+                if !backends.iter().any(|b: &String| b == t) {
+                    backends.push(t.to_string());
+                }
+            }
+        }
+    }
+    backends.sort();
+    backends
+}
+
+fn find_native_engine_library() -> Option<PathBuf> {
+    candidate_library_paths_for(EngineImplementation::Native, None)
+        .into_iter()
+        .find(|p| p.components().count() > 1 && p.is_file())
+}
 
 #[derive(Debug, Serialize)]
 pub struct DoctorCheck {
@@ -105,16 +165,25 @@ pub fn run_doctor(
             "warn"
         }
         .into(),
-        detail: format!(
-            "RAM {:.1}/{:.1} GiB avail | Swap {:.0}/{:.0} MiB used | PSI some10={:?} full10={:?} | desktop={}",
-            hw.system.ram_available_mib / 1024.0,
-            hw.system.ram_total_mib / 1024.0,
-            hw.system.swap_used_mib,
-            hw.system.swap_total_mib,
-            hw.system.psi_some_avg10,
-            hw.system.psi_full_avg10,
-            hw.system.desktop_session,
-        ),
+        detail: if cfg!(windows) {
+            format!(
+                "RAM {:.1}/{:.1} GiB avail | swap=unsupported (Windows commit limit != swap) | PSI=unsupported (Linux-only) | desktop={}",
+                hw.system.ram_available_mib / 1024.0,
+                hw.system.ram_total_mib / 1024.0,
+                hw.system.desktop_session,
+            )
+        } else {
+            format!(
+                "RAM {:.1}/{:.1} GiB avail | Swap {:.0}/{:.0} MiB used | PSI some10={:?} full10={:?} | desktop={}",
+                hw.system.ram_available_mib / 1024.0,
+                hw.system.ram_total_mib / 1024.0,
+                hw.system.swap_used_mib,
+                hw.system.swap_total_mib,
+                hw.system.psi_some_avg10,
+                hw.system.psi_full_avg10,
+                hw.system.desktop_session,
+            )
+        },
     });
 
     if hw.gpus.is_empty() {
@@ -122,8 +191,8 @@ pub fn run_doctor(
             name: "gpu".into(),
             status: "warn".into(),
             detail: format!(
-                "no PCIe GPUs detected (primary_backend={:?})",
-                hw.primary_backend
+                "no GPUs detected (primary_backend={:?}, telemetry_source={}, allow_wake={})",
+                hw.primary_backend, tel.gpu.source, allow_wake
             ),
         });
     } else {
@@ -149,6 +218,11 @@ pub fn run_doctor(
                 .temperature_c
                 .map(|t| format!(" {t}C"))
                 .unwrap_or_default();
+            let d3cold_note = if cfg!(windows) {
+                " d3cold_guard=unavailable_on_windows"
+            } else {
+                ""
+            };
             checks.push(DoctorCheck {
                 name: format!("gpu:{}", g.index),
                 status: if g.usable || g.runtime_status == "suspended" {
@@ -158,7 +232,7 @@ pub fn run_doctor(
                 }
                 .into(),
                 detail: format!(
-                    "{} {} ({:?}, usable={}, uma={}, backends={:?}, status={}) VRAM={} {pcie}{temp}",
+                    "{} {} ({:?}, usable={}, uma={}, backends={:?}, status={}, telemetry_source={}) VRAM={} {pcie}{temp}{d3cold_note}",
                     g.vendor_name,
                     g.name,
                     g.backend,
@@ -166,13 +240,24 @@ pub fn run_doctor(
                     g.is_unified_memory,
                     g.supported_backends,
                     g.runtime_status,
+                    tel.gpu.source,
                     vram
                 ),
             });
         }
     }
 
-    // 3. Backend binary & libargus check
+    // 3. Native engine & optional legacy reference backend binary check
+    let native_lib = find_native_engine_library();
+    let native_backends = native_lib
+        .as_deref()
+        .map(discover_native_engine_backends)
+        .unwrap_or_default();
+    let native_found = native_lib.is_some();
+    let selected_native = cfg
+        .as_ref()
+        .map(|c| c.engine_backend == "native")
+        .unwrap_or(false);
     let explicit_bin = cfg.as_ref().and_then(|c| c.llama_server_bin.as_deref());
     let bin = resolve_llama_server_binary(explicit_bin, repo_root);
     let bin_path = Path::new(&bin);
@@ -183,16 +268,54 @@ pub fn run_doctor(
             .output()
             .is_ok();
     let bin_info = inspect_binary_backends(bin_path, expected_argus.as_deref());
-    if !has_bin {
+
+    if native_found {
+        let lib_disp = native_lib.as_ref().unwrap().display();
+        checks.push(DoctorCheck {
+            name: "native_engine".into(),
+            status: "ok".into(),
+            detail: format!(
+                "{lib_disp} (found=true, active={}, backends={native_backends:?}, zero_libllama=true)",
+                if selected_native || !has_bin { "selected" } else { "available" }
+            ),
+        });
+    } else if selected_native {
         all_ok = false;
+        checks.push(DoctorCheck {
+            name: "native_engine".into(),
+            status: "fail".into(),
+            detail: "engine_backend=native selected, but native engine library not found".into(),
+        });
     }
+
+    let legacy_required = explicit_bin.is_some() || (!native_found && !selected_native);
+    let legacy_status = if has_bin {
+        "ok"
+    } else if legacy_required {
+        all_ok = false;
+        "fail"
+    } else {
+        "ok"
+    };
+    let legacy_detail = if has_bin {
+        format!(
+            "{bin} (found=true, backends={:?}, libargus={}, lazy_mode={})",
+            bin_info.compiled_backends, bin_info.has_ref_extensions, bin_info.supports_lazy_mode
+        )
+    } else if !legacy_required {
+        format!(
+            "{bin} not installed (optional legacy reference backend; not required in native-only mode)"
+        )
+    } else {
+        format!(
+            "{bin} (found=false, backends={:?}, libargus={}, lazy_mode={})",
+            bin_info.compiled_backends, bin_info.has_ref_extensions, bin_info.supports_lazy_mode
+        )
+    };
     checks.push(DoctorCheck {
         name: "backend_binary".into(),
-        status: if has_bin { "ok" } else { "fail" }.into(),
-        detail: format!(
-            "{bin} (found={has_bin}, backends={:?}, libargus={}, lazy_mode={})",
-            bin_info.compiled_backends, bin_info.has_ref_extensions, bin_info.supports_lazy_mode
-        ),
+        status: legacy_status.into(),
+        detail: legacy_detail,
     });
 
     // 4. Model capabilities, CalibrationStore, & LoRA compatibility check

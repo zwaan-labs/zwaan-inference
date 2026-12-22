@@ -10,6 +10,7 @@ pub use candidates::read_swap_used_mib;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::net::TcpListener;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -77,6 +78,7 @@ impl TempServerGuard {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::from(log_f))
             .stderr(Stdio::from(stderr_f));
+        #[cfg(unix)]
         unsafe {
             cmd.pre_exec(|| {
                 libc::setpgid(0, 0);
@@ -106,27 +108,35 @@ impl TempServerGuard {
 
     pub(crate) fn stop_now(&mut self) {
         if let Some(mut c) = self.child.take() {
-            let pid = c.id() as i32;
-            if pid > 1 {
-                unsafe {
-                    if libc::kill(-pid, libc::SIGTERM) != 0 {
-                        libc::kill(pid, libc::SIGTERM);
-                    }
-                }
-            }
-            let deadline = Instant::now() + Duration::from_secs(8);
-            while Instant::now() < deadline {
-                if let Ok(Some(_)) = c.try_wait() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(80));
-            }
-            if c.try_wait().ok().flatten().is_none() {
+            #[cfg(unix)]
+            {
+                let pid = c.id() as i32;
                 if pid > 1 {
                     unsafe {
-                        libc::kill(-pid, libc::SIGKILL);
+                        if libc::kill(-pid, libc::SIGTERM) != 0 {
+                            libc::kill(pid, libc::SIGTERM);
+                        }
                     }
                 }
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while Instant::now() < deadline {
+                    if let Ok(Some(_)) = c.try_wait() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                if c.try_wait().ok().flatten().is_none() {
+                    if pid > 1 {
+                        unsafe {
+                            libc::kill(-pid, libc::SIGKILL);
+                        }
+                    }
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+            #[cfg(not(unix))]
+            {
                 let _ = c.kill();
                 let _ = c.wait();
             }

@@ -1,0 +1,364 @@
+# Zwaan Inference Automated Windows x86_64 Release Artifacts (Z4.4)
+#
+# Builds separate portable Windows ZIP distributions on every published release:
+#   - zwaan-inference-{version}-windows-x86_64-cpu.zip  (+ .sha256)
+#   - zwaan-inference-{version}-windows-x86_64-cuda.zip (+ .sha256)
+#
+# Security & honesty invariants:
+# - All third-party actions pinned to immutable 40-character commit SHAs.
+# - Minimal default permissions (`contents: read`); `contents: write` only on upload job.
+# - Hosted windows-2022 runners build CPU and compile CUDA only; physical GPU
+#   validation is performed via tools/validation/validate-windows-gpu.ps1.
+# - Every command fails closed (`|| exit /b 1` in cmd, `$PSNativeCommandUseErrorActionPreference = $true` in pwsh).
+# - Proprietary NVIDIA runtime DLLs, MSVC redistributables, and libllama/llama.dll are NEVER bundled.
+name: release-windows
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Product version label for dry-run packaging (e.g. 0.1.0-beta.2)"
+        type: string
+        default: "0.1.0-beta.2"
+      build_cuda:
+        description: "Compile ggml-cuda.dll and package CUDA ZIP (compile-only, no physical GPU)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  LLAMA_CPP_REV: 1579b02545274244eb159d204218d8dfab37baf0
+  CUDA_ARCHITECTURES: "75-virtual;80-virtual;86-real;89-real"
+  CUDA_TOOLKIT_VERSION: "12.8.0"
+
+jobs:
+  build-windows-cpu:
+    name: Build Windows x86_64 CPU portable ZIP
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify release tag aligns across Python, Rust, CMake, C ABI, and [cuda] extra
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python - <<'EOF'
+          import os, re, tomllib
+          from pathlib import Path
+          import zwaan
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          m = re.fullmatch(r"v(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.(\d+))?", tag)
+          assert m, f"Release tag {tag!r} must match vX.Y.Z or vX.Y.Z-(alpha|beta|rc).N"
+          base, pre, num = m.groups()
+          pre_map = {"alpha": "a", "beta": "b", "rc": "rc"}
+          expected_pep440 = f"{base}{pre_map[pre]}{num}" if pre else base
+          expected_semver = tag.lstrip("v")
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          assert pyproject["project"]["name"] == "zwaan-inference"
+          assert pyproject["project"]["version"] == expected_pep440, f"pyproject.toml != {expected_pep440!r}"
+          assert zwaan.__version__ == expected_pep440, f"zwaan.__version__ != {expected_pep440!r}"
+          cuda_reqs = pyproject["project"]["optional-dependencies"]["cuda"]
+          assert any(r.startswith(f"zwaan-inference-cuda=={expected_pep440}") for r in cuda_reqs), cuda_reqs
+
+          cargo_toml = tomllib.loads(Path("rust/Cargo.toml").read_text(encoding="utf-8"))
+          assert cargo_toml["workspace"]["package"]["version"] == expected_semver, "rust/Cargo.toml mismatch"
+          header = Path("include/zwaan_engine.h").read_text(encoding="utf-8")
+          assert f'#define ZWAAN_PRODUCT_VERSION "{expected_semver}"' in header
+          assert "#define ZWAAN_ENGINE_ABI_VERSION 1u" in header
+          cmake = Path("engine/CMakeLists.txt").read_text(encoding="utf-8")
+          assert f'set(ZWAAN_PRODUCT_VERSION "{expected_semver}")' in cmake
+          print(f"PASS: release tag {tag} aligned across Python ({expected_pep440}) and Rust/C/CMake ({expected_semver})")
+          EOF
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust -> target
+          key: windows-release-msvc
+
+      - name: Fetch isolated GGML compute substrate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          git init -q ggml-substrate
+          git -C ggml-substrate remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C ggml-substrate fetch -q --depth 1 origin $env:LLAMA_CPP_REV
+          git -C ggml-substrate checkout -q FETCH_HEAD
+          Remove-Item -Recurse -Force ggml-substrate/src, ggml-substrate/include, ggml-substrate/common, ggml-substrate/tools, ggml-substrate/examples
+
+      - name: Build GGML CPU, native engine DLLs, and Rust release binaries
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cmake -S engine\cmake\ggml_substrate -B build-ggml -G Ninja ^
+            -DZWAAN_GGML_SRC_DIR="%CD%\ggml-substrate\ggml" ^
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON ^
+            -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON ^
+            -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF || exit /b 1
+          cmake --build build-ggml || exit /b 1
+          cmake -S engine -B build-native -G Ninja ^
+            -DCMAKE_BUILD_TYPE=Release ^
+            -DZWAAN_BUILD_REFERENCE=OFF -DZWAAN_BUILD_LEGACY_ARGUS_LIBS=OFF ^
+            -DZWAAN_GGML_INCLUDE_DIR="%CD%\ggml-substrate\ggml\include" ^
+            -DZWAAN_GGML_LIB_DIR="%CD%\build-ggml\bin" ^
+            -DZWAAN_OUTPUT_DIR="%CD%\build-native\out" || exit /b 1
+          cmake --build build-native || exit /b 1
+          dumpbin /exports build-native\out\zwaan_native_engine.dll > build-native\exports.txt || exit /b 1
+          python -c "import re, pathlib; txt=pathlib.Path('build-native/exports.txt').read_text(); syms=sorted(set(re.findall(r'^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(zwaan_[a-z0-9_]+)\s*$', txt, re.M))); print('Exported zwaan_* symbols:', len(syms)); assert len(syms)==47, syms" || exit /b 1
+          if not defined VCToolsVersion (echo ERROR: VCToolsVersion not set by vcvars64.bat & exit /b 1)
+          echo %VCToolsVersion%> build-native\msvc_toolset.txt
+          cl /nologo /W4 /WX /TC /Iinclude tests\cpp\test_zwaan_c99_abi.c /Fe:build-native\test_zwaan_c99_abi.exe /Fo:build-native\test_zwaan_c99_abi.obj || exit /b 1
+          set "ZWAAN_BACKEND_DIR=%CD%\build-ggml\bin"
+          set "PATH=%CD%\build-native\out;%CD%\build-ggml\bin;%PATH%"
+          build-native\test_zwaan_c99_abi.exe build-native\out\zwaan_native_engine.dll || exit /b 1
+          cargo build --manifest-path rust\Cargo.toml --release --bins || exit /b 1
+
+      - name: Package Windows CPU ZIP + SHA256
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_VER: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ver = if ($env:RELEASE_TAG) { $env:RELEASE_TAG.TrimStart("v") } else { $env:INPUT_VER }
+          $msvcVer = (Get-Content build-native/msvc_toolset.txt -Raw).Trim()
+          python tools/packaging/build_windows_zip.py `
+            --version $ver --variant cpu `
+            --rust-bin-dir rust/target/release `
+            --engine-lib-dir build-native/out `
+            --ggml-lib-dir build-ggml/bin `
+            --msvc-toolset $msvcVer `
+            --git-sha $env:GITHUB_SHA `
+            --require-provenance `
+            --out-dir dist-windows-cpu
+
+      - name: Upload Windows CPU release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-dist-cpu
+          path: dist-windows-cpu/
+          retention-days: 7
+
+  build-windows-cuda:
+    name: Build Windows x86_64 CUDA 12.8 portable ZIP (compile-only, no physical GPU)
+    if: github.event_name == 'release' || inputs.build_cuda == true
+    runs-on: windows-2022
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify release tag aligns across Python, Rust, CMake, C ABI, and [cuda] extra
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python - <<'EOF'
+          import os, re, tomllib
+          from pathlib import Path
+          import zwaan
+
+          tag = os.environ["RELEASE_TAG"].strip()
+          m = re.fullmatch(r"v(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.(\d+))?", tag)
+          assert m, f"Release tag {tag!r} must match vX.Y.Z or vX.Y.Z-(alpha|beta|rc).N"
+          base, pre, num = m.groups()
+          pre_map = {"alpha": "a", "beta": "b", "rc": "rc"}
+          expected_pep440 = f"{base}{pre_map[pre]}{num}" if pre else base
+          expected_semver = tag.lstrip("v")
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          assert pyproject["project"]["name"] == "zwaan-inference"
+          assert pyproject["project"]["version"] == expected_pep440, f"pyproject.toml != {expected_pep440!r}"
+          assert zwaan.__version__ == expected_pep440, f"zwaan.__version__ != {expected_pep440!r}"
+          cuda_reqs = pyproject["project"]["optional-dependencies"]["cuda"]
+          assert any(r.startswith(f"zwaan-inference-cuda=={expected_pep440}") for r in cuda_reqs), cuda_reqs
+
+          cargo_toml = tomllib.loads(Path("rust/Cargo.toml").read_text(encoding="utf-8"))
+          assert cargo_toml["workspace"]["package"]["version"] == expected_semver, "rust/Cargo.toml mismatch"
+          header = Path("include/zwaan_engine.h").read_text(encoding="utf-8")
+          assert f'#define ZWAAN_PRODUCT_VERSION "{expected_semver}"' in header
+          assert "#define ZWAAN_ENGINE_ABI_VERSION 1u" in header
+          cmake = Path("engine/CMakeLists.txt").read_text(encoding="utf-8")
+          assert f'set(ZWAAN_PRODUCT_VERSION "{expected_semver}")' in cmake
+          print(f"PASS: release tag {tag} aligned across Python ({expected_pep440}) and Rust/C/CMake ({expected_semver})")
+          EOF
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: rust -> target
+          key: windows-release-msvc
+
+      - name: Compute authoritative Windows CUDA cache key (win-v1 via shared config)
+        id: cuda-key
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          if not defined VCToolsVersion (echo ERROR: VCToolsVersion not set by vcvars64.bat & exit /b 1)
+          for /f "delims=" %%K in ('python tools\packaging\windows_cuda_cache.py key --config tools\packaging\windows_cuda_build_config.json --msvc-toolset "%VCToolsVersion%" --out-identity .cuda-win-identity.json') do set "CACHE_KEY=%%K"
+          if not defined CACHE_KEY (echo ERROR: failed computing CUDA cache key & exit /b 1)
+          echo cache_key=%CACHE_KEY%>> "%GITHUB_OUTPUT%"
+          echo msvc_toolset=%VCToolsVersion%>> "%GITHUB_OUTPUT%"
+          echo Windows CUDA cache key: %CACHE_KEY% (MSVC %VCToolsVersion%)
+
+      - name: Restore Windows CUDA substrate cache (exact key only)
+        id: cuda-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cuda-win-cache
+          key: ${{ steps.cuda-key.outputs.cache_key }}
+
+      - name: Fetch isolated GGML compute substrate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          git init -q ggml-substrate
+          git -C ggml-substrate remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C ggml-substrate fetch -q --depth 1 origin $env:LLAMA_CPP_REV
+          git -C ggml-substrate checkout -q FETCH_HEAD
+          Remove-Item -Recurse -Force ggml-substrate/src, ggml-substrate/include, ggml-substrate/common, ggml-substrate/tools, ggml-substrate/examples
+
+      - name: Verify or install CUDA Toolkit 12.8 and compile ggml-cuda.dll
+        id: cuda-verify
+        env:
+          CACHE_HIT: ${{ steps.cuda-restore.outputs.cache-hit }}
+          SOURCE_REF: ${{ github.ref }}
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $cudaValid = $false
+          if ($env:CACHE_HIT -eq "true" -and (Test-Path ".cuda-win-cache/ggml-cuda.dll") -and (Test-Path ".cuda-win-cache/manifest.json")) {
+            python tools/packaging/windows_cuda_cache.py verify `
+              --identity .cuda-win-identity.json `
+              --dll-path .cuda-win-cache/ggml-cuda.dll `
+              --manifest .cuda-win-cache/manifest.json
+            if ($LASTEXITCODE -eq 0) { $cudaValid = $true }
+          }
+          "cache_valid=$($cudaValid.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+          if (-not $cudaValid) {
+            if (-not (Test-Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin\nvcc.exe") -or
+                -not (Test-Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\include\nvml.h")) {
+              Write-Host "Installing CUDA Toolkit 12.8 (minimal nvcc/cudart/cublas/nvml_dev)..."
+              $url = "https://developer.download.nvidia.com/compute/cuda/12.8.0/network_installers/cuda_12.8.0_windows_network.exe"
+              curl.exe --proto '=https' --fail --location --retry 3 -o "$env:RUNNER_TEMP\cuda_12.8_net.exe" $url
+              & "$env:RUNNER_TEMP\cuda_12.8_net.exe" -s nvcc_12.8 cudart_12.8 cublas_12.8 cublas_dev_12.8 nvml_dev_12.8 | Out-Null
+            }
+            if (-not (Test-Path "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\include\nvml.h")) {
+              throw "CUDA Toolkit 12.8 install missing include\nvml.h"
+            }
+          }
+
+          $env:CUDA_PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          $vcvars = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          $mode = if ($cudaValid) { "warm" } else { "cold" }
+          & cmd.exe /c "tools\packaging\build_windows_cuda.cmd" $mode "$vcvars" "$env:CUDA_PATH"
+          if ($LASTEXITCODE -ne 0) { throw "build_windows_cuda.cmd failed with exit code $LASTEXITCODE" }
+
+          if (-not $cudaValid) {
+            New-Item -ItemType Directory -Force -Path ".cuda-win-cache" | Out-Null
+            Copy-Item -Force "build-ggml\bin\ggml-cuda.dll" ".cuda-win-cache\ggml-cuda.dll"
+            python tools/packaging/windows_cuda_cache.py manifest `
+              --identity .cuda-win-identity.json `
+              --dll-path .cuda-win-cache/ggml-cuda.dll `
+              --source-ref $env:SOURCE_REF `
+              --source-sha $env:SOURCE_SHA `
+              --run-id $env:RUN_ID `
+              --workflow $env:WORKFLOW_NAME `
+              --out-manifest .cuda-win-cache/manifest.json
+          }
+
+      - name: Save verified Windows CUDA substrate cache
+        if: >-
+          steps.cuda-verify.outputs.cache_valid != 'true' &&
+          (github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cuda-win-cache
+          key: ${{ steps.cuda-key.outputs.cache_key }}
+
+      - name: Package Windows CUDA ZIP + SHA256
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_VER: ${{ inputs.version }}
+          MSVC_VER: ${{ steps.cuda-key.outputs.msvc_toolset }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ver = if ($env:RELEASE_TAG) { $env:RELEASE_TAG.TrimStart("v") } else { $env:INPUT_VER }
+          python tools/packaging/build_windows_zip.py `
+            --version $ver --variant cuda `
+            --rust-bin-dir rust/target/release `
+            --engine-lib-dir build-native/out `
+            --ggml-lib-dir build-ggml/bin `
+            --cuda-toolkit $env:CUDA_TOOLKIT_VERSION `
+            --cuda-archs $env:CUDA_ARCHITECTURES `
+            --msvc-toolset $env:MSVC_VER `
+            --git-sha $env:GITHUB_SHA `
+            --require-provenance `
+            --out-dir dist-windows-cuda
+
+      - name: Upload Windows CUDA release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-dist-cuda
+          path: dist-windows-cuda/
+          retention-days: 7
+
+  upload-release-assets:
+    name: Attach Windows CPU & CUDA ZIPs to GitHub Release
+    if: github.event_name == 'release'
+    needs: [build-windows-cpu, build-windows-cuda]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-dist-cpu
+          path: dist-windows-cpu/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-dist-cuda
+          path: dist-windows-cuda/
+      - name: Upload CPU & CUDA ZIPs + SHA256s to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release upload "$TAG" dist-windows-cpu/* dist-windows-cuda/* --repo "$REPO" --clobber

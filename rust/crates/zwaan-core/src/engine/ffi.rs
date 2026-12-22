@@ -666,6 +666,9 @@ pub fn candidate_library_paths_for(
     }
     let (so_names, env_vars): (&[&str], &[&str]) = match impl_kind {
         EngineImplementation::Reference => (
+            #[cfg(windows)]
+            &["zwaan_engine.dll", "argus_engine.dll"],
+            #[cfg(not(windows))]
             &[
                 "libzwaan_engine.so",
                 "libzwaan_engine.so.1",
@@ -675,6 +678,9 @@ pub fn candidate_library_paths_for(
             &["ZWAAN_ENGINE_LIB", "ARGUS_ENGINE_LIB"],
         ),
         EngineImplementation::Native => (
+            #[cfg(windows)]
+            &["zwaan_native_engine.dll", "argus_native_engine.dll"],
+            #[cfg(not(windows))]
             &[
                 "libzwaan_native_engine.so",
                 "libzwaan_native_engine.so.1",
@@ -714,7 +720,7 @@ pub fn candidate_library_paths_for(
                 "scratch/llama.cpp-v240/build/bin",
                 "build",
             ] {
-                for name in [so_names[0], so_names[2]] {
+                for name in so_names {
                     let p = base.join(rel_dir).join(name);
                     if p.exists() && !out.contains(&p) {
                         out.push(p);
@@ -723,10 +729,42 @@ pub fn candidate_library_paths_for(
             }
         }
     }
-    for name in [so_names[1], so_names[0], so_names[3], so_names[2]] {
+    for name in so_names {
         out.push(PathBuf::from(name));
     }
     out
+}
+
+#[cfg(test)]
+mod load_order_tests {
+    use super::*;
+
+    #[test]
+    fn zwaan_library_names_precede_legacy_argus_names() {
+        let cands = candidate_library_paths_for(EngineImplementation::Native, None);
+        let tail: Vec<String> = cands
+            .iter()
+            .filter_map(|p| {
+                if p.components().count() == 1 {
+                    p.file_name().and_then(|s| s.to_str()).map(String::from)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let first_zwaan = tail
+            .iter()
+            .position(|n| n.contains("zwaan"))
+            .expect("zwaan name");
+        let first_argus = tail
+            .iter()
+            .position(|n| n.contains("argus"))
+            .expect("argus name");
+        assert!(
+            first_zwaan < first_argus,
+            "zwaan library must be tried before legacy argus: {tail:?}"
+        );
+    }
 }
 
 #[cfg(test)]

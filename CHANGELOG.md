@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.0-beta.2] — Native Windows x86_64 Support & Automated Portable Releases (`2026-12-22`)
+
+- **Native Windows x86_64 (`Z4.4`, `#64`, related `#42`):** Added Win32 platform abstraction (`engine/include_internal/zwaan_platform.h`), deduplicated Unicode-safe Win32 DLL loader with strict 3-DLL CUDA 12 verification and CUDA 13.x coexistence, Rust `x86_64-pc-windows-msvc` support, Python DLL discovery, and WDDM GPU telemetry reconciliation. Zero `libllama`, zero bundled NVIDIA runtime DLLs.
+- **Automated Windows CI & Release ZIPs:** Added `.github/workflows/windows-ci.yml` and `.github/workflows/release-windows.yml` (separate `-cpu.zip` and `-cuda.zip` + `.sha256` + `BUILD_PROVENANCE.json`, release tag/version consistency check, `win-v1` cache key hashing `tools/packaging/build_windows_cuda.cmd`, `150`-minute CUDA build timeout headroom).
+- **Parity Tooling (`run_native_parity.py`):** Added `--teacher-forced`, `--compare-steps-dir`, and per-step top-1/top-2 margin reporting.
+- **Version Alignment:** Product version bumped to `0.1.0-beta.2` (PyPI `0.1.0b2`); C99 ABI (`ZWAAN_ENGINE_ABI_VERSION = 1u`, `47` symbols) and SONAME (`1.0.0`) remain unchanged and decoupled.
+- **Explicit Disclosures:** Windows CUDA physically verified on RTX 3050 Ti 4 GB (SM 8.6) with `Qwen2.5-0.5B-Instruct Q4_0` only (`SM 7.5`/`8.0`/`8.9` embedded, `NOT_TESTED` on Windows; non-Qwen2 Windows runs `NOT_TESTED`). Cross-OS CPU parity (`Qwen2.5-0.5B Q4_0`, teacher-forced vs Linux GCC): `15/16` (`fa=true`, step-12 margin `0.022440`, peak identical-history diff `0.675467`), `16/16` (`fa=false`), CUDA `16/16`. Intermediate layer/tensor tracing remains `PARTIAL`. See [`docs/releases/v0.1.0-beta.2.md`](docs/releases/v0.1.0-beta.2.md).
+
 ## [0.1.0-beta.1] — Native Multi-Architecture, Hybrid Recurrent State & Layer-Major MoE Streaming (`2026-12-20`)
 
 - **Native Multi-Architecture Graphs (`Z4.1`/`Z4.1b`):** Added descriptor-driven dense and MoE graphs with zero `libllama` (`qwen2`, `qwen3`, `llama`, `gemma3`, `olmoe`, `gemma4` dense E4B + MoE 26B-A4B, plus `gemma4` raw UTF-8 BPE tokenizer). Verified real checkpoints on CPU, SM 8.6, and SM 7.5 (`0.000e+00` matched-config oracle parity where noted in `docs/architecture/z4-architecture-matrix.md`).

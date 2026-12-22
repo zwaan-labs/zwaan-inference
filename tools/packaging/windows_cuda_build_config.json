@@ -1,0 +1,23 @@
+{
+  "schema": "win-cuda-config-v1",
+  "upstream_rev": "1579b02545274244eb159d204218d8dfab37baf0",
+  "substrate_src_dir": "engine/cmake/ggml_substrate",
+  "build_script": "tools/packaging/build_windows_cuda.cmd",
+  "cuda_toolkit_version": "12.8.0",
+  "cuda_architectures": "75-virtual;80-virtual;86-real;89-real",
+  "runtime_linkage": "dynamic-MD",
+  "cmake_flags": [
+    "-DCMAKE_BUILD_TYPE=Release",
+    "-DBUILD_SHARED_LIBS=ON",
+    "-DGGML_OPENMP=OFF",
+    "-DGGML_BACKEND_DL=ON",
+    "-DGGML_CUDA=ON",
+    "-DGGML_CUDA_COMPRESSION_MODE=size",
+    "-DGGML_NATIVE=OFF",
+    "-DGGML_AVX=ON",
+    "-DGGML_AVX2=ON",
+    "-DGGML_FMA=ON",
+    "-DGGML_F16C=ON",
+    "-DGGML_AVX512=OFF"
+  ]
+}

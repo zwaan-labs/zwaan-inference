@@ -1,0 +1,69 @@
+{
+  "recorded_at_utc": "2026-12-22T14:59:10Z",
+  "base_code_sha": "3c5dff6",
+  "cuda_toolkit_local": "13.5 V13.5.79",
+  "nvidia_driver_local": "620.85.02",
+  "note": "Historical exp_e1..e4.jsonl and pre-fix plan_*.json remain untouched. Local CUDA 13.5 measurements do not represent CUDA 12.8 release package validation.",
+  "models_sha256": {
+    "Qwen3.5-0.8B-Q4_0.gguf": "57d1997790d1744fba5b40a7317df71ea5e2acee28c47e78f0cce39c0703f8cf",
+    "olmoe-1b-7b-0924-instruct-q2_k.gguf": "30a594dcb82aedfa10af714cdd218717dc00de71b980e7bf35d18055f82ea525",
+    "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+    "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634",
+    "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"
+  },
+  "post_audit_planner_artifacts": [
+    {
+      "file": "plan_olmoe_post_audit.json",
+      "model": "olmoe-1b-7b-0924-instruct-q2_k.gguf",
+      "model_sha256": "30a594dcb82aedfa10af714cdd218717dc00de71b980e7bf35d18055f82ea525",
+      "n_ctx": 2048,
+      "kv_type": "f16",
+      "selected_strategy": "full_gpu_resident",
+      "confidence": "partially_calibrated_analytical"
+    },
+    {
+      "file": "plan_gemma26_post_audit.json",
+      "model": "gemma-4-26B_q4_0-it.gguf",
+      "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+      "n_ctx": 4096,
+      "kv_type": "f16",
+      "selected_strategy": "native_moe_cpu_experts",
+      "confidence": "partially_calibrated_analytical"
+    },
+    {
+      "file": "plan_qwen4_post_audit.json",
+      "model": "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+      "model_sha256": [
+        "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+        "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634",
+        "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"
+      ],
+      "n_ctx": 4096,
+      "kv_type": "f16",
+      "selected_strategy": "cpu_only",
+      "bottleneck": "storage_io_bound",
+      "confidence": "partially_calibrated_analytical"
+    }
+  ],
+  "cuda_graph_ab_qwen35_08b": {
+    "model": "Qwen3.5-0.8B-Q4_0.gguf",
+    "model_sha256": "57d1997790d1744fba5b40a7317df71ea5e2acee28c47e78f0cce39c0703f8cf",
+    "workload": "n_ctx=512, n_pp=256, n_gen=64, f16 KV, ngl=99, 3 trials",
+    "graphs_on_decode_tok_s": [169.30, 168.26, 169.34],
+    "graphs_on_itl_p50_ms": [5.89, 5.93, 5.88],
+    "graphs_off_decode_tok_s": [156.04, 155.45, 155.73],
+    "graphs_off_itl_p50_ms": [6.39, 6.42, 6.39],
+    "graphs_on_memcheck_errors": 0,
+    "hybrid_test_upstream_error_910_retries": 3
+  },
+  "e4_swap_guard_check": {
+    "model": "gemma-4-26B_q4_0-it.gguf",
+    "model_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    "host_swap_used_free": "4.5Gi / 576Ki free",
+    "repack_refused_fail_closed": true,
+    "exp_gpu_mib": 0,
+    "exp_mmap_mib": 12251.3,
+    "live_rp1_pp256_status": "NOT_TESTED (pending controlled reboot)"
+  }
+}

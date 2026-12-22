@@ -143,3 +143,47 @@ Independent code & empirical audit of Draft PR `#74` (`eddd204`) identified and 
    - `z5_native_bench.cpp` now emits `tx_backup_mib` alongside `recr_mib` (previously omitted E1 `+20 MiB` shadow VRAM).
    - `llamacpp_1579b02_matched.jsonl` compares Zwaan's C++ harness against `llama-server` HTTP endpoints across all rows (not matched measurement boundary).
    - Local measurements ran on **CUDA `13.5` / driver `620.85.02`** (local `libggml-cpu.so.1` linked with `libgomp`); release packages target **CUDA `12.8` / `-DGGML_OPENMP=OFF`** and are validated separately by CI.
+
+---
+
+## 10. Phase A Hardening Closure Addendum (`2026-12-22`)
+
+1. **Linux CUDA cache strict provenance enforcement (`cuda_substrate_cache.py`):**
+   - Wired `--require-provenance` into all `verify` steps across `cuda-substrate-cache.yml`, `publish-pypi.yml` (including newly added post-`manifest` verify), and `validate-cuda-substrate-cache.yml`.
+   - Post-build verification additionally enforces exact `--expected-source-ref`, `--expected-source-sha`, `--expected-run-id`, `--expected-workflow`, and `--expected-event-name`.
+   - `_validate_provenance()` rejects missing fields, non-40-hex `source_sha`, non-positive-int `run_id`, malformed/future `built_at_utc`, stale age (`--max-provenance-age-days`), control chars, and mismatches. Negative regression tests added in `tests/test_cuda_substrate_cache.py`.
+2. **Gemma-4-26B `pp=256` root cause resolved — reclassified `MOE_ROUTER_CASCADE` (`KERNEL_ROUNDING_AMPLIFIED`):**
+   - **Zwaan native CPU (`ngl=0`) vs upstream `llama.cpp 1579b02` CPU (`ngl=0`)** across all 262,144 logits (`prompt_fnv1a=d0b724e310b5dad6`, `n_ctx=512`, `f16` KV, `t=4/tb=8`, `fa=1`): **`max=0.000e+00`, `rms=0.000e+00`, `rel=0.000e+00`, `cos=1.00000000`, `argmax=100 == 100`**.
+   - **Before vs after `0f38e10`** (no observer): `max_abs=0.0` (`237044 == 237044`). **Repeat determinism** with observer: `oo=1` `0.000e+00` (`11323`), `oo=0` `0.000e+00` (`67406`). Observing `ffn_moe_down-0` via `eval_callback` disables fusion and perturbs `L00` by `1.14e-05` (`oo=1`) / `7.63e-06` (`oo=0`), which cascades to `15.79` (`oo=1`) / `6.97` (`oo=0`) at `result_output`.
+   - **Contiguous `ffn_moe_probs-*` (`[256, 128]`) exact top-8 routing attribution** (note: `ffn_moe_topk-*` is a non-contiguous `GGML_OP_VIEW` of `ggml_argsort_top_k`):
+     - `L00` (`oo=1` vs `oo=0`): `ffn_moe_probs-0` exact (`max_dp=0.000e+00`, `0/256` flipped); first diff is `ffn_moe_down-0` (`dev=GPU` vs `dev=CPU` `MUL_MAT_ID`, `max=7.26e-03`).
+     - `L00` (`oo=1` vs pure-CPU): `max_dp=8.69e-04`, flipping `1/256` token (`top8 - top9` gap **`0.000003`**).
+     - `L01` (`oo=1` vs `oo=0`): `max_dp=1.48e-03`, flipping `7/256` tokens (gaps **`0.000002`–`0.000106`**, median `0.000039`).
+     - `L02` (`oo=1` vs `oo=0`): `max_dp=3.45e-03`, flipping `24/256` tokens (gaps **`0.000004`–`0.000269`**, median `0.000091`).
+   - Result: `oo=0` vs pure-CPU (`max=12.38`, `cos=0.6572`, `argmax=67406 vs 100`) diverges even further than `oo=1` vs pure-CPU (`max=7.32`, `cos=0.9449`, `argmax=11323 vs 100`). Root cause is 30-layer discrete top-8 MoE amplification of `q4_0` GPU-vs-CPU kernel rounding (not a Zwaan graph bug).
+3. **Recurrent migration scope mismatch fixed (`zwaan_paged_kv_migrate.cpp`, `zwaan_qwen2_lifecycle_seq.cpp`, `zwaan_qwen2_eval.cpp`):**
+   - `PagedKvCache::migrate_seq` now rolls back moved blocks on synchronous partial failure.
+   - `Qwen2Runner::kv_migrate_seq` rejects single-seq hybrid migration with `ExecStatus::Unsupported` (before mutating `pkv_` or `recr_`) if another active sequence holds KV blocks on a different tier, snapshots/restores exact per-block tiers on `recr_.migrate_all_tier` failure, and `eval_ubatch` auto-promotes `recr_` when a Host-migrated hybrid sequence resumes on a GPU runner.
+   - Multi-sequence regression test (`test_hybrid_multiseq_migration_scope`) passes: `test_zwaan_z4_hybrid --gpu` **`690 PASS, 0 FAIL`**.
+4. **CUDA Graph update error `910` analysis (`Qwen3.5-0.8B`, `n_ctx=512, pp=256, gen=64, 3 trials`):**
+   - Default CUDA Graphs **ON**: decode **`168.26–169.34 tok/s`** (`itl_p50=5.88–5.93 ms`), `compute-sanitizer --tool memcheck` **`0 errors`** (zero error `910` retries during steady-state decode; `CUDA Graph id 6 reused`).
+   - `GGML_CUDA_DISABLE_GRAPHS=1`: decode **`155.45–156.04 tok/s`** (`itl_p50=6.39–6.42 ms`, **`-7.9%` to `-8.1%`**, `+0.50 ms/tok`).
+   - The 3 error `910` events in `test_zwaan_z4_hybrid --gpu` are confirmed recoverable upstream `libggml-cuda.so.1` re-instantiations (`ggml_cuda_graph_update_executable` at `ggml-cuda.cu:3296-3306` logs `CUDA graph update failed`, clears `cudaGetLastError()`, destroys old `cudaGraphExec_t`, and calls `cudaGraphInstantiate`) triggered by multi-dim memcpy nodes across shape changes (tracked in `#34`). CUDA Graphs remain **enabled by default**.
+5. **Standalone C++ test dependency tracking fixed (`engine/CMakeLists.txt`, `tests/cpp/CMakeLists.txt`):**
+   - Added opt-in `-DZWAAN_BUILD_TESTS=ON` targets (`test_zwaan_z4_hybrid`, `test_zwaan_z43_moe_qsa`, `test_zwaan_z4_hetero_kv`, `test_zwaan_z4_architectures`, `test_zwaan_c99_abi`, `z5_native_bench`) with automatic Ninja `-MD -MF` header tracking (`touch zwaan_recurrent_state.h` + `ninja -n` schedules rebuild of all 3 shared libraries + all 5 C++ executables).
+6. **Memory pressure & E4 live validation (`NOT_TESTED` pending controlled reboot):**
+   - Host swap remains **`4.5 GiB / 4.5 GiB` (`576 KiB` free)** with `19 GiB` available RAM. Repack was **not** forced.
+   - Safe fail-closed check (`ZWAAN_CPU_REPACK=1` on `Gemma-4-26B`): `pressure_level() != ZWAAN_PRESSURE_NORMAL` refused repack cleanly (`exp_gpu_mib=0`, `exp_mmap_mib=12251.3`, `swap_delta_mib=-0.06`). Live `rp=1 pp=256` validation remains **`NOT_TESTED`** until swap pressure clears via controlled reboot.
+7. **Post-audit planner artifacts & verified model SHA-256 provenance:**
+   - Fresh post-audit snapshots (isolated `ZWAAN_RUNTIME_DIR`, `f16` default, `--pcie-h2d-gbs 3.13`, `partially_calibrated_analytical`):
+     - `plan_olmoe_post_audit.json` (`n_ctx=2048`): `full_gpu_resident` (`vram_bandwidth_bound`, `3.83 ms/tok`)
+     - `plan_gemma26_post_audit.json` (`n_ctx=4096`): `native_moe_cpu_experts` (`ddr_bandwidth_bound`, `32.84 ms/tok`)
+     - `plan_qwen4_post_audit.json` (`n_ctx=4096`): `cpu_only` (`storage_io_bound`, `2730.64 ms/tok`)
+   - Pre-fix `plan_*.json` and all historical raw `.jsonl` logs remain preserved verbatim (historical `exp_e1..e4.jsonl` carry empty `"sha256":""`).
+   - Verified model SHA-256 provenance (recorded in `post_audit_provenance.json`):
+     - `Qwen3.5-0.8B-Q4_0.gguf`: `57d1997790d1744fba5b40a7317df71ea5e2acee28c47e78f0cce39c0703f8cf`
+     - `olmoe-1b-7b-0924-instruct-q2_k.gguf`: `30a594dcb82aedfa10af714cdd218717dc00de71b980e7bf35d18055f82ea525`
+     - `gemma-4-26B_q4_0-it.gguf`: `3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d`
+     - `Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf`: `3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c`
+     - `Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf`: `5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634`
+     - `Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf`: `70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7`

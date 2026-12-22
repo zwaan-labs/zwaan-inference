@@ -749,9 +749,36 @@ mod nvidia_smi_parse_tests {
 
         let real_so = lib_dir.join("libvulkan_intel.so");
         fs::write(&real_so, b"").unwrap();
+        let rel_dir = icd_dir.join("sub");
+        fs::create_dir_all(&rel_dir).unwrap();
+        fs::write(rel_dir.join("libvulkan_radeon.so"), b"").unwrap();
+
+        fs::write(icd_dir.join("intel_bad_json.json"), "{not-json").unwrap();
+        fs::write(
+            icd_dir.join("intel_missing_rel.json"),
+            r#"{"ICD":{"library_path":"./sub/missing.so"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            icd_dir.join("amd_missing_soname.json"),
+            r#"{"ICD":{"library_path":"libvulkan_nonexistent.so"}}"#,
+        )
+        .unwrap();
+        let neg = detect_vulkan_icds_from_with_lib_dirs(
+            &[icd_dir.as_path()],
+            std::slice::from_ref(&lib_dir),
+        );
+        assert!(!neg.has_intel_icd);
+        assert!(!neg.has_amd_icd);
+
         fs::write(
             icd_dir.join("intel_icd.json"),
             format!(r#"{{"ICD":{{"library_path":"{}"}}}}"#, real_so.display()),
+        )
+        .unwrap();
+        fs::write(
+            icd_dir.join("amd_rel_icd.json"),
+            r#"{"ICD":{"library_path":"./sub/libvulkan_radeon.so"}}"#,
         )
         .unwrap();
         fs::write(
@@ -761,7 +788,7 @@ mod nvidia_smi_parse_tests {
         .unwrap();
         let ok = detect_vulkan_icds_from_with_lib_dirs(&[icd_dir.as_path()], &[lib_dir]);
         assert!(ok.has_intel_icd);
+        assert!(ok.has_amd_icd);
         assert!(ok.has_nvidia_icd);
-        assert!(!ok.has_amd_icd);
     }
 }

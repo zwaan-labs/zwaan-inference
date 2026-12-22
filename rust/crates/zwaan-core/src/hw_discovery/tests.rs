@@ -1,0 +1,214 @@
+use super::*;
+use tempfile::TempDir;
+
+#[test]
+fn parses_real_sysfs_hybrid_pe_cpu_numa_caches_and_psi() {
+    let tmp = TempDir::new().unwrap();
+    let cpu_root = tmp.path().join("cpu");
+    let node_root = tmp.path().join("node");
+
+    for (id, core_id, freq) in [
+        (0usize, 0u32, 5000000u64),
+        (1, 0, 5000000),
+        (2, 1, 5000000),
+        (3, 1, 5000000),
+        (4, 2, 3200000),
+        (5, 3, 3200000),
+    ] {
+        let d = cpu_root.join(format!("cpu{id}"));
+        fs::create_dir_all(d.join("topology")).unwrap();
+        fs::create_dir_all(d.join("cpufreq")).unwrap();
+        fs::write(d.join("topology/physical_package_id"), "0\n").unwrap();
+        fs::write(d.join("topology/core_id"), format!("{core_id}\n")).unwrap();
+        fs::write(d.join("cpufreq/cpuinfo_max_freq"), format!("{freq}\n")).unwrap();
+    }
+    for (idx, level, ctype, sz) in [
+        (0, "1", "Data", "48K"),
+        (1, "1", "Instruction", "32K"),
+        (2, "2", "Unified", "1280K"),
+        (3, "3", "Unified", "12M"),
+    ] {
+        let cd = cpu_root.join(format!("cpu0/cache/index{idx}"));
+        fs::create_dir_all(&cd).unwrap();
+        fs::write(cd.join("level"), format!("{level}\n")).unwrap();
+        fs::write(cd.join("type"), format!("{ctype}\n")).unwrap();
+        fs::write(cd.join("size"), format!("{sz}\n")).unwrap();
+    }
+    fs::create_dir_all(node_root.join("node0")).unwrap();
+    fs::write(node_root.join("node0/cpulist"), "0-5\n").unwrap();
+    let cpuinfo = tmp.path().join("cpuinfo");
+    fs::write(&cpuinfo, "model name\t: Test Hybrid CPU\n").unwrap();
+
+    let topo = discover_cpu_topology_from(&cpu_root, &node_root, &cpuinfo);
+    assert_eq!(topo.logical_cores, 6);
+    assert_eq!(topo.physical_cores, 4);
+    assert!(topo.smt_enabled);
+    assert!(topo.is_hybrid_pe);
+    assert_eq!(topo.p_core_logical_ids, vec![0, 1, 2, 3]);
+    assert_eq!(topo.e_core_logical_ids, vec![4, 5]);
+    assert_eq!(topo.recommended_decode_threads, 2);
+    assert_eq!(topo.p_core_cpu_mask.as_deref(), Some("0xf"));
+    assert_eq!(topo.caches.l1d_kib, 48);
+    assert_eq!(topo.caches.l3_kib, 12 * 1024);
+    assert_eq!(topo.numa_nodes, 1);
+
+    let meminfo = tmp.path().join("meminfo");
+    fs::write(
+        &meminfo,
+        "MemTotal: 32768000 kB\nMemAvailable: 24576000 kB\nSwapTotal: 4096000 kB\nSwapFree: 3072000 kB\n",
+    )
+    .unwrap();
+    let psi = tmp.path().join("psi_mem");
+    fs::write(
+        &psi,
+        "some avg10=1.25 avg60=0.50 avg300=0.10 total=100\nfull avg10=0.15 avg60=0.05 avg300=0.00 total=10\n",
+    )
+    .unwrap();
+    let health = read_system_health_from(&meminfo, &psi);
+    assert!((health.swap_used_mib - 1000.0).abs() < 0.2);
+    assert_eq!(health.psi_some_avg10, Some(1.25));
+    assert_eq!(health.psi_full_avg10, Some(0.15));
+}
+
+#[test]
+fn discovers_cache_when_cpu0_is_offline_and_caps_system_health_by_cgroup() {
+    let tmp = TempDir::new().unwrap();
+    let cpu_root = tmp.path().join("cpu");
+    let node_root = tmp.path().join("node");
+
+    let d0 = cpu_root.join("cpu0");
+    fs::create_dir_all(&d0).unwrap();
+    fs::write(d0.join("online"), "0\n").unwrap();
+
+    let d1 = cpu_root.join("cpu1");
+    fs::create_dir_all(d1.join("topology")).unwrap();
+    fs::create_dir_all(d1.join("cache/index0")).unwrap();
+    fs::write(d1.join("online"), "1\n").unwrap();
+    fs::write(d1.join("topology/physical_package_id"), "0\n").unwrap();
+    fs::write(d1.join("topology/core_id"), "1\n").unwrap();
+    fs::write(d1.join("cache/index0/level"), "1\n").unwrap();
+    fs::write(d1.join("cache/index0/type"), "Data\n").unwrap();
+    fs::write(d1.join("cache/index0/size"), "64K\n").unwrap();
+
+    let topo = discover_cpu_topology_from(&cpu_root, &node_root, &tmp.path().join("cpuinfo"));
+    assert_eq!(topo.logical_cores, 1);
+    assert_eq!(topo.caches.l1d_kib, 64);
+
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = tmp.path().join("meminfo");
+        fs::write(
+            &meminfo,
+            "MemTotal: 32768000 kB\nMemAvailable: 24576000 kB\n",
+        )
+        .unwrap();
+        let proc_cg = tmp.path().join("proc_cg");
+        fs::write(&proc_cg, "0::/job\n").unwrap();
+        let cg_root = tmp.path().join("cg");
+        fs::create_dir_all(cg_root.join("job")).unwrap();
+        fs::write(cg_root.join("job/memory.max"), format!("{}\n", 8u64 << 30)).unwrap();
+        fs::write(
+            cg_root.join("job/memory.current"),
+            format!("{}\n", 2u64 << 30),
+        )
+        .unwrap();
+        let health = read_system_health_with_cgroup(
+            &meminfo,
+            &tmp.path().join("no_psi"),
+            &proc_cg,
+            &cg_root,
+        );
+        assert!((health.ram_total_mib - 8192.0).abs() < 0.2);
+        assert!((health.ram_available_mib - 6144.0).abs() < 0.2);
+
+        // Nested cgroups: stricter parent (6 GiB) overrides looser child (12 GiB).
+        let nested_cg = tmp.path().join("nested_cg");
+        let child = nested_cg.join("parent/child");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(
+            nested_cg.join("parent/memory.max"),
+            format!("{}\n", 6u64 << 30),
+        )
+        .unwrap();
+        fs::write(
+            nested_cg.join("parent/memory.current"),
+            format!("{}\n", 4u64 << 30),
+        )
+        .unwrap();
+        fs::write(child.join("memory.max"), format!("{}\n", 12u64 << 30)).unwrap();
+        fs::write(child.join("memory.current"), format!("{}\n", 1u64 << 30)).unwrap();
+        let proc_nested = tmp.path().join("proc_nested");
+        fs::write(&proc_nested, "0::/parent/child\n").unwrap();
+        let h_nested = read_system_health_with_cgroup(
+            &meminfo,
+            &tmp.path().join("no_psi"),
+            &proc_nested,
+            &nested_cg,
+        );
+        assert!((h_nested.ram_total_mib - 6144.0).abs() < 0.2);
+        assert!((h_nested.ram_available_mib - 2048.0).abs() < 0.2);
+
+        // Unlimited ("max") preserves host /proc/meminfo limits.
+        let max_cg = tmp.path().join("max_cg");
+        fs::create_dir_all(max_cg.join("app")).unwrap();
+        fs::write(max_cg.join("app/memory.max"), "max\n").unwrap();
+        fs::write(max_cg.join("memory.max"), "max\n").unwrap();
+        let proc_max = tmp.path().join("proc_max");
+        fs::write(&proc_max, "0::/app\n").unwrap();
+        let h_max = read_system_health_with_cgroup(
+            &meminfo,
+            &tmp.path().join("no_psi"),
+            &proc_max,
+            &max_cg,
+        );
+        assert!((h_max.ram_total_mib - 32000.0).abs() < 0.5);
+        assert!((h_max.ram_available_mib - 24000.0).abs() < 0.5);
+
+        // Constrained container with inactive_file reclaim + root cgroup over-limit saturation.
+        let cont_cg = tmp.path().join("cont_cg");
+        fs::create_dir_all(cont_cg.join("c")).unwrap();
+        fs::write(cont_cg.join("c/memory.max"), format!("{}\n", 4u64 << 30)).unwrap();
+        fs::write(
+            cont_cg.join("c/memory.current"),
+            format!("{}\n", 3u64 << 30),
+        )
+        .unwrap();
+        fs::write(
+            cont_cg.join("c/memory.stat"),
+            format!("anon 100\ninactive_file {}\n", 512u64 << 20),
+        )
+        .unwrap();
+        let proc_c = tmp.path().join("proc_c");
+        fs::write(&proc_c, "0::/c\n").unwrap();
+        let h_cont =
+            read_system_health_with_cgroup(&meminfo, &tmp.path().join("no_psi"), &proc_c, &cont_cg);
+        assert!((h_cont.ram_total_mib - 4096.0).abs() < 0.2);
+        assert!((h_cont.ram_available_mib - 1536.0).abs() < 0.2);
+        assert!((h_cont.ram_used_mib - 2560.0).abs() < 0.2);
+
+        let over_cg = tmp.path().join("over_cg");
+        fs::create_dir_all(&over_cg).unwrap();
+        fs::write(over_cg.join("memory.max"), format!("{}\n", 2u64 << 30)).unwrap();
+        fs::write(over_cg.join("memory.current"), format!("{}\n", 3u64 << 30)).unwrap();
+        let proc_root = tmp.path().join("proc_root");
+        fs::write(&proc_root, "0::/\n").unwrap();
+        let h_over = read_system_health_with_cgroup(
+            &meminfo,
+            &tmp.path().join("no_psi"),
+            &proc_root,
+            &over_cg,
+        );
+        assert!((h_over.ram_total_mib - 2048.0).abs() < 0.2);
+        assert_eq!(h_over.ram_available_mib, 0.0);
+    }
+
+    // OS-enabled XCR0 checks for AVX-512 BF16 and AMX tile state.
+    assert!(xcr0_supports_avx512_state(0xE6));
+    assert!(xcr0_supports_avx512_state(0x6_00E7));
+    assert!(!xcr0_supports_avx512_state(0x06));
+    assert!(!xcr0_supports_avx512_state(0xC6));
+    assert!(!xcr0_supports_avx512_state(0xA6));
+    assert!(!xcr0_supports_avx512_state(0x66));
+    assert!(xcr0_supports_amx_state(0x6_0000));
+    assert!(!xcr0_supports_amx_state(0x2_0000));
+}

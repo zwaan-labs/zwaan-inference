@@ -36,6 +36,41 @@
 
 namespace zwaan::native::platform {
 
+// Cross-platform extended-length Windows path normalization (unit-testable on POSIX too).
+// Pass `resolved_full_path` for relative inputs; Win32 wraps this with GetFullPathNameW.
+inline std::wstring zwaan_win32_extend_path(
+        const std::wstring & wpath,
+        const std::wstring & resolved_full_path = {}) {
+    if (wpath.empty()) { return {}; }
+    if (wpath.rfind(L"\\\\?\\", 0) == 0 || wpath.rfind(L"\\\\.\\", 0) == 0) {
+        return wpath;
+    }
+    auto normalize_slashes = [](std::wstring s) {
+        for (wchar_t & ch : s) {
+            if (ch == L'/') { ch = L'\\'; }
+        }
+        return s;
+    };
+    std::wstring norm = normalize_slashes(wpath);
+    const bool is_unc = (norm.rfind(L"\\\\", 0) == 0);
+    const bool is_abs_drive = (norm.size() >= 3 && norm[1] == L':' && norm[2] == L'\\');
+    if (!is_unc && !is_abs_drive) {
+        if (resolved_full_path.empty()) { return norm; }
+        norm = normalize_slashes(resolved_full_path);
+        if (norm.rfind(L"\\\\?\\", 0) == 0 || norm.rfind(L"\\\\.\\", 0) == 0) {
+            return norm;
+        }
+    }
+    if (norm.size() < 248) { return norm; }
+    if (norm.rfind(L"\\\\", 0) == 0) {
+        return L"\\\\?\\UNC\\" + norm.substr(2);
+    }
+    if (norm.size() >= 3 && norm[1] == L':' && norm[2] == L'\\') {
+        return L"\\\\?\\" + norm;
+    }
+    return norm;
+}
+
 #if defined(_WIN32)
 inline constexpr char kPathListSep = ';';
 inline constexpr char kPathSep = '\\';
@@ -86,32 +121,27 @@ inline std::string last_error_string(DWORD code) {
     return msg;
 }
 
-// Extend absolute Windows paths >= 248 UTF-16 chars with \\?\ so CreateFileW succeeds even
-// when LongPathsEnabled=0. Returns input unchanged for short or already-prefixed paths.
+// Extend Windows paths whose resolved length is >= 248 UTF-16 chars with \\?\ so CreateFileW
+// succeeds even when LongPathsEnabled=0 (including relative paths inside a long cwd).
 inline std::wstring to_win32_extended_path(const std::wstring & wpath) {
-    if (wpath.size() < 248) { return wpath; }
+    if (wpath.empty()) { return {}; }
     if (wpath.rfind(L"\\\\?\\", 0) == 0 || wpath.rfind(L"\\\\.\\", 0) == 0) {
         return wpath;
     }
-    std::wstring norm = wpath;
-    for (wchar_t & ch : norm) {
-        if (ch == L'/') { ch = L'\\'; }
+    const bool is_unc = (wpath.size() >= 2 && (wpath[0] == L'\\' || wpath[0] == L'/') &&
+                         (wpath[1] == L'\\' || wpath[1] == L'/'));
+    const bool is_abs_drive = (wpath.size() >= 3 && wpath[1] == L':' &&
+                               (wpath[2] == L'\\' || wpath[2] == L'/'));
+    if (is_unc || is_abs_drive) {
+        return zwaan_win32_extend_path(wpath);
     }
-    if (norm.rfind(L"\\\\", 0) == 0) {
-        return L"\\\\?\\UNC\\" + norm.substr(2);
-    }
-    if (norm.size() >= 3 && norm[1] == L':' && norm[2] == L'\\') {
-        return L"\\\\?\\" + norm;
-    }
-    const DWORD needed = GetFullPathNameW(norm.c_str(), 0, nullptr, nullptr);
-    if (needed == 0) { return norm; }
+    const DWORD needed = GetFullPathNameW(wpath.c_str(), 0, nullptr, nullptr);
+    if (needed == 0) { return zwaan_win32_extend_path(wpath); }
     std::wstring full(needed, L'\0');
-    const DWORD written = GetFullPathNameW(norm.c_str(), needed, full.data(), nullptr);
-    if (written == 0 || written >= needed) { return norm; }
+    const DWORD written = GetFullPathNameW(wpath.c_str(), needed, full.data(), nullptr);
+    if (written == 0 || written >= needed) { return zwaan_win32_extend_path(wpath); }
     full.resize(written);
-    if (full.rfind(L"\\\\?\\", 0) == 0) { return full; }
-    if (full.rfind(L"\\\\", 0) == 0) { return L"\\\\?\\UNC\\" + full.substr(2); }
-    return L"\\\\?\\" + full;
+    return zwaan_win32_extend_path(wpath, full);
 }
 
 inline bool path_exists_utf8(const std::string & path) {

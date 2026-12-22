@@ -132,6 +132,34 @@ int main() {
               "UMA 8+2+1 GiB must fail against 10 GiB shared pool");
     }
 
+    // Cross-platform Win32 extended-length path normalization cases.
+    {
+        const std::wstring short_abs = L"C:\\models\\qwen.gguf";
+        CHECK(zwaan_win32_extend_path(short_abs) == short_abs, "short abs path unchanged");
+        const std::wstring prefixed = L"\\\\?\\C:\\" + std::wstring(260, L'a');
+        CHECK(zwaan_win32_extend_path(prefixed) == prefixed, "already \\\\?\\ prefixed unchanged");
+        const std::wstring device = L"\\\\.\\pipe\\zwaan";
+        CHECK(zwaan_win32_extend_path(device) == device, "already \\\\.\\ prefixed unchanged");
+        const std::wstring long_abs = L"C:/models/" + std::wstring(250, L'x') + L"/m.gguf";
+        const std::wstring long_abs_out = zwaan_win32_extend_path(long_abs);
+        CHECK(long_abs_out.rfind(L"\\\\?\\C:\\models\\", 0) == 0 &&
+                  long_abs_out.find(L'/') == std::wstring::npos,
+              "long abs path normalized and prefixed");
+        const std::wstring long_unc = L"//fileserver/share/" + std::wstring(250, L'u') + L".gguf";
+        CHECK(zwaan_win32_extend_path(long_unc).rfind(L"\\\\?\\UNC\\fileserver\\share\\", 0) == 0,
+              "long UNC path prefixed with \\\\?\\UNC\\");
+        const std::wstring long_uni = L"C:\\Masa\u00fcst\u00fc\\\u6a21\u578b\\" + std::wstring(240, L'\u00e9') + L".gguf";
+        CHECK(zwaan_win32_extend_path(long_uni) == L"\\\\?\\" + long_uni,
+              "long Unicode path preserves UTF-16 code units");
+        const std::wstring rel = L"models/a.gguf";
+        const std::wstring rel_long_full = L"C:\\" + std::wstring(250, L'd') + L"\\models\\a.gguf";
+        CHECK(zwaan_win32_extend_path(rel, rel_long_full) == L"\\\\?\\" + rel_long_full,
+              "relative path with long resolved cwd prefixed");
+        const std::wstring rel_short_full = L"C:\\work\\models\\a.gguf";
+        CHECK(zwaan_win32_extend_path(rel, rel_short_full) == rel_short_full,
+              "relative path with short resolved cwd unprefixed");
+    }
+
     fs::remove_all(base, ec);
 
     if (g_failures > 0) {

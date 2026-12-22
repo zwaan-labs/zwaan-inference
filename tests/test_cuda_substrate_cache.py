@@ -378,3 +378,117 @@ def test_patch_hash_symlink_and_provenance_fail_closed(tmp_path: Path):
         identity=ident_unpatched, so_path=so, manifest_path=man_path, live_inspect=False
     )
     assert any("malformed manifest provenance" in e for e in errs_bad)
+
+
+def test_provenance_missing_stale_mismatched_and_corrupted_rejected(tmp_path: Path):
+    from datetime import datetime, timedelta, timezone
+
+    ident = _base_identity(tmp_path)
+    so = tmp_path / "libggml-cuda.so"
+    so.write_bytes(b"\x7fELFfake-cuda-provenance-payload-0123456789")
+    man = csc.create_manifest(
+        identity=ident,
+        so_path=so,
+        source_ref="refs/heads/main",
+        elf_needed=VALID_NEEDED,
+        elf_runpath=VALID_RUNPATH,
+        exported_symbols=VALID_SYMS,
+        arch_elf=VALID_ELF,
+        arch_ptx=VALID_PTX,
+        source_sha="a" * 40,
+        run_id="42",
+        workflow="cuda-substrate-cache",
+        event_name="push",
+    )
+    man_path = tmp_path / "manifest.json"
+    man_path.write_text(json.dumps(man), encoding="utf-8")
+
+    # Happy path with strict exact-match provenance + freshness passes.
+    assert (
+        csc.verify_cached_artifact(
+            identity=ident,
+            so_path=so,
+            manifest_path=man_path,
+            live_inspect=False,
+            require_provenance=True,
+            expected_source_ref="refs/heads/main",
+            expected_source_sha="a" * 40,
+            expected_run_id="42",
+            expected_workflow="cuda-substrate-cache",
+            expected_event_name="push",
+            max_provenance_age_days=30,
+        )
+        == []
+    )
+
+    # Missing required provenance subfields rejected.
+    partial = dict(man)
+    partial["provenance"] = {"source_sha": "a" * 40}
+    man_path.write_text(json.dumps(partial), encoding="utf-8")
+    errs_missing = csc.verify_cached_artifact(
+        identity=ident, so_path=so, manifest_path=man_path, live_inspect=False, require_provenance=True
+    )
+    assert any("missing required manifest provenance fields" in e for e in errs_missing)
+
+    # Stale built_at_utc rejected when max_provenance_age_days is enforced.
+    stale = dict(man)
+    stale["built_at_utc"] = (datetime.now(timezone.utc) - timedelta(days=45)).isoformat()
+    man_path.write_text(json.dumps(stale), encoding="utf-8")
+    errs_stale = csc.verify_cached_artifact(
+        identity=ident,
+        so_path=so,
+        manifest_path=man_path,
+        live_inspect=False,
+        require_provenance=True,
+        max_provenance_age_days=30,
+    )
+    assert any("stale manifest provenance" in e for e in errs_stale)
+
+    # Mismatched provenance fields rejected.
+    man_path.write_text(json.dumps(man), encoding="utf-8")
+    errs_mm = csc.verify_cached_artifact(
+        identity=ident,
+        so_path=so,
+        manifest_path=man_path,
+        live_inspect=False,
+        require_provenance=True,
+        expected_source_ref="refs/tags/v0.1.0-beta.4",
+        expected_source_sha="b" * 40,
+        expected_run_id="99",
+        expected_workflow="publish-pypi",
+        expected_event_name="release",
+    )
+    for field in ("source_ref", "source_sha", "run_id", "workflow", "event_name"):
+        assert any(f"provenance {field} mismatch" in e for e in errs_mm), errs_mm
+
+    # Corrupted source_sha, run_id, future timestamp, and control chars rejected.
+    corrupt = dict(man)
+    corrupt["provenance"] = {
+        "source_sha": "not-a-sha",
+        "run_id": "0",
+        "workflow": "cuda\nforged",
+        "event_name": "push",
+    }
+    corrupt["built_at_utc"] = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+    man_path.write_text(json.dumps(corrupt), encoding="utf-8")
+    errs_cor = csc.verify_cached_artifact(
+        identity=ident, so_path=so, manifest_path=man_path, live_inspect=False, require_provenance=True
+    )
+    assert any("built_at_utc in future" in e for e in errs_cor), errs_cor
+    assert any("malformed manifest provenance" in e for e in errs_cor), errs_cor
+
+    corrupt_fields = dict(man)
+    corrupt_fields["provenance"] = {
+        "source_sha": "xyz",
+        "run_id": "0abc",
+        "workflow": "cuda-substrate-cache",
+        "event_name": "push",
+    }
+    corrupt_fields["built_at_utc"] = "not-an-iso-timestamp"
+    man_path.write_text(json.dumps(corrupt_fields), encoding="utf-8")
+    errs_cf = csc.verify_cached_artifact(
+        identity=ident, so_path=so, manifest_path=man_path, live_inspect=False, require_provenance=True
+    )
+    assert any("corrupted manifest provenance source_sha" in e for e in errs_cf), errs_cf
+    assert any("corrupted manifest provenance run_id" in e for e in errs_cf), errs_cf
+    assert any("corrupted manifest built_at_utc timestamp" in e for e in errs_cf), errs_cf

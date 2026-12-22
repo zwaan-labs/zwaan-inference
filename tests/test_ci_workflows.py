@@ -198,6 +198,7 @@ def test_publish_pypi_cuda_substrate_cache_invariants():
 
     verify = steps["Verify restored CUDA substrate cache (fail-closed)"]
     assert "cuda_substrate_cache.py verify" in verify["run"]
+    assert "--require-provenance" in verify["run"]
     assert "rm -rf .cuda-substrate-cache" in verify["run"]
 
     cuda_build = steps["Build manylinux_2_28_x86_64 CUDA 12 plugin wheel (ZERO libllama, ZERO redistributed NVIDIA libs)"]
@@ -209,6 +210,9 @@ def test_publish_pypi_cuda_substrate_cache_invariants():
     assert cuda_build["run"].index("preflight") < cuda_build["run"].index("cmake --build")
     assert "--source-sha" in cuda_build["run"]
     assert "--run-id" in cuda_build["run"]
+    assert "cuda_substrate_cache.py verify" in cuda_build["run"]
+    assert "--require-provenance" in cuda_build["run"]
+    assert "--expected-source-sha" in cuda_build["run"]
 
     save = steps["Save verified CUDA substrate cache (trusted release workflows only)"]
     assert save["uses"].startswith("actions/cache/save@")
@@ -236,6 +240,11 @@ def test_validate_cuda_substrate_cache_workflow_isolation():
     cold_build = cold_steps["Clean CUDA substrate build, manifest, verify & wheel packaging (with timing)"]["run"]
     assert "cuda_substrate_cache.py preflight --require-packaging" in cold_build
     assert cold_build.index("preflight") < cold_build.index("cmake --build")
+    assert "--require-provenance" in cold_build
+    assert "--expected-source-sha" in cold_build
+    warm_steps = {s["name"]: s for s in data["jobs"]["warm-and-negative-checks"]["steps"] if "name" in s}
+    assert "--require-provenance" in warm_steps["Scenario 2: Verify warm hit & package wheel (no CUDA compile)"]["run"]
+    assert warm_steps["Scenario 3/4/5: Assert changed-key, corrupt artifact & incompatible CPU rejection"]["run"].count("--require-provenance") >= 2
 
 
 def test_cuda_substrate_cache_main_workflow_invariants():
@@ -270,6 +279,9 @@ def test_cuda_substrate_cache_main_workflow_invariants():
     main_build = steps["Build and verify libggml-cuda.so (when cache miss/rejected)"]["run"]
     assert "cuda_substrate_cache.py preflight" in main_build
     assert main_build.index("preflight") < main_build.index("cmake --build")
+    assert "--require-provenance" in main_build
+    assert "--expected-source-sha" in main_build
+    assert "--require-provenance" in steps["Verify restored CUDA substrate cache (fail-closed)"]["run"]
 
 
 def test_pr_template_contains_ai_disclosure_and_responsibility_checklist():

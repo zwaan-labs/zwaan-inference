@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use serde_json::{json, Map, Value};
-use zwaan_core::config::{ZwaanConfig, AUTO_NUM_CTX};
+use zwaan_core::config::{ZwaanConfig, AUTO_NUM_CTX, DEFAULT_NUM_CTX};
 use zwaan_core::engine::{
     ChatMessage, ContextParams, DeviceKind, EngineParams, KvDtype, ModelParams, NativeEngine,
     SamplingParams,
@@ -181,6 +181,23 @@ fn run_single_native_call(
     })
 }
 
+pub(crate) fn resolve_native_ctx(
+    explicit_num_ctx: Option<u32>,
+    cfg_num_ctx: u32,
+    engine_has_gpu: bool,
+    ctx_train: u32,
+) -> u32 {
+    if let Some(n) = explicit_num_ctx {
+        return n.max(512);
+    }
+    let train_cap = if ctx_train > 0 { ctx_train } else { 8192 };
+    if cfg_num_ctx == AUTO_NUM_CTX || cfg_num_ctx == DEFAULT_NUM_CTX {
+        let cap = if engine_has_gpu { 8192 } else { 4096 };
+        return train_cap.min(cap).max(512);
+    }
+    cfg_num_ctx.max(512)
+}
+
 pub fn run_native_share_bench(
     opts: &ShareBenchOptions,
     cfg: &ZwaanConfig,
@@ -246,17 +263,12 @@ pub fn run_native_share_bench(
         )
         .map_err(|e| format!("native model load failed: {e}"))?;
 
-    let allocated_ctx = opts.num_ctx.unwrap_or_else(|| {
-        if cfg.num_ctx == AUTO_NUM_CTX {
-            if engine_has_gpu {
-                8192
-            } else {
-                4096
-            }
-        } else {
-            cfg.num_ctx.max(512)
-        }
-    });
+    let ctx_train = model
+        .info()
+        .ok()
+        .and_then(|i| u32::try_from(i.n_ctx_train).ok())
+        .unwrap_or(0);
+    let allocated_ctx = resolve_native_ctx(opts.num_ctx, cfg.num_ctx, engine_has_gpu, ctx_train);
     let mut ctx = model
         .create_context(&ContextParams {
             n_ctx: allocated_ctx,
@@ -416,6 +428,18 @@ pub fn run_native_share_bench(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_native_ctx_caps_defaults_and_preserves_explicit() {
+        assert_eq!(resolve_native_ctx(None, DEFAULT_NUM_CTX, false, 8192), 4096);
+        assert_eq!(resolve_native_ctx(None, DEFAULT_NUM_CTX, true, 8192), 8192);
+        assert_eq!(resolve_native_ctx(None, AUTO_NUM_CTX, true, 2048), 2048);
+        assert_eq!(
+            resolve_native_ctx(Some(16384), DEFAULT_NUM_CTX, false, 8192),
+            16384
+        );
+        assert_eq!(resolve_native_ctx(None, 6144, false, 8192), 6144);
+    }
 
     #[test]
     fn native_share_rejects_embeddings_and_explicit_ks() {

@@ -281,3 +281,100 @@ def test_preflight_passes_and_catches_missing_executable():
 
     missing_errs = csc.run_preflight(required_bins=("definitely-nonexistent-zwaan-bin",), require_packaging=False)
     assert any("missing required executable" in e for e in missing_errs)
+
+
+def test_platform_specific_substrate_edits_are_isolated(tmp_path: Path):
+    import windows_cuda_cache as wcc
+
+    src = _make_src_dir(tmp_path / "src", "if(APPLE)\n    include(platform/macos.cmake)\nendif()\n")
+    (src / "platform").mkdir()
+    mac = src / "platform" / "macos.cmake"
+    win = src / "platform" / "windows.cmake"
+    lin = src / "platform" / "linux.cmake"
+    mac.write_text("# macOS v1\n", encoding="utf-8")
+    win.write_text("# windows v1\n", encoding="utf-8")
+    lin.write_text("# linux v1\n", encoding="utf-8")
+
+    lin_key_1 = csc.compute_cache_key(_base_identity(tmp_path, substrate_src_dir=src, target_os="linux"))
+    win_key_1 = wcc.compute_cache_key(
+        wcc.build_identity(
+            upstream_rev=REV,
+            substrate_src_dir=src,
+            msvc_toolset="14.44.35207",
+            cuda_toolkit_version="12.8.0",
+            cuda_architectures=ARCHS,
+            cmake_flags=list(CMAKE_FLAGS),
+        )
+    )
+
+    # Editing macOS-only or Windows-only files MUST NOT invalidate Linux CUDA cache key.
+    mac.write_text("# macOS v2 with extra RPATH rules\n", encoding="utf-8")
+    win.write_text("# windows v2\n", encoding="utf-8")
+    lin_key_2 = csc.compute_cache_key(_base_identity(tmp_path, substrate_src_dir=src, target_os="linux"))
+    assert lin_key_1 == lin_key_2
+    win_key_2 = wcc.compute_cache_key(
+        wcc.build_identity(
+            upstream_rev=REV,
+            substrate_src_dir=src,
+            msvc_toolset="14.44.35207",
+            cuda_toolkit_version="12.8.0",
+            cuda_architectures=ARCHS,
+            cmake_flags=list(CMAKE_FLAGS),
+        )
+    )
+    assert win_key_2 != win_key_1
+
+    # Editing Linux-only file leaves Windows key unchanged while invalidating Linux key.
+    lin.write_text("# linux v2\n", encoding="utf-8")
+    win_key_3 = wcc.compute_cache_key(
+        wcc.build_identity(
+            upstream_rev=REV,
+            substrate_src_dir=src,
+            msvc_toolset="14.44.35207",
+            cuda_toolkit_version="12.8.0",
+            cuda_architectures=ARCHS,
+            cmake_flags=list(CMAKE_FLAGS),
+        )
+    )
+    assert win_key_3 == win_key_2
+
+    # Editing target-OS or shared CMakeLists.txt MUST invalidate Linux CUDA cache key.
+    lin_key_3 = csc.compute_cache_key(_base_identity(tmp_path, substrate_src_dir=src, target_os="linux"))
+    assert lin_key_3 != lin_key_1
+    (src / "CMakeLists.txt").write_text("# shared edit\n", encoding="utf-8")
+    lin_key_4 = csc.compute_cache_key(_base_identity(tmp_path, substrate_src_dir=src, target_os="linux"))
+    assert lin_key_4 != lin_key_3
+
+    # Unknown file under platform/ stays hashed fail-closed.
+    (src / "platform" / "shared.cmake").write_text("# shared\n", encoding="utf-8")
+    lin_key_5 = csc.compute_cache_key(_base_identity(tmp_path, substrate_src_dir=src, target_os="linux"))
+    assert lin_key_5 != lin_key_4
+
+
+def test_patch_hash_symlink_and_provenance_fail_closed(tmp_path: Path):
+    src = _make_src_dir(tmp_path / "src")
+    ident_unpatched = _base_identity(tmp_path, substrate_src_dir=src)
+    ident_patched = _base_identity(tmp_path, substrate_src_dir=src, patch_sha256="e" * 64)
+    assert csc.compute_cache_key(ident_unpatched) != csc.compute_cache_key(ident_patched)
+
+    # Symlinks inside substrate source tree must fail closed.
+    target = tmp_path / "outside.cmake"
+    target.write_text("# outside\n", encoding="utf-8")
+    (src / "link.cmake").symlink_to(target)
+    with pytest.raises(ValueError, match="symlink not allowed"):
+        csc.hash_directory(src, target_os="linux")
+
+    # Malformed provenance and missing required provenance must fail closed.
+    so, man_path = _write_artifact(tmp_path, ident_unpatched)
+    errs_req = csc.verify_cached_artifact(
+        identity=ident_unpatched, so_path=so, manifest_path=man_path, live_inspect=False, require_provenance=True
+    )
+    assert any("missing required manifest provenance" in e for e in errs_req)
+
+    man = json.loads(man_path.read_text(encoding="utf-8"))
+    man["provenance"] = {"run_id": ""}
+    man_path.write_text(json.dumps(man), encoding="utf-8")
+    errs_bad = csc.verify_cached_artifact(
+        identity=ident_unpatched, so_path=so, manifest_path=man_path, live_inspect=False
+    )
+    assert any("malformed manifest provenance" in e for e in errs_bad)

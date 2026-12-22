@@ -20,6 +20,25 @@ from typing import Any
 CACHE_SCHEMA = "win-v1"
 ARTIFACT_NAME = "ggml-cuda.dll"
 OS_ARCH = "windows-x86_64"
+SUPPORTED_TARGET_OS = ("linux", "windows", "macos")
+
+
+def _is_excluded_for_target_os(rel_posix: str, target_os: str | None) -> bool:
+    """Exclude only explicitly scoped `platform/<other_os>` files; hash everything else fail-closed."""
+    if target_os is None:
+        return False
+    if target_os not in SUPPORTED_TARGET_OS:
+        raise ValueError(f"unsupported target_os {target_os!r}; expected one of {SUPPORTED_TARGET_OS}")
+    parts = rel_posix.split("/")
+    if len(parts) < 2 or parts[0] != "platform":
+        return False
+    entry = parts[1]
+    for other in SUPPORTED_TARGET_OS:
+        if other == target_os:
+            continue
+        if entry == f"{other}.cmake" or entry == other:
+            return True
+    return False
 
 
 def sha256_file(path: Path) -> str:
@@ -30,19 +49,27 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def hash_directory(root: Path) -> str:
+def hash_directory(root: Path, *, target_os: str | None = "windows") -> str:
     if not root.is_dir():
         raise FileNotFoundError(f"substrate source directory not found: {root}")
     h = hashlib.sha256()
-    files = sorted(p for p in root.rglob("*") if p.is_file())
-    if not files:
-        raise ValueError(f"substrate source directory is empty: {root}")
-    for p in files:
+    entries = sorted(root.rglob("*"))
+    hashed_count = 0
+    for p in entries:
+        if p.is_symlink():
+            raise ValueError(f"symlink not allowed in substrate source directory: {p}")
+        if not p.is_file():
+            continue
         rel = p.relative_to(root).as_posix()
+        if _is_excluded_for_target_os(rel, target_os):
+            continue
         h.update(rel.encode("utf-8"))
         h.update(b"\0")
         h.update(sha256_file(p).encode("ascii"))
         h.update(b"\n")
+        hashed_count += 1
+    if hashed_count == 0:
+        raise ValueError(f"substrate source directory has no effective inputs for target_os={target_os!r}: {root}")
     return h.hexdigest()
 
 
@@ -162,6 +189,13 @@ def verify_cached_artifact(
         errs.append("identity mismatch against expected Windows build inputs")
     if manifest.get("artifact_name") != ARTIFACT_NAME:
         errs.append(f"unexpected artifact_name: {manifest.get('artifact_name')!r}")
+    if "provenance" in manifest:
+        prov = manifest.get("provenance")
+        if not isinstance(prov, dict) or not prov or not all(
+            isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+            for k, v in prov.items()
+        ):
+            errs.append("malformed manifest provenance metadata")
     actual_size = dll_path.stat().st_size
     if actual_size <= 0 or actual_size != manifest.get("artifact_size_bytes"):
         errs.append(f"artifact size mismatch: {actual_size} != {manifest.get('artifact_size_bytes')}")

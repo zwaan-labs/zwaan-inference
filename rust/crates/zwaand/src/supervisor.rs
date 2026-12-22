@@ -257,6 +257,15 @@ impl ProcessSupervisor {
         // Only terminate if the process actually looks like llama-server (avoid killing recycled PIDs).
         #[cfg(unix)]
         {
+            #[cfg(target_os = "macos")]
+            let is_llama = std::process::Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "command="])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).contains("llama-server"))
+                .unwrap_or(false);
+            #[cfg(not(target_os = "macos"))]
             let is_llama = fs::read_to_string(format!("/proc/{pid}/cmdline"))
                 .map(|c| c.contains("llama-server"))
                 .unwrap_or(false);

@@ -123,5 +123,11 @@ def test_native_bindings_import_and_missing_library_error(monkeypatch):
     with pytest.raises(NativeEngineError) as exc_info:
         NativeEngine(library_path="/nonexistent/libzwaan_native_engine.so")
     import os
-    expected_lib = "zwaan_native_engine.dll" if os.name == "nt" else "libzwaan_native_engine.so"
+    import platform
+    if os.name == "nt":
+        expected_lib = "zwaan_native_engine.dll"
+    elif platform.system() == "Darwin":
+        expected_lib = "libzwaan_native_engine.dylib"
+    else:
+        expected_lib = "libzwaan_native_engine.so"
     assert f"Unable to load {expected_lib}" in str(exc_info.value)

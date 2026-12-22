@@ -10,7 +10,9 @@ from pathlib import Path
 
 
 def _exec_bundled(binary_name: str) -> None:
-    is_windows = os.name == "nt" or platform.system().lower().startswith("win")
+    sys_name = platform.system().lower()
+    is_windows = os.name == "nt" or sys_name.startswith("win")
+    is_macos = sys_name == "darwin"
     exe_name = f"{binary_name}.exe" if is_windows else binary_name
     pkg_dir = Path(__file__).resolve().parent
     bin_dir = Path(os.environ.get("ZWAAN_BIN_DIR", str(pkg_dir / "_bin")))
@@ -19,14 +21,19 @@ def _exec_bundled(binary_name: str) -> None:
         sys.stderr.write(
             f"zwaan-inference: bundled `{exe_name}` binary not found at {exe} "
             f"(host: {platform.system()} {platform.machine()}).\n"
-            "Prebuilt native wheels target Linux x86_64; portable Windows x86_64 ZIPs are "
-            "published on GitHub Releases. On other platforms or source-only installs, build "
-            "`zwaan`/`zwaand` from source:\n"
+            "Prebuilt native wheels target Linux x86_64; portable archives are published on "
+            "GitHub Releases for Windows x86_64 (ZIP) and macOS (tar.gz). On other platforms or "
+            "source-only installs, build `zwaan`/`zwaand` from source:\n"
             "  https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/installation/building-from-source.md\n"
         )
         raise SystemExit(1)
 
-    lib_names = ("zwaan_native_engine.dll",) if is_windows else ("libzwaan_native_engine.so.1", "libzwaan_native_engine.so")
+    if is_windows:
+        lib_names = ("zwaan_native_engine.dll",)
+    elif is_macos:
+        lib_names = ("libzwaan_native_engine.dylib", "libzwaan_native_engine.1.dylib")
+    else:
+        lib_names = ("libzwaan_native_engine.so.1", "libzwaan_native_engine.so")
     if not os.environ.get("ZWAAN_NATIVE_ENGINE_LIB"):
         for lib_name in lib_names:
             lib_cand = pkg_dir / "_lib" / lib_name

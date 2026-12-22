@@ -47,12 +47,26 @@ fn discover_native_engine_backends(lib_path: &Path) -> Vec<String> {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             let tag = if name == "ggml-cuda.dll" || name.starts_with("libggml-cuda.so") {
                 Some("cuda")
-            } else if name == "ggml-cpu.dll" || name.starts_with("libggml-cpu.so") {
+            } else if name == "ggml-cpu.dll"
+                || name.starts_with("libggml-cpu.so")
+                || name.starts_with("libggml-cpu.dylib")
+                || (name.starts_with("libggml-cpu-") && name.ends_with(".dylib"))
+            {
                 Some("cpu")
-            } else if name == "ggml-vulkan.dll" || name.starts_with("libggml-vulkan.so") {
+            } else if name == "ggml-vulkan.dll"
+                || name.starts_with("libggml-vulkan.so")
+                || name.starts_with("libggml-vulkan.dylib")
+            {
                 Some("vulkan")
-            } else if name == "ggml-hip.dll" || name.starts_with("libggml-hip.so") {
+            } else if name == "ggml-hip.dll"
+                || name.starts_with("libggml-hip.so")
+                || name.starts_with("libggml-hip.dylib")
+            {
                 Some("rocm")
+            } else if name.starts_with("libggml-metal.dylib")
+                || name.starts_with("libggml-metal.so")
+            {
+                Some("metal")
             } else {
                 None
             };
@@ -100,6 +114,14 @@ pub fn run_doctor(
     // 1. Config check
     let cfg = match ZwaanConfig::load_or_default(cfg_path) {
         Ok(c) => {
+            let kv_display = if c.engine_backend == "native"
+                && c.kv_cache_type
+                    .eq_ignore_ascii_case(zwaan_core::config::DEFAULT_KV_CACHE_TYPE)
+            {
+                format!("{} (cli_native_effective=f16)", c.kv_cache_type)
+            } else {
+                c.kv_cache_type.clone()
+            };
             checks.push(DoctorCheck {
                 name: "config".into(),
                 status: "ok".into(),
@@ -110,7 +132,7 @@ pub fn run_doctor(
                     c.port,
                     c.device_mode,
                     c.vram_profile,
-                    c.kv_cache_type,
+                    kv_display,
                     c.tuning_mode,
                     c.quality_mode
                 ),
@@ -172,6 +194,18 @@ pub fn run_doctor(
                 hw.system.ram_total_mib / 1024.0,
                 hw.system.desktop_session,
             )
+        } else if cfg!(target_os = "macos") {
+            let pressure = hw
+                .system
+                .memory_pressure_level
+                .as_deref()
+                .unwrap_or("unavailable");
+            format!(
+                "RAM {:.1}/{:.1} GiB avail (estimated free+inactive) | pressure={pressure} | swap=unsupported | PSI=unsupported (Linux-only) | desktop={}",
+                hw.system.ram_available_mib / 1024.0,
+                hw.system.ram_total_mib / 1024.0,
+                hw.system.desktop_session,
+            )
         } else {
             format!(
                 "RAM {:.1}/{:.1} GiB avail | Swap {:.0}/{:.0} MiB used | PSI some10={:?} full10={:?} | desktop={}",
@@ -220,6 +254,8 @@ pub fn run_doctor(
                 .unwrap_or_default();
             let d3cold_note = if cfg!(windows) {
                 " d3cold_guard=unavailable_on_windows"
+            } else if cfg!(target_os = "macos") {
+                " d3cold_guard=unavailable_on_macos"
             } else {
                 ""
             };
@@ -253,7 +289,6 @@ pub fn run_doctor(
         .as_deref()
         .map(discover_native_engine_backends)
         .unwrap_or_default();
-    let native_found = native_lib.is_some();
     let selected_native = cfg
         .as_ref()
         .map(|c| c.engine_backend == "native")
@@ -269,54 +304,19 @@ pub fn run_doctor(
             .is_ok();
     let bin_info = inspect_binary_backends(bin_path, expected_argus.as_deref());
 
-    if native_found {
-        let lib_disp = native_lib.as_ref().unwrap().display();
-        checks.push(DoctorCheck {
-            name: "native_engine".into(),
-            status: "ok".into(),
-            detail: format!(
-                "{lib_disp} (found=true, active={}, backends={native_backends:?}, zero_libllama=true)",
-                if selected_native || !has_bin { "selected" } else { "available" }
-            ),
-        });
-    } else if selected_native {
+    let (backend_checks, backends_ok) = evaluate_backend_checks(
+        native_lib.as_deref(),
+        &native_backends,
+        selected_native,
+        &bin,
+        has_bin,
+        explicit_bin.is_some(),
+        &bin_info,
+    );
+    if !backends_ok {
         all_ok = false;
-        checks.push(DoctorCheck {
-            name: "native_engine".into(),
-            status: "fail".into(),
-            detail: "engine_backend=native selected, but native engine library not found".into(),
-        });
     }
-
-    let legacy_required = explicit_bin.is_some() || (!native_found && !selected_native);
-    let legacy_status = if has_bin {
-        "ok"
-    } else if legacy_required {
-        all_ok = false;
-        "fail"
-    } else {
-        "ok"
-    };
-    let legacy_detail = if has_bin {
-        format!(
-            "{bin} (found=true, backends={:?}, libargus={}, lazy_mode={})",
-            bin_info.compiled_backends, bin_info.has_ref_extensions, bin_info.supports_lazy_mode
-        )
-    } else if !legacy_required {
-        format!(
-            "{bin} not installed (optional legacy reference backend; not required in native-only mode)"
-        )
-    } else {
-        format!(
-            "{bin} (found=false, backends={:?}, libargus={}, lazy_mode={})",
-            bin_info.compiled_backends, bin_info.has_ref_extensions, bin_info.supports_lazy_mode
-        )
-    };
-    checks.push(DoctorCheck {
-        name: "backend_binary".into(),
-        status: legacy_status.into(),
-        detail: legacy_detail,
-    });
+    checks.extend(backend_checks);
 
     // 4. Model capabilities, CalibrationStore, & LoRA compatibility check
     let model_path = explicit_model.map(|p| p.to_path_buf()).or_else(|| {
@@ -417,5 +417,142 @@ pub fn run_doctor(
         checks,
         telemetry: tel,
         hardware_profile: hw,
+    }
+}
+
+fn evaluate_backend_checks(
+    native_lib: Option<&Path>,
+    native_backends: &[String],
+    selected_native: bool,
+    ref_bin: &str,
+    has_ref_bin: bool,
+    explicit_ref_bin: bool,
+    bin_info: &zwaan_core::command::BinaryBackendInfo,
+) -> (Vec<DoctorCheck>, bool) {
+    let mut checks = Vec::new();
+    let mut ok = true;
+    let native_found = native_lib.is_some();
+
+    if let Some(lib_path) = native_lib {
+        checks.push(DoctorCheck {
+            name: "native_engine".into(),
+            status: "ok".into(),
+            detail: format!(
+                "{} (found=true, active={}, backends={native_backends:?}, zero_libllama=true)",
+                lib_path.display(),
+                if selected_native || !has_ref_bin {
+                    "selected"
+                } else {
+                    "available"
+                }
+            ),
+        });
+    } else if selected_native {
+        ok = false;
+        checks.push(DoctorCheck {
+            name: "native_engine".into(),
+            status: "fail".into(),
+            detail: "engine_backend=native selected, but native engine library not found".into(),
+        });
+    }
+
+    let legacy_required = explicit_ref_bin || (!native_found && !selected_native);
+    let legacy_status = if has_ref_bin {
+        "ok"
+    } else if legacy_required {
+        ok = false;
+        "fail"
+    } else {
+        "warn"
+    };
+    let legacy_detail = if has_ref_bin {
+        format!(
+            "{ref_bin} (found=true, backends={:?}, libargus={}, lazy_mode={})",
+            bin_info.compiled_backends, bin_info.has_ref_extensions, bin_info.supports_lazy_mode
+        )
+    } else if !legacy_required {
+        format!(
+            "{ref_bin} not installed (optional legacy reference backend; not required in native-only mode)"
+        )
+    } else {
+        format!(
+            "{ref_bin} (found=false, backends={:?}, libargus={}, lazy_mode={})",
+            bin_info.compiled_backends, bin_info.has_ref_extensions, bin_info.supports_lazy_mode
+        )
+    };
+    checks.push(DoctorCheck {
+        name: "backend_binary".into(),
+        status: legacy_status.into(),
+        detail: legacy_detail,
+    });
+    (checks, ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zwaan_core::command::BinaryBackendInfo;
+
+    fn empty_bin_info() -> BinaryBackendInfo {
+        BinaryBackendInfo {
+            binary_path: String::new(),
+            compiled_backends: Vec::new(),
+            primary_backend: zwaan_core::hw_discovery::GpuBackendKind::CpuOnly,
+            has_ref_extensions: false,
+            is_local_ref_build: false,
+            supports_lazy_mode: false,
+        }
+    }
+
+    #[test]
+    fn doctor_backend_checks_native_only_passes_with_warn() {
+        let (checks, ok) = evaluate_backend_checks(
+            Some(Path::new("/tmp/libzwaan_native_engine.dylib")),
+            &["cpu".into(), "metal".into()],
+            true,
+            "llama-server",
+            false,
+            false,
+            &empty_bin_info(),
+        );
+        assert!(ok);
+        let native = checks.iter().find(|c| c.name == "native_engine").unwrap();
+        let legacy = checks.iter().find(|c| c.name == "backend_binary").unwrap();
+        assert_eq!(native.status, "ok");
+        assert!(native.detail.contains("metal"));
+        assert_eq!(legacy.status, "warn");
+    }
+
+    #[test]
+    fn doctor_backend_checks_reference_only_passes() {
+        let (checks, ok) = evaluate_backend_checks(
+            None,
+            &[],
+            false,
+            "/usr/bin/llama-server",
+            true,
+            false,
+            &empty_bin_info(),
+        );
+        assert!(ok);
+        assert!(checks.iter().all(|c| c.name != "native_engine"));
+        let legacy = checks.iter().find(|c| c.name == "backend_binary").unwrap();
+        assert_eq!(legacy.status, "ok");
+    }
+
+    #[test]
+    fn doctor_backend_checks_neither_available_fails() {
+        let (checks, ok) = evaluate_backend_checks(
+            None,
+            &[],
+            false,
+            "llama-server",
+            false,
+            false,
+            &empty_bin_info(),
+        );
+        assert!(!ok);
+        let legacy = checks.iter().find(|c| c.name == "backend_binary").unwrap();
+        assert_eq!(legacy.status, "fail");
     }
 }

@@ -19,9 +19,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Product version label for dry-run packaging (e.g. 0.1.0-beta.2)"
+        description: "Product version label for dry-run packaging (e.g. 0.1.0-beta.3)"
         type: string
-        default: "0.1.0-beta.2"
+        default: "0.1.0-beta.3"
       build_cuda:
         description: "Compile ggml-cuda.dll and package CUDA ZIP (compile-only, no physical GPU)"
         type: boolean
@@ -130,6 +130,8 @@ jobs:
           set "ZWAAN_BACKEND_DIR=%CD%\build-ggml\bin"
           set "PATH=%CD%\build-native\out;%CD%\build-ggml\bin;%PATH%"
           build-native\test_zwaan_c99_abi.exe build-native\out\zwaan_native_engine.dll || exit /b 1
+          cl /nologo /std:c++17 /EHsc /W4 /utf-8 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Iengine\include_internal tests\cpp\test_win32_platform.cpp /Fe:build-native\test_win32_platform.exe /Fo:build-native\test_win32_platform.obj || exit /b 1
+          build-native\test_win32_platform.exe || exit /b 1
           cargo build --manifest-path rust\Cargo.toml --release --bins || exit /b 1
 
       - name: Package Windows CPU ZIP + SHA256

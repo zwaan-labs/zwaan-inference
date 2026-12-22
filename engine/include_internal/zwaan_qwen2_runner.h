@@ -27,12 +27,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 #if !defined(_WIN32)
+#include <dirent.h>
 #include <dlfcn.h>
 #include <unistd.h>
 #endif
@@ -297,11 +299,33 @@ inline void load_ggml_backends_dir_win32(const std::string & utf8_dir) {
 inline void ensure_ggml_backends_loaded() {
     static std::once_flag once;
     std::call_once(once, []() {
-        auto try_load_dir = [](const std::string & raw_dir) {
+        const char * disable_metal_env = std::getenv("ZWAAN_DISABLE_METAL");
+        const bool skip_metal = (disable_metal_env && std::strcmp(disable_metal_env, "1") == 0);
+        auto try_load_dir = [skip_metal](const std::string & raw_dir) {
             if (raw_dir.empty()) { return; }
 #if defined(_WIN32)
             load_ggml_backends_dir_win32(raw_dir);
+#elif defined(__APPLE__)
+            // On macOS, honor ZWAAN_DISABLE_METAL=1 so CPU-only operation never touches Metal.framework.
+            // CMake GGML_BACKEND_DL MODULE plugins are emitted as libggml-*.so even on macOS.
+            if (skip_metal) {
+                DIR * dp = opendir(raw_dir.c_str());
+                if (!dp) { return; }
+                while (struct dirent * ent = readdir(dp)) {
+                    std::string name(ent->d_name);
+                    if (name.rfind("libggml-", 0) != 0) { continue; }
+                    if (name.find(".dylib") == std::string::npos &&
+                        name.find(".so") == std::string::npos) { continue; }
+                    if (name.find("metal") != std::string::npos) { continue; }
+                    const std::string full = raw_dir + "/" + name;
+                    ggml_backend_load(full.c_str());
+                }
+                closedir(dp);
+            } else {
+                ggml_backend_load_all_from_path(raw_dir.c_str());
+            }
 #else
+            (void) skip_metal;
             ggml_backend_load_all_from_path(raw_dir.c_str());
 #endif
         };
@@ -327,6 +351,17 @@ inline void ensure_ggml_backends_loaded() {
             if (platform::path_exists_utf8(cuda_plugin)) {
                 load_ggml_backend_dll_win32(platform::utf8_to_wide(cuda_plugin));
             }
+#elif defined(__APPLE__)
+            if (!skip_metal) {
+                for (const char * rel : { "/../../zwaan_metal/_lib/libggml-metal.so",
+                                          "/../../zwaan_metal/_lib/libggml-metal.dylib" }) {
+                    const std::string metal_plugin = dir + rel;
+                    if (platform::path_exists_utf8(metal_plugin)) {
+                        ggml_backend_load(metal_plugin.c_str());
+                        break;
+                    }
+                }
+            }
 #else
             const std::string cuda_plugin = dir + "/../../zwaan_cuda/_lib/libggml-cuda.so";
             if (platform::path_exists_utf8(cuda_plugin)) {
@@ -336,7 +371,9 @@ inline void ensure_ggml_backends_loaded() {
         }
         if (ggml_backend_reg_count() == 0) {
 #if !defined(_WIN32)
-            ggml_backend_load_all();
+            if (!skip_metal) {
+                ggml_backend_load_all();
+            }
 #endif
         }
     });

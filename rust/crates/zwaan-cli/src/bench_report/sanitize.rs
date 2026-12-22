@@ -616,6 +616,8 @@ mod tests {
                 desktop_session: true,
                 recommended_vram_reserve_mib: 1024.0,
                 recommended_ram_reserve_mib: 2048.0,
+                ram_available_is_estimated: None,
+                memory_pressure_level: None,
             },
             fingerprint: "secret-machine-fingerprint-xyz".into(),
         }

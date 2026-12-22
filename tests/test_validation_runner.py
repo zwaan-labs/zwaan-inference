@@ -335,3 +335,35 @@ def test_pypi_ld_library_path_keeps_driver_only(tmp_path, monkeypatch):
         }
     )
     assert captured["venv_env"].get("LD_LIBRARY_PATH") == str(drv_dir)
+
+
+def test_abi_context_call_treats_void_cancel_symbols_as_none():
+    import ctypes as ct
+
+    class FakeFn:
+        def __init__(self, garbage):
+            self.garbage = garbage
+            self.argtypes = None
+            self.restype = "unset"
+
+        def __call__(self, *args):
+            return None if self.restype is None else self.garbage
+
+    class FakeLib:
+        def __init__(self):
+            self.zwaan_context_cancel = FakeFn(123456)
+            self.zwaan_context_reset_cancel = FakeFn(1429638656)
+            self.zwaan_kv_rollback = FakeFn(0)
+
+    class FakeCtx:
+        def __init__(self):
+            self._lib = FakeLib()
+            self._handle = ct.c_void_p(1)
+
+    ctx = FakeCtx()
+    RUNNER.abi_context_call(ctx, "zwaan_context_cancel")
+    RUNNER.abi_context_call(ctx, "zwaan_context_reset_cancel")
+    RUNNER.abi_context_call(ctx, "zwaan_kv_rollback", 0, 1, -1)
+    assert ctx._lib.zwaan_context_cancel.restype is None
+    assert ctx._lib.zwaan_context_reset_cancel.restype is None
+    assert ctx._lib.zwaan_kv_rollback.restype is ct.c_int32

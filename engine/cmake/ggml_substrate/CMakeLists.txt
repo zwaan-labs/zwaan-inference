@@ -20,4 +20,14 @@ if(GGML_CUDA AND CMAKE_INSTALL_RPATH STREQUAL "$ORIGIN")
     set(CMAKE_INSTALL_RPATH "$ORIGIN:$ORIGIN/../../zwaan/_lib")
 endif()
 
+# On macOS, use relocatable @rpath / @loader_path install names instead of Linux $ORIGIN.
+if(APPLE)
+    set(CMAKE_MACOSX_RPATH ON)
+    set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
+    set(CMAKE_INSTALL_NAME_DIR "@rpath")
+    if(NOT CMAKE_INSTALL_RPATH OR CMAKE_INSTALL_RPATH STREQUAL "$ORIGIN")
+        set(CMAKE_INSTALL_RPATH "@loader_path")
+    endif()
+endif()
+
 add_subdirectory("${ZWAAN_GGML_SRC_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/ggml")

@@ -689,7 +689,9 @@ fn plan_launch_once(
         if let Some(ld_path) = build_runtime_ld_library_path(bin_p) {
             #[cfg(windows)]
             env.insert("PATH".into(), ld_path);
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            env.insert("DYLD_LIBRARY_PATH".into(), ld_path);
+            #[cfg(not(any(windows, target_os = "macos")))]
             env.insert("LD_LIBRARY_PATH".into(), ld_path);
         }
     }

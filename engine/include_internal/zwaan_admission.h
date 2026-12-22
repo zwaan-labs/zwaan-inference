@@ -59,6 +59,9 @@ struct ZwaanHostMemorySnapshot {
     size_t win_commit_limit_bytes     = 0;
     size_t win_commit_avail_bytes     = 0;
 
+    // macOS Darwin memorystatus pressure level (1=normal, 2=warn, 4=critical; -1=unavailable).
+    int    darwin_pressure_level      = -1;
+
     // Linux PSI (/proc/pressure/memory) stall percentages (0.0 .. 100.0).
     double psi_some_avg10             = 0.0;
     double psi_full_avg10             = 0.0;
@@ -106,11 +109,14 @@ struct ZwaanHostMemorySnapshot {
         // Windows-specific pressure rule using commit headroom rather than fabricated swap metrics.
         const bool commit_crit = win_commit_limit_bytes > 0 && win_commit_avail_bytes < reserve;
         const bool commit_elev = win_commit_limit_bytes > 0 && win_commit_avail_bytes < (reserve * 7) / 4;
+        // macOS Darwin kernel memory pressure level (never fabricates Linux PSI).
+        const bool darwin_crit = darwin_pressure_level >= 4;
+        const bool darwin_elev = darwin_pressure_level == 2;
 
-        if (psi_crit || swap_crit || commit_crit || (eff_avail > 0 && eff_avail < reserve)) {
+        if (psi_crit || swap_crit || commit_crit || darwin_crit || (eff_avail > 0 && eff_avail < reserve)) {
             return ZWAAN_PRESSURE_CRITICAL;
         }
-        if (psi_elev || swap_elev || commit_elev || (eff_avail > 0 && eff_avail < (reserve * 7) / 4)) {
+        if (psi_elev || swap_elev || commit_elev || darwin_elev || (eff_avail > 0 && eff_avail < (reserve * 7) / 4)) {
             return ZWAAN_PRESSURE_ELEVATED;
         }
         return ZWAAN_PRESSURE_NORMAL;
@@ -264,6 +270,16 @@ inline ZwaanHostMemorySnapshot zwaan_probe_host_memory() {
     snap.proc_rss_anon_bytes = static_cast<size_t>(pm.rss_anon_bytes);
     snap.proc_vmswap_bytes   = static_cast<size_t>(pm.swap_bytes);
     snap.psi_available       = false;
+#elif defined(__APPLE__)
+    const auto host = zwaan::native::platform::probe_host_memory();
+    if (host.valid) {
+        snap.mem_total_bytes       = static_cast<size_t>(host.total_phys_bytes);
+        snap.mem_available_bytes   = static_cast<size_t>(host.avail_phys_bytes);
+        snap.darwin_pressure_level = host.memory_pressure_level;
+    }
+    const auto pm = zwaan::native::platform::probe_process_memory();
+    snap.proc_rss_bytes = static_cast<size_t>(pm.rss_bytes);
+    snap.psi_available  = false;
 #endif
     return snap;
 }

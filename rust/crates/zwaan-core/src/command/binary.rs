@@ -474,7 +474,18 @@ pub fn build_runtime_ld_library_path(binary_path: &Path) -> Option<String> {
         }
         Some(parts.join(";"))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(cur_dyld) = std::env::var("DYLD_LIBRARY_PATH") {
+            for seg in cur_dyld.split(':').filter(|s| !s.trim().is_empty()) {
+                if !parts.iter().any(|p| p == seg) {
+                    parts.push(seg.to_string());
+                }
+            }
+        }
+        Some(parts.join(":"))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         for candidate in [
             "/opt/cuda/lib64",

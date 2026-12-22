@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.18)
 # Product release version (SemVer) is strictly decoupled from the C ABI SONAME/SOVERSION (1.0.0 / 1).
 project(zwaan_engine VERSION 0.1.0 LANGUAGES C CXX)
-set(ZWAAN_PRODUCT_VERSION "0.1.0-beta.2")
+set(ZWAAN_PRODUCT_VERSION "0.1.0-beta.3")
 set(ZWAAN_ABI_SO_VERSION "1.0.0")
 set(ZWAAN_ABI_SOVERSION "1")
 
@@ -120,6 +120,17 @@ function(zwaan_configure_shared_target target_name export_all)
             LIBRARY_OUTPUT_DIRECTORY "${ZWAAN_OUTPUT_DIR}"
             WINDOWS_EXPORT_ALL_SYMBOLS ${export_all}
         )
+    elseif(APPLE)
+        set_target_properties(${target_name} PROPERTIES
+            VERSION ${ZWAAN_ABI_SO_VERSION}
+            SOVERSION ${ZWAAN_ABI_SOVERSION}
+            LIBRARY_OUTPUT_DIRECTORY "${ZWAAN_OUTPUT_DIR}"
+            MACOSX_RPATH ON
+            INSTALL_NAME_DIR "@rpath"
+            BUILD_RPATH "@loader_path"
+            INSTALL_RPATH "@loader_path"
+            BUILD_WITH_INSTALL_RPATH TRUE
+        )
     else()
         set_target_properties(${target_name} PROPERTIES
             VERSION ${ZWAAN_ABI_SO_VERSION}
@@ -143,7 +154,7 @@ target_link_libraries(zwaan_native_runtime PUBLIC zwaan_native_core PRIVATE ggml
 zwaan_configure_shared_target(zwaan_native_runtime TRUE)
 
 add_library(zwaan_native_engine SHARED $<TARGET_OBJECTS:zwaan_native_abi_objs>)
-if(NOT MSVC)
+if(NOT MSVC AND NOT APPLE)
     target_link_options(zwaan_native_engine PRIVATE -Wl,--allow-shlib-undefined)
 endif()
 target_link_directories(zwaan_native_engine PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
@@ -215,6 +226,8 @@ if(ZWAAN_BUILD_REFERENCE)
         target_compile_definitions(zwaan_ref_objs PRIVATE ARGUS_HIP=1)
     elseif(EXISTS "${ZWAAN_LLAMA_BIN}/libggml-vulkan.so")
         target_compile_definitions(zwaan_ref_objs PRIVATE ARGUS_VULKAN=1)
+    elseif(EXISTS "${ZWAAN_LLAMA_BIN}/libggml-metal.dylib")
+        target_compile_definitions(zwaan_ref_objs PRIVATE ARGUS_METAL=1)
     endif()
     target_compile_options(zwaan_ref_objs PRIVATE -Wall -Wextra -fvisibility=hidden)
     target_include_directories(zwaan_ref_objs

@@ -1,6 +1,6 @@
 #pragma once
-// Small, reusable OS platform abstraction shared across Linux and Windows.
-// Isolates Win32 vs POSIX file I/O (64-bit offsets, UTF-8/Unicode paths),
+// Small, reusable OS platform abstraction shared across Linux, macOS, and Windows.
+// Isolates Win32 vs POSIX/Darwin file I/O (64-bit offsets, UTF-8/Unicode paths),
 // read-only memory mapping, process/host memory probes, and shared library path lookup.
 // Zero llama.cpp dependencies.
 
@@ -27,6 +27,11 @@
 #  include <sys/resource.h>
 #  include <sys/stat.h>
 #  include <unistd.h>
+#  if defined(__APPLE__)
+#    include <mach/mach.h>
+#    include <mach/mach_host.h>
+#    include <sys/sysctl.h>
+#  endif
 #endif
 
 namespace zwaan::native::platform {
@@ -302,10 +307,89 @@ inline HostMemoryInfo probe_host_memory() {
     return out;
 }
 
-#else // POSIX / Linux
+#else // POSIX (Linux / macOS)
 
 inline constexpr char kPathListSep = ':';
 inline constexpr char kPathSep = '/';
+
+#if defined(__APPLE__)
+struct ProcessMemoryInfo {
+    uint64_t rss_bytes      = 0;
+    uint64_t rss_anon_bytes = 0; // Not separated by Mach task_info; remains 0 (unmeasured).
+    uint64_t rss_file_bytes = 0; // Not separated by Mach task_info; remains 0 (unmeasured).
+    uint64_t pss_bytes      = 0; // True PSS is unavailable on macOS; remains 0 (unmeasured).
+    uint64_t swap_bytes     = 0; // Per-process swap unavailable via task_info; remains 0.
+    uint64_t minor_faults   = 0;
+    uint64_t major_faults   = 0;
+};
+
+inline ProcessMemoryInfo probe_process_memory() {
+    ProcessMemoryInfo out{};
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+        out.rss_bytes = static_cast<uint64_t>(info.resident_size);
+    }
+    struct rusage ru{};
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+        out.minor_faults = static_cast<uint64_t>(ru.ru_minflt);
+        out.major_faults = static_cast<uint64_t>(ru.ru_majflt);
+    }
+    return out;
+}
+
+struct HostMemoryInfo {
+    uint64_t total_phys_bytes      = 0;
+    uint64_t avail_phys_bytes      = 0; // Estimated (free + inactive VM pages); NOT guaranteed allocatable.
+    bool     avail_is_estimated    = true;
+    int      memory_pressure_level = -1; // Darwin kern.memorystatus_vm_pressure_level (1=normal,2=warn,4=critical,-1=n/a).
+    bool     valid                 = false;
+};
+
+inline HostMemoryInfo probe_host_memory() {
+    HostMemoryInfo out{};
+    uint64_t memsize = 0;
+    size_t len = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &len, nullptr, 0) == 0 && memsize > 0) {
+        out.total_phys_bytes = memsize;
+        out.valid = true;
+    }
+    vm_size_t vm_page_size = 0;
+    mach_port_t host = mach_host_self();
+    if (host_page_size(host, &vm_page_size) == KERN_SUCCESS && vm_page_size > 0) {
+        vm_statistics64_data_t vm_stat{};
+        mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+        if (host_statistics64(host, HOST_VM_INFO64,
+                              reinterpret_cast<host_info64_t>(&vm_stat), &count) == KERN_SUCCESS) {
+            const uint64_t est_pages = static_cast<uint64_t>(vm_stat.free_count)
+                                     + static_cast<uint64_t>(vm_stat.inactive_count);
+            out.avail_phys_bytes = est_pages * static_cast<uint64_t>(vm_page_size);
+            out.avail_is_estimated = true;
+        }
+    }
+    int pressure = 0;
+    size_t plen = sizeof(pressure);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &plen, nullptr, 0) == 0) {
+        out.memory_pressure_level = pressure;
+    }
+    return out;
+}
+
+// Capability-based check for Apple Silicon arm64 unified memory SoCs without hardcoding chip names.
+inline bool is_apple_silicon_host() {
+    int is_arm64 = 0;
+    size_t len = sizeof(is_arm64);
+    if (sysctlbyname("hw.optional.arm64", &is_arm64, &len, nullptr, 0) == 0) {
+        return is_arm64 == 1;
+    }
+#if defined(__arm64__) || defined(__aarch64__)
+    return true;
+#else
+    return false;
+#endif
+}
+#endif
 
 inline bool path_exists_utf8(const std::string & path) {
     return access(path.c_str(), R_OK) == 0;

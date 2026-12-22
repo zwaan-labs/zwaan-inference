@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include "zwaan_platform.h"
 
 #include <algorithm>
 #include <cctype>
@@ -85,9 +86,44 @@ inline const char * zwaan_backend_compiled_name() {
 #endif
 }
 
+inline const char * zwaan_backend_dev_reg_name(ggml_backend_dev_t dev) {
+    if (!dev) { return ""; }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    const char * rname = reg ? ggml_backend_reg_name(reg) : nullptr;
+    return rname ? rname : "";
+}
+
+inline bool zwaan_backend_dev_is_metal(ggml_backend_dev_t dev) {
+    if (!dev) { return false; }
+    const char * rname = zwaan_backend_dev_reg_name(dev);
+    if (std::strncmp(rname, "Metal", 5) == 0 || std::strncmp(rname, "metal", 5) == 0) {
+        return true;
+    }
+    const char * dname = ggml_backend_dev_name(dev);
+    if (!dname) { return false; }
+    // Upstream ggml-metal (1579b02) uses device name "MTL0" while registry name is "Metal".
+    return std::strncmp(dname, "Metal", 5) == 0 ||
+           std::strncmp(dname, "metal", 5) == 0 ||
+           std::strncmp(dname, "MTL", 3) == 0 ||
+           std::strncmp(dname, "mtl", 3) == 0;
+}
+
+inline bool zwaan_backend_is_apple_unified_metal(ggml_backend_dev_t dev) {
+#if defined(__APPLE__)
+    if (!zwaan_backend_dev_is_metal(dev)) { return false; }
+    // Upstream ggml-metal (1579b02) reports GGML_BACKEND_DEVICE_TYPE_GPU even on unified-memory
+    // Apple Silicon SoCs. Check OS architecture capability rather than hardcoded chip names.
+    return zwaan::native::platform::is_apple_silicon_host();
+#else
+    (void) dev;
+    return false;
+#endif
+}
+
 inline bool zwaan_backend_is_uma(ggml_backend_dev_t dev) {
     if (!dev) { return false; }
-    return ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU;
+    return ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU ||
+           zwaan_backend_is_apple_unified_metal(dev);
 }
 
 inline bool zwaan_backend_is_gpu_dev(ggml_backend_dev_t dev) {
@@ -106,7 +142,9 @@ inline ZwaanBackendCaps zwaan_backend_classify_dev(ggml_backend_dev_t dev) {
 
     const enum ggml_backend_dev_type t = props.type;
     caps.is_gpu = (t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU);
-    caps.is_uma = (t == GGML_BACKEND_DEVICE_TYPE_IGPU);
+    caps.is_uma = (t == GGML_BACKEND_DEVICE_TYPE_IGPU) || zwaan_backend_is_apple_unified_metal(dev);
+    // Note: on Metal, ggml reports recommendedMaxWorkingSetSize (NOT guaranteed allocatable VRAM)
+    // and saturating (recommendedMaxWorkingSetSize - currentAllocatedSize) as memory_free.
     caps.free_mem = props.memory_free;
     caps.total_mem = props.memory_total;
     caps.pci_bus_id = zwaan_normalize_pci_bus_id(props.device_id);
@@ -126,7 +164,7 @@ inline ZwaanBackendCaps zwaan_backend_classify_dev(ggml_backend_dev_t dev) {
     } else if (std::strncmp(dname, "Vulkan", 6) == 0) {
         caps.kind = ZWAAN_BACKEND_VULKAN;
         caps.name = "vulkan";
-    } else if (std::strncmp(dname, "Metal", 5) == 0) {
+    } else if (zwaan_backend_dev_is_metal(dev)) {
         caps.kind = ZWAAN_BACKEND_METAL;
         caps.name = "metal";
     } else if (!caps.is_gpu) {

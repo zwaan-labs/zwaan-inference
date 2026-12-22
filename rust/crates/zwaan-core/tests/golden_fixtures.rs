@@ -295,9 +295,16 @@ fn golden_q4_k_repack_eligibility_uses_per_tensor_ratios_and_isa_safety() {
     )
     .unwrap();
     assert_eq!(plan.p3_buffers, 2);
-    assert_eq!(plan.load_mode.as_deref(), Some("none"));
-    assert!(plan.no_host);
-    assert!(plan.reason.contains("cpu_repack_q4_k"));
+    // On NEON-only hosts (e.g. Apple Silicon arm64), Q5_K lacks an un-repacker so the planner
+    // safely falls back to mmap instead of enabling CPU repack.
+    if zwaan_core::hw_discovery::detect_cpu_isa().is_neon_only() {
+        assert_eq!(plan.load_mode.as_deref(), Some("mmap"));
+        assert!(!plan.no_host);
+    } else {
+        assert_eq!(plan.load_mode.as_deref(), Some("none"));
+        assert!(plan.no_host);
+        assert!(plan.reason.contains("cpu_repack_q4_k"));
+    }
 
     // 2. Mixed Q4_K (60%) + Q5_1 (40%) like Gemma4 UD-Q4_K_M -> ratio < 0.80 -> safe mmap fallback
     let mut mixed_layout = layout.clone();

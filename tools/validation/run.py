@@ -85,9 +85,27 @@ def probe(*cmd, cwd=None):
 
 
 def mapped_libraries():
-    maps = Path("/proc/self/maps").read_text()
-    return sorted({Path(line.split(maxsplit=5)[-1]).name for line in maps.splitlines()
-                   if re.search(r"/lib(?:ggml|llama|cuda|cublas)[^/]*\.so", line)})
+    maps_path = Path("/proc/self/maps")
+    if maps_path.is_file():
+        maps = maps_path.read_text()
+        return sorted({Path(line.split(maxsplit=5)[-1]).name for line in maps.splitlines()
+                       if re.search(r"/lib(?:ggml|llama|cuda|cublas)[^/]*\.so", line)})
+    # On macOS, inspect loaded Mach-O images via dyld instead of Linux /proc/self/maps.
+    if platform.system() == "Darwin":
+        libc = ct.CDLL(None)
+        libc._dyld_image_count.restype = ct.c_uint32
+        libc._dyld_get_image_name.argtypes = [ct.c_uint32]
+        libc._dyld_get_image_name.restype = ct.c_char_p
+        found = set()
+        for i in range(int(libc._dyld_image_count())):
+            raw = libc._dyld_get_image_name(i)
+            if not raw:
+                continue
+            name = Path(raw.decode("utf-8", "replace")).name
+            if re.search(r"^lib(?:ggml|llama|cuda|cublas|zwaan)[^/]*\.(?:dylib|so)", name):
+                found.add(name)
+        return sorted(found)
+    return []
 
 
 def hardware():
@@ -148,7 +166,9 @@ def abi_position(ctx):
 def abi_context_call(ctx, symbol, *args):
     fn = getattr(ctx._lib, symbol)
     fn.argtypes = [ct.c_void_p, *([ct.c_int32] * len(args))]
-    fn.restype = None if symbol == "zwaan_context_cancel" else ct.c_int32
+    fn.restype = (
+        None if symbol in ("zwaan_context_cancel", "zwaan_context_reset_cancel") else ct.c_int32
+    )
     status = fn(ctx._handle, *args)
     check(status in (0, None), f"{symbol} returned ABI status {status}")
 
@@ -389,7 +409,11 @@ def worker(spec):
         record(report, "model_execution" if report["backend"] else "backend_discovery",
                "FAIL", detail=str(exc))
     finally:
-        report["memory"]["process_peak_rss_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # macOS reports ru_maxrss in bytes; Linux reports KiB.
+        raw_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        report["memory"]["process_peak_rss_kib"] = (
+            raw_rss // 1024 if platform.system() == "Darwin" else raw_rss
+        )
     return report
 
 
@@ -600,7 +624,9 @@ def run(spec):
 
         if spec["library"]:
             lib_dir = Path(spec["library"]).parent
-            if not env.get("ZWAAN_BACKEND_DIR") and any(lib_dir.glob("libggml*.so*")):
+            if not env.get("ZWAAN_BACKEND_DIR") and (
+                any(lib_dir.glob("libggml*.so*")) or any(lib_dir.glob("libggml*.dylib"))
+            ):
                 env["ZWAAN_BACKEND_DIR"] = str(lib_dir)
             report["source_backend_dirs"] = env.get("ZWAAN_BACKEND_DIR")
             try:

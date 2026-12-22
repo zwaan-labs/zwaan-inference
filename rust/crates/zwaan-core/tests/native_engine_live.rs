@@ -534,6 +534,41 @@ fn g28_regressions_thread_migration_tls_swa_and_cancel_race() {
     }
 }
 
+fn loaded_images_contain_libllama() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/maps")
+            .expect("read /proc/self/maps")
+            .contains("libllama")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CStr;
+        extern "C" {
+            fn _dyld_image_count() -> u32;
+            fn _dyld_get_image_name(image_index: u32) -> *const std::os::raw::c_char;
+        }
+        unsafe {
+            let count = _dyld_image_count();
+            for i in 0..count {
+                let ptr = _dyld_get_image_name(i);
+                if !ptr.is_null() {
+                    if let Ok(name) = CStr::from_ptr(ptr).to_str() {
+                        if name.contains("libllama") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        false
+    }
+}
+
 #[test]
 #[ignore = "requires ZWAAN_G3_NATIVE_MODEL and a built native engine"]
 fn g3_native_engine_end_to_end_zero_libllama() {
@@ -575,10 +610,9 @@ fn g3_native_engine_end_to_end_zero_libllama() {
         "unexpected native implementation_name: {}",
         caps.implementation_name
     );
-    let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
     assert!(
-        !maps.contains("libllama"),
-        "libllama.so must NOT be loaded in process memory when running native backend!"
+        !loaded_images_contain_libllama(),
+        "libllama must NOT be loaded in process memory when running native backend!"
     );
 
     // 2. Unsupported architecture must return EngineStatus::Unsupported (zero silent fallback)
@@ -763,7 +797,6 @@ fn g3_native_engine_end_to_end_zero_libllama() {
         assert_eq!(reused, 1);
     }
 
-    // Re-verify still zero libllama.so after full end-to-end execution
-    let maps_after = std::fs::read_to_string("/proc/self/maps").expect("read maps after");
-    assert!(!maps_after.contains("libllama"));
+    // Re-verify still zero libllama after full end-to-end execution
+    assert!(!loaded_images_contain_libllama());
 }

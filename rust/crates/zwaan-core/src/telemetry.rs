@@ -40,6 +40,10 @@ pub struct RamMetrics {
     pub psi_some_avg10: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psi_full_avg10: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_is_estimated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_pressure_level: Option<String>,
 }
 
 impl RamMetrics {
@@ -444,6 +448,8 @@ pub fn read_ram_metrics_from(meminfo_path: &Path) -> Option<RamMetrics> {
         cgroup_available_mib: None,
         psi_some_avg10: None,
         psi_full_avg10: None,
+        available_is_estimated: None,
+        memory_pressure_level: None,
     })
 }
 
@@ -495,6 +501,100 @@ fn read_ram_metrics_windows() -> Option<RamMetrics> {
         cgroup_available_mib: None,
         psi_some_avg10: None,
         psi_full_avg10: None,
+        available_is_estimated: None,
+        memory_pressure_level: None,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn read_ram_metrics_macos() -> Option<RamMetrics> {
+    const HOST_VM_INFO64: i32 = 4;
+    const HOST_VM_INFO64_COUNT: u32 = 38;
+    const KERN_SUCCESS: i32 = 0;
+    extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_page_size(host: u32, out_page_size: *mut usize) -> i32;
+        fn host_statistics64(
+            host_priv: u32,
+            flavor: i32,
+            host_info64_out: *mut u32,
+            host_info64_out_cnt: *mut u32,
+        ) -> i32;
+    }
+
+    let cname = std::ffi::CString::new("hw.memsize").ok()?;
+    let mut total_bytes: u64 = 0;
+    let mut size = std::mem::size_of::<u64>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            cname.as_ptr(),
+            (&mut total_bytes as *mut u64).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || total_bytes == 0 {
+        return None;
+    }
+
+    let mut page_size: usize = 0;
+    let mut avail_bytes: u64 = 0;
+    let host = unsafe { mach_host_self() };
+    if unsafe { host_page_size(host, &mut page_size) } == KERN_SUCCESS && page_size > 0 {
+        let mut vm_buf = [0u32; 64];
+        let mut count = HOST_VM_INFO64_COUNT;
+        if unsafe { host_statistics64(host, HOST_VM_INFO64, vm_buf.as_mut_ptr(), &mut count) }
+            == KERN_SUCCESS
+        {
+            // vm_statistics64 layout: [0]=free_count, [1]=active_count, [2]=inactive_count, [3]=wire_count.
+            let free_pages = u64::from(vm_buf[0]);
+            let inactive_pages = u64::from(vm_buf[2]);
+            avail_bytes = (free_pages + inactive_pages).saturating_mul(page_size as u64);
+        }
+    }
+
+    let pressure_name = std::ffi::CString::new("kern.memorystatus_vm_pressure_level").ok();
+    let memory_pressure_level = pressure_name.and_then(|pn| {
+        let mut level: i32 = -1;
+        let mut plen = std::mem::size_of::<i32>();
+        let prc = unsafe {
+            libc::sysctlbyname(
+                pn.as_ptr(),
+                (&mut level as *mut i32).cast(),
+                &mut plen,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if prc != 0 {
+            return None;
+        }
+        Some(match level {
+            1 => "normal".to_string(),
+            2 => "warn".to_string(),
+            4 => "critical".to_string(),
+            other => format!("unknown({other})"),
+        })
+    });
+
+    let total_mib = (total_bytes as f64) / (1024.0 * 1024.0);
+    let avail_mib = (avail_bytes as f64) / (1024.0 * 1024.0);
+    let used_mib = (total_mib - avail_mib).max(0.0);
+    Some(RamMetrics {
+        total_mib: round1(total_mib),
+        available_mib: round1(avail_mib),
+        used_mib: round1(used_mib),
+        total_gib: round1(total_mib / 1024.0),
+        used_gib: round1(used_mib / 1024.0),
+        swap_total_mib: 0.0,
+        swap_free_mib: 0.0,
+        cgroup_limit_mib: None,
+        cgroup_available_mib: None,
+        psi_some_avg10: None,
+        psi_full_avg10: None,
+        available_is_estimated: Some(true),
+        memory_pressure_level,
     })
 }
 
@@ -503,7 +603,11 @@ pub fn read_ram_metrics() -> Option<RamMetrics> {
     {
         read_ram_metrics_windows()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        read_ram_metrics_macos()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let mut m = read_ram_metrics_from(Path::new("/proc/meminfo"))?;
         let (cg_lim, cg_avail) =
@@ -760,7 +864,17 @@ pub fn collect_gpu_telemetry_with_paths(
                 let metrics: Vec<GpuDeviceMetrics> = smi_devs
                     .iter()
                     .enumerate()
-                    .map(|(i, d)| metrics_from_nvml(i, d))
+                    .map(|(i, d)| {
+                        let mut m = metrics_from_nvml(i, d);
+                        let bus = normalize_pci_bus_id(&d.bus_id);
+                        if let Some(p) = profiles
+                            .iter()
+                            .find(|g| normalize_pci_bus_id(&g.bus_id) == bus)
+                        {
+                            m.pcie_max_bw_gbs = p.pcie_max_bw_gbs;
+                        }
+                        m
+                    })
                     .collect();
                 return summarize_gpu_devices("nvidia-smi", metrics, &nv_pci_devs);
             }

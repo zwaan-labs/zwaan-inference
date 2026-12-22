@@ -33,6 +33,8 @@ const DEFAULT_PREFILL_CHUNK_TOKENS: u32 = 256;
 pub(super) const DEFAULT_RING_SLOTS: u8 = 2;
 pub(super) const DEFAULT_GPU_RUNTIME_OVERHEAD_BYTES: u64 = 256 * 1024 * 1024;
 pub(super) const DEFAULT_CPU_RUNTIME_OVERHEAD_BYTES: u64 = 256 * 1024 * 1024;
+// Measured Z5/Z5.2 effective ggml_mul_mat_id DDR utilization (~18.2 GB/s vs 36.7 GB/s peak on Gemma-4-26B).
+pub(super) const DEFAULT_MOE_DDR_EFFICIENCY: f64 = 0.50;
 pub(super) const EXPERIMENTAL_KV_TYPES: &[&str] = &["q4_0", "iq4_nl"];
 pub(super) const SUPPORTED_NATIVE_KV_TYPES: &[&str] = &["f16", "q8_0", "f32", "q4_0"];
 
@@ -629,9 +631,13 @@ pub fn plan_adaptive_execution(
         );
     }
     if model.is_moe && model.cpu_repack_temp_bytes > 0 {
+        let peak_bytes = model
+            .cpu_repack_temp_bytes
+            .saturating_add(model.max_moe_layer_bytes);
         limitations.push(format!(
-            "Opt-in ZWAAN_CPU_REPACK=1 adds ~{:.1} MiB temporary/anon host RAM peak plus startup repack time (not enabled by default).",
-            model.cpu_repack_temp_bytes as f64 / BYTES_PER_MIB
+            "Opt-in ZWAAN_CPU_REPACK=1 allocates ~{:.1} MiB anon host RAM (~{:.1} MiB peak during load with per-tensor source mmap reclamation; not enabled by default).",
+            model.cpu_repack_temp_bytes as f64 / BYTES_PER_MIB,
+            peak_bytes as f64 / BYTES_PER_MIB
         ));
     }
     let confidence = if all_measured && hw.gpu.is_none() {

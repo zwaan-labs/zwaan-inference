@@ -7,8 +7,8 @@ use super::adaptive::{
     AdaptiveHwSnapshot, AdaptivePlanRequest, BottleneckKind, CandidatePlanEvaluation, CostEstimate,
     ExecutionStrategy, ImplementationStatus, ModelResourceProfile, BYTES_PER_MIB,
     DEFAULT_CPU_DISPATCH_US, DEFAULT_CPU_RUNTIME_OVERHEAD_BYTES, DEFAULT_GPU_DECODE_LAUNCH_US,
-    DEFAULT_GPU_RUNTIME_OVERHEAD_BYTES, DEFAULT_LAYER_SYNC_US, DEFAULT_RING_SLOTS,
-    EXPERIMENTAL_KV_TYPES, SUPPORTED_NATIVE_KV_TYPES,
+    DEFAULT_GPU_RUNTIME_OVERHEAD_BYTES, DEFAULT_LAYER_SYNC_US, DEFAULT_MOE_DDR_EFFICIENCY,
+    DEFAULT_RING_SLOTS, EXPERIMENTAL_KV_TYPES, SUPPORTED_NATIVE_KV_TYPES,
 };
 use super::dynamic_os_ram_reserve_mib;
 
@@ -164,7 +164,8 @@ pub(super) fn evaluate_cpu_only(
     let feasible = reasons.is_empty();
     let ddr = hw.ddr_peak_gbs.max(1.0);
     let dec_non_exp = ((model.non_moe_bytes as f64) / (ddr * 1e9)) * 1000.0;
-    let dec_exp = ((model.active_moe_bytes_per_token as f64) / (ddr * 1e9)) * 1000.0;
+    let ddr_moe = (ddr * DEFAULT_MOE_DDR_EFFICIENCY).max(0.5);
+    let dec_exp = ((model.active_moe_bytes_per_token as f64) / (ddr_moe * 1e9)) * 1000.0;
     let dec_storage = est_storage_penalty_ms(
         model.total_model_bytes,
         hw.ram_available_bytes.saturating_sub(ram_base),
@@ -495,7 +496,8 @@ pub(super) fn evaluate_moe_cpu_experts(
         .saturating_add(cpu_rem);
     let dec_non_exp = ((model.gpu_non_moe_bytes as f64) / (vbw * 1e9)) * 1000.0
         + ((cpu_rem as f64) / (ddr * 1e9)) * 1000.0;
-    let dec_exp = ((model.active_moe_bytes_per_token as f64) / (ddr * 1e9)) * 1000.0;
+    let ddr_moe = (ddr * DEFAULT_MOE_DDR_EFFICIENCY).max(0.5);
+    let dec_exp = ((model.active_moe_bytes_per_token as f64) / (ddr_moe * 1e9)) * 1000.0;
     let dec_storage = est_storage_penalty_ms(
         host_mmap_total,
         hw.ram_available_bytes

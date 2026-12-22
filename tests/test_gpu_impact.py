@@ -311,3 +311,174 @@ def test_parity_top2_margin_and_logits_comparison() -> None:
     same = run_native_parity.compare_logits_bytes(ref, ref)
     assert same["argmax_match"] is True
     assert same["max_abs_diff"] == 0.0
+
+
+def test_classifier_conservative_rules_mixed_docs_code_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    # Sensitive build, toolchain, FFI, packaging, script, header, and workflow paths must trigger full validation.
+    for path in (
+        "engine/src/other_helper.cpp",
+        "include/other.h",
+        "rust/Cargo.toml",
+        "rust/Cargo.lock",
+        "rust/crates/zwaan-core/build.rs",
+        "pyproject.toml",
+        "MANIFEST.in",
+        "scripts/build_backend.sh",
+        ".github/workflows/ci.yml",
+        "tools/validation/classify_gpu_impact.py",
+    ):
+        rep = classify_gpu_impact.classify_paths([path])
+        assert rep["gpu_validation_required"] is True, path
+        assert rep["docs_only"] is False, path
+
+    # Docs-only allows strictly non-executable docs/templates; executable under docs/ is rejected.
+    ok_docs = classify_gpu_impact.classify_paths(
+        ["docs/roadmap/plan.md", "docs/measurements/run.jsonl", ".github/ISSUE_TEMPLATE/bug.yml", "README.md"]
+    )
+    assert ok_docs["gpu_validation_required"] is False
+    assert ok_docs["docs_only"] is True
+
+    bad_docs = classify_gpu_impact.classify_paths(["docs/helper_script.py"])
+    assert bad_docs["docs_only"] is False
+
+    mixed = classify_gpu_impact.classify_paths(["docs/readme.md", "engine/src/zwaan_arch_desc.cpp"])
+    assert mixed["gpu_validation_required"] is True
+    assert mixed["docs_only"] is False
+
+    # Test real git rename (code -> docs) and deletion (header deleted) using --no-renames -z.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = lambda *args: subprocess.check_call(["git", "-C", str(repo), *args], stdout=subprocess.DEVNULL)
+    git("init", "-q")
+    git("config", "user.email", "ci@example.com")
+    git("config", "user.name", "CI")
+    git("config", "commit.gpgsign", "false")
+    (repo / "engine" / "src").mkdir(parents=True)
+    (repo / "include").mkdir()
+    (repo / "docs").mkdir()
+    (repo / "engine" / "src" / "kernel.cpp").write_text("int f() { return 1; }\n", encoding="utf-8")
+    (repo / "include" / "api.h").write_text("int f(void);\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-q", "-m", "base")
+    base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+    # Rename engine/src/kernel.cpp -> docs/moved.md: old path MUST still be detected.
+    git("mv", "engine/src/kernel.cpp", "docs/moved.md")
+    git("commit", "-q", "-m", "rename")
+    head_rename = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    monkeypatch.chdir(repo)
+    rep_ren = classify_gpu_impact.classify_paths(classify_gpu_impact._git_changed_files(base_sha, head_rename))
+    assert rep_ren["gpu_validation_required"] is True
+    assert rep_ren["docs_only"] is False
+
+    # Deletion of include/api.h MUST trigger full validation.
+    git("rm", "-q", "include/api.h")
+    git("commit", "-q", "-m", "delete")
+    head_del = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    rep_del = classify_gpu_impact.classify_paths(classify_gpu_impact._git_changed_files(head_rename, head_del))
+    assert rep_del["gpu_validation_required"] is True
+    assert rep_del["docs_only"] is False
+
+    # Classifier git error MUST fail closed to gpu_validation_required=true, docs_only=false.
+    gh_out = tmp_path / "gh_output.txt"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(gh_out))
+    rc = classify_gpu_impact.main(["--base", "deadbeef0000", "--head", "HEAD", "--github-output"])
+    assert rc == 0
+    out_txt = gh_out.read_text(encoding="utf-8")
+    assert "gpu_validation_required=true" in out_txt
+    assert "docs_only=false" in out_txt
+
+
+def test_windows_cuda_cache_provenance_and_exports_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import stat
+
+    sub_src = tmp_path / "substrate"
+    sub_src.mkdir()
+    (sub_src / "CMakeLists.txt").write_text("cmake_minimum_required(VERSION 3.18)\n", encoding="utf-8")
+    dll = tmp_path / "ggml-cuda.dll"
+    dll.write_bytes(b"MZ-cuda-payload")
+    man_path = tmp_path / "manifest.json"
+    ident = windows_cuda_cache.build_identity(
+        upstream_rev="1579b02545274244eb159d204218d8dfab37baf0",
+        substrate_src_dir=sub_src,
+        msvc_toolset="14.44.35207",
+        cuda_toolkit_version="12.8.0",
+        cuda_architectures="75-virtual;80-virtual;86-real;89-real",
+        cmake_flags=["-DGGML_CUDA=ON", "-DCMAKE_BUILD_TYPE=Release"],
+    )
+
+    man = windows_cuda_cache.create_manifest(
+        identity=ident,
+        dll_path=dll,
+        source_ref="refs/heads/main",
+        source_sha="a" * 40,
+        run_id="1234",
+        workflow="windows-ci",
+    )
+    man_path.write_text(json.dumps(man), encoding="utf-8")
+
+    # Fake dumpbin shim with all required exports.
+    ok_bin = tmp_path / "ok_bin"
+    ok_bin.mkdir()
+    db_ok = ok_bin / "dumpbin"
+    db_ok.write_text(
+        "#!/bin/sh\n"
+        "printf '  1   0 00001000 ggml_backend_init\\n"
+        "  2   1 00002000 ggml_backend_cuda_init\\n"
+        "  3   2 00003000 ggml_backend_cuda_reg\\n'\n",
+        encoding="utf-8",
+    )
+    db_ok.chmod(db_ok.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", str(ok_bin))
+
+    assert (
+        windows_cuda_cache.verify_cached_artifact(
+            identity=ident,
+            dll_path=dll,
+            manifest_path=man_path,
+            require_provenance=True,
+            expected_source_ref="refs/heads/main",
+            expected_source_sha="a" * 40,
+            expected_run_id="1234",
+            expected_workflow="windows-ci",
+            verify_exports=True,
+        )
+        == []
+    )
+
+    # Missing export rejected.
+    bad_bin = tmp_path / "bad_bin"
+    bad_bin.mkdir()
+    db_bad = bad_bin / "dumpbin"
+    db_bad.write_text("#!/bin/sh\nprintf '  1   0 00001000 ggml_backend_init\\n'\n", encoding="utf-8")
+    db_bad.chmod(db_bad.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", str(bad_bin))
+    errs_exp = windows_cuda_cache.verify_cached_artifact(
+        identity=ident, dll_path=dll, manifest_path=man_path, verify_exports=True
+    )
+    assert any("missing required DLL exports" in e for e in errs_exp)
+
+    # Mismatched provenance rejected.
+    errs_mm = windows_cuda_cache.verify_cached_artifact(
+        identity=ident,
+        dll_path=dll,
+        manifest_path=man_path,
+        require_provenance=True,
+        expected_source_sha="b" * 40,
+    )
+    assert any("provenance source_sha mismatch" in e for e in errs_mm)
+
+    # Missing provenance rejected when require_provenance=True.
+    man_no_prov = dict(man)
+    man_no_prov.pop("provenance", None)
+    man_path.write_text(json.dumps(man_no_prov), encoding="utf-8")
+    errs_np = windows_cuda_cache.verify_cached_artifact(
+        identity=ident, dll_path=dll, manifest_path=man_path, require_provenance=True
+    )
+    assert any("missing required manifest provenance" in e for e in errs_np)

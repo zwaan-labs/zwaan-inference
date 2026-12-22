@@ -11,10 +11,11 @@ name: windows-ci
 
 on:
   push:
-    branches: [main, "sprint/**"]
+    branches: [main, "release/**"]
     tags: ["v*"]
   pull_request:
-    branches: [main]
+    branches: [main, "sprint/**"]
+  merge_group:
   workflow_dispatch:
 
 permissions:
@@ -22,7 +23,7 @@ permissions:
 
 concurrency:
   group: windows-ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/')) }}
 
 env:
   LLAMA_CPP_REV: 1579b02545274244eb159d204218d8dfab37baf0
@@ -31,6 +32,37 @@ env:
   CACHE_SCHEMA: "win-v1"
 
 jobs:
+  classify-changes:
+    name: Classify Windows CUDA impact (conservative fail-closed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      gpu_validation_required: ${{ steps.classify.outputs.gpu_validation_required }}
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
+            echo "gpu_validation_required=true" >> "$GITHUB_OUTPUT"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            echo "Non-PR event ($EVENT_NAME) or missing SHAs — running full validation."
+            exit 0
+          fi
+          python3 tools/validation/classify_gpu_impact.py \
+            --base "$BASE_SHA" --head "$HEAD_SHA" --github-output
+
   windows-cpu:
     name: Windows x86_64 CPU (MSVC + Native Engine + Rust + Python)
     runs-on: windows-2022
@@ -172,7 +204,7 @@ jobs:
 
   linux-cpu-golden:
     name: Linux x86_64 pure-CPU golden (Qwen2.5-0.5B Q4_0, ngl=0)
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'push' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -250,8 +282,11 @@ jobs:
           retention-days: 7
 
   windows-cuda-dryrun:
-    name: Windows x86_64 multi-arch CUDA 12.8 dry-run ZIP (no publish, branch-scoped cache)
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    name: Windows x86_64 multi-arch CUDA 12.8 dry-run ZIP (no publish, main-scoped writes)
+    needs: [classify-changes]
+    if: >-
+      github.event_name != 'pull_request' ||
+      needs.classify-changes.outputs.gpu_validation_required != 'false'
     runs-on: windows-2022
     timeout-minutes: 150
     steps:
@@ -315,10 +350,13 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $cudaValid = $false
           if ($env:CACHE_HIT -eq "true" -and (Test-Path ".cuda-win-cache/ggml-cuda.dll") -and (Test-Path ".cuda-win-cache/manifest.json")) {
-            python tools/packaging/windows_cuda_cache.py verify `
-              --identity .cuda-win-identity.json `
-              --dll-path .cuda-win-cache/ggml-cuda.dll `
-              --manifest .cuda-win-cache/manifest.json
+            $verifyCmd = Join-Path $env:RUNNER_TEMP "zwaan_verify_win_cuda.cmd"
+            @(
+              "@echo off",
+              "call `"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat`" >nul || exit /b 1",
+              "python tools\packaging\windows_cuda_cache.py verify --identity .cuda-win-identity.json --dll-path .cuda-win-cache\ggml-cuda.dll --manifest .cuda-win-cache\manifest.json --require-provenance --verify-exports || exit /b 1"
+            ) | Set-Content -Path $verifyCmd -Encoding ascii
+            & cmd.exe /d /c $verifyCmd
             if ($LASTEXITCODE -eq 0) { $cudaValid = $true }
           }
           Write-Host "CUDA_CACHE_MODE=$(if ($cudaValid) { 'WARM_HIT' } else { 'COLD_BUILD' })"
@@ -353,10 +391,20 @@ jobs:
               --run-id $env:RUN_ID `
               --workflow $env:WORKFLOW_NAME `
               --out-manifest .cuda-win-cache/manifest.json
+            $postVerifyCmd = Join-Path $env:RUNNER_TEMP "zwaan_post_verify_win_cuda.cmd"
+            @(
+              "@echo off",
+              "call `"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat`" >nul || exit /b 1",
+              "python tools\packaging\windows_cuda_cache.py verify --identity .cuda-win-identity.json --dll-path .cuda-win-cache\ggml-cuda.dll --manifest .cuda-win-cache\manifest.json --require-provenance --expected-source-ref `"$env:SOURCE_REF`" --expected-source-sha `"$env:SOURCE_SHA`" --expected-run-id `"$env:RUN_ID`" --expected-workflow `"$env:WORKFLOW_NAME`" --verify-exports || exit /b 1"
+            ) | Set-Content -Path $postVerifyCmd -Encoding ascii
+            & cmd.exe /d /c $postVerifyCmd
+            if ($LASTEXITCODE -ne 0) { throw "Post-build Windows CUDA cache verification failed" }
           }
 
-      - name: Save branch-scoped Windows CUDA substrate cache (isolated from main)
-        if: steps.cuda-restore.outputs.cache-hit != 'true'
+      - name: Save verified Windows CUDA substrate cache (trusted main/release refs only)
+        if: >-
+          steps.cuda-restore.outputs.cache-hit != 'true' &&
+          (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .cuda-win-cache
@@ -392,7 +440,9 @@ jobs:
   windows-cuda-warm-verify:
     name: Verify warm Windows CUDA cache restoration (win-v1)
     needs: windows-cuda-dryrun
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: >-
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: windows-2022
     timeout-minutes: 10
     steps:
@@ -428,8 +478,12 @@ jobs:
           if ("${{ steps.cuda-restore.outputs.cache-hit }}" -ne "true") {
             throw "Expected warm cache hit on key ${{ steps.cuda-key.outputs.cache_key }}"
           }
-          python tools/packaging/windows_cuda_cache.py verify `
-            --identity .cuda-win-identity.json `
-            --dll-path .cuda-win-cache/ggml-cuda.dll `
-            --manifest .cuda-win-cache/manifest.json
+          $warmVerifyCmd = Join-Path $env:RUNNER_TEMP "zwaan_warm_verify_win_cuda.cmd"
+          @(
+            "@echo off",
+            "call `"C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat`" >nul || exit /b 1",
+            "python tools\packaging\windows_cuda_cache.py verify --identity .cuda-win-identity.json --dll-path .cuda-win-cache\ggml-cuda.dll --manifest .cuda-win-cache\manifest.json --require-provenance --verify-exports || exit /b 1"
+          ) | Set-Content -Path $warmVerifyCmd -Encoding ascii
+          & cmd.exe /d /c $warmVerifyCmd
+          if ($LASTEXITCODE -ne 0) { throw "Warm Windows CUDA cache verification failed" }
           Write-Host "WARM_CACHE_VERIFIED_OK key=${{ steps.cuda-key.outputs.cache_key }}"

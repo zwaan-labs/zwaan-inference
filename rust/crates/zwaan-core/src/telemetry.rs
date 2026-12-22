@@ -661,7 +661,7 @@ pub fn discover_nvidia_pci_devices(pci_root: &Path) -> Vec<PciNvidiaDevice> {
             continue;
         };
         let cls = pci_class.trim().to_ascii_lowercase();
-        if !(cls.starts_with("0x0300") || cls.starts_with("0x0302")) {
+        if !crate::hw_discovery::providers::is_gpu_pci_class(&cls) {
             continue;
         }
         let status = fs::read_to_string(dev.join("power/runtime_status"))
@@ -1033,8 +1033,14 @@ mod tests {
         assert_eq!(tel_no_icd.source, "cpu-only");
         assert_eq!(tel_no_icd.gpu_name, "CPU");
 
-        // With vulkan-intel ICD -> usable Vulkan UMA telemetry
-        fs::write(icd_dir.join("intel_icd.x86_64.json"), "{}").unwrap();
+        // With vulkan-intel ICD pointing to an existing library -> usable Vulkan UMA telemetry
+        let fake_vk = tmp.path().join("libvulkan_intel.so");
+        fs::write(&fake_vk, b"").unwrap();
+        fs::write(
+            icd_dir.join("intel_icd.x86_64.json"),
+            format!(r#"{{"ICD":{{"library_path":"{}"}}}}"#, fake_vk.display()),
+        )
+        .unwrap();
         let tel_vk = collect_gpu_telemetry_with_paths(
             &pci,
             &meminfo,

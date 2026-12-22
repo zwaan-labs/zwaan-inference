@@ -8,9 +8,15 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::providers::{
-    detect_vulkan_icds_from, estimate_uma_vram_from_meminfo, normalize_pci_bus_id,
+    detect_vulkan_icds_from, estimate_uma_vram_from_meminfo, is_gpu_pci_class, normalize_pci_bus_id,
     query_nvml_by_bus_ids, read_amd_sysfs_info, read_pci_hwmon_metrics,
 };
+
+fn is_integrated_pci_bus(bus_id: &str) -> bool {
+    // Integrated root-complex GPUs sit on PCI bus 00 regardless of PCI domain (e.g. 0000:00: or 0001:00:).
+    // Do not treat missing max_link_speed as integrated because containers/VMs often hide link sysfs.
+    normalize_pci_bus_id(bus_id).split(':').nth(1) == Some("00")
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
 #[serde(rename_all = "snake_case")]
@@ -222,7 +228,7 @@ pub fn discover_gpus_with_paths(
             continue;
         };
         let cls = class_raw.trim().to_ascii_lowercase();
-        if !(cls.starts_with("0x0300") || cls.starts_with("0x0302") || cls.starts_with("0x0380")) {
+        if !is_gpu_pci_class(&cls) {
             continue;
         }
         let vendor_id = fs::read_to_string(dev.join("vendor"))
@@ -264,7 +270,7 @@ pub fn discover_gpus_with_paths(
 
     for (idx, g) in raw_gpus.into_iter().enumerate() {
         let pcie_max_bw_gbs = estimate_pcie_bw_gbs(g.max_speed, g.max_width);
-        let is_integrated = g.bus_id.starts_with("0000:00:");
+        let is_integrated = is_integrated_pci_bus(&g.bus_id);
         let profile = match g.vendor_id.as_str() {
             "0x10de" => {
                 let canon_bus = normalize_pci_bus_id(&g.bus_id);
@@ -653,8 +659,14 @@ mod tests {
         assert!(intel_no_icd.is_unified_memory);
         assert!(intel_no_icd.supported_backends.is_empty());
 
-        // Now add intel_icd.x86_64.json -> Intel iGPU becomes usable Vulkan UMA device!
-        fs::write(icd_dir.join("intel_icd.x86_64.json"), "{}").unwrap();
+        // Now add intel_icd.x86_64.json pointing to an existing library -> Intel iGPU becomes usable!
+        let fake_vk = tmp.path().join("libvulkan_intel.so");
+        fs::write(&fake_vk, b"").unwrap();
+        fs::write(
+            icd_dir.join("intel_icd.x86_64.json"),
+            format!(r#"{{"ICD":{{"library_path":"{}"}}}}"#, fake_vk.display()),
+        )
+        .unwrap();
         let gpus2 = discover_gpus_with_paths(
             &pci,
             &meminfo,
@@ -670,5 +682,21 @@ mod tests {
         assert_eq!(intel_ok.supported_backends, vec![GpuBackendKind::Vulkan]);
         assert!(intel_ok.total_vram_mib > 15_000.0);
         assert!(intel_ok.free_vram_mib > 10_000.0);
+
+        // AMD sysfs VRAM without /dev/kfd or ROCm version marker must NOT advertise ROCm as usable.
+        let gpus_no_rocm = discover_gpus_with_paths(
+            &pci,
+            &meminfo,
+            &[icd_dir.as_path()],
+            &tmp.path().join("no_rocm"),
+            &tmp.path().join("no_mod"),
+            &tmp.path().join("no_kfd"),
+            false,
+        );
+        let amd_no_rocm = gpus_no_rocm.iter().find(|g| g.vendor_id == "0x1002").unwrap();
+        assert!(!amd_no_rocm.usable);
+        assert!(amd_no_rocm.supported_backends.is_empty());
+        assert!(is_integrated_pci_bus("0001:00:02.0"));
+        assert!(!is_integrated_pci_bus("0001:03:00.0"));
     }
 }

@@ -1062,6 +1062,61 @@ void test_e1_d2d_shadow_fault_injection(ggml_backend_dev_t gpu_dev, bool use_gpu
     std::filesystem::remove(fp);
 }
 
+void test_hybrid_multiseq_migration_scope(ggml_backend_dev_t gpu_dev, bool use_gpu) {
+    if (!use_gpu || !gpu_dev) { return; }
+    HybridFixtureSpec hs;
+    hs.arch = "qwen35"; hs.n_layers = 4; hs.n_embd = 32; hs.n_ff = 64;
+    hs.n_head = 2; hs.n_head_kv = 1; hs.head_dim = 16; hs.rope_dim = 16;
+    hs.ssm_state_size = 16; hs.ssm_n_group = 1; hs.ssm_dt_rank = 1; hs.n_ctx = 128;
+    const std::string fp = tmp_dir().file("mig_scope_qwen35.gguf");
+    write_hybrid_gguf(hs, fp);
+    {
+        WeightMaterializeOptions wo; wo.use_mmap = false; wo.gpu_device = gpu_dev; wo.n_gpu_layers = 99;
+        std::unique_ptr<NativeWeightModel> m;
+        check(NativeWeightModel::load(fp, wo, m).ok, "mig_scope load");
+        Qwen2ContextConfig cc; cc.n_ctx = 128; cc.n_ubatch = 32; cc.n_seq_max = 2;
+        cc.paged_kv = true; cc.paged_gpu_blocks = 32; cc.paged_host_blocks = 32; cc.paged_block_size = 16;
+        cc.kv_offload = true; cc.kv_type_k = GGML_TYPE_F16; cc.kv_type_v = GGML_TYPE_F16;
+        std::unique_ptr<Qwen2Runner> r;
+        check(Qwen2Runner::create(*m, cc, r).ok(), "mig_scope create");
+        int32_t s1 = -1;
+        check(r->seq_create(1, s1).ok() && s1 == 1, "mig_scope seq_create s1");
+        const std::vector<int32_t> p0 = {2, 3, 4, 5, 6}, p1 = {7, 8, 9, 10, 11};
+        const std::vector<int32_t> pos01 = {0, 1, 2, 3, 4}, sid0(5, 0), sid1(5, 1);
+        check(r->eval_batch(p0.data(), pos01.data(), sid0.data(), nullptr, p0.size()).ok(), "mig_scope eval s0");
+        check(r->eval_batch(p1.data(), pos01.data(), sid1.data(), nullptr, p1.size()).ok(), "mig_scope eval s1");
+        auto & rs = r->recurrent_state();
+        auto & pkv = r->paged_kv_cache();
+        uint64_t cs0 = 0, cs1 = 0;
+        rs.compute_seq_checksum(0, cs0);
+        rs.compute_seq_checksum(1, cs1);
+        check(rs.active_tier() == KvTier::Gpu, "mig_scope initial recr GPU");
+
+        // Attempting single-seq migration while s1 holds GPU KV blocks MUST fail closed atomically.
+        const auto rej = r->kv_migrate_seq(0, KvTier::Host, false);
+        check(rej.status == ExecStatus::Unsupported, "mig_scope rejects split-tier hybrid migration");
+        check(rs.active_tier() == KvTier::Gpu, "mig_scope recr stays GPU on reject");
+        check(!pkv.has_other_seq_tier_mismatch(1, KvTier::Gpu), "mig_scope s0 blocks stayed GPU");
+        check(!pkv.has_other_seq_tier_mismatch(0, KvTier::Gpu), "mig_scope s1 blocks stayed GPU");
+        check(rs.verify_seq_integrity(0, cs0) == RecurrentStatus::Ok, "mig_scope s0 checksum intact");
+        check(rs.verify_seq_integrity(1, cs1) == RecurrentStatus::Ok, "mig_scope s1 checksum intact");
+
+        // After resetting s1 (0 KV blocks held), migrating s0 to Host moves both KV and recurrent slab cleanly.
+        check(r->seq_reset(1).ok(), "mig_scope reset s1");
+        check(r->kv_migrate_seq(0, KvTier::Host, false).ok(), "mig_scope s0->Host succeeds when s1 empty");
+        check(rs.active_tier() == KvTier::Host, "mig_scope recr moved Host");
+        check(!pkv.has_other_seq_tier_mismatch(1, KvTier::Host), "mig_scope s0 blocks on Host");
+        check(rs.verify_seq_integrity(0, cs0) == RecurrentStatus::Ok, "mig_scope s0 checksum preserved on Host");
+
+        // Evaluating s0 on GPU runner promotes BOTH s0 KV and recurrent slab back to GPU cleanly.
+        const int32_t tok = 12, pos = 5, sid = 0;
+        check(r->eval_batch(&tok, &pos, &sid, nullptr, 1).ok(), "mig_scope eval s0 promotes back");
+        check(rs.active_tier() == KvTier::Gpu, "mig_scope recr auto-promoted back to GPU");
+        check(!pkv.has_other_seq_tier_mismatch(1, KvTier::Gpu), "mig_scope s0 blocks back on GPU");
+    }
+    std::filesystem::remove(fp);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -1110,6 +1165,7 @@ int main(int argc, char ** argv) {
         }
         test_empirical_prefix_boundary_sweep(gpu_dev, ug);
         test_e1_d2d_shadow_fault_injection(gpu_dev, ug);
+        test_hybrid_multiseq_migration_scope(gpu_dev, ug);
     };
 
     run_suite(false);

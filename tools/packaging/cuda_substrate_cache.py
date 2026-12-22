@@ -24,10 +24,29 @@ from typing import Any
 
 CACHE_SCHEMA = "v1"
 ARTIFACT_NAME = "libggml-cuda.so"
+SUPPORTED_TARGET_OS = ("linux", "windows", "macos")
 FORBIDDEN_NEEDED_SUBSTRS = ("libllama", "libargus", "libgomp")
 REQUIRED_NEEDED_SONAME = "libggml-base.so.1"
 REQUIRED_RUNPATH_TOKENS = ("$ORIGIN", "$ORIGIN/../../zwaan/_lib")
 REQUIRED_EXPORTED_SYMBOLS = ("ggml_backend_init", "ggml_backend_cuda_init", "ggml_backend_cuda_reg")
+
+
+def _is_excluded_for_target_os(rel_posix: str, target_os: str | None) -> bool:
+    """Exclude only explicitly scoped `platform/<other_os>` files; hash everything else fail-closed."""
+    if target_os is None:
+        return False
+    if target_os not in SUPPORTED_TARGET_OS:
+        raise ValueError(f"unsupported target_os {target_os!r}; expected one of {SUPPORTED_TARGET_OS}")
+    parts = rel_posix.split("/")
+    if len(parts) < 2 or parts[0] != "platform":
+        return False
+    entry = parts[1]
+    for other in SUPPORTED_TARGET_OS:
+        if other == target_os:
+            continue
+        if entry == f"{other}.cmake" or entry == other:
+            return True
+    return False
 
 
 def sha256_file(path: Path) -> str:
@@ -38,19 +57,27 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def hash_directory(root: Path) -> str:
+def hash_directory(root: Path, *, target_os: str | None = "linux") -> str:
     if not root.is_dir():
         raise FileNotFoundError(f"substrate source directory not found: {root}")
     h = hashlib.sha256()
-    files = sorted(p for p in root.rglob("*") if p.is_file())
-    if not files:
-        raise ValueError(f"substrate source directory is empty: {root}")
-    for p in files:
+    entries = sorted(root.rglob("*"))
+    hashed_count = 0
+    for p in entries:
+        if p.is_symlink():
+            raise ValueError(f"symlink not allowed in substrate source directory: {p}")
+        if not p.is_file():
+            continue
         rel = p.relative_to(root).as_posix()
+        if _is_excluded_for_target_os(rel, target_os):
+            continue
         h.update(rel.encode("utf-8"))
         h.update(b"\0")
         h.update(sha256_file(p).encode("ascii"))
         h.update(b"\n")
+        hashed_count += 1
+    if hashed_count == 0:
+        raise ValueError(f"substrate source directory has no effective inputs for target_os={target_os!r}: {root}")
     return h.hexdigest()
 
 
@@ -104,11 +131,15 @@ def build_identity(
     nvcc_version: str,
     host_cxx_version: str,
     cuda_rpm_nevras: list[str],
+    target_os: str = "linux",
+    patch_sha256: str = "",
 ) -> dict[str, Any]:
     if not re.fullmatch(r"[0-9a-f]{40}", upstream_rev):
         raise ValueError(f"upstream_rev must be a 40-char git SHA, got {upstream_rev!r}")
     if not re.fullmatch(r"[0-9a-f]{64}", cpu_substrate_sha256):
         raise ValueError(f"cpu_substrate_sha256 must be 64-char hex, got {cpu_substrate_sha256!r}")
+    if patch_sha256 and not re.fullmatch(r"[0-9a-f]{64}", patch_sha256):
+        raise ValueError(f"patch_sha256 must be empty or 64-char hex, got {patch_sha256!r}")
     if "@sha256:" not in container_digest or not re.search(r"@sha256:[0-9a-f]{64}$", container_digest):
         raise ValueError(f"container_digest must be pinned with @sha256:<64-hex>, got {container_digest!r}")
     parse_expected_archs(cuda_architectures)
@@ -119,10 +150,10 @@ def build_identity(
     if not cuda_rpm_nevras:
         raise ValueError("cuda_rpm_nevras must be non-empty")
 
-    return {
+    ident: dict[str, Any] = {
         "schema": CACHE_SCHEMA,
         "upstream_rev": upstream_rev,
-        "substrate_src_sha256": hash_directory(substrate_src_dir),
+        "substrate_src_sha256": hash_directory(substrate_src_dir, target_os=target_os),
         "cpu_substrate_sha256": cpu_substrate_sha256,
         "cuda_architectures": cuda_architectures.strip(),
         "cmake_flags": sorted(f.strip() for f in cmake_flags if f.strip()),
@@ -133,6 +164,9 @@ def build_identity(
             "cuda_rpm_nevras": sorted(r.strip() for r in cuda_rpm_nevras if r.strip()),
         },
     }
+    if patch_sha256:
+        ident["patch_sha256"] = patch_sha256
+    return ident
 
 
 def compute_cache_key(identity: dict[str, Any]) -> str:
@@ -260,6 +294,7 @@ def verify_cached_artifact(
     so_path: Path,
     manifest_path: Path,
     live_inspect: bool = True,
+    require_provenance: bool = False,
 ) -> list[str]:
     errs: list[str] = []
     if so_path.is_symlink():
@@ -288,6 +323,15 @@ def verify_cached_artifact(
         errs.append("cpu_substrate_sha256 mismatch (incompatible CPU GGML substrate)")
     if manifest.get("artifact_name") != ARTIFACT_NAME:
         errs.append(f"unexpected artifact_name: {manifest.get('artifact_name')!r}")
+    if "provenance" in manifest:
+        prov = manifest.get("provenance")
+        if not isinstance(prov, dict) or not prov or not all(
+            isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+            for k, v in prov.items()
+        ):
+            errs.append("malformed manifest provenance metadata")
+    elif require_provenance:
+        errs.append("missing required manifest provenance metadata")
 
     actual_size = so_path.stat().st_size
     if actual_size <= 0 or actual_size != manifest.get("artifact_size_bytes"):
@@ -460,6 +504,8 @@ def main(argv: list[str] | None = None) -> int:
     p_key.add_argument("--nvcc-version", required=True)
     p_key.add_argument("--host-cxx-version", required=True)
     p_key.add_argument("--cuda-rpm-file", type=Path, required=True)
+    p_key.add_argument("--target-os", choices=SUPPORTED_TARGET_OS, default="linux")
+    p_key.add_argument("--patch-sha256", default="")
     p_key.add_argument("--out-identity", type=Path, required=True)
 
     p_man = sub.add_parser("manifest")
@@ -476,6 +522,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--identity", type=Path, required=True)
     p_ver.add_argument("--so-path", type=Path, required=True)
     p_ver.add_argument("--manifest", type=Path, required=True)
+    p_ver.add_argument("--require-provenance", action="store_true")
 
     p_pre = sub.add_parser("preflight")
     p_pre.add_argument("--require-packaging", action="store_true")
@@ -500,6 +547,8 @@ def main(argv: list[str] | None = None) -> int:
             nvcc_version=args.nvcc_version,
             host_cxx_version=args.host_cxx_version,
             cuda_rpm_nevras=_load_lines(args.cuda_rpm_file),
+            target_os=args.target_os,
+            patch_sha256=args.patch_sha256,
         )
         args.out_identity.parent.mkdir(parents=True, exist_ok=True)
         args.out_identity.write_text(json.dumps(ident, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -536,6 +585,7 @@ def main(argv: list[str] | None = None) -> int:
             so_path=args.so_path,
             manifest_path=args.manifest,
             live_inspect=True,
+            require_provenance=args.require_provenance,
         )
         if errs:
             for e in errs:

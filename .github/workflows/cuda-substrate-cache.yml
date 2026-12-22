@@ -21,6 +21,10 @@ on:
       - main
     paths:
       - engine/cmake/ggml_substrate/**
+      - "!engine/cmake/ggml_substrate/platform/macos.cmake"
+      - "!engine/cmake/ggml_substrate/platform/macos/**"
+      - "!engine/cmake/ggml_substrate/platform/windows.cmake"
+      - "!engine/cmake/ggml_substrate/platform/windows/**"
       - tools/packaging/cuda_substrate_cache.py
       - .github/workflows/cuda-substrate-cache.yml
       - .github/workflows/publish-pypi.yml

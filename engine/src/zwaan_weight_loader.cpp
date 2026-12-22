@@ -490,6 +490,7 @@ MaterializeResult NativeWeightModel::materialize(
         uint64_t total_repack_bytes = 0;
         uint64_t max_source_bytes = 0;
         bool repack_overflow = false;
+        bool evict_repack_os_cache = false;
         if (repack_buft) {
             for (PendingTensor * pt : cpu_list) {
                 if (is_repack_candidate(pt)) {
@@ -515,6 +516,10 @@ MaterializeResult NativeWeightModel::materialize(
             const uint64_t min_free = min_free_overflow
                 ? std::numeric_limits<uint64_t>::max()
                 : (total_repack_bytes + max_source_bytes + kRepackReserveBytes);
+            evict_repack_os_cache =
+                (hsnap.pressure_level() != ZWAAN_PRESSURE_NORMAL) ||
+                (total_repack_bytes > (std::numeric_limits<uint64_t>::max() - kRepackReserveBytes) / 2u) ||
+                (eff_avail < total_repack_bytes * 2u + kRepackReserveBytes);
             // Fail closed when host/cgroup available memory is unknown (0) or under swap/PSI pressure.
             if (repack_list.empty() || min_free_overflow ||
                 hsnap.pressure_level() != ZWAAN_PRESSURE_NORMAL ||
@@ -564,6 +569,7 @@ MaterializeResult NativeWeightModel::materialize(
                 std::vector<PendingTensor *> touched;
                 touched.reserve(placements.size());
                 bool ok_rp = true;
+                uint64_t reclaimed_repack_bytes = 0;
                 for (const auto & [pt, off] : placements) {
                     if (ggml_backend_tensor_alloc(h.buffer, pt->tensor, rp_base + off) != GGML_STATUS_SUCCESS) {
                         ok_rp = false;
@@ -573,6 +579,14 @@ MaterializeResult NativeWeightModel::materialize(
                     const uint8_t * src = model->gguf_->tensor_data(*pt->desc);
                     if (src) {
                         ggml_backend_tensor_set(pt->tensor, src, 0, pt->desc->nbytes);
+                        if (options.reclaim_repacked_sources && model->gguf_->is_mapped()) {
+                            // Drop clean interior source mmap pages immediately after copying into CPU_REPACK
+                            // so HWM stays bounded near 1x repacked bytes + 1 tensor.
+                            reclaimed_repack_bytes += reclaim_mapped_file_range(
+                                src, pt->desc->nbytes,
+                                model->gguf_->shard_fd(pt->desc->shard_index),
+                                pt->desc->file_offset, evict_repack_os_cache);
+                        }
                     } else {
                         tmp_read.resize(pt->desc->nbytes);
                         if (!model->gguf_->read_tensor_bytes(*pt->desc, tmp_read.data(), tmp_read.size())) {
@@ -585,9 +599,13 @@ MaterializeResult NativeWeightModel::materialize(
                 if (ok_rp) {
                     for (const auto & [pt, _] : placements) {
                         anon_host_names.insert(pt->desc->name);
+                        const uint64_t rsz = static_cast<uint64_t>(ggml_backend_buft_get_alloc_size(repack_buft, pt->tensor));
                         model->stats_.cpu_copied_tensors++;
-                        model->stats_.cpu_copied_bytes += ggml_backend_buft_get_alloc_size(repack_buft, pt->tensor);
+                        model->stats_.cpu_copied_bytes += rsz;
+                        model->stats_.repack_anon_bytes += rsz;
                     }
+                    model->stats_.repack_source_reclaimed_bytes = reclaimed_repack_bytes;
+                    model->stats_.host_reclaimed_bytes += reclaimed_repack_bytes;
                 } else {
                     // Roll back only the CPU_REPACK buffer and fall back cleanly to zero-copy mmap.
                     for (PendingTensor * pt : touched) {
@@ -690,7 +708,7 @@ MaterializeResult NativeWeightModel::materialize(
         const bool evict_page_cache =
             (host.pressure_level() != ZWAAN_PRESSURE_NORMAL) ||
             (host.mem_available_bytes > 0 && model->stats_.gpu_alloc_bytes * 2u > host.mem_available_bytes);
-        model->stats_.host_reclaimed_bytes = model->residency_->reclaim_offloaded_file_pages(evict_page_cache);
+        model->stats_.host_reclaimed_bytes += model->residency_->reclaim_offloaded_file_pages(evict_page_cache);
     }
 
     model->stats_.offloaded_layers = static_cast<uint32_t>(gpu_layers);

@@ -72,7 +72,10 @@ struct NativeMemoryEstimate {
     uint64_t non_expert_gpu_bytes      = 0;
     uint64_t non_expert_cpu_bytes      = 0;
     uint64_t resident_experts_gpu      = 0;
-    uint64_t routed_experts_cpu_mmap   = 0;
+    uint64_t routed_experts_cpu_mmap   = 0; // non-repacked zero-copy CPU mmap routed experts (logical)
+    uint64_t exp_mmap_logical_bytes    = 0; // all CPU-resident routed expert logical GGUF bytes
+    uint64_t exp_mmap_resident_bytes   = 0; // mincore() resident file-backed mmap bytes for CPU routed experts
+    uint64_t exp_repack_anon_bytes     = 0; // anonymous CPU_REPACK allocated bytes for routed experts
     uint64_t ple_table_mmap_bytes      = 0;
     uint64_t staging_vram_ring_bytes   = 0;
     uint64_t host_pinned_staging_bytes = 0;
@@ -105,6 +108,7 @@ struct NativeMemoryEstimate {
         };
         uint64_t s = 0;
         s = add_sat(s, non_expert_cpu_bytes);
+        s = add_sat(s, exp_repack_anon_bytes);
         s = add_sat(s, host_pinned_staging_bytes);
         s = add_sat(s, checkpoint_budget_bytes);
         s = add_sat(s, tx_backup_bytes);

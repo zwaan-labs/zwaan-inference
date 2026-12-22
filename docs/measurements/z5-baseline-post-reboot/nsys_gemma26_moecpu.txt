@@ -1,0 +1,165 @@
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 3792 MiB):
+  Device 0: NVIDIA GeForce RTX 3050 Ti Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 3792 MiB
+{"tag":"g26_prof","trial":0,"gpu":"NVIDIA GeForce RTX 3050 Ti Laptop GPU","sha256":"","arch":"gemma4","arch_kind":"gemma4_moe","n_layers":30,"offloaded_layers":30,"gpu_alloc_mib":1504.14,"cpu_mmap_mib":12251.3,"n_embd":2816,"n_experts":128,"n_experts_used":8,"vocab":262144,"mode":"moe-cpu","ngl":99,"kv":"f16","paged_kv":0,"attn":"auto","using_fa":1,"using_pinned_host":1,"using_gpu_argmax":1,"qsa_active":0,"n_ctx":512,"n_pp":64,"n_gen":16,"threads":4,"threads_batch":8,"ring_mib":512,"pin_mib":512,"ring_slots":2,"prefetch":1,"load_ms":8565.7,"ttft_ms":4094.77,"prefill_tok_s":15.6297,"decode_ms":742.594,"decode_tok_s":20.1995,"agg_tok_s":3.30758,"itl_p50_ms":50.5085,"itl_p95_ms":54.8774,"itl_p99_ms":55.7685,"vram_delta_mib":1938,"vram_free_after_mib":1729.19,"vram_total_mib":3792.56,"rss_mib":13503.1,"hwm_mib":13503.1,"swap_delta_mib":-0.0585938,"minflt":1005,"majflt":0,"cpu_user_ms":7166.17,"cpu_sys_ms":0,"graph_builds":2,"graph_allocs":2,"graph_reuses":14,"sync_calls":16,"last_graph_build_us":0,"last_graph_alloc_us":0,"last_logits_d2h_us":0,"dma_h2d_mib":0,"dma_xfer_us":0,"dma_wait_us":0,"dma_overlap_us":0,"eff_h2d_gbps":0,"stage_hits":0,"stage_misses":0,"vram_stage_alloc_mib":0,"vram_pinned_alloc_mib":0,"host_pin_alloc_mib":0,"non_exp_gpu_mib":1504.09,"exp_gpu_mib":0,"exp_mmap_mib":12251.3,"kv_mib":110,"recr_mib":0,"qsa_mib":0,"ws_gpu_mib":319.258,"route_events":0,"route_avg_unique":0,"gen_tokens":[236768,6131,6228,236768,6131,6228,236768,6131,6228,236768,6131,6228,236768,6131,6228,236768]}
+Collecting data...
+Generating '/tmp/nsys-zwannfrederick/nsys-report-be82.qdstrm'
+[1/7] [0%                          ] nsys_gemma26_moecpu.nsys-rep[1/7] [0%                          ] nsys_gemma26_moecpu.nsys-rep[1/7] [1%                          ] nsys_gemma26_moecpu.nsys-rep[1/7] [2%                          ] nsys_gemma26_moecpu.nsys-rep[1/7] [5%                          ] nsys_gemma26_moecpu.nsys-rep[1/7] [6%                          ] nsys_gemma26_moecpu.nsys-rep[1/7] [10%                         ] nsys_gemma26_moecpu.nsys-rep[1/7] [14%                         ] nsys_gemma26_moecpu.nsys-rep[1/7] [==18%                       ] nsys_gemma26_moecpu.nsys-rep[1/7] [==19%                       ] nsys_gemma26_moecpu.nsys-rep[1/7] [==20%                       ] nsys_gemma26_moecpu.nsys-rep[1/7] [=====================86%    ] nsys_gemma26_moecpu.nsys-rep[1/7] [=======================96%  ] nsys_gemma26_moecpu.nsys-rep[1/7] [========================98% ] nsys_gemma26_moecpu.nsys-rep[1/7] [========================100%] nsys_gemma26_moecpu.nsys-rep[1/7] [========================100%] nsys_gemma26_moecpu.nsys-rep
+[2/7] [0%                          ] nsys_gemma26_moecpu.sqlite[2/7] [1%                          ] nsys_gemma26_moecpu.sqlite[2/7] [2%                          ] nsys_gemma26_moecpu.sqlite[2/7] [3%                          ] nsys_gemma26_moecpu.sqlite[2/7] [4%                          ] nsys_gemma26_moecpu.sqlite[2/7] [5%                          ] nsys_gemma26_moecpu.sqlite[2/7] [6%                          ] nsys_gemma26_moecpu.sqlite[2/7] [7%                          ] nsys_gemma26_moecpu.sqlite[2/7] [8%                          ] nsys_gemma26_moecpu.sqlite[2/7] [9%                          ] nsys_gemma26_moecpu.sqlite[2/7] [10%                         ] nsys_gemma26_moecpu.sqlite[2/7] [11%                         ] nsys_gemma26_moecpu.sqlite[2/7] [12%                         ] nsys_gemma26_moecpu.sqlite[2/7] [13%                         ] nsys_gemma26_moecpu.sqlite[2/7] [14%                         ] nsys_gemma26_moecpu.sqlite[2/7] [=15%                        ] nsys_gemma26_moecpu.sqlite[2/7] [=16%                        ] nsys_gemma26_moecpu.sqlite[2/7] [=17%                        ] nsys_gemma26_moecpu.sqlite[2/7] [==18%                       ] nsys_gemma26_moecpu.sqlite[2/7] [==19%                       ] nsys_gemma26_moecpu.sqlite[2/7] [==20%                       ] nsys_gemma26_moecpu.sqlite[2/7] [==21%                       ] nsys_gemma26_moecpu.sqlite[2/7] [===22%                      ] nsys_gemma26_moecpu.sqlite[2/7] [===23%                      ] nsys_gemma26_moecpu.sqlite[2/7] [===24%                      ] nsys_gemma26_moecpu.sqlite[2/7] [====25%                     ] nsys_gemma26_moecpu.sqlite[2/7] [====26%                     ] nsys_gemma26_moecpu.sqlite[2/7] [====27%                     ] nsys_gemma26_moecpu.sqlite[2/7] [====28%                     ] nsys_gemma26_moecpu.sqlite[2/7] [=====29%                    ] nsys_gemma26_moecpu.sqlite[2/7] [=====30%                    ] nsys_gemma26_moecpu.sqlite[2/7] [=====31%                    ] nsys_gemma26_moecpu.sqlite[2/7] [=====32%                    ] nsys_gemma26_moecpu.sqlite[2/7] [======33%                   ] nsys_gemma26_moecpu.sqlite[2/7] [======34%                   ] nsys_gemma26_moecpu.sqlite[2/7] [======35%                   ] nsys_gemma26_moecpu.sqlite[2/7] [=======36%                  ] nsys_gemma26_moecpu.sqlite[2/7] [=======37%                  ] nsys_gemma26_moecpu.sqlite[2/7] [=======38%                  ] nsys_gemma26_moecpu.sqlite[2/7] [=======39%                  ] nsys_gemma26_moecpu.sqlite[2/7] [========40%                 ] nsys_gemma26_moecpu.sqlite[2/7] [========41%                 ] nsys_gemma26_moecpu.sqlite[2/7] [========42%                 ] nsys_gemma26_moecpu.sqlite[2/7] [=========43%                ] nsys_gemma26_moecpu.sqlite[2/7] [=========44%                ] nsys_gemma26_moecpu.sqlite[2/7] [=========45%                ] nsys_gemma26_moecpu.sqlite[2/7] [=========46%                ] nsys_gemma26_moecpu.sqlite[2/7] [==========47%               ] nsys_gemma26_moecpu.sqlite[2/7] [==========48%               ] nsys_gemma26_moecpu.sqlite[2/7] [==========49%               ] nsys_gemma26_moecpu.sqlite[2/7] [===========50%              ] nsys_gemma26_moecpu.sqlite[2/7] [===========51%              ] nsys_gemma26_moecpu.sqlite[2/7] [===========52%              ] nsys_gemma26_moecpu.sqlite[2/7] [===========53%              ] nsys_gemma26_moecpu.sqlite[2/7] [============54%             ] nsys_gemma26_moecpu.sqlite[2/7] [============55%             ] nsys_gemma26_moecpu.sqlite[2/7] [============56%             ] nsys_gemma26_moecpu.sqlite[2/7] [============57%             ] nsys_gemma26_moecpu.sqlite[2/7] [=============58%            ] nsys_gemma26_moecpu.sqlite[2/7] [=============59%            ] nsys_gemma26_moecpu.sqlite[2/7] [=============60%            ] nsys_gemma26_moecpu.sqlite[2/7] [==============61%           ] nsys_gemma26_moecpu.sqlite[2/7] [==============62%           ] nsys_gemma26_moecpu.sqlite[2/7] [==============63%           ] nsys_gemma26_moecpu.sqlite[2/7] [==============64%           ] nsys_gemma26_moecpu.sqlite[2/7] [===============65%          ] nsys_gemma26_moecpu.sqlite[2/7] [===============66%          ] nsys_gemma26_moecpu.sqlite[2/7] [===============67%          ] nsys_gemma26_moecpu.sqlite[2/7] [================68%         ] nsys_gemma26_moecpu.sqlite[2/7] [================69%         ] nsys_gemma26_moecpu.sqlite[2/7] [================70%         ] nsys_gemma26_moecpu.sqlite[2/7] [================71%         ] nsys_gemma26_moecpu.sqlite[2/7] [=================72%        ] nsys_gemma26_moecpu.sqlite[2/7] [=================73%        ] nsys_gemma26_moecpu.sqlite[2/7] [=================74%        ] nsys_gemma26_moecpu.sqlite[2/7] [==================75%       ] nsys_gemma26_moecpu.sqlite[2/7] [==================76%       ] nsys_gemma26_moecpu.sqlite[2/7] [==================77%       ] nsys_gemma26_moecpu.sqlite[2/7] [==================78%       ] nsys_gemma26_moecpu.sqlite[2/7] [===================79%      ] nsys_gemma26_moecpu.sqlite[2/7] [===================80%      ] nsys_gemma26_moecpu.sqlite[2/7] [===================81%      ] nsys_gemma26_moecpu.sqlite[2/7] [===================82%      ] nsys_gemma26_moecpu.sqlite[2/7] [====================83%     ] nsys_gemma26_moecpu.sqlite[2/7] [====================84%     ] nsys_gemma26_moecpu.sqlite[2/7] [====================85%     ] nsys_gemma26_moecpu.sqlite[2/7] [=====================86%    ] nsys_gemma26_moecpu.sqlite[2/7] [=====================87%    ] nsys_gemma26_moecpu.sqlite[2/7] [=====================88%    ] nsys_gemma26_moecpu.sqlite[2/7] [=====================89%    ] nsys_gemma26_moecpu.sqlite[2/7] [======================90%   ] nsys_gemma26_moecpu.sqlite[2/7] [======================91%   ] nsys_gemma26_moecpu.sqlite[2/7] [======================92%   ] nsys_gemma26_moecpu.sqlite[2/7] [=======================93%  ] nsys_gemma26_moecpu.sqlite[2/7] [=======================94%  ] nsys_gemma26_moecpu.sqlite[2/7] [=======================95%  ] nsys_gemma26_moecpu.sqlite[2/7] [=======================96%  ] nsys_gemma26_moecpu.sqlite[2/7] [========================97% ] nsys_gemma26_moecpu.sqlite[2/7] [========================98% ] nsys_gemma26_moecpu.sqlite[2/7] [========================99% ] nsys_gemma26_moecpu.sqlite[2/7] [========================100%] nsys_gemma26_moecpu.sqlite[2/7] [========================100%] nsys_gemma26_moecpu.sqlite
+[3/7] Executing 'osrt_sum' stats report
+
+ Time (%)  Total Time (ns)  Num Calls    Avg (ns)       Med (ns)     Min (ns)    Max (ns)     StdDev (ns)            Name         
+ --------  ---------------  ---------  -------------  -------------  ---------  -----------  -------------  ----------------------
+     73,0  220.611.447.414      7.987   27.621.315,0   10.066.470,0      1.987  103.999.257   35.673.334,0  poll                  
+     26,0   78.011.553.082        167  467.135.048,0  500.060.545,0     10.672  500.538.697  124.390.245,0  pthread_cond_timedwait
+      0,0      248.149.920          6   41.358.320,0        8.376,0      1.711  248.105.902  101.285.216,0  munmap                
+      0,0      126.311.131        243      519.798,0        5.914,0      4.919   54.117.658    3.913.157,0  pread                 
+      0,0       87.265.638        585      149.172,0       15.485,0      1.041    5.869.918      385.482,0  ioctl                 
+      0,0       13.232.027          8    1.654.003,0      186.071,0      3.313   11.728.890    4.078.935,0  futex                 
+      0,0        5.074.860          1    5.074.860,0    5.074.860,0  5.074.860    5.074.860            0,0  nanosleep             
+      0,0        2.127.669          9      236.407,0       46.913,0      6.304    1.797.726      586.200,0  mmap64                
+      0,0        1.076.036         15       71.735,0       70.431,0     19.724      120.802       31.455,0  pthread_create        
+      0,0          730.399         36       20.288,0        8.568,0      2.537      216.748       44.000,0  mmap                  
+      0,0          384.794         88        4.372,0        2.383,0      1.021       26.444        4.871,0  fopen                 
+      0,0          361.228         32       11.288,0        7.139,0      1.349       30.748        9.041,0  fgets                 
+      0,0          311.736         64        4.870,0        4.410,0      1.009       19.580        4.029,0  fclose                
+      0,0          309.059          2      154.529,0      154.529,0     15.842      293.217      196.133,0  pthread_mutex_lock    
+      0,0          299.868         31        9.673,0        4.231,0      1.016       40.445       11.537,0  read                  
+      0,0          236.759         63        3.758,0        2.030,0      1.000       14.780        3.439,0  open64                
+      0,0          218.526         24        9.105,0        1.764,0      1.061      169.772       34.238,0  close                 
+      0,0          160.359          1      160.359,0      160.359,0    160.359      160.359            0,0  pthread_cond_wait     
+      0,0          106.451         27        3.942,0        3.702,0      1.038        8.683        1.814,0  open                  
+      0,0           94.807          8       11.850,0       13.491,0      5.846       19.023        4.444,0  fopen64               
+      0,0           49.876         11        4.534,0        4.318,0      2.165        7.907        1.839,0  write                 
+      0,0           46.469         16        2.904,0        1.951,0      1.159        8.502        2.038,0  openat64              
+      0,0           40.245         13        3.095,0        2.994,0      1.041        5.685        1.193,0  pthread_cond_broadcast
+      0,0           39.804          1       39.804,0       39.804,0     39.804       39.804            0,0  ftruncate             
+      0,0           30.582          4        7.645,0        6.976,0      4.135       12.494        3.903,0  connect               
+      0,0           27.040          2       13.520,0       13.520,0      9.167       17.873        6.156,0  fread                 
+      0,0           24.740          5        4.948,0        5.842,0      1.208        9.678        3.437,0  socket                
+      0,0           16.182          2        8.091,0        8.091,0      6.262        9.920        2.586,0  fputs                 
+      0,0           16.170          4        4.042,0        3.720,0      2.251        6.478        2.032,0  pipe2                 
+      0,0            7.296          3        2.432,0        2.211,0      1.634        3.451          928,0  fwrite                
+      0,0            6.060          1        6.060,0        6.060,0      6.060        6.060            0,0  fflush                
+      0,0            3.335          2        1.667,0        1.667,0      1.276        2.059          553,0  stat                  
+      0,0            2.851          1        2.851,0        2.851,0      2.851        2.851            0,0  bind                  
+      0,0            1.034          1        1.034,0        1.034,0      1.034        1.034            0,0  fcntl                 
+
+[4/7] Executing 'cuda_api_sum' stats report
+
+ Time (%)  Total Time (ns)  Num Calls    Avg (ns)     Med (ns)    Min (ns)    Max (ns)      StdDev (ns)                 Name              
+ --------  ---------------  ---------  ------------  -----------  --------  -------------  -------------  --------------------------------
+     98,0   74.374.806.295      3.674  20.243.551,0     19.461,0     2.513  5.081.005.096  226.816.985,0  cudaMemcpyAsync                 
+      0,0      626.168.660      5.850     107.037,0      4.137,0       705      3.337.926      302.338,0  cudaStreamSynchronize           
+      0,0       89.787.169          4  22.446.792,0    118.943,0    88.457     89.460.825   44.676.024,0  cudaMemGetInfo                  
+      0,0       41.218.721      7.720       5.339,0      3.855,0       845      2.560.525       34.628,0  cudaLaunchKernel                
+      0,0       29.202.572         12   2.433.547,0  1.551.518,0   167.774      6.653.416    2.225.421,0  cuLibraryLoadData               
+      0,0       28.036.848        870      32.226,0     27.367,0    15.378        143.265       15.053,0  cudaGraphLaunch                 
+      0,0       11.297.695         31     364.441,0    325.931,0    73.074        848.974      197.282,0  cudaGraphInstantiate            
+      0,0        6.097.300          9     677.477,0    874.951,0     7.395      1.068.727      454.573,0  cudaFree                        
+      0,0        4.449.297          8     556.162,0      4.206,0     2.583      2.348.100    1.022.990,0  cudaFreeHost                    
+      0,0        4.216.546         58      72.699,0      6.437,0     5.694      3.822.300      500.989,0  cudaLaunchKernelExC             
+      0,0        3.549.600        294      12.073,0     11.501,0     4.777         38.501        3.863,0  cudaMemsetAsync                 
+      0,0        2.664.315         58      45.936,0      1.195,0       958      2.580.907      338.698,0  cuKernelGetFunction             
+      0,0        1.870.371      7.720         242,0        180,0       107         22.584          337,0  cuKernelGetName                 
+      0,0        1.539.306          8     192.413,0      4.254,0     1.963        798.204      350.265,0  cudaMallocHost                  
+      0,0          899.365          8     112.420,0     97.007,0     3.732        226.129       83.836,0  cudaMalloc                      
+      0,0          898.958         31      28.998,0     27.492,0    21.065         47.984        5.212,0  cudaGraphExecDestroy            
+      0,0          774.678         60      12.911,0      8.837,0     4.770         44.505        9.456,0  cudaGraphDestroy                
+      0,0          669.727          1     669.727,0    669.727,0   669.727        669.727            0,0  cuMemUnmap                      
+      0,0          564.848         60       9.414,0      6.651,0     4.095         56.590        7.780,0  cudaStreamBeginCapture          
+      0,0          358.990         58       6.189,0      5.278,0     4.672         26.004        3.169,0  cuLaunchKernel                  
+      0,0          302.622         29      10.435,0      9.924,0     9.086         16.004        1.481,0  cudaGraphExecUpdate             
+      0,0          191.380        880         217,0        179,0       106          6.850          248,0  cuGetProcAddress_v2             
+      0,0          166.452          2      83.226,0     83.226,0    77.958         88.494        7.450,0  cuMemSetAccess                  
+      0,0          151.593         60       2.526,0      1.674,0     1.013          9.266        1.726,0  cudaStreamEndCapture            
+      0,0          147.060          2      73.530,0     73.530,0    54.834         92.226       26.440,0  cuMemCreate                     
+      0,0           42.727         16       2.670,0        904,0       439         10.380        3.269,0  cuLibraryGetKernel              
+      0,0           33.235        117         284,0        205,0       125          1.310          211,0  cuStreamGetGreenCtx             
+      0,0           30.899          1      30.899,0     30.899,0    30.899         30.899            0,0  cuMemAddressReserve             
+      0,0           21.717         59         368,0        311,0       151            919          185,0  cuCtxGetId                      
+      0,0           16.300          4       4.075,0      2.877,0     1.462          9.084        3.435,0  cudaDeviceSynchronize           
+      0,0           13.467         18         748,0        438,0       419          3.637          854,0  cudaEventCreateWithFlags        
+      0,0           13.173          1      13.173,0     13.173,0    13.173         13.173            0,0  cudaStreamCreateWithFlags       
+      0,0           10.526          1      10.526,0     10.526,0    10.526         10.526            0,0  cuMemAddressFree                
+      0,0            8.718         18         484,0        370,0       284          1.732          365,0  cudaEventDestroy                
+      0,0            8.125          2       4.062,0      4.062,0     3.972          4.153          128,0  cuMemMap                        
+      0,0            7.643          1       7.643,0      7.643,0     7.643          7.643            0,0  cuMemGetAllocationGranularity   
+      0,0            7.311          4       1.827,0      1.725,0     1.467          2.393          424,0  cuInit                          
+      0,0            7.000          1       7.000,0      7.000,0     7.000          7.000            0,0  cudaStreamDestroy               
+      0,0            6.359          7         908,0        588,0       484          1.672          500,0  cudaGetDeviceProperties         
+      0,0            2.241          3         747,0        499,0       475          1.267          450,0  cudaGetDriverEntryPointByVersion
+      0,0            1.985          3         661,0        179,0       152          1.654          859,0  cuModuleGetLoadingMode          
+      0,0              544          2         272,0        272,0       263            281           12,0  cuMemRelease                    
+
+[5/7] Executing 'cuda_gpu_kern_sum' stats report
+
+ Time (%)  Total Time (ns)  Instances   Avg (ns)     Med (ns)    Min (ns)   Max (ns)   StdDev (ns)                                                  Name                                                
+ --------  ---------------  ---------  -----------  -----------  ---------  ---------  -----------  ----------------------------------------------------------------------------------------------------
+     58,0      110.284.914        116    950.732,0    912.841,0    501.395  1.738.901    302.820,0  void mul_mat_q<(ggml_type)2, (int)8, (bool)0, (ggml_prec)30, (bool)0, (bool)0>(const char *, const …
+      9,0       17.376.748        288     60.335,0     47.774,0     24.032    161.948     26.238,0  void mul_mat_q<(ggml_type)2, (int)64, (bool)0, (ggml_prec)30, (bool)0, (bool)0>(const char *, const…
+      6,0       11.515.807        409     28.156,0     21.631,0     11.647     74.238     12.470,0  void mul_mat_vec_q<(ggml_type)2, (int)1, (bool)0, (bool)0, (bool)0>(const void *, const void *, con…
+      5,0        9.721.487          3  3.240.495,0  3.240.336,0  3.240.144  3.241.007        453,0  void mul_mat_vec_q<(ggml_type)14, (int)1, (bool)0, (bool)0, (bool)0>(const void *, const void *, co…
+      2,0        5.191.289        116     44.752,0     41.583,0     39.583     52.575      4.879,0  void mul_mat_q<(ggml_type)2, (int)64, (bool)1, (ggml_prec)30, (bool)0, (bool)0>(const char *, const…
+      2,0        4.341.969         58     74.861,0     72.862,0     70.975     80.798      3.549,0  mul_mat_scale_id(float *, const float *, const int *, long, long, long, long, long, unsigned long, …
+      1,0        2.691.389        462      5.825,0      6.528,0      2.559     11.359      2.332,0  void quantize_mmq_q8_1<float, (mmq_q8_1_ds_layout)1, (bool)0>(const T1 *, const int *, void *, long…
+      1,0        2.666.076        288      9.257,0      9.311,0      4.800     11.392      1.156,0  void mul_mat_q_stream_k_fixup<(ggml_type)2, (int)64, (bool)0, (ggml_prec)30>(const int *, const ggm…
+      1,0        2.521.497        355      7.102,0      3.648,0      2.784     13.983      4.172,0  void rms_norm_f32<float, (int)1024, (int)1, (bool)1, (bool)1, (bool)1, (bool)0, float>(const T1 *, …
+      1,0        2.489.950        481      5.176,0      2.976,0      2.239     11.552      3.015,0  void rms_norm_f32<float, (int)1024, (int)1, (bool)1, (bool)1, (bool)0, (bool)0, float>(const T1 *, …
+      1,0        2.358.214         50     47.164,0     46.159,0     45.087     49.951      1.628,0  void flash_attn_ext_f16<(int)256, (int)256, (int)32, (int)2, (bool)0, (bool)0, (bool)0, (ggml_type)…
+      1,0        2.338.306        119     19.649,0      2.816,0      2.496     38.463     17.511,0  moe_weighted_reduction_f32(const float *, const float *, const float *, float *, long, int)         
+      0,0        1.737.174        177      9.814,0      7.808,0      1.280     20.639      7.615,0  void unary_gated_op_kernel<&op_gelu, float>(const T2 *, const T2 *, T2 *, long, long, long, long)   
+      0,0        1.686.870         50     33.737,0     30.719,0     30.335     38.847      3.921,0  void flash_attn_stream_k_fixup_general<(int)256, (int)32, (int)2>(float *, const float2 *, int, int…
+      0,0        1.087.115        116      9.371,0      8.959,0      8.544     10.816        710,0  void mul_mat_q_stream_k_fixup<(ggml_type)2, (int)64, (bool)1, (ggml_prec)30>(const int *, const ggm…
+      0,0        1.062.406        119      8.927,0      7.904,0      7.839     11.936      1.454,0  void k_argsort_f32_i32<(ggml_sort_order)1>(const float *, int *, int, int)                          
+      0,0        1.003.778         58     17.306,0     16.655,0     15.647     19.423      1.171,0  void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_64x64_16x6_tn_align4>(T1::Params)               
+      0,0          918.474         49     18.744,0     18.496,0     18.016     20.864        622,0  void flash_attn_ext_f16<(int)256, (int)256, (int)4, (int)2, (bool)0, (bool)0, (bool)0, (ggml_type)1…
+      0,0          806.124         10     80.612,0     77.886,0     76.254     93.662      6.274,0  void flash_attn_ext_f16<(int)512, (int)512, (int)8, (int)8, (bool)0, (bool)0, (bool)0, (ggml_type)1…
+      0,0          754.192         58     13.003,0     12.976,0     12.191     13.951        376,0  void quantize_mmq_q8_1<float, (mmq_q8_1_ds_layout)1, (bool)1>(const T1 *, const int *, void *, long…
+      0,0          752.078        238      3.160,0      1.680,0      1.280      6.176      1.815,0  void k_bin_bcast<&op_mul, float, float, float, const float *>(const T2 *, const T3 *, T4 *, unsigne…
+      0,0          620.432        123      5.044,0      1.600,0      1.440     10.784      3.841,0  void k_get_rows_float<float, float>(const T1 *, const int *, T2 *, long, long, uint3, unsigned long…
+      0,0          598.032         50     11.960,0     11.280,0     10.496     13.888      1.225,0  void rms_norm_mul_rope_f32<(int)64, (bool)0, float, (bool)1>(const float *, T3 *, int, int, int, lo…
+      0,0          593.586        412      1.440,0      1.472,0      1.120      2.016        248,0  void quantize_q8_1<float>(const T1 *, void *, long, long, long, long, long, unsigned int, uint3)    
+      0,0          583.986         61      9.573,0      9.535,0      9.312     11.519        352,0  void mul_mat_vec_f<float, float, (int)1, (int)256, (bool)0, (bool)0, float>(const T1 *, const T7 *,…
+      0,0          513.877        119      4.318,0      2.400,0      2.048      7.776      2.240,0  void rms_norm_f32<float, (int)1024, (int)1, (bool)1, (bool)0, (bool)0, (bool)1, float>(const T1 *, …
+      0,0          417.429        116      3.598,0      3.360,0      3.200      4.544        367,0  void mm_ids_helper<(int)8>(const int *, int *, int *, ggml_cuda_mm_id_tile_spec *, int, int, int, u…
+      0,0          376.565        119      3.164,0      2.560,0      1.152      6.176      1.731,0  void k_set_rows<float, long, __half>(const T1 *, const T2 *, T3 *, long, long, long, long, long, lo…
+      0,0          348.566         50      6.971,0      6.432,0      6.144      8.640        824,0  void rms_norm_mul_rope_f32<(int)64, (bool)0, __half, (bool)1>(const float *, T3 *, int, int, int, l…
+      0,0          333.051         20     16.652,0     15.951,0      3.232     34.304     13.809,0  void rms_norm_mul_rope_f32<(int)256, (bool)1, float, (bool)1>(const float *, T3 *, int, int, int, l…
+      0,0          311.321        119      2.616,0      1.983,0      1.280      4.672      1.163,0  void rms_norm_f32<float, (int)128, (int)1, (bool)1, (bool)0, (bool)0, (bool)0, float>(const T1 *, T…
+      0,0          222.076        119      1.866,0      1.568,0      1.504      2.624        390,0  void soft_max_f32<(bool)1, (int)128, (int)128, float>(const float *, const T4 *, const float *, flo…
+      0,0          194.619         10     19.461,0     19.519,0     18.303     19.807        430,0  void flash_attn_ext_f16<(int)512, (int)512, (int)1, (int)8, (bool)0, (bool)0, (bool)0, (ggml_type)1…
+      0,0          175.934         58      3.033,0      2.816,0      2.720      3.552        344,0  void cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, float, float, float, (bool)0, floa…
+      0,0          144.959        119      1.218,0      1.152,0      1.120      1.536        136,0  void k_bin_bcast<&op_div, float, float, float, const float *>(const T2 *, const T3 *, T4 *, unsigne…
+      0,0          144.190         49      2.942,0      2.944,0      2.624      3.136         78,0  void rms_norm_mul_rope_f32<(int)256, (bool)0, float, (bool)0>(const float *, T3 *, int, int, int, l…
+      0,0          141.660         49      2.891,0      2.880,0      2.752      3.008         40,0  void flash_attn_stream_k_fixup_general<(int)256, (int)4, (int)2>(float *, const float2 *, int, int,…
+      0,0          136.542        119      1.147,0      1.056,0      1.024      1.504        159,0  void reduce_rows_f32_short<(bool)0>(const float *, float *, int, long)                              
+      0,0          134.014         49      2.735,0      2.720,0      2.592      3.104        116,0  void rms_norm_mul_rope_f32<(int)256, (bool)0, __half, (bool)0>(const float *, T3 *, int, int, int, …
+      0,0          131.709        119      1.106,0      1.120,0        960      1.344        114,0  void op_clamp_kernel<float>(const T1 *, T1 *, T1, T1, unsigned int, uint3, uint3, uint3, unsigned i…
+      0,0          101.949          3     33.983,0     33.791,0     33.695     34.463        418,0  argmax_f32(const float *, int *, long)                                                              
+      0,0           81.885         20      4.094,0      3.888,0      2.656      6.624      1.484,0  void rms_norm_mul_rope_f32<(int)256, (bool)1, __half, (bool)1>(const float *, T3 *, int, int, int, …
+      0,0           54.557          3     18.185,0     18.239,0     18.079     18.239         92,0  void reduce_rows_f32<(bool)0>(const float *, float *, int)                                          
+      0,0           22.368          3      7.456,0      7.392,0      7.360      7.616        139,0  softcap_f32(const float *, float *, float, float, int)                                              
+      0,0           16.160         10      1.616,0      1.600,0      1.600      1.696         31,0  void flash_attn_stream_k_fixup_uniform<(int)512, (int)1, (int)8>(float *, const float2 *, int, int,…
+      0,0           14.016          3      4.672,0      5.280,0      1.600      7.136      2.817,0  void k_get_rows_kq<float, &dequantize_q6_K<float>>(const void *, const int *, T1 *, long, long, uin…
+      0,0           12.512          3      4.170,0      5.728,0        992      5.792      2.753,0  void scale_f32<float>(const T1 *, T1 *, float, float, unsigned int, uint3, uint3, uint3, unsigned i…
+      0,0            2.432          2      1.216,0      1.216,0      1.216      1.216          0,0  void k_bin_bcast<&op_add, float, float, float, const float *>(const T2 *, const T3 *, T4 *, unsigne…
+
+[6/7] Executing 'cuda_gpu_mem_time_sum' stats report
+
+ Time (%)  Total Time (ns)  Count    Avg (ns)    Med (ns)  Min (ns)    Max (ns)      StdDev (ns)            Operation          
+ --------  ---------------  -----  ------------  --------  --------  -------------  -------------  ----------------------------
+    100,0   72.158.342.581  1.806  39.954.785,0  30.847,0       256  5.081.233.138  322.014.285,0  [CUDA memcpy Host-to-Device]
+      0,0        4.728.304  1.868       2.531,0   2.112,0     1.376          4.192          965,0  [CUDA memcpy Device-to-Host]
+      0,0          729.292    294       2.480,0     352,0       288        309.112       25.391,0  [CUDA memset]               
+
+[7/7] Executing 'cuda_gpu_mem_size_sum' stats report
+
+ Total (MB)  Count  Avg (MB)  Med (MB)  Min (MB)  Max (MB)  StdDev (MB)           Operation          
+ ----------  -----  --------  --------  --------  --------  -----------  ----------------------------
+ 26494,941   1.806  14,671    0,090     0,000     605,553   57,133       [CUDA memcpy Host-to-Device]
+ 115,391       294  0,392     0,000     0,000     57,672    4,749        [CUDA memset]               
+ 10,189      1.868  0,005     0,000     0,000     0,011     0,006        [CUDA memcpy Device-to-Host]
+
+Generated:
+	/home/zwannfrederick/Masaüstü/Sektor/Coding/mamba fix/scratch/wt-zwaan-z5/docs/measurements/z5-baseline-post-reboot/nsys_gemma26_moecpu.nsys-rep
+	/home/zwannfrederick/Masaüstü/Sektor/Coding/mamba fix/scratch/wt-zwaan-z5/docs/measurements/z5-baseline-post-reboot/nsys_gemma26_moecpu.sqlite

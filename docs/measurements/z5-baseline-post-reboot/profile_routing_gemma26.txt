@@ -1,0 +1,9 @@
+[HW] GPU=NVIDIA GeForce RTX 3050 Ti Laptop GPU
+
+============================================================
+BENCH: Gemma4-26B-A4B-Q4_0 (ctx=512 pp=64 gen=32 ngl=99 stage=1280MiB)
+============================================================
+[META] arch=gemma4_moe L=30 E=128 k=8 gpu_alloc=1504.1MiB mmap=12251.3MiB tok_on_gpu=1 out_on_gpu=1
+[Gemma4-26B-A4B-Q4_0 CpuExperts] pp=64 37865.7ms (1.69 t/s) | dec=32 14998.1ms (2.07 t/s) | free_vram=1781MiB rss=9695MiB hwm=9695MiB ring=0MiB qsa=0 | gen=[5700,5700,73373,73373,73373,73373,73373,73373,73373,73373]
+  text: " attention attention pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling pooling"
+[ROUTING Gemma4-26B-A4B-Q4_0 CpuExperts] layers=30 events=960 avg_slots/ev=23.2 avg_uniq/ev=11.6 (9.1% of E=128) touched=97.5% top10pct_mass=29.0% prev_step_reuse=59.9%

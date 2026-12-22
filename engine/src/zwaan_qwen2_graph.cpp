@@ -33,6 +33,23 @@ void Qwen2Runner::pin_graph_inputs_to_gpu(const GraphHandles & gh) {
     if (gh.qsa.new_pool_pos)  { ggml_backend_sched_set_tensor_backend(sched_, gh.qsa.new_pool_pos,  gpu_backend_); }
 }
 
+size_t Qwen2Runner::graph_bucket_slot(const GraphShapeKey & key) {
+    for (size_t i = 0; i < graph_bucket_keys_.size(); ++i) {
+        if (graph_bucket_keys_[i] == key) {
+            return i;
+        }
+    }
+    if (graph_bucket_keys_.size() < kGraphBucketSlots) {
+        const size_t slot = graph_bucket_keys_.size();
+        graph_bucket_keys_.push_back(key);
+        return slot;
+    }
+    const size_t slot = graph_bucket_next_ % kGraphBucketSlots;
+    graph_bucket_keys_[slot] = key;
+    graph_bucket_next_ = (slot + 1) % kGraphBucketSlots;
+    return slot;
+}
+
 bool Qwen2Runner::build_graph(
         int32_t                      n_tokens,
         int32_t                      n_kv,
@@ -52,9 +69,18 @@ bool Qwen2Runner::build_graph(
     const size_t graph_nodes_cap = std::max<size_t>(
         4096, static_cast<size_t>(arch.n_layers) * nodes_per_layer + 512);
 
+    const uint8_t bflags = static_cast<uint8_t>(
+        (use_host_embd ? 1u : 0u) |
+        (use_gpu_argmax ? 2u : 0u) |
+        (qsa_active_ ? 4u : 0u) |
+        (cfg_.paged_kv ? 8u : 0u));
+    const size_t slot = graph_bucket_slot(GraphShapeKey{
+        n_tokens, eff_n_seqs, n_kv, static_cast<int32_t>(out_ids.size()), bflags});
+    const size_t slot_off = slot * kGraphBucketStride;
+    const size_t usable_sz = (graph_meta_buf_.size() > slot_off) ? (graph_meta_buf_.size() - slot_off) : 0;
     ggml_init_params gp{};
-    gp.mem_size   = graph_meta_buf_.size();
-    gp.mem_buffer = graph_meta_buf_.data();
+    gp.mem_size   = usable_sz;
+    gp.mem_buffer = graph_meta_buf_.data() + slot_off;
     gp.no_alloc   = true;
     ggml_context * ctx = ggml_init(gp);
     if (!ctx) { return false; }

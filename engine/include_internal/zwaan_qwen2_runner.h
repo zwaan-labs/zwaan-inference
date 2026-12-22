@@ -750,6 +750,22 @@ private:
     std::vector<int32_t>      output_seq_ids_;
     std::vector<std::vector<uint32_t>> pkv_slot_cache_;
     std::vector<uint8_t>      pkv_slot_cached_;
+    static constexpr size_t   kGraphBucketSlots  = 64;
+    static constexpr size_t   kGraphBucketStride = 64;
+    struct GraphShapeKey {
+        int32_t n_tokens = 0;
+        int32_t n_seqs   = 0;
+        int32_t n_kv     = 0;
+        int32_t n_out    = 0;
+        uint8_t flags    = 0; // bit0=host_embd, bit1=gpu_argmax, bit2=qsa_active, bit3=paged_kv
+        bool operator==(const GraphShapeKey & o) const {
+            return n_tokens == o.n_tokens && n_seqs == o.n_seqs &&
+                   n_kv == o.n_kv && n_out == o.n_out && flags == o.flags;
+        }
+    };
+    size_t graph_bucket_slot(const GraphShapeKey & key);
+    std::vector<GraphShapeKey> graph_bucket_keys_;
+    size_t                    graph_bucket_next_ = 0;
     std::vector<uint8_t>      graph_meta_buf_;
     GraphHandles              cached_decode_{};
     GraphHandles              last_temp_gh_{};

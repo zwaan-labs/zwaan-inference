@@ -9,7 +9,7 @@ use zwaan_core::command::{
 };
 use zwaan_core::config::ZwaanConfig;
 use zwaan_core::engine::ffi::candidate_library_paths_for;
-use zwaan_core::engine::EngineImplementation;
+use zwaan_core::engine::{EngineImplementation, EngineParams, NativeEngine};
 use zwaan_core::gguf::inspect_gguf_layout;
 use zwaan_core::hw_discovery::{discover_hardware_profile, HardwareProfile};
 use zwaan_core::lora::verify_lora_compatibility;
@@ -79,6 +79,53 @@ fn discover_native_engine_backends(lib_path: &Path) -> Vec<String> {
     }
     backends.sort();
     backends
+}
+
+#[derive(Debug, Clone)]
+enum NativeProbe {
+    SkippedD3Cold,
+    Ok {
+        implementation_name: String,
+        backend_name: String,
+        device_count: usize,
+    },
+    Failed(String),
+}
+
+fn probe_native_engine(
+    lib_path: &Path,
+    allow_wake: bool,
+    hw: &HardwareProfile,
+    native_backends: &[String],
+) -> NativeProbe {
+    let has_suspended_gpu = hw.gpus.iter().any(|g| g.runtime_status == "suspended");
+    let has_gpu_plugin = native_backends.iter().any(|b| b != "cpu");
+    if !allow_wake && has_suspended_gpu && has_gpu_plugin {
+        return NativeProbe::SkippedD3Cold;
+    }
+    let engine = match NativeEngine::open_from_path(
+        lib_path,
+        &EngineParams {
+            quiet_logs: true,
+            enable_timing: false,
+        },
+    ) {
+        Ok(e) => e,
+        Err(e) => return NativeProbe::Failed(e.to_string()),
+    };
+    let caps = match engine.capabilities() {
+        Ok(c) => c,
+        Err(e) => return NativeProbe::Failed(format!("capabilities failed: {e}")),
+    };
+    let device_count = match engine.discover_devices() {
+        Ok(d) => d.len(),
+        Err(e) => return NativeProbe::Failed(format!("discover_devices failed: {e}")),
+    };
+    NativeProbe::Ok {
+        implementation_name: caps.implementation_name,
+        backend_name: caps.backend_name,
+        device_count,
+    }
 }
 
 fn find_native_engine_library() -> Option<PathBuf> {
@@ -294,9 +341,16 @@ pub fn run_doctor(
         .as_deref()
         .map(discover_native_engine_backends)
         .unwrap_or_default();
+    let native_probe = native_lib
+        .as_deref()
+        .map(|p| probe_native_engine(p, allow_wake, &hw, &native_backends));
+    let explicit_subprocess = cfg
+        .as_ref()
+        .map(|c| c.engine_mode.eq_ignore_ascii_case("subprocess"))
+        .unwrap_or(false);
     let selected_native = cfg
         .as_ref()
-        .map(|c| c.engine_backend == "native")
+        .map(|c| !explicit_subprocess && c.engine_backend == "native")
         .unwrap_or(false);
     let explicit_bin = cfg.as_ref().and_then(|c| c.llama_server_bin.as_deref());
     let bin = resolve_llama_server_binary(explicit_bin, repo_root);
@@ -312,7 +366,9 @@ pub fn run_doctor(
     let (backend_checks, backends_ok) = evaluate_backend_checks(
         native_lib.as_deref(),
         &native_backends,
+        native_probe.as_ref(),
         selected_native,
+        explicit_subprocess,
         &bin,
         has_bin,
         explicit_bin.is_some(),
@@ -425,10 +481,13 @@ pub fn run_doctor(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_backend_checks(
     native_lib: Option<&Path>,
     native_backends: &[String],
+    native_probe: Option<&NativeProbe>,
     selected_native: bool,
+    explicit_subprocess: bool,
     ref_bin: &str,
     has_ref_bin: bool,
     explicit_ref_bin: bool,
@@ -439,18 +498,52 @@ fn evaluate_backend_checks(
     let native_found = native_lib.is_some();
 
     if let Some(lib_path) = native_lib {
+        let active_label = if selected_native || !has_ref_bin {
+            "selected"
+        } else {
+            "available"
+        };
+        let (status, detail) = match native_probe {
+            Some(NativeProbe::Ok {
+                implementation_name,
+                backend_name,
+                device_count,
+            }) => (
+                "ok",
+                format!(
+                    "{} (found=true, active={active_label}, impl={implementation_name}, backend={backend_name}, devices={device_count}, backends={native_backends:?}, zero_libllama=true)",
+                    lib_path.display(),
+                ),
+            ),
+            Some(NativeProbe::SkippedD3Cold) => (
+                "ok",
+                format!(
+                    "{} (found=true, active={active_label}, probe=skipped_d3cold_safe, backends={native_backends:?}, zero_libllama=true)",
+                    lib_path.display(),
+                ),
+            ),
+            Some(NativeProbe::Failed(err)) => {
+                ok = false;
+                (
+                    "fail",
+                    format!(
+                        "{} (found=true, active={active_label}, probe=failed, error={err}, backends={native_backends:?})",
+                        lib_path.display(),
+                    ),
+                )
+            }
+            None => (
+                "ok",
+                format!(
+                    "{} (found=true, active={active_label}, backends={native_backends:?}, zero_libllama=true)",
+                    lib_path.display(),
+                ),
+            ),
+        };
         checks.push(DoctorCheck {
             name: "native_engine".into(),
-            status: "ok".into(),
-            detail: format!(
-                "{} (found=true, active={}, backends={native_backends:?}, zero_libllama=true)",
-                lib_path.display(),
-                if selected_native || !has_ref_bin {
-                    "selected"
-                } else {
-                    "available"
-                }
-            ),
+            status: status.into(),
+            detail,
         });
     } else if selected_native {
         ok = false;
@@ -461,7 +554,8 @@ fn evaluate_backend_checks(
         });
     }
 
-    let legacy_required = explicit_ref_bin || (!native_found && !selected_native);
+    let legacy_required =
+        explicit_ref_bin || explicit_subprocess || (!native_found && !selected_native);
     let legacy_status = if has_ref_bin {
         "ok"
     } else if legacy_required {
@@ -472,7 +566,7 @@ fn evaluate_backend_checks(
     };
     let legacy_detail = if has_ref_bin {
         format!(
-            "{ref_bin} (found=true, backends={:?}, libargus={}, lazy_mode={})",
+            "{ref_bin} (found=true, backends={:?}, ref_extensions={}, lazy_mode={})",
             bin_info.compiled_backends, bin_info.has_ref_extensions, bin_info.supports_lazy_mode
         )
     } else if !legacy_required {
@@ -481,7 +575,7 @@ fn evaluate_backend_checks(
         )
     } else {
         format!(
-            "{ref_bin} (found=false, backends={:?}, libargus={}, lazy_mode={})",
+            "{ref_bin} (found=false, backends={:?}, ref_extensions={}, lazy_mode={})",
             bin_info.compiled_backends, bin_info.has_ref_extensions, bin_info.supports_lazy_mode
         )
     };
@@ -511,10 +605,17 @@ mod tests {
 
     #[test]
     fn doctor_backend_checks_native_only_passes_with_warn() {
+        let probe = NativeProbe::Ok {
+            implementation_name: "zwaan-native".into(),
+            backend_name: "metal".into(),
+            device_count: 2,
+        };
         let (checks, ok) = evaluate_backend_checks(
             Some(Path::new("/tmp/libzwaan_native_engine.dylib")),
             &["cpu".into(), "metal".into()],
+            Some(&probe),
             true,
+            false,
             "llama-server",
             false,
             false,
@@ -525,7 +626,48 @@ mod tests {
         let legacy = checks.iter().find(|c| c.name == "backend_binary").unwrap();
         assert_eq!(native.status, "ok");
         assert!(native.detail.contains("metal"));
+        assert!(native.detail.contains("impl=zwaan-native"));
+        assert!(native.detail.contains("devices=2"));
         assert_eq!(legacy.status, "warn");
+        assert!(!legacy.detail.contains("libargus"));
+    }
+
+    #[test]
+    fn doctor_backend_checks_d3cold_skipped_passes() {
+        let (checks, ok) = evaluate_backend_checks(
+            Some(Path::new("/tmp/libzwaan_native_engine.so")),
+            &["cpu".into(), "cuda".into()],
+            Some(&NativeProbe::SkippedD3Cold),
+            true,
+            false,
+            "llama-server",
+            false,
+            false,
+            &empty_bin_info(),
+        );
+        assert!(ok);
+        let native = checks.iter().find(|c| c.name == "native_engine").unwrap();
+        assert_eq!(native.status, "ok");
+        assert!(native.detail.contains("probe=skipped_d3cold_safe"));
+    }
+
+    #[test]
+    fn doctor_backend_checks_native_probe_failure_fails() {
+        let (checks, ok) = evaluate_backend_checks(
+            Some(Path::new("/tmp/libzwaan_native_engine.so")),
+            &["cpu".into()],
+            Some(&NativeProbe::Failed("abi mismatch".into())),
+            true,
+            false,
+            "llama-server",
+            false,
+            false,
+            &empty_bin_info(),
+        );
+        assert!(!ok);
+        let native = checks.iter().find(|c| c.name == "native_engine").unwrap();
+        assert_eq!(native.status, "fail");
+        assert!(native.detail.contains("abi mismatch"));
     }
 
     #[test]
@@ -533,7 +675,9 @@ mod tests {
         let (checks, ok) = evaluate_backend_checks(
             None,
             &[],
+            None,
             false,
+            true,
             "/usr/bin/llama-server",
             true,
             false,
@@ -543,6 +687,25 @@ mod tests {
         assert!(checks.iter().all(|c| c.name != "native_engine"));
         let legacy = checks.iter().find(|c| c.name == "backend_binary").unwrap();
         assert_eq!(legacy.status, "ok");
+        assert!(legacy.detail.contains("ref_extensions=false"));
+    }
+
+    #[test]
+    fn doctor_backend_checks_explicit_subprocess_without_bin_fails() {
+        let (checks, ok) = evaluate_backend_checks(
+            Some(Path::new("/tmp/libzwaan_native_engine.so")),
+            &["cpu".into()],
+            Some(&NativeProbe::SkippedD3Cold),
+            false,
+            true,
+            "llama-server",
+            false,
+            false,
+            &empty_bin_info(),
+        );
+        assert!(!ok);
+        let legacy = checks.iter().find(|c| c.name == "backend_binary").unwrap();
+        assert_eq!(legacy.status, "fail");
     }
 
     #[test]
@@ -550,6 +713,8 @@ mod tests {
         let (checks, ok) = evaluate_backend_checks(
             None,
             &[],
+            None,
+            false,
             false,
             "llama-server",
             false,

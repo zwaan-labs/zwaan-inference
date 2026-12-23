@@ -190,10 +190,14 @@ bool build_kpool_plan(
             }
         }
 
-        // Find query's rank in sequence cell order; tail = tokens from last full block boundary up to self (inclusive).
+        // Find query's rank in sequence cell order (O(1) fast path for monotonic decode append).
         int64_t q_rank = -1;
-        for (size_t r = 0; r < sc.size(); ++r) {
-            if (sc[r].first == p) { q_rank = static_cast<int64_t>(r); break; }
+        if (!sc.empty() && sc.back().first == p) {
+            q_rank = static_cast<int64_t>(sc.size() - 1);
+        } else {
+            for (size_t r = 0; r < sc.size(); ++r) {
+                if (sc[r].first == p) { q_rank = static_cast<int64_t>(r); break; }
+            }
         }
         if (q_rank >= 0) {
             // Find the end of the last complete pool visible to `p`: (q_rank + 1) / kpool full blocks.

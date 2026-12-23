@@ -24,6 +24,25 @@ zwaan_add_native_cpp_test(test_zwaan_z43_moe_qsa "${ZWAAN_REPO_ROOT}/tests/cpp/t
 zwaan_add_native_cpp_test(test_zwaan_z4_hetero_kv "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z4_hetero_kv.cpp")
 zwaan_add_native_cpp_test(test_zwaan_z4_architectures "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z4_architectures.cpp")
 zwaan_add_native_cpp_test(test_zwaan_cuda_graph_stress "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_cuda_graph_stress.cpp")
+if(UNIX AND NOT APPLE)
+    add_executable(test_zwaan_repack_rollback
+        "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_repack_rollback.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/zwaan_weight_loader.cpp"
+    )
+    target_include_directories(test_zwaan_repack_rollback PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${ZWAAN_REPO_ROOT}/include"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_repack_rollback PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_repack_rollback PRIVATE zwaan_native_runtime zwaan_native_core ggml ggml-base ${CMAKE_DL_LIBS} ${ZWAAN_PLATFORM_LIBS})
+    target_link_options(test_zwaan_repack_rollback PRIVATE "-Wl,--wrap=ggml_backend_tensor_alloc")
+    target_compile_options(test_zwaan_repack_rollback PRIVATE ${ZWAAN_WARN_FLAGS})
+    set_target_properties(test_zwaan_repack_rollback PROPERTIES
+        BUILD_RPATH "${ZWAAN_OUTPUT_DIR};${ZWAAN_GGML_LIB_DIR}"
+        INSTALL_RPATH "$ORIGIN"
+    )
+endif()
 zwaan_add_native_cpp_test(z5_native_bench "${ZWAAN_REPO_ROOT}/tools/bench/z5_native_bench.cpp")
 
 add_executable(test_zwaan_c99_abi "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_c99_abi.c")

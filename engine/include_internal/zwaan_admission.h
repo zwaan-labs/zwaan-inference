@@ -16,6 +16,8 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "zwaan_platform.h"
 
@@ -42,6 +44,13 @@ struct ZwaanHostMemorySnapshot {
     size_t file_cached_bytes          = 0; // Clean file-backed page cache (Cached + Buffers - Shmem)
     size_t swap_total_bytes           = 0;
     size_t swap_free_bytes            = 0;
+    // Linux /proc/swaps + /sys/block/zram*/mm_stat breakdown (separates compressed RAM from virtual zram slots).
+    bool   swap_breakdown_available   = false;
+    size_t zram_swap_total_bytes      = 0;
+    size_t zram_swap_free_bytes       = 0;
+    size_t zram_compr_bytes           = 0; // zram mem_used_total (actual physical RAM held by zram)
+    size_t disk_swap_total_bytes      = 0;
+    size_t disk_swap_free_bytes       = 0;
 
     // Process accounting: distinguish virtual address space vs non-reclaimable anon vs file-backed RSS.
     size_t proc_vm_size_bytes         = 0;
@@ -104,7 +113,16 @@ struct ZwaanHostMemorySnapshot {
         const size_t reserve   = dynamic_os_reserve_bytes(explicit_reserve_bytes);
         const bool psi_crit    = psi_available && (psi_full_avg10 >= 20.0 || psi_some_avg10 >= 45.0);
         const bool psi_elev    = psi_available && (psi_full_avg10 >= 5.0 || psi_some_avg10 >= 15.0);
-        const bool swap_crit   = swap_total_bytes > 0 && swap_free_bytes < (swap_total_bytes / 8);
+        bool swap_crit = false;
+        if (swap_breakdown_available) {
+            const bool disk_swap_crit = disk_swap_total_bytes > 0 && disk_swap_free_bytes < (disk_swap_total_bytes / 8);
+            const bool zram_ram_crit  = mem_total_bytes > 0 && zram_compr_bytes > (mem_total_bytes / 4);
+            const bool zram_slot_crit = zram_swap_total_bytes > 0 &&
+                zram_swap_free_bytes < std::min<size_t>(size_t(256) << 20, zram_swap_total_bytes / 16);
+            swap_crit = disk_swap_crit || zram_ram_crit || zram_slot_crit;
+        } else {
+            swap_crit = swap_total_bytes > 0 && swap_free_bytes < (swap_total_bytes / 8);
+        }
         const bool swap_elev   = proc_vmswap_bytes > (mem_total_bytes > 0 ? std::max<size_t>(size_t(32) << 20, mem_total_bytes / 256) : (size_t(64) << 20));
         // Windows-specific pressure rule using commit headroom rather than fabricated swap metrics.
         const bool commit_crit = win_commit_limit_bytes > 0 && win_commit_avail_bytes < reserve;
@@ -225,6 +243,61 @@ inline void zwaan_parse_cgroup_v2_fields(const std::string & max_text,
     }
 }
 
+inline void zwaan_parse_proc_swaps_text(
+        const std::string & swaps_text,
+        const std::vector<std::pair<std::string, std::string>> & zram_mm_stats,
+        ZwaanHostMemorySnapshot & out) {
+    out.swap_breakdown_available = false;
+    out.zram_swap_total_bytes    = 0;
+    out.zram_swap_free_bytes     = 0;
+    out.zram_compr_bytes         = 0;
+    out.disk_swap_total_bytes    = 0;
+    out.disk_swap_free_bytes     = 0;
+
+    std::istringstream iss(swaps_text);
+    std::string line;
+    bool first = true;
+    bool found_any = false;
+    bool all_zram_ok = true;
+    while (std::getline(iss, line)) {
+        if (first) {
+            first = false;
+            if (line.compare(0, 8, "Filename") == 0) { continue; }
+        }
+        std::istringstream ls(line);
+        std::string filename, type;
+        size_t size_kb = 0, used_kb = 0;
+        long prio = 0;
+        if (!(ls >> filename >> type >> size_kb >> used_kb >> prio)) { continue; }
+        found_any = true;
+        const size_t tot = size_kb << 10;
+        const size_t used = std::min(used_kb << 10, tot);
+        const size_t free_b = tot - used;
+        if (filename.compare(0, 9, "/dev/zram") == 0) {
+            const std::string dev = filename.substr(5); // e.g. "zram0"
+            out.zram_swap_total_bytes += tot;
+            out.zram_swap_free_bytes  += free_b;
+            bool parsed_mm = false;
+            for (const auto & kv : zram_mm_stats) {
+                if (kv.first == dev) {
+                    std::istringstream ms(kv.second);
+                    unsigned long long orig_b = 0, compr_b = 0, mem_used_b = 0;
+                    if (ms >> orig_b >> compr_b >> mem_used_b) {
+                        out.zram_compr_bytes += static_cast<size_t>(mem_used_b);
+                        parsed_mm = true;
+                    }
+                    break;
+                }
+            }
+            if (!parsed_mm) { all_zram_ok = false; }
+        } else {
+            out.disk_swap_total_bytes += tot;
+            out.disk_swap_free_bytes  += free_b;
+        }
+    }
+    out.swap_breakdown_available = found_any && all_zram_ok;
+}
+
 inline ZwaanHostMemorySnapshot zwaan_probe_host_memory() {
     ZwaanHostMemorySnapshot snap{};
 #ifdef __linux__
@@ -238,6 +311,23 @@ inline ZwaanHostMemorySnapshot zwaan_probe_host_memory() {
     zwaan_parse_meminfo_text(read_all("/proc/meminfo"), snap);
     zwaan_parse_proc_status_text(read_all("/proc/self/status"), snap);
     zwaan_parse_psi_memory_text(read_all("/proc/pressure/memory"), snap);
+    {
+        const std::string swaps_text = read_all("/proc/swaps");
+        std::vector<std::pair<std::string, std::string>> zram_stats;
+        std::istringstream sis(swaps_text);
+        std::string sline, sfile;
+        while (std::getline(sis, sline)) {
+            std::istringstream ls(sline);
+            if ((ls >> sfile) && sfile.compare(0, 9, "/dev/zram") == 0) {
+                const std::string dev = sfile.substr(5);
+                if (dev.find('/') == std::string::npos) {
+                    const std::string mm = read_all("/sys/block/" + dev + "/mm_stat");
+                    if (!mm.empty()) { zram_stats.emplace_back(dev, mm); }
+                }
+            }
+        }
+        zwaan_parse_proc_swaps_text(swaps_text, zram_stats, snap);
+    }
 
     // Resolve cgroup v2 path from /proc/self/cgroup ("0::<relpath>"), walking ancestors for effective cap.
     std::string cg_text = read_all("/proc/self/cgroup");

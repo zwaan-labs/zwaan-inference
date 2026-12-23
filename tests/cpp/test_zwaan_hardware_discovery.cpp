@@ -1,5 +1,6 @@
 // G0.5 Dynamic hardware discovery, PCI bus ID normalization, multi-backend physical-GPU
 // deduplication (zero double-budgeting), and capability-based selection independent of enum order.
+#include "zwaan_admission.h"
 #include "zwaan_backend.h"
 
 #include <cassert>
@@ -250,6 +251,74 @@ int main() {
         assert((pick2 == std::vector<std::string>{ "libggml-metal.so" }));
     }
 
-    std::printf("test_zwaan_hardware_discovery: ALL 9 CASES PASS\n");
+    // 10. zram-aware swap & memory pressure accounting (Linux /proc/swaps + mm_stat fixtures)
+    {
+        const std::string meminfo_32g =
+            "MemTotal: 32768000 kB\nMemAvailable: 26214400 kB\nSwapTotal: 4718592 kB\nSwapFree: 524288 kB\n";
+        const std::string swaps_healthy_zram =
+            "Filename\tType\tSize\tUsed\tPriority\n"
+            "/dev/zram0 partition 4194304 3735552 100\n" // 4 GiB total, ~448 MiB free virtual slots
+            "/swap/swapfile file 524288 102400 -1\n";    // 512 MiB total, 412 MiB free disk swap
+        // orig=1.2 GiB, compr=329 MiB, mem_used_total=347 MiB (well below 25% of 32 GiB).
+        const std::vector<std::pair<std::string, std::string>> mm_healthy = {
+            {"zram0", "1215418368 329771967 346914816 0 354123776 0 0 0 0\n"}
+        };
+        ZwaanHostMemorySnapshot s{};
+        zwaan_parse_meminfo_text(meminfo_32g, s);
+        zwaan_parse_proc_swaps_text(swaps_healthy_zram, mm_healthy, s);
+        assert(s.swap_breakdown_available);
+        assert(s.zram_compr_bytes == 346914816u);
+        assert(s.pressure_level() == ZWAAN_PRESSURE_NORMAL);
+        assert(!should_evict_repack_os_cache(s, uint64_t(4) << 30));
+
+        // Missing mm_stat must fail closed back to legacy SwapFree < SwapTotal/8 rule.
+        ZwaanHostMemorySnapshot s_nomm{};
+        zwaan_parse_meminfo_text(meminfo_32g, s_nomm);
+        zwaan_parse_proc_swaps_text(swaps_healthy_zram, {}, s_nomm);
+        assert(!s_nomm.swap_breakdown_available);
+        assert(s_nomm.pressure_level() == ZWAAN_PRESSURE_CRITICAL);
+
+        // Disk swap exhausted (< 1/8 of 512 MiB) must fail closed CRITICAL even with plenty of RAM.
+        const std::string swaps_disk_full =
+            "Filename\tType\tSize\tUsed\tPriority\n"
+            "/dev/zram0 partition 4194304 1048576 100\n"
+            "/swap/swapfile file 524288 491520 -1\n";
+        ZwaanHostMemorySnapshot s_df{};
+        zwaan_parse_meminfo_text(meminfo_32g, s_df);
+        zwaan_parse_proc_swaps_text(swaps_disk_full, mm_healthy, s_df);
+        assert(s_df.swap_breakdown_available);
+        assert(s_df.pressure_level() == ZWAAN_PRESSURE_CRITICAL);
+
+        // zram virtual slot exhaustion (< min(256 MiB, zram_total/16)) must fail closed CRITICAL.
+        const std::string swaps_zram_full =
+            "Filename\tType\tSize\tUsed\tPriority\n"
+            "/dev/zram0 partition 4194304 4063232 100\n" // 128 MiB free < 256 MiB
+            "/swap/swapfile file 524288 0 -1\n";
+        ZwaanHostMemorySnapshot s_zf{};
+        zwaan_parse_meminfo_text(meminfo_32g, s_zf);
+        zwaan_parse_proc_swaps_text(swaps_zram_full, mm_healthy, s_zf);
+        assert(s_zf.pressure_level() == ZWAAN_PRESSURE_CRITICAL);
+
+        // zram compressed RAM > 25% of physical RAM must fail closed CRITICAL.
+        const std::string swaps_zram_ok_slots =
+            "Filename\tType\tSize\tUsed\tPriority\n"
+            "/dev/zram0 partition 4194304 1048576 100\n"
+            "/swap/swapfile file 524288 0 -1\n";
+        const std::vector<std::pair<std::string, std::string>> mm_huge = {
+            {"zram0", "16000000000 9000000000 9663676416 0 9663676416 0 0 0 0\n"} // 9 GiB > 32/4 = 8 GiB
+        };
+        ZwaanHostMemorySnapshot s_zr{};
+        zwaan_parse_meminfo_text(meminfo_32g, s_zr);
+        zwaan_parse_proc_swaps_text(swaps_zram_ok_slots, mm_huge, s_zr);
+        assert(s_zr.pressure_level() == ZWAAN_PRESSURE_CRITICAL);
+        assert(should_evict_repack_os_cache(s_zr, uint64_t(4) << 30));
+
+        // PSI critical must still fail closed even when zram and disk swap are healthy.
+        ZwaanHostMemorySnapshot s_psi = s;
+        zwaan_parse_psi_memory_text("some avg10=50.00\nfull avg10=25.00\n", s_psi);
+        assert(s_psi.pressure_level() == ZWAAN_PRESSURE_CRITICAL);
+    }
+
+    std::printf("test_zwaan_hardware_discovery: ALL 10 CASES PASS\n");
     return 0;
 }

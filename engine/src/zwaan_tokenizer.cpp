@@ -87,15 +87,15 @@ inline uint32_t ascii_lower(uint32_t cp) {
     return (cp >= 'A' && cp <= 'Z') ? (cp + ('a' - 'A')) : cp;
 }
 
-inline size_t match_en_contraction(const std::vector<uint32_t> & cpts, size_t i) {
+inline size_t match_en_contraction(const std::vector<uint32_t> & cpts, size_t i, bool case_insensitive = true) {
     const size_t n = cpts.size();
     if (i + 1 >= n || cpts[i] != '\'') { return 0; }
-    const uint32_t c1 = ascii_lower(cpts[i + 1]);
+    const uint32_t c1 = case_insensitive ? ascii_lower(cpts[i + 1]) : cpts[i + 1];
     if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
         return 2;
     }
     if (i + 2 < n) {
-        const uint32_t c2 = ascii_lower(cpts[i + 2]);
+        const uint32_t c2 = case_insensitive ? ascii_lower(cpts[i + 2]) : cpts[i + 2];
         if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
             return 3;
         }
@@ -406,6 +406,57 @@ void ZwaanTokenizer::pretokenize_qwen2(
     }
 }
 
+void ZwaanTokenizer::pretokenize_gpt2(
+        const std::string &        text,
+        std::vector<std::string> & out_words) const {
+    // Matches llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_{GPT2,MPT,OLMO,JAIS,TRILLION,GRANITE_DOCLING}:
+    // 's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)
+    std::vector<uint32_t> cpts;
+    std::vector<size_t>   offs;
+    decode_utf8_with_offsets(text, cpts, offs);
+    const size_t n = cpts.size();
+    size_t i = 0;
+
+    auto is_punct_or_sym = [](uint32_t cp) {
+        return !unicode::is_whitespace(cp) && !unicode::is_letter(cp) && !unicode::is_number(cp);
+    };
+
+    while (i < n) {
+        size_t end = i;
+
+        if (const size_t clen = match_en_contraction(cpts, i, /*case_insensitive=*/false); clen > 0) {
+            end = i + clen;
+        } else if (unicode::is_letter(cpts[i]) ||
+                   (cpts[i] == ' ' && i + 1 < n && unicode::is_letter(cpts[i + 1]))) {
+            end = (cpts[i] == ' ') ? (i + 2) : (i + 1);
+            while (end < n && unicode::is_letter(cpts[end])) { ++end; }
+        } else if (unicode::is_number(cpts[i]) ||
+                   (cpts[i] == ' ' && i + 1 < n && unicode::is_number(cpts[i + 1]))) {
+            end = (cpts[i] == ' ') ? (i + 2) : (i + 1);
+            while (end < n && unicode::is_number(cpts[end])) { ++end; }
+        } else if (is_punct_or_sym(cpts[i]) ||
+                   (cpts[i] == ' ' && i + 1 < n && is_punct_or_sym(cpts[i + 1]))) {
+            end = (cpts[i] == ' ') ? (i + 2) : (i + 1);
+            while (end < n && is_punct_or_sym(cpts[end])) { ++end; }
+        } else if (unicode::is_whitespace(cpts[i])) {
+            size_t j = i;
+            while (j < n && unicode::is_whitespace(cpts[j])) { ++j; }
+            if (j == n) {
+                end = j;
+            } else if (j - i > 1) {
+                end = j - 1;
+            } else {
+                end = i + 1;
+            }
+        } else {
+            end = i + 1;
+        }
+
+        out_words.emplace_back(text.data() + offs[i], offs[end] - offs[i]);
+        i = end;
+    }
+}
+
 void ZwaanTokenizer::pretokenize_gemma4(
         const std::string &        text,
         std::vector<std::string> & out_words) const {
@@ -620,8 +671,14 @@ std::vector<int32_t> ZwaanTokenizer::encode(
             out.push_back(f.token_id);
         } else {
             words.clear();
-            if (is_raw_spm_bpe_) { pretokenize_gemma4(f.text, words); }
-            else                 { pretokenize_qwen2(f.text, words); }
+            if (is_raw_spm_bpe_) {
+                pretokenize_gemma4(f.text, words);
+            } else if (pre_type_ == "olmo" || pre_type_ == "gpt2" || pre_type_ == "mpt" ||
+                       pre_type_ == "jais" || pre_type_ == "trillion" || pre_type_ == "granite-docling") {
+                pretokenize_gpt2(f.text, words);
+            } else {
+                pretokenize_qwen2(f.text, words);
+            }
             for (const auto & w : words) {
                 bpe_encode_word(w, out);
             }

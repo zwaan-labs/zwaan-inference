@@ -322,6 +322,11 @@ void test_qsa_long_context(bool use_gpu, ggml_backend_dev_t gpu_dev) {
         const bool expect_qsa = (n_ctx > 16);
         check(runner->qsa_active() == expect_qsa, "qsa_active exact boundary n_ctx=" + std::to_string(n_ctx));
         check(runner->state_compat().attn_semantics.qsa_enabled == expect_qsa, "compat qsa_enabled matches n_ctx=" + std::to_string(n_ctx));
+        const AccumPrecision expected_accum = (runner->stats().using_flash_attn && use_gpu)
+            ? AccumPrecision::Unknown
+            : AccumPrecision::F32;
+        check(runner->state_compat().attn_semantics.effective_accum == expected_accum,
+              "compat effective_accum matches backend FA semantics n_ctx=" + std::to_string(n_ctx));
         if (n_ctx == 64) {
             check(runner->seq_set_isolation_domain(0, "qsa-dom").ok(), "QSA set seq0 isolation domain");
         }
@@ -433,6 +438,43 @@ void test_qsa_long_context(bool use_gpu, ggml_backend_dev_t gpu_dev) {
                     lctx, use_gpu ? 1 : 0,
                     static_cast<unsigned long long>(est.kv_cache_bytes >> 10),
                     static_cast<unsigned long long>(est.qsa_kpool_bytes >> 10), tok);
+    }
+
+    // Deterministic QSA dynamic-dimension regression: grow non-empty KV across multiple kpool=4
+    // boundaries so n_pool (3 -> 4 -> 6 -> 7) and n_new (3 -> 1 -> 2 -> 1) vary inside one runner.
+    {
+        const std::vector<int32_t> chunks = {12, 4, 8, 5, 1};
+        std::vector<int32_t> ref_toks;
+        for (int run = 0; run < 2; ++run) {
+            Qwen2ContextConfig cc{};
+            cc.n_ctx = 256;
+            cc.n_ubatch = 64;
+            cc.paged_kv = true;
+            cc.paged_block_size = 16;
+            cc.kv_offload = use_gpu;
+            cc.attn_dispatch = AttentionDispatch::Standard;
+            std::unique_ptr<Qwen2Runner> runner;
+            check(Qwen2Runner::create(*model, cc, runner).ok() && runner->qsa_active(),
+                  "QSA dynamic dims runner create");
+            std::vector<int32_t> out;
+            int32_t pos = 0;
+            for (int32_t ch : chunks) {
+                std::vector<int32_t> in(static_cast<size_t>(ch));
+                for (int32_t i = 0; i < ch; ++i) { in[static_cast<size_t>(i)] = 5 + ((pos + i) % 31); }
+                auto er = runner->eval_seq_tokens(0, in.data(), in.size(), pos, true);
+                check(er.ok(), "QSA dynamic dims eval pos=" + std::to_string(pos) + ": " + er.error);
+                pos += ch;
+                int32_t tok = -1;
+                check(runner->sample_greedy(-1, tok).ok() && tok >= 0, "QSA dynamic dims sample");
+                out.push_back(tok);
+            }
+            if (run == 0) {
+                ref_toks = out;
+            } else {
+                check(out == ref_toks, "QSA dynamic dims deterministic parity across runs");
+            }
+        }
+        std::printf("[QSA DYNAMIC DIMS gpu=%d chunks=12,4,8,5,1] PASS\n", use_gpu ? 1 : 0);
     }
 
     std::filesystem::remove_all(dir);

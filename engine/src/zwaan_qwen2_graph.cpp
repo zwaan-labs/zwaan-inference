@@ -80,13 +80,24 @@ bool Qwen2Runner::build_graph(
     const size_t graph_nodes_cap = std::max<size_t>(
         4096, static_cast<size_t>(arch.n_layers) * nodes_per_layer + 512);
 
+    const bool has_qsa_plan = qsa_active_ && qsa_plan != nullptr;
+    const bool qsa_f16_mask = use_flash_attn_ && qsa_use_li_op_;
+    const int32_t qsa_kpool = has_qsa_plan ? static_cast<int32_t>(qsa_plan->kpool) : 0;
+    const int32_t qsa_n_pool = has_qsa_plan ? static_cast<int32_t>(qsa_plan->n_pool) : 0;
+    const int32_t qsa_n_new = has_qsa_plan ? static_cast<int32_t>(qsa_plan->n_new) : 0;
+    const int32_t qsa_n_top_pool = (has_qsa_plan && qsa_kpool > 0)
+        ? std::min<int32_t>(qsa_n_pool, static_cast<int32_t>(arch.indexer.top_k) / qsa_kpool)
+        : 0;
     const uint8_t bflags = static_cast<uint8_t>(
         (use_host_embd ? 1u : 0u) |
         (use_gpu_argmax ? 2u : 0u) |
         (qsa_active_ ? 4u : 0u) |
-        (cfg_.paged_kv ? 8u : 0u));
+        (cfg_.paged_kv ? 8u : 0u) |
+        (has_qsa_plan ? 16u : 0u) |
+        ((has_qsa_plan && qsa_f16_mask) ? 32u : 0u));
     const size_t slot = graph_bucket_slot(GraphShapeKey{
-        n_tokens, eff_n_seqs, n_kv, static_cast<int32_t>(out_ids.size()), bflags});
+        n_tokens, eff_n_seqs, n_kv, static_cast<int32_t>(out_ids.size()),
+        qsa_n_pool, qsa_n_new, qsa_kpool, qsa_n_top_pool, bflags});
     const size_t slot_off = slot * kGraphBucketStride;
     if (slot >= kGraphBucketSlots ||
         graph_meta_min_bytes_ > graph_meta_buf_.size() ||

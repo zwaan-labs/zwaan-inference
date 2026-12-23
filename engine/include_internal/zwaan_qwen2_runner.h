@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -449,6 +450,7 @@ struct RunnerStats {
     uint64_t graph_builds          = 0;
     uint64_t graph_allocs          = 0;
     uint64_t graph_reuses          = 0;
+    uint64_t graph_bucket_wraparounds = 0;
     uint64_t sync_calls            = 0;
     uint64_t last_graph_build_us   = 0;
     uint64_t last_graph_alloc_us   = 0;
@@ -484,6 +486,7 @@ public:
         if (nbytes <= cap_) { return true; }
         release();
         if (nbytes == 0) { return true; }
+        if (nbytes > std::numeric_limits<size_t>::max() - 4095u) { return false; }
         // Round up to 4 KiB pages for clean pinned allocation.
         const size_t alloc_sz = ((nbytes + 4095u) / 4096u) * 4096u;
         if (host_buft_) {
@@ -755,14 +758,21 @@ private:
     static_assert(kGraphBucketStride % alignof(std::max_align_t) == 0,
                   "graph bucket stride must preserve max_align_t alignment");
     struct GraphShapeKey {
-        int32_t n_tokens = 0;
-        int32_t n_seqs   = 0;
-        int32_t n_kv     = 0;
-        int32_t n_out    = 0;
-        uint8_t flags    = 0; // bit0=host_embd, bit1=gpu_argmax, bit2=qsa_active, bit3=paged_kv
+        int32_t n_tokens       = 0;
+        int32_t n_seqs         = 0;
+        int32_t n_kv           = 0;
+        int32_t n_out          = 0;
+        int32_t qsa_n_pool     = 0;
+        int32_t qsa_n_new      = 0;
+        int32_t qsa_kpool      = 0;
+        int32_t qsa_n_top_pool = 0;
+        uint8_t flags          = 0; // bit0=host_embd, bit1=gpu_argmax, bit2=qsa_active, bit3=paged_kv, bit4=qsa_plan, bit5=qsa_f16_mask
         bool operator==(const GraphShapeKey & o) const {
             return n_tokens == o.n_tokens && n_seqs == o.n_seqs &&
-                   n_kv == o.n_kv && n_out == o.n_out && flags == o.flags;
+                   n_kv == o.n_kv && n_out == o.n_out &&
+                   qsa_n_pool == o.qsa_n_pool && qsa_n_new == o.qsa_n_new &&
+                   qsa_kpool == o.qsa_kpool && qsa_n_top_pool == o.qsa_n_top_pool &&
+                   flags == o.flags;
         }
     };
     struct GraphBucketSlot {

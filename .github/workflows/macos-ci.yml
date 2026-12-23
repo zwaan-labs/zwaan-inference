@@ -38,6 +38,16 @@ on:
       - '.github/workflows/macos-ci.yml'
       - '.github/workflows/release-macos.yml'
   workflow_dispatch:
+    inputs:
+      arm64_runner:
+        description: "Override ARM64 runner image (default uses vars.MACOS_ARM64_RUNNER or macos-15)"
+        type: choice
+        default: "default"
+        options:
+          - default
+          - macos-15
+          - macos-26
+          - xcode-27
 
 permissions:
   contents: read
@@ -49,20 +59,55 @@ concurrency:
 env:
   LLAMA_CPP_REV: 1579b02545274244eb159d204218d8dfab37baf0
   MACOS_DEPLOYMENT_TARGET: "13.3"
+  MACOSX_DEPLOYMENT_TARGET: "13.3"
   PINNED_MODEL_URL: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_0.gguf"
   PINNED_MODEL_BYTES: "428730208"
   PINNED_MODEL_SHA256: "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed"
 
 jobs:
+  resolve-macos-runner:
+    name: Validate macOS ARM64 runner selection (allowlist)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      arm64_runner: ${{ steps.select.outputs.arm64_runner }}
+    steps:
+      - id: select
+        env:
+          INPUT_RUNNER: ${{ inputs.arm64_runner }}
+          VAR_RUNNER: ${{ vars.MACOS_ARM64_RUNNER }}
+        run: |
+          set -euo pipefail
+          RAW="${INPUT_RUNNER:-}"
+          if [ -z "$RAW" ] || [ "$RAW" = "default" ]; then
+            RAW="${VAR_RUNNER:-}"
+          fi
+          if [ -z "$RAW" ]; then
+            RAW="macos-15"
+          fi
+          case "$RAW" in
+            macos-15|macos-26|xcode-27)
+              echo "arm64_runner=$RAW" >> "$GITHUB_OUTPUT"
+              echo "Selected allowed standard GitHub-hosted ARM64 runner: $RAW"
+              ;;
+            *)
+              echo "ERROR: disallowed macOS ARM64 runner label '$RAW'. Allowed: macos-15, macos-26, xcode-27." >&2
+              exit 1
+              ;;
+          esac
+
   macos-native:
     name: macOS ${{ matrix.arch }} (${{ matrix.runner }})
+    needs: [resolve-macos-runner]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: ${{ needs.resolve-macos-runner.outputs.arm64_runner }}
             arch: arm64
             rust_target: aarch64-apple-darwin
             ggml_cpu_flags: "-DGGML_NATIVE=OFF"
@@ -254,7 +299,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m pip install --upgrade pip pytest pyyaml setuptools
-          python3 -m pytest -q tests/test_import_hygiene.py tests/test_python_client.py tests/test_pr_policy.py tests/test_ci_workflows.py tests/test_macos_packaging.py
+          python3 -m pytest -q tests/test_import_hygiene.py tests/test_python_client.py tests/test_pr_policy.py tests/test_ci_workflows.py tests/test_macos_packaging.py tests/test_macos_runner_resilience.py
           bash -n tools/validation/validate-macos.sh
           bash tools/validation/validate-macos.sh --dry-run --backend cpu --out /tmp/macos-val-dryrun.json
           python3 -c '
@@ -563,17 +608,18 @@ jobs:
   macos-ci-gate:
     name: macos-ci-gate
     if: always()
-    needs: [macos-native, macos-parity-compare]
+    needs: [resolve-macos-runner, macos-native, macos-parity-compare]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
+      RES_RUNNER: ${{ needs.resolve-macos-runner.result }}
       RES_NATIVE: ${{ needs.macos-native.result }}
       RES_PARITY: ${{ needs.macos-parity-compare.result }}
     steps:
-      - name: Fail closed if macOS native or parity job failed, cancelled, or skipped
+      - name: Fail closed if runner preflight, macOS native, or parity job failed, cancelled, or skipped
         run: |
           set -euo pipefail
-          for req in "macos-native:$RES_NATIVE" "macos-parity-compare:$RES_PARITY"; do
+          for req in "resolve-macos-runner:$RES_RUNNER" "macos-native:$RES_NATIVE" "macos-parity-compare:$RES_PARITY"; do
             name="${req%%:*}"; status="${req#*:}"
             echo "REQUIRED  $name = $status"
             if [ "$status" != "success" ]; then

@@ -27,6 +27,15 @@ on:
         description: "Compile libggml-metal.so (embedded shaders) and package experimental Metal archives"
         type: boolean
         default: true
+      arm64_runner:
+        description: "Override ARM64 runner image (default uses vars.MACOS_ARM64_RUNNER or macos-15)"
+        type: choice
+        default: "default"
+        options:
+          - default
+          - macos-15
+          - macos-26
+          - xcode-27
 
 permissions:
   contents: read
@@ -38,17 +47,52 @@ concurrency:
 env:
   LLAMA_CPP_REV: 1579b02545274244eb159d204218d8dfab37baf0
   MACOS_DEPLOYMENT_TARGET: "13.3"
+  MACOSX_DEPLOYMENT_TARGET: "13.3"
 
 jobs:
+  resolve-macos-runner:
+    name: Validate macOS ARM64 runner selection (allowlist)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      arm64_runner: ${{ steps.select.outputs.arm64_runner }}
+    steps:
+      - id: select
+        env:
+          INPUT_RUNNER: ${{ inputs.arm64_runner }}
+          VAR_RUNNER: ${{ vars.MACOS_ARM64_RUNNER }}
+        run: |
+          set -euo pipefail
+          RAW="${INPUT_RUNNER:-}"
+          if [ -z "$RAW" ] || [ "$RAW" = "default" ]; then
+            RAW="${VAR_RUNNER:-}"
+          fi
+          if [ -z "$RAW" ]; then
+            RAW="macos-15"
+          fi
+          case "$RAW" in
+            macos-15|macos-26|xcode-27)
+              echo "arm64_runner=$RAW" >> "$GITHUB_OUTPUT"
+              echo "Selected allowed standard GitHub-hosted ARM64 runner: $RAW"
+              ;;
+            *)
+              echo "ERROR: disallowed macOS ARM64 runner label '$RAW'. Allowed: macos-15, macos-26, xcode-27." >&2
+              exit 1
+              ;;
+          esac
+
   build-macos:
     name: Build macOS ${{ matrix.arch }} portable archives
+    needs: [resolve-macos-runner]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: ${{ needs.resolve-macos-runner.outputs.arm64_runner }}
             arch: arm64
             rust_target: aarch64-apple-darwin
             ggml_cpu_flags: "-DGGML_NATIVE=OFF"

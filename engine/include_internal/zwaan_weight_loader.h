@@ -117,6 +117,39 @@ struct WeightMaterializeOptions {
     bool                reclaim_repacked_sources = true;  // reclaim clean read-only mmap source pages after CPU_REPACK copy
 };
 
+enum class RepackSkipReason : uint8_t {
+    None                = 0,
+    NotRequested        = 1,
+    ExpertsOffloadedGpu = 2,
+    BuftUnavailable     = 3,
+    NoCandidates        = 4,
+    SizeOverflow        = 5,
+    MemoryPressure      = 6,
+    AvailUnknown        = 7,
+    InsufficientAvail   = 8,
+    LayoutFailed        = 9,
+    AllocFailed         = 10,
+    MidLoopRollback     = 11,
+};
+
+inline const char * repack_skip_reason_name(RepackSkipReason r) {
+    switch (r) {
+        case RepackSkipReason::None:                return "none";
+        case RepackSkipReason::NotRequested:        return "not_requested";
+        case RepackSkipReason::ExpertsOffloadedGpu: return "experts_offloaded_gpu";
+        case RepackSkipReason::BuftUnavailable:     return "buft_unavailable";
+        case RepackSkipReason::NoCandidates:        return "no_candidates";
+        case RepackSkipReason::SizeOverflow:        return "size_overflow";
+        case RepackSkipReason::MemoryPressure:      return "memory_pressure";
+        case RepackSkipReason::AvailUnknown:        return "avail_unknown";
+        case RepackSkipReason::InsufficientAvail:   return "insufficient_avail";
+        case RepackSkipReason::LayoutFailed:        return "layout_failed";
+        case RepackSkipReason::AllocFailed:         return "alloc_failed";
+        case RepackSkipReason::MidLoopRollback:     return "mid_loop_rollback";
+    }
+    return "unknown";
+}
+
 struct WeightMaterializeStats {
     uint32_t cpu_zero_copy_tensors  = 0;
     uint64_t cpu_zero_copy_bytes    = 0;
@@ -128,6 +161,11 @@ struct WeightMaterializeStats {
     uint64_t host_reclaimed_bytes           = 0;
     uint64_t repack_anon_bytes              = 0;
     uint64_t repack_source_reclaimed_bytes  = 0;
+    RepackSkipReason repack_skipped_reason  = RepackSkipReason::NotRequested;
+    uint64_t repack_madv_requested_bytes    = 0;
+    uint64_t repack_fadv_evicted_bytes      = 0;
+    uint32_t repack_fadv_evicted_tensors    = 0;
+    uint32_t repack_fadv_skipped_tensors    = 0;
     uint32_t gpu_buffer_count       = 0;
     uint32_t offloaded_layers       = 0;
     bool     output_on_gpu          = false;

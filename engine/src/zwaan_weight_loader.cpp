@@ -504,7 +504,13 @@ MaterializeResult NativeWeightModel::materialize(
         // ZWAAN_CPU_REPACK=1 and host RAM headroom stays safe.
         ggml_backend_buffer_type_t repack_buft = nullptr;
         const char * env_repack = std::getenv("ZWAAN_CPU_REPACK");
-        const bool want_repack = env_repack && std::strcmp(env_repack, "1") == 0 && !options.offload_routed_experts;
+        const bool repack_env_on = env_repack && std::strcmp(env_repack, "1") == 0;
+        const bool want_repack = repack_env_on && !options.offload_routed_experts;
+        if (!repack_env_on) {
+            model->stats_.repack_skipped_reason = RepackSkipReason::NotRequested;
+        } else if (options.offload_routed_experts) {
+            model->stats_.repack_skipped_reason = RepackSkipReason::ExpertsOffloadedGpu;
+        }
         if (want_repack) {
             ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             ggml_backend_reg_t cpu_reg = cpu_dev ? ggml_backend_dev_backend_reg(cpu_dev) : nullptr;
@@ -520,6 +526,9 @@ MaterializeResult NativeWeightModel::materialize(
                         break;
                     }
                 }
+            }
+            if (!repack_buft) {
+                model->stats_.repack_skipped_reason = RepackSkipReason::BuftUnavailable;
             }
         }
         auto is_repack_candidate = [&](const PendingTensor * pt) -> bool {
@@ -564,9 +573,27 @@ MaterializeResult NativeWeightModel::materialize(
             // Because entry into the repack loop below guarantees ZWAAN_PRESSURE_NORMAL and
             // eff_avail >= kRepackReserveBytes, global OS cache eviction (POSIX_FADV_DONTNEED) is
             // checked only dynamically per tensor inside the loop.
-            if (repack_list.empty() || min_free_overflow ||
-                hsnap.pressure_level() != ZWAAN_PRESSURE_NORMAL ||
-                eff_avail == 0 || eff_avail < min_free) {
+            if (repack_list.empty()) {
+                model->stats_.repack_skipped_reason = RepackSkipReason::NoCandidates;
+                std_cpu_list = cpu_list;
+                total_repack_bytes = 0;
+            } else if (min_free_overflow) {
+                model->stats_.repack_skipped_reason = RepackSkipReason::SizeOverflow;
+                repack_list.clear();
+                std_cpu_list = cpu_list;
+                total_repack_bytes = 0;
+            } else if (hsnap.pressure_level() != ZWAAN_PRESSURE_NORMAL) {
+                model->stats_.repack_skipped_reason = RepackSkipReason::MemoryPressure;
+                repack_list.clear();
+                std_cpu_list = cpu_list;
+                total_repack_bytes = 0;
+            } else if (eff_avail == 0) {
+                model->stats_.repack_skipped_reason = RepackSkipReason::AvailUnknown;
+                repack_list.clear();
+                std_cpu_list = cpu_list;
+                total_repack_bytes = 0;
+            } else if (eff_avail < min_free) {
+                model->stats_.repack_skipped_reason = RepackSkipReason::InsufficientAvail;
                 repack_list.clear();
                 std_cpu_list = cpu_list;
                 total_repack_bytes = 0;
@@ -612,7 +639,10 @@ MaterializeResult NativeWeightModel::materialize(
                 std::vector<PendingTensor *> touched;
                 touched.reserve(placements.size());
                 bool ok_rp = true;
-                uint64_t reclaimed_repack_bytes = 0;
+                uint64_t madv_repack_bytes = 0;
+                uint64_t fadv_evicted_bytes = 0;
+                uint32_t fadv_evicted_tensors = 0;
+                uint32_t fadv_skipped_tensors = 0;
                 const size_t ps_rp = platform::page_size();
                 auto overlaps_non_repacked = [&](const TensorDesc & td) -> bool {
                     if (ps_rp == 0 || (ps_rp & (ps_rp - 1)) != 0 || td.nbytes == 0) { return true; }
@@ -641,14 +671,18 @@ MaterializeResult NativeWeightModel::materialize(
                         ggml_backend_tensor_set(pt->tensor, src, 0, pt->desc->nbytes);
                         if (options.reclaim_repacked_sources && model->gguf_->is_mapped() &&
                             !overlaps_non_repacked(*pt->desc)) {
-                            // Always drop process PTEs via MADV_DONTNEED (in reclaim_mapped_file_range);
+                            // Always drop process PTEs via MADV_DONTNEED (in reclaim_mapped_file_range_detailed);
                             // re-check live pressure per tensor before firing POSIX_FADV_DONTNEED.
                             const ZwaanHostMemorySnapshot live_h = zwaan_probe_host_memory();
                             const bool evict_now = should_evict_repack_os_cache(live_h, kRepackReserveBytes);
-                            reclaimed_repack_bytes += reclaim_mapped_file_range(
+                            const ReclaimRangeStats rs = reclaim_mapped_file_range_detailed(
                                 src, pt->desc->nbytes,
                                 model->gguf_->shard_fd(pt->desc->shard_index),
                                 pt->desc->file_offset, evict_now);
+                            madv_repack_bytes += rs.madv_requested_bytes;
+                            fadv_evicted_bytes += rs.fadv_evicted_bytes;
+                            if (rs.fadv_evicted) { fadv_evicted_tensors++; }
+                            else { fadv_skipped_tensors++; }
                         }
                     } else {
                         tmp_read.resize(pt->desc->nbytes);
@@ -659,6 +693,10 @@ MaterializeResult NativeWeightModel::materialize(
                         ggml_backend_tensor_set(pt->tensor, tmp_read.data(), 0, pt->desc->nbytes);
                     }
                 }
+                model->stats_.repack_madv_requested_bytes = madv_repack_bytes;
+                model->stats_.repack_fadv_evicted_bytes = fadv_evicted_bytes;
+                model->stats_.repack_fadv_evicted_tensors = fadv_evicted_tensors;
+                model->stats_.repack_fadv_skipped_tensors = fadv_skipped_tensors;
                 if (ok_rp) {
                     for (const auto & [pt, _] : placements) {
                         anon_host_names.insert(pt->desc->name);
@@ -667,8 +705,9 @@ MaterializeResult NativeWeightModel::materialize(
                         model->stats_.cpu_copied_bytes += rsz;
                         model->stats_.repack_anon_bytes += rsz;
                     }
-                    model->stats_.repack_source_reclaimed_bytes = reclaimed_repack_bytes;
-                    model->stats_.host_reclaimed_bytes += reclaimed_repack_bytes;
+                    model->stats_.repack_skipped_reason = RepackSkipReason::None;
+                    model->stats_.repack_source_reclaimed_bytes = madv_repack_bytes;
+                    model->stats_.host_reclaimed_bytes += madv_repack_bytes;
                 } else {
                     // Roll back only the CPU_REPACK buffer and fall back cleanly to zero-copy mmap.
                     // Clean source pages reclaimed above remain reloadable on demand from the GGUF file.
@@ -677,11 +716,15 @@ MaterializeResult NativeWeightModel::materialize(
                         pt->tensor->data   = nullptr;
                     }
                     model->weight_store_.release(h);
-                    model->stats_.host_reclaimed_bytes += reclaimed_repack_bytes;
+                    model->stats_.repack_skipped_reason = RepackSkipReason::MidLoopRollback;
+                    model->stats_.host_reclaimed_bytes += madv_repack_bytes;
                     std_cpu_list.insert(std_cpu_list.end(), repack_list.begin(), repack_list.end());
                 }
             } else {
                 // Non-fatal fallback to standard mmap when CPU_REPACK layout/allocation fails.
+                model->stats_.repack_skipped_reason = (layout_ok && total_rp > 0)
+                    ? RepackSkipReason::AllocFailed
+                    : RepackSkipReason::LayoutFailed;
                 std_cpu_list = cpu_list;
             }
         }

@@ -3,6 +3,7 @@
 
 #include "zwaan_qwen2_runner.h"
 #include "zwaan_residency.h"
+#include "zwaan_routing_trace.h"
 #include "zwaan_weight_loader.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -282,6 +283,11 @@ int main() {
             const auto & st = m->stats();
             check(st.repack_anon_bytes == 0, "rollback repack_anon_bytes must be 0");
             check(st.repack_source_reclaimed_bytes == 0, "rollback repack_source_reclaimed_bytes must be 0");
+            check(st.repack_skipped_reason == RepackSkipReason::MidLoopRollback,
+                  "rollback must report MidLoopRollback skip reason");
+            check(st.repack_madv_requested_bytes > 0, "rollback must record madv_requested_bytes for tensor #0");
+            check(st.repack_fadv_evicted_tensors + st.repack_fadv_skipped_tensors >= 1u,
+                  "rollback must record per-tensor fadvise outcome");
             check(st.cpu_copied_tensors == 0 && st.cpu_copied_bytes == 0, "rollback cpu_copied_* must be 0");
             check(st.host_reclaimed_bytes > 0, "tensor #0 source mmap reclaim must be credited to host_reclaimed_bytes");
             check(st.cpu_zero_copy_tensors > 0, "rollback must bind zero-copy mmap tensors");
@@ -316,6 +322,9 @@ int main() {
             const auto & st = m->stats();
             check(st.repack_anon_bytes > 0, "retry must allocate CPU_REPACK anon buffer");
             check(st.repack_source_reclaimed_bytes > 0, "retry must reclaim repacked source mmap pages");
+            check(st.repack_skipped_reason == RepackSkipReason::None, "retry must report skip reason none");
+            check(st.repack_madv_requested_bytes == st.repack_source_reclaimed_bytes,
+                  "retry madv_requested_bytes matches repack_source_reclaimed_bytes");
             const ResidencySnapshot rsnap = m->residency().snapshot(zwaan_probe_host_memory());
             check(rsnap.anon_repacked_bytes > 0, "retry residency must classify repacked experts as AnonRepacked");
 
@@ -355,6 +364,76 @@ int main() {
     }
 
     unsetenv("ZWAAN_CPU_REPACK");
+
+    // 5. Phase A.1/A.2/A.3 checks: not_requested reason, routing ring wrap/boundedness, ARGETRC v1 header.
+    {
+        WeightMaterializeOptions opt{};
+        opt.use_mmap = true;
+        opt.n_gpu_layers = 0;
+        opt.offload_routed_experts = false;
+        std::unique_ptr<NativeWeightModel> m_nr;
+        auto lr_nr = NativeWeightModel::load(fpath, opt, m_nr);
+        check(lr_nr.ok && m_nr && m_nr->stats().repack_skipped_reason == RepackSkipReason::NotRequested,
+              "unset ZWAAN_CPU_REPACK reports not_requested");
+
+        RoutingRingBuffer rb;
+        check(rb.bytes_allocated() == 0 && rb.capacity() == 0, "disabled ring allocates 0 bytes");
+        rb.reserve(3);
+        check(rb.capacity() == 3 && rb.bytes_allocated() == 3u * sizeof(RoutingRingEntry),
+              "ring buffer bounded allocation");
+        for (uint32_t i = 0; i < 5; ++i) {
+            RoutingRingEntry e{};
+            e.step = i;
+            e.layer = static_cast<uint16_t>(i % 2);
+            e.k = 2;
+            e.phase = kRoutingPhaseDecode;
+            e.ids[0] = static_cast<int32_t>(i * 10);
+            e.ids[1] = static_cast<int32_t>(i * 10 + 1);
+            rb.push(e);
+        }
+        check(rb.size() == 3 && rb.pushed() == 5 && rb.dropped() == 2,
+              "ring overwrites oldest and tracks dropped count");
+        std::vector<RoutingRingEntry> snap;
+        rb.snapshot(snap);
+        check(snap.size() == 3 && snap[0].step == 2 && snap[1].step == 3 && snap[2].step == 4,
+              "ring snapshot preserves chronological order after wrap");
+        const std::string tpath = dir + "/ring_test.bin";
+        check(rb.write_argetrc_v1(tpath, 2, 4, 2, "test-fp", 1u), "write_argetrc_v1 succeeds");
+        check(std::filesystem::file_size(tpath) == sizeof(RoutingTraceFileHeader) + 3u * sizeof(RoutingRingEntry),
+              "ARGETRC v1 file size exact");
+
+        check(RoutingRingBuffer::clamp_capacity(0) == 1u, "clamp lower bound");
+        check(RoutingRingBuffer::clamp_capacity(kRoutingRingMaxCap + 99u) == kRoutingRingMaxCap, "clamp upper bound");
+
+        // Verify disabled-mode vs enabled-mode routing ring parity on synthetic Q4_0 MoE model.
+        if (lr_nr.ok && m_nr) {
+            Qwen2ContextConfig cc{};
+            cc.n_ctx = 64; cc.n_ubatch = 32; cc.n_threads = 2; cc.n_threads_batch = 2;
+            cc.kv_offload = false; cc.paged_kv = true; cc.paged_block_size = 16;
+            cc.attn_dispatch = AttentionDispatch::Standard;
+            cc.enable_routing_trace = true; cc.routing_ring_capacity = 64; cc.enable_phase_timers = true;
+            std::unique_ptr<Qwen2Runner> r;
+            check(Qwen2Runner::create(*m_nr, cc, r).ok() && r, "create runner with ring+timers");
+            if (r) {
+                const std::vector<int32_t> prompt = {1, 5, 9, 13, 17, 21};
+                check(r->eval_tokens(prompt.data(), prompt.size(), 0, true).ok(), "ring eval prefill");
+                int32_t tok = -1;
+                check(r->sample_greedy(-1, tok).ok(), "ring sample greedy");
+                const float * lg = r->logits_data(-1);
+                std::vector<float> rt_logits(lg, lg + r->vocab_size());
+                check(tok == ref_tok && rt_logits == ref_logits, "routing ring + timers bit-exact parity");
+                const RunnerStats rst = r->stats();
+                check(rst.routing_ring_pushed == 2u && rst.routing_ring_dropped == 0u && rst.routing_ring_bytes > 0,
+                      "routing ring captured 2 layer entries");
+                check(rst.phase_eval_count == 1u && rst.phase_compute_sync_us > 0,
+                      "phase timers incremented eval count");
+                std::vector<RoutingRingEntry> drained;
+                check(r->drain_routing_ring(drained) == 2u && drained[0].layer == 0 && drained[1].layer == 1,
+                      "drained routing entries cover layers 0 and 1");
+            }
+        }
+    }
+
     std::filesystem::remove_all(dir);
     std::printf("RESULT test_zwaan_repack_rollback: %d PASS, %d FAIL\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

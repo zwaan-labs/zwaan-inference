@@ -60,6 +60,7 @@ env:
   LLAMA_CPP_REV: 1579b02545274244eb159d204218d8dfab37baf0
   MACOS_DEPLOYMENT_TARGET: "13.3"
   MACOSX_DEPLOYMENT_TARGET: "13.3"
+  PINNED_MODEL_REV: "9217f5db79a29953eb74d5343926648285ec7e67"
   PINNED_MODEL_URL: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_0.gguf"
   PINNED_MODEL_BYTES: "428730208"
   PINNED_MODEL_SHA256: "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed"
@@ -299,7 +300,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m pip install --upgrade pip pytest pyyaml setuptools
-          python3 -m pytest -q tests/test_import_hygiene.py tests/test_python_client.py tests/test_pr_policy.py tests/test_ci_workflows.py tests/test_macos_packaging.py tests/test_macos_runner_resilience.py
+          python3 -m pytest -q tests/test_import_hygiene.py tests/test_python_client.py tests/test_pr_policy.py tests/test_ci_workflows.py tests/test_macos_packaging.py tests/test_macos_runner_resilience.py tests/test_fetch_pinned_model.py
           bash -n tools/validation/validate-macos.sh
           bash tools/validation/validate-macos.sh --dry-run --backend cpu --out /tmp/macos-val-dryrun.json
           python3 -c '
@@ -314,16 +315,34 @@ jobs:
           print("PASS: validate-macos.sh dry-run privacy check ok")
           '
 
-      - name: Download pinned Qwen2.5-0.5B-Instruct Q4_0 and verify SHA256
+      - name: Restore pinned model fixture cache (exact key only)
+        id: fixture-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/model-fixture-cache
+          key: model-fixture-v1-${{ env.PINNED_MODEL_REV }}-${{ env.PINNED_MODEL_SHA256 }}
+
+      - name: Fetch or verify pinned Qwen2.5-0.5B-Instruct Q4_0 (retries + SHA256)
+        id: fixture-fetch
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/models/zwaan café model"
           MODEL_DST="$RUNNER_TEMP/models/zwaan café model/qwen2.5-0.5b-instruct-q4_0.gguf"
-          curl --proto '=https' --fail --location --retry 3 -sS -o "$MODEL_DST" "$PINNED_MODEL_URL"
-          echo "$PINNED_MODEL_SHA256  $MODEL_DST" | shasum -a 256 -c -
-          ACTUAL_BYTES="$(stat -f%z "$MODEL_DST")"
-          test "$ACTUAL_BYTES" = "$PINNED_MODEL_BYTES"
+          python3 tools/validation/fetch_pinned_model.py \
+            --url "$PINNED_MODEL_URL" \
+            --cache-path "$RUNNER_TEMP/model-fixture-cache/qwen2.5-0.5b-instruct-q4_0.gguf" \
+            --out "$MODEL_DST" \
+            --expected-rev "$PINNED_MODEL_REV" \
+            --expected-sha256 "$PINNED_MODEL_SHA256" \
+            --expected-bytes "$PINNED_MODEL_BYTES" \
+            --github-output
           echo "PINNED_MODEL_PATH=$MODEL_DST" >> "$GITHUB_ENV"
+
+      - name: Save verified model fixture cache (trusted main only)
+        if: steps.fixture-restore.outputs.cache-hit != 'true' && steps.fixture-fetch.outputs.cache_hit_valid != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/model-fixture-cache
+          key: model-fixture-v1-${{ env.PINNED_MODEL_REV }}-${{ env.PINNED_MODEL_SHA256 }}
 
       - name: Run CPU inference validation, live Rust test (Unicode+space path), and parity dumps
         env:
@@ -525,12 +544,37 @@ jobs:
             -DZWAAN_OUTPUT_DIR="$PWD/build-native/out"
           cmake --build build-native -j"$(nproc)"
 
-      - name: Download pinned model and compare teacher-forced logits
+      - name: Restore pinned model fixture cache (exact key only)
+        id: fixture-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/model-fixture-cache
+          key: model-fixture-v1-${{ env.PINNED_MODEL_REV }}-${{ env.PINNED_MODEL_SHA256 }}
+
+      - name: Fetch or verify pinned model fixture (retries + SHA256)
+        id: fixture-fetch
         run: |
           set -euo pipefail
           mkdir -p models parity-report
-          curl --proto '=https' --fail --location --retry 3 -sS -o models/qwen2.5-0.5b-instruct-q4_0.gguf "$PINNED_MODEL_URL"
-          echo "$PINNED_MODEL_SHA256  models/qwen2.5-0.5b-instruct-q4_0.gguf" | sha256sum -c -
+          python3 tools/validation/fetch_pinned_model.py \
+            --url "$PINNED_MODEL_URL" \
+            --cache-path "$RUNNER_TEMP/model-fixture-cache/qwen2.5-0.5b-instruct-q4_0.gguf" \
+            --out "models/qwen2.5-0.5b-instruct-q4_0.gguf" \
+            --expected-rev "$PINNED_MODEL_REV" \
+            --expected-sha256 "$PINNED_MODEL_SHA256" \
+            --expected-bytes "$PINNED_MODEL_BYTES" \
+            --github-output
+
+      - name: Save verified model fixture cache (trusted main only)
+        if: steps.fixture-restore.outputs.cache-hit != 'true' && steps.fixture-fetch.outputs.cache_hit_valid != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/model-fixture-cache
+          key: model-fixture-v1-${{ env.PINNED_MODEL_REV }}-${{ env.PINNED_MODEL_SHA256 }}
+
+      - name: Compare teacher-forced logits
+        run: |
+          set -euo pipefail
           for FA in true false; do
             ZWAAN_BACKEND_DIR="$PWD/build-ggml/bin" \
             LD_LIBRARY_PATH="$PWD/build-native/out:$PWD/build-ggml/bin" \

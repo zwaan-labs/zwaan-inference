@@ -241,6 +241,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
+      PINNED_MODEL_REV: "9217f5db79a29953eb74d5343926648285ec7e67"
       PINNED_MODEL_URL: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_0.gguf"
       PINNED_MODEL_BYTES: "428730208"
       PINNED_MODEL_SHA256: "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed"
@@ -279,14 +280,33 @@ jobs:
             -DZWAAN_OUTPUT_DIR="$PWD/build-native/out"
           cmake --build build-native -j"$(nproc)"
 
-      - name: Download pinned Qwen2.5-0.5B-Instruct Q4_0 and verify SHA256
+      - name: Restore pinned model fixture cache (exact key only)
+        id: fixture-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/model-fixture-cache
+          key: model-fixture-v1-${{ env.PINNED_MODEL_REV }}-${{ env.PINNED_MODEL_SHA256 }}
+
+      - name: Fetch or verify pinned Qwen2.5-0.5B-Instruct Q4_0 (retries + SHA256)
+        id: fixture-fetch
         run: |
           set -euo pipefail
           mkdir -p models
-          curl --proto '=https' --fail --location --retry 3 -sS -o models/qwen2.5-0.5b-instruct-q4_0.gguf "$PINNED_MODEL_URL"
-          echo "$PINNED_MODEL_SHA256  models/qwen2.5-0.5b-instruct-q4_0.gguf" | sha256sum -c -
-          ACTUAL_BYTES="$(stat -c%s models/qwen2.5-0.5b-instruct-q4_0.gguf)"
-          test "$ACTUAL_BYTES" = "$PINNED_MODEL_BYTES"
+          python3 tools/validation/fetch_pinned_model.py \
+            --url "$PINNED_MODEL_URL" \
+            --cache-path "$RUNNER_TEMP/model-fixture-cache/qwen2.5-0.5b-instruct-q4_0.gguf" \
+            --out "models/qwen2.5-0.5b-instruct-q4_0.gguf" \
+            --expected-rev "$PINNED_MODEL_REV" \
+            --expected-sha256 "$PINNED_MODEL_SHA256" \
+            --expected-bytes "$PINNED_MODEL_BYTES" \
+            --github-output
+
+      - name: Save verified model fixture cache (trusted main/release refs only)
+        if: steps.fixture-restore.outputs.cache-hit != 'true' && steps.fixture-fetch.outputs.cache_hit_valid != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/') || github.event_name == 'release')
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/model-fixture-cache
+          key: model-fixture-v1-${{ env.PINNED_MODEL_REV }}-${{ env.PINNED_MODEL_SHA256 }}
 
       - name: Run matched Linux pure-CPU golden (ngl=0, n_ctx=512, n_threads=4, f16 KV)
         run: |

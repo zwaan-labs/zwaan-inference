@@ -36,36 +36,26 @@ bool map_kv_dtype(uint32_t abi_dtype, ggml_type & out_type, std::string & err) {
     }
 }
 
-ggml_backend_dev_t select_gpu_device_dynamic(const char * pci_bus_id) {
+ggml_backend_dev_t select_gpu_device_dynamic(const char * pci_bus_id, const ZwaanBackendRequest & req) {
+    if (req.mode == ZWAAN_BE_REQ_CPU || req.mode == ZWAAN_BE_REQ_INVALID) {
+        return nullptr;
+    }
     const size_t n = ggml_backend_dev_count();
-    const char * req_backend = std::getenv("ZWAAN_DEVICE_BACKEND");
-    const bool filter_backend = (req_backend && req_backend[0] != '\0' &&
-                                 std::strcmp(req_backend, "auto") != 0 &&
-                                 std::strcmp(req_backend, "gpu") != 0);
     std::vector<ZwaanBackendCandidate> cands;
     cands.reserve(n);
     for (size_t i = 0; i < n; ++i) {
         ggml_backend_dev_t d = ggml_backend_dev_get(i);
         if (d && zwaan_backend_is_gpu_dev(d)) {
             auto caps = zwaan_backend_classify_dev(d);
-            if (filter_backend && std::strcmp(caps.name, req_backend) != 0) {
+            if (req.mode == ZWAAN_BE_REQ_SPECIFIC && caps.kind != req.kind) {
                 continue;
             }
             cands.push_back({i, std::move(caps)});
         }
     }
     if (cands.empty()) { return nullptr; }
-    const std::string want_pci = (pci_bus_id && pci_bus_id[0]) ? zwaan_normalize_pci_bus_id(pci_bus_id) : "";
-    if (!want_pci.empty()) {
-        for (const auto & c : zwaan_dedup_physical_gpus(cands)) {
-            if (c.caps.pci_bus_id == want_pci) {
-                return ggml_backend_dev_get(c.orig_index);
-            }
-        }
-        return nullptr;
-    }
-    const size_t chosen = zwaan_select_primary_gpu_index(cands, nullptr);
-    return (chosen < n) ? ggml_backend_dev_get(chosen) : nullptr;
+    const size_t chosen = zwaan_select_primary_gpu_index(cands, pci_bus_id);
+    return (chosen != static_cast<size_t>(-1) && chosen < n) ? ggml_backend_dev_get(chosen) : nullptr;
 }
 
 void quiet_ggml_log_cb(enum ggml_log_level level, const char * text, void * /*user_data*/) {
@@ -204,7 +194,8 @@ ZWAAN_API zwaan_status_t zwaan_engine_create(
                               | ZWAAN_CAP_CHAT_TEMPLATE
                               | ZWAAN_CAP_MID_PREFILL_ABORT;
 
-        ggml_backend_dev_t gpu = select_gpu_device_dynamic(nullptr);
+        const ZwaanBackendRequest be_req = zwaan_parse_backend_request(std::getenv("ZWAAN_DEVICE_BACKEND"));
+        ggml_backend_dev_t gpu = select_gpu_device_dynamic(std::getenv("ZWAAN_DEVICE_PCI_BUS_ID"), be_req);
         if (gpu) {
             const auto gpu_caps = zwaan_backend_classify_dev(gpu);
             const ZwaanBackendKind bk = (gpu_caps.kind != ZWAAN_BACKEND_UNKNOWN)
@@ -354,21 +345,33 @@ ZWAAN_API zwaan_status_t zwaan_model_load(
 
         ggml_backend_dev_t gpu_dev = nullptr;
         const char * req_backend = std::getenv("ZWAAN_DEVICE_BACKEND");
-        const bool explicit_gpu_backend = (req_backend && req_backend[0] != '\0' &&
-                                           std::strcmp(req_backend, "auto") != 0 &&
-                                           std::strcmp(req_backend, "cpu") != 0);
+        const ZwaanBackendRequest be_req = zwaan_parse_backend_request(req_backend);
+        if (be_req.mode == ZWAAN_BE_REQ_INVALID) {
+            set_last_error(std::string("invalid ZWAAN_DEVICE_BACKEND value: '") +
+                           (req_backend ? req_backend : "") + "'");
+            return ZWAAN_STATUS_INVALID_ARGUMENT;
+        }
+        const bool explicit_gpu_backend = (be_req.mode == ZWAAN_BE_REQ_ANY_GPU ||
+                                           be_req.mode == ZWAAN_BE_REQ_SPECIFIC);
+        const char * effective_pci = (eff.pci_bus_id && eff.pci_bus_id[0] != '\0')
+            ? eff.pci_bus_id
+            : std::getenv("ZWAAN_DEVICE_PCI_BUS_ID");
         if (eff.n_gpu_layers > 0) {
-            gpu_dev = select_gpu_device_dynamic(eff.pci_bus_id);
-            if (eff.pci_bus_id && eff.pci_bus_id[0] && !gpu_dev) {
-                set_last_error(std::string("requested PCI GPU device not found: ") + eff.pci_bus_id);
+            gpu_dev = select_gpu_device_dynamic(effective_pci, be_req);
+            if (effective_pci && effective_pci[0] != '\0' && !gpu_dev) {
+                set_last_error(std::string("requested PCI GPU device not found: ") + effective_pci);
                 return ZWAAN_STATUS_INVALID_ARGUMENT;
             }
             if (explicit_gpu_backend && !gpu_dev) {
-                set_last_error(std::string("requested backend '") + req_backend + "' is unavailable (refusing silent CPU fallback)");
+                set_last_error(std::string("requested backend '") +
+                               (req_backend ? req_backend : "") +
+                               "' is unavailable (refusing silent CPU fallback)");
                 return ZWAAN_STATUS_UNSUPPORTED;
             }
         } else if (explicit_gpu_backend) {
-            set_last_error(std::string("explicit backend '") + req_backend + "' conflicts with n_gpu_layers=0");
+            set_last_error(std::string("explicit backend '") +
+                           (req_backend ? req_backend : "") +
+                           "' conflicts with n_gpu_layers=0");
             return ZWAAN_STATUS_INVALID_ARGUMENT;
         }
 
@@ -406,8 +409,8 @@ ZWAAN_API zwaan_status_t zwaan_model_load(
         m->engine     = engine;
         m->weights    = std::move(weights);
         m->tokenizer  = std::move(tok);
-        if (eff.pci_bus_id && eff.pci_bus_id[0]) {
-            m->pci_bus_id = zwaan_normalize_pci_bus_id(eff.pci_bus_id);
+        if (effective_pci && effective_pci[0] != '\0') {
+            m->pci_bus_id = zwaan_normalize_pci_bus_id(effective_pci);
         }
         *out_model = m.release();
         return ZWAAN_STATUS_OK;

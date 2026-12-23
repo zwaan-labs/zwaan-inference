@@ -3,6 +3,7 @@
 #include "zwaan_backend.h"
 
 #include <cassert>
+#include <clocale>
 #include <cstdio>
 #include <vector>
 
@@ -65,8 +66,13 @@ int main() {
     assert(zwaan_select_primary_gpu_index(all, nullptr) == 2);
 
     // 4. Explicit PCI bus ID selection overrides capability ranking (works with 8-hex NVML format too!)
+    //    and fails closed when missing, malformed, or whitespace-only (never silently falls back).
     assert(zwaan_select_primary_gpu_index(all, "0000:00:02.0") == 0);
     assert(zwaan_select_primary_gpu_index(all, "00000000:01:00.0") == 2);
+    assert(zwaan_select_primary_gpu_index(all, "0000:99:00.0") == static_cast<size_t>(-1));
+    assert(zwaan_select_primary_gpu_index(all, "not-a-pci-id") == static_cast<size_t>(-1));
+    assert(zwaan_select_primary_gpu_index(all, "   ") == static_cast<size_t>(-1));
+    assert(zwaan_select_primary_gpu_index(all, "") == 2);
 
     // 5. Two equal-capability discrete GPUs: larger free VRAM wins regardless of enumeration index!
     ZwaanBackendCandidate dgpu_small = cuda_dgpu;
@@ -91,18 +97,52 @@ int main() {
     assert(!zwaan_is_metal_plugin_filename("libggml-cpu.so"));
     assert(!zwaan_is_metal_plugin_filename("libggml-blas.so"));
 
-    // 7. Shared backend kind/name mapping across HAL and C ABI lifecycle
+    // 7. Strict backend kind/name mapping and env request normalization across HAL and C ABI lifecycle
     assert(zwaan_backend_kind_from_name("CUDA0") == ZWAAN_BACKEND_CUDA);
+    assert(zwaan_backend_kind_from_name("  cuda1  ") == ZWAAN_BACKEND_CUDA);
     assert(zwaan_backend_kind_from_name("ROCm0") == ZWAAN_BACKEND_ROCM);
     assert(zwaan_backend_kind_from_name("HIP") == ZWAAN_BACKEND_ROCM);
+    assert(zwaan_backend_kind_from_name("hip0") == ZWAAN_BACKEND_ROCM);
     assert(zwaan_backend_kind_from_name("Vulkan0") == ZWAAN_BACKEND_VULKAN);
+    assert(zwaan_backend_kind_from_name("vk") == ZWAAN_BACKEND_VULKAN);
     assert(zwaan_backend_kind_from_name("MTL0") == ZWAAN_BACKEND_METAL);
     assert(zwaan_backend_kind_from_name("Metal") == ZWAAN_BACKEND_METAL);
     assert(zwaan_backend_kind_from_name("CPU") == ZWAAN_BACKEND_CPU);
+    assert(zwaan_backend_kind_from_name("hippo") == ZWAAN_BACKEND_UNKNOWN);
+    assert(zwaan_backend_kind_from_name("chipset") == ZWAAN_BACKEND_UNKNOWN);
+    assert(zwaan_backend_kind_from_name("notcuda") == ZWAAN_BACKEND_UNKNOWN);
+    assert(zwaan_backend_kind_from_name("nonmetal") == ZWAAN_BACKEND_UNKNOWN);
+    assert(zwaan_backend_kind_from_name("subcpu") == ZWAAN_BACKEND_UNKNOWN);
+    assert(zwaan_backend_kind_from_name("CUDA0abc") == ZWAAN_BACKEND_UNKNOWN);
+    assert(zwaan_backend_kind_from_name("auto") == ZWAAN_BACKEND_UNKNOWN);
+    assert(zwaan_backend_kind_from_name("gpu") == ZWAAN_BACKEND_UNKNOWN);
+    assert(zwaan_backend_kind_from_name("   ") == ZWAAN_BACKEND_UNKNOWN);
     assert(zwaan_backend_kind_from_name(nullptr) == ZWAAN_BACKEND_UNKNOWN);
     assert(zwaan_backend_kind_from_name("") == ZWAAN_BACKEND_UNKNOWN);
     assert(std::string(zwaan_backend_kind_name(ZWAAN_BACKEND_METAL)) == "metal");
     assert(std::string(zwaan_backend_kind_name(ZWAAN_BACKEND_UNKNOWN)) == "unknown");
+
+    assert(zwaan_parse_backend_request(nullptr).mode == ZWAAN_BE_REQ_AUTO);
+    assert(zwaan_parse_backend_request("").mode == ZWAAN_BE_REQ_AUTO);
+    assert(zwaan_parse_backend_request(" AUTO ").mode == ZWAAN_BE_REQ_AUTO);
+    assert(zwaan_parse_backend_request("CPU").mode == ZWAAN_BE_REQ_CPU);
+    assert(zwaan_parse_backend_request(" GPU ").mode == ZWAAN_BE_REQ_ANY_GPU);
+    assert(zwaan_parse_backend_request("CUDA").mode == ZWAAN_BE_REQ_SPECIFIC);
+    assert(zwaan_parse_backend_request("CUDA").kind == ZWAAN_BACKEND_CUDA);
+    assert(zwaan_parse_backend_request("  hip ").kind == ZWAAN_BACKEND_ROCM);
+    assert(zwaan_parse_backend_request("MTL0").kind == ZWAAN_BACKEND_METAL);
+    assert(zwaan_parse_backend_request("vk").kind == ZWAAN_BACKEND_VULKAN);
+    assert(zwaan_parse_backend_request("   ").mode == ZWAAN_BE_REQ_INVALID);
+    assert(zwaan_parse_backend_request("hippo").mode == ZWAAN_BE_REQ_INVALID);
+    assert(zwaan_parse_backend_request("opencl").mode == ZWAAN_BE_REQ_INVALID);
+
+    // Locale independence: Turkish locale must not break ASCII folding of 'I' in "HIP".
+    if (std::setlocale(LC_ALL, "tr_TR.UTF-8") != nullptr) {
+        assert(zwaan_backend_kind_from_name("HIP") == ZWAAN_BACKEND_ROCM);
+        assert(zwaan_parse_backend_request("HIP").mode == ZWAAN_BE_REQ_SPECIFIC);
+        assert(zwaan_parse_backend_request("HIP").kind == ZWAAN_BACKEND_ROCM);
+        std::setlocale(LC_ALL, "C");
+    }
 
     // 8. Attention capability negotiation matrix (strict modes never silently override)
     // Strict FlashAttn

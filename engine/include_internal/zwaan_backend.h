@@ -44,13 +44,25 @@ struct ZwaanBackendCaps {
     size_t           total_mem             = 0;
 };
 
+inline bool zwaan_is_ascii_space(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+inline char zwaan_to_ascii_lower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c);
+}
+
+inline bool zwaan_is_ascii_digit(unsigned char c) {
+    return c >= '0' && c <= '9';
+}
+
 // Normalize PCI bus IDs ("00000000:01:00.0", "0000:01:00.0", "01:00.0") to canonical "dddd:bb:dd.f".
 inline std::string zwaan_normalize_pci_bus_id(const char * raw) {
     if (!raw || !*raw) { return {}; }
     std::string s;
     for (const unsigned char * p = reinterpret_cast<const unsigned char *>(raw); *p; ++p) {
-        if (!std::isspace(*p)) {
-            s.push_back(static_cast<char>(std::tolower(*p)));
+        if (!zwaan_is_ascii_space(*p)) {
+            s.push_back(zwaan_to_ascii_lower(*p));
         }
     }
     if (s.empty()) { return {}; }
@@ -123,18 +135,71 @@ inline const char * zwaan_backend_kind_name(ZwaanBackendKind kind) {
     }
 }
 
-inline ZwaanBackendKind zwaan_backend_kind_from_name(const char * backend_name) {
-    if (!backend_name || !*backend_name) { return ZWAAN_BACKEND_UNKNOWN; }
-    std::string lower;
-    for (const unsigned char * p = reinterpret_cast<const unsigned char *>(backend_name); *p; ++p) {
-        lower.push_back(static_cast<char>(std::tolower(*p)));
+inline std::string zwaan_ascii_trim_lower(const char * raw) {
+    if (!raw || !*raw) { return {}; }
+    const unsigned char * start = reinterpret_cast<const unsigned char *>(raw);
+    while (*start && zwaan_is_ascii_space(*start)) { ++start; }
+    const unsigned char * end = start + std::strlen(reinterpret_cast<const char *>(start));
+    while (end > start && zwaan_is_ascii_space(*(end - 1))) { --end; }
+    std::string out;
+    out.reserve(static_cast<size_t>(end - start));
+    for (const unsigned char * p = start; p < end; ++p) {
+        out.push_back(zwaan_to_ascii_lower(*p));
     }
-    if (lower.find("cuda") != std::string::npos)                                    { return ZWAAN_BACKEND_CUDA; }
-    if (lower.find("rocm") != std::string::npos || lower.find("hip") != std::string::npos) { return ZWAAN_BACKEND_ROCM; }
-    if (lower.find("vulkan") != std::string::npos)                                  { return ZWAAN_BACKEND_VULKAN; }
-    if (lower.find("metal") != std::string::npos || lower.find("mtl") != std::string::npos) { return ZWAAN_BACKEND_METAL; }
-    if (lower.find("cpu") != std::string::npos)                                     { return ZWAAN_BACKEND_CPU; }
+    return out;
+}
+
+inline ZwaanBackendKind zwaan_backend_kind_from_name(const char * backend_name) {
+    std::string norm = zwaan_ascii_trim_lower(backend_name);
+    if (norm.empty()) { return ZWAAN_BACKEND_UNKNOWN; }
+    // Strip trailing instance digits (e.g. "CUDA0", "ROCm0", "MTL0", "Vulkan1") without loose substring matching.
+    while (!norm.empty() && zwaan_is_ascii_digit(static_cast<unsigned char>(norm.back()))) {
+        norm.pop_back();
+    }
+    if (norm == "cuda")                        { return ZWAAN_BACKEND_CUDA; }
+    if (norm == "rocm" || norm == "hip")       { return ZWAAN_BACKEND_ROCM; }
+    if (norm == "vulkan" || norm == "vk")      { return ZWAAN_BACKEND_VULKAN; }
+    if (norm == "metal" || norm == "mtl")      { return ZWAAN_BACKEND_METAL; }
+    if (norm == "cpu")                         { return ZWAAN_BACKEND_CPU; }
     return ZWAAN_BACKEND_UNKNOWN;
+}
+
+enum ZwaanBackendRequestMode : uint8_t {
+    ZWAAN_BE_REQ_AUTO     = 0,
+    ZWAAN_BE_REQ_CPU      = 1,
+    ZWAAN_BE_REQ_ANY_GPU  = 2,
+    ZWAAN_BE_REQ_SPECIFIC = 3,
+    ZWAAN_BE_REQ_INVALID  = 4,
+};
+
+struct ZwaanBackendRequest {
+    ZwaanBackendRequestMode mode = ZWAAN_BE_REQ_AUTO;
+    ZwaanBackendKind        kind = ZWAAN_BACKEND_UNKNOWN;
+};
+
+// Normalize ZWAAN_DEVICE_BACKEND env values case-insensitively and fail closed on unknown/whitespace-only inputs.
+inline ZwaanBackendRequest zwaan_parse_backend_request(const char * raw) {
+    if (!raw || raw[0] == '\0') {
+        return {ZWAAN_BE_REQ_AUTO, ZWAAN_BACKEND_UNKNOWN};
+    }
+    const std::string norm = zwaan_ascii_trim_lower(raw);
+    if (norm.empty()) {
+        return {ZWAAN_BE_REQ_INVALID, ZWAAN_BACKEND_UNKNOWN};
+    }
+    if (norm == "auto") {
+        return {ZWAAN_BE_REQ_AUTO, ZWAAN_BACKEND_UNKNOWN};
+    }
+    if (norm == "gpu") {
+        return {ZWAAN_BE_REQ_ANY_GPU, ZWAAN_BACKEND_UNKNOWN};
+    }
+    const ZwaanBackendKind kind = zwaan_backend_kind_from_name(norm.c_str());
+    if (kind == ZWAAN_BACKEND_CPU) {
+        return {ZWAAN_BE_REQ_CPU, ZWAAN_BACKEND_CPU};
+    }
+    if (kind != ZWAAN_BACKEND_UNKNOWN) {
+        return {ZWAAN_BE_REQ_SPECIFIC, kind};
+    }
+    return {ZWAAN_BE_REQ_INVALID, ZWAAN_BACKEND_UNKNOWN};
 }
 
 inline const char * zwaan_backend_compiled_name() {
@@ -160,24 +225,16 @@ inline const char * zwaan_backend_dev_reg_name(ggml_backend_dev_t dev) {
 
 inline bool zwaan_backend_dev_is_metal(ggml_backend_dev_t dev) {
     if (!dev) { return false; }
-    const char * rname = zwaan_backend_dev_reg_name(dev);
-    if (std::strncmp(rname, "Metal", 5) == 0 || std::strncmp(rname, "metal", 5) == 0) {
-        return true;
-    }
-    const char * dname = ggml_backend_dev_name(dev);
-    if (!dname) { return false; }
     // Upstream ggml-metal (1579b02) uses device name "MTL0" while registry name is "Metal".
-    return std::strncmp(dname, "Metal", 5) == 0 ||
-           std::strncmp(dname, "metal", 5) == 0 ||
-           std::strncmp(dname, "MTL", 3) == 0 ||
-           std::strncmp(dname, "mtl", 3) == 0;
+    return zwaan_backend_kind_from_name(zwaan_backend_dev_reg_name(dev)) == ZWAAN_BACKEND_METAL ||
+           zwaan_backend_kind_from_name(ggml_backend_dev_name(dev)) == ZWAAN_BACKEND_METAL;
 }
 
 inline bool zwaan_is_metal_plugin_filename(const std::string & name) {
     std::string lower;
     lower.reserve(name.size());
     for (unsigned char c : name) {
-        lower.push_back(static_cast<char>(std::tolower(c)));
+        lower.push_back(zwaan_to_ascii_lower(c));
     }
     return lower.find("metal") != std::string::npos;
 }
@@ -228,26 +285,15 @@ inline ZwaanBackendCaps zwaan_backend_classify_dev(ggml_backend_dev_t dev) {
     caps.supports_pinned_host = props.caps.host_buffer || (ggml_backend_dev_host_buffer_type(dev) != nullptr);
 
     const char * dname = props.name ? props.name : ggml_backend_dev_name(dev);
-    if (!dname) { dname = ""; }
-    if (std::strncmp(dname, "ROCm", 4) == 0 || std::strncmp(dname, "HIP", 3) == 0) {
-        caps.kind = ZWAAN_BACKEND_ROCM;
-        caps.name = "rocm";
-    } else if (std::strncmp(dname, "CUDA", 4) == 0) {
-        caps.kind = ZWAAN_BACKEND_CUDA;
-        caps.name = "cuda";
-    } else if (std::strncmp(dname, "Vulkan", 6) == 0) {
-        caps.kind = ZWAAN_BACKEND_VULKAN;
-        caps.name = "vulkan";
-    } else if (zwaan_backend_dev_is_metal(dev)) {
-        caps.kind = ZWAAN_BACKEND_METAL;
-        caps.name = "metal";
-    } else if (!caps.is_gpu) {
-        caps.kind = ZWAAN_BACKEND_CPU;
-        caps.name = "cpu";
-    } else {
-        caps.kind = ZWAAN_BACKEND_UNKNOWN;
-        caps.name = "unknown";
+    ZwaanBackendKind bk = zwaan_backend_kind_from_name(dname);
+    if (bk == ZWAAN_BACKEND_UNKNOWN) {
+        bk = zwaan_backend_kind_from_name(zwaan_backend_dev_reg_name(dev));
     }
+    if (bk == ZWAAN_BACKEND_UNKNOWN && !caps.is_gpu) {
+        bk = ZWAAN_BACKEND_CPU;
+    }
+    caps.kind = bk;
+    caps.name = zwaan_backend_kind_name(bk);
 
 #if defined(ZWAAN_CUDA) || defined(ZWAAN_HIP)
     if (!caps.is_uma && caps.supports_async && caps.supports_events &&
@@ -316,13 +362,19 @@ inline size_t zwaan_select_primary_gpu_index(
     const std::vector<ZwaanBackendCandidate> dedup = zwaan_dedup_physical_gpus(candidates);
     if (dedup.empty()) { return static_cast<size_t>(-1); }
 
-    const std::string want_pci = zwaan_normalize_pci_bus_id(explicit_pci_bus_id);
-    if (!want_pci.empty()) {
+    const bool has_explicit_pci = (explicit_pci_bus_id && explicit_pci_bus_id[0] != '\0');
+    if (has_explicit_pci) {
+        const std::string want_pci = zwaan_normalize_pci_bus_id(explicit_pci_bus_id);
+        if (want_pci.empty()) {
+            return static_cast<size_t>(-1);
+        }
         for (const auto & c : dedup) {
             if (c.caps.pci_bus_id == want_pci) {
                 return c.orig_index;
             }
         }
+        // Fail closed: never silently fall back to another GPU when an explicit PCI target is missing/invalid.
+        return static_cast<size_t>(-1);
     }
 
     const ZwaanBackendCandidate * best = &dedup[0];

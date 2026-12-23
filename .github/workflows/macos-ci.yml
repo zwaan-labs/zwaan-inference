@@ -500,6 +500,25 @@ jobs:
           print(f"PASS: relocated CPU tarball doctor JSON valid (ok=True, checks={len(checks)})")
           ' "$DOCTOR_JSON"
           (cd "dist-macos-${ARCH}" && shasum -a 256 -c *.sha256)
+          env -u DYLD_LIBRARY_PATH -u ZWAAN_NATIVE_ENGINE_LIB -u ZWAAN_BACKEND_DIR \
+            bash tools/validation/validate-macos.sh \
+              --backend cpu --profile quick \
+              --model "$PINNED_MODEL_PATH" \
+              --expected-sha256 "$PINNED_MODEL_SHA256" \
+              --lib "$PKG_DIR/libzwaan_native_engine.dylib" \
+              --backend-dir "$PKG_DIR" \
+              --out "out-macos-${ARCH}/validate-macos-reloc-cpu.json"
+          python3 -c '
+          import json, pathlib, sys
+          data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          status = data.get("status")
+          assert status == "PASS", f"relocated CPU inference failed: {status!r}"
+          assert data.get("engine", {}).get("backend_name") == "cpu"
+          inf = data.get("inference") or {}
+          decoded = inf.get("decoded_tokens")
+          assert decoded == 16, f"unexpected decoded_tokens: {decoded!r}"
+          print(f"PASS: relocated CPU tarball live inference ok (decoded_tokens={decoded})")
+          ' "out-macos-${ARCH}/validate-macos-reloc-cpu.json"
 
       - name: Upload macOS validation reports
         if: always()

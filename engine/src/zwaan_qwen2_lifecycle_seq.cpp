@@ -527,6 +527,7 @@ void Qwen2Runner::set_node_observer(NodeObserverFn observer, NodeFilterFn filter
 
 RunnerStats Qwen2Runner::stats() const {
     RunnerStats s = stats_;
+    s.graph_bucket_wraparounds = graph_bucket_wraparounds_;
     s.context_invalid = invalidated_.load(std::memory_order_acquire);
     return s;
 }

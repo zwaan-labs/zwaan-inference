@@ -37,7 +37,7 @@ int main(int argc, char ** argv) {
     }
     const std::string model_path = argv[1];
     bool force_cpu = false;
-    int max_shapes = 72;
+    int max_shapes = 260;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--cpu") {
@@ -84,8 +84,8 @@ int main(int argc, char ** argv) {
         return c;
     };
 
-    // 1. >64 unique shapes (default 72; configurable via --max-shapes to probe >256 boundary),
-    //    each executed twice to hit warmup+capture within ggml-cuda's 10s graph cache lifetime.
+    // 1. Default 260 unique shapes (exceeds 256-slot arena to assert deterministic wraparound telemetry);
+    //    configurable via --max-shapes for fast sanitizer runs.
     {
         std::unique_ptr<Qwen2Runner> r;
         ExecResult cr = Qwen2Runner::create(*model, make_cfg(), r);
@@ -102,9 +102,18 @@ int main(int argc, char ** argv) {
                 }
             }
         }
-        std::cout << "PASS [stress_" << max_shapes << "_shapes] builds=" << r->stats().graph_builds
-                  << " allocs=" << r->stats().graph_allocs
-                  << " reuses=" << r->stats().graph_reuses << "\n";
+        const RunnerStats st = r->stats();
+        if (max_shapes > 256) {
+            require(st.graph_bucket_wraparounds >= static_cast<uint64_t>(max_shapes - 256),
+                    "expected graph_bucket_wraparounds >= max_shapes - 256");
+        } else {
+            require(st.graph_bucket_wraparounds == 0,
+                    "unexpected graph_bucket_wraparounds within 256 unique shapes");
+        }
+        std::cout << "PASS [stress_" << max_shapes << "_shapes] builds=" << st.graph_builds
+                  << " allocs=" << st.graph_allocs
+                  << " reuses=" << st.graph_reuses
+                  << " wraparounds=" << st.graph_bucket_wraparounds << "\n";
     }
 
     // 2. Alternating prefill/decode shapes + context reset + destroy/recreate (3 cycles) + 128-step decode
@@ -175,6 +184,33 @@ int main(int argc, char ** argv) {
         t1.join();
         require(!failed.load(), "concurrent two-context execution failed");
         std::cout << "PASS [stress_concurrent_two_contexts]\n";
+    }
+
+    // 4. Non-empty KV growth without reset: alternating chunk sizes on one growing sequence.
+    {
+        std::vector<int32_t> ref_tokens;
+        const std::vector<int32_t> chunks = {16, 1, 2, 3, 5, 1, 7, 1, 1};
+        for (int run = 0; run < 2; ++run) {
+            std::unique_ptr<Qwen2Runner> r;
+            require(Qwen2Runner::create(*model, make_cfg(), r).ok() && r != nullptr, "create kv growth failed");
+            std::vector<int32_t> seq_out;
+            int32_t pos = 0;
+            for (int32_t ch : chunks) {
+                std::vector<int32_t> toks(static_cast<size_t>(ch), 37 + (pos % 17));
+                require(r->eval_tokens(toks.data(), toks.size(), pos, true).ok(), "kv growth eval failed");
+                pos += ch;
+                require(r->kv_pos_max(0) == pos - 1, "unexpected kv_pos_max during non-empty growth");
+                int32_t tok = -1;
+                require(r->sample_greedy(-1, tok).ok() && tok >= 0, "kv growth sample failed");
+                seq_out.push_back(tok);
+            }
+            if (run == 0) {
+                ref_tokens = seq_out;
+            } else {
+                require(seq_out == ref_tokens, "non-deterministic tokens during non-empty KV growth");
+            }
+        }
+        std::cout << "PASS [stress_non_empty_kv_growth] final_pos=" << (16 + 1 + 2 + 3 + 5 + 1 + 7 + 1 + 1) << "\n";
     }
 
     std::cout << "ALL test_zwaan_cuda_graph_stress PASSED (gpu=" << (gpu_dev ? 1 : 0) << ")\n";

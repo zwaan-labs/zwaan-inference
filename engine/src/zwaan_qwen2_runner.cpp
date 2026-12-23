@@ -431,7 +431,12 @@ ExecResult Qwen2Runner::create(
     cd.attn_semantics.backend_name    = use_gpu_kv_eff ? (ggml_backend_name(r->gpu_backend_)) : "cpu";
     cd.attn_semantics.device_arch     = use_gpu_kv_eff ? (ggml_backend_dev_description(gpu_dev)) : "cpu";
     cd.attn_semantics.kernel_version  = "ggml-1579b02";
-    cd.attn_semantics.effective_accum = r->use_flash_attn_ ? AccumPrecision::F16 : AccumPrecision::F32;
+    // CPU FlashAttention uses F32 accumulators (ggml-cpu/ops.cpp). CUDA FlashAttention chooses
+    // half2 (F16) vs float (F32) VKQ accumulators per kernel/tile/head_dim internally and ignores
+    // ggml_flash_attn_ext_get_prec, so report Unknown on GPU FA instead of mislabeling as F16.
+    cd.attn_semantics.effective_accum = r->use_flash_attn_
+        ? (use_gpu_kv_eff ? AccumPrecision::Unknown : AccumPrecision::F32)
+        : AccumPrecision::F32;
     cd.attn_semantics.flash_attn_on   = r->use_flash_attn_;
     cd.attn_semantics.kv_rotation_on  = kv_rot_on;
     cd.attn_semantics.swa_enabled     = arch.any_swa_layer;

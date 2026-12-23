@@ -811,6 +811,8 @@ ExecResult Qwen2Runner::create(
         sched_op_offload = true;
         r->stats_.last_op_offload_reason = "no_cpu_moe_experts";
     }
+    r->stats_.last_prefill_op_offload_enabled = sched_op_offload;
+    r->stats_.last_prefill_op_offload_reason  = r->stats_.last_op_offload_reason;
     if (!r->recreate_sched(sched_op_offload)) {
         return {ExecStatus::OutOfMemory, "ggml_backend_sched_new failed"};
     }

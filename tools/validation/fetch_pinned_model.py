@@ -39,6 +39,7 @@ class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         parsed = urllib.parse.urlparse(newurl)
         if parsed.scheme != "https":
             raise urllib.error.URLError(f"refusing non-HTTPS redirect target scheme: {parsed.scheme!r}")
+        print(f"FIXTURE_FETCH_REDIRECT: {code} -> {parsed.scheme}://{parsed.netloc}", file=sys.stderr)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -171,12 +172,12 @@ def fetch_pinned_model(
     expected_sha256: str,
     expected_bytes: int,
     cache_path: Path | None = None,
-    max_attempts: int = 6,
+    max_attempts: int = 5,
     base_delay_s: float = 2.0,
     max_delay_s: float = 30.0,
-    socket_timeout_s: float = 30.0,
+    socket_timeout_s: float = 70.0,
     max_attempt_seconds: float = 180.0,
-    max_total_seconds: float = 420.0,
+    max_total_seconds: float = 540.0,
     allow_insecure_http: bool = False,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[bool, int]:
@@ -277,12 +278,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expected-rev", required=True)
     ap.add_argument("--expected-sha256", required=True)
     ap.add_argument("--expected-bytes", type=int, required=True)
-    ap.add_argument("--max-attempts", type=int, default=6)
+    ap.add_argument("--max-attempts", type=int, default=5)
     ap.add_argument("--base-delay-s", type=float, default=2.0)
     ap.add_argument("--max-delay-s", type=float, default=30.0)
-    ap.add_argument("--socket-timeout-s", type=float, default=30.0)
+    ap.add_argument("--socket-timeout-s", type=float, default=70.0)
     ap.add_argument("--max-attempt-seconds", type=float, default=180.0)
-    ap.add_argument("--max-total-seconds", type=float, default=420.0)
+    ap.add_argument("--max-total-seconds", type=float, default=540.0)
     ap.add_argument("--github-output", action="store_true")
     args = ap.parse_args(argv)
 

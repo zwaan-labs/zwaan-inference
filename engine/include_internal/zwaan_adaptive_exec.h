@@ -405,17 +405,21 @@ inline CpuThreadDecision select_cpu_threads(const CpuThreadPolicyInput & in) {
         return out;
     }
 
-    int32_t chosen = in.is_batch ? log : ddr_opt;
+    // Pure uint64_t DDR streaming sweeps can saturate at <physical_cores (e.g. 3/4), which
+    // under-provisions compute+DDR quantized MoE decode (measured -10% vs physical_cores).
+    // Default auto decode to physical_cores (avoiding SMT contention) and prefill to logical_cores;
+    // keep ddr_opt_threads reported for telemetry and apply thermal caps below.
+    int32_t chosen = in.is_batch ? log : phys;
     const bool crit_hot = in.pkg_temp_c >= 92.0;
     const bool warn_hot = in.pkg_temp_c >= 85.0;
     if (crit_hot) {
         chosen = std::min(chosen, std::max<int32_t>(1, phys - 1));
-        out.reason = in.is_batch ? "auto_batch_thermal_crit" : "auto_ddr_thermal_crit";
+        out.reason = in.is_batch ? "auto_batch_thermal_crit" : "auto_decode_thermal_crit";
     } else if (warn_hot) {
         chosen = std::min(chosen, phys);
-        out.reason = in.is_batch ? "auto_batch_thermal_warn" : "auto_ddr_thermal_warn";
+        out.reason = in.is_batch ? "auto_batch_thermal_warn" : "auto_decode_thermal_warn";
     } else {
-        out.reason = in.is_batch ? "auto_batch_logical" : (!in.ddr_bw_by_threads.empty() ? "auto_ddr_saturation" : "auto_physical_cores");
+        out.reason = in.is_batch ? "auto_batch_logical" : "auto_physical_cores";
     }
     out.threads = std::clamp(chosen, 1, log);
     return out;

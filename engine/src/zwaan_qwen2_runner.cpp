@@ -734,6 +734,31 @@ ExecResult Qwen2Runner::create(
     backends.push_back(r->cpu_backend_);
     bufts.push_back(ggml_backend_get_default_buffer_type(r->cpu_backend_));
 
+    // Z6.1 B.2: hardware-aware CPU thread resolution (only probes DDR when caller passes <= 0).
+    r->cpu_phys_cores_    = platform::cpu_physical_cores();
+    r->cpu_logical_cores_ = platform::cpu_logical_cores();
+    const double init_temp_c = platform::cpu_package_temp_c();
+    r->stats_.hw_cpu_phys_cores    = r->cpu_phys_cores_;
+    r->stats_.hw_cpu_logical_cores = r->cpu_logical_cores_;
+    r->stats_.hw_cpu_temp_c        = init_temp_c;
+    if (cfg.n_threads <= 0 || cfg.n_threads_batch <= 0) {
+        const auto ddr_sweep = probe_ddr_thread_sweep(r->cpu_phys_cores_, r->cpu_logical_cores_);
+        double peak_ddr = 0.0;
+        for (const auto & [nt, bw] : ddr_sweep) { peak_ddr = std::max(peak_ddr, bw); }
+        if (peak_ddr > 0.0) { r->stats_.hw_ddr_bw_gbs = peak_ddr; }
+        CpuThreadPolicyInput d_in{cfg.n_threads, r->cpu_phys_cores_, r->cpu_logical_cores_, false, init_temp_c, ddr_sweep};
+        CpuThreadPolicyInput b_in{cfg.n_threads_batch, r->cpu_phys_cores_, r->cpu_logical_cores_, true, init_temp_c, ddr_sweep};
+        const CpuThreadDecision d_dec = select_cpu_threads(d_in);
+        const CpuThreadDecision b_dec = select_cpu_threads(b_in);
+        r->cfg_.n_threads       = d_dec.threads;
+        r->cfg_.n_threads_batch = b_dec.threads;
+        r->auto_threads_decode_ = (cfg.n_threads <= 0);
+        r->stats_.hw_ddr_opt_threads   = d_dec.ddr_opt_threads;
+        r->stats_.thread_policy_reason = (cfg.n_threads <= 0) ? d_dec.reason : b_dec.reason;
+    }
+    r->stats_.resolved_n_threads       = r->cfg_.n_threads;
+    r->stats_.resolved_n_threads_batch = r->cfg_.n_threads_batch;
+
     const size_t nodes_per_layer = arch.moe.enabled
         ? static_cast<size_t>((r->is_hybrid_ ? 260 : 160) + arch.moe.n_expert_used * 8)
         : (r->is_hybrid_ ? 240u : (arch.ple_dim > 0 ? 160u : 128u));

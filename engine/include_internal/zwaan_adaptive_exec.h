@@ -13,6 +13,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace zwaan::native {
@@ -288,6 +290,126 @@ inline AdaptiveHardwareProfile probe_adaptive_hardware(
         prof.gpu_moe_gflops = probe_matmul_gflops(gpu_backend, nullptr, 4);
     }
     return prof;
+}
+
+// Z6.1 Phase B.2: hardware-aware CPU thread selection (zero hardcoded 4-thread rule).
+struct CpuThreadPolicyInput {
+    int32_t                                 requested_threads = 0; // <= 0 means auto
+    int32_t                                 physical_cores    = 1;
+    int32_t                                 logical_cores     = 1;
+    bool                                    is_batch          = false;
+    double                                  pkg_temp_c        = -1.0; // < 0 means unavailable
+    std::vector<std::pair<int32_t, double>> ddr_bw_by_threads; // (threads, GB/s)
+};
+
+struct CpuThreadDecision {
+    int32_t      threads          = 1;
+    int32_t      ddr_opt_threads  = 1;
+    const char * reason           = "explicit";
+};
+
+inline CpuThreadDecision select_cpu_threads(const CpuThreadPolicyInput & in) {
+    CpuThreadDecision out{};
+    const int32_t phys = std::max<int32_t>(1, in.physical_cores);
+    const int32_t log  = std::max<int32_t>(phys, in.logical_cores);
+
+    int32_t ddr_opt = phys;
+    if (!in.ddr_bw_by_threads.empty()) {
+        double peak = 0.0;
+        for (const auto & [t, bw] : in.ddr_bw_by_threads) {
+            if (t >= 1 && bw > peak) { peak = bw; }
+        }
+        if (peak > 0.0) {
+            int32_t best = log;
+            for (const auto & [t, bw] : in.ddr_bw_by_threads) {
+                if (t >= 1 && bw >= peak * 0.97 && t < best) {
+                    best = t;
+                }
+            }
+            ddr_opt = std::clamp(best, 1, log);
+        }
+    }
+    out.ddr_opt_threads = ddr_opt;
+
+    if (in.requested_threads > 0) {
+        out.threads = in.requested_threads;
+        out.reason  = "explicit";
+        return out;
+    }
+
+    int32_t chosen = in.is_batch ? log : ddr_opt;
+    const bool crit_hot = in.pkg_temp_c >= 92.0;
+    const bool warn_hot = in.pkg_temp_c >= 85.0;
+    if (crit_hot) {
+        chosen = std::min(chosen, std::max<int32_t>(1, phys - 1));
+        out.reason = in.is_batch ? "auto_batch_thermal_crit" : "auto_ddr_thermal_crit";
+    } else if (warn_hot) {
+        chosen = std::min(chosen, phys);
+        out.reason = in.is_batch ? "auto_batch_thermal_warn" : "auto_ddr_thermal_warn";
+    } else {
+        out.reason = in.is_batch ? "auto_batch_logical" : (!in.ddr_bw_by_threads.empty() ? "auto_ddr_saturation" : "auto_physical_cores");
+    }
+    out.threads = std::clamp(chosen, 1, log);
+    return out;
+}
+
+// Fast (~25 ms) multi-threaded DDR read bandwidth sweep across candidate thread counts up to `max_threads`.
+inline std::vector<std::pair<int32_t, double>> probe_ddr_thread_sweep(int32_t phys_cores, int32_t logical_cores) {
+    const int32_t log = std::max<int32_t>(1, logical_cores);
+    const int32_t phys = std::clamp(phys_cores, 1, log);
+    std::vector<int32_t> cands;
+    auto add_c = [&](int32_t t) {
+        if (t >= 1 && t <= log && std::find(cands.begin(), cands.end(), t) == cands.end()) {
+            cands.push_back(t);
+        }
+    };
+    add_c(1);
+    if (phys >= 2) { add_c(2); }
+    if (phys >= 3) { add_c(phys - 1); }
+    add_c(phys);
+    if (log > phys) { add_c(log); }
+    std::sort(cands.begin(), cands.end());
+
+    constexpr size_t kBytes = 64ULL << 20;
+    const size_t n_u64 = kBytes / sizeof(uint64_t);
+    std::vector<uint64_t> buf(n_u64, 0xA5A5A5A55A5A5A5AULL);
+
+    auto measure_once = [&](int32_t nt) -> double {
+        using Clock = std::chrono::steady_clock;
+        const auto t0 = Clock::now();
+        std::vector<std::thread> ths;
+        ths.reserve(static_cast<size_t>(nt));
+        std::vector<uint64_t> sinks(static_cast<size_t>(nt), 0);
+        const size_t chunk = n_u64 / static_cast<size_t>(nt);
+        for (int32_t tid = 0; tid < nt; ++tid) {
+            ths.emplace_back([&, tid]() {
+                const size_t beg = static_cast<size_t>(tid) * chunk;
+                const size_t end = (tid + 1 == nt) ? n_u64 : (beg + chunk);
+                uint64_t acc = 0;
+                for (size_t i = beg; i + 7 < end; i += 8) {
+                    acc += buf[i] + buf[i + 1] + buf[i + 2] + buf[i + 3] +
+                           buf[i + 4] + buf[i + 5] + buf[i + 6] + buf[i + 7];
+                }
+                sinks[static_cast<size_t>(tid)] = acc;
+            });
+        }
+        for (auto & th : ths) { th.join(); }
+        volatile uint64_t keep = 0;
+        for (uint64_t v : sinks) { keep ^= v; }
+        (void) keep;
+        const double s = std::chrono::duration<double>(Clock::now() - t0).count();
+        return s > 1e-6 ? (static_cast<double>(kBytes) / s / 1e9) : 0.0;
+    };
+
+    std::vector<std::pair<int32_t, double>> results;
+    results.reserve(cands.size());
+    (void) measure_once(1); // warm pages
+    for (int32_t nt : cands) {
+        const double r1 = measure_once(nt);
+        const double r2 = measure_once(nt);
+        results.emplace_back(nt, std::max(r1, r2));
+    }
+    return results;
 }
 
 } // namespace zwaan::native

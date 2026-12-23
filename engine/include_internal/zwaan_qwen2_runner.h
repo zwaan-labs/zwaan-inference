@@ -536,6 +536,14 @@ struct RunnerStats {
     double   hw_ddr_bw_gbs            = 0.0;
     double   hw_cpu_moe_gflops        = 0.0;
     double   hw_gpu_moe_gflops        = 0.0;
+    // Z6.1 Phase B.2 hardware-aware thread selection observability.
+    int32_t  resolved_n_threads       = 0;
+    int32_t  resolved_n_threads_batch = 0;
+    int32_t  hw_cpu_phys_cores        = 0;
+    int32_t  hw_cpu_logical_cores     = 0;
+    int32_t  hw_ddr_opt_threads       = 0;
+    double   hw_cpu_temp_c            = -1.0;
+    const char * thread_policy_reason = "explicit";
 };
 
 // Lightweight RAII pinned host buffer backed by ggml_backend_dev_host_buffer_type (CUDA_Host etc.)
@@ -913,6 +921,11 @@ private:
     ggml_type                 cpu_exp_type_      = GGML_TYPE_Q4_0;
     double                    cpu_exp_bpp_       = 0.5625;
     AdaptiveHardwareProfile   hw_prof_{};
+    bool                      auto_threads_decode_ = false;
+    int32_t                   cpu_phys_cores_      = 1;
+    int32_t                   cpu_logical_cores_   = 1;
+    uint32_t                  thermal_check_ctr_   = 0;
+    bool                      thermal_throttled_   = false;
 
     std::atomic<bool>         invalidated_{false};
     std::atomic<bool>         cancel_flag_{false};

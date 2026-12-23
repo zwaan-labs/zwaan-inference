@@ -1,5 +1,6 @@
 // G0.5 Dynamic hardware discovery, PCI bus ID normalization, multi-backend physical-GPU
 // deduplication (zero double-budgeting), and capability-based selection independent of enum order.
+#include "zwaan_adaptive_exec.h"
 #include "zwaan_admission.h"
 #include "zwaan_backend.h"
 
@@ -319,6 +320,45 @@ int main() {
         assert(s_psi.pressure_level() == ZWAAN_PRESSURE_CRITICAL);
     }
 
-    std::printf("test_zwaan_hardware_discovery: ALL 10 CASES PASS\n");
+    // 11. Cost-model op_offload invariants (no hardcoded prompt-length crossover)
+    {
+        zwaan::native::OpOffloadModelInput mi{};
+        mi.n_moe_layers = 30; mi.n_experts = 128; mi.n_experts_used = 8;
+        mi.cpu_exp_bytes = 12418ULL * 1024 * 1024;
+        mi.max_single_exp_tensor_bytes = 210ULL * 1024 * 1024;
+        mi.exp_bytes_per_param = 0.5625;
+        mi.free_vram_bytes = 2000ULL * 1024 * 1024;
+        mi.vram_reserve_bytes = 256ULL * 1024 * 1024;
+        mi.pcie_h2d_bps = 3.12e9;
+        mi.ddr_bw_bps = 43.2e9;
+        mi.cpu_moe_gflops = 135.0;
+        mi.gpu_moe_gflops = 2500.0;
+
+        mi.n_tokens = 1;
+        assert(!zwaan::native::estimate_op_offload(mi).enable_offload);
+        mi.n_tokens = 64;
+        assert(!zwaan::native::estimate_op_offload(mi).enable_offload);
+        mi.n_tokens = 512;
+        assert(zwaan::native::estimate_op_offload(mi).enable_offload);
+
+        // Tight VRAM must fail safe to CPU.
+        mi.free_vram_bytes = 300ULL * 1024 * 1024;
+        assert(!zwaan::native::estimate_op_offload(mi).enable_offload);
+
+        // Higher CPU matmul throughput (e.g. CPU_REPACK) must favor CPU longer.
+        mi.free_vram_bytes = 2000ULL * 1024 * 1024;
+        mi.n_tokens = 256;
+        mi.cpu_moe_gflops = 135.0;
+        const bool oo_slow_cpu = zwaan::native::estimate_op_offload(mi).enable_offload;
+        mi.cpu_moe_gflops = 240.0;
+        const bool oo_fast_cpu = zwaan::native::estimate_op_offload(mi).enable_offload;
+        assert(oo_slow_cpu && !oo_fast_cpu);
+
+        // Zero CPU MoE bytes preserves offload=true default.
+        mi.cpu_exp_bytes = 0;
+        assert(zwaan::native::estimate_op_offload(mi).enable_offload);
+    }
+
+    std::printf("test_zwaan_hardware_discovery: ALL 11 CASES PASS\n");
     return 0;
 }

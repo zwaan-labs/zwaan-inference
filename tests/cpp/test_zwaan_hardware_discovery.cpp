@@ -368,12 +368,13 @@ int main() {
         };
         // Explicit thread count is always preserved verbatim.
         assert(select_cpu_threads({5, 4, 8, false, 60.0, z60_sweep}).threads == 5);
-        // Auto decode picks smallest thread count hitting >=97% of DDR peak (3t, not hardcoded 4t),
-        // and never selects SMT siblings above physical_cores even if a synthetic streaming peak sits at log.
+        // Auto decode selects physical_cores (avoiding both SMT contention and under-provisioned
+        // pure-streaming DDR dips), while still reporting ddr_opt_threads for telemetry.
         const auto d_cool = select_cpu_threads({0, 4, 8, false, 60.0, z60_sweep});
-        assert(d_cool.threads == 3 && d_cool.ddr_opt_threads == 3);
+        assert(d_cool.threads == 4 && d_cool.ddr_opt_threads == 3);
         const std::vector<std::pair<int32_t, double>> smt_peak = {{1, 20.0}, {2, 34.0}, {4, 38.0}, {8, 41.0}};
         assert(select_cpu_threads({0, 4, 8, false, 59.0, smt_peak}).threads == 4);
+        assert(select_cpu_threads({0, 8, 16, false, 60.0, {}}).threads == 8);
         // Auto batch uses logical cores when cool, caps to phys at >=85C, caps to phys-1 at >=92C.
         assert(select_cpu_threads({0, 4, 8, true, 65.0, z60_sweep}).threads == 8);
         assert(select_cpu_threads({0, 4, 8, true, 87.0, z60_sweep}).threads == 4);

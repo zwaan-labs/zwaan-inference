@@ -30,6 +30,10 @@ concurrency:
 env:
   LLAMA_CPP_REV: 1579b02545274244eb159d204218d8dfab37baf0
   MANYLINUX_IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
+  PINNED_MODEL_REV: "9217f5db79a29953eb74d5343926648285ec7e67"
+  PINNED_MODEL_URL: "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_0.gguf"
+  PINNED_MODEL_BYTES: "428730208"
+  PINNED_MODEL_SHA256: "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed"
 
 jobs:
   changes:
@@ -291,11 +295,40 @@ jobs:
           path: validation-source.json
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         if: inputs.native_model_validation
+      - name: Restore pinned model fixture cache (exact key only)
+        id: fixture-restore
+        if: inputs.native_model_validation
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/model-fixture-cache
+          key: model-fixture-v1-${{ env.PINNED_MODEL_REV }}-${{ env.PINNED_MODEL_SHA256 }}
+
+      - name: Fetch or verify pinned model fixture (retries + SHA256)
+        id: fixture-fetch
+        if: inputs.native_model_validation
+        run: |
+          set -euo pipefail
+          python3 tools/validation/fetch_pinned_model.py \
+            --url "$PINNED_MODEL_URL" \
+            --cache-path "$RUNNER_TEMP/model-fixture-cache/qwen2.5-0.5b-instruct-q4_0.gguf" \
+            --out "$RUNNER_TEMP/qwen2.5-0.5b-instruct-q4_0.gguf" \
+            --expected-rev "$PINNED_MODEL_REV" \
+            --expected-sha256 "$PINNED_MODEL_SHA256" \
+            --expected-bytes "$PINNED_MODEL_BYTES" \
+            --github-output
+
+      - name: Save verified model fixture cache (trusted main only)
+        if: inputs.native_model_validation && steps.fixture-restore.outputs.cache-hit != 'true' && steps.fixture-fetch.outputs.cache_hit_valid != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/model-fixture-cache
+          key: model-fixture-v1-${{ env.PINNED_MODEL_REV }}-${{ env.PINNED_MODEL_SHA256 }}
+
       - name: Required pinned-model native CPU validation
         if: inputs.native_model_validation
         env:
-          MODEL_REVISION: 9217f5db79a29953eb74d5343926648285ec7e67
-          MODEL_SHA256: 7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed
+          MODEL_REVISION: ${{ env.PINNED_MODEL_REV }}
+          MODEL_SHA256: ${{ env.PINNED_MODEL_SHA256 }}
         run: |
           set -euo pipefail
           GGML_LIB_DIR="$(dirname "$(find ggml-substrate/build -name 'libggml.so' | head -n1)")"
@@ -304,10 +337,6 @@ jobs:
           export ZWAAN_NATIVE_ENGINE_LIB="$PWD/build-native/out/libzwaan_native_engine.so"
           export ZWAAN_G3_NATIVE_NGL=0
           export ZWAAN_G3_NATIVE_MODEL="$RUNNER_TEMP/qwen2.5-0.5b-instruct-q4_0.gguf"
-          curl --proto '=https' --fail --silent --show-error --location --retry 3 --max-time 300 \
-            "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/$MODEL_REVISION/qwen2.5-0.5b-instruct-q4_0.gguf" \
-            --output "$ZWAAN_G3_NATIVE_MODEL"
-          printf '%s  %s\n' "$MODEL_SHA256" "$ZWAAN_G3_NATIVE_MODEL" | sha256sum -c -
           python3 tools/validation/run.py --library "$ZWAAN_NATIVE_ENGINE_LIB" \
             --artifact-revision "$GITHUB_SHA" --model "$ZWAAN_G3_NATIVE_MODEL" \
             --model-revision "$MODEL_REVISION" --model-sha256 "$MODEL_SHA256" \

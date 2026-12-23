@@ -451,6 +451,7 @@ struct RunnerStats {
     uint64_t graph_allocs          = 0;
     uint64_t graph_reuses          = 0;
     uint64_t graph_bucket_wraparounds = 0;
+    uint32_t graph_bucket_count    = 0;
     uint64_t sync_calls            = 0;
     uint64_t last_graph_build_us   = 0;
     uint64_t last_graph_alloc_us   = 0;
@@ -622,6 +623,7 @@ public:
     bool                       uses_paged_kv() const { return cfg_.paged_kv; }
     bool                       has_recurrent_state() const { return is_hybrid_; }
     bool                       qsa_active() const { return qsa_active_; }
+    bool                       qsa_uses_f16_mask() const { return qsa_active_ && use_flash_attn_ && qsa_use_li_op_; }
     NativeMoEStreamer *        moe_streamer() { return moe_streamer_.get(); }
     const NativeMoEStreamer *  moe_streamer() const { return moe_streamer_.get(); }
     NativeMemoryEstimate       memory_estimate() const;

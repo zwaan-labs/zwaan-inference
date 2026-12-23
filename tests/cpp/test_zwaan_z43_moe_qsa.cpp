@@ -108,13 +108,23 @@ struct DetRng {
     }
 };
 
-// Build a synthetic Qwen4Exp GGUF with configurable indexer.top_k & kpool for long-context QSA tests.
-std::string write_qwen4_qsa_fixture(const std::string & dir, int64_t top_k, int64_t kpool, int64_t n_ctx_train) {
-    const std::string path = dir + "/qwen4_qsa_tk" + std::to_string(top_k) + "_kp" + std::to_string(kpool) + ".gguf";
+// Build a synthetic Qwen4Exp GGUF with configurable indexer.top_k, kpool, head_dim & indexer dim.
+std::string write_qwen4_qsa_fixture(
+        const std::string & dir,
+        int64_t             top_k,
+        int64_t             kpool,
+        int64_t             n_ctx_train,
+        int64_t             hd = 16,
+        int64_t             idx_dim = 16,
+        uint32_t            rsec0 = 4,
+        uint32_t            rsec1 = 4) {
+    const std::string path = dir + "/qwen4_qsa_tk" + std::to_string(top_k) +
+        "_kp" + std::to_string(kpool) + "_hd" + std::to_string(hd) +
+        "_id" + std::to_string(idx_dim) + ".gguf";
     gguf_context * gc = gguf_init_empty();
-    const int64_t n_embd = 64, n_head = 4, n_kv = 2, hd = 16, n_vocab = 64, n_ff = 128;
+    const int64_t n_embd = 64, n_head = 4, n_kv = 2, n_vocab = 64, n_ff = 128;
     const int64_t n_layers = 4, hc = 4, hc_lr = 16, n_exp = 4, n_used = 2, n_ff_exp = 32;
-    const int64_t idx_nh = 4, idx_dim = 16, ssm_k = 4, ssm_d = 16, ssm_nv = 2, ssm_nk = 2;
+    const int64_t idx_nh = 4, ssm_k = 4, ssm_d = 16, ssm_nv = 2, ssm_nk = 2;
     const int64_t key_dim = ssm_d * ssm_nk, val_dim = ssm_d * ssm_nv, conv_dim = 2 * key_dim + val_dim;
 
     gguf_set_val_str(gc, "general.architecture", "qwen4exp");
@@ -130,7 +140,7 @@ std::string write_qwen4_qsa_fixture(const std::string & dir, int64_t top_k, int6
     gguf_set_val_f32(gc, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
     gguf_set_val_f32(gc, "qwen4exp.rope.freq_base", 10000.0f);
     gguf_set_val_u32(gc, "qwen4exp.rope.dimension_count", hd);
-    const uint32_t rsec[4] = {4, 4, 0, 0};
+    const uint32_t rsec[4] = {rsec0, rsec1, 0, 0};
     gguf_set_arr_data(gc, "qwen4exp.rope.dimension_sections", GGUF_TYPE_UINT32, rsec, 4);
     gguf_set_val_u32(gc, "qwen4exp.vocab_size", n_vocab);
     gguf_set_val_u32(gc, "qwen4exp.expert_count", n_exp);
@@ -168,7 +178,7 @@ std::string write_qwen4_qsa_fixture(const std::string & dir, int64_t top_k, int6
     gguf_set_val_u32(gc, "tokenizer.ggml.padding_token_id", 0);
     gguf_set_val_bool(gc, "tokenizer.ggml.add_bos_token", false);
 
-    ggml_init_params gp{16ULL << 20, nullptr, false};
+    ggml_init_params gp{64ULL << 20, nullptr, false};
     ggml_context * tc = ggml_init(gp);
     DetRng rng;
     auto add_t = [&](const std::string & name, std::vector<int64_t> ne, float amp = 0.1f, float fill = 0.0f, bool is_fill = false) {
@@ -475,6 +485,132 @@ void test_qsa_long_context(bool use_gpu, ggml_backend_dev_t gpu_dev) {
             }
         }
         std::printf("[QSA DYNAMIC DIMS gpu=%d chunks=12,4,8,5,1] PASS\n", use_gpu ? 1 : 0);
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
+void test_qsa_gpu_flash_attn_and_unsupported(ggml_backend_dev_t gpu_dev) {
+    std::printf("\n--- QSA GPU FlashAttention, qsa_f16_mask & Unsupported Rejection ---\n");
+    std::string dtmpl = (std::filesystem::temp_directory_path() / "zwaan_z43_qsafa_XXXXXX").string();
+    std::vector<char> dbuf(dtmpl.begin(), dtmpl.end()); dbuf.push_back('\0');
+    char * dptr = mkdtemp(dbuf.data());
+    check(dptr != nullptr, "mkdtemp for QSA FA fixture");
+    if (!dptr) { return; }
+    const std::string dir(dptr);
+
+    // 1. Explicit unsupported-capability handling: hd=16 with FlashAttn requested must fail closed.
+    {
+        const std::string unsup_path = write_qwen4_qsa_fixture(dir, /*top_k=*/16, /*kpool=*/4, /*n_ctx_train=*/4096);
+        WeightMaterializeOptions mo{};
+        mo.n_gpu_layers = 99;
+        mo.gpu_device = gpu_dev;
+        std::unique_ptr<NativeWeightModel> model;
+        auto lr = NativeWeightModel::load(unsup_path, mo, model);
+        check(lr.ok, "load hd=16 QSA fixture: " + lr.error);
+        if (lr.ok) {
+            Qwen2ContextConfig cc{};
+            cc.n_ctx = 256;
+            cc.n_ubatch = 64;
+            cc.paged_kv = true;
+            cc.paged_block_size = 16;
+            cc.kv_offload = true;
+            cc.attn_dispatch = AttentionDispatch::FlashAttn;
+            std::unique_ptr<Qwen2Runner> runner;
+            auto cr = Qwen2Runner::create(*model, cc, runner);
+            check(cr.status == ExecStatus::Unsupported && runner == nullptr,
+                  "GPU FlashAttn on unsupported hd=16 must return Unsupported (no silent Standard fallback)");
+        }
+    }
+
+    // 2. Supported GPU FlashAttention (hd=64) + Lightning Indexer (idx_dim=128, n_head=4) -> qsa_f16_mask=true.
+    {
+        const std::string fa_path = write_qwen4_qsa_fixture(
+            dir, /*top_k=*/16, /*kpool=*/4, /*n_ctx_train=*/4096,
+            /*hd=*/64, /*idx_dim=*/128, /*rsec0=*/16, /*rsec1=*/16);
+        WeightMaterializeOptions mo{};
+        mo.n_gpu_layers = 99;
+        mo.gpu_device = gpu_dev;
+        std::unique_ptr<NativeWeightModel> model;
+        auto lr = NativeWeightModel::load(fa_path, mo, model);
+        check(lr.ok, "load FA QSA fixture (hd=64, idx_dim=128): " + lr.error);
+        if (lr.ok) {
+            const std::vector<int32_t> chunks = {4, 4, 4, 4, 8, 5, 1};
+            std::vector<int32_t> ref_toks;
+            std::vector<float> ref_logits;
+            for (int run = 0; run < 2; ++run) {
+                Qwen2ContextConfig cc{};
+                cc.n_ctx = 256;
+                cc.n_ubatch = 64;
+                cc.paged_kv = true;
+                cc.paged_block_size = 16;
+                cc.kv_offload = true;
+                cc.attn_dispatch = AttentionDispatch::FlashAttn;
+                std::unique_ptr<Qwen2Runner> runner;
+                auto cr = Qwen2Runner::create(*model, cc, runner);
+                check(cr.ok() && runner != nullptr, "create GPU FA QSA runner: " + cr.error);
+                if (!cr.ok() || !runner) { break; }
+
+                check(runner->stats().using_flash_attn, "GPU FA QSA runner must keep FlashAttn enabled");
+                check(runner->qsa_active(), "GPU FA QSA runner must have qsa_active=true");
+                check(runner->qsa_uses_f16_mask(), "GPU FA QSA runner must use qsa_f16_mask=true");
+                const StateCompatDescriptor sc = runner->state_compat();
+                check(sc.attn_semantics.impl == AttentionImplKind::FlashAttn &&
+                      sc.attn_semantics.flash_attn_on &&
+                      sc.attn_semantics.qsa_enabled,
+                      "GPU FA QSA compat metadata records FlashAttn + qsa_enabled");
+                check(sc.attn_semantics.effective_accum == AccumPrecision::Unknown,
+                      "GPU FA effective_accum must be AccumPrecision::Unknown");
+                check(evaluate_state_compatibility(sc, sc, StateTransitionKind::ReuseInPlace).compatible(),
+                      "GPU FA QSA compat self-match");
+                auto sc_f16 = sc;
+                sc_f16.attn_semantics.effective_accum = AccumPrecision::F16;
+                check(evaluate_state_compatibility(sc, sc_f16, StateTransitionKind::ReuseInPlace).verdict ==
+                      StateCompatVerdict::IncompatibleAttention,
+                      "GPU FA Unknown vs F16 must be IncompatibleAttention");
+                auto sc_f32 = sc;
+                sc_f32.attn_semantics.effective_accum = AccumPrecision::F32;
+                check(evaluate_state_compatibility(sc, sc_f32, StateTransitionKind::ReuseInPlace).verdict ==
+                      StateCompatVerdict::IncompatibleAttention,
+                      "GPU FA Unknown vs F32 must be IncompatibleAttention");
+
+                // First 4 steps keep (n_tokens=4, n_seqs=1, n_kv=16, n_out=1) identical while n_pool grows 1->2->3->4.
+                std::vector<int32_t> out;
+                uint32_t prev_buckets = runner->stats().graph_bucket_count;
+                int32_t pos = 0;
+                for (size_t ci = 0; ci < chunks.size(); ++ci) {
+                    const int32_t ch = chunks[ci];
+                    std::vector<int32_t> in(static_cast<size_t>(ch));
+                    for (int32_t i = 0; i < ch; ++i) { in[static_cast<size_t>(i)] = 7 + ((pos + i) % 37); }
+                    auto er = runner->eval_seq_tokens(0, in.data(), in.size(), pos, true);
+                    check(er.ok(), "GPU FA QSA eval pos=" + std::to_string(pos) + ": " + er.error);
+                    const uint32_t cur_buckets = runner->stats().graph_bucket_count;
+                    if (ci < 4) {
+                        check(cur_buckets == prev_buckets + 1,
+                              "GraphShapeKey must separate qsa_n_pool steps at constant n_kv=16 (step " +
+                              std::to_string(ci) + ": " + std::to_string(prev_buckets) + " -> " +
+                              std::to_string(cur_buckets) + ")");
+                    }
+                    prev_buckets = cur_buckets;
+                    pos += ch;
+                    int32_t tok = -1;
+                    check(runner->sample_greedy(-1, tok).ok() && tok >= 0, "GPU FA QSA sample");
+                    out.push_back(tok);
+                }
+                const int32_t nv = runner->vocab_size();
+                const float * lg = runner->logits_data();
+                std::vector<float> cur_logits(lg, lg + nv);
+                if (run == 0) {
+                    ref_toks = out;
+                    ref_logits = cur_logits;
+                } else {
+                    check(out == ref_toks, "GPU FA QSA deterministic greedy tokens across runs");
+                    const float mad = max_abs_diff(cur_logits.data(), ref_logits.data(), static_cast<size_t>(nv));
+                    check(mad == 0.0f, "GPU FA QSA bit-exact logits across runs (mad=" + std::to_string(mad) + ")");
+                }
+            }
+            std::printf("[QSA GPU FA qsa_f16_mask=1 accum=Unknown key_sep=1 chunks=4,4,4,4,8,5,1] PASS\n");
+        }
     }
 
     std::filesystem::remove_all(dir);
@@ -843,7 +979,10 @@ int main(int argc, char ** argv) {
 
     if (do_qsa) {
         test_qsa_long_context(false, nullptr);
-        if (gpu_dev) { test_qsa_long_context(true, gpu_dev); }
+        if (gpu_dev) {
+            test_qsa_long_context(true, gpu_dev);
+            test_qsa_gpu_flash_attn_and_unsupported(gpu_dev);
+        }
     }
 
     const std::string prompt = "Explain in two clear sentences how memory bandwidth affects mixture-of-experts inference on consumer GPUs.";

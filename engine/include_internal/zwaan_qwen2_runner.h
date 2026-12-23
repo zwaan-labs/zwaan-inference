@@ -34,6 +34,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 #if !defined(_WIN32)
 #include <dirent.h>
@@ -276,7 +277,10 @@ inline void load_ggml_backend_dll_win32(const std::wstring & full_path) {
     }
 }
 
-inline void load_ggml_backends_dir_win32(const std::string & utf8_dir) {
+inline void load_ggml_backends_dir_win32(
+        const std::string &              utf8_dir,
+        bool                             skip_metal,
+        std::unordered_set<std::string> & seen_keys) {
     const std::wstring wdir = platform::utf8_to_wide(utf8_dir);
     if (wdir.empty()) { return; }
     std::wstring pattern = wdir;
@@ -288,13 +292,24 @@ inline void load_ggml_backends_dir_win32(const std::string & utf8_dir) {
     WIN32_FIND_DATAW fd{};
     HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) { return; }
+    std::vector<std::string> entries;
     do {
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) { continue; }
-        const std::wstring fname(fd.cFileName);
-        if (fname == L"ggml-base.dll" || fname == L"ggml.dll") { continue; }
-        load_ggml_backend_dll_win32(base + fname);
+        entries.push_back(platform::wide_to_utf8(fd.cFileName));
     } while (FindNextFileW(h, &fd) != 0);
     FindClose(h);
+    for (const std::string & fname : zwaan_select_ggml_backend_plugins(entries, true, skip_metal, seen_keys)) {
+        load_ggml_backend_dll_win32(base + platform::utf8_to_wide(fname));
+    }
+}
+#else
+inline std::string canonical_path_posix(const std::string & path) {
+    if (path.empty()) { return {}; }
+    char * resolved = ::realpath(path.c_str(), nullptr);
+    if (!resolved) { return {}; }
+    std::string out(resolved);
+    std::free(resolved);
+    return out;
 }
 #endif
 
@@ -303,32 +318,47 @@ inline void ensure_ggml_backends_loaded() {
     std::call_once(once, []() {
         const char * disable_metal_env = std::getenv("ZWAAN_DISABLE_METAL");
         const bool skip_metal = (disable_metal_env && std::strcmp(disable_metal_env, "1") == 0);
-        auto try_load_dir = [skip_metal](const std::string & raw_dir) {
+        std::unordered_set<std::string> visited_dirs;
+        std::unordered_set<std::string> visited_canonical_paths;
+        std::unordered_set<std::string> visited_plugin_keys;
+        auto try_load_dir = [&](const std::string & raw_dir) {
             if (raw_dir.empty()) { return; }
 #if defined(_WIN32)
-            load_ggml_backends_dir_win32(raw_dir);
-#elif defined(__APPLE__)
+            load_ggml_backends_dir_win32(raw_dir, skip_metal, visited_plugin_keys);
+#else
+            const std::string canon_dir = canonical_path_posix(raw_dir);
+            if (canon_dir.empty() || !visited_dirs.insert(canon_dir).second) { return; }
+#if defined(__APPLE__)
             // On macOS, honor ZWAAN_DISABLE_METAL=1 so CPU-only operation never touches Metal.framework.
-            // CMake GGML_BACKEND_DL MODULE plugins are emitted as libggml-*.so even on macOS.
+            // Filter strictly to legitimate unversioned GGML backend plugins so libggml-base*.dylib
+            // (which triggers GGML_ASSERT when dereferenced as regular files) is never passed to dlopen.
             if (skip_metal) {
-                DIR * dp = opendir(raw_dir.c_str());
+                DIR * dp = opendir(canon_dir.c_str());
                 if (!dp) { return; }
+                std::vector<std::string> entries;
                 while (struct dirent * ent = readdir(dp)) {
-                    std::string name(ent->d_name);
-                    if (name.rfind("libggml-", 0) != 0) { continue; }
-                    if (name.find(".dylib") == std::string::npos &&
-                        name.find(".so") == std::string::npos) { continue; }
-                    if (zwaan_is_metal_plugin_filename(name)) { continue; }
-                    const std::string full = raw_dir + "/" + name;
-                    ggml_backend_load(full.c_str());
+                    entries.emplace_back(ent->d_name);
                 }
                 closedir(dp);
+                std::sort(entries.begin(), entries.end());
+                for (const std::string & name : entries) {
+                    const std::string key = zwaan_ggml_backend_plugin_key(name, false, true);
+                    if (key.empty()) { continue; }
+                    const std::string full = canon_dir + "/" + name;
+                    const std::string canon_file = canonical_path_posix(full);
+                    if (canon_file.empty() || !visited_canonical_paths.insert(canon_file).second) {
+                        continue;
+                    }
+                    if (!visited_plugin_keys.insert(key).second) { continue; }
+                    ggml_backend_load(canon_file.c_str());
+                }
             } else {
-                ggml_backend_load_all_from_path(raw_dir.c_str());
+                ggml_backend_load_all_from_path(canon_dir.c_str());
             }
 #else
             (void) skip_metal;
-            ggml_backend_load_all_from_path(raw_dir.c_str());
+            ggml_backend_load_all_from_path(canon_dir.c_str());
+#endif
 #endif
         };
         if (const char * env_dir = std::getenv("ZWAAN_BACKEND_DIR"); env_dir && env_dir[0] != '\0') {
@@ -350,24 +380,30 @@ inline void ensure_ggml_backends_loaded() {
             try_load_dir(dir);
 #if defined(_WIN32)
             const std::string cuda_plugin = dir + "\\..\\..\\zwaan_cuda\\_lib\\ggml-cuda.dll";
-            if (platform::path_exists_utf8(cuda_plugin)) {
+            if (platform::path_exists_utf8(cuda_plugin) && !ggml_backend_reg_by_name("CUDA")) {
                 load_ggml_backend_dll_win32(platform::utf8_to_wide(cuda_plugin));
             }
 #elif defined(__APPLE__)
-            if (!skip_metal) {
+            if (!skip_metal && !ggml_backend_reg_by_name("Metal")) {
                 for (const char * rel : { "/../../zwaan_metal/_lib/libggml-metal.so",
                                           "/../../zwaan_metal/_lib/libggml-metal.dylib" }) {
                     const std::string metal_plugin = dir + rel;
-                    if (platform::path_exists_utf8(metal_plugin)) {
-                        ggml_backend_load(metal_plugin.c_str());
+                    const std::string canon_file = canonical_path_posix(metal_plugin);
+                    if (!canon_file.empty() && visited_canonical_paths.insert(canon_file).second &&
+                        visited_plugin_keys.insert("metal").second) {
+                        ggml_backend_load(canon_file.c_str());
                         break;
                     }
                 }
             }
 #else
             const std::string cuda_plugin = dir + "/../../zwaan_cuda/_lib/libggml-cuda.so";
-            if (platform::path_exists_utf8(cuda_plugin)) {
-                ggml_backend_load(cuda_plugin.c_str());
+            if (!ggml_backend_reg_by_name("CUDA")) {
+                const std::string canon_file = canonical_path_posix(cuda_plugin);
+                if (!canon_file.empty() && visited_canonical_paths.insert(canon_file).second &&
+                    visited_plugin_keys.insert("cuda").second) {
+                    ggml_backend_load(canon_file.c_str());
+                }
             }
 #endif
         }

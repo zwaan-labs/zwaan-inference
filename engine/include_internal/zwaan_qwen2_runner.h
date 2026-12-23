@@ -10,6 +10,7 @@
 //   - Optional node observation hook for layer-level differential verification (zero overhead when null)
 //   - Atomic cancellation + abort callback teardown barrier + context invalidation contract
 
+#include "zwaan_adaptive_exec.h"
 #include "zwaan_backend.h"
 #include "zwaan_buffer_pool.h"
 #include "zwaan_kv_cache.h"
@@ -463,6 +464,8 @@ struct Qwen2ContextConfig {
     bool              enable_routing_trace           = false;
     uint32_t          routing_ring_capacity          = kRoutingRingDefaultCap;
     bool              enable_phase_timers            = false;
+    // Z6.1 Phase B.1 adaptive op_offload mode (Auto uses live cost model when CPU MoE experts exist).
+    OpOffloadMode     op_offload_mode                = OpOffloadMode::Auto;
 };
 
 enum class ExecStatus : int32_t {
@@ -523,6 +526,16 @@ struct RunnerStats {
     uint64_t phase_logits_d2h_us      = 0;
     uint64_t phase_routing_capture_us = 0;
     uint64_t phase_eval_count         = 0;
+    // Z6.1 Phase B.1 adaptive op_offload observability.
+    bool     last_op_offload_enabled  = true;
+    bool     last_prefill_op_offload_enabled = true;
+    uint32_t op_offload_switches      = 0;
+    const char * last_op_offload_reason = "init";
+    const char * last_prefill_op_offload_reason = "init";
+    double   hw_pcie_h2d_gbs          = 0.0;
+    double   hw_ddr_bw_gbs            = 0.0;
+    double   hw_cpu_moe_gflops        = 0.0;
+    double   hw_gpu_moe_gflops        = 0.0;
 };
 
 // Lightweight RAII pinned host buffer backed by ggml_backend_dev_host_buffer_type (CUDA_Host etc.)
@@ -776,6 +789,7 @@ private:
         int32_t                      n_tokens,
         std::vector<std::vector<std::pair<int32_t, int32_t>>> & out_cells) const;
     void set_cpu_threads(int32_t n_threads);
+    bool recreate_sched(bool op_offload);
     bool check_aborted() const;
     KvTier active_exec_tier() const { return cfg_.paged_kv ? pkv_.default_exec_tier() : (kv_.on_gpu() ? KvTier::Gpu : KvTier::Host); }
     ggml_tensor * kv_k_rot() const { return cfg_.paged_kv ? pkv_.k_rot() : kv_.k_rot(); }
@@ -892,6 +906,13 @@ private:
     uint64_t                  logits_generation_ = 0;
     int32_t                   cur_threads_       = 0;
     bool                      last_eval_cb_      = false;
+    bool                      cur_op_offload_    = true;
+    size_t                    graph_nodes_cap_   = 0;
+    uint64_t                  cpu_exp_bytes_     = 0;
+    uint64_t                  max_cpu_exp_tensor_bytes_ = 0;
+    ggml_type                 cpu_exp_type_      = GGML_TYPE_Q4_0;
+    double                    cpu_exp_bpp_       = 0.5625;
+    AdaptiveHardwareProfile   hw_prof_{};
 
     std::atomic<bool>         invalidated_{false};
     std::atomic<bool>         cancel_flag_{false};

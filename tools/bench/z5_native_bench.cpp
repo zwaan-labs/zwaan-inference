@@ -180,6 +180,7 @@ struct Options {
     std::string tag = "baseline";
     std::string kv = "f16";
     std::string attn = "auto"; // auto|fa|std
+    std::string op_offload = "env"; // env|auto|0|1
     std::string json_out;
     int32_t ngl = 99;
     int32_t n_ctx = 512;
@@ -221,6 +222,7 @@ int main(int argc, char ** argv) {
         else if (a == "--tag")             opt.tag = need();
         else if (a == "--kv")              opt.kv = need();
         else if (a == "--attn")            opt.attn = need();
+        else if (a == "--op-offload")      opt.op_offload = need();
         else if (a == "--json-out")        opt.json_out = need();
         else if (a == "--ngl")             opt.ngl = std::atoi(need().c_str());
         else if (a == "--ctx")             opt.n_ctx = std::atoi(need().c_str());
@@ -330,6 +332,9 @@ int main(int argc, char ** argv) {
     ccfg.enable_routing_trace = opt.routing_ring;
     ccfg.routing_ring_capacity = static_cast<uint32_t>(std::max<int32_t>(1, opt.ring_cap));
     ccfg.enable_phase_timers = opt.phase_timers;
+    if      (opt.op_offload == "0")    ccfg.op_offload_mode = OpOffloadMode::ForceOff;
+    else if (opt.op_offload == "1")    ccfg.op_offload_mode = OpOffloadMode::ForceOn;
+    else if (opt.op_offload == "auto") ccfg.op_offload_mode = OpOffloadMode::Auto;
     if      (opt.mode == "moe-cpu")    ccfg.moe_policy = MoEPlacementPolicy::CpuExperts;
     else if (opt.mode == "moe-stream") ccfg.moe_policy = MoEPlacementPolicy::GpuStreamLayerMajor;
     else if (opt.mode == "moe-mixed")  ccfg.moe_policy = MoEPlacementPolicy::Mixed;
@@ -552,6 +557,15 @@ int main(int argc, char ** argv) {
            << ",\"phase_logits_d2h_us\":" << st1.phase_logits_d2h_us
            << ",\"phase_routing_capture_us\":" << st1.phase_routing_capture_us
            << ",\"phase_eval_count\":" << st1.phase_eval_count
+           << ",\"op_offload_enabled\":" << (st1.last_op_offload_enabled ? 1 : 0)
+           << ",\"prefill_op_offload_enabled\":" << (st1.last_prefill_op_offload_enabled ? 1 : 0)
+           << ",\"op_offload_switches\":" << (st1.op_offload_switches - st0.op_offload_switches)
+           << ",\"op_offload_reason\":\"" << (st1.last_op_offload_reason ? st1.last_op_offload_reason : "") << "\""
+           << ",\"prefill_op_offload_reason\":\"" << (st1.last_prefill_op_offload_reason ? st1.last_prefill_op_offload_reason : "") << "\""
+           << ",\"hw_pcie_h2d_gbs\":" << st1.hw_pcie_h2d_gbs
+           << ",\"hw_ddr_bw_gbs\":" << st1.hw_ddr_bw_gbs
+           << ",\"hw_cpu_moe_gflops\":" << st1.hw_cpu_moe_gflops
+           << ",\"hw_gpu_moe_gflops\":" << st1.hw_gpu_moe_gflops
            << ",\"kv_mib\":" << (static_cast<double>(mem.kv_cache_bytes) / (1024.0 * 1024.0))
            << ",\"recr_mib\":" << (static_cast<double>(mem.recurrent_state_bytes) / (1024.0 * 1024.0))
            << ",\"tx_backup_mib\":" << (static_cast<double>(mem.tx_backup_bytes) / (1024.0 * 1024.0))

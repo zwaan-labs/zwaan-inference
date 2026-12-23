@@ -214,6 +214,49 @@ ExecResult Qwen2Runner::eval_ubatch(
     set_cpu_threads(n_tokens > 1 ? cfg_.n_threads_batch : cfg_.n_threads);
     eval_aborted_.store(false, std::memory_order_release);
 
+    // Z6.1 B.1: cost-model-driven op_offload switching (only in Auto mode with CPU-resident MoE experts).
+    if (cfg_.op_offload_mode == OpOffloadMode::Auto && gpu_backend_ && cpu_exp_bytes_ > 0 && !qsa_active_) {
+        size_t free_vram = 0, tot_vram = 0;
+        ggml_backend_dev_t gdev = ggml_backend_get_device(gpu_backend_);
+        if (gdev) { ggml_backend_dev_memory(gdev, &free_vram, &tot_vram); }
+        OpOffloadModelInput mi{};
+        mi.n_tokens                    = n_tokens;
+        mi.n_moe_layers                = static_cast<int32_t>(arch.n_layers);
+        mi.n_experts                   = static_cast<int32_t>(arch.moe.n_expert);
+        mi.n_experts_used              = static_cast<int32_t>(arch.moe.n_expert_used);
+        mi.cpu_exp_bytes               = cpu_exp_bytes_;
+        mi.max_single_exp_tensor_bytes = max_cpu_exp_tensor_bytes_;
+        mi.exp_bytes_per_param         = cpu_exp_bpp_;
+        mi.free_vram_bytes             = static_cast<uint64_t>(free_vram);
+        mi.vram_reserve_bytes          = cfg_.vram_reserve_bytes;
+        mi.pcie_h2d_bps                = hw_prof_.pcie_h2d_bps;
+        mi.ddr_bw_bps                  = hw_prof_.ddr_bw_bps;
+        mi.cpu_moe_gflops              = hw_prof_.cpu_moe_gflops;
+        mi.gpu_moe_gflops              = hw_prof_.gpu_moe_gflops;
+        mi.repack_active               = (model_->stats().repack_anon_bytes > 0);
+        mi.currently_enabled           = cur_op_offload_;
+        const OpOffloadDecision dec = estimate_op_offload(mi);
+        stats_.last_op_offload_reason = dec.reason;
+        if (n_tokens > 1) {
+            stats_.last_prefill_op_offload_enabled = dec.enable_offload;
+            stats_.last_prefill_op_offload_reason  = dec.reason;
+        }
+        if (dec.enable_offload != cur_op_offload_) {
+            if (recreate_sched(dec.enable_offload)) {
+                stats_.op_offload_switches++;
+            } else if (!recreate_sched(false)) {
+                abort_active_plan();
+                return {ExecStatus::OutOfMemory, "failed to recreate scheduler for adaptive op_offload"};
+            } else {
+                stats_.last_op_offload_reason = "recreate_failed_fallback_cpu";
+                if (n_tokens > 1) {
+                    stats_.last_prefill_op_offload_enabled = false;
+                    stats_.last_prefill_op_offload_reason  = "recreate_failed_fallback_cpu";
+                }
+            }
+        }
+    }
+
     const bool use_gpu_fa = cfg_.paged_kv && (pplan.exec_tier == KvTier::Gpu) && use_flash_attn_;
     const int32_t n_kv = cfg_.paged_kv
         ? (use_gpu_fa ? std::min(pkv_.tier_slot_capacity(pplan.exec_tier), ((pplan.active_kv_pad + 255) / 256) * 256)
@@ -315,12 +358,23 @@ ExecResult Qwen2Runner::eval_ubatch(
         const auto t_alloc0 = std::chrono::steady_clock::now();
         ggml_backend_sched_reset(sched_);
         pin_graph_inputs_to_gpu(target);
-        const bool alloc_ok = ggml_backend_sched_alloc_graph(sched_, target.gf);
+        bool alloc_ok = ggml_backend_sched_alloc_graph(sched_, target.gf);
+        if (!alloc_ok && !can_cache_decode && cfg_.op_offload_mode == OpOffloadMode::Auto && cur_op_offload_) {
+            if (recreate_sched(false)) {
+                stats_.last_op_offload_reason = "alloc_failed_fallback_cpu";
+                ggml_backend_sched_reset(sched_);
+                pin_graph_inputs_to_gpu(target);
+                alloc_ok = ggml_backend_sched_alloc_graph(sched_, target.gf);
+            }
+        }
         const auto t_alloc1 = std::chrono::steady_clock::now();
         step_alloc_us = elapsed_us(t_alloc0, t_alloc1);
         stats_.graph_allocs++;
         stats_.last_graph_alloc_us = step_alloc_us;
         stats_.last_sched_splits = ggml_backend_sched_get_n_splits(sched_);
+        if (alloc_ok && gpu_backend_) {
+            stats_.compute_workspace_gpu = ggml_backend_sched_get_buffer_size(sched_, gpu_backend_);
+        }
 
         if (!alloc_ok) {
             if (can_cache_decode) { invalidate_cached_graph(); }

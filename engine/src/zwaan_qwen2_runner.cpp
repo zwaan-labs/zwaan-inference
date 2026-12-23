@@ -170,6 +170,31 @@ void Qwen2Runner::set_cpu_threads(int32_t n_threads) {
     }
 }
 
+bool Qwen2Runner::recreate_sched(bool op_offload) {
+    release_last_temp_graph();
+    invalidate_cached_graph();
+    if (sched_) {
+        ggml_backend_sched_free(sched_);
+        sched_ = nullptr;
+    }
+    last_eval_cb_ = false;
+    std::vector<ggml_backend_t> backends;
+    std::vector<ggml_backend_buffer_type_t> bufts;
+    if (gpu_backend_) {
+        backends.push_back(gpu_backend_);
+        bufts.push_back(ggml_backend_get_default_buffer_type(gpu_backend_));
+    }
+    backends.push_back(cpu_backend_);
+    bufts.push_back(ggml_backend_get_default_buffer_type(cpu_backend_));
+    sched_ = ggml_backend_sched_new(
+        backends.data(), bufts.data(), static_cast<int>(backends.size()),
+        graph_nodes_cap_, /*parallel=*/false, /*op_offload=*/op_offload);
+    if (!sched_) { return false; }
+    cur_op_offload_ = op_offload;
+    stats_.last_op_offload_enabled = op_offload;
+    return true;
+}
+
 bool Qwen2Runner::can_use_host_embd(bool need_eval_cb) const {
     // Keep ggml_get_rows inside graph when node_observer_ is active so "inp_embd" fires as an observed node.
     return host_embd_cap_ && !need_eval_cb;
@@ -712,18 +737,56 @@ ExecResult Qwen2Runner::create(
     const size_t nodes_per_layer = arch.moe.enabled
         ? static_cast<size_t>((r->is_hybrid_ ? 260 : 160) + arch.moe.n_expert_used * 8)
         : (r->is_hybrid_ ? 240u : (arch.ple_dim > 0 ? 160u : 128u));
-    const size_t graph_nodes_cap = std::max<size_t>(4096, static_cast<size_t>(arch.n_layers) * nodes_per_layer + 512);
+    r->graph_nodes_cap_ = std::max<size_t>(4096, static_cast<size_t>(arch.n_layers) * nodes_per_layer + 512);
+
+    // Collect CPU-resident routed MoE expert stats directly from materialized layers.
+    for (const auto & lw : model.layers()) {
+        for (ggml_tensor * et : {lw.ffn_gate_exps, lw.ffn_up_exps, lw.ffn_down_exps, lw.ffn_gate_up_exps}) {
+            if (!et || !et->buffer || !ggml_backend_buffer_is_host(et->buffer)) { continue; }
+            const uint64_t nb = static_cast<uint64_t>(ggml_nbytes(et));
+            r->cpu_exp_bytes_ += nb;
+            r->max_cpu_exp_tensor_bytes_ = std::max(r->max_cpu_exp_tensor_bytes_, nb);
+            r->cpu_exp_type_ = et->type;
+            const int64_t blk = ggml_blck_size(et->type);
+            if (blk > 0) {
+                r->cpu_exp_bpp_ = static_cast<double>(ggml_type_size(et->type)) / static_cast<double>(blk);
+            }
+        }
+    }
+
     const char * env_oo = std::getenv("ZWAAN_SCHED_OP_OFFLOAD");
-    const bool sched_op_offload = !(env_oo && std::strcmp(env_oo, "0") == 0);
-    r->sched_ = ggml_backend_sched_new(
-        backends.data(), bufts.data(), static_cast<int>(backends.size()),
-        graph_nodes_cap, /*parallel=*/false, /*op_offload=*/sched_op_offload);
-    if (!r->sched_) {
+    if (env_oo && env_oo[0] != '\0') {
+        if      (std::strcmp(env_oo, "0") == 0)    { r->cfg_.op_offload_mode = OpOffloadMode::ForceOff; }
+        else if (std::strcmp(env_oo, "1") == 0)    { r->cfg_.op_offload_mode = OpOffloadMode::ForceOn; }
+        else if (std::strcmp(env_oo, "auto") == 0) { r->cfg_.op_offload_mode = OpOffloadMode::Auto; }
+    }
+    bool sched_op_offload = true;
+    if (r->cfg_.op_offload_mode == OpOffloadMode::ForceOff) {
+        sched_op_offload = false;
+        r->stats_.last_op_offload_reason = "explicit_off";
+    } else if (r->cfg_.op_offload_mode == OpOffloadMode::ForceOn) {
+        sched_op_offload = true;
+        r->stats_.last_op_offload_reason = "explicit_on";
+    } else if (r->gpu_backend_ && r->cpu_exp_bytes_ > 0) {
+        r->hw_prof_ = probe_adaptive_hardware(
+            gpu_dev, r->gpu_backend_, r->cpu_backend_, r->cpu_exp_type_,
+            model.stats().repack_anon_bytes > 0, r->cfg_.n_threads_batch, r->set_n_threads_fn_);
+        r->stats_.hw_pcie_h2d_gbs   = r->hw_prof_.pcie_h2d_bps / 1e9;
+        r->stats_.hw_ddr_bw_gbs     = r->hw_prof_.ddr_bw_bps / 1e9;
+        r->stats_.hw_cpu_moe_gflops = r->hw_prof_.cpu_moe_gflops;
+        r->stats_.hw_gpu_moe_gflops = r->hw_prof_.gpu_moe_gflops;
+        sched_op_offload = false; // start in sparse decode-safe mode; prefill switches dynamically if faster
+        r->stats_.last_op_offload_reason = "auto_init_cpu";
+    } else {
+        sched_op_offload = true;
+        r->stats_.last_op_offload_reason = "no_cpu_moe_experts";
+    }
+    if (!r->recreate_sched(sched_op_offload)) {
         return {ExecStatus::OutOfMemory, "ggml_backend_sched_new failed"};
     }
 
-    const size_t meta_bytes = ggml_tensor_overhead() * graph_nodes_cap
-                            + ggml_graph_overhead_custom(graph_nodes_cap, false)
+    const size_t meta_bytes = ggml_tensor_overhead() * r->graph_nodes_cap_
+                            + ggml_graph_overhead_custom(r->graph_nodes_cap_, false)
                             + 65536;
     // Extra headroom (256 x 64 B = 16 KiB) gives distinct graph shape buckets distinct first_node_ptr
     // keys in ggml-cuda so incompatible multi-dim memcpy shapes do not collide on cudaGraphExecUpdate (#34).

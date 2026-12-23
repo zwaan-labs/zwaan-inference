@@ -48,6 +48,9 @@ struct OpOffloadModelInput {
     double   ddr_bw_bps                  = 0.0;
     double   cpu_moe_gflops              = 0.0;
     double   gpu_moe_gflops              = 0.0;
+    double   pcie_h2d_rel_iqr            = 0.0;
+    double   cpu_moe_gflops_rel_iqr      = 0.0;
+    double   gpu_moe_gflops_rel_iqr      = 0.0;
     bool     repack_active               = false;
     bool     currently_enabled           = false;
     double   observed_cpu_ms_per_tok     = 0.0;
@@ -60,7 +63,40 @@ struct OpOffloadDecision {
     double       active_expert_frac = 0.0;
     double       est_cpu_ms         = 0.0;
     double       est_gpu_offload_ms = 0.0;
+    double       uncertainty_margin = 0.05;
 };
+
+struct RobustProbeStats {
+    double   p25       = 0.0;
+    double   median    = 0.0;
+    double   p75       = 0.0;
+    double   rel_iqr   = 0.0;
+    uint32_t n_samples = 0;
+};
+
+inline RobustProbeStats summarize_probe_samples(std::vector<double> samples) {
+    RobustProbeStats out{};
+    samples.erase(
+        std::remove_if(samples.begin(), samples.end(),
+                       [](double v) { return !std::isfinite(v) || v <= 0.0; }),
+        samples.end());
+    if (samples.empty()) { return out; }
+    std::sort(samples.begin(), samples.end());
+    auto pct = [&](double q) -> double {
+        if (samples.size() == 1) { return samples[0]; }
+        const double idx = q * static_cast<double>(samples.size() - 1);
+        const size_t lo = static_cast<size_t>(std::floor(idx));
+        const size_t hi = std::min(lo + 1, samples.size() - 1);
+        const double f = idx - static_cast<double>(lo);
+        return samples[lo] * (1.0 - f) + samples[hi] * f;
+    };
+    out.n_samples = static_cast<uint32_t>(samples.size());
+    out.p25       = pct(0.25);
+    out.median    = pct(0.50);
+    out.p75       = pct(0.75);
+    out.rel_iqr   = (out.median > 0.0) ? std::max(0.0, (out.p75 - out.p25) / out.median) : 0.0;
+    return out;
+}
 
 // Pure analytical birthday-paradox op_offload selector (unit-testable, zero hardcoded crossover).
 inline OpOffloadDecision estimate_op_offload(const OpOffloadModelInput & in) {
@@ -115,27 +151,40 @@ inline OpOffloadDecision estimate_op_offload(const OpOffloadModelInput & in) {
     out.est_cpu_ms         = est_cpu_s * 1000.0;
     out.est_gpu_offload_ms = est_gpu_s * 1000.0;
 
-    // 5% hysteresis prevents needless ggml_backend_sched recreation near the crossover boundary.
-    constexpr double kHyst = 0.95;
+    // Uncertainty-aware switching margin widens with probe relative IQR (capped [5%, 25%])
+    // to prevent noisy one-off readings from triggering needless scheduler recreation.
+    const double max_rel = std::max({
+        std::clamp(in.cpu_moe_gflops_rel_iqr, 0.0, 1.0),
+        std::clamp(in.gpu_moe_gflops_rel_iqr, 0.0, 1.0),
+        std::clamp(in.pcie_h2d_rel_iqr, 0.0, 1.0)});
+    const double margin = std::clamp(0.05 + 0.5 * max_rel, 0.05, 0.25);
+    const double hyst = 1.0 - margin;
+    out.uncertainty_margin = margin;
     if (in.currently_enabled) {
-        out.enable_offload = !(est_cpu_s < est_gpu_s * kHyst);
+        out.enable_offload = !(est_cpu_s < est_gpu_s * hyst);
         out.reason = out.enable_offload ? "cost_model_keep_gpu_offload" : "cost_model_cpu_faster";
     } else {
-        out.enable_offload = (est_gpu_s < est_cpu_s * kHyst);
+        out.enable_offload = (est_gpu_s < est_cpu_s * hyst);
         out.reason = out.enable_offload ? "cost_model_gpu_offload_faster" : "cost_model_keep_cpu";
     }
     return out;
 }
 
 struct AdaptiveHardwareProfile {
-    bool   probed         = false;
-    double pcie_h2d_bps   = 0.0;
-    double ddr_bw_bps     = 0.0;
-    double cpu_moe_gflops = 0.0;
-    double gpu_moe_gflops = 0.0;
+    bool             probed           = false;
+    double           pcie_h2d_bps     = 0.0;
+    double           ddr_bw_bps       = 0.0;
+    double           cpu_moe_gflops   = 0.0;
+    double           gpu_moe_gflops   = 0.0;
+    double           probe_elapsed_ms = 0.0;
+    RobustProbeStats pcie_h2d_stats{};
+    RobustProbeStats ddr_bw_stats{};
+    RobustProbeStats cpu_moe_stats{};
+    RobustProbeStats gpu_moe_stats{};
 };
 
-// Fast (~15 ms) live hardware probe used only when op_offload_mode == Auto and CPU MoE experts exist.
+// Bounded repeated hardware probe with median/IQR aggregation (used only when op_offload_mode == Auto
+// and CPU MoE experts exist; bypassed completely for explicit ForceOff/ForceOn overrides).
 inline AdaptiveHardwareProfile probe_adaptive_hardware(
         ggml_backend_dev_t gpu_dev,
         ggml_backend_t     gpu_backend,
@@ -147,8 +196,9 @@ inline AdaptiveHardwareProfile probe_adaptive_hardware(
     AdaptiveHardwareProfile prof{};
     prof.probed = true;
     using Clock = std::chrono::steady_clock;
+    const auto t_probe_all0 = Clock::now();
 
-    // 1. Live pinned PCIe H2D probe (16 MiB, 2 timed iters after 1 warmup).
+    // 1. Live pinned PCIe H2D probe (16 MiB: 1 warmup + up to 5 timed samples, 150 ms budget after >=3).
     if (gpu_dev && gpu_backend) {
         constexpr size_t kXferBytes = 16ULL << 20;
         ggml_backend_buffer_type_t dev_buft = ggml_backend_dev_buffer_type(gpu_dev);
@@ -164,15 +214,20 @@ inline AdaptiveHardwareProfile probe_adaptive_hardware(
                 if (ggml_backend_tensor_alloc(dev_buf, dt, ggml_backend_buffer_get_base(dev_buf)) == GGML_STATUS_SUCCESS) {
                     ggml_backend_tensor_set(dt, pin_ptr, 0, kXferBytes);
                     ggml_backend_synchronize(gpu_backend);
-                    const auto t0 = Clock::now();
-                    for (int i = 0; i < 2; ++i) {
+                    std::vector<double> samples;
+                    samples.reserve(5);
+                    const auto t_lim0 = Clock::now();
+                    for (int i = 0; i < 5; ++i) {
+                        const auto t0 = Clock::now();
                         ggml_backend_tensor_set_async(gpu_backend, dt, pin_ptr, 0, kXferBytes);
+                        ggml_backend_synchronize(gpu_backend);
+                        const double s = std::chrono::duration<double>(Clock::now() - t0).count();
+                        if (s > 1e-6) { samples.push_back(static_cast<double>(kXferBytes) / s); }
+                        const double loop_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_lim0).count();
+                        if (samples.size() >= 3 && loop_ms > 150.0) { break; }
                     }
-                    ggml_backend_synchronize(gpu_backend);
-                    const double s = std::chrono::duration<double>(Clock::now() - t0).count();
-                    if (s > 1e-6) {
-                        prof.pcie_h2d_bps = (static_cast<double>(kXferBytes) * 2.0) / s;
-                    }
+                    prof.pcie_h2d_stats = summarize_probe_samples(std::move(samples));
+                    prof.pcie_h2d_bps   = prof.pcie_h2d_stats.median;
                 }
                 ggml_free(ctx);
             }
@@ -181,27 +236,33 @@ inline AdaptiveHardwareProfile probe_adaptive_hardware(
         if (dev_buf) { ggml_backend_buffer_free(dev_buf); }
     }
 
-    // 2. Single-pass 32 MiB sequential read probe for DDR bandwidth baseline.
+    // 2. Bounded 32 MiB sequential read probe (1 warmup + 5 timed samples) for DDR baseline.
     {
         constexpr size_t kMemBytes = 32ULL << 20;
         std::vector<uint64_t> buf(kMemBytes / sizeof(uint64_t), 0x123456789ABCDEF0ULL);
-        volatile uint64_t sink = 0;
-        const auto t0 = Clock::now();
-        uint64_t acc = 0;
-        for (size_t i = 0; i < buf.size(); i += 8) {
-            acc += buf[i] + buf[i + 1] + buf[i + 2] + buf[i + 3] +
-                   buf[i + 4] + buf[i + 5] + buf[i + 6] + buf[i + 7];
-        }
-        sink = acc;
-        (void) sink;
-        const double s = std::chrono::duration<double>(Clock::now() - t0).count();
-        if (s > 1e-6) {
-            prof.ddr_bw_bps = static_cast<double>(kMemBytes) / s;
-        }
+        auto read_pass = [&]() -> double {
+            volatile uint64_t sink = 0;
+            const auto t0 = Clock::now();
+            uint64_t acc = 0;
+            for (size_t i = 0; i < buf.size(); i += 8) {
+                acc += buf[i] + buf[i + 1] + buf[i + 2] + buf[i + 3] +
+                       buf[i + 4] + buf[i + 5] + buf[i + 6] + buf[i + 7];
+            }
+            sink = acc;
+            (void) sink;
+            const double s = std::chrono::duration<double>(Clock::now() - t0).count();
+            return s > 1e-6 ? (static_cast<double>(kMemBytes) / s) : 0.0;
+        };
+        (void) read_pass();
+        std::vector<double> samples;
+        samples.reserve(5);
+        for (int i = 0; i < 5; ++i) { samples.push_back(read_pass()); }
+        prof.ddr_bw_stats = summarize_probe_samples(std::move(samples));
+        prof.ddr_bw_bps   = prof.ddr_bw_stats.median;
     }
 
     // 3. Synthetic quantized matmul throughput probes sized > typical L3 cache (>9 MiB for Q4_0)
-    //    so CPU probe captures realistic DRAM-streaming MoE compute rather than L2/L3 cache speed.
+    //    with 1 warmup + up to 5 timed samples (time-bounded to 250 ms after >=3 samples) for median/IQR.
     const ggml_type qtype = (ggml_is_quantized(expert_type) &&
                              (expert_type == GGML_TYPE_Q4_0 || expert_type == GGML_TYPE_Q4_K ||
                               expert_type == GGML_TYPE_Q8_0 || expert_type == GGML_TYPE_Q2_K))
@@ -216,11 +277,12 @@ inline AdaptiveHardwareProfile probe_adaptive_hardware(
     std::vector<uint8_t> qw(qsz, 0);
     ggml_quantize_chunk(qtype, src_w.data(), qw.data(), 0, M, K, nullptr);
 
-    auto probe_matmul_gflops = [&](ggml_backend_t be, ggml_backend_buffer_type_t w_buft, int iters) -> double {
-        if (!be) { return 0.0; }
+    auto probe_matmul_stats = [&](ggml_backend_t be, ggml_backend_buffer_type_t w_buft, int max_samples, double budget_ms) -> RobustProbeStats {
+        RobustProbeStats st{};
+        if (!be) { return st; }
         ggml_init_params gp{ggml_tensor_overhead() * 16 + ggml_graph_overhead() + 4096, nullptr, true};
         ggml_context * ctx = ggml_init(gp);
-        if (!ctx) { return 0.0; }
+        if (!ctx) { return st; }
         ggml_tensor * w = ggml_new_tensor_2d(ctx, qtype, K, M);
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
         ggml_tensor * y = ggml_mul_mat(ctx, w, x);
@@ -234,7 +296,6 @@ inline AdaptiveHardwareProfile probe_adaptive_hardware(
             def_buft, ggml_backend_buft_get_alloc_size(def_buft, x));
         ggml_backend_buffer_t yb = ggml_backend_buft_alloc_buffer(
             def_buft, ggml_backend_buft_get_alloc_size(def_buft, y));
-        double gflops = 0.0;
         if (wb && xb && yb &&
             ggml_backend_tensor_alloc(wb, w, ggml_backend_buffer_get_base(wb)) == GGML_STATUS_SUCCESS &&
             ggml_backend_tensor_alloc(xb, x, ggml_backend_buffer_get_base(xb)) == GGML_STATUS_SUCCESS &&
@@ -243,23 +304,26 @@ inline AdaptiveHardwareProfile probe_adaptive_hardware(
             ggml_backend_tensor_set(x, src_x.data(), 0, src_x.size() * sizeof(float));
             if (ggml_backend_graph_compute(be, gf) == GGML_STATUS_SUCCESS) {
                 ggml_backend_synchronize(be);
-                const auto t0 = Clock::now();
-                bool ok = true;
-                for (int it = 0; it < iters; ++it) {
-                    if (ggml_backend_graph_compute(be, gf) != GGML_STATUS_SUCCESS) { ok = false; break; }
+                std::vector<double> samples;
+                samples.reserve(static_cast<size_t>(max_samples));
+                const auto t_lim0 = Clock::now();
+                for (int it = 0; it < max_samples; ++it) {
+                    const auto t0 = Clock::now();
+                    if (ggml_backend_graph_compute(be, gf) != GGML_STATUS_SUCCESS) { break; }
+                    ggml_backend_synchronize(be);
+                    const double s = std::chrono::duration<double>(Clock::now() - t0).count();
+                    if (s > 1e-6) { samples.push_back(flops / s / 1e9); }
+                    const double loop_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_lim0).count();
+                    if (samples.size() >= 3 && loop_ms > budget_ms) { break; }
                 }
-                ggml_backend_synchronize(be);
-                const double s = std::chrono::duration<double>(Clock::now() - t0).count();
-                if (ok && s > 1e-6) {
-                    gflops = (flops * static_cast<double>(iters)) / s / 1e9;
-                }
+                st = summarize_probe_samples(std::move(samples));
             }
         }
         if (yb) { ggml_backend_buffer_free(yb); }
         if (xb) { ggml_backend_buffer_free(xb); }
         if (wb) { ggml_backend_buffer_free(wb); }
         ggml_free(ctx);
-        return gflops;
+        return st;
     };
 
     if (cpu_backend) {
@@ -284,11 +348,14 @@ inline AdaptiveHardwareProfile probe_adaptive_hardware(
                 }
             }
         }
-        prof.cpu_moe_gflops = probe_matmul_gflops(cpu_backend, repack_buft, 2);
+        prof.cpu_moe_stats  = probe_matmul_stats(cpu_backend, repack_buft, 5, 250.0);
+        prof.cpu_moe_gflops = prof.cpu_moe_stats.median;
     }
     if (gpu_backend) {
-        prof.gpu_moe_gflops = probe_matmul_gflops(gpu_backend, nullptr, 4);
+        prof.gpu_moe_stats  = probe_matmul_stats(gpu_backend, nullptr, 5, 100.0);
+        prof.gpu_moe_gflops = prof.gpu_moe_stats.median;
     }
+    prof.probe_elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_probe_all0).count();
     return prof;
 }
 

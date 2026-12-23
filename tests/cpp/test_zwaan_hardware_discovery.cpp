@@ -384,6 +384,43 @@ int main() {
         assert(phys >= 1 && log >= phys);
     }
 
-    std::printf("test_zwaan_hardware_discovery: ALL 12 CASES PASS\n");
+    // 13. Robust probe sample aggregation & uncertainty-aware op_offload margin
+    {
+        using zwaan::native::estimate_op_offload;
+        using zwaan::native::OpOffloadModelInput;
+        using zwaan::native::summarize_probe_samples;
+
+        const auto empty = summarize_probe_samples({0.0, -5.0, std::numeric_limits<double>::quiet_NaN()});
+        assert(empty.n_samples == 0 && empty.median == 0.0 && empty.rel_iqr == 0.0);
+
+        // Outlier resistance: single turbo spike (500) must not pull median far above [120..125].
+        const auto rob = summarize_probe_samples({120.0, 125.0, 122.0, 121.0, 500.0});
+        assert(rob.n_samples == 5 && rob.median == 122.0 && rob.p25 == 121.0 && rob.p75 == 125.0);
+        assert(rob.rel_iqr > 0.03 && rob.rel_iqr < 0.04);
+
+        // Marginal speedup switches when probe uncertainty is tight, stays on CPU when noisy.
+        OpOffloadModelInput mi{};
+        mi.n_moe_layers = 30; mi.n_experts = 128; mi.n_experts_used = 8;
+        mi.cpu_exp_bytes = 12418ULL * 1024 * 1024;
+        mi.max_single_exp_tensor_bytes = 210ULL * 1024 * 1024;
+        mi.exp_bytes_per_param = 0.5625;
+        mi.free_vram_bytes = 2000ULL * 1024 * 1024;
+        mi.vram_reserve_bytes = 256ULL * 1024 * 1024;
+        mi.pcie_h2d_bps = 3.12e9; mi.ddr_bw_bps = 43.2e9;
+        mi.cpu_moe_gflops = 140.0; mi.gpu_moe_gflops = 4000.0;
+        mi.n_tokens = 220;
+        mi.cpu_moe_gflops_rel_iqr = 0.02;
+        const auto d_tight = estimate_op_offload(mi);
+        mi.cpu_moe_gflops_rel_iqr = 0.40;
+        const auto d_noisy = estimate_op_offload(mi);
+        assert(d_noisy.uncertainty_margin > d_tight.uncertainty_margin);
+        assert(d_tight.enable_offload && !d_noisy.enable_offload);
+
+        // Decisive win (n=512) still switches to GPU offload even under maximum uncertainty margin.
+        mi.n_tokens = 512;
+        assert(estimate_op_offload(mi).enable_offload);
+    }
+
+    std::printf("test_zwaan_hardware_discovery: ALL 13 CASES PASS\n");
     return 0;
 }

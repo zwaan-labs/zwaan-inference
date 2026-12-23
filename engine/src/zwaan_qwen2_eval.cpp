@@ -245,6 +245,9 @@ ExecResult Qwen2Runner::eval_ubatch(
         mi.ddr_bw_bps                  = hw_prof_.ddr_bw_bps;
         mi.cpu_moe_gflops              = hw_prof_.cpu_moe_gflops;
         mi.gpu_moe_gflops              = hw_prof_.gpu_moe_gflops;
+        mi.pcie_h2d_rel_iqr            = hw_prof_.pcie_h2d_stats.rel_iqr;
+        mi.cpu_moe_gflops_rel_iqr      = hw_prof_.cpu_moe_stats.rel_iqr;
+        mi.gpu_moe_gflops_rel_iqr      = hw_prof_.gpu_moe_stats.rel_iqr;
         mi.repack_active               = (model_->stats().repack_anon_bytes > 0);
         mi.currently_enabled           = cur_op_offload_;
         const OpOffloadDecision dec = estimate_op_offload(mi);

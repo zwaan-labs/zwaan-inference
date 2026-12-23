@@ -334,13 +334,22 @@ ExecResult Qwen2Runner::eval_ubatch(
 
     const bool use_host_embd  = can_use_host_embd(need_eval_cb);
     const bool use_gpu_argmax = gpu_argmax_cap_ && (out_ids.size() == 1) && !need_eval_cb;
-    const bool can_cache_decode = (n_tokens == 1 && out_ids.size() == 1 && !need_eval_cb && !qsa_active_);
+    const bool can_cache_decode = (n_tokens == 1 && out_ids.size() == 1 && !need_eval_cb);
+    const bool qsa_shape_match = !qsa_active_ || (
+        !qsa_dirty_ && qsa_plan_ptr &&
+        cached_decode_.qsa.n_pool == static_cast<int32_t>(qsa_plan_ptr->n_pool) &&
+        cached_decode_.qsa.n_new == static_cast<int32_t>(qsa_plan_ptr->n_new) &&
+        cached_decode_.qsa.kpool == static_cast<int32_t>(qsa_plan_ptr->kpool) &&
+        cached_decode_.qsa.n_top_pool == static_cast<int32_t>(qsa_plan_ptr->n_top_pool) &&
+        cached_decode_.qsa.pool_mask &&
+        cached_decode_.qsa.pool_mask->type == (qsa_uses_f16_mask() ? GGML_TYPE_F16 : GGML_TYPE_F32));
     const bool reusing_cached = can_cache_decode && cached_decode_.valid &&
                                 cached_decode_.n_tokens == 1 &&
                                 cached_decode_.n_seqs == eff_n_seqs &&
                                 cached_decode_.n_kv == n_kv &&
                                 cached_decode_.host_embd == use_host_embd &&
-                                cached_decode_.gpu_argmax == use_gpu_argmax;
+                                cached_decode_.gpu_argmax == use_gpu_argmax &&
+                                qsa_shape_match;
 
     GraphHandles local_gh{};
     GraphHandles * gh_ptr = nullptr;

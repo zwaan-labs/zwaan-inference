@@ -566,6 +566,13 @@ int main(int argc, char ** argv) {
            << ",\"hw_ddr_bw_gbs\":" << st1.hw_ddr_bw_gbs
            << ",\"hw_cpu_moe_gflops\":" << st1.hw_cpu_moe_gflops
            << ",\"hw_gpu_moe_gflops\":" << st1.hw_gpu_moe_gflops
+           << ",\"resolved_n_threads\":" << st1.resolved_n_threads
+           << ",\"resolved_n_threads_batch\":" << st1.resolved_n_threads_batch
+           << ",\"hw_cpu_phys_cores\":" << st1.hw_cpu_phys_cores
+           << ",\"hw_cpu_logical_cores\":" << st1.hw_cpu_logical_cores
+           << ",\"hw_ddr_opt_threads\":" << st1.hw_ddr_opt_threads
+           << ",\"hw_cpu_temp_c\":" << st1.hw_cpu_temp_c
+           << ",\"thread_policy_reason\":\"" << (st1.thread_policy_reason ? st1.thread_policy_reason : "") << "\""
            << ",\"kv_mib\":" << (static_cast<double>(mem.kv_cache_bytes) / (1024.0 * 1024.0))
            << ",\"recr_mib\":" << (static_cast<double>(mem.recurrent_state_bytes) / (1024.0 * 1024.0))
            << ",\"tx_backup_mib\":" << (static_cast<double>(mem.tx_backup_bytes) / (1024.0 * 1024.0))

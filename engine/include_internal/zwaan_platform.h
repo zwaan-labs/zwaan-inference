@@ -6,8 +6,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <limits>
+#include <set>
+#include <sstream>
 #include <string>
+#include <thread>
+#include <utility>
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -27,6 +32,9 @@
 #  include <sys/resource.h>
 #  include <sys/stat.h>
 #  include <unistd.h>
+#  if defined(__linux__)
+#    include <dirent.h>
+#  endif
 #  if defined(__APPLE__)
 #    include <mach/mach.h>
 #    include <mach/mach_host.h>
@@ -542,5 +550,95 @@ struct FileMapping {
 };
 
 #endif
+
+// Offline-safe hardware CPU topology & package thermal probes (read-only; never mutates OS settings).
+inline int32_t cpu_logical_cores() {
+#if defined(_WIN32)
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    if (si.dwNumberOfProcessors > 0) { return static_cast<int32_t>(si.dwNumberOfProcessors); }
+#else
+    const long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n > 0) { return static_cast<int32_t>(n); }
+#endif
+    const unsigned hc = std::thread::hardware_concurrency();
+    return hc > 0 ? static_cast<int32_t>(hc) : 1;
+}
+
+inline int32_t cpu_physical_cores() {
+#if defined(__linux__)
+    std::set<std::pair<int, int>> cores;
+    if (DIR * dir = opendir("/sys/devices/system/cpu")) {
+        while (struct dirent * ent = readdir(dir)) {
+            if (std::strncmp(ent->d_name, "cpu", 3) != 0) { continue; }
+            if (ent->d_name[3] < '0' || ent->d_name[3] > '9') { continue; }
+            const std::string base = std::string("/sys/devices/system/cpu/") + ent->d_name + "/topology/";
+            std::ifstream fp(base + "physical_package_id");
+            std::ifstream fc(base + "core_id");
+            int pkg = 0, cid = 0;
+            if ((fp >> pkg) && (fc >> cid)) {
+                cores.emplace(pkg, cid);
+            }
+        }
+        closedir(dir);
+    }
+    if (!cores.empty()) { return static_cast<int32_t>(cores.size()); }
+#elif defined(__APPLE__)
+    int phys = 0;
+    size_t len = sizeof(phys);
+    if (sysctlbyname("hw.physicalcpu", &phys, &len, nullptr, 0) == 0 && phys > 0) {
+        return static_cast<int32_t>(phys);
+    }
+#endif
+    const int32_t log = cpu_logical_cores();
+    return log > 1 ? (log / 2) : 1;
+}
+
+inline double cpu_package_temp_c() {
+#if defined(__linux__)
+    auto read_trimmed = [](const std::string & p) -> std::string {
+        std::ifstream f(p);
+        std::string s;
+        if (!std::getline(f, s)) { return {}; }
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) { s.pop_back(); }
+        return s;
+    };
+    if (DIR * dir = opendir("/sys/class/hwmon")) {
+        double found = -1.0;
+        while (struct dirent * ent = readdir(dir)) {
+            if (ent->d_name[0] == '.') { continue; }
+            const std::string base = std::string("/sys/class/hwmon/") + ent->d_name + "/";
+            const std::string name = read_trimmed(base + "name");
+            if (name == "coretemp" || name == "k10temp" || name == "zenpower") {
+                const std::string raw = read_trimmed(base + "temp1_input");
+                if (!raw.empty()) {
+                    const long mc = std::strtol(raw.c_str(), nullptr, 10);
+                    if (mc > 0 && mc < 150000) { found = static_cast<double>(mc) / 1000.0; break; }
+                }
+            }
+        }
+        closedir(dir);
+        if (found >= 0.0) { return found; }
+    }
+    if (DIR * dir = opendir("/sys/class/thermal")) {
+        double found = -1.0;
+        while (struct dirent * ent = readdir(dir)) {
+            if (std::strncmp(ent->d_name, "thermal_zone", 12) != 0) { continue; }
+            const std::string base = std::string("/sys/class/thermal/") + ent->d_name + "/";
+            const std::string type = read_trimmed(base + "type");
+            if (type == "x86_pkg_temp" || type == "TCPU") {
+                const std::string raw = read_trimmed(base + "temp");
+                if (!raw.empty()) {
+                    const long mc = std::strtol(raw.c_str(), nullptr, 10);
+                    if (mc > 0 && mc < 150000) { found = static_cast<double>(mc) / 1000.0; break; }
+                }
+            }
+        }
+        closedir(dir);
+        if (found >= 0.0) { return found; }
+    }
+#endif
+    return -1.0;
+}
 
 } // namespace zwaan::native::platform

@@ -211,7 +211,19 @@ ExecResult Qwen2Runner::eval_ubatch(
         return {ExecStatus::Cancelled, "execution cancelled before launch"};
     }
 
-    set_cpu_threads(n_tokens > 1 ? cfg_.n_threads_batch : cfg_.n_threads);
+    int32_t target_threads = (n_tokens > 1) ? cfg_.n_threads_batch : cfg_.n_threads;
+    if (auto_threads_decode_ && n_tokens == 1 && (++thermal_check_ctr_ % 32u == 0u)) {
+        const double tc = platform::cpu_package_temp_c();
+        if (tc >= 0.0) {
+            stats_.hw_cpu_temp_c = tc;
+            if (tc >= 92.0) { thermal_throttled_ = true; }
+            else if (tc < 80.0) { thermal_throttled_ = false; }
+        }
+    }
+    if (auto_threads_decode_ && n_tokens == 1 && thermal_throttled_) {
+        target_threads = std::min(target_threads, std::max<int32_t>(1, cpu_phys_cores_ - 1));
+    }
+    set_cpu_threads(target_threads);
     eval_aborted_.store(false, std::memory_order_release);
 
     // Z6.1 B.1: cost-model-driven op_offload switching (only in Auto mode with CPU-resident MoE experts).

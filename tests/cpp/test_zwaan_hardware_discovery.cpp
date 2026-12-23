@@ -359,6 +359,28 @@ int main() {
         assert(zwaan::native::estimate_op_offload(mi).enable_offload);
     }
 
-    std::printf("test_zwaan_hardware_discovery: ALL 11 CASES PASS\n");
+    // 12. Hardware-aware CPU thread selection invariants (no hardcoded 4-thread rule)
+    {
+        using zwaan::native::CpuThreadPolicyInput;
+        using zwaan::native::select_cpu_threads;
+        const std::vector<std::pair<int32_t, double>> z60_sweep = {
+            {1, 21.31}, {2, 36.52}, {3, 43.15}, {4, 35.18}, {6, 40.72}, {8, 42.01}
+        };
+        // Explicit thread count is always preserved verbatim.
+        assert(select_cpu_threads({5, 4, 8, false, 60.0, z60_sweep}).threads == 5);
+        // Auto decode picks smallest thread count hitting >=97% of DDR peak (3t, not hardcoded 4t).
+        const auto d_cool = select_cpu_threads({0, 4, 8, false, 60.0, z60_sweep});
+        assert(d_cool.threads == 3 && d_cool.ddr_opt_threads == 3);
+        // Auto batch uses logical cores when cool, caps to phys at >=85C, caps to phys-1 at >=92C.
+        assert(select_cpu_threads({0, 4, 8, true, 65.0, z60_sweep}).threads == 8);
+        assert(select_cpu_threads({0, 4, 8, true, 87.0, z60_sweep}).threads == 4);
+        assert(select_cpu_threads({0, 4, 8, true, 94.0, z60_sweep}).threads == 3);
+        // Live topology probe sanity.
+        const int32_t phys = zwaan::native::platform::cpu_physical_cores();
+        const int32_t log  = zwaan::native::platform::cpu_logical_cores();
+        assert(phys >= 1 && log >= phys);
+    }
+
+    std::printf("test_zwaan_hardware_discovery: ALL 12 CASES PASS\n");
     return 0;
 }

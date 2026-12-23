@@ -23,6 +23,12 @@ inline uint64_t sat_mul_u64(uint64_t a, uint64_t b) {
         : (a * b);
 }
 
+inline uint64_t sat_ceil_div_u64(uint64_t val, uint64_t div) {
+    if (div == 0) { return 0; }
+    const uint64_t q = val / div;
+    return (val % div == 0) ? q : sat_add_u64(q, 1u);
+}
+
 uint64_t kv_bytes_per_elem(ggml_type t) {
     const uint64_t bs = static_cast<uint64_t>(ggml_blck_size(t));
     const uint64_t ts = static_cast<uint64_t>(ggml_type_size(t));
@@ -153,8 +159,8 @@ NativeMemoryEstimate estimate_native_memory(
         const uint64_t hkv = static_cast<uint64_t>(arch.head_kv_at(il));
         const uint64_t dk = static_cast<uint64_t>(arch.head_dim_k_at(il)) * hkv;
         const uint64_t dv = static_cast<uint64_t>(arch.head_dim_v_at(il)) * hkv;
-        const uint64_t k_row = sat_mul_u64((dk + bsk - 1) / bsk, bk);
-        const uint64_t v_row = sat_mul_u64((dv + bsv - 1) / bsv, bv);
+        const uint64_t k_row = sat_mul_u64(sat_ceil_div_u64(dk, bsk), bk);
+        const uint64_t v_row = sat_mul_u64(sat_ceil_div_u64(dv, bsv), bv);
         est.kv_cache_bytes = sat_add_u64(
             est.kv_cache_bytes,
             sat_mul_u64(static_cast<uint64_t>(std::max<int32_t>(0, n_ctx)), sat_add_u64(k_row, v_row)));

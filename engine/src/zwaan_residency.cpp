@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <tuple>
@@ -93,9 +94,14 @@ uint64_t reclaim_mapped_file_range(const uint8_t * ptr, uint64_t len, int fd, ui
     (void) madvise(reinterpret_cast<void *>(beg), bytes, MADV_DONTNEED);
     if (evict_os_page_cache && fd >= 0) {
         const uint64_t delta = static_cast<uint64_t>(beg - raw);
+        constexpr uint64_t kMaxOff = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
         if (file_offset <= UINT64_MAX - delta) {
-            (void) posix_fadvise(fd, static_cast<off_t>(file_offset + delta),
-                                 static_cast<off_t>(bytes), POSIX_FADV_DONTNEED);
+            const uint64_t foff = file_offset + delta;
+            const uint64_t blen = static_cast<uint64_t>(bytes);
+            if (foff <= kMaxOff && blen <= kMaxOff && blen <= kMaxOff - foff) {
+                (void) posix_fadvise(fd, static_cast<off_t>(foff),
+                                     static_cast<off_t>(blen), POSIX_FADV_DONTNEED);
+            }
         }
     }
 #  endif

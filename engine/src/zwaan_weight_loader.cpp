@@ -15,10 +15,34 @@ namespace zwaan::native {
 
 namespace {
 
-inline size_t align_up(size_t val, size_t alignment) {
-    if (alignment <= 1) { return val; }
+inline bool checked_align_up(size_t val, size_t alignment, size_t & out) {
+    if (alignment <= 1) {
+        out = val;
+        return true;
+    }
     const size_t rem = val % alignment;
-    return rem == 0 ? val : (val + (alignment - rem));
+    if (rem == 0) {
+        out = val;
+        return true;
+    }
+    const size_t pad = alignment - rem;
+    if (val > std::numeric_limits<size_t>::max() - pad) {
+        return false;
+    }
+    out = val + pad;
+    return true;
+}
+
+inline bool checked_mul_add_size(size_t a, size_t b, size_t add, size_t & out) {
+    if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
+        return false;
+    }
+    const size_t prod = a * b;
+    if (prod > std::numeric_limits<size_t>::max() - add) {
+        return false;
+    }
+    out = prod + add;
+    return true;
 }
 
 struct PendingTensor {
@@ -94,9 +118,15 @@ MaterializeResult NativeWeightModel::materialize(
     // Count exact tensor metadata objects required (no_alloc ggml_context).
     // Global: tok_embd + output_norm + optional output + optional output_b + PLE (<= 8)
     // Per layer: up to 28 tensors (dense + Q/K norms + post-norms + biases + PLE + out_scale + MoE)
-    const size_t max_tensors = 24 + static_cast<size_t>(arch.n_layers) * 44;
+    size_t max_tensors = 0;
+    size_t meta_mem_size = 0;
+    if (arch.n_layers < 0 ||
+        !checked_mul_add_size(static_cast<size_t>(arch.n_layers), 44u, 24u, max_tensors) ||
+        !checked_mul_add_size(ggml_tensor_overhead(), max_tensors, 4096u, meta_mem_size)) {
+        return {false, "weight tensor metadata size overflow"};
+    }
     ggml_init_params gparams{};
-    gparams.mem_size   = ggml_tensor_overhead() * max_tensors + 4096;
+    gparams.mem_size   = meta_mem_size;
     gparams.mem_buffer = nullptr;
     gparams.no_alloc   = true;
     model->ggml_ctx_   = ggml_init(gparams);
@@ -377,14 +407,29 @@ MaterializeResult NativeWeightModel::materialize(
             if (max_buf > 0 && sz > max_buf) {
                 return {false, "tensor '" + pt->desc->name + "' exceeds GPU max buffer size"};
             }
-            size_t off = align_up(chunks.back().total_bytes, align);
-            if (max_buf > 0 && !chunks.back().placements.empty() && off + sz > max_buf) {
+            size_t off = 0;
+            if (!checked_align_up(chunks.back().total_bytes, align, off)) {
+                return {false, "GPU weight buffer offset overflow for '" + pt->desc->name + "'"};
+            }
+            if (max_buf > 0 && !chunks.back().placements.empty() &&
+                (sz > max_buf || off > max_buf - sz)) {
+                if (chunks.back().total_bytes > std::numeric_limits<uint64_t>::max() - total_gpu_alloc) {
+                    return {false, "GPU weight total allocation size overflow"};
+                }
                 total_gpu_alloc += chunks.back().total_bytes;
                 chunks.emplace_back();
                 off = 0;
             }
+            size_t next_end = 0;
+            if (sz > std::numeric_limits<size_t>::max() - off ||
+                !checked_align_up(off + sz, align, next_end)) {
+                return {false, "GPU weight chunk size overflow for '" + pt->desc->name + "'"};
+            }
             chunks.back().placements.emplace_back(pt, off);
-            chunks.back().total_bytes = align_up(off + sz, align);
+            chunks.back().total_bytes = next_end;
+        }
+        if (chunks.back().total_bytes > std::numeric_limits<uint64_t>::max() - total_gpu_alloc) {
+            return {false, "GPU weight total allocation size overflow"};
         }
         total_gpu_alloc += chunks.back().total_bytes;
 
@@ -519,9 +564,7 @@ MaterializeResult NativeWeightModel::materialize(
             // Always drop process PTEs via MADV_DONTNEED after copying into CPU_REPACK so RSS/PSS stay ~1x.
             // Only evict global OS page cache via POSIX_FADV_DONTNEED under real memory pressure, avoiding
             // cold SATA SSD reloads (59.7 s regression) when host RAM is healthy.
-            evict_repack_os_cache =
-                (hsnap.pressure_level() != ZWAAN_PRESSURE_NORMAL) ||
-                (eff_avail < kRepackReserveBytes);
+            evict_repack_os_cache = should_evict_repack_os_cache(hsnap, kRepackReserveBytes);
             // Fail closed when host/cgroup available memory is unknown (0) or under swap/PSI pressure.
             if (repack_list.empty() || min_free_overflow ||
                 hsnap.pressure_level() != ZWAAN_PRESSURE_NORMAL ||
@@ -603,8 +646,7 @@ MaterializeResult NativeWeightModel::materialize(
                             // Re-check live pressure per tensor before firing POSIX_FADV_DONTNEED.
                             const ZwaanHostMemorySnapshot live_h = zwaan_probe_host_memory();
                             const bool evict_now = evict_repack_os_cache ||
-                                live_h.pressure_level() != ZWAAN_PRESSURE_NORMAL ||
-                                static_cast<uint64_t>(live_h.effective_available_bytes()) < (4ULL << 30);
+                                should_evict_repack_os_cache(live_h, 4ULL << 30);
                             reclaimed_repack_bytes += reclaim_mapped_file_range(
                                 src, pt->desc->nbytes,
                                 model->gguf_->shard_fd(pt->desc->shard_index),
@@ -631,11 +673,13 @@ MaterializeResult NativeWeightModel::materialize(
                     model->stats_.host_reclaimed_bytes += reclaimed_repack_bytes;
                 } else {
                     // Roll back only the CPU_REPACK buffer and fall back cleanly to zero-copy mmap.
+                    // Clean source pages reclaimed above remain reloadable on demand from the GGUF file.
                     for (PendingTensor * pt : touched) {
                         pt->tensor->buffer = nullptr;
                         pt->tensor->data   = nullptr;
                     }
                     model->weight_store_.release(h);
+                    model->stats_.host_reclaimed_bytes += reclaimed_repack_bytes;
                     std_cpu_list.insert(std_cpu_list.end(), repack_list.begin(), repack_list.end());
                 }
             } else {
@@ -657,9 +701,9 @@ MaterializeResult NativeWeightModel::materialize(
                 if (!shard_bufs[sidx]) {
                     const uint8_t * sbase = model->gguf_->shard_base(sidx);
                     const uint64_t  ssize = model->gguf_->shards()[sidx].file_size;
-                    if (!sbase || ssize == 0) {
+                    if (!sbase || ssize == 0 || ssize > std::numeric_limits<size_t>::max()) {
                         model->weight_store_.release_all();
-                        return {false, "mapped shard base null for shard " + std::to_string(sidx)};
+                        return {false, "mapped shard base null or size out of range for shard " + std::to_string(sidx)};
                     }
                     ggml_backend_buffer_t wbuf = ggml_backend_cpu_buffer_from_ptr(
                         const_cast<uint8_t *>(sbase), static_cast<size_t>(ssize));
@@ -693,9 +737,16 @@ MaterializeResult NativeWeightModel::materialize(
             size_t total_cpu = 0;
             for (PendingTensor * pt : cpu_list) {
                 const size_t sz = ggml_backend_buft_get_alloc_size(cpu_buft, pt->tensor);
-                const size_t off = align_up(total_cpu, align);
+                size_t off = 0;
+                size_t next_total = 0;
+                if (!checked_align_up(total_cpu, align, off) ||
+                    sz > std::numeric_limits<size_t>::max() - off ||
+                    !checked_align_up(off + sz, align, next_total)) {
+                    model->weight_store_.release_all();
+                    return {false, "CPU weight buffer size overflow for '" + pt->desc->name + "'"};
+                }
                 placements.emplace_back(pt, off);
-                total_cpu = align_up(off + sz, align);
+                total_cpu = next_total;
             }
             std::string alloc_err;
             BufferHandle h = model->weight_store_.allocate_weight_buffer(
@@ -730,7 +781,7 @@ MaterializeResult NativeWeightModel::materialize(
         const ZwaanHostMemorySnapshot host = zwaan_probe_host_memory();
         const bool evict_page_cache =
             (host.pressure_level() != ZWAAN_PRESSURE_NORMAL) ||
-            (host.mem_available_bytes > 0 && model->stats_.gpu_alloc_bytes * 2u > host.mem_available_bytes);
+            (host.mem_available_bytes > 0 && model->stats_.gpu_alloc_bytes > host.mem_available_bytes / 2u);
         model->stats_.host_reclaimed_bytes += model->residency_->reclaim_offloaded_file_pages(evict_page_cache);
     }
 

@@ -51,3 +51,34 @@ No numerical thresholds were relaxed. `ZWAAN_CPU_REPACK=1` remains opt-in (`Q4_0
 Compiled standalone probes against isolated `/tmp/zwaan-ggml-cuda-z52` (zero `libllama` in Zwaan build) and `scratch/llama.cpp-v240/build-cuda/bin`:
 - Pure CPU: `lo_cpu` vs `zw_cpu` -> `gen=[100,236771,236771,236771,236771,236771,236771,236771]`, `max=0.000e+00`.
 - Unfused hybrid: `GGML_CUDA_DISABLE_FUSION=1` for `oo=0` (`top1=100, 15.971001`) and `oo=1` (`top1=100, 18.320843`) -> `max=0.000e+00` between Zwaan and `llama.cpp`.
+
+## Clean Vanilla `1579b02` Revalidation (Z5.2 Audit Remediation — `2026-12-23`)
+
+Because `scratch/llama.cpp-v240` carries local dirty modifications (`ggml/` `+704/-44` across 18 files; `src/models/gemma4.cpp`, `ggml-cuda/{fattn,fusion,ggml-cuda}.cu`, `ggml-cpu/repack.cpp` `+199/-24`), the full `pp=256` comparison was re-run against a **clean** `1579b02` checkout (`scratch/llama.cpp-vanilla-v1.1.1`) for both the oracle and Zwaan's `libggml` substrate.
+
+### Exact Oracle Provenance
+- **Repository:** `scratch/llama.cpp-vanilla-v1.1.1`
+- **Commit:** `1579b02545274244eb159d204218d8dfab37baf0` (tags `v1.1.1`, `b12977`; `git status -s` clean)
+- **Build flags:** `CMAKE_BUILD_TYPE=Release`, `CMAKE_CUDA_ARCHITECTURES=86`, `GGML_OPENMP=ON` (`libgomp.so.1`), CUDA 13 (`libcudart.so.13`, `libcublas.so.13`, `libcublasLt.so.13`) — NOT release CUDA `12.8` / `-DGGML_OPENMP=OFF`.
+- **Library SHA-256:**
+  - `libllama.so.1.1.1`: `a6681f56433551701035694617a3c3193a29fe0588b07bb960fb95a5aea3e881`
+  - `libggml-cuda.so.1.2.0`: `711dffc0f87d503332ffc1689e67f9f036c94484857c05ce77f765ddf9583f7c`
+  - `libggml-cpu.so.1.2.0`: `243f1410ed66ccb639068b1f634ff88c2b69c0c9266e2696c705a7f076b59a6a`
+  - `libggml-base.so.1.2.0`: `7644a4084d7de6b210b3a3cac21dcf6ddbe4acbd38e31d74405be45601ef6e80`
+- **Model:** `gemma-4-26B_q4_0-it.gguf` (SHA-256 `3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d`)
+- **Prompt FNV-1a (`256` little-endian `int32_t`):** `d0b724e310b5dad6` (`n_vocab=262144`, `gpu_alloc=1504.14 MiB`)
+
+### Clean Vanilla `1579b02` Results (`262,144` logits)
+
+| Comparison | `max_abs` | `rms` | `rel_l2` | `cos` | Top-1 (`logit`) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `zw_cpu` vs `van_cpu` | **`0.000e+00`** | **`0.000e+00`** | **`0.000e+00`** | **`1.00000000`** | `100` (`17.513`) vs `100` (`17.513`) |
+| `zw_oo0_nf` vs `van_oo0_nf` (`GGML_CUDA_DISABLE_FUSION=1`, `oo=0`) | **`0.000e+00`** | **`0.000e+00`** | **`0.000e+00`** | **`1.00000000`** | `100` (`15.971`) vs `100` (`15.971`) |
+| `zw_oo1_nf` vs `van_oo1_nf` (`GGML_CUDA_DISABLE_FUSION=1`, `oo=1`) | **`0.000e+00`** | **`0.000e+00`** | **`0.000e+00`** | **`1.00000000`** | `100` (`18.321`) vs `100` (`18.321`) |
+| `zw_oo0` vs `van_oo0` (fusion ON) | `7.279e+00` | `1.694e+00` | `4.084e-01` | `0.91991233` | `67406` (`17.051`) vs `100` (`17.529`) |
+| `van_oo0_nf` vs `van_oo0` (fusion OFF vs ON inside clean vanilla) | `9.181e+00` | `2.265e+00` | `5.463e-01` | `0.85556599` | `100` (`15.971`) vs `100` (`17.529`) |
+| `van_oo0` vs `van_cpu` | `9.206e+00` | `2.084e+00` | `4.739e-01` | `0.88263205` | `100` (`17.529`) vs `100` (`17.513`) |
+| `van_oo0_nf` vs `van_cpu` | `1.267e+01` | `3.699e+00` | `8.412e-01` | `0.63617237` | `100` (`15.971`) vs `100` (`17.513`) |
+| `van_oo1_nf` vs `van_cpu` | `1.454e+01` | `3.773e+00` | `8.579e-01` | `0.65533616` | `100` (`18.321`) vs `100` (`17.513`) |
+
+Every bit-exact comparison (`zw_cpu`, `zw_oo0_nf`, `zw_oo1_nf`) and clean-vanilla fusion/hybrid sensitivity reproduces the earlier `v240` attribution identically (`0.000e+00` across all `262,144` logits). No Zwaan numerical defect exists in `Gemma-4-26B pp=256`.

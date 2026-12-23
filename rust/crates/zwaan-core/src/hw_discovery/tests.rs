@@ -148,6 +148,32 @@ fn discovers_cache_when_cpu0_is_offline_and_caps_system_health_by_cgroup() {
         assert!((h_nested.ram_total_mib - 6144.0).abs() < 0.2);
         assert!((h_nested.ram_available_mib - 2048.0).abs() < 0.2);
 
+        // Nested cgroups: stricter child headroom (1 GiB avail under 8 GiB max) overrides
+        // looser parent headroom (5 GiB avail under 6 GiB max) independently of limit.
+        let tight_child_cg = tmp.path().join("tight_child_cg");
+        let tc = tight_child_cg.join("parent/child");
+        fs::create_dir_all(&tc).unwrap();
+        fs::write(
+            tight_child_cg.join("parent/memory.max"),
+            format!("{}\n", 6u64 << 30),
+        )
+        .unwrap();
+        fs::write(
+            tight_child_cg.join("parent/memory.current"),
+            format!("{}\n", 1u64 << 30),
+        )
+        .unwrap();
+        fs::write(tc.join("memory.max"), format!("{}\n", 8u64 << 30)).unwrap();
+        fs::write(tc.join("memory.current"), format!("{}\n", 7u64 << 30)).unwrap();
+        let h_tc = read_system_health_with_cgroup(
+            &meminfo,
+            &tmp.path().join("no_psi"),
+            &proc_nested,
+            &tight_child_cg,
+        );
+        assert!((h_tc.ram_total_mib - 6144.0).abs() < 0.2);
+        assert!((h_tc.ram_available_mib - 1024.0).abs() < 0.2);
+
         // Unlimited ("max") preserves host /proc/meminfo limits.
         let max_cg = tmp.path().join("max_cg");
         fs::create_dir_all(max_cg.join("app")).unwrap();
@@ -211,4 +237,22 @@ fn discovers_cache_when_cpu0_is_offline_and_caps_system_health_by_cgroup() {
     assert!(!xcr0_supports_avx512_state(0x66));
     assert!(xcr0_supports_amx_state(0x6_0000));
     assert!(!xcr0_supports_amx_state(0x2_0000));
+
+    assert_eq!(
+        GpuBackendKind::parse_device_mode("mtl"),
+        Some(GpuBackendKind::Metal)
+    );
+    assert_eq!(
+        GpuBackendKind::parse_device_mode(" MTL "),
+        Some(GpuBackendKind::Metal)
+    );
+    assert_eq!(
+        GpuBackendKind::parse_device_mode("hip"),
+        Some(GpuBackendKind::Rocm)
+    );
+    assert_eq!(
+        GpuBackendKind::parse_device_mode("vk"),
+        Some(GpuBackendKind::Vulkan)
+    );
+    assert_eq!(GpuBackendKind::parse_device_mode("hippo"), None);
 }

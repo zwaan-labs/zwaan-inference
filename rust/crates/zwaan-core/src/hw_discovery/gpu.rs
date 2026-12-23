@@ -86,7 +86,7 @@ impl GpuBackendKind {
             "cuda" => Some(GpuBackendKind::Cuda),
             "rocm" | "hip" => Some(GpuBackendKind::Rocm),
             "vulkan" | "vk" => Some(GpuBackendKind::Vulkan),
-            "metal" => Some(GpuBackendKind::Metal),
+            "metal" | "mtl" => Some(GpuBackendKind::Metal),
             "sycl" => Some(GpuBackendKind::Sycl),
             "cpu" => Some(GpuBackendKind::CpuOnly),
             _ => None,

@@ -128,13 +128,8 @@ inline std::wstring to_win32_extended_path(const std::wstring & wpath) {
     if (wpath.rfind(L"\\\\?\\", 0) == 0 || wpath.rfind(L"\\\\.\\", 0) == 0) {
         return wpath;
     }
-    const bool is_unc = (wpath.size() >= 2 && (wpath[0] == L'\\' || wpath[0] == L'/') &&
-                         (wpath[1] == L'\\' || wpath[1] == L'/'));
-    const bool is_abs_drive = (wpath.size() >= 3 && wpath[1] == L':' &&
-                               (wpath[2] == L'\\' || wpath[2] == L'/'));
-    if (is_unc || is_abs_drive) {
-        return zwaan_win32_extend_path(wpath);
-    }
+    // Resolve non-prefixed paths (including absolute paths with '.'/'..') before adding the
+    // extended-length prefix because \\?\ bypasses Win32 dot-segment normalization.
     const DWORD needed = GetFullPathNameW(wpath.c_str(), 0, nullptr, nullptr);
     if (needed == 0) { return zwaan_win32_extend_path(wpath); }
     std::wstring full(needed, L'\0');

@@ -390,6 +390,8 @@ pub fn read_cgroup_v2_memory_from(
                             .min(lim);
                         if strictest_limit.is_none_or(|prev| lim < prev) {
                             strictest_limit = Some(lim);
+                        }
+                        if strictest_avail.is_none_or(|prev| avail < prev) {
                             strictest_avail = Some(avail);
                         }
                     }

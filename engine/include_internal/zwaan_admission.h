@@ -123,6 +123,22 @@ struct ZwaanHostMemorySnapshot {
     }
 };
 
+// Decides whether global OS page-cache eviction (POSIX_FADV_DONTNEED) is warranted for repacked
+// source mmap pages. Distinguishes unknown memory (eff_avail == 0 && no cgroup limit -> false, do
+// not blindly drop warm cache) from a genuinely exhausted cgroup ceiling (cgroup_limit_bytes > 0).
+inline bool should_evict_repack_os_cache(
+        const ZwaanHostMemorySnapshot & snap,
+        uint64_t                        reserve_bytes) {
+    if (snap.pressure_level() != ZWAAN_PRESSURE_NORMAL) {
+        return true;
+    }
+    const uint64_t eff_avail = static_cast<uint64_t>(snap.effective_available_bytes());
+    if (eff_avail == 0) {
+        return snap.cgroup_limit_bytes > 0;
+    }
+    return eff_avail < reserve_bytes;
+}
+
 // Pure text parsers (unit-testable with synthetic /proc and /sys fixtures).
 inline void zwaan_parse_meminfo_text(const std::string & text, ZwaanHostMemorySnapshot & out) {
     std::istringstream iss(text);

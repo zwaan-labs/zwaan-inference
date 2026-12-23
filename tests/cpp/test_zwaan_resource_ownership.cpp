@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -67,6 +68,31 @@ void test_g23_unified_resource_budget() {
     assert(!fail_uma.admitted && fail_uma.reason == "uma_shared_memory_exceeded");
 
     std::cout << "PASS [g23_unified_resource_budget] discrete & UMA & cgroup checks verified\n";
+
+    // Z5.2 audit: unknown memory (eff_avail == 0 without cgroup limit) must NOT blindly trigger
+    // POSIX_FADV_DONTNEED; exhausted cgroup (cgroup_limit > 0, eff_avail == 0) MUST trigger eviction.
+    {
+        constexpr uint64_t kRes = 4ULL << 30;
+        ZwaanHostMemorySnapshot unknown{};
+        assert(!should_evict_repack_os_cache(unknown, kRes));
+        ZwaanHostMemorySnapshot cg_full{};
+        cg_full.cgroup_limit_bytes = 8ULL << 30;
+        cg_full.cgroup_current_bytes = 8ULL << 30;
+        assert(should_evict_repack_os_cache(cg_full, kRes));
+        ZwaanHostMemorySnapshot healthy{};
+        healthy.mem_total_bytes = 32ULL << 30;
+        healthy.mem_available_bytes = 24ULL << 30;
+        assert(!should_evict_repack_os_cache(healthy, kRes));
+        ZwaanHostMemorySnapshot low{};
+        low.mem_total_bytes = 32ULL << 30;
+        low.mem_available_bytes = 2ULL << 30;
+        assert(should_evict_repack_os_cache(low, kRes));
+        ZwaanHostMemorySnapshot elevated = healthy;
+        elevated.psi_available = true;
+        elevated.psi_some_avg10 = 20.0;
+        assert(should_evict_repack_os_cache(elevated, kRes));
+        std::cout << "PASS [z52_repack_evict_unknown_mem_guard]\n";
+    }
 }
 
 void test_g24_buffer_pool_cpu_and_gpu() {
@@ -273,8 +299,15 @@ void test_g25_residency_on_model(const std::string & model_path) {
         assert(mp != nullptr);
         // Sub-page & unaligned sub-page spans must return 0 (never touch neighboring bytes).
         assert(reclaim_mapped_file_range(mp + 17, ps - 32, -1, sample_moe->file_offset + 17, false) == 0);
-        // Overflow guard must fail closed with 0.
+        // Overflow guard must fail closed with 0, and signed off_t boundary must not wrap.
         assert(reclaim_mapped_file_range(mp, UINT64_MAX, -1, 0, false) == 0);
+        const uint64_t off_near_max = static_cast<uint64_t>(std::numeric_limits<off_t>::max()) - 100u;
+        assert(reclaim_mapped_file_range(mp, sample_moe->nbytes, 0, off_near_max, true) > 0);
+        zwaan::native::platform::FileMapping bad_fm;
+        bad_fm.fd = 0; // checked before pread(); cleared before destructor
+        uint8_t dummy = 0;
+        assert(bad_fm.pread_exact(&dummy, 1, UINT64_MAX) == -1);
+        bad_fm.fd = -1;
 
         // Checksum before reclaim -> reclaim -> concurrent read -> checksum after reclaim.
         auto fnv_tensor = [&](const TensorDesc & td) -> uint64_t {

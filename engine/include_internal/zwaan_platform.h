@@ -464,6 +464,11 @@ struct FileMapping {
 
     int64_t pread_exact(void * dst, size_t len, uint64_t offset) const {
         if (fd < 0 || !dst || len == 0) { return 0; }
+        if (offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max()) ||
+            len > static_cast<size_t>(std::numeric_limits<ssize_t>::max())) {
+            errno = EINVAL;
+            return -1;
+        }
         for (;;) {
             const ssize_t n = pread(fd, dst, len, static_cast<off_t>(offset));
             if (n < 0 && errno == EINTR) { continue; }

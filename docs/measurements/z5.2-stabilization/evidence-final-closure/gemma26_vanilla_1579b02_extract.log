@@ -1,0 +1,83 @@
+# Extracted verbatim lines from task-1177.log (clean vanilla llama.cpp 1579b02 Gemma-4-26B pp=256 run)
+# source_log_bytes=906219 source_log_sha256=f2c234d503b10e71bb75fcb6f759ddf7d44da7f6e95c3132021062509df7800b
+# note: executed on 693c9bc working tree (prior to test-only 32dce8a/7debf53 and 2-file closure edit); full matrix not re-run per scope.
+
+30: ggml_cuda_init: found 1 CUDA devices (Total VRAM: 3792 MiB):
+31:   Device 0: NVIDIA GeForce RTX 3050 Ti Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 3792 MiB
+1162: sched_reserve: reserving ...
+1163: sched_reserve: max_nodes = 5264
+1164: sched_reserve: reserving full memory module
+1165: sched_reserve: worst-case: n_tokens = 512, n_seqs = 1, n_outputs = 1
+2118: sched_reserve:  CUDA_Host compute buffer size =   546.03 MiB
+2119: sched_reserve: graph: nodes = 2528, splits = 1, input objects = 4, input tensors = 13
+2120: sched_reserve: reserve took 191.35 ms, sched copies = 1
+2121: [vanilla] prompt_fnv1a=d0b724e310b5dad6 n_vocab=262144 cpu=1 oo=0
+2122: OK vanilla cpu=1 oo=0 top1=100 logit=17.512741 margin=0.048452
+2123: ~llama_context:      CUDA0 compute buffer size is   0.0000 MiB, matches expectation of   0.0000 MiB
+2124: ~llama_context:  CUDA_Host compute buffer size is 546.0293 MiB, matches expectation of 546.0293 MiB
+2125: ggml_cuda_init: found 1 CUDA devices (Total VRAM: 3792 MiB):
+2126:   Device 0: NVIDIA GeForce RTX 3050 Ti Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 3792 MiB
+2127: [zwaan] prompt_fnv1a=d0b724e310b5dad6 n_vocab=262144 cpu=1 fa=1 gpu_alloc=0.00 MiB
+2128: OK zwaan cpu=1 top1=100 logit=17.512741 margin=0.048452
+2129: ggml_cuda_init: found 1 CUDA devices (Total VRAM: 3792 MiB):
+2130:   Device 0: NVIDIA GeForce RTX 3050 Ti Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 3792 MiB
+3354: sched_reserve: reserving ...
+3355: sched_reserve: max_nodes = 5272
+3356: sched_reserve: reserving full memory module
+3357: sched_reserve: worst-case: n_tokens = 512, n_seqs = 1, n_outputs = 1
+4310: sched_reserve:      CUDA0 compute buffer size =   540.02 MiB
+4311: sched_reserve:  CUDA_Host compute buffer size =    89.03 MiB
+4312: sched_reserve: graph: nodes = 2528, splits = 62, input objects = 4, input tensors = 13
+4313: sched_reserve: reserve took 35.25 ms, sched copies = 1
+4314: [vanilla] prompt_fnv1a=d0b724e310b5dad6 n_vocab=262144 cpu=0 oo=0
+4315: OK vanilla cpu=0 oo=0 top1=100 logit=15.971001 margin=0.358223
+4316: ~llama_context:      CUDA0 compute buffer size is 540.0156 MiB, matches expectation of 540.0156 MiB
+4317: ~llama_context:  CUDA_Host compute buffer size is  89.0293 MiB, matches expectation of  89.0293 MiB
+4318: ggml_cuda_init: found 1 CUDA devices (Total VRAM: 3792 MiB):
+4319:   Device 0: NVIDIA GeForce RTX 3050 Ti Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 3792 MiB
+4320: [zwaan] prompt_fnv1a=d0b724e310b5dad6 n_vocab=262144 cpu=0 fa=1 gpu_alloc=1504.14 MiB
+4321: OK zwaan cpu=0 top1=100 logit=15.971001 margin=0.358223
+4322: ggml_cuda_init: found 1 CUDA devices (Total VRAM: 3792 MiB):
+4323:   Device 0: NVIDIA GeForce RTX 3050 Ti Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 3792 MiB
+5547: sched_reserve: reserving ...
+5548: sched_reserve: max_nodes = 5272
+5549: sched_reserve: reserving full memory module
+5550: sched_reserve: worst-case: n_tokens = 512, n_seqs = 1, n_outputs = 1
+6503: sched_reserve:      CUDA0 compute buffer size =   540.02 MiB
+6504: sched_reserve:  CUDA_Host compute buffer size =    23.03 MiB
+6505: sched_reserve: graph: nodes = 2528, splits = 62, input objects = 4, input tensors = 13
+6506: sched_reserve: reserve took 17.53 ms, sched copies = 1
+6507: [vanilla] prompt_fnv1a=d0b724e310b5dad6 n_vocab=262144 cpu=0 oo=1
+6508: OK vanilla cpu=0 oo=1 top1=100 logit=18.320843 margin=0.836555
+6509: ~llama_context:      CUDA0 compute buffer size is 540.0156 MiB, matches expectation of 540.0156 MiB
+6510: ~llama_context:  CUDA_Host compute buffer size is  23.0293 MiB, matches expectation of  23.0293 MiB
+6511: ggml_cuda_init: found 1 CUDA devices (Total VRAM: 3792 MiB):
+6512:   Device 0: NVIDIA GeForce RTX 3050 Ti Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 3792 MiB
+6513: [zwaan] prompt_fnv1a=d0b724e310b5dad6 n_vocab=262144 cpu=0 fa=1 gpu_alloc=1504.14 MiB
+6514: OK zwaan cpu=0 top1=100 logit=18.320843 margin=0.836555
+6515: ggml_cuda_init: found 1 CUDA devices (Total VRAM: 3792 MiB):
+6516:   Device 0: NVIDIA GeForce RTX 3050 Ti Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 3792 MiB
+7740: sched_reserve: reserving ...
+7741: sched_reserve: max_nodes = 5272
+7742: sched_reserve: reserving full memory module
+7743: sched_reserve: worst-case: n_tokens = 512, n_seqs = 1, n_outputs = 1
+8696: sched_reserve:      CUDA0 compute buffer size =   540.02 MiB
+8697: sched_reserve:  CUDA_Host compute buffer size =    89.03 MiB
+8698: sched_reserve: graph: nodes = 2528, splits = 62, input objects = 4, input tensors = 13
+8699: sched_reserve: reserve took 37.18 ms, sched copies = 1
+8700: [vanilla] prompt_fnv1a=d0b724e310b5dad6 n_vocab=262144 cpu=0 oo=0
+8701: OK vanilla cpu=0 oo=0 top1=100 logit=17.528593 margin=0.823637
+8702: ~llama_context:      CUDA0 compute buffer size is 540.0156 MiB, matches expectation of 540.0156 MiB
+8703: ~llama_context:  CUDA_Host compute buffer size is  89.0293 MiB, matches expectation of  89.0293 MiB
+8704: ggml_cuda_init: found 1 CUDA devices (Total VRAM: 3792 MiB):
+8705:   Device 0: NVIDIA GeForce RTX 3050 Ti Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 3792 MiB
+8706: [zwaan] prompt_fnv1a=d0b724e310b5dad6 n_vocab=262144 cpu=0 fa=1 gpu_alloc=1504.14 MiB
+8707: OK zwaan cpu=0 top1=67406 logit=17.051268 margin=0.304058
+8708: zw_cpu vs van_cpu: max_abs=0.000e+00 rms=0.000e+00 rel_l2=0.000e+00 cos=1.00000000 top1=100(17.513) vs 100(17.513)
+8709: zw_oo0_nf vs van_oo0_nf: max_abs=0.000e+00 rms=0.000e+00 rel_l2=0.000e+00 cos=1.00000000 top1=100(15.971) vs 100(15.971)
+8710: zw_oo1_nf vs van_oo1_nf: max_abs=0.000e+00 rms=0.000e+00 rel_l2=0.000e+00 cos=1.00000000 top1=100(18.321) vs 100(18.321)
+8711: zw_oo0 vs van_oo0: max_abs=7.279e+00 rms=1.694e+00 rel_l2=4.084e-01 cos=0.91991233 top1=67406(17.051) vs 100(17.529)
+8712: van_oo0_nf vs van_oo0: max_abs=9.181e+00 rms=2.265e+00 rel_l2=5.463e-01 cos=0.85556599 top1=100(15.971) vs 100(17.529)
+8713: van_oo0 vs van_cpu: max_abs=9.206e+00 rms=2.084e+00 rel_l2=4.739e-01 cos=0.88263205 top1=100(17.529) vs 100(17.513)
+8714: van_oo0_nf vs van_cpu: max_abs=1.267e+01 rms=3.699e+00 rel_l2=8.412e-01 cos=0.63617237 top1=100(15.971) vs 100(17.513)
+8715: van_oo1_nf vs van_cpu: max_abs=1.454e+01 rms=3.773e+00 rel_l2=8.579e-01 cos=0.65533616 top1=100(18.321) vs 100(17.513)

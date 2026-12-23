@@ -1,0 +1,61 @@
+{
+  "branch": "sprint/z5.2-core-stabilization",
+  "base_re_audit_sha": "7debf5384a399c0a71337a2c488b035f2884b830",
+  "engine_diff_sha256": "f19c7e0f4aeeae2b49aac64a262e3cf67e496b7cd0c486e85968520be70c0c3a",
+  "engine_diff_files": [
+    "engine/src/zwaan_memory_estimate.cpp",
+    "engine/src/zwaan_weight_loader.cpp"
+  ],
+  "toolchain": {
+    "gxx": "g++ (GCC) 16.2.1 20260810",
+    "cmake": "cmake version 4.5.2",
+    "ninja": "1.13.2",
+    "nvcc": "Build cuda_13.5.r13.5/compiler.39514324_0",
+    "gpu": "NVIDIA GeForce RTX 3050 Ti Laptop GPU, 620.85.02, 4096 MiB",
+    "release_toolchain_status": "PENDING_INTEGRATED_CI (local CUDA 13 / GGML_OPENMP=ON; release CUDA 12.8 / -DGGML_OPENMP=OFF not run locally)"
+  },
+  "build_configs": {
+    "cuda_native": "-G Ninja -DCMAKE_BUILD_TYPE=Release -DZWAAN_BUILD_REFERENCE=OFF -DZWAAN_BUILD_TESTS=ON -DZWAAN_GGML_LIB_DIR=/tmp/zwaan-ggml-cl-cuda (symlinks strictly to scratch/llama.cpp-vanilla-v1.1.1/build-cuda/bin/libggml*.so*)",
+    "cpu_asan_ubsan": "-G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DZWAAN_BUILD_REFERENCE=OFF -DZWAAN_BUILD_TESTS=ON -DCMAKE_C/CXX_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer' -DZWAAN_GGML_LIB_DIR=/tmp/zwaan-ggml-cl-cpu (symlinks to scratch/llama.cpp-v240/build-cpu/bin/libggml*.so* because vanilla-v1.1.1 lacks build-cpu)"
+  },
+  "oracle_vanilla_1579b02": {
+    "repo": "scratch/llama.cpp-vanilla-v1.1.1",
+    "commit": "1579b02545274244eb159d204218d8dfab37baf0",
+    "git_status_clean": true,
+    "cmake_flags": "Release, CMAKE_CUDA_ARCHITECTURES=86, GGML_OPENMP=ON (libgomp.so.1), CUDA 13",
+    "libs_sha256": {
+      "libllama.so.1.1.1": "a6681f56433551701035694617a3c3193a29fe0588b07bb960fb95a5aea3e881",
+      "libggml.so.1.2.0": "166e7584e28a45e2aa4689a5ad983af8d640270c805f65216c58dfc963af694f",
+      "libggml-base.so.1.2.0": "7644a4084d7de6b210b3a3cac21dcf6ddbe4acbd38e31d74405be45601ef6e80",
+      "libggml-cpu.so.1.2.0": "243f1410ed66ccb639068b1f634ff88c2b69c0c9266e2696c705a7f076b59a6a",
+      "libggml-cuda.so.1.2.0": "711dffc0f87d503332ffc1689e67f9f036c94484857c05ce77f765ddf9583f7c"
+    },
+    "note": "gemma26_vanilla_1579b02_extract.log was extracted verbatim from task-1177.log (executed on 693c9bc working tree prior to test-only 32dce8a/7debf53 and this 2-file closure edit); full matrix not re-run per scope."
+  },
+  "cpu_asan_ggml_sha256": {
+    "libggml.so.1.2.0": "296ab8134b72a89802d83417b79f348ac76364bc822b28ebac37f39afe75ae40",
+    "libggml-base.so.1.2.0": "c13a46b389873ed7341f52896d6339e80bc8e03a34df95ae20a14eeb36f6afde",
+    "libggml-cpu.so.1.2.0": "eba4ea850d0db611f7769f24cae74781167dc3ca01e39067a625f0820f514e98"
+  },
+  "built_cuda_binaries_sha256": {
+    "libzwaan_native_core.so.1.0.0": "3cfc62cf9aa100f2bb8cb5b16828f55ac61171cb1dc983c1f5487d14f1ac001c",
+    "libzwaan_native_runtime.so.1.0.0": "2cc5dd23dbab37964dbb2e4ede2e2b5848b5c75fb6b61c4e0b17ba09fc8270f0",
+    "libzwaan_native_engine.so.1.0.0": "52152eae995c6025f09fe7bbfc0bf03d23b45f5ec128ee9196bab686dc59b02d",
+    "test_zwaan_z43_moe_qsa": "ef76dba017e1d9ef5aafdcb09db1f644dccdd6b43f92238779756d44f668edf7",
+    "test_zwaan_repack_rollback": "58cb3a27b12223d23f4442516d85ab1952e65117959950588bfa0c2314c41497",
+    "test_zwaan_cuda_graph_stress": "ea0d3848775fd6eae818f5528ddd4ae3d6aea6f2b0d1a6afe6118996c5fa11ad"
+  },
+  "test_models_sha256": {
+    "SmolLM2-135M-Instruct-Q4_0.gguf": "bcc3af2849ad6095af57e9b5cd43775256efdc66e306acb529172f92d0c04b03",
+    "olmoe-1b-7b-0924-instruct-q2_k.gguf": "30a594dcb82aedfa10af714cdd218717dc00de71b980e7bf35d18055f82ea525",
+    "gemma-4-26B_q4_0-it.gguf": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d (recorded in phase2_repack_residency.jsonl; not re-hashed this run)"
+  },
+  "archived_logs_sha256": {
+    "cpu_asan_build.log": "176ca443a53255422701235b7031204cbb19e940a51e8fed26ca8d6474aaaef9",
+    "cpu_asan_ubsan_targeted.log": "c1ea0723796bfd6f5f2da5282f9d30d6206bb84e89b7398ce21e3c0423339674",
+    "cuda_configure_build.log": "ec162de4effa51e9105e5afc41fb4c3f08a99a916f37559771c71b9222d51d33",
+    "cuda_memcheck_qsa_hybrid.log": "83ebfb5da248d1598b2425ab6e8ce587d69f54c0eda38543c4c1374bc77177d1",
+    "cuda_targeted_suite.log": "13801f8a01da715b503772b30b635e7fb7e6276745eeb19baf2f46fc2cc3bc12",
+    "gemma26_vanilla_1579b02_extract.log": "d9ef8a3af468d4c6784a1e79403e2ee307945a01a1d4a2aab1dc2826da1f260d"
+  }
+}

@@ -1,0 +1,57 @@
+-- The C compiler identification is GNU 16.2.1
+-- The CXX compiler identification is GNU 16.2.1
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: /usr/bin/cc - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: /usr/bin/c++ - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Zwaan build mode: native-only (zero libllama compile/link/runtime dependency)
+-- Configuring done (0.5s)
+-- Generating done (0.0s)
+-- Build files have been written to: /tmp/zwaan-cl-asan
+[1/41] Building CXX object CMakeFiles/zwaan_native_core_objs.dir/src/zwaan_residency.cpp.o
+[2/41] Building CXX object CMakeFiles/zwaan_native_core_objs.dir/src/zwaan_gguf_kv.cpp.o
+[3/41] Building CXX object CMakeFiles/zwaan_native_core_objs.dir/src/zwaan_buffer_pool.cpp.o
+[4/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_arch_ops.cpp.o
+[5/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_hybrid_ops.cpp.o
+[6/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_arch_hybrid_desc.cpp.o
+[7/41] Building CXX object CMakeFiles/zwaan_native_core_objs.dir/src/zwaan_gguf_loader.cpp.o
+[8/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_qsa_ops.cpp.o
+[9/41] Linking CXX shared library out/libzwaan_native_core.so.1.0.0
+[10/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_memory_estimate.cpp.o
+[11/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_arch_desc.cpp.o
+[12/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_moe_streamer.cpp.o
+[13/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_kv_cache.cpp.o
+[14/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_recurrent_state.cpp.o
+[15/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_recurrent_checkpoint.cpp.o
+[16/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_weight_loader.cpp.o
+[17/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_paged_kv_seq.cpp.o
+[18/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_paged_kv_alloc.cpp.o
+[19/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_qwen2_graph.cpp.o
+[20/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_paged_kv_share.cpp.o
+[21/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_paged_kv_migrate.cpp.o
+[22/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_qwen2_layer_major.cpp.o
+[23/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_qwen2_eval.cpp.o
+[24/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_qwen2_runner.cpp.o
+[25/41] Creating library symlink out/libzwaan_native_core.so.1 out/libzwaan_native_core.so
+[26/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_sampling.cpp.o
+[27/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_qwen2_lifecycle_seq.cpp.o
+[28/41] Building CXX object CMakeFiles/zwaan_native_runtime_objs.dir/src/zwaan_tokenizer.cpp.o
+[29/41] Building CXX object CMakeFiles/zwaan_native_abi_objs.dir/src/zwaan_native_abi_lifecycle.cpp.o
+[30/41] Linking CXX shared library out/libzwaan_native_runtime.so.1.0.0
+[31/41] Creating library symlink out/libzwaan_native_runtime.so.1 out/libzwaan_native_runtime.so
+[32/41] Building CXX object CMakeFiles/zwaan_native_abi_objs.dir/src/zwaan_native_abi_exec.cpp.o
+[33/41] Linking CXX shared library out/libzwaan_native_engine.so.1.0.0
+[34/41] Building C object 'CMakeFiles/test_zwaan_c99_abi.dir/home/zwannfrederick/Masaüstü/Sektor/Coding/mamba_fix/scratch/wt-zwaan-z5.2/tests/cpp/test_zwaan_c99_abi.c.o'
+[35/41] Creating library symlink out/libzwaan_native_engine.so.1 out/libzwaan_native_engine.so
+[36/41] Linking C executable test_zwaan_c99_abi
+[37/41] Building CXX object 'CMakeFiles/test_zwaan_z43_moe_qsa.dir/home/zwannfrederick/Masaüstü/Sektor/Coding/mamba_fix/scratch/wt-zwaan-z5.2/tests/cpp/test_zwaan_z43_moe_qsa.cpp.o'
+[38/41] Linking CXX executable test_zwaan_z43_moe_qsa
+[39/41] Building CXX object 'CMakeFiles/test_zwaan_repack_rollback.dir/home/zwannfrederick/Masaüstü/Sektor/Coding/mamba_fix/scratch/wt-zwaan-z5.2/tests/cpp/test_zwaan_repack_rollback.cpp.o'
+[40/41] Building CXX object CMakeFiles/test_zwaan_repack_rollback.dir/src/zwaan_weight_loader.cpp.o
+[41/41] Linking CXX executable test_zwaan_repack_rollback

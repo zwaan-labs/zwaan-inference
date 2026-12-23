@@ -156,9 +156,9 @@ NativeMemoryEstimate estimate_native_memory(
     const uint64_t bsv = static_cast<uint64_t>(std::max<int64_t>(1, ggml_blck_size(kv_type_v)));
     for (int64_t il = 0; il < arch.n_layers; ++il) {
         if (arch.is_recurrent_at(il) || arch.kv_source_at(il) >= 0) { continue; }
-        const uint64_t hkv = static_cast<uint64_t>(arch.head_kv_at(il));
-        const uint64_t dk = static_cast<uint64_t>(arch.head_dim_k_at(il)) * hkv;
-        const uint64_t dv = static_cast<uint64_t>(arch.head_dim_v_at(il)) * hkv;
+        const uint64_t hkv = static_cast<uint64_t>(std::max<int64_t>(0, arch.head_kv_at(il)));
+        const uint64_t dk = sat_mul_u64(static_cast<uint64_t>(std::max<int64_t>(0, arch.head_dim_k_at(il))), hkv);
+        const uint64_t dv = sat_mul_u64(static_cast<uint64_t>(std::max<int64_t>(0, arch.head_dim_v_at(il))), hkv);
         const uint64_t k_row = sat_mul_u64(sat_ceil_div_u64(dk, bsk), bk);
         const uint64_t v_row = sat_mul_u64(sat_ceil_div_u64(dv, bsv), bv);
         est.kv_cache_bytes = sat_add_u64(

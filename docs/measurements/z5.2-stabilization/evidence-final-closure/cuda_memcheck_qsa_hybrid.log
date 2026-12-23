@@ -1,0 +1,71 @@
+=== compute-sanitizer memcheck test_zwaan_z4_hybrid --gpu ===
+========= COMPUTE-SANITIZER
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 3792 MiB):
+  Device 0: NVIDIA GeForce RTX 3050 Ti Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 3792 MiB
+=== Zwaan Z4.2 Hybrid & Recurrent Verification (gpu=true) ===
+[SKIP] real Qwen4-35B-A3B header check (set ZWAAN_QWEN4_GGUF)
+[PAGED qwen35_fused CPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen35_fused CPU] kv=131072 B recr_total=38400 B recr_seq=9600 B
+[PAGED qwen35_sep CPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen35_sep CPU] kv=131072 B recr_total=38400 B recr_seq=9600 B
+[PAGED qwen35moe CPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen35moe CPU] kv=131072 B recr_total=38400 B recr_seq=9600 B
+[PAGED qwen3next_gqa CPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen3next_gqa CPU] kv=131072 B recr_total=67584 B recr_seq=16896 B
+[PAGED qwen4exp_full CPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen4exp_full CPU] kv=131072 B recr_total=75264 B recr_seq=18816 B
+[PREFIX SWEEP CPU] n_ctx=1024 block_size=16 lengths=14
+[PREFIX SWEEP CPU] worst_max_abs=0.000e+00 (zero hardcoded 784 boundary)
+[PAGED qwen35_fused GPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen35_fused GPU] kv=131072 B recr_total=76800 B recr_seq=9600 B
+[PAGED qwen35_sep GPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen35_sep GPU] kv=131072 B recr_total=76800 B recr_seq=9600 B
+[PAGED qwen35moe GPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen35moe GPU] kv=131072 B recr_total=76800 B recr_seq=9600 B
+[PAGED qwen3next_gqa GPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen3next_gqa GPU] kv=131072 B recr_total=135168 B recr_seq=16896 B
+[PAGED qwen4exp_full GPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen4exp_full GPU] kv=131072 B recr_total=150528 B recr_seq=18816 B
+[PREFIX SWEEP GPU] n_ctx=1024 block_size=16 lengths=14
+[PREFIX SWEEP GPU] worst_max_abs=2.231e-05 (zero hardcoded 784 boundary)
+RESULT: 690 PASS, 0 FAIL
+========= ERROR SUMMARY: 0 errors
+=== compute-sanitizer memcheck test_zwaan_z43_moe_qsa --only-qsa ===
+========= COMPUTE-SANITIZER
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 3792 MiB):
+  Device 0: NVIDIA GeForce RTX 3050 Ti Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 3792 MiB
+[HW] GPU=NVIDIA GeForce RTX 3050 Ti Laptop GPU
+
+--- QSA Long-Context & Boundary Suite (gpu=false) ---
+[QSA n_ctx=15 qsa=0 prompt=12 greedy=58] PASS
+[QSA n_ctx=16 qsa=0 prompt=12 greedy=58] PASS
+[QSA n_ctx=17 qsa=1 prompt=15 greedy=5] PASS
+[QSA n_ctx=64 qsa=1 prompt=48 greedy=28] PASS
+[QSA n_ctx=256 qsa=1 prompt=48 greedy=28] PASS
+[QSA n_ctx=2048 qsa=1 prompt=48 greedy=28] PASS
+[QSA SCALE n_ctx=2048 gpu=0] kv=256 KiB qsa_kpool=256 KiB tok=1 PASS
+[QSA SCALE n_ctx=4096 gpu=0] kv=512 KiB qsa_kpool=512 KiB tok=1 PASS
+[QSA SCALE n_ctx=8192 gpu=0] kv=1024 KiB qsa_kpool=1024 KiB tok=1 PASS
+[QSA SCALE n_ctx=16384 gpu=0] kv=2048 KiB qsa_kpool=2048 KiB tok=1 PASS
+[QSA SCALE n_ctx=32768 gpu=0] kv=4096 KiB qsa_kpool=4096 KiB tok=1 PASS
+[QSA DYNAMIC DIMS gpu=0 chunks=12,4,8,5,1] PASS
+
+--- QSA Long-Context & Boundary Suite (gpu=true) ---
+[QSA n_ctx=15 qsa=0 prompt=12 greedy=58] PASS
+[QSA n_ctx=16 qsa=0 prompt=12 greedy=58] PASS
+[QSA n_ctx=17 qsa=1 prompt=15 greedy=5] PASS
+[QSA n_ctx=64 qsa=1 prompt=48 greedy=28] PASS
+[QSA n_ctx=256 qsa=1 prompt=48 greedy=28] PASS
+[QSA n_ctx=2048 qsa=1 prompt=48 greedy=28] PASS
+[QSA SCALE n_ctx=2048 gpu=1] kv=256 KiB qsa_kpool=256 KiB tok=1 PASS
+[QSA SCALE n_ctx=4096 gpu=1] kv=512 KiB qsa_kpool=512 KiB tok=1 PASS
+[QSA SCALE n_ctx=8192 gpu=1] kv=1024 KiB qsa_kpool=1024 KiB tok=1 PASS
+[QSA SCALE n_ctx=16384 gpu=1] kv=2048 KiB qsa_kpool=2048 KiB tok=1 PASS
+[QSA SCALE n_ctx=32768 gpu=1] kv=4096 KiB qsa_kpool=4096 KiB tok=1 PASS
+[QSA DYNAMIC DIMS gpu=1 chunks=12,4,8,5,1] PASS
+
+--- QSA GPU FlashAttention, qsa_f16_mask & Unsupported Rejection ---
+[QSA GPU FA qsa_f16_mask=1 accum=Unknown key_sep=1 chunks=4,4,4,4,8,5,1] PASS
+
+RESULT: 231 PASS, 0 FAIL
+========= ERROR SUMMARY: 0 errors

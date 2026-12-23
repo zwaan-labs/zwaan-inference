@@ -534,8 +534,8 @@ MaterializeResult NativeWeightModel::materialize(
         std::vector<PendingTensor *> std_cpu_list;
         uint64_t total_repack_bytes = 0;
         uint64_t max_source_bytes = 0;
+        constexpr uint64_t kRepackReserveBytes = 4ULL << 30;
         bool repack_overflow = false;
-        bool evict_repack_os_cache = false;
         if (repack_buft) {
             for (PendingTensor * pt : cpu_list) {
                 if (is_repack_candidate(pt)) {
@@ -553,7 +553,6 @@ MaterializeResult NativeWeightModel::materialize(
             }
             const ZwaanHostMemorySnapshot hsnap = zwaan_probe_host_memory();
             const uint64_t eff_avail = static_cast<uint64_t>(hsnap.effective_available_bytes());
-            constexpr uint64_t kRepackReserveBytes = 4ULL << 30;
             const bool min_free_overflow =
                 repack_overflow ||
                 max_source_bytes > std::numeric_limits<uint64_t>::max() - total_repack_bytes ||
@@ -561,11 +560,10 @@ MaterializeResult NativeWeightModel::materialize(
             const uint64_t min_free = min_free_overflow
                 ? std::numeric_limits<uint64_t>::max()
                 : (total_repack_bytes + max_source_bytes + kRepackReserveBytes);
-            // Always drop process PTEs via MADV_DONTNEED after copying into CPU_REPACK so RSS/PSS stay ~1x.
-            // Only evict global OS page cache via POSIX_FADV_DONTNEED under real memory pressure, avoiding
-            // cold SATA SSD reloads (59.7 s regression) when host RAM is healthy.
-            evict_repack_os_cache = should_evict_repack_os_cache(hsnap, kRepackReserveBytes);
             // Fail closed when host/cgroup available memory is unknown (0) or under swap/PSI pressure.
+            // Because entry into the repack loop below guarantees ZWAAN_PRESSURE_NORMAL and
+            // eff_avail >= kRepackReserveBytes, global OS cache eviction (POSIX_FADV_DONTNEED) is
+            // checked only dynamically per tensor inside the loop.
             if (repack_list.empty() || min_free_overflow ||
                 hsnap.pressure_level() != ZWAAN_PRESSURE_NORMAL ||
                 eff_avail == 0 || eff_avail < min_free) {
@@ -643,10 +641,10 @@ MaterializeResult NativeWeightModel::materialize(
                         ggml_backend_tensor_set(pt->tensor, src, 0, pt->desc->nbytes);
                         if (options.reclaim_repacked_sources && model->gguf_->is_mapped() &&
                             !overlaps_non_repacked(*pt->desc)) {
-                            // Re-check live pressure per tensor before firing POSIX_FADV_DONTNEED.
+                            // Always drop process PTEs via MADV_DONTNEED (in reclaim_mapped_file_range);
+                            // re-check live pressure per tensor before firing POSIX_FADV_DONTNEED.
                             const ZwaanHostMemorySnapshot live_h = zwaan_probe_host_memory();
-                            const bool evict_now = evict_repack_os_cache ||
-                                should_evict_repack_os_cache(live_h, 4ULL << 30);
+                            const bool evict_now = should_evict_repack_os_cache(live_h, kRepackReserveBytes);
                             reclaimed_repack_bytes += reclaim_mapped_file_range(
                                 src, pt->desc->nbytes,
                                 model->gguf_->shard_fd(pt->desc->shard_index),

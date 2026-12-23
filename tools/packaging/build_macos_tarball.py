@@ -56,7 +56,32 @@ def _check_allowed_name(name: str, variant: str) -> None:
         raise ValueError(f"refusing to bundle Metal binary in CPU-only archive: {name!r}")
 
 
-def audit_macho(path: Path, expected_arch: str, variant: str, *, is_dylib: bool) -> dict[str, object]:
+def _parse_ver_tuple(ver: str) -> tuple[int, ...]:
+    parts = [int(p) for p in ver.strip().split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def parse_macho_minos(otool_l_output: str) -> str | None:
+    """Extract minimum macOS version from `otool -l` (`LC_BUILD_VERSION` or `LC_VERSION_MIN_MACOSX`)."""
+    m = re.search(r"cmd LC_BUILD_VERSION\b.*?^\s*minos\s+(\d+(?:\.\d+)*)\s*$", otool_l_output, flags=re.S | re.M)
+    if m:
+        return m.group(1)
+    m = re.search(r"cmd LC_VERSION_MIN_MACOSX\b.*?^\s*version\s+(\d+(?:\.\d+)*)\s*$", otool_l_output, flags=re.S | re.M)
+    if m:
+        return m.group(1)
+    return None
+
+
+def audit_macho(
+    path: Path,
+    expected_arch: str,
+    variant: str,
+    *,
+    is_dylib: bool,
+    expected_deployment_target: str | None = None,
+) -> dict[str, object]:
     """Audit Mach-O architecture, install name, and dependencies using otool/lipo when present."""
     info: dict[str, object] = {"file": path.name, "audited": False}
     lipo = shutil.which("lipo")
@@ -99,7 +124,19 @@ def audit_macho(path: Path, expected_arch: str, variant: str, *, is_dylib: bool)
         if "/Users/" in rp or "/home/" in rp or "/tmp/" in rp:
             raise RuntimeError(f"Dirty LC_RPATH in {path.name}: {rp!r}")
 
-    info.update({"audited": True, "archs": archs, "deps": dep_lines, "rpaths": rpaths})
+    minos = parse_macho_minos(rpath_res.stdout)
+    if expected_deployment_target:
+        if not minos:
+            raise RuntimeError(
+                f"Mach-O missing minimum macOS version metadata (LC_BUILD_VERSION/LC_VERSION_MIN_MACOSX) in {path.name}"
+            )
+        if _parse_ver_tuple(minos) > _parse_ver_tuple(expected_deployment_target):
+            raise RuntimeError(
+                f"Mach-O minos mismatch for {path.name}: built for macOS {minos}, "
+                f"exceeds deployment target {expected_deployment_target}"
+            )
+
+    info.update({"audited": True, "archs": archs, "deps": dep_lines, "rpaths": rpaths, "minos": minos})
     return info
 
 
@@ -245,7 +282,15 @@ def build_tarball(
     if not skip_macho_audit:
         for src, name, _ in files:
             is_dylib = name.endswith((".dylib", ".so"))
-            macho_audits.append(audit_macho(src, arch, variant, is_dylib=is_dylib))
+            macho_audits.append(
+                audit_macho(
+                    src,
+                    arch,
+                    variant,
+                    is_dylib=is_dylib,
+                    expected_deployment_target=deployment_target,
+                )
+            )
 
     doc_files: list[tuple[Path, str, int]] = []
     for doc in ("LICENSE", "THIRD_PARTY_LICENSES.txt"):

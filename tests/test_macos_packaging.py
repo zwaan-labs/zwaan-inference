@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tarfile
 from pathlib import Path
@@ -164,3 +167,107 @@ def test_validate_macos_flash_attn_cli_contract(tmp_path: Path):
     report = json.loads(out.read_text(encoding="utf-8"))
     assert report["status"] == "DRY_RUN"
     assert report["request"]["flash_attn"] is False
+
+def _load_macos_relocated_smoke_block() -> str:
+    ci_data = yaml.safe_load((REPO / ".github" / "workflows" / "macos-ci.yml").read_text(encoding="utf-8"))
+    steps = ci_data["jobs"]["macos-native"]["steps"]
+    step = next(s for s in steps if "clean-env smoke test" in str(s.get("name", "")))
+    run_script = str(step["run"])
+    assert "doctor --json |" not in run_script, "doctor --json must not be piped directly into head/tail/etc."
+    start = run_script.index('DOCTOR_JSON="$RUNNER_TEMP/macos-cpu-doctor.json"')
+    end = run_script.index('(cd "dist-macos-${ARCH}" && shasum -a 256 -c *.sha256)')
+    return run_script[start:end].strip()
+
+
+def _run_macos_smoke_block(tmp_path: Path, launcher_body: str) -> subprocess.CompletedProcess[str]:
+    bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("bash not available")
+    pkg_dir = tmp_path / "zwaan reloc — café's" / "zwaan-inference-test-cpu"
+    pkg_dir.mkdir(parents=True)
+    launcher = pkg_dir / "start-zwaan.sh"
+    launcher.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + launcher_body, encoding="utf-8")
+    launcher.chmod(0o755)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    script = "set -euo pipefail\n" + _load_macos_relocated_smoke_block()
+    return subprocess.run(
+        [bash, "-c", script],
+        env={
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "RUNNER_TEMP": str(runner_temp),
+            "PKG_DIR": str(pkg_dir),
+        },
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
+
+
+def test_macos_relocated_smoke_passes_on_valid_multiline_json(tmp_path: Path):
+    payload = json.dumps(
+        {
+            "ok": True,
+            "checks": [{"name": f"check_{i}", "status": "ok", "detail": "ok"} for i in range(15)],
+        },
+        indent=2,
+    )
+    assert payload.count("\n") > 40
+    res = _run_macos_smoke_block(
+        tmp_path,
+        f'if [ "$1" = "--version" ]; then echo "zwaan 0.1.0-beta.4"; exit 0; fi\n'
+        f"cat <<'JSON'\n{payload}\nJSON\n",
+    )
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert "PASS: relocated CPU tarball doctor JSON valid (ok=True, checks=15)" in res.stdout
+
+
+@pytest.mark.parametrize(
+    ("label", "launcher_body", "expected_rc"),
+    [
+        (
+            "sigabrt_after_json",
+            'if [ "$1" = "--version" ]; then echo "zwaan 0.1.0-beta.4"; exit 0; fi\n'
+            'echo \'{"ok": true, "checks": []}\'\n'
+            'echo "GGML_ASSERT failed" >&2\n'
+            "kill -ABRT $$\n",
+            134,
+        ),
+        (
+            "nonzero_exit_after_json",
+            'if [ "$1" = "--version" ]; then echo "zwaan 0.1.0-beta.4"; exit 0; fi\n'
+            'echo \'{"ok": true, "checks": []}\'\n'
+            "exit 1\n",
+            1,
+        ),
+        (
+            "invalid_json",
+            'if [ "$1" = "--version" ]; then echo "zwaan 0.1.0-beta.4"; exit 0; fi\n'
+            'echo "{truncated"\n',
+            None,
+        ),
+        (
+            "doctor_ok_false",
+            'if [ "$1" = "--version" ]; then echo "zwaan 0.1.0-beta.4"; exit 0; fi\n'
+            'echo \'{"ok": false, "checks": []}\'\n',
+            None,
+        ),
+        (
+            "version_failure",
+            "exit 2\n",
+            2,
+        ),
+    ],
+)
+def test_macos_relocated_smoke_fails_closed(
+    tmp_path: Path,
+    label: str,
+    launcher_body: str,
+    expected_rc: int | None,
+):
+    res = _run_macos_smoke_block(tmp_path, launcher_body)
+    assert res.returncode != 0, f"{label} unexpectedly passed: stdout={res.stdout}\nstderr={res.stderr}"
+    if expected_rc is not None:
+        assert res.returncode == expected_rc, f"{label}: expected rc={expected_rc}, got {res.returncode}"

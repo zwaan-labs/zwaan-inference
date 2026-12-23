@@ -480,7 +480,25 @@ jobs:
           TAR_CPU="$(ls "dist-macos-${ARCH}"/zwaan-inference-*-cpu.tar.gz)"
           tar -xzf "$TAR_CPU" -C "$RELOC_DIR"
           PKG_DIR="$(find "$RELOC_DIR" -maxdepth 1 -type d -name 'zwaan-inference-*' | head -n1)"
-          env -i HOME="$RUNNER_TEMP" PATH="/usr/bin:/bin" bash -c "cd '$PKG_DIR' && ./start-zwaan.sh --version && ./start-zwaan.sh doctor --json | head -n 40"
+          test -n "$PKG_DIR" && test -d "$PKG_DIR"
+          DOCTOR_JSON="$RUNNER_TEMP/macos-cpu-doctor.json"
+          rm -f "$DOCTOR_JSON"
+          env -i HOME="$RUNNER_TEMP" PATH="/usr/bin:/bin" bash -euo pipefail -c '
+            cd "$1"
+            ./start-zwaan.sh --version
+            ./start-zwaan.sh doctor --json >"$2"
+          ' _ "$PKG_DIR" "$DOCTOR_JSON"
+          head -n 40 "$DOCTOR_JSON"
+          python3 -c '
+          import json, pathlib, sys
+          data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert isinstance(data, dict), f"expected JSON object, got {type(data).__name__}"
+          ok_val = data.get("ok")
+          assert ok_val is True, f"doctor report ok != True: {ok_val!r}"
+          checks = data.get("checks")
+          assert isinstance(checks, list), "doctor report missing checks list"
+          print(f"PASS: relocated CPU tarball doctor JSON valid (ok=True, checks={len(checks)})")
+          ' "$DOCTOR_JSON"
           (cd "dist-macos-${ARCH}" && shasum -a 256 -c *.sha256)
 
       - name: Upload macOS validation reports

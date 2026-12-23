@@ -112,6 +112,7 @@ public:
 private:
     void init_byte_tables();
     void pretokenize_qwen2(const std::string & text, std::vector<std::string> & out_words) const;
+    void pretokenize_gpt2(const std::string & text, std::vector<std::string> & out_words) const;
     void pretokenize_gemma4(const std::string & text, std::vector<std::string> & out_words) const;
     void bpe_encode_word(const std::string & raw_word, std::vector<int32_t> & out_ids) const;
 

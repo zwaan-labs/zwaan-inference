@@ -566,6 +566,11 @@ int main(int argc, char ** argv) {
            << ",\"hw_ddr_bw_gbs\":" << st1.hw_ddr_bw_gbs
            << ",\"hw_cpu_moe_gflops\":" << st1.hw_cpu_moe_gflops
            << ",\"hw_gpu_moe_gflops\":" << st1.hw_gpu_moe_gflops
+           << ",\"hw_pcie_h2d_rel_iqr\":" << st1.hw_pcie_h2d_rel_iqr
+           << ",\"hw_cpu_moe_rel_iqr\":" << st1.hw_cpu_moe_rel_iqr
+           << ",\"hw_gpu_moe_rel_iqr\":" << st1.hw_gpu_moe_rel_iqr
+           << ",\"hw_probe_ms\":" << st1.hw_probe_ms
+           << ",\"hw_probe_samples_cpu\":" << st1.hw_probe_samples_cpu
            << ",\"resolved_n_threads\":" << st1.resolved_n_threads
            << ",\"resolved_n_threads_batch\":" << st1.resolved_n_threads_batch
            << ",\"hw_cpu_phys_cores\":" << st1.hw_cpu_phys_cores

@@ -536,6 +536,11 @@ struct RunnerStats {
     double   hw_ddr_bw_gbs            = 0.0;
     double   hw_cpu_moe_gflops        = 0.0;
     double   hw_gpu_moe_gflops        = 0.0;
+    double   hw_pcie_h2d_rel_iqr      = 0.0;
+    double   hw_cpu_moe_rel_iqr       = 0.0;
+    double   hw_gpu_moe_rel_iqr       = 0.0;
+    double   hw_probe_ms              = 0.0;
+    uint32_t hw_probe_samples_cpu     = 0;
     // Z6.1 Phase B.2 hardware-aware thread selection observability.
     int32_t  resolved_n_threads       = 0;
     int32_t  resolved_n_threads_batch = 0;

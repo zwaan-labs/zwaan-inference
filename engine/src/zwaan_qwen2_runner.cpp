@@ -796,10 +796,15 @@ ExecResult Qwen2Runner::create(
         r->hw_prof_ = probe_adaptive_hardware(
             gpu_dev, r->gpu_backend_, r->cpu_backend_, r->cpu_exp_type_,
             model.stats().repack_anon_bytes > 0, r->cfg_.n_threads_batch, r->set_n_threads_fn_);
-        r->stats_.hw_pcie_h2d_gbs   = r->hw_prof_.pcie_h2d_bps / 1e9;
-        r->stats_.hw_ddr_bw_gbs     = r->hw_prof_.ddr_bw_bps / 1e9;
-        r->stats_.hw_cpu_moe_gflops = r->hw_prof_.cpu_moe_gflops;
-        r->stats_.hw_gpu_moe_gflops = r->hw_prof_.gpu_moe_gflops;
+        r->stats_.hw_pcie_h2d_gbs       = r->hw_prof_.pcie_h2d_bps / 1e9;
+        r->stats_.hw_ddr_bw_gbs         = r->hw_prof_.ddr_bw_bps / 1e9;
+        r->stats_.hw_cpu_moe_gflops     = r->hw_prof_.cpu_moe_gflops;
+        r->stats_.hw_gpu_moe_gflops     = r->hw_prof_.gpu_moe_gflops;
+        r->stats_.hw_pcie_h2d_rel_iqr   = r->hw_prof_.pcie_h2d_stats.rel_iqr;
+        r->stats_.hw_cpu_moe_rel_iqr    = r->hw_prof_.cpu_moe_stats.rel_iqr;
+        r->stats_.hw_gpu_moe_rel_iqr    = r->hw_prof_.gpu_moe_stats.rel_iqr;
+        r->stats_.hw_probe_ms           = r->hw_prof_.probe_elapsed_ms;
+        r->stats_.hw_probe_samples_cpu  = r->hw_prof_.cpu_moe_stats.n_samples;
         sched_op_offload = false; // start in sparse decode-safe mode; prefill switches dynamically if faster
         r->stats_.last_op_offload_reason = "auto_init_cpu";
     } else {

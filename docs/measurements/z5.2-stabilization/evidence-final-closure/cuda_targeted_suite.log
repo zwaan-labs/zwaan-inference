@@ -1,0 +1,184 @@
+=== test_zwaan_c99_abi ===
+PASS: zwaan C99 ABI runtime check ok (impl=zwaan_native backend=cuda devices=2)
+=== test_zwaan_z4_hybrid --gpu ===
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 3792 MiB):
+  Device 0: NVIDIA GeForce RTX 3050 Ti Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 3792 MiB
+=== Zwaan Z4.2 Hybrid & Recurrent Verification (gpu=true) ===
+[SKIP] real Qwen4-35B-A3B header check (set ZWAAN_QWEN4_GGUF)
+[PAGED qwen35_fused CPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen35_fused CPU] kv=131072 B recr_total=38400 B recr_seq=9600 B
+[PAGED qwen35_sep CPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen35_sep CPU] kv=131072 B recr_total=38400 B recr_seq=9600 B
+[PAGED qwen35moe CPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen35moe CPU] kv=131072 B recr_total=38400 B recr_seq=9600 B
+[PAGED qwen3next_gqa CPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen3next_gqa CPU] kv=131072 B recr_total=67584 B recr_seq=16896 B
+[PAGED qwen4exp_full CPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen4exp_full CPU] kv=131072 B recr_total=75264 B recr_seq=18816 B
+[PREFIX SWEEP CPU] n_ctx=1024 block_size=16 lengths=14
+[PREFIX SWEEP CPU] worst_max_abs=0.000e+00 (zero hardcoded 784 boundary)
+[PAGED qwen35_fused GPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen35_fused GPU] kv=131072 B recr_total=76800 B recr_seq=9600 B
+[PAGED qwen35_sep GPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen35_sep GPU] kv=131072 B recr_total=76800 B recr_seq=9600 B
+[PAGED qwen35moe GPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen35moe GPU] kv=131072 B recr_total=76800 B recr_seq=9600 B
+[PAGED qwen3next_gqa GPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen3next_gqa GPU] kv=131072 B recr_total=135168 B recr_seq=16896 B
+[PAGED qwen4exp_full GPU] cross_shape(bs16_vs_256)=0.000e+00 matched_shape(bs256_vs_256)=0.000e+00
+[STATS qwen4exp_full GPU] kv=131072 B recr_total=150528 B recr_seq=18816 B
+[PREFIX SWEEP GPU] n_ctx=1024 block_size=16 lengths=14
+[PREFIX SWEEP GPU] worst_max_abs=2.231e-05 (zero hardcoded 784 boundary)
+RESULT: 690 PASS, 0 FAIL
+=== test_zwaan_z4_hetero_kv --gpu ===
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 3792 MiB):
+  Device 0: NVIDIA GeForce RTX 3050 Ti Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 3792 MiB
+=== Zwaan Z4.2 / #52 Hetero PagedKV & Telemetry (gpu=true) ===
+[SKIP] #52 gemma-4-E4B hetero PagedKV (set ZWAAN_GEMMA4_GGUF)
+[TELEMETRY qwen35-8L CPU] F32_paged_vs_contig=0.000e+00 F16_paged_vs_contig=0.000e+00 prefill_128=11.38 ms (11250 tok/s) TTFT=11.38 ms decode=629.8 tok/s recr_seq=448512 B kv_total=262144 B mig_D2H=0.0 us mig_H2D=0.0 us
+[SKIP] #52 gemma-4-E4B hetero PagedKV (set ZWAAN_GEMMA4_GGUF)
+[TELEMETRY qwen35-8L GPU] F32_paged_vs_contig=0.000e+00 F16_paged_vs_contig=0.000e+00 prefill_128=3.31 ms (38642 tok/s) TTFT=3.31 ms decode=1602.2 tok/s recr_seq=448512 B kv_total=262144 B mig_D2H=4020.5 us mig_H2D=4413.6 us
+RESULT: 24 PASS, 0 FAIL
+=== test_zwaan_z4_architectures --gpu ===
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 3792 MiB):
+  Device 0: NVIDIA GeForce RTX 3050 Ti Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 3792 MiB
+Running GPU verification pass...
+Z4.1 multi-arch suite: 264 PASS, 0 FAIL
+=== test_zwaan_z43_moe_qsa --only-qsa (GGML_CUDA_GRAPH_DEBUG=1) ===
+[HW] GPU=NVIDIA GeForce RTX 3050 Ti Laptop GPU
+--- QSA Long-Context & Boundary Suite (gpu=false) ---
+[QSA n_ctx=15 qsa=0 prompt=12 greedy=58] PASS
+[QSA n_ctx=16 qsa=0 prompt=12 greedy=58] PASS
+[QSA n_ctx=17 qsa=1 prompt=15 greedy=5] PASS
+[QSA n_ctx=64 qsa=1 prompt=48 greedy=28] PASS
+[QSA n_ctx=256 qsa=1 prompt=48 greedy=28] PASS
+[QSA n_ctx=2048 qsa=1 prompt=48 greedy=28] PASS
+[QSA SCALE n_ctx=2048 gpu=0] kv=256 KiB qsa_kpool=256 KiB tok=1 PASS
+[QSA SCALE n_ctx=4096 gpu=0] kv=512 KiB qsa_kpool=512 KiB tok=1 PASS
+[QSA SCALE n_ctx=8192 gpu=0] kv=1024 KiB qsa_kpool=1024 KiB tok=1 PASS
+[QSA SCALE n_ctx=16384 gpu=0] kv=2048 KiB qsa_kpool=2048 KiB tok=1 PASS
+[QSA SCALE n_ctx=32768 gpu=0] kv=4096 KiB qsa_kpool=4096 KiB tok=1 PASS
+[QSA DYNAMIC DIMS gpu=0 chunks=12,4,8,5,1] PASS
+--- QSA Long-Context & Boundary Suite (gpu=true) ---
+[QSA n_ctx=15 qsa=0 prompt=12 greedy=58] PASS
+[QSA n_ctx=16 qsa=0 prompt=12 greedy=58] PASS
+[QSA n_ctx=17 qsa=1 prompt=15 greedy=5] PASS
+[QSA n_ctx=64 qsa=1 prompt=48 greedy=28] PASS
+[QSA n_ctx=256 qsa=1 prompt=48 greedy=28] PASS
+[QSA n_ctx=2048 qsa=1 prompt=48 greedy=28] PASS
+[QSA SCALE n_ctx=2048 gpu=1] kv=256 KiB qsa_kpool=256 KiB tok=1 PASS
+[QSA SCALE n_ctx=4096 gpu=1] kv=512 KiB qsa_kpool=512 KiB tok=1 PASS
+[QSA SCALE n_ctx=8192 gpu=1] kv=1024 KiB qsa_kpool=1024 KiB tok=1 PASS
+[QSA SCALE n_ctx=16384 gpu=1] kv=2048 KiB qsa_kpool=2048 KiB tok=1 PASS
+[QSA SCALE n_ctx=32768 gpu=1] kv=4096 KiB qsa_kpool=4096 KiB tok=1 PASS
+[QSA DYNAMIC DIMS gpu=1 chunks=12,4,8,5,1] PASS
+--- QSA GPU FlashAttention, qsa_f16_mask & Unsupported Rejection ---
+[QSA GPU FA qsa_f16_mask=1 accum=Unknown key_sep=1 chunks=4,4,4,4,8,5,1] PASS
+RESULT: 231 PASS, 0 FAIL
+qsa_fa_update_failed=0
+=== test_zwaan_repack_rollback ===
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 3792 MiB):
+  Device 0: NVIDIA GeForce RTX 3050 Ti Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 3792 MiB
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_down_exps.weight with q4_0_8x8
+RESULT test_zwaan_repack_rollback: 193 PASS, 0 FAIL
+=== test_zwaan_resource_ownership (OLMoE) ===
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 3792 MiB):
+  Device 0: NVIDIA GeForce RTX 3050 Ti Laptop GPU, compute capability 8.6, VMM: yes, VRAM: 3792 MiB
+PASS [g23_unified_resource_budget] discrete & UMA & cgroup checks verified
+PASS [z52_repack_evict_unknown_mem_guard]
+PASS [g24_gpu_stream_event_pool] allocs=2 hits=22 reuse=0.916667 frag=0 ev_rec=24 ev_stream_wait=11 ev_host_sync=11
+PASS [g24_gpu_teardown_leak_check] vram_delta_MiB=0
+PASS [g24_buffer_pool_cpu_and_rollback] reuse=0.966667 frag=0
+PASS [z52_repack_source_reclaim] before_MiB=58.0586 after_evict_MiB=0.308594 reclaimed_MiB=2223.81 csum_ok=1 concurrent_ok=1
+PASS [z52_repeat_load_unload] cycles=5 rss_delta_MiB=4.60547
+PASS [g25_residency] arch=olmoe virtual_MiB=2444.04 lazy_MiB=179.002 stream_MiB=2224 anon_repack_MiB=0.507812 gpu_offload_MiB=38.832 file_res_MiB=2.05469 reclaimed_MiB=38.793 rss_MiB=410.387 pss_MiB=303.441 majflt=1 minflt=17235
+ALL test_zwaan_resource_ownership PASSED
+=== test_zwaan_cuda_graph_stress SmolLM2-135M (260, GGML_CUDA_GRAPH_DEBUG=1) ===
+PASS [stress_260_shapes] builds=1040 allocs=1040 reuses=0 wraparounds=265
+PASS [stress_alt_reset_decode cyc=0] reuses_delta=126
+PASS [stress_alt_reset_decode cyc=1] reuses_delta=126
+PASS [stress_alt_reset_decode cyc=2] reuses_delta=126
+PASS [stress_concurrent_two_contexts]
+PASS [stress_non_empty_kv_growth] final_pos=37
+ALL test_zwaan_cuda_graph_stress PASSED (gpu=1)
+smol260_update_failed=46
+first_update_failed_line=262:ggml_cuda_graph_update_executable: CUDA graph update failed
+=== test_zwaan_cuda_graph_stress SmolLM2-135M (72, GGML_CUDA_GRAPH_DEBUG=1) ===
+PASS [stress_72_shapes] builds=288 allocs=288 reuses=0 wraparounds=0
+PASS [stress_alt_reset_decode cyc=0] reuses_delta=126
+PASS [stress_alt_reset_decode cyc=1] reuses_delta=126
+PASS [stress_alt_reset_decode cyc=2] reuses_delta=126
+PASS [stress_concurrent_two_contexts]
+PASS [stress_non_empty_kv_growth] final_pos=37
+ALL test_zwaan_cuda_graph_stress PASSED (gpu=1)
+smol72_update_failed=0
+=== readelf -d ===
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libzwaan_native_runtime.so.1]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libzwaan_native_core.so.1]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libggml.so.1]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libggml-base.so.1]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libstdc++.so.6]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libm.so.6]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libgcc_s.so.1]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libc.so.6]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [ld-linux-x86-64.so.2]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libzwaan_native_core.so.1]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libggml.so.1]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libggml-base.so.1]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libstdc++.so.6]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libm.so.6]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libgcc_s.so.1]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libc.so.6]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [ld-linux-x86-64.so.2]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libggml-base.so.1]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libstdc++.so.6]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libm.so.6]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libgcc_s.so.1]
+ 0x0000000000000001 (NEEDED)             Paylaşımlı kitaplık: [libc.so.6]
+=== nm -D zwaan_* count ===
+47

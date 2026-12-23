@@ -1,0 +1,77 @@
+=== test_zwaan_c99_abi (CPU ASan+UBSan) ===
+PASS: zwaan C99 ABI runtime check ok (impl=zwaan_native backend=cpu devices=1)
+=== test_zwaan_repack_rollback (CPU ASan+UBSan) ===
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.0.ffn_down_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_gate_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_up_exps.weight with q4_0_8x8
+repack: repack tensor blk.1.ffn_down_exps.weight with q4_0_8x8
+RESULT test_zwaan_repack_rollback: 193 PASS, 0 FAIL
+=== test_zwaan_z43_moe_qsa --only-qsa (CPU ASan+UBSan) ===
+[HW] CPU-only (no GPU device discovered)
+
+--- QSA Long-Context & Boundary Suite (gpu=false) ---
+[QSA n_ctx=15 qsa=0 prompt=12 greedy=58] PASS
+[QSA n_ctx=16 qsa=0 prompt=12 greedy=58] PASS
+[QSA n_ctx=17 qsa=1 prompt=15 greedy=5] PASS
+[QSA n_ctx=64 qsa=1 prompt=48 greedy=28] PASS
+[QSA n_ctx=256 qsa=1 prompt=48 greedy=28] PASS
+[QSA n_ctx=2048 qsa=1 prompt=48 greedy=28] PASS
+[QSA SCALE n_ctx=2048 gpu=0] kv=256 KiB qsa_kpool=256 KiB tok=1 PASS
+[QSA SCALE n_ctx=4096 gpu=0] kv=512 KiB qsa_kpool=512 KiB tok=1 PASS
+[QSA SCALE n_ctx=8192 gpu=0] kv=1024 KiB qsa_kpool=1024 KiB tok=1 PASS
+[QSA SCALE n_ctx=16384 gpu=0] kv=2048 KiB qsa_kpool=2048 KiB tok=1 PASS
+[QSA SCALE n_ctx=32768 gpu=0] kv=4096 KiB qsa_kpool=4096 KiB tok=1 PASS
+[QSA DYNAMIC DIMS gpu=0 chunks=12,4,8,5,1] PASS
+
+RESULT: 87 PASS, 0 FAIL
+=== test_zwaan_resource_ownership (OLMoE, CPU ASan+UBSan) ===
+PASS [g23_unified_resource_budget] discrete & UMA & cgroup checks verified
+PASS [z52_repack_evict_unknown_mem_guard]
+INFO [g24_gpu_stream_event_pool] no GPU backend loaded in this binary (CPU pool verified)
+PASS [g24_buffer_pool_cpu_and_rollback] reuse=0.966667 frag=0
+PASS [z52_repack_source_reclaim] before_MiB=56.0586 after_evict_MiB=0.308594 reclaimed_MiB=2223.81 csum_ok=1 concurrent_ok=1
+PASS [z52_repeat_load_unload] cycles=5 rss_delta_MiB=42.8867
+PASS [g25_residency] arch=olmoe virtual_MiB=2444.04 lazy_MiB=179.002 stream_MiB=2224 anon_repack_MiB=0.507812 gpu_offload_MiB=38.832 file_res_MiB=0.308594 reclaimed_MiB=38.793 rss_MiB=70.7031 pss_MiB=66.001 majflt=0 minflt=11276
+ALL test_zwaan_resource_ownership PASSED

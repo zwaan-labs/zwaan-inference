@@ -683,6 +683,23 @@ ExecResult Qwen2Runner::create(
     r->stats_.using_pinned_host = r->pinned_logits_.is_pinned();
     r->stats_.using_gpu_argmax  = r->gpu_argmax_cap_;
 
+    const char * env_rt = std::getenv("ZWAAN_ROUTING_TRACE");
+    const char * env_rcap = std::getenv("ZWAAN_ROUTING_RING_CAP");
+    const char * env_pt = std::getenv("ZWAAN_PHASE_TIMERS");
+    if (env_rcap && env_rcap[0] != '\0') {
+        const long parsed = std::strtol(env_rcap, nullptr, 10);
+        if (parsed > 0) {
+            r->cfg_.routing_ring_capacity = RoutingRingBuffer::clamp_capacity(static_cast<uint32_t>(parsed));
+        }
+    } else {
+        r->cfg_.routing_ring_capacity = RoutingRingBuffer::clamp_capacity(r->cfg_.routing_ring_capacity);
+    }
+    r->routing_trace_enabled_ = cfg.enable_routing_trace || (env_rt && std::strcmp(env_rt, "1") == 0);
+    r->phase_timers_enabled_  = cfg.enable_phase_timers  || (env_pt && std::strcmp(env_pt, "1") == 0);
+    if (r->routing_trace_enabled_) {
+        r->routing_ring_.reserve(r->cfg_.routing_ring_capacity);
+    }
+
     std::vector<ggml_backend_t> backends;
     std::vector<ggml_backend_buffer_type_t> bufts;
     if (r->gpu_backend_) {

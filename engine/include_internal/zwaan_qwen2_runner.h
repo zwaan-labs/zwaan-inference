@@ -18,6 +18,7 @@
 #include "zwaan_platform.h"
 #include "zwaan_qsa_ops.h"
 #include "zwaan_recurrent_state.h"
+#include "zwaan_routing_trace.h"
 #include "zwaan_sampling.h"
 #include "zwaan_state_compat.h"
 #include "zwaan_weight_loader.h"
@@ -458,6 +459,10 @@ struct Qwen2ContextConfig {
     bool              moe_async_prefetch             = true;
     bool              moe_enforce_swap_guard         = true;
     uint64_t          vram_reserve_bytes             = 256ULL << 20;
+    // Z6.1 Phase A opt-in instrumentation (zero overhead / zero graph change when false).
+    bool              enable_routing_trace           = false;
+    uint32_t          routing_ring_capacity          = kRoutingRingDefaultCap;
+    bool              enable_phase_timers            = false;
 };
 
 enum class ExecStatus : int32_t {
@@ -506,6 +511,18 @@ struct RunnerStats {
     bool     using_pinned_host     = false;
     bool     using_gpu_argmax      = false;
     bool     context_invalid       = false;
+    // Z6.1 Phase A.1 routing ring stats (zero when disabled).
+    uint64_t routing_ring_pushed    = 0;
+    uint64_t routing_ring_dropped   = 0;
+    uint64_t routing_ring_bytes     = 0;
+    // Z6.1 Phase A.3 cumulative opt-in per-phase execution timers (microseconds).
+    uint64_t phase_host_prep_us       = 0;
+    uint64_t phase_graph_build_us     = 0;
+    uint64_t phase_graph_alloc_us     = 0;
+    uint64_t phase_compute_sync_us    = 0;
+    uint64_t phase_logits_d2h_us      = 0;
+    uint64_t phase_routing_capture_us = 0;
+    uint64_t phase_eval_count         = 0;
 };
 
 // Lightweight RAII pinned host buffer backed by ggml_backend_dev_host_buffer_type (CUDA_Host etc.)
@@ -656,6 +673,16 @@ public:
     void reset_cancel();
     void set_abort_callback(NativeAbortCallbackFn cb, void * user_data);
     void set_node_observer(NodeObserverFn observer, NodeFilterFn filter = {});
+    void set_routing_trace_enabled(bool enabled);
+    bool routing_trace_enabled() const { return routing_trace_enabled_; }
+    size_t drain_routing_ring(std::vector<RoutingRingEntry> & out);
+    size_t snapshot_routing_ring(std::vector<RoutingRingEntry> & out) const;
+    void clear_routing_ring();
+    bool write_routing_trace_argetrc_v1(
+        const std::string & path,
+        const std::string & model_fingerprint,
+        uint32_t            flags = 0) const;
+    void reset_phase_timers();
 
     bool                       uses_paged_kv() const { return cfg_.paged_kv; }
     bool                       has_recurrent_state() const { return is_hybrid_; }
@@ -692,6 +719,11 @@ private:
         ggml_tensor *  logits        = nullptr;
         ggml_tensor *  argmax        = nullptr; // GPU greedy argmax [1] I32
         ggml_tensor *  logits_sum    = nullptr; // GPU finite guard [1] F32 (catches NaN/Inf)
+        struct TopkNodeRef {
+            uint16_t      layer = 0;
+            ggml_tensor * node  = nullptr;
+        };
+        std::vector<TopkNodeRef> topk_nodes;
         int32_t        n_tokens      = 0;
         int32_t        n_seq_tokens  = 0;
         int32_t        n_seqs        = 0;
@@ -872,6 +904,11 @@ private:
 
     NodeObserverFn            node_observer_;
     NodeFilterFn              node_filter_;
+    bool                      routing_trace_enabled_ = false;
+    bool                      phase_timers_enabled_  = false;
+    uint32_t                  routing_step_          = 0;
+    RoutingRingBuffer         routing_ring_;
+    std::vector<int32_t>      topk_scratch_;
     RunnerStats               stats_{};
 };
 

@@ -94,6 +94,10 @@ ExecResult Qwen2Runner::eval_ubatch(
     if (invalidated_.load(std::memory_order_acquire)) {
         return {ExecStatus::ContextInvalid, "context is invalidated; destroy and recreate"};
     }
+    const bool time_phases = phase_timers_enabled_;
+    const auto t_phase_start = time_phases ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    uint64_t step_build_us = 0;
+    uint64_t step_alloc_us = 0;
     const auto & arch = model_->arch();
     const int32_t eff_n_seqs = is_hybrid_ ? std::max<int32_t>(1, n_seqs) : 1;
     if (is_hybrid_ && (n_tokens % eff_n_seqs) != 0) {
@@ -163,7 +167,11 @@ ExecResult Qwen2Runner::eval_ubatch(
     bool plan_settled = false;
     auto abort_active_plan = [&]() {
         if (plan_settled) { return; }
-        plan_settled = true;
+        if (time_phases) {
+        stats_.phase_logits_d2h_us += stats_.last_logits_d2h_us;
+        stats_.phase_eval_count++;
+    }
+    plan_settled = true;
         if (cfg_.paged_kv) { pkv_.abort_batch_write(pplan); }
         else               { kv_.abort_batch_write(plan); }
         // When skip_tx_backups is true, eval_batch owns pre_snaps rollback (and invalidates on restore failure).
@@ -177,7 +185,11 @@ ExecResult Qwen2Runner::eval_ubatch(
         if (qsa_active_) { qsa_dirty_ = true; }
     };
     auto release_pins_only = [&]() {
-        plan_settled = true;
+        if (time_phases) {
+        stats_.phase_logits_d2h_us += stats_.last_logits_d2h_us;
+        stats_.phase_eval_count++;
+    }
+    plan_settled = true;
         if (cfg_.paged_kv) { pkv_.release_exec_pins(pplan); }
     };
     // RAII guard ensures exec_pins and staged sequence edits roll back if any allocation throws.
@@ -256,7 +268,11 @@ ExecResult Qwen2Runner::eval_ubatch(
         else               { kv_.commit_batch_write(plan); }
         if (is_hybrid_) { recr_.commit_batch_write(rplan); }
         if (qsa_active_) { qsa_dirty_ = false; }
-        plan_settled = true;
+        if (time_phases) {
+        stats_.phase_logits_d2h_us += stats_.last_logits_d2h_us;
+        stats_.phase_eval_count++;
+    }
+    plan_settled = true;
         logits_generation_++;
         return {ExecStatus::Ok, {}};
     }
@@ -292,16 +308,18 @@ ExecResult Qwen2Runner::eval_ubatch(
             return {ExecStatus::InternalError, "failed to build Qwen2 compute graph"};
         }
         const auto t_build1 = std::chrono::steady_clock::now();
+        step_build_us = elapsed_us(t_build0, t_build1);
         stats_.graph_builds++;
-        stats_.last_graph_build_us = elapsed_us(t_build0, t_build1);
+        stats_.last_graph_build_us = step_build_us;
 
         const auto t_alloc0 = std::chrono::steady_clock::now();
         ggml_backend_sched_reset(sched_);
         pin_graph_inputs_to_gpu(target);
         const bool alloc_ok = ggml_backend_sched_alloc_graph(sched_, target.gf);
         const auto t_alloc1 = std::chrono::steady_clock::now();
+        step_alloc_us = elapsed_us(t_alloc0, t_alloc1);
         stats_.graph_allocs++;
-        stats_.last_graph_alloc_us = elapsed_us(t_alloc0, t_alloc1);
+        stats_.last_graph_alloc_us = step_alloc_us;
         stats_.last_sched_splits = ggml_backend_sched_get_n_splits(sched_);
 
         if (!alloc_ok) {
@@ -553,6 +571,13 @@ ExecResult Qwen2Runner::eval_ubatch(
     // On GPU greedy path (gh.gpu_argmax), transfer ONLY 8 bytes (argmax int32 + finite-guard float)
     // and keep gh.logits resident on GPU for lazy on-demand full logits_data() reads!
     const auto t_comp0 = std::chrono::steady_clock::now();
+    if (time_phases) {
+        const uint64_t total_pre_us = elapsed_us(t_phase_start, t_comp0);
+        const uint64_t graph_us = step_build_us + step_alloc_us;
+        stats_.phase_host_prep_us   += (total_pre_us > graph_us) ? (total_pre_us - graph_us) : 0;
+        stats_.phase_graph_build_us += step_build_us;
+        stats_.phase_graph_alloc_us += step_alloc_us;
+    }
     const enum ggml_status st = ggml_backend_sched_graph_compute_async(sched_, gh.gf);
 
     bool async_scalar_queued = false;
@@ -583,6 +608,9 @@ ExecResult Qwen2Runner::eval_ubatch(
     stats_.last_n_outputs = static_cast<uint32_t>(gh.n_outputs);
     const auto t_comp1 = std::chrono::steady_clock::now();
     stats_.last_compute_us = elapsed_us(t_comp0, t_comp1);
+    if (time_phases) {
+        stats_.phase_compute_sync_us += stats_.last_compute_us;
+    }
 
     const bool aborted = (st == GGML_STATUS_ABORTED) || eval_aborted_.load(std::memory_order_acquire) || check_aborted();
     if (aborted || st != GGML_STATUS_SUCCESS) {
@@ -605,6 +633,53 @@ ExecResult Qwen2Runner::eval_ubatch(
         }
         return {ExecStatus::InternalError, "ggml_backend_sched_graph_compute_async failed with status " +
                                            std::to_string(static_cast<int>(st))};
+    }
+
+    if (routing_trace_enabled_ && !gh.topk_nodes.empty()) {
+        const auto t_rc0 = time_phases ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const uint8_t phase = (n_tokens == 1) ? kRoutingPhaseDecode : kRoutingPhasePrefill;
+        const uint16_t nb = static_cast<uint16_t>(std::min<int32_t>(n_tokens, 65535));
+        const auto & layers = model_->layers();
+        for (const auto & ref : gh.topk_nodes) {
+            const ggml_tensor * t = ref.node;
+            if (!t || t->type != GGML_TYPE_I32) { continue; }
+            const int64_t k_dim = std::min<int64_t>(t->ne[0], 32);
+            const int64_t n_tok = std::max<int64_t>(1, t->ne[1]);
+            const size_t n_elem = static_cast<size_t>(ggml_nelements(t));
+            if (n_elem == 0) { continue; }
+            const int32_t * src_ids = nullptr;
+            if (t->buffer && !ggml_backend_buffer_is_host(t->buffer)) {
+                topk_scratch_.resize(n_elem);
+                ggml_backend_tensor_get(t, topk_scratch_.data(), 0, n_elem * sizeof(int32_t));
+                src_ids = topk_scratch_.data();
+            } else if (t->data) {
+                src_ids = static_cast<const int32_t *>(t->data);
+            } else {
+                continue;
+            }
+            const size_t tok_idx = (phase == kRoutingPhasePrefill) ? static_cast<size_t>(n_tok - 1) : 0u;
+            uint8_t bkind = 0u;
+            if (ref.layer < layers.size()) {
+                const auto & lw = layers[ref.layer];
+                const ggml_tensor * ew = lw.ffn_down_exps ? lw.ffn_down_exps : lw.ffn_gate_exps;
+                if (ew && ew->buffer && !ggml_backend_buffer_is_host(ew->buffer)) { bkind = 1u; }
+            }
+            RoutingRingEntry rec{};
+            rec.step           = routing_step_;
+            rec.layer          = ref.layer;
+            rec.k              = static_cast<uint8_t>(k_dim);
+            rec.phase          = phase;
+            rec.n_tokens_batch = nb;
+            rec.backend_kind   = bkind;
+            for (int64_t j = 0; j < k_dim; ++j) {
+                rec.ids[j] = src_ids[tok_idx * static_cast<size_t>(t->ne[0]) + static_cast<size_t>(j)];
+            }
+            routing_ring_.push(rec);
+        }
+        routing_step_++;
+        if (time_phases) {
+            stats_.phase_routing_capture_us += elapsed_us(t_rc0, std::chrono::steady_clock::now());
+        }
     }
 
     if (gh.logits && gh.n_outputs > 0) {
@@ -663,6 +738,10 @@ ExecResult Qwen2Runner::eval_ubatch(
     }
     if (qsa_active_) {
         qsa_dirty_ = false;
+    }
+    if (time_phases) {
+        stats_.phase_logits_d2h_us += stats_.last_logits_d2h_us;
+        stats_.phase_eval_count++;
     }
     plan_settled = true;
     logits_generation_++;

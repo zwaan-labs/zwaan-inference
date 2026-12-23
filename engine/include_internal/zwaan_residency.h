@@ -74,6 +74,19 @@ ProcessMemoryProbe probe_process_memory();
 
 // Reclaim strictly interior whole pages of a read-only file-backed mmap range.
 // Never spills onto neighboring tensors sharing a boundary page and never touches anonymous RAM.
+struct ReclaimRangeStats {
+    uint64_t madv_requested_bytes = 0; // Interior whole pages passed to madvise(MADV_DONTNEED/MADV_FREE)
+    uint64_t fadv_evicted_bytes   = 0; // Interior whole pages passed to posix_fadvise(POSIX_FADV_DONTNEED)
+    bool     fadv_evicted         = false;
+};
+
+ReclaimRangeStats reclaim_mapped_file_range_detailed(
+    const uint8_t * ptr,
+    uint64_t        len,
+    int             fd,
+    uint64_t        file_offset,
+    bool            evict_os_page_cache);
+
 uint64_t reclaim_mapped_file_range(
     const uint8_t * ptr,
     uint64_t        len,

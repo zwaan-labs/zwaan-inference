@@ -75,23 +75,31 @@ void advise_mapped_file_range(const uint8_t * ptr, uint64_t len, AccessPatternAd
 
 } // namespace
 
-uint64_t reclaim_mapped_file_range(const uint8_t * ptr, uint64_t len, int fd, uint64_t file_offset, bool evict_os_page_cache) {
+ReclaimRangeStats reclaim_mapped_file_range_detailed(
+        const uint8_t * ptr,
+        uint64_t        len,
+        int             fd,
+        uint64_t        file_offset,
+        bool            evict_os_page_cache) {
+    ReclaimRangeStats out{};
 #if defined(__linux__) || defined(__APPLE__)
-    if (!ptr || len == 0) { return 0; }
+    if (!ptr || len == 0) { return out; }
     const size_t ps = host_page_size();
-    if (ps == 0 || (ps & (ps - 1)) != 0) { return 0; }
+    if (ps == 0 || (ps & (ps - 1)) != 0) { return out; }
     const uintptr_t raw = reinterpret_cast<uintptr_t>(ptr);
     if (len > static_cast<uint64_t>(UINTPTR_MAX - raw) ||
-        raw > UINTPTR_MAX - (ps - 1)) { return 0; }
+        raw > UINTPTR_MAX - (ps - 1)) { return out; }
     const uintptr_t beg = (raw + ps - 1) & ~(ps - 1);
     const uintptr_t end = (raw + static_cast<uintptr_t>(len)) & ~(ps - 1);
-    if (end <= beg) { return 0; }
+    if (end <= beg) { return out; }
     const size_t bytes = static_cast<size_t>(end - beg);
 #  ifdef __APPLE__
     (void) madvise(reinterpret_cast<void *>(beg), bytes, MADV_FREE);
+    out.madv_requested_bytes = static_cast<uint64_t>(bytes);
     (void) fd; (void) file_offset; (void) evict_os_page_cache;
 #  else
     (void) madvise(reinterpret_cast<void *>(beg), bytes, MADV_DONTNEED);
+    out.madv_requested_bytes = static_cast<uint64_t>(bytes);
     if (evict_os_page_cache && fd >= 0) {
         const uint64_t delta = static_cast<uint64_t>(beg - raw);
         constexpr uint64_t kMaxOff = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
@@ -101,15 +109,21 @@ uint64_t reclaim_mapped_file_range(const uint8_t * ptr, uint64_t len, int fd, ui
             if (foff <= kMaxOff && blen <= kMaxOff && blen <= kMaxOff - foff) {
                 (void) posix_fadvise(fd, static_cast<off_t>(foff),
                                      static_cast<off_t>(blen), POSIX_FADV_DONTNEED);
+                out.fadv_evicted_bytes = blen;
+                out.fadv_evicted = true;
             }
         }
     }
 #  endif
-    return static_cast<uint64_t>(bytes);
+    return out;
 #else
     (void) ptr; (void) len; (void) fd; (void) file_offset; (void) evict_os_page_cache;
-    return 0;
+    return out;
 #endif
+}
+
+uint64_t reclaim_mapped_file_range(const uint8_t * ptr, uint64_t len, int fd, uint64_t file_offset, bool evict_os_page_cache) {
+    return reclaim_mapped_file_range_detailed(ptr, len, fd, file_offset, evict_os_page_cache).madv_requested_bytes;
 }
 
 void probe_mapped_file_residency(const uint8_t * ptr, uint64_t len, uint64_t & resident_bytes, uint64_t & total_page_bytes) {

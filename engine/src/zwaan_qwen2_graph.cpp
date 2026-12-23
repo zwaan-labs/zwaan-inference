@@ -12,6 +12,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace zwaan::native {
 
@@ -612,6 +614,22 @@ bool Qwen2Runner::build_graph(
         }
     } else {
         ggml_build_forward_expand(gf, inpL);
+    }
+
+    // Opt-in Z6.1 A.1: mark ffn_moe_topk-* as graph outputs without eval_callback
+    // so ggml-cuda kernel fusion stays enabled while capturing routing decisions post-sync.
+    out_h.topk_nodes.clear();
+    if (routing_trace_enabled_ && arch.moe.enabled) {
+        const int n_nodes = ggml_graph_n_nodes(gf);
+        for (int ni = 0; ni < n_nodes; ++ni) {
+            ggml_tensor * node = ggml_graph_node(gf, ni);
+            if (!node || node->type != GGML_TYPE_I32) { continue; }
+            if (std::strncmp(node->name, "ffn_moe_topk-", 13) != 0) { continue; }
+            const int32_t il = std::atoi(node->name + 13);
+            if (il < 0 || il >= arch.n_layers) { continue; }
+            ggml_set_output(node);
+            out_h.topk_nodes.push_back({static_cast<uint16_t>(il), node});
+        }
     }
 
     out_h.gctx         = ctx;

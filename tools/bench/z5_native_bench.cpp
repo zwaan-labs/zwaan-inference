@@ -195,6 +195,10 @@ struct Options {
     bool warmup = true;
     bool no_prefetch = false;
     bool profile_routing = false;
+    bool routing_ring = false;
+    bool phase_timers = false;
+    int32_t ring_cap = 4096;
+    std::string export_trace;
     bool print_prompt_ids = false;
     bool offload_tok_embd = false;
     bool paged_kv = false;
@@ -234,6 +238,10 @@ int main(int argc, char ** argv) {
         else if (a == "--no-warmup")       opt.warmup = false;
         else if (a == "--no-prefetch")     opt.no_prefetch = true;
         else if (a == "--profile-routing") opt.profile_routing = true;
+        else if (a == "--routing-ring")    opt.routing_ring = true;
+        else if (a == "--phase-timers")    opt.phase_timers = true;
+        else if (a == "--ring-cap")        opt.ring_cap = std::atoi(need().c_str());
+        else if (a == "--export-trace")    opt.export_trace = need();
         else if (a == "--print-ids")       opt.print_prompt_ids = true;
         else if (a == "--offload-tok-embd") opt.offload_tok_embd = true;
         else if (a == "--paged-kv")        opt.paged_kv = true;
@@ -319,6 +327,9 @@ int main(int argc, char ** argv) {
     ccfg.moe_ring_slots = static_cast<uint32_t>(std::max<int32_t>(1, opt.ring_slots));
     ccfg.moe_vram_stage_budget_bytes = static_cast<uint64_t>(std::max<int32_t>(0, opt.ring_mib)) << 20;
     ccfg.moe_host_pin_budget_bytes = static_cast<uint64_t>(std::max<int32_t>(0, opt.pin_mib)) << 20;
+    ccfg.enable_routing_trace = opt.routing_ring;
+    ccfg.routing_ring_capacity = static_cast<uint32_t>(std::max<int32_t>(1, opt.ring_cap));
+    ccfg.enable_phase_timers = opt.phase_timers;
     if      (opt.mode == "moe-cpu")    ccfg.moe_policy = MoEPlacementPolicy::CpuExperts;
     else if (opt.mode == "moe-stream") ccfg.moe_policy = MoEPlacementPolicy::GpuStreamLayerMajor;
     else if (opt.mode == "moe-mixed")  ccfg.moe_policy = MoEPlacementPolicy::Mixed;
@@ -364,6 +375,8 @@ int main(int argc, char ** argv) {
     auto run_once = [&](int32_t trial_idx, bool is_warmup) {
         runner->reset();
         if (runner->moe_streamer()) { runner->moe_streamer()->reset(); }
+        if (opt.routing_ring) { runner->clear_routing_ring(); }
+        if (opt.phase_timers) { runner->reset_phase_timers(); }
         route_events = route_unique_sum = route_sel_sum = 0;
         const double swap0 = read_swap_used_mib();
         struct rusage ru0{}, ru1{};
@@ -523,7 +536,22 @@ int main(int argc, char ** argv) {
            << ",\"exp_repack_anon_mib\":" << (static_cast<double>(mem.exp_repack_anon_bytes) / (1024.0 * 1024.0))
            << ",\"repack_anon_mib\":" << (static_cast<double>(wstats.repack_anon_bytes) / (1024.0 * 1024.0))
            << ",\"repack_reclaimed_mib\":" << (static_cast<double>(wstats.repack_source_reclaimed_bytes) / (1024.0 * 1024.0))
+           << ",\"repack_skipped_reason\":\"" << repack_skip_reason_name(wstats.repack_skipped_reason) << "\""
+           << ",\"repack_madv_mib\":" << (static_cast<double>(wstats.repack_madv_requested_bytes) / (1024.0 * 1024.0))
+           << ",\"repack_fadv_mib\":" << (static_cast<double>(wstats.repack_fadv_evicted_bytes) / (1024.0 * 1024.0))
+           << ",\"repack_fadv_evicted_tensors\":" << wstats.repack_fadv_evicted_tensors
+           << ",\"repack_fadv_skipped_tensors\":" << wstats.repack_fadv_skipped_tensors
            << ",\"host_reclaimed_mib\":" << (static_cast<double>(wstats.host_reclaimed_bytes) / (1024.0 * 1024.0))
+           << ",\"routing_ring_pushed\":" << st1.routing_ring_pushed
+           << ",\"routing_ring_dropped\":" << st1.routing_ring_dropped
+           << ",\"routing_ring_bytes\":" << st1.routing_ring_bytes
+           << ",\"phase_host_prep_us\":" << st1.phase_host_prep_us
+           << ",\"phase_graph_build_us\":" << st1.phase_graph_build_us
+           << ",\"phase_graph_alloc_us\":" << st1.phase_graph_alloc_us
+           << ",\"phase_compute_sync_us\":" << st1.phase_compute_sync_us
+           << ",\"phase_logits_d2h_us\":" << st1.phase_logits_d2h_us
+           << ",\"phase_routing_capture_us\":" << st1.phase_routing_capture_us
+           << ",\"phase_eval_count\":" << st1.phase_eval_count
            << ",\"kv_mib\":" << (static_cast<double>(mem.kv_cache_bytes) / (1024.0 * 1024.0))
            << ",\"recr_mib\":" << (static_cast<double>(mem.recurrent_state_bytes) / (1024.0 * 1024.0))
            << ",\"tx_backup_mib\":" << (static_cast<double>(mem.tx_backup_bytes) / (1024.0 * 1024.0))
@@ -549,5 +577,12 @@ int main(int argc, char ** argv) {
 
     if (opt.warmup) { run_once(-1, true); }
     for (int32_t t = 0; t < opt.trials; ++t) { run_once(t, false); }
+    if (opt.routing_ring && !opt.export_trace.empty()) {
+        const uint32_t tflags = (opt.mode == "moe-cpu") ? 1u : (opt.mode == "gpu" ? 2u : 0u);
+        if (!runner->write_routing_trace_argetrc_v1(opt.export_trace, opt.model_sha256, tflags)) {
+            std::fprintf(stderr, "failed to write routing trace to %s\n", opt.export_trace.c_str());
+            return 1;
+        }
+    }
     return 0;
 }

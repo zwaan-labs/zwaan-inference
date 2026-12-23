@@ -525,11 +525,61 @@ void Qwen2Runner::set_node_observer(NodeObserverFn observer, NodeFilterFn filter
     node_filter_   = std::move(filter);
 }
 
+void Qwen2Runner::set_routing_trace_enabled(bool enabled) {
+    if (routing_trace_enabled_ == enabled) { return; }
+    routing_trace_enabled_ = enabled;
+    if (enabled) {
+        routing_ring_.reserve(cfg_.routing_ring_capacity);
+    }
+    release_last_temp_graph();
+    invalidate_cached_graph();
+}
+
+size_t Qwen2Runner::drain_routing_ring(std::vector<RoutingRingEntry> & out) {
+    return routing_ring_.drain(out);
+}
+
+size_t Qwen2Runner::snapshot_routing_ring(std::vector<RoutingRingEntry> & out) const {
+    return routing_ring_.snapshot(out);
+}
+
+void Qwen2Runner::clear_routing_ring() {
+    routing_ring_.clear();
+    routing_step_ = 0;
+}
+
+bool Qwen2Runner::write_routing_trace_argetrc_v1(
+        const std::string & path,
+        const std::string & model_fingerprint,
+        uint32_t            flags) const {
+    const auto & arch = model_->arch();
+    return routing_ring_.write_argetrc_v1(
+        path,
+        static_cast<uint32_t>(arch.n_layers),
+        static_cast<uint32_t>(arch.moe.n_expert),
+        static_cast<uint32_t>(arch.moe.n_expert_used),
+        model_fingerprint,
+        flags);
+}
+
+void Qwen2Runner::reset_phase_timers() {
+    stats_.phase_host_prep_us       = 0;
+    stats_.phase_graph_build_us     = 0;
+    stats_.phase_graph_alloc_us     = 0;
+    stats_.phase_compute_sync_us    = 0;
+    stats_.phase_logits_d2h_us      = 0;
+    stats_.phase_routing_capture_us = 0;
+    stats_.phase_eval_count         = 0;
+}
+
 RunnerStats Qwen2Runner::stats() const {
     RunnerStats s = stats_;
     s.graph_bucket_wraparounds = graph_bucket_wraparounds_;
     s.graph_bucket_count = static_cast<uint32_t>(graph_buckets_.size());
     s.context_invalid = invalidated_.load(std::memory_order_acquire);
+    s.routing_ring_pushed  = routing_ring_.pushed();
+    s.routing_ring_dropped = routing_ring_.dropped();
+    s.routing_ring_bytes   = routing_ring_.bytes_allocated();
     return s;
 }
 

@@ -15,6 +15,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 enum ZwaanBackendKind : int32_t {
@@ -237,6 +238,109 @@ inline bool zwaan_is_metal_plugin_filename(const std::string & name) {
         lower.push_back(zwaan_to_ascii_lower(c));
     }
     return lower.find("metal") != std::string::npos;
+}
+
+inline bool zwaan_is_version_token(const std::string & s) {
+    if (s.empty() ||
+        !zwaan_is_ascii_digit(static_cast<unsigned char>(s.front())) ||
+        !zwaan_is_ascii_digit(static_cast<unsigned char>(s.back()))) {
+        return false;
+    }
+    bool prev_dot = false;
+    for (unsigned char c : s) {
+        if (c == '.') {
+            if (prev_dot) { return false; }
+            prev_dot = true;
+        } else if (zwaan_is_ascii_digit(c)) {
+            prev_dot = false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool zwaan_is_allowed_ggml_backend_family(const std::string & family) {
+    // Matches upstream ggml_backend_load_all_from_path() (ggml-backend-reg.cpp, rev 1579b02).
+    static constexpr const char * kAllowed[] = {
+        "blas", "zendnn", "zdnn", "cann", "cuda", "hip", "hrx", "metal",
+        "rpc", "sycl", "vulkan", "virtgpu", "opencl", "hexagon", "musa",
+        "openvino", "cpu",
+    };
+    for (const char * allowed : kAllowed) {
+        if (family == allowed) { return true; }
+    }
+    return false;
+}
+
+// Returns canonical lowercase backend plugin key (e.g. "cpu", "cpu-haswell", "cuda", "metal")
+// if `name` is a legitimate unversioned GGML backend plugin for the target OS, else "".
+// Excludes core/support libraries (libggml*, libggml-base*, ggml.dll, ggml-base*), versioned
+// aliases (*.so.1, *.1.dylib, *-1.2.0.so, *.dll.1), and Metal plugins when `skip_metal` is true.
+inline std::string zwaan_ggml_backend_plugin_key(
+        const std::string & name,
+        bool                is_windows,
+        bool                skip_metal) {
+    if (name.empty()) { return {}; }
+    std::string lower;
+    lower.reserve(name.size());
+    for (unsigned char c : name) {
+        if (c == '/' || c == '\\') { return {}; }
+        lower.push_back(zwaan_to_ascii_lower(c));
+    }
+    const char * prefix = is_windows ? "ggml-" : "libggml-";
+    const size_t prefix_len = std::strlen(prefix);
+    if (lower.size() <= prefix_len || lower.compare(0, prefix_len, prefix) != 0) {
+        return {};
+    }
+    size_t ext_len = 0;
+    if (is_windows) {
+        if (lower.size() > 4 && lower.compare(lower.size() - 4, 4, ".dll") == 0) {
+            ext_len = 4;
+        }
+    } else {
+        if (lower.size() > 3 && lower.compare(lower.size() - 3, 3, ".so") == 0) {
+            ext_len = 3;
+        } else if (lower.size() > 6 && lower.compare(lower.size() - 6, 6, ".dylib") == 0) {
+            ext_len = 6;
+        }
+    }
+    if (ext_len == 0 || lower.size() <= prefix_len + ext_len) {
+        return {};
+    }
+    const std::string rest = lower.substr(prefix_len, lower.size() - prefix_len - ext_len);
+    const size_t dash = rest.find('-');
+    const std::string family = (dash == std::string::npos) ? rest : rest.substr(0, dash);
+    const std::string variant = (dash == std::string::npos) ? std::string{} : rest.substr(dash + 1);
+    if (!zwaan_is_allowed_ggml_backend_family(family)) {
+        return {};
+    }
+    if (skip_metal && family == "metal") {
+        return {};
+    }
+    if (dash != std::string::npos && (variant.empty() || zwaan_is_version_token(variant))) {
+        return {};
+    }
+    return rest;
+}
+
+// Filters, deterministically orders, and deduplicates backend plugin filenames against `seen_keys`.
+inline std::vector<std::string> zwaan_select_ggml_backend_plugins(
+        const std::vector<std::string> & filenames,
+        bool                             is_windows,
+        bool                             skip_metal,
+        std::unordered_set<std::string> & seen_keys) {
+    std::vector<std::string> sorted = filenames;
+    std::sort(sorted.begin(), sorted.end());
+    std::vector<std::string> selected;
+    for (const std::string & fname : sorted) {
+        const std::string key = zwaan_ggml_backend_plugin_key(fname, is_windows, skip_metal);
+        if (key.empty()) { continue; }
+        if (seen_keys.insert(key).second) {
+            selected.push_back(fname);
+        }
+    }
+    return selected;
 }
 
 inline bool zwaan_backend_is_apple_unified_metal(ggml_backend_dev_t dev) {

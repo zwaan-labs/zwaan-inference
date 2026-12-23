@@ -167,6 +167,89 @@ int main() {
     assert(auto_fb.ok && !auto_fb.use_flash_attn && auto_fb.fell_back_to_std);
     assert(!zwaan_resolve_attention_policy(ZWAAN_ATTN_AUTO, false, true).ok);
 
-    std::printf("test_zwaan_hardware_discovery: ALL 8 CASES PASS\n");
+    // 9. GGML backend plugin allowlist, core/support exclusion, versioned-alias rejection,
+    //    disabled-Metal filtering, and deterministic deduplication across POSIX and Windows.
+    // Core/support libraries (must NEVER be passed to ggml_backend_load / LoadLibraryExW)
+    for (const char * excl : {
+        "libggml.dylib", "libggml.1.dylib", "libggml.1.2.0.dylib",
+        "libggml.so", "libggml.so.1", "libggml.so.1.2.0",
+        "libggml-base.dylib", "libggml-base.1.dylib", "libggml-base.1.2.0.dylib",
+        "libggml-base.so", "libggml-base.so.1", "libggml-base.so.1.2.0",
+        "libggml-common.so", "libggml-compat.dylib", "libggml-notabackend.so",
+        "libggml-foo-metal.so", "libzwaan_native_engine.dylib",
+        // Versioned backend aliases and malformed names
+        "libggml-cpu.1.dylib", "libggml-cpu.1.2.0.dylib",
+        "libggml-cpu.so.1", "libggml-cpu.so.1.2.0", "libggml-cpu-1.2.0.so", "libggml-cpu-.so",
+        "libggml-cuda.so.12", "libggml-cuda.12.dylib", "libggml-metal.1.dylib",
+        "libggml-metal.so.1", "libggml-blas.so.1", "libggml-vulkan.so.1",
+        "libggml-hip.so.1", "../libggml-cpu.so", "sub/libggml-cpu.so",
+        "libggml-cpu.so.bak", "ggml-cpu.dll",
+    }) {
+        assert(zwaan_ggml_backend_plugin_key(excl, false, false).empty());
+        assert(zwaan_ggml_backend_plugin_key(excl, false, true).empty());
+    }
+    for (const char * excl_win : {
+        "ggml.dll", "ggml-base.dll", "ggml-base.1.dll", "ggml-base-1.dll",
+        "ggml-common.dll", "ggml-cuda.dll.1", "ggml-cuda.1.dll", "ggml-cuda-1.dll",
+        "ggml-cpu-.dll", "libggml-cpu.so", "sub\\ggml-cuda.dll",
+    }) {
+        assert(zwaan_ggml_backend_plugin_key(excl_win, true, false).empty());
+    }
+    // Legitimate plugins preserved across CPU, CUDA, Vulkan, ROCm/HIP, BLAS, and Metal
+    assert(zwaan_ggml_backend_plugin_key("libggml-cpu.so", false, true) == "cpu");
+    assert(zwaan_ggml_backend_plugin_key("libggml-cpu-haswell.so", false, true) == "cpu-haswell");
+    assert(zwaan_ggml_backend_plugin_key("libggml-cpu-armv8.2_1.so", false, true) == "cpu-armv8.2_1");
+    assert(zwaan_ggml_backend_plugin_key("libggml-blas.so", false, true) == "blas");
+    assert(zwaan_ggml_backend_plugin_key("libggml-cuda.so", false, true) == "cuda");
+    assert(zwaan_ggml_backend_plugin_key("libggml-hip.so", false, true) == "hip");
+    assert(zwaan_ggml_backend_plugin_key("libggml-vulkan.so", false, true) == "vulkan");
+    assert(zwaan_ggml_backend_plugin_key("libggml-metal.so", false, false) == "metal");
+    assert(zwaan_ggml_backend_plugin_key("libggml-Metal.dylib", false, false) == "metal");
+    assert(zwaan_ggml_backend_plugin_key("libggml-metal-v2.so", false, false) == "metal-v2");
+    assert(zwaan_ggml_backend_plugin_key("libggml-metal.so", false, true).empty());
+    assert(zwaan_ggml_backend_plugin_key("libggml-Metal.dylib", false, true).empty());
+    assert(zwaan_ggml_backend_plugin_key("libggml-metal-v2.so", false, true).empty());
+    assert(zwaan_ggml_backend_plugin_key("ggml-cpu.dll", true, false) == "cpu");
+    assert(zwaan_ggml_backend_plugin_key("ggml-cpu-alderlake.dll", true, false) == "cpu-alderlake");
+    assert(zwaan_ggml_backend_plugin_key("ggml-cuda.dll", true, false) == "cuda");
+    assert(zwaan_ggml_backend_plugin_key("ggml-hip.dll", true, false) == "hip");
+    assert(zwaan_ggml_backend_plugin_key("ggml-vulkan.dll", true, false) == "vulkan");
+    assert(zwaan_ggml_backend_plugin_key("ggml-blas.dll", true, false) == "blas");
+    assert(zwaan_ggml_backend_plugin_key("ggml-metal.dll", true, true).empty());
+
+    // Deterministic ordering + deduplication across duplicate aliases and repeated directories
+    {
+        std::unordered_set<std::string> seen;
+        const std::vector<std::string> dir_files = {
+            "libggml-base.1.2.0.dylib",
+            "libggml-base.1.dylib",
+            "libggml-base.dylib",
+            "libggml.1.2.0.dylib",
+            "libggml-metal.so",
+            "libggml-cpu.so",
+            "libggml-cpu.dylib",
+            "libggml-cpu.1.dylib",
+            "libggml-cpu-haswell.so",
+            "libggml-cpu-avx2.so",
+            "libggml-blas.so",
+            "libggml-cuda.so",
+            "libggml-hip.so",
+            "libggml-vulkan.so",
+        };
+        const auto pick1 = zwaan_select_ggml_backend_plugins(dir_files, false, true, seen);
+        assert((pick1 == std::vector<std::string>{
+            "libggml-blas.so",
+            "libggml-cpu-avx2.so",
+            "libggml-cpu-haswell.so",
+            "libggml-cpu.dylib",
+            "libggml-cuda.so",
+            "libggml-hip.so",
+            "libggml-vulkan.so",
+        }));
+        const auto pick2 = zwaan_select_ggml_backend_plugins(dir_files, false, false, seen);
+        assert((pick2 == std::vector<std::string>{ "libggml-metal.so" }));
+    }
+
+    std::printf("test_zwaan_hardware_discovery: ALL 9 CASES PASS\n");
     return 0;
 }

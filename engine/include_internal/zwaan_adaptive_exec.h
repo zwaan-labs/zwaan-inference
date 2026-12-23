@@ -314,19 +314,20 @@ inline CpuThreadDecision select_cpu_threads(const CpuThreadPolicyInput & in) {
     const int32_t log  = std::max<int32_t>(phys, in.logical_cores);
 
     int32_t ddr_opt = phys;
+    const int32_t ddr_cap = in.is_batch ? log : phys;
     if (!in.ddr_bw_by_threads.empty()) {
         double peak = 0.0;
         for (const auto & [t, bw] : in.ddr_bw_by_threads) {
-            if (t >= 1 && bw > peak) { peak = bw; }
+            if (t >= 1 && t <= ddr_cap && bw > peak) { peak = bw; }
         }
         if (peak > 0.0) {
-            int32_t best = log;
+            int32_t best = ddr_cap;
             for (const auto & [t, bw] : in.ddr_bw_by_threads) {
-                if (t >= 1 && bw >= peak * 0.97 && t < best) {
+                if (t >= 1 && t <= ddr_cap && bw >= peak * 0.97 && t < best) {
                     best = t;
                 }
             }
-            ddr_opt = std::clamp(best, 1, log);
+            ddr_opt = std::clamp(best, 1, ddr_cap);
         }
     }
     out.ddr_opt_threads = ddr_opt;

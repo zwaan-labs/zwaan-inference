@@ -1,17 +1,18 @@
 // Z6.2 GPU Verification & Hardening Regression Suite:
-//   1. Teacher-forced logit parity + KL / cosine / top-5 quality metrics
-//      (base vs static serial vs static overlap vs LFU overlap; strict ser_vs_ov <= 1e-5)
-//   2. KV growth boundary safety across Standard Attention AND Flash Attention
+//   1. BOS-included real-prompt teacher-forced parity (evidence-based thresholds)
+//   2. Synthetic RAW no-BOS stress test (separate label + flip-margin disclosure)
+//   3. KV growth boundary safety across Standard Attention AND Flash Attention
 //      (256 -> 512 -> 1024 -> 2048 -> 4096) verifying allocator isolation (P0-1)
-//   3. Immediate decode after repeated resize_slots cycles (shrink -> grow -> 0 -> grow -> OOM, P0-3)
-//   4. High-churn LFU promotion/eviction lifecycle, fail-injection, null-event sync fallback (P0-2, P2-3)
-//   5. Qwen2Runner::cancel() + reset_cancel() + reset() recovery (P1-3)
-//   6. Decode routing ring capture + accurate sync_calls telemetry (P2-1, P2-6)
-//   7. External VRAM pressure fail-closed admission & repeated load/unload VRAM leak check
+//   4. Immediate decode after repeated resize_slots cycles (shrink -> grow -> 0 -> grow -> OOM, P0-3)
+//   5. Non-vacuous LFU promotion/eviction lifecycle, fail-injection, null-event sync fallback
+//   6. Qwen2Runner::cancel() + reset_cancel() + reset() recovery (P1-3)
+//   7. Decode routing ring capture + accurate sync_calls telemetry (P2-1, P2-6)
+//   8. External VRAM pressure fail-closed admission & repeated load/unload VRAM leak check
 //
 // Zero llama.cpp dependencies.
 #include "zwaan_expert_cache.h"
 #include "zwaan_qwen2_runner.h"
+#include "zwaan_tokenizer.h"
 #include "zwaan_weight_loader.h"
 
 #include <algorithm>
@@ -516,13 +517,15 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
                 r->expert_cache()->set_fail_next_promo_for_test(true);
                 const uint64_t fail0 = r->expert_cache()->stats().promotions_failed;
                 int32_t cur_pos = n_pp + gen_steps;
-                for (int32_t g = 0; g < 6; ++g) {
-                    ZWAAN_CHECK(r->eval_tokens(&cur_tok, 1, cur_pos++, true).ok());
+                for (int32_t g = 0; g < 16; ++g) {
+                    const int32_t probe_tok = (g % 2 == 0) ? 321 : cur_tok;
+                    ZWAAN_CHECK(r->eval_tokens(&probe_tok, 1, cur_pos++, true).ok());
                     ZWAAN_CHECK(r->sample_greedy(-1, cur_tok).ok());
                 }
                 r->expert_cache()->flush_promotions();
                 const uint64_t fail1 = r->expert_cache()->stats().promotions_failed;
                 std::printf("  [fail-inject] failed_delta=%llu\n", static_cast<unsigned long long>(fail1 - fail0));
+                ZWAAN_CHECK(fail1 >= fail0 + 1);
 
                 // Cancel -> verify runner & cache both cancelled -> reset_cancel() -> verify LFU resumes (P1-3).
                 r->cancel();
@@ -618,7 +621,10 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
                     if (v > top1) { top2 = top1; top1 = v; }
                     else if (v > top2) { top2 = v; }
                 }
-                min_flip_margin = std::min(min_flip_margin, static_cast<double>(top1 - top2));
+                const double fm = static_cast<double>(top1 - top2);
+                min_flip_margin = std::min(min_flip_margin, fm);
+                std::printf("    [synthetic-raw-stress] FLIP %s g=%zu ref=%d cand=%d ref_margin=%.4f kl=%.3e cos=%.6f\n",
+                            name, g, ref_am[g], am[g], fm, kl, cos_sim);
             }
             for (size_t i = 0; i < ref_lg[g].size(); ++i) {
                 const double d = std::fabs(static_cast<double>(lg[g][i]) - static_cast<double>(ref_lg[g][i]));
@@ -649,11 +655,101 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
     std::printf("  parity ser_vs_ov   : max_abs=%.6f (must be ~0)\n", ser_vs_ov_max);
     ZWAAN_CHECK(ser_vs_ov_max <= 1e-5);
 
-    compare("static_ser", ser_lg, ser_am, tol);
-    compare("static_ov",  ov_lg,  ov_am,  tol);
-    compare("lfu_ov",     lfu_lg, lfu_am, tol);
+    compare("[synthetic-raw-stress] static_ser", ser_lg, ser_am, tol);
+    compare("[synthetic-raw-stress] static_ov",  ov_lg,  ov_am,  tol);
+    compare("[synthetic-raw-stress] lfu_ov",     lfu_lg, lfu_am, tol);
 
-    // GPU null-event fallback test (P2-3).
+    // BOS-included real-prompt numerical regression suite (evidence-based thresholds from
+    // OLMoE-1B-7B-Q2_K and Gemma-4-26B-Q4_0 baseline measurements; separate from RAW stress).
+    {
+        std::unique_ptr<ZwaanTokenizer> tok;
+        ZWAAN_CHECK(ZwaanTokenizer::load(model->gguf(), tok).ok && tok != nullptr);
+        const char * real_prompts[] = {
+            "What is the capital of Norway, and which sea lies to its west?",
+            "A shop sells notebooks in packs of 6 for 4 dollars a pack. A school needs 100 notebooks and has 60 dollars. Can it buy enough, and if not, how many notebooks can it buy? Show the working in three short lines.",
+            "Summarise in two sentences: The town council voted on Tuesday to repair the harbour wall before winter. The work is expected to take six weeks and will close the lower path. Fishermen will use the upper dock while the repairs last. The council said the cost will be met from the reserve fund, and a second vote will decide whether to repaint the lighthouse in spring."
+        };
+        const float max_abs_limit = (model->arch().kind == ArchKind::Gemma4Moe) ? 8.0f : 2.5f;
+        const int32_t bos_cap = (model->arch().kind == ArchKind::Gemma4Moe) ? std::max(max_slots, 32) : max_slots;
+        for (int pi = 0; pi < 3; ++pi) {
+            std::vector<int32_t> ids = tok->encode(real_prompts[pi], true, false);
+            if (tok->bos_token() >= 0 && (ids.empty() || ids[0] != tok->bos_token())) {
+                ids.insert(ids.begin(), tok->bos_token());
+            }
+            ZWAAN_CHECK(!ids.empty() && (tok->bos_token() < 0 || ids[0] == tok->bos_token()));
+            auto run_bos = [&](ExpertCacheMode mode, bool ov, const std::vector<int32_t> & forced,
+                               std::vector<std::vector<float>> & out_lg, std::vector<int32_t> & out_am) {
+                Qwen2ContextConfig ccfg{};
+                ccfg.n_ctx = 512; ccfg.n_ubatch = 512; ccfg.n_seq_max = 1;
+                ccfg.n_threads = 4; ccfg.n_threads_batch = 4;
+                ccfg.kv_type_k = GGML_TYPE_F16; ccfg.kv_type_v = GGML_TYPE_F16;
+                ccfg.kv_offload = true; ccfg.op_offload_mode = OpOffloadMode::ForceOff;
+                ccfg.moe_policy = MoEPlacementPolicy::CpuExperts;
+                ccfg.expert_cache.mode = mode;
+                ccfg.expert_cache.profile_path = profile_path;
+                ccfg.expert_cache.max_slots_cap = static_cast<uint32_t>(bos_cap);
+                ccfg.expert_cache.overlap_cpu_gpu = ov;
+                std::unique_ptr<Qwen2Runner> r;
+                ZWAAN_CHECK(Qwen2Runner::create(*model, ccfg, r).ok());
+                ZWAAN_CHECK(r->eval_tokens(ids.data(), ids.size(), 0, true).ok());
+                int32_t cur = 0;
+                ZWAAN_CHECK(r->sample_greedy(-1, cur).ok());
+                out_lg.clear(); out_am.clear();
+                for (int32_t g = 0; g < gen_steps; ++g) {
+                    const int32_t feed = (forced.empty() || g == 0) ? cur : forced[static_cast<size_t>(g - 1)];
+                    ZWAAN_CHECK(r->eval_tokens(&feed, 1, static_cast<int32_t>(ids.size()) + g, true).ok());
+                    const float * lg = r->logits_data(-1);
+                    ZWAAN_CHECK(lg != nullptr);
+                    out_lg.emplace_back(lg, lg + r->vocab_size());
+                    int32_t am = 0;
+                    ZWAAN_CHECK(r->sample_greedy(-1, am).ok());
+                    out_am.push_back(am);
+                    cur = am;
+                }
+                if (r->expert_cache()) { r->expert_cache()->flush_promotions(); }
+            };
+            std::vector<std::vector<float>> b_ref_lg, b_ser_lg, b_ov_lg, b_lfu_lg;
+            std::vector<int32_t> b_ref_am, b_ser_am, b_ov_am, b_lfu_am;
+            run_bos(ExpertCacheMode::Off,    false, {},       b_ref_lg, b_ref_am);
+            run_bos(ExpertCacheMode::Static, false, b_ref_am, b_ser_lg, b_ser_am);
+            run_bos(ExpertCacheMode::Static, true,  b_ref_am, b_ov_lg,  b_ov_am);
+            run_bos(ExpertCacheMode::Lfu,    true,  b_ref_am, b_lfu_lg, b_lfu_am);
+
+            double b_sv = 0.0;
+            for (size_t g = 0; g < b_ser_lg.size(); ++g)
+                for (size_t i = 0; i < b_ser_lg[g].size(); ++i)
+                    b_sv = std::max(b_sv, std::fabs(static_cast<double>(b_ser_lg[g][i]) - static_cast<double>(b_ov_lg[g][i])));
+            ZWAAN_CHECK(b_sv <= 1e-5);
+
+            auto check_bos = [&](const char * nm, const std::vector<std::vector<float>> & lg, const std::vector<int32_t> & am) {
+                double max_abs = 0.0, sum_kl = 0.0, min_cos = 1.0;
+                int am_eq = 0, t5_eq = 0;
+                for (size_t g = 0; g < b_ref_lg.size(); ++g) {
+                    double kl = 0.0, cs = 0.0; bool t5 = false;
+                    compute_dist_metrics(b_ref_lg[g], lg[g], kl, cs, t5);
+                    sum_kl += kl; min_cos = std::min(min_cos, cs);
+                    if (t5) { t5_eq++; }
+                    if (am[g] == b_ref_am[g]) { am_eq++; }
+                    for (size_t i = 0; i < b_ref_lg[g].size(); ++i) {
+                        ZWAAN_CHECK(std::isfinite(lg[g][i]));
+                        max_abs = std::max(max_abs, std::fabs(static_cast<double>(lg[g][i]) - static_cast<double>(b_ref_lg[g][i])));
+                    }
+                }
+                const double mean_kl = b_ref_lg.empty() ? 0.0 : sum_kl / static_cast<double>(b_ref_lg.size());
+                std::printf("  [bos-real P%d] %-10s: argmax=%d/%zu top5=%d/%zu max_abs=%.4f mean_kl=%.3e min_cos=%.6f\n",
+                            pi + 1, nm, am_eq, b_ref_am.size(), t5_eq, b_ref_am.size(), max_abs, mean_kl, min_cos);
+                ZWAAN_CHECK(am_eq >= std::max(1, static_cast<int>(b_ref_am.size()) - 1));
+                ZWAAN_CHECK(t5_eq == static_cast<int>(b_ref_am.size()));
+                ZWAAN_CHECK(max_abs <= max_abs_limit);
+                ZWAAN_CHECK(mean_kl <= 0.10);
+                ZWAAN_CHECK(min_cos >= 0.94);
+            };
+            check_bos("static_ov", b_ov_lg, b_ov_am);
+            check_bos("lfu_ov",    b_lfu_lg, b_lfu_am);
+        }
+    }
+
+    // Non-vacuous GPU eviction + null-event sync fallback test (Finding 5).
     {
         Qwen2ContextConfig ccfg{};
         ccfg.n_ctx = 512; ccfg.n_ubatch = 512; ccfg.n_seq_max = 1;
@@ -663,8 +759,9 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
         ccfg.moe_policy = MoEPlacementPolicy::CpuExperts;
         ccfg.expert_cache.mode = ExpertCacheMode::Lfu;
         ccfg.expert_cache.profile_path = profile_path;
-        ccfg.expert_cache.max_slots_cap = 8;
+        ccfg.expert_cache.max_slots_cap = 4;
         ccfg.expert_cache.overlap_cpu_gpu = true;
+        ccfg.expert_cache.lfu_decay = 0.70;
         ccfg.expert_cache.lfu_cooldown_tokens = 0;
         ccfg.expert_cache.lfu_hysteresis = 1.0;
         ccfg.expert_cache.lfu_min_admit_score = 0.5;
@@ -673,18 +770,24 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
         std::unique_ptr<Qwen2Runner> r;
         ZWAAN_CHECK(Qwen2Runner::create(*model, ccfg, r).ok());
         ZWAAN_CHECK(r->eval_tokens(prompt.data(), prompt.size(), 0, true).ok());
-        int32_t tk = 0;
-        ZWAAN_CHECK(r->sample_greedy(-1, tk).ok());
-        for (int32_t g = 0; g < 16; ++g) {
-            ZWAAN_CHECK(r->eval_tokens(&tk, 1, n_pp + g, true).ok());
-            ZWAAN_CHECK(r->sample_greedy(-1, tk).ok());
+        // Multi-phase repeating token bursts force promotions, hits on resident slots, AND evictions
+        // so null-event compute synchronization fallback MUST execute unconditionally.
+        const int32_t phases[] = {120, 250, 380, 510, 640, 770};
+        for (int32_t g = 0; g < 48; ++g) {
+            const int32_t tok = phases[(g / 8) % 6];
+            ZWAAN_CHECK(r->eval_tokens(&tok, 1, n_pp + g, true).ok());
+            r->expert_cache()->flush_promotions();
         }
-        r->expert_cache()->flush_promotions();
         const auto st = r->expert_cache()->stats();
-        std::printf("  [gpu-null-event-fallback] evicts=%llu null_sync_fallbacks=%llu\n",
+        std::printf("  [gpu-null-event-fallback] hits=%llu promos=%llu evicts=%llu null_sync_fallbacks=%llu\n",
+                    static_cast<unsigned long long>(st.hits),
+                    static_cast<unsigned long long>(st.promotions_completed),
                     static_cast<unsigned long long>(st.evictions),
                     static_cast<unsigned long long>(st.null_event_sync_fallbacks));
-        ZWAAN_CHECK(st.null_event_sync_fallbacks > 0 || st.evictions == 0);
+        ZWAAN_CHECK(st.hits > 0);
+        ZWAAN_CHECK(st.promotions_completed > 0);
+        ZWAAN_CHECK(st.evictions > 0);
+        ZWAAN_CHECK(st.null_event_sync_fallbacks > 0);
     }
 
     // KV growth boundaries across Standard Attention AND Flash Attention (256->512->1024->2048->4096, P0-1).

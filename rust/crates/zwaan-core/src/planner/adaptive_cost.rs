@@ -702,7 +702,7 @@ pub(super) fn evaluate_moe_hybrid_hot_cache(
     vram_reserve: u64,
 ) -> Result<CandidatePlanEvaluation> {
     let mut reasons = vec![
-        "not_implemented: Tier-0 VRAM hot-expert cache (zwaan_expert_cache) is planned for Z6 and is not executable in engine/".into(),
+        "not_implemented: Tier-0 VRAM hot-expert cache (zwaan_expert_cache) is implemented in C++ engine/ (Z6.2) but not yet exposed via C ABI v1 or executable from the Rust planner".into(),
     ];
     let base_vram = add_checked(
         add_checked(model.gpu_non_moe_bytes, model.kv_cache_bytes, "mh_nb")?,

@@ -1,4 +1,4 @@
-// Zwaan Z5 Native Benchmark & Critical-Path Attribution Harness.
+// Zwaan Z5/Z6.1/Z6.2 Native Benchmark & Critical-Path Attribution Harness.
 // Zero libllama dependency. Keeps profiling flags strictly separate from clean timing runs.
 
 #include "zwaan_arch_desc.h"
@@ -180,7 +180,7 @@ struct Options {
     std::string tag = "baseline";
     std::string kv = "f16";
     std::string attn = "auto"; // auto|fa|std
-    std::string op_offload = "env"; // env|auto|0|1
+    std::string op_offload = "env"; // env|auto|0|1|off|on
     std::string json_out;
     int32_t ngl = 99;
     int32_t n_ctx = 512;
@@ -494,7 +494,8 @@ int main(int argc, char ** argv) {
 
         std::ostringstream js;
         js << "{"
-           << "\"tag\":\"" << json_escape(opt.tag) << "\""
+           << "\"engine\":\"zwaan_native\""
+           << ",\"tag\":\"" << json_escape(opt.tag) << "\""
            << ",\"trial\":" << trial_idx
            << ",\"gpu\":\"" << json_escape(gpu_name) << "\""
            << ",\"sha256\":\"" << json_escape(opt.model_sha256) << "\""
@@ -641,7 +642,10 @@ int main(int argc, char ** argv) {
                << ",\"ec_evictions\":" << ecs.evictions
                << ",\"ec_promo_tok\":" << ecs.promos_per_tok()
                << ",\"ec_promo_dma_ms\":" << (static_cast<double>(ecs.promo_dma_us) / 1000.0)
-               << ",\"ec_evict_wait_ms\":" << (static_cast<double>(ecs.promo_wait_evict_us) / 1000.0);
+               << ",\"ec_evict_wait_ms\":" << (static_cast<double>(ecs.promo_wait_evict_us) / 1000.0)
+               << ",\"ec_null_sync_fallbacks\":" << ecs.null_event_sync_fallbacks
+               << ",\"ec_vram_shrinks\":" << ecs.vram_pressure_shrinks
+               << ",\"ec_owner_violations\":" << ecs.owner_violations;
         }
         if (runner->split_executor()) {
             const auto sdt = runner->split_executor()->timers();

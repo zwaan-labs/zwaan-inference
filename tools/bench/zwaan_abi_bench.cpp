@@ -71,11 +71,6 @@ static bool load_syms(const std::string & so_path, ZwaanAbiSyms & s) {
         && get(s.last_err, "zwaan_last_error_message");
 }
 
-static const char * getenv_zwaan_or_argus(const char * z, const char * a) {
-    if (const char * v = std::getenv(z); v && v[0] != '\0') { return v; }
-    return std::getenv(a);
-}
-
 static uint64_t fnv1a_i32(const std::vector<int32_t> & v) {
     uint64_t h = 14695981039346656037ULL;
     for (int32_t x : v) {
@@ -138,7 +133,7 @@ int main(int argc, char ** argv) {
     if (!load_syms(so_path, s)) { return 1; }
 
     auto ep = s.engine_default_params();
-    ep.quiet_logs = (getenv_zwaan_or_argus("ZWAAN_BENCH_VERBOSE", "ARGUS_BENCH_VERBOSE") == nullptr);
+    ep.quiet_logs = (std::getenv("ZWAAN_BENCH_VERBOSE") == nullptr);
     ep.enable_timing = true;
     zwaan_engine_t * eng = nullptr;
     if (s.engine_create(&ep, &eng) != ZWAAN_STATUS_OK) { std::cerr << "zwaan_engine_create fail\n"; return 1; }
@@ -213,7 +208,7 @@ int main(int argc, char ** argv) {
 
     auto sp = s.sampling_default_params();
     sp.temperature = 0.0f;
-    const char * fl_env = getenv_zwaan_or_argus("ZWAAN_BENCH_FETCH_LOGITS", "ARGUS_BENCH_FETCH_LOGITS");
+    const char * fl_env = std::getenv("ZWAAN_BENCH_FETCH_LOGITS");
     const bool fetch_full_logits = (fl_env != nullptr && std::strcmp(fl_env, "0") != 0);
     double logits_checksum = 0.0;
 

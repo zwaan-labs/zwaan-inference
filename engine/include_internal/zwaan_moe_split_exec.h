@@ -15,6 +15,7 @@
 #include "zwaan_expert_cache.h"
 #include "zwaan_kv_cache.h"
 #include "zwaan_paged_kv.h"
+#include "zwaan_routing_trace.h"
 #include "zwaan_weight_loader.h"
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -52,6 +53,7 @@ struct SplitDecodeStepResult {
     bool        aborted       = false;
     int32_t     argmax_token  = -1;
     float       logits_sum    = 0.0f;
+    uint64_t    sync_calls    = 0;
     std::string error;
 };
 
@@ -99,11 +101,14 @@ public:
         uint64_t               step_id,
         bool                   want_gpu_argmax,
         float *                logits_host_out,
-        const std::atomic<bool> * cancel_flag);
+        const std::atomic<bool> * cancel_flag,
+        RoutingRingBuffer *    routing_ring = nullptr,
+        uint32_t               routing_step = 0);
 
     // Exposes device logits tensor for lazy on-demand logits_data() read after greedy argmax step.
     ggml_tensor * last_logits_tensor() const { return io_logits_; }
     uint64_t      io_vram_bytes() const;
+    uint64_t      built_arena_generation() const { return built_arena_gen_; }
 
 private:
     struct Subgraph {
@@ -111,6 +116,11 @@ private:
         ggml_cgraph *  gf  = nullptr;
     };
 
+    bool reserve_and_bind_group(
+        ggml_gallocr_t                     galloc,
+        ggml_backend_buffer_type_t         buft,
+        const std::vector<ggml_cgraph *> & graphs,
+        size_t &                           out_buf_size);
     bool rebuild_nkv_graphs(int32_t n_kv, const NativeKvCache * kv_contig, const PagedKvCache * kv_paged);
     bool build_static_subgraphs();
     void free_nkv_graphs();
@@ -135,6 +145,7 @@ private:
     int32_t                   n_used_         = 0;
     int32_t                   built_n_kv_     = 0;
     const void *              built_kv_tag_   = nullptr;
+    uint64_t                  built_arena_gen_ = 0;
 
     // Persistent GPU IO buffer + tensors (never touched by gallocr).
     ggml_context *            io_ctx_         = nullptr;
@@ -183,12 +194,15 @@ private:
     std::vector<ggml_tensor *> c_miss_ids_;
     std::vector<ggml_tensor *> c_miss_weights_;
 
-    // Shared scratch allocators (one GPU, one CPU).
-    ggml_gallocr_t            gpu_galloc_     = nullptr;
-    ggml_gallocr_t            cpu_galloc_     = nullptr;
-
-    // Per-layer compute-stream use events for ExpertCache safe eviction.
-    std::vector<ggml_backend_event_t> layer_use_events_;
+    // Isolated transient scratch allocators:
+    //   - pre_moe_galloc_:    strictly for n_kv-dependent pre_moe_ graphs (grows on KV boundary changes)
+    //   - static_gpu_galloc_: strictly for n_kv-invariant static subgraphs (never reallocates mid-decode)
+    //   - cpu_galloc_:        strictly for CPU miss_experts subgraphs
+    ggml_gallocr_t            pre_moe_galloc_      = nullptr;
+    ggml_gallocr_t            static_gpu_galloc_   = nullptr;
+    ggml_gallocr_t            cpu_galloc_          = nullptr;
+    size_t                    pre_moe_buf_size_    = 0;
+    size_t                    static_gpu_buf_size_ = 0;
 
     // Pre-built subgraphs.
     std::vector<Subgraph>                 pre_moe_;     // [n_layers]

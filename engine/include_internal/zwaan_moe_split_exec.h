@@ -1,0 +1,204 @@
+#pragma once
+// Zwaan Native Split-Tier MoE Decode Executor (Z6.2 Phases B & C).
+//
+// Zero llama.cpp dependencies (pure libggml compute + backend event APIs).
+// Active ONLY for single-token decode (n_tokens == 1) when ExpertCache is active,
+// avoiding ggml_backend_sched_reset/alloc per layer and overlapping GPU hit-experts
+// (+ Gemma4 shared dense FFN) with CPU miss-experts using explicit stream order.
+//
+// Supports:
+//   - Gemma4Moe (parallel shared dense FFN + scaled router + per-expert down scale)
+//   - Standard MoE (OLMoE / Qwen3MoE / Qwen2MoE with optional shared expert)
+// Fails closed cleanly on unsupported architectures (hybrid/DeltaNet/PLE/multi-seq).
+
+#include "zwaan_arch_desc.h"
+#include "zwaan_expert_cache.h"
+#include "zwaan_kv_cache.h"
+#include "zwaan_paged_kv.h"
+#include "zwaan_weight_loader.h"
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace zwaan::native {
+
+struct SplitDecodeTimers {
+    uint64_t eval_tokens          = 0;
+    uint64_t total_decode_us      = 0;
+    uint64_t embd_h2d_us          = 0;
+    uint64_t router_sync_us       = 0; // Pre-MoE GPU attn + router + sync wait
+    uint64_t act_d2h_us           = 0; // D2H of cur_moe_in + topk + weights
+    uint64_t partition_us         = 0; // O(k) cache lookup + acquire
+    uint64_t gpu_branch_launch_us = 0; // Launch shared_ffn + hit_experts[h]
+    uint64_t gpu_branch_serial_us = 0; // Only non-zero when overlap == false
+    uint64_t cpu_miss_us          = 0; // CPU mul_mat_id on miss_ids
+    uint64_t join_h2d_launch_us   = 0; // H2D miss_sum + launch post_moe
+    uint64_t lm_head_sync_us      = 0; // Final norm + lm_head + argmax + sync
+    uint64_t hit_launches         = 0;
+    uint64_t miss_launches        = 0;
+    uint64_t shared_ffn_launches  = 0;
+    uint64_t sync_calls           = 0;
+    // Estimated overlap efficiency when overlap==true: sum(min(cpu, gpu_est)) / max(cpu, gpu_est).
+    double   overlap_eff_num_us   = 0.0;
+    double   overlap_eff_den_us   = 0.0;
+};
+
+struct SplitDecodeStepResult {
+    bool        ok            = false;
+    bool        aborted       = false;
+    int32_t     argmax_token  = -1;
+    float       logits_sum    = 0.0f;
+    std::string error;
+};
+
+class MoESplitDecodeExecutor {
+public:
+    MoESplitDecodeExecutor() = default;
+    ~MoESplitDecodeExecutor();
+
+    MoESplitDecodeExecutor(const MoESplitDecodeExecutor &) = delete;
+    MoESplitDecodeExecutor & operator=(const MoESplitDecodeExecutor &) = delete;
+
+    // Initializes persistent IO buffers, gallocr scratch, and pre-built static subgraphs.
+    // Returns false with reason in err_out if model/config is unsupported (caller falls back to eval_ubatch).
+    bool init(
+        const NativeWeightModel & model,
+        ExpertCache &             cache,
+        ggml_backend_dev_t        gpu_dev,
+        ggml_backend_t            gpu_backend,
+        ggml_backend_t            cpu_backend,
+        bool                      use_flash_attn,
+        bool                      overlap_cpu_gpu,
+        std::string *             err_out = nullptr);
+
+    void destroy();
+    void set_overlap(bool enabled) { overlap_cpu_gpu_ = enabled; }
+    bool overlap() const { return overlap_cpu_gpu_; }
+    void set_time_phases(bool enabled) { time_phases_ = enabled; }
+    void reset_timers() { timers_ = SplitDecodeTimers{}; }
+    const SplitDecodeTimers & timers() const { return timers_; }
+    bool ready() const { return ready_; }
+
+    // Executes one single-token decode step (pos_val -> kv_slot) updating KV in-place via ggml_set_rows.
+    // On `logits_host_out != nullptr`, copies full vocab logits D2H; otherwise transfers 8-byte argmax+sum.
+    SplitDecodeStepResult run_token(
+        int32_t                n_kv,
+        int32_t                pos_val,
+        int64_t                kv_slot,
+        const float *          embd_host_f32, // [n_embd]
+        const void *           mask_global,   // nullptr if no global layer
+        size_t                 mask_global_bytes,
+        const void *           mask_swa,      // nullptr if no SWA layer
+        size_t                 mask_swa_bytes,
+        const NativeKvCache *  kv_contig,
+        const PagedKvCache *   kv_paged,
+        uint64_t               step_id,
+        bool                   want_gpu_argmax,
+        float *                logits_host_out,
+        const std::atomic<bool> * cancel_flag);
+
+    // Exposes device logits tensor for lazy on-demand logits_data() read after greedy argmax step.
+    ggml_tensor * last_logits_tensor() const { return io_logits_; }
+    uint64_t      io_vram_bytes() const;
+
+private:
+    struct Subgraph {
+        ggml_context * ctx = nullptr;
+        ggml_cgraph *  gf  = nullptr;
+    };
+
+    bool rebuild_nkv_graphs(int32_t n_kv, const NativeKvCache * kv_contig, const PagedKvCache * kv_paged);
+    bool build_static_subgraphs();
+    void free_nkv_graphs();
+    void free_static_subgraphs();
+    void free_io_buffers();
+
+    const NativeWeightModel * model_          = nullptr;
+    ExpertCache *             cache_          = nullptr;
+    ggml_backend_dev_t        gpu_dev_        = nullptr;
+    ggml_backend_t            gpu_backend_    = nullptr;
+    ggml_backend_t            cpu_backend_    = nullptr;
+    bool                      use_flash_attn_ = true;
+    bool                      overlap_cpu_gpu_ = false;
+    bool                      time_phases_    = false;
+    bool                      ready_          = false;
+    bool                      is_gemma4_moe_  = false;
+    bool                      has_global_l_   = false;
+    bool                      has_swa_l_      = false;
+    int32_t                   n_layers_       = 0;
+    int32_t                   n_embd_         = 0;
+    int32_t                   n_vocab_        = 0;
+    int32_t                   n_used_         = 0;
+    int32_t                   built_n_kv_     = 0;
+    const void *              built_kv_tag_   = nullptr;
+
+    // Persistent GPU IO buffer + tensors (never touched by gallocr).
+    ggml_context *            io_ctx_         = nullptr;
+    ggml_backend_buffer_t     io_buf_         = nullptr;
+    ggml_tensor *             io_h_state_     = nullptr;
+    ggml_tensor *             io_ffn_inp_     = nullptr;
+    ggml_tensor *             io_moe_in_      = nullptr;
+    ggml_tensor *             io_topk_        = nullptr;
+    ggml_tensor *             io_weights_     = nullptr;
+    ggml_tensor *             io_mlp_out_     = nullptr;
+    ggml_tensor *             io_hit_sum_     = nullptr;
+    ggml_tensor *             io_miss_sum_    = nullptr;
+    ggml_tensor *             io_pos_         = nullptr;
+    ggml_tensor *             io_kv_idx_      = nullptr;
+    ggml_tensor *             io_mask_        = nullptr;
+    ggml_tensor *             io_mask_swa_    = nullptr;
+    ggml_tensor *             io_logits_      = nullptr;
+    ggml_tensor *             io_argmax_      = nullptr;
+    ggml_tensor *             io_logits_sum_  = nullptr;
+    // Per hit-count (1..k) tiny GPU input views so hit_experts[h] stays shape-invariant for CUDA Graphs.
+    std::vector<ggml_tensor *> io_hit_slots_;
+    std::vector<ggml_tensor *> io_hit_weights_;
+    int32_t                   max_mask_nkv_   = 0;
+
+    // Pinned host staging buffers for tiny per-layer D2H/H2D transfers.
+    ggml_backend_buffer_t     pin_buf_        = nullptr;
+    uint8_t *                 pin_base_       = nullptr;
+    std::vector<uint8_t>      pin_fallback_;
+    float *                   h_embd_         = nullptr;
+    float *                   h_moe_in_       = nullptr;
+    int32_t *                 h_topk_         = nullptr;
+    float *                   h_weights_      = nullptr;
+    int32_t *                 h_hit_slots_    = nullptr;
+    float *                   h_hit_weights_  = nullptr;
+    float *                   h_miss_sum_     = nullptr;
+    int32_t *                 h_pos_          = nullptr;
+    int64_t *                 h_kv_idx_       = nullptr;
+    int32_t *                 h_argmax_       = nullptr;
+    float *                   h_logits_sum_   = nullptr;
+
+    // CPU-side scratch IO context for cpu_miss[il][m].
+    ggml_context *            cpu_io_ctx_     = nullptr;
+    ggml_backend_buffer_t     cpu_io_buf_     = nullptr;
+    ggml_tensor *             c_moe_in_       = nullptr;
+    ggml_tensor *             c_miss_sum_     = nullptr;
+    std::vector<ggml_tensor *> c_miss_ids_;
+    std::vector<ggml_tensor *> c_miss_weights_;
+
+    // Shared scratch allocators (one GPU, one CPU).
+    ggml_gallocr_t            gpu_galloc_     = nullptr;
+    ggml_gallocr_t            cpu_galloc_     = nullptr;
+
+    // Per-layer compute-stream use events for ExpertCache safe eviction.
+    std::vector<ggml_backend_event_t> layer_use_events_;
+
+    // Pre-built subgraphs.
+    std::vector<Subgraph>                 pre_moe_;     // [n_layers]
+    std::vector<Subgraph>                 shared_ffn_;  // [n_layers] (empty entries if layer has no shared branch)
+    std::vector<Subgraph>                 hit_experts_; // [n_used + 1], indexed by h in [1..n_used]
+    std::vector<std::vector<Subgraph>>    post_moe_;    // [n_layers][3]: 0=miss_only, 1=hit_only, 2=both
+    std::vector<std::vector<Subgraph>>    cpu_miss_;    // [n_layers][n_used + 1], indexed by m in [1..n_used]
+    Subgraph                              lm_head_{};
+
+    SplitDecodeTimers         timers_{};
+};
+
+} // namespace zwaan::native

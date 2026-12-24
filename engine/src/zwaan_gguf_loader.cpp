@@ -658,25 +658,48 @@ LoaderError NativeGgufModel::read_tensor_bytes(const TensorDesc & desc, void * d
     if (max_bytes < desc.nbytes) {
         return make_err(LoaderErrorCode::OutOfBoundsLayout, "destination buffer smaller than tensor nbytes");
     }
+    return read_tensor_slice(desc, 0, desc.nbytes, dst);
+}
+
+LoaderError NativeGgufModel::read_tensor_slice(
+        const TensorDesc & desc,
+        uint64_t           offset,
+        uint64_t           nbytes,
+        void *             dst) const {
+    if (!dst) {
+        return make_err(LoaderErrorCode::IoError, "destination buffer is NULL");
+    }
+    if (offset > desc.nbytes || nbytes > desc.nbytes - offset) {
+        return make_err(LoaderErrorCode::OutOfBoundsLayout, "tensor slice out of bounds for '" + desc.name + "'");
+    }
+    if (nbytes == 0) {
+        return {};
+    }
     if (const uint8_t * ptr = tensor_data(desc)) {
-        std::memcpy(dst, ptr, static_cast<size_t>(desc.nbytes));
+        std::memcpy(dst, ptr + offset, static_cast<size_t>(nbytes));
         return {};
     }
     if (desc.shard_index >= mappings_.size() || !mappings_[desc.shard_index] || !mappings_[desc.shard_index]->is_open()) {
         return make_err(LoaderErrorCode::IoError, "shard handle closed; cannot read tensor bytes");
     }
+    if (desc.file_offset > std::numeric_limits<uint64_t>::max() - offset) {
+        return make_err(LoaderErrorCode::IntegerOverflow, "tensor slice file offset overflow for '" + desc.name + "'");
+    }
     const MappedShard * ms = mappings_[desc.shard_index].get();
     auto * out = static_cast<uint8_t *>(dst);
-    size_t done = 0;
-    while (done < desc.nbytes) {
-        const int64_t n = ms->pread_exact(out + done, static_cast<size_t>(desc.nbytes) - done, desc.file_offset + done);
+    const uint64_t base_off = desc.file_offset + offset;
+    uint64_t done = 0;
+    while (done < nbytes) {
+        const size_t chunk = static_cast<size_t>(
+            std::min<uint64_t>(nbytes - done, static_cast<uint64_t>(std::numeric_limits<size_t>::max())));
+        const int64_t n = ms->pread_exact(out + done, chunk, base_off + done);
         if (n < 0) {
             return make_err(LoaderErrorCode::IoError, "positional read failed for tensor '" + desc.name + "'");
         }
         if (n == 0) {
             return make_err(LoaderErrorCode::TruncatedFile, "unexpected EOF reading tensor '" + desc.name + "'");
         }
-        done += static_cast<size_t>(n);
+        done += static_cast<uint64_t>(n);
     }
     return {};
 }

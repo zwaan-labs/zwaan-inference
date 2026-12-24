@@ -919,10 +919,14 @@ ExecResult Qwen2Runner::create(
     if (cfg.expert_cache.mode != ExpertCacheMode::Off && arch.moe.enabled && r->gpu_backend_) {
         ExpertCacheConfig ecfg = cfg.expert_cache;
         if (ecfg.vram_reserve_bytes == 0) { ecfg.vram_reserve_bytes = cfg.vram_reserve_bytes; }
-        // Reserve measured cold-start cuBLAS + CUDA Graph instantiation + transfer stream overhead
-        // (~46 MiB cold / ~18 MiB warm observed on Gemma-4-26B split-exec) independent of arena size,
-        // keeping free VRAM >= vram_reserve_bytes (256 MiB) without lowering the safety reserve.
-        uint64_t extra_ws = (r->cfg_.op_offload_mode == OpOffloadMode::Auto) ? (64ULL << 20) : (56ULL << 20);
+        // Reserve measured sustained multi-prompt CUDA Graph + cuBLAS + split-exec scratch overhead
+        // (~86 MiB observed init->min drop across 4x256 decode, plus Standard-attn transpose scratch
+        // up to n_kv=4096), keeping sustained free VRAM >= vram_reserve_bytes (256 MiB).
+        uint64_t extra_ws = (r->cfg_.op_offload_mode == OpOffloadMode::Auto) ? (104ULL << 20) : (96ULL << 20);
+        if (!r->use_flash_attn_) {
+            const uint64_t std_nkv = static_cast<uint64_t>(std::min<int32_t>(max_kv_rows, 4096));
+            extra_ws += std_nkv * static_cast<uint64_t>(std::max<int64_t>(arch.n_embd_v_gqa, 2048)) * 2ULL;
+        }
         if (r->cfg_.op_offload_mode == OpOffloadMode::Auto && !r->cur_op_offload_ && r->cpu_exp_bytes_ > 0 && !r->qsa_active_) {
             const uint64_t ws_oo0 = r->stats_.compute_workspace_gpu;
             if (r->recreate_sched(true)) {

@@ -15,7 +15,6 @@
 #include "zwaan_weight_loader.h"
 
 #include <algorithm>
-#include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +25,13 @@
 #include <vector>
 
 using namespace zwaan::native;
+#define ZWAAN_CHECK(cond) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        std::abort(); \
+    } \
+} while (0)
+
 
 namespace {
 
@@ -115,8 +121,8 @@ void test_kv_growth_boundaries(
         std::printf("  [kv-growth std=%d ctx=%d] skipped create: %s\n", standard_attn ? 1 : 0, max_ctx, cr.error.c_str());
         return;
     }
-    assert(r->expert_cache() && r->expert_cache()->active());
-    assert(r->split_executor() && r->split_executor()->ready());
+    ZWAAN_CHECK(r->expert_cache() && r->expert_cache()->active());
+    ZWAAN_CHECK(r->split_executor() && r->split_executor()->ready());
 
     const int32_t vlim = std::max<int32_t>(128, std::min<int32_t>(static_cast<int32_t>(model.arch().n_vocab), 32000));
     const int32_t boundaries[] = {256, 512, 1024, 2048, 4096};
@@ -133,16 +139,16 @@ void test_kv_growth_boundaries(
             for (size_t i = 0; i < chunk.size(); ++i) {
                 chunk[i] = 100 + ((static_cast<int32_t>(pos + i) * 97 + 17) % (vlim - 100));
             }
-            assert(r->eval_tokens(chunk.data(), chunk.size(), pos, true).ok());
-            assert(r->sample_greedy(-1, cur_tok).ok());
+            ZWAAN_CHECK(r->eval_tokens(chunk.data(), chunk.size(), pos, true).ok());
+            ZWAAN_CHECK(r->sample_greedy(-1, cur_tok).ok());
             pos = target;
         }
         const int32_t dec_steps = std::min<int32_t>(4, max_ctx - pos);
         for (int32_t g = 0; g < dec_steps; ++g) {
-            assert(r->eval_tokens(&cur_tok, 1, pos, true).ok());
+            ZWAAN_CHECK(r->eval_tokens(&cur_tok, 1, pos, true).ok());
             const float * lg = r->logits_data(-1);
-            assert(lg != nullptr && std::isfinite(lg[0]));
-            assert(r->sample_greedy(-1, cur_tok).ok());
+            ZWAAN_CHECK(lg != nullptr && std::isfinite(lg[0]));
+            ZWAAN_CHECK(r->sample_greedy(-1, cur_tok).ok());
             pos++;
         }
         crossed++;
@@ -152,7 +158,7 @@ void test_kv_growth_boundaries(
                 standard_attn ? 1 : 0, crossed, pos, max_ctx,
                 r->split_executor()->io_vram_bytes() / 1048576.0,
                 static_cast<unsigned long long>(r->expert_cache()->stats().hits));
-    assert(crossed >= 2);
+    ZWAAN_CHECK(crossed >= 2);
 }
 
 void test_external_vram_pressure_fail_closed(
@@ -189,15 +195,15 @@ void test_external_vram_pressure_fail_closed(
     std::unique_ptr<Qwen2Runner> r;
     const auto cr = Qwen2Runner::create(model, ccfg, r);
     if (cr.ok()) {
-        assert(r->expert_cache() && !r->expert_cache()->active());
-        assert(std::strcmp(r->expert_cache()->stats().status_reason, "insufficient_vram") == 0 ||
+        ZWAAN_CHECK(r->expert_cache() && !r->expert_cache()->active());
+        ZWAAN_CHECK(std::strcmp(r->expert_cache()->stats().status_reason, "insufficient_vram") == 0 ||
                std::strcmp(r->expert_cache()->stats().status_reason, "below_one_slot") == 0);
         // Baseline CPU-expert decode must still work cleanly after fail-closed admission.
         int32_t prompt[4] = {101, 202, 303, 404};
-        assert(r->eval_tokens(prompt, 4, 0, true).ok());
+        ZWAAN_CHECK(r->eval_tokens(prompt, 4, 0, true).ok());
         int32_t tk = 0;
-        assert(r->sample_greedy(-1, tk).ok());
-        assert(r->eval_tokens(&tk, 1, 4, true).ok());
+        ZWAAN_CHECK(r->sample_greedy(-1, tk).ok());
+        ZWAAN_CHECK(r->eval_tokens(&tk, 1, 4, true).ok());
         std::printf("  [ext-vram-pressure] fail-closed reason=%s fallback_decode=OK\n",
                     r->expert_cache()->stats().status_reason);
     } else {
@@ -222,7 +228,7 @@ void test_unsupported_configs_fail_closed(
         wcfg.offload_routed_experts = false;
         std::unique_ptr<NativeWeightModel> partial_model;
         auto lr = NativeWeightModel::load(model_path, wcfg, partial_model);
-        assert(lr.ok);
+        ZWAAN_CHECK(lr.ok);
 
         Qwen2ContextConfig ccfg{};
         ccfg.n_ctx = 256; ccfg.n_ubatch = 256; ccfg.n_seq_max = 1;
@@ -235,21 +241,21 @@ void test_unsupported_configs_fail_closed(
         ccfg.expert_cache.max_slots_cap = 8;
 
         std::unique_ptr<Qwen2Runner> r;
-        assert(Qwen2Runner::create(*partial_model, ccfg, r).ok());
-        assert(r->expert_cache() && !r->expert_cache()->active());
-        assert(!r->split_executor());
+        ZWAAN_CHECK(Qwen2Runner::create(*partial_model, ccfg, r).ok());
+        ZWAAN_CHECK(r->expert_cache() && !r->expert_cache()->active());
+        ZWAAN_CHECK(!r->split_executor());
         int32_t prompt[4] = {101, 202, 303, 404};
-        assert(r->eval_tokens(prompt, 4, 0, true).ok());
+        ZWAAN_CHECK(r->eval_tokens(prompt, 4, 0, true).ok());
         int32_t tk = 0;
-        assert(r->sample_greedy(-1, tk).ok());
-        assert(r->eval_tokens(&tk, 1, 4, true).ok());
+        ZWAAN_CHECK(r->sample_greedy(-1, tk).ok());
+        ZWAAN_CHECK(r->eval_tokens(&tk, 1, 4, true).ok());
     }
     // 2. Rejected static profile (wrong fingerprint) fails closed consistently to CPU fallback (P2-4).
     {
         WeightMaterializeOptions wcfg{};
         wcfg.use_mmap = true; wcfg.gpu_device = gpu_dev; wcfg.n_gpu_layers = 99; wcfg.offload_routed_experts = false;
         std::unique_ptr<NativeWeightModel> full_model;
-        assert(NativeWeightModel::load(model_path, wcfg, full_model).ok);
+        ZWAAN_CHECK(NativeWeightModel::load(model_path, wcfg, full_model).ok);
 
         Qwen2ContextConfig ccfg{};
         ccfg.n_ctx = 256; ccfg.n_ubatch = 256; ccfg.n_seq_max = 1;
@@ -262,11 +268,11 @@ void test_unsupported_configs_fail_closed(
         ccfg.expert_cache.expected_fingerprint = "00000000deadbeef";
 
         std::unique_ptr<Qwen2Runner> r;
-        assert(Qwen2Runner::create(*full_model, ccfg, r).ok());
-        assert(r->expert_cache() && !r->expert_cache()->active());
-        assert(std::strcmp(r->expert_cache()->stats().status_reason, "profile_rejected") == 0);
+        ZWAAN_CHECK(Qwen2Runner::create(*full_model, ccfg, r).ok());
+        ZWAAN_CHECK(r->expert_cache() && !r->expert_cache()->active());
+        ZWAAN_CHECK(std::strcmp(r->expert_cache()->stats().status_reason, "profile_rejected") == 0);
         int32_t prompt[4] = {101, 202, 303, 404};
-        assert(r->eval_tokens(prompt, 4, 0, true).ok());
+        ZWAAN_CHECK(r->eval_tokens(prompt, 4, 0, true).ok());
     }
     std::puts("  [unsupported-configs] partial-ngl & bad-static-profile fail-closed + fallback OK");
 }
@@ -276,7 +282,7 @@ void test_unsupported_configs_fail_closed(
 static void run_parity_and_lifecycle(const std::string & model_path, const std::string & profile_path,
                                      int32_t max_slots, int32_t gen_steps, float tol, bool run_leak_cycles) {
     ggml_backend_dev_t gpu_dev = find_gpu();
-    assert(gpu_dev && "GPU required for Z6.2 GPU verification suite");
+    ZWAAN_CHECK(gpu_dev && "GPU required for Z6.2 GPU verification suite");
 
     size_t free_before = 0, tot_vram = 0;
     ggml_backend_dev_memory(gpu_dev, &free_before, &tot_vram);
@@ -288,7 +294,7 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
     wcfg.offload_routed_experts = false;
     std::unique_ptr<NativeWeightModel> model;
     auto lr = NativeWeightModel::load(model_path, wcfg, model);
-    assert(lr.ok && "model load failed");
+    ZWAAN_CHECK(lr.ok && "model load failed");
 
     const int32_t n_pp = 32;
     const int32_t vlim = std::max<int32_t>(128, std::min<int32_t>(static_cast<int32_t>(model->arch().n_vocab), 32000));
@@ -325,17 +331,17 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
 
         std::unique_ptr<Qwen2Runner> r;
         auto cr = Qwen2Runner::create(*model, ccfg, r);
-        assert(cr.ok());
+        ZWAAN_CHECK(cr.ok());
         if (mode != ExpertCacheMode::Off) {
-            assert(r->expert_cache() && r->expert_cache()->active());
-            assert(r->split_executor() && r->split_executor()->ready());
+            ZWAAN_CHECK(r->expert_cache() && r->expert_cache()->active());
+            ZWAAN_CHECK(r->split_executor() && r->split_executor()->ready());
             out_cap = r->expert_cache()->capacity();
         }
 
         // Prefill
-        assert(r->eval_tokens(prompt.data(), prompt.size(), 0, true).ok());
+        ZWAAN_CHECK(r->eval_tokens(prompt.data(), prompt.size(), 0, true).ok());
         int32_t tok0 = 0;
-        assert(r->sample_greedy(-1, tok0).ok());
+        ZWAAN_CHECK(r->sample_greedy(-1, tok0).ok());
         if (run_lifecycle_tests) {
             std::vector<RoutingRingEntry> pp_ring;
             r->drain_routing_ring(pp_ring);
@@ -346,13 +352,13 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
         int32_t cur_tok = tok0;
         for (int32_t g = 0; g < gen_steps; ++g) {
             const int32_t feed = (forced_tokens.empty() || g == 0) ? cur_tok : forced_tokens[static_cast<size_t>(g - 1)];
-            assert(r->eval_tokens(&feed, 1, n_pp + g, true).ok());
+            ZWAAN_CHECK(r->eval_tokens(&feed, 1, n_pp + g, true).ok());
             const float * lg = r->logits_data(-1);
-            assert(lg != nullptr);
+            ZWAAN_CHECK(lg != nullptr);
             const int32_t nv = r->vocab_size();
             out_logits.emplace_back(lg, lg + nv);
             int32_t am = 0;
-            assert(r->sample_greedy(-1, am).ok());
+            ZWAAN_CHECK(r->sample_greedy(-1, am).ok());
             out_argmax.push_back(am);
             cur_tok = am;
         }
@@ -361,9 +367,9 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
             r->expert_cache()->flush_promotions();
             const uint32_t cap = r->expert_cache()->capacity();
             for (uint32_t s = 0; s < cap; ++s) {
-                assert(r->expert_cache()->slot_refcount(s) == 0);
+                ZWAAN_CHECK(r->expert_cache()->slot_refcount(s) == 0);
                 const auto st = r->expert_cache()->slot_state(s);
-                assert(st == ExpertSlotState::Free || st == ExpertSlotState::Ready);
+                ZWAAN_CHECK(st == ExpertSlotState::Free || st == ExpertSlotState::Ready);
             }
             const auto st = r->expert_cache()->stats();
             std::printf("  [%s ov=%d cap=%u] hits=%llu misses=%llu hit=%.1f%% promos=%llu evicts=%llu fail=%llu syncs=%llu\n",
@@ -381,15 +387,15 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
                 r->drain_routing_ring(dec_ring);
                 const size_t expected_recs = static_cast<size_t>(gen_steps) * static_cast<size_t>(model->arch().n_layers);
                 std::printf("  [routing-trace] captured=%zu expected=%zu\n", dec_ring.size(), expected_recs);
-                assert(dec_ring.size() == expected_recs);
+                ZWAAN_CHECK(dec_ring.size() == expected_recs);
 
                 // Inject promotion failure -> slot must roll back cleanly to Free without breaking decode.
                 r->expert_cache()->set_fail_next_promo_for_test(true);
                 const uint64_t fail0 = r->expert_cache()->stats().promotions_failed;
                 int32_t cur_pos = n_pp + gen_steps;
                 for (int32_t g = 0; g < 6; ++g) {
-                    assert(r->eval_tokens(&cur_tok, 1, cur_pos++, true).ok());
-                    assert(r->sample_greedy(-1, cur_tok).ok());
+                    ZWAAN_CHECK(r->eval_tokens(&cur_tok, 1, cur_pos++, true).ok());
+                    ZWAAN_CHECK(r->sample_greedy(-1, cur_tok).ok());
                 }
                 r->expert_cache()->flush_promotions();
                 const uint64_t fail1 = r->expert_cache()->stats().promotions_failed;
@@ -397,62 +403,62 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
 
                 // Cancel -> verify runner & cache both cancelled -> reset_cancel() -> verify LFU resumes (P1-3).
                 r->cancel();
-                assert(r->expert_cache()->is_cancelled());
+                ZWAAN_CHECK(r->expert_cache()->is_cancelled());
                 const auto cres = r->eval_tokens(&cur_tok, 1, cur_pos, true);
-                assert(cres.status == ExecStatus::Cancelled);
+                ZWAAN_CHECK(cres.status == ExecStatus::Cancelled);
                 r->reset_cancel();
-                assert(!r->expert_cache()->is_cancelled());
+                ZWAAN_CHECK(!r->expert_cache()->is_cancelled());
                 const uint64_t enq_before = r->expert_cache()->stats().promotions_enqueued;
                 for (int32_t g = 0; g < 12; ++g) {
-                    assert(r->eval_tokens(&cur_tok, 1, cur_pos++, true).ok());
-                    assert(r->sample_greedy(-1, cur_tok).ok());
+                    ZWAAN_CHECK(r->eval_tokens(&cur_tok, 1, cur_pos++, true).ok());
+                    ZWAAN_CHECK(r->sample_greedy(-1, cur_tok).ok());
                 }
                 r->expert_cache()->flush_promotions();
                 const uint64_t enq_after = r->expert_cache()->stats().promotions_enqueued;
                 std::printf("  [cancel-recovery] promos_enq_delta=%llu\n",
                             static_cast<unsigned long long>(enq_after - enq_before));
-                assert(enq_after > enq_before);
+                ZWAAN_CHECK(enq_after > enq_before);
 
                 // Repeated resize_slots + IMMEDIATE decode cycles: shrink -> grow -> 0 -> grow -> OOM (P0-3).
                 std::string rerr;
                 const uint32_t half = std::max<uint32_t>(1u, cap / 2u);
-                assert(r->expert_cache()->resize_slots(half, &rerr));
-                assert(r->expert_cache()->capacity() == half);
+                ZWAAN_CHECK(r->expert_cache()->resize_slots(half, &rerr));
+                ZWAAN_CHECK(r->expert_cache()->capacity() == half);
                 for (int32_t g = 0; g < 4; ++g) {
-                    assert(r->eval_tokens(&cur_tok, 1, cur_pos++, true).ok());
-                    assert(r->sample_greedy(-1, cur_tok).ok());
+                    ZWAAN_CHECK(r->eval_tokens(&cur_tok, 1, cur_pos++, true).ok());
+                    ZWAAN_CHECK(r->sample_greedy(-1, cur_tok).ok());
                 }
-                assert(r->split_executor()->built_arena_generation() == r->expert_cache()->arena_generation());
+                ZWAAN_CHECK(r->split_executor()->built_arena_generation() == r->expert_cache()->arena_generation());
 
-                assert(r->expert_cache()->resize_slots(cap, &rerr));
-                assert(r->expert_cache()->capacity() == cap);
+                ZWAAN_CHECK(r->expert_cache()->resize_slots(cap, &rerr));
+                ZWAAN_CHECK(r->expert_cache()->capacity() == cap);
                 for (int32_t g = 0; g < 4; ++g) {
-                    assert(r->eval_tokens(&cur_tok, 1, cur_pos++, true).ok());
-                    assert(r->sample_greedy(-1, cur_tok).ok());
+                    ZWAAN_CHECK(r->eval_tokens(&cur_tok, 1, cur_pos++, true).ok());
+                    ZWAAN_CHECK(r->sample_greedy(-1, cur_tok).ok());
                 }
-                assert(r->split_executor()->built_arena_generation() == r->expert_cache()->arena_generation());
+                ZWAAN_CHECK(r->split_executor()->built_arena_generation() == r->expert_cache()->arena_generation());
 
-                assert(r->expert_cache()->resize_slots(0, &rerr));
-                assert(!r->expert_cache()->active());
+                ZWAAN_CHECK(r->expert_cache()->resize_slots(0, &rerr));
+                ZWAAN_CHECK(!r->expert_cache()->active());
                 for (int32_t g = 0; g < 3; ++g) {
-                    assert(r->eval_tokens(&cur_tok, 1, cur_pos++, true).ok());
-                    assert(r->sample_greedy(-1, cur_tok).ok());
+                    ZWAAN_CHECK(r->eval_tokens(&cur_tok, 1, cur_pos++, true).ok());
+                    ZWAAN_CHECK(r->sample_greedy(-1, cur_tok).ok());
                 }
 
                 // Grow back from 0 -> split executor must rebuild cleanly and resume GPU hits!
-                assert(r->expert_cache()->resize_slots(half, &rerr));
-                assert(r->expert_cache()->active() && r->expert_cache()->capacity() == half);
+                ZWAAN_CHECK(r->expert_cache()->resize_slots(half, &rerr));
+                ZWAAN_CHECK(r->expert_cache()->active() && r->expert_cache()->capacity() == half);
                 for (int32_t g = 0; g < 4; ++g) {
-                    assert(r->eval_tokens(&cur_tok, 1, cur_pos++, true).ok());
-                    assert(r->sample_greedy(-1, cur_tok).ok());
+                    ZWAAN_CHECK(r->eval_tokens(&cur_tok, 1, cur_pos++, true).ok());
+                    ZWAAN_CHECK(r->sample_greedy(-1, cur_tok).ok());
                 }
-                assert(r->split_executor()->built_arena_generation() == r->expert_cache()->arena_generation());
+                ZWAAN_CHECK(r->split_executor()->built_arena_generation() == r->expert_cache()->arena_generation());
 
                 // OOM resize must fail closed cleanly and allow fallback decode.
-                assert(!r->expert_cache()->resize_slots(999999u, &rerr));
-                assert(!r->expert_cache()->active());
-                assert(r->eval_tokens(&cur_tok, 1, cur_pos++, true).ok());
-                assert(r->sample_greedy(-1, cur_tok).ok());
+                ZWAAN_CHECK(!r->expert_cache()->resize_slots(999999u, &rerr));
+                ZWAAN_CHECK(!r->expert_cache()->active());
+                ZWAAN_CHECK(r->eval_tokens(&cur_tok, 1, cur_pos++, true).ok());
+                ZWAAN_CHECK(r->sample_greedy(-1, cur_tok).ok());
                 std::puts("  [resize-cycles] shrink->decode->grow->decode->0->decode->grow->decode->OOM->fallback OK");
             }
         }
@@ -466,9 +472,9 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
     eval_teacher(ExpertCacheMode::Static, false, max_slots, 16, 1, 1.25, ref_am, ser_lg, ser_am, ser_cap, ser_syncs, false);
     eval_teacher(ExpertCacheMode::Static, true,  max_slots, 16, 1, 1.25, ref_am, ov_lg,  ov_am,  ov_cap,  ov_syncs,  false);
     eval_teacher(ExpertCacheMode::Lfu,    true,  max_slots, 0,  4, 1.0,  ref_am, lfu_lg, lfu_am, lfu_cap, lfu_syncs, true);
-    assert(ser_cap == ov_cap && "static_ser and static_ov must admit identical slot counts for strict parity");
+    ZWAAN_CHECK(ser_cap == ov_cap && "static_ser and static_ov must admit identical slot counts for strict parity");
     // Serial mode executes additional per-layer GPU-branch syncs vs overlapped mode (P2-6 verification).
-    assert(ser_syncs > ov_syncs);
+    ZWAAN_CHECK(ser_syncs > ov_syncs);
 
     auto compare = [&](const char * name, const std::vector<std::vector<float>> & lg, const std::vector<int32_t> & am, float max_tol) {
         double max_abs = 0.0, sum_abs = 0.0, sum_kl = 0.0, min_cos = 1.0;
@@ -493,7 +499,7 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
             }
             for (size_t i = 0; i < ref_lg[g].size(); ++i) {
                 const double d = std::fabs(static_cast<double>(lg[g][i]) - static_cast<double>(ref_lg[g][i]));
-                assert(std::isfinite(lg[g][i]));
+                ZWAAN_CHECK(std::isfinite(lg[g][i]));
                 if (d > max_abs) { max_abs = d; }
                 sum_abs += d;
                 cnt++;
@@ -506,8 +512,8 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
         if (match_am < static_cast<int>(ref_am.size())) {
             std::printf("    min ref top1-top2 margin at flipped step: %.6f\n", min_flip_margin);
         }
-        assert(max_abs <= max_tol);
-        assert(min_cos >= 0.90);
+        ZWAAN_CHECK(max_abs <= max_tol);
+        ZWAAN_CHECK(min_cos >= 0.90);
     };
 
     // Strict ser vs ov parity: overlap must introduce zero numerical drift vs serial.
@@ -518,7 +524,7 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
         }
     }
     std::printf("  parity ser_vs_ov   : max_abs=%.6f (must be ~0)\n", ser_vs_ov_max);
-    assert(ser_vs_ov_max <= 1e-5);
+    ZWAAN_CHECK(ser_vs_ov_max <= 1e-5);
 
     compare("static_ser", ser_lg, ser_am, tol);
     compare("static_ov",  ov_lg,  ov_am,  tol);
@@ -542,20 +548,20 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
         ccfg.expert_cache.lfu_max_promos_per_tok = 4;
         ccfg.expert_cache.force_null_events_for_test = true;
         std::unique_ptr<Qwen2Runner> r;
-        assert(Qwen2Runner::create(*model, ccfg, r).ok());
-        assert(r->eval_tokens(prompt.data(), prompt.size(), 0, true).ok());
+        ZWAAN_CHECK(Qwen2Runner::create(*model, ccfg, r).ok());
+        ZWAAN_CHECK(r->eval_tokens(prompt.data(), prompt.size(), 0, true).ok());
         int32_t tk = 0;
-        assert(r->sample_greedy(-1, tk).ok());
+        ZWAAN_CHECK(r->sample_greedy(-1, tk).ok());
         for (int32_t g = 0; g < 16; ++g) {
-            assert(r->eval_tokens(&tk, 1, n_pp + g, true).ok());
-            assert(r->sample_greedy(-1, tk).ok());
+            ZWAAN_CHECK(r->eval_tokens(&tk, 1, n_pp + g, true).ok());
+            ZWAAN_CHECK(r->sample_greedy(-1, tk).ok());
         }
         r->expert_cache()->flush_promotions();
         const auto st = r->expert_cache()->stats();
         std::printf("  [gpu-null-event-fallback] evicts=%llu null_sync_fallbacks=%llu\n",
                     static_cast<unsigned long long>(st.evictions),
                     static_cast<unsigned long long>(st.null_event_sync_fallbacks));
-        assert(st.null_event_sync_fallbacks > 0 || st.evictions == 0);
+        ZWAAN_CHECK(st.null_event_sync_fallbacks > 0 || st.evictions == 0);
     }
 
     // KV growth boundaries across Standard Attention AND Flash Attention (256->512->1024->2048->4096, P0-1).
@@ -569,7 +575,7 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
     if (run_leak_cycles) {
         model.reset();
         test_unsupported_configs_fail_closed(model_path, profile_path, gpu_dev);
-        assert(NativeWeightModel::load(model_path, wcfg, model).ok);
+        ZWAAN_CHECK(NativeWeightModel::load(model_path, wcfg, model).ok);
     }
 
     // Repeated load/unload cycle check (after CUDA runtime context is already warm).
@@ -588,16 +594,16 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
             ccfg.expert_cache.max_slots_cap = static_cast<uint32_t>(max_slots);
             ccfg.expert_cache.overlap_cpu_gpu = true;
             std::unique_ptr<Qwen2Runner> r;
-            assert(Qwen2Runner::create(*model, ccfg, r).ok());
-            assert(r->eval_tokens(prompt.data(), prompt.size(), 0, true).ok());
+            ZWAAN_CHECK(Qwen2Runner::create(*model, ccfg, r).ok());
+            ZWAAN_CHECK(r->eval_tokens(prompt.data(), prompt.size(), 0, true).ok());
             int32_t tk = 0;
-            assert(r->sample_greedy(-1, tk).ok());
-            assert(r->eval_tokens(&tk, 1, n_pp, true).ok());
+            ZWAAN_CHECK(r->sample_greedy(-1, tk).ok());
+            ZWAAN_CHECK(r->eval_tokens(&tk, 1, n_pp, true).ok());
             r->expert_cache()->flush_promotions();
         }
         ggml_backend_dev_memory(gpu_dev, &f1, &tot_vram);
         std::printf("  3x load/unload VRAM delta=%.1f MiB\n", (static_cast<double>(f1) - static_cast<double>(f0)) / 1048576.0);
-        assert(f0 <= f1 + (4ULL << 20));
+        ZWAAN_CHECK(f0 <= f1 + (4ULL << 20));
     }
 
     model.reset();

@@ -205,6 +205,16 @@ struct Options {
     bool paged_kv = false;
     int32_t vram_budget_mib = 0;
     std::string model_sha256;
+    std::string expert_cache_mode = "off"; // off|static|lfu
+    std::string expert_profile;
+    std::string expert_cache_fp;
+    int32_t expert_cache_slots = 0;
+    int32_t expert_cache_overlap = 0;
+    int32_t expert_cache_cooldown = 16;
+    int32_t expert_cache_max_promos = 1;
+    double expert_cache_hyst = 1.25;
+    double expert_cache_decay = 0.995;
+    bool expert_cache_cold = false;
 };
 
 } // namespace
@@ -247,6 +257,16 @@ int main(int argc, char ** argv) {
         else if (a == "--print-ids")       opt.print_prompt_ids = true;
         else if (a == "--offload-tok-embd") opt.offload_tok_embd = true;
         else if (a == "--paged-kv")        opt.paged_kv = true;
+        else if (a == "--expert-cache")    opt.expert_cache_mode = need();
+        else if (a == "--expert-profile")  opt.expert_profile = need();
+        else if (a == "--expert-cache-fp") opt.expert_cache_fp = need();
+        else if (a == "--expert-cache-slots") opt.expert_cache_slots = std::atoi(need().c_str());
+        else if (a == "--expert-cache-overlap") opt.expert_cache_overlap = std::atoi(need().c_str());
+        else if (a == "--expert-cache-cooldown") opt.expert_cache_cooldown = std::atoi(need().c_str());
+        else if (a == "--expert-cache-max-promos") opt.expert_cache_max_promos = std::atoi(need().c_str());
+        else if (a == "--expert-cache-hyst") opt.expert_cache_hyst = std::atof(need().c_str());
+        else if (a == "--expert-cache-decay") opt.expert_cache_decay = std::atof(need().c_str());
+        else if (a == "--expert-cache-cold") opt.expert_cache_cold = true;
         else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); return 2; }
     }
 
@@ -339,6 +359,17 @@ int main(int argc, char ** argv) {
     else if (opt.mode == "moe-stream") ccfg.moe_policy = MoEPlacementPolicy::GpuStreamLayerMajor;
     else if (opt.mode == "moe-mixed")  ccfg.moe_policy = MoEPlacementPolicy::Mixed;
     else                               ccfg.moe_policy = MoEPlacementPolicy::Default;
+    if      (opt.expert_cache_mode == "static") ccfg.expert_cache.mode = ExpertCacheMode::Static;
+    else if (opt.expert_cache_mode == "lfu")    ccfg.expert_cache.mode = ExpertCacheMode::Lfu;
+    ccfg.expert_cache.profile_path          = opt.expert_profile;
+    ccfg.expert_cache.expected_fingerprint  = opt.expert_cache_fp;
+    ccfg.expert_cache.max_slots_cap         = static_cast<uint32_t>(std::max<int32_t>(0, opt.expert_cache_slots));
+    ccfg.expert_cache.overlap_cpu_gpu       = (opt.expert_cache_overlap != 0);
+    ccfg.expert_cache.lfu_hysteresis        = opt.expert_cache_hyst;
+    ccfg.expert_cache.lfu_decay             = opt.expert_cache_decay;
+    ccfg.expert_cache.lfu_cooldown_tokens   = static_cast<uint32_t>(std::max<int32_t>(0, opt.expert_cache_cooldown));
+    ccfg.expert_cache.lfu_max_promos_per_tok = static_cast<uint32_t>(std::max<int32_t>(0, opt.expert_cache_max_promos));
+    ccfg.expert_cache.lfu_warm_start        = !opt.expert_cache_cold;
 
     std::unique_ptr<Qwen2Runner> runner;
     ExecResult cr = Qwen2Runner::create(*model, ccfg, runner);
@@ -382,6 +413,8 @@ int main(int argc, char ** argv) {
         if (runner->moe_streamer()) { runner->moe_streamer()->reset(); }
         if (opt.routing_ring) { runner->clear_routing_ring(); }
         if (opt.phase_timers) { runner->reset_phase_timers(); }
+        if (runner->expert_cache()) { runner->expert_cache()->reset_stats(); }
+        if (runner->split_executor()) { runner->split_executor()->reset_timers(); }
         route_events = route_unique_sum = route_sel_sum = 0;
         const double swap0 = read_swap_used_mib();
         struct rusage ru0{}, ru1{};
@@ -584,8 +617,50 @@ int main(int argc, char ** argv) {
            << ",\"qsa_mib\":" << (static_cast<double>(mem.qsa_kpool_bytes) / (1024.0 * 1024.0))
            << ",\"ws_gpu_mib\":" << (static_cast<double>(mem.compute_workspace_gpu) / (1024.0 * 1024.0))
            << ",\"route_events\":" << route_events
-           << ",\"route_avg_unique\":" << (route_events > 0 ? static_cast<double>(route_unique_sum) / route_events : 0.0)
-           << ",\"gen_tokens\":[";
+           << ",\"route_avg_unique\":" << (route_events > 0 ? static_cast<double>(route_unique_sum) / route_events : 0.0);
+        if (runner->expert_cache()) {
+            const auto ecs = runner->expert_cache()->stats();
+            js << ",\"ec_active\":" << (ecs.active ? 1 : 0)
+               << ",\"ec_mode\":\"" << expert_cache_mode_name(ecs.mode) << "\""
+               << ",\"ec_reason\":\"" << (ecs.status_reason ? ecs.status_reason : "") << "\""
+               << ",\"ec_cap\":" << ecs.capacity_slots
+               << ",\"ec_res\":" << ecs.resident_slots
+               << ",\"ec_pinned_load\":" << ecs.pinned_on_load
+               << ",\"ec_arena_mib\":" << (static_cast<double>(ecs.arena_vram_bytes) / (1024.0 * 1024.0))
+               << ",\"ec_stg_host_mib\":" << (static_cast<double>(ecs.staging_host_bytes) / (1024.0 * 1024.0))
+               << ",\"ec_load_pin_ms\":" << ecs.load_pin_ms
+               << ",\"ec_hit_rate\":" << ecs.hit_rate()
+               << ",\"ec_hits\":" << ecs.hits
+               << ",\"ec_misses\":" << ecs.misses
+               << ",\"ec_allk\":" << ecs.all_k_hit_layers
+               << ",\"ec_partial\":" << ecs.partial_hit_layers
+               << ",\"ec_zero\":" << ecs.zero_hit_layers
+               << ",\"ec_promos_enq\":" << ecs.promotions_enqueued
+               << ",\"ec_promos_done\":" << ecs.promotions_completed
+               << ",\"ec_promos_fail\":" << ecs.promotions_failed
+               << ",\"ec_evictions\":" << ecs.evictions
+               << ",\"ec_promo_tok\":" << ecs.promos_per_tok()
+               << ",\"ec_promo_dma_ms\":" << (static_cast<double>(ecs.promo_dma_us) / 1000.0)
+               << ",\"ec_evict_wait_ms\":" << (static_cast<double>(ecs.promo_wait_evict_us) / 1000.0);
+        }
+        if (runner->split_executor()) {
+            const auto sdt = runner->split_executor()->timers();
+            js << ",\"sd_overlap\":" << (runner->split_executor()->overlap() ? 1 : 0)
+               << ",\"sd_io_vram_mib\":" << (static_cast<double>(runner->split_executor()->io_vram_bytes()) / (1024.0 * 1024.0))
+               << ",\"sd_tokens\":" << sdt.eval_tokens
+               << ",\"sd_total_ms\":" << (static_cast<double>(sdt.total_decode_us) / 1000.0)
+               << ",\"sd_embd_ms\":" << (static_cast<double>(sdt.embd_h2d_us) / 1000.0)
+               << ",\"sd_router_ms\":" << (static_cast<double>(sdt.router_sync_us) / 1000.0)
+               << ",\"sd_d2h_ms\":" << (static_cast<double>(sdt.act_d2h_us) / 1000.0)
+               << ",\"sd_part_ms\":" << (static_cast<double>(sdt.partition_us) / 1000.0)
+               << ",\"sd_gpu_launch_ms\":" << (static_cast<double>(sdt.gpu_branch_launch_us) / 1000.0)
+               << ",\"sd_gpu_serial_ms\":" << (static_cast<double>(sdt.gpu_branch_serial_us) / 1000.0)
+               << ",\"sd_cpu_miss_ms\":" << (static_cast<double>(sdt.cpu_miss_us) / 1000.0)
+               << ",\"sd_join_ms\":" << (static_cast<double>(sdt.join_h2d_launch_us) / 1000.0)
+               << ",\"sd_lm_head_ms\":" << (static_cast<double>(sdt.lm_head_sync_us) / 1000.0)
+               << ",\"sd_syncs\":" << sdt.sync_calls;
+        }
+        js << ",\"gen_tokens\":[";
         for (size_t k = 0; k < gen.size(); ++k) {
             if (k) js << ",";
             js << gen[k];

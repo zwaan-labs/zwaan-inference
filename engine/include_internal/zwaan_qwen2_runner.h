@@ -13,7 +13,9 @@
 #include "zwaan_adaptive_exec.h"
 #include "zwaan_backend.h"
 #include "zwaan_buffer_pool.h"
+#include "zwaan_expert_cache.h"
 #include "zwaan_kv_cache.h"
+#include "zwaan_moe_split_exec.h"
 #include "zwaan_moe_streamer.h"
 #include "zwaan_paged_kv.h"
 #include "zwaan_platform.h"
@@ -466,6 +468,8 @@ struct Qwen2ContextConfig {
     bool              enable_phase_timers            = false;
     // Z6.1 Phase B.1 adaptive op_offload mode (Auto uses live cost model when CPU MoE experts exist).
     OpOffloadMode     op_offload_mode                = OpOffloadMode::Auto;
+    // Z6.2 expert residency cache (off by default until validated).
+    ExpertCacheConfig expert_cache{};
 };
 
 enum class ExecStatus : int32_t {
@@ -716,6 +720,10 @@ public:
     bool                       qsa_uses_f16_mask() const { return qsa_active_ && use_flash_attn_ && qsa_use_li_op_; }
     NativeMoEStreamer *        moe_streamer() { return moe_streamer_.get(); }
     const NativeMoEStreamer *  moe_streamer() const { return moe_streamer_.get(); }
+    ExpertCache *              expert_cache() { return expert_cache_.get(); }
+    const ExpertCache *        expert_cache() const { return expert_cache_.get(); }
+    MoESplitDecodeExecutor *   split_executor() { return split_exec_.get(); }
+    const MoESplitDecodeExecutor * split_executor() const { return split_exec_.get(); }
     NativeMemoryEstimate       memory_estimate() const;
     const NativeKvCache &      kv_cache() const { return kv_; }
     const PagedKvCache &       paged_kv_cache() const { return pkv_; }
@@ -846,7 +854,10 @@ private:
     bool                      qsa_use_li_op_   = false;
     bool                      qsa_use_topk_mask_op_ = false;
     bool                      qsa_dirty_       = false;
-    std::unique_ptr<NativeMoEStreamer> moe_streamer_;
+    std::unique_ptr<NativeMoEStreamer>      moe_streamer_;
+    std::unique_ptr<ExpertCache>            expert_cache_;
+    std::unique_ptr<MoESplitDecodeExecutor> split_exec_;
+    uint64_t                                split_step_id_ = 1;
     mutable std::vector<SequenceSamplerState> samplers_;
     std::vector<int32_t>      output_seq_ids_;
     std::vector<std::vector<uint32_t>> pkv_slot_cache_;

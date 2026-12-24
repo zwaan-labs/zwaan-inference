@@ -61,6 +61,10 @@ Qwen2Runner::~Qwen2Runner() {
     pinned_qsa_new_rep_.release();
     pinned_qsa_new_pos_.release();
     pinned_scalars_.release();
+    // Flush/stop background expert promoter before tearing down split-exec events and backends.
+    if (expert_cache_) { expert_cache_->flush_promotions(); }
+    if (split_exec_) { split_exec_->destroy(); split_exec_.reset(); }
+    if (expert_cache_) { expert_cache_->destroy(); expert_cache_.reset(); }
     moe_streamer_.reset();
     recr_.destroy();
     pkv_.destroy();
@@ -908,6 +912,57 @@ ExecResult Qwen2Runner::create(
         std::string serr;
         if (strm->init(model, gpu_dev, r->gpu_backend_, cfg.vram_reserve_bytes, &serr) == MoEStreamStatus::Ok) {
             r->moe_streamer_ = std::move(strm);
+        }
+    }
+
+    // Z6.2: optional global expert residency cache + split-tier decode executor.
+    if (cfg.expert_cache.mode != ExpertCacheMode::Off && arch.moe.enabled && r->gpu_backend_) {
+        ExpertCacheConfig ecfg = cfg.expert_cache;
+        if (ecfg.vram_reserve_bytes == 0) { ecfg.vram_reserve_bytes = cfg.vram_reserve_bytes; }
+        // Measure live oo=1 workspace delta when Auto op_offload can switch during prefill.
+        uint64_t extra_ws = (r->cfg_.op_offload_mode == OpOffloadMode::Auto) ? (32ULL << 20) : (12ULL << 20); // split-exec IO (~2.1 MiB) + gallocr headroom
+        if (r->cfg_.op_offload_mode == OpOffloadMode::Auto && !r->cur_op_offload_ && r->cpu_exp_bytes_ > 0 && !r->qsa_active_) {
+            const uint64_t ws_oo0 = r->stats_.compute_workspace_gpu;
+            if (r->recreate_sched(true)) {
+                GraphHandles m1{};
+                if (r->build_graph(r->cfg_.n_ubatch, max_kv_rows, measure_out, r->host_embd_cap_, r->gpu_argmax_cap_, m1, 1, measure_qsa_ptr)) {
+                    r->pin_graph_inputs_to_gpu(m1);
+                    if (ggml_backend_sched_reserve(r->sched_, m1.gf)) {
+                        const uint64_t ws_oo1 = ggml_backend_sched_get_buffer_size(r->sched_, r->gpu_backend_);
+                        if (ws_oo1 > ws_oo0) { extra_ws += (ws_oo1 - ws_oo0); }
+                    }
+                    ggml_free(m1.gctx);
+                }
+                if (!r->recreate_sched(false)) {
+                    return {ExecStatus::OutOfMemory, "failed restoring oo=0 sched after measuring oo=1 delta"};
+                }
+                GraphHandles m0{};
+                if (r->build_graph(r->cfg_.n_ubatch, max_kv_rows, measure_out, r->host_embd_cap_, r->gpu_argmax_cap_, m0, 1, measure_qsa_ptr)) {
+                    r->pin_graph_inputs_to_gpu(m0);
+                    (void) ggml_backend_sched_reserve(r->sched_, m0.gf);
+                    ggml_free(m0.gctx);
+                }
+            }
+        }
+        ecfg.extra_ws_reserved_bytes = std::max(ecfg.extra_ws_reserved_bytes, extra_ws);
+        auto ec = std::make_unique<ExpertCache>();
+        std::string ec_err;
+        const bool ec_ok = ec->init(model, gpu_dev, r->gpu_backend_, ecfg, &ec_err);
+        if (!ec_ok) {
+            return {ExecStatus::InvalidArgument, ec_err.empty() ? "expert cache init failed" : ec_err};
+        }
+        r->expert_cache_ = std::move(ec);
+        if (r->expert_cache_->active()) {
+            auto se = std::make_unique<MoESplitDecodeExecutor>();
+            se->set_time_phases(r->phase_timers_enabled_);
+            std::string se_err;
+            if (se->init(model, *r->expert_cache_, gpu_dev, r->gpu_backend_, r->cpu_backend_,
+                         r->use_flash_attn_, ecfg.overlap_cpu_gpu, &se_err)) {
+                r->split_exec_ = std::move(se);
+            } else {
+                // Unsupported arch for split executor -> cleanly release cache arena so zero VRAM is wasted.
+                r->expert_cache_->destroy();
+            }
         }
     }
     r->samplers_.resize(static_cast<size_t>(cfg.n_seq_max));

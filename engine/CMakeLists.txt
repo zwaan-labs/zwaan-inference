@@ -90,6 +90,9 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_qsa_ops.cpp
     src/zwaan_memory_estimate.cpp
     src/zwaan_moe_streamer.cpp
+    src/zwaan_expert_cache.cpp
+    src/zwaan_expert_cache_lfu.cpp
+    src/zwaan_moe_split_exec.cpp
     src/zwaan_weight_loader.cpp
     src/zwaan_kv_cache.cpp
     src/zwaan_recurrent_state.cpp

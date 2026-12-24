@@ -210,9 +210,9 @@ struct Options {
     std::string expert_cache_fp;
     int32_t expert_cache_slots = 0;
     int32_t expert_cache_overlap = 0;
-    int32_t expert_cache_cooldown = 16;
-    int32_t expert_cache_max_promos = 1;
-    double expert_cache_hyst = 1.25;
+    int32_t expert_cache_cooldown = 8;
+    int32_t expert_cache_max_promos = 2;
+    double expert_cache_hyst = 1.15;
     double expert_cache_decay = 0.995;
     bool expert_cache_cold = false;
 };
@@ -352,9 +352,9 @@ int main(int argc, char ** argv) {
     ccfg.enable_routing_trace = opt.routing_ring;
     ccfg.routing_ring_capacity = static_cast<uint32_t>(std::max<int32_t>(1, opt.ring_cap));
     ccfg.enable_phase_timers = opt.phase_timers;
-    if      (opt.op_offload == "0")    ccfg.op_offload_mode = OpOffloadMode::ForceOff;
-    else if (opt.op_offload == "1")    ccfg.op_offload_mode = OpOffloadMode::ForceOn;
-    else if (opt.op_offload == "auto") ccfg.op_offload_mode = OpOffloadMode::Auto;
+    if      (opt.op_offload == "0" || opt.op_offload == "off") ccfg.op_offload_mode = OpOffloadMode::ForceOff;
+    else if (opt.op_offload == "1" || opt.op_offload == "on")  ccfg.op_offload_mode = OpOffloadMode::ForceOn;
+    else if (opt.op_offload == "auto")                         ccfg.op_offload_mode = OpOffloadMode::Auto;
     if      (opt.mode == "moe-cpu")    ccfg.moe_policy = MoEPlacementPolicy::CpuExperts;
     else if (opt.mode == "moe-stream") ccfg.moe_policy = MoEPlacementPolicy::GpuStreamLayerMajor;
     else if (opt.mode == "moe-mixed")  ccfg.moe_policy = MoEPlacementPolicy::Mixed;

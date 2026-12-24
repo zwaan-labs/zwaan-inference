@@ -141,6 +141,10 @@ ExecResult Qwen2Runner::reset() {
     output_seq_ids_.clear();
     logits_generation_++;
     cancel_flag_.store(false, std::memory_order_release);
+    if (expert_cache_) {
+        expert_cache_->flush_promotions();
+        expert_cache_->reset_cancel();
+    }
     return {ExecStatus::Ok, {}};
 }
 
@@ -503,10 +507,16 @@ ExecResult Qwen2Runner::kv_migrate_seq(int32_t seq_id, KvTier dst_tier, bool asy
 
 void Qwen2Runner::cancel() {
     cancel_flag_.store(true, std::memory_order_release);
+    if (expert_cache_) {
+        expert_cache_->cancel_promotions();
+    }
 }
 
 void Qwen2Runner::reset_cancel() {
     cancel_flag_.store(false, std::memory_order_release);
+    if (expert_cache_) {
+        expert_cache_->reset_cancel();
+    }
 }
 
 void Qwen2Runner::set_abort_callback(NativeAbortCallbackFn cb, void * user_data) {

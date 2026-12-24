@@ -426,8 +426,10 @@ ExecResult Qwen2Runner::eval_ubatch(
             n_kv, plan_positions[0], plan_kv_idxs[0], embd_row.data(),
             mg_ptr, mg_b, ms_ptr, ms_b,
             cfg_.paged_kv ? nullptr : &kv_, cfg_.paged_kv ? &pkv_ : nullptr,
-            split_step_id_++, use_gpu_argmax, full_lg, &cancel_flag_);
+            split_step_id_++, use_gpu_argmax, full_lg, &cancel_flag_,
+            routing_trace_enabled_ ? &routing_ring_ : nullptr, routing_step_);
         if (!sres.ok) {
+            stats_.sync_calls += sres.sync_calls;
             if (plan_is_overwrite) {
                 release_pins_only();
                 invalidated_.store(true, std::memory_order_release);
@@ -436,6 +438,9 @@ ExecResult Qwen2Runner::eval_ubatch(
             }
             abort_active_plan();
             return {sres.aborted ? ExecStatus::Cancelled : ExecStatus::InternalError, sres.error};
+        }
+        if (routing_trace_enabled_) {
+            routing_step_++;
         }
         if (use_gpu_argmax) {
             gpu_argmax_token_   = sres.argmax_token;
@@ -450,7 +455,7 @@ ExecResult Qwen2Runner::eval_ubatch(
         }
         n_outputs_ = 1;
         output_seq_ids_.assign(1, plan_seq_ids[0]);
-        stats_.sync_calls += static_cast<uint64_t>(arch.n_layers + 1);
+        stats_.sync_calls += sres.sync_calls;
         if (cfg_.paged_kv) { pkv_.commit_batch_write(pplan); pkv_.release_exec_pins(pplan); }
         else               { kv_.commit_batch_write(plan); }
         if (time_phases) { stats_.phase_eval_count++; }

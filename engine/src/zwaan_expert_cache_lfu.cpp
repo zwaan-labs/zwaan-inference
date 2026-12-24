@@ -1,0 +1,437 @@
+// Zwaan Native Expert Residency Cache — ARGETRC Profile Loader, LFU Policy,
+// Background Promoter Thread, and Dynamic Arena Resize (Z6.2 Phases A, D, E).
+// Split out of zwaan_expert_cache.cpp to keep each translation unit cohesive and <1000 lines.
+
+#include "zwaan_expert_cache.h"
+
+#include <chrono>
+#include <cstring>
+#include <fstream>
+#include <tuple>
+
+namespace zwaan::native {
+
+namespace {
+
+inline uint64_t now_us_eclfu() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+} // namespace
+
+bool load_argetrc_v1_profile(
+        const std::string & path,
+        uint32_t            expected_layers,
+        uint32_t            expected_experts,
+        const std::string & expected_fingerprint,
+        ArgetrcProfile &    out,
+        std::string *       err_out) {
+    out = ArgetrcProfile{};
+    if (path.empty()) {
+        if (err_out) { *err_out = "empty ARGETRC profile path"; }
+        return false;
+    }
+    std::ifstream fb(path, std::ios::binary);
+    if (!fb) {
+        if (err_out) { *err_out = "failed to open ARGETRC profile: " + path; }
+        return false;
+    }
+    RoutingTraceFileHeader hdr{};
+    fb.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
+    if (fb.gcount() != static_cast<std::streamsize>(sizeof(hdr))) {
+        if (err_out) { *err_out = "truncated ARGETRC header"; }
+        return false;
+    }
+    if (std::memcmp(hdr.magic, "ARGETRC\0", 8) != 0 ||
+        hdr.version != 1u ||
+        hdr.endian_magic != 0x01020304u ||
+        hdr.header_bytes != sizeof(RoutingTraceFileHeader) ||
+        hdr.record_bytes != sizeof(RoutingRingEntry)) {
+        if (err_out) { *err_out = "invalid ARGETRC v1 header"; }
+        return false;
+    }
+    if (expected_layers > 0 && hdr.n_layers != expected_layers) {
+        if (err_out) { *err_out = "ARGETRC n_layers mismatch"; }
+        return false;
+    }
+    if (expected_experts > 0 && hdr.n_experts != expected_experts) {
+        if (err_out) { *err_out = "ARGETRC n_experts mismatch"; }
+        return false;
+    }
+    char fp_buf[65]{};
+    std::memcpy(fp_buf, hdr.model_fingerprint, 64);
+    const std::string fp(fp_buf);
+    if (!expected_fingerprint.empty() && !fp.empty()) {
+        const size_t cmp_len = std::min<size_t>(fp.size(), expected_fingerprint.size());
+        if (cmp_len < 8 || fp.compare(0, cmp_len, expected_fingerprint, 0, cmp_len) != 0) {
+            if (err_out) { *err_out = "ARGETRC model_fingerprint mismatch"; }
+            return false;
+        }
+    } else if (!expected_fingerprint.empty() && fp.empty()) {
+        if (err_out) { *err_out = "ARGETRC missing model_fingerprint"; }
+        return false;
+    }
+    const uint64_t total_pairs = static_cast<uint64_t>(hdr.n_layers) * static_cast<uint64_t>(hdr.n_experts);
+    if (total_pairs == 0 || total_pairs > (1ULL << 24)) {
+        if (err_out) { *err_out = "ARGETRC layer*expert count out of range"; }
+        return false;
+    }
+    out.n_layers = hdr.n_layers;
+    out.n_experts = hdr.n_experts;
+    out.max_k = std::min<uint32_t>(hdr.max_k, 32u);
+    out.model_fingerprint = fp;
+    out.counts.assign(static_cast<size_t>(total_pairs), 0);
+
+    RoutingRingEntry rec{};
+    while (fb.read(reinterpret_cast<char *>(&rec), sizeof(rec))) {
+        if (rec.phase != kRoutingPhaseDecode) { continue; }
+        if (rec.layer >= hdr.n_layers) { continue; }
+        const uint8_t k = std::min<uint8_t>(rec.k, 32u);
+        for (uint8_t j = 0; j < k; ++j) {
+            const int32_t eid = rec.ids[j];
+            if (eid >= 0 && static_cast<uint32_t>(eid) < hdr.n_experts) {
+                out.counts[static_cast<size_t>(rec.layer) * hdr.n_experts + static_cast<uint32_t>(eid)]++;
+            }
+        }
+        out.decode_records++;
+    }
+    if (out.decode_records == 0) {
+        if (err_out) { *err_out = "ARGETRC profile has zero decode records"; }
+        return false;
+    }
+    out.ranked_global.reserve(static_cast<size_t>(total_pairs));
+    for (uint32_t l = 0; l < hdr.n_layers; ++l) {
+        for (uint32_t e = 0; e < hdr.n_experts; ++e) {
+            out.ranked_global.emplace_back(static_cast<uint16_t>(l), static_cast<uint16_t>(e));
+        }
+    }
+    const auto & cnts = out.counts;
+    const uint32_t ne = hdr.n_experts;
+    std::sort(out.ranked_global.begin(), out.ranked_global.end(),
+              [&](const std::pair<uint16_t, uint16_t> & a, const std::pair<uint16_t, uint16_t> & b) {
+                  const uint64_t ca = cnts[static_cast<size_t>(a.first) * ne + a.second];
+                  const uint64_t cb = cnts[static_cast<size_t>(b.first) * ne + b.second];
+                  if (ca != cb) { return ca > cb; }
+                  if (a.first != b.first) { return a.first < b.first; }
+                  return a.second < b.second;
+              });
+    return true;
+}
+
+void ExpertCache::begin_decode_step(uint64_t step) {
+    if (!active_) { return; }
+    cur_step_ = step;
+    promos_this_step_ = 0;
+    tokens_obs_.fetch_add(1, std::memory_order_relaxed);
+    if (cfg_.mode == ExpertCacheMode::Lfu && cfg_.lfu_decay > 0.0 && cfg_.lfu_decay < 1.0) {
+        const float d = static_cast<float>(cfg_.lfu_decay);
+        for (float & v : lfu_scores_) {
+            v *= d;
+            if (v < 1e-4f) { v = 0.0f; }
+        }
+    }
+}
+
+void ExpertCache::observe_layer_decode(
+        int32_t         layer,
+        const int32_t * topk_ids,
+        int32_t         k,
+        int32_t         n_hits,
+        uint64_t        step) {
+    if (!active_ || !topk_ids || k <= 0 || layer < 0 || static_cast<uint32_t>(layer) >= n_layers_) { return; }
+    hits_.fetch_add(static_cast<uint64_t>(n_hits), std::memory_order_relaxed);
+    misses_.fetch_add(static_cast<uint64_t>(k - n_hits), std::memory_order_relaxed);
+    if (n_hits == k) { all_k_hits_.fetch_add(1, std::memory_order_relaxed); }
+    else if (n_hits == 0) { zero_hits_.fetch_add(1, std::memory_order_relaxed); }
+    else { partial_hits_.fetch_add(1, std::memory_order_relaxed); }
+
+    if (cfg_.mode != ExpertCacheMode::Lfu || !raw_descs_[static_cast<size_t>(layer)].valid) { return; }
+    for (int32_t j = 0; j < k; ++j) {
+        const int32_t eid = topk_ids[j];
+        if (eid < 0 || static_cast<uint32_t>(eid) >= n_experts_) { continue; }
+        const size_t idx = static_cast<size_t>(layer) * n_experts_ + static_cast<uint32_t>(eid);
+        lfu_scores_[idx] += 1.0f;
+    }
+    if (promos_this_step_ >= cfg_.lfu_max_promos_per_tok || cancel_flag_.load(std::memory_order_acquire)) { return; }
+    // Consider the highest-scored missed expert in this layer for low-churn promotion.
+    int32_t best_eid = -1;
+    float best_sc = static_cast<float>(cfg_.lfu_min_admit_score);
+    for (int32_t j = 0; j < k; ++j) {
+        const int32_t eid = topk_ids[j];
+        if (eid < 0 || static_cast<uint32_t>(eid) >= n_experts_) { continue; }
+        const size_t idx = static_cast<size_t>(layer) * n_experts_ + static_cast<uint32_t>(eid);
+        if (lookup_[idx].load(std::memory_order_acquire) >= 0) { continue; }
+        if (lfu_scores_[idx] >= best_sc) {
+            best_sc = lfu_scores_[idx];
+            best_eid = eid;
+        }
+    }
+    if (best_eid >= 0) {
+        maybe_schedule_lfu_promo(layer, best_eid, step);
+    }
+}
+
+void ExpertCache::maybe_schedule_lfu_promo(int32_t layer, int32_t expert_id, uint64_t step) {
+    const size_t cand_idx = static_cast<size_t>(layer) * n_experts_ + static_cast<uint32_t>(expert_id);
+    const float cand_sc = lfu_scores_[cand_idx];
+
+    // Prevent queueing the same (layer, expert_id) into two slots concurrently.
+    {
+        std::lock_guard<std::mutex> lk(promo_mu_);
+        if (cand_idx < in_flight_promo_.size() && in_flight_promo_[cand_idx]) {
+            return;
+        }
+    }
+
+    // Prefer any Free slot first (zero eviction).
+    int32_t victim_slot = -1;
+    float victim_sc = std::numeric_limits<float>::max();
+    for (uint32_t si = 0; si < arena_.capacity; ++si) {
+        SlotEntry & s = slots_[si];
+        const auto st = static_cast<ExpertSlotState>(s.state.load(std::memory_order_acquire));
+        if (st == ExpertSlotState::Free) {
+            victim_slot = static_cast<int32_t>(si);
+            victim_sc = -1.0f;
+            break;
+        }
+        if (st != ExpertSlotState::Ready || s.refcount.load(std::memory_order_acquire) != 0) { continue; }
+        if (step >= s.last_promo_step && (step - s.last_promo_step) < cfg_.lfu_cooldown_tokens) { continue; }
+        const float ps = (s.layer >= 0 && s.expert_id >= 0)
+            ? lfu_scores_[static_cast<size_t>(s.layer) * n_experts_ + static_cast<uint32_t>(s.expert_id)]
+            : 0.0f;
+        if (ps < victim_sc) {
+            victim_sc = ps;
+            victim_slot = static_cast<int32_t>(si);
+        }
+    }
+    if (victim_slot < 0) {
+        promos_busy_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (victim_sc >= 0.0f && cand_sc <= static_cast<float>(cfg_.lfu_hysteresis) * std::max(victim_sc, 1e-6f)) {
+        return;
+    }
+
+    SlotEntry & vs = slots_[static_cast<size_t>(victim_slot)];
+    if (vs.refcount.load(std::memory_order_acquire) != 0) {
+        promos_busy_.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const int32_t old_l = vs.layer;
+    const int32_t old_e = vs.expert_id;
+    const auto cur_st = static_cast<ExpertSlotState>(vs.state.load(std::memory_order_acquire));
+    if (cur_st == ExpertSlotState::Ready && old_l >= 0 && old_e >= 0) {
+        // Transition Ready -> Evicting and atomically delist from lookup BEFORE queueing overwrite.
+        uint8_t exp_ready = static_cast<uint8_t>(ExpertSlotState::Ready);
+        if (!vs.state.compare_exchange_strong(exp_ready, static_cast<uint8_t>(ExpertSlotState::Evicting),
+                                              std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            promos_busy_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        // Re-check refcount after state swap to close lookup/evict race window.
+        if (vs.refcount.load(std::memory_order_acquire) != 0) {
+            vs.state.store(static_cast<uint8_t>(ExpertSlotState::Ready), std::memory_order_release);
+            promos_busy_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        int32_t exp_slot = victim_slot;
+        lookup_[static_cast<size_t>(old_l) * n_experts_ + static_cast<uint32_t>(old_e)]
+            .compare_exchange_strong(exp_slot, -1, std::memory_order_acq_rel, std::memory_order_relaxed);
+        resident_slots_.fetch_sub(1, std::memory_order_relaxed);
+        evictions_.fetch_add(1, std::memory_order_relaxed);
+    } else if (cur_st == ExpertSlotState::Free) {
+        uint8_t exp_free = static_cast<uint8_t>(ExpertSlotState::Free);
+        if (!vs.state.compare_exchange_strong(exp_free, static_cast<uint8_t>(ExpertSlotState::Promoting),
+                                              std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return;
+        }
+    } else {
+        return;
+    }
+
+    PromoJob job{};
+    job.slot = static_cast<uint32_t>(victim_slot);
+    job.layer = layer;
+    job.expert_id = expert_id;
+    job.old_layer = old_l;
+    job.old_exp = old_e;
+    job.step = step;
+    {
+        std::lock_guard<std::mutex> lk(promo_mu_);
+        if (cand_idx < in_flight_promo_.size()) {
+            in_flight_promo_[cand_idx] = 1;
+        }
+        promo_q_.push_back(job);
+    }
+    promos_this_step_++;
+    promos_enq_.fetch_add(1, std::memory_order_relaxed);
+    promo_cv_.notify_one();
+}
+
+void ExpertCache::start_promoter() {
+    if (promoter_thread_.joinable()) { return; }
+    stop_promoter_ = false;
+    cancel_flag_.store(false, std::memory_order_release);
+    promoter_thread_ = std::thread([this]() { promoter_loop(); });
+}
+
+void ExpertCache::stop_promoter() {
+    if (!promoter_thread_.joinable()) { return; }
+    {
+        std::lock_guard<std::mutex> lk(promo_mu_);
+        stop_promoter_ = true;
+    }
+    promo_cv_.notify_all();
+    promoter_thread_.join();
+}
+
+void ExpertCache::flush_promotions() {
+    std::unique_lock<std::mutex> lk(promo_mu_);
+    promo_done_cv_.wait(lk, [&]() { return promo_q_.empty() && promo_inflight_ == 0; });
+}
+
+void ExpertCache::promoter_loop() {
+    while (true) {
+        PromoJob job{};
+        {
+            std::unique_lock<std::mutex> lk(promo_mu_);
+            promo_cv_.wait(lk, [&]() { return stop_promoter_ || !promo_q_.empty(); });
+            if (stop_promoter_ && promo_q_.empty()) { return; }
+            job = promo_q_.front();
+            promo_q_.pop_front();
+            promo_inflight_++;
+        }
+
+        SlotEntry & s = slots_[job.slot];
+        // Wait for any in-flight GPU compute reading the evicted occupant before overwriting slot.
+        if (s.use_pending.load(std::memory_order_acquire) && s.last_use_event) {
+            const uint64_t tw0 = now_us_eclfu();
+            ggml_backend_event_synchronize(s.last_use_event);
+            s.use_pending.store(false, std::memory_order_release);
+            promo_wait_evict_us_.fetch_add(now_us_eclfu() - tw0, std::memory_order_relaxed);
+        }
+        // Evicting -> Free -> Promoting
+        s.layer = -1;
+        s.expert_id = -1;
+        s.state.store(static_cast<uint8_t>(ExpertSlotState::Free), std::memory_order_release);
+
+        if (cancel_flag_.load(std::memory_order_acquire) || fail_next_promo_.exchange(false, std::memory_order_acq_rel)) {
+            promos_fail_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            s.state.store(static_cast<uint8_t>(ExpertSlotState::Promoting), std::memory_order_release);
+            const uint64_t td0 = now_us_eclfu();
+            uint64_t bytes = 0;
+            std::string cerr;
+            const bool ok = copy_expert_sync_on_backend(
+                xfer_backend_, job.slot, job.layer, job.expert_id, stage_ptr_, stage_cap_, bytes, &cerr);
+            if (ok) {
+                if (s.ready_event) {
+                    ggml_backend_event_record(s.ready_event, xfer_backend_);
+                    ggml_backend_event_synchronize(s.ready_event);
+                } else {
+                    ggml_backend_synchronize(xfer_backend_);
+                }
+                const uint64_t dt = now_us_eclfu() - td0;
+                promo_dma_us_.fetch_add(dt, std::memory_order_relaxed);
+                promo_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+                s.layer = job.layer;
+                s.expert_id = job.expert_id;
+                s.last_promo_step = job.step;
+                s.last_use_step = job.step;
+                // Only publish to lookup_ AFTER device DMA event completed and state == Ready.
+                s.state.store(static_cast<uint8_t>(ExpertSlotState::Ready), std::memory_order_release);
+                lookup_[static_cast<size_t>(job.layer) * n_experts_ + static_cast<uint32_t>(job.expert_id)]
+                    .store(static_cast<int32_t>(job.slot), std::memory_order_release);
+                resident_slots_.fetch_add(1, std::memory_order_relaxed);
+                promos_done_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                s.state.store(static_cast<uint8_t>(ExpertSlotState::Free), std::memory_order_release);
+                promos_fail_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(promo_mu_);
+            const size_t idx = static_cast<size_t>(job.layer) * n_experts_ + static_cast<uint32_t>(job.expert_id);
+            if (idx < in_flight_promo_.size()) {
+                in_flight_promo_[idx] = 0;
+            }
+            promo_inflight_--;
+        }
+        promo_done_cv_.notify_all();
+    }
+}
+
+bool ExpertCache::resize_slots(uint32_t new_slots, std::string * err_out) {
+    if (!model_ || !gpu_dev_ || !compute_backend_) { return false; }
+    stop_promoter();
+    ggml_backend_synchronize(compute_backend_);
+    if (xfer_backend_ && xfer_backend_ != compute_backend_) {
+        ggml_backend_synchronize(xfer_backend_);
+    }
+
+    // Preserve currently resident experts (sorted by highest LFU score) if shrinking or growing.
+    std::vector<std::tuple<float, int32_t, int32_t>> saved;
+    if (slots_ && new_slots > 0) {
+        saved.reserve(slots_count_);
+        for (size_t i = 0; i < slots_count_; ++i) {
+            const auto st = static_cast<ExpertSlotState>(slots_[i].state.load(std::memory_order_acquire));
+            if ((st == ExpertSlotState::Ready || st == ExpertSlotState::InUse) &&
+                slots_[i].layer >= 0 && slots_[i].expert_id >= 0) {
+                const float sc = lfu_scores_[static_cast<size_t>(slots_[i].layer) * n_experts_ +
+                                             static_cast<uint32_t>(slots_[i].expert_id)];
+                saved.emplace_back(sc, slots_[i].layer, slots_[i].expert_id);
+            }
+        }
+        std::sort(saved.begin(), saved.end(), [](const auto & a, const auto & b) {
+            return std::get<0>(a) > std::get<0>(b);
+        });
+    }
+
+    const size_t total_pairs = static_cast<size_t>(n_layers_) * static_cast<size_t>(n_experts_);
+    if (lookup_) {
+        for (size_t i = 0; i < total_pairs; ++i) {
+            lookup_[i].store(-1, std::memory_order_release);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(promo_mu_);
+        std::fill(in_flight_promo_.begin(), in_flight_promo_.end(), static_cast<uint8_t>(0));
+    }
+    free_arena();
+    if (new_slots == 0) {
+        active_ = false;
+        status_reason_ = "resized_to_zero";
+        return true;
+    }
+    if (!allocate_arena(new_slots, err_out)) {
+        active_ = false;
+        status_reason_ = "resize_alloc_failed";
+        return false;
+    }
+    uint32_t placed = 0;
+    for (const auto & [sc, l, e] : saved) {
+        (void) sc;
+        if (placed >= new_slots) { break; }
+        uint64_t bytes = 0;
+        if (copy_expert_sync_on_backend(xfer_backend_, placed, l, e, stage_ptr_, stage_cap_, bytes, nullptr)) {
+            slots_[placed].layer = l;
+            slots_[placed].expert_id = e;
+            slots_[placed].state.store(static_cast<uint8_t>(ExpertSlotState::Ready), std::memory_order_release);
+            lookup_[static_cast<size_t>(l) * n_experts_ + static_cast<uint32_t>(e)]
+                .store(static_cast<int32_t>(placed), std::memory_order_release);
+            placed++;
+        }
+    }
+    if (placed > 0) { ggml_backend_synchronize(xfer_backend_); }
+    resident_slots_.store(placed, std::memory_order_release);
+    active_ = true;
+    status_reason_ = "resized";
+    if (cfg_.mode == ExpertCacheMode::Lfu) {
+        start_promoter();
+    }
+    return true;
+}
+
+} // namespace zwaan::native

@@ -135,6 +135,10 @@ jobs:
           build-native\test_zwaan_c99_abi.exe build-native\out\zwaan_native_engine.dll || exit /b 1
           cl /nologo /std:c++17 /EHsc /W4 /utf-8 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Iengine\include_internal tests\cpp\test_win32_platform.cpp /Fe:build-native\test_win32_platform.exe /Fo:build-native\test_win32_platform.obj || exit /b 1
           build-native\test_win32_platform.exe || exit /b 1
+          set "GGML_IMPLIB=build-ggml\bin"
+          if exist "build-ggml\lib\ggml-base.lib" set "GGML_IMPLIB=build-ggml\lib"
+          cl /nologo /std:c++17 /EHsc /W4 /utf-8 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS /Iengine\include_internal /Iggml-substrate\ggml\include tests\cpp\test_zwaan_expert_cache.cpp /Fe:build-native\test_zwaan_expert_cache.exe /Fo:build-native\test_zwaan_expert_cache.obj /link build-native\lib\zwaan_native_runtime.lib build-native\lib\zwaan_native_core.lib "%GGML_IMPLIB%\ggml.lib" "%GGML_IMPLIB%\ggml-base.lib" || exit /b 1
+          build-native\test_zwaan_expert_cache.exe || exit /b 1
 
       - name: Build and test Rust workspace (x86_64-pc-windows-msvc)
         shell: pwsh

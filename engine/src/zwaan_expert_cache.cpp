@@ -215,6 +215,19 @@ bool ExpertCache::allocate_arena(uint32_t slots, std::string * err_out) {
         return false;
     }
 
+    const size_t buft_max = ggml_backend_buft_get_max_size(gpu_buft);
+    size_t dev_free = 0, dev_total = 0;
+    ggml_backend_dev_memory(gpu_dev_, &dev_free, &dev_total);
+    if (total_sz > static_cast<uint64_t>(buft_max) ||
+        (dev_total > 0 && total_sz > static_cast<uint64_t>(dev_total))) {
+        free_arena();
+        if (err_out) {
+            *err_out = "requested expert cache arena (" + std::to_string(total_sz >> 20) +
+                       " MiB) exceeds device/buffer capacity";
+        }
+        return false;
+    }
+
     arena_buf_ = ggml_backend_buft_alloc_buffer(gpu_buft, static_cast<size_t>(total_sz));
     if (!arena_buf_) {
         free_arena();

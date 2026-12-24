@@ -280,6 +280,26 @@ jobs:
             -Wl,-rpath,"$PWD/build-native/out:$PWD/$GGML_LIB_DIR" \
             -lzwaan_native_runtime -lzwaan_native_core -lggml -lggml-base -pthread -o /tmp/test_zwaan_paged_kv
           ZWAAN_GGML_BIN="$PWD/$GGML_LIB_DIR" LD_LIBRARY_PATH="$PWD/build-native/out:$PWD/$GGML_LIB_DIR" /tmp/test_zwaan_paged_kv
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Iengine/include_internal -Iggml-substrate/ggml/include \
+            tests/cpp/test_zwaan_expert_cache.cpp \
+            -L"$PWD/build-native/out" -L"$PWD/$GGML_LIB_DIR" \
+            -Wl,-rpath,"$PWD/build-native/out:$PWD/$GGML_LIB_DIR" \
+            -lzwaan_native_runtime -lzwaan_native_core -lggml -lggml-base -ldl -pthread -o /tmp/test_zwaan_expert_cache
+          ZWAAN_BACKEND_DIR="$PWD/$GGML_LIB_DIR" LD_LIBRARY_PATH="$PWD/build-native/out:$PWD/$GGML_LIB_DIR" /tmp/test_zwaan_expert_cache
+          # Exercise production ExpertCache runtime under ASan+UBSan+LSan and TSan (not helper-only mocks).
+          EC_PROD_SRCS="engine/src/zwaan_expert_cache.cpp engine/src/zwaan_expert_cache_lfu.cpp engine/src/zwaan_gguf_loader.cpp engine/src/zwaan_gguf_kv.cpp engine/src/zwaan_arch_desc.cpp engine/src/zwaan_arch_hybrid_desc.cpp engine/src/zwaan_weight_loader.cpp engine/src/zwaan_residency.cpp engine/src/zwaan_buffer_pool.cpp"
+          c++ -std=c++17 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra \
+            -Iengine/include_internal -Iggml-substrate/ggml/include \
+            tests/cpp/test_zwaan_expert_cache.cpp $EC_PROD_SRCS \
+            -L"$PWD/$GGML_LIB_DIR" -Wl,-rpath,"$PWD/$GGML_LIB_DIR" \
+            -lggml -lggml-base -ldl -pthread -o /tmp/test_zwaan_expert_cache_asan
+          ZWAAN_BACKEND_DIR="$PWD/$GGML_LIB_DIR" LD_LIBRARY_PATH="$PWD/$GGML_LIB_DIR" /tmp/test_zwaan_expert_cache_asan
+          c++ -std=c++17 -O1 -g -fsanitize=thread -fno-omit-frame-pointer -Wall -Wextra \
+            -Iengine/include_internal -Iggml-substrate/ggml/include \
+            tests/cpp/test_zwaan_expert_cache.cpp $EC_PROD_SRCS \
+            -L"$PWD/$GGML_LIB_DIR" -Wl,-rpath,"$PWD/$GGML_LIB_DIR" \
+            -lggml -lggml-base -ldl -pthread -o /tmp/test_zwaan_expert_cache_tsan
+          ZWAAN_BACKEND_DIR="$PWD/$GGML_LIB_DIR" LD_LIBRARY_PATH="$PWD/$GGML_LIB_DIR" /tmp/test_zwaan_expert_cache_tsan
       - name: Run shared validation against the source build
         run: |
           set -euo pipefail

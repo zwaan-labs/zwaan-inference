@@ -68,6 +68,70 @@ inline const char * expert_slot_state_name(ExpertSlotState s) {
     return "Unknown";
 }
 
+inline constexpr double kDefaultExpertCacheAllocOverheadFrac = 0.02;
+
+// Non-blocking single-decode-thread ownership guard.
+// Enforces at most one active decode/mutation thread at a time while supporting:
+//   - sequential thread migration (Thread A completes -> Thread B enters with acquire/release sync)
+//   - same-thread re-entrancy (e.g., eval_batch -> eval_ubatch, enforce_vram_reserve -> resize_slots)
+// Concurrent overlapping entry from a second thread fails closed without touching non-atomic state.
+class SingleThreadOwner {
+public:
+    class ScopedGuard {
+    public:
+        explicit ScopedGuard(SingleThreadOwner & owner)
+            : owner_(&owner), acquired_(owner.try_acquire()) {}
+        ~ScopedGuard() {
+            if (acquired_ && owner_) { owner_->release(); }
+        }
+        ScopedGuard(const ScopedGuard &) = delete;
+        ScopedGuard & operator=(const ScopedGuard &) = delete;
+        bool acquired() const { return acquired_; }
+        explicit operator bool() const { return acquired_; }
+    private:
+        SingleThreadOwner * owner_    = nullptr;
+        bool                acquired_ = false;
+    };
+
+    bool try_acquire() {
+        const uint64_t self = current_thread_token();
+        if (owner_tid_.load(std::memory_order_relaxed) == self) {
+            depth_++;
+            return true;
+        }
+        uint64_t expected = 0;
+        if (owner_tid_.compare_exchange_strong(
+                expected, self, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            depth_ = 1;
+            return true;
+        }
+        violations_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    void release() {
+        if (depth_ > 1) {
+            depth_--;
+            return;
+        }
+        depth_ = 0;
+        owner_tid_.store(0, std::memory_order_release);
+    }
+
+    uint64_t violations() const { return violations_.load(std::memory_order_relaxed); }
+
+private:
+    static uint64_t current_thread_token() {
+        static std::atomic<uint64_t> next_token{1};
+        thread_local const uint64_t tok = next_token.fetch_add(1, std::memory_order_relaxed);
+        return tok;
+    }
+
+    std::atomic<uint64_t> owner_tid_{0};
+    uint32_t              depth_ = 0;
+    std::atomic<uint64_t> violations_{0};
+};
+
 // Pure runtime VRAM admission calculation for the global expert cache.
 // Never uses hardcoded device VRAM sizes or fixed slot counts.
 struct ExpertCacheBudgetInput {
@@ -80,7 +144,7 @@ struct ExpertCacheBudgetInput {
     uint64_t           single_expert_bytes     = 0;    // Exact SoA bytes per slot (aligned)
     uint32_t           total_model_experts     = 0;    // n_moe_layers * n_experts
     uint32_t           max_slots_cap           = 0;    // Optional caller cap (0 = budget-limited)
-    double             alloc_overhead_frac     = 0.08; // Conservative allocator fragmentation allowance
+    double             alloc_overhead_frac     = kDefaultExpertCacheAllocOverheadFrac; // Allocator fragmentation allowance (aligned with ExpertCacheConfig)
     ZwaanPressureLevel host_pressure           = ZWAAN_PRESSURE_NORMAL;
 };
 
@@ -240,7 +304,7 @@ struct ExpertCacheConfig {
     uint64_t        extra_ws_reserved_bytes = 0;
     uint64_t        kv_growth_reserve_bytes = 0;
     uint64_t        vram_reserve_bytes   = 256ULL << 20;
-    double          alloc_overhead_frac  = 0.02;
+    double          alloc_overhead_frac  = kDefaultExpertCacheAllocOverheadFrac;
     // Phase D low-churn decayed LFU parameters.
     double          lfu_decay            = 0.995;
     double          lfu_hysteresis       = 1.15;
@@ -283,6 +347,7 @@ struct ExpertCacheStats {
     uint64_t        promo_wait_evict_us  = 0;
     uint64_t        null_event_sync_fallbacks = 0;
     uint64_t        vram_pressure_shrinks = 0;
+    uint64_t        owner_violations     = 0;
     uint64_t        tokens_observed      = 0;
     double hit_rate() const {
         const uint64_t tot = hits + misses;
@@ -317,13 +382,27 @@ struct LayerRawExpertDesc {
     bool               valid      = false;
 };
 
+// Thread-ownership contract:
+//   - At most ONE decode/mutation thread may execute decode or arena-lifecycle methods
+//     (init, resize_slots, enforce_vram_reserve, begin_decode_step, lookup_and_acquire,
+//     release_acquired_slots, observe_layer_decode) at a time.
+//   - Sequential thread migration (Thread A completes -> Thread B resumes) is supported.
+//   - Concurrent overlapping decode/mutation calls fail closed and increment owner_violations().
+//   - Cross-thread control/telemetry calls (cancel_promotions, reset_cancel, is_cancelled,
+//     active, capacity, arena_generation, stats, owner_violations) remain safe concurrently.
 class ExpertCache {
 public:
+    using ScopedDecodeOwner = SingleThreadOwner::ScopedGuard;
+
     ExpertCache() = default;
     ~ExpertCache();
 
     ExpertCache(const ExpertCache &) = delete;
     ExpertCache & operator=(const ExpertCache &) = delete;
+
+    // Acquires re-entrant single-decode-thread ownership for a multi-call decode step.
+    ScopedDecodeOwner acquire_decode_owner() { return ScopedDecodeOwner(decode_owner_); }
+    uint64_t          owner_violations() const { return decode_owner_.violations(); }
 
     // Initializes arena, validates uniform expert shapes across all MoE layers, optionally pins
     // static global experts from profile_path, and starts background promoter thread in Lfu mode.
@@ -383,9 +462,9 @@ public:
     void set_fail_next_promo_for_test(bool v) { fail_next_promo_.store(v, std::memory_order_release); }
     void set_force_null_events_for_test(bool v) { force_null_events_for_test_ = v; }
 
-    bool               active() const { return active_; }
+    bool               active() const { return active_.load(std::memory_order_acquire); }
     bool               fused_gate_up() const { return arena_.fused; }
-    uint32_t           capacity() const { return arena_.capacity; }
+    uint32_t           capacity() const { return capacity_slots_.load(std::memory_order_acquire); }
     uint64_t           arena_generation() const { return arena_generation_.load(std::memory_order_acquire); }
     uint32_t           n_layers() const { return n_layers_; }
     uint32_t           n_experts() const { return n_experts_; }
@@ -453,7 +532,10 @@ private:
     std::vector<uint8_t>      stage_fallback_;
 
     ExpertCacheConfig         cfg_{};
-    bool                      active_          = false;
+    SingleThreadOwner         decode_owner_;
+    std::atomic<bool>         active_{false};
+    std::atomic<uint32_t>     capacity_slots_{0};
+    std::atomic<uint64_t>     arena_vram_bytes_{0};
     uint32_t                  n_layers_        = 0;
     uint32_t                  n_experts_       = 0;
     uint64_t                  gu_bytes_        = 0;
@@ -486,8 +568,8 @@ private:
     bool                      force_null_events_for_test_ = false;
     std::atomic<uint64_t>     arena_generation_{0};
 
-    // Telemetry (atomic where touched by promoter thread).
-    const char *              status_reason_   = "disabled";
+    // Telemetry (atomic where touched by promoter or cross-thread observers).
+    std::atomic<const char *> status_reason_{"disabled"};
     uint32_t                  pinned_on_load_  = 0;
     uint64_t                  gross_budget_    = 0;
     uint64_t                  net_budget_      = 0;

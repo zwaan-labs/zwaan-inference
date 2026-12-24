@@ -91,6 +91,10 @@ ExecResult Qwen2Runner::eval_ubatch(
         int32_t                      n_seqs,
         const int32_t *              rs_slots,
         bool                         skip_tx_backups) {
+    SingleThreadOwner::ScopedGuard owner_guard(decode_owner_);
+    if (!owner_guard) {
+        return {ExecStatus::InternalError, "concurrent decode-thread ownership violation in Qwen2Runner::eval_ubatch"};
+    }
     if (invalidated_.load(std::memory_order_acquire)) {
         return {ExecStatus::ContextInvalid, "context is invalidated; destroy and recreate"};
     }
@@ -338,15 +342,23 @@ ExecResult Qwen2Runner::eval_ubatch(
     const bool use_host_embd  = can_use_host_embd(need_eval_cb);
     const bool use_gpu_argmax = gpu_argmax_cap_ && (out_ids.size() == 1) && !need_eval_cb;
 
-    // Runtime VRAM reserve guard: re-check live GPU headroom on prefill boundaries and
-    // periodically (every 16 decode steps) so mid-run external GPU consumers trigger a
-    // clean reactive shrink or CPU fallback rather than holding VRAM below the reserve.
-    if (expert_cache_ && expert_cache_->active() &&
-        (n_tokens > 1 || (split_step_id_ & 15u) == 0u)) {
-        expert_cache_->enforce_vram_reserve();
+    // Runtime VRAM reserve guard: re-check live GPU headroom on prefill boundaries and every
+    // 16 single-token decode steps across BOTH split and monolithic decode (including n_kv > 4096).
+    const bool check_vram_reserve = (n_tokens > 1) || ((vram_reserve_decode_step_++ & 15u) == 0u);
+    if (expert_cache_ && expert_cache_->active() && check_vram_reserve) {
+        enforce_expert_cache_vram_reserve();
+    } else if (expert_cache_ && !expert_cache_->active() && split_exec_ && split_exec_->has_buffers()) {
+        release_split_exec_buffers();
     }
 
     // Z6.2 Phases B/C: fast single-token split-tier MoE decode executor (zero sched_reset/alloc per layer).
+    if (n_tokens == 1 && out_ids.size() == 1 && !need_eval_cb && !is_hybrid_ && !qsa_active_ &&
+        split_exec_ && expert_cache_ && expert_cache_->active() &&
+        n_kv <= 4096 && (!cfg_.paged_kv || pplan.exec_tier == KvTier::Gpu) && (cfg_.paged_kv || kv_.on_gpu())) {
+        if (!split_exec_->ready() && split_exec_->should_try_reacquire(expert_cache_->arena_generation())) {
+            (void)split_exec_->reacquire_buffers();
+        }
+    }
     if (n_tokens == 1 && out_ids.size() == 1 && !need_eval_cb && !is_hybrid_ && !qsa_active_ &&
         split_exec_ && split_exec_->ready() && expert_cache_ && expert_cache_->active() &&
         n_kv <= 4096 && (!cfg_.paged_kv || pplan.exec_tier == KvTier::Gpu) && (cfg_.paged_kv || kv_.on_gpu())) {
@@ -438,38 +450,45 @@ ExecResult Qwen2Runner::eval_ubatch(
             routing_trace_enabled_ ? &routing_ring_ : nullptr, routing_step_);
         if (!sres.ok) {
             stats_.sync_calls += sres.sync_calls;
-            if (plan_is_overwrite) {
-                release_pins_only();
-                invalidated_.store(true, std::memory_order_release);
-                stats_.context_invalid = true;
+            gpu_argmax_ready_ = false;
+            last_logits_tensor_ = nullptr;
+            logits_host_valid_ = false;
+            if (!sres.kv_mutated && !sres.aborted && sres.fallback_monolithic) {
+                cached_mask_pos_ = -2;
+                cached_mask_nkv_ = 0;
+            } else {
+                if (plan_is_overwrite && sres.kv_mutated) {
+                    release_pins_only();
+                    invalidated_.store(true, std::memory_order_release);
+                    stats_.context_invalid = true;
+                    return {sres.aborted ? ExecStatus::Cancelled : ExecStatus::InternalError, sres.error};
+                }
+                abort_active_plan();
                 return {sres.aborted ? ExecStatus::Cancelled : ExecStatus::InternalError, sres.error};
             }
-            abort_active_plan();
-            return {sres.aborted ? ExecStatus::Cancelled : ExecStatus::InternalError, sres.error};
-        }
-        if (routing_trace_enabled_) {
-            routing_step_++;
-        }
-        if (use_gpu_argmax) {
-            gpu_argmax_token_   = sres.argmax_token;
-            gpu_logits_sum_     = sres.logits_sum;
-            gpu_argmax_ready_   = true;
-            last_logits_tensor_ = split_exec_->last_logits_tensor();
-            logits_host_valid_  = false;
         } else {
-            gpu_argmax_ready_   = false;
-            last_logits_tensor_ = nullptr;
-            logits_host_valid_  = true;
+            if (routing_trace_enabled_) { routing_step_++; }
+            if (use_gpu_argmax) {
+                gpu_argmax_token_   = sres.argmax_token;
+                gpu_logits_sum_     = sres.logits_sum;
+                gpu_argmax_ready_   = true;
+                last_logits_tensor_ = split_exec_->last_logits_tensor();
+                logits_host_valid_  = false;
+            } else {
+                gpu_argmax_ready_   = false;
+                last_logits_tensor_ = nullptr;
+                logits_host_valid_  = true;
+            }
+            n_outputs_ = 1;
+            output_seq_ids_.assign(1, plan_seq_ids[0]);
+            stats_.sync_calls += sres.sync_calls;
+            if (cfg_.paged_kv) { pkv_.commit_batch_write(pplan); pkv_.release_exec_pins(pplan); }
+            else               { kv_.commit_batch_write(plan); }
+            if (time_phases) { stats_.phase_eval_count++; }
+            plan_settled = true;
+            logits_generation_++;
+            return {ExecStatus::Ok, {}};
         }
-        n_outputs_ = 1;
-        output_seq_ids_.assign(1, plan_seq_ids[0]);
-        stats_.sync_calls += sres.sync_calls;
-        if (cfg_.paged_kv) { pkv_.commit_batch_write(pplan); pkv_.release_exec_pins(pplan); }
-        else               { kv_.commit_batch_write(plan); }
-        if (time_phases) { stats_.phase_eval_count++; }
-        plan_settled = true;
-        logits_generation_++;
-        return {ExecStatus::Ok, {}};
     }
     const bool can_cache_decode = (n_tokens == 1 && out_ids.size() == 1 && !need_eval_cb);
     const bool qsa_shape_match = !qsa_active_ || (

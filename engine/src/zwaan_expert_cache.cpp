@@ -80,10 +80,10 @@ void ExpertCache::destroy() {
         std::lock_guard<std::mutex> lk(promo_mu_);
         in_flight_promo_.clear();
     }
-    active_ = false;
+    active_.store(false, std::memory_order_release);
     n_layers_ = 0;
     n_experts_ = 0;
-    status_reason_ = "disabled";
+    status_reason_.store("disabled", std::memory_order_release);
     resident_slots_.store(0, std::memory_order_release);
 }
 
@@ -141,6 +141,8 @@ void ExpertCache::free_arena() {
         arena_buf_ = nullptr;
     }
     arena_ = ExpertArenaTensors{};
+    capacity_slots_.store(0, std::memory_order_release);
+    arena_vram_bytes_.store(0, std::memory_order_release);
     resident_slots_.store(0, std::memory_order_release);
     if (had_arena) {
         arena_generation_.fetch_add(1, std::memory_order_acq_rel);
@@ -253,6 +255,8 @@ bool ExpertCache::allocate_arena(uint32_t slots, std::string * err_out) {
     arena_.down_scale = t_ds;
     arena_.fused      = fused;
     arena_.capacity   = slots;
+    capacity_slots_.store(slots, std::memory_order_release);
+    arena_vram_bytes_.store(static_cast<uint64_t>(ggml_backend_buffer_get_size(arena_buf_)), std::memory_order_release);
 
     slots_.reset(new SlotEntry[slots]);
     slots_count_ = slots;
@@ -340,15 +344,20 @@ bool ExpertCache::init(
         ggml_backend_t            compute_backend,
         const ExpertCacheConfig & cfg,
         std::string *             err_out) {
+    ScopedDecodeOwner owner_guard(decode_owner_);
+    if (!owner_guard) {
+        if (err_out) { *err_out = "concurrent decode-thread ownership violation in ExpertCache::init"; }
+        return false;
+    }
     destroy();
     cfg_ = cfg;
     if (cfg.mode == ExpertCacheMode::Off) {
-        status_reason_ = "disabled";
+        status_reason_.store("disabled", std::memory_order_release);
         return true;
     }
     const auto & arch = model.arch();
     if (!gpu_dev || !compute_backend || !arch.moe.enabled || arch.moe.n_expert <= 0 || arch.n_layers <= 0) {
-        status_reason_ = "unsupported_model_or_backend";
+        status_reason_.store("unsupported_model_or_backend", std::memory_order_release);
         return true;
     }
     model_           = &model;
@@ -374,12 +383,12 @@ bool ExpertCache::init(
         if (l_fused) {
             ld.gate_up = model.gguf().find_tensor(p + "ffn_gate_up_exps.weight");
             if (!ld.gate_up || lw.ffn_gate_up_exps->ne[2] != n_experts_) {
-                status_reason_ = "missing_raw_expert_desc";
+                status_reason_.store("missing_raw_expert_desc", std::memory_order_release);
                 return true;
             }
             if (ref_set && (!fused || lw.ffn_gate_up_exps->type != t_gu ||
                             lw.ffn_gate_up_exps->ne[0] != ne_gu0 || lw.ffn_gate_up_exps->ne[1] != ne_gu1)) {
-                status_reason_ = "non_uniform_expert_shapes";
+                status_reason_.store("non_uniform_expert_shapes", std::memory_order_release);
                 return true;
             }
             if (!ref_set) {
@@ -391,7 +400,7 @@ bool ExpertCache::init(
             }
             ld.gu_stride = gu_bytes_;
             if (static_cast<uint64_t>(ld.gate_up->nbytes) != gu_bytes_ * n_experts_) {
-                status_reason_ = "non_contiguous_expert_tensor";
+                status_reason_.store("non_contiguous_expert_tensor", std::memory_order_release);
                 return true;
             }
         } else {
@@ -399,13 +408,13 @@ bool ExpertCache::init(
             ld.up   = model.gguf().find_tensor(p + "ffn_up_exps.weight");
             if (!ld.gate || !ld.up || !lw.ffn_gate_exps || !lw.ffn_up_exps ||
                 lw.ffn_gate_exps->ne[2] != n_experts_ || lw.ffn_up_exps->ne[2] != n_experts_) {
-                status_reason_ = "missing_raw_expert_desc";
+                status_reason_.store("missing_raw_expert_desc", std::memory_order_release);
                 return true;
             }
             if (ref_set && (fused || lw.ffn_gate_exps->type != t_g || lw.ffn_up_exps->type != t_u ||
                             lw.ffn_gate_exps->ne[0] != ne_g0 || lw.ffn_gate_exps->ne[1] != ne_g1 ||
                             lw.ffn_up_exps->ne[0] != ne_u0 || lw.ffn_up_exps->ne[1] != ne_u1)) {
-                status_reason_ = "non_uniform_expert_shapes";
+                status_reason_.store("non_uniform_expert_shapes", std::memory_order_release);
                 return true;
             }
             if (!ref_set) {
@@ -421,18 +430,18 @@ bool ExpertCache::init(
             ld.u_stride = u_bytes_;
             if (static_cast<uint64_t>(ld.gate->nbytes) != g_bytes_ * n_experts_ ||
                 static_cast<uint64_t>(ld.up->nbytes) != u_bytes_ * n_experts_) {
-                status_reason_ = "non_contiguous_expert_tensor";
+                status_reason_.store("non_contiguous_expert_tensor", std::memory_order_release);
                 return true;
             }
         }
         ld.down = model.gguf().find_tensor(p + "ffn_down_exps.weight");
         if (!ld.down || lw.ffn_down_exps->ne[2] != n_experts_) {
-            status_reason_ = "missing_raw_expert_desc";
+            status_reason_.store("missing_raw_expert_desc", std::memory_order_release);
             return true;
         }
         if (ref_set && (lw.ffn_down_exps->type != t_d || lw.ffn_down_exps->ne[0] != ne_d0 ||
                         lw.ffn_down_exps->ne[1] != ne_d1 || (lw.ffn_down_exps_s != nullptr) != has_ds)) {
-            status_reason_ = "non_uniform_expert_shapes";
+            status_reason_.store("non_uniform_expert_shapes", std::memory_order_release);
             return true;
         }
         if (!ref_set) {
@@ -449,20 +458,20 @@ bool ExpertCache::init(
         }
         ld.d_stride = d_bytes_;
         if (static_cast<uint64_t>(ld.down->nbytes) != d_bytes_ * n_experts_) {
-            status_reason_ = "non_contiguous_expert_tensor";
+            status_reason_.store("non_contiguous_expert_tensor", std::memory_order_release);
             return true;
         }
         if (has_ds) {
             ld.down_scale = model.gguf().find_tensor(p + "ffn_down_exps.scale");
             if (!ld.down_scale || static_cast<uint64_t>(ld.down_scale->nbytes) != ds_bytes_ * n_experts_) {
-                status_reason_ = "missing_raw_expert_scale";
+                status_reason_.store("missing_raw_expert_scale", std::memory_order_release);
                 return true;
             }
             ld.ds_stride = ds_bytes_;
         }
         // Only cache layers whose routed experts are actually on CPU host memory.
         if (lw.ffn_down_exps->buffer && !ggml_backend_buffer_is_host(lw.ffn_down_exps->buffer)) {
-            status_reason_ = "experts_already_on_gpu";
+            status_reason_.store("experts_already_on_gpu", std::memory_order_release);
             return true;
         }
         ld.valid = true;
@@ -470,14 +479,14 @@ bool ExpertCache::init(
         n_moe_layers++;
     }
     if (n_moe_layers == 0 || !ref_set) {
-        status_reason_ = "no_cpu_moe_layers";
+        status_reason_.store("no_cpu_moe_layers", std::memory_order_release);
         return true;
     }
 
     slot_bytes_ = (fused ? gu_bytes_ : (g_bytes_ + u_bytes_)) + d_bytes_ + ds_bytes_;
     uint64_t total_model_exp = 0;
     if (!checked_mul_u64_ec(n_moe_layers, n_experts_, total_model_exp)) {
-        status_reason_ = "size_overflow";
+        status_reason_.store("size_overflow", std::memory_order_release);
         return true;
     }
 
@@ -488,14 +497,14 @@ bool ExpertCache::init(
     if (!cfg.profile_path.empty()) {
         std::string perr;
         if (!load_argetrc_v1_profile(cfg.profile_path, n_layers_, n_experts_, cfg.expected_fingerprint, prof, &perr)) {
-            status_reason_ = "profile_rejected";
+            status_reason_.store("profile_rejected", std::memory_order_release);
             if (err_out) { *err_out = perr; }
             return true;
         }
         has_prof = true;
     } else if (cfg.mode == ExpertCacheMode::Static) {
         // Without a trace, fail closed cleanly (never invent fake pinning rankings).
-        status_reason_ = "missing_static_profile";
+        status_reason_.store("missing_static_profile", std::memory_order_release);
         return true;
     }
 
@@ -524,7 +533,7 @@ bool ExpertCache::init(
     gross_budget_ = budget.gross_available_bytes;
     net_budget_   = budget.net_available_bytes;
     if (budget.admitted_slots == 0) {
-        status_reason_ = budget.reason;
+        status_reason_.store(budget.reason, std::memory_order_release);
         return true;
     }
 
@@ -549,9 +558,9 @@ bool ExpertCache::init(
 
     std::string aerr;
     if (!allocate_arena(budget.admitted_slots, &aerr)) {
-        status_reason_ = "arena_alloc_failed";
         if (err_out) { *err_out = aerr; }
         destroy();
+        status_reason_.store("arena_alloc_failed", std::memory_order_release);
         return true; // fail closed to CPU fallback rather than crashing runner create
     }
 
@@ -614,13 +623,15 @@ bool ExpertCache::init(
     if (cfg.mode == ExpertCacheMode::Lfu) {
         start_promoter();
     }
-    active_ = true;
-    status_reason_ = budget.reason;
+    status_reason_.store(budget.reason, std::memory_order_release);
+    active_.store(true, std::memory_order_release);
     return true;
 }
 
 int32_t ExpertCache::lookup_and_acquire(int32_t layer, int32_t expert_id, bool acquire) {
-    if (!active_ || layer < 0 || static_cast<uint32_t>(layer) >= n_layers_ ||
+    ScopedDecodeOwner owner_guard(decode_owner_);
+    if (!owner_guard) { return -1; }
+    if (!active_.load(std::memory_order_acquire) || layer < 0 || static_cast<uint32_t>(layer) >= n_layers_ ||
         expert_id < 0 || static_cast<uint32_t>(expert_id) >= n_experts_) {
         return -1;
     }
@@ -662,7 +673,9 @@ void ExpertCache::release_acquired_slots(
         ggml_backend_event_t use_event,
         uint64_t             step,
         bool                 gpu_work_submitted) {
-    if (!active_ || !slots || n_slots <= 0) { return; }
+    ScopedDecodeOwner owner_guard(decode_owner_);
+    if (!owner_guard) { return; }
+    if (!active_.load(std::memory_order_acquire) || !slots || n_slots <= 0) { return; }
     for (int32_t i = 0; i < n_slots; ++i) {
         const int32_t si = slots[i];
         if (si < 0 || static_cast<size_t>(si) >= slots_count_) { continue; }
@@ -704,13 +717,13 @@ void ExpertCache::release_acquired_slots(
 
 ExpertCacheStats ExpertCache::stats() const {
     ExpertCacheStats st{};
-    st.active = active_;
+    st.active = active_.load(std::memory_order_acquire);
     st.mode = cfg_.mode;
-    st.status_reason = status_reason_;
-    st.capacity_slots = arena_.capacity;
+    st.status_reason = status_reason_.load(std::memory_order_acquire);
+    st.capacity_slots = capacity_slots_.load(std::memory_order_acquire);
     st.resident_slots = resident_slots_.load(std::memory_order_acquire);
     st.pinned_on_load = pinned_on_load_;
-    st.arena_vram_bytes = arena_buf_ ? static_cast<uint64_t>(ggml_backend_buffer_get_size(arena_buf_)) : 0;
+    st.arena_vram_bytes = arena_vram_bytes_.load(std::memory_order_acquire);
     st.staging_host_bytes = static_cast<uint64_t>(stage_cap_);
     st.single_expert_bytes = slot_bytes_;
     st.gross_budget_bytes = gross_budget_;
@@ -731,6 +744,7 @@ ExpertCacheStats ExpertCache::stats() const {
     st.promo_wait_evict_us = promo_wait_evict_us_.load(std::memory_order_relaxed);
     st.null_event_sync_fallbacks = null_event_sync_fallbacks_.load(std::memory_order_relaxed);
     st.vram_pressure_shrinks = vram_pressure_shrinks_.load(std::memory_order_relaxed);
+    st.owner_violations = decode_owner_.violations();
     st.tokens_observed = tokens_obs_.load(std::memory_order_relaxed);
     return st;
 }

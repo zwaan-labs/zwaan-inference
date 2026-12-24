@@ -172,6 +172,7 @@ void Qwen2Runner::set_cpu_threads(int32_t n_threads) {
         set_n_threads_fn_(cpu_backend_, clamped);
         cur_threads_ = clamped;
     }
+    if (set_n_threads_fn_ && gpu_backend_ && ggml_backend_dev_type(ggml_backend_get_device(gpu_backend_)) == GGML_BACKEND_DEVICE_TYPE_CPU) { set_n_threads_fn_(gpu_backend_, clamped); }
 }
 
 bool Qwen2Runner::recreate_sched(bool op_offload) {

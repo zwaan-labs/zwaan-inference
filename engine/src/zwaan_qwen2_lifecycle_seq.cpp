@@ -103,7 +103,28 @@ int32_t Qwen2Runner::kv_n_used() const {
     return static_cast<int32_t>(pkv_.stats().total_logical_tokens);
 }
 
+void Qwen2Runner::release_split_exec_buffers() {
+    if (!split_exec_) { return; }
+    if (last_logits_tensor_ && last_logits_tensor_ == split_exec_->last_logits_tensor()) {
+        last_logits_tensor_ = nullptr;
+        gpu_argmax_ready_ = false;
+    }
+    split_exec_->release_buffers();
+}
+
+void Qwen2Runner::enforce_expert_cache_vram_reserve() {
+    if (!expert_cache_) { return; }
+    expert_cache_->enforce_vram_reserve();
+    if (!expert_cache_->active() && split_exec_ && split_exec_->has_buffers()) {
+        release_split_exec_buffers();
+    }
+}
+
 ExecResult Qwen2Runner::reset() {
+    SingleThreadOwner::ScopedGuard owner_guard(decode_owner_);
+    if (!owner_guard) {
+        return {ExecStatus::InternalError, "concurrent decode-thread ownership violation in Qwen2Runner::reset"};
+    }
     if (invalidated_.load(std::memory_order_acquire)) {
         return {ExecStatus::ContextInvalid, "invalidated context cannot be reset; recreate"};
     }
@@ -144,7 +165,7 @@ ExecResult Qwen2Runner::reset() {
     if (expert_cache_) {
         expert_cache_->flush_promotions();
         expert_cache_->reset_cancel();
-        expert_cache_->enforce_vram_reserve();
+        enforce_expert_cache_vram_reserve();
     }
     return {ExecStatus::Ok, {}};
 }
@@ -648,6 +669,10 @@ ExecResult Qwen2Runner::eval_batch(
         const int32_t * seq_ids,
         const uint8_t * logits_mask,
         size_t          n_tokens) {
+    SingleThreadOwner::ScopedGuard owner_guard(decode_owner_);
+    if (!owner_guard) {
+        return {ExecStatus::InternalError, "concurrent decode-thread ownership violation in Qwen2Runner::eval_batch"};
+    }
     if (!tokens || !positions || n_tokens == 0) {
         return {ExecStatus::InvalidArgument, "tokens/positions pointer null or n_tokens == 0"};
     }

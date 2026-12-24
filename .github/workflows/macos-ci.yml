@@ -286,6 +286,15 @@ jobs:
           DYLD_LIBRARY_PATH="$PWD/build-native/out:$PWD/build-ggml-cpu/bin" \
             /tmp/test_zwaan_paged_kv
 
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Iengine/include_internal -Iggml-substrate/ggml/include \
+            tests/cpp/test_zwaan_expert_cache.cpp \
+            -L"$PWD/build-native/out" -L"$PWD/build-ggml-cpu/bin" \
+            -Wl,-rpath,"$PWD/build-native/out" -Wl,-rpath,"$PWD/build-ggml-cpu/bin" \
+            -lzwaan_native_runtime -lzwaan_native_core -lggml -lggml-base -pthread -o /tmp/test_zwaan_expert_cache
+          ZWAAN_BACKEND_DIR="$PWD/build-ggml-cpu/bin" \
+          DYLD_LIBRARY_PATH="$PWD/build-native/out:$PWD/build-ggml-cpu/bin" \
+            /tmp/test_zwaan_expert_cache
+
       - name: Rust format, clippy, unit tests, and release binaries
         run: |
           set -euo pipefail

@@ -12,7 +12,7 @@
 #include "gguf.h"
 
 #include <atomic>
-#include <cassert>
+#include <cstdlib>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -26,6 +26,13 @@
 #include <vector>
 
 using namespace zwaan::native;
+#define ZWAAN_CHECK(cond) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        std::abort(); \
+    } \
+} while (0)
+
 
 namespace {
 
@@ -164,32 +171,32 @@ ggml_backend_dev_t find_cpu_dev() {
 void verify_slot_invariants(ExpertCache & ec, uint32_t n_layers, uint32_t n_experts, bool after_flush) {
     const uint32_t cap = ec.capacity();
     const auto st = ec.stats();
-    assert(st.resident_slots <= cap);
+    ZWAAN_CHECK(st.resident_slots <= cap);
     std::vector<int32_t> slot_owner(cap, -1);
     uint32_t mapped = 0;
     for (uint32_t l = 0; l < n_layers; ++l) {
         for (uint32_t e = 0; e < n_experts; ++e) {
             const int32_t sl = ec.lookup_and_acquire(static_cast<int32_t>(l), static_cast<int32_t>(e), /*acquire=*/false);
             if (sl >= 0) {
-                assert(static_cast<uint32_t>(sl) < cap);
+                ZWAAN_CHECK(static_cast<uint32_t>(sl) < cap);
                 // Exclusive slot ownership invariant: no two (layer, expert) pairs may ever alias one slot.
-                assert(slot_owner[static_cast<size_t>(sl)] == -1);
+                ZWAAN_CHECK(slot_owner[static_cast<size_t>(sl)] == -1);
                 slot_owner[static_cast<size_t>(sl)] = static_cast<int32_t>(l * n_experts + e);
                 mapped++;
             }
         }
     }
-    assert(mapped <= cap);
+    ZWAAN_CHECK(mapped <= cap);
     if (after_flush) {
-        assert(mapped == st.resident_slots);
+        ZWAAN_CHECK(mapped == st.resident_slots);
         uint32_t ready_slots = 0;
         for (uint32_t s = 0; s < cap; ++s) {
-            assert(ec.slot_refcount(s) == 0);
+            ZWAAN_CHECK(ec.slot_refcount(s) == 0);
             const auto sst = ec.slot_state(s);
-            assert(sst == ExpertSlotState::Free || sst == ExpertSlotState::Ready);
+            ZWAAN_CHECK(sst == ExpertSlotState::Free || sst == ExpertSlotState::Ready);
             if (sst == ExpertSlotState::Ready) { ready_slots++; }
         }
-        assert(ready_slots == st.resident_slots);
+        ZWAAN_CHECK(ready_slots == st.resident_slots);
     }
 }
 
@@ -209,8 +216,8 @@ static void test_budget_admission() {
         in.total_model_experts = 3840;
         in.alloc_overhead_frac = 0.08;
         const auto b = compute_expert_cache_budget(in);
-        assert(b.admitted_slots > 450 && b.admitted_slots < 560);
-        assert(std::strcmp(b.reason, "admitted") == 0);
+        ZWAAN_CHECK(b.admitted_slots > 450 && b.admitted_slots < 560);
+        ZWAAN_CHECK(std::strcmp(b.reason, "admitted") == 0);
     }
     // oo=1 extra workspace delta shrinks slots deterministically
     {
@@ -223,7 +230,7 @@ static void test_budget_admission() {
         in.total_model_experts     = 3840;
         in.alloc_overhead_frac     = 0.08;
         const auto b = compute_expert_cache_budget(in);
-        assert(b.admitted_slots > 380 && b.admitted_slots < 430);
+        ZWAAN_CHECK(b.admitted_slots > 380 && b.admitted_slots < 430);
     }
     // CRITICAL host pressure fails closed to 0
     {
@@ -233,8 +240,8 @@ static void test_budget_admission() {
         in.total_model_experts = 3840;
         in.host_pressure       = ZWAAN_PRESSURE_CRITICAL;
         const auto b = compute_expert_cache_budget(in);
-        assert(b.admitted_slots == 0);
-        assert(std::strcmp(b.reason, "host_pressure_critical") == 0);
+        ZWAAN_CHECK(b.admitted_slots == 0);
+        ZWAAN_CHECK(std::strcmp(b.reason, "host_pressure_critical") == 0);
     }
     // Insufficient VRAM & overflow fail closed to 0
     {
@@ -244,10 +251,10 @@ static void test_budget_admission() {
         in.kv_growth_reserve_bytes = 100ULL * MiB;
         in.single_expert_bytes     = EXP;
         in.total_model_experts     = 3840;
-        assert(compute_expert_cache_budget(in).admitted_slots == 0);
+        ZWAAN_CHECK(compute_expert_cache_budget(in).admitted_slots == 0);
         in.free_vram_bytes         = 500ULL * MiB;
         in.extra_ws_reserved_bytes = UINT64_MAX - 10ULL;
-        assert(compute_expert_cache_budget(in).admitted_slots == 0);
+        ZWAAN_CHECK(compute_expert_cache_budget(in).admitted_slots == 0);
     }
     // User cap & model expert count cap
     {
@@ -257,9 +264,9 @@ static void test_budget_admission() {
         in.total_model_experts = 64;
         in.max_slots_cap       = 32;
         const auto b = compute_expert_cache_budget(in);
-        assert(b.admitted_slots == 32 && std::strcmp(b.reason, "capped_by_user") == 0);
+        ZWAAN_CHECK(b.admitted_slots == 32 && std::strcmp(b.reason, "capped_by_user") == 0);
         in.max_slots_cap = 0;
-        assert(compute_expert_cache_budget(in).admitted_slots == 64);
+        ZWAAN_CHECK(compute_expert_cache_budget(in).admitted_slots == 64);
     }
     // Below one slot
     {
@@ -269,7 +276,7 @@ static void test_budget_admission() {
         in.single_expert_bytes = EXP;
         in.total_model_experts = 100;
         const auto b = compute_expert_cache_budget(in);
-        assert(b.admitted_slots == 0 && std::strcmp(b.reason, "below_one_slot") == 0);
+        ZWAAN_CHECK(b.admitted_slots == 0 && std::strcmp(b.reason, "below_one_slot") == 0);
     }
 }
 
@@ -286,7 +293,7 @@ static void test_host_pressure_separation() {
         s.psi_available = true;
         s.psi_some_avg10 = 0.05;
         s.psi_full_avg10 = 0.01;
-        assert(evaluate_expert_cache_host_pressure(s, kStaging) == ZWAAN_PRESSURE_NORMAL);
+        ZWAAN_CHECK(evaluate_expert_cache_host_pressure(s, kStaging) == ZWAAN_PRESSURE_NORMAL);
     }
     // 2. Desktop cold 512 MiB disk swapfile 92% full, 24 GiB MemAvailable, ~0% PSI:
     //    CPU_REPACK strict pressure_level() stays CRITICAL, while ExpertCache (~4 MiB staging)
@@ -304,8 +311,8 @@ static void test_host_pressure_separation() {
         s.psi_available = true;
         s.psi_some_avg10 = 0.02;
         s.psi_full_avg10 = 0.0;
-        assert(s.pressure_level() == ZWAAN_PRESSURE_CRITICAL);
-        assert(evaluate_expert_cache_host_pressure(s, kStaging) == ZWAAN_PRESSURE_ELEVATED);
+        ZWAAN_CHECK(s.pressure_level() == ZWAAN_PRESSURE_CRITICAL);
+        ZWAAN_CHECK(evaluate_expert_cache_host_pressure(s, kStaging) == ZWAAN_PRESSURE_ELEVATED);
     }
     // 3. Genuine low MemAvailable -> CRITICAL (fail closed)
     {
@@ -313,7 +320,7 @@ static void test_host_pressure_separation() {
         s.mem_total_bytes = 32 * GiB;
         s.mem_available_bytes = 1024 * MiB; // below 6% dynamic OS reserve (1966 MiB)
         s.psi_available = true;
-        assert(evaluate_expert_cache_host_pressure(s, kStaging) == ZWAAN_PRESSURE_CRITICAL);
+        ZWAAN_CHECK(evaluate_expert_cache_host_pressure(s, kStaging) == ZWAAN_PRESSURE_CRITICAL);
     }
     // 4. Active Linux PSI memory stalling -> CRITICAL (fail closed)
     {
@@ -322,7 +329,7 @@ static void test_host_pressure_separation() {
         s.mem_available_bytes = 20 * GiB;
         s.psi_available = true;
         s.psi_full_avg10 = 12.0;
-        assert(evaluate_expert_cache_host_pressure(s, kStaging) == ZWAAN_PRESSURE_CRITICAL);
+        ZWAAN_CHECK(evaluate_expert_cache_host_pressure(s, kStaging) == ZWAAN_PRESSURE_CRITICAL);
     }
     // 5. Physical zram RAM > 25% of host RAM -> CRITICAL (fail closed)
     {
@@ -331,7 +338,7 @@ static void test_host_pressure_separation() {
         s.mem_available_bytes = 16 * GiB;
         s.swap_breakdown_available = true;
         s.zram_compr_bytes = 9 * GiB;
-        assert(evaluate_expert_cache_host_pressure(s, kStaging) == ZWAAN_PRESSURE_CRITICAL);
+        ZWAAN_CHECK(evaluate_expert_cache_host_pressure(s, kStaging) == ZWAAN_PRESSURE_CRITICAL);
     }
     // 6. Cgroup ceiling exhausted -> CRITICAL (fail closed)
     {
@@ -341,7 +348,7 @@ static void test_host_pressure_separation() {
         s.cgroup_limit_bytes = 4 * GiB;
         s.cgroup_current_bytes = 4 * GiB;
         s.cgroup_inactive_file_bytes = 0;
-        assert(evaluate_expert_cache_host_pressure(s, kStaging) == ZWAAN_PRESSURE_CRITICAL);
+        ZWAAN_CHECK(evaluate_expert_cache_host_pressure(s, kStaging) == ZWAAN_PRESSURE_CRITICAL);
     }
     // 7. Swap exhausted with tight RAM (below ample_ram_floor) -> CRITICAL (fail closed)
     {
@@ -351,7 +358,7 @@ static void test_host_pressure_separation() {
         s.swap_breakdown_available = true;
         s.disk_swap_total_bytes = 512 * MiB;
         s.disk_swap_free_bytes = 16 * MiB;
-        assert(evaluate_expert_cache_host_pressure(s, kStaging) == ZWAAN_PRESSURE_CRITICAL);
+        ZWAAN_CHECK(evaluate_expert_cache_host_pressure(s, kStaging) == ZWAAN_PRESSURE_CRITICAL);
     }
     // 8. Windows commit exhaustion & macOS Darwin critical -> CRITICAL (fail closed)
     {
@@ -360,13 +367,13 @@ static void test_host_pressure_separation() {
         w.mem_available_bytes = 8 * GiB;
         w.win_commit_limit_bytes = 16 * GiB;
         w.win_commit_avail_bytes = 256 * MiB;
-        assert(evaluate_expert_cache_host_pressure(w, kStaging) == ZWAAN_PRESSURE_CRITICAL);
+        ZWAAN_CHECK(evaluate_expert_cache_host_pressure(w, kStaging) == ZWAAN_PRESSURE_CRITICAL);
 
         ZwaanHostMemorySnapshot m{};
         m.mem_total_bytes = 16 * GiB;
         m.mem_available_bytes = 12 * GiB;
         m.darwin_pressure_level = 4;
-        assert(evaluate_expert_cache_host_pressure(m, kStaging) == ZWAAN_PRESSURE_CRITICAL);
+        ZWAAN_CHECK(evaluate_expert_cache_host_pressure(m, kStaging) == ZWAAN_PRESSURE_CRITICAL);
     }
 }
 
@@ -383,30 +390,30 @@ static void test_argetrc_loader(const ScopedTempDir & tmp) {
     ring.push(e1);
     ring.push(e2);
     ring.push(e3);
-    assert(ring.write_argetrc_v1(path, 2, 8, 2, "3eca3b8f6d7baf21"));
+    ZWAAN_CHECK(ring.write_argetrc_v1(path, 2, 8, 2, "3eca3b8f6d7baf21"));
 
     ArgetrcProfile prof{};
     std::string err;
-    assert(load_argetrc_v1_profile(path, 2, 8, "3eca3b8f", prof, &err));
-    assert(prof.decode_records == 2);
-    assert(prof.ranked_global[0].first == 0 && prof.ranked_global[0].second == 3);
-    assert(prof.counts[0 * 8 + 3] == 2);
-    assert(prof.counts[1 * 8 + 5] == 0); // prefill ignored for decode ranking
+    ZWAAN_CHECK(load_argetrc_v1_profile(path, 2, 8, "3eca3b8f", prof, &err));
+    ZWAAN_CHECK(prof.decode_records == 2);
+    ZWAAN_CHECK(prof.ranked_global[0].first == 0 && prof.ranked_global[0].second == 3);
+    ZWAAN_CHECK(prof.counts[0 * 8 + 3] == 2);
+    ZWAAN_CHECK(prof.counts[1 * 8 + 5] == 0); // prefill ignored for decode ranking
 
     // Fingerprint mismatch & layer count mismatch fail closed
-    assert(!load_argetrc_v1_profile(path, 2, 8, "deadbeef", prof, &err));
-    assert(!load_argetrc_v1_profile(path, 4, 8, "", prof, &err));
+    ZWAAN_CHECK(!load_argetrc_v1_profile(path, 2, 8, "deadbeef", prof, &err));
+    ZWAAN_CHECK(!load_argetrc_v1_profile(path, 4, 8, "", prof, &err));
 }
 
 static void test_production_expert_cache_runtime(const ScopedTempDir & tmp) {
     ggml_backend_dev_t cpu_dev = find_cpu_dev();
-    assert(cpu_dev && "CPU GGML backend device required");
+    ZWAAN_CHECK(cpu_dev && "CPU GGML backend device required");
     ggml_backend_t compute_be = ggml_backend_dev_init(cpu_dev, nullptr);
-    assert(compute_be != nullptr);
+    ZWAAN_CHECK(compute_be != nullptr);
 
     const TinyMoeFixture spec{};
     const std::string gguf_path = tmp.file("tiny_olmoe.gguf");
-    assert(write_tiny_olmoe_gguf(spec, gguf_path));
+    ZWAAN_CHECK(write_tiny_olmoe_gguf(spec, gguf_path));
 
     // Create a matching ARGETRC profile for our synthetic 2x16 MoE model.
     const std::string prof_path = tmp.file("tiny_olmoe.argetrc");
@@ -422,7 +429,7 @@ static void test_production_expert_cache_runtime(const ScopedTempDir & tmp) {
                 ring.push(e);
             }
         }
-        assert(ring.write_argetrc_v1(prof_path, static_cast<uint32_t>(spec.n_layers),
+        ZWAAN_CHECK(ring.write_argetrc_v1(prof_path, static_cast<uint32_t>(spec.n_layers),
                                      static_cast<uint32_t>(spec.n_expert),
                                      static_cast<uint32_t>(spec.n_expert_used),
                                      "abcdef0123456789"));
@@ -436,7 +443,7 @@ static void test_production_expert_cache_runtime(const ScopedTempDir & tmp) {
         wcfg.n_gpu_layers = 0;
         wcfg.offload_routed_experts = false;
         const auto lr = NativeWeightModel::load(gguf_path, wcfg, nommap_model);
-        assert(lr.ok && !nommap_model->gguf().is_mapped());
+        ZWAAN_CHECK(lr.ok && !nommap_model->gguf().is_mapped());
     }
 
     // 1a. Consistent Static/Lfu profile rejection fail-closed behavior (P2-4).
@@ -445,23 +452,23 @@ static void test_production_expert_cache_runtime(const ScopedTempDir & tmp) {
         ExpertCacheConfig cfg{};
         cfg.mode = ExpertCacheMode::Static;
         cfg.profile_path = "";
-        assert(ec.init(*nommap_model, cpu_dev, compute_be, cfg));
-        assert(!ec.active());
-        assert(std::strcmp(ec.stats().status_reason, "missing_static_profile") == 0);
+        ZWAAN_CHECK(ec.init(*nommap_model, cpu_dev, compute_be, cfg));
+        ZWAAN_CHECK(!ec.active());
+        ZWAAN_CHECK(std::strcmp(ec.stats().status_reason, "missing_static_profile") == 0);
 
         cfg.profile_path = prof_path;
         cfg.expected_fingerprint = "00000000bad";
         std::string perr;
-        assert(ec.init(*nommap_model, cpu_dev, compute_be, cfg, &perr));
-        assert(!ec.active());
-        assert(std::strcmp(ec.stats().status_reason, "profile_rejected") == 0);
-        assert(!perr.empty());
+        ZWAAN_CHECK(ec.init(*nommap_model, cpu_dev, compute_be, cfg, &perr));
+        ZWAAN_CHECK(!ec.active());
+        ZWAAN_CHECK(std::strcmp(ec.stats().status_reason, "profile_rejected") == 0);
+        ZWAAN_CHECK(!perr.empty());
 
         cfg.mode = ExpertCacheMode::Lfu;
         perr.clear();
-        assert(ec.init(*nommap_model, cpu_dev, compute_be, cfg, &perr));
-        assert(!ec.active());
-        assert(std::strcmp(ec.stats().status_reason, "profile_rejected") == 0);
+        ZWAAN_CHECK(ec.init(*nommap_model, cpu_dev, compute_be, cfg, &perr));
+        ZWAAN_CHECK(!ec.active());
+        ZWAAN_CHECK(std::strcmp(ec.stats().status_reason, "profile_rejected") == 0);
     }
 
     // 1b. Non-mmap Static promotion copies exact raw GGUF bytes into arena (P2-2).
@@ -472,11 +479,11 @@ static void test_production_expert_cache_runtime(const ScopedTempDir & tmp) {
         cfg.profile_path = prof_path;
         cfg.expected_fingerprint = "abcdef01";
         cfg.max_slots_cap = 4;
-        assert(ec.init(*nommap_model, cpu_dev, compute_be, cfg));
-        assert(ec.active() && ec.capacity() == 4 && ec.stats().resident_slots == 4);
+        ZWAAN_CHECK(ec.init(*nommap_model, cpu_dev, compute_be, cfg));
+        ZWAAN_CHECK(ec.active() && ec.capacity() == 4 && ec.stats().resident_slots == 4);
 
         const auto arena = ec.arena();
-        assert(!arena.fused && arena.gate && arena.up && arena.down);
+        ZWAAN_CHECK(!arena.fused && arena.gate && arena.up && arena.down);
         const uint64_t g_stride = static_cast<uint64_t>(arena.gate->nb[2]);
         const uint64_t d_stride = static_cast<uint64_t>(arena.down->nb[2]);
         std::vector<uint8_t> expected_g(g_stride), expected_d(d_stride);
@@ -484,20 +491,20 @@ static void test_production_expert_cache_runtime(const ScopedTempDir & tmp) {
         for (int32_t l = 0; l < spec.n_layers; ++l) {
             const auto * td_g = nommap_model->gguf().find_tensor("blk." + std::to_string(l) + ".ffn_gate_exps.weight");
             const auto * td_d = nommap_model->gguf().find_tensor("blk." + std::to_string(l) + ".ffn_down_exps.weight");
-            assert(td_g && td_d);
+            ZWAAN_CHECK(td_g && td_d);
             for (int32_t e = 0; e < spec.n_expert; ++e) {
                 const int32_t sl = ec.lookup_and_acquire(l, e, false);
                 if (sl < 0) { continue; }
-                assert(nommap_model->gguf().read_tensor_slice(*td_g, static_cast<uint64_t>(e) * g_stride, g_stride, expected_g.data()).ok());
-                assert(nommap_model->gguf().read_tensor_slice(*td_d, static_cast<uint64_t>(e) * d_stride, d_stride, expected_d.data()).ok());
+                ZWAAN_CHECK(nommap_model->gguf().read_tensor_slice(*td_g, static_cast<uint64_t>(e) * g_stride, g_stride, expected_g.data()).ok());
+                ZWAAN_CHECK(nommap_model->gguf().read_tensor_slice(*td_d, static_cast<uint64_t>(e) * d_stride, d_stride, expected_d.data()).ok());
                 const uint8_t * got_g = static_cast<const uint8_t *>(arena.gate->data) + static_cast<size_t>(sl) * g_stride;
                 const uint8_t * got_d = static_cast<const uint8_t *>(arena.down->data) + static_cast<size_t>(sl) * d_stride;
-                assert(std::memcmp(got_g, expected_g.data(), g_stride) == 0);
-                assert(std::memcmp(got_d, expected_d.data(), d_stride) == 0);
+                ZWAAN_CHECK(std::memcmp(got_g, expected_g.data(), g_stride) == 0);
+                ZWAAN_CHECK(std::memcmp(got_d, expected_d.data(), d_stride) == 0);
                 checked++;
             }
         }
-        assert(checked == 4);
+        ZWAAN_CHECK(checked == 4);
     }
 
     // 2. High-churn concurrent LFU promoter stress under TSan & ASan/UBSan/LSan (P0-2, P0-3, P1-3, P2-3).
@@ -513,8 +520,8 @@ static void test_production_expert_cache_runtime(const ScopedTempDir & tmp) {
         cfg.lfu_min_admit_score = 0.5;
         cfg.lfu_max_promos_per_tok = 4;
         cfg.force_null_events_for_test = true; // Force P2-3 null-event sync fallback path!
-        assert(ec.init(*nommap_model, cpu_dev, compute_be, cfg));
-        assert(ec.active() && ec.capacity() == 4);
+        ZWAAN_CHECK(ec.init(*nommap_model, cpu_dev, compute_be, cfg));
+        ZWAAN_CHECK(ec.active() && ec.capacity() == 4);
 
         auto run_churn = [&](uint64_t step_start, uint64_t n_steps) {
             for (uint64_t step = step_start; step < step_start + n_steps; ++step) {
@@ -563,9 +570,9 @@ static void test_production_expert_cache_runtime(const ScopedTempDir & tmp) {
                     static_cast<unsigned long long>(st1.promotions_skipped_busy),
                     static_cast<unsigned long long>(st1.null_event_sync_fallbacks),
                     static_cast<unsigned long long>(st1.promotions_failed));
-        assert(st1.promotions_completed >= 40);
-        assert(st1.evictions >= 30);
-        assert(st1.null_event_sync_fallbacks > 0);
+        ZWAAN_CHECK(st1.promotions_completed >= 40);
+        ZWAAN_CHECK(st1.evictions >= 30);
+        ZWAAN_CHECK(st1.null_event_sync_fallbacks > 0);
 
         // 2b. Promotion failure injection rolls slot cleanly back to Free without breaking accounting.
         const uint64_t fail0 = ec.stats().promotions_failed;
@@ -574,66 +581,66 @@ static void test_production_expert_cache_runtime(const ScopedTempDir & tmp) {
         ec.flush_promotions();
         verify_slot_invariants(ec, static_cast<uint32_t>(spec.n_layers),
                                static_cast<uint32_t>(spec.n_expert), /*after_flush=*/true);
-        assert(ec.stats().promotions_failed >= fail0 + 1);
+        ZWAAN_CHECK(ec.stats().promotions_failed >= fail0 + 1);
 
         // 2c. Cancel + reset_cancel recovery (P1-3).
         ec.cancel_promotions();
-        assert(ec.is_cancelled());
+        ZWAAN_CHECK(ec.is_cancelled());
         ec.flush_promotions();
         const uint64_t enq_c0 = ec.stats().promotions_enqueued;
         run_churn(321, 20);
         ec.flush_promotions();
-        assert(ec.stats().promotions_enqueued == enq_c0);
+        ZWAAN_CHECK(ec.stats().promotions_enqueued == enq_c0);
 
         ec.reset_cancel();
-        assert(!ec.is_cancelled());
+        ZWAAN_CHECK(!ec.is_cancelled());
         run_churn(341, 40);
         ec.flush_promotions();
         verify_slot_invariants(ec, static_cast<uint32_t>(spec.n_layers),
                                static_cast<uint32_t>(spec.n_expert), /*after_flush=*/true);
-        assert(ec.stats().promotions_enqueued > enq_c0);
+        ZWAAN_CHECK(ec.stats().promotions_enqueued > enq_c0);
 
         // 2d. Repeated resize_slots lifecycle: shrink -> grow -> 0 -> grow + arena_generation monotonicity (P0-3).
         const uint64_t gen0 = ec.arena_generation();
         std::string rerr;
-        assert(ec.resize_slots(2, &rerr));
-        assert(ec.active() && ec.capacity() == 2 && ec.arena_generation() > gen0);
+        ZWAAN_CHECK(ec.resize_slots(2, &rerr));
+        ZWAAN_CHECK(ec.active() && ec.capacity() == 2 && ec.arena_generation() > gen0);
         const uint64_t gen1 = ec.arena_generation();
         run_churn(381, 30);
         ec.flush_promotions();
         verify_slot_invariants(ec, static_cast<uint32_t>(spec.n_layers),
                                static_cast<uint32_t>(spec.n_expert), /*after_flush=*/true);
 
-        assert(ec.resize_slots(6, &rerr));
-        assert(ec.active() && ec.capacity() == 6 && ec.arena_generation() > gen1);
+        ZWAAN_CHECK(ec.resize_slots(6, &rerr));
+        ZWAAN_CHECK(ec.active() && ec.capacity() == 6 && ec.arena_generation() > gen1);
         const uint64_t gen2 = ec.arena_generation();
         run_churn(411, 30);
         ec.flush_promotions();
         verify_slot_invariants(ec, static_cast<uint32_t>(spec.n_layers),
                                static_cast<uint32_t>(spec.n_expert), /*after_flush=*/true);
 
-        assert(ec.resize_slots(0, &rerr));
-        assert(!ec.active() && ec.capacity() == 0 && ec.arena_generation() > gen2);
+        ZWAAN_CHECK(ec.resize_slots(0, &rerr));
+        ZWAAN_CHECK(!ec.active() && ec.capacity() == 0 && ec.arena_generation() > gen2);
         const uint64_t gen3 = ec.arena_generation();
 
-        assert(ec.resize_slots(4, &rerr));
-        assert(ec.active() && ec.capacity() == 4 && ec.arena_generation() > gen3);
+        ZWAAN_CHECK(ec.resize_slots(4, &rerr));
+        ZWAAN_CHECK(ec.active() && ec.capacity() == 4 && ec.arena_generation() > gen3);
         run_churn(441, 30);
         ec.flush_promotions();
         verify_slot_invariants(ec, static_cast<uint32_t>(spec.n_layers),
                                static_cast<uint32_t>(spec.n_expert), /*after_flush=*/true);
 
         // 2e. Allocation failure on absurd resize fails closed cleanly without leaking or crashing.
-        assert(!ec.resize_slots(std::numeric_limits<uint32_t>::max() / 2u, &rerr));
-        assert(!ec.active() && ec.capacity() == 0);
-        assert(std::strcmp(ec.stats().status_reason, "resize_alloc_failed") == 0);
+        ZWAAN_CHECK(!ec.resize_slots(std::numeric_limits<uint32_t>::max() / 2u, &rerr));
+        ZWAAN_CHECK(!ec.active() && ec.capacity() == 0);
+        ZWAAN_CHECK(std::strcmp(ec.stats().status_reason, "resize_alloc_failed") == 0);
 
         // 2f. Teardown with active un-flushed promotion queue must not deadlock, leak, or race.
-        assert(ec.resize_slots(4, &rerr));
-        assert(ec.active());
+        ZWAAN_CHECK(ec.resize_slots(4, &rerr));
+        ZWAAN_CHECK(ec.active());
         run_churn(471, 25);
         ec.destroy(); // intentionally without flush_promotions()!
-        assert(!ec.active() && ec.capacity() == 0);
+        ZWAAN_CHECK(!ec.active() && ec.capacity() == 0);
     }
 
     ggml_backend_free(compute_be);

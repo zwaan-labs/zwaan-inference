@@ -144,6 +144,7 @@ ExecResult Qwen2Runner::reset() {
     if (expert_cache_) {
         expert_cache_->flush_promotions();
         expert_cache_->reset_cancel();
+        expert_cache_->enforce_vram_reserve();
     }
     return {ExecStatus::Ok, {}};
 }

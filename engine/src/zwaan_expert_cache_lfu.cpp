@@ -450,7 +450,7 @@ bool ExpertCache::resize_slots(uint32_t new_slots, std::string * err_out) {
                                  slots_[i].last_use_step, slots_[i].last_promo_step});
             }
         }
-        std::sort(saved.begin(), saved.end(), [](const SavedExpert & a, const SavedExpert & b) {
+        std::stable_sort(saved.begin(), saved.end(), [](const SavedExpert & a, const SavedExpert & b) {
             return a.score > b.score;
         });
     }
@@ -492,6 +492,56 @@ bool ExpertCache::resize_slots(uint32_t new_slots, std::string * err_out) {
     if (cfg_.mode == ExpertCacheMode::Lfu) {
         start_promoter();
     }
+    return true;
+}
+
+bool ExpertCache::enforce_vram_reserve(std::string * err_out) {
+    if (!active_ || !gpu_dev_ || arena_.capacity == 0 || slot_bytes_ == 0 || cfg_.vram_reserve_bytes == 0) {
+        return false;
+    }
+    size_t free_vram = 0, total_vram = 0;
+    ggml_backend_dev_memory(gpu_dev_, &free_vram, &total_vram);
+    if (total_vram == 0 || static_cast<uint64_t>(free_vram) >= cfg_.vram_reserve_bytes) {
+        return false;
+    }
+    constexpr uint64_t kHysteresisBytes = 16ULL << 20;
+    const uint32_t cur_cap = arena_.capacity;
+    const uint32_t target = compute_vram_pressure_target_slots(
+        static_cast<uint64_t>(free_vram),
+        cfg_.vram_reserve_bytes,
+        kHysteresisBytes,
+        slot_bytes_,
+        cur_cap);
+    if (target >= cur_cap) {
+        return false;
+    }
+    std::string rerr;
+    const bool ok = resize_slots(target, &rerr);
+    vram_pressure_shrinks_.fetch_add(1, std::memory_order_relaxed);
+    if (!ok || target == 0) {
+        status_reason_ = "vram_pressure_released";
+        if (!ok && err_out) { *err_out = rerr; }
+        return true;
+    }
+    // Verify post-shrink headroom (guards against driver pool fragmentation or a
+    // second external GPU allocation arriving during resize). Bounded to one retry.
+    size_t post_free = 0, post_total = 0;
+    ggml_backend_dev_memory(gpu_dev_, &post_free, &post_total);
+    if (post_total > 0 && static_cast<uint64_t>(post_free) < cfg_.vram_reserve_bytes) {
+        const uint32_t target2 = compute_vram_pressure_target_slots(
+            static_cast<uint64_t>(post_free),
+            cfg_.vram_reserve_bytes,
+            kHysteresisBytes,
+            slot_bytes_,
+            arena_.capacity);
+        const uint32_t final_target = (target2 < arena_.capacity) ? target2 : 0u;
+        const bool ok2 = resize_slots(final_target, &rerr);
+        vram_pressure_shrinks_.fetch_add(1, std::memory_order_relaxed);
+        if (!ok2 && err_out) { *err_out = rerr; }
+        status_reason_ = active_ ? "vram_pressure_shrunk" : "vram_pressure_released";
+        return true;
+    }
+    status_reason_ = "vram_pressure_shrunk";
     return true;
 }
 

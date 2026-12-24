@@ -133,6 +133,34 @@ inline ExpertCacheBudget compute_expert_cache_budget(const ExpertCacheBudgetInpu
     return out;
 }
 
+// Pure calculation for reactive mid-run VRAM reserve protection.
+// When an external GPU client arrives after admission and drives live free VRAM below
+// reserve_bytes, computes a reduced slot target freeing deficit + hysteresis_bytes
+// (down to 0 for clean CPU-MoE fallback). Returns current_slots unchanged if healthy.
+inline uint32_t compute_vram_pressure_target_slots(
+        uint64_t free_vram_bytes,
+        uint64_t reserve_bytes,
+        uint64_t hysteresis_bytes,
+        uint64_t single_expert_bytes,
+        uint32_t current_slots) {
+    if (current_slots == 0 || single_expert_bytes == 0 || reserve_bytes == 0 ||
+        free_vram_bytes >= reserve_bytes) {
+        return current_slots;
+    }
+    const uint64_t deficit = reserve_bytes - free_vram_bytes;
+    const uint64_t release_target =
+        (deficit > std::numeric_limits<uint64_t>::max() - hysteresis_bytes)
+            ? std::numeric_limits<uint64_t>::max()
+            : (deficit + hysteresis_bytes);
+    const uint64_t drop_slots =
+        (release_target > std::numeric_limits<uint64_t>::max() - (single_expert_bytes - 1u))
+            ? static_cast<uint64_t>(current_slots)
+            : ((release_target + single_expert_bytes - 1u) / single_expert_bytes);
+    return (drop_slots >= static_cast<uint64_t>(current_slots))
+               ? 0u
+               : static_cast<uint32_t>(static_cast<uint64_t>(current_slots) - drop_slots);
+}
+
 // Separated host-pressure evaluation for ExpertCache (allocates GPU VRAM + small pinned host
 // staging buffer, NOT multi-GiB anonymous RAM like CPU_REPACK).
 // Fails closed (CRITICAL) on any genuine host memory crisis: active PSI stalling, low effective
@@ -254,6 +282,7 @@ struct ExpertCacheStats {
     uint64_t        promo_dma_us         = 0;
     uint64_t        promo_wait_evict_us  = 0;
     uint64_t        null_event_sync_fallbacks = 0;
+    uint64_t        vram_pressure_shrinks = 0;
     uint64_t        tokens_observed      = 0;
     double hit_rate() const {
         const uint64_t tot = hits + misses;
@@ -312,6 +341,11 @@ public:
     // Drains async promoter, syncs compute+transfer streams, and resizes GPU arena safely.
     // Preserves hottest Ready experts when shrinking; passes new_slots == 0 to release arena.
     bool resize_slots(uint32_t new_slots, std::string * err_out = nullptr);
+
+    // Runtime VRAM reserve guard: probes live GPU free memory and shrinks/releases the
+    // arena via resize_slots() if free VRAM falls below cfg_.vram_reserve_bytes mid-run
+    // (e.g., when an external GPU process launches after admission). Returns true if shrunk.
+    bool enforce_vram_reserve(std::string * err_out = nullptr);
 
     // O(1) lock-free lookup during decode. Returns slot index >= 0 if Ready/InUse, else -1.
     // Also increments refcount and moves Ready -> InUse when `acquire` is true.
@@ -472,6 +506,7 @@ private:
     std::atomic<uint64_t>     promo_dma_us_{0};
     std::atomic<uint64_t>     promo_wait_evict_us_{0};
     std::atomic<uint64_t>     null_event_sync_fallbacks_{0};
+    std::atomic<uint64_t>     vram_pressure_shrinks_{0};
     std::atomic<uint64_t>     tokens_obs_{0};
     std::atomic<uint32_t>     resident_slots_{0};
 };

@@ -213,6 +213,129 @@ void test_external_vram_pressure_fail_closed(
     ggml_backend_buffer_free(hog);
 }
 
+void test_midrun_external_vram_pressure_shrink(
+        const NativeWeightModel & model,
+        ggml_backend_dev_t        gpu_dev,
+        const std::string &       profile_path) {
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(gpu_dev);
+    ZWAAN_CHECK(buft != nullptr);
+    constexpr uint64_t kReserve = 256ULL << 20;
+
+    // 1. Mid-run partial external VRAM consumer: runner starts cleanly with full dynamic capacity,
+    //    decodes several tokens, then an external GPU buffer arrives leaving ~140 MiB free (< 256 MiB).
+    //    Within <= 16 decode steps, ExpertCache::enforce_vram_reserve() must shrink the arena,
+    //    restore live free VRAM >= 256 MiB, and keep decoding cleanly without crash or NaN.
+    {
+        Qwen2ContextConfig ccfg{};
+        ccfg.n_ctx = 512; ccfg.n_ubatch = 512; ccfg.n_seq_max = 1;
+        ccfg.n_threads = 4; ccfg.n_threads_batch = 4;
+        ccfg.kv_type_k = GGML_TYPE_F16; ccfg.kv_type_v = GGML_TYPE_F16;
+        ccfg.kv_offload = true; ccfg.op_offload_mode = OpOffloadMode::ForceOff;
+        ccfg.moe_policy = MoEPlacementPolicy::CpuExperts;
+        ccfg.expert_cache.mode = ExpertCacheMode::Lfu;
+        ccfg.expert_cache.profile_path = profile_path;
+        ccfg.expert_cache.max_slots_cap = 0; // full dynamic admission
+        ccfg.expert_cache.overlap_cpu_gpu = true;
+        ccfg.expert_cache.vram_reserve_bytes = kReserve;
+        std::unique_ptr<Qwen2Runner> r;
+        ZWAAN_CHECK(Qwen2Runner::create(model, ccfg, r).ok());
+        ZWAAN_CHECK(r->expert_cache() && r->expert_cache()->active());
+        const uint32_t cap0 = r->expert_cache()->capacity();
+        ZWAAN_CHECK(cap0 > 32);
+
+        int32_t prompt[8] = {101, 202, 303, 404, 105, 206, 307, 408};
+        ZWAAN_CHECK(r->eval_tokens(prompt, 8, 0, true).ok());
+        int32_t tk = 0;
+        ZWAAN_CHECK(r->sample_greedy(-1, tk).ok());
+        for (int32_t g = 0; g < 4; ++g) {
+            ZWAAN_CHECK(r->eval_tokens(&tk, 1, 8 + g, true).ok());
+            ZWAAN_CHECK(r->sample_greedy(-1, tk).ok());
+        }
+        ZWAAN_CHECK(r->expert_cache()->stats().vram_pressure_shrinks == 0);
+
+        size_t free_mid = 0, tot = 0;
+        ggml_backend_dev_memory(gpu_dev, &free_mid, &tot);
+        const size_t target_free = 140ULL << 20;
+        ggml_backend_buffer_t hog = nullptr;
+        if (free_mid > target_free + (16ULL << 20)) {
+            hog = ggml_backend_buft_alloc_buffer(buft, free_mid - target_free);
+            ZWAAN_CHECK(hog != nullptr);
+        }
+        size_t free_under = 0;
+        ggml_backend_dev_memory(gpu_dev, &free_under, &tot);
+        ZWAAN_CHECK(free_under < kReserve);
+
+        for (int32_t g = 4; g < 24; ++g) {
+            ZWAAN_CHECK(r->eval_tokens(&tk, 1, 8 + g, true).ok());
+            ZWAAN_CHECK(r->sample_greedy(-1, tk).ok());
+        }
+        r->expert_cache()->flush_promotions();
+        size_t free_recovered = 0;
+        ggml_backend_dev_memory(gpu_dev, &free_recovered, &tot);
+        const auto st = r->expert_cache()->stats();
+        std::printf("  [midrun-vram-shrink] cap %u -> %u active=%d reason=%s shrinks=%llu free %.1f -> %.1f -> %.1f MiB\n",
+                    cap0, st.capacity_slots, st.active ? 1 : 0, st.status_reason,
+                    static_cast<unsigned long long>(st.vram_pressure_shrinks),
+                    free_mid / 1048576.0, free_under / 1048576.0, free_recovered / 1048576.0);
+        ZWAAN_CHECK(st.vram_pressure_shrinks >= 1);
+        ZWAAN_CHECK(st.capacity_slots < cap0);
+        ZWAAN_CHECK(free_recovered >= kReserve);
+        ZWAAN_CHECK(r->reset().ok());
+        r.reset();
+        if (hog) { ggml_backend_buffer_free(hog); }
+    }
+
+    // 2. Mid-run extreme external VRAM pressure exceeding entire small cache arena:
+    //    must release arena cleanly to 0 slots (active=false, reason=vram_pressure_released)
+    //    and continue decoding seamlessly via CPU-MoE fallback.
+    {
+        Qwen2ContextConfig ccfg{};
+        ccfg.n_ctx = 512; ccfg.n_ubatch = 512; ccfg.n_seq_max = 1;
+        ccfg.n_threads = 4; ccfg.n_threads_batch = 4;
+        ccfg.kv_type_k = GGML_TYPE_F16; ccfg.kv_type_v = GGML_TYPE_F16;
+        ccfg.kv_offload = true; ccfg.op_offload_mode = OpOffloadMode::ForceOff;
+        ccfg.moe_policy = MoEPlacementPolicy::CpuExperts;
+        ccfg.expert_cache.mode = ExpertCacheMode::Static;
+        ccfg.expert_cache.profile_path = profile_path;
+        ccfg.expert_cache.max_slots_cap = 16; // small arena (< 128 MiB) so deficit forces full 0-slot release
+        ccfg.expert_cache.overlap_cpu_gpu = true;
+        ccfg.expert_cache.vram_reserve_bytes = kReserve;
+        std::unique_ptr<Qwen2Runner> r;
+        ZWAAN_CHECK(Qwen2Runner::create(model, ccfg, r).ok());
+        ZWAAN_CHECK(r->expert_cache() && r->expert_cache()->active() && r->expert_cache()->capacity() == 16);
+
+        int32_t prompt[8] = {101, 202, 303, 404, 105, 206, 307, 408};
+        ZWAAN_CHECK(r->eval_tokens(prompt, 8, 0, true).ok());
+        int32_t tk = 0;
+        ZWAAN_CHECK(r->sample_greedy(-1, tk).ok());
+        ZWAAN_CHECK(r->eval_tokens(&tk, 1, 8, true).ok());
+        ZWAAN_CHECK(r->sample_greedy(-1, tk).ok());
+
+        size_t free_mid = 0, tot = 0;
+        ggml_backend_dev_memory(gpu_dev, &free_mid, &tot);
+        const size_t target_free = 100ULL << 20;
+        ggml_backend_buffer_t hog = nullptr;
+        if (free_mid > target_free + (16ULL << 20)) {
+            hog = ggml_backend_buft_alloc_buffer(buft, free_mid - target_free);
+            ZWAAN_CHECK(hog != nullptr);
+        }
+        for (int32_t g = 1; g < 20; ++g) {
+            ZWAAN_CHECK(r->eval_tokens(&tk, 1, 8 + g, true).ok());
+            ZWAAN_CHECK(r->sample_greedy(-1, tk).ok());
+        }
+        const auto st = r->expert_cache()->stats();
+        std::printf("  [midrun-vram-release] cap=16 -> %u active=%d reason=%s shrinks=%llu cpu_fallback=OK\n",
+                    st.capacity_slots, st.active ? 1 : 0, st.status_reason,
+                    static_cast<unsigned long long>(st.vram_pressure_shrinks));
+        ZWAAN_CHECK(!st.active && st.capacity_slots == 0);
+        ZWAAN_CHECK(st.vram_pressure_shrinks >= 1);
+        ZWAAN_CHECK(std::strcmp(st.status_reason, "vram_pressure_released") == 0);
+        ZWAAN_CHECK(r->reset().ok());
+        r.reset();
+        if (hog) { ggml_backend_buffer_free(hog); }
+    }
+}
+
 void test_unsupported_configs_fail_closed(
         const std::string & model_path,
         const std::string & profile_path,
@@ -568,8 +691,9 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
     test_kv_growth_boundaries(*model, profile_path, max_slots, /*standard_attn=*/true);
     test_kv_growth_boundaries(*model, profile_path, max_slots, /*standard_attn=*/false);
 
-    // External VRAM pressure fail-closed admission check.
+    // External VRAM pressure fail-closed admission check + mid-run reactive shrink/release check.
     test_external_vram_pressure_fail_closed(*model, gpu_dev, profile_path);
+    test_midrun_external_vram_pressure_shrink(*model, gpu_dev, profile_path);
 
     // Unsupported configurations fail-closed check (partial GPU layers & rejected static profile).
     if (run_leak_cycles) {

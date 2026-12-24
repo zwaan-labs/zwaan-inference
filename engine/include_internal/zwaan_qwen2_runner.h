@@ -468,7 +468,7 @@ struct Qwen2ContextConfig {
     bool              enable_phase_timers            = false;
     // Z6.1 Phase B.1 adaptive op_offload mode (Auto uses live cost model when CPU MoE experts exist).
     OpOffloadMode     op_offload_mode                = OpOffloadMode::Auto;
-    // Z6.2 expert residency cache (off by default until validated).
+    // Z6.2 expert residency cache (off by default; validated in docs/development/z6.2-expert-residency.md).
     ExpertCacheConfig expert_cache{};
 };
 
@@ -622,6 +622,11 @@ using NodeObserverFn = std::function<void(const std::string & name, const ggml_t
 using NodeFilterFn   = std::function<bool(const std::string & name)>;
 using NativeAbortCallbackFn = bool (*)(void * user_data);
 
+// Thread-ownership contract:
+//   - At most ONE thread may execute eval_*/reset at a time. Sequential thread migration
+//     (Thread A completes -> Thread B resumes) is supported; concurrent overlapping eval/reset
+//     calls fail closed and increment owner_violations().
+//   - Cross-thread cancel(), reset_cancel(), set_abort_callback(), is_invalid(), stats() remain allowed.
 class Qwen2Runner {
 public:
     Qwen2Runner() = default;
@@ -724,6 +729,7 @@ public:
     const ExpertCache *        expert_cache() const { return expert_cache_.get(); }
     MoESplitDecodeExecutor *   split_executor() { return split_exec_.get(); }
     const MoESplitDecodeExecutor * split_executor() const { return split_exec_.get(); }
+    uint64_t                   owner_violations() const { return decode_owner_.violations(); }
     NativeMemoryEstimate       memory_estimate() const;
     const NativeKvCache &      kv_cache() const { return kv_; }
     const PagedKvCache &       paged_kv_cache() const { return pkv_; }
@@ -770,6 +776,8 @@ private:
 
     void invalidate_cached_graph();
     void release_last_temp_graph();
+    void release_split_exec_buffers();
+    void enforce_expert_cache_vram_reserve();
     void ensure_host_logits() const;
     bool resolve_attention_dispatch(std::string & err_out);
     bool can_use_host_embd(bool need_eval_cb) const;
@@ -858,6 +866,8 @@ private:
     std::unique_ptr<ExpertCache>            expert_cache_;
     std::unique_ptr<MoESplitDecodeExecutor> split_exec_;
     uint64_t                                split_step_id_ = 1;
+    uint64_t                                vram_reserve_decode_step_ = 0;
+    SingleThreadOwner                       decode_owner_;
     mutable std::vector<SequenceSamplerState> samplers_;
     std::vector<int32_t>      output_seq_ids_;
     std::vector<std::vector<uint32_t>> pkv_slot_cache_;

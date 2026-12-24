@@ -21,6 +21,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -49,14 +50,20 @@ struct SplitDecodeTimers {
 };
 
 struct SplitDecodeStepResult {
-    bool        ok            = false;
-    bool        aborted       = false;
-    int32_t     argmax_token  = -1;
-    float       logits_sum    = 0.0f;
-    uint64_t    sync_calls    = 0;
+    bool        ok                  = false;
+    bool        aborted             = false;
+    bool        kv_mutated          = false; // true once pre_moe_[il] compute was submitted
+    bool        fallback_monolithic = false; // safe to replay on monolithic path when !kv_mutated && !aborted
+    int32_t     argmax_token        = -1;
+    float       logits_sum          = 0.0f;
+    uint64_t    sync_calls          = 0;
     std::string error;
 };
 
+// Thread-ownership contract:
+//   - At most ONE decode thread may call init, destroy, release_buffers, reacquire_buffers,
+//     or run_token at a time. Sequential thread migration (Thread A completes -> Thread B
+//     resumes) is supported; concurrent overlapping calls fail closed and increment owner_violations().
 class MoESplitDecodeExecutor {
 public:
     MoESplitDecodeExecutor() = default;
@@ -78,12 +85,24 @@ public:
         std::string *             err_out = nullptr);
 
     void destroy();
+    // Releases all GPU/CPU subgraph contexts, gallocr scratch, IO buffers, and pinned staging
+    // while retaining validated model/backend handles so reacquire_buffers() can recover on regrowth.
+    void release_buffers();
+    bool reacquire_buffers(std::string * err_out = nullptr);
+    bool should_try_reacquire(uint64_t arena_gen) const {
+        return initialized_ && !ready_ && (!has_failed_arena_gen_ || failed_arena_gen_ != arena_gen);
+    }
+    bool has_buffers() const;
+    bool can_reacquire() const { return initialized_; }
     void set_overlap(bool enabled) { overlap_cpu_gpu_ = enabled; }
     bool overlap() const { return overlap_cpu_gpu_; }
     void set_time_phases(bool enabled) { time_phases_ = enabled; }
     void reset_timers() { timers_ = SplitDecodeTimers{}; }
     const SplitDecodeTimers & timers() const { return timers_; }
     bool ready() const { return ready_; }
+    uint64_t owner_violations() const { return decode_owner_.violations(); }
+    void set_fail_next_static_rebuild_for_test(bool v) { fail_next_static_rebuild_.store(v, std::memory_order_release); }
+    void set_fail_midstep_layer_for_test(int32_t il) { fail_midstep_layer_.store(il, std::memory_order_release); }
 
     // Executes one single-token decode step (pos_val -> kv_slot) updating KV in-place via ggml_set_rows.
     // On `logits_host_out != nullptr`, copies full vocab logits D2H; otherwise transfers 8-byte argmax+sum.
@@ -109,6 +128,7 @@ public:
     ggml_tensor * last_logits_tensor() const { return io_logits_; }
     uint64_t      io_vram_bytes() const;
     uint64_t      built_arena_generation() const { return built_arena_gen_; }
+    uint64_t      failed_arena_generation() const { return failed_arena_gen_; }
 
 private:
     struct Subgraph {
@@ -135,6 +155,7 @@ private:
     bool                      use_flash_attn_ = true;
     bool                      overlap_cpu_gpu_ = false;
     bool                      time_phases_    = false;
+    bool                      initialized_    = false;
     bool                      ready_          = false;
     bool                      is_gemma4_moe_  = false;
     bool                      has_global_l_   = false;
@@ -146,6 +167,11 @@ private:
     int32_t                   built_n_kv_     = 0;
     const void *              built_kv_tag_   = nullptr;
     uint64_t                  built_arena_gen_ = 0;
+    bool                      has_failed_arena_gen_ = false;
+    uint64_t                  failed_arena_gen_ = 0;
+    SingleThreadOwner         decode_owner_;
+    std::atomic<bool>         fail_next_static_rebuild_{false};
+    std::atomic<int32_t>      fail_midstep_layer_{-1};
 
     // Persistent GPU IO buffer + tensors (never touched by gallocr).
     ggml_context *            io_ctx_         = nullptr;

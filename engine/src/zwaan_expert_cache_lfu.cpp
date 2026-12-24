@@ -120,7 +120,9 @@ bool load_argetrc_v1_profile(
 }
 
 void ExpertCache::begin_decode_step(uint64_t step) {
-    if (!active_) { return; }
+    ScopedDecodeOwner owner_guard(decode_owner_);
+    if (!owner_guard) { return; }
+    if (!active_.load(std::memory_order_acquire)) { return; }
     cur_step_ = step;
     promos_this_step_ = 0;
     tokens_obs_.fetch_add(1, std::memory_order_relaxed);
@@ -139,7 +141,9 @@ void ExpertCache::observe_layer_decode(
         int32_t         k,
         int32_t         n_hits,
         uint64_t        step) {
-    if (!active_ || !topk_ids || k <= 0 || layer < 0 || static_cast<uint32_t>(layer) >= n_layers_) { return; }
+    ScopedDecodeOwner owner_guard(decode_owner_);
+    if (!owner_guard) { return; }
+    if (!active_.load(std::memory_order_acquire) || !topk_ids || k <= 0 || layer < 0 || static_cast<uint32_t>(layer) >= n_layers_) { return; }
     hits_.fetch_add(static_cast<uint64_t>(n_hits), std::memory_order_relaxed);
     misses_.fetch_add(static_cast<uint64_t>(k - n_hits), std::memory_order_relaxed);
     if (n_hits == k) { all_k_hits_.fetch_add(1, std::memory_order_relaxed); }
@@ -419,6 +423,11 @@ void ExpertCache::promoter_loop() {
 }
 
 bool ExpertCache::resize_slots(uint32_t new_slots, std::string * err_out) {
+    ScopedDecodeOwner owner_guard(decode_owner_);
+    if (!owner_guard) {
+        if (err_out) { *err_out = "concurrent decode-thread ownership violation in ExpertCache::resize_slots"; }
+        return false;
+    }
     if (!model_ || !gpu_dev_ || !compute_backend_ || !xfer_backend_ || !lookup_ || !stage_ptr_) {
         if (err_out) { *err_out = "expert cache not initialized for resize"; }
         return false;
@@ -461,13 +470,13 @@ bool ExpertCache::resize_slots(uint32_t new_slots, std::string * err_out) {
     }
     free_arena();
     if (new_slots == 0) {
-        active_ = false;
-        status_reason_ = "resized_to_zero";
+        active_.store(false, std::memory_order_release);
+        status_reason_.store("resized_to_zero", std::memory_order_release);
         return true;
     }
     if (!allocate_arena(new_slots, err_out)) {
-        active_ = false;
-        status_reason_ = "resize_alloc_failed";
+        active_.store(false, std::memory_order_release);
+        status_reason_.store("resize_alloc_failed", std::memory_order_release);
         return false;
     }
     uint32_t placed = 0;
@@ -487,8 +496,8 @@ bool ExpertCache::resize_slots(uint32_t new_slots, std::string * err_out) {
     }
     if (placed > 0) { ggml_backend_synchronize(xfer_backend_); }
     resident_slots_.store(placed, std::memory_order_release);
-    active_ = true;
-    status_reason_ = "resized";
+    status_reason_.store("resized", std::memory_order_release);
+    active_.store(true, std::memory_order_release);
     if (cfg_.mode == ExpertCacheMode::Lfu) {
         start_promoter();
     }
@@ -496,7 +505,12 @@ bool ExpertCache::resize_slots(uint32_t new_slots, std::string * err_out) {
 }
 
 bool ExpertCache::enforce_vram_reserve(std::string * err_out) {
-    if (!active_ || !gpu_dev_ || arena_.capacity == 0 || slot_bytes_ == 0 || cfg_.vram_reserve_bytes == 0) {
+    ScopedDecodeOwner owner_guard(decode_owner_);
+    if (!owner_guard) {
+        if (err_out) { *err_out = "concurrent decode-thread ownership violation in ExpertCache::enforce_vram_reserve"; }
+        return false;
+    }
+    if (!active_.load(std::memory_order_acquire) || !gpu_dev_ || arena_.capacity == 0 || slot_bytes_ == 0 || cfg_.vram_reserve_bytes == 0) {
         return false;
     }
     size_t free_vram = 0, total_vram = 0;
@@ -519,7 +533,7 @@ bool ExpertCache::enforce_vram_reserve(std::string * err_out) {
     const bool ok = resize_slots(target, &rerr);
     vram_pressure_shrinks_.fetch_add(1, std::memory_order_relaxed);
     if (!ok || target == 0) {
-        status_reason_ = "vram_pressure_released";
+        status_reason_.store("vram_pressure_released", std::memory_order_release);
         if (!ok && err_out) { *err_out = rerr; }
         return true;
     }
@@ -538,10 +552,11 @@ bool ExpertCache::enforce_vram_reserve(std::string * err_out) {
         const bool ok2 = resize_slots(final_target, &rerr);
         vram_pressure_shrinks_.fetch_add(1, std::memory_order_relaxed);
         if (!ok2 && err_out) { *err_out = rerr; }
-        status_reason_ = active_ ? "vram_pressure_shrunk" : "vram_pressure_released";
+        status_reason_.store(active_.load(std::memory_order_acquire) ? "vram_pressure_shrunk" : "vram_pressure_released",
+                             std::memory_order_release);
         return true;
     }
-    status_reason_ = "vram_pressure_shrunk";
+    status_reason_.store("vram_pressure_shrunk", std::memory_order_release);
     return true;
 }
 

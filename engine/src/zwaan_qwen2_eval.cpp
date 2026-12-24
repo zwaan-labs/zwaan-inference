@@ -338,6 +338,14 @@ ExecResult Qwen2Runner::eval_ubatch(
     const bool use_host_embd  = can_use_host_embd(need_eval_cb);
     const bool use_gpu_argmax = gpu_argmax_cap_ && (out_ids.size() == 1) && !need_eval_cb;
 
+    // Runtime VRAM reserve guard: re-check live GPU headroom on prefill boundaries and
+    // periodically (every 16 decode steps) so mid-run external GPU consumers trigger a
+    // clean reactive shrink or CPU fallback rather than holding VRAM below the reserve.
+    if (expert_cache_ && expert_cache_->active() &&
+        (n_tokens > 1 || (split_step_id_ & 15u) == 0u)) {
+        expert_cache_->enforce_vram_reserve();
+    }
+
     // Z6.2 Phases B/C: fast single-token split-tier MoE decode executor (zero sched_reset/alloc per layer).
     if (n_tokens == 1 && out_ids.size() == 1 && !need_eval_cb && !is_hybrid_ && !qsa_active_ &&
         split_exec_ && split_exec_->ready() && expert_cache_ && expert_cache_->active() &&

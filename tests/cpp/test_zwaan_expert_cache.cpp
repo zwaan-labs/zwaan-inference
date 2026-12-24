@@ -278,6 +278,24 @@ static void test_budget_admission() {
         const auto b = compute_expert_cache_budget(in);
         ZWAAN_CHECK(b.admitted_slots == 0 && std::strcmp(b.reason, "below_one_slot") == 0);
     }
+    // Reactive mid-run VRAM reserve shrink calculation (partial shrink, full release, overflow safety).
+    {
+        constexpr uint64_t RES = 256ULL * MiB;
+        constexpr uint64_t HYST = 16ULL * MiB;
+        // Healthy free VRAM -> unchanged.
+        ZWAAN_CHECK(compute_vram_pressure_target_slots(300ULL * MiB, RES, HYST, EXP, 493) == 493);
+        ZWAAN_CHECK(compute_vram_pressure_target_slots(RES, RES, HYST, EXP, 493) == 493);
+        // External consumer drives free VRAM to 24 MiB -> drops ceil((232+16) MiB / 3.19 MiB) = 78 slots -> 415.
+        const uint32_t t_part = compute_vram_pressure_target_slots(24ULL * MiB, RES, HYST, EXP, 493);
+        ZWAAN_CHECK(t_part > 400 && t_part < 425);
+        ZWAAN_CHECK(static_cast<uint64_t>(493 - t_part) * EXP >= (232ULL + 16ULL) * MiB);
+        // Small cache unable to satisfy deficit -> releases cleanly to 0 (CPU fallback).
+        ZWAAN_CHECK(compute_vram_pressure_target_slots(100ULL * MiB, RES, HYST, EXP, 16) == 0);
+        // Overflow & zero guards.
+        ZWAAN_CHECK(compute_vram_pressure_target_slots(0, RES, UINT64_MAX - 10ULL, EXP, 493) == 0);
+        ZWAAN_CHECK(compute_vram_pressure_target_slots(100ULL * MiB, RES, HYST, 0, 493) == 493);
+        ZWAAN_CHECK(compute_vram_pressure_target_slots(100ULL * MiB, 0, HYST, EXP, 493) == 493);
+    }
 }
 
 static void test_host_pressure_separation() {

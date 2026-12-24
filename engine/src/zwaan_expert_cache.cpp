@@ -102,6 +102,7 @@ void ExpertCache::reset_stats() {
     promo_dma_us_.store(0, std::memory_order_relaxed);
     promo_wait_evict_us_.store(0, std::memory_order_relaxed);
     null_event_sync_fallbacks_.store(0, std::memory_order_relaxed);
+    vram_pressure_shrinks_.store(0, std::memory_order_relaxed);
     tokens_obs_.store(0, std::memory_order_relaxed);
 }
 
@@ -729,6 +730,7 @@ ExpertCacheStats ExpertCache::stats() const {
     st.promo_dma_us = promo_dma_us_.load(std::memory_order_relaxed);
     st.promo_wait_evict_us = promo_wait_evict_us_.load(std::memory_order_relaxed);
     st.null_event_sync_fallbacks = null_event_sync_fallbacks_.load(std::memory_order_relaxed);
+    st.vram_pressure_shrinks = vram_pressure_shrinks_.load(std::memory_order_relaxed);
     st.tokens_observed = tokens_obs_.load(std::memory_order_relaxed);
     return st;
 }

@@ -919,8 +919,10 @@ ExecResult Qwen2Runner::create(
     if (cfg.expert_cache.mode != ExpertCacheMode::Off && arch.moe.enabled && r->gpu_backend_) {
         ExpertCacheConfig ecfg = cfg.expert_cache;
         if (ecfg.vram_reserve_bytes == 0) { ecfg.vram_reserve_bytes = cfg.vram_reserve_bytes; }
-        // Measure live oo=1 workspace delta when Auto op_offload can switch during prefill.
-        uint64_t extra_ws = (r->cfg_.op_offload_mode == OpOffloadMode::Auto) ? (32ULL << 20) : (12ULL << 20); // split-exec IO (~2.1 MiB) + gallocr headroom
+        // Reserve measured cold-start cuBLAS + CUDA Graph instantiation + transfer stream overhead
+        // (~46 MiB cold / ~18 MiB warm observed on Gemma-4-26B split-exec) independent of arena size,
+        // keeping free VRAM >= vram_reserve_bytes (256 MiB) without lowering the safety reserve.
+        uint64_t extra_ws = (r->cfg_.op_offload_mode == OpOffloadMode::Auto) ? (64ULL << 20) : (56ULL << 20);
         if (r->cfg_.op_offload_mode == OpOffloadMode::Auto && !r->cur_op_offload_ && r->cpu_exp_bytes_ > 0 && !r->qsa_active_) {
             const uint64_t ws_oo0 = r->stats_.compute_workspace_gpu;
             if (r->recreate_sched(true)) {

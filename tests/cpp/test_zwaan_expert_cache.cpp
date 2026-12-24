@@ -206,6 +206,11 @@ static void test_budget_admission() {
     constexpr uint64_t MiB = 1ULL << 20;
     constexpr uint64_t EXP = 3345412ULL; // Gemma-4-26B Q4_0 exact single expert
 
+    // Default allocation overhead must stay aligned between budget admission and runtime config.
+    ZWAAN_CHECK(ExpertCacheBudgetInput{}.alloc_overhead_frac == kDefaultExpertCacheAllocOverheadFrac);
+    ZWAAN_CHECK(ExpertCacheConfig{}.alloc_overhead_frac == kDefaultExpertCacheAllocOverheadFrac);
+    ZWAAN_CHECK(kDefaultExpertCacheAllocOverheadFrac == 0.02);
+
     // Normal admission at n_ctx=512, oo=0
     {
         ExpertCacheBudgetInput in{};
@@ -664,12 +669,189 @@ static void test_production_expert_cache_runtime(const ScopedTempDir & tmp) {
     ggml_backend_free(compute_be);
 }
 
+static void test_thread_ownership_and_cpu_split_runtime(const ScopedTempDir & tmp) {
+    ggml_backend_dev_t cpu_dev = find_cpu_dev();
+    ZWAAN_CHECK(cpu_dev != nullptr);
+    const std::string gguf_path = tmp.file("tiny_olmoe.gguf");
+    const std::string prof_path = tmp.file("tiny_olmoe.argetrc");
+
+    // 1. ExpertCache sequential migration (OK) vs concurrent overlapping entry (fail-closed).
+    {
+        ggml_backend_t be = ggml_backend_dev_init(cpu_dev, nullptr);
+        std::unique_ptr<NativeWeightModel> model;
+        WeightMaterializeOptions wcfg{};
+        wcfg.use_mmap = false; wcfg.n_gpu_layers = 0;
+        ZWAAN_CHECK(NativeWeightModel::load(gguf_path, wcfg, model).ok);
+
+        ExpertCache ec;
+        ExpertCacheConfig ecfg{};
+        ecfg.mode = ExpertCacheMode::Lfu;
+        ecfg.profile_path = prof_path;
+        ecfg.max_slots_cap = 4;
+        ZWAAN_CHECK(ec.init(*model, cpu_dev, be, ecfg));
+        ZWAAN_CHECK(ec.active() && ec.owner_violations() == 0);
+
+        std::thread ta([&]() {
+            ec.begin_decode_step(1);
+            int32_t ids[2] = {0, 1};
+            ec.observe_layer_decode(0, ids, 2, 0, 1);
+        });
+        ta.join();
+        std::thread tb([&]() {
+            ec.begin_decode_step(2);
+            int32_t ids[2] = {1, 2};
+            ec.observe_layer_decode(0, ids, 2, 0, 2);
+        });
+        tb.join();
+        ZWAAN_CHECK(ec.owner_violations() == 0);
+
+        std::atomic<bool> held{false};
+        std::atomic<bool> release{false};
+        std::thread holder([&]() {
+            auto g = ec.acquire_decode_owner();
+            ZWAAN_CHECK(static_cast<bool>(g));
+            held.store(true, std::memory_order_release);
+            while (!release.load(std::memory_order_acquire)) { std::this_thread::yield(); }
+        });
+        while (!held.load(std::memory_order_acquire)) { std::this_thread::yield(); }
+        const uint64_t v0 = ec.owner_violations();
+        ec.begin_decode_step(3);
+        ZWAAN_CHECK(ec.lookup_and_acquire(0, 0, true) == -1);
+        std::string rerr;
+        ZWAAN_CHECK(!ec.resize_slots(2, &rerr));
+        ZWAAN_CHECK(!ec.enforce_vram_reserve(&rerr));
+        release.store(true, std::memory_order_release);
+        holder.join();
+        ZWAAN_CHECK(ec.owner_violations() >= v0 + 4);
+        ZWAAN_CHECK(ec.stats().owner_violations == ec.owner_violations());
+        ec.destroy();
+        ggml_backend_free(be);
+    }
+
+    // 2. End-to-end CPU Qwen2Runner + MoESplitDecodeExecutor + ExpertCache (ASan/TSan-covered in CI).
+    std::unique_ptr<NativeWeightModel> cpu_model;
+    {
+        WeightMaterializeOptions wcfg{};
+        wcfg.use_mmap = false;
+        wcfg.gpu_device = cpu_dev;
+        wcfg.n_gpu_layers = 99;
+        wcfg.offload_routed_experts = false;
+        ZWAAN_CHECK(NativeWeightModel::load(gguf_path, wcfg, cpu_model).ok);
+    }
+
+    auto make_runner = [&](ExpertCacheMode mode, bool ov, std::unique_ptr<Qwen2Runner> & out) {
+        Qwen2ContextConfig ccfg{};
+        ccfg.n_ctx = 128; ccfg.n_ubatch = 64; ccfg.n_seq_max = 1;
+        // Single GGML CPU compute thread avoids uninstrumented libgomp/pthread-barrier false positives
+        // under TSan while keeping promoter_thread_ and SingleThreadOwner concurrency active.
+        ccfg.n_threads = 1; ccfg.n_threads_batch = 1;
+        ccfg.kv_type_k = GGML_TYPE_F16; ccfg.kv_type_v = GGML_TYPE_F16;
+        ccfg.kv_offload = true; ccfg.attn_dispatch = AttentionDispatch::Standard;
+        ccfg.op_offload_mode = OpOffloadMode::ForceOff;
+        ccfg.moe_policy = MoEPlacementPolicy::CpuExperts;
+        ccfg.expert_cache.mode = mode;
+        ccfg.expert_cache.profile_path = prof_path;
+        ccfg.expert_cache.max_slots_cap = 4;
+        ccfg.expert_cache.overlap_cpu_gpu = ov;
+        ccfg.expert_cache.vram_reserve_bytes = 64ULL << 20;
+        ZWAAN_CHECK(Qwen2Runner::create(*cpu_model, ccfg, out).ok());
+    };
+
+    const int32_t prompt[6] = {1, 2, 3, 4, 5, 6};
+    std::unique_ptr<Qwen2Runner> ref, cand;
+    make_runner(ExpertCacheMode::Off, false, ref);
+    make_runner(ExpertCacheMode::Lfu, true, cand);
+    if (!cand->expert_cache() || !cand->expert_cache()->active() || !cand->split_executor()) {
+        std::puts("  [cpu-split-runtime] skipped (CPU backend reported insufficient free memory for ExpertCache)");
+        return;
+    }
+
+    // 2a. Split-decode parity vs Off on CPU.
+    ZWAAN_CHECK(ref->eval_tokens(prompt, 6, 0, true).ok());
+    ZWAAN_CHECK(cand->eval_tokens(prompt, 6, 0, true).ok());
+    int32_t tok = 0;
+    ZWAAN_CHECK(ref->sample_greedy(-1, tok).ok());
+    ZWAAN_CHECK(ref->eval_tokens(&tok, 1, 6, true).ok());
+    ZWAAN_CHECK(cand->eval_tokens(&tok, 1, 6, true).ok());
+    const float * rlg = ref->logits_data(-1);
+    const float * clg = cand->logits_data(-1);
+    ZWAAN_CHECK(rlg && clg);
+    double max_abs = 0.0;
+    for (int32_t i = 0; i < ref->vocab_size(); ++i) {
+        ZWAAN_CHECK(std::isfinite(clg[i]));
+        max_abs = std::max(max_abs, std::fabs(static_cast<double>(rlg[i]) - static_cast<double>(clg[i])));
+    }
+    ZWAAN_CHECK(max_abs <= 1e-3);
+
+    // 2b. Static rebuild failure after resize -> safe monolithic fallback (0 IO bytes) -> recovery on next resize.
+    std::string rerr;
+    ZWAAN_CHECK(cand->expert_cache()->resize_slots(2, &rerr));
+    cand->split_executor()->set_fail_next_static_rebuild_for_test(true);
+    ZWAAN_CHECK(cand->eval_tokens(&tok, 1, 7, true).ok());
+    ZWAAN_CHECK(!cand->split_executor()->ready() && cand->split_executor()->io_vram_bytes() == 0);
+    ZWAAN_CHECK(cand->eval_tokens(&tok, 1, 8, true).ok());
+    ZWAAN_CHECK(!cand->split_executor()->ready()); // no thrashing at same generation
+    ZWAAN_CHECK(cand->expert_cache()->resize_slots(4, &rerr));
+    ZWAAN_CHECK(cand->eval_tokens(&tok, 1, 9, true).ok());
+    ZWAAN_CHECK(cand->split_executor()->ready() && cand->split_executor()->io_vram_bytes() > 0);
+    ZWAAN_CHECK(cand->split_executor()->built_arena_generation() == cand->expert_cache()->arena_generation());
+
+    // 2c. resize_slots(0) releases split-exec buffers; explicit regrowth reacquires them.
+    ZWAAN_CHECK(cand->expert_cache()->resize_slots(0, &rerr));
+    ZWAAN_CHECK(cand->eval_tokens(&tok, 1, 10, true).ok());
+    ZWAAN_CHECK(!cand->split_executor()->ready() && cand->split_executor()->io_vram_bytes() == 0);
+    ZWAAN_CHECK(cand->expert_cache()->resize_slots(4, &rerr));
+    ZWAAN_CHECK(cand->eval_tokens(&tok, 1, 11, true).ok());
+    ZWAAN_CHECK(cand->split_executor()->ready() && cand->split_executor()->io_vram_bytes() > 0);
+
+    // 2d. Mid-step failure after layer 0 KV write: append rolls back cleanly, overwrite invalidates.
+    const int32_t used_before = cand->kv_n_used();
+    cand->split_executor()->set_fail_midstep_layer_for_test(0);
+    ZWAAN_CHECK(cand->eval_tokens(&tok, 1, 12, true).status == ExecStatus::InternalError);
+    ZWAAN_CHECK(!cand->is_invalid() && cand->kv_n_used() == used_before);
+    for (uint32_t s = 0; s < cand->expert_cache()->capacity(); ++s) {
+        ZWAAN_CHECK(cand->expert_cache()->slot_refcount(s) == 0);
+    }
+    ZWAAN_CHECK(cand->eval_tokens(&tok, 1, 12, true).ok());
+
+    // 2e. Sequential thread migration (OK) + concurrent overlapping entry on Qwen2Runner (fail-closed).
+    std::thread t_mig([&]() { ZWAAN_CHECK(cand->eval_tokens(&tok, 1, 13, true).ok()); });
+    t_mig.join();
+    ZWAAN_CHECK(cand->owner_violations() == 0);
+
+    std::atomic<bool> in_obs{false};
+    std::atomic<bool> obs_done{false};
+    cand->set_node_observer([&](const std::string &, const ggml_tensor *) {
+        bool exp = false;
+        if (in_obs.compare_exchange_strong(exp, true, std::memory_order_acq_rel)) {
+            while (!obs_done.load(std::memory_order_acquire)) { std::this_thread::yield(); }
+        }
+    });
+    std::thread t_eval([&]() { ZWAAN_CHECK(cand->eval_tokens(&tok, 1, 14, true).ok()); });
+    while (!in_obs.load(std::memory_order_acquire)) { std::this_thread::yield(); }
+    const uint64_t rv0 = cand->owner_violations();
+    ZWAAN_CHECK(cand->eval_tokens(&tok, 1, 15, true).status == ExecStatus::InternalError);
+    ZWAAN_CHECK(cand->reset().status == ExecStatus::InternalError);
+    obs_done.store(true, std::memory_order_release);
+    t_eval.join();
+    cand->set_node_observer({});
+    ZWAAN_CHECK(cand->owner_violations() >= rv0 + 2);
+
+    // Overwrite mid-step failure must invalidate context cleanly.
+    cand->split_executor()->set_fail_midstep_layer_for_test(0);
+    ZWAAN_CHECK(cand->eval_tokens(&tok, 1, 0, true).status == ExecStatus::InternalError);
+    ZWAAN_CHECK(cand->is_invalid() && cand->stats().context_invalid);
+    ZWAAN_CHECK(cand->eval_tokens(&tok, 1, 15, true).status == ExecStatus::ContextInvalid);
+    std::printf("  [cpu-split-runtime] parity=%.2e rebuild_fail/release/regrowth/midstep/owner OK\n", max_abs);
+}
+
 int main() {
     ScopedTempDir tmp;
     test_budget_admission();
     test_host_pressure_separation();
     test_argetrc_loader(tmp);
     test_production_expert_cache_runtime(tmp);
+    test_thread_ownership_and_cpu_split_runtime(tmp);
     std::puts("ALL Z6.2 EXPERT CACHE UNIT & RUNTIME CONCURRENCY TESTS PASSED");
     return 0;
 }

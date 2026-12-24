@@ -6,7 +6,7 @@
 //   - separate: [arena_gate, arena_up, arena_down, (optional arena_down_scale)]
 //
 // Copies raw un-repacked GGUF expert slices (never CPU_REPACK scrambled buffers).
-// Background single promoter thread handles Evicting -> Free -> Promoting -> Ready
+// Background single promoter thread handles Evicting -> Promoting -> Ready
 // asynchronously over a dedicated GGML transfer stream using explicit device events.
 
 #include "zwaan_backend.h"
@@ -15,10 +15,6 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-
-#if !defined(_WIN32)
-#include <unistd.h>
-#endif
 
 namespace zwaan::native {
 
@@ -105,6 +101,7 @@ void ExpertCache::reset_stats() {
     promo_bytes_.store(0, std::memory_order_relaxed);
     promo_dma_us_.store(0, std::memory_order_relaxed);
     promo_wait_evict_us_.store(0, std::memory_order_relaxed);
+    null_event_sync_fallbacks_.store(0, std::memory_order_relaxed);
     tokens_obs_.store(0, std::memory_order_relaxed);
 }
 
@@ -114,37 +111,22 @@ bool ExpertCache::read_raw_slice(
         uint64_t           nbytes,
         uint8_t *          dst) const {
     if (!model_ || !dst || nbytes == 0) { return false; }
-    if (offset_in_tensor > td.nbytes || nbytes > td.nbytes - offset_in_tensor) { return false; }
-    if (const uint8_t * base = model_->gguf().tensor_data(td)) {
-        std::memcpy(dst, base + offset_in_tensor, static_cast<size_t>(nbytes));
-        return true;
-    }
-#if !defined(_WIN32)
-    const int fd = model_->gguf().shard_fd(td.shard_index);
-    if (fd >= 0 && td.file_offset <= UINT64_MAX - offset_in_tensor) {
-        const uint64_t foff = td.file_offset + offset_in_tensor;
-        uint64_t done = 0;
-        while (done < nbytes) {
-            const ssize_t r = ::pread(fd, dst + done, static_cast<size_t>(nbytes - done), static_cast<off_t>(foff + done));
-            if (r <= 0) { return false; }
-            done += static_cast<uint64_t>(r);
-        }
-        return true;
-    }
-#endif
-    return false;
+    return model_->gguf().read_tensor_slice(td, offset_in_tensor, nbytes, dst).ok();
 }
 
 void ExpertCache::free_arena() {
+    const bool had_arena = (slots_ != nullptr || arena_ctx_ != nullptr || arena_buf_ != nullptr);
     if (slots_) {
         for (size_t i = 0; i < slots_count_; ++i) {
             if (slots_[i].ready_event) {
                 ggml_backend_event_free(slots_[i].ready_event);
                 slots_[i].ready_event = nullptr;
             }
-            if (slots_[i].last_use_event) {
-                slots_[i].last_use_event = nullptr;
+            if (slots_[i].use_event) {
+                ggml_backend_event_free(slots_[i].use_event);
+                slots_[i].use_event = nullptr;
             }
+            slots_[i].last_use_event = nullptr;
         }
         slots_.reset();
     }
@@ -159,6 +141,9 @@ void ExpertCache::free_arena() {
     }
     arena_ = ExpertArenaTensors{};
     resident_slots_.store(0, std::memory_order_release);
+    if (had_arena) {
+        arena_generation_.fetch_add(1, std::memory_order_acq_rel);
+    }
 }
 
 bool ExpertCache::allocate_arena(uint32_t slots, std::string * err_out) {
@@ -258,8 +243,12 @@ bool ExpertCache::allocate_arena(uint32_t slots, std::string * err_out) {
     slots_.reset(new SlotEntry[slots]);
     slots_count_ = slots;
     for (uint32_t i = 0; i < slots; ++i) {
-        slots_[i].ready_event = ggml_backend_event_new(gpu_dev_);
+        if (!force_null_events_for_test_) {
+            slots_[i].ready_event = ggml_backend_event_new(gpu_dev_);
+            slots_[i].use_event   = ggml_backend_event_new(gpu_dev_);
+        }
     }
+    arena_generation_.fetch_add(1, std::memory_order_acq_rel);
     return true;
 }
 
@@ -478,7 +467,8 @@ bool ExpertCache::init(
         return true;
     }
 
-    // Load optional ARGETRC v1 calibration trace before VRAM allocation so fingerprint mismatch fails closed.
+    // Load optional ARGETRC v1 calibration trace before VRAM allocation so invalid/mismatched profiles
+    // fail closed consistently (active()==false, CPU fallback) across both Static and Lfu modes.
     ArgetrcProfile prof{};
     bool has_prof = false;
     if (!cfg.profile_path.empty()) {
@@ -486,7 +476,7 @@ bool ExpertCache::init(
         if (!load_argetrc_v1_profile(cfg.profile_path, n_layers_, n_experts_, cfg.expected_fingerprint, prof, &perr)) {
             status_reason_ = "profile_rejected";
             if (err_out) { *err_out = perr; }
-            return cfg.mode != ExpertCacheMode::Static; // static without valid profile fails closed to off
+            return true;
         }
         has_prof = true;
     } else if (cfg.mode == ExpertCacheMode::Static) {
@@ -496,26 +486,14 @@ bool ExpertCache::init(
     }
 
     // Compute live runtime cache budget from post-model, post-KV, post-workspace free VRAM.
-    // Note: ExpertCache allocates GPU VRAM + ~3-6 MiB pinned host staging (NOT 12 GiB anon RAM),
-    // so only fail closed on host pressure when real RAM/PSI/disk-swap/zram-RAM headroom is critical
-    // (or free zram swap cannot even cover 4x staging), rather than refusing on idle virtual zram slots
-    // while MemAvailable is plentiful and PSI is ~0. CPU_REPACK keeps its strict full pressure_level() gate.
+    // Separated from CPU_REPACK admission: ExpertCache allocates GPU VRAM + one small pinned
+    // staging buffer (~3-6 MiB), not multi-GiB anonymous host RAM.
+    const uint64_t piece_sum = (fused ? gu_bytes_ : (g_bytes_ + u_bytes_)) + d_bytes_ + ds_bytes_ + 256u;
+    const size_t stg_sz = static_cast<size_t>(((piece_sum + 4095u) / 4096u) * 4096u);
     size_t free_vram = 0, total_vram = 0;
     ggml_backend_dev_memory(gpu_dev_, &free_vram, &total_vram);
     const ZwaanHostMemorySnapshot hsnap = zwaan_probe_host_memory();
-    ZwaanPressureLevel ec_pressure = hsnap.pressure_level();
-    if (ec_pressure == ZWAAN_PRESSURE_CRITICAL && hsnap.swap_breakdown_available) {
-        const size_t eff_avail = hsnap.effective_available_bytes();
-        const size_t reserve = hsnap.dynamic_os_reserve_bytes();
-        const bool psi_crit = hsnap.psi_available && (hsnap.psi_full_avg10 >= 20.0 || hsnap.psi_some_avg10 >= 45.0);
-        const bool disk_crit = hsnap.disk_swap_total_bytes > 0 && hsnap.disk_swap_free_bytes < (hsnap.disk_swap_total_bytes / 8);
-        const bool zram_ram_crit = hsnap.mem_total_bytes > 0 && hsnap.zram_compr_bytes > (hsnap.mem_total_bytes / 4);
-        const bool ram_crit = (eff_avail > 0 && eff_avail < reserve);
-        const bool zram_tiny = hsnap.zram_swap_total_bytes > 0 && hsnap.zram_swap_free_bytes < (slot_bytes_ * 4u);
-        if (!psi_crit && !disk_crit && !zram_ram_crit && !ram_crit && !zram_tiny && eff_avail >= (4ULL << 30)) {
-            ec_pressure = ZWAAN_PRESSURE_ELEVATED;
-        }
-    }
+    const ZwaanPressureLevel ec_pressure = evaluate_expert_cache_host_pressure(hsnap, static_cast<uint64_t>(stg_sz));
     ExpertCacheBudgetInput bin{};
     bin.free_vram_bytes         = static_cast<uint64_t>(free_vram);
     bin.total_vram_bytes        = static_cast<uint64_t>(total_vram);
@@ -536,10 +514,11 @@ bool ExpertCache::init(
         return true;
     }
 
+    force_null_events_for_test_ = cfg.force_null_events_for_test;
+    cancel_flag_.store(false, std::memory_order_release);
+
     // Allocate one pinned host staging buffer holding one complete expert with 64B piece alignment
     // (~3.19 MiB on Gemma-4-26B) so gate/up/down/scale async H2D DMAs never overlap in staging.
-    const uint64_t piece_sum = (fused ? gu_bytes_ : (g_bytes_ + u_bytes_)) + d_bytes_ + ds_bytes_ + 256u;
-    const size_t stg_sz = static_cast<size_t>(((piece_sum + 4095u) / 4096u) * 4096u);
     ggml_backend_buffer_type_t host_buft = zwaan_backend_host_buffer_type(gpu_dev_);
     if (host_buft) {
         stage_buf_ = ggml_backend_buft_alloc_buffer(host_buft, stg_sz);
@@ -601,8 +580,8 @@ bool ExpertCache::init(
             s.expert_id = e_u16;
             s.last_use_step = 0;
             s.last_promo_step = 0;
-            s.state.store(static_cast<uint8_t>(ExpertSlotState::Ready), std::memory_order_release);
             lookup_[static_cast<size_t>(l_u16) * n_experts_ + e_u16].store(static_cast<int32_t>(pinned), std::memory_order_release);
+            s.state.store(static_cast<uint8_t>(ExpertSlotState::Ready), std::memory_order_release);
             if (cfg.mode == ExpertCacheMode::Lfu) {
                 // Seed LFU scores gently proportional to normalized rank so warm pins aren't immediately thrashed.
                 lfu_scores_[static_cast<size_t>(l_u16) * n_experts_ + e_u16] = 2.0f;
@@ -636,16 +615,30 @@ int32_t ExpertCache::lookup_and_acquire(int32_t layer, int32_t expert_id, bool a
     SlotEntry & s = slots_[static_cast<size_t>(slot)];
     if (!acquire) {
         const auto st = static_cast<ExpertSlotState>(s.state.load(std::memory_order_acquire));
-        return (st == ExpertSlotState::Ready || st == ExpertSlotState::InUse) ? slot : -1;
+        return ((st == ExpertSlotState::Ready || st == ExpertSlotState::InUse) &&
+                s.layer == layer && s.expert_id == expert_id) ? slot : -1;
     }
     s.refcount.fetch_add(1, std::memory_order_acq_rel);
-    const auto st = static_cast<ExpertSlotState>(s.state.load(std::memory_order_acquire));
-    if ((st != ExpertSlotState::Ready && st != ExpertSlotState::InUse) ||
+    uint8_t cur = s.state.load(std::memory_order_acquire);
+    while (cur == static_cast<uint8_t>(ExpertSlotState::Ready)) {
+        if (s.state.compare_exchange_weak(
+                cur, static_cast<uint8_t>(ExpertSlotState::InUse),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            cur = static_cast<uint8_t>(ExpertSlotState::InUse);
+            break;
+        }
+    }
+    if (cur != static_cast<uint8_t>(ExpertSlotState::InUse) ||
         s.layer != layer || s.expert_id != expert_id) {
-        s.refcount.fetch_sub(1, std::memory_order_release);
+        const uint32_t prev = s.refcount.fetch_sub(1, std::memory_order_acq_rel);
+        if (prev == 1u && cur == static_cast<uint8_t>(ExpertSlotState::InUse)) {
+            uint8_t exp_inuse = static_cast<uint8_t>(ExpertSlotState::InUse);
+            s.state.compare_exchange_strong(
+                exp_inuse, static_cast<uint8_t>(ExpertSlotState::Ready),
+                std::memory_order_release, std::memory_order_relaxed);
+        }
         return -1;
     }
-    s.state.store(static_cast<uint8_t>(ExpertSlotState::InUse), std::memory_order_release);
     return slot;
 }
 
@@ -653,23 +646,44 @@ void ExpertCache::release_acquired_slots(
         const int32_t *      slots,
         int32_t              n_slots,
         ggml_backend_event_t use_event,
-        uint64_t             step) {
+        uint64_t             step,
+        bool                 gpu_work_submitted) {
     if (!active_ || !slots || n_slots <= 0) { return; }
     for (int32_t i = 0; i < n_slots; ++i) {
         const int32_t si = slots[i];
         if (si < 0 || static_cast<size_t>(si) >= slots_count_) { continue; }
         SlotEntry & s = slots_[static_cast<size_t>(si)];
         s.last_use_step = step;
-        if (use_event) {
-            s.last_use_event = use_event;
-            s.use_pending.store(true, std::memory_order_release);
+        if (gpu_work_submitted) {
+            if (s.use_event && compute_backend_) {
+                ggml_backend_event_record(s.use_event, compute_backend_);
+                s.last_use_event = nullptr;
+                s.needs_compute_sync.store(false, std::memory_order_relaxed);
+                s.use_pending.store(true, std::memory_order_release);
+            } else if (use_event) {
+                s.last_use_event = use_event;
+                s.needs_compute_sync.store(false, std::memory_order_relaxed);
+                s.use_pending.store(true, std::memory_order_release);
+            } else {
+                // Fail-closed synchronization fallback when backend event creation failed/unavailable.
+                s.last_use_event = nullptr;
+                s.needs_compute_sync.store(true, std::memory_order_relaxed);
+                s.use_pending.store(true, std::memory_order_release);
+            }
         }
         const uint32_t prev = s.refcount.fetch_sub(1, std::memory_order_acq_rel);
         if (prev == 1u) {
             uint8_t expected = static_cast<uint8_t>(ExpertSlotState::InUse);
-            s.state.compare_exchange_strong(
-                expected, static_cast<uint8_t>(ExpertSlotState::Ready),
-                std::memory_order_release, std::memory_order_relaxed);
+            if (s.state.compare_exchange_strong(
+                    expected, static_cast<uint8_t>(ExpertSlotState::Ready),
+                    std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                if (s.refcount.load(std::memory_order_acquire) != 0) {
+                    uint8_t exp_r = static_cast<uint8_t>(ExpertSlotState::Ready);
+                    s.state.compare_exchange_strong(
+                        exp_r, static_cast<uint8_t>(ExpertSlotState::InUse),
+                        std::memory_order_release, std::memory_order_relaxed);
+                }
+            }
         }
     }
 }
@@ -701,6 +715,7 @@ ExpertCacheStats ExpertCache::stats() const {
     st.promo_bytes = promo_bytes_.load(std::memory_order_relaxed);
     st.promo_dma_us = promo_dma_us_.load(std::memory_order_relaxed);
     st.promo_wait_evict_us = promo_wait_evict_us_.load(std::memory_order_relaxed);
+    st.null_event_sync_fallbacks = null_event_sync_fallbacks_.load(std::memory_order_relaxed);
     st.tokens_observed = tokens_obs_.load(std::memory_order_relaxed);
     return st;
 }

@@ -207,8 +207,10 @@ public:
     const uint8_t * shard_base(uint32_t shard_index) const;
     int             shard_fd(uint32_t shard_index) const;
 
-    // Read tensor bytes even when opened with map_tensors=false (uses pread) or from mmap when mapped.
+    // Read full tensor bytes or a sub-range even when opened with map_tensors=false
+    // (uses cross-platform FileMapping::pread_exact) or from mmap when mapped.
     LoaderError read_tensor_bytes(const TensorDesc & desc, void * dst, size_t max_bytes) const;
+    LoaderError read_tensor_slice(const TensorDesc & desc, uint64_t offset, uint64_t nbytes, void * dst) const;
 
     // Compute FNV-1a 64-bit content digest of a tensor (works in both mapped and inspect-only modes).
     LoaderError tensor_content_hash64(const TensorDesc & desc, uint64_t & out_hash) const;

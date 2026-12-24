@@ -133,6 +133,58 @@ inline ExpertCacheBudget compute_expert_cache_budget(const ExpertCacheBudgetInpu
     return out;
 }
 
+// Separated host-pressure evaluation for ExpertCache (allocates GPU VRAM + small pinned host
+// staging buffer, NOT multi-GiB anonymous RAM like CPU_REPACK).
+// Fails closed (CRITICAL) on any genuine host memory crisis: active PSI stalling, low effective
+// available RAM / cgroup ceiling, high physical zram RAM consumption, Windows commit exhaustion,
+// macOS Darwin critical pressure, or swap exhaustion when RAM headroom is tight.
+// Does NOT falsely reject solely because a small fallback disk swapfile or virtual zram slots
+// hold cold desktop pages while available RAM is ample and PSI shows no memory stalling.
+inline ZwaanPressureLevel evaluate_expert_cache_host_pressure(
+        const ZwaanHostMemorySnapshot & hsnap,
+        uint64_t                        staging_bytes) {
+    const size_t eff_avail = hsnap.effective_available_bytes();
+    const size_t reserve   = hsnap.dynamic_os_reserve_bytes();
+    const size_t stage_floor = static_cast<size_t>(
+        std::min<uint64_t>(staging_bytes > (UINT64_MAX / 16u) ? UINT64_MAX : (staging_bytes * 16u),
+                           static_cast<uint64_t>(std::numeric_limits<size_t>::max())));
+    const size_t min_avail_crit = std::max<size_t>(reserve, stage_floor);
+    const size_t ample_ram_floor = std::max<size_t>(reserve * 2u, static_cast<size_t>(2ULL << 30));
+
+    const bool psi_crit    = hsnap.psi_available && (hsnap.psi_full_avg10 >= 10.0 || hsnap.psi_some_avg10 >= 35.0);
+    const bool psi_elev    = hsnap.psi_available && (hsnap.psi_full_avg10 >= 5.0 || hsnap.psi_some_avg10 >= 15.0);
+    const bool ram_crit    = (eff_avail > 0 && eff_avail < min_avail_crit) ||
+                             (eff_avail == 0 && hsnap.cgroup_limit_bytes > 0);
+    const bool zram_ram_crit = hsnap.mem_total_bytes > 0 && hsnap.zram_compr_bytes > (hsnap.mem_total_bytes / 4u);
+    const bool commit_crit = hsnap.win_commit_limit_bytes > 0 && hsnap.win_commit_avail_bytes < min_avail_crit;
+    const bool commit_elev = hsnap.win_commit_limit_bytes > 0 && hsnap.win_commit_avail_bytes < (min_avail_crit * 7u) / 4u;
+    const bool darwin_crit = hsnap.darwin_pressure_level >= 4;
+    const bool darwin_elev = hsnap.darwin_pressure_level == 2;
+
+    bool swap_exhausted = false;
+    if (hsnap.swap_breakdown_available) {
+        const bool disk_low = hsnap.disk_swap_total_bytes > 0 &&
+                              hsnap.disk_swap_free_bytes < (hsnap.disk_swap_total_bytes / 8u);
+        const bool zram_low = hsnap.zram_swap_total_bytes > 0 &&
+                              hsnap.zram_swap_free_bytes < std::min<size_t>(size_t(256) << 20, hsnap.zram_swap_total_bytes / 16u);
+        swap_exhausted = disk_low || zram_low;
+    } else {
+        swap_exhausted = hsnap.swap_total_bytes > 0 && hsnap.swap_free_bytes < (hsnap.swap_total_bytes / 8u);
+    }
+
+    const bool ample_ram = (eff_avail >= ample_ram_floor);
+    const bool swap_crit = swap_exhausted && (!ample_ram || (!hsnap.psi_available && eff_avail == 0));
+
+    if (psi_crit || ram_crit || zram_ram_crit || commit_crit || darwin_crit || swap_crit) {
+        return ZWAAN_PRESSURE_CRITICAL;
+    }
+    if (psi_elev || swap_exhausted || commit_elev || darwin_elev ||
+        (eff_avail > 0 && eff_avail < (min_avail_crit * 7u) / 4u)) {
+        return ZWAAN_PRESSURE_ELEVATED;
+    }
+    return ZWAAN_PRESSURE_NORMAL;
+}
+
 struct ArgetrcProfile {
     uint32_t n_layers = 0;
     uint32_t n_experts = 0;
@@ -170,8 +222,9 @@ struct ExpertCacheConfig {
     bool            lfu_warm_start       = true; // Seed from static profile if provided
     // Phase C overlap toggle (kept separate so static serial vs overlapped can be isolated).
     bool            overlap_cpu_gpu      = false;
-    // Failure injection for unit/robustness tests only.
+    // Failure/fallback injection for unit/robustness tests only.
     bool            fail_next_promo_for_test = false;
+    bool            force_null_events_for_test = false;
 };
 
 struct ExpertCacheStats {
@@ -200,6 +253,7 @@ struct ExpertCacheStats {
     uint64_t        promo_bytes          = 0;
     uint64_t        promo_dma_us         = 0;
     uint64_t        promo_wait_evict_us  = 0;
+    uint64_t        null_event_sync_fallbacks = 0;
     uint64_t        tokens_observed      = 0;
     double hit_rate() const {
         const uint64_t tot = hits + misses;
@@ -263,12 +317,15 @@ public:
     // Also increments refcount and moves Ready -> InUse when `acquire` is true.
     int32_t lookup_and_acquire(int32_t layer, int32_t expert_id, bool acquire = true);
 
-    // Marks slots used in the current compute launch as InUse -> Ready after attaching last_use_event.
+    // Marks slots used in the current compute launch as InUse -> Ready after recording
+    // each slot's owned compute-stream use event (or setting needs_compute_sync fallback
+    // when event creation was unavailable). Pass gpu_work_submitted=false on pre-launch error.
     void release_acquired_slots(
         const int32_t *      slots,
         int32_t              n_slots,
         ggml_backend_event_t use_event,
-        uint64_t             step);
+        uint64_t             step,
+        bool                 gpu_work_submitted = true);
 
     // Records routing hits/misses for telemetry and (in Lfu mode) updates decayed frequencies
     // and schedules at most lfu_max_promos_per_tok background promotions with hysteresis.
@@ -285,13 +342,17 @@ public:
     // Blocks until all queued promotions finish (used by tests, reset, resize, destroy).
     void flush_promotions();
 
-    // Cancel pending promotions without stalling device compute.
+    // Cancel / resume pending promotions without stalling device compute.
     void cancel_promotions() { cancel_flag_.store(true, std::memory_order_release); }
+    void reset_cancel() { cancel_flag_.store(false, std::memory_order_release); }
+    bool is_cancelled() const { return cancel_flag_.load(std::memory_order_acquire); }
     void set_fail_next_promo_for_test(bool v) { fail_next_promo_.store(v, std::memory_order_release); }
+    void set_force_null_events_for_test(bool v) { force_null_events_for_test_ = v; }
 
     bool               active() const { return active_; }
     bool               fused_gate_up() const { return arena_.fused; }
     uint32_t           capacity() const { return arena_.capacity; }
+    uint64_t           arena_generation() const { return arena_generation_.load(std::memory_order_acquire); }
     uint32_t           n_layers() const { return n_layers_; }
     uint32_t           n_experts() const { return n_experts_; }
     ExpertArenaTensors arena() const { return arena_; }
@@ -304,11 +365,13 @@ private:
         std::atomic<uint8_t>  state{static_cast<uint8_t>(ExpertSlotState::Free)};
         std::atomic<uint32_t> refcount{0};
         std::atomic<bool>     use_pending{false};
+        std::atomic<bool>     needs_compute_sync{false};
         int32_t               layer          = -1;
         int32_t               expert_id      = -1;
         uint64_t              last_use_step  = 0;
         uint64_t              last_promo_step = 0;
-        ggml_backend_event_t  last_use_event = nullptr; // borrowed per-layer or owned compute-stream event
+        ggml_backend_event_t  use_event      = nullptr; // owned per-slot compute-stream event
+        ggml_backend_event_t  last_use_event = nullptr; // optional caller fallback event
         ggml_backend_event_t  ready_event    = nullptr; // owned transfer-stream event
     };
 
@@ -386,6 +449,8 @@ private:
     std::thread               promoter_thread_;
     std::atomic<bool>         cancel_flag_{false};
     std::atomic<bool>         fail_next_promo_{false};
+    bool                      force_null_events_for_test_ = false;
+    std::atomic<uint64_t>     arena_generation_{0};
 
     // Telemetry (atomic where touched by promoter thread).
     const char *              status_reason_   = "disabled";
@@ -406,6 +471,7 @@ private:
     std::atomic<uint64_t>     promo_bytes_{0};
     std::atomic<uint64_t>     promo_dma_us_{0};
     std::atomic<uint64_t>     promo_wait_evict_us_{0};
+    std::atomic<uint64_t>     null_event_sync_fallbacks_{0};
     std::atomic<uint64_t>     tokens_obs_{0};
     std::atomic<uint32_t>     resident_slots_{0};
 };

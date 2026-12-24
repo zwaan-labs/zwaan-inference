@@ -7,7 +7,6 @@
 #include <chrono>
 #include <cstring>
 #include <fstream>
-#include <tuple>
 
 namespace zwaan::native {
 
@@ -219,10 +218,17 @@ void ExpertCache::maybe_schedule_lfu_promo(int32_t layer, int32_t expert_id, uin
         promos_busy_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    const int32_t old_l = vs.layer;
-    const int32_t old_e = vs.expert_id;
+    int32_t old_l = -1;
+    int32_t old_e = -1;
     const auto cur_st = static_cast<ExpertSlotState>(vs.state.load(std::memory_order_acquire));
-    if (cur_st == ExpertSlotState::Ready && old_l >= 0 && old_e >= 0) {
+    if (cur_st == ExpertSlotState::Ready) {
+        // Read occupant identity strictly AFTER acquire-loading Ready state (happens-before
+        // synchronization with promoter_loop's state.store(Ready, release)).
+        old_l = vs.layer;
+        old_e = vs.expert_id;
+        if (old_l < 0 || old_e < 0) {
+            return;
+        }
         // Transition Ready -> Evicting and atomically delist from lookup BEFORE queueing overwrite.
         uint8_t exp_ready = static_cast<uint8_t>(ExpertSlotState::Ready);
         if (!vs.state.compare_exchange_strong(exp_ready, static_cast<uint8_t>(ExpertSlotState::Evicting),
@@ -237,9 +243,11 @@ void ExpertCache::maybe_schedule_lfu_promo(int32_t layer, int32_t expert_id, uin
             return;
         }
         int32_t exp_slot = victim_slot;
-        lookup_[static_cast<size_t>(old_l) * n_experts_ + static_cast<uint32_t>(old_e)]
+        const bool delisted = lookup_[static_cast<size_t>(old_l) * n_experts_ + static_cast<uint32_t>(old_e)]
             .compare_exchange_strong(exp_slot, -1, std::memory_order_acq_rel, std::memory_order_relaxed);
-        resident_slots_.fetch_sub(1, std::memory_order_relaxed);
+        if (delisted) {
+            resident_slots_.fetch_sub(1, std::memory_order_acq_rel);
+        }
         evictions_.fetch_add(1, std::memory_order_relaxed);
     } else if (cur_st == ExpertSlotState::Free) {
         uint8_t exp_free = static_cast<uint8_t>(ExpertSlotState::Free);
@@ -272,24 +280,45 @@ void ExpertCache::maybe_schedule_lfu_promo(int32_t layer, int32_t expert_id, uin
 
 void ExpertCache::start_promoter() {
     if (promoter_thread_.joinable()) { return; }
-    stop_promoter_ = false;
-    cancel_flag_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(promo_mu_);
+        stop_promoter_ = false;
+    }
     promoter_thread_ = std::thread([this]() { promoter_loop(); });
 }
 
 void ExpertCache::stop_promoter() {
-    if (!promoter_thread_.joinable()) { return; }
-    {
-        std::lock_guard<std::mutex> lk(promo_mu_);
-        stop_promoter_ = true;
+    if (promoter_thread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(promo_mu_);
+            stop_promoter_ = true;
+        }
+        promo_cv_.notify_all();
+        promoter_thread_.join();
     }
-    promo_cv_.notify_all();
-    promoter_thread_.join();
+    // Release any unstarted queued jobs cleanly so resize/teardown never leave stale jobs.
+    std::lock_guard<std::mutex> lk(promo_mu_);
+    while (!promo_q_.empty()) {
+        const PromoJob dropped = promo_q_.front();
+        promo_q_.pop_front();
+        if (slots_ && dropped.slot < slots_count_) {
+            SlotEntry & s = slots_[dropped.slot];
+            s.layer = -1;
+            s.expert_id = -1;
+            s.last_use_event = nullptr;
+            s.needs_compute_sync.store(false, std::memory_order_relaxed);
+            s.use_pending.store(false, std::memory_order_release);
+            s.state.store(static_cast<uint8_t>(ExpertSlotState::Free), std::memory_order_release);
+        }
+    }
+    std::fill(in_flight_promo_.begin(), in_flight_promo_.end(), static_cast<uint8_t>(0));
+    promo_inflight_ = 0;
+    promo_done_cv_.notify_all();
 }
 
 void ExpertCache::flush_promotions() {
     std::unique_lock<std::mutex> lk(promo_mu_);
-    promo_done_cv_.wait(lk, [&]() { return promo_q_.empty() && promo_inflight_ == 0; });
+    promo_done_cv_.wait(lk, [&]() { return (promo_q_.empty() && promo_inflight_ == 0) || stop_promoter_; });
 }
 
 void ExpertCache::promoter_loop() {
@@ -298,7 +327,7 @@ void ExpertCache::promoter_loop() {
         {
             std::unique_lock<std::mutex> lk(promo_mu_);
             promo_cv_.wait(lk, [&]() { return stop_promoter_ || !promo_q_.empty(); });
-            if (stop_promoter_ && promo_q_.empty()) { return; }
+            if (stop_promoter_) { return; }
             job = promo_q_.front();
             promo_q_.pop_front();
             promo_inflight_++;
@@ -306,18 +335,35 @@ void ExpertCache::promoter_loop() {
 
         SlotEntry & s = slots_[job.slot];
         // Wait for any in-flight GPU compute reading the evicted occupant before overwriting slot.
-        if (s.use_pending.load(std::memory_order_acquire) && s.last_use_event) {
+        // If backend event creation failed (use_event==nullptr and no caller event), fail closed
+        // with a full compute-backend stream synchronization rather than skipping the wait.
+        if (s.use_pending.load(std::memory_order_acquire)) {
             const uint64_t tw0 = now_us_eclfu();
-            ggml_backend_event_synchronize(s.last_use_event);
+            const bool force_sync = s.needs_compute_sync.load(std::memory_order_acquire);
+            if (!force_sync && s.use_event) {
+                ggml_backend_event_synchronize(s.use_event);
+            } else if (!force_sync && s.last_use_event) {
+                ggml_backend_event_synchronize(s.last_use_event);
+            } else if (compute_backend_) {
+                ggml_backend_synchronize(compute_backend_);
+                null_event_sync_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+            }
+            s.last_use_event = nullptr;
+            s.needs_compute_sync.store(false, std::memory_order_relaxed);
             s.use_pending.store(false, std::memory_order_release);
             promo_wait_evict_us_.fetch_add(now_us_eclfu() - tw0, std::memory_order_relaxed);
         }
-        // Evicting -> Free -> Promoting
+
+        // Preserve exclusive slot ownership throughout Evicting -> Promoting -> Ready!
+        // Never publish Free before checking cancel/fail; only transition to Free when
+        // abandoning this slot on cancel, injected failure, or DMA error.
         s.layer = -1;
         s.expert_id = -1;
-        s.state.store(static_cast<uint8_t>(ExpertSlotState::Free), std::memory_order_release);
 
         if (cancel_flag_.load(std::memory_order_acquire) || fail_next_promo_.exchange(false, std::memory_order_acq_rel)) {
+            s.last_promo_step = 0;
+            s.last_use_step = 0;
+            s.state.store(static_cast<uint8_t>(ExpertSlotState::Free), std::memory_order_release);
             promos_fail_.fetch_add(1, std::memory_order_relaxed);
         } else {
             s.state.store(static_cast<uint8_t>(ExpertSlotState::Promoting), std::memory_order_release);
@@ -340,13 +386,22 @@ void ExpertCache::promoter_loop() {
                 s.expert_id = job.expert_id;
                 s.last_promo_step = job.step;
                 s.last_use_step = job.step;
-                // Only publish to lookup_ AFTER device DMA event completed and state == Ready.
-                s.state.store(static_cast<uint8_t>(ExpertSlotState::Ready), std::memory_order_release);
+                // Publication ordering invariant:
+                //   1. Occupant metadata (layer, expert_id, step) written first.
+                //   2. resident_slots_ incremented and lookup_[l, e] published BEFORE state=Ready.
+                //      Any lookup_and_acquire seeing lookup_ before Ready still checks state==Ready
+                //      and safely treats it as a miss.
+                //   3. state.store(Ready, release) is the SINGLE linearization point enabling
+                //      both decode hits and future eviction, guaranteeing lookup_[l, e] is ALREADY
+                //      populated before any evictor can observe Ready and CAS-delist it.
+                resident_slots_.fetch_add(1, std::memory_order_acq_rel);
                 lookup_[static_cast<size_t>(job.layer) * n_experts_ + static_cast<uint32_t>(job.expert_id)]
                     .store(static_cast<int32_t>(job.slot), std::memory_order_release);
-                resident_slots_.fetch_add(1, std::memory_order_relaxed);
+                s.state.store(static_cast<uint8_t>(ExpertSlotState::Ready), std::memory_order_release);
                 promos_done_.fetch_add(1, std::memory_order_relaxed);
             } else {
+                s.last_promo_step = 0;
+                s.last_use_step = 0;
                 s.state.store(static_cast<uint8_t>(ExpertSlotState::Free), std::memory_order_release);
                 promos_fail_.fetch_add(1, std::memory_order_relaxed);
             }
@@ -364,15 +419,25 @@ void ExpertCache::promoter_loop() {
 }
 
 bool ExpertCache::resize_slots(uint32_t new_slots, std::string * err_out) {
-    if (!model_ || !gpu_dev_ || !compute_backend_) { return false; }
+    if (!model_ || !gpu_dev_ || !compute_backend_ || !xfer_backend_ || !lookup_ || !stage_ptr_) {
+        if (err_out) { *err_out = "expert cache not initialized for resize"; }
+        return false;
+    }
     stop_promoter();
     ggml_backend_synchronize(compute_backend_);
-    if (xfer_backend_ && xfer_backend_ != compute_backend_) {
+    if (xfer_backend_ != compute_backend_) {
         ggml_backend_synchronize(xfer_backend_);
     }
 
     // Preserve currently resident experts (sorted by highest LFU score) if shrinking or growing.
-    std::vector<std::tuple<float, int32_t, int32_t>> saved;
+    struct SavedExpert {
+        float    score;
+        int32_t  layer;
+        int32_t  expert_id;
+        uint64_t last_use_step;
+        uint64_t last_promo_step;
+    };
+    std::vector<SavedExpert> saved;
     if (slots_ && new_slots > 0) {
         saved.reserve(slots_count_);
         for (size_t i = 0; i < slots_count_; ++i) {
@@ -381,23 +446,18 @@ bool ExpertCache::resize_slots(uint32_t new_slots, std::string * err_out) {
                 slots_[i].layer >= 0 && slots_[i].expert_id >= 0) {
                 const float sc = lfu_scores_[static_cast<size_t>(slots_[i].layer) * n_experts_ +
                                              static_cast<uint32_t>(slots_[i].expert_id)];
-                saved.emplace_back(sc, slots_[i].layer, slots_[i].expert_id);
+                saved.push_back({sc, slots_[i].layer, slots_[i].expert_id,
+                                 slots_[i].last_use_step, slots_[i].last_promo_step});
             }
         }
-        std::sort(saved.begin(), saved.end(), [](const auto & a, const auto & b) {
-            return std::get<0>(a) > std::get<0>(b);
+        std::sort(saved.begin(), saved.end(), [](const SavedExpert & a, const SavedExpert & b) {
+            return a.score > b.score;
         });
     }
 
     const size_t total_pairs = static_cast<size_t>(n_layers_) * static_cast<size_t>(n_experts_);
-    if (lookup_) {
-        for (size_t i = 0; i < total_pairs; ++i) {
-            lookup_[i].store(-1, std::memory_order_release);
-        }
-    }
-    {
-        std::lock_guard<std::mutex> lk(promo_mu_);
-        std::fill(in_flight_promo_.begin(), in_flight_promo_.end(), static_cast<uint8_t>(0));
+    for (size_t i = 0; i < total_pairs; ++i) {
+        lookup_[i].store(-1, std::memory_order_release);
     }
     free_arena();
     if (new_slots == 0) {
@@ -411,16 +471,17 @@ bool ExpertCache::resize_slots(uint32_t new_slots, std::string * err_out) {
         return false;
     }
     uint32_t placed = 0;
-    for (const auto & [sc, l, e] : saved) {
-        (void) sc;
+    for (const auto & se : saved) {
         if (placed >= new_slots) { break; }
         uint64_t bytes = 0;
-        if (copy_expert_sync_on_backend(xfer_backend_, placed, l, e, stage_ptr_, stage_cap_, bytes, nullptr)) {
-            slots_[placed].layer = l;
-            slots_[placed].expert_id = e;
-            slots_[placed].state.store(static_cast<uint8_t>(ExpertSlotState::Ready), std::memory_order_release);
-            lookup_[static_cast<size_t>(l) * n_experts_ + static_cast<uint32_t>(e)]
+        if (copy_expert_sync_on_backend(xfer_backend_, placed, se.layer, se.expert_id, stage_ptr_, stage_cap_, bytes, nullptr)) {
+            slots_[placed].layer = se.layer;
+            slots_[placed].expert_id = se.expert_id;
+            slots_[placed].last_use_step = se.last_use_step;
+            slots_[placed].last_promo_step = se.last_promo_step;
+            lookup_[static_cast<size_t>(se.layer) * n_experts_ + static_cast<uint32_t>(se.expert_id)]
                 .store(static_cast<int32_t>(placed), std::memory_order_release);
+            slots_[placed].state.store(static_cast<uint8_t>(ExpertSlotState::Ready), std::memory_order_release);
             placed++;
         }
     }

@@ -270,12 +270,10 @@ pub async fn run_streaming_call(
             let ptps = tim
                 .get("prompt_per_second")
                 .and_then(|v| v.as_f64())
-                .unwrap_or_else(|| {
-                    if pms > 0.0 {
-                        pn as f64 * 1000.0 / pms
-                    } else {
-                        0.0
-                    }
+                .unwrap_or(if pms > 0.0 {
+                    pn as f64 * 1000.0 / pms
+                } else {
+                    0.0
                 });
             let dms = tim
                 .get("predicted_ms")
@@ -284,12 +282,10 @@ pub async fn run_streaming_call(
             let dtps = tim
                 .get("predicted_per_second")
                 .and_then(|v| v.as_f64())
-                .unwrap_or_else(|| {
-                    if dms > 0.0 {
-                        gn as f64 * 1000.0 / dms
-                    } else {
-                        0.0
-                    }
+                .unwrap_or(if dms > 0.0 {
+                    gn as f64 * 1000.0 / dms
+                } else {
+                    0.0
                 });
             (pn, cn, gn, pms, ptps, dms, dtps)
         } else {

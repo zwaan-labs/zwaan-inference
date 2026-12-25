@@ -149,7 +149,7 @@ PleResidencyDecision select_ple_residency_policy(
     }
     if (eff_avail == 0) {
         out.policy = PleResidencyPolicy::StorageBackedBoundedCache;
-        out.cache_budget_bytes = std::min<uint64_t>(min_cache_bytes, ple_table_bytes);
+        out.cache_budget_bytes = 0; // Fail-safe uncached read-through when RAM is unknown.
         out.reason = "ram_availability_unknown";
         return out;
     }
@@ -164,23 +164,20 @@ PleResidencyDecision select_ple_residency_policy(
         return out;
     }
 
-    // Dynamic cache sizing: spare_ram / 16 clamped into [min_cache_bytes, max_cache_bytes]
-    // (tight cgroups fall back gracefully to spare_ram / 2 rather than forcing OOM).
+    // Monotonic dynamic cache sizing: 0 when oversubscribed, spare/2 below min_cache,
+    // clamp(spare/16, min_cache, max_cache) once spare >= min_cache.
     const uint64_t hi = std::max(min_cache_bytes, max_cache_bytes);
-    uint64_t budget = out.spare_ram_bytes / 16u;
+    uint64_t budget = 0;
     if (out.spare_ram_bytes >= min_cache_bytes) {
-        budget = std::clamp<uint64_t>(budget, min_cache_bytes, hi);
+        budget = std::clamp<uint64_t>(out.spare_ram_bytes / 16u, min_cache_bytes, hi);
     } else if (out.spare_ram_bytes > 0) {
-        budget = std::min<uint64_t>(hi, std::max<uint64_t>(out.spare_ram_bytes / 2u, 16ULL << 20));
-        budget = std::min<uint64_t>(budget, out.spare_ram_bytes);
-    } else {
-        budget = min_cache_bytes;
+        budget = std::min<uint64_t>(hi, out.spare_ram_bytes / 2u);
     }
     out.policy = PleResidencyPolicy::StorageBackedBoundedCache;
     out.cache_budget_bytes = std::min<uint64_t>(budget, ple_table_bytes);
-    out.reason = (pressure != ZWAAN_PRESSURE_NORMAL)
-        ? "host_memory_pressure"
-        : "ple_would_crowd_experts";
+    out.reason = (out.spare_ram_bytes == 0)
+        ? "oversubscribed_uncached"
+        : ((pressure != ZWAAN_PRESSURE_NORMAL) ? "host_memory_pressure" : "ple_would_crowd_experts");
     return out;
 }
 
@@ -423,7 +420,7 @@ PleStorageStats PleStorageTable::stats() const {
         slot_to_row_.size() * sizeof(uint64_t) +
         ref_bits_.size() * sizeof(uint8_t));
     s.policy = decision_.policy;
-    s.io_backend = io_.backend_kind();
+    s.io_backend = (mmap_ptr_ != nullptr) ? PleIoBackendKind::MmapDirect : io_.backend_kind();
     return s;
 }
 
@@ -499,7 +496,7 @@ bool PleStorageTable::open_raw(
         return false;
     }
 
-    const PleResidencyDecision dec = select_ple_residency_policy(
+    PleResidencyDecision dec = select_ple_residency_policy(
         host_mem, tensor_nbytes, cfg.non_ple_host_bytes, cfg.moe_expert_host_bytes, cfg.cache_budget_bytes);
 
     PleShardSpec s = shard;
@@ -511,6 +508,11 @@ bool PleStorageTable::open_raw(
                                   cfg.allow_mmap_ram_resident &&
                                   shard.mapped_ptr != nullptr);
     if (!use_mmap_direct) {
+        if (dec.policy == PleResidencyPolicy::RamResident) {
+            dec.policy = PleResidencyPolicy::StorageBackedBoundedCache;
+            dec.cache_budget_bytes = std::min<uint64_t>(tensor_nbytes, 512ULL << 20);
+            dec.reason = "ram_resident_no_mmap_bounded_pread";
+        }
         std::vector<PleShardSpec> one_shard{s};
         if (!io_.open(one_shard, cfg.io_backend, cfg.use_o_direct, cfg.drop_page_cache, cfg.io_workers, err_out)) {
             return false;
@@ -527,10 +529,7 @@ bool PleStorageTable::open_raw(
 
     if (!use_mmap_direct) {
         std::lock_guard<std::mutex> lk(cache_mu_);
-        const uint64_t cache_budget = (dec.policy == PleResidencyPolicy::RamResident)
-            ? std::min<uint64_t>(tensor_nbytes, 512ULL << 20)
-            : dec.cache_budget_bytes;
-        if (!init_cache_locked(cache_budget, err_out)) {
+        if (!init_cache_locked(dec.cache_budget_bytes, err_out)) {
             io_.close();
             return false;
         }

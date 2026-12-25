@@ -92,11 +92,31 @@ void test_residency_policy() {
     CHECK(fp.effective_ram_required_bytes < fp.ram_required_resident_bytes);
     CHECK(fp.effective_ram_required_bytes <= 17280 * kMiB + 512 * kMiB);
 
-    // 4. Unknown RAM fails safe to StorageBackedBoundedCache.
+    // 4. Unknown RAM fails safe to StorageBackedBoundedCache with 0 cache (uncached read-through).
     ZwaanHostMemorySnapshot unk{};
     auto dec_unk = select_ple_residency_policy(unk, 10 * kGiB, 0, 0);
     CHECK(dec_unk.policy == PleResidencyPolicy::StorageBackedBoundedCache);
-    CHECK(dec_unk.cache_budget_bytes == 64 * kMiB);
+    CHECK(dec_unk.cache_budget_bytes == 0);
+
+    // 4b. Monotonic spare_ram curve: spare == 0 -> 0; 0 < spare < 64 MiB -> spare/2; >= 64 MiB -> [64, 512] MiB.
+    auto budget_for_spare = [](uint64_t spare_bytes) -> uint64_t {
+        ZwaanHostMemorySnapshot s{};
+        s.mem_total_bytes = 32 * kGiB;
+        const uint64_t os_res = static_cast<uint64_t>(s.dynamic_os_reserve_bytes());
+        s.mem_available_bytes = os_res + spare_bytes;
+        return select_ple_residency_policy(s, 11 * kGiB, 0, 0).cache_budget_bytes;
+    };
+    const uint64_t b0 = budget_for_spare(0);
+    const uint64_t b16 = budget_for_spare(16 * kMiB);
+    const uint64_t b63 = budget_for_spare(63 * kMiB);
+    const uint64_t b64 = budget_for_spare(64 * kMiB);
+    const uint64_t b4g = budget_for_spare(4 * kGiB);
+    CHECK(b0 == 0);
+    CHECK(b16 == 8 * kMiB);
+    CHECK(b63 == (63 * kMiB) / 2);
+    CHECK(b64 == 64 * kMiB);
+    CHECK(b4g >= 64 * kMiB && b4g <= 512 * kMiB);
+    CHECK(b0 <= b16 && b16 <= b63 && b63 <= b64 && b64 <= b4g);
 
     // 5. Tight cgroup overrides large host RAM.
     ZwaanHostMemorySnapshot cg{};
@@ -433,6 +453,130 @@ void test_async_prefetch_and_threads(const std::filesystem::path & tmp_dir) {
     std::cout << "[PASS] test_async_prefetch_and_threads\n";
 }
 
+void test_effective_policy_multishard_and_hybrid_caps(const std::filesystem::path & tmp_dir) {
+    // 1. Effective policy & backend telemetry honesty when RAM-rich.
+    const std::string p0 = (tmp_dir / "ple_honest.bin").string();
+    std::vector<uint8_t> raw(4096, 0x7A);
+    write_bytes_to_file(p0, raw);
+
+    ZwaanHostMemorySnapshot rich{};
+    rich.mem_total_bytes = 64 * kGiB;
+    rich.mem_available_bytes = 56 * kGiB;
+
+    PleShardSpec sh{};
+    sh.path = p0;
+    sh.file_size = raw.size();
+    sh.mapped_ptr = raw.data();
+
+    PleStorageTable t_nommap;
+    PleTableConfig cfg_nommap{};
+    cfg_nommap.allow_mmap_ram_resident = false;
+    std::string err;
+    CHECK(t_nommap.open_raw(sh, 0, 144, 2, 72, rich, cfg_nommap, &err));
+    CHECK(t_nommap.decision().policy == PleResidencyPolicy::StorageBackedBoundedCache);
+    CHECK(t_nommap.stats().policy == PleResidencyPolicy::StorageBackedBoundedCache);
+    CHECK(t_nommap.stats().io_backend != PleIoBackendKind::MmapDirect);
+    t_nommap.close();
+
+    PleStorageTable t_mmap;
+    PleTableConfig cfg_mmap{};
+    cfg_mmap.allow_mmap_ram_resident = true;
+    CHECK(t_mmap.open_raw(sh, 0, 144, 2, 72, rich, cfg_mmap, &err));
+    CHECK(t_mmap.decision().policy == PleResidencyPolicy::RamResident);
+    CHECK(t_mmap.stats().io_backend == PleIoBackendKind::MmapDirect);
+    uint8_t out_row[72]{};
+    const uint64_t r0 = 1;
+    CHECK(t_mmap.gather_batch(&r0, 1, out_row, sizeof(out_row), false, &err));
+    CHECK(t_mmap.stats().disk_read_bytes == 0);
+    check_eq(out_row, raw.data() + 72, 72, "mmap_direct");
+    t_mmap.close();
+
+    // 2. Multi-shard PleIoReader enforces uniform backend (never mixes O_DIRECT shard 0 + fallback shard 1).
+    PleShardSpec s0{};
+    s0.path = p0;
+    s0.file_size = raw.size();
+    PleShardSpec s1{};
+    s1.path = "";
+    s1.borrowed_fd = -1;
+    s1.file_size = raw.size();
+    zwaan::native::PleIoReader reader;
+    CHECK(reader.open({s0, s1}, PleIoBackendKind::Auto, true, true, 2, &err));
+    CHECK(reader.backend_kind() == PleIoBackendKind::PortableFallback);
+    reader.close();
+    CHECK(!reader.open({s0, s1}, PleIoBackendKind::PosixODirectMtSorted, true, true, 2, &err));
+
+    // 3. MoESplitHybridExecutor capability validator (split HC vs fused hc_*_down_inj vs missing tensor)
+    // and fail-closed run_token() when uninitialized.
+    zwaan::native::ModelArchDesc arch{};
+    arch.kind = zwaan::native::ArchKind::Qwen4Exp;
+    arch.n_layers = 2;
+    arch.n_embd = 64;
+    arch.moe.enabled = true;
+    arch.moe.n_expert_used = 8;
+    arch.hybrid.enabled = true;
+    arch.hybrid.is_recurrent_layer = {1, 0};
+    arch.hc.enabled = true;
+    arch.hc.count = 4;
+    arch.indexer.enabled = true;
+    arch.ple_ngram.enabled = true;
+    arch.ple_ngram.n_heads = 16;
+    arch.ple_ngram.head_dim = 128;
+    arch.ple_ngram.is_ple_layer = {0, 1};
+
+    ggml_tensor dummy{};
+    std::vector<zwaan::native::LayerWeights> layers(2);
+    for (auto & lw : layers) {
+        lw.ffn_gate_inp = &dummy;
+        lw.ffn_gate_up_exps = &dummy;
+        lw.ffn_down_exps = &dummy;
+        lw.hc_attn_norm = &dummy;
+        lw.hc_attn_up = &dummy;
+        lw.hc_attn_down = &dummy;
+        lw.hc_attn_inject = &dummy;
+        lw.hc_ffn_norm = &dummy;
+        lw.hc_ffn_up = &dummy;
+        lw.hc_ffn_down = &dummy;
+        lw.hc_ffn_inject = &dummy;
+    }
+    layers[1].indexer_q_proj = &dummy;
+    layers[1].ple_key = &dummy;
+    layers[1].ple_value = &dummy;
+    layers[1].ple_norm_key = &dummy;
+    layers[1].ple_norm_query = &dummy;
+    layers[1].ple_norm_conv = &dummy;
+    layers[1].ple_conv1d = &dummy;
+
+    TensorDesc ple_td{};
+    ple_td.ne = {128, 160003584, 1, 1};
+    ple_td.nbytes = 160003584ULL * 72ULL;
+
+    auto p_split = zwaan::native::validate_hybrid_split_plan_caps(arch, layers, true, true, false, true, &ple_td, &err);
+    CHECK(p_split.supported);
+    CHECK(p_split.n_recurrent_layers == 1 && p_split.n_qsa_layers == 1 && p_split.ple_layer_idx == 1);
+    CHECK(p_split.ple_compact_bytes == 16ULL * 72ULL);
+
+    // Fused hc_*_down_inj must also be accepted.
+    layers[0].hc_attn_down = nullptr;
+    layers[0].hc_attn_inject = nullptr;
+    layers[0].hc_attn_down_inj = &dummy;
+    layers[1].hc_ffn_down = nullptr;
+    layers[1].hc_ffn_inject = nullptr;
+    layers[1].hc_ffn_down_inj = &dummy;
+    auto p_fused = zwaan::native::validate_hybrid_split_plan_caps(arch, layers, true, true, false, true, &ple_td, &err);
+    CHECK(p_fused.supported);
+
+    // Missing HC projection must fail closed.
+    layers[0].hc_attn_down_inj = nullptr;
+    auto p_bad = zwaan::native::validate_hybrid_split_plan_caps(arch, layers, true, true, false, true, &ple_td, &err);
+    CHECK(!p_bad.supported);
+
+    zwaan::native::MoESplitHybridExecutor hexec;
+    zwaan::native::HybridSplitStepInput hin{};
+    auto hres = hexec.run_token(hin);
+    CHECK(!hres.ok && hres.fallback_monolithic);
+    std::cout << "[PASS] test_effective_policy_multishard_and_hybrid_caps\n";
+}
+
 void test_real_model_parity(const std::string & model_path, const char * label, bool use_odirect) {
     LoaderOptions lopts{};
     lopts.map_tensors = false; // Zero mmap RSS bloat!
@@ -538,6 +682,7 @@ int main(int argc, char ** argv) {
     test_bounds_and_fail_closed(tmp_dir);
     test_synthetic_sparse_huge_offset(tmp_dir);
     test_async_prefetch_and_threads(tmp_dir);
+    test_effective_policy_multishard_and_hybrid_caps(tmp_dir);
 
     std::filesystem::remove_all(tmp_dir);
 

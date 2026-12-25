@@ -41,11 +41,16 @@ inline size_t align_up_sz_h(size_t v, size_t a) {
 
 } // namespace
 
-HybridSplitPlan validate_hybrid_split_support(
-        const NativeWeightModel & model,
-        std::string *             err_out) {
+HybridSplitPlan validate_hybrid_split_plan_caps(
+        const ModelArchDesc &             arch,
+        const std::vector<LayerWeights> & layers,
+        bool                              has_tok_embd,
+        bool                              has_output,
+        bool                              has_output_norm,
+        bool                              has_hc_head,
+        const TensorDesc *                ple_tensor_desc,
+        std::string *                     err_out) {
     HybridSplitPlan p{};
-    const auto & arch = model.arch();
     auto fail = [&](const std::string & msg) {
         p.supported = false;
         p.reason = msg;
@@ -56,17 +61,17 @@ HybridSplitPlan validate_hybrid_split_support(
     if (!is_hybrid_arch(arch.kind) || !arch.moe.enabled) {
         return fail("hybrid split executor requires a hybrid MoE architecture");
     }
-    if (arch.n_layers <= 0 || arch.n_embd <= 0 || arch.moe.n_expert_used <= 0) {
+    if (arch.n_layers <= 0 || arch.n_embd <= 0 || arch.moe.n_expert_used <= 0 ||
+        static_cast<int64_t>(layers.size()) < arch.n_layers) {
         return fail("hybrid split executor invalid layer/embd/n_expert_used dimensions");
     }
-    if (!model.output() || !model.tok_embd()) {
+    if (!has_output || !has_tok_embd) {
         return fail("hybrid split executor missing tok_embd or output tensor");
     }
-    if (arch.hc.enabled && (arch.hc.count <= 0 || !model.hc_head_norm() ||
-                            !model.hc_head_down() || !model.hc_head_up())) {
+    if (arch.hc.enabled && (arch.hc.count <= 0 || !has_hc_head)) {
         return fail("hybrid split executor missing HyperConn head tensors");
     }
-    if (!arch.hc.enabled && !model.output_norm()) {
+    if (!arch.hc.enabled && !has_output_norm) {
         return fail("hybrid split executor missing output_norm tensor");
     }
 
@@ -77,7 +82,7 @@ HybridSplitPlan validate_hybrid_split_support(
     p.has_ple_ngram = arch.ple_ngram.enabled;
 
     for (int64_t il = 0; il < arch.n_layers; ++il) {
-        const auto & lw = model.layers()[static_cast<size_t>(il)];
+        const auto & lw = layers[static_cast<size_t>(il)];
         if (arch.is_recurrent_at(il)) {
             ++p.n_recurrent_layers;
         } else if (arch.indexer.enabled && lw.indexer_q_proj != nullptr) {
@@ -95,10 +100,11 @@ HybridSplitPlan validate_hybrid_split_support(
             }
             p.ple_layer_idx = static_cast<int32_t>(il);
         }
-        if (arch.hc.enabled &&
-            (!lw.hc_attn_norm || !lw.hc_attn_down || !lw.hc_attn_up ||
-             !lw.hc_attn_inject || !lw.hc_ffn_norm || !lw.hc_ffn_down ||
-             !lw.hc_ffn_up || !lw.hc_ffn_inject)) {
+        const bool hc_attn_ok = lw.hc_attn_norm && lw.hc_attn_up &&
+            (lw.hc_attn_down_inj || (lw.hc_attn_down && lw.hc_attn_inject));
+        const bool hc_ffn_ok = lw.hc_ffn_norm && lw.hc_ffn_up &&
+            (lw.hc_ffn_down_inj || (lw.hc_ffn_down && lw.hc_ffn_inject));
+        if (arch.hc.enabled && (!hc_attn_ok || !hc_ffn_ok)) {
             return fail("hybrid split executor missing HyperConn layer tensors");
         }
         if (!lw.ffn_gate_inp || !lw.ffn_down_exps ||
@@ -111,11 +117,11 @@ HybridSplitPlan validate_hybrid_split_support(
         if (p.ple_layer_idx < 0 || arch.ple_ngram.n_heads <= 0 || arch.ple_ngram.head_dim <= 0) {
             return fail("hybrid split executor invalid PLE-ngram metadata");
         }
-        const TensorDesc * td = model.gguf().find_tensor("per_layer_token_embd.weight");
-        if (!td || td->ne[1] <= 0 || td->nbytes == 0 || (td->nbytes % static_cast<uint64_t>(td->ne[1])) != 0) {
+        if (!ple_tensor_desc || ple_tensor_desc->ne[1] <= 0 || ple_tensor_desc->nbytes == 0 ||
+            (ple_tensor_desc->nbytes % static_cast<uint64_t>(ple_tensor_desc->ne[1])) != 0) {
             return fail("hybrid split executor missing or malformed per_layer_token_embd.weight descriptor");
         }
-        p.ple_row_bytes = td->nbytes / static_cast<uint64_t>(td->ne[1]);
+        p.ple_row_bytes = ple_tensor_desc->nbytes / static_cast<uint64_t>(ple_tensor_desc->ne[1]);
         p.ple_rows_per_token = static_cast<uint64_t>(arch.ple_ngram.n_heads);
         if (!checked_mul_u64_h(p.ple_row_bytes, p.ple_rows_per_token, p.ple_compact_bytes)) {
             return fail("hybrid split executor PLE compact byte size overflow");
@@ -125,6 +131,21 @@ HybridSplitPlan validate_hybrid_split_support(
     p.supported = true;
     p.reason = "supported";
     return p;
+}
+
+HybridSplitPlan validate_hybrid_split_support(
+        const NativeWeightModel & model,
+        std::string *             err_out) {
+    const bool has_hc_head = model.hc_head_norm() && model.hc_head_down() && model.hc_head_up();
+    return validate_hybrid_split_plan_caps(
+        model.arch(),
+        model.layers(),
+        model.tok_embd() != nullptr,
+        model.output() != nullptr,
+        model.output_norm() != nullptr,
+        has_hc_head,
+        model.gguf().find_tensor("per_layer_token_embd.weight"),
+        err_out);
 }
 
 MoESplitHybridExecutor::~MoESplitHybridExecutor() {
@@ -184,7 +205,7 @@ bool MoESplitHybridExecutor::allocate_staging(std::string * err_out) {
     auto bump = [&](ggml_tensor * t) {
         if (!t) { return; }
         total = align_up_sz_h(total, align);
-        total += ggml_nbytes(t);
+        total += static_cast<size_t>(ggml_backend_buft_get_alloc_size(buft, t));
     };
     bump(io_hc_state_);
     bump(io_pos_);
@@ -210,19 +231,21 @@ bool MoESplitHybridExecutor::allocate_staging(std::string * err_out) {
     }
     uint8_t * base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(io_buf_));
     size_t off = 0;
-    auto bind = [&](ggml_tensor * t) {
-        if (!t) { return; }
+    auto bind = [&](ggml_tensor * t) -> bool {
+        if (!t) { return true; }
         off = align_up_sz_h(off, align);
-        t->buffer = io_buf_;
-        t->data = base + off;
-        off += ggml_nbytes(t);
+        if (ggml_backend_tensor_alloc(io_buf_, t, base + off) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        off += static_cast<size_t>(ggml_backend_buft_get_alloc_size(buft, t));
+        return true;
     };
-    bind(io_hc_state_);
-    bind(io_pos_);
-    bind(io_kv_idx_);
-    bind(io_rs_read_);
-    bind(io_rs_write_);
-    bind(io_ple_raw_);
+    if (!bind(io_hc_state_) || !bind(io_pos_) || !bind(io_kv_idx_) ||
+        !bind(io_rs_read_) || !bind(io_rs_write_) || !bind(io_ple_raw_)) {
+        free_staging();
+        if (err_out) { *err_out = "ggml_backend_tensor_alloc failed for hybrid split IO staging"; }
+        return false;
+    }
     return true;
 }
 
@@ -348,9 +371,12 @@ ggml_tensor * MoESplitHybridExecutor::build_layer_attn_stage(
     const auto & lw = model_->layers()[static_cast<size_t>(layer_idx)];
     ggml_tensor * cur_hc = res_hc;
 
-    // Layer-1 (or arch.is_ple_at(layer_idx)) compact PLE injection.
+    // Layer-1 (or arch.is_ple_at(layer_idx)) compact PLE injection (dequantize raw IQ4_NL/Q5_K to F32 first).
     if (arch.is_ple_at(layer_idx) && ple_emb_raw && ple_states) {
         ggml_tensor * ple_emb = ple_emb_raw;
+        if (ple_emb->type != GGML_TYPE_F32) {
+            ple_emb = ggml_cast(ctx, ple_emb, GGML_TYPE_F32);
+        }
         if (model_->per_layer_tok_embd_scale()) {
             ple_emb = ggml_mul(ctx, ple_emb, model_->per_layer_tok_embd_scale());
         }

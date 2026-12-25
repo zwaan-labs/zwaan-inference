@@ -100,9 +100,9 @@ fn resolve_ple_storage_plan(
             DEFAULT_PLE_ROW_CACHE_MAX_BYTES,
         )
     } else if spare > 0 {
-        (spare / 2).clamp((16 * 1024 * 1024).min(spare), DEFAULT_PLE_ROW_CACHE_MAX_BYTES)
+        spare / 2
     } else {
-        DEFAULT_PLE_ROW_CACHE_MIN_BYTES
+        0
     }
     .min(model.ple_bytes);
     let hit_rate = if cache_bytes >= 32 * 1024 * 1024 {
@@ -111,8 +111,10 @@ fn resolve_ple_storage_plan(
         0.65
     } else if cache_bytes >= 8 * 1024 * 1024 {
         0.60
-    } else {
+    } else if cache_bytes > 0 {
         0.50
+    } else {
+        0.0
     };
     let lat_scale = if hw.storage_is_rotational == Some(true) {
         10.0

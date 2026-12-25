@@ -93,6 +93,7 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_expert_cache.cpp
     src/zwaan_expert_cache_lfu.cpp
     src/zwaan_moe_split_exec.cpp
+    src/zwaan_moe_split_graphs.cpp
     src/zwaan_weight_loader.cpp
     src/zwaan_kv_cache.cpp
     src/zwaan_recurrent_state.cpp
@@ -104,7 +105,9 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_qwen2_graph.cpp
     src/zwaan_qwen2_layer_major.cpp
     src/zwaan_qwen2_runner.cpp
+    src/zwaan_qwen2_create.cpp
     src/zwaan_qwen2_eval.cpp
+    src/zwaan_qwen2_eval_split.cpp
     src/zwaan_qwen2_lifecycle_seq.cpp
     src/zwaan_sampling.cpp
     src/zwaan_tokenizer.cpp

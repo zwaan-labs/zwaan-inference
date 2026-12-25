@@ -555,7 +555,13 @@ SplitDecodeStepResult MoESplitDecodeExecutor::run_token(
         return res;
     };
 
-    // 1. Upload initial hidden state, position, kv slot, and causal masks.
+    // 1. Validate mask capacities before queueing any GPU work, then upload step inputs.
+    if ((has_global_l_ && mask_global && mask_global_bytes > 0 &&
+         (!io_mask_ || mask_global_bytes > ggml_nbytes(io_mask_))) ||
+        (has_swa_l_ && mask_swa && mask_swa_bytes > 0 &&
+         (!io_mask_swa_ || mask_swa_bytes > ggml_nbytes(io_mask_swa_)))) {
+        return fail_step(false, "mask bytes exceed split-exec io_mask capacity");
+    }
     const size_t embd_bytes = static_cast<size_t>(n_embd_) * sizeof(float);
     std::memcpy(h_embd_, embd_host_f32, embd_bytes);
     *h_pos_ = pos_val;

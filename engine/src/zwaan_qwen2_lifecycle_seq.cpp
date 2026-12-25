@@ -944,6 +944,15 @@ ExecResult Qwen2Runner::eval_batch(
     } else {
         stats_.eval_prefill_calls++;
         stats_.tokens_prefilled += n_tokens;
+        // Free prefill-only oo=1 scheduler workspace immediately when no lazy GPU logits tensor is pending.
+        if (cfg_.op_offload_mode == OpOffloadMode::Auto && cur_op_offload_ &&
+            expert_cache_ && expert_cache_->active() && split_exec_ && !last_logits_tensor_) {
+            if (recreate_sched(false)) {
+                stats_.op_offload_switches++;
+                if (gpu_backend_) { stats_.compute_workspace_gpu = ggml_backend_sched_get_buffer_size(sched_, gpu_backend_); }
+                stats_.compute_workspace_cpu = ggml_backend_sched_get_buffer_size(sched_, cpu_backend_);
+            }
+        }
     }
     return {ExecStatus::Ok, {}};
 }

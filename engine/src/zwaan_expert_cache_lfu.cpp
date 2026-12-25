@@ -325,6 +325,78 @@ void ExpertCache::flush_promotions() {
     promo_done_cv_.wait(lk, [&]() { return (promo_q_.empty() && promo_inflight_ == 0) || stop_promoter_; });
 }
 
+uint32_t ExpertCache::try_fill_free_slots_for_prefill(
+        int32_t         layer,
+        const int32_t * expert_ids,
+        int32_t         n_ids,
+        uint64_t        step) {
+    ScopedDecodeOwner owner_guard(decode_owner_);
+    if (!owner_guard) { return 0; }
+    const uint32_t total = n_layers_ * n_experts_;
+    if (!active_.load(std::memory_order_acquire) || !expert_ids || n_ids <= 0 ||
+        layer < 0 || static_cast<uint32_t>(layer) >= n_layers_ ||
+        !raw_descs_[static_cast<size_t>(layer)].valid || !xfer_backend_ || !stage_ptr_ ||
+        arena_.capacity < total || resident_slots_.load(std::memory_order_acquire) >= total) {
+        return 0;
+    }
+    if (cancel_flag_.load(std::memory_order_acquire)) { return 0; }
+    // Ensure background promoter is completely idle before touching xfer_backend_ / stage_ptr_.
+    flush_promotions();
+
+    uint32_t filled = 0;
+    uint32_t free_cursor = 0;
+    for (int32_t i = 0; i < n_ids; ++i) {
+        if (cancel_flag_.load(std::memory_order_acquire)) { break; }
+        const int32_t eid = expert_ids[i];
+        if (eid < 0 || static_cast<uint32_t>(eid) >= n_experts_) { continue; }
+        const size_t idx = static_cast<size_t>(layer) * n_experts_ + static_cast<uint32_t>(eid);
+        if (lookup_[idx].load(std::memory_order_acquire) >= 0) { continue; }
+
+        int32_t slot = -1;
+        while (free_cursor < arena_.capacity) {
+            SlotEntry & cand = slots_[free_cursor];
+            uint8_t exp_free = static_cast<uint8_t>(ExpertSlotState::Free);
+            if (cand.state.compare_exchange_strong(
+                    exp_free, static_cast<uint8_t>(ExpertSlotState::Promoting),
+                    std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                slot = static_cast<int32_t>(free_cursor++);
+                break;
+            }
+            free_cursor++;
+        }
+        if (slot < 0) { break; }
+
+        SlotEntry & s = slots_[static_cast<size_t>(slot)];
+        uint64_t bytes = 0;
+        std::string cerr;
+        // sync_after=true keeps stage_ptr_ safe across consecutive synchronous fills.
+        const bool ok = copy_expert_sync_on_backend(
+            xfer_backend_, static_cast<uint32_t>(slot), layer, eid, stage_ptr_, stage_cap_, bytes, &cerr, true);
+        if (ok) {
+            s.layer = layer;
+            s.expert_id = eid;
+            s.last_promo_step = step;
+            s.last_use_step = step;
+            resident_slots_.fetch_add(1, std::memory_order_acq_rel);
+            lookup_[idx].store(slot, std::memory_order_release);
+            s.state.store(static_cast<uint8_t>(ExpertSlotState::Ready), std::memory_order_release);
+            if (cfg_.mode == ExpertCacheMode::Lfu) {
+                lfu_scores_[idx] = std::max(lfu_scores_[idx], 1.0f);
+            }
+            promo_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+            promos_done_.fetch_add(1, std::memory_order_relaxed);
+            filled++;
+        } else {
+            s.layer = -1;
+            s.expert_id = -1;
+            s.state.store(static_cast<uint8_t>(ExpertSlotState::Free), std::memory_order_release);
+            promos_fail_.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+    }
+    return filled;
+}
+
 void ExpertCache::promoter_loop() {
     while (true) {
         PromoJob job{};

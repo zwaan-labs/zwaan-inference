@@ -41,6 +41,7 @@ struct OpOffloadModelInput {
     int32_t  n_experts_used              = 0;
     uint64_t cpu_exp_bytes               = 0;
     uint64_t max_single_exp_tensor_bytes = 0;
+    uint64_t measured_ws_delta_bytes     = 0; // live oo=1 - oo=0 workspace delta when measured
     double   exp_bytes_per_param         = 0.5625; // overwritten from tensor ggml_type_size/blck_size
     uint64_t free_vram_bytes             = 0;
     uint64_t vram_reserve_bytes          = 256ULL << 20;
@@ -112,7 +113,10 @@ inline OpOffloadDecision estimate_op_offload(const OpOffloadModelInput & in) {
         out.reason = "decode_sparse_routing";
         return out;
     }
-    const uint64_t vram_need = in.vram_reserve_bytes + in.max_single_exp_tensor_bytes;
+    const uint64_t ws_gate = (in.measured_ws_delta_bytes > 0)
+        ? in.measured_ws_delta_bytes
+        : in.max_single_exp_tensor_bytes;
+    const uint64_t vram_need = in.vram_reserve_bytes + ws_gate;
     if (in.free_vram_bytes > 0 && in.free_vram_bytes < vram_need) {
         out.enable_offload = false;
         out.reason = "vram_insufficient_for_offload";

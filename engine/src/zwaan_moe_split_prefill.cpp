@@ -1,0 +1,844 @@
+// Zwaan Native Split-Tier MoE Prefill Executor (Z6.3).
+// Reuses GPU-resident ExpertCache slots during prefill:
+//   - All-hit fast path: zero moe_in D2H, zero compaction, batched GPU mul_mat_id on cache arena.
+//   - Partial-hit path (n_tokens <= 256): compacts valid hit/miss (t, j) pairs with ZERO -1 IDs
+//     (CUDA mmvq.cu casts negative IDs to uint32_t), overlapping GPU hits with CPU misses.
+
+#include "zwaan_arch_ops.h"
+#include "zwaan_moe_split_exec.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+namespace zwaan::native {
+
+namespace {
+
+inline size_t align_up_pp(size_t v, size_t a) {
+    if (a <= 1) { return v; }
+    const size_t r = v % a;
+    return r == 0 ? v : (v + (a - r));
+}
+
+inline void emit_pp_io(
+        ggml_context *        ctx,
+        ggml_cgraph *         gf,
+        ggml_backend_buffer_t buf,
+        ggml_tensor *         node,
+        ggml_tensor *         io_dst) {
+    const bool can_bind = node && io_dst && buf && io_dst->data != nullptr &&
+        !node->view_src && !node->data && !node->buffer &&
+        node->op != GGML_OP_NONE && node->op != GGML_OP_VIEW &&
+        node->op != GGML_OP_RESHAPE && node->op != GGML_OP_PERMUTE &&
+        node->op != GGML_OP_TRANSPOSE && node->op != GGML_OP_CPY &&
+        node->type == io_dst->type &&
+        ggml_are_same_shape(node, io_dst) &&
+        ggml_is_contiguous(node) &&
+        ggml_nbytes(node) == ggml_nbytes(io_dst) &&
+        (ggml_backend_tensor_alloc(buf, node, io_dst->data) == GGML_STATUS_SUCCESS);
+    if (can_bind) {
+        ggml_set_output(node);
+        ggml_build_forward_expand(gf, node);
+    } else {
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, node, io_dst));
+    }
+}
+
+struct PpBuffers {
+    ggml_context *        ctx         = nullptr;
+    ggml_backend_buffer_t buf         = nullptr;
+    ggml_gallocr_t        gpu_galloc  = nullptr;
+    ggml_gallocr_t        cpu_galloc  = nullptr;
+    ggml_tensor *         h_state     = nullptr;
+    ggml_tensor *         ffn_inp     = nullptr;
+    ggml_tensor *         moe_in      = nullptr;
+    ggml_tensor *         topk        = nullptr;
+    ggml_tensor *         weights     = nullptr;
+    ggml_tensor *         mlp_out     = nullptr;
+    ggml_tensor *         hit_sum     = nullptr;
+    ggml_tensor *         miss_sum    = nullptr;
+    ggml_tensor *         pos         = nullptr;
+    ggml_tensor *         kv_idx      = nullptr;
+    ggml_tensor *         kv_idx_swa  = nullptr;
+    ggml_tensor *         mask        = nullptr;
+    ggml_tensor *         mask_swa    = nullptr;
+
+    ~PpBuffers() {
+        if (cpu_galloc) { ggml_gallocr_free(cpu_galloc); }
+        if (gpu_galloc) { ggml_gallocr_free(gpu_galloc); }
+        if (ctx)        { ggml_free(ctx); }
+        if (buf)        { ggml_backend_buffer_free(buf); }
+    }
+};
+
+struct PpPreInputs {
+    int32_t               n_tokens = 0;
+    int32_t               n_kv     = 0;
+    int32_t               n_kv_swa = 0;
+    bool                  swa_ring = false;
+    bool                  use_fa   = true;
+    bool                  is_g4    = false;
+    int32_t               n_used   = 0;
+    const NativeKvCache * kv_c     = nullptr;
+    const PagedKvCache *  kv_p     = nullptr;
+    const PpBuffers *     pp       = nullptr;
+};
+
+void build_pp_pre_moe(
+        ggml_context *            ctx,
+        ggml_cgraph *             gf,
+        const NativeWeightModel & model,
+        int32_t                   il,
+        const PpPreInputs &       in) {
+    const auto & arch = model.arch();
+    const auto & lw = model.layers()[static_cast<size_t>(il)];
+    const PpBuffers & pp = *in.pp;
+    ggml_tensor * k_rot = in.kv_p ? in.kv_p->k_rot() : in.kv_c->k_rot();
+    ggml_tensor * v_rot = in.kv_p ? in.kv_p->v_rot() : in.kv_c->v_rot();
+    const bool is_swa = arch.any_swa_layer && il < static_cast<int64_t>(arch.is_swa_layer.size()) &&
+                        arch.is_swa_layer[static_cast<size_t>(il)] != 0;
+    const int64_t hd_k = arch.head_dim_k_at(il);
+    const int64_t hd_v = arch.head_dim_v_at(il);
+    const int64_t hkv_l = arch.head_kv_at(il);
+    const int64_t rope_dim = (is_swa && arch.rope_dim_swa > 0) ? arch.rope_dim_swa : arch.rope_dim;
+    const float rope_base = is_swa ? arch.rope_freq_base_swa : arch.rope_freq_base;
+    const float attn_scale = (arch.attn_scale > 0.0f) ? arch.attn_scale : (1.0f / std::sqrt(static_cast<float>(hd_k)));
+    const float kq_scale = arch.prescale_q ? 1.0f : attn_scale;
+    const bool has_kv_l = (lw.wk != nullptr);
+    const bool layer_is_ring = is_swa && in.swa_ring && in.kv_c && in.kv_c->layer_is_swa_ring(il);
+    const int32_t layer_n_kv = layer_is_ring ? in.n_kv_swa : in.n_kv;
+    ggml_tensor * layer_kv_idx = (layer_is_ring && pp.kv_idx_swa) ? pp.kv_idx_swa : pp.kv_idx;
+    ggml_tensor * layer_mask = is_swa ? pp.mask_swa : pp.mask;
+
+    ggml_tensor * inpSA = pp.h_state;
+    ggml_tensor * cur = lw.attn_norm
+        ? ops::build_norm(ctx, pp.h_state, lw.attn_norm, nullptr, arch.norm_kind, arch.norm_eps)
+        : pp.h_state;
+    ggml_tensor * Qcur = ggml_mul_mat(ctx, lw.wq, cur);
+    if (lw.bq) { Qcur = ggml_add(ctx, Qcur, lw.bq); }
+    Qcur = ggml_reshape_3d(ctx, Qcur, hd_k, arch.n_head, in.n_tokens);
+
+    ggml_tensor * Kcur = nullptr, * Vcur = nullptr;
+    if (has_kv_l) {
+        Kcur = ggml_mul_mat(ctx, lw.wk, cur);
+        if (lw.bk) { Kcur = ggml_add(ctx, Kcur, lw.bk); }
+        Vcur = lw.wv ? ggml_mul_mat(ctx, lw.wv, cur) : Kcur;
+        if (lw.bv) { Vcur = ggml_add(ctx, Vcur, lw.bv); }
+        Kcur = ggml_reshape_3d(ctx, Kcur, hd_k, hkv_l, in.n_tokens);
+    }
+    if (arch.use_qk_norm) {
+        Qcur = ops::build_qk_norm(ctx, Qcur, lw.attn_q_norm, arch.norm_kind, arch.norm_eps, hd_k, arch.n_head, in.n_tokens);
+        if (has_kv_l) {
+            Kcur = ops::build_qk_norm(ctx, Kcur, lw.attn_k_norm, arch.norm_kind, arch.norm_eps, hd_k, hkv_l, in.n_tokens);
+        }
+    }
+    if (has_kv_l && arch.v_unscaled_rms_norm) {
+        Vcur = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, Vcur, hd_v, hkv_l, in.n_tokens), arch.norm_eps);
+    }
+    Qcur = ops::build_rope(ctx, Qcur, pp.pos, lw.rope_freqs, arch.rope_mode, rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale);
+    if (has_kv_l) {
+        Kcur = ops::build_rope(ctx, Kcur, pp.pos, lw.rope_freqs, arch.rope_mode, rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale);
+    }
+    if (arch.prescale_q) { Qcur = ggml_scale(ctx, Qcur, attn_scale); }
+    if (k_rot) {
+        Qcur = ops::apply_hadamard_rot(ctx, Qcur, k_rot);
+        if (has_kv_l) { Kcur = ops::apply_hadamard_rot(ctx, Kcur, k_rot); }
+    }
+    if (has_kv_l) {
+        if (v_rot) { Vcur = ops::apply_hadamard_rot(ctx, Vcur, v_rot); }
+        ggml_tensor * kv_k = in.kv_p ? in.kv_p->k_layer(il, in.kv_p->default_exec_tier()) : in.kv_c->k_layer(il);
+        ggml_tensor * kv_v = in.kv_p ? in.kv_p->v_layer(il, in.kv_p->default_exec_tier()) : in.kv_c->v_layer(il);
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_k, ggml_view_2d(ctx, Kcur, hd_k * hkv_l, in.n_tokens, Kcur->nb[2], 0), layer_kv_idx));
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_v, ggml_reshape_2d(ctx, Vcur, hd_v * hkv_l, in.n_tokens), layer_kv_idx));
+    }
+
+    ggml_tensor * q4 = ggml_view_4d(ctx, Qcur, Qcur->ne[0], Qcur->ne[1], in.n_tokens, 1,
+                                    Qcur->nb[1], Qcur->nb[2], Qcur->nb[2] * in.n_tokens, 0);
+    ggml_tensor * qp = ggml_permute(ctx, q4, 0, 2, 1, 3);
+    ggml_tensor * kr = in.kv_p ? in.kv_p->build_k_read_view(ctx, il, in.kv_p->default_exec_tier(), layer_n_kv)
+                               : in.kv_c->build_k_read_view(ctx, il, layer_n_kv);
+    ggml_tensor * vr = in.kv_p ? in.kv_p->build_v_read_view(ctx, il, in.kv_p->default_exec_tier(), layer_n_kv)
+                               : in.kv_c->build_v_read_view(ctx, il, layer_n_kv);
+    ggml_tensor * kp = ggml_permute(ctx, kr, 0, 2, 1, 3);
+    ggml_tensor * vp = ggml_permute(ctx, vr, 0, 2, 1, 3);
+    if (in.use_fa) {
+        cur = ggml_flash_attn_ext(ctx, qp, kp, vp, layer_mask, kq_scale, 0.0f, arch.attn_logit_softcap);
+        const int32_t fa_n_kv_max = (is_swa && arch.sliding_window > 0)
+            ? static_cast<int32_t>(std::min<int64_t>(arch.sliding_window, layer_n_kv))
+            : 0;
+        ggml_flash_attn_ext_set_n_kv_max(cur, fa_n_kv_max);
+        ggml_prec_set_acc(cur, GGML_PREC_F32);
+        if (v_rot) { cur = ops::apply_hadamard_rot(ctx, cur, v_rot); }
+        cur = ggml_reshape_2d(ctx, cur, hd_v * arch.n_head, in.n_tokens);
+    } else {
+        ggml_tensor * kq = ggml_mul_mat(ctx, kp, qp);
+        ggml_prec_set_acc(kq, GGML_PREC_F32);
+        if (arch.attn_logit_softcap > 0.0f) {
+            kq = ops::build_softcap(ctx, ggml_scale(ctx, kq, kq_scale), arch.attn_logit_softcap);
+            kq = ggml_soft_max_ext(ctx, kq, layer_mask, 1.0f, 0.0f);
+        } else {
+            kq = ggml_soft_max_ext(ctx, kq, layer_mask, kq_scale, 0.0f);
+        }
+        cur = ggml_cont_2d(ctx, ggml_permute(ctx, ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, vp)), kq), 0, 2, 1, 3),
+                           hd_v * arch.n_head, in.n_tokens);
+    }
+    cur = ggml_mul_mat(ctx, lw.wo, cur);
+    if (lw.bo) { cur = ggml_add(ctx, cur, lw.bo); }
+    if (lw.attn_post_norm) { cur = ops::build_norm(ctx, cur, lw.attn_post_norm, nullptr, arch.norm_kind, arch.norm_eps); }
+    ggml_tensor * ffn_inp = ggml_add(ctx, cur, inpSA);
+    emit_pp_io(ctx, gf, pp.buf, ffn_inp, pp.ffn_inp);
+
+    ggml_tensor * moe_in = nullptr;
+    ggml_tensor * logits = nullptr;
+    if (in.is_g4) {
+        moe_in = ops::build_norm(ctx, ffn_inp, lw.ffn_pre_norm_2, nullptr, arch.norm_kind, arch.norm_eps);
+        ggml_tensor * r_in = ggml_rms_norm(ctx, ffn_inp, arch.norm_eps);
+        r_in = ggml_scale(ctx, r_in, 1.0f / std::sqrt(static_cast<float>(arch.n_embd)));
+        r_in = ggml_mul(ctx, r_in, lw.ffn_gate_inp_s);
+        logits = ggml_mul_mat(ctx, lw.ffn_gate_inp, r_in);
+    } else {
+        moe_in = lw.ffn_norm ? ops::build_norm(ctx, ffn_inp, lw.ffn_norm, nullptr, arch.norm_kind, arch.norm_eps) : ffn_inp;
+        logits = ggml_mul_mat(ctx, lw.ffn_gate_inp, moe_in);
+    }
+    emit_pp_io(ctx, gf, pp.buf, moe_in, pp.moe_in);
+
+    if (lw.ffn_gate_inp_b) { logits = ggml_add(ctx, logits, lw.ffn_gate_inp_b); }
+    ggml_tensor * probs = nullptr;
+    switch (arch.moe.gating) {
+        case MoeGatingFunc::Softmax:       probs = ggml_soft_max(ctx, logits); break;
+        case MoeGatingFunc::Sigmoid:       probs = ggml_sigmoid(ctx, logits); break;
+        case MoeGatingFunc::SoftmaxWeight: probs = logits; break;
+        case MoeGatingFunc::SqrtSoftplus:  probs = ggml_sqrt(ctx, ggml_softplus(ctx, logits)); break;
+    }
+    ggml_tensor * sel = ggml_argsort_top_k(ctx, probs, in.n_used);
+    ggml_tensor * p3 = ggml_reshape_3d(ctx, probs, 1, arch.moe.n_expert, in.n_tokens);
+    ggml_tensor * w = ggml_get_rows(ctx, p3, sel);
+    ggml_tensor * w2 = ggml_reshape_2d(ctx, w, in.n_used, in.n_tokens);
+    if (arch.moe.gating == MoeGatingFunc::SoftmaxWeight) {
+        w2 = ggml_soft_max(ctx, w2);
+    }
+    if (arch.moe.norm_weights) {
+        ggml_tensor * ws = ggml_clamp(ctx, ggml_sum_rows(ctx, w2), 6.103515625e-5f, INFINITY);
+        w2 = ggml_div(ctx, w2, ws);
+    }
+    if (arch.moe.weights_scale != 0.0f && arch.moe.weights_scale != 1.0f) {
+        w2 = ggml_scale(ctx, w2, arch.moe.weights_scale);
+    }
+    emit_pp_io(ctx, gf, pp.buf, sel, pp.topk);
+    emit_pp_io(ctx, gf, pp.buf, w2, pp.weights);
+}
+
+ggml_tensor * build_pp_shared_ffn(
+        ggml_context *            ctx,
+        const NativeWeightModel & model,
+        int32_t                   il,
+        bool                      is_g4,
+        const PpBuffers &         pp) {
+    const auto & arch = model.arch();
+    const auto & lw = model.layers()[static_cast<size_t>(il)];
+    const bool has_g4 = is_g4 && lw.ffn_gate && lw.ffn_up && lw.ffn_down;
+    const bool has_sh = !is_g4 && lw.ffn_gate_shexp && lw.ffn_up_shexp && lw.ffn_down_shexp;
+    if (!has_g4 && !has_sh) { return nullptr; }
+    ggml_tensor * mlp = nullptr;
+    if (has_g4) {
+        mlp = ops::build_norm(ctx, pp.ffn_inp, lw.ffn_norm, nullptr, arch.norm_kind, arch.norm_eps);
+        mlp = ops::build_dense_ffn(ctx, mlp, lw.ffn_gate, nullptr, lw.ffn_up, nullptr, lw.ffn_down, nullptr, arch.ffn_act, il);
+        mlp = ops::build_norm(ctx, mlp, lw.ffn_post_norm_1, nullptr, arch.norm_kind, arch.norm_eps);
+    } else {
+        mlp = ops::build_dense_ffn(ctx, pp.moe_in, lw.ffn_gate_shexp, nullptr, lw.ffn_up_shexp, nullptr, lw.ffn_down_shexp, nullptr, arch.ffn_act, il);
+        if (lw.ffn_gate_inp_shexp) {
+            ggml_tensor * sg = ggml_sigmoid(ctx, ggml_mul_mat(ctx, lw.ffn_gate_inp_shexp, pp.moe_in));
+            mlp = ggml_mul(ctx, mlp, sg);
+        }
+    }
+    return mlp;
+}
+
+ggml_tensor * build_pp_post_combine(
+        ggml_context *            ctx,
+        const NativeWeightModel & model,
+        int32_t                   il,
+        bool                      is_g4,
+        ggml_tensor *             moe_out,
+        ggml_tensor *             mlp_out,
+        ggml_tensor *             ffn_inp) {
+    const auto & arch = model.arch();
+    const auto & lw = model.layers()[static_cast<size_t>(il)];
+    ggml_tensor * cur = nullptr;
+    if (is_g4) {
+        moe_out = ops::build_norm(ctx, moe_out, lw.ffn_post_norm_2, nullptr, arch.norm_kind, arch.norm_eps);
+        cur = ggml_add(ctx, mlp_out, moe_out);
+    } else {
+        cur = mlp_out ? ggml_add(ctx, moe_out, mlp_out) : moe_out;
+    }
+    if (lw.ffn_post_norm) {
+        cur = ops::build_norm(ctx, cur, lw.ffn_post_norm, nullptr, arch.norm_kind, arch.norm_eps);
+    }
+    ggml_tensor * h_next = ggml_add(ctx, cur, ffn_inp);
+    if (lw.layer_out_scale) {
+        h_next = ggml_mul(ctx, h_next, lw.layer_out_scale);
+    }
+    return h_next;
+}
+
+bool run_gpu_graph(
+        ggml_backend_t be,
+        ggml_gallocr_t galloc,
+        ggml_cgraph *  gf,
+        uint64_t &     syncs,
+        bool           sync_after) {
+    if (!ggml_gallocr_alloc_graph(galloc, gf)) { return false; }
+    if (ggml_backend_graph_compute_async(be, gf) != GGML_STATUS_SUCCESS) { return false; }
+    if (sync_after) {
+        ggml_backend_synchronize(be);
+        syncs++;
+    }
+    return true;
+}
+
+} // namespace
+
+SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
+        int32_t                     n_tokens,
+        int32_t                     n_kv,
+        const int32_t *             positions,
+        const int64_t *             kv_slots,
+        const float *               embd_host_f32,
+        const void *                mask_global,
+        size_t                      mask_global_bytes,
+        const void *                mask_swa,
+        size_t                      mask_swa_bytes,
+        const std::vector<int32_t> & out_ids,
+        const NativeKvCache *       kv_contig,
+        const PagedKvCache *        kv_paged,
+        uint64_t                    step_id,
+        bool                        want_gpu_argmax,
+        float *                     logits_host_out,
+        const std::atomic<bool> *   cancel_flag) {
+    SplitPrefillResult res{};
+    SingleThreadOwner::ScopedGuard owner_guard(decode_owner_);
+    if (!owner_guard) {
+        res.error = "concurrent decode-thread ownership violation in run_prefill";
+        return res;
+    }
+    if (!ready_ || !cache_ || !cache_->active() || !gpu_dev_ || !gpu_backend_ || !cpu_backend_ || n_tokens <= 1) {
+        res.fallback_monolithic = true;
+        return res;
+    }
+    const bool can_hold_all = (cache_->capacity() >= cache_->total_model_experts());
+    if (!can_hold_all && n_tokens > 256) {
+        res.fallback_monolithic = true;
+        return res;
+    }
+    ExpertCache::ScopedDecodeOwner ec_owner = cache_->acquire_decode_owner();
+    if (!ec_owner) {
+        res.error = "concurrent decode-thread ownership violation in ExpertCache";
+        return res;
+    }
+
+    const auto & arch = model_->arch();
+    const bool swa_ring = !kv_paged && kv_contig && kv_contig->is_swa_ring_active();
+    const int32_t n_kv_swa = swa_ring ? std::min<int32_t>(n_kv, kv_contig->swa_kv_capacity()) : n_kv;
+    const ggml_type mask_t = use_flash_attn_ ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(gpu_dev_);
+    const size_t align = std::max<size_t>(ggml_backend_buft_get_alignment(gpu_buft), 256u);
+    const size_t nt = static_cast<size_t>(n_tokens);
+    const size_t ne = static_cast<size_t>(n_embd_);
+    const size_t nu = static_cast<size_t>(n_used_);
+    const size_t mask_eb = use_flash_attn_ ? 2u : 4u;
+
+    // Conservative transient VRAM check before allocating prefill IO buffers (fail closed to monolithic).
+    const uint64_t est_io =
+        align_up_pp(ne * nt * 4u, align) * 6u +
+        align_up_pp(nu * nt * 4u, align) * 2u +
+        align_up_pp(static_cast<size_t>(n_kv) * nt * mask_eb, align) +
+        align_up_pp(static_cast<size_t>(n_kv_swa) * nt * mask_eb, align) +
+        (16ULL << 20);
+    size_t free_vram = 0, total_vram = 0;
+    ggml_backend_dev_memory(gpu_dev_, &free_vram, &total_vram);
+    const uint64_t reserve_b = cache_->vram_reserve_bytes();
+    if (total_vram > 0 && reserve_b > 0 &&
+        (static_cast<uint64_t>(free_vram) <= reserve_b ||
+         static_cast<uint64_t>(free_vram) - reserve_b < est_io)) {
+        res.fallback_monolithic = true;
+        return res;
+    }
+
+    PpBuffers pp{};
+    pp.ctx = ggml_init({ggml_tensor_overhead() * 24u + 2048u, nullptr, true});
+    if (!pp.ctx) { res.fallback_monolithic = true; return res; }
+    pp.h_state  = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_embd_, n_tokens);
+    pp.ffn_inp  = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_embd_, n_tokens);
+    pp.moe_in   = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_embd_, n_tokens);
+    pp.topk     = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_I32, n_used_, n_tokens);
+    pp.weights  = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_used_, n_tokens);
+    pp.mlp_out  = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_embd_, n_tokens);
+    pp.hit_sum  = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_embd_, n_tokens);
+    pp.miss_sum = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_embd_, n_tokens);
+    pp.pos      = ggml_new_tensor_1d(pp.ctx, GGML_TYPE_I32, n_tokens);
+    pp.kv_idx   = ggml_new_tensor_1d(pp.ctx, GGML_TYPE_I64, n_tokens);
+    if (has_swa_l_)    { pp.kv_idx_swa = ggml_new_tensor_1d(pp.ctx, GGML_TYPE_I64, n_tokens); }
+    if (has_global_l_) { pp.mask       = ggml_new_tensor_4d(pp.ctx, mask_t, n_kv, n_tokens, 1, 1); }
+    if (has_swa_l_)    { pp.mask_swa   = ggml_new_tensor_4d(pp.ctx, mask_t, n_kv_swa, n_tokens, 1, 1); }
+
+    size_t io_cur = 0;
+    auto plan_t = [&](ggml_tensor * t) -> size_t {
+        if (!t) { return 0; }
+        const size_t off = align_up_pp(io_cur, align);
+        io_cur = off + ggml_backend_buft_get_alloc_size(gpu_buft, t);
+        return off;
+    };
+    const size_t o_h   = plan_t(pp.h_state),  o_fi  = plan_t(pp.ffn_inp), o_mi  = plan_t(pp.moe_in);
+    const size_t o_tk  = plan_t(pp.topk),     o_w   = plan_t(pp.weights), o_mlp = plan_t(pp.mlp_out);
+    const size_t o_hs  = plan_t(pp.hit_sum),  o_ms  = plan_t(pp.miss_sum), o_pos = plan_t(pp.pos);
+    const size_t o_ki  = plan_t(pp.kv_idx),   o_kis = plan_t(pp.kv_idx_swa);
+    const size_t o_mg  = plan_t(pp.mask),     o_msw = plan_t(pp.mask_swa);
+
+    pp.buf = ggml_backend_buft_alloc_buffer(gpu_buft, align_up_pp(io_cur, align));
+    pp.gpu_galloc = ggml_gallocr_new(gpu_buft);
+    pp.cpu_galloc = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
+    if (!pp.buf || !pp.gpu_galloc || !pp.cpu_galloc) {
+        res.fallback_monolithic = true;
+        return res;
+    }
+    uint8_t * base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(pp.buf));
+    auto bind_t = [&](ggml_tensor * t, size_t off) -> bool {
+        return !t || ggml_backend_tensor_alloc(pp.buf, t, base + off) == GGML_STATUS_SUCCESS;
+    };
+    if (!(bind_t(pp.h_state, o_h) && bind_t(pp.ffn_inp, o_fi) && bind_t(pp.moe_in, o_mi) &&
+          bind_t(pp.topk, o_tk) && bind_t(pp.weights, o_w) && bind_t(pp.mlp_out, o_mlp) &&
+          bind_t(pp.hit_sum, o_hs) && bind_t(pp.miss_sum, o_ms) && bind_t(pp.pos, o_pos) &&
+          bind_t(pp.kv_idx, o_ki) && bind_t(pp.kv_idx_swa, o_kis) &&
+          bind_t(pp.mask, o_mg) && bind_t(pp.mask_swa, o_msw))) {
+        res.fallback_monolithic = true;
+        return res;
+    }
+
+    const auto arena = cache_->arena();
+    if (!arena.down || (arena.fused ? !arena.gate_up : (!arena.gate || !arena.up))) {
+        res.fallback_monolithic = true;
+        return res;
+    }
+
+    // Upload prompt embeddings, positions, KV slots, and masks once for the whole ubatch.
+    ggml_backend_tensor_set(pp.h_state, embd_host_f32, 0, ne * nt * sizeof(float));
+    ggml_backend_tensor_set(pp.pos, positions, 0, nt * sizeof(int32_t));
+    ggml_backend_tensor_set(pp.kv_idx, kv_slots, 0, nt * sizeof(int64_t));
+    if (pp.kv_idx_swa) {
+        std::vector<int64_t> swa_slots(nt);
+        for (size_t i = 0; i < nt; ++i) {
+            swa_slots[i] = swa_ring ? static_cast<int64_t>(kv_contig->swa_kv_slot(positions[i])) : kv_slots[i];
+        }
+        ggml_backend_tensor_set(pp.kv_idx_swa, swa_slots.data(), 0, nt * sizeof(int64_t));
+    }
+    if (pp.mask && mask_global && mask_global_bytes > 0) {
+        ggml_backend_tensor_set(pp.mask, mask_global, 0, mask_global_bytes);
+    }
+    if (pp.mask_swa && mask_swa && mask_swa_bytes > 0) {
+        ggml_backend_tensor_set(pp.mask_swa, mask_swa, 0, mask_swa_bytes);
+    }
+
+    std::vector<int32_t> h_topk(nu * nt);
+    std::vector<float>   h_weights;
+    std::vector<float>   h_moe_in;
+    std::vector<float>   h_miss_sum;
+    std::vector<int32_t> acquired_slots;
+    acquired_slots.reserve(static_cast<size_t>(std::max<int64_t>(1, arch.moe.n_expert)));
+    std::vector<int32_t> exp_slot_map(static_cast<size_t>(arch.moe.n_expert), -1);
+    std::vector<int32_t> uniq_miss;
+
+    bool kv_mutated = false;
+    uint64_t syncs = 0;
+    auto fail_pp = [&](bool aborted, const char * msg) -> SplitPrefillResult {
+        if (kv_mutated && gpu_backend_) {
+            ggml_backend_synchronize(gpu_backend_);
+            syncs++;
+        }
+        if (!acquired_slots.empty()) {
+            cache_->release_acquired_slots(acquired_slots.data(), static_cast<int32_t>(acquired_slots.size()),
+                                           nullptr, step_id, /*gpu_work_submitted=*/false);
+            acquired_slots.clear();
+        }
+        timers_.sync_calls += syncs;
+        res.ok = false;
+        res.aborted = aborted;
+        res.kv_mutated = kv_mutated;
+        res.fallback_monolithic = !kv_mutated && !aborted;
+        res.sync_calls = syncs;
+        res.error = msg;
+        return res;
+    };
+
+    const bool all_res_hint = can_hold_all && (cache_->resident_slots() >= cache_->total_model_experts());
+    bool all_layers_all_hit = true;
+    PpPreInputs pre_in{n_tokens, n_kv, n_kv_swa, swa_ring, use_flash_attn_, is_gemma4_moe_, n_used_, kv_contig, kv_paged, &pp};
+
+    for (int32_t il = 0; il < n_layers_; ++il) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            return fail_pp(true, "split prefill cancelled");
+        }
+        const auto & lw = model_->layers()[static_cast<size_t>(il)];
+
+        // 1. Pre-MoE attention + router on GPU.
+        {
+            const size_t cap = 256;
+            const size_t meta = ggml_tensor_overhead() * cap + ggml_graph_overhead_custom(cap, false) + 12288;
+            ggml_context * ctx = ggml_init({meta, nullptr, true});
+            if (!ctx) { return fail_pp(false, "pp pre_moe ctx alloc failed"); }
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx, cap, false);
+            build_pp_pre_moe(ctx, gf, *model_, il, pre_in);
+            kv_mutated = true;
+            const bool ok = run_gpu_graph(gpu_backend_, pp.gpu_galloc, gf, syncs, /*sync_after=*/false);
+            if (!ok) { ggml_free(ctx); return fail_pp(false, "pp pre_moe gpu compute failed"); }
+            ggml_backend_tensor_get_async(gpu_backend_, pp.topk, h_topk.data(), 0, nu * nt * sizeof(int32_t));
+            if (!all_res_hint) {
+                h_weights.resize(nu * nt);
+                h_moe_in.resize(ne * nt);
+                ggml_backend_tensor_get_async(gpu_backend_, pp.weights, h_weights.data(), 0, nu * nt * sizeof(float));
+                ggml_backend_tensor_get_async(gpu_backend_, pp.moe_in, h_moe_in.data(), 0, ne * nt * sizeof(float));
+            }
+            ggml_backend_synchronize(gpu_backend_);
+            syncs++;
+            ggml_free(ctx);
+        }
+
+        // 2. Acquire unique experts referenced in this layer (and cold-fill if whole model fits VRAM).
+        std::fill(exp_slot_map.begin(), exp_slot_map.end(), -1);
+        acquired_slots.clear();
+        uniq_miss.clear();
+        for (size_t i = 0; i < nu * nt; ++i) {
+            const int32_t eid = h_topk[i];
+            if (eid < 0 || eid >= arch.moe.n_expert || exp_slot_map[static_cast<size_t>(eid)] != -1) { continue; }
+            const int32_t sl = cache_->lookup_and_acquire(il, eid, true);
+            if (sl >= 0) {
+                exp_slot_map[static_cast<size_t>(eid)] = sl;
+                acquired_slots.push_back(sl);
+            } else {
+                exp_slot_map[static_cast<size_t>(eid)] = -2;
+                uniq_miss.push_back(eid);
+            }
+        }
+        if (!uniq_miss.empty() && can_hold_all) {
+            (void)cache_->try_fill_free_slots_for_prefill(
+                il, uniq_miss.data(), static_cast<int32_t>(uniq_miss.size()), step_id);
+            for (int32_t eid : uniq_miss) {
+                const int32_t sl = cache_->lookup_and_acquire(il, eid, true);
+                if (sl >= 0) {
+                    exp_slot_map[static_cast<size_t>(eid)] = sl;
+                    acquired_slots.push_back(sl);
+                }
+            }
+        }
+
+        // 3. Partition into hit/miss counts.
+        int32_t n_hits = 0, n_misses = 0;
+        for (size_t i = 0; i < nu * nt; ++i) {
+            const int32_t eid = h_topk[i];
+            if (eid >= 0 && eid < arch.moe.n_expert && exp_slot_map[static_cast<size_t>(eid)] >= 0) { n_hits++; }
+            else { n_misses++; }
+        }
+        res.hits += static_cast<uint64_t>(n_hits);
+        res.misses += static_cast<uint64_t>(n_misses);
+
+        if (n_misses == 0) {
+            // Fast all-hit GPU path: batched mul_mat_id straight on cache arena + shared FFN + post_moe.
+            std::vector<int32_t> slot_ids(nu * nt);
+            for (size_t i = 0; i < nu * nt; ++i) {
+                slot_ids[i] = exp_slot_map[static_cast<size_t>(h_topk[i])];
+            }
+            const size_t cap = static_cast<size_t>(160 + n_used_ * 4);
+            const size_t meta = ggml_tensor_overhead() * cap + ggml_graph_overhead_custom(cap, false) + 8192;
+            ggml_context * ctx = ggml_init({meta, nullptr, true});
+            if (!ctx) { return fail_pp(false, "pp all-hit ctx alloc failed"); }
+            ggml_cgraph * gf = ggml_new_graph_custom(ctx, cap, false);
+            ggml_tensor * ids_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used_, n_tokens);
+            ggml_backend_buffer_t ids_buf = ggml_backend_buft_alloc_buffer(
+                gpu_buft, ggml_backend_buft_get_alloc_size(gpu_buft, ids_t));
+            if (!ids_buf || ggml_backend_tensor_alloc(ids_buf, ids_t, ggml_backend_buffer_get_base(ids_buf)) != GGML_STATUS_SUCCESS) {
+                if (ids_buf) { ggml_backend_buffer_free(ids_buf); }
+                ggml_free(ctx);
+                return fail_pp(false, "pp all-hit ids alloc failed");
+            }
+            ggml_backend_tensor_set(ids_t, slot_ids.data(), 0, nu * nt * sizeof(int32_t));
+
+            ggml_tensor * cur3 = ggml_reshape_3d(ctx, pp.moe_in, n_embd_, 1, n_tokens);
+            ggml_tensor * gate = nullptr, * up = nullptr;
+            if (arena.fused) {
+                ggml_tensor * gu = ggml_mul_mat_id(ctx, arena.gate_up, cur3, ids_t);
+                const int64_t n_ff = gu->ne[0] / 2;
+                gate = ggml_view_3d(ctx, gu, n_ff, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], 0);
+                up   = ggml_view_3d(ctx, gu, n_ff, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], static_cast<size_t>(n_ff) * gu->nb[0]);
+            } else {
+                gate = ggml_mul_mat_id(ctx, arena.gate, cur3, ids_t);
+                up   = ggml_mul_mat_id(ctx, arena.up,   cur3, ids_t);
+            }
+            ggml_tensor * act = ops::build_gated_activation(ctx, gate, up, arch.ffn_act);
+            ggml_tensor * down = arena.down_scale
+                ? ggml_mul_mat_id_ext(ctx, arena.down, act, ids_t, arena.down_scale, nullptr)
+                : ggml_mul_mat_id(ctx, arena.down, act, ids_t);
+            down = ggml_mul(ctx, down, ggml_reshape_3d(ctx, pp.weights, 1, n_used_, n_tokens));
+            ggml_tensor * moe_out = ggml_view_2d(ctx, down, n_embd_, n_tokens, down->nb[2], 0);
+            for (int32_t j = 1; j < n_used_; ++j) {
+                moe_out = ggml_add(ctx, moe_out, ggml_view_2d(ctx, down, n_embd_, n_tokens, down->nb[2], static_cast<size_t>(j) * down->nb[1]));
+            }
+            ggml_tensor * mlp = build_pp_shared_ffn(ctx, *model_, il, is_gemma4_moe_, pp);
+            ggml_tensor * h_next = build_pp_post_combine(ctx, *model_, il, is_gemma4_moe_, moe_out, mlp, pp.ffn_inp);
+            emit_pp_io(ctx, gf, pp.buf, h_next, pp.h_state);
+            const bool ok = run_gpu_graph(gpu_backend_, pp.gpu_galloc, gf, syncs, /*sync_after=*/false);
+            if (!ok) {
+                ggml_backend_buffer_free(ids_buf);
+                ggml_free(ctx);
+                return fail_pp(false, "pp all-hit gpu compute failed");
+            }
+            cache_->release_acquired_slots(acquired_slots.data(), static_cast<int32_t>(acquired_slots.size()),
+                                           nullptr, step_id, /*gpu_work_submitted=*/true);
+            acquired_slots.clear();
+            ggml_backend_synchronize(gpu_backend_);
+            syncs++;
+            ggml_backend_buffer_free(ids_buf);
+            ggml_free(ctx);
+            continue;
+        }
+
+        // 4. Partial-hit path (zero -1 IDs for CUDA mmvq.cu!): compact hits on GPU + misses on CPU.
+        all_layers_all_hit = false;
+        if (all_res_hint) {
+            h_weights.resize(nu * nt);
+            h_moe_in.resize(ne * nt);
+            ggml_backend_tensor_get(pp.weights, h_weights.data(), 0, nu * nt * sizeof(float));
+            ggml_backend_tensor_get(pp.moe_in, h_moe_in.data(), 0, ne * nt * sizeof(float));
+        }
+        std::vector<int32_t> hit_tok, hit_slot, miss_tok, miss_eid;
+        std::vector<float>   hit_w, miss_w;
+        hit_tok.reserve(static_cast<size_t>(n_hits));
+        hit_slot.reserve(static_cast<size_t>(n_hits));
+        hit_w.reserve(static_cast<size_t>(n_hits));
+        miss_tok.reserve(static_cast<size_t>(n_misses));
+        miss_eid.reserve(static_cast<size_t>(n_misses));
+        miss_w.reserve(static_cast<size_t>(n_misses));
+        for (int32_t t = 0; t < n_tokens; ++t) {
+            for (int32_t j = 0; j < n_used_; ++j) {
+                const size_t idx = static_cast<size_t>(t) * nu + static_cast<size_t>(j);
+                const int32_t eid = h_topk[idx];
+                const float w = h_weights[idx];
+                const int32_t sl = (eid >= 0 && eid < arch.moe.n_expert) ? exp_slot_map[static_cast<size_t>(eid)] : -1;
+                if (sl >= 0) {
+                    hit_tok.push_back(t); hit_slot.push_back(sl); hit_w.push_back(w);
+                } else {
+                    miss_tok.push_back(t); miss_eid.push_back(eid); miss_w.push_back(w);
+                }
+            }
+        }
+
+        ggml_context * gpu_ctx = nullptr;
+        ggml_backend_buffer_t gpu_tmp = nullptr;
+        const bool has_sh = is_gemma4_moe_
+            ? (lw.ffn_gate && lw.ffn_up && lw.ffn_down)
+            : (lw.ffn_gate_shexp && lw.ffn_up_shexp && lw.ffn_down_shexp);
+        if (n_hits > 0 || has_sh) {
+            const size_t cap = 160;
+            gpu_ctx = ggml_init({ggml_tensor_overhead() * cap + ggml_graph_overhead_custom(cap, false) + 8192, nullptr, true});
+            if (!gpu_ctx) { return fail_pp(false, "pp partial gpu ctx alloc failed"); }
+            ggml_cgraph * gf = ggml_new_graph_custom(gpu_ctx, cap, false);
+            if (has_sh) {
+                ggml_tensor * mlp = build_pp_shared_ffn(gpu_ctx, *model_, il, is_gemma4_moe_, pp);
+                emit_pp_io(gpu_ctx, gf, pp.buf, mlp, pp.mlp_out);
+            }
+            if (n_hits > 0) {
+                ggml_tensor * htok_t = ggml_new_tensor_1d(gpu_ctx, GGML_TYPE_I32, n_hits);
+                ggml_tensor * hid_t  = ggml_new_tensor_2d(gpu_ctx, GGML_TYPE_I32, 1, n_hits);
+                ggml_tensor * hS_t   = ggml_new_tensor_2d(gpu_ctx, GGML_TYPE_F32, n_hits, n_tokens);
+                const size_t s1 = align_up_pp(ggml_backend_buft_get_alloc_size(gpu_buft, htok_t), align);
+                const size_t s2 = align_up_pp(ggml_backend_buft_get_alloc_size(gpu_buft, hid_t), align);
+                const size_t s3 = align_up_pp(ggml_backend_buft_get_alloc_size(gpu_buft, hS_t), align);
+                gpu_tmp = ggml_backend_buft_alloc_buffer(gpu_buft, s1 + s2 + s3);
+                if (!gpu_tmp) { ggml_free(gpu_ctx); return fail_pp(false, "pp partial hit tmp alloc failed"); }
+                uint8_t * tb = static_cast<uint8_t *>(ggml_backend_buffer_get_base(gpu_tmp));
+                if (ggml_backend_tensor_alloc(gpu_tmp, htok_t, tb) != GGML_STATUS_SUCCESS ||
+                    ggml_backend_tensor_alloc(gpu_tmp, hid_t,  tb + s1) != GGML_STATUS_SUCCESS ||
+                    ggml_backend_tensor_alloc(gpu_tmp, hS_t,   tb + s1 + s2) != GGML_STATUS_SUCCESS) {
+                    ggml_backend_buffer_free(gpu_tmp); ggml_free(gpu_ctx);
+                    return fail_pp(false, "pp partial hit tmp bind failed");
+                }
+                std::vector<float> hS(static_cast<size_t>(n_hits) * nt, 0.0f);
+                for (int32_t hi = 0; hi < n_hits; ++hi) {
+                    hS[static_cast<size_t>(hit_tok[static_cast<size_t>(hi)]) * static_cast<size_t>(n_hits) + static_cast<size_t>(hi)] = hit_w[static_cast<size_t>(hi)];
+                }
+                ggml_backend_tensor_set(htok_t, hit_tok.data(),  0, static_cast<size_t>(n_hits) * sizeof(int32_t));
+                ggml_backend_tensor_set(hid_t,  hit_slot.data(), 0, static_cast<size_t>(n_hits) * sizeof(int32_t));
+                ggml_backend_tensor_set(hS_t,   hS.data(),       0, hS.size() * sizeof(float));
+
+                ggml_tensor * b_hit = ggml_reshape_3d(gpu_ctx, ggml_get_rows(gpu_ctx, pp.moe_in, htok_t), n_embd_, 1, n_hits);
+                ggml_tensor * gate = nullptr, * up = nullptr;
+                if (arena.fused) {
+                    ggml_tensor * gu = ggml_mul_mat_id(gpu_ctx, arena.gate_up, b_hit, hid_t);
+                    const int64_t n_ff = gu->ne[0] / 2;
+                    gate = ggml_view_3d(gpu_ctx, gu, n_ff, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], 0);
+                    up   = ggml_view_3d(gpu_ctx, gu, n_ff, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], static_cast<size_t>(n_ff) * gu->nb[0]);
+                } else {
+                    gate = ggml_mul_mat_id(gpu_ctx, arena.gate, b_hit, hid_t);
+                    up   = ggml_mul_mat_id(gpu_ctx, arena.up,   b_hit, hid_t);
+                }
+                ggml_tensor * act = ops::build_gated_activation(gpu_ctx, gate, up, arch.ffn_act);
+                ggml_tensor * down = arena.down_scale
+                    ? ggml_mul_mat_id_ext(gpu_ctx, arena.down, act, hid_t, arena.down_scale, nullptr)
+                    : ggml_mul_mat_id(gpu_ctx, arena.down, act, hid_t);
+                ggml_tensor * d_t = ggml_cont(gpu_ctx, ggml_transpose(gpu_ctx, ggml_reshape_2d(gpu_ctx, down, n_embd_, n_hits)));
+                ggml_tensor * hit_out = ggml_mul_mat(gpu_ctx, d_t, hS_t); // [n_embd, n_tokens]
+                emit_pp_io(gpu_ctx, gf, pp.buf, hit_out, pp.hit_sum);
+            }
+            if (!run_gpu_graph(gpu_backend_, pp.gpu_galloc, gf, syncs, /*sync_after=*/!overlap_cpu_gpu_)) {
+                if (gpu_tmp) { ggml_backend_buffer_free(gpu_tmp); }
+                ggml_free(gpu_ctx);
+                return fail_pp(false, "pp partial gpu branch failed");
+            }
+        }
+
+        // Run CPU compacted misses concurrently when overlap_cpu_gpu_ is enabled.
+        h_miss_sum.assign(ne * nt, 0.0f);
+        if (n_misses > 0) {
+            ggml_context * cctx = ggml_init({ggml_tensor_overhead() * 96u + ggml_graph_overhead_custom(96, false) + 4096u, nullptr, true});
+            if (!cctx) {
+                if (gpu_tmp) { ggml_backend_buffer_free(gpu_tmp); }
+                if (gpu_ctx) { ggml_free(gpu_ctx); }
+                return fail_pp(false, "pp partial cpu ctx alloc failed");
+            }
+            ggml_cgraph * cgf = ggml_new_graph_custom(cctx, 96, false);
+            ggml_tensor * c_in   = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, n_embd_, n_tokens);
+            ggml_tensor * c_mtok = ggml_new_tensor_1d(cctx, GGML_TYPE_I32, n_misses);
+            ggml_tensor * c_mid  = ggml_new_tensor_2d(cctx, GGML_TYPE_I32, 1, n_misses);
+            ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors_from_buft(cctx, ggml_backend_cpu_buffer_type());
+            if (!cbuf) {
+                ggml_free(cctx);
+                if (gpu_tmp) { ggml_backend_buffer_free(gpu_tmp); }
+                if (gpu_ctx) { ggml_free(gpu_ctx); }
+                return fail_pp(false, "pp partial cpu io alloc failed");
+            }
+            std::memcpy(c_in->data, h_moe_in.data(), ne * nt * sizeof(float));
+            std::memcpy(c_mtok->data, miss_tok.data(), static_cast<size_t>(n_misses) * sizeof(int32_t));
+            std::memcpy(c_mid->data, miss_eid.data(), static_cast<size_t>(n_misses) * sizeof(int32_t));
+            ggml_tensor * b_miss = ggml_reshape_3d(cctx, ggml_get_rows(cctx, c_in, c_mtok), n_embd_, 1, n_misses);
+            ggml_tensor * gate = nullptr, * up = nullptr;
+            if (lw.ffn_gate_up_exps) {
+                ggml_tensor * gu = ggml_mul_mat_id(cctx, lw.ffn_gate_up_exps, b_miss, c_mid);
+                const int64_t n_ff = gu->ne[0] / 2;
+                gate = ggml_view_3d(cctx, gu, n_ff, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], 0);
+                up   = ggml_view_3d(cctx, gu, n_ff, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], static_cast<size_t>(n_ff) * gu->nb[0]);
+            } else {
+                gate = ggml_mul_mat_id(cctx, lw.ffn_gate_exps, b_miss, c_mid);
+                up   = ggml_mul_mat_id(cctx, lw.ffn_up_exps,   b_miss, c_mid);
+            }
+            ggml_tensor * act = ops::build_gated_activation(cctx, gate, up, arch.ffn_act);
+            ggml_tensor * down = lw.ffn_down_exps_s
+                ? ggml_mul_mat_id_ext(cctx, lw.ffn_down_exps, act, c_mid, lw.ffn_down_exps_s, nullptr)
+                : ggml_mul_mat_id(cctx, lw.ffn_down_exps, act, c_mid);
+            ggml_build_forward_expand(cgf, down);
+            const bool cok = ggml_gallocr_alloc_graph(pp.cpu_galloc, cgf) &&
+                             (ggml_backend_graph_compute(cpu_backend_, cgf) == GGML_STATUS_SUCCESS);
+            if (cok) {
+                const float * dptr = static_cast<const float *>(down->data);
+                for (int32_t m = 0; m < n_misses; ++m) {
+                    const float w = miss_w[static_cast<size_t>(m)];
+                    float * dst = h_miss_sum.data() + static_cast<size_t>(miss_tok[static_cast<size_t>(m)]) * ne;
+                    const float * src = dptr + static_cast<size_t>(m) * ne;
+                    for (size_t d = 0; d < ne; ++d) { dst[d] += w * src[d]; }
+                }
+            }
+            ggml_backend_buffer_free(cbuf);
+            ggml_free(cctx);
+            if (!cok) {
+                if (gpu_tmp) { ggml_backend_buffer_free(gpu_tmp); }
+                if (gpu_ctx) { ggml_free(gpu_ctx); }
+                return fail_pp(false, "pp partial cpu miss compute failed");
+            }
+        }
+
+        if (!acquired_slots.empty()) {
+            cache_->release_acquired_slots(acquired_slots.data(), static_cast<int32_t>(acquired_slots.size()),
+                                           nullptr, step_id, /*gpu_work_submitted=*/true);
+            acquired_slots.clear();
+        }
+        if (gpu_ctx) {
+            if (overlap_cpu_gpu_) { ggml_backend_synchronize(gpu_backend_); syncs++; }
+            if (gpu_tmp) { ggml_backend_buffer_free(gpu_tmp); }
+            ggml_free(gpu_ctx);
+        }
+
+        // Combine hit_sum + miss_sum + shared_ffn -> h_state for next layer.
+        ggml_backend_tensor_set(pp.miss_sum, h_miss_sum.data(), 0, ne * nt * sizeof(float));
+        {
+            ggml_context * pctx = ggml_init({ggml_tensor_overhead() * 64u + ggml_graph_overhead_custom(64, false) + 4096u, nullptr, true});
+            if (!pctx) { return fail_pp(false, "pp partial post ctx alloc failed"); }
+            ggml_cgraph * pgf = ggml_new_graph_custom(pctx, 64, false);
+            ggml_tensor * moe = (n_hits == 0) ? pp.miss_sum : ggml_add(pctx, pp.hit_sum, pp.miss_sum);
+            ggml_tensor * mlp = has_sh ? pp.mlp_out : nullptr;
+            ggml_tensor * h_next = build_pp_post_combine(pctx, *model_, il, is_gemma4_moe_, moe, mlp, pp.ffn_inp);
+            emit_pp_io(pctx, pgf, pp.buf, h_next, pp.h_state);
+            const bool pok = run_gpu_graph(gpu_backend_, pp.gpu_galloc, pgf, syncs, /*sync_after=*/true);
+            ggml_free(pctx);
+            if (!pok) { return fail_pp(false, "pp partial post compute failed"); }
+        }
+    }
+
+    // 5. Final norm + lm_head (only for requested out_ids).
+    if (!out_ids.empty()) {
+        const int32_t n_out = static_cast<int32_t>(out_ids.size());
+        const bool reuse_io_logits = (n_out == 1 && want_gpu_argmax && io_logits_ && io_argmax_ && io_logits_sum_);
+        ggml_context * lctx = ggml_init({ggml_tensor_overhead() * 64u + ggml_graph_overhead_custom(64, false) + 4096u, nullptr, true});
+        if (!lctx) { return fail_pp(false, "pp lm_head ctx alloc failed"); }
+        ggml_cgraph * lgf = ggml_new_graph_custom(lctx, 64, false);
+        ggml_tensor * oid_t = ggml_new_tensor_1d(lctx, GGML_TYPE_I32, n_out);
+        ggml_backend_buffer_t obuf = ggml_backend_buft_alloc_buffer(
+            gpu_buft, ggml_backend_buft_get_alloc_size(gpu_buft, oid_t));
+        if (!obuf || ggml_backend_tensor_alloc(obuf, oid_t, ggml_backend_buffer_get_base(obuf)) != GGML_STATUS_SUCCESS) {
+            if (obuf) { ggml_backend_buffer_free(obuf); }
+            ggml_free(lctx);
+            return fail_pp(false, "pp out_ids alloc failed");
+        }
+        ggml_backend_tensor_set(oid_t, out_ids.data(), 0, static_cast<size_t>(n_out) * sizeof(int32_t));
+        ggml_tensor * hn = ggml_get_rows(lctx, pp.h_state, oid_t);
+        hn = ops::build_norm(lctx, hn, model_->output_norm(), nullptr, arch.norm_kind, arch.norm_eps);
+        ggml_tensor * lg = ggml_mul_mat(lctx, model_->output(), hn);
+        if (model_->output_b()) { lg = ggml_add(lctx, lg, model_->output_b()); }
+        if (arch.final_logit_softcap > 0.0f) { lg = ops::build_softcap(lctx, lg, arch.final_logit_softcap); }
+        if (reuse_io_logits) {
+            emit_pp_io(lctx, lgf, io_buf_, lg, io_logits_);
+            emit_pp_io(lctx, lgf, io_buf_, ggml_argmax(lctx, lg), io_argmax_);
+            emit_pp_io(lctx, lgf, io_buf_, ggml_sum_rows(lctx, lg), io_logits_sum_);
+        } else {
+            ggml_build_forward_expand(lgf, lg);
+        }
+        const bool lok = run_gpu_graph(gpu_backend_, pp.gpu_galloc, lgf, syncs, /*sync_after=*/false);
+        if (!lok) { ggml_backend_buffer_free(obuf); ggml_free(lctx); return fail_pp(false, "pp lm_head compute failed"); }
+        if (reuse_io_logits) {
+            ggml_backend_tensor_get_async(gpu_backend_, io_argmax_, h_argmax_, 0, sizeof(int32_t));
+            ggml_backend_tensor_get_async(gpu_backend_, io_logits_sum_, h_logits_sum_, 0, sizeof(float));
+            ggml_backend_synchronize(gpu_backend_);
+            syncs++;
+            res.argmax_token = *h_argmax_;
+            res.logits_sum = *h_logits_sum_;
+        } else if (logits_host_out) {
+            ggml_backend_synchronize(gpu_backend_);
+            syncs++;
+            ggml_backend_tensor_get(lg, logits_host_out, 0, static_cast<size_t>(n_out) * static_cast<size_t>(n_vocab_) * sizeof(float));
+        } else {
+            ggml_backend_synchronize(gpu_backend_);
+            syncs++;
+        }
+        ggml_backend_buffer_free(obuf);
+        ggml_free(lctx);
+    }
+
+    timers_.sync_calls += syncs;
+    res.ok = true;
+    res.kv_mutated = kv_mutated;
+    res.sync_calls = syncs;
+    res.used_all_hit_fast = all_layers_all_hit;
+    return res;
+}
+
+} // namespace zwaan::native

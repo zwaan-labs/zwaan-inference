@@ -102,7 +102,7 @@ TensorRepackOutcome repack_one_tensor(
             // Always drop process PTEs via MADV_DONTNEED; re-check live pressure per tensor
             // before firing global OS page-cache eviction (POSIX_FADV_DONTNEED).
             const ZwaanHostMemorySnapshot live_h = zwaan_probe_host_memory();
-            const bool evict_now = should_evict_repack_os_cache(live_h, evict_reserve_bytes);
+            const bool evict_now = should_evict_repack_os_cache_during_repack(live_h, evict_reserve_bytes);
             out.reclaim = reclaim_mapped_file_range_detailed(
                 src, pt.desc->nbytes,
                 gguf.shard_fd(pt.desc->shard_index),

@@ -398,6 +398,47 @@ static void test_host_pressure_separation() {
         m.darwin_pressure_level = 4;
         ZWAAN_CHECK(evaluate_expert_cache_host_pressure(m, kStaging) == ZWAAN_PRESSURE_CRITICAL);
     }
+    // 9. Z6.6: PSI total= parsing (present vs absent) + instantaneous window (stale EWMA vs active stall vs dropped RAM).
+    {
+        ZwaanHostMemorySnapshot s_notot{};
+        zwaan_parse_psi_memory_text("some avg10=1.00 avg60=0.50\nfull avg10=12.00 avg60=4.00\n", s_notot);
+        ZWAAN_CHECK(s_notot.psi_available && !s_notot.psi_totals_available);
+        ZWAAN_CHECK(s_notot.psi_full_avg10 == 12.0);
+
+        ZwaanHostMemorySnapshot s_pre{};
+        s_pre.mem_total_bytes = 32 * GiB;
+        s_pre.mem_available_bytes = 20 * GiB;
+        zwaan_parse_psi_memory_text(
+            "some avg10=38.00 avg60=6.00 avg300=4.00 total=1000000\n"
+            "full avg10=14.00 avg60=5.00 avg300=3.00 total=500000\n", s_pre);
+        ZWAAN_CHECK(s_pre.psi_available && s_pre.psi_totals_available);
+        ZWAAN_CHECK(s_pre.psi_some_total_us == 1000000u && s_pre.psi_full_total_us == 500000u);
+        ZWAAN_CHECK(evaluate_expert_cache_host_pressure(s_pre, kStaging) == ZWAAN_PRESSURE_CRITICAL);
+
+        // Stale EWMA + quiet 50ms delta -> clears to NORMAL.
+        ZwaanHostMemorySnapshot s_quiet = s_pre;
+        ZwaanHostMemorySnapshot after_quiet = s_pre;
+        after_quiet.psi_some_total_us = 1000500u; // 1%
+        after_quiet.psi_full_total_us = 500100u;  // 0.2%
+        ZWAAN_CHECK(zwaan_apply_instantaneous_psi_window(s_quiet, after_quiet, 50000u));
+        ZWAAN_CHECK(evaluate_expert_cache_host_pressure(s_quiet, kStaging) == ZWAAN_PRESSURE_NORMAL);
+
+        // Active stall 50ms delta -> stays CRITICAL (fail closed).
+        ZwaanHostMemorySnapshot s_stall = s_pre;
+        ZwaanHostMemorySnapshot after_stall = s_pre;
+        after_stall.psi_some_total_us = 1015000u; // 30%
+        after_stall.psi_full_total_us = 506000u;  // 12%
+        ZWAAN_CHECK(!zwaan_apply_instantaneous_psi_window(s_stall, after_stall, 50000u));
+        ZWAAN_CHECK(evaluate_expert_cache_host_pressure(s_stall, kStaging) == ZWAAN_PRESSURE_CRITICAL);
+
+        // Quiet delta + dropped mem_available -> copies fresh RAM and stays CRITICAL (fail closed).
+        ZwaanHostMemorySnapshot s_drop = s_pre;
+        ZwaanHostMemorySnapshot after_drop = after_quiet;
+        after_drop.mem_available_bytes = 1024 * MiB;
+        ZWAAN_CHECK(zwaan_apply_instantaneous_psi_window(s_drop, after_drop, 50000u));
+        ZWAAN_CHECK(s_drop.mem_available_bytes == 1024 * MiB);
+        ZWAAN_CHECK(evaluate_expert_cache_host_pressure(s_drop, kStaging) == ZWAAN_PRESSURE_CRITICAL);
+    }
 }
 
 static void test_argetrc_loader(const ScopedTempDir & tmp) {

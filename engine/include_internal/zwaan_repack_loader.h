@@ -43,6 +43,24 @@ inline bool is_host_or_cpu_repack_buffer(ggml_backend_buffer_t buf) {
     return nm && std::strcmp(nm, "CPU_REPACK") == 0;
 }
 
+// Global POSIX_FADV_DONTNEED policy during CPU_REPACK: evict clean OS page cache on real
+// RAM/swap/zram/proc_vmswap/cgroup/commit/darwin pressure or tight headroom, but do NOT
+// self-evict clean model pages solely due to transient clean read-in PSI stalls.
+inline bool should_evict_repack_os_cache_during_repack(
+        const ZwaanHostMemorySnapshot & live_h,
+        uint64_t                        evict_reserve_bytes) {
+    ZwaanHostMemorySnapshot no_psi = live_h;
+    no_psi.psi_available = false;
+    if (no_psi.pressure_level() != ZWAAN_PRESSURE_NORMAL) {
+        return true;
+    }
+    const uint64_t eff_avail = static_cast<uint64_t>(live_h.effective_available_bytes());
+    if (eff_avail == 0) {
+        return live_h.cgroup_limit_bytes > 0;
+    }
+    return eff_avail < evict_reserve_bytes;
+}
+
 // Pure dynamic admission & worker-budget calculator (unit-testable with synthetic snapshots).
 RepackHeadroomPlan plan_cpu_repack_headroom(
     const ZwaanHostMemorySnapshot & hsnap,

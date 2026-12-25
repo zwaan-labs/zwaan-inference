@@ -3,6 +3,7 @@
 //   - Wraparound slot mapping, commit/abort restoration, overwrite/rollback fail-closed guards
 //   - Mixed global+SWA kv_source_layer safely disables ring compression
 //   - End-to-end read/write parity on CPU compute backend
+#include "zwaan_backend_loader.h"
 #include "zwaan_kv_cache.h"
 
 #include <algorithm>
@@ -23,6 +24,7 @@ using namespace zwaan::native;
 } while (0)
 
 int main() {
+    ensure_ggml_backends_loaded();
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     ggml_backend_t cpu_be = cpu_dev ? ggml_backend_dev_init(cpu_dev, nullptr) : nullptr;
     ZWAAN_CHECK(cpu_be != nullptr);

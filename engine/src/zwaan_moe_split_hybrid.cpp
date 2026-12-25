@@ -315,6 +315,7 @@ bool MoESplitHybridExecutor::allocate_staging(std::string * err_out) {
         if (err_out) { *err_out = "failed allocating hybrid split IO GPU buffer"; }
         return false;
     }
+    ggml_backend_buffer_clear(io_buf_, 0);
     uint8_t * base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(io_buf_));
     auto bind = [&](ggml_tensor * t, size_t off) -> bool {
         return !t || ggml_backend_tensor_alloc(io_buf_, t, base + off) == GGML_STATUS_SUCCESS;

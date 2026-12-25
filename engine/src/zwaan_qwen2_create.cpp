@@ -498,6 +498,9 @@ ExecResult Qwen2Runner::create(
     }
     r->stats_.resolved_n_threads       = r->cfg_.n_threads;
     r->stats_.resolved_n_threads_batch = r->cfg_.n_threads_batch;
+    r->cpu_tp_.init(cpu_dev, r->cpu_backend_, r->gpu_backend_, r->set_n_threads_fn_);
+    r->cpu_tp_.configure(r->cfg_.n_threads, r->cfg_.n_threads_batch, cpu_topo);
+    r->set_cpu_threads(r->cfg_.n_threads, /*is_batch=*/false);
 
     const size_t nodes_per_layer = arch.moe.enabled
         ? static_cast<size_t>((r->is_hybrid_ ? 260 : 160) + arch.moe.n_expert_used * 8)
@@ -580,9 +583,14 @@ ExecResult Qwen2Runner::create(
         sched_op_offload = true;
         r->stats_.last_op_offload_reason = "explicit_on";
     } else if (r->gpu_backend_ && r->cpu_exp_bytes_ > 0) {
-        r->hw_prof_ = probe_adaptive_hardware(
-            gpu_dev, r->gpu_backend_, r->cpu_backend_, r->cpu_exp_type_,
-            model.stats().repack_anon_bytes > 0, r->cfg_.n_threads_batch, r->set_n_threads_fn_);
+        {
+            r->set_cpu_threads(r->cfg_.n_threads_batch, /*is_batch=*/true);
+            ScopedThreadpoolPause tp_pause(r->cpu_tp_);
+            r->hw_prof_ = probe_adaptive_hardware(
+                gpu_dev, r->gpu_backend_, r->cpu_backend_, r->cpu_exp_type_,
+                model.stats().repack_anon_bytes > 0, r->cfg_.n_threads_batch, nullptr);
+        }
+        r->set_cpu_threads(r->cfg_.n_threads, /*is_batch=*/false);
         r->stats_.hw_pcie_h2d_gbs       = r->hw_prof_.pcie_h2d_bps / 1e9;
         r->stats_.hw_ddr_bw_gbs         = r->hw_prof_.ddr_bw_bps / 1e9;
         r->stats_.hw_cpu_moe_gflops     = r->hw_prof_.cpu_moe_gflops;

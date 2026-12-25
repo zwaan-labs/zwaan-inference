@@ -196,7 +196,8 @@ inline AdaptiveHardwareProfile probe_adaptive_hardware(
         ggml_type          expert_type,
         bool               repack_active,
         int32_t            probe_cpu_threads,
-        ggml_backend_set_n_threads_t set_n_threads_fn) {
+        ggml_backend_set_n_threads_t set_n_threads_fn,
+        int32_t            restore_cpu_threads = 0) {
     AdaptiveHardwareProfile prof{};
     prof.probed = true;
     using Clock = std::chrono::steady_clock;
@@ -354,6 +355,9 @@ inline AdaptiveHardwareProfile probe_adaptive_hardware(
         }
         prof.cpu_moe_stats  = probe_matmul_stats(cpu_backend, repack_buft, 5, 250.0);
         prof.cpu_moe_gflops = prof.cpu_moe_stats.median;
+        if (set_n_threads_fn && restore_cpu_threads > 0 && restore_cpu_threads != probe_cpu_threads) {
+            set_n_threads_fn(cpu_backend, restore_cpu_threads);
+        }
     }
     if (gpu_backend) {
         prof.gpu_moe_stats  = probe_matmul_stats(gpu_backend, nullptr, 5, 100.0);

@@ -14,6 +14,7 @@
 #include "zwaan_backend.h"
 #include "zwaan_backend_loader.h"
 #include "zwaan_buffer_pool.h"
+#include "zwaan_cpu_threadpool.h"
 #include "zwaan_expert_cache.h"
 #include "zwaan_kv_cache.h"
 #include "zwaan_moe_split_exec.h"
@@ -384,6 +385,8 @@ public:
     PleStorageTable &          ple_table() { return ple_table_; }
     const PleStorageTable &    ple_table() const { return ple_table_; }
     uint64_t                   owner_violations() const { return decode_owner_.violations(); }
+    int32_t                    cur_cpu_threads() const { return cur_threads_; }
+    const CpuThreadpool &      cpu_threadpool() const { return cpu_tp_; }
     NativeMemoryEstimate       memory_estimate() const;
     const NativeKvCache &      kv_cache() const { return kv_; }
     const PagedKvCache &       paged_kv_cache() const { return pkv_; }
@@ -525,7 +528,7 @@ private:
         const std::vector<int64_t> & plan_kv_idxs,
         int32_t                      n_tokens,
         std::vector<std::vector<std::pair<int32_t, int32_t>>> & out_cells) const;
-    void set_cpu_threads(int32_t n_threads);
+    void set_cpu_threads(int32_t n_threads, bool is_batch = false);
     bool recreate_sched(bool op_offload);
     bool check_aborted() const;
     KvTier active_exec_tier() const { return cfg_.paged_kv ? pkv_.default_exec_tier() : (kv_.on_gpu() ? KvTier::Gpu : KvTier::Host); }
@@ -561,6 +564,7 @@ private:
     ggml_backend_t            cpu_backend_     = nullptr;
     ggml_backend_sched_t      sched_           = nullptr;
     ggml_backend_set_n_threads_t set_n_threads_fn_ = nullptr;
+    CpuThreadpool                cpu_tp_;
     ggml_backend_set_abort_callback_t cpu_abort_fn_ = nullptr;
     ggml_backend_set_abort_callback_t gpu_abort_fn_ = nullptr;
 

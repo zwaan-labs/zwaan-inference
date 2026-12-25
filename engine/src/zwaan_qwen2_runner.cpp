@@ -57,6 +57,8 @@ Qwen2Runner::~Qwen2Runner() {
     pkv_.destroy();
     kv_.destroy();
     pool_.destroy_all();
+    // Strict teardown order: detach threadpool from CPU backends, free backends, then free pools.
+    cpu_tp_.detach_backends();
     if (gpu_backend_) {
         ggml_backend_free(gpu_backend_);
         gpu_backend_ = nullptr;
@@ -65,6 +67,7 @@ Qwen2Runner::~Qwen2Runner() {
         ggml_backend_free(cpu_backend_);
         cpu_backend_ = nullptr;
     }
+    cpu_tp_.destroy();
 }
 
 bool Qwen2Runner::check_aborted() const {
@@ -153,8 +156,13 @@ void Qwen2Runner::ensure_host_logits() const {
     logits_host_valid_ = true;
 }
 
-void Qwen2Runner::set_cpu_threads(int32_t n_threads) {
+void Qwen2Runner::set_cpu_threads(int32_t n_threads, bool is_batch) {
     const int32_t clamped = std::max<int32_t>(1, n_threads);
+    if (cpu_tp_.initialized()) {
+        cpu_tp_.apply(clamped, is_batch);
+        cur_threads_ = clamped;
+        return;
+    }
     if (set_n_threads_fn_ && cpu_backend_ && cur_threads_ != clamped) {
         set_n_threads_fn_(cpu_backend_, clamped);
         cur_threads_ = clamped;

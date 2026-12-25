@@ -99,6 +99,7 @@ ZWAAN_API zwaan_context_params_t zwaan_context_default_params(void) {
     p.n_batch         = 512;
     p.n_ubatch        = 512;
     p.n_seq_max       = 1;
+    // Preserve default 4 for ABI contract compatibility (include/zwaan_engine.h does not specify 0 = auto).
     p.n_threads       = 4;
     p.n_threads_batch = 4;
     p.kv_offload      = true;
@@ -513,8 +514,9 @@ static zwaan_status_t create_context_impl(
     cfg.n_ctx           = eff.n_ctx > 0 ? static_cast<int32_t>(eff.n_ctx) : 2048;
     cfg.n_ubatch        = eff.n_ubatch > 0 ? static_cast<int32_t>(eff.n_ubatch) : 512;
     cfg.n_seq_max       = eff.n_seq_max > 0 ? static_cast<int32_t>(eff.n_seq_max) : 1;
-    cfg.n_threads       = eff.n_threads > 0 ? eff.n_threads : 4;
-    cfg.n_threads_batch = eff.n_threads_batch > 0 ? eff.n_threads_batch : cfg.n_threads;
+    // Forward <= 0 untouched so Qwen2Runner::create() runs hardware-aware auto thread resolution.
+    cfg.n_threads       = eff.n_threads > 0 ? eff.n_threads : 0;
+    cfg.n_threads_batch = eff.n_threads_batch > 0 ? eff.n_threads_batch : 0;
     cfg.kv_type_k       = tk;
     cfg.kv_type_v       = tv;
     cfg.kv_offload      = eff.kv_offload;

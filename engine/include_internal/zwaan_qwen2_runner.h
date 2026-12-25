@@ -373,6 +373,7 @@ private:
         ggml_tensor *  inp_embd      = nullptr; // used when host_embd == true (zero CPU split!)
         ggml_tensor *  inp_pos       = nullptr;
         ggml_tensor *  inp_kv_idxs   = nullptr;
+        ggml_tensor *  inp_kv_idxs_swa = nullptr;
         ggml_tensor *  inp_mask      = nullptr;
         ggml_tensor *  inp_mask_swa  = nullptr;
         ggml_tensor *  inp_out_id    = nullptr;
@@ -475,6 +476,9 @@ private:
     int32_t kv_tier_row_capacity() const {
         return cfg_.paged_kv ? pkv_.tier_slot_capacity(pkv_.default_exec_tier()) : kv_.kv_size_padded();
     }
+    int32_t kv_swa_row_capacity() const {
+        return (!cfg_.paged_kv && kv_.is_swa_ring_active()) ? kv_.swa_kv_capacity() : kv_tier_row_capacity();
+    }
 
     static bool ggml_abort_trampoline(void * data);
     static bool ggml_eval_observe_trampoline(ggml_tensor * t, bool ask, void * user_data);
@@ -553,6 +557,7 @@ private:
     PinnedHostBuf             pinned_tokens_;
     PinnedHostBuf             pinned_pos_;
     PinnedHostBuf             pinned_kv_idxs_;
+    PinnedHostBuf             pinned_kv_idxs_swa_;
     PinnedHostBuf             pinned_out_ids_;
     PinnedHostBuf             pinned_mask_;
     PinnedHostBuf             pinned_mask_swa_;

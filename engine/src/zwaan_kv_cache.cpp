@@ -92,6 +92,9 @@ bool validate_kv_config(const KvCacheConfig & cfg, std::string * err_out) {
     if (!cfg.kv_source_layer.empty() && static_cast<int64_t>(cfg.kv_source_layer.size()) != cfg.n_layers) {
         return fail("kv_source_layer size mismatch vs n_layers");
     }
+    if (!cfg.is_swa_layer.empty() && static_cast<int64_t>(cfg.is_swa_layer.size()) != cfg.n_layers) {
+        return fail("is_swa_layer size mismatch vs n_layers");
+    }
     auto hd_k_for = [&](int64_t il) -> int64_t {
         return !cfg.head_dim_k_per_layer.empty() ? cfg.head_dim_k_per_layer[static_cast<size_t>(il)] : cfg.head_dim_k;
     };
@@ -170,6 +173,10 @@ void NativeKvCache::destroy() {
     allocated_        = false;
     cell_seq_id_.clear();
     cell_pos_.clear();
+    swa_ring_active_ = false;
+    swa_cap_         = 0;
+    layer_swa_ring_.clear();
+    swa_cell_pos_.clear();
     seq_active_.clear();
     seq_n_used_.clear();
     seq_cells_.clear();
@@ -198,6 +205,47 @@ bool NativeKvCache::allocate(
     kv_size_pad_ = pad_up_i32(cfg.n_ctx, kKvPadQuantum);
     on_gpu_      = use_gpu;
     pool_        = &pool;
+
+    // Enable SWA circular ring buffer only in single-seq contiguous mode when capacity shrinks
+    // strictly below global kv_size_pad_ and no global layer shares a KV slab with an SWA layer.
+    swa_ring_active_ = false;
+    swa_cap_ = 0;
+    layer_swa_ring_.assign(static_cast<size_t>(cfg.n_layers), 0u);
+    if (cfg.enable_swa_ring && cfg.n_seq_max == 1 && cfg.sliding_window > 0 && !cfg.is_swa_layer.empty()) {
+        const int64_t raw_cap = cfg.sliding_window + static_cast<int64_t>(std::max<int32_t>(cfg.n_ubatch, 1));
+        if (raw_cap > 0 && raw_cap < kv_size_pad_) {
+            const int32_t cand_cap = std::min<int32_t>(kv_size_pad_, pad_up_i32(static_cast<int32_t>(raw_cap), kKvPadQuantum));
+            if (cand_cap < kv_size_pad_) {
+                bool any_swa_owner = false;
+                bool mixed_share = false;
+                for (int64_t il = 0; il < cfg.n_layers; ++il) {
+                    const int32_t src = kv_source_at(static_cast<int32_t>(il));
+                    if (src == -1 && cfg.is_swa_layer[static_cast<size_t>(il)] != 0) {
+                        layer_swa_ring_[static_cast<size_t>(il)] = 1u;
+                        any_swa_owner = true;
+                    }
+                }
+                for (int64_t il = 0; il < cfg.n_layers; ++il) {
+                    const int32_t src = kv_source_at(static_cast<int32_t>(il));
+                    if (src >= 0 && src < cfg.n_layers) {
+                        const bool cur_swa = (cfg.is_swa_layer[static_cast<size_t>(il)] != 0);
+                        const bool own_swa = (layer_swa_ring_[static_cast<size_t>(src)] != 0);
+                        if (cur_swa != own_swa) {
+                            mixed_share = true;
+                            break;
+                        }
+                        layer_swa_ring_[static_cast<size_t>(il)] = own_swa ? 1u : 0u;
+                    }
+                }
+                if (any_swa_owner && !mixed_share) {
+                    swa_ring_active_ = true;
+                    swa_cap_ = cand_cap;
+                } else {
+                    std::fill(layer_swa_ring_.begin(), layer_swa_ring_.end(), 0u);
+                }
+            }
+        }
+    }
 
     const size_t n_tensors = static_cast<size_t>(cfg.n_layers) * 2u + 2u;
     ggml_init_params gp{};
@@ -283,8 +331,9 @@ bool NativeKvCache::allocate(
         const int64_t hkv_l      = n_head_kv_at(static_cast<int32_t>(il));
         const int64_t n_embd_k_l = hkv_l * head_dim_k_at(static_cast<int32_t>(il));
         const int64_t n_embd_v_l = hkv_l * head_dim_v_at(static_cast<int32_t>(il));
-        ggml_tensor * tk = ggml_new_tensor_2d(ggml_ctx_, cfg.type_k, n_embd_k_l, kv_size_pad_);
-        ggml_tensor * tv = ggml_new_tensor_2d(ggml_ctx_, cfg.type_v, n_embd_v_l, kv_size_pad_);
+        const int32_t cap_l = layer_kv_capacity(static_cast<int32_t>(il));
+        ggml_tensor * tk = ggml_new_tensor_2d(ggml_ctx_, cfg.type_k, n_embd_k_l, cap_l);
+        ggml_tensor * tv = ggml_new_tensor_2d(ggml_ctx_, cfg.type_v, n_embd_v_l, cap_l);
         if (!tk || !tv) {
             destroy();
             if (err_out) { *err_out = "failed to allocate KV tensor headers"; }
@@ -385,6 +434,11 @@ bool NativeKvCache::allocate(
     free_cursor_      = 0;
     cell_seq_id_.assign(static_cast<size_t>(kv_size_pad_), -1);
     cell_pos_.assign(static_cast<size_t>(kv_size_pad_), -1);
+    if (swa_ring_active_) {
+        swa_cell_pos_.assign(static_cast<size_t>(swa_cap_), -1);
+    } else {
+        swa_cell_pos_.clear();
+    }
     seq_active_.assign(static_cast<size_t>(cfg_.n_seq_max), false);
     seq_active_[0] = true;
     seq_n_used_.assign(static_cast<size_t>(cfg_.n_seq_max), 0);
@@ -427,6 +481,9 @@ bool NativeKvCache::create_seq(int32_t requested_seq_id, int32_t & out_seq_id, s
     seq_active_[static_cast<size_t>(chosen)] = true;
     seq_n_used_[static_cast<size_t>(chosen)] = 0;
     seq_cells_[static_cast<size_t>(chosen)].clear();
+    if (swa_ring_active_ && chosen == 0) {
+        std::fill(swa_cell_pos_.begin(), swa_cell_pos_.end(), -1);
+    }
     out_seq_id = chosen;
     return true;
 }
@@ -447,6 +504,9 @@ bool NativeKvCache::destroy_seq(int32_t seq_id, std::string * err_out) {
     seq_cells_[static_cast<size_t>(seq_id)].clear();
     seq_n_used_[static_cast<size_t>(seq_id)] = 0;
     seq_active_[static_cast<size_t>(seq_id)] = false;
+    if (swa_ring_active_ && seq_id == 0) {
+        std::fill(swa_cell_pos_.begin(), swa_cell_pos_.end(), -1);
+    }
     n_used_ = total_cells_used_;
     return true;
 }
@@ -466,6 +526,9 @@ bool NativeKvCache::reset_seq(int32_t seq_id, std::string * err_out) {
     }
     seq_cells_[static_cast<size_t>(seq_id)].clear();
     seq_n_used_[static_cast<size_t>(seq_id)] = 0;
+    if (swa_ring_active_ && seq_id == 0) {
+        std::fill(swa_cell_pos_.begin(), swa_cell_pos_.end(), -1);
+    }
     n_used_ = total_cells_used_;
     return true;
 }
@@ -540,6 +603,25 @@ bool NativeKvCache::prepare_batch_write(
                          ": pos=" + std::to_string(p) + " > n_used=" + std::to_string(seq_n_used_[su]);
             return false;
         }
+        if (swa_ring_active_) {
+            const int32_t prev_max = seq_n_used_[su] - 1;
+            const int32_t max_retained_back = swa_cap_ - static_cast<int32_t>(cfg_.sliding_window) + 1;
+            if (p < seq_n_used_[su] && prev_max >= swa_cap_ && (prev_max - p) >= max_retained_back) {
+                abort_batch_write(plan);
+                plan.error = "SWA ring overwrite reaches evicted history at pos=" + std::to_string(p);
+                return false;
+            }
+            const int32_t sslot = p % swa_cap_;
+            for (const auto & sv : plan.saved_swa_slots) {
+                if (sv.first == sslot) {
+                    abort_batch_write(plan);
+                    plan.error = "SWA ring slot collision inside batch at pos=" + std::to_string(p);
+                    return false;
+                }
+            }
+            plan.saved_swa_slots.emplace_back(sslot, swa_cell_pos_[static_cast<size_t>(sslot)]);
+            swa_cell_pos_[static_cast<size_t>(sslot)] = p;
+        }
 
         int32_t phys = -1;
         if (p < seq_n_used_[su]) {
@@ -605,6 +687,11 @@ void NativeKvCache::abort_batch_write(const BatchKvPlan & plan) {
             free_cursor_      = std::min<int32_t>(free_cursor_, c);
         }
     }
+    for (auto it = plan.saved_swa_slots.rbegin(); it != plan.saved_swa_slots.rend(); ++it) {
+        if (it->first >= 0 && it->first < static_cast<int32_t>(swa_cell_pos_.size())) {
+            swa_cell_pos_[static_cast<size_t>(it->first)] = it->second;
+        }
+    }
     if (plan.saved_seq_n_used.size() == seq_n_used_.size()) {
         seq_n_used_ = plan.saved_seq_n_used;
         for (size_t s = 0; s < seq_cells_.size(); ++s) {
@@ -666,6 +753,9 @@ void NativeKvCache::commit_write(int32_t pos_start, int32_t n_tokens) {
     for (int32_t p = seq_n_used_[0]; p < end_pos && p < kv_size_pad_; ++p) {
         cell_seq_id_[static_cast<size_t>(p)] = 0;
         cell_pos_[static_cast<size_t>(p)]    = p;
+        if (swa_ring_active_) {
+            swa_cell_pos_[static_cast<size_t>(p % swa_cap_)] = p;
+        }
         seq_cells_[0].push_back(p);
         ++total_cells_used_;
         free_cursor_ = std::max<int32_t>(free_cursor_, p + 1);
@@ -688,6 +778,9 @@ void NativeKvCache::clear() {
         seq_n_used_[s] = 0;
     }
     total_cells_used_ = 0;
+    if (swa_ring_active_) {
+        std::fill(swa_cell_pos_.begin(), swa_cell_pos_.end(), -1);
+    }
     n_used_           = 0;
     free_cursor_      = 0;
 }
@@ -695,6 +788,16 @@ void NativeKvCache::clear() {
 bool NativeKvCache::truncate(int32_t new_n_used) {
     if (!is_seq_active(0) || new_n_used < 0 || new_n_used > seq_n_used_[0]) {
         return false;
+    }
+    if (swa_ring_active_ && new_n_used < seq_n_used_[0]) {
+        const int32_t prev_max = seq_n_used_[0] - 1;
+        const int32_t max_retained_back = swa_cap_ - static_cast<int32_t>(cfg_.sliding_window) + 1;
+        if (prev_max >= swa_cap_ && (prev_max - new_n_used) >= max_retained_back) {
+            return false;
+        }
+        for (int32_t p = new_n_used; p < seq_n_used_[0]; ++p) {
+            swa_cell_pos_[static_cast<size_t>(p % swa_cap_)] = -1;
+        }
     }
     while (static_cast<int32_t>(seq_cells_[0].size()) > new_n_used) {
         const int32_t c = seq_cells_[0].back();
@@ -737,6 +840,16 @@ KvRollbackStatus NativeKvCache::rollback_seq_range(int32_t seq_id, int32_t pos_m
         return KvRollbackStatus::Ok;
     }
     if (p1 >= cur_used) {
+        if (swa_ring_active_ && seq_id == 0) {
+            const int32_t prev_max = cur_used - 1;
+            const int32_t max_retained_back = swa_cap_ - static_cast<int32_t>(cfg_.sliding_window) + 1;
+            if (prev_max >= swa_cap_ && (prev_max - p0) >= max_retained_back) {
+                return KvRollbackStatus::NonContiguousHole;
+            }
+            for (int32_t p = p0; p < cur_used; ++p) {
+                swa_cell_pos_[static_cast<size_t>(p % swa_cap_)] = -1;
+            }
+        }
         while (static_cast<int32_t>(seq_cells_[su].size()) > p0) {
             const int32_t c = seq_cells_[su].back();
             seq_cells_[su].pop_back();
@@ -774,12 +887,14 @@ ggml_tensor * NativeKvCache::build_k_read_view(ggml_context * ctx, int32_t il, i
     const int64_t hkv = n_head_kv_at(eff);
     const int64_t hd_k = head_dim_k_at(eff);
     const int64_t n_embd_k = hkv * hd_k;
+    const int32_t cap = layer_kv_capacity(eff);
+    const int32_t eff_n_kv = std::min<int32_t>(n_kv, cap);
     return ggml_view_4d(
         ctx, k,
-        hd_k, hkv, n_kv, 1,
+        hd_k, hkv, eff_n_kv, 1,
         ggml_row_size(cfg_.type_k, hd_k),
         ggml_row_size(cfg_.type_k, n_embd_k),
-        ggml_row_size(cfg_.type_k, n_embd_k * kv_size_pad_),
+        ggml_row_size(cfg_.type_k, n_embd_k * cap),
         0);
 }
 
@@ -789,17 +904,19 @@ ggml_tensor * NativeKvCache::build_v_read_view(ggml_context * ctx, int32_t il, i
     const int64_t hkv = n_head_kv_at(eff);
     const int64_t hd_v = head_dim_v_at(eff);
     const int64_t n_embd_v = hkv * hd_v;
+    const int32_t cap = layer_kv_capacity(eff);
+    const int32_t eff_n_kv = std::min<int32_t>(n_kv, cap);
     return ggml_view_4d(
         ctx, v,
-        hd_v, hkv, n_kv, 1,
+        hd_v, hkv, eff_n_kv, 1,
         ggml_row_size(cfg_.type_v, hd_v),
         ggml_row_size(cfg_.type_v, n_embd_v),
-        ggml_row_size(cfg_.type_v, n_embd_v * kv_size_pad_),
+        ggml_row_size(cfg_.type_v, n_embd_v * cap),
         0);
 }
 
 bool NativeKvCache::copy_layer_k_to_host(int32_t il, int32_t n_rows, std::vector<uint8_t> & out) const {
-    if (!allocated_ || il < 0 || il >= cfg_.n_layers || n_rows < 0 || n_rows > kv_size_pad_) {
+    if (!allocated_ || il < 0 || il >= cfg_.n_layers || n_rows < 0 || n_rows > layer_kv_capacity(il)) {
         return false;
     }
     ggml_tensor * k = k_layers_[static_cast<size_t>(il)];
@@ -812,7 +929,7 @@ bool NativeKvCache::copy_layer_k_to_host(int32_t il, int32_t n_rows, std::vector
 }
 
 bool NativeKvCache::copy_layer_v_to_host(int32_t il, int32_t n_rows, std::vector<uint8_t> & out) const {
-    if (!allocated_ || il < 0 || il >= cfg_.n_layers || n_rows < 0 || n_rows > kv_size_pad_) {
+    if (!allocated_ || il < 0 || il >= cfg_.n_layers || n_rows < 0 || n_rows > layer_kv_capacity(il)) {
         return false;
     }
     ggml_tensor * v = v_layers_[static_cast<size_t>(il)];

@@ -29,6 +29,7 @@ Qwen2Runner::~Qwen2Runner() {
     pinned_tokens_.release();
     pinned_pos_.release();
     pinned_kv_idxs_.release();
+    pinned_kv_idxs_swa_.release();
     pinned_out_ids_.release();
     pinned_mask_.release();
     pinned_mask_swa_.release();

@@ -49,6 +49,7 @@ enum class PleIoBackendKind : uint8_t {
     DarwinPreadNoCache         = 3,
     Win32Overlapped            = 4,
     PortableFallback           = 5,
+    MmapDirect                 = 6,
 };
 
 inline const char * ple_io_backend_name(PleIoBackendKind k) {
@@ -59,6 +60,7 @@ inline const char * ple_io_backend_name(PleIoBackendKind k) {
         case PleIoBackendKind::DarwinPreadNoCache:         return "darwin_pread_nocache";
         case PleIoBackendKind::Win32Overlapped:            return "win32_overlapped";
         case PleIoBackendKind::PortableFallback:           return "portable_fallback";
+        case PleIoBackendKind::MmapDirect:                 return "mmap_direct";
     }
     return "unknown";
 }

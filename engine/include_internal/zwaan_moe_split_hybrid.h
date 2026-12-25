@@ -46,6 +46,16 @@ struct HybridSplitPlan {
 };
 
 // Pure capability-based validation for hybrid MoE split-tier decode.
+HybridSplitPlan validate_hybrid_split_plan_caps(
+    const ModelArchDesc &             arch,
+    const std::vector<LayerWeights> & layers,
+    bool                              has_tok_embd,
+    bool                              has_output,
+    bool                              has_output_norm,
+    bool                              has_hc_head,
+    const TensorDesc *                ple_tensor_desc,
+    std::string *                     err_out = nullptr);
+
 HybridSplitPlan validate_hybrid_split_support(
     const NativeWeightModel & model,
     std::string *             err_out = nullptr);

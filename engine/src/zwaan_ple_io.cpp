@@ -557,125 +557,193 @@ bool PleIoReader::open(
 #endif
     }
 
-#if defined(__linux__)
-    bool direct_active = (chosen == PleIoBackendKind::PosixODirectMtSorted);
-    for (size_t i = 0; i < shards.size(); ++i) {
-        const auto & spec = shards[i];
-        auto & sh = impl->shards[i];
-        sh.path = spec.path;
-        sh.file_size = spec.file_size;
-        uint64_t t_end = 0;
-        if (spec.tensor_nbytes > 0 && checked_add_u64(spec.tensor_file_offset, spec.tensor_nbytes, t_end)) {
-            uint64_t ib = 0;
-            if (checked_align_up_u64(spec.tensor_file_offset, impl->page_align, ib)) {
-                sh.interior_beg = ib;
-                sh.interior_end = align_down_u64(t_end, impl->page_align);
-            }
+    auto close_all_shards = [&] {
+        for (auto & s : impl->shards) {
+            s.close();
+            s.path.clear();
+            s.file_size = 0;
+            s.interior_beg = 0;
+            s.interior_end = 0;
         }
-        if (!spec.path.empty()) {
-            int flags = O_RDONLY | O_CLOEXEC;
-            int fd = -1;
-            if (direct_active) {
-                fd = ::open(spec.path.c_str(), flags | O_DIRECT);
-                if (fd < 0) {
-                    if (requested_backend == PleIoBackendKind::PosixODirectMtSorted) {
-                        if (err_out) {
-                            *err_out = "O_DIRECT open failed for '" + spec.path + "': " + std::strerror(errno);
+    };
+
+#if defined(__linux__)
+    // Enforce a strictly uniform backend across ALL shards in one reader (never mix O_DIRECT & buffered fds).
+    bool retry_buffered = false;
+    bool retry_portable = false;
+    for (int pass = 0; pass < 3; ++pass) {
+        close_all_shards();
+        if (retry_portable) {
+            chosen = PleIoBackendKind::PortableFallback;
+        } else if (retry_buffered) {
+            chosen = PleIoBackendKind::PosixPreadMtSortedDontNeed;
+        }
+        retry_buffered = false;
+        retry_portable = false;
+        const bool direct_active = (chosen == PleIoBackendKind::PosixODirectMtSorted);
+        const bool portable_only = (chosen == PleIoBackendKind::PortableFallback);
+        for (size_t i = 0; i < shards.size(); ++i) {
+            const auto & spec = shards[i];
+            auto & sh = impl->shards[i];
+            sh.path = spec.path;
+            sh.file_size = spec.file_size;
+            uint64_t t_end = 0;
+            if (spec.tensor_nbytes > 0 && checked_add_u64(spec.tensor_file_offset, spec.tensor_nbytes, t_end)) {
+                uint64_t ib = 0;
+                if (checked_align_up_u64(spec.tensor_file_offset, impl->page_align, ib)) {
+                    sh.interior_beg = ib;
+                    sh.interior_end = align_down_u64(t_end, impl->page_align);
+                }
+            }
+            if (portable_only) {
+                continue;
+            }
+            if (!spec.path.empty()) {
+                const int flags = O_RDONLY | O_CLOEXEC;
+                int fd = -1;
+                if (direct_active) {
+                    fd = ::open(spec.path.c_str(), flags | O_DIRECT);
+                    if (fd < 0) {
+                        if (requested_backend == PleIoBackendKind::PosixODirectMtSorted) {
+                            close_all_shards();
+                            if (err_out) {
+                                *err_out = "O_DIRECT open failed for '" + spec.path + "': " + std::strerror(errno);
+                            }
+                            return false;
                         }
-                        return false;
+                        retry_buffered = true;
+                        break;
                     }
-                    // Auto fallback when filesystem (e.g. tmpfs) rejects O_DIRECT.
-                    direct_active = false;
-                    chosen = PleIoBackendKind::PosixPreadMtSortedDontNeed;
+                } else {
                     fd = ::open(spec.path.c_str(), flags);
                 }
-            } else {
-                fd = ::open(spec.path.c_str(), flags);
-            }
-            if (fd < 0) {
-                if (err_out) {
-                    *err_out = "failed to open PLE shard '" + spec.path + "': " + std::strerror(errno);
-                }
-                return false;
-            }
-            sh.fd = fd;
-            sh.owns_fd = true;
-        } else if (spec.borrowed_fd >= 0) {
-            sh.fd = spec.borrowed_fd;
-            sh.owns_fd = false;
-            if (direct_active) {
-                if (requested_backend == PleIoBackendKind::PosixODirectMtSorted) {
-                    if (err_out) { *err_out = "O_DIRECT requires shard file path"; }
+                if (fd < 0) {
+                    close_all_shards();
+                    if (err_out) {
+                        *err_out = "failed to open PLE shard '" + spec.path + "': " + std::strerror(errno);
+                    }
                     return false;
                 }
-                direct_active = false;
-                chosen = PleIoBackendKind::PosixPreadMtSortedDontNeed;
+                sh.fd = fd;
+                sh.owns_fd = true;
+            } else if (spec.borrowed_fd >= 0) {
+                if (direct_active) {
+                    if (requested_backend == PleIoBackendKind::PosixODirectMtSorted) {
+                        close_all_shards();
+                        if (err_out) { *err_out = "O_DIRECT requires shard file path"; }
+                        return false;
+                    }
+                    retry_buffered = true;
+                    break;
+                }
+                sh.fd = spec.borrowed_fd;
+                sh.owns_fd = false;
+            } else if (requested_backend == PleIoBackendKind::Auto) {
+                retry_portable = true;
+                break;
+            } else {
+                close_all_shards();
+                if (err_out) { *err_out = "PLE shard missing path and fd"; }
+                return false;
             }
-        } else {
-            chosen = PleIoBackendKind::PortableFallback;
         }
+        if (!retry_buffered && !retry_portable) { break; }
     }
 #elif defined(__APPLE__)
     (void) use_o_direct;
-    for (size_t i = 0; i < shards.size(); ++i) {
-        const auto & spec = shards[i];
-        auto & sh = impl->shards[i];
-        sh.path = spec.path;
-        sh.file_size = spec.file_size;
-        if (!spec.path.empty()) {
-            const int fd = ::open(spec.path.c_str(), O_RDONLY | O_CLOEXEC);
-            if (fd < 0) {
-                if (err_out) {
-                    *err_out = "failed to open PLE shard '" + spec.path + "': " + std::strerror(errno);
+    bool need_portable = (chosen == PleIoBackendKind::PortableFallback);
+    for (int pass = 0; pass < 2; ++pass) {
+        close_all_shards();
+        if (need_portable) { chosen = PleIoBackendKind::PortableFallback; }
+        bool restart = false;
+        for (size_t i = 0; i < shards.size(); ++i) {
+            const auto & spec = shards[i];
+            auto & sh = impl->shards[i];
+            sh.path = spec.path;
+            sh.file_size = spec.file_size;
+            if (chosen == PleIoBackendKind::PortableFallback) { continue; }
+            if (!spec.path.empty()) {
+                const int fd = ::open(spec.path.c_str(), O_RDONLY | O_CLOEXEC);
+                if (fd < 0) {
+                    close_all_shards();
+                    if (err_out) {
+                        *err_out = "failed to open PLE shard '" + spec.path + "': " + std::strerror(errno);
+                    }
+                    return false;
                 }
+                if (drop_page_cache) { (void) fcntl(fd, F_NOCACHE, 1); }
+                sh.fd = fd;
+                sh.owns_fd = true;
+                chosen = PleIoBackendKind::DarwinPreadNoCache;
+            } else if (spec.borrowed_fd >= 0) {
+                sh.fd = spec.borrowed_fd;
+                sh.owns_fd = false;
+                chosen = PleIoBackendKind::DarwinPreadNoCache;
+            } else if (requested_backend == PleIoBackendKind::Auto) {
+                need_portable = true;
+                restart = true;
+                break;
+            } else {
+                close_all_shards();
+                if (err_out) { *err_out = "PLE shard missing path and fd"; }
                 return false;
             }
-            if (drop_page_cache) {
-                (void) fcntl(fd, F_NOCACHE, 1);
-            }
-            sh.fd = fd;
-            sh.owns_fd = true;
-            chosen = PleIoBackendKind::DarwinPreadNoCache;
-        } else if (spec.borrowed_fd >= 0) {
-            sh.fd = spec.borrowed_fd;
-            sh.owns_fd = false;
-            chosen = PleIoBackendKind::DarwinPreadNoCache;
-        } else {
-            chosen = PleIoBackendKind::PortableFallback;
         }
+        if (!restart) { break; }
     }
 #elif defined(_WIN32)
     (void) use_o_direct;
-    for (size_t i = 0; i < shards.size(); ++i) {
-        const auto & spec = shards[i];
-        auto & sh = impl->shards[i];
-        sh.path = spec.path;
-        sh.file_size = spec.file_size;
-        const std::wstring wpath = platform::to_win32_extended_path(platform::utf8_to_wide(spec.path));
-        if (wpath.empty()) {
-            if (err_out) { *err_out = "invalid UTF-8 shard path for PLE reader"; }
-            return false;
-        }
-        HANDLE h = CreateFileW(
-            wpath.c_str(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED,
-            nullptr);
-        if (h == INVALID_HANDLE_VALUE) {
-            if (err_out) {
-                *err_out = "CreateFileW failed for PLE shard '" + spec.path + "': " +
-                           platform::last_error_string(GetLastError());
+    bool need_portable = (chosen == PleIoBackendKind::PortableFallback);
+    for (int pass = 0; pass < 2; ++pass) {
+        close_all_shards();
+        if (need_portable) { chosen = PleIoBackendKind::PortableFallback; }
+        bool restart = false;
+        for (size_t i = 0; i < shards.size(); ++i) {
+            const auto & spec = shards[i];
+            auto & sh = impl->shards[i];
+            sh.path = spec.path;
+            sh.file_size = spec.file_size;
+            if (chosen == PleIoBackendKind::PortableFallback) { continue; }
+            if (spec.path.empty()) {
+                if (requested_backend == PleIoBackendKind::Auto) {
+                    need_portable = true;
+                    restart = true;
+                    break;
+                }
+                close_all_shards();
+                if (err_out) { *err_out = "Win32 OVERLAPPED requires shard file path"; }
+                return false;
             }
-            return false;
+            const std::wstring wpath = platform::to_win32_extended_path(platform::utf8_to_wide(spec.path));
+            if (wpath.empty()) {
+                close_all_shards();
+                if (err_out) { *err_out = "invalid UTF-8 shard path for PLE reader"; }
+                return false;
+            }
+            HANDLE h = CreateFileW(
+                wpath.c_str(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED,
+                nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                close_all_shards();
+                if (err_out) {
+                    *err_out = "CreateFileW failed for PLE shard '" + spec.path + "': " +
+                               platform::last_error_string(GetLastError());
+                }
+                return false;
+            }
+            sh.win_handle = h;
+            chosen = PleIoBackendKind::Win32Overlapped;
         }
-        sh.win_handle = h;
-        chosen = PleIoBackendKind::Win32Overlapped;
+        if (!restart) { break; }
     }
 #else
     (void) use_o_direct;
+    close_all_shards();
     for (size_t i = 0; i < shards.size(); ++i) {
         impl->shards[i].path = shards[i].path;
         impl->shards[i].file_size = shards[i].file_size;

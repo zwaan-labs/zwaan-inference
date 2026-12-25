@@ -403,4 +403,16 @@ fn qwen4_storage_backed_ple_avoids_storage_bound_misclassification() {
         .expect("cpu-experts candidate present");
     assert!(!cpu_c.ple_storage_backed);
     assert_eq!(cpu_c.ple_row_cache_bytes, 0);
+
+    // Oversubscribed RAM (spare == 0): monotonic 0-byte uncached read-through (never jumps to 64 MiB).
+    let tight_hw = make_hw(3_792.0, 17_000.0, 31_744.0, false, 3.13, 36.7, None);
+    let rep_tight = plan_adaptive_execution(&lay, &tight_hw, &req).unwrap();
+    let cpu_tight = rep_tight
+        .rejected
+        .iter()
+        .chain(rep_tight.selected.iter())
+        .find(|c| c.strategy == ExecutionStrategy::NativeMoeCpuExperts)
+        .expect("cpu-experts candidate present");
+    assert!(cpu_tight.ple_storage_backed);
+    assert_eq!(cpu_tight.ple_row_cache_bytes, 0);
 }

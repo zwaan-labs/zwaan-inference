@@ -35,6 +35,10 @@ pub(super) const DEFAULT_GPU_RUNTIME_OVERHEAD_BYTES: u64 = 256 * 1024 * 1024;
 pub(super) const DEFAULT_CPU_RUNTIME_OVERHEAD_BYTES: u64 = 256 * 1024 * 1024;
 // Measured Z5/Z5.2 effective ggml_mul_mat_id DDR utilization (~18.2 GB/s vs 36.7 GB/s peak on Gemma-4-26B).
 pub(super) const DEFAULT_MOE_DDR_EFFICIENCY: f64 = 0.50;
+// Measured Z6.5 PLE storage/cache constants (scratch/z6-profiles/profile_report.md Sections 4-5).
+pub(super) const DEFAULT_PLE_ROW_CACHE_MIN_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const DEFAULT_PLE_ROW_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+pub(super) const DEFAULT_PLE_COLD_BATCH_16_MS: f64 = 1.50;
 pub(super) const EXPERIMENTAL_KV_TYPES: &[&str] = &["q4_0", "iq4_nl"];
 pub(super) const SUPPORTED_NATIVE_KV_TYPES: &[&str] = &["f16", "q8_0", "f32", "q4_0"];
 
@@ -504,6 +508,10 @@ pub struct CandidatePlanEvaluation {
     pub est_vram_required_bytes: u64,
     pub est_ram_required_bytes: u64,
     pub hot_expert_cache_bytes: u64,
+    #[serde(default)]
+    pub ple_storage_backed: bool,
+    #[serde(default)]
+    pub ple_row_cache_bytes: u64,
     pub cost: CostEstimate,
     pub rationale: String,
 }
@@ -630,6 +638,9 @@ pub fn plan_adaptive_execution(
     }
     if model.is_moe && req.expected_expert_hit_rate.is_none() {
         limitations.push("Expert cache hit rate uses concave fraction heuristic until workload routing telemetry is provided.".into());
+    }
+    if model.ple_bytes > 0 {
+        limitations.push("Storage-backed PLE latency uses Z6.5 SATA pread_mt8_sorted_dontneed baseline (1.50 ms / 16 cold rows, 69% LRU hit rate >= 32 MiB) scaled by storage bandwidth.".into());
     }
 
     let all_measured = hw.ddr_bw_measured

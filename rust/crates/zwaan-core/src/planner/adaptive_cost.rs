@@ -8,6 +8,7 @@ use super::adaptive::{
     ExecutionStrategy, ImplementationStatus, ModelResourceProfile, BYTES_PER_MIB,
     DEFAULT_CPU_DISPATCH_US, DEFAULT_CPU_RUNTIME_OVERHEAD_BYTES, DEFAULT_GPU_DECODE_LAUNCH_US,
     DEFAULT_GPU_RUNTIME_OVERHEAD_BYTES, DEFAULT_LAYER_SYNC_US, DEFAULT_MOE_DDR_EFFICIENCY,
+    DEFAULT_PLE_COLD_BATCH_16_MS, DEFAULT_PLE_ROW_CACHE_MAX_BYTES, DEFAULT_PLE_ROW_CACHE_MIN_BYTES,
     DEFAULT_RING_SLOTS, EXPERIMENTAL_KV_TYPES, SUPPORTED_NATIVE_KV_TYPES,
 };
 use super::dynamic_os_ram_reserve_mib;
@@ -52,6 +53,78 @@ fn est_storage_penalty_ms(
     let miss_frac = (1.0 - (ram_avail_bytes as f64 / working_set_bytes as f64)).clamp(0.0, 1.0);
     let cold_bytes = (bytes_read_per_tok as f64) * miss_frac;
     (cold_bytes / (storage_gbs * 1e9)) * 1000.0
+}
+
+struct PleStoragePlan {
+    storage_backed: bool,
+    ram_bytes: u64,
+    row_cache_bytes: u64,
+    decode_miss_io_ms: f64,
+}
+
+fn resolve_ple_storage_plan(
+    model: &ModelResourceProfile,
+    hw: &AdaptiveHwSnapshot,
+    non_ple_host_bytes: u64,
+) -> Result<PleStoragePlan> {
+    if model.ple_bytes == 0 {
+        return Ok(PleStoragePlan {
+            storage_backed: false,
+            ram_bytes: 0,
+            row_cache_bytes: 0,
+            decode_miss_io_ms: 0.0,
+        });
+    }
+    let os_res = os_ram_reserve_bytes(hw, non_ple_host_bytes)?;
+    let req_with_ple = add_checked(
+        add_checked(non_ple_host_bytes, os_res, "ple_base")?,
+        model.ple_bytes,
+        "ple_res_req",
+    )?;
+    if hw.ram_available_bytes > req_with_ple
+        && (hw.ram_available_bytes - req_with_ple) >= os_res
+        && !hw.memory_pressure_elevated()
+    {
+        return Ok(PleStoragePlan {
+            storage_backed: false,
+            ram_bytes: model.ple_bytes,
+            row_cache_bytes: 0,
+            decode_miss_io_ms: 0.0,
+        });
+    }
+    let base_with_res = non_ple_host_bytes.saturating_add(os_res);
+    let spare = hw.ram_available_bytes.saturating_sub(base_with_res);
+    let cache_bytes = if spare >= DEFAULT_PLE_ROW_CACHE_MIN_BYTES {
+        (spare / 16).clamp(
+            DEFAULT_PLE_ROW_CACHE_MIN_BYTES,
+            DEFAULT_PLE_ROW_CACHE_MAX_BYTES,
+        )
+    } else if spare > 0 {
+        (spare / 2).clamp((16 * 1024 * 1024).min(spare), DEFAULT_PLE_ROW_CACHE_MAX_BYTES)
+    } else {
+        DEFAULT_PLE_ROW_CACHE_MIN_BYTES
+    }
+    .min(model.ple_bytes);
+    let hit_rate = if cache_bytes >= 32 * 1024 * 1024 {
+        0.69
+    } else if cache_bytes >= 16 * 1024 * 1024 {
+        0.65
+    } else if cache_bytes >= 8 * 1024 * 1024 {
+        0.60
+    } else {
+        0.50
+    };
+    let lat_scale = if hw.storage_is_rotational == Some(true) {
+        10.0
+    } else {
+        (0.50 / hw.storage_seq_read_gbs.max(0.05)).clamp(0.15, 20.0)
+    };
+    Ok(PleStoragePlan {
+        storage_backed: true,
+        ram_bytes: cache_bytes,
+        row_cache_bytes: cache_bytes,
+        decode_miss_io_ms: DEFAULT_PLE_COLD_BATCH_16_MS * lat_scale * (1.0 - hit_rate),
+    })
 }
 
 fn classify_bottleneck(cost: &CostEstimate, feasible: bool) -> BottleneckKind {
@@ -152,11 +225,17 @@ pub(super) fn evaluate_cpu_only(
     let ram_base = add_checked(ram_base, model.qsa_kpool_bytes, "cpu_qsa")?;
     let ram_base = add_checked(ram_base, model.cpu_scratch_bytes, "cpu_scratch")?;
     let ram_base = add_checked(ram_base, DEFAULT_CPU_RUNTIME_OVERHEAD_BYTES, "cpu_rt")?;
-    let ram_reserve = os_ram_reserve_bytes(hw, model.total_model_bytes)?;
-    // File-backed mmap requires at least active working set + non-reclaimable state + OS margin.
-    let min_mmap_ws = ((model.total_model_bytes as f64) * 0.50).ceil() as u64;
+    let non_ple_model = model.non_moe_bytes.saturating_add(model.moe_total_bytes);
+    let ple_plan = resolve_ple_storage_plan(model, hw, non_ple_model)?;
+    let ram_reserve = os_ram_reserve_bytes(hw, non_ple_model.saturating_add(ple_plan.ram_bytes))?;
+    // File-backed mmap requires at least active non-PLE working set + PLE (or bounded row cache) + OS margin.
+    let min_mmap_ws = ((non_ple_model as f64) * 0.50).ceil() as u64;
     let ram_req = add_checked(
-        add_checked(ram_base, min_mmap_ws, "cpu_ws")?,
+        add_checked(
+            add_checked(ram_base, min_mmap_ws, "cpu_ws")?,
+            ple_plan.ram_bytes,
+            "cpu_ple",
+        )?,
         ram_reserve,
         "cpu_res",
     )?;
@@ -177,11 +256,17 @@ pub(super) fn evaluate_cpu_only(
     let ddr_moe = (ddr * resolve_moe_ddr_efficiency(hw)?).max(0.5);
     let dec_exp = ((model.active_moe_bytes_per_token as f64) / (ddr_moe * 1e9)) * 1000.0;
     let dec_storage = est_storage_penalty_ms(
-        model.total_model_bytes,
-        hw.ram_available_bytes.saturating_sub(ram_base),
+        non_ple_model.saturating_add(if ple_plan.storage_backed {
+            0
+        } else {
+            model.ple_bytes
+        }),
+        hw.ram_available_bytes
+            .saturating_sub(ram_base)
+            .saturating_sub(ple_plan.row_cache_bytes),
         hw.storage_seq_read_gbs,
         non_exp_and_active,
-    );
+    ) + ple_plan.decode_miss_io_ms;
     let pp_chunk = req.prefill_chunk_tokens.max(1);
     let pp_bytes_per_tok = (non_exp_and_active as f64) / (pp_chunk.min(32) as f64);
     let pp_ms_tok = (pp_bytes_per_tok / (ddr * 1e9)) * 1000.0 + dec_storage * 0.15;
@@ -212,6 +297,8 @@ pub(super) fn evaluate_cpu_only(
         est_vram_required_bytes: 0,
         est_ram_required_bytes: ram_req,
         hot_expert_cache_bytes: 0,
+        ple_storage_backed: ple_plan.storage_backed,
+        ple_row_cache_bytes: ple_plan.row_cache_bytes,
         cost,
         rationale: "Pure CPU mmap execution; zero GPU/PCIe usage, bounded by host DDR bandwidth."
             .into(),
@@ -318,6 +405,8 @@ pub(super) fn evaluate_full_gpu(
         } else {
             0
         },
+        ple_storage_backed: false,
+        ple_row_cache_bytes: 0,
         cost,
         rationale:
             "All layers (and experts if MoE) resident in VRAM; avoids per-token PCIe streaming."
@@ -423,6 +512,8 @@ pub(super) fn evaluate_partial_gpu_dense(
         est_vram_required_bytes: vram_req,
         est_ram_required_bytes: ram_req,
         hot_expert_cache_bytes: 0,
+        ple_storage_backed: false,
+        ple_row_cache_bytes: 0,
         cost,
         rationale: format!(
             "Offloads {n_gpu_layers}/{} dense layers to VRAM; remainder streams from host DDR.",
@@ -465,18 +556,20 @@ pub(super) fn evaluate_moe_cpu_experts(
         "mc_tot",
     )?;
     let cpu_rem = model.non_moe_bytes.saturating_sub(model.gpu_non_moe_bytes);
+    let non_ple_host = model.moe_total_bytes.saturating_add(cpu_rem);
+    let ple_plan = resolve_ple_storage_plan(model, hw, non_ple_host)?;
     let min_exp_ws = ((model.moe_total_bytes as f64) * 0.45).ceil() as u64;
     let ram_req = add_checked(
         add_checked(
             add_checked(min_exp_ws, cpu_rem, "mc_exp_rem")?,
             add_checked(
-                model.ple_bytes / 2,
+                ple_plan.ram_bytes,
                 DEFAULT_CPU_RUNTIME_OVERHEAD_BYTES,
                 "mc_ple_rt",
             )?,
             "mc_ram",
         )?,
-        os_ram_reserve_bytes(hw, model.moe_total_bytes.saturating_add(model.ple_bytes))?,
+        os_ram_reserve_bytes(hw, non_ple_host.saturating_add(ple_plan.ram_bytes))?,
         "mc_ram_res",
     )?;
 
@@ -500,10 +593,11 @@ pub(super) fn evaluate_moe_cpu_experts(
     let feasible = reasons.is_empty();
     let vbw = gpu.est_vram_bw_gbs.max(10.0);
     let ddr = hw.ddr_peak_gbs.max(1.0);
-    let host_mmap_total = model
-        .moe_total_bytes
-        .saturating_add(model.ple_bytes)
-        .saturating_add(cpu_rem);
+    let host_mmap_total = non_ple_host.saturating_add(if ple_plan.storage_backed {
+        0
+    } else {
+        model.ple_bytes
+    });
     let dec_non_exp = ((model.gpu_non_moe_bytes as f64) / (vbw * 1e9)) * 1000.0
         + ((cpu_rem as f64) / (ddr * 1e9)) * 1000.0;
     let ddr_moe = (ddr * resolve_moe_ddr_efficiency(hw)?).max(0.5);
@@ -511,10 +605,11 @@ pub(super) fn evaluate_moe_cpu_experts(
     let dec_storage = est_storage_penalty_ms(
         host_mmap_total,
         hw.ram_available_bytes
-            .saturating_sub(DEFAULT_CPU_RUNTIME_OVERHEAD_BYTES),
+            .saturating_sub(DEFAULT_CPU_RUNTIME_OVERHEAD_BYTES)
+            .saturating_sub(ple_plan.row_cache_bytes),
         hw.storage_seq_read_gbs,
         model.active_moe_bytes_per_token.saturating_add(cpu_rem),
-    );
+    ) + ple_plan.decode_miss_io_ms;
     let dec_sync = (model.moe_layers as f64) * (DEFAULT_CPU_DISPATCH_US / 1000.0) * 0.35;
     let pp_chunk = req.prefill_chunk_tokens.max(1);
     let pp_exp_ms = ((model
@@ -551,8 +646,17 @@ pub(super) fn evaluate_moe_cpu_experts(
         est_vram_required_bytes: vram_req,
         est_ram_required_bytes: ram_req,
         hot_expert_cache_bytes: 0,
+        ple_storage_backed: ple_plan.storage_backed,
+        ple_row_cache_bytes: ple_plan.row_cache_bytes,
         cost,
-        rationale: "Non-expert layers and KV resident on GPU; routed experts evaluated directly from CPU DDR mmap (avoids PCIe transfer).".into(),
+        rationale: if ple_plan.storage_backed {
+            format!(
+                "Non-expert layers and KV resident on GPU; routed experts run from CPU DDR mmap with storage-backed PLE row cache ({:.0} MiB).",
+                ple_plan.row_cache_bytes as f64 / BYTES_PER_MIB
+            )
+        } else {
+            "Non-expert layers and KV resident on GPU; routed experts evaluated directly from CPU DDR mmap (avoids PCIe transfer).".into()
+        },
     })
 }
 
@@ -686,6 +790,8 @@ pub(super) fn evaluate_moe_stream_layer_major(
         est_vram_required_bytes: vram_req,
         est_ram_required_bytes: ram_req,
         hot_expert_cache_bytes: 0,
+        ple_storage_backed: false,
+        ple_row_cache_bytes: 0,
         cost,
         rationale: format!(
             "Double-buffered layer-major ring ({:.1} MiB, pinned={use_pinned}); amortizes PCIe across prefill chunk={pp_chunk} but reloads all experts on decode.",
@@ -701,9 +807,11 @@ pub(super) fn evaluate_moe_hybrid_hot_cache(
     req: &AdaptivePlanRequest,
     vram_reserve: u64,
 ) -> Result<CandidatePlanEvaluation> {
-    let mut reasons = vec![
-        "not_implemented: Tier-0 VRAM hot-expert cache (zwaan_expert_cache) is implemented in C++ engine/ (Z6.2) but not yet exposed via C ABI v1 or executable from the Rust planner".into(),
-    ];
+    let mut reasons = vec![if model.is_hybrid_recurrent {
+        "not_implemented: hybrid MoE split-tier executor (zwaan_moe_split_hybrid) is scaffolded in C++ pending Z6.3/Z6.4 runner wiring and C ABI v1 exposure".into()
+    } else {
+        "not_implemented: Tier-0 VRAM hot-expert cache (zwaan_expert_cache) is implemented in C++ engine/ (Z6.2) but not yet exposed via C ABI v1 or executable from the Rust planner".into()
+    }];
     let base_vram = add_checked(
         add_checked(model.gpu_non_moe_bytes, model.kv_cache_bytes, "mh_nb")?,
         add_checked(
@@ -742,13 +850,23 @@ pub(super) fn evaluate_moe_hybrid_hot_cache(
                 .into(),
         );
     }
+    let cpu_rem = model.non_moe_bytes.saturating_sub(model.gpu_non_moe_bytes);
+    let non_ple_host = model
+        .moe_total_bytes
+        .saturating_sub(hot_cache_bytes)
+        .saturating_add(cpu_rem);
+    let ple_plan = resolve_ple_storage_plan(model, hw, non_ple_host)?;
     let ram_req = add_checked(
         add_checked(
-            ((model.moe_total_bytes as f64) * 0.45).ceil() as u64,
+            add_checked(
+                ((model.moe_total_bytes as f64) * 0.45).ceil() as u64,
+                ple_plan.ram_bytes,
+                "mh_ple",
+            )?,
             DEFAULT_CPU_RUNTIME_OVERHEAD_BYTES,
             "mh_ram",
         )?,
-        os_ram_reserve_bytes(hw, model.moe_total_bytes)?,
+        os_ram_reserve_bytes(hw, non_ple_host.saturating_add(ple_plan.ram_bytes))?,
         "mh_ram_res",
     )?;
     if hw.ram_available_bytes == 0 {
@@ -774,12 +892,11 @@ pub(super) fn evaluate_moe_hybrid_hot_cache(
 
     let vbw = gpu.est_vram_bw_gbs.max(10.0);
     let ddr = hw.ddr_peak_gbs.max(1.0);
-    let cpu_rem = model.non_moe_bytes.saturating_sub(model.gpu_non_moe_bytes);
-    let host_mmap_total = model
-        .moe_total_bytes
-        .saturating_sub(hot_cache_bytes)
-        .saturating_add(model.ple_bytes)
-        .saturating_add(cpu_rem);
+    let host_mmap_total = non_ple_host.saturating_add(if ple_plan.storage_backed {
+        0
+    } else {
+        model.ple_bytes
+    });
     let dec_non_exp = ((model.gpu_non_moe_bytes as f64) / (vbw * 1e9)) * 1000.0
         + ((cpu_rem as f64) / (ddr * 1e9)) * 1000.0;
     let hot_active = (model.active_moe_bytes_per_token as f64) * est_hit_rate;
@@ -790,10 +907,11 @@ pub(super) fn evaluate_moe_hybrid_hot_cache(
     let dec_storage = est_storage_penalty_ms(
         host_mmap_total,
         hw.ram_available_bytes
-            .saturating_sub(DEFAULT_CPU_RUNTIME_OVERHEAD_BYTES),
+            .saturating_sub(DEFAULT_CPU_RUNTIME_OVERHEAD_BYTES)
+            .saturating_sub(ple_plan.row_cache_bytes),
         hw.storage_seq_read_gbs,
         (miss_active as u64).saturating_add(cpu_rem),
-    );
+    ) + ple_plan.decode_miss_io_ms;
     let pp_chunk = req.prefill_chunk_tokens.max(1);
     let pp_ms_tok = (dec_non_exp + dec_exp) / (pp_chunk.min(32) as f64);
 
@@ -824,6 +942,8 @@ pub(super) fn evaluate_moe_hybrid_hot_cache(
         est_vram_required_bytes: add_checked(base_vram, hot_cache_bytes, "mh_vram_tot")?,
         est_ram_required_bytes: ram_req,
         hot_expert_cache_bytes: hot_cache_bytes,
+        ple_storage_backed: ple_plan.storage_backed,
+        ple_row_cache_bytes: ple_plan.row_cache_bytes,
         cost,
         rationale: format!(
             "Pins {:.1} MiB ({:.0}% of routed experts) as Tier-0 hot cache in VRAM; misses run in-place on CPU DDR without per-token PCIe stall (est. hit={:.0}%).",

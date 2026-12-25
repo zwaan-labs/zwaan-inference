@@ -344,3 +344,63 @@ fn moe_ddr_efficiency_sensitivity_and_validation() {
         ExecutionStrategy::FullGpuResident
     );
 }
+
+#[test]
+fn qwen4_storage_backed_ple_avoids_storage_bound_misclassification() {
+    // Exact Qwen4-35B-A3B shard-measured footprint (scratch/z6-profiles/qwen4_ram_check.json):
+    // 17,280 MiB experts (40L x 256), 10,986.57 MiB PLE, 3,096.75 MiB non-MoE (~2,581.4 MiB GPU + ~515.3 MiB tok_embd CPU).
+    let mut lay = make_layout(40, 3_096.75, 40, 17_280.0, 256, 8, 256);
+    lay.gpu_non_moe_mib = 2_581.4;
+    lay.ple_mib = 10_986.57;
+    lay.capabilities.attention.full_attn_layers = 10;
+    lay.capabilities.recurrent.kind = crate::capabilities::RecurrentKind::DeltaNet;
+    lay.capabilities.recurrent.recurrent_layers = 30;
+    lay.capabilities.recurrent.state_bytes_per_seq = 64 * 1024 * 1024;
+    let req = AdaptivePlanRequest {
+        n_ctx: 4096,
+        ..Default::default()
+    };
+
+    // 31 GiB laptop (~25.5 GiB available): full PLE would hit 30+ GiB, so storage-backed PLE activates.
+    let laptop_hw = make_hw(3_792.0, 25_500.0, 31_744.0, false, 3.13, 36.7, None);
+    let rep = plan_adaptive_execution(&lay, &laptop_hw, &req).unwrap();
+    let sel = rep
+        .selected
+        .expect("Qwen4 should fit on 31 GiB laptop with storage-backed PLE");
+    assert_eq!(sel.strategy, ExecutionStrategy::NativeMoeCpuExperts);
+    assert!(sel.ple_storage_backed);
+    assert!(sel.ple_row_cache_bytes >= DEFAULT_PLE_ROW_CACHE_MIN_BYTES);
+    assert!(sel.ple_row_cache_bytes <= DEFAULT_PLE_ROW_CACHE_MAX_BYTES);
+    assert_ne!(sel.cost.bottleneck, BottleneckKind::StorageIoBound);
+    assert_eq!(sel.cost.bottleneck, BottleneckKind::DdrBandwidthBound);
+    assert!(
+        sel.cost.decode_storage_ms > 0.3 && sel.cost.decode_storage_ms < 1.0,
+        "expected residual PLE miss I/O ~0.47 ms/tok, got {}",
+        sel.cost.decode_storage_ms
+    );
+    assert!(rep
+        .limitations
+        .iter()
+        .any(|l| l.contains("pread_mt8_sorted_dontneed")));
+    let hot = rep
+        .rejected
+        .iter()
+        .find(|c| c.strategy == ExecutionStrategy::NativeMoeHybridHotCache)
+        .unwrap();
+    assert!(hot
+        .rejection_reasons
+        .iter()
+        .any(|r| r.contains("zwaan_moe_split_hybrid")));
+
+    // RAM-rich workstation (64 GiB, 56 GiB free): keeps full PLE resident in RAM.
+    let ws_hw = make_hw(24_000.0, 56_000.0, 65_536.0, false, 12.0, 80.0, None);
+    let rep_ws = plan_adaptive_execution(&lay, &ws_hw, &req).unwrap();
+    let cpu_c = rep_ws
+        .rejected
+        .iter()
+        .chain(rep_ws.selected.iter())
+        .find(|c| c.strategy == ExecutionStrategy::NativeMoeCpuExperts)
+        .expect("cpu-experts candidate present");
+    assert!(!cpu_c.ple_storage_backed);
+    assert_eq!(cpu_c.ple_row_cache_bytes, 0);
+}

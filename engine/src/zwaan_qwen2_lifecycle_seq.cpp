@@ -104,18 +104,28 @@ int32_t Qwen2Runner::kv_n_used() const {
 }
 
 void Qwen2Runner::release_split_exec_buffers() {
-    if (!split_exec_) { return; }
-    if (last_logits_tensor_ && last_logits_tensor_ == split_exec_->last_logits_tensor()) {
-        last_logits_tensor_ = nullptr;
-        gpu_argmax_ready_ = false;
+    if (split_exec_) {
+        if (last_logits_tensor_ && last_logits_tensor_ == split_exec_->last_logits_tensor()) {
+            last_logits_tensor_ = nullptr;
+            gpu_argmax_ready_ = false;
+        }
+        split_exec_->release_buffers();
     }
-    split_exec_->release_buffers();
+    if (hybrid_split_exec_) {
+        if (last_logits_tensor_ && last_logits_tensor_ == hybrid_split_exec_->last_logits_tensor()) {
+            last_logits_tensor_ = nullptr;
+            gpu_argmax_ready_ = false;
+        }
+        hybrid_split_exec_->release_buffers();
+    }
 }
 
 void Qwen2Runner::enforce_expert_cache_vram_reserve() {
     if (!expert_cache_) { return; }
     expert_cache_->enforce_vram_reserve();
-    if (!expert_cache_->active() && split_exec_ && split_exec_->has_buffers()) {
+    if (!expert_cache_->active() &&
+        ((split_exec_ && split_exec_->has_buffers()) ||
+         (hybrid_split_exec_ && hybrid_split_exec_->has_buffers()))) {
         release_split_exec_buffers();
     }
 }
@@ -162,6 +172,7 @@ ExecResult Qwen2Runner::reset() {
     output_seq_ids_.clear();
     logits_generation_++;
     cancel_flag_.store(false, std::memory_order_release);
+    if (ple_storage_active_) { ple_table_.reset_cancel(); }
     if (expert_cache_) {
         expert_cache_->flush_promotions();
         expert_cache_->reset_cancel();
@@ -529,6 +540,7 @@ ExecResult Qwen2Runner::kv_migrate_seq(int32_t seq_id, KvTier dst_tier, bool asy
 
 void Qwen2Runner::cancel() {
     cancel_flag_.store(true, std::memory_order_release);
+    if (ple_storage_active_) { ple_table_.cancel(); }
     if (expert_cache_) {
         expert_cache_->cancel_promotions();
     }
@@ -536,6 +548,7 @@ void Qwen2Runner::cancel() {
 
 void Qwen2Runner::reset_cancel() {
     cancel_flag_.store(false, std::memory_order_release);
+    if (ple_storage_active_) { ple_table_.reset_cancel(); }
     if (expert_cache_) {
         expert_cache_->reset_cancel();
     }
@@ -612,6 +625,22 @@ RunnerStats Qwen2Runner::stats() const {
     s.routing_ring_pushed  = routing_ring_.pushed();
     s.routing_ring_dropped = routing_ring_.dropped();
     s.routing_ring_bytes   = routing_ring_.bytes_allocated();
+    if (ple_storage_active_) {
+        const PleStorageStats ps = ple_table_.stats();
+        s.ple_storage_backed  = true;
+        s.ple_hits            = ps.hits;
+        s.ple_misses          = ps.misses;
+        s.ple_unique_misses   = ps.unique_misses;
+        s.ple_disk_read_bytes = ps.disk_read_bytes;
+        s.ple_cache_bytes     = ps.total_cache_bytes();
+        s.ple_evictions       = ps.evictions;
+        s.ple_io_errors       = ps.io_errors;
+        s.ple_io_wait_us      = ps.io_wait_us;
+        s.ple_read_amp        = ps.read_amp();
+        s.ple_policy_reason   = ple_table_.decision().reason;
+        s.ple_io_backend      = ple_io_backend_name(ps.io_backend);
+    }
+    s.hybrid_split_active = (hybrid_split_exec_ && hybrid_split_exec_->ready());
     return s;
 }
 

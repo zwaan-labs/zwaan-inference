@@ -17,9 +17,11 @@
 #include "zwaan_expert_cache.h"
 #include "zwaan_kv_cache.h"
 #include "zwaan_moe_split_exec.h"
+#include "zwaan_moe_split_hybrid.h"
 #include "zwaan_moe_streamer.h"
 #include "zwaan_paged_kv.h"
 #include "zwaan_platform.h"
+#include "zwaan_ple_storage.h"
 #include "zwaan_qsa_ops.h"
 #include "zwaan_recurrent_state.h"
 #include "zwaan_routing_trace.h"
@@ -186,6 +188,20 @@ struct RunnerStats {
     std::vector<ggml_type> kv_layer_types_v;
     uint32_t kv_layers_promoted_f16   = 0;
     bool     decode_affinity_pinned   = false;
+    // Z6.5 storage-backed PLE row cache & hybrid split executor telemetry.
+    bool         ple_storage_backed   = false;
+    uint64_t     ple_hits             = 0;
+    uint64_t     ple_misses           = 0;
+    uint64_t     ple_unique_misses    = 0;
+    uint64_t     ple_disk_read_bytes  = 0;
+    uint64_t     ple_cache_bytes      = 0;
+    uint64_t     ple_evictions        = 0;
+    uint64_t     ple_io_errors        = 0;
+    uint64_t     ple_io_wait_us       = 0;
+    double       ple_read_amp         = 0.0;
+    const char * ple_policy_reason    = "disabled";
+    const char * ple_io_backend       = "none";
+    bool         hybrid_split_active  = false;
 };
 
 // Lightweight RAII pinned host buffer backed by ggml_backend_dev_host_buffer_type (CUDA_Host etc.)
@@ -362,6 +378,11 @@ public:
     const ExpertCache *        expert_cache() const { return expert_cache_.get(); }
     MoESplitDecodeExecutor *   split_executor() { return split_exec_.get(); }
     const MoESplitDecodeExecutor * split_executor() const { return split_exec_.get(); }
+    MoESplitHybridExecutor *   hybrid_split_executor() { return hybrid_split_exec_.get(); }
+    const MoESplitHybridExecutor * hybrid_split_executor() const { return hybrid_split_exec_.get(); }
+    bool                       ple_storage_active() const { return ple_storage_active_; }
+    PleStorageTable &          ple_table() { return ple_table_; }
+    const PleStorageTable &    ple_table() const { return ple_table_; }
     uint64_t                   owner_violations() const { return decode_owner_.violations(); }
     NativeMemoryEstimate       memory_estimate() const;
     const NativeKvCache &      kv_cache() const { return kv_; }
@@ -389,6 +410,7 @@ private:
         ggml_tensor *  inp_rs_read   = nullptr; // [n_seqs] I32 for recurrent get_rows
         ggml_tensor *  inp_rs_write  = nullptr; // [n_seqs] I64 for recurrent set_rows
         ggml_tensor *  inp_ple_rows  = nullptr; // [ple_n_heads * n_tokens] I32
+        ggml_tensor *  inp_ple_raw   = nullptr; // raw quantized PLE rows when ple_storage_active_
         qsa::QsaGraphInputs qsa{};
         ggml_tensor *  logits        = nullptr;
         ggml_tensor *  argmax        = nullptr; // GPU greedy argmax [1] I32
@@ -416,6 +438,20 @@ private:
     bool resolve_attention_dispatch(std::string & err_out);
     bool can_use_host_embd(bool need_eval_cb) const;
     bool dequant_tokens_to_host(const int32_t * tokens, int32_t n_tokens, float * dst) const;
+    void compute_qwen4_ple_rows_for_ubatch(
+        const int32_t *        tokens,
+        int32_t                n_tokens,
+        int32_t                eff_n_seqs,
+        const int32_t *        rs_read,
+        std::vector<int32_t> & out_rows) const;
+    bool upload_ple_inputs(
+        const GraphHandles & gh,
+        const int32_t *      tokens,
+        int32_t              n_tokens,
+        int32_t              eff_n_seqs,
+        const int32_t *      rs_read,
+        bool                 is_prefill,
+        std::string &        err_out);
     bool build_graph(
         int32_t                      n_tokens,
         int32_t                      n_kv,
@@ -461,7 +497,10 @@ private:
         const std::function<void()> & abort_active_plan,
         const std::function<void()> & release_pins_only,
         bool &                       plan_settled,
-        ExecResult &                 out_res);
+        ExecResult &                 out_res,
+        int32_t                      rs_slot = 0,
+        const qsa::QsaKpoolPlan *    qsa_plan = nullptr,
+        RecurrentBatchPlan *         rplan = nullptr);
     bool try_eval_split_prefill(
         const int32_t *              tokens,
         int32_t                      n_tokens,
@@ -539,6 +578,11 @@ private:
     std::unique_ptr<NativeMoEStreamer>      moe_streamer_;
     std::unique_ptr<ExpertCache>            expert_cache_;
     std::unique_ptr<MoESplitDecodeExecutor> split_exec_;
+    std::unique_ptr<MoESplitHybridExecutor> hybrid_split_exec_;
+    PleStorageTable                         ple_table_;
+    bool                                    ple_storage_active_ = false;
+    std::vector<int32_t>                    ple_rows_scratch_;
+    std::vector<uint8_t>                    ple_raw_tmp_;
     uint64_t                                split_step_id_ = 1;
     uint64_t                                vram_reserve_decode_step_ = 0;
     SingleThreadOwner                       decode_owner_;
@@ -559,7 +603,7 @@ private:
         int32_t qsa_n_new      = 0;
         int32_t qsa_kpool      = 0;
         int32_t qsa_n_top_pool = 0;
-        uint8_t flags          = 0; // bit0=host_embd, bit1=gpu_argmax, bit2=qsa_active, bit3=paged_kv, bit4=qsa_plan, bit5=qsa_f16_mask
+        uint8_t flags          = 0; // bit0=host_embd, bit1=gpu_argmax, bit2=qsa_active, bit3=paged_kv, bit4=qsa_plan, bit5=qsa_f16_mask, bit6=ple_storage
         bool operator==(const GraphShapeKey & o) const {
             return n_tokens == o.n_tokens && n_seqs == o.n_seqs &&
                    n_kv == o.n_kv && n_out == o.n_out &&
@@ -593,6 +637,7 @@ private:
     PinnedHostBuf             pinned_rs_read_;
     PinnedHostBuf             pinned_rs_write_;
     PinnedHostBuf             pinned_ple_rows_;
+    PinnedHostBuf             pinned_ple_raw_;
     PinnedHostBuf             pinned_qsa_pool_cells_;
     PinnedHostBuf             pinned_qsa_pool_idxs_;
     PinnedHostBuf             pinned_qsa_pool_mask_;

@@ -371,7 +371,9 @@ ExecResult Qwen2Runner::eval_ubatch(
         if (try_eval_split_decode(
                 tokens, out_ids, need_eval_cb, use_gpu_argmax, time_phases, n_kv,
                 plan, pplan, plan_seq_ids, plan_positions, plan_kv_idxs, plan_is_overwrite,
-                abort_active_plan, release_pins_only, plan_settled, split_res)) {
+                abort_active_plan, release_pins_only, plan_settled, split_res,
+                rs_slots ? rs_slots[0] : (plan_seq_ids.empty() ? 0 : plan_seq_ids[0]),
+                qsa_plan_ptr, is_hybrid_ ? &rplan : nullptr)) {
             return split_res;
         }
     } else if (n_tokens > 1) {
@@ -540,36 +542,16 @@ ExecResult Qwen2Runner::eval_ubatch(
         }
         set_input_pinned(gh.inp_rs_read, rp, 0, r_bytes);
         set_input_pinned(gh.inp_rs_write, wp, 0, w_bytes);
-
-        if (arch.ple_ngram.enabled && gh.inp_ple_rows) {
-            const int64_t n_prev = arch.ple_ngram.ngram_size - 1;
-            const int32_t n_st = n_tokens / eff_n_seqs;
-            std::vector<int32_t> prev(static_cast<size_t>(n_tokens) * static_cast<size_t>(n_prev), -1);
-            for (int32_t s = 0; s < eff_n_seqs; ++s) {
-                const int32_t sid = rp[s];
-                const auto hist = recr_.seq_tokens(sid);
-                for (int32_t t = 0; t < n_st; ++t) {
-                    const int32_t idx_tok = s * n_st + t;
-                    for (int64_t k = 0; k < n_prev; ++k) {
-                        // oldest-first: offset back = n_prev - k
-                        const int64_t back = n_prev - k;
-                        int32_t ptok = -1;
-                        if (t >= back) {
-                            ptok = tokens[s * n_st + (t - static_cast<int32_t>(back))];
-                        } else {
-                            const int64_t h_idx = static_cast<int64_t>(hist.size()) - (back - t);
-                            if (h_idx >= 0) { ptok = hist[static_cast<size_t>(h_idx)]; }
-                        }
-                        prev[static_cast<size_t>(idx_tok) * static_cast<size_t>(n_prev) + static_cast<size_t>(k)] = ptok;
-                    }
-                }
-            }
-            std::vector<int32_t> ple_rows;
-            hybrid::compute_qwen4_ple_rows(arch.ple_ngram, tokens, prev.data(), n_tokens, ple_rows);
-            const size_t pb = ple_rows.size() * sizeof(int32_t);
-            pinned_ple_rows_.ensure_bytes(pb);
-            std::memcpy(pinned_ple_rows_.data(), ple_rows.data(), pb);
-            set_input_pinned(gh.inp_ple_rows, pinned_ple_rows_.data(), 0, pb);
+    }
+    if (gh.inp_ple_raw || gh.inp_ple_rows) {
+        std::string ple_err;
+        if (!upload_ple_inputs(
+                gh, tokens, n_tokens, eff_n_seqs,
+                gh.inp_rs_read ? pinned_rs_read_.as<int32_t>() : nullptr,
+                n_tokens > 1, ple_err)) {
+            release_temp_graph_now();
+            abort_active_plan();
+            return {ExecStatus::InternalError, ple_err.empty() ? "PLE input upload failed" : ple_err};
         }
     }
 

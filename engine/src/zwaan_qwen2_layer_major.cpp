@@ -286,14 +286,21 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
             inp_oid = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_outputs);
             ggml_set_input(inp_oid);
         }
-        ggml_tensor * inp_rs_r = nullptr, * inp_rs_w = nullptr, * inp_ple = nullptr;
+        ggml_tensor * inp_rs_r = nullptr, * inp_rs_w = nullptr, * inp_ple = nullptr, * inp_ple_raw = nullptr;
         if (is_hybrid_) {
             inp_rs_r = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, eff_n_seqs);
             inp_rs_w = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, eff_n_seqs);
             ggml_set_input(inp_rs_r); ggml_set_input(inp_rs_w);
             if (arch.is_ple_at(il)) {
-                inp_ple = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, arch.ple_ngram.n_heads * n_tokens);
-                ggml_set_input(inp_ple);
+                if (ple_storage_active_ && model_->per_layer_tok_embd()) {
+                    inp_ple_raw = ggml_new_tensor_2d(
+                        ctx, GGML_TYPE_F32,
+                        arch.ple_ngram.head_dim, arch.ple_ngram.n_heads * n_tokens);
+                    ggml_set_input(inp_ple_raw);
+                } else {
+                    inp_ple = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, arch.ple_ngram.n_heads * n_tokens);
+                    ggml_set_input(inp_ple);
+                }
             }
         }
         qsa::QsaGraphInputs qsa_inp{};
@@ -310,8 +317,18 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
             const bool is_recr = arch.is_recurrent_at(il);
             if (use_hc) {
                 ggml_tensor * res_hc = inp_h;
-                if (arch.is_ple_at(il) && inp_ple && model_->per_layer_tok_embd()) {
-                    ggml_tensor * ple_emb = ggml_get_rows(ctx, model_->per_layer_tok_embd(), inp_ple);
+                if (arch.is_ple_at(il) && model_->per_layer_tok_embd() && (inp_ple_raw || inp_ple)) {
+                    ggml_tensor * ple_emb = nullptr;
+                    if (inp_ple_raw) {
+                        ple_emb = inp_ple_raw;
+                    } else {
+                        if (!model_->per_layer_tok_embd()->data) {
+                            ggml_free(ctx);
+                            if (is_stream_l) { moe_streamer_->release_layer(layer_idx); }
+                            return {ExecStatus::InternalError, "unbound per_layer_token_embd.weight in layer-major path"};
+                        }
+                        ple_emb = ggml_get_rows(ctx, model_->per_layer_tok_embd(), inp_ple);
+                    }
                     if (model_->per_layer_tok_embd_scale()) {
                         ple_emb = ggml_mul(ctx, ple_emb, model_->per_layer_tok_embd_scale());
                     }
@@ -529,7 +546,35 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
         set_if_alloc(inp_oid, out_ids.data(), out_ids.size() * sizeof(int32_t));
         set_if_alloc(inp_rs_r, rs_read.data(), rs_read.size() * sizeof(int32_t));
         set_if_alloc(inp_rs_w, rs_write.data(), rs_write.size() * sizeof(int64_t));
-        set_if_alloc(inp_ple, ple_rows.data(), ple_rows.size() * sizeof(int32_t));
+        if (inp_ple_raw && inp_ple_raw->buffer && !ple_rows.empty()) {
+            const ggml_tensor * pt = model_->per_layer_tok_embd();
+            const size_t raw_b = ple_rows.size() * static_cast<size_t>(ple_table_.row_bytes());
+            const size_t f32_b = ple_rows.size() * static_cast<size_t>(pt->ne[0]) * sizeof(float);
+            ple_raw_tmp_.resize(raw_b);
+            std::string perr;
+            if (!pinned_ple_raw_.ensure_bytes(f32_b) ||
+                !ple_table_.gather_batch_i32(ple_rows.data(), ple_rows.size(),
+                                             ple_raw_tmp_.data(), raw_b, n_tokens > 1, &perr)) {
+                ggml_free(ctx);
+                if (is_stream_l) { moe_streamer_->release_layer(layer_idx); }
+                return {ExecStatus::InternalError, perr.empty() ? "layer-major PLE gather failed" : perr};
+            }
+            if (pt->type == GGML_TYPE_F32) {
+                std::memcpy(pinned_ple_raw_.data(), ple_raw_tmp_.data(), f32_b);
+            } else {
+                const ggml_type_traits * tr = ggml_get_type_traits(pt->type);
+                if (!tr || !tr->to_float) {
+                    ggml_free(ctx);
+                    if (is_stream_l) { moe_streamer_->release_layer(layer_idx); }
+                    return {ExecStatus::Unsupported, "missing CPU dequantizer for PLE type"};
+                }
+                tr->to_float(ple_raw_tmp_.data(), pinned_ple_raw_.as<float>(),
+                             static_cast<int64_t>(ple_rows.size()) * pt->ne[0]);
+            }
+            set_if_alloc(inp_ple_raw, pinned_ple_raw_.data(), f32_b);
+        } else {
+            set_if_alloc(inp_ple, ple_rows.data(), ple_rows.size() * sizeof(int32_t));
+        }
         if (use_qsa_l && qsa_inp.pool_cells) {
             set_if_alloc(qsa_inp.pool_cells, qsa_plan->pool_cells.data(), qsa_plan->pool_cells.size() * sizeof(int32_t));
             set_if_alloc(qsa_inp.pool_idxs,  qsa_plan->pool_idxs.data(),  qsa_plan->pool_idxs.size() * sizeof(int32_t));

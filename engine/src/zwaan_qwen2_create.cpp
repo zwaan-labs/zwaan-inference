@@ -403,6 +403,7 @@ ExecResult Qwen2Runner::create(
     r->pinned_rs_read_.set_host_buft(host_buft);
     r->pinned_rs_write_.set_host_buft(host_buft);
     r->pinned_ple_rows_.set_host_buft(host_buft);
+    r->pinned_ple_raw_.set_host_buft(host_buft);
     r->pinned_qsa_pool_cells_.set_host_buft(host_buft);
     r->pinned_qsa_pool_idxs_.set_host_buft(host_buft);
     r->pinned_qsa_pool_mask_.set_host_buft(host_buft);
@@ -515,6 +516,53 @@ ExecResult Qwen2Runner::create(
             if (blk > 0) {
                 r->cpu_exp_bpp_ = static_cast<double>(ggml_type_size(et->type)) / static_cast<double>(blk);
             }
+        }
+    }
+
+    // Z6.5: open bounded storage-backed PLE row cache when loader deferred binding or override requested.
+    if (model.per_layer_tok_embd() != nullptr) {
+        const bool ple_unbound = (model.per_layer_tok_embd()->data == nullptr);
+        const PleStorageOverride ple_ov = parse_ple_storage_override_env();
+        if (ple_unbound || ple_ov == PleStorageOverride::ForceStorage) {
+            const TensorDesc * ple_td = model.gguf().find_tensor("per_layer_token_embd.weight");
+            if (!ple_td) {
+                return {ExecStatus::InternalError, "missing per_layer_token_embd.weight descriptor for storage-backed PLE"};
+            }
+            const uint64_t total_cpu_mat = ms.cpu_zero_copy_bytes + ms.cpu_copied_bytes;
+            const uint64_t bound_ple = ple_unbound ? 0u : ple_td->nbytes;
+            const uint64_t sub_ple = (total_cpu_mat >= bound_ple) ? (total_cpu_mat - bound_ple) : 0u;
+            const uint64_t non_ple_host = (sub_ple >= r->cpu_exp_bytes_) ? (sub_ple - r->cpu_exp_bytes_) : 0u;
+            const ZwaanHostMemorySnapshot hsnap = zwaan_probe_host_memory();
+            uint64_t explicit_cache = parse_ple_cache_mib_env();
+            if (explicit_cache == 0) {
+                const PleResidencyDecision auto_dec = select_ple_residency_policy(
+                    hsnap, ple_td->nbytes, non_ple_host, r->cpu_exp_bytes_, 0);
+                if (auto_dec.policy == PleResidencyPolicy::RamResident) {
+                    explicit_cache = std::min<uint64_t>(
+                        ple_td->nbytes,
+                        std::clamp<uint64_t>(auto_dec.spare_ram_bytes / 16u, 64ULL << 20, 512ULL << 20));
+                }
+            }
+            PleTableConfig pcfg{};
+            pcfg.cache_budget_bytes    = explicit_cache;
+            pcfg.non_ple_host_bytes    = non_ple_host;
+            pcfg.moe_expert_host_bytes = r->cpu_exp_bytes_;
+            if (const char * env_od = std::getenv("ZWAAN_PLE_O_DIRECT"); env_od && std::strcmp(env_od, "1") == 0) {
+                pcfg.use_o_direct = true;
+            }
+            std::string ple_err;
+            if (!r->ple_table_.open(model.gguf(), *ple_td, hsnap, pcfg, &ple_err)) {
+                return {ExecStatus::InternalError, "PLE storage open failed: " + ple_err};
+            }
+            r->ple_storage_active_ = true;
+            r->stats_.ple_storage_backed = true;
+            r->stats_.ple_policy_reason  = r->ple_table_.decision().reason;
+            r->stats_.ple_io_backend     = ple_io_backend_name(r->ple_table_.io_backend());
+            const uint64_t rows_per_tok = arch.ple_ngram.enabled ? static_cast<uint64_t>(arch.ple_ngram.n_heads) : 1u;
+            const uint64_t row_f32_elems = static_cast<uint64_t>(model.per_layer_tok_embd()->ne[0]);
+            r->pinned_ple_raw_.ensure_bytes(static_cast<size_t>(ubatch_sz * rows_per_tok * row_f32_elems * sizeof(float)));
+        } else if (model.per_layer_tok_embd()->data == nullptr) {
+            return {ExecStatus::InternalError, "unbound per_layer_token_embd.weight without active PLE storage"};
         }
     }
 
@@ -659,8 +707,9 @@ ExecResult Qwen2Runner::create(
         // measured oo=1 - oo=0 prefill workspace delta (zero hardcoded 96/104 MiB magic constant).
         size_t ec_free_vram = 0, ec_total_vram = 0;
         ggml_backend_dev_memory(gpu_dev, &ec_free_vram, &ec_total_vram);
-        const uint64_t split_est_ws = MoESplitDecodeExecutor::estimate_vram_bytes(
-            model, max_kv_rows, max_swa_kv_rows, r->use_flash_attn_);
+        const uint64_t split_est_ws = r->is_hybrid_
+            ? MoESplitHybridExecutor::estimate_vram_bytes(model, max_kv_rows, r->use_flash_attn_)
+            : MoESplitDecodeExecutor::estimate_vram_bytes(model, max_kv_rows, max_swa_kv_rows, r->use_flash_attn_);
         const uint64_t runtime_margin = (ec_total_vram > 0)
             ? std::clamp<uint64_t>(static_cast<uint64_t>(ec_total_vram) / 40ULL, 32ULL << 20, 128ULL << 20)
             : (32ULL << 20);
@@ -708,16 +757,37 @@ ExecResult Qwen2Runner::create(
         }
         r->expert_cache_ = std::move(ec);
         if (r->expert_cache_->active()) {
-            auto se = std::make_unique<MoESplitDecodeExecutor>();
-            se->set_time_phases(r->phase_timers_enabled_);
-            std::string se_err;
-            if (se->init(model, *r->expert_cache_, gpu_dev, r->gpu_backend_, r->cpu_backend_,
-                         r->use_flash_attn_, ecfg.overlap_cpu_gpu, &se_err,
-                         max_kv_rows, max_swa_kv_rows)) {
-                r->split_exec_ = std::move(se);
-                r->enforce_expert_cache_vram_reserve();
+            const char * env_hs = std::getenv("ZWAAN_HYBRID_SPLIT");
+            const bool allow_hs = !(env_hs && std::strcmp(env_hs, "0") == 0);
+            if (r->is_hybrid_ && allow_hs) {
+                auto hse = std::make_unique<MoESplitHybridExecutor>();
+                std::string se_err;
+                if (hse->init(model, r->expert_cache_.get(), r->ple_storage_active_ ? &r->ple_table_ : nullptr,
+                              gpu_dev, r->gpu_backend_, r->cpu_backend_,
+                              r->use_flash_attn_, ecfg.overlap_cpu_gpu,
+                              max_kv_rows, r->qsa_active_, r->qsa_use_li_op_, r->qsa_use_topk_mask_op_,
+                              &se_err)) {
+                    r->hybrid_split_exec_ = std::move(hse);
+                    r->stats_.hybrid_split_active = true;
+                    r->enforce_expert_cache_vram_reserve();
+                } else {
+                    std::fprintf(stderr, "[zwaan-native] hybrid split init declined: %s\n", se_err.c_str());
+                    r->expert_cache_->destroy();
+                }
+            } else if (!r->is_hybrid_) {
+                auto se = std::make_unique<MoESplitDecodeExecutor>();
+                se->set_time_phases(r->phase_timers_enabled_);
+                std::string se_err;
+                if (se->init(model, *r->expert_cache_, gpu_dev, r->gpu_backend_, r->cpu_backend_,
+                             r->use_flash_attn_, ecfg.overlap_cpu_gpu, &se_err,
+                             max_kv_rows, max_swa_kv_rows)) {
+                    r->split_exec_ = std::move(se);
+                    r->enforce_expert_cache_vram_reserve();
+                } else {
+                    // Unsupported arch for split executor -> cleanly release cache arena so zero VRAM is wasted.
+                    r->expert_cache_->destroy();
+                }
             } else {
-                // Unsupported arch for split executor -> cleanly release cache arena so zero VRAM is wasted.
                 r->expert_cache_->destroy();
             }
         }

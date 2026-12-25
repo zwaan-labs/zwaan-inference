@@ -3,6 +3,7 @@
 
 #include "zwaan_weight_loader.h"
 #include "zwaan_admission.h"
+#include "zwaan_ple_storage.h"
 #include "zwaan_repack_loader.h"
 
 #include <algorithm>
@@ -51,6 +52,59 @@ struct PendingTensor {
     ggml_tensor *      tensor  = nullptr;
     bool               on_gpu  = false;
 };
+
+int64_t parse_blk_layer_idx(const std::string & name) {
+    if (name.compare(0, 4, "blk.") != 0) { return -1; }
+    const size_t dot = name.find('.', 4);
+    if (dot == std::string::npos || dot == 4) { return -1; }
+    char * end = nullptr;
+    const long v = std::strtol(name.c_str() + 4, &end, 10);
+    return (end && end == name.c_str() + dot && v >= 0) ? static_cast<int64_t>(v) : -1;
+}
+
+bool should_defer_ple_binding(
+        const NativeGgufModel &          gguf,
+        const TensorDesc &               ple_td,
+        const WeightMaterializeOptions & options,
+        bool                             has_gpu,
+        int64_t                          gpu_layers,
+        bool                             offload_output,
+        bool                             offload_tok) {
+    if (options.defer_ple_table_binding) { return true; }
+    const PleStorageOverride ov = parse_ple_storage_override_env();
+    if (ov == PleStorageOverride::ForceStorage) { return true; }
+    if (ov == PleStorageOverride::ForceRam) { return false; }
+
+    uint64_t non_ple_host = 0;
+    uint64_t moe_host = 0;
+    for (const auto & td : gguf.tensors()) {
+        if (td.name == "per_layer_token_embd.weight") { continue; }
+        const int64_t il = parse_blk_layer_idx(td.name);
+        const bool is_exp = (il >= 0 && td.name.find("_exps") != std::string::npos);
+        bool on_gpu = false;
+        if (il >= 0) {
+            on_gpu = has_gpu && (il < gpu_layers) && (!is_exp || options.offload_routed_experts);
+        } else if (td.name == "token_embd.weight") {
+            on_gpu = offload_tok;
+        } else if (td.name == "rope_freqs.weight") {
+            on_gpu = (gpu_layers > 0);
+        } else if (td.name == "output.weight" || td.name == "output.bias" ||
+                   td.name == "output_norm.weight" || td.name == "output_hc_norm.weight" ||
+                   td.name == "output_hc_down.weight" || td.name == "output_hc_up.weight" ||
+                   td.name == "hc_head_norm.weight" || td.name == "hc_head_down.weight" ||
+                   td.name == "hc_head_up.weight" || td.name == "per_layer_model_proj.weight" ||
+                   td.name == "per_layer_proj_norm.weight") {
+            on_gpu = offload_output;
+        }
+        if (on_gpu) { continue; }
+        if (is_exp) { moe_host += td.nbytes; }
+        else { non_ple_host += td.nbytes; }
+    }
+    const uint64_t explicit_cache = parse_ple_cache_mib_env();
+    const PleResidencyDecision dec = select_ple_residency_policy(
+        zwaan_probe_host_memory(), ple_td.nbytes, non_ple_host, moe_host, explicit_cache);
+    return dec.policy == PleResidencyPolicy::StorageBackedBoundedCache;
+}
 
 ggml_tensor * create_ggml_tensor_from_desc(ggml_context * ctx, const TensorDesc & desc) {
     const auto gtype = static_cast<ggml_type>(desc.quant.type_id);
@@ -186,24 +240,30 @@ MaterializeResult NativeWeightModel::materialize(
     if (arch.has_output_bias) {
         if (auto r = register_tensor("output.bias", offload_output, model->output_b_); !r) { return r; }
     }
-    if (arch.ple_dim > 0) {
-        // Keep large per_layer_token_embd lazily mmapped on CPU unless Z6.5 defers binding to external I/O.
-        if (options.defer_ple_table_binding) {
-            const TensorDesc * td = model->gguf_->find_tensor("per_layer_token_embd.weight");
-            if (!td) { return {false, "internal error: validated tensor missing: per_layer_token_embd.weight"}; }
-            model->per_layer_tok_embd_ = create_ggml_tensor_from_desc(model->ggml_ctx_, *td);
-            if (!model->per_layer_tok_embd_) { return {false, "failed to create ggml_tensor header for 'per_layer_token_embd.weight'"}; }
-        } else if (auto r = register_tensor("per_layer_token_embd.weight", false, model->per_layer_tok_embd_); !r) { return r; }
-        if (auto r = register_tensor("per_layer_model_proj.weight", offload_output, model->per_layer_model_proj_); !r) { return r; }
-        if (auto r = register_tensor("per_layer_proj_norm.weight", offload_output, model->per_layer_proj_norm_); !r) { return r; }
-    } else if (arch.ple_ngram.enabled) {
-        if (options.defer_ple_table_binding) {
-            const TensorDesc * td = model->gguf_->find_tensor("per_layer_token_embd.weight");
-            if (!td) { return {false, "internal error: validated tensor missing: per_layer_token_embd.weight"}; }
-            model->per_layer_tok_embd_ = create_ggml_tensor_from_desc(model->ggml_ctx_, *td);
-            if (!model->per_layer_tok_embd_) { return {false, "failed to create ggml_tensor header for 'per_layer_token_embd.weight'"}; }
-        } else if (auto r = register_tensor("per_layer_token_embd.weight", false, model->per_layer_tok_embd_); !r) { return r; }
-        if (model->gguf_->find_tensor("per_layer_token_embd.scale")) {
+    if (arch.ple_dim > 0 || arch.ple_ngram.enabled) {
+        const TensorDesc * ple_td = model->gguf_->find_tensor("per_layer_token_embd.weight");
+        if (!ple_td) {
+            return {false, "internal error: validated tensor missing: per_layer_token_embd.weight"};
+        }
+        const bool defer_ple = should_defer_ple_binding(
+            *model->gguf_, *ple_td, options, has_gpu, gpu_layers, offload_output, offload_tok);
+        if (defer_ple) {
+            // Leave per_layer_tok_embd_ unbound (header metadata only; data=nullptr, buffer=nullptr)
+            // so PleStorageTable serves rows directly via bounded sorted pread without mmap bloat.
+            model->per_layer_tok_embd_ = create_ggml_tensor_from_desc(model->ggml_ctx_, *ple_td);
+            if (!model->per_layer_tok_embd_) {
+                return {false, "failed to create ggml_tensor header for 'per_layer_token_embd.weight'"};
+            }
+            if (ggml_nbytes(model->per_layer_tok_embd_) != ple_td->nbytes) {
+                return {false, "ggml_nbytes mismatch for deferred 'per_layer_token_embd.weight'"};
+            }
+        } else if (auto r = register_tensor("per_layer_token_embd.weight", false, model->per_layer_tok_embd_); !r) {
+            return r;
+        }
+        if (arch.ple_dim > 0) {
+            if (auto r = register_tensor("per_layer_model_proj.weight", offload_output, model->per_layer_model_proj_); !r) { return r; }
+            if (auto r = register_tensor("per_layer_proj_norm.weight", offload_output, model->per_layer_proj_norm_); !r) { return r; }
+        } else if (model->gguf_->find_tensor("per_layer_token_embd.scale")) {
             if (auto r = register_tensor("per_layer_token_embd.scale", false, model->per_layer_tok_embd_s_); !r) { return r; }
         }
     }

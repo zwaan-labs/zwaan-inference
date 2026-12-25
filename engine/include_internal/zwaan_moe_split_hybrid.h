@@ -2,10 +2,9 @@
 // Zwaan Modular Hybrid MoE Split-Tier Decode Executor (Z6.5).
 //
 // Zero llama.cpp dependencies (pure libggml compute + existing hybrid/qsa/ops primitives).
-// Designed cleanly for hybrid MoE architectures such as Qwen4Exp (30 GDN recurrent layers +
+// Supports hybrid MoE architectures such as Qwen4Exp (30 GDN recurrent layers +
 // 10 QSA sparse attention layers + HyperConn hc_mix/hc_combine + blk.1 storage-backed PLE +
-// Q4_K ExpertCache split-tier hit/miss decode), without touching zwaan_moe_split_exec.* or
-// zwaan_qwen2_* until Z6.3+Z6.4 merge onto main.
+// Q4_K ExpertCache split-tier hit/miss decode with CPU_REPACK coexistence).
 //
 // All architecture checks are capability-driven from ModelArchDesc (zero hardcoded model names).
 
@@ -103,16 +102,17 @@ struct HybridSplitStepResult {
     bool        fallback_monolithic = false;
     int32_t     argmax_token        = -1;
     float       logits_sum          = 0.0f;
+    uint64_t    sync_calls          = 0;
     std::string error;
 };
 
-// Modular hybrid MoE split-tier decode executor ready for post-Z6.3/Z6.4 runner wiring.
+// Modular hybrid MoE split-tier decode executor.
 // Coordinates:
-//   1. Pre-blk.0 PLE row hash + PleStorageTable::prefetch_async()
+//   1. Pre-blk.0 PLE row hash + PleStorageTable::prefetch_async_i32()
 //   2. blk.0 HyperConn + GDN/QSA + split-tier MoE overlapping Layer-1 PLE SSD reads
-//   3. blk.ple_layer_idx wait_and_gather() -> compact [head_dim, n_heads] quantized upload -> ple_ngram_conv
-//   4. Per-layer ExpertCache GPU-hit / CPU-miss split execution
-//   5. hc_head mix -> lm_head -> optional GPU argmax + sum
+//   3. blk.ple_layer_idx wait_and_gather() -> compact quantized H2D upload -> ggml_cast + ple_ngram_conv
+//   4. Per-layer ExpertCache GPU-hit / CPU-miss split execution (CPU_REPACK Q4_K safe)
+//   5. hc_head mix -> lm_head -> optional GPU argmax + finite guard
 class MoESplitHybridExecutor {
 public:
     MoESplitHybridExecutor() = default;
@@ -120,6 +120,11 @@ public:
 
     MoESplitHybridExecutor(const MoESplitHybridExecutor &) = delete;
     MoESplitHybridExecutor & operator=(const MoESplitHybridExecutor &) = delete;
+
+    static uint64_t estimate_vram_bytes(
+        const NativeWeightModel & model,
+        int32_t                   max_mask_nkv,
+        bool                      use_flash_attn);
 
     bool init(
         const NativeWeightModel & model,
@@ -130,9 +135,19 @@ public:
         ggml_backend_t            cpu_backend,
         bool                      use_flash_attn,
         bool                      overlap_cpu_gpu,
-        std::string *             err_out = nullptr);
+        int32_t                   max_mask_nkv         = 0,
+        bool                      qsa_active           = false,
+        bool                      qsa_use_li_op        = false,
+        bool                      qsa_use_topk_mask_op = false,
+        std::string *             err_out              = nullptr);
 
     void destroy();
+    void release_buffers();
+    bool reacquire_buffers(std::string * err_out = nullptr);
+    bool should_try_reacquire(uint64_t arena_gen) const {
+        return initialized_ && !ready_ && (!has_failed_arena_gen_ || failed_arena_gen_ != arena_gen);
+    }
+    bool has_buffers() const;
 
     bool                          ready() const { return ready_; }
     bool                          overlap() const { return overlap_cpu_gpu_; }
@@ -140,44 +155,42 @@ public:
     const HybridSplitPlan &       plan() const { return plan_; }
     const HybridSplitDecodeTimers & timers() const { return timers_; }
     void                          reset_timers() { timers_ = HybridSplitDecodeTimers{}; }
+    ggml_tensor *                 last_logits_tensor() const { return io_logits_; }
+    int32_t                       max_mask_nkv() const { return max_mask_nkv_; }
     uint64_t                      io_vram_bytes() const;
     uint64_t                      owner_violations() const { return decode_owner_.violations(); }
 
-    // Computes exact Qwen4-style PLE n-gram row indices for one decode token.
     bool compute_token_ple_rows(
         int32_t                token_id,
         const int32_t *        prev_tokens,
         std::vector<int32_t> & out_rows,
         std::string *          err_out = nullptr) const;
 
-    // Builds the reusable per-layer attention/GDN + HyperConn + optional PLE-conv subgraph
-    // (exposes clean seam for post-Z6.3 runner integration and standalone graph verification).
     ggml_tensor * build_layer_attn_stage(
-        ggml_context *         ctx,
-        ggml_cgraph *          gf,
-        int32_t                layer_idx,
-        ggml_tensor *          res_hc,
-        ggml_tensor *          ple_emb_raw,
-        ggml_tensor *          inp_pos,
-        ggml_tensor *          inp_kv_idxs,
-        ggml_tensor *          inp_mask,
-        ggml_tensor *          inp_rs_read,
-        ggml_tensor *          inp_rs_write,
-        ggml_tensor *          conv_states,
-        ggml_tensor *          ssm_states,
-        ggml_tensor *          ple_states,
-        ggml_tensor *          k_cache,
-        ggml_tensor *          v_cache,
-        ggml_tensor *          k_read,
-        ggml_tensor *          v_read,
-        ggml_tensor *          k_rot,
-        ggml_tensor *          v_rot,
-        ggml_tensor *          qsa_kpool_slab,
+        ggml_context *              ctx,
+        ggml_cgraph *               gf,
+        int32_t                     layer_idx,
+        ggml_tensor *               res_hc,
+        ggml_tensor *               ple_emb_raw,
+        ggml_tensor *               inp_pos,
+        ggml_tensor *               inp_kv_idxs,
+        ggml_tensor *               inp_mask,
+        ggml_tensor *               inp_rs_read,
+        ggml_tensor *               inp_rs_write,
+        ggml_tensor *               conv_states,
+        ggml_tensor *               ssm_states,
+        ggml_tensor *               ple_states,
+        ggml_tensor *               k_cache,
+        ggml_tensor *               v_cache,
+        ggml_tensor *               k_read,
+        ggml_tensor *               v_read,
+        ggml_tensor *               k_rot,
+        ggml_tensor *               v_rot,
+        ggml_tensor *               qsa_kpool_slab,
         const qsa::QsaGraphInputs * qsa_inp,
-        ggml_tensor * &        out_inject,
-        ggml_tensor * &        out_attn_mixed) const;
+        ggml_tensor *&              out_inject,
+        ggml_tensor *&              out_attn_mixed) const;
 
-    // Builds the HyperConn head mix + lm_head (+ optional argmax/sum) subgraph.
     ggml_tensor * build_head_stage(
         ggml_context * ctx,
         ggml_cgraph *  gf,
@@ -186,38 +199,156 @@ public:
         ggml_tensor *& out_argmax,
         ggml_tensor *& out_logits_sum) const;
 
-    // Orchestrates one hybrid MoE split-tier decode step (fails closed with fallback_monolithic=true
-    // before any state mutation if required runtime bindings are missing or unsupported).
     HybridSplitStepResult run_token(const HybridSplitStepInput & inp);
 
 private:
+    struct Subgraph {
+        ggml_context * ctx = nullptr;
+        ggml_cgraph *  gf  = nullptr;
+    };
+
     bool allocate_staging(std::string * err_out);
     void free_staging();
+    void free_nkv_graphs();
+    void free_static_subgraphs();
+    bool reserve_and_bind_group(
+        ggml_gallocr_t                     galloc,
+        ggml_backend_buffer_type_t         buft,
+        const std::vector<ggml_cgraph *> & graphs,
+        size_t &                           out_buf_size);
+    void emit_io_copy(ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * node, ggml_tensor * io_dst);
+    ggml_tensor * build_layer_post_moe(ggml_context * ctx, int32_t il, int mode, bool has_mlp);
+    ggml_tensor * build_layer_pre_moe(
+        ggml_context *              ctx,
+        ggml_cgraph *               gf,
+        int32_t                     il,
+        ggml_tensor *               h_in,
+        int32_t                     n_kv,
+        const qsa::QsaKpoolPlan *   qsa_plan,
+        const NativeKvCache *       kv_contig,
+        const PagedKvCache *        kv_paged,
+        RecurrentStateStore *       recr_store);
+    bool build_static_subgraphs();
+    bool rebuild_nkv_graphs(
+        int32_t                   n_kv,
+        const qsa::QsaKpoolPlan * qsa_plan,
+        const NativeKvCache *     kv_contig,
+        const PagedKvCache *      kv_paged,
+        RecurrentStateStore *     recr_store);
+    bool gather_ram_resident_ple_rows(std::string * err_out);
 
-    const NativeWeightModel * model_           = nullptr;
-    ExpertCache *             cache_           = nullptr;
-    PleStorageTable *         ple_table_       = nullptr;
-    ggml_backend_dev_t        gpu_dev_         = nullptr;
-    ggml_backend_t            gpu_backend_     = nullptr;
-    ggml_backend_t            cpu_backend_     = nullptr;
-    bool                      use_flash_attn_  = true;
-    bool                      overlap_cpu_gpu_ = false;
-    bool                      ready_           = false;
+    const NativeWeightModel * model_               = nullptr;
+    ExpertCache *             cache_               = nullptr;
+    PleStorageTable *         ple_table_           = nullptr;
+    ggml_backend_dev_t        gpu_dev_             = nullptr;
+    ggml_backend_t            gpu_backend_         = nullptr;
+    ggml_backend_t            cpu_backend_         = nullptr;
+    bool                      use_flash_attn_      = true;
+    bool                      overlap_cpu_gpu_     = false;
+    bool                      qsa_active_          = false;
+    bool                      qsa_use_li_op_       = false;
+    bool                      qsa_use_topk_mask_op_ = false;
+    bool                      initialized_         = false;
+    bool                      ready_               = false;
+    bool                      has_failed_arena_gen_ = false;
+    uint64_t                  failed_arena_gen_    = 0;
+    uint64_t                  built_arena_gen_     = 0;
+    int32_t                   max_mask_nkv_        = 0;
+    int32_t                   qsa_kpool_           = 0;
+    int32_t                   qsa_max_n_pool_      = 0;
+    int32_t                   qsa_max_n_new_       = 2;
+    int32_t                   built_n_kv_          = 0;
+    int32_t                   built_qsa_n_pool_    = 0;
+    int32_t                   built_qsa_n_new_     = 0;
+    const void *              built_kv_tag_        = nullptr;
+    const void *              built_recr_tag_      = nullptr;
+    int32_t                   n_embd_              = 0;
+    int32_t                   n_vocab_             = 0;
+    int64_t                   hc_                  = 1;
     HybridSplitPlan           plan_{};
     SingleThreadOwner         decode_owner_;
     HybridSplitDecodeTimers   timers_{};
 
-    // Compact per-token PLE staging buffer (e.g. 1,152 B for Qwen4-35B-A3B).
+    // Persistent GPU IO staging.
+    ggml_context *            io_ctx_              = nullptr;
+    ggml_backend_buffer_t     io_buf_              = nullptr;
+    ggml_tensor *             io_hc_state_         = nullptr;
+    ggml_tensor *             io_ffn_inject_       = nullptr;
+    ggml_tensor *             io_ple_raw_          = nullptr;
+    ggml_tensor *             io_d2h_pkt_          = nullptr;
+    ggml_tensor *             io_moe_in_           = nullptr;
+    ggml_tensor *             io_topk_             = nullptr;
+    ggml_tensor *             io_weights_          = nullptr;
+    size_t                    d2h_pkt_bytes_       = 0;
+    ggml_tensor *             io_mlp_out_          = nullptr;
+    ggml_tensor *             io_hit_sum_          = nullptr;
+    ggml_tensor *             io_miss_sum_         = nullptr;
+    ggml_tensor *             io_pos_              = nullptr;
+    ggml_tensor *             io_kv_idx_           = nullptr;
+    ggml_tensor *             io_rs_read_          = nullptr;
+    ggml_tensor *             io_rs_write_         = nullptr;
+    ggml_tensor *             io_mask_             = nullptr;
+    ggml_tensor *             io_qsa_pool_cells_   = nullptr;
+    ggml_tensor *             io_qsa_pool_idxs_    = nullptr;
+    ggml_tensor *             io_qsa_pool_mask_    = nullptr;
+    ggml_tensor *             io_qsa_tail_idxs_    = nullptr;
+    ggml_tensor *             io_qsa_new_idxs_     = nullptr;
+    ggml_tensor *             io_qsa_new_rep_      = nullptr;
+    ggml_tensor *             io_qsa_new_pos_      = nullptr;
+    ggml_tensor *             io_logits_           = nullptr;
+    ggml_tensor *             io_argmax_           = nullptr;
+    ggml_tensor *             io_logits_sum_       = nullptr;
+    std::vector<ggml_tensor *> io_hit_pkt_;
+    std::vector<size_t>        hit_pkt_bytes_;
+    std::vector<ggml_tensor *> io_hit_slots_;
+    std::vector<ggml_tensor *> io_hit_weights_;
+    size_t                     hit_slots_stride_b_ = 0;
+
+    // Pinned host staging.
+    ggml_backend_buffer_t     pin_buf_             = nullptr;
+    uint8_t *                 pin_base_            = nullptr;
+    std::vector<uint8_t>      pin_fallback_;
+    float *                   h_hc_init_           = nullptr;
+    uint8_t *                 h_d2h_pkt_           = nullptr;
+    float *                   h_moe_in_            = nullptr;
+    int32_t *                 h_topk_              = nullptr;
+    float *                   h_weights_           = nullptr;
+    uint8_t *                 h_hit_pkt_           = nullptr;
+    int32_t *                 h_hit_slots_         = nullptr;
+    float *                   h_hit_weights_       = nullptr;
+    float *                   h_miss_sum_          = nullptr;
+    int32_t *                 h_pos_               = nullptr;
+    int64_t *                 h_kv_idx_            = nullptr;
+    int32_t *                 h_rs_read_           = nullptr;
+    int64_t *                 h_rs_write_          = nullptr;
+    int32_t *                 h_argmax_            = nullptr;
+    float *                   h_logits_sum_        = nullptr;
     std::vector<uint8_t>      ple_raw_host_;
+    std::vector<float>        ple_f32_host_;
     std::vector<int32_t>      ple_rows_scratch_;
-    ggml_context *            io_ctx_          = nullptr;
-    ggml_backend_buffer_t     io_buf_          = nullptr;
-    ggml_tensor *             io_ple_raw_      = nullptr; // [head_dim, n_heads] exact quantized type
-    ggml_tensor *             io_hc_state_     = nullptr; // [n_embd, hc, 1] F32
-    ggml_tensor *             io_pos_          = nullptr;
-    ggml_tensor *             io_kv_idx_       = nullptr;
-    ggml_tensor *             io_rs_read_      = nullptr;
-    ggml_tensor *             io_rs_write_     = nullptr;
+
+    // CPU-side IO context for cpu_miss[il][m].
+    ggml_context *            cpu_io_ctx_          = nullptr;
+    ggml_backend_buffer_t     cpu_io_buf_          = nullptr;
+    ggml_tensor *             c_moe_in_            = nullptr;
+    ggml_tensor *             c_miss_sum_          = nullptr;
+    std::vector<ggml_tensor *> c_miss_ids_;
+    std::vector<ggml_tensor *> c_miss_weights_;
+
+    // Transient allocators & subgraphs.
+    ggml_gallocr_t            pre_moe_galloc_      = nullptr;
+    ggml_gallocr_t            static_gpu_galloc_   = nullptr;
+    ggml_gallocr_t            cpu_galloc_          = nullptr;
+    size_t                    pre_moe_buf_size_    = 0;
+    size_t                    static_gpu_buf_size_ = 0;
+
+    Subgraph                              pre_0_{};
+    std::vector<std::vector<Subgraph>>    post_pre_;
+    std::vector<std::vector<Subgraph>>    branch_;
+    std::vector<uint8_t>                  layer_has_shared_ffn_;
+    std::vector<Subgraph>                 hit_experts_;
+    std::vector<std::vector<Subgraph>>    cpu_miss_;
+    Subgraph                              post_lm_[3]{};
 };
 
 } // namespace zwaan::native

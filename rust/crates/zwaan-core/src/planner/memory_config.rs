@@ -88,7 +88,7 @@ pub(crate) fn resolve_inputs(
     Ok((effective, contexts))
 }
 
-fn context_candidates(trained: u64) -> Vec<u32> {
+pub(crate) fn context_candidates(trained: u64) -> Vec<u32> {
     let mut ctx = trained.min(u64::from(AUTO_CONTEXT_CEILING)) as u32;
     let floor = ctx.min(AUTO_CONTEXT_FLOOR);
     let mut out = vec![ctx];

@@ -149,11 +149,81 @@ fn run_adaptive_plan(
     };
     let force_cpu = cfg.device_mode.eq_ignore_ascii_case("cpu");
     let mut hw = discover_hardware_profile(!force_cpu);
-    if let Some(fv) = args.free_vram_mib {
-        if let Some(g) = hw.gpus.first_mut() {
-            g.free_vram_mib = fv;
-            g.usable = fv > 0.0;
+    let explicit_backend =
+        zwaan_core::hw_discovery::GpuBackendKind::parse_device_mode(&cfg.device_mode);
+    if force_cpu {
+        hw.gpus.clear();
+    }
+    let gpu_device_hint = cfg
+        .gpu_device
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_idx = if force_cpu {
+        None
+    } else if let Some(hint) = gpu_device_hint {
+        let norm_hint = zwaan_core::hw_discovery::providers::normalize_pci_bus_id(hint);
+        let found = hw
+            .gpus
+            .iter()
+            .find(|g| {
+                g.uuid
+                    .as_deref()
+                    .is_some_and(|u| u.eq_ignore_ascii_case(hint))
+                    || zwaan_core::hw_discovery::providers::normalize_pci_bus_id(&g.bus_id)
+                        == norm_hint
+            })
+            .map(|g| g.index);
+        if found.is_none() {
+            eprintln!("Adaptif plan hatası: requested --gpu-device '{hint}' did not match any discovered GPU.");
+            return 1;
         }
+        found
+    } else if let Some(b) =
+        explicit_backend.filter(|&k| k != zwaan_core::hw_discovery::GpuBackendKind::CpuOnly)
+    {
+        hw.gpu_for_backend(b).map(|g| g.index)
+    } else {
+        hw.primary_gpu().map(|g| g.index)
+    };
+    if let Some(fv) = args.free_vram_mib {
+        if let Some(idx) = target_idx {
+            if let Some(g) = hw.gpus.iter_mut().find(|g| g.index == idx) {
+                g.free_vram_mib = fv;
+                g.usable = fv > 0.0;
+                g.runtime_status = "active".into();
+            }
+        }
+    }
+    if let Some(idx) = target_idx {
+        if let Some(sel) = hw.gpus.iter().find(|g| g.index == idx).cloned() {
+            if explicit_backend != Some(zwaan_core::hw_discovery::GpuBackendKind::CpuOnly)
+                && (explicit_backend.is_some() || cfg.gpu_device.is_some())
+                && sel.runtime_status == "suspended"
+            {
+                eprintln!(
+                    "Adaptif plan hatası: requested GPU '{}' is suspended (D3cold) with no live VRAM telemetry; wake the GPU or pass --free-vram-mib.",
+                    sel.bus_id
+                );
+                return 1;
+            }
+            hw.gpus = vec![sel];
+        }
+    } else if let Some(b) =
+        explicit_backend.filter(|&k| k != zwaan_core::hw_discovery::GpuBackendKind::CpuOnly)
+    {
+        if hw
+            .gpus
+            .iter()
+            .any(|g| g.backend == b && g.runtime_status == "suspended")
+        {
+            eprintln!(
+                "Adaptif plan hatası: requested backend '{}' GPU is suspended (D3cold) with no live VRAM telemetry; wake the GPU or pass --free-vram-mib.",
+                b.as_str()
+            );
+            return 1;
+        }
+        hw.gpus.clear();
     }
     if let Some(fr) = args.free_ram_mib {
         hw.system.ram_available_mib = fr;
@@ -186,13 +256,17 @@ fn run_adaptive_plan(
         }
     };
     let is_native = cfg.engine_backend.eq_ignore_ascii_case("native");
-    let eff_kv = if !kv_explicit {
-        "f16".to_string()
+    let auto_context = cfg.num_ctx == zwaan_core::config::AUTO_NUM_CTX;
+    let auto_kv = cfg.kv_cache_type.eq_ignore_ascii_case("auto");
+    let eff_kv = if auto_kv {
+        "auto".to_string()
+    } else if !kv_explicit && is_native {
+        cfg.effective_native_kv_cache_type().to_string()
     } else {
         cfg.kv_cache_type.clone()
     };
     let req = AdaptivePlanRequest {
-        n_ctx: cfg.num_ctx,
+        n_ctx: if auto_context { 0 } else { cfg.num_ctx },
         n_seq_max: 1,
         kv_type: eff_kv.clone(),
         kv_type_explicit: kv_explicit,
@@ -203,6 +277,12 @@ fn run_adaptive_plan(
         target_decode_tok_s: args.target_decode_tok_s.or(Some(40.0)),
         cpu_only_requested: force_cpu,
         native_engine: is_native,
+        auto_context,
+        auto_kv,
+        quality_mode: cfg.quality_mode.clone(),
+        flash_attn: cfg.flash_attn.clone(),
+        explicit_n_gpu_layers: cfg.n_gpu_layers,
+        kv_offload: cfg.kv_offload.resolve_explicit(),
         ..Default::default()
     };
     match plan_adaptive_execution(&layout, &snap, &req) {
@@ -237,6 +317,12 @@ fn run_adaptive_plan(
                         sel.cost.decode_ms_per_tok,
                     );
                     println!("  Gerekçe: {}", sel.rationale);
+                }
+                if let Some(ref exp) = rep.explainability {
+                    println!(
+                        "{}",
+                        zwaan_core::planner::candidates::format_explainability_line(exp)
+                    );
                 }
                 for rej in &rep.rejected {
                     println!(
@@ -390,6 +476,29 @@ pub fn run_plan(cfg_path: &Path, repo_root: Option<&Path>, args: PlanArgs) -> i3
                     );
                     if !pl.reason.is_empty() {
                         println!("  Gerekçe: {}", pl.reason);
+                    }
+                    if let Some(ref exp) = np.explainability {
+                        println!(
+                            "{}",
+                            zwaan_core::planner::candidates::format_explainability_line(exp)
+                        );
+                        if pl.mode == zwaan_core::planner::PlacementMode::PartialGpu {
+                            for alt in exp
+                                .rejected_candidates
+                                .iter()
+                                .filter(|c| c.placement == "full_gpu")
+                                .take(3)
+                            {
+                                println!(
+                                    "  Alternatif [full_gpu]: ctx={} kv={} policy_eligible={} vram={:.1} MiB ({})",
+                                    alt.ctx,
+                                    alt.kv_type,
+                                    alt.policy_eligible,
+                                    alt.estimated_vram_required_bytes as f64 / 1_048_576.0,
+                                    alt.reasons.join("; ")
+                                );
+                            }
+                        }
                     }
                 }
                 return 0;

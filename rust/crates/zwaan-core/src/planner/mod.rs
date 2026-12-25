@@ -4,12 +4,14 @@
 
 pub mod adaptive;
 mod adaptive_cost;
+pub mod candidates;
 pub mod dense;
 pub mod memory_config;
 pub mod moe;
 pub mod native_plan;
 mod ple_cost;
 
+pub use candidates::{PlanExplainability, RejectedCandidateSummary};
 pub use memory_config::EffectiveMemoryConfig;
 pub use native_plan::{default_cpu_threads, plan_native_placement, NativeExecutionPlan};
 
@@ -544,6 +546,50 @@ pub fn validate_host_ram_admission_with_total(
     Ok(())
 }
 
+fn host_ram_components_for_plan(plan: &PlacementPlan) -> (f64, f64, f64) {
+    let host_kv_mib = if !plan.kv_offload || plan.mode == PlacementMode::CpuOnly {
+        plan.kv_cache_mib
+    } else {
+        0.0
+    };
+    let uma_vram_mib = if plan.memory_regime == MemoryRegime::R4UnifiedUma {
+        plan.estimated_peak_prefill_vram_mib
+    } else {
+        0.0
+    };
+    let is_file_backed_mmap = plan.load_mode.as_deref() == Some("mmap")
+        && plan.memory_regime != MemoryRegime::R4UnifiedUma
+        && plan.host_weights_mib > 0.0;
+    let effective_weights_mib = if is_file_backed_mmap {
+        plan.host_weights_mib * 0.85
+    } else {
+        plan.host_weights_mib
+    };
+    let p3_pinned_mib = if plan.p3_enabled && plan.p3_buffers >= 2 {
+        32.0
+    } else {
+        0.0
+    };
+    (
+        effective_weights_mib,
+        host_kv_mib + p3_pinned_mib,
+        uma_vram_mib,
+    )
+}
+
+/// Compute effective required host RAM (MiB) for a `PlacementPlan`, matching
+/// `validate_memory_admission` identically.
+pub(crate) fn required_host_ram_for_plan_mib(
+    plan: &PlacementPlan,
+    total_ram_mib: Option<f64>,
+) -> f64 {
+    let (eff_weights, non_reclaimable, uma_vram) = host_ram_components_for_plan(plan);
+    if eff_weights <= 0.0 && uma_vram <= 0.0 {
+        return 0.0;
+    }
+    estimate_required_host_ram_mib_with_total(eff_weights, non_reclaimable, uma_vram, total_ram_mib)
+}
+
 /// Joint Host RAM + VRAM hard admission guard executed on every non-upstream-fit placement plan.
 pub fn validate_memory_admission(
     plan: &PlacementPlan,
@@ -568,40 +614,12 @@ pub fn validate_memory_admission(
     }
     // Enforce host RAM admission whenever available RAM is explicitly supplied (or on large host weight plans).
     if let Some(avail_ram) = req.free_ram_mib {
-        let host_kv_mib = if !plan.kv_offload || plan.mode == PlacementMode::CpuOnly {
-            plan.kv_cache_mib
-        } else {
-            0.0
-        };
-        let uma_vram_mib = if plan.memory_regime == MemoryRegime::R4UnifiedUma {
-            plan.estimated_peak_prefill_vram_mib
-        } else {
-            0.0
-        };
-        // Clean file-backed `mmap` weights on discrete/CPU hosts are demand-paged and reclaimable
-        // by the OS page cache, unlike anonymous `CPU_REPACK` (`load_mode=none`), KV cache, or UMA
-        // buffers. Requiring 85% weight working-set residency + full non-reclaimable KV/runtime
-        // preserves hard OOM rejection while letting 17 GiB mmap models boot on 32 GiB desktops
-        // with ~18 GiB MemAvailable.
-        let is_file_backed_mmap = plan.load_mode.as_deref() == Some("mmap")
-            && plan.memory_regime != MemoryRegime::R4UnifiedUma
-            && plan.host_weights_mib > 0.0;
-        let effective_weights_mib = if is_file_backed_mmap {
-            plan.host_weights_mib * 0.85
-        } else {
-            plan.host_weights_mib
-        };
-        // Account for P3's transient pinned DMA ring (32 MiB for buf=2) without double-counting resident weights.
-        let p3_pinned_mib = if plan.p3_enabled && plan.p3_buffers >= 2 {
-            32.0
-        } else {
-            0.0
-        };
+        let (eff_weights, non_reclaimable, uma_vram) = host_ram_components_for_plan(plan);
         validate_host_ram_admission_with_total(
             avail_ram,
-            effective_weights_mib,
-            host_kv_mib + p3_pinned_mib,
-            uma_vram_mib,
+            eff_weights,
+            non_reclaimable,
+            uma_vram,
             req.total_ram_mib,
         )?;
     }

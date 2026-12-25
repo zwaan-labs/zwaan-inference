@@ -27,8 +27,9 @@ use crate::tuner::candidates::measure_ddr_bandwidth_gbs;
 use crate::tuner::{pick_ephemeral_port, read_swap_used_mib, TempServerGuard};
 
 use sanitize::{
-    render_discussion_markdown, round1, sanitize_hardware, sanitize_model, sanitize_plan,
-    sanitize_zwaan_runtime, utc_date_from_unix, DISCUSSIONS_URL, REPORT_SCHEMA,
+    render_discussion_markdown, round1, sanitize_explainability, sanitize_hardware, sanitize_model,
+    sanitize_native_plan, sanitize_plan, sanitize_zwaan_runtime, utc_date_from_unix,
+    DISCUSSIONS_URL, REPORT_SCHEMA,
 };
 
 pub struct ShareBenchOptions {
@@ -174,6 +175,7 @@ pub async fn run_share_bench(opts: ShareBenchOptions) -> i32 {
 
     let mut ephemeral_guard: Option<TempServerGuard> = None;
     let mut launch_plan: Option<LaunchPlan> = None;
+    let mut native_plan: Option<zwaan_core::planner::NativeExecutionPlan> = None;
     let mut model_path: Option<PathBuf> = opts.model_override.clone();
     let mut layout: Option<GgufLayout> = None;
     let mut arch_class = "Unknown".to_string();
@@ -240,6 +242,7 @@ pub async fn run_share_bench(opts: ShareBenchOptions) -> i32 {
                     Ok(out) => {
                         precomputed_ctx = Some(out.allocated_ctx);
                         effective_kv_override = Some(out.kv_dtype);
+                        native_plan = Some(out.native_plan);
                         native_meta = out.native_meta;
                         precomputed_benchmark = Some(out.benchmark_val);
                         safety_floor_md = out.safety_floor_md;
@@ -691,10 +694,18 @@ pub async fn run_share_bench(opts: ShareBenchOptions) -> i32 {
             has_routed_moe,
             is_embedding_only,
         ),
-        "plan": sanitize_plan(
-            launch_plan.as_ref(),
-            allocated_ctx,
-            effective_kv_override.as_deref(),
+        "plan": native_plan.as_ref().map_or_else(
+            || {
+                sanitize_plan(
+                    launch_plan.as_ref(),
+                    allocated_ctx,
+                    effective_kv_override.as_deref(),
+                )
+            },
+            sanitize_native_plan,
+        ),
+        "explainability": sanitize_explainability(
+            native_plan.as_ref().and_then(|np| np.explainability.as_ref()),
         ),
         "native": native_meta,
         "benchmark": benchmark_val,

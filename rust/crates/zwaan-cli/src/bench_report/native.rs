@@ -9,9 +9,10 @@ use std::time::Instant;
 use serde_json::{json, Map, Value};
 use zwaan_core::config::{ZwaanConfig, AUTO_NUM_CTX, DEFAULT_NUM_CTX};
 use zwaan_core::engine::{
-    ChatMessage, ContextParams, DeviceKind, EngineParams, KvDtype, ModelParams, NativeEngine,
-    SamplingParams,
+    ChatMessage, ContextParams, DeviceKind, EngineParams, KvDtype, LazyMode, LoadMode, ModelParams,
+    NativeEngine, SamplingParams,
 };
+use zwaan_core::planner::{plan_native_placement, NativeExecutionPlan};
 use zwaan_core::safety_floor::{MemorySafetyFloorConfig, SafetyFloorTracker};
 use zwaan_core::telemetry::collect_host_telemetry;
 
@@ -23,6 +24,7 @@ use crate::tuner::read_swap_used_mib;
 pub struct NativeShareOutput {
     pub allocated_ctx: u32,
     pub kv_dtype: String,
+    pub native_plan: NativeExecutionPlan,
     pub native_meta: Value,
     pub benchmark_val: Value,
     pub safety_floor_md: Option<String>,
@@ -183,21 +185,98 @@ fn run_single_native_call(
     })
 }
 
-pub(crate) fn resolve_native_ctx(
-    explicit_num_ctx: Option<u32>,
-    cfg_num_ctx: u32,
+pub(crate) fn planned_vram_reserve_bytes(engine_has_gpu: bool, reserve_mib: f64) -> Option<u64> {
+    (engine_has_gpu && reserve_mib.is_finite() && reserve_mib > 0.0)
+        .then(|| (reserve_mib * 1_048_576.0).round() as u64)
+}
+
+pub(crate) fn build_native_share_plan_cfg(
+    cfg: &ZwaanConfig,
+    opts: &ShareBenchOptions,
+    model_path: &Path,
     engine_has_gpu: bool,
-    ctx_train: u32,
-) -> u32 {
-    if let Some(n) = explicit_num_ctx {
-        return n.max(512);
+) -> ZwaanConfig {
+    let mut plan_cfg = cfg.clone();
+    plan_cfg.llama_server_model = Some(model_path.to_string_lossy().into_owned());
+    if !engine_has_gpu {
+        plan_cfg.device_mode = "cpu".into();
     }
-    let train_cap = if ctx_train > 0 { ctx_train } else { 8192 };
-    if cfg_num_ctx == AUTO_NUM_CTX || cfg_num_ctx == DEFAULT_NUM_CTX {
-        let cap = if engine_has_gpu { 8192 } else { 4096 };
-        return train_cap.min(cap).max(512);
+    if let Some(n) = opts.num_ctx {
+        plan_cfg.num_ctx = n.max(512);
+    } else if plan_cfg.num_ctx == DEFAULT_NUM_CTX || plan_cfg.num_ctx == AUTO_NUM_CTX {
+        plan_cfg.num_ctx = AUTO_NUM_CTX;
+    } else {
+        plan_cfg.num_ctx = plan_cfg.num_ctx.max(512);
     }
-    cfg_num_ctx.max(512)
+    if let Some(ref kv) = opts.kv_cache_type {
+        plan_cfg.kv_cache_type = kv.clone();
+        plan_cfg.kv_cache_type_explicit = true;
+    }
+    plan_cfg
+}
+
+pub(crate) fn apply_native_plan_params(
+    np: &NativeExecutionPlan,
+    plan_cfg: &ZwaanConfig,
+    engine_has_gpu: bool,
+    pci_bus_id: Option<String>,
+) -> Result<(ModelParams, ContextParams, Option<u64>), String> {
+    let pl = &np.placement;
+    let kv_dtype = KvDtype::parse_strict(&np.effective_kv_cache_type).map_err(|e| {
+        format!(
+            "invalid planned KV cache type {:?}: {e}",
+            np.effective_kv_cache_type
+        )
+    })?;
+    let load_mode = match pl.load_mode.as_deref() {
+        Some("none") | Some("repack") => LoadMode::None,
+        Some("mmap") => LoadMode::Mmap,
+        _ => LoadMode::Auto,
+    };
+    let lazy_mode = match pl.lazy_mode.as_deref() {
+        Some("on") => LazyMode::On,
+        Some("off") => LazyMode::Off,
+        _ => LazyMode::Auto,
+    };
+    let tensor_overrides = if !pl.tensor_overrides.is_empty() {
+        pl.tensor_overrides.clone()
+    } else {
+        plan_cfg.tensor_overrides.clone().unwrap_or_default()
+    };
+    let use_gpu = engine_has_gpu && pl.mode != zwaan_core::planner::PlacementMode::CpuOnly;
+    let effective_bus_id = use_gpu.then_some(pci_bus_id).flatten();
+    let n_gpu_layers = if use_gpu { pl.n_gpu_layers } else { 0 };
+    let n_cpu_moe = pl
+        .n_cpu_moe
+        .map(|v| v as i32)
+        .unwrap_or_else(|| plan_cfg.n_cpu_moe.map(|v| v as i32).unwrap_or(-1));
+    let mp = ModelParams {
+        n_gpu_layers,
+        n_cpu_moe,
+        load_mode,
+        lazy_mode,
+        no_host: pl.no_host,
+        use_mlock: false,
+        pci_bus_id: effective_bus_id.clone(),
+        tensor_overrides,
+    };
+    let n_ctx = np.effective_num_ctx.max(512);
+    let vram_reserve_bytes = planned_vram_reserve_bytes(use_gpu, pl.vram_reserve_mib);
+    let cp = ContextParams {
+        n_ctx,
+        n_batch: plan_cfg.batch_size.unwrap_or(n_ctx.clamp(512, 4096)),
+        n_ubatch: plan_cfg.ubatch_size.unwrap_or(512).min(n_ctx),
+        n_threads: np.threads as i32,
+        n_threads_batch: np.threads_batch as i32,
+        kv_offload: use_gpu && pl.kv_offload,
+        flash_attn: plan_cfg.flash_attn != "off",
+        kv_type_k: kv_dtype,
+        kv_type_v: kv_dtype,
+        vram_margin_bytes: vram_reserve_bytes.unwrap_or(0),
+        pci_bus_id: effective_bus_id,
+        ..ContextParams::default()
+    };
+    Ok((mp, cp, vram_reserve_bytes))
 }
 
 pub fn run_native_share_bench(
@@ -207,13 +286,6 @@ pub fn run_native_share_bench(
     effective_workload: &str,
 ) -> Result<NativeShareOutput, String> {
     validate_native_share_request(effective_workload, opts.ks_explicit.as_deref())?;
-
-    let kv_str = opts
-        .kv_cache_type
-        .as_deref()
-        .unwrap_or_else(|| cfg.effective_native_kv_cache_type());
-    let kv_dtype = KvDtype::parse_strict(kv_str)
-        .map_err(|e| format!("invalid KV cache type {kv_str:?}: {e}"))?;
 
     let engine = NativeEngine::open(&EngineParams {
         quiet_logs: true,
@@ -232,56 +304,30 @@ pub fn run_native_share_bench(
             .any(|d| d.device_kind != DeviceKind::Cpu);
 
     let tel_start = collect_host_telemetry(true);
+    let free_ram_mib = tel_start.ram.as_ref().map(|r| r.effective_available_mib());
+    let plan_cfg = build_native_share_plan_cfg(cfg, opts, model_path, engine_has_gpu);
+    let np = plan_native_placement(&plan_cfg, &tel_start.gpu, free_ram_mib, model_path)
+        .map_err(|e| format!("native placement plan failed: {e}"))?;
     let pci_bus_id = if engine_has_gpu {
-        tel_start
-            .gpu
-            .select_gpu(cfg.gpu_device.as_deref(), None)
-            .map(|g| g.bus_id.clone())
-            .filter(|s| !s.is_empty())
-            .filter(|id| {
-                engine_devices.is_empty()
-                    || engine_devices
-                        .iter()
-                        .any(|d| d.pci_bus_id.eq_ignore_ascii_case(id))
-            })
+        np.selected_gpu_bus_id.clone().filter(|id| {
+            engine_devices.is_empty()
+                || engine_devices
+                    .iter()
+                    .any(|d| d.pci_bus_id.eq_ignore_ascii_case(id))
+        })
     } else {
         None
     };
+    let (mp, cp, vram_reserve_bytes) =
+        apply_native_plan_params(&np, &plan_cfg, engine_has_gpu, pci_bus_id)?;
+    let allocated_ctx = cp.n_ctx;
+    let eff_kv = np.effective_kv_cache_type.to_ascii_lowercase();
 
-    let n_gpu_layers = if engine_has_gpu {
-        cfg.n_gpu_layers.unwrap_or(99)
-    } else {
-        0
-    };
     let model = engine
-        .load_model(
-            model_path,
-            &ModelParams {
-                n_gpu_layers,
-                n_cpu_moe: cfg.n_cpu_moe.map(|v| v as i32).unwrap_or(-1),
-                pci_bus_id: pci_bus_id.clone(),
-                ..ModelParams::default()
-            },
-        )
+        .load_model(model_path, &mp)
         .map_err(|e| format!("native model load failed: {e}"))?;
-
-    let ctx_train = model
-        .info()
-        .ok()
-        .and_then(|i| u32::try_from(i.n_ctx_train).ok())
-        .unwrap_or(0);
-    let allocated_ctx = resolve_native_ctx(opts.num_ctx, cfg.num_ctx, engine_has_gpu, ctx_train);
     let mut ctx = model
-        .create_context(&ContextParams {
-            n_ctx: allocated_ctx,
-            n_batch: cfg.batch_size.unwrap_or(allocated_ctx.clamp(512, 4096)),
-            n_ubatch: cfg.ubatch_size.unwrap_or(512),
-            kv_offload: engine_has_gpu,
-            kv_type_k: kv_dtype,
-            kv_type_v: kv_dtype,
-            pci_bus_id,
-            ..ContextParams::default()
-        })
+        .create_context(&cp)
         .map_err(|e| format!("native context creation failed: {e}"))?;
 
     let swap_start = read_swap_used_mib();
@@ -299,9 +345,7 @@ pub fn run_native_share_bench(
         tel_start.ram.as_ref(),
         &tel_start.gpu,
         MemorySafetyFloorConfig {
-            vram_reserve_bytes: cfg
-                .vram_reserve_mib
-                .map(|m| (m.max(0.0) * 1048576.0).round() as u64),
+            vram_reserve_bytes,
             ..MemorySafetyFloorConfig::default()
         },
     );
@@ -410,7 +454,7 @@ pub fn run_native_share_bench(
         "implementation_name": caps.implementation_name,
         "backend_name": caps.backend_name,
         "device_count": engine_devices.len(),
-        "kv_dtype": kv_str.to_ascii_lowercase(),
+        "kv_dtype": eff_kv,
         "model_sha256": model_sha256,
         "prompt_sha256": prompt_sha256,
     });
@@ -444,7 +488,8 @@ pub fn run_native_share_bench(
 
     Ok(NativeShareOutput {
         allocated_ctx,
-        kv_dtype: kv_str.to_ascii_lowercase(),
+        kv_dtype: eff_kv,
+        native_plan: np,
         native_meta,
         benchmark_val,
         safety_floor_md,
@@ -455,16 +500,119 @@ pub fn run_native_share_bench(
 mod tests {
     use super::*;
 
+    fn sample_opts() -> ShareBenchOptions {
+        ShareBenchOptions {
+            cfg_path: std::path::PathBuf::from("/nonexistent/config.json"),
+            repo_root: None,
+            url: "http://127.0.0.1:8090".into(),
+            url_explicit: false,
+            api_token: None,
+            model_override: None,
+            num_ctx: None,
+            kv_cache_type: None,
+            mode: "chat".into(),
+            hardware_only: false,
+            ks_explicit: None,
+            repeats: 1,
+            warmups: 0,
+            prompt_tokens: 64,
+            gen_tokens: 16,
+            thinking: false,
+            cache_prompt: false,
+            check_parity: false,
+            out_path: None,
+            as_json: false,
+            as_markdown: false,
+        }
+    }
+
     #[test]
-    fn resolve_native_ctx_caps_defaults_and_preserves_explicit() {
-        assert_eq!(resolve_native_ctx(None, DEFAULT_NUM_CTX, false, 8192), 4096);
-        assert_eq!(resolve_native_ctx(None, DEFAULT_NUM_CTX, true, 8192), 8192);
-        assert_eq!(resolve_native_ctx(None, AUTO_NUM_CTX, true, 2048), 2048);
-        assert_eq!(
-            resolve_native_ctx(Some(16384), DEFAULT_NUM_CTX, false, 8192),
-            16384
-        );
-        assert_eq!(resolve_native_ctx(None, 6144, false, 8192), 6144);
+    fn build_native_share_plan_cfg_preserves_explicit_and_maps_default_to_auto() {
+        let mut cfg = ZwaanConfig::default();
+        let mut opts = sample_opts();
+        let p_cfg = build_native_share_plan_cfg(&cfg, &opts, Path::new("/m.gguf"), true);
+        assert_eq!(p_cfg.num_ctx, AUTO_NUM_CTX);
+        assert_eq!(p_cfg.device_mode, "auto");
+
+        let p_cpu = build_native_share_plan_cfg(&cfg, &opts, Path::new("/m.gguf"), false);
+        assert_eq!(p_cpu.device_mode, "cpu");
+
+        opts.num_ctx = Some(16_384);
+        opts.kv_cache_type = Some("q8_0".into());
+        let p_exp = build_native_share_plan_cfg(&cfg, &opts, Path::new("/m.gguf"), true);
+        assert_eq!(p_exp.num_ctx, 16_384);
+        assert_eq!(p_exp.kv_cache_type, "q8_0");
+        assert!(p_exp.kv_cache_type_explicit);
+
+        opts.num_ctx = None;
+        cfg.num_ctx = 6144;
+        let p_cfg_ctx = build_native_share_plan_cfg(&cfg, &opts, Path::new("/m.gguf"), true);
+        assert_eq!(p_cfg_ctx.num_ctx, 6144);
+    }
+
+    #[test]
+    fn planned_vram_reserve_bytes_skips_cpu_and_non_positive() {
+        assert_eq!(planned_vram_reserve_bytes(false, 512.0), None);
+        assert_eq!(planned_vram_reserve_bytes(true, 0.0), None);
+        assert_eq!(planned_vram_reserve_bytes(true, -32.0), None);
+        assert_eq!(planned_vram_reserve_bytes(true, f64::NAN), None);
+        assert_eq!(planned_vram_reserve_bytes(true, 512.0), Some(512u64 << 20));
+    }
+
+    #[test]
+    fn apply_native_plan_params_forwards_all_planned_fields() {
+        let cfg = ZwaanConfig {
+            device_mode: "cpu".into(),
+            num_ctx: 4096,
+            kv_cache_type: "f16".into(),
+            kv_cache_type_explicit: true,
+            ..Default::default()
+        };
+        let gpu = zwaan_core::telemetry::GpuTelemetry::cpu_only();
+        let mut np =
+            plan_native_placement(&cfg, &gpu, Some(16_384.0), Path::new("/no.gguf")).unwrap();
+        np.effective_num_ctx = 8192;
+        np.effective_kv_cache_type = "q8_0".into();
+        np.threads = 6;
+        np.threads_batch = 8;
+        np.placement.mode = zwaan_core::planner::PlacementMode::PartialGpu;
+        np.placement.n_gpu_layers = 23;
+        np.placement.n_cpu_moe = Some(4);
+        np.placement.load_mode = Some("none".into());
+        np.placement.lazy_mode = Some("on".into());
+        np.placement.no_host = true;
+        np.placement.kv_offload = false;
+        np.placement.vram_reserve_mib = 512.0;
+        np.placement.tensor_overrides = vec!["blk\\.0\\.ffn_.*=CPU".into()];
+        let (mp, cp, res) =
+            apply_native_plan_params(&np, &cfg, true, Some("0000:01:00.0".into())).unwrap();
+        assert_eq!(mp.n_gpu_layers, 23);
+        assert_eq!(mp.n_cpu_moe, 4);
+        assert_eq!(mp.load_mode, LoadMode::None);
+        assert_eq!(mp.lazy_mode, LazyMode::On);
+        assert!(mp.no_host);
+        assert_eq!(mp.pci_bus_id.as_deref(), Some("0000:01:00.0"));
+        assert_eq!(mp.tensor_overrides, vec!["blk\\.0\\.ffn_.*=CPU"]);
+        assert_eq!(cp.n_ctx, 8192);
+        assert!(!cp.kv_offload);
+        assert_eq!(cp.kv_type_k, KvDtype::Q8_0);
+        assert_eq!(cp.kv_type_v, KvDtype::Q8_0);
+        assert_eq!(cp.n_threads, 6);
+        assert_eq!(cp.n_threads_batch, 8);
+        assert_eq!(res, Some(512u64 << 20));
+        assert_eq!(cp.vram_margin_bytes, 512u64 << 20);
+
+        // CpuOnly plan on a GPU-capable engine must disable GPU offload, bus pinning, and VRAM reserve.
+        np.placement.mode = zwaan_core::planner::PlacementMode::CpuOnly;
+        np.placement.kv_offload = true;
+        let (mp_cpu, cp_cpu, res_cpu) =
+            apply_native_plan_params(&np, &cfg, true, Some("0000:01:00.0".into())).unwrap();
+        assert_eq!(mp_cpu.n_gpu_layers, 0);
+        assert_eq!(mp_cpu.pci_bus_id, None);
+        assert!(!cp_cpu.kv_offload);
+        assert_eq!(cp_cpu.pci_bus_id, None);
+        assert_eq!(res_cpu, None);
+        assert_eq!(cp_cpu.vram_margin_bytes, 0);
     }
 
     #[test]

@@ -37,6 +37,115 @@ void Qwen2Runner::pin_graph_inputs_to_gpu(const GraphHandles & gh) {
     if (gh.qsa.new_pool_pos)  { ggml_backend_sched_set_tensor_backend(sched_, gh.qsa.new_pool_pos,  gpu_backend_); }
 }
 
+void Qwen2Runner::compute_qwen4_ple_rows_for_ubatch(
+        const int32_t *        tokens,
+        int32_t                n_tokens,
+        int32_t                eff_n_seqs,
+        const int32_t *        rs_read,
+        std::vector<int32_t> & out_rows) const {
+    const auto & arch = model_->arch();
+    const int64_t n_prev = arch.ple_ngram.ngram_size - 1;
+    const int32_t n_st = n_tokens / eff_n_seqs;
+    std::vector<int32_t> prev(static_cast<size_t>(n_tokens) * static_cast<size_t>(n_prev), -1);
+    for (int32_t s = 0; s < eff_n_seqs; ++s) {
+        const int32_t sid = rs_read ? rs_read[s] : 0;
+        const auto hist = recr_.seq_tokens(sid);
+        for (int32_t t = 0; t < n_st; ++t) {
+            const int32_t idx_tok = s * n_st + t;
+            for (int64_t k = 0; k < n_prev; ++k) {
+                const int64_t back = n_prev - k;
+                int32_t ptok = -1;
+                if (t >= back) {
+                    ptok = tokens[s * n_st + (t - static_cast<int32_t>(back))];
+                } else {
+                    const int64_t h_idx = static_cast<int64_t>(hist.size()) - (back - t);
+                    if (h_idx >= 0) { ptok = hist[static_cast<size_t>(h_idx)]; }
+                }
+                prev[static_cast<size_t>(idx_tok) * static_cast<size_t>(n_prev) + static_cast<size_t>(k)] = ptok;
+            }
+        }
+    }
+    hybrid::compute_qwen4_ple_rows(arch.ple_ngram, tokens, prev.data(), n_tokens, out_rows);
+}
+
+bool Qwen2Runner::upload_ple_inputs(
+        const GraphHandles & gh,
+        const int32_t *      tokens,
+        int32_t              n_tokens,
+        int32_t              eff_n_seqs,
+        const int32_t *      rs_read,
+        bool                 is_prefill,
+        std::string &        err_out) {
+    auto set_ple_tensor = [&](ggml_tensor * t, const void * src, size_t nbytes) {
+        if (!t || nbytes == 0) { return; }
+        ggml_backend_t be = ggml_backend_sched_get_tensor_backend(sched_, t);
+        if (be && be == gpu_backend_ && pinned_logits_.is_pinned()) {
+            ggml_backend_tensor_set_async(be, t, src, 0, nbytes);
+        } else {
+            ggml_backend_tensor_set(t, src, 0, nbytes);
+        }
+    };
+    const auto & arch = model_->arch();
+    auto dequant_ple_to_pinned = [&](size_t n_rows, std::string & err) -> bool {
+        const ggml_tensor * pt = model_->per_layer_tok_embd();
+        if (!pt || pt->ne[0] <= 0) { err = "invalid per_layer_tok_embd metadata"; return false; }
+        const int64_t row_elems = pt->ne[0];
+        const size_t f32_bytes = n_rows * static_cast<size_t>(row_elems) * sizeof(float);
+        if (!pinned_ple_raw_.ensure_bytes(f32_bytes)) {
+            err = "failed to allocate pinned PLE F32 staging buffer";
+            return false;
+        }
+        if (pt->type == GGML_TYPE_F32) {
+            std::memcpy(pinned_ple_raw_.data(), ple_raw_tmp_.data(), f32_bytes);
+            return true;
+        }
+        const ggml_type_traits * tr = ggml_get_type_traits(pt->type);
+        if (!tr || !tr->to_float) {
+            err = std::string("missing CPU dequantizer for PLE type ") + ggml_type_name(pt->type);
+            return false;
+        }
+        tr->to_float(ple_raw_tmp_.data(), pinned_ple_raw_.as<float>(),
+                     static_cast<int64_t>(n_rows) * row_elems);
+        return true;
+    };
+    if (arch.ple_ngram.enabled) {
+        compute_qwen4_ple_rows_for_ubatch(tokens, n_tokens, eff_n_seqs, rs_read, ple_rows_scratch_);
+        if (ple_storage_active_ && gh.inp_ple_raw) {
+            const size_t raw_bytes = ple_rows_scratch_.size() * static_cast<size_t>(ple_table_.row_bytes());
+            ple_raw_tmp_.resize(raw_bytes);
+            if (!ple_table_.gather_batch_i32(ple_rows_scratch_.data(), ple_rows_scratch_.size(),
+                                             ple_raw_tmp_.data(), raw_bytes, is_prefill, &err_out)) {
+                return false;
+            }
+            if (!dequant_ple_to_pinned(ple_rows_scratch_.size(), err_out)) { return false; }
+            set_ple_tensor(gh.inp_ple_raw, pinned_ple_raw_.data(),
+                           ple_rows_scratch_.size() * static_cast<size_t>(model_->per_layer_tok_embd()->ne[0]) * sizeof(float));
+            return true;
+        }
+        if (gh.inp_ple_rows) {
+            const size_t pb = ple_rows_scratch_.size() * sizeof(int32_t);
+            pinned_ple_rows_.ensure_bytes(pb);
+            std::memcpy(pinned_ple_rows_.data(), ple_rows_scratch_.data(), pb);
+            set_ple_tensor(gh.inp_ple_rows, pinned_ple_rows_.data(), pb);
+            return true;
+        }
+        return true;
+    }
+    if (arch.ple_dim > 0 && ple_storage_active_ && gh.inp_ple_raw) {
+        const size_t raw_bytes = static_cast<size_t>(n_tokens) * static_cast<size_t>(ple_table_.row_bytes());
+        ple_raw_tmp_.resize(raw_bytes);
+        if (!ple_table_.gather_batch_i32(tokens, static_cast<size_t>(n_tokens),
+                                         ple_raw_tmp_.data(), raw_bytes, is_prefill, &err_out)) {
+            return false;
+        }
+        if (!dequant_ple_to_pinned(static_cast<size_t>(n_tokens), err_out)) { return false; }
+        set_ple_tensor(gh.inp_ple_raw, pinned_ple_raw_.data(),
+                       static_cast<size_t>(n_tokens) * static_cast<size_t>(model_->per_layer_tok_embd()->ne[0]) * sizeof(float));
+        return true;
+    }
+    return true;
+}
+
 size_t Qwen2Runner::graph_bucket_slot(const GraphShapeKey & key) {
     const uint64_t now_ns = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -97,7 +206,8 @@ bool Qwen2Runner::build_graph(
         (qsa_active_ ? 4u : 0u) |
         (cfg_.paged_kv ? 8u : 0u) |
         (has_qsa_plan ? 16u : 0u) |
-        ((has_qsa_plan && qsa_f16_mask) ? 32u : 0u));
+        ((has_qsa_plan && qsa_f16_mask) ? 32u : 0u) |
+        (ple_storage_active_ ? 64u : 0u));
     const size_t slot = graph_bucket_slot(GraphShapeKey{
         n_tokens, eff_n_seqs, n_kv, static_cast<int32_t>(out_ids.size()),
         qsa_n_pool, qsa_n_new, qsa_kpool, qsa_n_top_pool, bflags});
@@ -188,6 +298,7 @@ bool Qwen2Runner::build_graph(
     ggml_tensor * inp_rs_read  = nullptr;
     ggml_tensor * inp_rs_write = nullptr;
     ggml_tensor * inp_ple_rows = nullptr;
+    ggml_tensor * inp_ple_raw  = nullptr;
     if (is_hybrid_) {
         inp_rs_read = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, eff_n_seqs);
         ggml_set_name(inp_rs_read, "inp_rs_read");
@@ -195,7 +306,7 @@ bool Qwen2Runner::build_graph(
         inp_rs_write = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, eff_n_seqs);
         ggml_set_name(inp_rs_write, "inp_rs_write");
         ggml_set_input(inp_rs_write);
-        if (arch.ple_ngram.enabled) {
+        if (arch.ple_ngram.enabled && !ple_storage_active_) {
             inp_ple_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, arch.ple_ngram.n_heads * n_tokens);
             ggml_set_name(inp_ple_rows, "inp_ple_rows");
             ggml_set_input(inp_ple_rows);
@@ -228,8 +339,17 @@ bool Qwen2Runner::build_graph(
     ggml_tensor * inp_per_layer = nullptr;
     if (arch.ple_dim > 0 && model_->per_layer_tok_embd() &&
         model_->per_layer_model_proj() && model_->per_layer_proj_norm()) {
-        inp_per_layer = ggml_get_rows(ctx, model_->per_layer_tok_embd(), inp_tokens);
-        ggml_build_forward_expand(gf, inp_per_layer); // keep lazy mmap lookup on CPU
+        if (ple_storage_active_) {
+            inp_ple_raw = ggml_new_tensor_2d(
+                ctx, GGML_TYPE_F32, arch.ple_dim * arch.n_layers, n_tokens);
+            ggml_set_name(inp_ple_raw, "inp_ple_raw");
+            ggml_set_input(inp_ple_raw);
+            inp_per_layer = inp_ple_raw;
+        } else {
+            if (!model_->per_layer_tok_embd()->data) { ggml_free(ctx); return false; }
+            inp_per_layer = ggml_get_rows(ctx, model_->per_layer_tok_embd(), inp_tokens);
+        }
+        ggml_build_forward_expand(gf, inp_per_layer); // keep lookup/cast materialized ahead of layer loop
 
         const float ple_tok_scale = std::sqrt(static_cast<float>(arch.ple_dim)) / std::sqrt(2.0f);
         inp_per_layer = ggml_scale(ctx, inp_per_layer, ple_tok_scale);
@@ -254,13 +374,25 @@ bool Qwen2Runner::build_graph(
     ggml_tensor * res_hc = nullptr;
     ggml_tensor * ple_ngram_emb = nullptr;
     if (is_hybrid_ && arch.hc.enabled) {
-        if (arch.ple_ngram.enabled && model_->per_layer_tok_embd() && inp_ple_rows) {
-            ple_ngram_emb = ggml_get_rows(ctx, model_->per_layer_tok_embd(), inp_ple_rows);
-            if (model_->per_layer_tok_embd_scale()) {
-                ple_ngram_emb = ggml_mul(ctx, ple_ngram_emb, model_->per_layer_tok_embd_scale());
+        if (arch.ple_ngram.enabled && model_->per_layer_tok_embd()) {
+            if (ple_storage_active_) {
+                inp_ple_raw = ggml_new_tensor_2d(
+                    ctx, GGML_TYPE_F32,
+                    arch.ple_ngram.head_dim, arch.ple_ngram.n_heads * n_tokens);
+                ggml_set_name(inp_ple_raw, "inp_ple_raw");
+                ggml_set_input(inp_ple_raw);
+                ple_ngram_emb = inp_ple_raw;
+            } else if (inp_ple_rows) {
+                if (!model_->per_layer_tok_embd()->data) { ggml_free(ctx); return false; }
+                ple_ngram_emb = ggml_get_rows(ctx, model_->per_layer_tok_embd(), inp_ple_rows);
             }
-            ple_ngram_emb = ggml_reshape_2d(ctx, ple_ngram_emb, arch.ple_ngram.head_dim * arch.ple_ngram.n_heads, n_tokens);
-            ggml_build_forward_expand(gf, ple_ngram_emb);
+            if (ple_ngram_emb) {
+                if (model_->per_layer_tok_embd_scale()) {
+                    ple_ngram_emb = ggml_mul(ctx, ple_ngram_emb, model_->per_layer_tok_embd_scale());
+                }
+                ple_ngram_emb = ggml_reshape_2d(ctx, ple_ngram_emb, arch.ple_ngram.head_dim * arch.ple_ngram.n_heads, n_tokens);
+                ggml_build_forward_expand(gf, ple_ngram_emb);
+            }
         }
         res_hc = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, inpL, arch.n_embd, 1, n_tokens),
                                 arch.n_embd, arch.hc.count, n_tokens, 1);
@@ -661,6 +793,7 @@ bool Qwen2Runner::build_graph(
     out_h.inp_rs_read  = inp_rs_read;
     out_h.inp_rs_write = inp_rs_write;
     out_h.inp_ple_rows = inp_ple_rows;
+    out_h.inp_ple_raw  = inp_ple_raw;
     out_h.qsa          = qsa_inp;
     out_h.logits       = logits;
     out_h.argmax       = argmax;

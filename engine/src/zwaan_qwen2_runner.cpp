@@ -37,6 +37,7 @@ Qwen2Runner::~Qwen2Runner() {
     pinned_rs_read_.release();
     pinned_rs_write_.release();
     pinned_ple_rows_.release();
+    pinned_ple_raw_.release();
     pinned_qsa_pool_cells_.release();
     pinned_qsa_pool_idxs_.release();
     pinned_qsa_pool_mask_.release();
@@ -47,8 +48,10 @@ Qwen2Runner::~Qwen2Runner() {
     pinned_scalars_.release();
     // Flush/stop background expert promoter before tearing down split-exec events and backends.
     if (expert_cache_) { expert_cache_->flush_promotions(); }
+    if (hybrid_split_exec_) { hybrid_split_exec_->destroy(); hybrid_split_exec_.reset(); }
     if (split_exec_) { split_exec_->destroy(); split_exec_.reset(); }
     if (expert_cache_) { expert_cache_->destroy(); expert_cache_.reset(); }
+    if (ple_storage_active_) { ple_table_.close(); ple_storage_active_ = false; }
     moe_streamer_.reset();
     recr_.destroy();
     pkv_.destroy();

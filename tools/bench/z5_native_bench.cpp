@@ -666,6 +666,37 @@ int main(int argc, char ** argv) {
                << ",\"sd_ov_eff_den_ms\":" << (sdt.overlap_eff_den_us / 1000.0)
                << ",\"sd_syncs\":" << sdt.sync_calls;
         }
+        if (runner->ple_storage_active()) {
+            const auto pst = runner->ple_table().stats();
+            js << ",\"ple_storage_backed\":1"
+               << ",\"ple_policy_reason\":\"" << json_escape(runner->ple_table().decision().reason ? runner->ple_table().decision().reason : "") << "\""
+               << ",\"ple_io_backend\":\"" << json_escape(ple_io_backend_name(pst.io_backend)) << "\""
+               << ",\"ple_hits\":" << pst.hits
+               << ",\"ple_misses\":" << pst.misses
+               << ",\"ple_unique_misses\":" << pst.unique_misses
+               << ",\"ple_hit_rate\":" << pst.hit_rate()
+               << ",\"ple_disk_read_bytes\":" << pst.disk_read_bytes
+               << ",\"ple_read_amp\":" << pst.read_amp()
+               << ",\"ple_cache_mib\":" << (static_cast<double>(pst.total_cache_bytes()) / (1024.0 * 1024.0))
+               << ",\"ple_evictions\":" << pst.evictions
+               << ",\"ple_io_errors\":" << pst.io_errors
+               << ",\"ple_io_wait_ms\":" << (static_cast<double>(pst.io_wait_us) / 1000.0);
+        } else {
+            js << ",\"ple_storage_backed\":0";
+        }
+        if (runner->hybrid_split_executor()) {
+            const auto hdt = runner->hybrid_split_executor()->timers();
+            js << ",\"hs_active\":" << (runner->hybrid_split_executor()->ready() ? 1 : 0)
+               << ",\"hs_tokens\":" << hdt.eval_tokens
+               << ",\"hs_total_ms\":" << (static_cast<double>(hdt.total_decode_us) / 1000.0)
+               << ",\"hs_ple_prefetch_ms\":" << (static_cast<double>(hdt.ple_prefetch_us) / 1000.0)
+               << ",\"hs_ple_wait_stall_ms\":" << (static_cast<double>(hdt.ple_wait_stall_us) / 1000.0)
+               << ",\"hs_gdn_layers\":" << hdt.gdn_layers_exec
+               << ",\"hs_qsa_layers\":" << hdt.qsa_layers_exec
+               << ",\"hs_moe_hit_launches\":" << hdt.moe_hit_launches
+               << ",\"hs_moe_miss_launches\":" << hdt.moe_miss_launches
+               << ",\"hs_syncs\":" << hdt.sync_calls;
+        }
         js << ",\"gen_tokens\":[";
         for (size_t k = 0; k < gen.size(); ++k) {
             if (k) js << ",";

@@ -22,12 +22,44 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 namespace zwaan::native {
+
+enum class PleStorageOverride : uint8_t {
+    Auto         = 0,
+    ForceStorage = 1,
+    ForceRam     = 2,
+};
+
+inline PleStorageOverride parse_ple_storage_override_env() {
+    const char * v = std::getenv("ZWAAN_PLE_STORAGE");
+    if (!v || v[0] == '\0' || std::strcmp(v, "auto") == 0) {
+        return PleStorageOverride::Auto;
+    }
+    if (std::strcmp(v, "1") == 0 || std::strcmp(v, "storage") == 0 || std::strcmp(v, "true") == 0) {
+        return PleStorageOverride::ForceStorage;
+    }
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "ram") == 0 || std::strcmp(v, "false") == 0) {
+        return PleStorageOverride::ForceRam;
+    }
+    return PleStorageOverride::Auto;
+}
+
+inline uint64_t parse_ple_cache_mib_env() {
+    const char * v = std::getenv("ZWAAN_PLE_CACHE_MIB");
+    if (!v || v[0] == '\0') { return 0; }
+    char * end = nullptr;
+    const unsigned long long mib = std::strtoull(v, &end, 10);
+    if (end == v || mib == 0) { return 0; }
+    constexpr unsigned long long kMaxMib = (UINT64_MAX >> 20);
+    return (mib > kMaxMib) ? (kMaxMib << 20) : (static_cast<uint64_t>(mib) << 20);
+}
 
 enum class PleResidencyPolicy : uint8_t {
     RamResident               = 0,

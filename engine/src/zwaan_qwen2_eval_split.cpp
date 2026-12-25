@@ -37,11 +37,172 @@ bool Qwen2Runner::try_eval_split_decode(
         const std::function<void()> & abort_active_plan,
         const std::function<void()> & release_pins_only,
         bool &                       plan_settled,
-        ExecResult &                 out_res) {
-    if (out_ids.size() != 1 || need_eval_cb || is_hybrid_ || qsa_active_ ||
-        !split_exec_ || !expert_cache_ || !expert_cache_->active() ||
-        n_kv > split_exec_->max_mask_nkv() || (cfg_.paged_kv && pplan.exec_tier != KvTier::Gpu) ||
+        ExecResult &                 out_res,
+        int32_t                      rs_slot,
+        const qsa::QsaKpoolPlan *    qsa_plan,
+        RecurrentBatchPlan *         rplan) {
+    if (out_ids.size() != 1 || need_eval_cb || !expert_cache_ || !expert_cache_->active() ||
+        (cfg_.paged_kv && pplan.exec_tier != KvTier::Gpu) ||
         (!cfg_.paged_kv && !kv_.on_gpu())) {
+        return false;
+    }
+    if (is_hybrid_) {
+        if (!hybrid_split_exec_ || n_kv > hybrid_split_exec_->max_mask_nkv()) {
+            return false;
+        }
+        if (!hybrid_split_exec_->ready() &&
+            hybrid_split_exec_->should_try_reacquire(expert_cache_->arena_generation())) {
+            (void)hybrid_split_exec_->reacquire_buffers();
+        }
+        if (!hybrid_split_exec_->ready()) {
+            return false;
+        }
+        const auto & arch = model_->arch();
+        std::vector<float> embd_row(static_cast<size_t>(arch.n_embd));
+        if (!dequant_tokens_to_host(tokens, 1, embd_row.data())) {
+            abort_active_plan();
+            out_res = {ExecStatus::InternalError, "host token embedding dequantization failed in hybrid split decode"};
+            return true;
+        }
+        const void * mg_ptr = nullptr;
+        size_t mg_b = 0;
+        if (has_global_attn_) {
+            const size_t mask_eb = use_flash_attn_ ? sizeof(uint16_t) : sizeof(float);
+            mg_b = static_cast<size_t>(n_kv) * mask_eb;
+            pinned_mask_.ensure_bytes(mg_b);
+            const int32_t p_i = plan_positions[0];
+            const bool single_seq_f = !cfg_.paged_kv && kv_.is_contiguous_single_seq();
+            if (use_flash_attn_) {
+                uint16_t * row = pinned_mask_.as<uint16_t>();
+                const uint16_t h_zero = f32_to_f16_mask_sd(0.0f);
+                const uint16_t h_ninf = f32_to_f16_mask_sd(-INFINITY);
+                if (single_seq_f) {
+                    const int32_t hi = std::min<int32_t>(std::max<int32_t>(0, p_i + 1), n_kv);
+                    if (hi > 0) { std::memset(row, 0, static_cast<size_t>(hi) * sizeof(uint16_t)); }
+                    if (hi < n_kv) { std::fill_n(row + hi, static_cast<size_t>(n_kv - hi), h_ninf); }
+                } else if (!cfg_.paged_kv) {
+                    const int32_t s_i = plan_seq_ids[0];
+                    for (int32_t c = 0; c < n_kv; ++c) {
+                        row[c] = (kv_.cell_seq_id(c) == s_i && kv_.cell_pos(c) >= 0 && kv_.cell_pos(c) <= p_i) ? h_zero : h_ninf;
+                    }
+                } else {
+                    std::fill_n(row, static_cast<size_t>(n_kv), h_ninf);
+                    std::vector<uint32_t> slots;
+                    pkv_.seq_block_slots(plan_seq_ids[0], slots);
+                    const uint32_t bs = pkv_.block_size();
+                    for (int32_t cp = 0; cp <= p_i; ++cp) {
+                        const size_t lb = static_cast<size_t>(cp) / bs;
+                        if (lb < slots.size() && slots[lb] != std::numeric_limits<uint32_t>::max()) {
+                            const int32_t c = static_cast<int32_t>(slots[lb] * bs + (static_cast<uint32_t>(cp) % bs));
+                            if (c >= 0 && c < n_kv) { row[c] = h_zero; }
+                        }
+                    }
+                }
+                mg_ptr = row;
+            } else {
+                float * row = pinned_mask_.as<float>();
+                if (single_seq_f) {
+                    for (int32_t c = 0; c < n_kv; ++c) { row[c] = (c <= p_i) ? 0.0f : -INFINITY; }
+                } else if (!cfg_.paged_kv) {
+                    const int32_t s_i = plan_seq_ids[0];
+                    for (int32_t c = 0; c < n_kv; ++c) {
+                        row[c] = (kv_.cell_seq_id(c) == s_i && kv_.cell_pos(c) >= 0 && kv_.cell_pos(c) <= p_i) ? 0.0f : -INFINITY;
+                    }
+                } else {
+                    std::fill_n(row, static_cast<size_t>(n_kv), -INFINITY);
+                    std::vector<uint32_t> slots;
+                    pkv_.seq_block_slots(plan_seq_ids[0], slots);
+                    const uint32_t bs = pkv_.block_size();
+                    for (int32_t cp = 0; cp <= p_i; ++cp) {
+                        const size_t lb = static_cast<size_t>(cp) / bs;
+                        if (lb < slots.size() && slots[lb] != std::numeric_limits<uint32_t>::max()) {
+                            const int32_t c = static_cast<int32_t>(slots[lb] * bs + (static_cast<uint32_t>(cp) % bs));
+                            if (c >= 0 && c < n_kv) { row[c] = 0.0f; }
+                        }
+                    }
+                }
+                mg_ptr = row;
+            }
+        }
+        std::vector<int32_t> prev_toks;
+        if (arch.ple_ngram.enabled && arch.ple_ngram.ngram_size > 1) {
+            const int64_t n_prev = arch.ple_ngram.ngram_size - 1;
+            prev_toks.assign(static_cast<size_t>(n_prev), -1);
+            const auto hist = recr_.seq_tokens(rs_slot);
+            for (int64_t k = 0; k < n_prev; ++k) {
+                const int64_t back = n_prev - k;
+                const int64_t h_idx = static_cast<int64_t>(hist.size()) - back;
+                if (h_idx >= 0) { prev_toks[static_cast<size_t>(k)] = hist[static_cast<size_t>(h_idx)]; }
+            }
+        }
+        float * full_lg = nullptr;
+        if (!use_gpu_argmax) {
+            pinned_logits_.ensure_bytes(static_cast<size_t>(arch.n_vocab) * sizeof(float));
+            full_lg = pinned_logits_.as<float>();
+        }
+        HybridSplitStepInput hin{};
+        hin.token_id          = tokens[0];
+        hin.prev_tokens       = prev_toks.empty() ? nullptr : prev_toks.data();
+        hin.n_kv              = n_kv;
+        hin.pos_val           = plan_positions[0];
+        hin.kv_slot           = plan_kv_idxs[0];
+        hin.rs_read_slot      = rs_slot;
+        hin.rs_write_slot     = static_cast<int64_t>(rs_slot);
+        hin.embd_host_f32     = embd_row.data();
+        hin.mask_global       = mg_ptr;
+        hin.mask_global_bytes = mg_b;
+        hin.kv_contig         = cfg_.paged_kv ? nullptr : &kv_;
+        hin.kv_paged          = cfg_.paged_kv ? &pkv_ : nullptr;
+        hin.recr_store        = &recr_;
+        hin.qsa_plan          = qsa_plan;
+        hin.step_id           = split_step_id_++;
+        hin.want_gpu_argmax   = use_gpu_argmax;
+        hin.logits_host_out   = full_lg;
+        hin.cancel_flag       = &cancel_flag_;
+        const HybridSplitStepResult hres = hybrid_split_exec_->run_token(hin);
+        stats_.sync_calls += hres.sync_calls;
+        if (!hres.ok) {
+            gpu_argmax_ready_ = false;
+            last_logits_tensor_ = nullptr;
+            logits_host_valid_ = false;
+            if (!hres.state_mutated && !hres.aborted && hres.fallback_monolithic) {
+                return false;
+            }
+            if (plan_is_overwrite && hres.state_mutated) {
+                release_pins_only();
+                invalidated_.store(true, std::memory_order_release);
+                stats_.context_invalid = true;
+                out_res = {hres.aborted ? ExecStatus::Cancelled : ExecStatus::InternalError, hres.error};
+                return true;
+            }
+            abort_active_plan();
+            out_res = {hres.aborted ? ExecStatus::Cancelled : ExecStatus::InternalError, hres.error};
+            return true;
+        }
+        if (use_gpu_argmax) {
+            gpu_argmax_token_   = hres.argmax_token;
+            gpu_logits_sum_     = hres.logits_sum;
+            gpu_argmax_ready_   = true;
+            last_logits_tensor_ = hybrid_split_exec_->last_logits_tensor();
+            logits_host_valid_  = false;
+        } else {
+            gpu_argmax_ready_   = false;
+            last_logits_tensor_ = nullptr;
+            logits_host_valid_  = true;
+        }
+        n_outputs_ = 1;
+        output_seq_ids_.assign(1, plan_seq_ids[0]);
+        if (cfg_.paged_kv) { pkv_.commit_batch_write(pplan); pkv_.release_exec_pins(pplan); }
+        else               { kv_.commit_batch_write(plan); }
+        if (rplan) { recr_.commit_batch_write(*rplan); }
+        if (qsa_active_) { qsa_dirty_ = false; }
+        if (time_phases) { stats_.phase_eval_count++; }
+        plan_settled = true;
+        logits_generation_++;
+        out_res = {ExecStatus::Ok, {}};
+        return true;
+    }
+    if (qsa_active_ || !split_exec_ || n_kv > split_exec_->max_mask_nkv()) {
         return false;
     }
     if (!split_exec_->ready() && split_exec_->should_try_reacquire(expert_cache_->arena_generation())) {

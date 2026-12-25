@@ -64,6 +64,9 @@ HybridSplitPlan validate_hybrid_split_plan_caps(
         arch.moe.n_expert_used > 32 || static_cast<int64_t>(layers.size()) < arch.n_layers) {
         return fail("hybrid split executor invalid layer/embd/n_expert_used dimensions");
     }
+    if (arch.any_swa_layer) {
+        return fail("hybrid split executor does not yet support SWA layers");
+    }
     if (!has_output || !has_tok_embd) {
         return fail("hybrid split executor missing tok_embd or output tensor");
     }
@@ -686,8 +689,14 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
         return fail_step(false, "mask bytes exceed hybrid split io_mask capacity");
     }
     if (plan_.has_ple_ngram && !ple_prefetched) {
-        if (!compute_token_ple_rows(inp.token_id, inp.prev_tokens, ple_rows_scratch_, &res.error) ||
-            !gather_ram_resident_ple_rows(&res.error)) {
+        if (!compute_token_ple_rows(inp.token_id, inp.prev_tokens, ple_rows_scratch_, &res.error)) {
+            return fail_step(false, res.error);
+        }
+        const bool gathered = (ple_table_ && ple_table_->is_open())
+            ? ple_table_->gather_batch_i32(ple_rows_scratch_.data(), ple_rows_scratch_.size(),
+                                           ple_raw_host_.data(), ple_raw_host_.size(), false, &res.error)
+            : gather_ram_resident_ple_rows(&res.error);
+        if (!gathered) {
             return fail_step(false, res.error);
         }
     }

@@ -76,10 +76,10 @@ bool Qwen2Runner::upload_ple_inputs(
         const int32_t *      rs_read,
         bool                 is_prefill,
         std::string &        err_out) {
-    auto set_ple_tensor = [&](ggml_tensor * t, const void * src, size_t nbytes) {
+    auto set_ple_tensor = [&](ggml_tensor * t, const void * src, size_t nbytes, bool src_pinned) {
         if (!t || nbytes == 0) { return; }
         ggml_backend_t be = ggml_backend_sched_get_tensor_backend(sched_, t);
-        if (be && be == gpu_backend_ && pinned_logits_.is_pinned()) {
+        if (be && be == gpu_backend_ && src_pinned) {
             ggml_backend_tensor_set_async(be, t, src, 0, nbytes);
         } else {
             ggml_backend_tensor_set(t, src, 0, nbytes);
@@ -119,14 +119,16 @@ bool Qwen2Runner::upload_ple_inputs(
             }
             if (!dequant_ple_to_pinned(ple_rows_scratch_.size(), err_out)) { return false; }
             set_ple_tensor(gh.inp_ple_raw, pinned_ple_raw_.data(),
-                           ple_rows_scratch_.size() * static_cast<size_t>(model_->per_layer_tok_embd()->ne[0]) * sizeof(float));
+                           ple_rows_scratch_.size() * static_cast<size_t>(model_->per_layer_tok_embd()->ne[0]) * sizeof(float),
+                           pinned_ple_raw_.is_pinned());
             return true;
         }
         if (gh.inp_ple_rows) {
             const size_t pb = ple_rows_scratch_.size() * sizeof(int32_t);
             pinned_ple_rows_.ensure_bytes(pb);
             std::memcpy(pinned_ple_rows_.data(), ple_rows_scratch_.data(), pb);
-            set_ple_tensor(gh.inp_ple_rows, pinned_ple_rows_.data(), pb);
+            set_ple_tensor(gh.inp_ple_rows, pinned_ple_rows_.data(), pb,
+                           pinned_ple_rows_.is_pinned());
             return true;
         }
         return true;
@@ -140,7 +142,8 @@ bool Qwen2Runner::upload_ple_inputs(
         }
         if (!dequant_ple_to_pinned(static_cast<size_t>(n_tokens), err_out)) { return false; }
         set_ple_tensor(gh.inp_ple_raw, pinned_ple_raw_.data(),
-                       static_cast<size_t>(n_tokens) * static_cast<size_t>(model_->per_layer_tok_embd()->ne[0]) * sizeof(float));
+                       static_cast<size_t>(n_tokens) * static_cast<size_t>(model_->per_layer_tok_embd()->ne[0]) * sizeof(float),
+                       pinned_ple_raw_.is_pinned());
         return true;
     }
     return true;

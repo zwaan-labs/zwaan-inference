@@ -628,12 +628,10 @@ fn parse_nvidia_smi_csv(text: &str) -> Vec<NvmlDeviceInfo> {
             .get(6)
             .and_then(|s| s.parse::<f64>().ok())
             .filter(|u| u.is_finite() && *u >= 0.0)
-            .unwrap_or_else(|| {
-                if total > 0.0 {
-                    (used / total) * 100.0
-                } else {
-                    0.0
-                }
+            .unwrap_or(if total > 0.0 {
+                (used / total) * 100.0
+            } else {
+                0.0
             });
         let uuid = parts
             .get(7)

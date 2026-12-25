@@ -462,6 +462,7 @@ public:
     uint64_t           arena_generation() const { return arena_generation_.load(std::memory_order_acquire); }
     uint32_t           n_layers() const { return n_layers_; }
     uint32_t           n_experts() const { return n_experts_; }
+    uint64_t           vram_reserve_bytes() const { return cfg_.vram_reserve_bytes; }
     ExpertArenaTensors arena() const { return arena_; }
     ExpertCacheStats   stats() const;
     ExpertSlotState    slot_state(uint32_t slot) const;
@@ -501,7 +502,8 @@ private:
         uint8_t *       stage_ptr,
         size_t          stage_cap,
         uint64_t &      bytes_out,
-        std::string *   err_out);
+        std::string *   err_out,
+        bool            sync_after = true);
     bool read_raw_slice(
         const TensorDesc & td,
         uint64_t           offset_in_tensor,

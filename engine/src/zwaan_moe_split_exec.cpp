@@ -122,6 +122,57 @@ uint64_t MoESplitDecodeExecutor::io_vram_bytes() const {
 }
 
 
+uint64_t MoESplitDecodeExecutor::estimate_vram_bytes(
+        const NativeWeightModel & model,
+        int32_t                   max_mask_nkv,
+        int32_t                   max_mask_swa_nkv,
+        bool                      use_flash_attn) {
+    const auto & arch = model.arch();
+    const uint64_t n_embd  = static_cast<uint64_t>(std::max<int64_t>(1, arch.n_embd));
+    const uint64_t n_vocab = static_cast<uint64_t>(std::max<int64_t>(1, arch.n_vocab));
+    const uint64_t n_used  = static_cast<uint64_t>(std::max<int64_t>(1, arch.moe.n_expert_used));
+    const uint64_t n_exp   = static_cast<uint64_t>(std::max<int64_t>(1, arch.moe.n_expert));
+    const uint64_t mask_eb = use_flash_attn ? 2ULL : 4ULL;
+    const uint64_t gm      = static_cast<uint64_t>(std::max<int32_t>(256, max_mask_nkv));
+    const uint64_t sm      = static_cast<uint64_t>(std::max<int32_t>(256, max_mask_swa_nkv > 0 ? max_mask_swa_nkv : max_mask_nkv));
+
+    // 1. Persistent io_buf_ tensors (aligned up generously for CUDA 256B tensor alignment).
+    uint64_t io = align_up_sz(static_cast<size_t>(n_embd * 4), 256) * 6ULL
+                + align_up_sz(static_cast<size_t>(n_vocab * 4), 256)
+                + align_up_sz(static_cast<size_t>(gm * mask_eb), 256)
+                + align_up_sz(static_cast<size_t>(sm * mask_eb), 256)
+                + align_up_sz(static_cast<size_t>(n_used * 8), 256) * 4ULL
+                + 8192ULL;
+
+    // 2. Conservative pre_moe_galloc_ peak (QKV/ROPE/FA/router + Standard-attn KQ scratch).
+    int64_t max_q_dim = std::max<int64_t>(arch.n_embd, arch.n_head * arch.head_dim_k);
+    int64_t max_v_dim = std::max<int64_t>(arch.n_embd_v_gqa, arch.n_head * arch.head_dim_v);
+    for (int64_t il = 0; il < arch.n_layers; ++il) {
+        max_q_dim = std::max<int64_t>(max_q_dim, arch.n_head * arch.head_dim_k_at(il));
+        max_v_dim = std::max<int64_t>(max_v_dim, arch.n_head * arch.head_dim_v_at(il));
+    }
+    uint64_t pre_ws = static_cast<uint64_t>(max_q_dim + max_v_dim) * 16ULL
+                    + n_exp * 16ULL + n_embd * 32ULL + (1ULL << 20);
+    if (!use_flash_attn) {
+        // Standard attention materializes KQ probabilities [gm, n_head] + transposed V [max_v_dim, gm].
+        const uint64_t std_nkv = std::max<uint64_t>(gm, sm);
+        pre_ws += std_nkv * static_cast<uint64_t>(std::max<int64_t>(arch.n_embd_v_gqa, 2048)) * 2ULL
+                + std_nkv * static_cast<uint64_t>(std::max<int64_t>(arch.n_head, 1)) * 8ULL;
+    }
+
+    // 3. Conservative static_gpu_galloc_ peak (shared_ffn / hit_experts / lm_head logits).
+    int64_t max_ff = std::max<int64_t>(arch.n_embd * 4, arch.n_ff);
+    for (const auto & lw : model.layers()) {
+        if (lw.ffn_gate) { max_ff = std::max<int64_t>(max_ff, lw.ffn_gate->ne[1]); }
+        if (lw.ffn_down_exps) { max_ff = std::max<int64_t>(max_ff, lw.ffn_down_exps->ne[0]); }
+    }
+    const uint64_t static_ws = static_cast<uint64_t>(max_ff) * n_used * 8ULL
+                             + n_vocab * 8ULL
+                             + n_embd * n_used * 8ULL
+                             + (1ULL << 20);
+    return align_up_sz(static_cast<size_t>(io + pre_ws + static_ws), 4096);
+}
+
 bool MoESplitDecodeExecutor::init(
         const NativeWeightModel & model,
         ExpertCache &             cache,
@@ -130,7 +181,9 @@ bool MoESplitDecodeExecutor::init(
         ggml_backend_t            cpu_backend,
         bool                      use_flash_attn,
         bool                      overlap_cpu_gpu,
-        std::string *             err_out) {
+        std::string *             err_out,
+        int32_t                   max_mask_nkv,
+        int32_t                   max_mask_swa_nkv) {
     SingleThreadOwner::ScopedGuard owner_guard(decode_owner_);
     if (!owner_guard) {
         if (err_out) { *err_out = "concurrent decode-thread ownership violation in MoESplitDecodeExecutor::init"; }
@@ -183,8 +236,9 @@ bool MoESplitDecodeExecutor::init(
     n_embd_          = static_cast<int32_t>(arch.n_embd);
     n_vocab_         = static_cast<int32_t>(arch.n_vocab);
     n_used_          = static_cast<int32_t>(arch.moe.n_expert_used);
-    // Keep persistent mask tensor compact: capped at 4096 KV rows (larger n_kv falls back cleanly to eval_ubatch).
-    max_mask_nkv_    = 4096;
+    // Dynamically sized to caller's padded KV capacity (4096 fallback only if caller passes 0).
+    max_mask_nkv_     = (max_mask_nkv > 0) ? max_mask_nkv : 4096;
+    max_mask_swa_nkv_ = (max_mask_swa_nkv > 0) ? std::min(max_mask_swa_nkv, max_mask_nkv_) : max_mask_nkv_;
 
     has_global_l_ = false;
     has_swa_l_ = false;
@@ -220,7 +274,21 @@ bool MoESplitDecodeExecutor::reacquire_buffers(std::string * err_out) {
     }
     release_buffers();
 
-    // 1. Allocate persistent GPU IO buffer (~1.5 MiB total for Gemma-4-26B).
+    // Pre-alloc VRAM reserve guard: fail closed cleanly instead of tripping device OOM on regrowth.
+    size_t free_vram = 0, total_vram = 0;
+    ggml_backend_dev_memory(gpu_dev_, &free_vram, &total_vram);
+    const uint64_t est_vram = estimate_vram_bytes(*model_, max_mask_nkv_, max_mask_swa_nkv_, use_flash_attn_);
+    const uint64_t reserve_b = cache_->vram_reserve_bytes();
+    if (total_vram > 0 && reserve_b > 0 &&
+        (static_cast<uint64_t>(free_vram) <= reserve_b ||
+         static_cast<uint64_t>(free_vram) - reserve_b < est_vram)) {
+        if (err_out) { *err_out = "insufficient free VRAM above reserve to acquire split-exec buffers"; }
+        has_failed_arena_gen_ = true;
+        failed_arena_gen_ = cur_gen;
+        return false;
+    }
+
+    // 1. Allocate persistent GPU IO buffer.
     ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(gpu_dev_);
     const size_t io_meta = ggml_tensor_overhead() * static_cast<size_t>(32 + 2 * n_used_) + 2048;
     io_ctx_ = ggml_init({io_meta, nullptr, true});
@@ -238,7 +306,7 @@ bool MoESplitDecodeExecutor::reacquire_buffers(std::string * err_out) {
     io_pos_        = ggml_new_tensor_1d(io_ctx_, GGML_TYPE_I32, 1);
     io_kv_idx_     = ggml_new_tensor_1d(io_ctx_, GGML_TYPE_I64, 1);
     if (has_global_l_) { io_mask_ = ggml_new_tensor_4d(io_ctx_, mask_t, max_mask_nkv_, 1, 1, 1); }
-    if (has_swa_l_)    { io_mask_swa_ = ggml_new_tensor_4d(io_ctx_, mask_t, max_mask_nkv_, 1, 1, 1); }
+    if (has_swa_l_)    { io_mask_swa_ = ggml_new_tensor_4d(io_ctx_, mask_t, max_mask_swa_nkv_, 1, 1, 1); }
     io_logits_     = ggml_new_tensor_2d(io_ctx_, GGML_TYPE_F32, n_vocab_, 1);
     io_argmax_     = ggml_new_tensor_1d(io_ctx_, GGML_TYPE_I32, 1);
     io_logits_sum_ = ggml_new_tensor_1d(io_ctx_, GGML_TYPE_F32, 1);

@@ -278,7 +278,8 @@ bool ExpertCache::copy_expert_sync_on_backend(
         uint8_t *       stage_ptr,
         size_t          stage_cap,
         uint64_t &      bytes_out,
-        std::string *   err_out) {
+        std::string *   err_out,
+        bool            sync_after) {
     bytes_out = 0;
     if (!be || layer < 0 || static_cast<size_t>(layer) >= raw_descs_.size() ||
         expert_id < 0 || static_cast<uint32_t>(expert_id) >= n_experts_ || slot >= arena_.capacity) {
@@ -334,7 +335,9 @@ bool ExpertCache::copy_expert_sync_on_backend(
         bytes_out += ds_bytes_;
     }
     // Wait for queued async H2D reads from staging before caller reuses stage_ptr on next expert.
-    ggml_backend_synchronize(be);
+    if (sync_after) {
+        ggml_backend_synchronize(be);
+    }
     return true;
 }
 

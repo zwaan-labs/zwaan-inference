@@ -246,7 +246,7 @@ jobs:
             -DZWAAN_GGML_LIB_DIR="$PWD/$GGML_LIB_DIR" \
             -DZWAAN_OUTPUT_DIR="$PWD/build-native/out"
           cmake --build build-native -j4
-      - name: Verify zero libllama linkage, 35 zwaan_* ABI symbols, C99 dlopen, and malformed-GGUF loader tests
+      - name: Verify zero libllama linkage, 47 zwaan_* ABI symbols, C99 dlopen, and malformed-GGUF loader tests
         run: |
           set -euo pipefail
           GGML_LIB_DIR="$(dirname "$(find ggml-substrate/build -name 'libggml.so' | head -n1)")"
@@ -258,7 +258,7 @@ jobs:
           fi
           SYM_COUNT="$(nm -D --defined-only build-native/out/libzwaan_native_engine.so | grep -c ' T zwaan_')"
           echo "Exported zwaan_* symbols: $SYM_COUNT"
-          test "$SYM_COUNT" -ge 35
+          test "$SYM_COUNT" -eq 47
           cc -std=c99 -Wall -Wextra -Werror -Iinclude tests/cpp/test_zwaan_c99_abi.c -ldl -o /tmp/test_zwaan_c99_abi
           ZWAAN_BACKEND_DIR="$PWD/$GGML_LIB_DIR" LD_LIBRARY_PATH="$PWD/build-native/out:$PWD/$GGML_LIB_DIR" \
             /tmp/test_zwaan_c99_abi "$PWD/build-native/out/libzwaan_native_engine.so"

@@ -82,7 +82,16 @@ public:
         ggml_backend_t            cpu_backend,
         bool                      use_flash_attn,
         bool                      overlap_cpu_gpu,
-        std::string *             err_out = nullptr);
+        std::string *             err_out = nullptr,
+        int32_t                   max_mask_nkv = 0,
+        int32_t                   max_mask_swa_nkv = 0);
+
+    // Pure conservative estimate of GPU VRAM needed by io_buf_ + pre_moe_galloc_ + static_gpu_galloc_.
+    static uint64_t estimate_vram_bytes(
+        const NativeWeightModel & model,
+        int32_t                   max_mask_nkv,
+        int32_t                   max_mask_swa_nkv,
+        bool                      use_flash_attn);
 
     void destroy();
     // Releases all GPU/CPU subgraph contexts, gallocr scratch, IO buffers, and pinned staging
@@ -127,6 +136,8 @@ public:
     // Exposes device logits tensor for lazy on-demand logits_data() read after greedy argmax step.
     ggml_tensor * last_logits_tensor() const { return io_logits_; }
     uint64_t      io_vram_bytes() const;
+    int32_t       max_mask_nkv() const { return max_mask_nkv_; }
+    int32_t       max_mask_swa_nkv() const { return max_mask_swa_nkv_; }
     uint64_t      built_arena_generation() const { return built_arena_gen_; }
     uint64_t      failed_arena_generation() const { return failed_arena_gen_; }
 
@@ -194,7 +205,8 @@ private:
     // Per hit-count (1..k) tiny GPU input views so hit_experts[h] stays shape-invariant for CUDA Graphs.
     std::vector<ggml_tensor *> io_hit_slots_;
     std::vector<ggml_tensor *> io_hit_weights_;
-    int32_t                   max_mask_nkv_   = 0;
+    int32_t                   max_mask_nkv_     = 0;
+    int32_t                   max_mask_swa_nkv_ = 0;
 
     // Pinned host staging buffers for tiny per-layer D2H/H2D transfers.
     ggml_backend_buffer_t     pin_buf_        = nullptr;

@@ -222,7 +222,8 @@ jobs:
           git -C ggml-substrate fetch -q --depth 1 origin "$LLAMA_CPP_REV"
           git -C ggml-substrate checkout -q FETCH_HEAD
           rm -rf ggml-substrate/src ggml-substrate/include ggml-substrate/common ggml-substrate/tools ggml-substrate/examples
-      - name: Build standalone libggml (CPU portable AVX2, zero libllama)
+          git -C ggml-substrate apply "$PWD/engine/patches/ggml-cpu-q40-repack-pr33386.patch"
+      - name: Build standalone libggml (CPU multi-variant, zero libllama)
         run: |
           cmake -S engine/cmake/ggml_substrate -B ggml-substrate/build \
             -DZWAAN_GGML_SRC_DIR="$PWD/ggml-substrate/ggml" \
@@ -231,7 +232,7 @@ jobs:
             -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
             -DCMAKE_INSTALL_RPATH='$ORIGIN' \
             -DGGML_OPENMP=OFF \
-            -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF \
+            -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON \
             -DGGML_BACKEND_DL=ON
           cmake --build ggml-substrate/build -j4
       - name: Build Zwaan native libraries ONLY (-DZWAAN_BUILD_REFERENCE=OFF)
@@ -397,6 +398,7 @@ jobs:
           git -C ggml-substrate fetch -q --depth 1 origin "$LLAMA_CPP_REV"
           git -C ggml-substrate checkout -q FETCH_HEAD
           rm -rf ggml-substrate/src ggml-substrate/include ggml-substrate/common ggml-substrate/tools ggml-substrate/examples
+          git -C ggml-substrate apply "$PWD/engine/patches/ggml-cpu-q40-repack-pr33386.patch"
       - name: Build manylinux_2_28_x86_64 native CPU wheel (ZERO libllama)
         run: |
           set -euo pipefail
@@ -411,7 +413,7 @@ jobs:
               -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
               -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_INSTALL_RPATH="\$ORIGIN" \
               -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON \
-              -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF
+              -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=ON
             cmake --build /tmp/ggml-build -j4
             GGML_LIB_DIR="$(dirname "$(find /tmp/ggml-build -name "libggml.so" | head -n1)")"
             cmake -S engine -B /tmp/engine-build \

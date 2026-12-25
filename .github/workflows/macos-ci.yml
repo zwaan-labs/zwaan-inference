@@ -160,6 +160,8 @@ jobs:
           ' || echo "DISPLAY probe unavailable"
 
       - name: Fetch isolated GGML compute substrate (physically delete llama.cpp sources/headers)
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           git init -q ggml-substrate
@@ -167,6 +169,9 @@ jobs:
           git -C ggml-substrate fetch -q --depth 1 origin "$LLAMA_CPP_REV"
           git -C ggml-substrate checkout -q FETCH_HEAD
           rm -rf ggml-substrate/src ggml-substrate/include ggml-substrate/common ggml-substrate/tools ggml-substrate/examples
+          if [ "$MATRIX_ARCH" = "x86_64" ]; then
+            git -C ggml-substrate apply "$PWD/engine/patches/ggml-cpu-q40-repack-pr33386.patch"
+          fi
 
       - name: Build standalone GGML CPU and Metal backends (zero libllama)
         env:
@@ -576,6 +581,7 @@ jobs:
           git -C ggml-substrate fetch -q --depth 1 origin "$LLAMA_CPP_REV"
           git -C ggml-substrate checkout -q FETCH_HEAD
           rm -rf ggml-substrate/src ggml-substrate/include ggml-substrate/common ggml-substrate/tools ggml-substrate/examples
+          git -C ggml-substrate apply "$PWD/engine/patches/ggml-cpu-q40-repack-pr33386.patch"
           cmake -S engine/cmake/ggml_substrate -B build-ggml -G Ninja \
             -DZWAAN_GGML_SRC_DIR="$PWD/ggml-substrate/ggml" \
             -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \

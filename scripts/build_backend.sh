@@ -159,6 +159,17 @@ else
 fi
 
 HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
+CPU_REPACK_PATCH="$REPO_ROOT/engine/patches/ggml-cpu-q40-repack-pr33386.patch"
+if { [ "$HOST_ARCH" = "x86_64" ] || [ "$HOST_ARCH" = "amd64" ]; } && [ -f "$CPU_REPACK_PATCH" ]; then
+    if git -C "$LLAMA_DIR" apply --check "$CPU_REPACK_PATCH" 2>/dev/null; then
+        echo "[argus] Applying $CPU_REPACK_PATCH..."
+        git -C "$LLAMA_DIR" apply "$CPU_REPACK_PATCH"
+    elif git -C "$LLAMA_DIR" apply --reverse --check "$CPU_REPACK_PATCH" 2>/dev/null; then
+        echo "[argus] ggml-cpu-q40-repack-pr33386.patch is already applied in $LLAMA_DIR."
+    else
+        echo "[argus] Warning: $LLAMA_DIR differs from clean PR #33386 patch state; continuing without repack patch." >&2
+    fi
+fi
 if [ "$PROFILE" = "portable" ]; then
     NATIVE="${ZWAAN_GGML_NATIVE:-OFF}"
     DEFAULT_BUILD_DIR="$LLAMA_DIR/build-$BACKEND-portable"

@@ -275,7 +275,8 @@ void run_x86_probe(CpuIsaProbeResult & res) {
 #  if defined(ZWAAN_HAVE_AVX_VNNI_PROBE)
         res.avx_vnni = verify(adv_avx_vnni, kIsaBitAvxVnni, &probe_x86_avx_vnni);
 #  else
-        res.avx_vnni = adv_avx_vnni;
+        // Keep unprobed AVX-VNNI false so exec_verified=true never covers raw CPUID.
+        res.avx_vnni = false;
 #  endif
     }
 #else
@@ -459,10 +460,10 @@ bool exec_isa_probe_guarded(bool (*fn)()) {
     if (sigaction(SIGILL, &sa, &g_prev_sigill) != 0) {
         return false;
     }
-    g_probe_thread    = pthread_self();
-    g_in_sigill_probe = 1;
+    g_probe_thread = pthread_self();
     bool ok = false;
     if (sigsetjmp(g_sigill_jmp, 1) == 0) {
+        g_in_sigill_probe = 1;
         ok = fn();
     } else {
         ok = false;

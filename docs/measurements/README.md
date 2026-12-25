@@ -13,6 +13,8 @@ to a file in this directory. If it is not, it is not a measurement.
 .venv/bin/python benchmarks/profile_decode.py --lora-dir /path/to/loras --out docs/measurements/v201-<date>/decode_profile_v201.json
 ```
 
+- [Z6 Final Report (`z6-final-report/REPORT.md`)](z6-final-report/REPORT.md) — Consolidated Z6.1–Z6.7 benchmarks, memory safety floor telemetry, Issue `#96` live validation, sanitized provenance JSONLs, honest disclosures, and Z7 GO/NO-GO (`origin/main @ 7b25ce65`).
+
 ## Claim classes
 
 Keep these separate. Reporting one as another is the failure mode this

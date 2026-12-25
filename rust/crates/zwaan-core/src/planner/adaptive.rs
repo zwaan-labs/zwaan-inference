@@ -12,21 +12,20 @@ use crate::error::{Result, ZwaanError};
 use crate::gguf::GgufLayout;
 use crate::hw_discovery::{DdrBandwidthCurve, GpuBackendKind, GpuProfile, HardwareProfile};
 
-use super::adaptive_cost::{
-    evaluate_cpu_only, evaluate_full_gpu, evaluate_partial_gpu_dense, validate_request_kv,
-};
-use super::ple_cost::{
-    evaluate_moe_cpu_experts, evaluate_moe_hybrid_hot_cache, evaluate_moe_stream_layer_major,
+use super::adaptive_cost::{evaluate_adaptive_grid, validate_request_kv};
+use super::candidates::{
+    resolve_candidate_grid, CandidatePolicyInput, DenseMemoryGeometry, PlanExplainability,
 };
 use super::{kv_bytes_per_elem, DEFAULT_VRAM_RESERVE_MIB};
+use crate::config::AUTO_NUM_CTX;
 
 pub(super) const BYTES_PER_MIB: f64 = 1_048_576.0;
-const FALLBACK_DDR_GBS: f64 = 24.0;
-const FALLBACK_PCIE_PINNED_GBS: f64 = 3.0;
-const FALLBACK_PCIE_PAGEABLE_FACTOR: f64 = 0.55;
-const FALLBACK_VRAM_BW_DISCRETE_GBS: f64 = 192.0;
-const FALLBACK_VRAM_BW_UMA_GBS: f64 = 100.0;
-const FALLBACK_SSD_SEQ_GBS: f64 = 0.50;
+pub(super) const FALLBACK_DDR_GBS: f64 = 24.0;
+pub(super) const FALLBACK_PCIE_PINNED_GBS: f64 = 3.0;
+pub(super) const FALLBACK_PCIE_PAGEABLE_FACTOR: f64 = 0.55;
+pub(super) const FALLBACK_VRAM_BW_DISCRETE_GBS: f64 = 192.0;
+pub(super) const FALLBACK_VRAM_BW_UMA_GBS: f64 = 100.0;
+pub(super) const FALLBACK_SSD_SEQ_GBS: f64 = 0.50;
 const FALLBACK_ROTATIONAL_SEQ_GBS: f64 = 0.14;
 pub(super) const DEFAULT_LAYER_SYNC_US: f64 = 120.0;
 pub(super) const DEFAULT_GPU_DECODE_LAUNCH_US: f64 = 45.0;
@@ -273,6 +272,14 @@ pub struct ModelResourceProfile {
     pub kv_type: String,
     pub n_ctx: u32,
     pub n_seq_max: u32,
+    #[serde(default)]
+    pub fixed_lm_head_bytes: u64,
+    #[serde(default)]
+    pub embd_host_bytes: u64,
+    #[serde(default)]
+    pub layer_bytes: Vec<u64>,
+    #[serde(default)]
+    pub embd_dim: u64,
 }
 
 pub fn build_model_resource_profile(
@@ -366,6 +373,14 @@ pub fn build_model_resource_profile(
 
     let w_sum = add_checked(non_moe_bytes, moe_total_bytes, "non_moe+moe")?;
     let total_model_bytes = add_checked(w_sum, ple_bytes, "weights+ple")?;
+    let geom = DenseMemoryGeometry::from_layout(layout);
+    let fixed_lm_head_bytes = mib_to_bytes_checked(geom.lm_head_gpu_mib)?;
+    let embd_host_bytes = mib_to_bytes_checked(geom.embd_host_mib)?;
+    let layer_bytes = geom
+        .layer_sizes_mib
+        .iter()
+        .map(|&m| mib_to_bytes_checked(m))
+        .collect::<Result<Vec<_>>>()?;
 
     Ok(ModelResourceProfile {
         architecture: layout.architecture.clone(),
@@ -394,7 +409,19 @@ pub fn build_model_resource_profile(
         kv_type: kv_type.to_ascii_lowercase(),
         n_ctx,
         n_seq_max: seqs,
+        fixed_lm_head_bytes,
+        embd_host_bytes,
+        layer_bytes,
+        embd_dim: caps.structure.embd_dim,
     })
+}
+
+fn default_quality_mode() -> String {
+    "exact".into()
+}
+
+fn default_flash_attn() -> String {
+    "on".into()
 }
 
 /// Request inputs for the Z5 adaptive planner.
@@ -411,6 +438,18 @@ pub struct AdaptivePlanRequest {
     pub allow_experimental_kv: bool,
     pub cpu_only_requested: bool,
     pub native_engine: bool,
+    #[serde(default)]
+    pub auto_context: bool,
+    #[serde(default)]
+    pub auto_kv: bool,
+    #[serde(default = "default_quality_mode")]
+    pub quality_mode: String,
+    #[serde(default = "default_flash_attn")]
+    pub flash_attn: String,
+    #[serde(default)]
+    pub explicit_n_gpu_layers: Option<i32>,
+    #[serde(default)]
+    pub kv_offload: Option<bool>,
 }
 
 impl Default for AdaptivePlanRequest {
@@ -427,6 +466,12 @@ impl Default for AdaptivePlanRequest {
             allow_experimental_kv: false,
             cpu_only_requested: false,
             native_engine: true,
+            auto_context: false,
+            auto_kv: false,
+            quality_mode: default_quality_mode(),
+            flash_attn: default_flash_attn(),
+            explicit_n_gpu_layers: None,
+            kv_offload: None,
         }
     }
 }
@@ -528,6 +573,8 @@ pub struct AdaptivePlanReport {
     pub explain_summary: String,
     pub confidence: String,
     pub limitations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explainability: Option<PlanExplainability>,
 }
 
 /// D1-D5 entrypoint: enumerate candidates, score analytically, explain rejections, and refuse unsafe fits.
@@ -537,89 +584,35 @@ pub fn plan_adaptive_execution(
     req: &AdaptivePlanRequest,
 ) -> Result<AdaptivePlanReport> {
     validate_request_kv(req)?;
-    let model = build_model_resource_profile(layout, req.n_ctx, req.n_seq_max, &req.kv_type)?;
+    let has_active_gpu = !req.cpu_only_requested && hw.gpu.is_some();
+    let auto_kv = req.auto_kv || req.kv_type.trim().eq_ignore_ascii_case("auto");
+    let auto_ctx = req.auto_context || req.n_ctx == AUTO_NUM_CTX;
+    let grid = resolve_candidate_grid(
+        layout,
+        &CandidatePolicyInput {
+            requested_ctx: req.n_ctx,
+            auto_context: auto_ctx,
+            requested_kv_policy: if auto_kv { "auto" } else { &req.kv_type },
+            kv_explicit: req.kv_type_explicit,
+            quality_mode: &req.quality_mode,
+            flash_attn: &req.flash_attn,
+            has_active_gpu,
+            allow_experimental_kv: req.allow_experimental_kv,
+            native_engine: req.native_engine,
+            require_full_metadata_for_auto: auto_ctx || auto_kv,
+        },
+    )?;
     let vram_reserve = match req.vram_reserve_bytes {
         Some(v) => v,
         None => mib_to_bytes_checked(DEFAULT_VRAM_RESERVE_MIB)?,
     };
-
-    let mut candidates = Vec::new();
-    candidates.push(evaluate_cpu_only(&model, hw, req)?);
-
-    if !req.cpu_only_requested {
-        if let Some(ref gpu) = hw.gpu {
-            candidates.push(evaluate_full_gpu(&model, hw, gpu, req, vram_reserve)?);
-            if model.is_moe {
-                candidates.push(evaluate_moe_cpu_experts(
-                    &model,
-                    hw,
-                    gpu,
-                    req,
-                    vram_reserve,
-                )?);
-                candidates.push(evaluate_moe_stream_layer_major(
-                    &model,
-                    hw,
-                    gpu,
-                    req,
-                    vram_reserve,
-                )?);
-                candidates.push(evaluate_moe_hybrid_hot_cache(
-                    &model,
-                    hw,
-                    gpu,
-                    req,
-                    vram_reserve,
-                )?);
-            } else {
-                candidates.push(evaluate_partial_gpu_dense(
-                    &model,
-                    hw,
-                    gpu,
-                    req,
-                    vram_reserve,
-                )?);
-            }
-        }
-    }
-
-    let mut feasible: Vec<CandidatePlanEvaluation> = Vec::new();
-    let mut rejected: Vec<CandidatePlanEvaluation> = Vec::new();
-    for c in candidates {
-        if c.feasible && c.implementation_status == ImplementationStatus::ImplementedExecutable {
-            feasible.push(c);
-        } else {
-            rejected.push(c);
-        }
-    }
-    // Lower decode_ms_per_tok wins; tie-break by lower prefill_ms_per_tok then higher GPU residency.
-    feasible.sort_by(|a, b| {
-        a.cost
-            .decode_ms_per_tok
-            .total_cmp(&b.cost.decode_ms_per_tok)
-            .then_with(|| {
-                a.cost
-                    .prefill_ms_per_tok
-                    .total_cmp(&b.cost.prefill_ms_per_tok)
-            })
-            .then_with(|| b.est_vram_required_bytes.cmp(&a.est_vram_required_bytes))
-    });
-
-    let selected = if feasible.is_empty() {
-        None
-    } else {
-        let best = feasible.remove(0);
-        for mut worse in feasible {
-            worse.rejection_reasons.push(format!(
-                "dominated: est. decode {:.2} ms/tok vs selected {} ({:.2} ms/tok)",
-                worse.cost.decode_ms_per_tok,
-                best.strategy.as_str(),
-                best.cost.decode_ms_per_tok
-            ));
-            rejected.push(worse);
-        }
-        Some(best)
-    };
+    let outcome = evaluate_adaptive_grid(layout, hw, req, &grid, vram_reserve)?;
+    let (model, selected, rejected, explainability) = (
+        outcome.model,
+        outcome.selected,
+        outcome.rejected,
+        outcome.explainability,
+    );
 
     let mut limitations = Vec::new();
     if !hw.ddr_bw_measured {
@@ -693,8 +686,8 @@ pub fn plan_adaptive_execution(
         None => format!(
             "No safe execution plan exists within hardware memory limits (rejected {} candidates). Context ({}) and KV quant ({}) were NOT silently lowered.",
             rejected.len(),
-            req.n_ctx,
-            req.kv_type
+            if auto_ctx { "auto".into() } else { req.n_ctx.to_string() },
+            if auto_kv { "auto" } else { req.kv_type.as_str() }
         ),
     };
 
@@ -706,6 +699,7 @@ pub fn plan_adaptive_execution(
         explain_summary,
         confidence,
         limitations,
+        explainability,
     })
 }
 

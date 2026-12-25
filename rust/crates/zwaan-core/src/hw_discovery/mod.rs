@@ -158,14 +158,27 @@ impl HardwareProfile {
     pub fn primary_gpu(&self) -> Option<&GpuProfile> {
         self.gpus
             .iter()
-            .find(|g| g.usable)
+            .filter(|g| g.usable)
+            .max_by(|a, b| {
+                (!a.is_unified_memory)
+                    .cmp(&(!b.is_unified_memory))
+                    .then_with(|| b.backend.cmp(&a.backend))
+                    .then_with(|| a.free_vram_mib.total_cmp(&b.free_vram_mib))
+                    .then_with(|| b.bus_id.cmp(&a.bus_id))
+            })
             .or_else(|| self.primary_cuda_gpu())
     }
 
     pub fn gpu_for_backend(&self, kind: GpuBackendKind) -> Option<&GpuProfile> {
         self.gpus
             .iter()
-            .find(|g| g.usable && (g.backend == kind || g.supported_backends.contains(&kind)))
+            .filter(|g| g.usable && (g.backend == kind || g.supported_backends.contains(&kind)))
+            .max_by(|a, b| {
+                (!a.is_unified_memory)
+                    .cmp(&(!b.is_unified_memory))
+                    .then_with(|| a.free_vram_mib.total_cmp(&b.free_vram_mib))
+                    .then_with(|| b.bus_id.cmp(&a.bus_id))
+            })
     }
 
     pub fn primary_cuda_gpu(&self) -> Option<&GpuProfile> {

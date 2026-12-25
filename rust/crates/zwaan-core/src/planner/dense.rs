@@ -2,6 +2,7 @@
 
 use crate::gguf::GgufLayout;
 
+use super::candidates::DenseMemoryGeometry;
 use super::{
     cuda_runtime_and_compute_mib, kv_bytes_per_elem, resolve_avail_ram, resolve_lazy_mode,
     resolve_reserve_mib, resolve_simd, round1, BackendExecutionCaps, KvPlacement, MemoryRegime,
@@ -325,18 +326,10 @@ pub fn plan_dense_or_hybrid(layout: &GgufLayout, req: &UniversalPlanRequest<'_>)
     let rec_mib = caps.recurrent_state_mib(req.n_seq_max);
     let runtime_mib =
         cuda_runtime_and_compute_mib(req.num_ctx, false, caps.structure.has_loop_layers);
-    let n_layers = layout.block_count;
-
-    let lm_head_gpu_mib = if caps.structure.has_output_weight {
-        caps.lm_head_mib
-    } else {
-        caps.embd_mib
-    };
-    let all_layers_mib: f64 = if !caps.layers.is_empty() {
-        caps.layers.iter().map(|l| l.total_mib()).sum()
-    } else {
-        (layout.gpu_non_moe_mib - lm_head_gpu_mib).max(0.0)
-    };
+    let geom = DenseMemoryGeometry::from_layout(layout);
+    let n_layers = geom.total_layers;
+    let lm_head_gpu_mib = geom.lm_head_gpu_mib;
+    let all_layers_mib = geom.all_layers_mib;
 
     let mtp_vram = if req.mtp_requested && layout.has_mtp {
         layout.mtp_non_moe_mib
@@ -356,11 +349,7 @@ pub fn plan_dense_or_hybrid(layout: &GgufLayout, req: &UniversalPlanRequest<'_>)
         let (mmproj_placement, no_mmproj_offload, mmproj_used) =
             decide_mmproj_gate(req, surplus, false);
         let idle = full_gpu_need + req.extra_vram_mib.max(0.0) + mmproj_used;
-        let host_mib = if caps.structure.has_output_weight {
-            caps.embd_mib
-        } else {
-            0.0
-        };
+        let host_mib = geom.embd_host_mib;
         let avail_ram = resolve_avail_ram(req);
         let lazy_mode =
             resolve_lazy_mode(Some(layout), avail_ram, host_mib, req.explicit_lazy_mode);
@@ -437,28 +426,6 @@ pub fn plan_dense_or_hybrid(layout: &GgufLayout, req: &UniversalPlanRequest<'_>)
     let rs_on_gpu = has_rec && (runtime_mib + rec_mib + lm_head_gpu_mib <= budget_for_model);
     let rs_vram = if rs_on_gpu { rec_mib } else { 0.0 };
 
-    let count_layers_for_budget = |avail: f64| -> (usize, f64) {
-        if n_layers == 0 || avail <= 0.0 {
-            return (0, 0.0);
-        }
-        let mut cnt = 0usize;
-        let mut used = 0.0;
-        for il in (0..n_layers).rev() {
-            let l_mib = caps
-                .layers
-                .get(il)
-                .map(|l| l.total_mib())
-                .unwrap_or(all_layers_mib / (n_layers as f64));
-            if used + l_mib <= avail {
-                used += l_mib;
-                cnt += 1;
-            } else {
-                break;
-            }
-        }
-        (cnt, used)
-    };
-
     // On UMA (R4), host-mirror KV is a redundant RAM->RAM copy, so keep kv_offload=true.
     // On discrete GPUs with libargus S1/HEA, evaluate VRAM opportunity cost between holding full
     // allocated `-c` KV in VRAM vs spending that VRAM on dense GPU layers (which are read on 100%
@@ -471,15 +438,15 @@ pub fn plan_dense_or_hybrid(layout: &GgufLayout, req: &UniversalPlanRequest<'_>)
             let fixed_no_kv = runtime_mib + lm_head_gpu_mib + rs_vram + mtp_vram;
             let fixed_with_gpu_kv = fixed_no_kv + kv_mib;
             let avg_layer_mib = if n_layers > 0 {
-                all_layers_mib / (n_layers as f64)
+                geom.avg_layer_mib()
             } else {
                 128.0
             };
             if exec_caps.supports_s1_kv_tier && kv_mib >= 256.0 && explicit_ngl.is_none() {
                 let s1_hot_cushion_mib = kv_mib.min(128.0);
-                let (k_gpu_kv, w_gpu_kv) =
-                    count_layers_for_budget((budget_for_model - fixed_with_gpu_kv).max(0.0));
-                let (k_tiered, w_tiered) = count_layers_for_budget(
+                let (k_gpu_kv, w_gpu_kv, _) =
+                    geom.pack_tail_layers((budget_for_model - fixed_with_gpu_kv).max(0.0));
+                let (k_tiered, w_tiered, _) = geom.pack_tail_layers(
                     (budget_for_model - fixed_no_kv - s1_hot_cushion_mib).max(0.0),
                 );
                 let delta_l = k_tiered.saturating_sub(k_gpu_kv);
@@ -507,44 +474,18 @@ pub fn plan_dense_or_hybrid(layout: &GgufLayout, req: &UniversalPlanRequest<'_>)
     let fixed_vram = runtime_mib + lm_head_gpu_mib + rs_vram + kv_vram + mtp_vram;
     let layer_budget = (budget_for_model - fixed_vram).max(0.0);
 
-    let mut k_layers = 0usize;
-    let mut layers_vram_mib = 0.0;
-    if let Some(ex_k) = explicit_ngl.filter(|&v| v > 0) {
-        let clamped = (ex_k as usize).min(n_layers);
-        for il in (n_layers - clamped)..n_layers {
-            layers_vram_mib += caps
-                .layers
-                .get(il)
-                .map(|l| l.total_mib())
-                .unwrap_or(all_layers_mib / (n_layers.max(1) as f64));
-        }
-        k_layers = clamped;
-    } else if n_layers > 0 && layer_budget > 0.0 {
-        for il in (0..n_layers).rev() {
-            let l_mib = caps
-                .layers
-                .get(il)
-                .map(|l| l.total_mib())
-                .unwrap_or(all_layers_mib / (n_layers as f64));
-            if layers_vram_mib + l_mib <= layer_budget {
-                layers_vram_mib += l_mib;
-                k_layers += 1;
-            } else {
-                break;
-            }
-        }
-    }
+    let (k_layers, layers_vram_mib, cpu_layers_mib) =
+        if let Some(ex_k) = explicit_ngl.filter(|&v| v > 0) {
+            geom.split_tail_layers(ex_k as usize)
+        } else {
+            geom.pack_tail_layers(layer_budget)
+        };
 
     if k_layers == 0 && explicit_ngl.is_none() {
         return plan_cpu_only(Some(layout), req);
     }
 
-    let host_layers_mib = (all_layers_mib - layers_vram_mib).max(0.0)
-        + if caps.structure.has_output_weight {
-            caps.embd_mib
-        } else {
-            0.0
-        };
+    let host_layers_mib = cpu_layers_mib + geom.embd_host_mib;
     let used_before_mmproj = fixed_vram + layers_vram_mib;
     let surplus_for_mmproj = (budget_for_model - used_before_mmproj).max(0.0);
     let (mmproj_placement, no_mmproj_offload, mmproj_used) =

@@ -8,16 +8,28 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::capabilities::{DetectionConfidence, ModelKind};
 use crate::config::{ZwaanConfig, AUTO_NUM_CTX};
 use crate::error::{Result, ZwaanError};
 use crate::gguf::{inspect_gguf_layout, GgufLayout};
 use crate::hw_discovery::{discover_cpu_topology, GpuBackendKind};
-use crate::planner::memory_config::{self, EffectiveMemoryConfig};
+use crate::planner::adaptive::{
+    mib_to_bytes_checked, AdaptiveGpuCapability, AdaptiveHwSnapshot, ExecutionStrategy,
+    FALLBACK_DDR_GBS, FALLBACK_PCIE_PAGEABLE_FACTOR, FALLBACK_PCIE_PINNED_GBS,
+    FALLBACK_SSD_SEQ_GBS, FALLBACK_VRAM_BW_DISCRETE_GBS, FALLBACK_VRAM_BW_UMA_GBS,
+};
+use crate::planner::adaptive_cost::estimate_native_placement_cost;
+use crate::planner::candidates::{
+    build_plan_explainability, cmp_candidates_multi_objective, resolve_candidate_grid,
+    signed_headroom, CandidatePolicyInput, CandidateRankMeta, PlanExplainability,
+    RejectedCandidateSummary,
+};
+use crate::planner::memory_config::EffectiveMemoryConfig;
 use crate::planner::{
-    estimate_required_host_ram_mib, plan_universal_placement, validate_host_ram_admission,
+    plan_universal_placement, required_host_ram_for_plan_mib, validate_host_ram_admission,
     MemoryRegime, PlacementMode, PlacementPlan, UniversalPlanRequest,
 };
-use crate::telemetry::{read_ram_metrics, GpuDeviceMetrics, GpuTelemetry};
+use crate::telemetry::{read_ram_metrics, GpuDeviceMetrics, GpuTelemetry, RamMetrics};
 use crate::vram_planner::VramBudgetPlan;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +44,8 @@ pub struct NativeExecutionPlan {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_memory_config: Option<EffectiveMemoryConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explainability: Option<PlanExplainability>,
 }
 
 /// Recommended `(decode, batch)` CPU thread counts from host topology discovery.
@@ -58,12 +72,16 @@ pub(crate) fn resolve_target_gpu_budget<'a>(
     let active_backend = match explicit_backend {
         Some(GpuBackendKind::CpuOnly) => GpuBackendKind::CpuOnly,
         Some(b) => b,
-        None => gpu.primary_backend(),
+        None => selected_gpu
+            .map(|g| g.backend)
+            .unwrap_or_else(|| gpu.primary_backend()),
     };
     let (free_vram_mib, is_uma) = if active_backend == GpuBackendKind::CpuOnly {
         (0.0, false)
     } else if let Some(dev) = selected_gpu {
-        if explicit_backend.is_some() && dev.runtime_status == "suspended" {
+        if (explicit_backend.is_some() || cfg.gpu_device.is_some())
+            && dev.runtime_status == "suspended"
+        {
             return Err(ZwaanError::InvalidConfig(format!(
                 "Requested backend '{}' GPU is suspended (D3cold) with no live VRAM telemetry; wake the GPU or pass --free-vram-mib.",
                 active_backend.as_str()
@@ -118,7 +136,7 @@ pub(crate) fn preflight_upstream_weight_budget(
         (free_vram_mib - vram_reserve_mib).max(0.0)
     };
     let host_weight_floor = (weight_mib - gpu_for_weights).max(0.0);
-    let host_required = estimate_required_host_ram_mib(host_weight_floor, 0.0, 0.0);
+    let host_required = super::estimate_required_host_ram_mib(host_weight_floor, 0.0, 0.0);
     if host_required > ram {
         return Err(ZwaanError::InvalidConfig(format!(
             "Memory Fit preflight rejected before launch: {weight_mib:.0} MiB of model weights, \
@@ -128,6 +146,99 @@ pub(crate) fn preflight_upstream_weight_budget(
         )));
     }
     Ok(())
+}
+
+fn build_native_hw_snapshot(
+    selected_gpu: Option<&GpuDeviceMetrics>,
+    active_backend: GpuBackendKind,
+    free_vram_mib: f64,
+    is_uma: bool,
+    eff_free_ram_mib: Option<f64>,
+    live_ram: Option<&RamMetrics>,
+) -> AdaptiveHwSnapshot {
+    let topo = discover_cpu_topology();
+    let gpu = (active_backend != GpuBackendKind::CpuOnly && free_vram_mib > 0.0).then(|| {
+        let pcie_pin = selected_gpu
+            .map(|g| g.pcie_max_bw_gbs)
+            .filter(|&bw| bw > 0.0)
+            .unwrap_or(if is_uma {
+                0.0
+            } else {
+                FALLBACK_PCIE_PINNED_GBS
+            });
+        let pcie_page = if is_uma {
+            0.0
+        } else {
+            (pcie_pin * FALLBACK_PCIE_PAGEABLE_FACTOR).max(0.3)
+        };
+        AdaptiveGpuCapability {
+            index: selected_gpu.map(|g| g.index).unwrap_or(0),
+            name: selected_gpu
+                .map(|g| g.name.clone())
+                .unwrap_or_else(|| format!("{} GPU", active_backend.display_label())),
+            bus_id: selected_gpu.map(|g| g.bus_id.clone()).unwrap_or_default(),
+            backend: active_backend,
+            is_unified_memory: is_uma,
+            total_vram_bytes: mib_to_bytes_checked(
+                selected_gpu
+                    .map(|g| g.total_mib)
+                    .unwrap_or(free_vram_mib)
+                    .max(0.0),
+            )
+            .unwrap_or(0),
+            free_vram_bytes: mib_to_bytes_checked(free_vram_mib.max(0.0)).unwrap_or(0),
+            est_vram_bw_gbs: if is_uma {
+                FALLBACK_VRAM_BW_UMA_GBS
+            } else {
+                FALLBACK_VRAM_BW_DISCRETE_GBS
+            },
+            pcie_h2d_pinned_gbs: pcie_pin,
+            pcie_h2d_pageable_gbs: pcie_page,
+            pcie_bw_measured: false,
+        }
+    });
+    let avail_mib = eff_free_ram_mib.unwrap_or(0.0).max(0.0);
+    let total_mib = live_ram.map(|r| r.total_mib).unwrap_or(avail_mib).max(0.0);
+    AdaptiveHwSnapshot {
+        os: std::env::consts::OS.to_string(),
+        logical_cores: topo.logical_cores.max(1),
+        physical_cores: topo.physical_cores.max(1),
+        l3_kib: topo.caches.l3_kib,
+        isa_summary: topo.isa.summary_tag(),
+        ram_total_bytes: mib_to_bytes_checked(total_mib).unwrap_or(0),
+        ram_available_bytes: mib_to_bytes_checked(avail_mib).unwrap_or(0),
+        swap_used_bytes: 0,
+        psi_some_avg10: live_ram.and_then(|r| r.psi_some_avg10),
+        psi_full_avg10: live_ram.and_then(|r| r.psi_full_avg10),
+        ddr_peak_gbs: FALLBACK_DDR_GBS,
+        ddr_optimal_threads: topo.recommended_decode_threads.max(1),
+        ddr_bw_measured: false,
+        moe_ddr_efficiency: None,
+        storage_seq_read_gbs: FALLBACK_SSD_SEQ_GBS,
+        storage_is_rotational: None,
+        storage_bw_measured: false,
+        gpu,
+    }
+}
+
+fn native_strategy(mode: PlacementMode) -> ExecutionStrategy {
+    match mode {
+        PlacementMode::FullGpu => ExecutionStrategy::FullGpuResident,
+        PlacementMode::PartialGpu => ExecutionStrategy::PartialGpuOffload,
+        PlacementMode::HeteroMoe => ExecutionStrategy::NativeMoeCpuExperts,
+        _ => ExecutionStrategy::CpuOnly,
+    }
+}
+
+fn native_vram_req_bytes(plan: &PlacementPlan) -> u64 {
+    if plan.mode == PlacementMode::CpuOnly {
+        0
+    } else {
+        mib_to_bytes_checked(
+            (plan.estimated_peak_prefill_vram_mib + plan.vram_reserve_mib).max(0.0),
+        )
+        .unwrap_or(u64::MAX)
+    }
 }
 
 /// Compute a backend-neutral placement and memory plan for native in-process execution.
@@ -150,68 +261,337 @@ pub fn plan_native_placement(
         .is_file()
         .then(|| inspect_gguf_layout(model_path, false).ok())
         .flatten();
-    if !base_cfg.uses_auto_memory_config() {
-        return plan_native_once(&base_cfg, gpu, free_ram_mib, layout.as_ref());
+    let uses_auto = base_cfg.uses_auto_memory_config();
+    let Some(layout_ref) = layout.as_ref() else {
+        if uses_auto {
+            return Err(ZwaanError::InvalidConfig(
+                "Auto Memory Config could not read the selected GGUF layout; native engine was not started. Check the file and its shards.".into(),
+            ));
+        }
+        return plan_native_once(&base_cfg, gpu, free_ram_mib, None);
+    };
+    let caps = &layout_ref.capabilities;
+    if !uses_auto
+        && (caps.detection_confidence != DetectionConfidence::Full
+            || caps.model_kind != ModelKind::CausalLm)
+    {
+        return plan_native_once(&base_cfg, gpu, free_ram_mib, Some(layout_ref));
     }
-    let layout = layout.as_ref().ok_or_else(|| {
-        ZwaanError::InvalidConfig(
-            "Auto Memory Config could not read the selected GGUF layout; native engine was not started. Check the file and its shards.".into(),
-        )
-    })?;
-    let (mut effective, candidates) =
-        memory_config::resolve_inputs(&base_cfg, &layout.capabilities, free_ram_mib)?;
-    let auto_context = base_cfg.num_ctx == AUTO_NUM_CTX;
-    let auto_kv = base_cfg.kv_cache_type == "auto";
-    effective.memory_fit_preflight = true;
-    let (mut plan, attempted_contexts) = memory_config::try_contexts(
-        auto_context,
-        candidates,
-        |ctx| {
-            effective.num_ctx = ctx;
-            let p = plan_native_once(&effective, gpu, free_ram_mib, Some(layout))?;
-            if p.placement.use_upstream_fit {
-                return Err(ZwaanError::InvalidConfig(
-                    "Auto Memory Config could not establish a validated placement. Choose explicit context and KV settings.".into(),
-                ));
-            }
-            if auto_context
-                && base_cfg.kv_offload.resolve_explicit().is_none()
-                && ctx > 4096
-                && p.placement.mode == PlacementMode::HeteroMoe
-                && !p.placement.p3_enabled
-                && !p.placement.kv_offload
-            {
-                return Err(ZwaanError::MemoryBudget(format!(
-                    "Non-P3 MoE spilled KV to host at ctx={ctx}; reducing context to preserve GPU KV prefill speed."
-                )));
-            }
-            Ok(p)
+
+    let (selected_gpu, active_backend, free_vram_mib, is_uma) =
+        resolve_target_gpu_budget(&base_cfg, gpu)?;
+    let live_ram = free_ram_mib.is_none().then(read_ram_metrics).flatten();
+    let eff_free_ram_mib =
+        free_ram_mib.or_else(|| live_ram.as_ref().map(|r| r.effective_available_mib()));
+    if uses_auto && !eff_free_ram_mib.is_some_and(|r| r.is_finite() && r > 0.0) {
+        return Err(ZwaanError::InvalidConfig(
+            "Auto Memory Config requires current available system RAM telemetry.".into(),
+        ));
+    }
+    let has_active_gpu = active_backend != GpuBackendKind::CpuOnly && free_vram_mib > 0.0;
+    let grid = resolve_candidate_grid(
+        layout_ref,
+        &CandidatePolicyInput {
+            requested_ctx: base_cfg.num_ctx,
+            auto_context: base_cfg.num_ctx == AUTO_NUM_CTX,
+            requested_kv_policy: &base_cfg.kv_cache_type,
+            kv_explicit: base_cfg.kv_cache_type_explicit,
+            quality_mode: &base_cfg.quality_mode,
+            flash_attn: &base_cfg.flash_attn,
+            has_active_gpu,
+            allow_experimental_kv: base_cfg.kv_cache_type_explicit
+                && base_cfg.kv_cache_type.eq_ignore_ascii_case("q4_0"),
+            native_engine: true,
+            require_full_metadata_for_auto: uses_auto,
         },
     )?;
-    let ctx_reason = if !auto_context {
-        "explicit context preserved"
-    } else if attempted_contexts.len() > 1 {
-        "context reduced after typed RAM/VRAM budget rejection"
-    } else {
-        "context bounded by model training metadata and the 32768-token ceiling"
-    };
-    let kv_reason = if auto_kv {
-        "unquantized f16 KV selected; no automatic lossy downgrade"
-    } else {
-        "explicit KV preserved"
-    };
-    let reason = format!("{ctx_reason}; {kv_reason}");
-    plan.summary
-        .push_str(&format!(" [Auto Memory Config: {reason}]"));
-    plan.effective_memory_config = Some(EffectiveMemoryConfig {
-        auto_context,
-        auto_kv,
-        num_ctx: effective.num_ctx,
-        kv_cache_type: effective.kv_cache_type,
-        attempted_contexts,
-        reason,
-    });
-    Ok(plan)
+
+    let hw_snap = build_native_hw_snapshot(
+        selected_gpu,
+        active_backend,
+        free_vram_mib,
+        is_uma,
+        eff_free_ram_mib,
+        live_ram.as_ref(),
+    );
+    let n_seq_max = base_cfg.inprocess_max_active_seqs.unwrap_or(1).max(1) as u32;
+    let total_ram_mib = live_ram.as_ref().map(|r| r.total_mib);
+    let avail_vram_bytes = hw_snap.gpu.as_ref().map(|g| g.free_vram_bytes).unwrap_or(0);
+    let ctx_train = caps.structure.context_length_train;
+
+    let mut feasible: Vec<(NativeExecutionPlan, crate::planner::adaptive::CostEstimate)> =
+        Vec::new();
+    let mut explain_rejected: Vec<RejectedCandidateSummary> =
+        grid.policy_skipped_candidates.clone();
+    let mut attempted_contexts: Vec<u32> = Vec::new();
+    let mut evaluated_pairs = 0usize;
+    let mut full_gpu_feasible_under_policy = false;
+    let mut last_budget_err: Option<String> = None;
+
+    for &ctx in &grid.selectable_contexts {
+        attempted_contexts.push(ctx);
+        for kv in &grid.selectable_kvs {
+            evaluated_pairs += 1;
+            let mut eff_cfg = base_cfg.clone();
+            eff_cfg.num_ctx = ctx;
+            eff_cfg.kv_cache_type = kv.clone();
+            if uses_auto {
+                eff_cfg.memory_fit_preflight = true;
+            }
+            match plan_native_once(&eff_cfg, gpu, eff_free_ram_mib, Some(layout_ref)) {
+                Ok(p) => {
+                    if uses_auto && p.placement.use_upstream_fit {
+                        return Err(ZwaanError::InvalidConfig(
+                            "Auto Memory Config could not establish a validated placement. Choose explicit context and KV settings.".into(),
+                        ));
+                    }
+                    let cost = estimate_native_placement_cost(
+                        layout_ref,
+                        &p.placement,
+                        &hw_snap,
+                        ctx,
+                        n_seq_max,
+                        kv,
+                    )?;
+                    if p.placement.mode == PlacementMode::FullGpu {
+                        full_gpu_feasible_under_policy = true;
+                    }
+                    feasible.push((p, cost));
+                }
+                Err(ZwaanError::MemoryBudget(msg)) => {
+                    last_budget_err = Some(msg.clone());
+                    explain_rejected.push(RejectedCandidateSummary {
+                        ctx,
+                        kv_type: kv.clone(),
+                        placement: "rejected".into(),
+                        n_gpu_layers: 0,
+                        total_layers: layout_ref.block_count,
+                        policy_eligible: true,
+                        estimated_vram_required_bytes: 0,
+                        estimated_ram_required_bytes: 0,
+                        estimated_decode_tok_s: 0.0,
+                        estimated_prefill_tok_s: 0.0,
+                        reasons: vec![msg],
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    if feasible.is_empty() {
+        let msg = last_budget_err.unwrap_or_else(|| "no feasible candidate".into());
+        return Err(if grid.auto_context {
+            ZwaanError::MemoryBudget(format!(
+                "Auto Memory Config exhausted context candidates {attempted_contexts:?} without changing the KV codec. {msg}"
+            ))
+        } else {
+            ZwaanError::MemoryBudget(msg)
+        });
+    }
+
+    let multi_select = grid.selectable_contexts.len() > 1 || grid.selectable_kvs.len() > 1;
+    if multi_select {
+        feasible.sort_by(|(pa, ca), (pb, cb)| {
+            let v_a = native_vram_req_bytes(&pa.placement);
+            let v_b = native_vram_req_bytes(&pb.placement);
+            let r_a =
+                mib_to_bytes_checked(required_host_ram_for_plan_mib(&pa.placement, total_ram_mib))
+                    .unwrap_or(0);
+            let r_b =
+                mib_to_bytes_checked(required_host_ram_for_plan_mib(&pb.placement, total_ram_mib))
+                    .unwrap_or(0);
+            let ra = CandidateRankMeta {
+                ctx: pa.effective_num_ctx,
+                kv_type: pa.effective_kv_cache_type.clone(),
+                strategy: native_strategy(pa.placement.mode),
+                kv_offload: pa.placement.kv_offload,
+                p3_enabled: pa.placement.p3_enabled,
+                decode_ms_per_tok: ca.decode_ms_per_tok,
+                prefill_ms_per_tok: ca.prefill_ms_per_tok,
+                headroom_bytes: signed_headroom(avail_vram_bytes, v_a)
+                    .min(signed_headroom(hw_snap.ram_available_bytes, r_a)),
+            };
+            let rb = CandidateRankMeta {
+                ctx: pb.effective_num_ctx,
+                kv_type: pb.effective_kv_cache_type.clone(),
+                strategy: native_strategy(pb.placement.mode),
+                kv_offload: pb.placement.kv_offload,
+                p3_enabled: pb.placement.p3_enabled,
+                decode_ms_per_tok: cb.decode_ms_per_tok,
+                prefill_ms_per_tok: cb.prefill_ms_per_tok,
+                headroom_bytes: signed_headroom(avail_vram_bytes, v_b)
+                    .min(signed_headroom(hw_snap.ram_available_bytes, r_b)),
+            };
+            cmp_candidates_multi_objective(&ra, &rb, ctx_train)
+        });
+    }
+
+    let (mut best, best_cost) = feasible.remove(0);
+    for (worse, wc) in feasible {
+        explain_rejected.push(RejectedCandidateSummary {
+            ctx: worse.effective_num_ctx,
+            kv_type: worse.effective_kv_cache_type,
+            placement: worse.placement.mode.as_str().to_string(),
+            n_gpu_layers: worse.placement.n_gpu_layers.max(0) as usize,
+            total_layers: worse.placement.total_layers,
+            policy_eligible: true,
+            estimated_vram_required_bytes: native_vram_req_bytes(&worse.placement),
+            estimated_ram_required_bytes: mib_to_bytes_checked(required_host_ram_for_plan_mib(
+                &worse.placement,
+                total_ram_mib,
+            ))
+            .unwrap_or(0),
+            estimated_decode_tok_s: wc.decode_tok_s,
+            estimated_prefill_tok_s: wc.prefill_tok_s,
+            reasons: vec![format!(
+                "dominated by ctx={} kv={} ({})",
+                best.effective_num_ctx,
+                best.effective_kv_cache_type,
+                best.placement.mode.as_str()
+            )],
+        });
+    }
+
+    let mut full_gpu_feasible = full_gpu_feasible_under_policy;
+    let needs_alts = has_active_gpu
+        && base_cfg.n_gpu_layers.is_none()
+        && base_cfg.kv_offload.resolve_explicit() != Some(false)
+        && best.placement.mode != PlacementMode::FullGpu;
+    if needs_alts {
+        let mut alt_pairs: Vec<(u32, String)> = Vec::new();
+        for &c in &grid.selectable_contexts {
+            for kv in &grid.explain_only_kvs {
+                alt_pairs.push((c, kv.clone()));
+            }
+        }
+        for &c in &grid.explain_only_contexts {
+            for kv in grid
+                .selectable_kvs
+                .iter()
+                .chain(grid.explain_only_kvs.iter())
+            {
+                alt_pairs.push((c, kv.clone()));
+            }
+        }
+        for (alt_ctx, alt_kv) in alt_pairs {
+            evaluated_pairs += 1;
+            let mut alt_cfg = base_cfg.clone();
+            alt_cfg.num_ctx = alt_ctx;
+            alt_cfg.kv_cache_type = alt_kv.clone();
+            alt_cfg.kv_cache_type_explicit = true;
+            if let Ok(ap) = plan_native_once(&alt_cfg, gpu, eff_free_ram_mib, Some(layout_ref)) {
+                if ap.placement.mode == PlacementMode::FullGpu {
+                    full_gpu_feasible = true;
+                }
+                let ac = estimate_native_placement_cost(
+                    layout_ref,
+                    &ap.placement,
+                    &hw_snap,
+                    alt_ctx,
+                    n_seq_max,
+                    &alt_kv,
+                )?;
+                let reason = if alt_ctx < base_cfg.num_ctx && !grid.auto_context {
+                    format!(
+                        "explain_only: explicit num_ctx={} preserved (not silently lowered)",
+                        base_cfg.num_ctx
+                    )
+                } else if grid.explain_only_kvs.contains(&alt_kv) {
+                    format!(
+                        "explain_only: {} forbids automatic {alt_kv} KV",
+                        if grid.auto_kv {
+                            format!("quality_mode={}", grid.quality_mode)
+                        } else {
+                            format!("explicit kv_cache_type={}", base_cfg.kv_cache_type)
+                        }
+                    )
+                } else {
+                    "explain_only: alternative evaluated for diagnostics only".into()
+                };
+                explain_rejected.push(RejectedCandidateSummary {
+                    ctx: alt_ctx,
+                    kv_type: alt_kv,
+                    placement: ap.placement.mode.as_str().to_string(),
+                    n_gpu_layers: ap.placement.n_gpu_layers.max(0) as usize,
+                    total_layers: ap.placement.total_layers,
+                    policy_eligible: false,
+                    estimated_vram_required_bytes: native_vram_req_bytes(&ap.placement),
+                    estimated_ram_required_bytes: mib_to_bytes_checked(
+                        required_host_ram_for_plan_mib(&ap.placement, total_ram_mib),
+                    )
+                    .unwrap_or(0),
+                    estimated_decode_tok_s: ac.decode_tok_s,
+                    estimated_prefill_tok_s: ac.prefill_tok_s,
+                    reasons: vec![reason],
+                });
+            }
+        }
+    }
+
+    let best_vram_req = native_vram_req_bytes(&best.placement);
+    let best_ram_req = mib_to_bytes_checked(required_host_ram_for_plan_mib(
+        &best.placement,
+        total_ram_mib,
+    ))
+    .unwrap_or(0);
+    best.explainability = Some(build_plan_explainability(
+        base_cfg.num_ctx,
+        grid.auto_context,
+        &base_cfg.kv_cache_type,
+        &grid.quality_mode,
+        grid.quality_policy_constraints,
+        evaluated_pairs,
+        best.effective_num_ctx,
+        &best.effective_kv_cache_type,
+        best.placement.mode.as_str(),
+        best_vram_req,
+        best_ram_req,
+        best_cost.decode_transfer_ms,
+        best_cost.decode_tok_s,
+        best_cost.prefill_tok_s,
+        &hw_snap,
+        full_gpu_feasible,
+        full_gpu_feasible_under_policy,
+        explain_rejected,
+    ));
+
+    if uses_auto {
+        let ctx_reason = if !grid.auto_context {
+            "explicit context preserved"
+        } else if best.effective_num_ctx
+            < attempted_contexts
+                .first()
+                .copied()
+                .unwrap_or(best.effective_num_ctx)
+        {
+            "context optimized across bounded candidates for memory fit or Full-GPU/GPU-KV cliff"
+        } else {
+            "context bounded by model training metadata and the 32768-token ceiling"
+        };
+        let kv_reason = if grid.auto_kv && best.effective_kv_cache_type == "q8_0" {
+            format!(
+                "policy-gated q8_0 KV selected (quality_mode={}); experimental q4_0 excluded",
+                grid.quality_mode
+            )
+        } else if grid.auto_kv {
+            "unquantized f16 KV selected; no automatic lossy downgrade".into()
+        } else {
+            "explicit KV preserved".into()
+        };
+        let reason = format!("{ctx_reason}; {kv_reason}");
+        best.summary
+            .push_str(&format!(" [Auto Memory Config: {reason}]"));
+        best.effective_memory_config = Some(EffectiveMemoryConfig {
+            auto_context: grid.auto_context,
+            auto_kv: grid.auto_kv,
+            num_ctx: best.effective_num_ctx,
+            kv_cache_type: best.effective_kv_cache_type.clone(),
+            attempted_contexts,
+            reason,
+        });
+    }
+    Ok(best)
 }
 
 fn plan_native_once(
@@ -352,6 +732,7 @@ fn plan_native_once(
         selected_gpu_bus_id,
         summary,
         effective_memory_config: None,
+        explainability: None,
     })
 }
 

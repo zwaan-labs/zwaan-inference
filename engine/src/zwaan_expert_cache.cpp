@@ -11,6 +11,7 @@
 
 #include "zwaan_backend.h"
 #include "zwaan_expert_cache.h"
+#include "zwaan_repack_loader.h"
 
 #include <chrono>
 #include <cstdio>
@@ -473,7 +474,7 @@ bool ExpertCache::init(
             ld.ds_stride = ds_bytes_;
         }
         // Only cache layers whose routed experts are actually on CPU host memory.
-        if (lw.ffn_down_exps->buffer && !ggml_backend_buffer_is_host(lw.ffn_down_exps->buffer)) {
+        if (lw.ffn_down_exps->buffer && !is_host_or_cpu_repack_buffer(lw.ffn_down_exps->buffer)) {
             status_reason_.store("experts_already_on_gpu", std::memory_order_release);
             return true;
         }

@@ -228,7 +228,8 @@ ExecResult Qwen2Runner::eval_ubatch(
     if (auto_threads_decode_ && n_tokens == 1 && thermal_throttled_) {
         target_threads = std::min(target_threads, std::max<int32_t>(1, cpu_phys_cores_ - 1));
     }
-    set_cpu_threads(target_threads);
+    set_cpu_threads(target_threads, /*is_batch=*/n_tokens > 1);
+    ScopedThreadpoolPause tp_pause(cpu_tp_);
     if (n_tokens == 1 && cfg_.pin_decode_p_cores && !decode_affinity_done_) {
         decode_affinity_done_ = true;
         stats_.decode_affinity_pinned = platform::pin_current_thread_to_p_cores();

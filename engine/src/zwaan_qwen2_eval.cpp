@@ -228,6 +228,10 @@ ExecResult Qwen2Runner::eval_ubatch(
         target_threads = std::min(target_threads, std::max<int32_t>(1, cpu_phys_cores_ - 1));
     }
     set_cpu_threads(target_threads);
+    if (n_tokens == 1 && cfg_.pin_decode_p_cores && !decode_affinity_done_) {
+        decode_affinity_done_ = true;
+        stats_.decode_affinity_pinned = platform::pin_current_thread_to_p_cores();
+    }
     eval_aborted_.store(false, std::memory_order_release);
 
     // Z6.1 B.1: cost-model-driven op_offload switching (skip prefill oo=1 switch when ExpertCache fits all experts).

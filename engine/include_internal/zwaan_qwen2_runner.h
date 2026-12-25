@@ -94,6 +94,9 @@ struct Qwen2ContextConfig {
     OpOffloadMode     op_offload_mode                = OpOffloadMode::Auto;
     // Z6.2 expert residency cache (off by default; validated in docs/development/z6.2-expert-residency.md).
     ExpertCacheConfig expert_cache{};
+    // Z6.4 kernel/HW efficiency controls.
+    bool              enable_mixed_kv_dtype          = true;  // promote hd>256 quantized KV to F16 on GPU FA
+    bool              pin_decode_p_cores             = false; // opt-in physical P-core decode thread pinning
 };
 
 enum class ExecStatus : int32_t {
@@ -174,9 +177,15 @@ struct RunnerStats {
     int32_t  resolved_n_threads_batch = 0;
     int32_t  hw_cpu_phys_cores        = 0;
     int32_t  hw_cpu_logical_cores     = 0;
+    int32_t  hw_cpu_p_cores           = 0;
     int32_t  hw_ddr_opt_threads       = 0;
     double   hw_cpu_temp_c            = -1.0;
     const char * thread_policy_reason = "explicit";
+    // Z6.4 mixed per-layer KV dtype & P-core affinity telemetry.
+    std::vector<ggml_type> kv_layer_types_k;
+    std::vector<ggml_type> kv_layer_types_v;
+    uint32_t kv_layers_promoted_f16   = 0;
+    bool     decode_affinity_pinned   = false;
 };
 
 // Lightweight RAII pinned host buffer backed by ggml_backend_dev_host_buffer_type (CUDA_Host etc.)
@@ -483,6 +492,8 @@ private:
     KvTier active_exec_tier() const { return cfg_.paged_kv ? pkv_.default_exec_tier() : (kv_.on_gpu() ? KvTier::Gpu : KvTier::Host); }
     ggml_tensor * kv_k_rot() const { return cfg_.paged_kv ? pkv_.k_rot() : kv_.k_rot(); }
     ggml_tensor * kv_v_rot() const { return cfg_.paged_kv ? pkv_.v_rot() : kv_.v_rot(); }
+    ggml_tensor * kv_k_rot_at(int32_t il) const { return cfg_.paged_kv ? pkv_.k_rot() : kv_.k_rot_at(il); }
+    ggml_tensor * kv_v_rot_at(int32_t il) const { return cfg_.paged_kv ? pkv_.v_rot() : kv_.v_rot_at(il); }
     ggml_tensor * kv_k_layer(int32_t il) const { return cfg_.paged_kv ? pkv_.k_layer(il, pkv_.default_exec_tier()) : kv_.k_layer(il); }
     ggml_tensor * kv_v_layer(int32_t il) const { return cfg_.paged_kv ? pkv_.v_layer(il, pkv_.default_exec_tier()) : kv_.v_layer(il); }
     ggml_tensor * kv_build_k_read_view(ggml_context * ctx, int32_t il, int32_t n_kv) const {
@@ -615,6 +626,7 @@ private:
     bool                      auto_threads_decode_ = false;
     int32_t                   cpu_phys_cores_      = 1;
     int32_t                   cpu_logical_cores_   = 1;
+    bool                      decode_affinity_done_ = false;
     uint32_t                  thermal_check_ctr_   = 0;
     bool                      thermal_throttled_   = false;
 

@@ -2,6 +2,7 @@
 // Zero llama.cpp dependencies (uses libggml compute substrate + Zwaan G2/G3 native components).
 
 #include "zwaan_hybrid_ops.h"
+#include "zwaan_kv_policy.h"
 #include "zwaan_qwen2_runner.h"
 
 #include <algorithm>
@@ -241,19 +242,33 @@ bool Qwen2Runner::dequant_tokens_to_host(const int32_t * tokens, int32_t n_token
 
 bool Qwen2Runner::resolve_attention_dispatch(std::string & err_out) {
     const auto & arch = model_->arch();
-    const bool kv_quantized = ggml_is_quantized(cfg_.kv_type_k) || ggml_is_quantized(cfg_.kv_type_v);
-    const bool kv_is_f32    = (cfg_.kv_type_k == GGML_TYPE_F32 || cfg_.kv_type_v == GGML_TYPE_F32);
+    const bool use_gpu_kv = gpu_backend_ && cfg_.kv_offload;
+    std::vector<ggml_type> eff_k, eff_v;
+    resolve_mixed_kv_dtypes(
+        arch.n_layers, cfg_.kv_type_k, cfg_.kv_type_v,
+        arch.head_dim_k, arch.head_dim_v,
+        arch.head_dim_k_per_layer, arch.head_dim_v_per_layer,
+        arch.kv_source_layer, use_gpu_kv, /*flash_attn=*/true,
+        cfg_.enable_mixed_kv_dtype && !cfg_.paged_kv, eff_k, eff_v);
+    bool kv_is_f32 = false;
+    bool v_quantized = false;
+    for (int64_t il = 0; il < arch.n_layers; ++il) {
+        if (arch.kv_source_at(il) == -2) { continue; }
+        const size_t i = static_cast<size_t>(il);
+        if (eff_k[i] == GGML_TYPE_F32 || eff_v[i] == GGML_TYPE_F32) { kv_is_f32 = true; }
+        if (ggml_is_quantized(eff_v[i])) { v_quantized = true; }
+    }
 
     auto backend_supports_fa = [&](ggml_backend_t be) -> bool {
         if (!be || kv_is_f32) { return false; }
-        auto probe_hd = [&](int64_t hkv, int64_t hd_k, int64_t hd_v) -> bool {
+        auto probe_hd = [&](int64_t hkv, int64_t hd_k, int64_t hd_v, ggml_type tk, ggml_type tv) -> bool {
             std::vector<uint8_t> tmp(ggml_tensor_overhead() * 16 + 2048);
             ggml_init_params gp{tmp.size(), tmp.data(), true};
             ggml_context * pctx = ggml_init(gp);
             if (!pctx) { return false; }
             ggml_tensor * q = ggml_new_tensor_4d(pctx, GGML_TYPE_F32, hd_k, 1, arch.n_head, 1);
-            ggml_tensor * k = ggml_new_tensor_4d(pctx, cfg_.kv_type_k, hd_k, 256, hkv, 1);
-            ggml_tensor * v = ggml_new_tensor_4d(pctx, cfg_.kv_type_v, hd_v, 256, hkv, 1);
+            ggml_tensor * k = ggml_new_tensor_4d(pctx, tk, hd_k, 256, hkv, 1);
+            ggml_tensor * v = ggml_new_tensor_4d(pctx, tv, hd_v, 256, hkv, 1);
             ggml_tensor * m = ggml_new_tensor_4d(pctx, GGML_TYPE_F16, 256, 1, 1, 1);
             ggml_tensor * fa = ggml_flash_attn_ext(
                 pctx, q, k, v, m, 1.0f / std::sqrt(static_cast<float>(hd_k)), 0.0f, 0.0f);
@@ -262,21 +277,21 @@ bool Qwen2Runner::resolve_attention_dispatch(std::string & err_out) {
             ggml_free(pctx);
             return ok;
         };
-        if (!probe_hd(arch.n_head_kv, arch.head_dim_k, arch.head_dim_v)) { return false; }
+        if (arch.n_layers == 0) {
+            return probe_hd(arch.n_head_kv, arch.head_dim_k, arch.head_dim_v, cfg_.kv_type_k, cfg_.kv_type_v);
+        }
         for (int64_t il = 0; il < arch.n_layers; ++il) {
-            const int64_t hkv = arch.head_kv_at(il);
-            const int64_t hk = arch.head_dim_k_at(il);
-            const int64_t hv = arch.head_dim_v_at(il);
-            if ((hkv != arch.n_head_kv || hk != arch.head_dim_k || hv != arch.head_dim_v) && !probe_hd(hkv, hk, hv)) {
+            if (arch.kv_source_at(il) != -1) { continue; }
+            const size_t i = static_cast<size_t>(il);
+            if (!probe_hd(arch.head_kv_at(il), arch.head_dim_k_at(il), arch.head_dim_v_at(il), eff_k[i], eff_v[i])) {
                 return false;
             }
         }
         return true;
     };
 
-    ggml_backend_t attn_be = (gpu_backend_ && cfg_.kv_offload) ? gpu_backend_ : cpu_backend_;
+    ggml_backend_t attn_be = use_gpu_kv ? gpu_backend_ : cpu_backend_;
     const bool fa_supported = backend_supports_fa(attn_be);
-    const bool v_quantized  = kv_quantized && ggml_is_quantized(cfg_.kv_type_v);
     const ZwaanAttentionMode req_mode =
         (cfg_.attn_dispatch == AttentionDispatch::FlashAttn) ? ZWAAN_ATTN_FLASH_ATTN :
         (cfg_.attn_dispatch == AttentionDispatch::Standard)  ? ZWAAN_ATTN_STANDARD :

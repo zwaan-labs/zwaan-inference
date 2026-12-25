@@ -147,6 +147,26 @@ private:
         ggml_cgraph *  gf  = nullptr;
     };
 
+    void emit_io_output(
+        ggml_context * ctx,
+        ggml_cgraph *  gf,
+        ggml_tensor *  node,
+        ggml_tensor *  io_dst);
+    ggml_tensor * build_layer_pre_moe(
+        ggml_context *        ctx,
+        ggml_cgraph *         gf,
+        int32_t               il,
+        ggml_tensor *         h_in,
+        int32_t               n_kv,
+        int32_t               n_kv_swa,
+        bool                  swa_ring,
+        const NativeKvCache * kv_contig,
+        const PagedKvCache *  kv_paged);
+    ggml_tensor * build_layer_post_moe(
+        ggml_context * ctx,
+        int32_t        il,
+        int            mode,
+        bool           has_mlp);
     bool reserve_and_bind_group(
         ggml_gallocr_t                     galloc,
         ggml_backend_buffer_type_t         buft,
@@ -190,9 +210,11 @@ private:
     ggml_backend_buffer_t     io_buf_         = nullptr;
     ggml_tensor *             io_h_state_     = nullptr;
     ggml_tensor *             io_ffn_inp_     = nullptr;
+    ggml_tensor *             io_d2h_pkt_     = nullptr; // contiguous [moe_in | topk | weights]
     ggml_tensor *             io_moe_in_      = nullptr;
     ggml_tensor *             io_topk_        = nullptr;
     ggml_tensor *             io_weights_     = nullptr;
+    size_t                    d2h_pkt_bytes_  = 0;
     ggml_tensor *             io_mlp_out_     = nullptr;
     ggml_tensor *             io_hit_sum_     = nullptr;
     ggml_tensor *             io_miss_sum_    = nullptr;
@@ -204,9 +226,12 @@ private:
     ggml_tensor *             io_logits_      = nullptr;
     ggml_tensor *             io_argmax_      = nullptr;
     ggml_tensor *             io_logits_sum_  = nullptr;
-    // Per hit-count (1..k) tiny GPU input views so hit_experts[h] stays shape-invariant for CUDA Graphs.
+    // Per hit-count (1..k) contiguous H2D packets so hit_experts stays shape-invariant for CUDA Graphs.
+    std::vector<ggml_tensor *> io_hit_pkt_;
+    std::vector<size_t>        hit_pkt_bytes_;
     std::vector<ggml_tensor *> io_hit_slots_;
     std::vector<ggml_tensor *> io_hit_weights_;
+    size_t                     hit_slots_stride_b_ = 0;
     int32_t                   max_mask_nkv_     = 0;
     int32_t                   max_mask_swa_nkv_ = 0;
 
@@ -215,9 +240,11 @@ private:
     uint8_t *                 pin_base_       = nullptr;
     std::vector<uint8_t>      pin_fallback_;
     float *                   h_embd_         = nullptr;
+    uint8_t *                 h_d2h_pkt_      = nullptr;
     float *                   h_moe_in_       = nullptr;
     int32_t *                 h_topk_         = nullptr;
     float *                   h_weights_      = nullptr;
+    uint8_t *                 h_hit_pkt_      = nullptr;
     int32_t *                 h_hit_slots_    = nullptr;
     float *                   h_hit_weights_  = nullptr;
     float *                   h_miss_sum_     = nullptr;
@@ -245,13 +272,16 @@ private:
     size_t                    pre_moe_buf_size_    = 0;
     size_t                    static_gpu_buf_size_ = 0;
 
-    // Pre-built subgraphs.
-    std::vector<Subgraph>                 pre_moe_;     // [n_layers]
-    std::vector<Subgraph>                 shared_ffn_;  // [n_layers] (empty entries if layer has no shared branch)
-    std::vector<Subgraph>                 hit_experts_; // [n_used + 1], indexed by h in [1..n_used]
-    std::vector<std::vector<Subgraph>>    post_moe_;    // [n_layers][3]: 0=miss_only, 1=hit_only, 2=both
+    // Pre-built fused subgraphs (cuts Gemma-4-26B cudaGraphLaunch from 121 -> 61/tok).
+    Subgraph                              pre_0_{};     // layer 0 pre_moe
+    std::vector<std::vector<Subgraph>>    post_pre_;    // [n_layers - 1][3]: fused post_moe[il] + pre_moe[il+1]
+    std::vector<std::vector<Subgraph>>    branch_;      // [n_layers][n_used + 1]: fused shared_ffn[il] + hit_experts[h] (if layer has shared FFN)
+    std::vector<uint8_t>                  layer_has_shared_ffn_;
+    std::vector<Subgraph>                 hit_experts_; // [n_used + 1]: shared across layers without shared_ffn
     std::vector<std::vector<Subgraph>>    cpu_miss_;    // [n_layers][n_used + 1], indexed by m in [1..n_used]
-    Subgraph                              lm_head_{};
+    Subgraph                              post_lm_[3]{}; // fused post_moe[n_layers - 1][pmode] + lm_head
+    double                                pre_only_ema_us_      = 0.0;
+    double                                branch_no_cpu_ema_us_ = 0.0;
 
     SplitDecodeTimers         timers_{};
 };

@@ -1,6 +1,7 @@
 // Zwaan Native Qwen2 / Hybrid Runner — Context Creation & Memory Estimate.
 // Split out of zwaan_qwen2_runner.cpp to keep translation units cohesive and <850 lines.
 
+#include "zwaan_kv_policy.h"
 #include "zwaan_qwen2_runner.h"
 
 #include <algorithm>
@@ -75,6 +76,15 @@ ExecResult Qwen2Runner::create(
         }
     }
 
+    if (const char * env_mkv = std::getenv("ZWAAN_MIXED_KV_DTYPE")) {
+        if (std::strcmp(env_mkv, "0") == 0) { r->cfg_.enable_mixed_kv_dtype = false; }
+        else if (std::strcmp(env_mkv, "1") == 0) { r->cfg_.enable_mixed_kv_dtype = true; }
+    }
+    if (const char * env_pin = std::getenv("ZWAAN_PIN_P_CORES")) {
+        if (std::strcmp(env_pin, "0") == 0) { r->cfg_.pin_decode_p_cores = false; }
+        else if (std::strcmp(env_pin, "1") == 0) { r->cfg_.pin_decode_p_cores = true; }
+    }
+
     std::string attn_err;
     if (!r->resolve_attention_dispatch(attn_err)) {
         return {ExecStatus::Unsupported, attn_err};
@@ -104,23 +114,46 @@ ExecResult Qwen2Runner::create(
             cfg.n_ctx, arch.indexer.kpool, std::max<int64_t>(1, arch.indexer.top_k / arch.indexer.kpool));
     }
 
+    const bool use_gpu_kv_eff = cfg.kv_offload && (gpu_dev != nullptr);
+    std::vector<ggml_type> eff_kv_k;
+    std::vector<ggml_type> eff_kv_v;
+    const uint32_t kv_promoted = !cfg.paged_kv
+        ? resolve_mixed_kv_dtypes(
+            arch.n_layers, cfg.kv_type_k, cfg.kv_type_v,
+            arch.head_dim_k, arch.head_dim_v,
+            arch.head_dim_k_per_layer, arch.head_dim_v_per_layer,
+            arch.kv_source_layer, use_gpu_kv_eff, r->use_flash_attn_,
+            r->cfg_.enable_mixed_kv_dtype, eff_kv_k, eff_kv_v)
+        : 0u;
+    if (cfg.paged_kv) {
+        eff_kv_k.assign(static_cast<size_t>(arch.n_layers), cfg.kv_type_k);
+        eff_kv_v.assign(static_cast<size_t>(arch.n_layers), cfg.kv_type_v);
+    }
+
     // Build canonical StateCompatDescriptor (covers identity, KV layout, effective attention & recurrent schema).
     uint64_t kv_dig = 14695981039346656037ULL;
     uint32_t n_attn_l = 0, n_shared_l = 0;
+    bool any_kv_quant = false;
     for (int64_t il = 0; il < arch.n_layers; ++il) {
+        const size_t i = static_cast<size_t>(il);
         const int32_t src = arch.kv_source_at(il);
         if (src == -1) { n_attn_l++; }
         else if (src >= 0) { n_attn_l++; n_shared_l++; }
+        if (src != -2 && (ggml_is_quantized(eff_kv_k[i]) || ggml_is_quantized(eff_kv_v[i]))) {
+            any_kv_quant = true;
+        }
         auto mix = [&](uint64_t v) { kv_dig ^= v; kv_dig *= 1099511628211ULL; };
         mix(static_cast<uint64_t>(src + 2));
         mix(static_cast<uint64_t>(arch.head_dim_k_at(il)));
         mix(static_cast<uint64_t>(arch.head_dim_v_at(il)));
         mix(static_cast<uint64_t>(arch.head_kv_at(il)));
+        if (kv_promoted > 0u) {
+            mix(static_cast<uint64_t>(eff_kv_k[i]));
+            mix(static_cast<uint64_t>(eff_kv_v[i]));
+        }
     }
     const char * env_rd_compat = std::getenv("ZWAAN_KV_ROT_DISABLE");
-    const bool kv_rot_on = !(env_rd_compat && std::strcmp(env_rd_compat, "1") == 0) &&
-                           (ggml_is_quantized(cfg.kv_type_k) || ggml_is_quantized(cfg.kv_type_v));
-    const bool use_gpu_kv_eff = cfg.kv_offload && (gpu_dev != nullptr);
+    const bool kv_rot_on = !(env_rd_compat && std::strcmp(env_rd_compat, "1") == 0) && any_kv_quant;
     StateCompatDescriptor cd{};
     cd.model_sha256       = !cfg.model_sha256.empty() ? cfg.model_sha256 : ("gguf_bytes:" + std::to_string(model.gguf().total_tensor_bytes()));
     cd.model_revision     = cfg.model_revision;
@@ -247,6 +280,8 @@ ExecResult Qwen2Runner::create(
         kv_cfg.n_seq_max  = cfg.n_seq_max;
         kv_cfg.type_k     = cfg.kv_type_k;
         kv_cfg.type_v     = cfg.kv_type_v;
+        kv_cfg.type_k_per_layer = eff_kv_k;
+        kv_cfg.type_v_per_layer = eff_kv_v;
         kv_cfg.kv_offload = cfg.kv_offload && (gpu_dev != nullptr);
         kv_cfg.flash_attn = r->use_flash_attn_;
         kv_cfg.sliding_window = arch.sliding_window;
@@ -432,12 +467,17 @@ ExecResult Qwen2Runner::create(
     backends.push_back(r->cpu_backend_);
     bufts.push_back(ggml_backend_get_default_buffer_type(r->cpu_backend_));
 
+    r->stats_.kv_layer_types_k       = std::move(eff_kv_k);
+    r->stats_.kv_layer_types_v       = std::move(eff_kv_v);
+    r->stats_.kv_layers_promoted_f16 = kv_promoted;
     // Z6.1 B.2: hardware-aware CPU thread resolution (only probes DDR when caller passes <= 0).
-    r->cpu_phys_cores_    = platform::cpu_physical_cores();
-    r->cpu_logical_cores_ = platform::cpu_logical_cores();
+    const auto cpu_topo = platform::cpu_core_topology();
+    r->cpu_phys_cores_    = cpu_topo.physical_cores;
+    r->cpu_logical_cores_ = cpu_topo.logical_cores;
     const double init_temp_c = platform::cpu_package_temp_c();
     r->stats_.hw_cpu_phys_cores    = r->cpu_phys_cores_;
     r->stats_.hw_cpu_logical_cores = r->cpu_logical_cores_;
+    r->stats_.hw_cpu_p_cores       = static_cast<int32_t>(cpu_topo.p_core_ids.size());
     r->stats_.hw_cpu_temp_c        = init_temp_c;
     if (cfg.n_threads <= 0 || cfg.n_threads_batch <= 0) {
         const auto ddr_sweep = probe_ddr_thread_sweep(r->cpu_phys_cores_, r->cpu_logical_cores_);

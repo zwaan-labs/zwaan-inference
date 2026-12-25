@@ -42,6 +42,8 @@ struct KvCacheConfig {
     std::vector<int64_t> head_dim_k_per_layer;
     std::vector<int64_t> head_dim_v_per_layer;
     std::vector<int32_t> kv_source_layer; // -1 = owns slab, >=0 = reuses earlier layer's slab
+    std::vector<ggml_type> type_k_per_layer; // empty = uniform type_k (Z6.4 mixed KV dtype)
+    std::vector<ggml_type> type_v_per_layer; // empty = uniform type_v
     // Optional SWA circular ring-buffer sizing (single-seq contiguous mode only).
     int64_t              sliding_window  = 0;
     int32_t              n_ubatch        = 0;
@@ -137,6 +139,14 @@ public:
     int32_t     pos_max() const { return seq_pos_max(0); }
     ggml_type   type_k() const { return cfg_.type_k; }
     ggml_type   type_v() const { return cfg_.type_v; }
+    ggml_type   type_k_at(int32_t il) const {
+        return (il >= 0 && il < static_cast<int32_t>(cfg_.type_k_per_layer.size()))
+            ? cfg_.type_k_per_layer[static_cast<size_t>(il)] : cfg_.type_k;
+    }
+    ggml_type   type_v_at(int32_t il) const {
+        return (il >= 0 && il < static_cast<int32_t>(cfg_.type_v_per_layer.size()))
+            ? cfg_.type_v_per_layer[static_cast<size_t>(il)] : cfg_.type_v;
+    }
     uint64_t    total_bytes() const { return total_bytes_; }
 
     // Sequence ownership & lifecycle (Z1.1)
@@ -203,6 +213,8 @@ public:
     // Shared orthogonal Walsh-Hadamard rotation matrices (non-null only when quantized KV rotation is active).
     ggml_tensor * k_rot() const { return k_rot_; }
     ggml_tensor * v_rot() const { return v_rot_; }
+    ggml_tensor * k_rot_at(int32_t il) const { return ggml_is_quantized(type_k_at(il)) ? k_rot_ : nullptr; }
+    ggml_tensor * v_rot_at(int32_t il) const { return ggml_is_quantized(type_v_at(il)) ? v_rot_ : nullptr; }
     int32_t       n_rot_k() const { return n_rot_k_; }
     int32_t       n_rot_v() const { return n_rot_v_; }
 

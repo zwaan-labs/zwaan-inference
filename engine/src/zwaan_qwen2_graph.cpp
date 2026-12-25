@@ -302,7 +302,7 @@ bool Qwen2Runner::build_graph(
                         kv_k_layer(layer_idx), kv_v_layer(layer_idx),
                         kv_build_k_read_view(ctx, layer_idx, n_kv),
                         kv_build_v_read_view(ctx, layer_idx, n_kv),
-                        kv_k_rot(), kv_v_rot(), use_flash_attn_, n_tokens, layer_idx, qsa_sel);
+                        kv_k_rot_at(layer_idx), kv_v_rot_at(layer_idx), use_flash_attn_, n_tokens, layer_idx, qsa_sel);
                 }
                 if (il == arch.n_layers - 1 && slice_last_layer) {
                     cur = ggml_get_rows(ctx, cur, inp_out_id);
@@ -343,7 +343,7 @@ bool Qwen2Runner::build_graph(
                         kv_k_layer(layer_idx), kv_v_layer(layer_idx),
                         kv_build_k_read_view(ctx, layer_idx, n_kv),
                         kv_build_v_read_view(ctx, layer_idx, n_kv),
-                        kv_k_rot(), kv_v_rot(), use_flash_attn_, n_tokens, layer_idx, qsa_sel);
+                        kv_k_rot_at(layer_idx), kv_v_rot_at(layer_idx), use_flash_attn_, n_tokens, layer_idx, qsa_sel);
                 }
                 if (il == arch.n_layers - 1 && slice_last_layer) {
                     cur = ggml_get_rows(ctx, cur, inp_out_id);
@@ -436,12 +436,12 @@ bool Qwen2Runner::build_graph(
         }
 
         // 3d-rot. Native Walsh-Hadamard KV rotation for quantized K/V.
-        if (ggml_tensor * k_rot = kv_k_rot()) {
+        if (ggml_tensor * k_rot = kv_k_rot_at(layer_idx)) {
             Qcur = ops::apply_hadamard_rot(ctx, Qcur, k_rot);
             if (has_kv_l) { Kcur = ops::apply_hadamard_rot(ctx, Kcur, k_rot); }
         }
         if (has_kv_l) {
-            if (ggml_tensor * v_rot = kv_v_rot()) {
+            if (ggml_tensor * v_rot = kv_v_rot_at(layer_idx)) {
                 Vcur = ops::apply_hadamard_rot(ctx, Vcur, v_rot);
             }
         }
@@ -474,7 +474,7 @@ bool Qwen2Runner::build_graph(
             ggml_flash_attn_ext_set_n_kv_max(cur, fa_n_kv_max);
             ggml_prec_set_acc(cur, GGML_PREC_F32);
             ops::set_indexed_name(cur, "__fattn__", layer_idx);
-            if (ggml_tensor * v_rot = kv_v_rot()) {
+            if (ggml_tensor * v_rot = kv_v_rot_at(layer_idx)) {
                 cur = ops::apply_hadamard_rot(ctx, cur, v_rot);
             }
             cur = ggml_reshape_2d(ctx, cur, hd_v * arch.n_head, n_tokens);

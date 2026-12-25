@@ -338,7 +338,7 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
                         ctx, gf, cur, lw, arch, inp_pos, inp_kvi, inp_m,
                         kv_k_layer(layer_idx), kv_v_layer(layer_idx),
                         kv_build_k_read_view(ctx, layer_idx, n_kv), kv_build_v_read_view(ctx, layer_idx, n_kv),
-                        kv_k_rot(), kv_v_rot(), use_flash_attn_, n_tokens, layer_idx, qsa_sel);
+                        kv_k_rot_at(layer_idx), kv_v_rot_at(layer_idx), use_flash_attn_, n_tokens, layer_idx, qsa_sel);
                 }
                 if (inp_oid) {
                     cur = ggml_get_rows(ctx, cur, inp_oid);
@@ -367,7 +367,7 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
                         ctx, gf, cur, lw, arch, inp_pos, inp_kvi, inp_m,
                         kv_k_layer(layer_idx), kv_v_layer(layer_idx),
                         kv_build_k_read_view(ctx, layer_idx, n_kv), kv_build_v_read_view(ctx, layer_idx, n_kv),
-                        kv_k_rot(), kv_v_rot(), use_flash_attn_, n_tokens, layer_idx);
+                        kv_k_rot_at(layer_idx), kv_v_rot_at(layer_idx), use_flash_attn_, n_tokens, layer_idx);
                 }
                 if (inp_oid) {
                     cur = ggml_get_rows(ctx, cur, inp_oid);
@@ -417,12 +417,12 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
                 Kcur = ops::build_rope(ctx, Kcur, inp_pos, lw.rope_freqs, arch.rope_mode, rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale);
             }
             if (arch.prescale_q) { Qcur = ggml_scale(ctx, Qcur, attn_scale); }
-            if (ggml_tensor * k_rot = kv_k_rot()) {
+            if (ggml_tensor * k_rot = kv_k_rot_at(layer_idx)) {
                 Qcur = ops::apply_hadamard_rot(ctx, Qcur, k_rot);
                 if (has_kv_l) { Kcur = ops::apply_hadamard_rot(ctx, Kcur, k_rot); }
             }
             if (has_kv_l) {
-                if (ggml_tensor * v_rot = kv_v_rot()) { Vcur = ops::apply_hadamard_rot(ctx, Vcur, v_rot); }
+                if (ggml_tensor * v_rot = kv_v_rot_at(layer_idx)) { Vcur = ops::apply_hadamard_rot(ctx, Vcur, v_rot); }
                 ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_k_layer(layer_idx),
                     ggml_view_2d(ctx, Kcur, hd_k * hkv_l, cur_n_tokens, Kcur->nb[2], 0), inp_kvi));
                 ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_v_layer(layer_idx),
@@ -440,7 +440,7 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
                     : 0;
                 ggml_flash_attn_ext_set_n_kv_max(cur, fa_n_kv_max);
                 ggml_prec_set_acc(cur, GGML_PREC_F32);
-                if (ggml_tensor * v_rot = kv_v_rot()) { cur = ops::apply_hadamard_rot(ctx, cur, v_rot); }
+                if (ggml_tensor * v_rot = kv_v_rot_at(layer_idx)) { cur = ops::apply_hadamard_rot(ctx, cur, v_rot); }
                 cur = ggml_reshape_2d(ctx, cur, hd_v * arch.n_head, cur_n_tokens);
             } else {
                 ggml_tensor * kq = ggml_mul_mat(ctx, kp, qp);

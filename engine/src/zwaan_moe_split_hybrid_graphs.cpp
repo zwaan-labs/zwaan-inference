@@ -137,7 +137,7 @@ ggml_tensor * MoESplitHybridExecutor::build_layer_attn_stage(
     const auto & lw = model_->layers()[static_cast<size_t>(layer_idx)];
     ggml_tensor * cur_hc = res_hc;
 
-    // Layer-1 (or arch.is_ple_at(layer_idx)) compact PLE injection (cast raw IQ4_NL/Q5_K to F32 first).
+    // Layer-1 (or arch.is_ple_at(layer_idx)) compact PLE injection (F32 staged from host dequant; ggml_cast fallback if quantized).
     if (arch.is_ple_at(layer_idx) && ple_emb_raw && ple_states) {
         ggml_tensor * ple_emb = (ple_emb_raw->type == GGML_TYPE_F32)
             ? ple_emb_raw

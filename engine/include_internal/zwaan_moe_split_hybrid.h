@@ -110,7 +110,7 @@ struct HybridSplitStepResult {
 // Coordinates:
 //   1. Pre-blk.0 PLE row hash + PleStorageTable::prefetch_async_i32()
 //   2. blk.0 HyperConn + GDN/QSA + split-tier MoE overlapping Layer-1 PLE SSD reads
-//   3. blk.ple_layer_idx wait_and_gather() -> compact quantized H2D upload -> ggml_cast + ple_ngram_conv
+//   3. blk.ple_layer_idx wait_and_gather() -> host dequant to F32 -> H2D upload + ple_ngram_conv
 //   4. Per-layer ExpertCache GPU-hit / CPU-miss split execution (CPU_REPACK Q4_K safe)
 //   5. hc_head mix -> lm_head -> optional GPU argmax + finite guard
 class MoESplitHybridExecutor {

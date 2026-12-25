@@ -4,15 +4,18 @@
 // read-only memory mapping, process/host memory probes, and shared library path lookup.
 // Zero llama.cpp dependencies.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <set>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -34,6 +37,8 @@
 #  include <unistd.h>
 #  if defined(__linux__)
 #    include <dirent.h>
+#    include <pthread.h>
+#    include <sched.h>
 #  endif
 #  if defined(__APPLE__)
 #    include <mach/mach.h>
@@ -565,33 +570,242 @@ inline int32_t cpu_logical_cores() {
     return hc > 0 ? static_cast<int32_t>(hc) : 1;
 }
 
-inline int32_t cpu_physical_cores() {
+struct CpuCoreTopology {
+    int32_t              logical_cores  = 1;
+    int32_t              physical_cores = 1;
+    bool                 is_hybrid      = false;
+    std::vector<int32_t> p_core_ids;     // one primary logical ID per physical P-core
+    std::vector<int32_t> e_core_ids;     // one primary logical ID per physical E-core (if hybrid)
+    std::vector<int32_t> smt_siblings;   // secondary SMT sibling logical IDs
+};
+
+// Parse Linux sysfs CPU list syntax ("0,2-3,5") into sorted unique logical IDs.
+inline std::vector<int32_t> parse_cpu_list_text(const std::string & raw) {
+    std::vector<int32_t> out;
+    std::istringstream iss(raw);
+    std::string tok;
+    while (std::getline(iss, tok, ',')) {
+        const size_t b = tok.find_first_not_of(" \t\r\n");
+        if (b == std::string::npos) { continue; }
+        const size_t e = tok.find_last_not_of(" \t\r\n");
+        const std::string part = tok.substr(b, e - b + 1);
+        const size_t dash = part.find('-');
+        if (dash != std::string::npos) {
+            char * end1 = nullptr;
+            char * end2 = nullptr;
+            const long s = std::strtol(part.c_str(), &end1, 10);
+            const long hi = std::strtol(part.c_str() + dash + 1, &end2, 10);
+            if (end1 == part.c_str() + dash && end2 && *end2 == '\0' && s >= 0 && hi >= s && hi < 4096) {
+                for (long id = s; id <= hi; ++id) { out.push_back(static_cast<int32_t>(id)); }
+            }
+        } else {
+            char * end = nullptr;
+            const long id = std::strtol(part.c_str(), &end, 10);
+            if (end && *end == '\0' && id >= 0 && id < 4096) { out.push_back(static_cast<int32_t>(id)); }
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+// Dynamic physical-core, SMT sibling, and P-core/E-core topology discovery respecting OS affinity.
+inline CpuCoreTopology cpu_core_topology() {
+    CpuCoreTopology topo{};
+    topo.logical_cores = cpu_logical_cores();
 #if defined(__linux__)
-    std::set<std::pair<int, int>> cores;
+    cpu_set_t allowed{};
+    CPU_ZERO(&allowed);
+    const bool have_mask = (sched_getaffinity(0, sizeof(allowed), &allowed) == 0);
+    auto read_line = [](const std::string & p) -> std::string {
+        std::ifstream f(p);
+        std::string s;
+        return std::getline(f, s) ? s : std::string{};
+    };
+    std::map<std::vector<int32_t>, int64_t> core_perf;
+    int32_t allowed_logical = 0;
     if (DIR * dir = opendir("/sys/devices/system/cpu")) {
         while (struct dirent * ent = readdir(dir)) {
             if (std::strncmp(ent->d_name, "cpu", 3) != 0) { continue; }
             if (ent->d_name[3] < '0' || ent->d_name[3] > '9') { continue; }
-            const std::string base = std::string("/sys/devices/system/cpu/") + ent->d_name + "/topology/";
-            std::ifstream fp(base + "physical_package_id");
-            std::ifstream fc(base + "core_id");
-            int pkg = 0, cid = 0;
-            if ((fp >> pkg) && (fc >> cid)) {
-                cores.emplace(pkg, cid);
+            char * end = nullptr;
+            const long cid = std::strtol(ent->d_name + 3, &end, 10);
+            if (!end || *end != '\0' || cid < 0 || cid >= CPU_SETSIZE) { continue; }
+            if (have_mask && !CPU_ISSET(static_cast<int>(cid), &allowed)) { continue; }
+            const std::string base = std::string("/sys/devices/system/cpu/") + ent->d_name + "/";
+            const std::string online_s = read_line(base + "online");
+            if (!online_s.empty() && online_s[0] == '0') { continue; }
+            ++allowed_logical;
+            std::vector<int32_t> sibs = parse_cpu_list_text(read_line(base + "topology/core_cpus_list"));
+            if (sibs.empty()) {
+                sibs = parse_cpu_list_text(read_line(base + "topology/thread_siblings_list"));
             }
+            if (sibs.empty()) {
+                sibs.push_back(static_cast<int32_t>(cid));
+            }
+            if (have_mask) {
+                sibs.erase(std::remove_if(sibs.begin(), sibs.end(), [&](int32_t s) {
+                    return s < 0 || s >= CPU_SETSIZE || !CPU_ISSET(s, &allowed);
+                }), sibs.end());
+            }
+            if (sibs.empty()) { continue; }
+            int64_t perf = 0;
+            const std::string cap_s = read_line(base + "cpu_capacity");
+            if (!cap_s.empty()) {
+                perf = std::strtoll(cap_s.c_str(), nullptr, 10);
+            } else {
+                const std::string freq_s = read_line(base + "cpufreq/cpuinfo_max_freq");
+                if (!freq_s.empty()) { perf = std::strtoll(freq_s.c_str(), nullptr, 10); }
+            }
+            auto it = core_perf.find(sibs);
+            if (it == core_perf.end()) { core_perf.emplace(sibs, perf); }
+            else if (perf > it->second) { it->second = perf; }
         }
         closedir(dir);
     }
-    if (!cores.empty()) { return static_cast<int32_t>(cores.size()); }
-#elif defined(__APPLE__)
-    int phys = 0;
-    size_t len = sizeof(phys);
-    if (sysctlbyname("hw.physicalcpu", &phys, &len, nullptr, 0) == 0 && phys > 0) {
-        return static_cast<int32_t>(phys);
+    if (!core_perf.empty()) {
+        topo.logical_cores = std::max<int32_t>(1, allowed_logical);
+        topo.physical_cores = static_cast<int32_t>(core_perf.size());
+        int64_t max_p = 0, min_p = std::numeric_limits<int64_t>::max();
+        for (const auto & [sibs, perf] : core_perf) {
+            (void) sibs;
+            if (perf > 0) {
+                max_p = std::max(max_p, perf);
+                min_p = std::min(min_p, perf);
+            }
+        }
+        const bool hybrid = (max_p > 0 && min_p > 0 && min_p < max_p &&
+                             static_cast<double>(max_p - min_p) / static_cast<double>(max_p) >= 0.10);
+        const int64_t thresh = static_cast<int64_t>(static_cast<double>(max_p) * 0.90);
+        topo.is_hybrid = hybrid;
+        for (const auto & [sibs, perf] : core_perf) {
+            if (!hybrid || perf <= 0 || perf >= thresh) {
+                topo.p_core_ids.push_back(sibs[0]);
+            } else {
+                topo.e_core_ids.push_back(sibs[0]);
+            }
+            for (size_t i = 1; i < sibs.size(); ++i) {
+                topo.smt_siblings.push_back(sibs[i]);
+            }
+        }
+        return topo;
     }
+#elif defined(_WIN32)
+    DWORD len = 0;
+    (void) GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len > 0) {
+        std::vector<uint8_t> buf(len);
+        if (GetLogicalProcessorInformationEx(
+                RelationProcessorCore,
+                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
+                &len)) {
+            struct CoreRec { int32_t first_id; std::vector<int32_t> sibs; uint8_t eff; };
+            std::vector<CoreRec> recs;
+            uint8_t max_eff = 0, min_eff = 255;
+            size_t off = 0;
+            int32_t log_count = 0;
+            while (off + sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) <= len) {
+                auto * info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
+                if (info->Size == 0 || off + info->Size > len) { break; }
+                if (info->Relationship == RelationProcessorCore && info->Processor.GroupCount >= 1) {
+                    const auto & gm = info->Processor.GroupMask[0];
+                    if (gm.Group == 0) {
+                        CoreRec rec{-1, {}, info->Processor.EfficiencyClass};
+                        for (int bit = 0; bit < 64; ++bit) {
+                            if ((gm.Mask & (KAFFINITY{1} << bit)) != 0) {
+                                if (rec.first_id < 0) { rec.first_id = bit; }
+                                rec.sibs.push_back(bit);
+                                ++log_count;
+                            }
+                        }
+                        if (!rec.sibs.empty()) {
+                            max_eff = std::max(max_eff, rec.eff);
+                            min_eff = std::min(min_eff, rec.eff);
+                            recs.push_back(std::move(rec));
+                        }
+                    }
+                }
+                off += info->Size;
+            }
+            if (!recs.empty()) {
+                topo.logical_cores = std::max<int32_t>(1, log_count);
+                topo.physical_cores = static_cast<int32_t>(recs.size());
+                topo.is_hybrid = (max_eff > min_eff);
+                for (const auto & r : recs) {
+                    if (!topo.is_hybrid || r.eff == max_eff) { topo.p_core_ids.push_back(r.first_id); }
+                    else { topo.e_core_ids.push_back(r.first_id); }
+                    for (size_t i = 1; i < r.sibs.size(); ++i) { topo.smt_siblings.push_back(r.sibs[i]); }
+                }
+                return topo;
+            }
+        }
+    }
+#elif defined(__APPLE__)
+    int phys = 0, perf0 = 0, perf1 = 0;
+    size_t sz = sizeof(int);
+    if (sysctlbyname("hw.physicalcpu", &phys, &sz, nullptr, 0) == 0 && phys > 0) {
+        topo.physical_cores = phys;
+    } else {
+        topo.physical_cores = std::max<int32_t>(1, topo.logical_cores > 1 ? topo.logical_cores / 2 : 1);
+    }
+    sz = sizeof(int);
+    const bool has_p0 = (sysctlbyname("hw.perflevel0.physicalcpu", &perf0, &sz, nullptr, 0) == 0 && perf0 > 0);
+    sz = sizeof(int);
+    const bool has_p1 = (sysctlbyname("hw.perflevel1.physicalcpu", &perf1, &sz, nullptr, 0) == 0 && perf1 > 0);
+    topo.is_hybrid = has_p0 && has_p1;
+    const int32_t pcount = topo.is_hybrid ? perf0 : topo.physical_cores;
+    for (int32_t i = 0; i < pcount; ++i) { topo.p_core_ids.push_back(i); }
+    if (topo.is_hybrid) {
+        for (int32_t i = 0; i < perf1; ++i) { topo.e_core_ids.push_back(pcount + i); }
+    }
+    return topo;
 #endif
-    const int32_t log = cpu_logical_cores();
-    return log > 1 ? (log / 2) : 1;
+    topo.physical_cores = std::max<int32_t>(1, topo.logical_cores > 1 ? topo.logical_cores / 2 : 1);
+    for (int32_t i = 0; i < topo.physical_cores; ++i) { topo.p_core_ids.push_back(i); }
+    return topo;
+}
+
+inline int32_t cpu_physical_cores() {
+    return cpu_core_topology().physical_cores;
+}
+
+// Opt-in portable thread affinity helper. Intersects requested IDs with OS/cgroup allowed set;
+// safely returns false (no-op) on unsupported platforms or empty/disallowed masks.
+inline bool set_current_thread_affinity(const std::vector<int32_t> & cpu_ids) {
+    if (cpu_ids.empty()) { return false; }
+#if defined(__linux__)
+    cpu_set_t allowed{};
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) { return false; }
+    cpu_set_t target{};
+    CPU_ZERO(&target);
+    int added = 0;
+    for (int32_t id : cpu_ids) {
+        if (id >= 0 && id < CPU_SETSIZE && CPU_ISSET(id, &allowed)) {
+            CPU_SET(id, &target);
+            ++added;
+        }
+    }
+    if (added == 0) { return false; }
+    return pthread_setaffinity_np(pthread_self(), sizeof(target), &target) == 0;
+#elif defined(_WIN32)
+    DWORD_PTR mask = 0;
+    for (int32_t id : cpu_ids) {
+        if (id >= 0 && id < static_cast<int32_t>(sizeof(DWORD_PTR) * 8)) {
+            mask |= (DWORD_PTR{1} << id);
+        }
+    }
+    if (mask == 0) { return false; }
+    return SetThreadAffinityMask(GetCurrentThread(), mask) != 0;
+#else
+    (void) cpu_ids;
+    return false;
+#endif
+}
+
+inline bool pin_current_thread_to_p_cores() {
+    const auto topo = cpu_core_topology();
+    return set_current_thread_affinity(topo.p_core_ids);
 }
 
 inline double cpu_package_temp_c() {

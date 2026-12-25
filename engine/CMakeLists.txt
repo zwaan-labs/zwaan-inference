@@ -72,6 +72,7 @@ add_library(zwaan_native_core_objs OBJECT
     src/zwaan_gguf_loader.cpp
     src/zwaan_gguf_kv.cpp
     src/zwaan_buffer_pool.cpp
+    src/zwaan_cpu_isa.cpp
     src/zwaan_residency.cpp
 )
 target_compile_options(zwaan_native_core_objs PRIVATE ${ZWAAN_WARN_FLAGS})

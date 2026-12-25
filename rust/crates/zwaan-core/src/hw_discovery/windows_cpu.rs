@@ -1,4 +1,41 @@
-//! Windows CPU topology discovery via Win32 `GetLogicalProcessorInformation` and x86 CPUID.
+//! Windows CPU topology discovery via Win32 `GetLogicalProcessorInformationEx`
+//! (detecting hybrid `EfficiencyClass` P/E cores) with legacy fallback and x86 CPUID.
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WinCoreRecord {
+    pub efficiency_class: u8,
+    pub logical_ids: Vec<usize>,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn classify_windows_hybrid_cores(
+    records: &[WinCoreRecord],
+) -> (bool, Vec<usize>, Vec<usize>, Option<String>) {
+    if records.is_empty() {
+        return (false, Vec::new(), Vec::new(), None);
+    }
+    let max_eff = records.iter().map(|r| r.efficiency_class).max().unwrap_or(0);
+    let min_eff = records.iter().map(|r| r.efficiency_class).min().unwrap_or(0);
+    let is_hybrid = max_eff > min_eff;
+    let mut p_ids = Vec::new();
+    let mut e_ids = Vec::new();
+    for r in records {
+        if !is_hybrid || r.efficiency_class == max_eff {
+            p_ids.extend_from_slice(&r.logical_ids);
+        } else {
+            e_ids.extend_from_slice(&r.logical_ids);
+        }
+    }
+    p_ids.sort_unstable();
+    p_ids.dedup();
+    e_ids.sort_unstable();
+    e_ids.dedup();
+    let mask = is_hybrid
+        .then(|| super::format_cpu_mask_hex(&p_ids))
+        .flatten();
+    (is_hybrid, p_ids, e_ids, mask)
+}
 
 #[cfg(any(windows, test))]
 pub(crate) fn parse_x86_cpuid_brand(leaves: &[[u32; 4]; 3]) -> Option<String> {
@@ -76,6 +113,11 @@ pub(crate) fn discover_cpu_topology_windows() -> super::CpuTopology {
             buffer: *mut SystemLogicalProcessorInformation,
             returned_length: *mut u32,
         ) -> i32;
+        fn GetLogicalProcessorInformationEx(
+            relationship_type: u32,
+            buffer: *mut u8,
+            returned_length: *mut u32,
+        ) -> i32;
     }
 
     const REL_PROCESSOR_CORE: u32 = 0;
@@ -88,6 +130,50 @@ pub(crate) fn discover_cpu_topology_windows() -> super::CpuTopology {
     let mut physical_cores = 0usize;
     let mut numa_nodes = 0usize;
     let mut caches = CpuCacheHierarchy::default();
+    let mut core_records: Vec<WinCoreRecord> = Vec::new();
+
+    // Prefer GetLogicalProcessorInformationEx to capture Windows 10/11 EfficiencyClass P/E cores.
+    #[cfg(target_pointer_width = "64")]
+    {
+        let mut ex_len: u32 = 0;
+        unsafe {
+            let _ = GetLogicalProcessorInformationEx(REL_PROCESSOR_CORE, std::ptr::null_mut(), &mut ex_len);
+        }
+        if ex_len > 0 {
+            let mut ex_buf = vec![0u8; ex_len as usize];
+            if unsafe { GetLogicalProcessorInformationEx(REL_PROCESSOR_CORE, ex_buf.as_mut_ptr(), &mut ex_len) } != 0 {
+                let mut off = 0usize;
+                while off + 48 <= ex_len as usize {
+                    let rel = u32::from_le_bytes(ex_buf[off..off + 4].try_into().unwrap());
+                    let sz = u32::from_le_bytes(ex_buf[off + 4..off + 8].try_into().unwrap()) as usize;
+                    if sz == 0 || off + sz > ex_len as usize {
+                        break;
+                    }
+                    if rel == REL_PROCESSOR_CORE && sz >= 48 {
+                        let eff = ex_buf[off + 9];
+                        let group_count = u16::from_le_bytes(ex_buf[off + 30..off + 32].try_into().unwrap());
+                        let group = u16::from_le_bytes(ex_buf[off + 40..off + 42].try_into().unwrap());
+                        if group_count >= 1 && group == 0 {
+                            let mask = u64::from_le_bytes(ex_buf[off + 32..off + 40].try_into().unwrap());
+                            let mut ids = Vec::new();
+                            for bit in 0..64 {
+                                if (mask & (1u64 << bit)) != 0 {
+                                    ids.push(bit);
+                                }
+                            }
+                            if !ids.is_empty() {
+                                core_records.push(WinCoreRecord {
+                                    efficiency_class: eff,
+                                    logical_ids: ids,
+                                });
+                            }
+                        }
+                    }
+                    off += sz;
+                }
+            }
+        }
+    }
 
     let elem_size = std::mem::size_of::<SystemLogicalProcessorInformation>();
     let mut ret_len: u32 = 0;
@@ -144,21 +230,38 @@ pub(crate) fn discover_cpu_topology_windows() -> super::CpuTopology {
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     let model_name = std::env::consts::ARCH.to_string();
 
+    let (is_hybrid_pe, p_core_logical_ids, e_core_logical_ids, p_core_cpu_mask) =
+        if !core_records.is_empty() {
+            classify_windows_hybrid_cores(&core_records)
+        } else {
+            (false, (0..physical_cores).collect(), Vec::new(), None)
+        };
+    let p_phys = if is_hybrid_pe {
+        let max_eff = core_records.iter().map(|r| r.efficiency_class).max().unwrap_or(0);
+        core_records.iter().filter(|r| r.efficiency_class == max_eff).count().max(1)
+    } else {
+        physical_cores.max(1)
+    };
+
     CpuTopology {
         model_name,
         arch: std::env::consts::ARCH.to_string(),
         logical_cores,
         physical_cores,
         smt_enabled,
-        is_hybrid_pe: false,
-        p_core_logical_ids: (0..physical_cores).collect(),
-        e_core_logical_ids: Vec::new(),
+        is_hybrid_pe,
+        p_core_logical_ids,
+        e_core_logical_ids,
         numa_nodes,
         caches,
         isa: detect_cpu_isa(),
-        recommended_decode_threads: physical_cores.max(1),
-        recommended_batch_threads: logical_cores.max(physical_cores.max(1)),
-        p_core_cpu_mask: None,
+        recommended_decode_threads: p_phys,
+        recommended_batch_threads: if is_hybrid_pe {
+            physical_cores.max(p_phys)
+        } else {
+            logical_cores.max(p_phys)
+        },
+        p_core_cpu_mask,
     }
 }
 
@@ -181,5 +284,20 @@ mod tests {
             Some("AMD Ryzen 7 6800H with Radeon Graphics")
         );
         assert_eq!(parse_x86_cpuid_brand(&[[0u32; 4]; 3]), None);
+    }
+
+    #[test]
+    fn classifies_windows_hybrid_efficiency_classes() {
+        let recs = vec![
+            WinCoreRecord { efficiency_class: 1, logical_ids: vec![0, 1] },
+            WinCoreRecord { efficiency_class: 1, logical_ids: vec![2, 3] },
+            WinCoreRecord { efficiency_class: 0, logical_ids: vec![4] },
+            WinCoreRecord { efficiency_class: 0, logical_ids: vec![5] },
+        ];
+        let (hybrid, p, e, mask) = classify_windows_hybrid_cores(&recs);
+        assert!(hybrid);
+        assert_eq!(p, vec![0, 1, 2, 3]);
+        assert_eq!(e, vec![4, 5]);
+        assert_eq!(mask.as_deref(), Some("0xf"));
     }
 }

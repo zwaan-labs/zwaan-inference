@@ -2,6 +2,7 @@
 // Zero llama.cpp dependencies (pure libggml backend + event APIs).
 
 #include "zwaan_moe_streamer.h"
+#include "zwaan_repack_loader.h"
 
 #include <algorithm>
 #include <chrono>
@@ -850,7 +851,7 @@ bool NativeMoEStreamer::is_layer_pinned_on_gpu(int32_t layer_idx) const {
         return true;
     }
     const auto * t = layer_src_[static_cast<size_t>(layer_idx)].down_exps;
-    return t && t->buffer && !ggml_backend_buffer_is_host(t->buffer);
+    return t && t->buffer && !is_host_or_cpu_repack_buffer(t->buffer);
 }
 
 } // namespace zwaan::native

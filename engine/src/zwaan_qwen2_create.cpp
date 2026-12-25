@@ -3,6 +3,7 @@
 
 #include "zwaan_kv_policy.h"
 #include "zwaan_qwen2_runner.h"
+#include "zwaan_repack_loader.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -505,7 +506,7 @@ ExecResult Qwen2Runner::create(
     // Collect CPU-resident routed MoE expert stats directly from materialized layers.
     for (const auto & lw : model.layers()) {
         for (ggml_tensor * et : {lw.ffn_gate_exps, lw.ffn_up_exps, lw.ffn_down_exps, lw.ffn_gate_up_exps}) {
-            if (!et || !et->buffer || !ggml_backend_buffer_is_host(et->buffer)) { continue; }
+            if (!et || !et->buffer || !is_host_or_cpu_repack_buffer(et->buffer)) { continue; }
             const uint64_t nb = static_cast<uint64_t>(ggml_nbytes(et));
             r->cpu_exp_bytes_ += nb;
             r->max_cpu_exp_tensor_bytes_ = std::max(r->max_cpu_exp_tensor_bytes_, nb);

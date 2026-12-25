@@ -250,6 +250,12 @@ int main() {
             check(r4.ok && m4 && m4->stats().repack_anon_bytes > 0, "4T parallel Q4_0 repack load ok");
             if (m4) {
                 check(m4->stats().repack_source_reclaimed_bytes > 0, "4T repack reclaimed mmap source pages");
+                check(!m4->layers().empty() && m4->layers()[0].ffn_gate_exps != nullptr &&
+                          is_host_or_cpu_repack_buffer(m4->layers()[0].ffn_gate_exps->buffer),
+                      "CPU_REPACK buffer recognized as CPU-resident host buffer");
+                check(!m4->layers().empty() && m4->layers()[0].ffn_gate_exps != nullptr &&
+                          !ggml_backend_buffer_is_host(m4->layers()[0].ffn_gate_exps->buffer),
+                      "regression guard: GGML CPU_REPACK reports is_host()==false");
                 // Verify raw un-repacked GGUF slice remains readable for ExpertCache coexistence!
                 const TensorDesc * td = m4->gguf().find_tensor("blk.0.ffn_gate_exps.weight");
                 if (td) {

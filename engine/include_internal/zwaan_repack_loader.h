@@ -13,6 +13,7 @@
 #include "zwaan_weight_loader.h"
 
 #include <cstdint>
+#include <cstring>
 #include <unordered_set>
 #include <vector>
 
@@ -30,6 +31,17 @@ struct RepackHeadroomPlan {
     int32_t  workers         = 1; // clamped to fit peak concurrent source pages safely
     RepackSkipReason skip_reason = RepackSkipReason::None;
 };
+
+// GGML's CPU_REPACK buffer type sets .is_host = nullptr (repack.cpp:5271), so
+// ggml_backend_buffer_is_host() returns false for repacked host MoE experts.
+// Treat both regular host buffers and CPU_REPACK buffers as CPU-resident.
+inline bool is_host_or_cpu_repack_buffer(ggml_backend_buffer_t buf) {
+    if (!buf) { return false; }
+    if (ggml_backend_buffer_is_host(buf)) { return true; }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
+    const char * nm = buft ? ggml_backend_buft_name(buft) : nullptr;
+    return nm && std::strcmp(nm, "CPU_REPACK") == 0;
+}
 
 // Pure dynamic admission & worker-budget calculator (unit-testable with synthetic snapshots).
 RepackHeadroomPlan plan_cpu_repack_headroom(

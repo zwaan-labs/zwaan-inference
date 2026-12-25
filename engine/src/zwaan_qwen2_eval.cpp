@@ -3,6 +3,7 @@
 
 #include "zwaan_hybrid_ops.h"
 #include "zwaan_qwen2_runner.h"
+#include "zwaan_repack_loader.h"
 
 #include <algorithm>
 #include <chrono>
@@ -800,7 +801,7 @@ ExecResult Qwen2Runner::eval_ubatch(
             if (ref.layer < layers.size()) {
                 const auto & lw = layers[ref.layer];
                 const ggml_tensor * ew = lw.ffn_down_exps ? lw.ffn_down_exps : lw.ffn_gate_exps;
-                if (ew && ew->buffer && !ggml_backend_buffer_is_host(ew->buffer)) { bkind = 1u; }
+                if (ew && ew->buffer && !is_host_or_cpu_repack_buffer(ew->buffer)) { bkind = 1u; }
             }
             RoutingRingEntry rec{};
             rec.step           = routing_step_;

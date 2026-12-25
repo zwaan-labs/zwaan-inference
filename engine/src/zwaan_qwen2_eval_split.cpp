@@ -59,29 +59,36 @@ bool Qwen2Runner::try_eval_split_decode(
         return true;
     }
     const bool single_seq_f = !cfg_.paged_kv && kv_.is_contiguous_single_seq();
-    auto build_1row_mask = [&](PinnedHostBuf & buf, int64_t swa_w, const void *& out_ptr, size_t & out_bytes) {
+    const bool swa_ring = !cfg_.paged_kv && kv_.is_swa_ring_active();
+    const int32_t n_kv_swa = swa_ring ? std::min<int32_t>(n_kv, kv_.swa_kv_capacity()) : n_kv;
+    auto build_1row_mask = [&](PinnedHostBuf & buf, int64_t swa_w, int32_t eff_n_kv, bool use_ring, const void *& out_ptr, size_t & out_bytes) {
         out_ptr = nullptr; out_bytes = 0;
         if (use_flash_attn_) {
             const uint16_t h_zero = f32_to_f16_mask_sd(0.0f);
             const uint16_t h_ninf = f32_to_f16_mask_sd(-INFINITY);
-            out_bytes = static_cast<size_t>(n_kv) * sizeof(uint16_t);
+            out_bytes = static_cast<size_t>(eff_n_kv) * sizeof(uint16_t);
             buf.ensure_bytes(out_bytes);
             uint16_t * row = buf.as<uint16_t>();
             const int32_t p_i = plan_positions[0];
             const int32_t p_min = (swa_w > 0) ? std::max<int32_t>(0, p_i - static_cast<int32_t>(swa_w) + 1) : 0;
-            if (single_seq_f) {
-                const int32_t lo = std::min<int32_t>(std::max<int32_t>(0, p_min), n_kv);
-                const int32_t hi = std::min<int32_t>(std::max<int32_t>(lo, p_i + 1), n_kv);
+            if (use_ring) {
+                for (int32_t c = 0; c < eff_n_kv; ++c) {
+                    const int32_t cp = kv_.swa_cell_pos(c);
+                    row[c] = (cp >= 0 && cp >= p_min && cp <= p_i) ? h_zero : h_ninf;
+                }
+            } else if (single_seq_f) {
+                const int32_t lo = std::min<int32_t>(std::max<int32_t>(0, p_min), eff_n_kv);
+                const int32_t hi = std::min<int32_t>(std::max<int32_t>(lo, p_i + 1), eff_n_kv);
                 if (lo > 0) { std::fill_n(row, static_cast<size_t>(lo), h_ninf); }
                 if (hi > lo) { std::memset(row + lo, 0, static_cast<size_t>(hi - lo) * sizeof(uint16_t)); }
-                if (hi < n_kv) { std::fill_n(row + hi, static_cast<size_t>(n_kv - hi), h_ninf); }
+                if (hi < eff_n_kv) { std::fill_n(row + hi, static_cast<size_t>(eff_n_kv - hi), h_ninf); }
             } else if (!cfg_.paged_kv) {
                 const int32_t s_i = plan_seq_ids[0];
-                for (int32_t c = 0; c < n_kv; ++c) {
+                for (int32_t c = 0; c < eff_n_kv; ++c) {
                     row[c] = (kv_.cell_seq_id(c) == s_i && kv_.cell_pos(c) >= p_min && kv_.cell_pos(c) <= p_i) ? h_zero : h_ninf;
                 }
             } else {
-                std::fill_n(row, static_cast<size_t>(n_kv), h_ninf);
+                std::fill_n(row, static_cast<size_t>(eff_n_kv), h_ninf);
                 std::vector<uint32_t> slots;
                 pkv_.seq_block_slots(plan_seq_ids[0], slots);
                 const uint32_t bs = pkv_.block_size();
@@ -89,26 +96,31 @@ bool Qwen2Runner::try_eval_split_decode(
                     const size_t lb = static_cast<size_t>(cp) / bs;
                     if (lb < slots.size() && slots[lb] != std::numeric_limits<uint32_t>::max()) {
                         const int32_t c = static_cast<int32_t>(slots[lb] * bs + (static_cast<uint32_t>(cp) % bs));
-                        if (c >= 0 && c < n_kv) { row[c] = h_zero; }
+                        if (c >= 0 && c < eff_n_kv) { row[c] = h_zero; }
                     }
                 }
             }
             out_ptr = row;
         } else {
-            out_bytes = static_cast<size_t>(n_kv) * sizeof(float);
+            out_bytes = static_cast<size_t>(eff_n_kv) * sizeof(float);
             buf.ensure_bytes(out_bytes);
             float * row = buf.as<float>();
             const int32_t p_i = plan_positions[0];
             const int32_t p_min = (swa_w > 0) ? std::max<int32_t>(0, p_i - static_cast<int32_t>(swa_w) + 1) : 0;
-            if (single_seq_f) {
-                for (int32_t c = 0; c < n_kv; ++c) { row[c] = (c >= p_min && c <= p_i) ? 0.0f : -INFINITY; }
+            if (use_ring) {
+                for (int32_t c = 0; c < eff_n_kv; ++c) {
+                    const int32_t cp = kv_.swa_cell_pos(c);
+                    row[c] = (cp >= 0 && cp >= p_min && cp <= p_i) ? 0.0f : -INFINITY;
+                }
+            } else if (single_seq_f) {
+                for (int32_t c = 0; c < eff_n_kv; ++c) { row[c] = (c >= p_min && c <= p_i) ? 0.0f : -INFINITY; }
             } else if (!cfg_.paged_kv) {
                 const int32_t s_i = plan_seq_ids[0];
-                for (int32_t c = 0; c < n_kv; ++c) {
+                for (int32_t c = 0; c < eff_n_kv; ++c) {
                     row[c] = (kv_.cell_seq_id(c) == s_i && kv_.cell_pos(c) >= p_min && kv_.cell_pos(c) <= p_i) ? 0.0f : -INFINITY;
                 }
             } else {
-                std::fill_n(row, static_cast<size_t>(n_kv), -INFINITY);
+                std::fill_n(row, static_cast<size_t>(eff_n_kv), -INFINITY);
                 std::vector<uint32_t> slots;
                 pkv_.seq_block_slots(plan_seq_ids[0], slots);
                 const uint32_t bs = pkv_.block_size();
@@ -116,7 +128,7 @@ bool Qwen2Runner::try_eval_split_decode(
                     const size_t lb = static_cast<size_t>(cp) / bs;
                     if (lb < slots.size() && slots[lb] != std::numeric_limits<uint32_t>::max()) {
                         const int32_t c = static_cast<int32_t>(slots[lb] * bs + (static_cast<uint32_t>(cp) % bs));
-                        if (c >= 0 && c < n_kv) { row[c] = 0.0f; }
+                        if (c >= 0 && c < eff_n_kv) { row[c] = 0.0f; }
                     }
                 }
             }
@@ -125,8 +137,8 @@ bool Qwen2Runner::try_eval_split_decode(
     };
     const void * mg_ptr = nullptr, * ms_ptr = nullptr;
     size_t mg_b = 0, ms_b = 0;
-    if (has_global_attn_) { build_1row_mask(pinned_mask_, 0, mg_ptr, mg_b); }
-    if (arch.any_swa_layer) { build_1row_mask(pinned_mask_swa_, arch.sliding_window, ms_ptr, ms_b); }
+    if (has_global_attn_) { build_1row_mask(pinned_mask_, 0, n_kv, false, mg_ptr, mg_b); }
+    if (arch.any_swa_layer) { build_1row_mask(pinned_mask_swa_, arch.sliding_window, n_kv_swa, swa_ring, ms_ptr, ms_b); }
 
     float * full_lg = nullptr;
     if (!use_gpu_argmax) {

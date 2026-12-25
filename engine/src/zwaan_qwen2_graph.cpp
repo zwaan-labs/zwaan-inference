@@ -22,6 +22,7 @@ void Qwen2Runner::pin_graph_inputs_to_gpu(const GraphHandles & gh) {
     if (gh.inp_embd)     { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_embd,     gpu_backend_); }
     if (gh.inp_pos)      { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_pos,      gpu_backend_); }
     if (gh.inp_kv_idxs)  { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_kv_idxs,  gpu_backend_); }
+    if (gh.inp_kv_idxs_swa) { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_kv_idxs_swa, gpu_backend_); }
     if (gh.inp_mask)     { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_mask,     gpu_backend_); }
     if (gh.inp_mask_swa) { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_mask_swa, gpu_backend_); }
     if (gh.inp_out_id)   { ggml_backend_sched_set_tensor_backend(sched_, gh.inp_out_id,   gpu_backend_); }
@@ -140,6 +141,15 @@ bool Qwen2Runner::build_graph(
     ggml_set_name(inp_kv_idxs, "inp_kv_idxs");
     ggml_set_input(inp_kv_idxs);
 
+    const bool swa_ring = !cfg_.paged_kv && kv_.is_swa_ring_active();
+    const int32_t n_kv_swa = swa_ring ? std::min<int32_t>(n_kv, kv_.swa_kv_capacity()) : n_kv;
+    ggml_tensor * inp_kv_idxs_swa = nullptr;
+    if (swa_ring && arch.any_swa_layer) {
+        inp_kv_idxs_swa = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n_tokens);
+        ggml_set_name(inp_kv_idxs_swa, "inp_kv_idxs_swa");
+        ggml_set_input(inp_kv_idxs_swa);
+    }
+
     const ggml_type mask_type = use_flash_attn_ ? GGML_TYPE_F16 : GGML_TYPE_F32;
     bool has_global_layer = false;
     for (int64_t il = 0; il < arch.n_layers; ++il) {
@@ -161,7 +171,7 @@ bool Qwen2Runner::build_graph(
 
     ggml_tensor * inp_mask_swa = nullptr;
     if (arch.any_swa_layer) {
-        inp_mask_swa = ggml_new_tensor_4d(ctx, mask_type, n_kv, n_tokens, 1, 1);
+        inp_mask_swa = ggml_new_tensor_4d(ctx, mask_type, n_kv_swa, n_tokens, 1, 1);
         ggml_set_name(inp_mask_swa, "KQ_mask_swa");
         ggml_set_input(inp_mask_swa);
     }
@@ -437,11 +447,14 @@ bool Qwen2Runner::build_graph(
         }
 
         // 3e. Position-invariant KV cache write via ggml_set_rows (skipped on shared-KV layers)
+        const bool layer_is_ring = is_swa && swa_ring && kv_.layer_is_swa_ring(layer_idx);
+        const int32_t layer_n_kv = layer_is_ring ? n_kv_swa : n_kv;
+        ggml_tensor * layer_kv_idxs = layer_is_ring ? inp_kv_idxs_swa : inp_kv_idxs;
         if (has_kv_l) {
             ggml_tensor * k_flat = ggml_view_2d(ctx, Kcur, hd_k * hkv_l, n_tokens, Kcur->nb[2], 0);
             ggml_tensor * v_flat = ggml_reshape_2d(ctx, Vcur, hd_v * hkv_l, n_tokens);
-            ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_k_layer(layer_idx), k_flat, inp_kv_idxs));
-            ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_v_layer(layer_idx), v_flat, inp_kv_idxs));
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_k_layer(layer_idx), k_flat, layer_kv_idxs));
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_v_layer(layer_idx), v_flat, layer_kv_idxs));
         }
 
         // 3f. Causal GQA/MQA/MHA Attention (FlashAttention or Standard) + optional softcap
@@ -449,13 +462,16 @@ bool Qwen2Runner::build_graph(
             ctx, Qcur, Qcur->ne[0], Qcur->ne[1], n_tokens, 1,
             Qcur->nb[1], Qcur->nb[2], Qcur->nb[2] * n_tokens, 0);
         ggml_tensor * q_perm = ggml_permute(ctx, q4, 0, 2, 1, 3);
-        ggml_tensor * k_perm = ggml_permute(ctx, kv_build_k_read_view(ctx, layer_idx, n_kv), 0, 2, 1, 3);
-        ggml_tensor * v_perm = ggml_permute(ctx, kv_build_v_read_view(ctx, layer_idx, n_kv), 0, 2, 1, 3);
+        ggml_tensor * k_perm = ggml_permute(ctx, kv_build_k_read_view(ctx, layer_idx, layer_n_kv), 0, 2, 1, 3);
+        ggml_tensor * v_perm = ggml_permute(ctx, kv_build_v_read_view(ctx, layer_idx, layer_n_kv), 0, 2, 1, 3);
 
         if (use_flash_attn_) {
             cur = ggml_flash_attn_ext(ctx, q_perm, k_perm, v_perm, layer_mask,
                                       kq_scale, 0.0f, arch.attn_logit_softcap);
-            ggml_flash_attn_ext_set_n_kv_max(cur, 0);
+            const int32_t fa_n_kv_max = (is_swa && arch.sliding_window > 0)
+                ? static_cast<int32_t>(std::min<int64_t>(arch.sliding_window, layer_n_kv))
+                : 0;
+            ggml_flash_attn_ext_set_n_kv_max(cur, fa_n_kv_max);
             ggml_prec_set_acc(cur, GGML_PREC_F32);
             ops::set_indexed_name(cur, "__fattn__", layer_idx);
             if (ggml_tensor * v_rot = kv_v_rot()) {
@@ -638,6 +654,7 @@ bool Qwen2Runner::build_graph(
     out_h.inp_embd     = inp_embd;
     out_h.inp_pos      = inp_pos;
     out_h.inp_kv_idxs  = inp_kv_idxs;
+    out_h.inp_kv_idxs_swa = inp_kv_idxs_swa;
     out_h.inp_mask     = inp_mask;
     out_h.inp_mask_swa = inp_mask_swa;
     out_h.inp_out_id   = inp_out_id;

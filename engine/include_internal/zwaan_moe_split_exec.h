@@ -176,6 +176,7 @@ private:
     int32_t                   n_vocab_        = 0;
     int32_t                   n_used_         = 0;
     int32_t                   built_n_kv_     = 0;
+    int32_t                   built_n_kv_swa_ = 0;
     const void *              built_kv_tag_   = nullptr;
     uint64_t                  built_arena_gen_ = 0;
     bool                      has_failed_arena_gen_ = false;
@@ -197,6 +198,7 @@ private:
     ggml_tensor *             io_miss_sum_    = nullptr;
     ggml_tensor *             io_pos_         = nullptr;
     ggml_tensor *             io_kv_idx_      = nullptr;
+    ggml_tensor *             io_kv_idx_swa_  = nullptr;
     ggml_tensor *             io_mask_        = nullptr;
     ggml_tensor *             io_mask_swa_    = nullptr;
     ggml_tensor *             io_logits_      = nullptr;
@@ -221,6 +223,7 @@ private:
     float *                   h_miss_sum_     = nullptr;
     int32_t *                 h_pos_          = nullptr;
     int64_t *                 h_kv_idx_       = nullptr;
+    int64_t *                 h_kv_idx_swa_   = nullptr;
     int32_t *                 h_argmax_       = nullptr;
     float *                   h_logits_sum_   = nullptr;
 

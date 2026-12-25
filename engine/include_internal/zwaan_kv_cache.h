@@ -42,6 +42,11 @@ struct KvCacheConfig {
     std::vector<int64_t> head_dim_k_per_layer;
     std::vector<int64_t> head_dim_v_per_layer;
     std::vector<int32_t> kv_source_layer; // -1 = owns slab, >=0 = reuses earlier layer's slab
+    // Optional SWA circular ring-buffer sizing (single-seq contiguous mode only).
+    int64_t              sliding_window  = 0;
+    int32_t              n_ubatch        = 0;
+    std::vector<uint8_t> is_swa_layer;    // 1 = sliding-window layer, 0 = global attention
+    bool                 enable_swa_ring = true;
 };
 
 // Lightweight non-owning view exposed to graph builders (future G4+ paged layouts can set page_size > 0).
@@ -84,6 +89,7 @@ struct BatchKvPlan {
     std::vector<int32_t> positions;
     std::vector<int32_t> saved_seq_n_used;
     std::vector<int32_t> allocated_cells;
+    std::vector<std::pair<int32_t, int32_t>> saved_swa_slots; // (ring_slot, prev_pos)
     std::string          error;
 };
 
@@ -109,6 +115,24 @@ public:
     int32_t     n_ctx() const { return cfg_.n_ctx; }
     int32_t     n_seq_max() const { return cfg_.n_seq_max; }
     int32_t     kv_size_padded() const { return kv_size_pad_; }
+    bool        is_swa_ring_active() const { return swa_ring_active_; }
+    int32_t     swa_kv_capacity() const { return swa_ring_active_ ? swa_cap_ : kv_size_pad_; }
+    bool        layer_is_swa_ring(int32_t il) const {
+        return swa_ring_active_ && il >= 0 && il < static_cast<int32_t>(layer_swa_ring_.size()) &&
+               layer_swa_ring_[static_cast<size_t>(il)] != 0;
+    }
+    int32_t     layer_kv_capacity(int32_t il) const {
+        return layer_is_swa_ring(il) ? swa_cap_ : kv_size_pad_;
+    }
+    int32_t     layer_active_kv_padded(int32_t il, int32_t global_n_kv) const {
+        return std::min<int32_t>(global_n_kv, layer_kv_capacity(il));
+    }
+    int32_t     swa_kv_slot(int32_t pos) const {
+        return (swa_ring_active_ && swa_cap_ > 0 && pos >= 0) ? (pos % swa_cap_) : pos;
+    }
+    int32_t     swa_cell_pos(int32_t cell) const {
+        return (cell >= 0 && cell < static_cast<int32_t>(swa_cell_pos_.size())) ? swa_cell_pos_[static_cast<size_t>(cell)] : -1;
+    }
     int32_t     n_used() const { return total_cells_used_; }
     int32_t     pos_max() const { return seq_pos_max(0); }
     ggml_type   type_k() const { return cfg_.type_k; }
@@ -205,6 +229,10 @@ private:
     bool                            allocated_        = false;
     std::vector<int32_t>            cell_seq_id_;
     std::vector<int32_t>            cell_pos_;
+    bool                            swa_ring_active_  = false;
+    int32_t                         swa_cap_          = 0;
+    std::vector<uint8_t>            layer_swa_ring_;
+    std::vector<int32_t>            swa_cell_pos_;
     std::vector<bool>               seq_active_;
     std::vector<int32_t>            seq_n_used_;
     std::vector<std::vector<int32_t>> seq_cells_;

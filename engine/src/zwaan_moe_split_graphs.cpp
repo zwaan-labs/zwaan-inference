@@ -233,7 +233,9 @@ bool MoESplitDecodeExecutor::rebuild_nkv_graphs(
         int32_t               n_kv,
         const NativeKvCache * kv_contig,
         const PagedKvCache *  kv_paged) {
-    if (n_kv > max_mask_nkv_ || !gpu_dev_) {
+    const bool swa_ring = !kv_paged && kv_contig && kv_contig->is_swa_ring_active();
+    const int32_t n_kv_swa = swa_ring ? std::min<int32_t>(n_kv, kv_contig->swa_kv_capacity()) : n_kv;
+    if (n_kv > max_mask_nkv_ || n_kv_swa > max_mask_swa_nkv_ || !gpu_dev_) {
         // Larger n_kv falls back cleanly to eval_ubatch.
         return false;
     }
@@ -271,8 +273,11 @@ bool MoESplitDecodeExecutor::rebuild_nkv_graphs(
             if (!ctx) { free_nkv_graphs(); return false; }
             ggml_cgraph * gf = ggml_new_graph_custom(ctx, cap, false);
 
+            const bool layer_is_ring = is_swa && swa_ring && kv_contig->layer_is_swa_ring(il);
+            const int32_t layer_n_kv = layer_is_ring ? n_kv_swa : n_kv;
+            ggml_tensor * layer_kv_idx = (layer_is_ring && io_kv_idx_swa_) ? io_kv_idx_swa_ : io_kv_idx_;
             ggml_tensor * mask_src = is_swa ? io_mask_swa_ : io_mask_;
-            ggml_tensor * mask_v = ggml_view_4d(ctx, mask_src, n_kv, 1, 1, 1,
+            ggml_tensor * mask_v = ggml_view_4d(ctx, mask_src, layer_n_kv, 1, 1, 1,
                                                 mask_src->nb[1], mask_src->nb[2], mask_src->nb[3], 0);
             ggml_tensor * inpSA = io_h_state_;
             ggml_tensor * cur = lw.attn_norm
@@ -312,21 +317,24 @@ bool MoESplitDecodeExecutor::rebuild_nkv_graphs(
                 if (v_rot) { Vcur = ops::apply_hadamard_rot(ctx, Vcur, v_rot); }
                 ggml_tensor * kv_k = kv_paged ? kv_paged->k_layer(il, kv_paged->default_exec_tier()) : kv_contig->k_layer(il);
                 ggml_tensor * kv_v = kv_paged ? kv_paged->v_layer(il, kv_paged->default_exec_tier()) : kv_contig->v_layer(il);
-                ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_k, ggml_view_2d(ctx, Kcur, hd_k * hkv_l, 1, Kcur->nb[2], 0), io_kv_idx_));
-                ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_v, ggml_reshape_2d(ctx, Vcur, hd_v * hkv_l, 1), io_kv_idx_));
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_k, ggml_view_2d(ctx, Kcur, hd_k * hkv_l, 1, Kcur->nb[2], 0), layer_kv_idx));
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_v, ggml_reshape_2d(ctx, Vcur, hd_v * hkv_l, 1), layer_kv_idx));
             }
 
             ggml_tensor * q4 = ggml_view_4d(ctx, Qcur, Qcur->ne[0], Qcur->ne[1], 1, 1, Qcur->nb[1], Qcur->nb[2], Qcur->nb[2], 0);
             ggml_tensor * qp = ggml_permute(ctx, q4, 0, 2, 1, 3);
-            ggml_tensor * kr = kv_paged ? kv_paged->build_k_read_view(ctx, il, kv_paged->default_exec_tier(), n_kv)
-                                        : kv_contig->build_k_read_view(ctx, il, n_kv);
-            ggml_tensor * vr = kv_paged ? kv_paged->build_v_read_view(ctx, il, kv_paged->default_exec_tier(), n_kv)
-                                        : kv_contig->build_v_read_view(ctx, il, n_kv);
+            ggml_tensor * kr = kv_paged ? kv_paged->build_k_read_view(ctx, il, kv_paged->default_exec_tier(), layer_n_kv)
+                                        : kv_contig->build_k_read_view(ctx, il, layer_n_kv);
+            ggml_tensor * vr = kv_paged ? kv_paged->build_v_read_view(ctx, il, kv_paged->default_exec_tier(), layer_n_kv)
+                                        : kv_contig->build_v_read_view(ctx, il, layer_n_kv);
             ggml_tensor * kp = ggml_permute(ctx, kr, 0, 2, 1, 3);
             ggml_tensor * vp = ggml_permute(ctx, vr, 0, 2, 1, 3);
             if (use_flash_attn_) {
                 cur = ggml_flash_attn_ext(ctx, qp, kp, vp, mask_v, kq_scale, 0.0f, arch.attn_logit_softcap);
-                ggml_flash_attn_ext_set_n_kv_max(cur, 0);
+                const int32_t fa_n_kv_max = (is_swa && arch.sliding_window > 0)
+                    ? static_cast<int32_t>(std::min<int64_t>(arch.sliding_window, layer_n_kv))
+                    : 0;
+                ggml_flash_attn_ext_set_n_kv_max(cur, fa_n_kv_max);
                 ggml_prec_set_acc(cur, GGML_PREC_F32);
                 if (v_rot) { cur = ops::apply_hadamard_rot(ctx, cur, v_rot); }
                 cur = ggml_reshape_2d(ctx, cur, hd_v * arch.n_head, 1);
@@ -394,6 +402,7 @@ bool MoESplitDecodeExecutor::rebuild_nkv_graphs(
         // static_gpu_galloc_, guaranteeing zero cross-subgraph invalidation when n_kv grows!
         if (reserve_and_bind_group(pre_moe_galloc_, gpu_buft, pre_gfs, pre_moe_buf_size_)) {
             built_n_kv_ = n_kv;
+            built_n_kv_swa_ = n_kv_swa;
             built_kv_tag_ = kv_paged ? static_cast<const void *>(kv_paged) : static_cast<const void *>(kv_contig);
             return true;
         }

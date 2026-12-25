@@ -249,6 +249,10 @@ ExecResult Qwen2Runner::create(
         kv_cfg.type_v     = cfg.kv_type_v;
         kv_cfg.kv_offload = cfg.kv_offload && (gpu_dev != nullptr);
         kv_cfg.flash_attn = r->use_flash_attn_;
+        kv_cfg.sliding_window = arch.sliding_window;
+        kv_cfg.n_ubatch = r->cfg_.n_ubatch;
+        kv_cfg.is_swa_layer = arch.is_swa_layer;
+        kv_cfg.enable_swa_ring = arch.any_swa_layer && (cfg.n_seq_max == 1);
         {
             const char * env_rd = std::getenv("ZWAAN_KV_ROT_DISABLE");
             kv_cfg.enable_kv_rotation = !(env_rd && std::strcmp(env_rd, "1") == 0);
@@ -259,6 +263,9 @@ ExecResult Qwen2Runner::create(
                 ? ExecStatus::Unsupported
                 : ExecStatus::OutOfMemory;
             return {st, kv_err};
+        }
+        if (r->kv_.is_swa_ring_active()) {
+            r->compat_desc_.attn_semantics.numerical_flags += ",swa_ring=1";
         }
     }
 
@@ -353,6 +360,7 @@ ExecResult Qwen2Runner::create(
     r->pinned_tokens_.set_host_buft(host_buft);
     r->pinned_pos_.set_host_buft(host_buft);
     r->pinned_kv_idxs_.set_host_buft(host_buft);
+    r->pinned_kv_idxs_swa_.set_host_buft(host_buft);
     r->pinned_out_ids_.set_host_buft(host_buft);
     r->pinned_mask_.set_host_buft(host_buft);
     r->pinned_mask_swa_.set_host_buft(host_buft);
@@ -376,12 +384,16 @@ ExecResult Qwen2Runner::create(
     r->pinned_tokens_.ensure_bytes(ubatch_sz * sizeof(int32_t));
     r->pinned_pos_.ensure_bytes(ubatch_sz * sizeof(int32_t));
     r->pinned_kv_idxs_.ensure_bytes(ubatch_sz * sizeof(int64_t));
+    if (!cfg.paged_kv && r->kv_.is_swa_ring_active()) {
+        r->pinned_kv_idxs_swa_.ensure_bytes(ubatch_sz * sizeof(int64_t));
+    }
     r->pinned_out_ids_.ensure_bytes(ubatch_sz * sizeof(int32_t));
     const size_t mask_elem_bytes = r->use_flash_attn_ ? sizeof(uint16_t) : sizeof(float);
     const int32_t max_kv_rows = r->kv_tier_row_capacity();
+    const int32_t max_swa_kv_rows = r->kv_swa_row_capacity();
     r->pinned_mask_.ensure_bytes(ubatch_sz * static_cast<size_t>(max_kv_rows) * mask_elem_bytes);
     if (arch.any_swa_layer) {
-        r->pinned_mask_swa_.ensure_bytes(ubatch_sz * static_cast<size_t>(max_kv_rows) * mask_elem_bytes);
+        r->pinned_mask_swa_.ensure_bytes(ubatch_sz * static_cast<size_t>(max_swa_kv_rows) * mask_elem_bytes);
     }
     if (r->is_hybrid_) {
         r->pinned_rs_read_.ensure_bytes(static_cast<size_t>(cfg.n_seq_max) * sizeof(int32_t));
@@ -607,7 +619,7 @@ ExecResult Qwen2Runner::create(
         size_t ec_free_vram = 0, ec_total_vram = 0;
         ggml_backend_dev_memory(gpu_dev, &ec_free_vram, &ec_total_vram);
         const uint64_t split_est_ws = MoESplitDecodeExecutor::estimate_vram_bytes(
-            model, max_kv_rows, max_kv_rows, r->use_flash_attn_);
+            model, max_kv_rows, max_swa_kv_rows, r->use_flash_attn_);
         const uint64_t runtime_margin = (ec_total_vram > 0)
             ? std::clamp<uint64_t>(static_cast<uint64_t>(ec_total_vram) / 40ULL, 32ULL << 20, 128ULL << 20)
             : (32ULL << 20);
@@ -657,7 +669,7 @@ ExecResult Qwen2Runner::create(
             std::string se_err;
             if (se->init(model, *r->expert_cache_, gpu_dev, r->gpu_backend_, r->cpu_backend_,
                          r->use_flash_attn_, ecfg.overlap_cpu_gpu, &se_err,
-                         max_kv_rows, max_kv_rows)) {
+                         max_kv_rows, max_swa_kv_rows)) {
                 r->split_exec_ = std::move(se);
                 r->enforce_expert_cache_vram_reserve();
             } else {

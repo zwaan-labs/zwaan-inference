@@ -71,10 +71,19 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
         pos_buf.assign(positions, positions + n_tokens);
     }
 
+    const bool swa_ring = !cfg_.paged_kv && kv_.is_swa_ring_active();
+    const int32_t n_kv_swa = swa_ring ? std::min<int32_t>(n_kv, kv_.swa_kv_capacity()) : n_kv;
     std::vector<int64_t> kv_idxs(static_cast<size_t>(n_tokens), 0);
+    std::vector<int64_t> kv_idxs_swa;
     if (!cfg_.paged_kv) {
         for (int32_t i = 0; i < n_tokens; ++i) {
             kv_idxs[static_cast<size_t>(i)] = static_cast<int64_t>(positions[i]);
+        }
+        if (swa_ring) {
+            kv_idxs_swa.resize(static_cast<size_t>(n_tokens), 0);
+            for (int32_t i = 0; i < n_tokens; ++i) {
+                kv_idxs_swa[static_cast<size_t>(i)] = static_cast<int64_t>(kv_.swa_kv_slot(positions[i]));
+            }
         }
     } else {
         const uint32_t bs = pkv_.block_size();
@@ -100,20 +109,28 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
     }
 
     // Build causal (+ optional SWA) masks once.
-    const size_t mask_elems = static_cast<size_t>(n_kv) * static_cast<size_t>(n_tokens);
     std::vector<uint16_t> mask_f16, mask_swa_f16;
     std::vector<float>    mask_f32, mask_swa_f32;
-    auto build_mask = [&](std::vector<uint16_t> & mf16, std::vector<float> & mf32, int64_t swa_w) {
+    auto build_mask = [&](std::vector<uint16_t> & mf16, std::vector<float> & mf32, int64_t swa_w, int32_t eff_n_kv, bool use_ring) {
+        const size_t mask_elems = static_cast<size_t>(eff_n_kv) * static_cast<size_t>(n_tokens);
         if (use_flash_attn_) { mf16.assign(mask_elems, f32_to_f16_lm(-INFINITY)); }
         else                 { mf32.assign(mask_elems, -INFINITY); }
         for (int32_t i = 0; i < n_tokens; ++i) {
             const int32_t p_i = positions[i];
             const int32_t p_min = (swa_w > 0) ? std::max<int32_t>(0, p_i - static_cast<int32_t>(swa_w) + 1) : 0;
-            if (!cfg_.paged_kv) {
-                for (int32_t c = 0; c < n_kv; ++c) {
+            if (use_ring) {
+                for (int32_t c = 0; c < eff_n_kv; ++c) {
+                    const int32_t cp = kv_.swa_cell_pos(c);
+                    if (cp >= 0 && cp >= p_min && cp <= p_i) {
+                        if (use_flash_attn_) { mf16[static_cast<size_t>(i) * eff_n_kv + c] = 0; }
+                        else                 { mf32[static_cast<size_t>(i) * eff_n_kv + c] = 0.0f; }
+                    }
+                }
+            } else if (!cfg_.paged_kv) {
+                for (int32_t c = 0; c < eff_n_kv; ++c) {
                     if (c >= p_min && c <= p_i) {
-                        if (use_flash_attn_) { mf16[static_cast<size_t>(i) * n_kv + c] = 0; }
-                        else                 { mf32[static_cast<size_t>(i) * n_kv + c] = 0.0f; }
+                        if (use_flash_attn_) { mf16[static_cast<size_t>(i) * eff_n_kv + c] = 0; }
+                        else                 { mf32[static_cast<size_t>(i) * eff_n_kv + c] = 0.0f; }
                     }
                 }
             } else {
@@ -125,16 +142,16 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
                     const size_t lb = static_cast<size_t>(cp) / bs;
                     if (lb >= slots.size() || slots[lb] == std::numeric_limits<uint32_t>::max()) { continue; }
                     const int32_t c = static_cast<int32_t>(slots[lb] * bs + (static_cast<uint32_t>(cp) % bs));
-                    if (c >= 0 && c < n_kv) {
-                        if (use_flash_attn_) { mf16[static_cast<size_t>(i) * n_kv + c] = 0; }
-                        else                 { mf32[static_cast<size_t>(i) * n_kv + c] = 0.0f; }
+                    if (c >= 0 && c < eff_n_kv) {
+                        if (use_flash_attn_) { mf16[static_cast<size_t>(i) * eff_n_kv + c] = 0; }
+                        else                 { mf32[static_cast<size_t>(i) * eff_n_kv + c] = 0.0f; }
                     }
                 }
             }
         }
     };
-    build_mask(mask_f16, mask_f32, 0);
-    if (arch.any_swa_layer) { build_mask(mask_swa_f16, mask_swa_f32, arch.sliding_window); }
+    build_mask(mask_f16, mask_f32, 0, n_kv, false);
+    if (arch.any_swa_layer) { build_mask(mask_swa_f16, mask_swa_f32, arch.sliding_window, n_kv_swa, swa_ring); }
 
     // 2. Compute initial embeddings (+ optional Gemma4 PLE / Qwen4 n-gram PLE) on host.
     std::vector<float> h_cur(static_cast<size_t>(h_dim) * static_cast<size_t>(n_tokens), 0.0f);
@@ -258,8 +275,10 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
         ggml_set_input(inp_kvi);
         const bool is_swa = arch.any_swa_layer && il < static_cast<int64_t>(arch.is_swa_layer.size()) &&
                             arch.is_swa_layer[static_cast<size_t>(il)] != 0;
+        const bool layer_is_ring = is_swa && swa_ring && kv_.layer_is_swa_ring(layer_idx);
+        const int32_t layer_n_kv = layer_is_ring ? n_kv_swa : n_kv;
         const ggml_type mtype = use_flash_attn_ ? GGML_TYPE_F16 : GGML_TYPE_F32;
-        ggml_tensor * inp_m = ggml_new_tensor_4d(ctx, mtype, n_kv, n_tokens, 1, 1);
+        ggml_tensor * inp_m = ggml_new_tensor_4d(ctx, mtype, layer_n_kv, n_tokens, 1, 1);
         ggml_set_input(inp_m);
         ggml_build_forward_expand(gf, inp_m);
         ggml_tensor * inp_oid = nullptr;
@@ -412,11 +431,14 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
             ggml_tensor * q4 = ggml_view_4d(ctx, Qcur, Qcur->ne[0], Qcur->ne[1], cur_n_tokens, 1,
                                             Qcur->nb[1], Qcur->nb[2], Qcur->nb[2] * cur_n_tokens, 0);
             ggml_tensor * qp = ggml_permute(ctx, q4, 0, 2, 1, 3);
-            ggml_tensor * kp = ggml_permute(ctx, kv_build_k_read_view(ctx, layer_idx, n_kv), 0, 2, 1, 3);
-            ggml_tensor * vp = ggml_permute(ctx, kv_build_v_read_view(ctx, layer_idx, n_kv), 0, 2, 1, 3);
+            ggml_tensor * kp = ggml_permute(ctx, kv_build_k_read_view(ctx, layer_idx, layer_n_kv), 0, 2, 1, 3);
+            ggml_tensor * vp = ggml_permute(ctx, kv_build_v_read_view(ctx, layer_idx, layer_n_kv), 0, 2, 1, 3);
             if (use_flash_attn_) {
                 cur = ggml_flash_attn_ext(ctx, qp, kp, vp, inp_m, kq_scale, 0.0f, arch.attn_logit_softcap);
-                ggml_flash_attn_ext_set_n_kv_max(cur, 0);
+                const int32_t fa_n_kv_max = (is_swa && arch.sliding_window > 0)
+                    ? static_cast<int32_t>(std::min<int64_t>(arch.sliding_window, layer_n_kv))
+                    : 0;
+                ggml_flash_attn_ext_set_n_kv_max(cur, fa_n_kv_max);
                 ggml_prec_set_acc(cur, GGML_PREC_F32);
                 if (ggml_tensor * v_rot = kv_v_rot()) { cur = ops::apply_hadamard_rot(ctx, cur, v_rot); }
                 cur = ggml_reshape_2d(ctx, cur, hd_v * arch.n_head, cur_n_tokens);
@@ -495,7 +517,8 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
         };
         set_if_alloc(inp_h, h_cur.data(), h_cur.size() * sizeof(float));
         set_if_alloc(inp_pos, pos_buf.data(), pos_buf.size() * sizeof(int32_t));
-        set_if_alloc(inp_kvi, kv_idxs.data(), kv_idxs.size() * sizeof(int64_t));
+        const auto & eff_kvi = layer_is_ring ? kv_idxs_swa : kv_idxs;
+        set_if_alloc(inp_kvi, eff_kvi.data(), eff_kvi.size() * sizeof(int64_t));
         if (use_flash_attn_) {
             const auto & mv = is_swa ? mask_swa_f16 : mask_f16;
             set_if_alloc(inp_m, mv.data(), mv.size() * sizeof(uint16_t));

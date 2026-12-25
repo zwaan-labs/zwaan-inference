@@ -492,6 +492,14 @@ ExecResult Qwen2Runner::eval_ubatch(
     std::memcpy(pinned_kv_idxs_.data(), plan_kv_idxs.data(), idx_bytes);
     set_input_pinned(gh.inp_pos, pinned_pos_.data(), 0, pos_bytes);
     set_input_pinned(gh.inp_kv_idxs, pinned_kv_idxs_.data(), 0, idx_bytes);
+    if (gh.inp_kv_idxs_swa) {
+        pinned_kv_idxs_swa_.ensure_bytes(idx_bytes);
+        int64_t * sp = pinned_kv_idxs_swa_.as<int64_t>();
+        for (int32_t i = 0; i < n_tokens; ++i) {
+            sp[i] = static_cast<int64_t>(kv_.swa_kv_slot(plan_positions[static_cast<size_t>(i)]));
+        }
+        set_input_pinned(gh.inp_kv_idxs_swa, sp, 0, idx_bytes);
+    }
 
     if (gh.inp_out_id) {
         const size_t oid_bytes = out_ids.size() * sizeof(int32_t);
@@ -549,7 +557,8 @@ ExecResult Qwen2Runner::eval_ubatch(
 
     // 3. Upload unpadded causal (+ optional sliding-window) masks (contiguous single-seq fast path,
     //    coalesced paged block-slot interval fill, and per-(seq_id, pos) multi-seq isolation).
-    const size_t mask_elems = static_cast<size_t>(n_kv) * static_cast<size_t>(n_tokens);
+    const bool swa_ring = !cfg_.paged_kv && kv_.is_swa_ring_active();
+    const int32_t n_kv_swa = swa_ring ? std::min<int32_t>(n_kv, kv_.swa_kv_capacity()) : n_kv;
     const bool single_seq_fast = !cfg_.paged_kv && kv_.is_contiguous_single_seq();
     auto fill_paged_mask_rows = [&](auto * mptr, auto ninf_val, int64_t swa_window) {
         using ElemT = std::remove_pointer_t<decltype(mptr)>;
@@ -597,21 +606,26 @@ ExecResult Qwen2Runner::eval_ubatch(
             }
         }
     };
-    auto fill_contig_mask_rows = [&](auto * mptr, auto zero_val, auto ninf_val, int64_t swa_window) {
+    auto fill_contig_mask_rows = [&](auto * mptr, auto zero_val, auto ninf_val, int64_t swa_window, int32_t eff_n_kv, bool use_ring) {
         using ElemT = std::remove_pointer_t<decltype(mptr)>;
         for (int32_t i = 0; i < n_tokens; ++i) {
-            ElemT * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(n_kv);
+            ElemT * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(eff_n_kv);
             const int32_t p_i = plan_positions[static_cast<size_t>(i)];
             const int32_t p_min = (swa_window > 0) ? std::max<int32_t>(0, p_i - static_cast<int32_t>(swa_window) + 1) : 0;
-            if (single_seq_fast) {
-                const int32_t lo = std::min<int32_t>(std::max<int32_t>(0, p_min), n_kv);
-                const int32_t hi = std::min<int32_t>(std::max<int32_t>(lo, p_i + 1), n_kv);
+            if (use_ring) {
+                for (int32_t c = 0; c < eff_n_kv; ++c) {
+                    const int32_t cp = kv_.swa_cell_pos(c);
+                    row[c] = (cp >= 0 && cp >= p_min && cp <= p_i) ? zero_val : ninf_val;
+                }
+            } else if (single_seq_fast) {
+                const int32_t lo = std::min<int32_t>(std::max<int32_t>(0, p_min), eff_n_kv);
+                const int32_t hi = std::min<int32_t>(std::max<int32_t>(lo, p_i + 1), eff_n_kv);
                 if (lo > 0) { std::fill_n(row, static_cast<size_t>(lo), ninf_val); }
                 if (hi > lo) { std::memset(row + lo, 0, static_cast<size_t>(hi - lo) * sizeof(ElemT)); }
-                if (hi < n_kv) { std::fill_n(row + hi, static_cast<size_t>(n_kv - hi), ninf_val); }
+                if (hi < eff_n_kv) { std::fill_n(row + hi, static_cast<size_t>(eff_n_kv - hi), ninf_val); }
             } else {
                 const int32_t s_i = plan_seq_ids[static_cast<size_t>(i)];
-                for (int32_t c = 0; c < n_kv; ++c) {
+                for (int32_t c = 0; c < eff_n_kv; ++c) {
                     const int32_t cs = kv_.cell_seq_id(c);
                     const int32_t cp = kv_.cell_pos(c);
                     row[c] = (cs == s_i && cp >= p_min && cp <= p_i) ? zero_val : ninf_val;
@@ -619,24 +633,25 @@ ExecResult Qwen2Runner::eval_ubatch(
             }
         }
     };
-    auto upload_mask = [&](ggml_tensor * target, PinnedHostBuf & buf, int64_t swa_window, bool allow_delta) {
+    auto upload_mask = [&](ggml_tensor * target, PinnedHostBuf & buf, int64_t swa_window, int32_t eff_n_kv, bool use_ring, bool allow_delta) {
         if (!target) { return; }
+        const size_t mask_elems = static_cast<size_t>(eff_n_kv) * static_cast<size_t>(n_tokens);
         if (use_flash_attn_) {
             const uint16_t h_zero = f32_to_f16_mask(0.0f);
             const uint16_t h_ninf = f32_to_f16_mask(-INFINITY);
             buf.ensure_bytes(mask_elems * sizeof(uint16_t));
             uint16_t * mptr = buf.as<uint16_t>();
-            if (allow_delta && single_seq_fast && reusing_cached && n_tokens == 1 &&
-                cached_mask_nkv_ == n_kv && plan_positions[0] == cached_mask_pos_ + 1 &&
-                plan_positions[0] >= 0 && plan_positions[0] < n_kv) {
+            if (allow_delta && !use_ring && single_seq_fast && reusing_cached && n_tokens == 1 &&
+                cached_mask_nkv_ == eff_n_kv && plan_positions[0] == cached_mask_pos_ + 1 &&
+                plan_positions[0] >= 0 && plan_positions[0] < eff_n_kv) {
                 mptr[plan_positions[0]] = h_zero;
                 cached_mask_pos_ = plan_positions[0];
             } else {
                 if (cfg_.paged_kv) { fill_paged_mask_rows(mptr, h_ninf, swa_window); }
-                else { fill_contig_mask_rows(mptr, h_zero, h_ninf, swa_window); }
+                else { fill_contig_mask_rows(mptr, h_zero, h_ninf, swa_window, eff_n_kv, use_ring); }
                 if (allow_delta) {
                     if (single_seq_fast && can_cache_decode && n_tokens == 1) {
-                        cached_mask_pos_ = plan_positions[0]; cached_mask_nkv_ = n_kv;
+                        cached_mask_pos_ = plan_positions[0]; cached_mask_nkv_ = eff_n_kv;
                     } else { cached_mask_pos_ = -2; cached_mask_nkv_ = 0; }
                 }
             }
@@ -645,13 +660,13 @@ ExecResult Qwen2Runner::eval_ubatch(
             buf.ensure_bytes(mask_elems * sizeof(float));
             float * mptr = buf.as<float>();
             if (cfg_.paged_kv) { fill_paged_mask_rows(mptr, -INFINITY, swa_window); }
-            else { fill_contig_mask_rows(mptr, 0.0f, -INFINITY, swa_window); }
+            else { fill_contig_mask_rows(mptr, 0.0f, -INFINITY, swa_window, eff_n_kv, use_ring); }
             if (allow_delta) { cached_mask_pos_ = -2; cached_mask_nkv_ = 0; }
             set_input_pinned(target, mptr, 0, mask_elems * sizeof(float));
         }
     };
-    upload_mask(gh.inp_mask,     pinned_mask_,     0,                   true);
-    upload_mask(gh.inp_mask_swa, pinned_mask_swa_, arch.sliding_window, false);
+    upload_mask(gh.inp_mask,     pinned_mask_,     0,                   n_kv,     false,    true);
+    upload_mask(gh.inp_mask_swa, pinned_mask_swa_, arch.sliding_window, n_kv_swa, swa_ring, false);
 
     if (qsa_active_ && qsa_plan_ptr && gh.qsa.pool_cells) {
         auto copy_qsa = [&](ggml_tensor * dst, PinnedHostBuf & buf, const void * src, size_t nb) {

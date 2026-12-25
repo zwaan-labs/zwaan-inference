@@ -40,6 +40,7 @@ void MoESplitDecodeExecutor::free_nkv_graphs() {
     for (auto & sg : pre_moe_) { free_sg(sg.ctx, sg.gf); }
     pre_moe_.clear();
     built_n_kv_ = 0;
+    built_n_kv_swa_ = 0;
     built_kv_tag_ = nullptr;
 }
 
@@ -65,7 +66,7 @@ void MoESplitDecodeExecutor::free_io_buffers() {
     if (io_ctx_) { ggml_free(io_ctx_); io_ctx_ = nullptr; }
     if (io_buf_) { ggml_backend_buffer_free(io_buf_); io_buf_ = nullptr; }
     io_h_state_ = io_ffn_inp_ = io_moe_in_ = io_topk_ = io_weights_ = nullptr;
-    io_mlp_out_ = io_hit_sum_ = io_miss_sum_ = io_pos_ = io_kv_idx_ = nullptr;
+    io_mlp_out_ = io_hit_sum_ = io_miss_sum_ = io_pos_ = io_kv_idx_ = io_kv_idx_swa_ = nullptr;
     io_mask_ = io_mask_swa_ = io_logits_ = io_argmax_ = io_logits_sum_ = nullptr;
     io_hit_slots_.clear(); io_hit_weights_.clear();
     if (cpu_io_ctx_) { ggml_free(cpu_io_ctx_); cpu_io_ctx_ = nullptr; }
@@ -76,7 +77,7 @@ void MoESplitDecodeExecutor::free_io_buffers() {
     pin_base_ = nullptr;
     pin_fallback_.clear(); pin_fallback_.shrink_to_fit();
     h_embd_ = h_moe_in_ = h_weights_ = h_hit_weights_ = h_miss_sum_ = h_logits_sum_ = nullptr;
-    h_topk_ = h_hit_slots_ = h_pos_ = h_argmax_ = nullptr; h_kv_idx_ = nullptr;
+    h_topk_ = h_hit_slots_ = h_pos_ = h_argmax_ = nullptr; h_kv_idx_ = h_kv_idx_swa_ = nullptr;
 }
 
 void MoESplitDecodeExecutor::release_buffers() {
@@ -305,6 +306,7 @@ bool MoESplitDecodeExecutor::reacquire_buffers(std::string * err_out) {
     io_miss_sum_   = ggml_new_tensor_2d(io_ctx_, GGML_TYPE_F32, n_embd_, 1);
     io_pos_        = ggml_new_tensor_1d(io_ctx_, GGML_TYPE_I32, 1);
     io_kv_idx_     = ggml_new_tensor_1d(io_ctx_, GGML_TYPE_I64, 1);
+    if (has_swa_l_)    { io_kv_idx_swa_ = ggml_new_tensor_1d(io_ctx_, GGML_TYPE_I64, 1); }
     if (has_global_l_) { io_mask_ = ggml_new_tensor_4d(io_ctx_, mask_t, max_mask_nkv_, 1, 1, 1); }
     if (has_swa_l_)    { io_mask_swa_ = ggml_new_tensor_4d(io_ctx_, mask_t, max_mask_swa_nkv_, 1, 1, 1); }
     io_logits_     = ggml_new_tensor_2d(io_ctx_, GGML_TYPE_F32, n_vocab_, 1);
@@ -327,7 +329,7 @@ bool MoESplitDecodeExecutor::reacquire_buffers(std::string * err_out) {
     // 2. Allocate pinned host staging buffer.
     const size_t embd_b = align_up_sz(static_cast<size_t>(n_embd_) * sizeof(float), 64);
     const size_t k_b    = align_up_sz(static_cast<size_t>(n_used_) * sizeof(float), 64);
-    const size_t pin_sz = align_up_sz(embd_b * 3 + k_b * 4 + 256, 4096);
+    const size_t pin_sz = align_up_sz(embd_b * 3 + k_b * 4 + 384, 4096);
     ggml_backend_buffer_type_t host_buft = zwaan_backend_host_buffer_type(gpu_dev_);
     if (host_buft) {
         pin_buf_ = ggml_backend_buft_alloc_buffer(host_buft, pin_sz);
@@ -344,6 +346,7 @@ bool MoESplitDecodeExecutor::reacquire_buffers(std::string * err_out) {
     h_hit_weights_ = reinterpret_cast<float *>(pin_base_ + po);   po += k_b;
     h_pos_         = reinterpret_cast<int32_t *>(pin_base_ + po); po += 64;
     h_kv_idx_      = reinterpret_cast<int64_t *>(pin_base_ + po); po += 64;
+    h_kv_idx_swa_  = reinterpret_cast<int64_t *>(pin_base_ + po); po += 64;
     h_argmax_      = reinterpret_cast<int32_t *>(pin_base_ + po); po += 64;
     h_logits_sum_  = reinterpret_cast<float *>(pin_base_ + po);   po += 64;
 
@@ -439,8 +442,10 @@ SplitDecodeStepResult MoESplitDecodeExecutor::run_token(
         has_failed_arena_gen_ = false;
         failed_arena_gen_ = 0;
     }
+    const int32_t n_kv_swa = (!kv_paged && kv_contig && kv_contig->is_swa_ring_active())
+        ? std::min<int32_t>(n_kv, kv_contig->swa_kv_capacity()) : n_kv;
     const void * kv_tag = kv_paged ? static_cast<const void *>(kv_paged) : static_cast<const void *>(kv_contig);
-    if (built_n_kv_ != n_kv || built_kv_tag_ != kv_tag) {
+    if (built_n_kv_ != n_kv || built_n_kv_swa_ != n_kv_swa || built_kv_tag_ != kv_tag) {
         if (!rebuild_nkv_graphs(n_kv, kv_contig, kv_paged)) {
             timers_.sync_calls += step_syncs;
             res.sync_calls = step_syncs;
@@ -483,6 +488,12 @@ SplitDecodeStepResult MoESplitDecodeExecutor::run_token(
     ggml_backend_tensor_set_async(gpu_backend_, io_h_state_, h_embd_, 0, embd_bytes);
     ggml_backend_tensor_set_async(gpu_backend_, io_pos_, h_pos_, 0, sizeof(int32_t));
     ggml_backend_tensor_set_async(gpu_backend_, io_kv_idx_, h_kv_idx_, 0, sizeof(int64_t));
+    if (io_kv_idx_swa_ && has_swa_l_) {
+        *h_kv_idx_swa_ = (!kv_paged && kv_contig && kv_contig->is_swa_ring_active())
+            ? static_cast<int64_t>(kv_contig->swa_kv_slot(pos_val))
+            : kv_slot;
+        ggml_backend_tensor_set_async(gpu_backend_, io_kv_idx_swa_, h_kv_idx_swa_, 0, sizeof(int64_t));
+    }
     if (has_global_l_ && mask_global && mask_global_bytes > 0) {
         ggml_backend_tensor_set_async(gpu_backend_, io_mask_, mask_global, 0, mask_global_bytes);
     }

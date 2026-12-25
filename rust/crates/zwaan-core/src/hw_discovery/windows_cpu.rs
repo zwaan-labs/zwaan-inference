@@ -15,8 +15,16 @@ pub(crate) fn classify_windows_hybrid_cores(
     if records.is_empty() {
         return (false, Vec::new(), Vec::new(), None);
     }
-    let max_eff = records.iter().map(|r| r.efficiency_class).max().unwrap_or(0);
-    let min_eff = records.iter().map(|r| r.efficiency_class).min().unwrap_or(0);
+    let max_eff = records
+        .iter()
+        .map(|r| r.efficiency_class)
+        .max()
+        .unwrap_or(0);
+    let min_eff = records
+        .iter()
+        .map(|r| r.efficiency_class)
+        .min()
+        .unwrap_or(0);
     let is_hybrid = max_eff > min_eff;
     let mut p_ids = Vec::new();
     let mut e_ids = Vec::new();
@@ -137,24 +145,39 @@ pub(crate) fn discover_cpu_topology_windows() -> super::CpuTopology {
     {
         let mut ex_len: u32 = 0;
         unsafe {
-            let _ = GetLogicalProcessorInformationEx(REL_PROCESSOR_CORE, std::ptr::null_mut(), &mut ex_len);
+            let _ = GetLogicalProcessorInformationEx(
+                REL_PROCESSOR_CORE,
+                std::ptr::null_mut(),
+                &mut ex_len,
+            );
         }
         if ex_len > 0 {
             let mut ex_buf = vec![0u8; ex_len as usize];
-            if unsafe { GetLogicalProcessorInformationEx(REL_PROCESSOR_CORE, ex_buf.as_mut_ptr(), &mut ex_len) } != 0 {
+            if unsafe {
+                GetLogicalProcessorInformationEx(
+                    REL_PROCESSOR_CORE,
+                    ex_buf.as_mut_ptr(),
+                    &mut ex_len,
+                )
+            } != 0
+            {
                 let mut off = 0usize;
                 while off + 48 <= ex_len as usize {
                     let rel = u32::from_le_bytes(ex_buf[off..off + 4].try_into().unwrap());
-                    let sz = u32::from_le_bytes(ex_buf[off + 4..off + 8].try_into().unwrap()) as usize;
+                    let sz =
+                        u32::from_le_bytes(ex_buf[off + 4..off + 8].try_into().unwrap()) as usize;
                     if sz == 0 || off + sz > ex_len as usize {
                         break;
                     }
                     if rel == REL_PROCESSOR_CORE && sz >= 48 {
                         let eff = ex_buf[off + 9];
-                        let group_count = u16::from_le_bytes(ex_buf[off + 30..off + 32].try_into().unwrap());
-                        let group = u16::from_le_bytes(ex_buf[off + 40..off + 42].try_into().unwrap());
+                        let group_count =
+                            u16::from_le_bytes(ex_buf[off + 30..off + 32].try_into().unwrap());
+                        let group =
+                            u16::from_le_bytes(ex_buf[off + 40..off + 42].try_into().unwrap());
                         if group_count >= 1 && group == 0 {
-                            let mask = u64::from_le_bytes(ex_buf[off + 32..off + 40].try_into().unwrap());
+                            let mask =
+                                u64::from_le_bytes(ex_buf[off + 32..off + 40].try_into().unwrap());
                             let mut ids = Vec::new();
                             for bit in 0..64 {
                                 if (mask & (1u64 << bit)) != 0 {
@@ -237,8 +260,16 @@ pub(crate) fn discover_cpu_topology_windows() -> super::CpuTopology {
             (false, (0..physical_cores).collect(), Vec::new(), None)
         };
     let p_phys = if is_hybrid_pe {
-        let max_eff = core_records.iter().map(|r| r.efficiency_class).max().unwrap_or(0);
-        core_records.iter().filter(|r| r.efficiency_class == max_eff).count().max(1)
+        let max_eff = core_records
+            .iter()
+            .map(|r| r.efficiency_class)
+            .max()
+            .unwrap_or(0);
+        core_records
+            .iter()
+            .filter(|r| r.efficiency_class == max_eff)
+            .count()
+            .max(1)
     } else {
         physical_cores.max(1)
     };
@@ -289,10 +320,22 @@ mod tests {
     #[test]
     fn classifies_windows_hybrid_efficiency_classes() {
         let recs = vec![
-            WinCoreRecord { efficiency_class: 1, logical_ids: vec![0, 1] },
-            WinCoreRecord { efficiency_class: 1, logical_ids: vec![2, 3] },
-            WinCoreRecord { efficiency_class: 0, logical_ids: vec![4] },
-            WinCoreRecord { efficiency_class: 0, logical_ids: vec![5] },
+            WinCoreRecord {
+                efficiency_class: 1,
+                logical_ids: vec![0, 1],
+            },
+            WinCoreRecord {
+                efficiency_class: 1,
+                logical_ids: vec![2, 3],
+            },
+            WinCoreRecord {
+                efficiency_class: 0,
+                logical_ids: vec![4],
+            },
+            WinCoreRecord {
+                efficiency_class: 0,
+                logical_ids: vec![5],
+            },
         ];
         let (hybrid, p, e, mask) = classify_windows_hybrid_cores(&recs);
         assert!(hybrid);

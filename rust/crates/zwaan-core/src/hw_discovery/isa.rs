@@ -82,8 +82,11 @@ pub(crate) fn decode_x86_extended_isa(
     let avx512bw = os_avx512 && has_7_0 && base.avx512f && (cpuid.leaf7_0_ebx & (1 << 30)) != 0;
     let avx512vl = os_avx512 && has_7_0 && base.avx512f && (cpuid.leaf7_0_ebx & (1 << 31)) != 0;
     let avx512vbmi = avx512bw && (cpuid.leaf7_0_ecx & (1 << 1)) != 0;
-    let avx_vnni =
-        os_avx && has_7_0 && cpuid.leaf7_0_eax >= 1 && base.avx2 && (cpuid.leaf7_1_eax & (1 << 4)) != 0;
+    let avx_vnni = os_avx
+        && has_7_0
+        && cpuid.leaf7_0_eax >= 1
+        && base.avx2
+        && (cpuid.leaf7_1_eax & (1 << 4)) != 0;
 
     CpuIsaDetailed {
         base,

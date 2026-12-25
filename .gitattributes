@@ -3,4 +3,5 @@
 *.cmd text eol=crlf
 *.bat text eol=crlf
 engine/cmake/ggml_substrate/** text eol=lf
+engine/patches/*.patch text eol=lf
 rust/Cargo.lock text eol=lf

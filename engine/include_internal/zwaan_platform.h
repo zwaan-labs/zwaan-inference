@@ -704,14 +704,19 @@ inline CpuCoreTopology cpu_core_topology() {
             uint8_t max_eff = 0, min_eff = 255;
             size_t off = 0;
             int32_t log_count = 0;
-            while (off + sizeof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX) <= len) {
+            constexpr size_t kMinHeaderSize = 8; // Relationship (DWORD) + Size (DWORD)
+            constexpr size_t kMinCoreRecSize =
+                offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Processor.GroupMask) + sizeof(GROUP_AFFINITY);
+            constexpr int kAffBits = static_cast<int>(sizeof(KAFFINITY) * 8);
+            while (off + kMinHeaderSize <= len) {
                 auto * info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
-                if (info->Size == 0 || off + info->Size > len) { break; }
-                if (info->Relationship == RelationProcessorCore && info->Processor.GroupCount >= 1) {
+                if (info->Size < kMinHeaderSize || info->Size > len - off) { break; }
+                if (info->Relationship == RelationProcessorCore && info->Size >= kMinCoreRecSize &&
+                    info->Processor.GroupCount >= 1) {
                     const auto & gm = info->Processor.GroupMask[0];
                     if (gm.Group == 0) {
                         CoreRec rec{-1, {}, info->Processor.EfficiencyClass};
-                        for (int bit = 0; bit < 64; ++bit) {
+                        for (int bit = 0; bit < kAffBits; ++bit) {
                             if ((gm.Mask & (KAFFINITY{1} << bit)) != 0) {
                                 if (rec.first_id < 0) { rec.first_id = bit; }
                                 rec.sibs.push_back(bit);

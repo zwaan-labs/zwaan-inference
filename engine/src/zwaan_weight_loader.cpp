@@ -3,6 +3,7 @@
 
 #include "zwaan_weight_loader.h"
 #include "zwaan_admission.h"
+#include "zwaan_repack_loader.h"
 
 #include <algorithm>
 #include <chrono>
@@ -186,12 +187,22 @@ MaterializeResult NativeWeightModel::materialize(
         if (auto r = register_tensor("output.bias", offload_output, model->output_b_); !r) { return r; }
     }
     if (arch.ple_dim > 0) {
-        // Keep large per_layer_token_embd lazily mmapped on CPU (matches gemma4.cpp:72 TENSOR_READ_LAZY).
-        if (auto r = register_tensor("per_layer_token_embd.weight", false, model->per_layer_tok_embd_); !r) { return r; }
+        // Keep large per_layer_token_embd lazily mmapped on CPU unless Z6.5 defers binding to external I/O.
+        if (options.defer_ple_table_binding) {
+            const TensorDesc * td = model->gguf_->find_tensor("per_layer_token_embd.weight");
+            if (!td) { return {false, "internal error: validated tensor missing: per_layer_token_embd.weight"}; }
+            model->per_layer_tok_embd_ = create_ggml_tensor_from_desc(model->ggml_ctx_, *td);
+            if (!model->per_layer_tok_embd_) { return {false, "failed to create ggml_tensor header for 'per_layer_token_embd.weight'"}; }
+        } else if (auto r = register_tensor("per_layer_token_embd.weight", false, model->per_layer_tok_embd_); !r) { return r; }
         if (auto r = register_tensor("per_layer_model_proj.weight", offload_output, model->per_layer_model_proj_); !r) { return r; }
         if (auto r = register_tensor("per_layer_proj_norm.weight", offload_output, model->per_layer_proj_norm_); !r) { return r; }
     } else if (arch.ple_ngram.enabled) {
-        if (auto r = register_tensor("per_layer_token_embd.weight", false, model->per_layer_tok_embd_); !r) { return r; }
+        if (options.defer_ple_table_binding) {
+            const TensorDesc * td = model->gguf_->find_tensor("per_layer_token_embd.weight");
+            if (!td) { return {false, "internal error: validated tensor missing: per_layer_token_embd.weight"}; }
+            model->per_layer_tok_embd_ = create_ggml_tensor_from_desc(model->ggml_ctx_, *td);
+            if (!model->per_layer_tok_embd_) { return {false, "failed to create ggml_tensor header for 'per_layer_token_embd.weight'"}; }
+        } else if (auto r = register_tensor("per_layer_token_embd.weight", false, model->per_layer_tok_embd_); !r) { return r; }
         if (model->gguf_->find_tensor("per_layer_token_embd.scale")) {
             if (auto r = register_tensor("per_layer_token_embd.scale", false, model->per_layer_tok_embd_s_); !r) { return r; }
         }
@@ -497,247 +508,26 @@ MaterializeResult NativeWeightModel::materialize(
         }
     }
 
-    // ---- 2. Materialize CPU weights (TRUE zero-copy mmap when mapped; optional CPU_REPACK for routed MoE experts) ----
+    // ---- 2. Materialize CPU weights (TRUE zero-copy mmap when mapped; optional parallel CPU_REPACK for routed MoE experts) ----
     if (!cpu_list.empty()) {
-        // Optional Z5 Experiment E4: route CPU-resident MoE *_exps tensors through libggml-cpu's
-        // native CPU_REPACK buffer type (e.g. Q4_0_8x8 / Q4_K_8x8) strictly when opted in via
-        // ZWAAN_CPU_REPACK=1 and host RAM headroom stays safe.
-        ggml_backend_buffer_type_t repack_buft = nullptr;
-        const char * env_repack = std::getenv("ZWAAN_CPU_REPACK");
-        const bool repack_env_on = env_repack && std::strcmp(env_repack, "1") == 0;
-        const bool want_repack = repack_env_on && !options.offload_routed_experts;
-        if (!repack_env_on) {
-            model->stats_.repack_skipped_reason = RepackSkipReason::NotRequested;
-        } else if (options.offload_routed_experts) {
-            model->stats_.repack_skipped_reason = RepackSkipReason::ExpertsOffloadedGpu;
+        std::vector<PendingCpuTensor> repack_input;
+        repack_input.reserve(cpu_list.size());
+        for (PendingTensor * pt : cpu_list) {
+            repack_input.push_back(PendingCpuTensor{pt->desc, pt->tensor});
         }
-        if (want_repack) {
-            ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-            ggml_backend_reg_t cpu_reg = cpu_dev ? ggml_backend_dev_backend_reg(cpu_dev) : nullptr;
-            auto get_extra = cpu_reg
-                ? reinterpret_cast<ggml_backend_dev_get_extra_bufts_t>(
-                    ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_dev_get_extra_bufts"))
-                : nullptr;
-            if (get_extra) {
-                for (ggml_backend_buffer_type_t * it = get_extra(cpu_dev); it && *it; ++it) {
-                    const char * bname = ggml_backend_buft_name(*it);
-                    if (bname && std::strcmp(bname, "CPU_REPACK") == 0) {
-                        repack_buft = *it;
-                        break;
-                    }
-                }
-            }
-            if (!repack_buft) {
-                model->stats_.repack_skipped_reason = RepackSkipReason::BuftUnavailable;
-            }
-        }
-        auto is_repack_candidate = [&](const PendingTensor * pt) -> bool {
-            if (!repack_buft || pt->tensor->ne[2] <= 1 || (pt->tensor->ne[1] % 8) != 0) { return false; }
-            if (pt->desc->name.find("_exps.weight") == std::string::npos) { return false; }
-            const ggml_type tt = pt->tensor->type;
-            if (tt == GGML_TYPE_Q4_0) { return (pt->tensor->ne[0] % 32) == 0; }
-            if (tt == GGML_TYPE_Q4_K) { return (pt->tensor->ne[0] % 256) == 0; }
-            return false;
-        };
-        std::vector<PendingTensor *> repack_list;
-        std::vector<PendingTensor *> std_cpu_list;
-        uint64_t total_repack_bytes = 0;
-        uint64_t max_source_bytes = 0;
-        constexpr uint64_t kRepackReserveBytes = 4ULL << 30;
-        bool repack_overflow = false;
-        if (repack_buft) {
-            for (PendingTensor * pt : cpu_list) {
-                if (is_repack_candidate(pt)) {
-                    const uint64_t rsz = static_cast<uint64_t>(ggml_backend_buft_get_alloc_size(repack_buft, pt->tensor));
-                    if (rsz > std::numeric_limits<uint64_t>::max() - total_repack_bytes) {
-                        repack_overflow = true;
-                        break;
-                    }
-                    repack_list.push_back(pt);
-                    total_repack_bytes += rsz;
-                    max_source_bytes = std::max<uint64_t>(max_source_bytes, pt->desc->nbytes);
-                } else {
-                    std_cpu_list.push_back(pt);
-                }
-            }
-            const ZwaanHostMemorySnapshot hsnap = zwaan_probe_host_memory();
-            const uint64_t eff_avail = static_cast<uint64_t>(hsnap.effective_available_bytes());
-            const bool min_free_overflow =
-                repack_overflow ||
-                max_source_bytes > std::numeric_limits<uint64_t>::max() - total_repack_bytes ||
-                kRepackReserveBytes > std::numeric_limits<uint64_t>::max() - (total_repack_bytes + max_source_bytes);
-            const uint64_t min_free = min_free_overflow
-                ? std::numeric_limits<uint64_t>::max()
-                : (total_repack_bytes + max_source_bytes + kRepackReserveBytes);
-            // Fail closed when host/cgroup available memory is unknown (0) or under swap/PSI pressure.
-            // Because entry into the repack loop below guarantees ZWAAN_PRESSURE_NORMAL and
-            // eff_avail >= kRepackReserveBytes, global OS cache eviction (POSIX_FADV_DONTNEED) is
-            // checked only dynamically per tensor inside the loop.
-            if (repack_list.empty()) {
-                model->stats_.repack_skipped_reason = RepackSkipReason::NoCandidates;
-                std_cpu_list = cpu_list;
-                total_repack_bytes = 0;
-            } else if (min_free_overflow) {
-                model->stats_.repack_skipped_reason = RepackSkipReason::SizeOverflow;
-                repack_list.clear();
-                std_cpu_list = cpu_list;
-                total_repack_bytes = 0;
-            } else if (hsnap.pressure_level() != ZWAAN_PRESSURE_NORMAL) {
-                model->stats_.repack_skipped_reason = RepackSkipReason::MemoryPressure;
-                repack_list.clear();
-                std_cpu_list = cpu_list;
-                total_repack_bytes = 0;
-            } else if (eff_avail == 0) {
-                model->stats_.repack_skipped_reason = RepackSkipReason::AvailUnknown;
-                repack_list.clear();
-                std_cpu_list = cpu_list;
-                total_repack_bytes = 0;
-            } else if (eff_avail < min_free) {
-                model->stats_.repack_skipped_reason = RepackSkipReason::InsufficientAvail;
-                repack_list.clear();
-                std_cpu_list = cpu_list;
-                total_repack_bytes = 0;
-            }
-        } else {
-            std_cpu_list = cpu_list;
-        }
-        if (!repack_list.empty()) {
-            const size_t align = std::max<size_t>(ggml_backend_buft_get_alignment(repack_buft), 32);
-            std::vector<std::pair<PendingTensor *, size_t>> placements;
-            placements.reserve(repack_list.size());
-            size_t total_rp = 0;
-            bool layout_ok = true;
-            for (PendingTensor * pt : repack_list) {
-                const size_t sz = ggml_backend_buft_get_alloc_size(repack_buft, pt->tensor);
-                const size_t r = total_rp % align;
-                const size_t pad = (r == 0) ? 0 : (align - r);
-                if (total_rp > std::numeric_limits<size_t>::max() - pad ||
-                    sz > std::numeric_limits<size_t>::max() - (total_rp + pad)) {
-                    layout_ok = false;
-                    break;
-                }
-                const size_t off = total_rp + pad;
-                const size_t end = off + sz;
-                const size_t r2 = end % align;
-                const size_t pad2 = (r2 == 0) ? 0 : (align - r2);
-                if (end > std::numeric_limits<size_t>::max() - pad2) {
-                    layout_ok = false;
-                    break;
-                }
-                placements.emplace_back(pt, off);
-                total_rp = end + pad2;
-            }
-            std::string alloc_err;
-            BufferHandle h{};
-            if (layout_ok && total_rp > 0) {
-                h = model->weight_store_.allocate_weight_buffer(
-                    BufferClass::ModelWeightHost, repack_buft, total_rp, &alloc_err);
-            }
-            if (h.valid()) {
-                uint8_t * rp_base = static_cast<uint8_t *>(h.base);
-                std::vector<uint8_t> tmp_read;
-                std::vector<PendingTensor *> touched;
-                touched.reserve(placements.size());
-                bool ok_rp = true;
-                uint64_t madv_repack_bytes = 0;
-                uint64_t fadv_evicted_bytes = 0;
-                uint32_t fadv_evicted_tensors = 0;
-                uint32_t fadv_skipped_tensors = 0;
-                const size_t ps_rp = platform::page_size();
-                auto overlaps_non_repacked = [&](const TensorDesc & td) -> bool {
-                    if (ps_rp == 0 || (ps_rp & (ps_rp - 1)) != 0 || td.nbytes == 0) { return true; }
-                    if (td.file_offset > UINT64_MAX - td.nbytes || td.file_offset > UINT64_MAX - (ps_rp - 1)) { return true; }
-                    const uint64_t ibeg = (td.file_offset + ps_rp - 1) & ~(static_cast<uint64_t>(ps_rp) - 1);
-                    const uint64_t iend = (td.file_offset + td.nbytes) & ~(static_cast<uint64_t>(ps_rp) - 1);
-                    if (iend <= ibeg) { return true; }
-                    for (const PendingTensor * other : std_cpu_list) {
-                        const TensorDesc & otd = *other->desc;
-                        if (otd.shard_index == td.shard_index && otd.nbytes > 0 &&
-                            otd.file_offset <= UINT64_MAX - otd.nbytes &&
-                            !(iend <= otd.file_offset || otd.file_offset + otd.nbytes <= ibeg)) {
-                            return true;
-                        }
-                    }
-                    return false;
-                };
-                for (const auto & [pt, off] : placements) {
-                    if (ggml_backend_tensor_alloc(h.buffer, pt->tensor, rp_base + off) != GGML_STATUS_SUCCESS) {
-                        ok_rp = false;
-                        break;
-                    }
-                    touched.push_back(pt);
-                    const uint8_t * src = model->gguf_->tensor_data(*pt->desc);
-                    if (src) {
-                        ggml_backend_tensor_set(pt->tensor, src, 0, pt->desc->nbytes);
-                        if (options.reclaim_repacked_sources && model->gguf_->is_mapped() &&
-                            !overlaps_non_repacked(*pt->desc)) {
-                            // Always drop process PTEs via MADV_DONTNEED (in reclaim_mapped_file_range_detailed);
-                            // re-check live pressure per tensor before firing POSIX_FADV_DONTNEED.
-                            const ZwaanHostMemorySnapshot live_h = zwaan_probe_host_memory();
-                            const bool evict_now = should_evict_repack_os_cache(live_h, kRepackReserveBytes);
-                            const ReclaimRangeStats rs = reclaim_mapped_file_range_detailed(
-                                src, pt->desc->nbytes,
-                                model->gguf_->shard_fd(pt->desc->shard_index),
-                                pt->desc->file_offset, evict_now);
-                            madv_repack_bytes += rs.madv_requested_bytes;
-                            fadv_evicted_bytes += rs.fadv_evicted_bytes;
-                            if (rs.fadv_evicted) { fadv_evicted_tensors++; }
-                            else { fadv_skipped_tensors++; }
-                        }
-                    } else {
-                        tmp_read.resize(pt->desc->nbytes);
-                        if (!model->gguf_->read_tensor_bytes(*pt->desc, tmp_read.data(), tmp_read.size())) {
-                            ok_rp = false;
-                            break;
-                        }
-                        ggml_backend_tensor_set(pt->tensor, tmp_read.data(), 0, pt->desc->nbytes);
-                    }
-                }
-                model->stats_.repack_madv_requested_bytes = madv_repack_bytes;
-                model->stats_.repack_fadv_evicted_bytes = fadv_evicted_bytes;
-                model->stats_.repack_fadv_evicted_tensors = fadv_evicted_tensors;
-                model->stats_.repack_fadv_skipped_tensors = fadv_skipped_tensors;
-                if (ok_rp) {
-                    for (const auto & [pt, _] : placements) {
-                        anon_host_names.insert(pt->desc->name);
-                        const uint64_t rsz = static_cast<uint64_t>(ggml_backend_buft_get_alloc_size(repack_buft, pt->tensor));
-                        model->stats_.cpu_copied_tensors++;
-                        model->stats_.cpu_copied_bytes += rsz;
-                        model->stats_.repack_anon_bytes += rsz;
-                    }
-                    model->stats_.repack_skipped_reason = RepackSkipReason::None;
-                    model->stats_.repack_source_reclaimed_bytes = madv_repack_bytes;
-                    model->stats_.host_reclaimed_bytes += madv_repack_bytes;
-                } else {
-                    // Roll back only the CPU_REPACK buffer and fall back cleanly to zero-copy mmap.
-                    // Clean source pages reclaimed above remain reloadable on demand from the GGUF file.
-                    for (PendingTensor * pt : touched) {
-                        pt->tensor->buffer = nullptr;
-                        pt->tensor->data   = nullptr;
-                    }
-                    model->weight_store_.release(h);
-                    model->stats_.repack_skipped_reason = RepackSkipReason::MidLoopRollback;
-                    model->stats_.host_reclaimed_bytes += madv_repack_bytes;
-                    std_cpu_list.insert(std_cpu_list.end(), repack_list.begin(), repack_list.end());
-                }
-            } else {
-                // Non-fatal fallback to standard mmap when CPU_REPACK layout/allocation fails.
-                model->stats_.repack_skipped_reason = (layout_ok && total_rp > 0)
-                    ? RepackSkipReason::AllocFailed
-                    : RepackSkipReason::LayoutFailed;
-                std_cpu_list = cpu_list;
-            }
-        }
-        cpu_list = std::move(std_cpu_list);
-        if (!cpu_list.empty() && model->gguf_->is_mapped()) {
+        std::vector<PendingCpuTensor> rem_cpu;
+        materialize_cpu_repack_tensors(
+            *model->gguf_, model->weight_store_, options,
+            repack_input, anon_host_names, model->stats_, rem_cpu);
+        if (!rem_cpu.empty() && model->gguf_->is_mapped()) {
             // Create one zero-copy ggml_backend_cpu_buffer_from_ptr wrapper per shard that holds CPU tensors.
             const size_t n_shards = model->gguf_->shards().size();
             std::vector<ggml_backend_buffer_t> shard_bufs(n_shards, nullptr);
-            for (PendingTensor * pt : cpu_list) {
-                const uint32_t sidx = pt->desc->shard_index;
+            for (const auto & pt : rem_cpu) {
+                const uint32_t sidx = pt.desc->shard_index;
                 if (sidx >= n_shards) {
                     model->weight_store_.release_all();
-                    return {false, "invalid shard index for tensor '" + pt->desc->name + "'"};
+                    return {false, "invalid shard index for tensor '" + pt.desc->name + "'"};
                 }
                 if (!shard_bufs[sidx]) {
                     const uint8_t * sbase = model->gguf_->shard_base(sidx);
@@ -756,35 +546,35 @@ MaterializeResult NativeWeightModel::materialize(
                         sbase, static_cast<size_t>(ssize), model->gguf_->shards()[sidx].path, wbuf);
                     shard_bufs[sidx] = wbuf;
                 }
-                const uint8_t * ptr = model->gguf_->tensor_data(*pt->desc);
+                const uint8_t * ptr = model->gguf_->tensor_data(*pt.desc);
                 if (!ptr) {
                     model->weight_store_.release_all();
-                    return {false, "null mmap tensor_data for '" + pt->desc->name + "'"};
+                    return {false, "null mmap tensor_data for '" + pt.desc->name + "'"};
                 }
                 const enum ggml_status st = ggml_backend_tensor_alloc(
-                    shard_bufs[sidx], pt->tensor, const_cast<uint8_t *>(ptr));
+                    shard_bufs[sidx], pt.tensor, const_cast<uint8_t *>(ptr));
                 if (st != GGML_STATUS_SUCCESS) {
                     model->weight_store_.release_all();
-                    return {false, "ggml_backend_tensor_alloc failed (mmap) for '" + pt->desc->name + "'"};
+                    return {false, "ggml_backend_tensor_alloc failed (mmap) for '" + pt.desc->name + "'"};
                 }
                 model->stats_.cpu_zero_copy_tensors++;
-                model->stats_.cpu_zero_copy_bytes += pt->desc->nbytes;
+                model->stats_.cpu_zero_copy_bytes += pt.desc->nbytes;
             }
-        } else if (!cpu_list.empty()) {
+        } else if (!rem_cpu.empty()) {
             // Non-mmap mode: allocate packed CPU host weight buffer and pread directly.
             ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
             const size_t align = std::max<size_t>(ggml_backend_buft_get_alignment(cpu_buft), 32);
-            std::vector<std::pair<PendingTensor *, size_t>> placements;
+            std::vector<std::pair<PendingCpuTensor, size_t>> placements;
             size_t total_cpu = 0;
-            for (PendingTensor * pt : cpu_list) {
-                const size_t sz = ggml_backend_buft_get_alloc_size(cpu_buft, pt->tensor);
+            for (const auto & pt : rem_cpu) {
+                const size_t sz = ggml_backend_buft_get_alloc_size(cpu_buft, pt.tensor);
                 size_t off = 0;
                 size_t next_total = 0;
                 if (!checked_align_up(total_cpu, align, off) ||
                     sz > std::numeric_limits<size_t>::max() - off ||
                     !checked_align_up(off + sz, align, next_total)) {
                     model->weight_store_.release_all();
-                    return {false, "CPU weight buffer size overflow for '" + pt->desc->name + "'"};
+                    return {false, "CPU weight buffer size overflow for '" + pt.desc->name + "'"};
                 }
                 placements.emplace_back(pt, off);
                 total_cpu = next_total;
@@ -798,19 +588,19 @@ MaterializeResult NativeWeightModel::materialize(
             }
             uint8_t * host_base = static_cast<uint8_t *>(h.base);
             for (const auto & [pt, off] : placements) {
-                const enum ggml_status st = ggml_backend_tensor_alloc(h.buffer, pt->tensor, host_base + off);
+                const enum ggml_status st = ggml_backend_tensor_alloc(h.buffer, pt.tensor, host_base + off);
                 if (st != GGML_STATUS_SUCCESS) {
                     model->weight_store_.release_all();
-                    return {false, "ggml_backend_tensor_alloc failed (CPU) for '" + pt->desc->name + "'"};
+                    return {false, "ggml_backend_tensor_alloc failed (CPU) for '" + pt.desc->name + "'"};
                 }
-                LoaderError rerr = model->gguf_->read_tensor_bytes(*pt->desc, host_base + off, pt->desc->nbytes);
+                LoaderError rerr = model->gguf_->read_tensor_bytes(*pt.desc, host_base + off, pt.desc->nbytes);
                 if (!rerr) {
                     model->weight_store_.release_all();
-                    return {false, "read_tensor_bytes failed for '" + pt->desc->name + "': " + rerr.message};
+                    return {false, "read_tensor_bytes failed for '" + pt.desc->name + "': " + rerr.message};
                 }
-                anon_host_names.insert(pt->desc->name);
+                anon_host_names.insert(pt.desc->name);
                 model->stats_.cpu_copied_tensors++;
-                model->stats_.cpu_copied_bytes += pt->desc->nbytes;
+                model->stats_.cpu_copied_bytes += pt.desc->nbytes;
             }
         }
     }

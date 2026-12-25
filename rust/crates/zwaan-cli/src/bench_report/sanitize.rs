@@ -7,6 +7,7 @@ use serde_json::{json, Map, Value};
 use zwaan_core::command::LaunchPlan;
 use zwaan_core::gguf::GgufLayout;
 use zwaan_core::hw_discovery::HardwareProfile;
+use zwaan_core::planner::{NativeExecutionPlan, PlanExplainability};
 
 pub const REPORT_SCHEMA: &str = "zwaan.hardware_report.v1";
 pub const DISCUSSIONS_URL: &str =
@@ -252,6 +253,37 @@ pub fn sanitize_plan(
     } else {
         Value::Null
     }
+}
+
+/// Strict allow-list summary of a `NativeExecutionPlan` (omits PCI bus IDs, file paths, argv, env).
+pub fn sanitize_native_plan(np: &NativeExecutionPlan) -> Value {
+    let p = &np.placement;
+    json!({
+        "regime": p.memory_regime.as_str(),
+        "mode": p.mode.as_str(),
+        "allocated_ctx": np.effective_num_ctx,
+        "kv_cache_type": np.effective_kv_cache_type,
+        "kv_placement": p.kv_placement,
+        "n_gpu_layers": p.n_gpu_layers,
+        "total_layers": p.total_layers,
+        "gpu_moe_layers": p.gpu_moe_layers,
+        "total_moe_layers": p.total_moe_layers,
+        "load_mode": p.load_mode,
+        "lazy_mode": p.lazy_mode,
+        "no_host": p.no_host,
+        "p3_buffers": p.p3_buffers,
+        "vram_reserve_mib": p.vram_reserve_mib,
+        "threads": np.threads,
+        "threads_batch": np.threads_batch,
+        "has_ref_extensions": false,
+    })
+}
+
+/// Serialize `PlanExplainability` (contains no paths, bus IDs, tokens, or prompts).
+/// Explicitly separated from measured `benchmark.profiles.native.*` metrics.
+pub fn sanitize_explainability(exp: Option<&PlanExplainability>) -> Value {
+    exp.and_then(|e| serde_json::to_value(e).ok())
+        .unwrap_or(Value::Null)
 }
 
 /// Strict allow-list sanitizer for `/props` -> `argus` runtime + Level-1 decode profile metrics.
@@ -515,6 +547,37 @@ pub fn render_discussion_markdown(report: &Value) -> String {
         }
     }
 
+    if let Some(exp) = report.get("explainability").filter(|v| v.is_object()) {
+        let basis = exp
+            .get("performance_basis")
+            .and_then(Value::as_str)
+            .unwrap_or("analytical_estimate_not_measured");
+        let fg = exp
+            .get("full_gpu_feasible")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let fg_pol = exp
+            .get("full_gpu_feasible_under_policy")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let qm = exp
+            .get("quality_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("exact");
+        let est_dec = exp
+            .get("estimated_decode_tok_s")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let alts = exp
+            .get("rejected_candidates")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        md.push_str(&format!(
+            "\n> Planner analytical estimate (`{basis}`, NOT measured `benchmark.profiles.native.*`): `quality_mode={qm}`, `full_gpu_feasible={fg}` (`policy={fg_pol}`), est. decode `{est_dec:.2} tok/s`, alternatives `{alts}`.\n"
+        ));
+    }
+
     let pretty = serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".into());
     md.push_str("\n<details>\n<summary>Anonymous JSON Report (<code>zwaan.hardware_report.v1</code>)</summary>\n\n```json\n");
     md.push_str(&pretty);
@@ -775,5 +838,69 @@ mod tests {
         assert!(md.contains("parallel_hea"));
         assert!(md.contains("<details>"));
         assert!(md.contains("zwaan.hardware_report.v1"));
+    }
+
+    #[test]
+    fn sanitize_native_plan_and_explainability_strip_pii_and_separate_analytical_basis() {
+        let cfg = zwaan_core::config::ZwaanConfig {
+            device_mode: "cpu".into(),
+            num_ctx: 4096,
+            kv_cache_type: "f16".into(),
+            kv_cache_type_explicit: true,
+            ..Default::default()
+        };
+        let gpu = zwaan_core::telemetry::GpuTelemetry::cpu_only();
+        let mut np = zwaan_core::planner::plan_native_placement(
+            &cfg,
+            &gpu,
+            Some(16_384.0),
+            Path::new("/home/alice/secret/model.gguf"),
+        )
+        .unwrap();
+        np.selected_gpu_bus_id = Some("0000:01:00.0".into());
+        np.explainability = Some(PlanExplainability {
+            requested_ctx: "32768".into(),
+            selected_ctx: 32_768,
+            requested_kv_policy: "f16".into(),
+            selected_kv_type: "f16".into(),
+            quality_mode: "exact".into(),
+            quality_policy_constraints: vec!["explicit num_ctx=32768 preserved".into()],
+            evaluated_candidate_count: 2,
+            selected_placement: "partial_gpu".into(),
+            full_gpu_feasible: true,
+            full_gpu_feasible_under_policy: false,
+            estimated_vram_required_bytes: 3_000_000_000,
+            estimated_ram_required_bytes: 1_000_000_000,
+            expected_vram_headroom_bytes: 100_000_000,
+            expected_ram_headroom_bytes: 8_000_000_000,
+            estimated_transfer_ms_per_tok: 0.05,
+            estimated_decode_tok_s: 25.0,
+            estimated_prefill_tok_s: 400.0,
+            performance_basis: zwaan_core::planner::candidates::PERFORMANCE_BASIS_ANALYTICAL.into(),
+            rejected_candidates: vec![],
+        });
+        let plan_json = sanitize_native_plan(&np);
+        let exp_json = sanitize_explainability(np.explainability.as_ref());
+        let report = json!({
+            "schema": REPORT_SCHEMA,
+            "zwaan_version": zwaan_core::VERSION,
+            "date_utc": "2026-12-25",
+            "run_mode": "native_inprocess",
+            "hardware": sanitize_hardware(&sample_hw(), 32.0),
+            "plan": plan_json,
+            "explainability": exp_json,
+        });
+        let dumped = serde_json::to_string_pretty(&report).unwrap();
+        assert!(!dumped.contains("0000:01:00.0"));
+        assert!(!dumped.contains("alice"));
+        assert_eq!(
+            report
+                .pointer("/explainability/performance_basis")
+                .and_then(Value::as_str),
+            Some("analytical_estimate_not_measured")
+        );
+        let md = render_discussion_markdown(&report);
+        assert!(md.contains("analytical_estimate_not_measured"));
+        assert!(md.contains("full_gpu_feasible=true"));
     }
 }

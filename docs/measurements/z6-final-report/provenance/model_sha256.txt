@@ -1,0 +1,8 @@
+3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d  scratch/models/gemma-4-26B_q4_0-it.gguf
+85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87  scratch/models/gemma-4-E4B-it-Q4_K_M.gguf
+30a594dcb82aedfa10af714cdd218717dc00de71b980e7bf35d18055f82ea525  scratch/models/z4-validation/olmoe-1b-7b-0924-instruct-q2_k.gguf
+57d1997790d1744fba5b40a7317df71ea5e2acee28c47e78f0cce39c0703f8cf  scratch/models/z4-validation/Qwen3.5-0.8B-Q4_0.gguf
+7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed  scratch/models/qwen2.5-0.5b/qwen2.5-0.5b-instruct-q4_0.gguf
+3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c  scratch/models/Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf
+5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634  scratch/models/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf
+70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7  scratch/models/Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf

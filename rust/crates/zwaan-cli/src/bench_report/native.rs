@@ -12,6 +12,7 @@ use zwaan_core::engine::{
     ChatMessage, ContextParams, DeviceKind, EngineParams, KvDtype, ModelParams, NativeEngine,
     SamplingParams,
 };
+use zwaan_core::safety_floor::{MemorySafetyFloorConfig, SafetyFloorTracker};
 use zwaan_core::telemetry::collect_host_telemetry;
 
 use super::sanitize::round1;
@@ -24,6 +25,7 @@ pub struct NativeShareOutput {
     pub kv_dtype: String,
     pub native_meta: Value,
     pub benchmark_val: Value,
+    pub safety_floor_md: Option<String>,
 }
 
 fn sha256_via_tool(bytes: Option<&[u8]>, file_path: Option<&Path>) -> String {
@@ -291,6 +293,18 @@ pub fn run_native_share_bench(
         .as_ref()
         .map(|r| r.available_mib)
         .unwrap_or(0.0);
+    let mut last_sample_at = Instant::now();
+    let mut floor_tracker = SafetyFloorTracker::new(
+        std::env::consts::OS,
+        tel_start.ram.as_ref(),
+        &tel_start.gpu,
+        MemorySafetyFloorConfig {
+            vram_reserve_bytes: cfg
+                .vram_reserve_mib
+                .map(|m| (m.max(0.0) * 1048576.0).round() as u64),
+            ..MemorySafetyFloorConfig::default()
+        },
+    );
 
     for w in 0..opts.warmups {
         let wp = build_synthetic_prompt(opts.prompt_tokens.min(64), &format!("nw{w}"));
@@ -325,6 +339,10 @@ pub fn run_native_share_bench(
             temp_peak = Some(temp_peak.map_or(t, |p| p.max(t)));
         }
         let cur = collect_host_telemetry(true);
+        let now_s = Instant::now();
+        let dt_ms = now_s.duration_since(last_sample_at).as_millis() as u64;
+        last_sample_at = now_s;
+        floor_tracker.record_sample(cur.ram.as_ref(), &cur.gpu, "decode", dt_ms);
         peak_vram_mib = peak_vram_mib.max(cur.gpu.used_mib);
         if let Some(ram) = cur.ram {
             if min_avail_ram_mib == 0.0 || ram.available_mib < min_avail_ram_mib {
@@ -397,7 +415,11 @@ pub fn run_native_share_bench(
         "prompt_sha256": prompt_sha256,
     });
 
-    let benchmark_val = json!({
+    let floor_report = floor_tracker.finalize();
+    let safety_floor_md = Some(floor_report.render_safety_floor_markdown());
+    let floor_json = serde_json::to_value(&floor_report).ok();
+
+    let mut benchmark_val = json!({
         "repeats": opts.repeats,
         "warmups": opts.warmups,
         "target_prompt_tokens": opts.prompt_tokens,
@@ -416,12 +438,16 @@ pub fn run_native_share_bench(
         "greedy_parity_ok": greedy_parity_ok,
         "profiles": profiles_map,
     });
+    if let (Some(obj), Some(sf)) = (benchmark_val.as_object_mut(), floor_json) {
+        obj.insert("safety_floors".into(), sf);
+    }
 
     Ok(NativeShareOutput {
         allocated_ctx,
         kv_dtype: kv_str.to_ascii_lowercase(),
         native_meta,
         benchmark_val,
+        safety_floor_md,
     })
 }
 

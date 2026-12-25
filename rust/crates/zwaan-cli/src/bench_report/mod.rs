@@ -15,6 +15,7 @@ use zwaan_core::command::{plan_llama_server_launch, LaunchPlan};
 use zwaan_core::config::{ZwaanConfig, AUTO_NUM_CTX};
 use zwaan_core::gguf::{inspect_gguf_layout, GgufLayout};
 use zwaan_core::hw_discovery::discover_hardware_profile;
+use zwaan_core::safety_floor::{MemorySafetyFloorConfig, SafetyFloorTracker};
 use zwaan_core::telemetry::{collect_host_telemetry, read_ram_metrics};
 
 use crate::bench::{
@@ -184,6 +185,8 @@ pub async fn run_share_bench(opts: ShareBenchOptions) -> i32 {
     let mut effective_kv_override: Option<String> = opts.kv_cache_type.clone();
     let mut precomputed_benchmark: Option<Value> = None;
     let mut precomputed_ctx: Option<u32> = None;
+    let mut safety_floor_md: Option<String> = None;
+    let mut readiness_elapsed_ms: Option<u64> = None;
     let run_mode: &'static str;
 
     let explicit_subprocess = cfg_loaded.engine_mode.eq_ignore_ascii_case("subprocess")
@@ -239,6 +242,7 @@ pub async fn run_share_bench(opts: ShareBenchOptions) -> i32 {
                         effective_kv_override = Some(out.kv_dtype);
                         native_meta = out.native_meta;
                         precomputed_benchmark = Some(out.benchmark_val);
+                        safety_floor_md = out.safety_floor_md;
                         run_mode = "native_inprocess";
                     }
                     Err(e) => {
@@ -293,7 +297,8 @@ pub async fn run_share_bench(opts: ShareBenchOptions) -> i32 {
                 };
                 let ephem_url = format!("http://127.0.0.1:{port}");
                 let health_url = format!("{ephem_url}/health");
-                let deadline = Instant::now() + Duration::from_secs(180);
+                let t_ready0 = Instant::now();
+                let deadline = t_ready0 + Duration::from_secs(180);
                 let mut ready = false;
                 while Instant::now() < deadline {
                     if let Some(reason) = guard.try_exited() {
@@ -308,6 +313,7 @@ pub async fn run_share_bench(opts: ShareBenchOptions) -> i32 {
                         .await
                     {
                         if r.status().is_success() {
+                            readiness_elapsed_ms = Some(t_ready0.elapsed().as_millis() as u64);
                             ready = true;
                             break;
                         }
@@ -373,6 +379,22 @@ pub async fn run_share_bench(opts: ShareBenchOptions) -> i32 {
             .as_ref()
             .map(|r| r.available_mib)
             .unwrap_or(0.0);
+        let mut floor_tracker = SafetyFloorTracker::new(
+            std::env::consts::OS,
+            tel_start.ram.as_ref(),
+            &tel_start.gpu,
+            MemorySafetyFloorConfig {
+                vram_reserve_bytes: cfg_loaded
+                    .vram_reserve_mib
+                    .map(|m| (m.max(0.0) * 1048576.0).round() as u64),
+                readiness_timeout_ms: readiness_elapsed_ms.map(|_| 180_000),
+                ..MemorySafetyFloorConfig::default()
+            },
+        );
+        if let Some(ms) = readiness_elapsed_ms {
+            floor_tracker.record_readiness_ms(ms);
+        }
+        let mut last_sample_at = Instant::now();
         let mut profiles_map = Map::new();
         let mut greedy_parity_ok: Option<bool> = None;
 
@@ -538,6 +560,10 @@ pub async fn run_share_bench(opts: ShareBenchOptions) -> i32 {
                         temp_peak = Some(temp_peak.map_or(t, |p| p.max(t)));
                     }
                     let cur = collect_host_telemetry(true);
+                    let now_s = Instant::now();
+                    let dt_ms = now_s.duration_since(last_sample_at).as_millis() as u64;
+                    last_sample_at = now_s;
+                    floor_tracker.record_sample(cur.ram.as_ref(), &cur.gpu, "decode", dt_ms);
                     peak_vram_mib = peak_vram_mib.max(cur.gpu.used_mib);
                     if let Some(ram) = cur.ram {
                         if min_avail_ram_mib == 0.0 || ram.available_mib < min_avail_ram_mib {
@@ -615,6 +641,9 @@ pub async fn run_share_bench(opts: ShareBenchOptions) -> i32 {
         let thermal_drift = temp_peak
             .is_some_and(|p| p >= 83 || temp_start.is_some_and(|s| p.saturating_sub(s) >= 12));
 
+        let floor_report = floor_tracker.finalize();
+        safety_floor_md = Some(floor_report.render_safety_floor_markdown());
+        let floor_json = serde_json::to_value(&floor_report).ok();
         benchmark_val = json!({
             "repeats": opts.repeats,
             "warmups": opts.warmups,
@@ -634,6 +663,9 @@ pub async fn run_share_bench(opts: ShareBenchOptions) -> i32 {
             "greedy_parity_ok": greedy_parity_ok,
             "profiles": profiles_map,
         });
+        if let (Some(obj), Some(sf)) = (benchmark_val.as_object_mut(), floor_json) {
+            obj.insert("safety_floors".into(), sf);
+        }
         // Refresh GPU profile while inference server keeps any Optimus/D3cold dGPU awake.
         hw = discover_hardware_profile(true);
     }
@@ -697,12 +729,17 @@ pub async fn run_share_bench(opts: ShareBenchOptions) -> i32 {
         None
     };
 
+    let mut rendered_md = render_discussion_markdown(&report);
+    if let Some(ref sf_md) = safety_floor_md {
+        rendered_md.push_str(sf_md);
+    }
+
     if opts.as_json {
         print!("{pretty_json}");
     } else if opts.as_markdown {
-        print!("{}", render_discussion_markdown(&report));
+        print!("{rendered_md}");
     } else {
-        println!("{}", render_discussion_markdown(&report));
+        println!("{rendered_md}");
         if let Some(p) = written_path {
             println!("Anonymous JSON saved to: {}", p.display());
         }

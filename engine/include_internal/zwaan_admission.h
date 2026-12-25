@@ -71,10 +71,13 @@ struct ZwaanHostMemorySnapshot {
     // macOS Darwin memorystatus pressure level (1=normal, 2=warn, 4=critical; -1=unavailable).
     int    darwin_pressure_level      = -1;
 
-    // Linux PSI (/proc/pressure/memory) stall percentages (0.0 .. 100.0).
-    double psi_some_avg10             = 0.0;
-    double psi_full_avg10             = 0.0;
-    bool   psi_available              = false;
+    // Linux PSI (/proc/pressure/memory) stall percentages (0.0 .. 100.0) and monotonic totals (us).
+    double   psi_some_avg10           = 0.0;
+    double   psi_full_avg10           = 0.0;
+    uint64_t psi_some_total_us        = 0;
+    uint64_t psi_full_total_us        = 0;
+    bool     psi_available            = false;
+    bool     psi_totals_available     = false;
 
     // Effective available host RAM respecting both host MemAvailable and cgroup memory ceiling.
     size_t effective_available_bytes() const {
@@ -191,20 +194,63 @@ inline void zwaan_parse_proc_status_text(const std::string & text, ZwaanHostMemo
 }
 
 inline void zwaan_parse_psi_memory_text(const std::string & text, ZwaanHostMemorySnapshot & out) {
+    auto parse_total_us = [](const std::string & line, uint64_t & dst) -> bool {
+        const size_t pos = line.find("total=");
+        if (pos == std::string::npos) { return false; }
+        const char * s = line.c_str() + pos + 6;
+        char * end = nullptr;
+        const unsigned long long val = std::strtoull(s, &end, 10);
+        if (end == s) { return false; }
+        dst = static_cast<uint64_t>(val);
+        return true;
+    };
     std::istringstream iss(text);
     std::string line;
     bool parsed = false;
+    bool got_some_total = false;
+    bool got_full_total = false;
     while (std::getline(iss, line)) {
         double a10 = 0.0;
         if (line.compare(0, 5, "some ") == 0 && std::sscanf(line.c_str(), "some avg10=%lf", &a10) == 1) {
             out.psi_some_avg10 = a10;
             parsed = true;
+            got_some_total = parse_total_us(line, out.psi_some_total_us);
         } else if (line.compare(0, 5, "full ") == 0 && std::sscanf(line.c_str(), "full avg10=%lf", &a10) == 1) {
             out.psi_full_avg10 = a10;
             parsed = true;
+            got_full_total = parse_total_us(line, out.psi_full_total_us);
         }
     }
     out.psi_available = parsed;
+    out.psi_totals_available = got_some_total && got_full_total;
+}
+
+// Replaces trailing 10s PSI EWMA with an instantaneous stall delta measured over elapsed_us
+// when monotonic totals show the system is currently idle (<5% full, <15% some). Always copies
+// `after`'s fresh RAM/swap/zram/cgroup/commit/darwin metrics into `snap` so real pressure changes
+// are never masked by stale pre-window counts.
+inline bool zwaan_apply_instantaneous_psi_window(
+        ZwaanHostMemorySnapshot &       snap,
+        const ZwaanHostMemorySnapshot & after,
+        uint64_t                        elapsed_us) {
+    if (elapsed_us == 0 || !snap.psi_totals_available || !after.psi_totals_available ||
+        after.psi_some_total_us < snap.psi_some_total_us ||
+        after.psi_full_total_us < snap.psi_full_total_us) {
+        return false;
+    }
+    const uint64_t d_some = after.psi_some_total_us - snap.psi_some_total_us;
+    const uint64_t d_full = after.psi_full_total_us - snap.psi_full_total_us;
+    const double inst_some = std::clamp(100.0 * static_cast<double>(d_some) / static_cast<double>(elapsed_us), 0.0, 100.0);
+    const double inst_full = std::clamp(100.0 * static_cast<double>(d_full) / static_cast<double>(elapsed_us), 0.0, 100.0);
+    snap = after;
+    if (inst_full < 5.0 && inst_some < 15.0) {
+        snap.psi_full_avg10 = inst_full;
+        snap.psi_some_avg10 = inst_some;
+        return true;
+    }
+    snap.psi_full_avg10 = std::max(after.psi_full_avg10, inst_full);
+    snap.psi_some_avg10 = std::max(after.psi_some_avg10, inst_some);
+    return false;
 }
 
 inline void zwaan_parse_cgroup_v2_fields(const std::string & max_text,

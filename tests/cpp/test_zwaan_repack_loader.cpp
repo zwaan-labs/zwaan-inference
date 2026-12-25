@@ -307,6 +307,56 @@ int main() {
 
     unsetenv("ZWAAN_CPU_REPACK");
     std::filesystem::remove_all(dir);
+
+    // Z6.6: should_evict_repack_os_cache_during_repack unit checks (never self-evict on read-in PSI).
+    {
+        constexpr uint64_t GiB = 1ULL << 30;
+        constexpr uint64_t MiB = 1ULL << 20;
+        constexpr uint64_t kRes = 2ULL * GiB;
+
+        ZwaanHostMemorySnapshot psi_only{};
+        psi_only.mem_total_bytes = 32 * GiB;
+        psi_only.mem_available_bytes = 18 * GiB;
+        psi_only.psi_available = true;
+        psi_only.psi_some_avg10 = 40.0;
+        psi_only.psi_full_avg10 = 15.0;
+        check(!should_evict_repack_os_cache_during_repack(psi_only, kRes),
+              "ample RAM + transient read-in PSI must not self-evict clean OS page cache");
+
+        ZwaanHostMemorySnapshot low_avail = psi_only;
+        low_avail.mem_available_bytes = 1536 * MiB;
+        check(should_evict_repack_os_cache_during_repack(low_avail, kRes),
+              "eff_avail < reserve must evict OS page cache");
+
+        ZwaanHostMemorySnapshot zram_hi = psi_only;
+        zram_hi.swap_breakdown_available = true;
+        zram_hi.zram_compr_bytes = 9 * GiB;
+        check(should_evict_repack_os_cache_during_repack(zram_hi, kRes),
+              "zram_compr > 25% host RAM must evict OS page cache");
+
+        ZwaanHostMemorySnapshot disk_low = psi_only;
+        disk_low.swap_breakdown_available = true;
+        disk_low.disk_swap_total_bytes = 512 * MiB;
+        disk_low.disk_swap_free_bytes = 16 * MiB;
+        check(should_evict_repack_os_cache_during_repack(disk_low, kRes),
+              "disk_swap critical must evict OS page cache");
+
+        ZwaanHostMemorySnapshot vmswap_hi = psi_only;
+        vmswap_hi.proc_vmswap_bytes = 512 * MiB;
+        check(should_evict_repack_os_cache_during_repack(vmswap_hi, kRes),
+              "proc_vmswap elevated must evict OS page cache");
+
+        ZwaanHostMemorySnapshot cg_full{};
+        cg_full.cgroup_limit_bytes = 8 * GiB;
+        cg_full.cgroup_current_bytes = 8 * GiB;
+        check(should_evict_repack_os_cache_during_repack(cg_full, kRes),
+              "exhausted cgroup must evict OS page cache");
+
+        ZwaanHostMemorySnapshot unknown{};
+        check(!should_evict_repack_os_cache_during_repack(unknown, kRes),
+              "unknown host memory must not blindly evict OS page cache");
+    }
+
     std::printf("RESULT test_zwaan_repack_loader: %d PASS, %d FAIL\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

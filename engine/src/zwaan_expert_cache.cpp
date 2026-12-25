@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 namespace zwaan::native {
 
@@ -519,8 +520,22 @@ bool ExpertCache::init(
     const size_t stg_sz = static_cast<size_t>(((piece_sum + 4095u) / 4096u) * 4096u);
     size_t free_vram = 0, total_vram = 0;
     ggml_backend_dev_memory(gpu_dev_, &free_vram, &total_vram);
-    const ZwaanHostMemorySnapshot hsnap = zwaan_probe_host_memory();
-    const ZwaanPressureLevel ec_pressure = evaluate_expert_cache_host_pressure(hsnap, static_cast<uint64_t>(stg_sz));
+    ZwaanHostMemorySnapshot hsnap = zwaan_probe_host_memory();
+    ZwaanPressureLevel ec_pressure = evaluate_expert_cache_host_pressure(hsnap, static_cast<uint64_t>(stg_sz));
+    if (ec_pressure == ZWAAN_PRESSURE_CRITICAL && hsnap.psi_available && hsnap.psi_totals_available) {
+        ZwaanHostMemorySnapshot no_psi = hsnap;
+        no_psi.psi_available = false;
+        if (evaluate_expert_cache_host_pressure(no_psi, static_cast<uint64_t>(stg_sz)) != ZWAAN_PRESSURE_CRITICAL) {
+            const auto t_psi0 = std::chrono::steady_clock::now();
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            const uint64_t elapsed_us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t_psi0).count());
+            const ZwaanHostMemorySnapshot after = zwaan_probe_host_memory();
+            (void) zwaan_apply_instantaneous_psi_window(hsnap, after, elapsed_us);
+            ec_pressure = evaluate_expert_cache_host_pressure(hsnap, static_cast<uint64_t>(stg_sz));
+        }
+    }
     ExpertCacheBudgetInput bin{};
     bin.free_vram_bytes         = static_cast<uint64_t>(free_vram);
     bin.total_vram_bytes        = static_cast<uint64_t>(total_vram);

@@ -209,7 +209,7 @@ static void test_budget_admission() {
     // Default allocation overhead must stay aligned between budget admission and runtime config.
     ZWAAN_CHECK(ExpertCacheBudgetInput{}.alloc_overhead_frac == kDefaultExpertCacheAllocOverheadFrac);
     ZWAAN_CHECK(ExpertCacheConfig{}.alloc_overhead_frac == kDefaultExpertCacheAllocOverheadFrac);
-    ZWAAN_CHECK(kDefaultExpertCacheAllocOverheadFrac == 0.02);
+    static_assert(kDefaultExpertCacheAllocOverheadFrac == 0.02);
 
     // Normal admission at n_ctx=512, oo=0
     {

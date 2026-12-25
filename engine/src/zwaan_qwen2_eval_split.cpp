@@ -221,8 +221,9 @@ bool Qwen2Runner::try_eval_split_prefill(
         return false;
     }
     const bool can_hold_all = (expert_cache_->capacity() >= expert_cache_->total_model_experts());
-    // When cache cannot hold the whole model, honor oo=1 (ForceOn or Auto crossover) on monolithic path.
-    if (!can_hold_all && (cfg_.op_offload_mode == OpOffloadMode::ForceOn ||
+    // When cache cannot hold the whole model, honor explicit ForceOff/ForceOn and Auto oo=1 on monolithic path.
+    if (!can_hold_all && (cfg_.op_offload_mode == OpOffloadMode::ForceOff ||
+                          cfg_.op_offload_mode == OpOffloadMode::ForceOn ||
                           (cfg_.op_offload_mode == OpOffloadMode::Auto && cur_op_offload_))) {
         return false;
     }

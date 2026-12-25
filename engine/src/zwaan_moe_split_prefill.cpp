@@ -289,8 +289,12 @@ bool run_gpu_graph(
         ggml_gallocr_t galloc,
         ggml_cgraph *  gf,
         uint64_t &     syncs,
-        bool           sync_after) {
+        bool           sync_after,
+        bool *         set_before_launch = nullptr,
+        bool *         did_launch        = nullptr) {
     if (!ggml_gallocr_alloc_graph(galloc, gf)) { return false; }
+    if (set_before_launch) { *set_before_launch = true; }
+    if (did_launch) { *did_launch = true; }
     if (ggml_backend_graph_compute_async(be, gf) != GGML_STATUS_SUCCESS) { return false; }
     if (sync_after) {
         ggml_backend_synchronize(be);
@@ -351,13 +355,30 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
     const size_t nu = static_cast<size_t>(n_used_);
     const size_t mask_eb = use_flash_attn_ ? 2u : 4u;
 
-    // Conservative transient VRAM check before allocating prefill IO buffers (fail closed to monolithic).
+    // Dynamic conservative VRAM check covering persistent IO, logits output, and FFN/attn scratch.
+    int64_t max_q_dim = std::max<int64_t>(arch.n_embd, arch.n_head * arch.head_dim_k);
+    int64_t max_ff = std::max<int64_t>(arch.n_embd * 4, arch.n_ff);
+    for (int64_t il = 0; il < arch.n_layers; ++il) {
+        max_q_dim = std::max<int64_t>(max_q_dim, arch.n_head * arch.head_dim_k_at(il));
+        const auto & lw = model_->layers()[static_cast<size_t>(il)];
+        if (lw.ffn_gate) { max_ff = std::max<int64_t>(max_ff, lw.ffn_gate->ne[1]); }
+        if (lw.ffn_down_exps) { max_ff = std::max<int64_t>(max_ff, lw.ffn_down_exps->ne[0]); }
+    }
+    const uint64_t logits_bytes = out_ids.empty()
+        ? 0ULL
+        : static_cast<uint64_t>(out_ids.size()) * static_cast<uint64_t>(n_vocab_) * sizeof(float);
+    const uint64_t ffn_scratch = static_cast<uint64_t>(max_ff) * static_cast<uint64_t>(nu) * nt * 4ULL * 2ULL;
+    const uint64_t attn_scratch =
+        (static_cast<uint64_t>(max_q_dim) * 4ULL + static_cast<uint64_t>(std::max<int64_t>(1, arch.moe.n_expert)) * 4ULL) * nt;
+    const uint64_t est_scratch = std::max<uint64_t>(ffn_scratch, attn_scratch) + static_cast<uint64_t>(ne) * nt * 8ULL;
     const uint64_t est_io =
         align_up_pp(ne * nt * 4u, align) * 6u +
         align_up_pp(nu * nt * 4u, align) * 2u +
         align_up_pp(static_cast<size_t>(n_kv) * nt * mask_eb, align) +
         align_up_pp(static_cast<size_t>(n_kv_swa) * nt * mask_eb, align) +
-        (16ULL << 20);
+        align_up_pp(static_cast<size_t>(logits_bytes), align) +
+        est_scratch +
+        (4ULL << 20);
     size_t free_vram = 0, total_vram = 0;
     ggml_backend_dev_memory(gpu_dev_, &free_vram, &total_vram);
     const uint64_t reserve_b = cache_->vram_reserve_bytes();
@@ -491,8 +512,7 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
             if (!ctx) { return fail_pp(false, "pp pre_moe ctx alloc failed"); }
             ggml_cgraph * gf = ggml_new_graph_custom(ctx, cap, false);
             build_pp_pre_moe(ctx, gf, *model_, il, pre_in);
-            kv_mutated = true;
-            const bool ok = run_gpu_graph(gpu_backend_, pp.gpu_galloc, gf, syncs, /*sync_after=*/false);
+            const bool ok = run_gpu_graph(gpu_backend_, pp.gpu_galloc, gf, syncs, /*sync_after=*/false, &kv_mutated);
             if (!ok) { ggml_free(ctx); return fail_pp(false, "pp pre_moe gpu compute failed"); }
             ggml_backend_tensor_get_async(gpu_backend_, pp.topk, h_topk.data(), 0, nu * nt * sizeof(int32_t));
             if (!all_res_hint) {
@@ -588,8 +608,10 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
             ggml_tensor * mlp = build_pp_shared_ffn(ctx, *model_, il, is_gemma4_moe_, pp);
             ggml_tensor * h_next = build_pp_post_combine(ctx, *model_, il, is_gemma4_moe_, moe_out, mlp, pp.ffn_inp);
             emit_pp_io(ctx, gf, pp.buf, h_next, pp.h_state);
-            const bool ok = run_gpu_graph(gpu_backend_, pp.gpu_galloc, gf, syncs, /*sync_after=*/false);
+            bool launched = false;
+            const bool ok = run_gpu_graph(gpu_backend_, pp.gpu_galloc, gf, syncs, /*sync_after=*/false, nullptr, &launched);
             if (!ok) {
+                if (launched) { ggml_backend_synchronize(gpu_backend_); syncs++; }
                 ggml_backend_buffer_free(ids_buf);
                 ggml_free(ctx);
                 return fail_pp(false, "pp all-hit gpu compute failed");
@@ -691,7 +713,9 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
                 ggml_tensor * hit_out = ggml_mul_mat(gpu_ctx, d_t, hS_t); // [n_embd, n_tokens]
                 emit_pp_io(gpu_ctx, gf, pp.buf, hit_out, pp.hit_sum);
             }
-            if (!run_gpu_graph(gpu_backend_, pp.gpu_galloc, gf, syncs, /*sync_after=*/!overlap_cpu_gpu_)) {
+            bool launched = false;
+            if (!run_gpu_graph(gpu_backend_, pp.gpu_galloc, gf, syncs, /*sync_after=*/!overlap_cpu_gpu_, nullptr, &launched)) {
+                if (launched) { ggml_backend_synchronize(gpu_backend_); syncs++; }
                 if (gpu_tmp) { ggml_backend_buffer_free(gpu_tmp); }
                 ggml_free(gpu_ctx);
                 return fail_pp(false, "pp partial gpu branch failed");
@@ -812,8 +836,14 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
         } else {
             ggml_build_forward_expand(lgf, lg);
         }
-        const bool lok = run_gpu_graph(gpu_backend_, pp.gpu_galloc, lgf, syncs, /*sync_after=*/false);
-        if (!lok) { ggml_backend_buffer_free(obuf); ggml_free(lctx); return fail_pp(false, "pp lm_head compute failed"); }
+        bool launched = false;
+        const bool lok = run_gpu_graph(gpu_backend_, pp.gpu_galloc, lgf, syncs, /*sync_after=*/false, nullptr, &launched);
+        if (!lok) {
+            if (launched) { ggml_backend_synchronize(gpu_backend_); syncs++; }
+            ggml_backend_buffer_free(obuf);
+            ggml_free(lctx);
+            return fail_pp(false, "pp lm_head compute failed");
+        }
         if (reuse_io_logits) {
             ggml_backend_tensor_get_async(gpu_backend_, io_argmax_, h_argmax_, 0, sizeof(int32_t));
             ggml_backend_tensor_get_async(gpu_backend_, io_logits_sum_, h_logits_sum_, 0, sizeof(float));

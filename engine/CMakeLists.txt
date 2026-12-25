@@ -96,6 +96,7 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_moe_split_exec.cpp
     src/zwaan_moe_split_graphs.cpp
     src/zwaan_moe_split_prefill.cpp
+    src/zwaan_repack_loader.cpp
     src/zwaan_weight_loader.cpp
     src/zwaan_kv_cache.cpp
     src/zwaan_recurrent_state.cpp

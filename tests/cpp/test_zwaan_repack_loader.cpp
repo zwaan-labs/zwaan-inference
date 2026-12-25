@@ -1,0 +1,306 @@
+// Unit tests for Z6.4 parallel selective CPU_REPACK loader, dynamic headroom planner,
+// Q2_K rejection, ExpertCache raw-slice coexistence, and Z6.5 PLE defer hook.
+
+#include "zwaan_expert_cache.h"
+#include "zwaan_qwen2_runner.h"
+#include "zwaan_repack_loader.h"
+#include "zwaan_residency.h"
+#include "zwaan_weight_loader.h"
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "gguf.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#if !defined(_WIN32)
+#  include <unistd.h>
+#endif
+
+using namespace zwaan::native;
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check(bool cond, const std::string & msg) {
+    if (cond) {
+        ++g_pass;
+    } else {
+        ++g_fail;
+        std::fprintf(stderr, "FAIL: %s\n", msg.c_str());
+    }
+}
+
+uint64_t fnv1a(const uint8_t * p, uint64_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (uint64_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
+std::string write_moe_fixture(const std::string & dir, const std::string & fname, ggml_type exp_type, int64_t n_layers) {
+    const std::string path = dir + "/" + fname;
+    gguf_context * gc = gguf_init_empty();
+    const int64_t n_embd = 256, n_head = 4, n_kv = 2, hd = 64, n_vocab = 64;
+    const int64_t n_exp = 4, n_used = 2, n_ff_exp = 256;
+
+    gguf_set_val_str(gc, "general.architecture", "qwen3moe");
+    gguf_set_val_str(gc, "general.name", fname.c_str());
+    gguf_set_val_u32(gc, "qwen3moe.block_count", n_layers);
+    gguf_set_val_u32(gc, "qwen3moe.context_length", 256);
+    gguf_set_val_u32(gc, "qwen3moe.embedding_length", n_embd);
+    gguf_set_val_u32(gc, "qwen3moe.feed_forward_length", n_ff_exp);
+    gguf_set_val_u32(gc, "qwen3moe.attention.head_count", n_head);
+    gguf_set_val_u32(gc, "qwen3moe.attention.head_count_kv", n_kv);
+    gguf_set_val_u32(gc, "qwen3moe.attention.key_length", hd);
+    gguf_set_val_u32(gc, "qwen3moe.attention.value_length", hd);
+    gguf_set_val_f32(gc, "qwen3moe.attention.layer_norm_rms_epsilon", 1e-6f);
+    gguf_set_val_f32(gc, "qwen3moe.rope.freq_base", 10000.0f);
+    gguf_set_val_u32(gc, "qwen3moe.vocab_size", n_vocab);
+    gguf_set_val_u32(gc, "qwen3moe.expert_count", n_exp);
+    gguf_set_val_u32(gc, "qwen3moe.expert_used_count", n_used);
+    gguf_set_val_u32(gc, "qwen3moe.expert_feed_forward_length", n_ff_exp);
+
+    std::vector<std::string> toks;
+    std::vector<const char *> tok_ptrs;
+    std::vector<float> scores(n_vocab, 0.0f);
+    std::vector<int32_t> ttypes(n_vocab, 1);
+    for (int i = 0; i < n_vocab; ++i) { toks.push_back("t" + std::to_string(i)); }
+    for (auto & s : toks) { tok_ptrs.push_back(s.c_str()); }
+    gguf_set_val_str(gc, "tokenizer.ggml.model", "llama");
+    gguf_set_arr_str(gc, "tokenizer.ggml.tokens", tok_ptrs.data(), n_vocab);
+    gguf_set_arr_data(gc, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), n_vocab);
+    gguf_set_arr_data(gc, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, ttypes.data(), n_vocab);
+    gguf_set_val_u32(gc, "tokenizer.ggml.bos_token_id", 1);
+    gguf_set_val_u32(gc, "tokenizer.ggml.eos_token_id", 2);
+    gguf_set_val_bool(gc, "tokenizer.ggml.add_bos_token", false);
+
+    ggml_init_params gp{64ULL << 20, nullptr, false};
+    ggml_context * tc = ggml_init(gp);
+    uint64_t seed = 0xCAFEBABE12345678ULL;
+    auto next_f32 = [&](float amp) -> float {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        return (static_cast<float>(seed & 0xFFFFu) / 32768.0f - 1.0f) * amp;
+    };
+
+    auto add_f32 = [&](const std::string & name, std::vector<int64_t> ne, float amp, bool fill_one = false) {
+        ggml_tensor * t = (ne.size() == 1) ? ggml_new_tensor_1d(tc, GGML_TYPE_F32, ne[0])
+                                           : ggml_new_tensor_2d(tc, GGML_TYPE_F32, ne[0], ne[1]);
+        ggml_set_name(t, name.c_str());
+        float * p = static_cast<float *>(t->data);
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) { p[i] = fill_one ? 1.0f : next_f32(amp); }
+        gguf_add_tensor(gc, t);
+    };
+
+    std::vector<std::vector<uint8_t>> qbufs;
+    auto add_q3d = [&](const std::string & name, int64_t ne0, int64_t ne1, int64_t ne2, float amp) {
+        ggml_tensor * t = ggml_new_tensor_3d(tc, exp_type, ne0, ne1, ne2);
+        ggml_set_name(t, name.c_str());
+        std::vector<float> src(static_cast<size_t>(ne0 * ne1 * ne2));
+        for (auto & v : src) { v = next_f32(amp); }
+        const size_t qsz = ggml_nbytes(t);
+        qbufs.emplace_back(qsz);
+        const bool ok_q = (ne0 % ggml_blck_size(exp_type)) == 0;
+        check(ok_q, "ne0 divisible by blck_size for " + name);
+        if (ok_q) {
+            const size_t written = ggml_quantize_chunk(exp_type, src.data(), qbufs.back().data(), 0, ne1 * ne2, ne0, nullptr);
+            check(written == qsz, "quantize chunk size for " + name);
+            std::memcpy(t->data, qbufs.back().data(), qsz);
+        }
+        gguf_add_tensor(gc, t);
+    };
+
+    add_f32("token_embd.weight", {n_embd, n_vocab}, 0.15f);
+    add_f32("output_norm.weight", {n_embd}, 0.0f, true);
+    add_f32("output.weight", {n_embd, n_vocab}, 0.10f);
+    for (int64_t il = 0; il < n_layers; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        add_f32(p + "attn_norm.weight", {n_embd}, 0.0f, true);
+        add_f32(p + "attn_q.weight", {n_embd, n_head * hd}, 0.05f);
+        add_f32(p + "attn_k.weight", {n_embd, n_kv * hd}, 0.05f);
+        add_f32(p + "attn_v.weight", {n_embd, n_kv * hd}, 0.05f);
+        add_f32(p + "attn_output.weight", {n_head * hd, n_embd}, 0.05f);
+        add_f32(p + "attn_q_norm.weight", {hd}, 0.0f, true);
+        add_f32(p + "attn_k_norm.weight", {hd}, 0.0f, true);
+        add_f32(p + "ffn_norm.weight", {n_embd}, 0.0f, true);
+        add_f32(p + "ffn_gate_inp.weight", {n_embd, n_exp}, 0.10f);
+        add_q3d(p + "ffn_gate_exps.weight", n_embd, n_ff_exp, n_exp, 0.08f);
+        add_q3d(p + "ffn_up_exps.weight", n_embd, n_ff_exp, n_exp, 0.08f);
+        add_q3d(p + "ffn_down_exps.weight", n_ff_exp, n_embd, n_exp, 0.08f);
+    }
+
+    gguf_write_to_file(gc, path.c_str(), false);
+    ggml_free(tc);
+    gguf_free(gc);
+    return path;
+}
+
+bool run_forward(const NativeWeightModel & model, std::vector<float> & out_logits) {
+    Qwen2ContextConfig cc{};
+    cc.n_ctx = 64; cc.n_ubatch = 32; cc.n_threads = 2; cc.n_threads_batch = 2;
+    cc.kv_offload = false; cc.paged_kv = true; cc.paged_block_size = 16;
+    cc.attn_dispatch = AttentionDispatch::Standard;
+    std::unique_ptr<Qwen2Runner> r;
+    if (!Qwen2Runner::create(model, cc, r).ok() || !r) { return false; }
+    const std::vector<int32_t> prompt = {1, 5, 9, 13, 17, 21};
+    if (!r->eval_tokens(prompt.data(), prompt.size(), 0, true).ok()) { return false; }
+    const float * lg = r->logits_data(-1);
+    if (!lg) { return false; }
+    out_logits.assign(lg, lg + r->vocab_size());
+    return true;
+}
+
+} // namespace
+
+int main() {
+    ensure_ggml_backends_loaded();
+
+    // 1. Dynamic headroom planner unit tests (no hardcoded 4 GiB constant).
+    {
+        ZwaanHostMemorySnapshot ok{};
+        ok.mem_total_bytes     = 32ULL << 30;
+        ok.mem_available_bytes = 16ULL << 30;
+        ok.swap_total_bytes    = 4ULL << 30;
+        ok.swap_free_bytes     = 4ULL << 30;
+        // 12 GiB repack footprint: dynamic reserve = max(6%*32GiB = 1.92 GiB, 12GiB/16 = 0.75 GiB) < 4 GiB!
+        const auto p = plan_cpu_repack_headroom(ok, 12ULL << 30, 256ULL << 20, 4, 60, false);
+        check(p.allowed && p.skip_reason == RepackSkipReason::None, "headroom allows 12 GiB repack in 16 GiB avail");
+        check(p.reserve_bytes < (4ULL << 30), "dynamic reserve replaces hardcoded 4 GiB floor");
+        check(p.workers == 4, "headroom allows full 4 parallel workers when slack suffices");
+
+        // Tight slack clamps workers down to fit concurrent source pages safely.
+        ok.mem_available_bytes = (12ULL << 30) + p.reserve_bytes + (512ULL << 20);
+        const auto p_clamp = plan_cpu_repack_headroom(ok, 12ULL << 30, 256ULL << 20, 8, 60, false);
+        check(p_clamp.allowed && p_clamp.workers == 2, "tight slack clamps workers from 8 to 2");
+
+        // Fail closed on swap/memory pressure.
+        ZwaanHostMemorySnapshot press = ok;
+        press.swap_free_bytes = 0;
+        check(!plan_cpu_repack_headroom(press, 1ULL << 30, 64ULL << 20, 4, 12, false).allowed &&
+              plan_cpu_repack_headroom(press, 1ULL << 30, 64ULL << 20, 4, 12, false).skip_reason == RepackSkipReason::MemoryPressure,
+              "pressure fails closed with MemoryPressure");
+
+        // Fail closed on unknown avail RAM.
+        ZwaanHostMemorySnapshot unk{};
+        check(plan_cpu_repack_headroom(unk, 1ULL << 30, 64ULL << 20, 4, 12, false).skip_reason == RepackSkipReason::AvailUnknown,
+              "unknown avail RAM fails closed with AvailUnknown");
+
+        // Overflow and empty candidate list.
+        check(plan_cpu_repack_headroom(ok, 1ULL << 30, 64ULL << 20, 4, 0, false).skip_reason == RepackSkipReason::NoCandidates,
+              "empty candidates returns NoCandidates");
+        check(plan_cpu_repack_headroom(ok, UINT64_MAX - 16, 64ULL << 20, 4, 4, false).skip_reason == RepackSkipReason::SizeOverflow,
+              "overflow returns SizeOverflow");
+        check(plan_cpu_repack_headroom(ok, 1024, 1024, 4, 4, true).skip_reason == RepackSkipReason::SizeOverflow,
+              "repack_overflow flag returns SizeOverflow");
+    }
+
+    std::string dtmpl = (std::filesystem::temp_directory_path() / "zwaan_rp_par_XXXXXX").string();
+    std::vector<char> dbuf(dtmpl.begin(), dtmpl.end());
+    dbuf.push_back('\0');
+    char * dptr = mkdtemp(dbuf.data());
+    check(dptr != nullptr, "mkdtemp");
+    if (!dptr) { return 1; }
+    const std::string dir(dptr);
+
+    const std::string q4_0_path = write_moe_fixture(dir, "q4_0_6l.gguf", GGML_TYPE_Q4_0, 6);
+    const std::string q4_k_path = write_moe_fixture(dir, "q4_k_4l.gguf", GGML_TYPE_Q4_K, 4);
+    const std::string q2_k_path = write_moe_fixture(dir, "q2_k_2l.gguf", GGML_TYPE_Q2_K, 2);
+
+    // 2. Only run live CPU_REPACK test when host is not under memory/swap pressure (fail-closed verified above).
+    const ZwaanHostMemorySnapshot live = zwaan_probe_host_memory();
+    const bool host_normal = (live.pressure_level() == ZWAAN_PRESSURE_NORMAL && live.effective_available_bytes() > 0);
+    setenv("ZWAAN_CPU_REPACK", "1", 1);
+
+    if (host_normal) {
+        // 1T vs 4T parallel Q4_0 repack must be bit-exact and reclaim clean mmap source pages.
+        std::vector<float> logits_1t, logits_4t;
+        uint64_t raw_hash_before = 0;
+        {
+            WeightMaterializeOptions opt{};
+            opt.offload_routed_experts = false;
+            opt.reclaim_repacked_sources = true;
+            opt.repack_threads = 1;
+            std::unique_ptr<NativeWeightModel> m1;
+            auto r1 = NativeWeightModel::load(q4_0_path, opt, m1);
+            check(r1.ok && m1 && m1->stats().repack_anon_bytes > 0, "1T Q4_0 repack load ok");
+            if (m1) {
+                const TensorDesc * td = m1->gguf().find_tensor("blk.0.ffn_gate_exps.weight");
+                const uint8_t * mp = td ? m1->gguf().tensor_data(*td) : nullptr;
+                if (td && mp) { raw_hash_before = fnv1a(mp, td->nbytes); }
+                check(run_forward(*m1, logits_1t), "1T forward ok");
+            }
+        }
+        {
+            WeightMaterializeOptions opt{};
+            opt.offload_routed_experts = false;
+            opt.reclaim_repacked_sources = true;
+            opt.repack_threads = 4;
+            std::unique_ptr<NativeWeightModel> m4;
+            auto r4 = NativeWeightModel::load(q4_0_path, opt, m4);
+            check(r4.ok && m4 && m4->stats().repack_anon_bytes > 0, "4T parallel Q4_0 repack load ok");
+            if (m4) {
+                check(m4->stats().repack_source_reclaimed_bytes > 0, "4T repack reclaimed mmap source pages");
+                // Verify raw un-repacked GGUF slice remains readable for ExpertCache coexistence!
+                const TensorDesc * td = m4->gguf().find_tensor("blk.0.ffn_gate_exps.weight");
+                if (td) {
+                    std::vector<uint8_t> raw_buf(static_cast<size_t>(td->nbytes));
+                    const auto rerr = m4->gguf().read_tensor_slice(*td, 0, td->nbytes, raw_buf.data());
+                    check(rerr.ok(), "raw slice read succeeds while CPU_REPACK active (ExpertCache coexistence)");
+                    check(fnv1a(raw_buf.data(), raw_buf.size()) == raw_hash_before,
+                          "raw GGUF slice bytes match original hash after reclaim");
+                }
+                check(run_forward(*m4, logits_4t), "4T forward ok");
+                check(logits_1t == logits_4t, "4T parallel repack logits bit-exact vs 1T");
+            }
+        }
+
+        // Q4_K must be accepted by CPU_REPACK.
+        {
+            WeightMaterializeOptions opt{};
+            opt.offload_routed_experts = false;
+            opt.repack_threads = 4;
+            std::unique_ptr<NativeWeightModel> mk;
+            auto rk = NativeWeightModel::load(q4_k_path, opt, mk);
+            check(rk.ok && mk && mk->stats().repack_anon_bytes > 0, "Q4_K parallel repack accepted");
+        }
+
+        // Q2_K MUST remain strictly rejected!
+        {
+            WeightMaterializeOptions opt{};
+            opt.offload_routed_experts = false;
+            opt.repack_threads = 4;
+            std::unique_ptr<NativeWeightModel> m2;
+            auto r2 = NativeWeightModel::load(q2_k_path, opt, m2);
+            check(r2.ok && m2 && m2->stats().repack_anon_bytes == 0 &&
+                  m2->stats().repack_skipped_reason == RepackSkipReason::NoCandidates,
+                  "Q2_K must stay rejected by CPU_REPACK (NoCandidates)");
+        }
+    } else {
+        // Host currently under pressure (e.g. full swap): verify live loader fails closed cleanly!
+        WeightMaterializeOptions opt{};
+        opt.offload_routed_experts = false;
+        opt.repack_threads = 4;
+        std::unique_ptr<NativeWeightModel> mp;
+        auto rp = NativeWeightModel::load(q4_0_path, opt, mp);
+        check(rp.ok && mp && mp->stats().repack_anon_bytes == 0 &&
+              mp->stats().repack_skipped_reason == RepackSkipReason::MemoryPressure,
+              "live loader fails closed with MemoryPressure when host pressure != NORMAL");
+        std::printf("INFO skipped live repack execution (host pressure=%d, swap_free=%zu MiB)\n",
+                    static_cast<int>(live.pressure_level()), live.swap_free_bytes >> 20);
+    }
+
+    unsetenv("ZWAAN_CPU_REPACK");
+    std::filesystem::remove_all(dir);
+    std::printf("RESULT test_zwaan_repack_loader: %d PASS, %d FAIL\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

@@ -115,6 +115,8 @@ struct WeightMaterializeOptions {
     bool                offload_routed_experts = true;  // false = keep routed *_exps tensors zero-copy on CPU mmap (for CPU-expert/streaming modes)
     bool                reclaim_offloaded        = true;  // advise OS to drop host page-cache after GPU upload
     bool                reclaim_repacked_sources = true;  // reclaim clean read-only mmap source pages after CPU_REPACK copy
+    bool                defer_ple_table_binding  = false; // Z6.5 hook: skip CPU mmap/buffer binding of per_layer_token_embd.weight (header metadata kept)
+    int32_t             repack_threads           = 0;     // 0 = auto physical P-cores; >0 = explicit cap (still clamped by headroom)
 };
 
 enum class RepackSkipReason : uint8_t {

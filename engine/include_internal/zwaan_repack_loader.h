@@ -58,6 +58,10 @@ inline bool should_evict_repack_os_cache_during_repack(
     if (eff_avail == 0) {
         return live_h.cgroup_limit_bytes > 0;
     }
+    const uint64_t eff_free = static_cast<uint64_t>(live_h.effective_free_bytes());
+    if (eff_free > 0 && eff_free < evict_reserve_bytes) {
+        return true;
+    }
     return eff_avail < evict_reserve_bytes;
 }
 

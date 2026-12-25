@@ -98,6 +98,9 @@ ReclaimRangeStats reclaim_mapped_file_range_detailed(
     out.madv_requested_bytes = static_cast<uint64_t>(bytes);
     (void) fd; (void) file_offset; (void) evict_os_page_cache;
 #  else
+#    if defined(__linux__) && defined(MADV_COLD)
+    (void) madvise(reinterpret_cast<void *>(beg), bytes, MADV_COLD);
+#    endif
     (void) madvise(reinterpret_cast<void *>(beg), bytes, MADV_DONTNEED);
     out.madv_requested_bytes = static_cast<uint64_t>(bytes);
     if (evict_os_page_cache && fd >= 0) {

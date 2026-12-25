@@ -263,10 +263,14 @@ ExecResult Qwen2Runner::eval_ubatch(
         if (dec.enable_offload != cur_op_offload_) {
             if (recreate_sched(dec.enable_offload)) {
                 stats_.op_offload_switches++;
+                if (gpu_backend_) { stats_.compute_workspace_gpu = ggml_backend_sched_get_buffer_size(sched_, gpu_backend_); }
+                stats_.compute_workspace_cpu = ggml_backend_sched_get_buffer_size(sched_, cpu_backend_);
             } else if (!recreate_sched(false)) {
                 abort_active_plan();
                 return {ExecStatus::OutOfMemory, "failed to recreate scheduler for adaptive op_offload"};
             } else {
+                if (gpu_backend_) { stats_.compute_workspace_gpu = ggml_backend_sched_get_buffer_size(sched_, gpu_backend_); }
+                stats_.compute_workspace_cpu = ggml_backend_sched_get_buffer_size(sched_, cpu_backend_);
                 stats_.last_op_offload_reason = "recreate_failed_fallback_cpu";
                 if (n_tokens > 1) {
                     stats_.last_prefill_op_offload_enabled = false;
@@ -316,6 +320,15 @@ ExecResult Qwen2Runner::eval_ubatch(
         qsa_plan_ptr = &qsa_plan;
     }
 
+    // Runtime VRAM reserve guard: re-check live GPU headroom on prefill boundaries (including
+    // Mixed-mode layer-major prefill) and every 16 single-token decode steps across all paths.
+    const bool check_vram_reserve = (n_tokens > 1) || ((vram_reserve_decode_step_++ & 15u) == 0u);
+    if (expert_cache_ && expert_cache_->active() && check_vram_reserve) {
+        enforce_expert_cache_vram_reserve();
+    } else if (expert_cache_ && !expert_cache_->active() && split_exec_ && split_exec_->has_buffers()) {
+        release_split_exec_buffers();
+    }
+
     // Route MoE layer-major GPU streaming path when enabled and not observing internal monolithic nodes.
     if (moe_streamer_ && moe_streamer_->enabled() && !need_eval_cb &&
         (cfg_.moe_policy == MoEPlacementPolicy::GpuStreamLayerMajor ||
@@ -341,15 +354,6 @@ ExecResult Qwen2Runner::eval_ubatch(
 
     const bool use_host_embd  = can_use_host_embd(need_eval_cb);
     const bool use_gpu_argmax = gpu_argmax_cap_ && (out_ids.size() == 1) && !need_eval_cb;
-
-    // Runtime VRAM reserve guard: re-check live GPU headroom on prefill boundaries and every
-    // 16 single-token decode steps across BOTH split and monolithic decode (including n_kv > 4096).
-    const bool check_vram_reserve = (n_tokens > 1) || ((vram_reserve_decode_step_++ & 15u) == 0u);
-    if (expert_cache_ && expert_cache_->active() && check_vram_reserve) {
-        enforce_expert_cache_vram_reserve();
-    } else if (expert_cache_ && !expert_cache_->active() && split_exec_ && split_exec_->has_buffers()) {
-        release_split_exec_buffers();
-    }
 
     // Z6.2 Phases B/C: fast single-token split-tier MoE decode executor (zero sched_reset/alloc per layer).
     if (n_tokens == 1) {

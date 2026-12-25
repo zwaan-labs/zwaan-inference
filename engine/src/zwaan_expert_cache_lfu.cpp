@@ -251,8 +251,8 @@ void ExpertCache::maybe_schedule_lfu_promo(int32_t layer, int32_t expert_id, uin
             .compare_exchange_strong(exp_slot, -1, std::memory_order_acq_rel, std::memory_order_relaxed);
         if (delisted) {
             resident_slots_.fetch_sub(1, std::memory_order_acq_rel);
+            evictions_.fetch_add(1, std::memory_order_relaxed);
         }
-        evictions_.fetch_add(1, std::memory_order_relaxed);
     } else if (cur_st == ExpertSlotState::Free) {
         uint8_t exp_free = static_cast<uint8_t>(ExpertSlotState::Free);
         if (!vs.state.compare_exchange_strong(exp_free, static_cast<uint8_t>(ExpertSlotState::Promoting),
@@ -375,13 +375,12 @@ void ExpertCache::promoter_loop() {
             uint64_t bytes = 0;
             std::string cerr;
             const bool ok = copy_expert_sync_on_backend(
-                xfer_backend_, job.slot, job.layer, job.expert_id, stage_ptr_, stage_cap_, bytes, &cerr);
+                xfer_backend_, job.slot, job.layer, job.expert_id, stage_ptr_, stage_cap_, bytes, &cerr,
+                /*sync_after=*/(s.ready_event == nullptr));
             if (ok) {
                 if (s.ready_event) {
                     ggml_backend_event_record(s.ready_event, xfer_backend_);
                     ggml_backend_event_synchronize(s.ready_event);
-                } else {
-                    ggml_backend_synchronize(xfer_backend_);
                 }
                 const uint64_t dt = now_us_eclfu() - td0;
                 promo_dma_us_.fetch_add(dt, std::memory_order_relaxed);

@@ -601,14 +601,17 @@ ExecResult Qwen2Runner::create(
     if (cfg.expert_cache.mode != ExpertCacheMode::Off && arch.moe.enabled && r->gpu_backend_) {
         ExpertCacheConfig ecfg = cfg.expert_cache;
         if (ecfg.vram_reserve_bytes == 0) { ecfg.vram_reserve_bytes = cfg.vram_reserve_bytes; }
-        // Reserve measured sustained multi-prompt CUDA Graph + cuBLAS + split-exec scratch overhead
-        // (~86 MiB observed init->min drop across 4x256 decode, plus Standard-attn transpose scratch
-        // up to n_kv=4096), keeping sustained free VRAM >= vram_reserve_bytes (256 MiB).
-        uint64_t extra_ws = (r->cfg_.op_offload_mode == OpOffloadMode::Auto) ? (104ULL << 20) : (96ULL << 20);
-        if (!r->use_flash_attn_) {
-            const uint64_t std_nkv = static_cast<uint64_t>(std::min<int32_t>(max_kv_rows, 4096));
-            extra_ws += std_nkv * static_cast<uint64_t>(std::max<int64_t>(arch.n_embd_v_gqa, 2048)) * 2ULL;
-        }
+        // Dynamic VRAM budget: subtract estimated split-exec IO/gallocr footprint plus
+        // device-scaled runtime safety margin (CUDA Graphs + cuBLAS workspaces) and any
+        // measured oo=1 - oo=0 prefill workspace delta (zero hardcoded 96/104 MiB magic constant).
+        size_t ec_free_vram = 0, ec_total_vram = 0;
+        ggml_backend_dev_memory(gpu_dev, &ec_free_vram, &ec_total_vram);
+        const uint64_t split_est_ws = MoESplitDecodeExecutor::estimate_vram_bytes(
+            model, max_kv_rows, max_kv_rows, r->use_flash_attn_);
+        const uint64_t runtime_margin = (ec_total_vram > 0)
+            ? std::clamp<uint64_t>(static_cast<uint64_t>(ec_total_vram) / 40ULL, 32ULL << 20, 128ULL << 20)
+            : (32ULL << 20);
+        uint64_t extra_ws = split_est_ws + runtime_margin;
         if (r->cfg_.op_offload_mode == OpOffloadMode::Auto && !r->cur_op_offload_ && r->cpu_exp_bytes_ > 0 && !r->qsa_active_) {
             const uint64_t ws_oo0 = r->stats_.compute_workspace_gpu;
             if (r->recreate_sched(true)) {
@@ -625,11 +628,19 @@ ExecResult Qwen2Runner::create(
                     return {ExecStatus::OutOfMemory, "failed restoring oo=0 sched after measuring oo=1 delta"};
                 }
                 GraphHandles m0{};
-                if (r->build_graph(r->cfg_.n_ubatch, max_kv_rows, measure_out, r->host_embd_cap_, r->gpu_argmax_cap_, m0, 1, measure_qsa_ptr)) {
-                    r->pin_graph_inputs_to_gpu(m0);
-                    (void) ggml_backend_sched_reserve(r->sched_, m0.gf);
-                    ggml_free(m0.gctx);
+                if (!r->build_graph(r->cfg_.n_ubatch, max_kv_rows, measure_out, r->host_embd_cap_, r->gpu_argmax_cap_, m0, 1, measure_qsa_ptr)) {
+                    return {ExecStatus::InternalError, "failed building measure graph while restoring oo=0 sched"};
                 }
+                r->pin_graph_inputs_to_gpu(m0);
+                const bool m0_ok = ggml_backend_sched_reserve(r->sched_, m0.gf);
+                ggml_free(m0.gctx);
+                if (!m0_ok) {
+                    return {ExecStatus::OutOfMemory, "failed reserving restored oo=0 sched after measuring oo=1 delta"};
+                }
+                if (r->gpu_backend_) {
+                    r->stats_.compute_workspace_gpu = ggml_backend_sched_get_buffer_size(r->sched_, r->gpu_backend_);
+                }
+                r->stats_.compute_workspace_cpu = ggml_backend_sched_get_buffer_size(r->sched_, r->cpu_backend_);
             }
         }
         ecfg.extra_ws_reserved_bytes = std::max(ecfg.extra_ws_reserved_bytes, extra_ws);
@@ -645,8 +656,10 @@ ExecResult Qwen2Runner::create(
             se->set_time_phases(r->phase_timers_enabled_);
             std::string se_err;
             if (se->init(model, *r->expert_cache_, gpu_dev, r->gpu_backend_, r->cpu_backend_,
-                         r->use_flash_attn_, ecfg.overlap_cpu_gpu, &se_err)) {
+                         r->use_flash_attn_, ecfg.overlap_cpu_gpu, &se_err,
+                         max_kv_rows, max_kv_rows)) {
                 r->split_exec_ = std::move(se);
+                r->enforce_expert_cache_vram_reserve();
             } else {
                 // Unsupported arch for split executor -> cleanly release cache arena so zero VRAM is wasted.
                 r->expert_cache_->destroy();

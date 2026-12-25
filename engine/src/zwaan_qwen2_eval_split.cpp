@@ -40,7 +40,7 @@ bool Qwen2Runner::try_eval_split_decode(
         ExecResult &                 out_res) {
     if (out_ids.size() != 1 || need_eval_cb || is_hybrid_ || qsa_active_ ||
         !split_exec_ || !expert_cache_ || !expert_cache_->active() ||
-        n_kv > 4096 || (cfg_.paged_kv && pplan.exec_tier != KvTier::Gpu) ||
+        n_kv > split_exec_->max_mask_nkv() || (cfg_.paged_kv && pplan.exec_tier != KvTier::Gpu) ||
         (!cfg_.paged_kv && !kv_.on_gpu())) {
         return false;
     }

@@ -3,6 +3,7 @@
 #include "zwaan_adaptive_exec.h"
 #include "zwaan_admission.h"
 #include "zwaan_backend.h"
+#include "zwaan_repack_loader.h"
 
 #include <cassert>
 #include <clocale>
@@ -422,6 +423,56 @@ int main() {
         assert(estimate_op_offload(mi).enable_offload);
     }
 
-    std::printf("test_zwaan_hardware_discovery: ALL 13 CASES PASS\n");
+    // 14. MemFree parsing, effective_free_bytes(), and MemFree-gated repack reclaim policy
+    {
+        using zwaan::native::should_evict_repack_os_cache_during_repack;
+        const std::string meminfo_low_free =
+            "MemTotal: 33554432 kB\nMemFree: 524288 kB\nMemAvailable: 20971520 kB\nCached: 18874368 kB\n"
+            "SwapTotal: 4194304 kB\nSwapFree: 4194304 kB\n";
+        ZwaanHostMemorySnapshot s_lf{};
+        zwaan_parse_meminfo_text(meminfo_low_free, s_lf);
+        assert(s_lf.mem_free_bytes == (512u << 20));
+        assert(s_lf.effective_free_bytes() == (512u << 20));
+        assert(s_lf.pressure_level() == ZWAAN_PRESSURE_NORMAL);
+        // High MemAvailable (20 GiB) but low MemFree (512 MiB < 2 GiB reserve) -> proactively evict.
+        assert(should_evict_repack_os_cache_during_repack(s_lf, uint64_t(2) << 30));
+        // Ample MemFree (4 GiB >= 2 GiB reserve) + transient refault PSI stall -> keep warm cache.
+        ZwaanHostMemorySnapshot s_ok = s_lf;
+        s_ok.mem_free_bytes = 4 * GiB;
+        zwaan_parse_psi_memory_text("some avg10=50.00\nfull avg10=25.00\n", s_ok);
+        assert(s_ok.effective_free_bytes() == 4 * GiB);
+        assert(!should_evict_repack_os_cache_during_repack(s_ok, uint64_t(2) << 30));
+        // Unknown MemFree (0, e.g. Win32 / synthetic fixture) preserves existing MemAvailable rule.
+        ZwaanHostMemorySnapshot s_unk = s_lf;
+        s_unk.mem_free_bytes = 0;
+        assert(s_unk.effective_free_bytes() == 0);
+        assert(!should_evict_repack_os_cache_during_repack(s_unk, uint64_t(2) << 30));
+        assert(should_evict_repack_os_cache_during_repack(s_unk, uint64_t(24) << 30));
+        // Cgroup v2 excludes inactive_file from effective_free_bytes() (unlike effective_available_bytes()).
+        ZwaanHostMemorySnapshot s_cg = s_ok;
+        s_cg.cgroup_limit_bytes = 8 * GiB;
+        s_cg.cgroup_current_bytes = 7 * GiB;
+        s_cg.cgroup_inactive_file_bytes = 4 * GiB;
+        assert(s_cg.effective_free_bytes() == 1 * GiB);
+        assert(should_evict_repack_os_cache_during_repack(s_cg, uint64_t(2) << 30));
+        // Real pressure (low RAM / swap / zram / cgroup exhaustion) still evicts even with ample MemFree.
+        ZwaanHostMemorySnapshot s_sw = s_ok;
+        s_sw.swap_free_bytes = 0;
+        assert(should_evict_repack_os_cache_during_repack(s_sw, uint64_t(2) << 30));
+        ZwaanHostMemorySnapshot s_zram = s_ok;
+        s_zram.swap_breakdown_available = true;
+        s_zram.zram_swap_total_bytes = 4 * GiB;
+        s_zram.zram_swap_free_bytes = 64u << 20;
+        assert(should_evict_repack_os_cache_during_repack(s_zram, uint64_t(2) << 30));
+        ZwaanHostMemorySnapshot s_cg_full{};
+        s_cg_full.cgroup_limit_bytes = 8 * GiB;
+        s_cg_full.cgroup_current_bytes = 8 * GiB;
+        assert(should_evict_repack_os_cache_during_repack(s_cg_full, uint64_t(2) << 30));
+        ZwaanHostMemorySnapshot s_low_ram = s_ok;
+        s_low_ram.mem_available_bytes = 512u << 20;
+        assert(should_evict_repack_os_cache_during_repack(s_low_ram, uint64_t(2) << 30));
+    }
+
+    std::printf("test_zwaan_hardware_discovery: ALL 14 CASES PASS\n");
     return 0;
 }

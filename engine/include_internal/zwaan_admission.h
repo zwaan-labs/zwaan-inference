@@ -40,6 +40,7 @@ enum ZwaanExecutionPlanKind : int {
 
 struct ZwaanHostMemorySnapshot {
     size_t mem_total_bytes            = 0;
+    size_t mem_free_bytes             = 0; // Linux MemFree (excludes clean file-backed page cache)
     size_t mem_available_bytes        = 0; // Linux MemAvailable (includes reclaimable file page-cache)
     size_t file_cached_bytes          = 0; // Clean file-backed page cache (Cached + Buffers - Shmem)
     size_t swap_total_bytes           = 0;
@@ -91,6 +92,19 @@ struct ZwaanHostMemorySnapshot {
             avail = (avail > 0) ? std::min(avail, cg_avail) : cg_avail;
         }
         return avail;
+    }
+
+    // Effective free host RAM excluding clean file cache (0 = unknown on Win32 / synthetic fixtures).
+    size_t effective_free_bytes() const {
+        size_t f = mem_free_bytes;
+        if (cgroup_limit_bytes > 0) {
+            // Exclude inactive_file so cgroup free reflects headroom without evicting clean cache.
+            const size_t cg_free = (cgroup_limit_bytes > cgroup_current_bytes)
+                ? (cgroup_limit_bytes - cgroup_current_bytes)
+                : 0;
+            f = (f > 0) ? std::min(f, cg_free) : cg_free;
+        }
+        return f;
     }
 
     // Dynamic OS safety reserve scaling proportionally with physical/cgroup RAM (no hardcoded 20 GiB / 3 GiB).
@@ -169,6 +183,7 @@ inline void zwaan_parse_meminfo_text(const std::string & text, ZwaanHostMemorySn
     while (iss >> key >> val_kb) {
         std::getline(iss, rest);
         if      (key == "MemTotal:")     { out.mem_total_bytes     = val_kb << 10; }
+        else if (key == "MemFree:")      { out.mem_free_bytes      = val_kb << 10; }
         else if (key == "MemAvailable:") { out.mem_available_bytes = val_kb << 10; }
         else if (key == "SwapTotal:")    { out.swap_total_bytes    = val_kb << 10; }
         else if (key == "SwapFree:")     { out.swap_free_bytes     = val_kb << 10; }

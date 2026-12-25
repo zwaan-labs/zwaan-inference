@@ -94,12 +94,12 @@ public:
     };
 
     bool try_acquire() {
-        const uint64_t self = current_thread_token();
+        const std::thread::id self = std::this_thread::get_id();
         if (owner_tid_.load(std::memory_order_relaxed) == self) {
             depth_++;
             return true;
         }
-        uint64_t expected = 0;
+        std::thread::id expected{};
         if (owner_tid_.compare_exchange_strong(
                 expected, self, std::memory_order_acq_rel, std::memory_order_acquire)) {
             depth_ = 1;
@@ -115,21 +115,15 @@ public:
             return;
         }
         depth_ = 0;
-        owner_tid_.store(0, std::memory_order_release);
+        owner_tid_.store(std::thread::id{}, std::memory_order_release);
     }
 
     uint64_t violations() const { return violations_.load(std::memory_order_relaxed); }
 
 private:
-    static uint64_t current_thread_token() {
-        static std::atomic<uint64_t> next_token{1};
-        thread_local const uint64_t tok = next_token.fetch_add(1, std::memory_order_relaxed);
-        return tok;
-    }
-
-    std::atomic<uint64_t> owner_tid_{0};
-    uint32_t              depth_ = 0;
-    std::atomic<uint64_t> violations_{0};
+    std::atomic<std::thread::id> owner_tid_{};
+    uint32_t                     depth_ = 0;
+    std::atomic<uint64_t>        violations_{0};
 };
 
 // Pure runtime VRAM admission calculation for the global expert cache.

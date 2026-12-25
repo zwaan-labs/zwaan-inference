@@ -90,12 +90,15 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_hybrid_ops.cpp
     src/zwaan_qsa_ops.cpp
     src/zwaan_memory_estimate.cpp
+    src/zwaan_ple_io.cpp
+    src/zwaan_ple_storage.cpp
     src/zwaan_moe_streamer.cpp
     src/zwaan_expert_cache.cpp
     src/zwaan_expert_cache_lfu.cpp
     src/zwaan_moe_split_exec.cpp
     src/zwaan_moe_split_graphs.cpp
     src/zwaan_moe_split_prefill.cpp
+    src/zwaan_moe_split_hybrid.cpp
     src/zwaan_repack_loader.cpp
     src/zwaan_weight_loader.cpp
     src/zwaan_kv_cache.cpp

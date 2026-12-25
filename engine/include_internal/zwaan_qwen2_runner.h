@@ -453,6 +453,24 @@ private:
         const std::function<void()> & release_pins_only,
         bool &                       plan_settled,
         ExecResult &                 out_res);
+    bool try_eval_split_prefill(
+        const int32_t *              tokens,
+        int32_t                      n_tokens,
+        const std::vector<int32_t> & out_ids,
+        bool                         need_eval_cb,
+        bool                         use_gpu_argmax,
+        bool                         time_phases,
+        int32_t                      n_kv,
+        const BatchKvPlan &          plan,
+        PagedBatchPlan &             pplan,
+        const std::vector<int32_t> & plan_seq_ids,
+        const std::vector<int32_t> & plan_positions,
+        const std::vector<int64_t> & plan_kv_idxs,
+        bool                         plan_is_overwrite,
+        const std::function<void()> & abort_active_plan,
+        const std::function<void()> & release_pins_only,
+        bool &                       plan_settled,
+        ExecResult &                 out_res);
     void collect_qsa_seq_cells(
         const std::vector<int32_t> & plan_seq_ids,
         const std::vector<int32_t> & plan_positions,
@@ -590,6 +608,7 @@ private:
     size_t                    graph_nodes_cap_   = 0;
     uint64_t                  cpu_exp_bytes_     = 0;
     uint64_t                  max_cpu_exp_tensor_bytes_ = 0;
+    uint64_t                  measured_oo1_ws_delta_    = 0;
     ggml_type                 cpu_exp_type_      = GGML_TYPE_Q4_0;
     double                    cpu_exp_bpp_       = 0.5625;
     AdaptiveHardwareProfile   hw_prof_{};

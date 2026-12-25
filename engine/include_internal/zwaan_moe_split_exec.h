@@ -60,6 +60,20 @@ struct SplitDecodeStepResult {
     std::string error;
 };
 
+struct SplitPrefillResult {
+    bool        ok                  = false;
+    bool        aborted             = false;
+    bool        kv_mutated          = false;
+    bool        fallback_monolithic = false;
+    int32_t     argmax_token        = -1;
+    float       logits_sum          = 0.0f;
+    uint64_t    sync_calls          = 0;
+    uint64_t    hits                = 0;
+    uint64_t    misses              = 0;
+    bool        used_all_hit_fast   = false;
+    std::string error;
+};
+
 // Thread-ownership contract:
 //   - At most ONE decode thread may call init, destroy, release_buffers, reacquire_buffers,
 //     or run_token at a time. Sequential thread migration (Thread A completes -> Thread B
@@ -132,6 +146,26 @@ public:
         const std::atomic<bool> * cancel_flag,
         RoutingRingBuffer *    routing_ring = nullptr,
         uint32_t               routing_step = 0);
+
+    // Executes one multi-token prefill ubatch reusing GPU-resident ExpertCache slots
+    // (all-hit batched GPU fast path, or partial-hit compacted GPU+CPU path without -1 IDs).
+    SplitPrefillResult run_prefill(
+        int32_t                     n_tokens,
+        int32_t                     n_kv,
+        const int32_t *             positions,
+        const int64_t *             kv_slots,
+        const float *               embd_host_f32, // [n_tokens * n_embd]
+        const void *                mask_global,
+        size_t                      mask_global_bytes,
+        const void *                mask_swa,
+        size_t                      mask_swa_bytes,
+        const std::vector<int32_t> & out_ids,
+        const NativeKvCache *       kv_contig,
+        const PagedKvCache *        kv_paged,
+        uint64_t                    step_id,
+        bool                        want_gpu_argmax,
+        float *                     logits_host_out,
+        const std::atomic<bool> *   cancel_flag);
 
     // Exposes device logits tensor for lazy on-demand logits_data() read after greedy argmax step.
     ggml_tensor * last_logits_tensor() const { return io_logits_; }

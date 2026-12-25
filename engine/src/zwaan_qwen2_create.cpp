@@ -632,7 +632,10 @@ ExecResult Qwen2Runner::create(
                     r->pin_graph_inputs_to_gpu(m1);
                     if (ggml_backend_sched_reserve(r->sched_, m1.gf)) {
                         const uint64_t ws_oo1 = ggml_backend_sched_get_buffer_size(r->sched_, r->gpu_backend_);
-                        if (ws_oo1 > ws_oo0) { extra_ws += (ws_oo1 - ws_oo0); }
+                        if (ws_oo1 > ws_oo0) {
+                            r->measured_oo1_ws_delta_ = ws_oo1 - ws_oo0;
+                            extra_ws += r->measured_oo1_ws_delta_;
+                        }
                     }
                     ggml_free(m1.gctx);
                 }

@@ -662,6 +662,8 @@ int main(int argc, char ** argv) {
                << ",\"sd_cpu_miss_ms\":" << (static_cast<double>(sdt.cpu_miss_us) / 1000.0)
                << ",\"sd_join_ms\":" << (static_cast<double>(sdt.join_h2d_launch_us) / 1000.0)
                << ",\"sd_lm_head_ms\":" << (static_cast<double>(sdt.lm_head_sync_us) / 1000.0)
+               << ",\"sd_ov_eff_num_ms\":" << (sdt.overlap_eff_num_us / 1000.0)
+               << ",\"sd_ov_eff_den_ms\":" << (sdt.overlap_eff_den_us / 1000.0)
                << ",\"sd_syncs\":" << sdt.sync_calls;
         }
         js << ",\"gen_tokens\":[";

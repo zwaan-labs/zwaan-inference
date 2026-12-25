@@ -459,10 +459,19 @@ public:
     bool               active() const { return active_.load(std::memory_order_acquire); }
     bool               fused_gate_up() const { return arena_.fused; }
     uint32_t           capacity() const { return capacity_slots_.load(std::memory_order_acquire); }
+    uint32_t           resident_slots() const { return resident_slots_.load(std::memory_order_acquire); }
+    uint32_t           total_model_experts() const { return n_layers_ * n_experts_; }
     uint64_t           arena_generation() const { return arena_generation_.load(std::memory_order_acquire); }
     uint32_t           n_layers() const { return n_layers_; }
     uint32_t           n_experts() const { return n_experts_; }
     uint64_t           vram_reserve_bytes() const { return cfg_.vram_reserve_bytes; }
+    // Synchronously fills Free VRAM slots (no eviction) when capacity >= total_model_experts().
+    // Flushes background promoter before using xfer_backend_. Returns number of slots newly populated.
+    uint32_t try_fill_free_slots_for_prefill(
+        int32_t         layer,
+        const int32_t * expert_ids,
+        int32_t         n_ids,
+        uint64_t        step);
     ExpertArenaTensors arena() const { return arena_; }
     ExpertCacheStats   stats() const;
     ExpertSlotState    slot_state(uint32_t slot) const;

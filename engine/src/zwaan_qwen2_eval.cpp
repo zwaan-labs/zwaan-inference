@@ -230,8 +230,12 @@ ExecResult Qwen2Runner::eval_ubatch(
     set_cpu_threads(target_threads);
     eval_aborted_.store(false, std::memory_order_release);
 
-    // Z6.1 B.1: cost-model-driven op_offload switching (only in Auto mode with CPU-resident MoE experts).
-    if (cfg_.op_offload_mode == OpOffloadMode::Auto && gpu_backend_ && cpu_exp_bytes_ > 0 && !qsa_active_) {
+    // Z6.1 B.1: cost-model-driven op_offload switching (skip prefill oo=1 switch when ExpertCache fits all experts).
+    const bool ec_all_fit = expert_cache_ && expert_cache_->active() &&
+                            expert_cache_->capacity() >= expert_cache_->total_model_experts() &&
+                            split_exec_ && split_exec_->ready();
+    if (cfg_.op_offload_mode == OpOffloadMode::Auto && gpu_backend_ && cpu_exp_bytes_ > 0 && !qsa_active_ &&
+        !(n_tokens > 1 && ec_all_fit)) {
         size_t free_vram = 0, tot_vram = 0;
         ggml_backend_dev_t gdev = ggml_backend_get_device(gpu_backend_);
         if (gdev) { ggml_backend_dev_memory(gdev, &free_vram, &tot_vram); }
@@ -242,6 +246,7 @@ ExecResult Qwen2Runner::eval_ubatch(
         mi.n_experts_used              = static_cast<int32_t>(arch.moe.n_expert_used);
         mi.cpu_exp_bytes               = cpu_exp_bytes_;
         mi.max_single_exp_tensor_bytes = max_cpu_exp_tensor_bytes_;
+        mi.measured_ws_delta_bytes     = measured_oo1_ws_delta_;
         mi.exp_bytes_per_param         = cpu_exp_bpp_;
         mi.free_vram_bytes             = static_cast<uint64_t>(free_vram);
         mi.vram_reserve_bytes          = cfg_.vram_reserve_bytes;
@@ -363,6 +368,14 @@ ExecResult Qwen2Runner::eval_ubatch(
                 plan, pplan, plan_seq_ids, plan_positions, plan_kv_idxs, plan_is_overwrite,
                 abort_active_plan, release_pins_only, plan_settled, split_res)) {
             return split_res;
+        }
+    } else if (n_tokens > 1) {
+        ExecResult split_pp_res{};
+        if (try_eval_split_prefill(
+                tokens, n_tokens, out_ids, need_eval_cb, use_gpu_argmax, time_phases, n_kv,
+                plan, pplan, plan_seq_ids, plan_positions, plan_kv_idxs, plan_is_overwrite,
+                abort_active_plan, release_pins_only, plan_settled, split_pp_res)) {
+            return split_pp_res;
         }
     }
     const bool can_cache_decode = (n_tokens == 1 && out_ids.size() == 1 && !need_eval_cb);

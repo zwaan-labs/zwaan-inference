@@ -2,6 +2,7 @@
 // Zero llama.cpp dependencies (pure libggml metadata + residency mincore probes).
 
 #include "zwaan_moe_streamer.h"
+#include "zwaan_ple_storage.h"
 
 #include <algorithm>
 #include <cstring>
@@ -61,7 +62,7 @@ NativeMemoryEstimate estimate_native_memory(
     auto add_global = [&](const ggml_tensor * t, bool is_ple_table) {
         if (!t) { return; }
         const uint64_t nb = ggml_nbytes(t);
-        if (is_ple_table) {
+        if (is_ple_table && !is_device_tensor(t)) {
             est.ple_table_mmap_bytes = sat_add_u64(est.ple_table_mmap_bytes, nb);
         } else if (is_device_tensor(t)) {
             est.non_expert_gpu_bytes = sat_add_u64(est.non_expert_gpu_bytes, nb);
@@ -187,6 +188,27 @@ NativeMemoryEstimate estimate_native_memory(
     est.tx_backup_bytes           = enable_tx_backups ? est.recurrent_state_bytes : 0;
     est.safety_reserve_bytes      = safety_reserve_bytes;
     return est;
+}
+
+PleMemoryFootprint compute_ple_memory_footprint(
+        const ZwaanHostMemorySnapshot & host_mem,
+        uint64_t                        ple_table_bytes,
+        uint64_t                        non_ple_ram_bytes,
+        uint64_t                        moe_expert_ram_bytes,
+        uint64_t                        explicit_cache_budget_bytes) {
+    PleMemoryFootprint out{};
+    out.ple_table_bytes = ple_table_bytes;
+    out.non_ple_ram_bytes = non_ple_ram_bytes;
+    out.moe_expert_ram_bytes = moe_expert_ram_bytes;
+    out.decision = select_ple_residency_policy(
+        host_mem, ple_table_bytes, non_ple_ram_bytes, moe_expert_ram_bytes, explicit_cache_budget_bytes);
+    const uint64_t non_ple_total = sat_add_u64(non_ple_ram_bytes, moe_expert_ram_bytes);
+    out.ram_required_resident_bytes = sat_add_u64(non_ple_total, ple_table_bytes);
+    out.ram_required_storage_bytes = sat_add_u64(non_ple_total, out.decision.cache_budget_bytes);
+    out.effective_ram_required_bytes = (out.decision.policy == PleResidencyPolicy::RamResident)
+        ? out.ram_required_resident_bytes
+        : out.ram_required_storage_bytes;
+    return out;
 }
 
 } // namespace zwaan::native

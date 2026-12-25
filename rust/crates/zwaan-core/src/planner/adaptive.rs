@@ -13,8 +13,10 @@ use crate::gguf::GgufLayout;
 use crate::hw_discovery::{DdrBandwidthCurve, GpuBackendKind, GpuProfile, HardwareProfile};
 
 use super::adaptive_cost::{
-    evaluate_cpu_only, evaluate_full_gpu, evaluate_moe_cpu_experts, evaluate_moe_hybrid_hot_cache,
-    evaluate_moe_stream_layer_major, evaluate_partial_gpu_dense, validate_request_kv,
+    evaluate_cpu_only, evaluate_full_gpu, evaluate_partial_gpu_dense, validate_request_kv,
+};
+use super::ple_cost::{
+    evaluate_moe_cpu_experts, evaluate_moe_hybrid_hot_cache, evaluate_moe_stream_layer_major,
 };
 use super::{kv_bytes_per_elem, DEFAULT_VRAM_RESERVE_MIB};
 

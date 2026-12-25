@@ -8,6 +8,7 @@ pub mod dense;
 pub mod memory_config;
 pub mod moe;
 pub mod native_plan;
+mod ple_cost;
 
 pub use memory_config::EffectiveMemoryConfig;
 pub use native_plan::{default_cpu_threads, plan_native_placement, NativeExecutionPlan};

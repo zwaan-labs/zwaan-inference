@@ -1,13 +1,16 @@
 //! Universal hardware discovery across CPU topology, multi-vendor PCIe/NVML/UMA GPUs,
 //! memory pressure (Linux PSI), swap, storage class, and desktop reserve estimation.
 
+pub mod affinity;
 pub mod bandwidth;
 pub mod gpu;
+pub mod isa;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_cpu;
 pub mod providers;
 #[cfg(any(windows, test))]
 mod windows_cpu;
+pub use affinity::{pin_current_thread_to_cpus, pin_current_thread_to_p_cores};
 pub use bandwidth::{
     build_thread_sweep, probe_ddr_bandwidth, summarize_curve, working_set_bytes_for_l3,
     DdrBandPoint, DdrBandwidthCurve,
@@ -16,6 +19,7 @@ pub use gpu::{
     discover_gpus_from, discover_gpus_with_paths, estimate_pcie_bw_gbs, gpu_vendor_summary,
     GpuBackendKind, GpuProfile,
 };
+pub use isa::{detect_cpu_isa_detailed, CpuIsaDetailed};
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -357,19 +361,29 @@ pub fn discover_cpu_topology_from(
     };
 
     let mut core_groups: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+    let mut sibling_groups: BTreeMap<Vec<usize>, Vec<usize>> = BTreeMap::new();
     let mut per_cpu_perf: BTreeMap<usize, u64> = BTreeMap::new();
 
     for &id in &cpu_ids {
         let base = cpu_sysfs.join(format!("cpu{id}"));
-        let pkg = fs::read_to_string(base.join("topology/physical_package_id"))
+        let core_list = fs::read_to_string(base.join("topology/core_cpus_list"))
             .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(0);
-        let core = fs::read_to_string(base.join("topology/core_id"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .unwrap_or(id as u32);
-        core_groups.entry((pkg, core)).or_default().push(id);
+            .or_else(|| fs::read_to_string(base.join("topology/thread_siblings_list")).ok())
+            .map(|s| parse_cpu_list(&s))
+            .filter(|v| !v.is_empty());
+        if let Some(list) = core_list {
+            sibling_groups.entry(list).or_default().push(id);
+        } else {
+            let pkg = fs::read_to_string(base.join("topology/physical_package_id"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            let core = fs::read_to_string(base.join("topology/core_id"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(id as u32);
+            core_groups.entry((pkg, core)).or_default().push(id);
+        }
 
         let perf_score = fs::read_to_string(base.join("cpu_capacity"))
             .ok()
@@ -381,6 +395,12 @@ pub fn discover_cpu_topology_from(
             });
         if let Some(score) = perf_score {
             per_cpu_perf.insert(id, score);
+        }
+    }
+    if !sibling_groups.is_empty() {
+        for (idx, (_k, mut sibs)) in sibling_groups.into_iter().enumerate() {
+            sibs.sort_unstable();
+            core_groups.insert((0, idx as u32), sibs);
         }
     }
 

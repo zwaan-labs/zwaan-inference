@@ -239,7 +239,7 @@ def build_cyclonedx(inv: dict[str, Any]) -> dict[str, Any]:
                 "name": ARGUS_PATCH_REL,
                 "version": inv["argus_patch_sha256"][:16],
                 "hashes": [{"alg": "SHA-256", "content": inv["argus_patch_sha256"]}],
-                "licenses": [{"license": {"id": "Apache-2.0"}}],
+                "licenses": [{"expression": "Apache-2.0 AND MIT"}],
                 "scope": "excluded",
                 "properties": [
                     {"name": "zwaan:ecosystem", "value": "cpp-patch"},

@@ -87,7 +87,7 @@ Release workflows (`publish-pypi.yml`, `release-windows.yml`, `release-macos.yml
 |---|---|---|
 | `python3 tools/packaging/verify_provenance.py` | `PASS` | `7/7` checks passed, `files_checked=929`, `errors=0` |
 | `python3 tools/packaging/verify_provenance.py --self-test` | `PASS` | Live check + `negative_cases=6` all caught |
-| `python3 tools/packaging/generate_sbom.py --self-test` + `--check` | `PASS` | Deterministic at `b9894d9c`: `rust_pkgs=149`, `py_runtime_deps=0`, `ggml_rev=1579b0254527`, `pr33386_sha256=9b1f8482839d`, `cdx_sha256=a756910be266...`, `spdx_sha256=c87a4ee4f431...` |
+| `python3 tools/packaging/generate_sbom.py --self-test` + `--check` | `PASS` | Deterministic for a given `HEAD` commit timestamp (pin `SOURCE_DATE_EPOCH=<epoch>` for cross-commit identical digests). At `b9894d9c` (pre-commit): `rust_pkgs=149`, `py_runtime_deps=0`, `ggml_rev=1579b0254527`, `pr33386_sha256=9b1f8482839d`, `cdx_sha256=a756910be266...`, `spdx_sha256=c87a4ee4f431...`; at `e61f554f`: `cdx=069988c3ea7d...`, `spdx=fe8183b7e01d...` (verifier `#17`). Follow-up changes CycloneDX `argus.patch` license to SPDX expression `"Apache-2.0 AND MIT"`. |
 | `pytest tests/test_ci_workflows.py tests/test_import_hygiene.py tests/test_pr_policy.py tests/test_gpu_impact.py` | `PASS` | `94 passed, 1 skipped` (`3.37s`) |
 | PyYAML parse of `.github/**/*.yml` | `PASS` | `31` YAML files parsed cleanly (`PyYAML 6.0.5`) |
 | `tomllib` parse of `deny.toml` & `REUSE.toml` | `PASS` | Both valid TOML |

@@ -3,7 +3,7 @@
 > [!CAUTION]
 > **DO NOT BUMP VERSIONS, CREATE TAGS, PUBLISH RELEASES, OR POST ANNOUNCEMENTS** without explicit maintainer approval (`D-08`, `D-09`).  
 > **Release blocker rule:** Zero release permitted with unresolved correctness or resource-safety blockers. Unavailable physical hardware must be marked **`NOT_TESTED` / `HARDWARE_BLOCKED`** — never guessed or skipped silently.  
-> **Current evaluated tree:** `sprint/z10b-integrated` @ `61c1824` (awaiting integrated B.6 `#57` sign-off and final verifier `GO`/`CONDITIONAL GO`/`NO-GO`).
+> **Current evaluated tree:** `sprint/z10b-integrated` @ `61c1824` (B.6 report `152dfe01` verified `[PASS]`; awaiting `@verifier` final B.7/B.8 sign-off `GO`/`CONDITIONAL GO`/`NO-GO`).
 
 ---
 
@@ -11,22 +11,22 @@
 
 | # | Gate | Current Status | Evidence / Remaining Action |
 | ---: | --- | --- | --- |
-| 1 | Clean reproducible builds | `[PENDING_B6_INTEGRATED]` | Linux CMake `67/67` + `cargo check --workspace --release` passed on component branches; awaiting integrated `#57` build & `SOURCE_DATE_EPOCH` wheel/SBOM verification. |
+| 1 | Clean reproducible builds | `PASS` (Linux `x86_64`) | Integrated `61c1824` built `132/132` CMake (`0` err, unmodified `ggml-base`), `47/47` C ABI, `ZERO_LIBLLAMA`/`ZERO_LIBGOMP`, `cargo check/test` green, deterministic `generate_sbom.py` (`SOURCE_DATE_EPOCH`). |
 | 2 | Linux, Windows & macOS package validation | `NOT_TESTED` (Win/macOS post-`beta.5`) | Linux wheel/CI verified pre-Z10-B; Windows `BCryptGenRandom`/CUDA 13.x diagnostics & macOS CI packages require full workflow run after PR merge. |
-| 3 | CPU & available accelerator backend validation | `[PENDING_B6_INTEGRATED]` | Linux `x86_64` CPU (`ZERO_LIBGOMP`) + `SM86` RTX 3050 Ti (local CUDA `13.5.79`) active; ROCm/Vulkan/Metal physical GPUs `HARDWARE_BLOCKED`/`NOT_TESTED`. |
+| 3 | CPU & available accelerator backend validation | `PASS` (Linux CPU+`SM86`) / `HARDWARE_BLOCKED` (others) | `20/20` C++ suites green (`cpu_threadpool 79/0`, `z10b_kernels 69/0` live GPU, `z10b_d04_d10 36/0`, `z2_boundary`, `z9_mgpu 142/0`, `z8_*`), `216/0` Rust. `>60W` bursts `0.543–0.771s` in B.0 (`>=1.0s` continuous `NOT_TESTED`). ROCm/Vulkan/Metal physical GPUs `HARDWARE_BLOCKED`/`NOT_TESTED`. |
 | 4 | PyPI package validation | `NOT_TESTED` (RC cut pending) | `pyproject.toml` untouched (`0.1.0b5`, `dependencies=[]`). Pre-release: verify `MANIFEST.in` (`NOTICE`, `REUSE.toml`, `pr33386`), TestPyPI dry run, `0` runtime deps. |
 | 5 | Installation, upgrade & uninstall testing | `NOT_TESTED` | Run §2 smoke procedure cleanly in fresh venv + upgrade from `0.1.0b5` + uninstall check before RC sign-off. |
 | 6 | Artifact SHA-256 manifests | `NOT_TESTED` (RC cut pending) | Emit `.sha256` sidecars for Linux wheels, Windows ZIPs, macOS tarballs, and SBOM files at RC build time. |
 | 7 | SBOM & provenance attestations | `PARTIAL` (local tools `PASS`) | `generate_sbom.py` (CycloneDX 1.5 + SPDX 2.3) & `verify_provenance.py` (`929/929` files) `PASS`. `actions/attest-build-provenance` wiring on Win/macOS release workflows awaits maintainer PR (`docs/security/b5-security-provenance-report.md §4`). |
 | 8 | Signed release tag preparation | `USER_APPROVAL_GATED` | `0/32` existing tags signed. Maintainer must execute `git tag -s vX.Y.Z` & apply staged split rulesets replacing live ruleset `29885886`. |
 | 9 | External hardware & Colab validation | `HARDWARE_BLOCKED` / `NOT_TESTED` | `SM75` Colab T4 post-Z8, `>=48 GB` RAM (`Qwen4 pp>2048`), Win11 `#69`/`#96`, `8–80 GB`/multi-GPU `#42`/`#45`, Metal/ROCm/Vulkan `#71`. Use `tools/validation/z9_external_hw_kit.py`. |
-| 10 | Long-duration serving, resource-pressure & **formal `D-11` sequence-level resource safety gate (Experiments A–D)** | `[PENDING_B6_INTEGRATED]` | Unit/boundary contract `PASS` (`215/0` Rust + C++ `actions=6/6, events=8/8`); Stage 3 `Exp A/B` archived (`INVALIDATED_ENV_TRANSITION`, `r3` thermal aborted `95–96°C`). Integrated Stage 4 `Exp A–D` + soak required before GA. **Caveat:** *"A sampled measurement is not proof that a resource floor was continuously maintained."* |
+| 10 | Long-duration serving, resource-pressure & **formal `D-11` sequence-level resource safety gate (Experiments A–D)** | `PARTIAL` (`Exp C` thermal `FAIL`, `#5/#7 NOT_TESTED`, `#8 HARDWARE_BLOCKED`) | `61c1824` Stage 4: Exp A/B **`3/3 PASS`** (`sw_pk=0.0`, `viol=0/0`, `rec=0.06 ms`); Exp C **`1/3 FAIL`** (thermal `96°C` on `repack_off`/`repack_on`, `sw_d=0.0`, `0` mem/swap failure — `pr33386` stays `INTERIM_RETAINED`); Exp D `#1/#2/#3/#4/#6 PASS`, `#5/#7 NOT_TESTED`, `#8 HARDWARE_BLOCKED`. **Caveat:** *"A sampled measurement is not proof that a resource floor was continuously maintained."* |
 | 11 | Security regression testing | `PASS` (local subset) / `NOT_TESTED` (tools) | `0` secrets, `0` telemetry SDKs, `ZWAAN_ENABLE_TEST_HOOKS` absent in prod `.so`s, `SIGTERM`/HTTP `400` fail-closed verified. `cargo-deny`/`reuse`/`syft`/`cosign` `NOT_TESTED` locally (`ci.yml` runs `cargo-deny`). |
-| 12 | Model correctness & matched performance matrices | `[PENDING_B6_INTEGRATED]` | Stage 4 `b9894d9c` `5/8 OK` (`3/8 THERMAL_ABORTED`); `cpp-engine` B.2 `qwen25`/`olmoe` GPU `PASS` (`tok_eq=True`); `ZwaanBlockQ4_0x8` synthetic `36/0` `PASS` (`mad=3.576e-07`); `D-04` `pr33386` stays **`INTERIM_RETAINED`**. Awaiting `#57` integrated matrix + `z8_eval_metrics` parity. |
+| 12 | Model correctness & matched performance matrices | `PASS` (local GPU subset) / `NOT_TESTED` (thermal/external) | Stage 4 `61c1824` vs `b9894d9c`: `4/4` GPU A/B/A **parity-neutral / non-regressing** (`tok_eq=True`, `sw_d=0.0`, `ΔVRAM=0.0`; `z77_z9` vs `A1` `+1.83%/+4.72%`, `qwen35` vs `A1` `-0.38%/-0.64%`); `#39` `2K–32K` cold `OK` (`64K NOT_TESTED`); `BENNY-9.3` disjoint SHA-256 verified (live MoE-CPU `NOT_TESTED` under `95°C` gate); `D-04` `pr33386` `INTERIM_RETAINED`. |
 | 13 | Release notes & migration docs | `DRAFT_READY` | Docs drafted in `docs/guides/*` & `docs/visibility-drafts/*`; `CHANGELOG.md` and `docs/releases/vX.Y.Z.md` intentionally untouched until maintainer approves release cut. |
 | 14 | Known limitations | `PASS` (drafted) | Full honest register in [`docs/guides/matrices-and-limitations.md §4`](../guides/matrices-and-limitations.md): `pr33386` interim, `Q4_0` KV `PPL 774.173`, legacy LRU `NO-GO`, `CPU>=95°C` aborts, `NOT_TESTED` HW, `Z10B-27`/`#43`. |
 | 15 | Rollback procedure | `READY` (§3 below) | Documented binary/wheel/flag/config rollback steps with zero destructive OS steps. |
-| 16 | Independent final verifier decision | `PENDING` | Awaits `#57` completion, B.7 `[PENDING_B6_INTEGRATED]` fill-in, and `@verifier` final `GO` / `CONDITIONAL GO` / `NO-GO` post. |
+| 16 | Independent final verifier decision | `[PENDING_FINAL_VERIFIER_VERDICT]` | Awaits `@verifier` final sign-off (`GO` / `CONDITIONAL GO` / `NO-GO`) on finalized B.7/B.8 docs. |
 
 ---
 

@@ -1,13 +1,13 @@
 # Z10-B.7 Deliverables Index (28/28 Mapped) & Unowned Patch-Wording Queue
 
 > **Branch:** `sprint/z10b-docs` (source of truth: `sprint/z10b-integrated` @ `61c1824`).  
-> **Status:** Draft pass complete; `[PENDING_B6_INTEGRATED]` slots await `@bench-validator` `#57` final integrated report before `@verifier` review.
+> **Status:** Complete with verified B.6 numbers (`sprint/z10b-integrated @ 61c1824`, `b6-integrated-final-report.md` @ `152dfe01`); ready for `@verifier` review (`B.8` Gate 16 left `[PENDING_FINAL_VERIFIER_VERDICT]`).
 
 ## 1. All 28 Mandatory Z10-B.7 Deliverables
 
 | # | Deliverable | Primary File(s) (Owned) | Status |
 | ---: | --- | --- | --- |
-| 1 | Complete `README` modernization | `README.md`, `README_TR.md` | `DRAFT_COMPLETE` (`[PENDING_B6_INTEGRATED]`) |
+| 1 | Complete `README` modernization | `README.md`, `README_TR.md` | `COMPLETE` |
 | 2 | Accurate architecture diagrams | `README.md`, `README_TR.md`, `docs/guides/architecture-and-adaptive-control.md` | `DRAFT_COMPLETE` |
 | 3 | Installation & quickstart guides | `docs/guides/cli-python-http-reference.md §1` (+ links `docs/installation/*`, `docs/getting-started/quickstart.md`) | `DRAFT_COMPLETE` |
 | 4 | CLI reference | `docs/guides/cli-python-http-reference.md §2` | `DRAFT_COMPLETE` |
@@ -22,7 +22,7 @@
 | 13 | Configuration reference | `docs/guides/config-and-troubleshooting.md §1` | `DRAFT_COMPLETE` |
 | 14 | Troubleshooting & diagnostics | `docs/guides/config-and-troubleshooting.md §2` | `DRAFT_COMPLETE` |
 | 15 | Benchmark methodology & reproducibility | `docs/guides/benchmarks-security-and-contributing.md §1` (+ links `docs/benchmarks/nootxlm-matched-comparison-protocol.md`) | `DRAFT_COMPLETE` |
-| 16 | Verified benchmark results | `docs/guides/benchmarks-security-and-contributing.md §2` | `DRAFT_COMPLETE` (`[PENDING_B6_INTEGRATED]`) |
+| 16 | Verified benchmark results | `docs/guides/benchmarks-security-and-contributing.md §2` | `COMPLETE` |
 | 17 | Security & resource safety docs | `docs/guides/benchmarks-security-and-contributing.md §3` (+ links `SECURITY.md`, `docs/security/*`) | `DRAFT_COMPLETE` |
 | 18 | Known limitations & `NOT_TESTED` matrix | `docs/guides/matrices-and-limitations.md §4` | `DRAFT_COMPLETE` |
 | 19 | Developer & contributor guides | `docs/guides/benchmarks-security-and-contributing.md §4` (+ links `CONTRIBUTING.md`, `AI_POLICY.md`, `AGENTS.md`) | `DRAFT_COMPLETE` |
@@ -35,7 +35,7 @@
 | 26 | GitHub Discussions & community drafts | `docs/visibility-drafts/community-announcements.md §2` | `DRAFT_ONLY` (`USER_APPROVAL_GATED`) |
 | 27 | HF, HN, Reddit, DEV & LinkedIn drafts | `docs/visibility-drafts/community-announcements.md §3` | `DRAFT_ONLY` (`USER_APPROVAL_GATED`) |
 | 28 | Accurate competitive positioning | `docs/visibility-drafts/community-announcements.md §1`, `README.md`, `README_TR.md` | `DRAFT_COMPLETE` |
-| **B.8** | 16-gate RC readiness matrix & runbook | `docs/plans/z10b-release-readiness.md` | `DRAFT_COMPLETE` (`[PENDING_B6_INTEGRATED]`) |
+| **B.8** | 16-gate RC readiness matrix & runbook | `docs/plans/z10b-release-readiness.md` | `COMPLETE` (Gate 16 `[PENDING_FINAL_VERIFIER_VERDICT]`) |
 
 ## 2. `"zero GGML patches"` Audit — Fixed (Owned) vs Remaining (Unowned / Historical)
 

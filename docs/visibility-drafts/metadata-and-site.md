@@ -11,7 +11,7 @@
 - **Proposed GitHub topics (max 20):**
   `llm`, `llm-inference`, `inference-engine`, `gguf`, `ggml`, `rust`, `cpp`, `cuda`, `moe`, `low-vram`, `quantization`, `kv-cache`, `heterogeneous-computing`, `local-llm`, `openai-compatible`, `memory-management`, `apache-2-0`
 - **Social preview / discoverability checklist:**
-  - Verify `assets/branding/benchmark-overview.svg` reflects Stage 4 canonical numbers (`[PENDING_B6_INTEGRATED]` — update only after `#57` completes!).
+  - Verify `assets/branding/benchmark-overview.svg` reflects Stage 4 canonical numbers (`docs/measurements/z10b-validation/b6-integrated-final-report.md` — keep hardware S1→S4 deltas separate from Z10-B software deltas!).
   - Pin Discussion `#62` (Architecture & Compatibility Expansion) and a fresh Hardware Reports callout (`#42`, `#69`, `#71`, `#96`).
   - Keep honest badge/copy wording: say *"Zero `libllama`"* and *"Interim `pr33386` CPU patch (`D-04`)"* — **never** *"zero GGML patches"* while active.
   - Do **not** advertise synthetic multi-GPU (`zwaan_mgpu_*`) or distributed simulations as physical multi-GPU support.

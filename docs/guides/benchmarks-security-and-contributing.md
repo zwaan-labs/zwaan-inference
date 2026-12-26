@@ -47,12 +47,18 @@
   - `Z10B-02` `attach_1024` (`VERIFIED_SYNTHETIC`): **`PASS`** (`0.009 ms`, `297/0`).
   - `qwen35_08b_gpu_z7` (`A2` `95°C` abort — **do NOT cite unbracketed `B1` vs `A1` `+23.295%` PP as confirmed speedup!**), `olmoe_moe_cpu_z7`, `olmoe_moecpu_lfu_512`, `gemma4_e4b` `ZWAAN_PLE_CONT=auto`: `THERMAL_ABORTED / NOT_TESTED`.
 
-### 2.3 Integrated B.6 Final Suite (`sprint/z10b-integrated` @ `61c1824`)
+### 2.3 Integrated B.6 Final Suite (`sprint/z10b-integrated` @ `61c1824` vs `b9894d9c` — Pure Software Delta)
 
-- `[PENDING_B6_INTEGRATED]` Final integrated build/test counts (`threadpool` `79/0`, `z10b_kernels`, `d04_d10`, `z2_boundary` `timeout 360`, `c99_abi`, `z8_*`, `z9_mgpu`, `cargo test`, `verify_provenance`, `generate_sbom`).
-- `[PENDING_B6_INTEGRATED]` Matched Stage 4 integrated before/after (`qwen2.5-0.5b`, `Qwen3.5-0.8B`, `olmoe-1b-7b`) + `z8_eval_metrics` quality parity.
-- `[PENDING_B6_INTEGRATED]` `D-11` Experiments A–D (13 metrics + 6-factor falsifiable sequential-repacking verdict).
-- `[PENDING_B6_INTEGRATED]` `#39` 2K–16K+ long-context state reuse (`8%` vs `100%` amortized economics) & `BENNY-9.3` live status.
+Full report: [`docs/measurements/z10b-validation/b6-integrated-final-report.md`](../measurements/z10b-validation/b6-integrated-final-report.md) (`drift=OK`, `0` NVML glitches, `swap_delta=0.0 MiB` on completed cells, `ΔVRAM=0.0 MiB`, `tok_eq=True`). **Hardware delta separation:** Stage 1→4 `+2.19%..+8.15%` belongs solely to hardware config (§2.1), never Z10-B software. Short single-trial Stage 4 calls peaked `13.71–60.46 W` (`>60W` bursts `0.543–0.771 s` / `3–4` samples observed only in B.0 3-trial baseline; continuous `>=1.0 s` `>60W` remains **`NOT_TESTED`**).
+
+- **Build / ABI / tests (`VERIFIED_SYNTHETIC`):** CMake `132/132` (`0` err, unmodified `ggml-base`), `47/47` `LC_ALL=C` exact C ABI, `ZERO_LIBLLAMA`/`ZERO_LIBGOMP`/`corrupt_seq_byte_for_test` absent; **`20/20` C++ suites green** (`c99_abi` `PASS`, `cpu_isa 24/0`, `cpu_threadpool 79/0`, `z10b_kernels` live GPU `69/0` [`ddr_peak=41.5078 GB/s @ 4T`], `z10b_d04_d10 36/0`, `expert_cache` [`actions=6/6 events=8/8 max_eval_ns=244`], `z72_paged_kv 530/0` [`attach_1024=0.009 ms`], `paged_kv 485/0`, `z2_boundary` [`neg_detected=6/6 kv_byte_violations=0 rows=99`], `z2_integration 1043/0`, `z9_mgpu 142/0`, `z8_tokenizer 323/0`, `z8_format_quant 154/0`, `z8_arch_expansion 86/0`, `z4_hybrid 327/0`, `z4_hetero_kv 10/0`, `z43_moe_qsa --only-qsa 231/0`, `prefill_opt` `PASS`, `repack_loader 101/0`, `repack_rollback 214/0`); `cargo fmt`/`clippy -D warnings` `PASS`, `cargo test --workspace` **`216 passed, 0 failed, 8 ignored`**; `verify_provenance.py` `7/7` (`977` files, `0` err, `6` neg), `generate_sbom.py --self-test` `PASS` (`149` crates, `0` py deps, `pr33386` SHA `9b1f8482839d`).
+- **Stage 4 matched A/B/A (`VERIFIED_REAL_MODEL`, `4/4 PASS` — parity-neutral / non-regressing; do NOT cite `A2`-dipped/warmed medians as software speedups!):**
+  - `qwen25_05b_gpu_z77_z9`: **parity-neutral / non-regressing** (`A1/B1/A2`: `337.36 / 343.53 / 306.50` dec, `8014.9 / 8393.1 / 6988.0` pp; `A2` dipped; vs `A1` alone: **`+1.83% / +4.72%`**, `RSS +0.21 MiB`, `VRAM 0.0`, `tok_eq=True`).
+  - `qwen25_05b_gpu_z7`: **parity-neutral** (`Δ dec=+0.02%`, `Δ pp=+0.51%`, `RSS +0.36 MiB`, `VRAM 0.0`, `tok_eq=True`).
+  - `qwen35_08b_gpu_z7`: **parity-neutral / non-regressing** (`A1/B1/A2`: `175.67 / 175.01 / 172.41` dec, `8490.5 / 8436.2 / 7025.2` pp; `A2` warmed `82°C/pkg_d=7`; vs `A1` alone: **`-0.38% / -0.64%`**, `RSS +0.18 MiB`, `VRAM 0.0`, `tok_eq=True`).
+  - `olmoe_gpu_z7`: **parity-neutral** (`Δ dec=+0.06%`, `Δ pp=+0.37%`, `RSS +0.29 MiB`, `VRAM 0.0`, `tok_eq=True`).
+- **`D-11` sequence validation (`nootxlm` credit, Stage 4):** Exp A `3/3 PASS` (`sw_pk=0.0`, `hdrm=25714.13 MiB`, `viol=0/0`, `dec=[337.35, 342.03, 341.64]`); Exp B `3/3 PASS` (`rec=0.06 ms`, `sw_pk=0.0`, `hdrm=25723.28 MiB`, `dec=[338.42, 341.80, 340.32]`); Exp C `1/3 FAIL` *(thermal: `default` `OK` `111.32/174.98` `94°C`; `repack_off`/`repack_on` aborted `96.0°C`, `sw_d=0.0`, `0` mem/swap failure — `pr33386` stays `INTERIM_RETAINED`)*; Exp D: `#1/#2/#3/#4/#6 PASS`, `#5/#7 NOT_TESTED`, `#8 HARDWARE_BLOCKED`.
+- **`#39` `2K–32K` state reuse & `BENNY-9.3`:** Cold `qwen2.5-0.5b` GPU (`VERIFIED_REAL_MODEL`, `sw_d=0.0`): `2K` `335.68/15307.8` (`ttft 33.45 ms`, `kv 24 MiB`), `8K` `321.44/13955.6` (`146.75 ms`, `96`), `16K` `320.82/13910.8` (`147.22 ms`, `192`), `32K` `320.69/13459.6` (`152.16 ms`, `384`). `ANALYTICAL` amortized economics: `8%` `1.08×`, `100%` `9.41–42.65×`. `64K`: **`NOT_TESTED`**. `BENNY-9.3`: disjoint SHA-256 sets verified (`profile feea918b`, `in_domain 0da59a11`, `out_of_domain b8f78f73`); live MoE-CPU sweep **`NOT_TESTED`** under `95°C` gate.
 
 ---
 

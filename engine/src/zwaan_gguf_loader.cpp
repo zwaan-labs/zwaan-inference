@@ -344,14 +344,24 @@ LoaderError NativeGgufModel::tensor_content_hash64(const TensorDesc & desc, uint
         return make_err(LoaderErrorCode::IoError, "shard handle unavailable for tensor hash");
     }
     const MappedShard * ms = mappings_[desc.shard_index].get();
-    std::vector<uint8_t> chunk(1ULL << 20);
+    constexpr size_t kStackScratchBytes = 65536u;
+    constexpr uint64_t kMaxHeapScratchBytes = 1ULL << 20;
+    uint8_t stack_buf[kStackScratchBytes];
+    std::vector<uint8_t> heap_buf;
+    uint8_t * scratch = stack_buf;
+    size_t scratch_cap = kStackScratchBytes;
+    if (desc.nbytes > kStackScratchBytes) {
+        scratch_cap = static_cast<size_t>(std::min<uint64_t>(desc.nbytes, kMaxHeapScratchBytes));
+        heap_buf.resize(scratch_cap);
+        scratch = heap_buf.data();
+    }
     uint64_t remaining = desc.nbytes;
     uint64_t off = desc.file_offset;
     while (remaining > 0) {
-        const size_t want = static_cast<size_t>(std::min<uint64_t>(remaining, chunk.size()));
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(remaining, scratch_cap));
         size_t got = 0;
         while (got < want) {
-            const int64_t n = ms->pread_exact(chunk.data() + got, want - got, off + got);
+            const int64_t n = ms->pread_exact(scratch + got, want - got, off + got);
             if (n < 0) {
                 return make_err(LoaderErrorCode::IoError, "positional read failed during hash for tensor '" + desc.name + "'");
             }
@@ -360,7 +370,7 @@ LoaderError NativeGgufModel::tensor_content_hash64(const TensorDesc & desc, uint
             }
             got += static_cast<size_t>(n);
         }
-        mix(chunk.data(), got);
+        mix(scratch, got);
         off += got;
         remaining -= got;
     }

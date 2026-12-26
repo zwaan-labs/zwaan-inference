@@ -58,27 +58,60 @@ bool is_repack_candidate(const PendingCpuTensor & pt) {
     return false;
 }
 
-bool range_overlaps_non_repacked(
-        const TensorDesc & td,
-        size_t             ps,
-        const std::vector<PendingCpuTensor> & std_cpu_list) {
-    if (ps == 0 || (ps & (ps - 1)) != 0 || td.nbytes == 0) { return true; }
-    if (td.file_offset > UINT64_MAX - td.nbytes || td.file_offset > UINT64_MAX - (ps - 1)) {
-        return true;
-    }
-    const uint64_t ibeg = (td.file_offset + ps - 1) & ~(static_cast<uint64_t>(ps) - 1);
-    const uint64_t iend = (td.file_offset + td.nbytes) & ~(static_cast<uint64_t>(ps) - 1);
-    if (iend <= ibeg) { return true; }
-    for (const auto & other : std_cpu_list) {
-        const TensorDesc & otd = *other.desc;
-        if (otd.shard_index == td.shard_index && otd.nbytes > 0 &&
-            otd.file_offset <= UINT64_MAX - otd.nbytes &&
-            !(iend <= otd.file_offset || otd.file_offset + otd.nbytes <= ibeg)) {
-            return true;
+struct ShardIntervalIndex {
+    struct Span { uint64_t beg; uint64_t end; };
+    std::vector<std::vector<Span>> by_shard;
+
+    void build(const std::vector<PendingCpuTensor> & std_cpu_list) {
+        uint32_t max_shard = 0;
+        for (const auto & other : std_cpu_list) {
+            if (other.desc && other.desc->nbytes > 0) {
+                max_shard = std::max(max_shard, other.desc->shard_index);
+            }
+        }
+        by_shard.clear();
+        if (std_cpu_list.empty()) { return; }
+        by_shard.resize(static_cast<size_t>(max_shard) + 1u);
+        for (const auto & other : std_cpu_list) {
+            if (!other.desc || other.desc->nbytes == 0) { continue; }
+            const TensorDesc & otd = *other.desc;
+            if (otd.file_offset > UINT64_MAX - otd.nbytes) { continue; }
+            by_shard[otd.shard_index].push_back(Span{otd.file_offset, otd.file_offset + otd.nbytes});
+        }
+        for (auto & spans : by_shard) {
+            if (spans.size() <= 1) { continue; }
+            std::sort(spans.begin(), spans.end(), [](const Span & a, const Span & b) {
+                return (a.beg != b.beg) ? (a.beg < b.beg) : (a.end < b.end);
+            });
+            size_t out = 0;
+            for (const auto & s : spans) {
+                if (out > 0 && s.beg <= spans[out - 1].end) {
+                    spans[out - 1].end = std::max(spans[out - 1].end, s.end);
+                } else {
+                    spans[out++] = s;
+                }
+            }
+            spans.resize(out);
         }
     }
-    return false;
-}
+
+    bool overlaps_non_repacked(const TensorDesc & td, size_t ps) const {
+        if (ps == 0 || (ps & (ps - 1)) != 0 || td.nbytes == 0) { return true; }
+        if (td.file_offset > UINT64_MAX - td.nbytes || td.file_offset > UINT64_MAX - (ps - 1)) {
+            return true;
+        }
+        const uint64_t ibeg = (td.file_offset + ps - 1) & ~(static_cast<uint64_t>(ps) - 1);
+        const uint64_t iend = (td.file_offset + td.nbytes) & ~(static_cast<uint64_t>(ps) - 1);
+        if (iend <= ibeg) { return true; }
+        if (td.shard_index >= by_shard.size()) { return false; }
+        const auto & spans = by_shard[td.shard_index];
+        auto it = std::upper_bound(spans.begin(), spans.end(), ibeg, [](uint64_t val, const Span & s) {
+            return val < s.end;
+        });
+        if (it == spans.end()) { return false; }
+        return it->beg < iend;
+    }
+};
 
 struct TensorRepackOutcome {
     bool              ok = false;
@@ -86,19 +119,19 @@ struct TensorRepackOutcome {
 };
 
 TensorRepackOutcome repack_one_tensor(
-        const NativeGgufModel &               gguf,
-        const PendingCpuTensor &              pt,
-        bool                                  reclaim_sources,
-        size_t                                ps,
-        uint64_t                              evict_reserve_bytes,
-        const std::vector<PendingCpuTensor> & std_cpu_list,
-        std::vector<uint8_t> &                tmp_read) {
+        const NativeGgufModel &      gguf,
+        const PendingCpuTensor &     pt,
+        bool                         reclaim_sources,
+        size_t                       ps,
+        uint64_t                     evict_reserve_bytes,
+        const ShardIntervalIndex &   non_repacked_idx,
+        std::vector<uint8_t> &       tmp_read) {
     TensorRepackOutcome out{};
     const uint8_t * src = gguf.tensor_data(*pt.desc);
     if (src) {
         ggml_backend_tensor_set(pt.tensor, src, 0, pt.desc->nbytes);
         if (reclaim_sources && gguf.is_mapped() &&
-            !range_overlaps_non_repacked(*pt.desc, ps, std_cpu_list)) {
+            !non_repacked_idx.overlaps_non_repacked(*pt.desc, ps)) {
             // Always drop process PTEs via MADV_DONTNEED; re-check live pressure per tensor
             // before firing global OS page-cache eviction (POSIX_FADV_DONTNEED).
             const ZwaanHostMemorySnapshot live_h = zwaan_probe_host_memory();
@@ -288,6 +321,8 @@ void materialize_cpu_repack_tensors(
 
     uint8_t * rp_base = static_cast<uint8_t *>(h.base);
     const size_t ps_rp = platform::page_size();
+    ShardIntervalIndex non_repacked_idx;
+    non_repacked_idx.build(std_cpu_list);
     std::vector<ggml_tensor *> touched;
     touched.reserve(placements.size());
     std::vector<TensorRepackOutcome> outcomes(placements.size());
@@ -302,7 +337,7 @@ void materialize_cpu_repack_tensors(
         std::vector<uint8_t> tmp0;
         outcomes[0] = repack_one_tensor(
             gguf, placements[0].first, options.reclaim_repacked_sources,
-            ps_rp, plan.reserve_bytes, std_cpu_list, tmp0);
+            ps_rp, plan.reserve_bytes, non_repacked_idx, tmp0);
     }
 
     if (alloc_ok) {
@@ -324,7 +359,7 @@ void materialize_cpu_repack_tensors(
             for (size_t i = 1; i < placements.size(); ++i) {
                 outcomes[i] = repack_one_tensor(
                     gguf, placements[i].first, options.reclaim_repacked_sources,
-                    ps_rp, plan.reserve_bytes, std_cpu_list, tmp);
+                    ps_rp, plan.reserve_bytes, non_repacked_idx, tmp);
                 if (!outcomes[i].ok) {
                     ok_rp.store(false, std::memory_order_relaxed);
                     break;
@@ -343,7 +378,7 @@ void materialize_cpu_repack_tensors(
                         if (i >= placements.size()) { return; }
                         outcomes[i] = repack_one_tensor(
                             gguf, placements[i].first, options.reclaim_repacked_sources,
-                            ps_rp, plan.reserve_bytes, std_cpu_list, tmp);
+                            ps_rp, plan.reserve_bytes, non_repacked_idx, tmp);
                         if (!outcomes[i].ok) {
                             ok_rp.store(false, std::memory_order_relaxed);
                             return;
@@ -365,7 +400,7 @@ void materialize_cpu_repack_tensors(
         madv_repack_bytes += rs.madv_requested_bytes;
         fadv_evicted_bytes += rs.fadv_evicted_bytes;
         if (options.reclaim_repacked_sources && gguf.is_mapped() &&
-            !range_overlaps_non_repacked(*placements[i].first.desc, ps_rp, std_cpu_list)) {
+            !non_repacked_idx.overlaps_non_repacked(*placements[i].first.desc, ps_rp)) {
             if (rs.fadv_evicted) { fadv_evicted_tensors++; }
             else { fadv_skipped_tensors++; }
         }

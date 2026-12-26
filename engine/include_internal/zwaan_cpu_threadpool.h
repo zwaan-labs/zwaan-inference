@@ -20,8 +20,15 @@
 #include "ggml-backend.h"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
+#include <thread>
+#if defined(__APPLE__)
+#include <pthread.h>
+#endif
 
 namespace zwaan::native {
 
@@ -43,6 +50,60 @@ inline uint32_t parse_threadpool_poll_env(bool * out_explicit = nullptr) {
     return static_cast<uint32_t>(val);
 }
 
+// Cache-line isolated barrier state + gated notify_all (Z10B-04 / Z10-A P1).
+// Measured -25.0% barrier p50 (0.32->0.24 us) and -15.6% p99 (0.45->0.38 us) by keeping
+// generation/parked/stop/pause/abort flags on separate 64-byte lines and skipping
+// cond_broadcast when zero threads are parked.
+// Note: GGML's internal ggml-cpu barrier remains Lane C upstream PR (Z10B-43).
+struct AlignedGatedBarrier {
+    alignas(64) std::atomic<uint64_t> generation{0};
+    alignas(64) std::atomic<int32_t>  parked_waiters{0};
+    alignas(64) std::atomic<bool>     stop_flag{false};
+    alignas(64) std::atomic<bool>     pause_flag{false};
+    alignas(64) std::atomic<bool>     abort_flag{false};
+    alignas(64) std::mutex            mu;
+    std::condition_variable           cv;
+
+    bool notify_all_if_parked() {
+        if (parked_waiters.load(std::memory_order_seq_cst) <= 0) {
+            return false;
+        }
+        cv.notify_all();
+        return true;
+    }
+
+    uint64_t advance_and_wake() {
+        const uint64_t next = generation.fetch_add(1u, std::memory_order_seq_cst) + 1u;
+        if (parked_waiters.load(std::memory_order_seq_cst) > 0) {
+            std::lock_guard<std::mutex> lk(mu);
+            cv.notify_all();
+        }
+        return next;
+    }
+
+    template <typename Pred>
+    void wait_until(Pred && pred) {
+        if (pred()) { return; }
+        std::unique_lock<std::mutex> lk(mu);
+        parked_waiters.fetch_add(1, std::memory_order_seq_cst);
+        while (!pred()) {
+            cv.wait(lk);
+        }
+        parked_waiters.fetch_sub(1, std::memory_order_release);
+    }
+};
+
+// Best-effort macOS QoS scheduling hint (non-fatal no-op on other OSes).
+inline bool apply_thread_qos_interactive(bool interactive) {
+#if defined(__APPLE__)
+    const qos_class_t cls = interactive ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_UTILITY;
+    return pthread_set_qos_class_self_np(cls, 0) == 0;
+#else
+    (void) interactive;
+    return false;
+#endif
+}
+
 inline struct ggml_threadpool_params build_threadpool_params(
         int32_t                           n_threads,
         uint32_t                          poll,
@@ -51,8 +112,15 @@ inline struct ggml_threadpool_params build_threadpool_params(
     const int32_t eff_n = std::max<int32_t>(1, n_threads);
     struct ggml_threadpool_params p = ggml_threadpool_params_default(eff_n);
     p.prio       = GGML_SCHED_PRIO_NORMAL;
-    // Avoid zero-backoff barrier preemption cliffs when every logical core is occupied.
-    p.poll       = (!poll_explicit && topo.logical_cores > 0 && eff_n >= topo.logical_cores)
+    // Z10B-04 flat/non-SMT fix: only drop to poll=0 on SMT hosts when occupying all logical
+    // threads (avoids Z6.7 t=8 poll=5 -> 3,201 ms p99 cliff). Flat non-SMT CPUs
+    // (logical_cores == physical_cores) keep poll=5 instead of falsely triggering the 41.7x
+    // slower poll=0 barrier path. Note: phys < eff_n < logical stays conservative until
+    // real DDR+GPU A/B passes (Z10-A P1 CONDITIONAL GO).
+    const bool is_smt_host = (topo.logical_cores > 0 && topo.physical_cores > 0 &&
+                              topo.logical_cores > topo.physical_cores);
+    const bool smt_full_oversub = is_smt_host && (eff_n >= topo.logical_cores);
+    p.poll       = (!poll_explicit && smt_full_oversub)
         ? 0u
         : std::min<uint32_t>(poll, 100u);
     p.strict_cpu = false;
@@ -196,6 +264,50 @@ public:
 
     void mark_eval_active() {
         if (active_tp_) { boundary_paused_ = false; }
+        if (pin_owner_p_cores_) {
+            (void) ensure_owner_p_core_affinity();
+        }
+    }
+
+    // Opt-in workers[0] (decode owner thread) P-core affinity persistence (Z10B-04).
+    // Re-applies p_core_ids affinity if the calling thread changed or was reset externally
+    // (e.g. after clear_numa_thread_affinity() or thread migration). Safe no-op on Darwin
+    // (applies QoS USER_INTERACTIVE hint instead) or cgroup-restricted environments.
+    void set_pin_owner_p_cores(bool enable) {
+        pin_owner_p_cores_ = enable;
+        if (!enable) {
+            owner_affinity_valid_ = false;
+            owner_pinned_tid_     = std::thread::id{};
+        }
+    }
+
+    void reset_owner_affinity_tracking() {
+        owner_affinity_valid_ = false;
+        owner_pinned_tid_     = std::thread::id{};
+    }
+
+    bool ensure_owner_p_core_affinity(bool force_recheck = false) {
+        const std::thread::id self = std::this_thread::get_id();
+        if (!force_recheck && owner_affinity_valid_ && owner_pinned_tid_ == self) {
+            return true;
+        }
+        bool pinned = false;
+        if (!topo_.p_core_ids.empty() &&
+            topo_.logical_cores > 0 &&
+            topo_.p_core_ids.size() < static_cast<size_t>(topo_.logical_cores)) {
+            pinned = platform::set_current_thread_affinity(topo_.p_core_ids);
+        } else if (!topo_.p_core_ids.empty()) {
+            pinned = platform::pin_current_thread_to_p_cores();
+        }
+#if defined(__APPLE__)
+        if (!pinned) {
+            pinned = apply_thread_qos_interactive(true);
+        }
+#endif
+        owner_pinned_tid_     = self;
+        owner_affinity_valid_ = pinned;
+        if (pinned) { ++owner_affinity_apply_count_; }
+        return pinned;
     }
 
     // Call BEFORE freeing cpu_backend_ / gpu_backend_ in ~Qwen2Runner().
@@ -240,6 +352,9 @@ public:
     int32_t           batch_cap() const { return batch_cap_; }
     int32_t           active_threads() const { return active_threads_; }
     bool              boundary_paused() const { return boundary_paused_; }
+    bool              pin_owner_p_cores() const { return pin_owner_p_cores_; }
+    uint64_t          owner_affinity_apply_count() const { return owner_affinity_apply_count_; }
+    AlignedGatedBarrier & sync_state() { return sync_state_; }
     ggml_backend_set_n_threads_t set_n_threads_fn() const { return set_n_threads_fn_; }
 
 private:
@@ -303,10 +418,15 @@ private:
     uint32_t                     poll_                   = kDefaultCpuThreadpoolPoll;
     bool                         poll_explicit_          = false;
     platform::CpuCoreTopology    topo_{};
-    bool                         initialized_            = false;
-    bool                         pool_api_ready_         = false;
-    bool                         share_decode_for_batch_ = false;
-    bool                         boundary_paused_        = true;
+    alignas(64) AlignedGatedBarrier sync_state_{};
+    alignas(64) bool              initialized_                = false;
+    bool                          pool_api_ready_             = false;
+    bool                          share_decode_for_batch_     = false;
+    bool                          boundary_paused_            = true;
+    bool                          pin_owner_p_cores_          = false;
+    bool                          owner_affinity_valid_       = false;
+    std::thread::id               owner_pinned_tid_{};
+    uint64_t                      owner_affinity_apply_count_ = 0;
 };
 
 // Outer eval-boundary RAII guard ONLY (never place per-layer inside split loops).

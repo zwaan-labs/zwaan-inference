@@ -348,3 +348,46 @@ Integrates cleanly into Z7.6 validation using the existing telemetry, routing-ri
   - Profiling prompts and held-out evaluation prompts MUST be **strictly disjoint** (zero evaluation-set leakage; record separate prompt-set digests/SHA-256s).
   - Run both **in-domain** and **out-of-domain** held-out validation splits to measure domain-profile generalization and regression risk under shift.
 - **Claim discipline:** Do **not** publish unsupported cartridge performance claims; any unrun configuration or missing hardware/trace remains `NOT_RUN` per §9.2.
+
+---
+
+## 10. Z7.0 Dependency Maintenance & Dependabot Triage (Backlog — Read-Only Inventory)
+
+> **Status:** **Maintenance backlog (read-only inventory performed `2026-12-26` against `origin/main @ 293fc970`).** Do **NOT** merge any dependency PR, touch release workflows, or invalidate release caches while the `v0.1.0-beta.5` merge barrier is `ACTIVE`. Execute in dedicated PRs separate from functional Z7 changes at the next safe post-barrier checkpoint (ideally before integrating Z7.1/Z7.3 serving/scheduler waves).
+> **Invariants preserved:** `47` `T zwaan_*` public C ABI symbols, `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, zero GGML patches, zero weakened CI gates.
+
+### 10.1 Open Dependabot PR Inventory (`4` PRs, all `MERGEABLE` / `BEHIND` `main`)
+
+| PR | Dependency & Delta | Ecosystem / File | Update Type | Security Relevance | Risk | Overlap / CI Evidence (`2026-12-24` runs, stale) |
+|---|---|---|---|---|---|---|
+| `#88` | `dorny/paths-filter` `3.0.4 -> 4.0.3` | GH Actions (`.github/workflows/ci.yml`) | **Major** (`v4.0.0` switches runtime to `node24`) | References `GHSA-7hc6-8hq5-9q2m` (escapes multi-line filenames in `list-files` shell/csv output); note `v3.0.4` already backported it and `ci.yml:54` does not use `list-files` | **Low-Medium** (Major / Node24) | `18/18` checks PASS (stale). Unique file. |
+| `#86` | `taiki-e/install-action` `2.91.3 -> 2.91.6` (branch name `2.91.5`; upstream `2.91.8` noted in body) | GH Actions (`.github/workflows/nightly.yml`) | Patch | None (installs `cargo-audit`, `cargo-deny`) | **Lowest** | `18/18` checks PASS (stale). Unique file. |
+| `#87` | `libc` `0.2.191 -> 0.2.192` | Cargo (`rust/Cargo.lock`) | Patch (contains upstream breaking Linux-GNU `CLONE_CLEAR_SIGHAND` / `CLONE_INTO_CGROUP` -> `c_ulonglong` change; **`0` hits** in `rust/`) | None | **Low** | Overlaps `rust/Cargo.lock` with `#85`. `23` checks: Linux/Windows/macOS-arm64 PASS; `macos-x86_64` `CANCELLED` -> `macos-ci-gate` FAIL (parity `SKIPPED`). |
+| `#85` | `tokio` `1.54.2 -> 1.55.0` | Cargo (`rust/Cargo.lock`) | Minor (core async / HTTP / SSE / scheduler runtime) | None; deprecates `tokio::io::simplex` (`0` hits in `rust/`). Body notes `parking_lot 0.13` raises MSRV to `1.95` (`0` direct hits in `rust/`; local `rustc 1.100.1`, CI `stable`, no `rust-version` pinned in `rust/Cargo.toml`). | **Medium** (runtime + lockfile duplication + cache churn) | Overlaps `rust/Cargo.lock` with `#87`. Adds `windows-link 0.101.0` alongside `0.2.1` (first multi-version crate duplicate over `origin/main`'s `148/148` unique; allowed by `rust/deny.toml` `multiple-versions = "allow"`). Invalidates `Swatinem/rust-cache` lockfile key. `23` checks: Linux PASS; `macos-arm64` `CANCELLED` -> `macos-ci-gate` FAIL; `windows-ci` FAIL at `golden_fixtures.rs:89:32` (`auto_memory_config_resolves_once_before_backend_argv_and_rejects_impossible_ram` — matches known NTFS non-sparse flake Issue `#81`, not a Tokio compile error). |
+
+### 10.2 Superseded / Stale Remote `dependabot/*` Branches (`7` branches)
+
+Corresponding PRs were closed unmerged (`#3`, `#5`, `#6`, `#7`, `#8`, `#10`, `#12`); target versions are already present on `origin/main`:
+- Cargo: `dependabot/cargo/rust/{libloading-0.9.1,reqwest-0.13.5,tracing-0.1.45,tracing-subscriber-0.3.24}`
+- GH Actions: `dependabot/github_actions/actions/{dependency-review-action-5.0.1,download-artifact-8.0.2,setup-python-7.1.0}`
+
+### 10.3 Multi-Ecosystem Audit Summary (`origin/main @ 293fc970`)
+
+- **Cargo (`rust/Cargo.lock`):** `148` packages, `148` unique, `0` multi-version duplicates; `0` open GitHub Dependabot alerts. Most recent `nightly.yml` (`51764170541`, `2026-12-25`, `4ba69c22`) passed `rust-security-audit` (`cargo-audit` + `cargo-deny`), `rocm-compile-only`, and `native-loader-sanitizers`. `rust/deny.toml` enforces SPDX license allowlist, `wildcards = "deny"`, and crates.io-only sources.
+- **Python (`pyproject.toml`):** Runtime `dependencies = []` (stdlib-only, `requires-python >= 3.10`), `dev = ["pytest", "ruff"]`, `cuda` extra (`0.1.0b4`) is release-owned. `0` open pip Dependabot PRs.
+- **GitHub Actions:** All `14` unique actions are SHA-pinned across workflows. Zero open PRs modify release workflows (`publish-pypi.yml`, `release-*.yml`).
+- **Native C++ / GGML / Docker:** `LLAMA_CPP_REV = 1579b02545274244eb159d204218d8dfab37baf0` remains frozen (`47` ABI, `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, zero GGML patches). `docker/Dockerfile.cuda` pins `12.6.3` while release CI builds `12.8.0`.
+
+### 10.4 Recommended Post-Barrier Merge Order & Deferred Updates
+
+1. **`PR #86`** (`taiki-e/install-action`, `nightly.yml`) — rebase onto updated `main`, confirm green CI, normal rebase-merge (optionally follow up to `2.91.8` in later scheduled cycle).
+2. **`PR #88`** (`dorny/paths-filter` v4 / `node24`, `ci.yml`) — rebase, confirm `changes` job (`reference_patch` / `docs_only`) and full `ci-gate` pass under `node24`, normal rebase-merge.
+3. **`PR #87`** (`libc 0.2.192`, `rust/Cargo.lock`) — rebase, confirm Linux + Windows + macOS ARM64/x86_64 + cross-platform parity + `47` ABI / `ZERO_LIBLLAMA` / `ZERO_LIBGOMP` + `cargo-audit`/`cargo-deny`, normal rebase-merge.
+4. **`PR #85`** (`tokio 1.55.0`, `rust/Cargo.lock`) — rebase **after `#87`** (resolve `Cargo.lock` overlap cleanly), verify `windows-link` dual-version license/`cargo-deny` check, clean Windows CI (watch for Issue `#81` flake — never weaken tests), clean macOS ARM64/x86_64 CI, and Linux native wheel/independence CI, normal rebase-merge.
+5. **Cleanup:** Prune the `7` superseded remote `dependabot/*` branches once the merge barrier lifts.
+
+**Deferred updates (NOT in this PR batch):**
+- `LLAMA_CPP_REV` GGML substrate bump (frozen under zero-patch contract).
+- `docker/Dockerfile.cuda` `12.6.3 -> 12.8.0` alignment (evaluate alongside release/packaging maintenance).
+- Explicit `rust-version` MSRV pin in `rust/Cargo.toml` (add with deliberate compatibility policy rather than inside a Dependabot lockfile bump).
+- Any modifications to `publish-pypi.yml`, `release-*.yml`, or release-owned version files.

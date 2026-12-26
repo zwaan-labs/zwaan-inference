@@ -1,7 +1,7 @@
 # Z10-B.7 Deliverables Index (28/28 Mapped) & Unowned Patch-Wording Queue
 
 > **Branch:** `sprint/z10b-docs` (source of truth: `sprint/z10b-integrated` @ `61c1824`).  
-> **Status:** Complete with verified B.6 numbers (`sprint/z10b-integrated @ 61c1824`, `b6-integrated-final-report.md` @ `152dfe01`); ready for `@verifier` review (`B.8` Gate 16 left `[PENDING_FINAL_VERIFIER_VERDICT]`).
+> **Status:** Complete with verified B.6 numbers (`sprint/z10b-integrated @ 61c1824`, `b6-integrated-final-report.md` @ `152dfe01`); B.7 verified **`[PASS]`** and B.8 Gate 16 **`CONDITIONAL GO`** per independent verifier `#66`.
 
 ## 1. All 28 Mandatory Z10-B.7 Deliverables
 
@@ -35,7 +35,7 @@
 | 26 | GitHub Discussions & community drafts | `docs/visibility-drafts/community-announcements.md §2` | `DRAFT_ONLY` (`USER_APPROVAL_GATED`) |
 | 27 | HF, HN, Reddit, DEV & LinkedIn drafts | `docs/visibility-drafts/community-announcements.md §3` | `DRAFT_ONLY` (`USER_APPROVAL_GATED`) |
 | 28 | Accurate competitive positioning | `docs/visibility-drafts/community-announcements.md §1`, `README.md`, `README_TR.md` | `DRAFT_COMPLETE` |
-| **B.8** | 16-gate RC readiness matrix & runbook | `docs/plans/z10b-release-readiness.md` | `COMPLETE` (Gate 16 `[PENDING_FINAL_VERIFIER_VERDICT]`) |
+| **B.8** | 16-gate RC readiness matrix & runbook | `docs/plans/z10b-release-readiness.md` | `COMPLETE` (Gate 16 **`CONDITIONAL GO`** per verifier `#66`) |
 
 ## 2. `"zero GGML patches"` Audit — Fixed (Owned) vs Remaining (Unowned / Historical)
 

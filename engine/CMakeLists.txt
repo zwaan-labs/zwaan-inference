@@ -122,6 +122,9 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_qwen2_lifecycle_seq.cpp
     src/zwaan_sampling.cpp
     src/zwaan_tokenizer.cpp
+    src/zwaan_mgpu_topology.cpp
+    src/zwaan_mgpu_transfer.cpp
+    src/zwaan_mgpu_exec.cpp
 )
 target_compile_options(zwaan_native_runtime_objs PRIVATE ${ZWAAN_WARN_FLAGS})
 target_include_directories(zwaan_native_runtime_objs
@@ -312,6 +315,7 @@ endif()
 if(ZWAAN_BUILD_TESTS)
     include("${ZWAAN_REPO_ROOT}/tests/cpp/CMakeLists.txt")
     zwaan_add_native_cpp_test(test_zwaan_z72_paged_kv "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zwaan_z72_paged_kv.cpp")
+    zwaan_add_native_cpp_test(test_zwaan_z9_mgpu "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zwaan_z9_mgpu.cpp")
     add_executable(test_zwaan_z72_abi_info "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zwaan_z72_abi_info.cpp")
     target_include_directories(test_zwaan_z72_abi_info PRIVATE "${ZWAAN_REPO_ROOT}/include")
     target_link_libraries(test_zwaan_z72_abi_info PRIVATE ${CMAKE_DL_LIBS})

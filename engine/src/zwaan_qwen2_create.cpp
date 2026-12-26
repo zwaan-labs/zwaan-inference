@@ -204,7 +204,8 @@ ExecResult Qwen2Runner::create(
     cd.rope_config        = "mode=" + std::to_string(static_cast<int>(arch.rope_mode)) +
                             ",dim=" + std::to_string(arch.rope_dim) +
                             ",base=" + std::to_string(arch.rope_freq_base) +
-                            ",scale=" + std::to_string(arch.rope_freq_scale);
+                            ",scale=" + std::to_string(arch.rope_freq_scale) +
+                            ",stype=" + std::to_string(static_cast<int>(arch.rope_scaling.type));
     if (arch.rope_mode == RopeMode::Imrope) {
         cd.rope_config += ",sec=" + std::to_string(arch.hybrid.rope_sections[0]) + "/" +
                           std::to_string(arch.hybrid.rope_sections[1]) + "/" +
@@ -420,6 +421,7 @@ ExecResult Qwen2Runner::create(
     r->host_embd_cap_ = (r->gpu_backend_ != nullptr)
                      && kv_on_gpu
                      && !r->is_hybrid_
+                     && !arch.is_mla_arch()
                      && (arch.ple_dim == 0)
                      && !ms.tok_embd_on_gpu
                      && ms.output_on_gpu
@@ -557,8 +559,8 @@ ExecResult Qwen2Runner::create(
     r->set_cpu_threads(r->cfg_.n_threads, /*is_batch=*/false);
 
     const size_t nodes_per_layer = arch.moe.enabled
-        ? static_cast<size_t>((r->is_hybrid_ ? 260 : 160) + arch.moe.n_expert_used * 8)
-        : (r->is_hybrid_ ? 240u : (arch.ple_dim > 0 ? 160u : 128u));
+        ? static_cast<size_t>((r->is_hybrid_ ? 260 : (arch.is_mla_arch() ? 220 : 180)) + arch.moe.n_expert_used * 8)
+        : (r->is_hybrid_ ? 240u : (arch.is_mla_arch() ? 200u : (arch.ple_dim > 0 ? 160u : 128u)));
     r->graph_nodes_cap_ = std::max<size_t>(4096, static_cast<size_t>(arch.n_layers) * nodes_per_layer + 512);
 
     // Collect CPU-resident routed MoE expert stats directly from materialized layers.

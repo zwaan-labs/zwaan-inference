@@ -34,6 +34,11 @@ enum class ArchKind : uint8_t {
     Qwen3Next   = 14,
     Qwen4Exp    = 15,
     Gemma4Moe   = 16,
+    Phi3        = 17,
+    PhiMoe      = 18,
+    Mistral3    = 19,
+    OpenAiMoe   = 20,
+    DeepSeek2   = 21,
 };
 
 const char * arch_kind_name(ArchKind kind);
@@ -58,6 +63,28 @@ enum class FfnActivation : uint8_t {
     GeGluErf   = 2,
     GeGluQuick = 3,
     ReGlu      = 4,
+    SwiGluOai  = 5,
+};
+
+enum class RopeScalingType : uint8_t {
+    None     = 0,
+    Linear   = 1,
+    Yarn     = 2,
+    LongRope = 3,
+};
+
+struct RopeScalingSpec {
+    RopeScalingType type                = RopeScalingType::None;
+    float           factor              = 1.0f;
+    float           freq_scale          = 1.0f;
+    float           ext_factor          = 0.0f;
+    float           attn_factor         = 1.0f; // pre-adjusted for ggml_rope_ext when ext_factor != 0
+    float           beta_fast           = 32.0f;
+    float           beta_slow           = 1.0f;
+    float           yarn_log_mul        = 0.0f;
+    int64_t         n_ctx_orig          = 0;
+    bool            has_rope_freqs      = false;
+    bool            has_longrope_factors = false;
 };
 
 enum class ResidualStyle : uint8_t {
@@ -85,14 +112,23 @@ struct MoeSpec {
     bool          has_shared_expert      = false;
     bool          has_shared_expert_gate = false;
     bool          has_fused_gate_up      = false;
+    int64_t       n_expert_groups        = 0;
+    int64_t       n_group_used           = 0;
+    int64_t       n_expert_shared        = 0;
+    bool          has_exp_probs_b        = false;
+    bool          has_exp_biases         = false;
 };
 
-// Explicit interface descriptor for MLA architectures (DeepSeek V2/V3/R1, Kimi).
-// Parsed for diagnostics and cleanly rejected until latent KV cache support lands.
+// Descriptor for DeepSeek V2/V3 Multi-head Latent Attention (MLA).
 struct MlaSpec {
-    bool    present      = false;
-    int64_t kv_lora_rank = 0;
-    int64_t q_lora_rank  = 0;
+    bool    present           = false;
+    int64_t kv_lora_rank      = 0;
+    int64_t q_lora_rank       = 0;
+    int64_t key_length_mla    = 0;
+    int64_t value_length_mla  = 0;
+    int64_t qk_rope_head_dim  = 0;
+    int64_t qk_nope_head_dim  = 0;
+    bool    has_split_kv_b    = true;
 };
 
 // Reusable hybrid attention / Gated DeltaNet / HyperConn / QSA / PLE-ngram specs (Z4.2).
@@ -175,6 +211,17 @@ struct LayerTensorFlags {
     bool has_ssm_in             = false;
     bool has_ssm_beta_alpha     = false;
     bool has_hc_down_inject     = false;
+    bool has_attn_norm_bias     = false;
+    bool has_ffn_norm_bias      = false;
+    bool has_fused_qkv          = false;
+    bool has_fused_ffn_up       = false;
+    bool has_attn_sinks         = false;
+    bool has_moe_exp_probs_b    = false;
+    bool has_moe_gate_exp_bias  = false;
+    bool has_moe_up_exp_bias    = false;
+    bool has_moe_down_exp_bias  = false;
+    bool has_mla_q_a            = false;
+    bool has_mla_split_kv_b     = false;
 };
 
 using LayerBiasFlags = LayerTensorFlags;
@@ -226,6 +273,11 @@ struct ModelArchDesc {
     // Structural flags inferred from GGUF tensor table (never hardcoded)
     bool          tie_word_embeddings   = false;
     bool          has_output_bias       = false;
+    bool          has_output_norm_bias  = false;
+    bool          has_attn_post_norm_only = false; // openai-moe: attn_post_norm before MoE, no ffn_norm/post_ffw_norm
+    float         attn_temp_scale       = 0.0f;
+    int64_t       attn_temp_floor_scale = 0;
+    RopeScalingSpec rope_scaling;
     bool          any_qkv_bias          = false;
     bool          any_wo_bias           = false;
     std::vector<uint8_t>          is_swa_layer;
@@ -261,6 +313,9 @@ struct ModelArchDesc {
         return ple_ngram.enabled && il >= 0 &&
                il < static_cast<int64_t>(ple_ngram.is_ple_layer.size()) &&
                ple_ngram.is_ple_layer[static_cast<size_t>(il)] != 0;
+    }
+    bool is_mla_arch() const {
+        return kind == ArchKind::DeepSeek2 && mla.present;
     }
 
     // Composable subsystem specs
@@ -332,10 +387,17 @@ ArchValidationResult check_tensor_3d(
 ArchValidationResult validate_dense_moe_arch_and_tensors(
     const NativeGgufModel & model,
     ModelArchDesc &         out_desc);
+ArchValidationResult validate_mla_arch_and_tensors(
+    const NativeGgufModel & model,
+    ModelArchDesc &         out_desc);
 ArchValidationResult validate_hybrid_arch_and_tensors(
     const NativeGgufModel & model,
     ModelArchDesc &         out_desc);
 } // namespace detail
+
+inline bool is_mla_arch(ArchKind kind) {
+    return kind == ArchKind::DeepSeek2;
+}
 
 inline bool is_hybrid_arch(ArchKind kind) {
     return kind == ArchKind::Qwen35Dense || kind == ArchKind::Qwen35Moe ||

@@ -27,6 +27,11 @@ const char * arch_kind_name(ArchKind kind) {
         case ArchKind::Qwen35Moe:   return "qwen35_moe";
         case ArchKind::Qwen3Next:   return "qwen3next";
         case ArchKind::Qwen4Exp:    return "qwen4exp";
+        case ArchKind::Phi3:        return "phi3";
+        case ArchKind::PhiMoe:      return "phimoe";
+        case ArchKind::Mistral3:    return "mistral3";
+        case ArchKind::OpenAiMoe:   return "openai_moe";
+        case ArchKind::DeepSeek2:   return "deepseek2";
         case ArchKind::Unsupported: return "unsupported";
     }
     return "unsupported";
@@ -202,22 +207,92 @@ bool map_arch_profile(const ModelMetadata & meta, ModelArchDesc & d, std::string
         d.moe.has_shared_expert_gate = true;
         return true;
     }
+    if (a == "phi3") {
+        d.kind        = ArchKind::Phi3;
+        d.rope_mode   = RopeMode::Neox;   // llama-model.cpp:3907
+        d.prescale_q  = true;             // phi3.cpp:112
+        d.ffn_act     = FfnActivation::SwiGlu;
+        if (is_moe) {
+            d.moe.enabled      = true;
+            d.moe.norm_weights = true;    // phi3.cpp:149
+            d.moe.gating       = MoeGatingFunc::Softmax;
+        }
+        return true;
+    }
+    if (a == "phimoe") {
+        if (!is_moe) {
+            err = "phimoe requires expert_count > 0 and expert_used_count > 0";
+            return false;
+        }
+        d.kind             = ArchKind::PhiMoe;
+        d.rope_mode        = RopeMode::Neox; // llama-model.cpp:3908
+        d.prescale_q       = true;           // models.h:744 reuses phi3::graph
+        d.ffn_act          = FfnActivation::SwiGlu;
+        d.moe.enabled      = true;
+        d.moe.norm_weights = true;
+        d.moe.gating       = MoeGatingFunc::Softmax;
+        return true;
+    }
+    if (a == "mistral3") {
+        d.kind      = ArchKind::Mistral3;
+        d.rope_mode = RopeMode::Normal;   // llama-model.cpp:3854
+        if (is_moe) {
+            d.moe.enabled           = true;
+            d.moe.norm_weights      = true; // mistral3.cpp:246
+            d.moe.gating            = MoeGatingFunc::Softmax;
+            d.moe.has_shared_expert = (meta.expert_shared_ffn_length > 0);
+        }
+        return true;
+    }
+    if (a == "gpt-oss") {
+        if (!is_moe) {
+            err = "gpt-oss requires expert_count > 0 and expert_used_count > 0";
+            return false;
+        }
+        d.kind                    = ArchKind::OpenAiMoe;
+        d.rope_mode               = RopeMode::Neox; // llama-model.cpp:3935
+        d.ffn_act                 = FfnActivation::SwiGluOai;
+        d.has_attn_post_norm_only = true;           // openai-moe.cpp:113-117
+        d.moe.enabled             = true;
+        d.moe.gating              = MoeGatingFunc::SoftmaxWeight; // openai-moe.cpp:129
+        d.moe.norm_weights        = false;          // openai-moe.cpp:127
+        d.moe.has_exp_biases      = true;
+        return true;
+    }
+    if (a == "deepseek2") {
+        if (meta.kv_lora_rank <= 0) {
+            err = "deepseek2 requires positive attention.kv_lora_rank for MLA";
+            return false;
+        }
+        d.kind                    = ArchKind::DeepSeek2;
+        d.rope_mode               = RopeMode::Normal; // llama-model.cpp:3832
+        d.ffn_act                 = FfnActivation::SwiGlu;
+        if (is_moe) {
+            d.moe.enabled           = true;
+            d.moe.norm_weights      = meta.has_expert_weights_norm ? meta.expert_weights_norm : false;
+            d.moe.gating            = MoeGatingFunc::Softmax;
+            d.moe.has_shared_expert = true;
+        }
+        return true;
+    }
     if (a == "mamba" || a == "mamba2" ||
         a == "rwkv6" || a == "rwkv7" || a == "jamba" || a == "falcon-h1" || a == "nemotron-h") {
-        err = "unsupported hybrid/recurrent architecture '" + a + "' in Z4.2 (only Qwen DeltaNet hybrids supported)";
+        err = "unsupported hybrid/recurrent architecture '" + a + "' (only Qwen DeltaNet hybrids supported)";
         return false;
     }
-    if (a == "deepseek2" || a == "deepseek32" || a == "deepseek4" || a == "kimi-linear") {
-        err = "unsupported MLA architecture '" + a + "' in Z4.1 (tracked for future MLA latent KV milestone)";
+    if (a == "deepseek32" || a == "deepseek4" || a == "kimi-linear" || a == "kimi-k3" || a == "kimi-k31") {
+        err = "unsupported MLA/linear architecture '" + a + "' (only deepseek2 MLA supported in Z8.1)";
         return false;
     }
-    if (a == "openai-moe") {
-        err = "unsupported architecture 'openai-moe' in Z4.1 (requires MXFP4 + attention sinks + SwiGLU-OAI milestone)";
+    if (a == "qwen3.8" || a == "gemma3n" || a == "bitnet" || a == "llama4" ||
+        a == "glm4" || a == "glm4moe" || a == "glm-dsa" || a == "glm5-next" ||
+        a == "inkling2" || a == "inkling2-moe") {
+        err = "unsupported architecture '" + a + "' in Z8.1 native runtime (fail-closed)";
         return false;
     }
 
     err = "unsupported native architecture '" + a +
-          "' (Z4.1b native runtime supports: qwen2, llama, qwen3, gemma2, gemma3, gemma4 dense, olmo2, llama_moe, qwen2moe, qwen3moe, olmoe)";
+          "' (Z8.1 supports: qwen2, llama, qwen3, gemma2, gemma3, gemma4, olmo2, llama_moe, qwen2moe, qwen3moe, olmoe, phi3, phimoe, mistral3, gpt-oss [non-MXFP4], deepseek2 [MLA], qwen35/qwen35moe/qwen3next/qwen4exp)";
     return false;
 }
 
@@ -247,9 +322,9 @@ ArchValidationResult extract_and_validate_arch(
         out_desc.recurrent.kind = RecurrentStateKind::Other;
         return fail_arch(meta.architecture + " model declares recurrent/SSM layers; unsupported outside Qwen DeltaNet hybrids");
     }
-    if (out_desc.mla.present) {
+    if (out_desc.mla.present && meta.architecture != "deepseek2") {
         return fail_arch(meta.architecture + " model declares MLA latent attention (kv_lora_rank=" +
-                         std::to_string(meta.kv_lora_rank) + "); outside Z4.2 scope");
+                         std::to_string(meta.kv_lora_rank) + "); only deepseek2 MLA supported in Z8.1");
     }
     if (meta.has_sparse_indexer && meta.architecture != "qwen4exp") {
         return fail_arch(meta.architecture + " model declares sparse attention indexer; only qwen4exp QSA supported in Z4.2");
@@ -261,9 +336,9 @@ ArchValidationResult extract_and_validate_arch(
         return fail_arch(meta.architecture + " model declares shared_kv_layers=" +
                          std::to_string(meta.shared_kv_layers) + "; only gemma4 dense supported in Z4.1b");
     }
-    if (meta.expert_group_count > 1) {
+    if (meta.expert_group_count > 1 && meta.architecture != "deepseek2") {
         return fail_arch(meta.architecture + " model declares grouped MoE routing (expert_group_count=" +
-                         std::to_string(meta.expert_group_count) + "); outside Z4.1 scope");
+                         std::to_string(meta.expert_group_count) + "); only deepseek2 supported in Z8.1");
     }
 
     std::string map_err;
@@ -304,7 +379,8 @@ ArchValidationResult extract_and_validate_arch(
     if (meta.vocab_size <= 0) {
         return fail_arch("invalid or missing vocabulary size in GGUF metadata");
     }
-    if (meta.key_length <= 0 || meta.value_length <= 0 || meta.key_length != meta.value_length) {
+    if (meta.key_length <= 0 || meta.value_length <= 0 ||
+        (!out_desc.is_mla_arch() && meta.key_length != meta.value_length)) {
         return fail_arch("invalid attention head_dim (key_length=" + std::to_string(meta.key_length) +
                          ", value_length=" + std::to_string(meta.value_length) + ")");
     }
@@ -327,10 +403,14 @@ ArchValidationResult extract_and_validate_arch(
             return fail_arch("invalid MoE expert_count/expert_used_count: " +
                              std::to_string(meta.expert_count) + "/" + std::to_string(meta.expert_used_count));
         }
-        // Match upstream llama.cpp: llama_moe and olmoe use n_ff directly when expert_feed_forward_length is unset.
+        // Match upstream llama.cpp: llama_moe, olmoe, phi3, phimoe, mistral3 use n_ff directly when unset.
+        const bool use_n_ff_directly =
+            (out_desc.kind == ArchKind::LlamaMoe || out_desc.kind == ArchKind::Olmoe ||
+             out_desc.kind == ArchKind::Phi3     || out_desc.kind == ArchKind::PhiMoe ||
+             out_desc.kind == ArchKind::Mistral3);
         const int64_t n_ff_exp = meta.expert_ffn_length > 0
             ? meta.expert_ffn_length
-            : ((out_desc.kind == ArchKind::LlamaMoe || out_desc.kind == ArchKind::Olmoe)
+            : (use_n_ff_directly
                    ? meta.feed_forward_length
                    : (meta.feed_forward_length > 0 ? meta.feed_forward_length / meta.expert_used_count : 0));
         if (n_ff_exp <= 0) {
@@ -358,28 +438,101 @@ ArchValidationResult extract_and_validate_arch(
 
     const float freq_base = meta.rope_freq_base > 0.0f ? meta.rope_freq_base : 10000.0f;
     const int64_t rope_dim = meta.rope_dim_count > 0 ? meta.rope_dim_count : meta.key_length;
-    if (is_hybrid_arch(out_desc.kind)) {
+    const bool allow_partial_rope =
+        is_hybrid_arch(out_desc.kind) || out_desc.kind == ArchKind::DeepSeek2 ||
+        out_desc.kind == ArchKind::Phi3 || out_desc.kind == ArchKind::PhiMoe ||
+        out_desc.kind == ArchKind::OpenAiMoe;
+    if (allow_partial_rope) {
         if (rope_dim <= 0 || rope_dim > meta.key_length || (rope_dim % 2) != 0) {
             return fail_arch("invalid partial RoPE rope_dim=" + std::to_string(rope_dim) +
                              " for head_dim=" + std::to_string(meta.key_length));
         }
     } else if (rope_dim != meta.key_length) {
         return fail_arch("partial RoPE (rope_dim=" + std::to_string(rope_dim) +
-                         " != head_dim=" + std::to_string(meta.key_length) + ") is unsupported in Z4.1");
+                         " != head_dim=" + std::to_string(meta.key_length) + ") is unsupported for " +
+                         meta.architecture);
     }
 
-    float rope_freq_scale = 1.0f;
-    const std::string scale_key = meta.architecture + ".rope.scaling.type";
-    const std::string factor_key = meta.architecture + ".rope.scaling.factor";
-    if (auto scale_type = model.kv_string(scale_key)) {
-        if (*scale_type == "linear") {
-            if (auto factor = model.kv_f64(factor_key)) {
-                if (*factor > 0.0) {
-                    rope_freq_scale = static_cast<float>(1.0 / *factor);
-                }
+    // Parse RoPE scaling parameters (none / linear / yarn / longrope) strictly from GGUF KV.
+    RopeScalingSpec rs{};
+    const std::string kp = meta.architecture + ".rope.scaling.";
+    const std::string scale_key = kp + "type";
+    const auto scale_type_opt = model.kv_string(scale_key);
+    const std::string scale_type = scale_type_opt.value_or("");
+    const float raw_factor = static_cast<float>(model.kv_f64(kp + "factor").value_or(0.0));
+    const float raw_linear = static_cast<float>(model.kv_f64(meta.architecture + ".rope.scale_linear").value_or(0.0));
+    const float eff_factor = raw_factor > 0.0f ? raw_factor : (raw_linear > 0.0f ? raw_linear : 1.0f);
+    rs.factor     = eff_factor;
+    rs.n_ctx_orig = model.kv_i64(kp + "original_context_length").value_or(meta.context_length);
+    if (rs.n_ctx_orig <= 0) { rs.n_ctx_orig = meta.context_length; }
+    const float rope_attn_factor = static_cast<float>(model.kv_f64(kp + "attn_factor").value_or(1.0));
+    float yarn_log_mul = static_cast<float>(model.kv_f64(kp + "yarn_log_multiplier").value_or(0.0));
+    if (out_desc.kind == ArchKind::DeepSeek2 && model.has_kv(kp + "yarn_log_multiplier")) {
+        // Match deepseek2.cpp:46-50 [TAG_DEEPSEEK2_YARN_LOG_MUL_FIX].
+        yarn_log_mul /= 0.1f;
+    }
+    rs.yarn_log_mul = yarn_log_mul;
+    rs.beta_fast    = static_cast<float>(model.kv_f64(kp + "yarn_beta_fast").value_or(32.0));
+    rs.beta_slow    = static_cast<float>(model.kv_f64(kp + "yarn_beta_slow").value_or(1.0));
+
+    if (scale_type.empty() || scale_type == "none") {
+        rs.type        = RopeScalingType::None;
+        rs.freq_scale  = 1.0f;
+        rs.ext_factor  = 0.0f;
+        rs.attn_factor = 1.0f;
+    } else if (scale_type == "linear") {
+        rs.type        = RopeScalingType::Linear;
+        rs.freq_scale  = eff_factor > 0.0f ? (1.0f / eff_factor) : 1.0f;
+        rs.ext_factor  = 0.0f;
+        rs.attn_factor = rope_attn_factor;
+    } else if (scale_type == "yarn") {
+        if (!(eff_factor > 0.0f)) {
+            return fail_arch("yarn rope scaling requires factor > 0");
+        }
+        rs.type       = RopeScalingType::Yarn;
+        rs.freq_scale = 1.0f / eff_factor;
+        const float raw_ext = static_cast<float>(model.kv_f64(kp + "yarn_ext_factor").value_or(-1.0));
+        rs.ext_factor = (raw_ext >= 0.0f) ? raw_ext : 1.0f;
+        const float raw_yaf = static_cast<float>(model.kv_f64(kp + "yarn_attn_factor").value_or(-1.0));
+        auto get_mscale = [](float s, float ms) {
+            return s <= 1.0f ? 1.0f : (0.1f * ms * std::log(s) + 1.0f);
+        };
+        float yaf = 1.0f;
+        if (rs.ext_factor == 0.0f) {
+            yaf = (raw_yaf >= 0.0f) ? raw_yaf : 1.0f;
+        } else if (out_desc.kind == ArchKind::DeepSeek2 && yarn_log_mul != 0.0f && yarn_log_mul != 1.0f) {
+            // deepseek2.cpp:8-12: mscale == mscale_all_dim cancels to 1.0.
+            yaf = 1.0f;
+        } else if (yarn_log_mul != 0.0f) {
+            yaf = get_mscale(eff_factor, 1.0f) / get_mscale(eff_factor, yarn_log_mul);
+        } else {
+            yaf = get_mscale(eff_factor, 1.0f);
+        }
+        // Cancel ggml_rope_ext's internal (1 + 0.1*log(factor)) per llama-context.cpp:328-334.
+        if (rs.ext_factor != 0.0f) {
+            yaf *= 1.0f / (1.0f + 0.1f * std::log(eff_factor));
+        }
+        rs.attn_factor = yaf * rope_attn_factor;
+    } else if (scale_type == "longrope") {
+        rs.type        = RopeScalingType::LongRope;
+        rs.freq_scale  = 1.0f;
+        rs.ext_factor  = 0.0f;
+        rs.attn_factor = rope_attn_factor;
+        rs.has_longrope_factors = (model.find_tensor("rope_factors_short.weight") != nullptr ||
+                                   model.find_tensor("rope_factors_long.weight") != nullptr);
+    } else {
+        return fail_arch("unsupported " + scale_key + " '" + scale_type + "' in Z8.1 (supported: none, linear, yarn, longrope)");
+    }
+    const float rope_freq_scale = rs.freq_scale;
+    out_desc.rope_scaling = rs;
+    if (out_desc.kind == ArchKind::Mistral3) {
+        out_desc.attn_temp_scale = static_cast<float>(model.kv_f64(meta.architecture + ".attention.temperature_scale").value_or(0.0));
+        if (out_desc.attn_temp_scale != 0.0f) {
+            if (rs.n_ctx_orig <= 0) {
+                return fail_arch("mistral3 attention.temperature_scale requires positive original_context_length");
             }
-        } else if (*scale_type != "none" && !scale_type->empty()) {
-            return fail_arch("unsupported " + scale_key + " '" + *scale_type + "' in Z4.1");
+            out_desc.attn_temp_floor_scale = rs.n_ctx_orig;
+            return fail_arch("mistral3 attention.temperature_scale is not yet wired in eval_ubatch (fail-closed to avoid silent mismatch)");
         }
     }
 
@@ -427,8 +580,10 @@ ArchValidationResult extract_and_validate_arch(
         : (1.0f / std::sqrt(static_cast<float>(out_desc.head_dim_k)));
 
     // Build per-layer sliding-window pattern.
+    // Note: phi3.cpp:15-24 disables SWA in llama.cpp 1579b02 when sliding_window_pattern is absent.
     out_desc.is_swa_layer.assign(static_cast<size_t>(out_desc.n_layers), 0u);
-    if (out_desc.sliding_window > 0) {
+    if (out_desc.sliding_window > 0 &&
+        !(out_desc.kind == ArchKind::Phi3 && meta.sliding_window_pattern.empty())) {
         if (!meta.sliding_window_pattern.empty()) {
             if (static_cast<int64_t>(meta.sliding_window_pattern.size()) != out_desc.n_layers) {
                 return fail_arch("sliding_window_pattern length mismatch vs block_count");
@@ -437,7 +592,7 @@ ArchValidationResult extract_and_validate_arch(
                 out_desc.is_swa_layer[static_cast<size_t>(il)] = meta.sliding_window_pattern[static_cast<size_t>(il)] != 0 ? 1u : 0u;
                 if (out_desc.is_swa_layer[static_cast<size_t>(il)]) { out_desc.any_swa_layer = true; }
             }
-        } else if (out_desc.kind == ArchKind::Gemma2Dense) {
+        } else if (out_desc.kind == ArchKind::Gemma2Dense || out_desc.kind == ArchKind::OpenAiMoe) {
             for (int64_t il = 0; il < out_desc.n_layers; ++il) {
                 out_desc.is_swa_layer[static_cast<size_t>(il)] = (il % 2 == 0) ? 1u : 0u;
             }
@@ -521,6 +676,9 @@ ArchValidationResult extract_and_validate_arch(
 
     if (is_hybrid_arch(out_desc.kind)) {
         return detail::validate_hybrid_arch_and_tensors(model, out_desc);
+    }
+    if (is_mla_arch(out_desc.kind)) {
+        return detail::validate_mla_arch_and_tensors(model, out_desc);
     }
 
     return detail::validate_dense_moe_arch_and_tensors(model, out_desc);

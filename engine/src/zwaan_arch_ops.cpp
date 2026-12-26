@@ -72,19 +72,27 @@ ggml_tensor * build_qk_norm(
 }
 
 ggml_tensor * build_rope(
-        ggml_context * ctx,
-        ggml_tensor *  x_3d,
-        ggml_tensor *  inp_pos,
-        ggml_tensor *  rope_freqs,
-        RopeMode       mode,
-        int64_t        rope_dim,
-        int64_t        n_ctx_train,
-        float          freq_base,
-        float          freq_scale,
-        const int32_t * rope_sections) {
+        ggml_context *          ctx,
+        ggml_tensor *           x_3d,
+        ggml_tensor *           inp_pos,
+        ggml_tensor *           rope_freqs,
+        RopeMode                mode,
+        int64_t                 rope_dim,
+        int64_t                 n_ctx_train,
+        float                   freq_base,
+        float                   freq_scale,
+        const int32_t *         rope_sections,
+        const RopeScalingSpec * scaling) {
     if (mode == RopeMode::None || rope_dim <= 0) {
         return x_3d;
     }
+    const int   eff_ctx_orig = (scaling && scaling->n_ctx_orig > 0)
+        ? static_cast<int>(scaling->n_ctx_orig)
+        : static_cast<int>(n_ctx_train);
+    const float ext_factor   = scaling ? scaling->ext_factor  : 0.0f;
+    const float attn_factor  = scaling ? scaling->attn_factor : 1.0f;
+    const float beta_fast    = scaling ? scaling->beta_fast   : 32.0f;
+    const float beta_slow    = scaling ? scaling->beta_slow   : 1.0f;
     if (mode == RopeMode::Imrope && rope_sections != nullptr) {
         int secs[GGML_MROPE_SECTIONS] = {
             rope_sections[0], rope_sections[1], rope_sections[2], rope_sections[3]
@@ -94,25 +102,25 @@ ggml_tensor * build_rope(
             static_cast<int>(rope_dim),
             secs,
             static_cast<int>(mode),
-            static_cast<int>(n_ctx_train),
+            eff_ctx_orig,
             freq_base,
             freq_scale,
-            /*ext_factor=*/0.0f,
-            /*attn_factor=*/1.0f,
-            /*beta_fast=*/32.0f,
-            /*beta_slow=*/1.0f);
+            ext_factor,
+            attn_factor,
+            beta_fast,
+            beta_slow);
     }
     return ggml_rope_ext(
         ctx, x_3d, inp_pos, rope_freqs,
         static_cast<int>(rope_dim),
         static_cast<int>(mode),
-        static_cast<int>(n_ctx_train),
+        eff_ctx_orig,
         freq_base,
         freq_scale,
-        /*ext_factor=*/0.0f,
-        /*attn_factor=*/1.0f,
-        /*beta_fast=*/32.0f,
-        /*beta_slow=*/1.0f);
+        ext_factor,
+        attn_factor,
+        beta_fast,
+        beta_slow);
 }
 
 ggml_tensor * build_softcap(ggml_context * ctx, ggml_tensor * x, float cap) {
@@ -135,6 +143,7 @@ ggml_tensor * build_gated_activation(
         case FfnActivation::GeGluErf:   return ggml_geglu_erf_split(ctx, gate, up);
         case FfnActivation::GeGluQuick: return ggml_geglu_quick_split(ctx, gate, up);
         case FfnActivation::ReGlu:      return ggml_reglu_split(ctx, gate, up);
+        case FfnActivation::SwiGluOai:  return ggml_swiglu_oai(ctx, gate, up, 1.702f, 7.0f);
     }
     return ggml_swiglu_split(ctx, gate, up);
 }
@@ -150,6 +159,16 @@ ggml_tensor * build_dense_ffn(
         ggml_tensor *  b_down,
         FfnActivation  act,
         int32_t        layer_idx) {
+    if (!w_gate && w_up && act == FfnActivation::SwiGlu) {
+        // Fused [gate | up] projection (phi3.cpp:52,133-138).
+        ggml_tensor * up = ggml_mul_mat(ctx, w_up, cur);
+        if (b_up) { up = ggml_add(ctx, up, b_up); }
+        cur = ggml_swiglu(ctx, up);
+        set_indexed_name(cur, "ffn_act", layer_idx);
+        cur = ggml_mul_mat(ctx, w_down, cur);
+        if (b_down) { cur = ggml_add(ctx, cur, b_down); }
+        return cur;
+    }
     ggml_tensor * gate = ggml_mul_mat(ctx, w_gate, cur);
     if (b_gate) { gate = ggml_add(ctx, gate, b_gate); }
     ggml_tensor * up = ggml_mul_mat(ctx, w_up, cur);
@@ -196,8 +215,32 @@ ggml_tensor * build_moe_ffn(
     }
     set_indexed_name(probs, "ffn_moe_probs", layer_idx);
 
-    // 2. Top-k expert selection & weight gather
-    ggml_tensor * selected_experts = ggml_argsort_top_k(ctx, probs, static_cast<int>(n_used));
+    // 2. Top-k expert selection (optional DeepSeek V3 selection bias & group top-k routing)
+    ggml_tensor * selection_probs = probs;
+    if (lw.ffn_exp_probs_b) {
+        selection_probs = ggml_add(ctx, probs, lw.ffn_exp_probs_b);
+        set_indexed_name(selection_probs, "ffn_moe_probs_biased", layer_idx);
+    }
+    if (moe.n_expert_groups > 1 && moe.n_group_used > 0 && n_tokens > 0) {
+        // Matches llama.cpp llama-graph.cpp:2543-2564 (sum of top-2 scores per group).
+        const int64_t n_exp_per_group = n_exp / moe.n_expert_groups;
+        ggml_tensor * sel_groups = ggml_reshape_3d(
+            ctx, selection_probs, n_exp_per_group, moe.n_expert_groups, n_tokens);
+        ggml_tensor * g_top2 = ggml_argsort_top_k(ctx, sel_groups, 2);
+        ggml_tensor * g_scores = ggml_get_rows(
+            ctx,
+            ggml_reshape_4d(ctx, sel_groups, 1, sel_groups->ne[0], sel_groups->ne[1], sel_groups->ne[2]),
+            g_top2);
+        g_scores = ggml_sum_rows(
+            ctx, ggml_reshape_3d(ctx, g_scores, g_scores->ne[1], g_scores->ne[2], g_scores->ne[3]));
+        g_scores = ggml_reshape_2d(ctx, g_scores, g_scores->ne[1], g_scores->ne[2]);
+        ggml_tensor * exp_groups = ggml_argsort_top_k(ctx, g_scores, static_cast<int>(moe.n_group_used));
+        set_indexed_name(exp_groups, "ffn_moe_group_topk", layer_idx);
+        ggml_tensor * kept = ggml_get_rows(ctx, sel_groups, exp_groups);
+        ggml_tensor * masked = ggml_set_rows(ctx, ggml_fill(ctx, sel_groups, -INFINITY), kept, exp_groups);
+        selection_probs = ggml_reshape_2d(ctx, masked, n_exp, n_tokens);
+    }
+    ggml_tensor * selected_experts = ggml_argsort_top_k(ctx, selection_probs, static_cast<int>(n_used));
     set_indexed_name(selected_experts, "ffn_moe_topk", layer_idx);
 
     ggml_tensor * probs_3d = ggml_reshape_3d(ctx, probs, 1, n_exp, n_tokens);
@@ -242,11 +285,16 @@ ggml_tensor * build_moe_ffn(
     } else {
         gate = ggml_mul_mat_id(ctx, w_gate, cur_3d, selected_experts);
         up   = ggml_mul_mat_id(ctx, w_up,   cur_3d, selected_experts);
+        if (lw.ffn_gate_exps_b) { gate = ggml_add_id(ctx, gate, lw.ffn_gate_exps_b, selected_experts); }
+        if (lw.ffn_up_exps_b)   { up   = ggml_add_id(ctx, up,   lw.ffn_up_exps_b,   selected_experts); }
     }
     ggml_tensor * h = build_gated_activation(ctx, gate, up, act);
     ggml_tensor * experts = w_ds
         ? ggml_mul_mat_id_ext(ctx, w_down, h, selected_experts, w_ds, nullptr)
         : ggml_mul_mat_id(ctx, w_down, h, selected_experts); // [n_embd, n_used, n_tokens]
+    if (lw.ffn_down_exps_b) {
+        experts = ggml_add_id(ctx, experts, lw.ffn_down_exps_b, selected_experts);
+    }
     set_indexed_name(experts, "ffn_moe_down", layer_idx);
 
     // 4. Weighted sum over selected experts -> [n_embd, n_tokens]

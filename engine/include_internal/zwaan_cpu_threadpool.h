@@ -64,28 +64,36 @@ struct AlignedGatedBarrier {
     alignas(64) std::mutex            mu;
     std::condition_variable           cv;
 
+    // Must be called after updating the atomic/mutex-guarded wake predicate.
+    // The seq_cst fence pairs with wait_until()'s fence so weakly-ordered CPUs
+    // (ARM64) never miss a parked waiter or wake without holding mu.
     bool notify_all_if_parked() {
-        if (parked_waiters.load(std::memory_order_seq_cst) <= 0) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (parked_waiters.load(std::memory_order_relaxed) <= 0) {
             return false;
         }
+        std::lock_guard<std::mutex> lk(mu);
         cv.notify_all();
         return true;
     }
 
     uint64_t advance_and_wake() {
-        const uint64_t next = generation.fetch_add(1u, std::memory_order_seq_cst) + 1u;
-        if (parked_waiters.load(std::memory_order_seq_cst) > 0) {
+        const uint64_t next = generation.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (parked_waiters.load(std::memory_order_relaxed) > 0) {
             std::lock_guard<std::mutex> lk(mu);
             cv.notify_all();
         }
         return next;
     }
 
+    // pred() must read an atomic updated with release (or mutated under mu) before waking.
     template <typename Pred>
     void wait_until(Pred && pred) {
         if (pred()) { return; }
         std::unique_lock<std::mutex> lk(mu);
-        parked_waiters.fetch_add(1, std::memory_order_seq_cst);
+        parked_waiters.fetch_add(1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         while (!pred()) {
             cv.wait(lk);
         }

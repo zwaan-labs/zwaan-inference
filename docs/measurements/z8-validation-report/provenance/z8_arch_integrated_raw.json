@@ -1,0 +1,109 @@
+{
+  "pass": 126,
+  "fail": 0,
+  "gpu_present": true,
+  "cases": [
+    {
+      "name": "phi3_longrope_short_std",
+      "provenance": "VERIFIED_SYNTHETIC",
+      "max_abs_vs_oracle": 3e-06,
+      "cpu_vs_sm86": 0.003819
+    },
+    {
+      "name": "phi3_longrope_long_std",
+      "provenance": "VERIFIED_SYNTHETIC",
+      "max_abs_vs_oracle": 5e-06,
+      "cpu_vs_sm86": 0.003751
+    },
+    {
+      "name": "phimoe_std",
+      "provenance": "VERIFIED_SYNTHETIC",
+      "max_abs_vs_oracle": 9.3e-05,
+      "cpu_vs_sm86": 0.005709
+    },
+    {
+      "name": "mistral3_yarn_std",
+      "provenance": "VERIFIED_SYNTHETIC",
+      "max_abs_vs_oracle": 2e-06,
+      "cpu_vs_sm86": 0.003637
+    },
+    {
+      "name": "mistral3_moe_linear_std",
+      "provenance": "VERIFIED_SYNTHETIC",
+      "max_abs_vs_oracle": 2e-06,
+      "cpu_vs_sm86": 0.004446
+    },
+    {
+      "name": "openai_moe_non_mxfp4_std",
+      "provenance": "VERIFIED_SYNTHETIC",
+      "max_abs_vs_oracle": 4.5e-05,
+      "cpu_vs_sm86": 0.005805
+    },
+    {
+      "name": "openai_moe_non_mxfp4_fa",
+      "provenance": "VERIFIED_SYNTHETIC",
+      "max_abs_vs_oracle": 4.4e-05,
+      "cpu_vs_sm86": 0.00562
+    },
+    {
+      "name": "deepseek2_mla_grouped_moe_std",
+      "provenance": "VERIFIED_SYNTHETIC",
+      "max_abs_vs_oracle": 1e-06,
+      "cpu_vs_sm86": 0.002604
+    },
+    {
+      "name": "deepseek2_lite_mla_std",
+      "provenance": "VERIFIED_SYNTHETIC",
+      "max_abs_vs_oracle": 1e-06,
+      "cpu_vs_sm86": 0.002081
+    },
+    {
+      "name": "gemma4_e4b_prune_shared_CPU",
+      "provenance": "VERIFIED_REAL_MODEL",
+      "max_abs_vs_full": 0.572048,
+      "mean_abs_vs_full": 0.069047,
+      "cos_vs_full": 0.999986,
+      "argmax_pruned": 9259,
+      "argmax_full": 9259,
+      "max_abs_vs_oracle": 2.69724,
+      "mean_abs_vs_oracle": 0.353962,
+      "cos_vs_oracle": 0.99962,
+      "full_max_abs_vs_oracle": 2.606621,
+      "full_cos_vs_oracle": 0.999629,
+      "argmax_oracle": 9259
+    },
+    {
+      "name": "gemma4_e4b_prune_shared_SM86_ngl8",
+      "provenance": "VERIFIED_REAL_MODEL",
+      "max_abs_vs_full": 1.931648,
+      "mean_abs_vs_full": 0.288612,
+      "cos_vs_full": 0.9998,
+      "argmax_pruned": 9259,
+      "argmax_full": 9259,
+      "max_abs_vs_oracle": 2.749541,
+      "mean_abs_vs_oracle": 0.364871,
+      "cos_vs_oracle": 0.999593,
+      "full_max_abs_vs_oracle": 2.394274,
+      "full_cos_vs_oracle": 0.999655,
+      "argmax_oracle": 9259
+    },
+    {
+      "name": "olmoe_c_abi_cpu",
+      "provenance": "VERIFIED_REAL_MODEL",
+      "top_tok": 2695,
+      "vocab": 50304,
+      "max_abs_vs_oracle": 0.460413,
+      "mean_abs_vs_oracle": 0.077768,
+      "argmax_oracle": 2695
+    },
+    {
+      "name": "olmoe_c_abi_gpu_p3",
+      "provenance": "VERIFIED_REAL_MODEL",
+      "top_tok": 2695,
+      "vocab": 50304,
+      "max_abs_vs_oracle": 2.11153,
+      "mean_abs_vs_oracle": 0.3144,
+      "argmax_oracle": 2695
+    }
+  ]
+}

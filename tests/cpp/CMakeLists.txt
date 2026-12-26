@@ -31,6 +31,8 @@ zwaan_add_native_cpp_test(test_zwaan_expert_cache_gpu "${ZWAAN_REPO_ROOT}/tests/
 zwaan_add_native_cpp_test(test_zwaan_expert_cache_hardening_gpu "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_expert_cache_hardening_gpu.cpp")
 zwaan_add_native_cpp_test(test_zwaan_cpu_isa "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_cpu_isa.cpp")
 zwaan_add_native_cpp_test(test_zwaan_cpu_threadpool "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_cpu_threadpool.cpp")
+zwaan_add_native_cpp_test(test_zwaan_z10b_kernels "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z10b_kernels.cpp")
+zwaan_add_native_cpp_test(test_zwaan_z10b_d04_d10 "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z10b_d04_d10.cpp")
 zwaan_add_native_cpp_test(test_zwaan_repack_loader "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_repack_loader.cpp")
 zwaan_add_native_cpp_test(test_zwaan_mixed_kv_dtype "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_mixed_kv_dtype.cpp")
 zwaan_add_native_cpp_test(test_zwaan_ple_storage "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_ple_storage.cpp")

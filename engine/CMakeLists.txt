@@ -77,6 +77,9 @@ add_library(zwaan_native_core_objs OBJECT
     src/zwaan_buffer_pool.cpp
     src/zwaan_cpu_isa.cpp
     src/zwaan_residency.cpp
+    src/zwaan_safetensors_loader.cpp
+    src/zwaan_kernel_dispatch.cpp
+    src/zwaan_autotune.cpp
 )
 target_compile_options(zwaan_native_core_objs PRIVATE ${ZWAAN_WARN_FLAGS})
 target_include_directories(zwaan_native_core_objs
@@ -107,6 +110,8 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_moe_split_hybrid.cpp
     src/zwaan_moe_split_hybrid_graphs.cpp
     src/zwaan_repack_loader.cpp
+    src/zwaan_native_q40.cpp
+    src/zwaan_native_q40_simd.cpp
     src/zwaan_weight_loader.cpp
     src/zwaan_kv_cache.cpp
     src/zwaan_recurrent_state.cpp

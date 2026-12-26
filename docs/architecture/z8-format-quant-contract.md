@@ -1,6 +1,6 @@
 # Zwaan Inference — Z8.2 Format, Quantization & Conversion Contract
 
-> **Version:** `1.0` (`2026-12-26`, Z8 Wave 1 baseline @ `6c909ff7`)
+> **Version:** `1.1` (`2026-12-26`, post-Z8 Wave 1+3 empirical probe & `Q4_0` KV measurements)
 > **Pinned GGML Substrate:** `1579b02545274244eb159d204218d8dfab37baf0` (`ggml.h`, `ggml-common.h`; zero GGML patches)
 > **Related Issues:** `#32` (packed KV research), `#37` (ternary/BitNet, tokenizer/template gates, `Q4_0` KV quality), `#53` (MXFP4 type 39), `#68` (`f16` KV default), `#96` (policy-gated `Q8_0` KV candidacy)
 > **Companion Doc:** [`z8-capability-matrix.md`](z8-capability-matrix.md)
@@ -104,3 +104,15 @@ Before promoting any weight quant, KV quant, conversion path, or `CPU_REPACK` dt
 1. Matched model SHA-256, prompt corpus SHA-256, `n_ctx`, `n_pos`, and backend flags (`use_extra_bufts` / `op_offload` matched for CPU oracle).
 2. Single-token sanity check **plus** multi-chunk perplexity delta (`<= tolerance_pct`, e.g., `0.1%` target for lossless/equivalent paths), KL divergence (`mean`/`max`), cosine similarity, `top1`/`top5` overlap, and task-quality smoke check.
 3. Explicitly record memory amplification (`peak RSS`, `RssFile`, `RssAnon`, `VRAM Δ`, `swap_delta`) and fail-closed rejection tests for every unsupported dtype.
+
+## 10. Post-Z8 Empirical Probe & Validation Addendum (`2026-12-26`)
+
+- **Loader split & `imatrix`:** `zwaan_gguf_loader.cpp` (`966L` -> `371L`) + `zwaan_gguf_shards.cpp` (`683L`); `zwaan_gguf_kv.cpp` (`436L`) now extracts `quantize.imatrix.*` read-only. GGUF v1/v2/v3 hardening, overflow/duplicate-shard checks, and tied-embedding validation pass `234/234` (`ASan+UBSan+LSan` clean).
+- **`zwaan_quant_caps.{h,cpp}` (`167L` / `459L`) empirical probe (`1579b02`, `libggml-cpu-icelake.so` + RTX 3050 Ti `SM86`, raw JSON `scratch/z8-results/format/ggml_quant_probe.json`):**
+  - `GGML_TYPE_MXFP4` (`39`): **`VERIFIED_SYNTHETIC`** for `ggml_mul_mat` (`N=1,8`) and `ggml_get_rows` on CPU + SM86 (`cpu_vs_cuda d1=d8=9.54e-07`, `fa_kv`: CPU=1, CUDA=0). `ggml_mul_mat_id` unprobed & no local real MXFP4 GGUF -> stays fail-closed in `zwaan_arch_desc`.
+  - `GGML_TYPE_NVFP4` (`40`) & `GGML_TYPE_F8_E4M3` (`43`): `ggml_needs_scale=true` -> plain `ggml_mul_mat()` aborts; strictly fail-closed on standard non-scaled graphs (`NVFP4` also lacks CUDA `get_rows`).
+  - `GGML_TYPE_TQ1_0` (`34`) & `GGML_TYPE_TQ2_0` (`35`): **CPU-only** (`cuda` `mm_n1/mm_n8/get_rows/fa_kv = 0`); `Q1_0`/`Q2_0`/`IQ1_*`/`IQ2_X*` remain `ImplementedUnverified` (synthetic only; never conflate with `VERIFIED_REAL_MODEL`).
+- **Measured `#37` KV & weight drift (`qwen2.5-0.5b`, SM86, `FA=1`, multi-chunk EN+TR PPL):**
+  - Weight drift vs `FP16` (`103.756`): `Q4_K_M` `+4.731` (`KL=0.0840`, `7/9`), `Q4_0` `+27.599` (`KL=0.6506`, `6/9`).
+  - KV drift on `qwen2.5-q4_k_m` vs `F16` KV (`108.487`): `Q8_0` `+8.114` (`KL=0.0867`, `9/9`, oracle `KL=0.0`); **`Q4_0` `+665.685` (`PPL 774.173`, `KL=3.7120`, `cos=0.4763`, `Top-1=1/9`, oracle `KL=0.0`)** — confirms keeping `Q4_0` KV strictly `EXPERIMENTAL` and off default.
+- **Note on `zwaan_quant_caps` vs C ABI `Q4_0` KV:** `validate_kv_quant()` requires `allow_q4_0_experimental=true`; C ABI `zwaan_native_abi_lifecycle.cpp:32` treats explicit `ZWAAN_KV_DTYPE_Q4_0` enum as opt-in and rejects when `flash_attn=false`.

@@ -109,6 +109,7 @@ jobs:
           git -C ggml-substrate fetch -q --depth 1 origin $env:LLAMA_CPP_REV
           git -C ggml-substrate checkout -q FETCH_HEAD
           Remove-Item -Recurse -Force ggml-substrate/src, ggml-substrate/include, ggml-substrate/common, ggml-substrate/tools, ggml-substrate/examples
+          git -C ggml-substrate apply "$PWD/engine/patches/ggml-cpu-q40-repack-pr33386.patch"
 
       - name: Build GGML CPU, native engine DLLs, and Rust release binaries
         shell: cmd
@@ -277,6 +278,7 @@ jobs:
           git -C ggml-substrate fetch -q --depth 1 origin $env:LLAMA_CPP_REV
           git -C ggml-substrate checkout -q FETCH_HEAD
           Remove-Item -Recurse -Force ggml-substrate/src, ggml-substrate/include, ggml-substrate/common, ggml-substrate/tools, ggml-substrate/examples
+          git -C ggml-substrate apply "$PWD/engine/patches/ggml-cpu-q40-repack-pr33386.patch"
 
       - name: Verify restored cache or compile ggml-cuda.dll substrate (no native, no Rust)
         id: cuda-verify

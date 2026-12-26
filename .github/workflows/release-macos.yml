@@ -161,6 +161,8 @@ jobs:
           echo "SDK_VERSION=$(xcrun --sdk macosx --show-sdk-version)" >> "$GITHUB_ENV"
 
       - name: Fetch isolated GGML compute substrate
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           git init -q ggml-substrate
@@ -168,6 +170,9 @@ jobs:
           git -C ggml-substrate fetch -q --depth 1 origin "$LLAMA_CPP_REV"
           git -C ggml-substrate checkout -q FETCH_HEAD
           rm -rf ggml-substrate/src ggml-substrate/include ggml-substrate/common ggml-substrate/tools ggml-substrate/examples
+          if [ "$MATRIX_ARCH" = "x86_64" ]; then
+            git -C ggml-substrate apply "$PWD/engine/patches/ggml-cpu-q40-repack-pr33386.patch"
+          fi
 
       - name: Build GGML CPU, optional Metal backend, native engine dylibs, and Rust release binaries
         env:

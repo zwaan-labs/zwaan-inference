@@ -21,20 +21,23 @@ use tokio::sync::{mpsc, RwLock};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::info;
 use zwaan_core::config::ZwaanConfig;
-use zwaan_core::engine::ffi::ZWAAN_CAP_P3_LAYER_MAJOR;
 use zwaan_core::engine::{
-    ChatMessage, ContextParams, EngineCapabilities, EngineImplementation, EngineParams,
-    EngineTelemetry, KvDtype, LazyMode, LoadMode, ModelParams, NativeEngine, NativeModel,
-    PagedKvParams, PrefillMode, SamplingExParams, SamplingParams, StreamTextFilter,
+    ChatMessage, EngineCapabilities, EngineImplementation, EngineParams, EngineTelemetry,
+    NativeEngine, NativeModel, SamplingExParams, SamplingParams, StreamTextFilter,
 };
-use zwaan_core::planner::{default_cpu_threads, plan_native_placement, PlacementMode};
 use zwaan_core::scheduler::{
-    cached_hardware_snapshot, conservative_defaults_for, start_scheduler_worker, AdmissionError,
-    EventSink, HardwareExecutionSnapshot, NativeBatchEngine, PushResult, RequestId, RequestSpec,
-    SchedulerConfig, SchedulerEvent, SchedulerHandle, SchedulerSnapshot, SchedulerWorker,
-    SubmitError,
+    start_scheduler_worker, AdmissionError, EventSink, HardwareExecutionSnapshot,
+    NativeBatchEngine, PushResult, RequestId, RequestSpec, SchedulerConfig, SchedulerEvent,
+    SchedulerHandle, SchedulerSnapshot, SchedulerWorker, SubmitError,
 };
 use zwaan_core::telemetry::GpuTelemetry;
+
+pub use crate::inprocess_plan::{
+    extract_chat_messages, format_fallback_chat, render_chat_prompt, TextCodec,
+};
+use crate::inprocess_plan::{
+    preflight_inprocess_placement, resolve_inprocess_params, validate_inprocess_features,
+};
 
 /// Per-request cancellation handle tied strictly to ONE scheduled request.
 /// Dropping `CancelOnDropStream` before natural completion cancels ONLY that request
@@ -158,6 +161,7 @@ pub struct GenerationStats {
     pub queue_wait_ms: f64,
     pub ttft_with_queue_ms: f64,
     pub ttft_without_queue_ms: f64,
+    pub mean_itl_ms: f64,
     pub context_recreated: bool,
 }
 
@@ -165,6 +169,7 @@ pub struct GenerationStats {
 pub enum RuntimeSubmitError {
     NotReady(String),
     InvalidRequest(String),
+    ContextExceeded(String),
     QueueFull(String),
     ResourceExhausted(String),
     EngineInvalid(String),
@@ -178,17 +183,81 @@ pub struct ActiveGeneration {
     pub stop_sequences: Vec<String>,
 }
 
-struct LoadedSchedulerState {
-    model: Arc<NativeModel>,
-    handle: SchedulerHandle,
-    worker: Option<SchedulerWorker>,
-    output_buffer_capacity: usize,
+pub(crate) struct RuntimeGeneration {
+    pub req_id: RequestId,
+    pub cancel: RequestCancelHandle,
+    pub codec: Arc<dyn TextCodec>,
+    pub rx: mpsc::Receiver<SchedulerEvent>,
+    pub stop_sequences: Vec<String>,
+}
+
+enum LoadedBackend {
+    Native {
+        model: Arc<NativeModel>,
+        has_chat_template: bool,
+        handle: SchedulerHandle,
+        worker: Option<SchedulerWorker>,
+        output_buffer_capacity: usize,
+    },
+    Custom {
+        codec: Arc<dyn TextCodec>,
+        has_chat_template: bool,
+        handle: SchedulerHandle,
+        worker: Option<SchedulerWorker>,
+        output_buffer_capacity: usize,
+    },
+}
+
+impl LoadedBackend {
+    fn handle(&self) -> SchedulerHandle {
+        match self {
+            Self::Native { handle, .. } | Self::Custom { handle, .. } => handle.clone(),
+        }
+    }
+
+    fn has_chat_template(&self) -> bool {
+        match self {
+            Self::Native {
+                has_chat_template, ..
+            }
+            | Self::Custom {
+                has_chat_template, ..
+            } => *has_chat_template,
+        }
+    }
+
+    fn output_buffer_capacity(&self) -> usize {
+        match self {
+            Self::Native {
+                output_buffer_capacity,
+                ..
+            }
+            | Self::Custom {
+                output_buffer_capacity,
+                ..
+            } => *output_buffer_capacity,
+        }
+    }
+
+    fn codec(&self) -> Arc<dyn TextCodec> {
+        match self {
+            Self::Native { model, .. } => Arc::clone(model) as Arc<dyn TextCodec>,
+            Self::Custom { codec, .. } => Arc::clone(codec),
+        }
+    }
+
+    fn take_worker(&mut self) -> Option<SchedulerWorker> {
+        match self {
+            Self::Native { worker, .. } | Self::Custom { worker, .. } => worker.take(),
+        }
+    }
 }
 
 pub struct InProcessRuntime {
     implementation: EngineImplementation,
     engine: StdMutex<Option<NativeEngine>>,
-    loaded: Arc<RwLock<Option<LoadedSchedulerState>>>,
+    active_handle: StdMutex<Option<SchedulerHandle>>,
+    loaded: Arc<RwLock<Option<LoadedBackend>>>,
     status: Arc<RwLock<InProcessStatus>>,
 }
 
@@ -211,6 +280,7 @@ impl InProcessRuntime {
         Self {
             implementation,
             engine: StdMutex::new(None),
+            active_handle: StdMutex::new(None),
             loaded: Arc::new(RwLock::new(None)),
             status: Arc::new(RwLock::new(InProcessStatus {
                 state: "IDLE".into(),
@@ -239,9 +309,14 @@ impl InProcessRuntime {
     pub async fn status(&self) -> InProcessStatus {
         let mut st = self.status.read().await.clone();
         if let Some(ref loaded) = *self.loaded.read().await {
-            st.context_recreations = loaded.handle.snapshot().context_recreations;
+            st.context_recreations = loaded.handle().snapshot().context_recreations;
         }
         st
+    }
+
+    /// Non-blocking status read for `/ready` and `/metrics` off the hot path.
+    pub fn try_status(&self) -> Option<InProcessStatus> {
+        self.status.try_read().ok().map(|g| g.clone())
     }
 
     pub async fn scheduler_snapshot(&self) -> Option<SchedulerSnapshot> {
@@ -249,7 +324,15 @@ impl InProcessRuntime {
             .read()
             .await
             .as_ref()
-            .map(|l| l.handle.snapshot())
+            .map(|l| l.handle().snapshot())
+    }
+
+    /// Non-blocking scheduler snapshot read for `/metrics` off the hot path.
+    pub fn try_scheduler_snapshot(&self) -> Option<SchedulerSnapshot> {
+        self.loaded
+            .try_read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|l| l.handle().snapshot()))
     }
 
     pub async fn telemetry_snapshot(&self) -> Option<EngineTelemetry> {
@@ -269,25 +352,105 @@ impl InProcessRuntime {
     }
 
     pub fn cancel_active(&self) -> bool {
-        if let Ok(guard) = self.loaded.try_read() {
-            if let Some(ref loaded) = *guard {
-                loaded.handle.cancel_all();
-                return true;
-            }
+        let handle = self
+            .active_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(h) = handle {
+            h.cancel_all();
+            return true;
         }
         false
     }
 
     pub async fn unload(&self) {
+        *self.active_handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let taken = self.loaded.write().await.take();
         if let Some(mut loaded) = taken {
-            if let Some(worker) = loaded.worker.take() {
+            if let Some(worker) = loaded.take_worker() {
                 let _ = tokio::task::spawn_blocking(move || worker.shutdown()).await;
             }
         }
         let mut st = self.status.write().await;
         st.ready = false;
         st.state = "STOPPED".into();
+        st.model_path.clear();
+        st.model_name.clear();
+        st.n_ctx = 0;
+        st.n_layers = 0;
+        st.plan_summary.clear();
+        st.capabilities = None;
+        st.context_recreations = 0;
+        st.scheduler_config = None;
+        st.hardware = None;
+    }
+
+    /// Validate feature support and canonical `plan_native_placement` admission before unloading
+    /// any currently running model or mutating `config.json`.
+    pub async fn preflight_config(
+        &self,
+        cfg: &ZwaanConfig,
+        gpu: &GpuTelemetry,
+        free_ram_mib: Option<f64>,
+        _repo_root: Option<&Path>,
+    ) -> Result<String, String> {
+        let model_path_str = cfg
+            .llama_server_model
+            .clone()
+            .ok_or_else(|| "no model configured (llama_server_model is empty)".to_string())?;
+        let model_path = PathBuf::from(&model_path_str);
+        if !model_path.is_file() {
+            return Err(format!("model file not found: {}", model_path.display()));
+        }
+        let implementation = self.implementation;
+        let cfg_owned = cfg.clone();
+        let gpu_owned = gpu.clone();
+        tokio::task::spawn_blocking(move || {
+            preflight_inprocess_placement(
+                implementation,
+                &cfg_owned,
+                &gpu_owned,
+                free_ram_mib,
+                &model_path,
+            )
+        })
+        .await
+        .map_err(|e| format!("inprocess preflight task join failed: {e}"))?
+    }
+
+    /// Test-only seam to attach a real `SchedulerWorker` backed by a deterministic mock
+    /// `BatchEngine` and `TextCodec` without requiring a GPU or GGUF fixture.
+    #[doc(hidden)]
+    pub async fn attach_scheduler_for_test(
+        &self,
+        model_name: String,
+        n_ctx: u32,
+        codec: Arc<dyn TextCodec>,
+        has_chat_template: bool,
+        worker: SchedulerWorker,
+        output_buffer_capacity: usize,
+    ) {
+        self.unload().await;
+        let handle = worker.handle();
+        *self.active_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
+        {
+            let mut st = self.status.write().await;
+            st.ready = true;
+            st.state = "READY".into();
+            st.model_name = model_name;
+            st.model_path = String::new();
+            st.n_ctx = n_ctx;
+            st.n_layers = 0;
+            st.last_error = None;
+        }
+        *self.loaded.write().await = Some(LoadedBackend::Custom {
+            codec,
+            has_chat_template,
+            handle,
+            worker: Some(worker),
+            output_buffer_capacity: output_buffer_capacity.max(1),
+        });
     }
 
     pub async fn load_from_config(
@@ -305,23 +468,22 @@ impl InProcessRuntime {
         if !model_path.is_file() {
             return Err(format!("model file not found: {}", model_path.display()));
         }
-        // Fail closed on features not yet implemented in native in-process mode (zero silent omission).
-        if self.implementation == EngineImplementation::Native {
-            if cfg.embeddings {
-                return Err("embeddings/pooling mode is not supported in native in-process mode yet; use explicit --engine subprocess --engine-backend reference".into());
-            }
-            if cfg.draft_model.is_some() || cfg.adaptive_mtp {
-                return Err("speculative drafting / Adaptive MTP is not supported in native in-process mode yet; use explicit --engine subprocess --engine-backend reference".into());
-            }
-            if cfg.vision_enabled && cfg.mmproj.is_some() {
-                return Err("multimodal vision projector (mmproj) is not supported in native in-process mode yet; disable vision or use explicit --engine subprocess --engine-backend reference".into());
-            }
-            if cfg.lora_paths.as_ref().is_some_and(|v| !v.is_empty()) {
-                return Err("runtime LoRA adapters are not supported in native in-process mode yet; use explicit --engine subprocess --engine-backend reference".into());
-            }
-        }
+        validate_inprocess_features(self.implementation, cfg)?;
+        // Run admission preflight BEFORE unloading any currently healthy model.
+        let cfg_pf = cfg.clone();
+        let gpu_pf = gpu.clone();
+        let path_pf = model_path.clone();
+        let imp = self.implementation;
+        tokio::task::spawn_blocking(move || {
+            preflight_inprocess_placement(imp, &cfg_pf, &gpu_pf, free_ram_mib, &path_pf)
+        })
+        .await
+        .map_err(|e| format!("inprocess preflight task join failed: {e}"))??;
 
-        // Cleanly stop any previous scheduler worker before reloading.
+        let engine = self.ensure_engine()?;
+        let caps = engine.capabilities().map_err(|e| e.to_string())?;
+
+        // Cleanly stop any previous scheduler worker only after preflight and engine open pass.
         self.unload().await;
 
         {
@@ -331,8 +493,6 @@ impl InProcessRuntime {
             st.last_error = None;
         }
 
-        let engine = self.ensure_engine()?;
-        let caps = engine.capabilities().map_err(|e| e.to_string())?;
         let cfg_owned = cfg.clone();
         let gpu_owned = gpu.clone();
         let repo_owned = repo_root.map(Path::to_path_buf);
@@ -379,8 +539,9 @@ impl InProcessRuntime {
                 .unwrap_or("zwaan-local")
                 .to_string();
             Ok::<_, String>((
-                LoadedSchedulerState {
+                LoadedBackend::Native {
                     model,
+                    has_chat_template: model_info.has_chat_template,
                     handle,
                     worker: Some(worker),
                     output_buffer_capacity: out_cap,
@@ -424,6 +585,8 @@ impl InProcessRuntime {
                     st.scheduler_config = Some(sched_cfg);
                     st.hardware = Some(hw_snap);
                 }
+                *self.active_handle.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(loaded.handle());
                 *self.loaded.write().await = Some(loaded);
                 info!(summary = %summary, "in-process continuous-batching scheduler ready (no llama-server spawned)");
                 Ok(summary)
@@ -444,7 +607,51 @@ impl InProcessRuntime {
         &self,
         req: GenerationRequest,
     ) -> Result<ActiveGeneration, RuntimeSubmitError> {
-        let (model, handle, out_cap) = {
+        let (model, has_chat_template, handle, out_cap) = {
+            let guard = self.loaded.read().await;
+            match guard.as_ref() {
+                Some(LoadedBackend::Native {
+                    model,
+                    has_chat_template,
+                    handle,
+                    output_buffer_capacity,
+                    ..
+                }) => (
+                    Arc::clone(model),
+                    *has_chat_template,
+                    handle.clone(),
+                    *output_buffer_capacity,
+                ),
+                Some(LoadedBackend::Custom { .. }) => {
+                    return Err(RuntimeSubmitError::EngineInvalid(
+                        "Active backend is a non-native test scheduler".into(),
+                    ));
+                }
+                None => {
+                    return Err(RuntimeSubmitError::NotReady(
+                        "In-process engine has no loaded model".into(),
+                    ));
+                }
+            }
+        };
+
+        let codec: Arc<dyn TextCodec> = Arc::clone(&model) as Arc<dyn TextCodec>;
+        let rt_gen =
+            Self::submit_with_codec(codec, has_chat_template, handle, out_cap, req).await?;
+        Ok(ActiveGeneration {
+            req_id: rt_gen.req_id,
+            cancel: rt_gen.cancel,
+            model,
+            rx: rt_gen.rx,
+            stop_sequences: rt_gen.stop_sequences,
+        })
+    }
+
+    pub(crate) async fn submit_runtime_request(
+        &self,
+        req: GenerationRequest,
+    ) -> Result<RuntimeGeneration, RuntimeSubmitError> {
+        let (codec, has_chat_template, handle, out_cap) = {
             let guard = self.loaded.read().await;
             let Some(ref loaded) = *guard else {
                 return Err(RuntimeSubmitError::NotReady(
@@ -452,25 +659,34 @@ impl InProcessRuntime {
                 ));
             };
             (
-                Arc::clone(&loaded.model),
-                loaded.handle.clone(),
-                loaded.output_buffer_capacity,
+                loaded.codec(),
+                loaded.has_chat_template(),
+                loaded.handle(),
+                loaded.output_buffer_capacity(),
             )
         };
+        Self::submit_with_codec(codec, has_chat_template, handle, out_cap, req).await
+    }
 
+    async fn submit_with_codec(
+        codec: Arc<dyn TextCodec>,
+        has_chat_template: bool,
+        handle: SchedulerHandle,
+        out_cap: usize,
+        req: GenerationRequest,
+    ) -> Result<RuntimeGeneration, RuntimeSubmitError> {
         let parse_special = req.messages.is_some();
         let prompt_text = if let Some(ref msgs) = req.messages {
-            match model.apply_chat_template(None, msgs, true) {
-                Ok(rendered) => rendered,
-                Err(_) => format_fallback_chat(msgs),
-            }
+            render_chat_prompt(codec.as_ref(), has_chat_template, msgs, true)
+                .map_err(RuntimeSubmitError::InvalidRequest)?
+                .0
         } else {
             req.prompt.clone()
         };
 
-        let tok_model = Arc::clone(&model);
+        let tok_codec = Arc::clone(&codec);
         let tokens = tokio::task::spawn_blocking(move || {
-            tok_model.tokenize(&prompt_text, true, parse_special)
+            tok_codec.tokenize(&prompt_text, true, parse_special)
         })
         .await
         .map_err(|e| RuntimeSubmitError::EngineInvalid(format!("tokenize join failed: {e}")))?
@@ -491,6 +707,9 @@ impl InProcessRuntime {
             SubmitError::Shutdown => RuntimeSubmitError::NotReady("Scheduler shutting down".into()),
             SubmitError::Admission(ae) => match ae {
                 AdmissionError::QueueFull { .. } => RuntimeSubmitError::QueueFull(ae.to_string()),
+                AdmissionError::ContextExceeded { .. } => {
+                    RuntimeSubmitError::ContextExceeded(ae.to_string())
+                }
                 AdmissionError::MemoryBudgetExceeded { .. } => {
                     RuntimeSubmitError::ResourceExhausted(ae.to_string())
                 }
@@ -499,29 +718,40 @@ impl InProcessRuntime {
             },
         })?;
 
-        Ok(ActiveGeneration {
+        Ok(RuntimeGeneration {
             req_id,
             cancel: RequestCancelHandle {
                 handle,
                 req_id,
                 flag: cancel_flag,
             },
-            model,
+            codec,
             rx,
             stop_sequences: req.stop_sequences,
         })
     }
 
     /// Drive an already-submitted `ActiveGeneration` into decoded UTF-8 `GenerationEvent`s.
-    pub async fn stream_generation(
-        mut active: ActiveGeneration,
+    pub async fn stream_generation(active: ActiveGeneration, tx: mpsc::Sender<GenerationEvent>) {
+        let rt_gen = RuntimeGeneration {
+            req_id: active.req_id,
+            cancel: active.cancel,
+            codec: active.model,
+            rx: active.rx,
+            stop_sequences: active.stop_sequences,
+        };
+        Self::stream_runtime_generation(rt_gen, tx).await;
+    }
+
+    pub(crate) async fn stream_runtime_generation(
+        mut active: RuntimeGeneration,
         tx: mpsc::Sender<GenerationEvent>,
     ) {
         let mut filter = StreamTextFilter::new(active.stop_sequences);
         while let Some(ev) = active.rx.recv().await {
             match ev {
                 SchedulerEvent::Token { token_id, .. } => {
-                    match active.model.token_to_piece_bytes(token_id, false) {
+                    match active.codec.token_to_piece_bytes(token_id, false) {
                         Ok(piece) => {
                             let delta = filter.push_bytes(&piece);
                             if !delta.is_empty()
@@ -532,7 +762,7 @@ impl InProcessRuntime {
                             }
                             if filter.is_stopped() {
                                 active.cancel.cancel();
-                                // Continue briefly to await terminal stat event from scheduler.
+                                let mut emitted_terminal = false;
                                 while let Some(tail) = active.rx.recv().await {
                                     match tail {
                                         SchedulerEvent::Completed(s)
@@ -547,24 +777,35 @@ impl InProcessRuntime {
                                                     queue_wait_ms: s.queue_wait_ms,
                                                     ttft_with_queue_ms: s.ttft_with_queue_ms,
                                                     ttft_without_queue_ms: s.ttft_without_queue_ms,
+                                                    mean_itl_ms: s.mean_itl_ms,
                                                     context_recreated: s.context_recreated,
                                                 }))
                                                 .await;
-                                            return;
+                                            emitted_terminal = true;
+                                            break;
                                         }
                                         SchedulerEvent::Failed { error, .. } => {
                                             let _ = tx.send(GenerationEvent::Error(error)).await;
-                                            return;
+                                            emitted_terminal = true;
+                                            break;
                                         }
                                         SchedulerEvent::Token { .. } => {}
                                     }
+                                }
+                                if !emitted_terminal {
+                                    let _ = tx
+                                        .send(GenerationEvent::Done(GenerationStats {
+                                            finish_reason: "stop".into(),
+                                            ..GenerationStats::default()
+                                        }))
+                                        .await;
                                 }
                                 return;
                             }
                         }
                         Err(e) => {
                             active.cancel.cancel();
-                            let _ = tx.send(GenerationEvent::Error(e.to_string())).await;
+                            let _ = tx.send(GenerationEvent::Error(e)).await;
                             return;
                         }
                     }
@@ -584,6 +825,7 @@ impl InProcessRuntime {
                             queue_wait_ms: s.queue_wait_ms,
                             ttft_with_queue_ms: s.ttft_with_queue_ms,
                             ttft_without_queue_ms: s.ttft_without_queue_ms,
+                            mean_itl_ms: s.mean_itl_ms,
                             context_recreated: s.context_recreated,
                         }))
                         .await;
@@ -600,6 +842,7 @@ impl InProcessRuntime {
                             queue_wait_ms: s.queue_wait_ms,
                             ttft_with_queue_ms: s.ttft_with_queue_ms,
                             ttft_without_queue_ms: s.ttft_without_queue_ms,
+                            mean_itl_ms: s.mean_itl_ms,
                             context_recreated: s.context_recreated,
                         }))
                         .await;
@@ -612,196 +855,4 @@ impl InProcessRuntime {
             }
         }
     }
-}
-
-fn format_fallback_chat(msgs: &[ChatMessage]) -> String {
-    let mut out = String::new();
-    for m in msgs {
-        out.push_str(&m.role);
-        out.push_str(": ");
-        out.push_str(&m.content);
-        out.push('\n');
-    }
-    out.push_str("assistant: ");
-    out
-}
-
-type NativeLoadPlan = (
-    ModelParams,
-    ContextParams,
-    Option<PagedKvParams>,
-    SchedulerConfig,
-    String,
-    HardwareExecutionSnapshot,
-);
-
-fn resolve_inprocess_params(
-    cfg: &ZwaanConfig,
-    gpu: &GpuTelemetry,
-    free_ram_mib: Option<f64>,
-    _repo_root: Option<&Path>,
-    model_path: &Path,
-    caps: &EngineCapabilities,
-) -> Result<NativeLoadPlan, String> {
-    let (def_threads, def_threads_batch) = default_cpu_threads();
-    let is_native = caps.implementation_name.contains("native");
-
-    let np =
-        plan_native_placement(cfg, gpu, free_ram_mib, model_path).map_err(|e| e.to_string())?;
-    let pci_bus_id = np.selected_gpu_bus_id;
-    let eff_ctx = np.effective_num_ctx;
-    let eff_kv = if is_native || np.effective_memory_config.is_some() {
-        np.effective_kv_cache_type
-    } else {
-        cfg.kv_cache_type.clone()
-    };
-    let summary = np.summary;
-    let placement = Some(np.placement);
-
-    let mut mp = ModelParams {
-        n_gpu_layers: cfg.n_gpu_layers.unwrap_or(99),
-        n_cpu_moe: cfg.n_cpu_moe.map(|v| v as i32).unwrap_or(-1),
-        load_mode: match cfg.load_mode.as_deref() {
-            Some("none") | Some("repack") => LoadMode::None,
-            Some("mmap") => LoadMode::Mmap,
-            _ => LoadMode::Auto,
-        },
-        lazy_mode: match cfg.lazy_mode.as_deref() {
-            Some("on") => LazyMode::On,
-            Some("off") => LazyMode::Off,
-            _ => LazyMode::Auto,
-        },
-        no_host: cfg.no_host.unwrap_or(false),
-        use_mlock: false,
-        pci_bus_id: pci_bus_id.clone(),
-        tensor_overrides: cfg.tensor_overrides.clone().unwrap_or_default(),
-    };
-
-    let is_cpu_backend = caps.backend_name.eq_ignore_ascii_case("cpu");
-    let hw_snap = cached_hardware_snapshot(&caps.backend_name, false);
-
-    let default_seqs = if is_native {
-        if is_cpu_backend {
-            2
-        } else {
-            4
-        }
-    } else {
-        1
-    };
-    let n_seq_max = cfg
-        .inprocess_max_active_seqs
-        .unwrap_or(default_seqs)
-        .clamp(1, 64) as u32;
-    let n_ctx = eff_ctx.max(512);
-    let n_ubatch = cfg.ubatch_size.unwrap_or(512).min(n_ctx);
-
-    let kv_dt = KvDtype::parse_strict(&eff_kv)?;
-    let mut cp = ContextParams {
-        n_ctx,
-        n_batch: cfg.batch_size.unwrap_or(n_ctx.clamp(512, 8192)),
-        n_ubatch,
-        n_seq_max,
-        n_threads: cfg.threads.unwrap_or(def_threads) as i32,
-        n_threads_batch: cfg.threads_batch.unwrap_or(def_threads_batch) as i32,
-        kv_offload: cfg.kv_offload.resolve_explicit().unwrap_or(true),
-        flash_attn: cfg.flash_attn != "off",
-        kv_type_k: kv_dt,
-        kv_type_v: kv_dt,
-        prefill_mode: PrefillMode::Auto,
-        p3_buffers: cfg.p3_buffers.explicit().map(u32::from).unwrap_or(0),
-        p3_chunk_mib: cfg.p3_chunk_mib.unwrap_or(0),
-        vram_margin_bytes: cfg
-            .vram_reserve_mib
-            .filter(|&m| m > 0.0)
-            .map(|m| (m * 1_048_576.0) as u64)
-            .unwrap_or(0),
-        ram_reserve_bytes: cfg
-            .ram_reserve
-            .map(|g| u64::from(g) * 1_073_741_824)
-            .unwrap_or(0),
-        auto_policy: true,
-        adaptive_mtp: cfg.adaptive_mtp,
-        pci_bus_id,
-        ..ContextParams::default()
-    };
-
-    if let Some(pl) = placement {
-        mp.n_gpu_layers = pl.n_gpu_layers;
-        if let Some(ncm) = pl.n_cpu_moe {
-            mp.n_cpu_moe = ncm as i32;
-        }
-        mp.no_host = pl.no_host;
-        mp.load_mode = match pl.load_mode.as_deref() {
-            Some("none") => LoadMode::None,
-            Some("mmap") => LoadMode::Mmap,
-            _ => LoadMode::Auto,
-        };
-        if !pl.tensor_overrides.is_empty() && mp.tensor_overrides.is_empty() {
-            mp.tensor_overrides = pl.tensor_overrides;
-        }
-        cp.kv_offload = pl.kv_offload;
-        cp.prefill_mode =
-            if pl.p3_enabled && (caps.capability_flags & ZWAAN_CAP_P3_LAYER_MAJOR) != 0 {
-                PrefillMode::LayerMajorP3
-            } else if pl.mode == PlacementMode::HeteroMoe && !pl.p3_enabled {
-                PrefillMode::BatchMajor
-            } else {
-                PrefillMode::Auto
-            };
-        if cp.p3_buffers == 0 {
-            cp.p3_buffers = u32::from(pl.p3_buffers);
-        }
-    }
-
-    if is_cpu_backend {
-        mp.n_gpu_layers = 0;
-        mp.pci_bus_id = None;
-        cp.kv_offload = false;
-        cp.pci_bus_id = None;
-        cp.p3_buffers = 0;
-        cp.prefill_mode = PrefillMode::Auto;
-    }
-
-    let paged_params = if cfg.inprocess_paged_kv && is_native {
-        let bs = cfg.inprocess_paged_block_size.unwrap_or(16).max(1);
-        let cap_aligned = if !is_cpu_backend && cp.kv_offload && cp.flash_attn {
-            n_ctx.div_ceil(256) * 256
-        } else {
-            n_ctx
-        };
-        let total_blks = cap_aligned.div_ceil(bs);
-        let mut pkv = PagedKvParams::with_block_size(bs);
-        pkv.gpu_blocks = if !is_cpu_backend && cp.kv_offload {
-            total_blks
-        } else {
-            0
-        };
-        pkv.host_blocks = if !is_cpu_backend && cp.kv_offload {
-            8.min(total_blks)
-        } else {
-            total_blks
-        };
-        Some(pkv)
-    } else {
-        None
-    };
-
-    let mut sched_cfg =
-        conservative_defaults_for(&caps.backend_name, n_ubatch as usize, n_seq_max as usize);
-    sched_cfg.max_active_seqs = n_seq_max as usize;
-    if let Some(mb) = cfg.inprocess_max_batch_tokens {
-        sched_cfg.max_batch_tokens = mb.min(n_ubatch as usize).max(1);
-    }
-    if let Some(pc) = cfg.inprocess_prefill_chunk_size {
-        sched_cfg.prefill_chunk_size = pc.min(sched_cfg.max_batch_tokens).max(1);
-    }
-    if let Some(mx) = cfg.inprocess_mixed_batch {
-        sched_cfg.enable_mixed_batch = mx;
-    }
-    sched_cfg.max_queue_depth = cfg.max_queue_depth.clamp(1, 256);
-    sched_cfg.paged_kv = paged_params.is_some();
-    sched_cfg.paged_block_size = paged_params.as_ref().map(|p| p.block_size).unwrap_or(16);
-
-    Ok((mp, cp, paged_params, sched_cfg, summary, hw_snap))
 }

@@ -3,10 +3,12 @@
 //! Zero silent parameter drops: every unsupported or unknown key is explicitly rejected
 //! with HTTP 400 and OpenAI's `invalid_request_error` / `unsupported_parameter` envelope.
 
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Map, Value};
+
+use crate::request_id::current_request_id;
 
 pub const CHAT_ALLOWED_KEYS: &[&str] = &[
     "model",
@@ -92,18 +94,126 @@ pub fn openai_error(
     param: Option<&str>,
     message: impl Into<String>,
 ) -> Response {
-    (
+    openai_error_with_id(
         status,
-        Json(json!({
-            "error": {
-                "message": message.into(),
-                "type": err_type,
-                "param": param,
-                "code": code,
-            }
-        })),
+        err_type,
+        code,
+        param,
+        message,
+        current_request_id().as_deref(),
     )
-        .into_response()
+}
+
+pub fn openai_error_with_id(
+    status: StatusCode,
+    err_type: &str,
+    code: &str,
+    param: Option<&str>,
+    message: impl Into<String>,
+    request_id: Option<&str>,
+) -> Response {
+    let mut err_obj = json!({
+        "message": message.into(),
+        "type": err_type,
+        "param": param,
+        "code": code,
+    });
+    if let Some(id) = request_id {
+        err_obj["request_id"] = json!(id);
+    }
+    (status, Json(json!({ "error": err_obj }))).into_response()
+}
+
+pub fn openai_error_with_retry_after(
+    status: StatusCode,
+    err_type: &str,
+    code: &str,
+    param: Option<&str>,
+    message: impl Into<String>,
+    retry_after_secs: u64,
+) -> Response {
+    let mut resp = openai_error(status, err_type, code, param, message);
+    if let Ok(hv) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, hv);
+    }
+    resp
+}
+
+pub fn validate_messages_non_empty(obj: &Map<String, Value>) -> Result<(), Response> {
+    let Some(arr) = obj.get("messages").and_then(|m| m.as_array()) else {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "missing_required_parameter",
+            Some("messages"),
+            "Missing or invalid required parameter: 'messages' (array)",
+        ));
+    };
+    if arr.is_empty() {
+        return Err(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_value",
+            Some("messages"),
+            "'messages' must contain at least one message",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate `max_tokens` / `max_completion_tokens` strictly: must be integer in
+/// `1..=max_limit` (and `<= model_n_ctx` when a model context limit is known). Zero silent clamping.
+pub fn validate_max_tokens(
+    obj: &Map<String, Value>,
+    max_limit: u32,
+    model_n_ctx: Option<u32>,
+) -> Result<(), Response> {
+    for key in ["max_tokens", "max_completion_tokens"] {
+        let Some(val) = obj.get(key).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        let Some(n) = val.as_u64() else {
+            return Err(openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_type",
+                Some(key),
+                format!("'{key}' must be a positive integer"),
+            ));
+        };
+        if n == 0 {
+            return Err(openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_value",
+                Some(key),
+                format!("'{key}' must be >= 1 (got 0)"),
+            ));
+        }
+        if n > u64::from(max_limit) {
+            return Err(openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_value",
+                Some(key),
+                format!("'{key}' ({n}) exceeds server limit ({max_limit})"),
+            ));
+        }
+        if let Some(n_ctx) = model_n_ctx.filter(|&c| c > 0) {
+            if n > u64::from(n_ctx) {
+                return Err(openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "context_length_exceeded",
+                    Some(key),
+                    format!(
+                        "'{key}' ({n}) exceeds loaded model context length ({n_ctx}); silent truncation is forbidden"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn reject_unknown_keys(

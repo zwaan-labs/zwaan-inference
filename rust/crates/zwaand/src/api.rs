@@ -3,38 +3,48 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::extract::{Request, State};
-use axum::http::{header, StatusCode};
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::extract::State;
+use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::{watch, Mutex, RwLock, Semaphore};
-use tracing::{error, info, warn};
-use zwaan_core::config::{LoraScaleEntry, ZwaanConfig, AUTO_NUM_CTX, VRAM_PROFILES};
+use tokio::sync::{watch, Mutex, Notify, RwLock, Semaphore};
+use tracing::warn;
+use zwaan_core::config::ZwaanConfig;
 use zwaan_core::gguf::GgufLayout;
 use zwaan_core::hw_discovery::{discover_hardware_profile, HardwareProfile};
-use zwaan_core::lora::{plan_multi_lora_scales, MultiLoraPlanRequest};
-use zwaan_core::model_registry::{
-    default_model_scan_dirs, list_local_models_with_inspector, match_mmproj_for_model,
-};
 use zwaan_core::telemetry::{
     collect_host_telemetry, detect_cpu_features, GpuTelemetry, HostTelemetry,
 };
 
+use crate::api_models::{api_models, api_switch_model, api_unload_model, ready};
 use crate::api_ops::{api_get_loras, api_profile, api_profile_reset, api_set_loras};
+use crate::auth::api_auth_middleware;
+use crate::body_limit::{body_limit_middleware, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_TOKENS_LIMIT};
 use crate::cache::MetadataCache;
 use crate::chat_proxy::{api_chat, api_chat_stop};
 use crate::inprocess::InProcessRuntime;
+use crate::metrics::{api_metrics, prometheus_metrics, DaemonMetrics};
 use crate::openai::{
-    openai_error, v1_chat_completions, v1_completions, v1_embeddings, v1_model_by_id, v1_models,
+    v1_chat_completions, v1_completions, v1_embeddings, v1_model_by_id, v1_models,
 };
-use crate::supervisor::{
-    ensure_valid_gguf_switch_path, probe_capabilities_from_props, ProcessSupervisor,
-};
+use crate::request_id::request_id_middleware;
+use crate::supervisor::{probe_capabilities_from_props, ProcessSupervisor};
+
+pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) struct ActiveRequestGuard {
+    active: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.notify.notify_waiters();
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DaemonOptions {
@@ -61,7 +71,11 @@ pub struct AppState {
     pub telemetry: Arc<RwLock<HostTelemetry>>,
     pub hardware_profile: Arc<HardwareProfile>,
     pub queue_permits: Arc<Semaphore>,
+    pub max_queue_depth: usize,
     pub active_requests: Arc<AtomicUsize>,
+    pub draining: Arc<AtomicBool>,
+    pub drain_notify: Arc<Notify>,
+    pub metrics: Arc<DaemonMetrics>,
     pub slot_lock: Arc<Mutex<()>>,
     pub switch_lock: Arc<Mutex<()>>,
     pub cancel_tx: Arc<watch::Sender<u64>>,
@@ -69,6 +83,10 @@ pub struct AppState {
     pub cache: Arc<RwLock<MetadataCache>>,
     pub backend_healthy: Arc<AtomicBool>,
     pub switch_ready_timeout: Duration,
+    pub request_timeout_override: Option<Duration>,
+    pub drain_timeout: Duration,
+    pub max_body_bytes: usize,
+    pub max_tokens_limit: u32,
 }
 
 impl AppState {
@@ -115,7 +133,11 @@ impl AppState {
             telemetry: Arc::new(RwLock::new(initial_tel)),
             hardware_profile: Arc::new(discover_hardware_profile(false)),
             queue_permits: Arc::new(Semaphore::new(max_q)),
+            max_queue_depth: max_q,
             active_requests: Arc::new(AtomicUsize::new(0)),
+            draining: Arc::new(AtomicBool::new(false)),
+            drain_notify: Arc::new(Notify::new()),
+            metrics: Arc::new(DaemonMetrics::new()),
             slot_lock: Arc::new(Mutex::new(())),
             switch_lock: Arc::new(Mutex::new(())),
             cancel_tx: Arc::new(cancel_tx),
@@ -123,7 +145,82 @@ impl AppState {
             cache: Arc::new(RwLock::new(MetadataCache::default())),
             backend_healthy: Arc::new(AtomicBool::new(false)),
             switch_ready_timeout: opts.switch_ready_timeout,
+            request_timeout_override: None,
+            drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_tokens_limit: DEFAULT_MAX_TOKENS_LIMIT,
         }
+    }
+
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout_override = Some(timeout);
+        self
+    }
+
+    pub fn with_drain_timeout(mut self, timeout: Duration) -> Self {
+        self.drain_timeout = timeout;
+        self
+    }
+
+    pub fn with_max_body_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_body_bytes = max_bytes.max(1);
+        self
+    }
+
+    pub fn with_max_tokens_limit(mut self, limit: u32) -> Self {
+        self.max_tokens_limit = limit.max(1);
+        self
+    }
+
+    pub fn effective_request_timeout(&self, cfg_timeout_secs: u64) -> Duration {
+        self.request_timeout_override
+            .unwrap_or_else(|| Duration::from_secs(cfg_timeout_secs.max(5)))
+    }
+
+    pub(crate) fn begin_request_guard(&self) -> ActiveRequestGuard {
+        self.active_requests.fetch_add(1, Ordering::AcqRel);
+        ActiveRequestGuard {
+            active: self.active_requests.clone(),
+            notify: self.drain_notify.clone(),
+        }
+    }
+
+    /// Enter draining mode (fails `/ready` and rejects new inference requests with 503),
+    /// wait up to `timeout` for in-flight requests to complete, then cancel any stragglers.
+    /// Returns `true` if all requests drained cleanly before timeout.
+    pub async fn begin_shutdown_drain(&self, timeout: Duration) -> bool {
+        self.draining.store(true, Ordering::Release);
+        let drained = tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.drain_notify.notified();
+                if self.active_requests.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .is_ok();
+
+        if !drained {
+            warn!(
+                remaining = self.active_requests.load(Ordering::Acquire),
+                timeout_ms = timeout.as_millis() as u64,
+                "shutdown drain timed out; cancelling remaining active requests"
+            );
+            self.trigger_cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let notified = self.drain_notify.notified();
+                    if self.active_requests.load(Ordering::Acquire) == 0 {
+                        return;
+                    }
+                    notified.await;
+                }
+            })
+            .await;
+        }
+        drained
     }
 
     pub async fn cached_gguf_layout(&self, path: &Path) -> Option<GgufLayout> {
@@ -228,59 +325,15 @@ impl AppState {
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-async fn api_auth_middleware(
-    State(state): State<AppState>,
-    req: Request<Body>,
-    next: Next,
-) -> Response {
-    let required = state.config.read().await.api_token.clone();
-    if let Some(expected) = required.filter(|t| !t.trim().is_empty()) {
-        let auth = req
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "));
-        match auth {
-            Some(got) if constant_time_eq(got.as_bytes(), expected.as_bytes()) => {}
-            _ => {
-                if req.uri().path().starts_with("/v1/") {
-                    return openai_error(
-                        StatusCode::UNAUTHORIZED,
-                        "authentication_error",
-                        "invalid_api_key",
-                        None,
-                        "Missing or invalid Bearer token",
-                    );
-                }
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({"error": "unauthorized", "message": "Missing or invalid Bearer token"})),
-                )
-                    .into_response();
-            }
-        }
-    }
-    next.run(req).await
-}
-
 async fn engine_index() -> Json<Value> {
     Json(json!({
         "engine": "zwaan",
         "service": "zwaand",
         "version": zwaan_core::VERSION,
         "openai_base": "/v1",
-        "health": "/health"
+        "health": "/health",
+        "ready": "/ready",
+        "metrics": "/metrics"
     }))
 }
 
@@ -288,8 +341,11 @@ pub fn build_router(state: AppState) -> Router {
     let api_routes = Router::new()
         .route("/api/status", get(api_status))
         .route("/api/capabilities", get(api_capabilities))
+        .route("/api/metrics", get(api_metrics))
+        .route("/metrics", get(prometheus_metrics))
         .route("/api/models", get(api_models))
         .route("/api/models/switch", post(api_switch_model))
+        .route("/api/models/unload", post(api_unload_model))
         .route("/api/loras", get(api_get_loras).post(api_set_loras))
         .route("/api/chat", post(api_chat))
         .route("/api/chat/stop", post(api_chat_stop))
@@ -300,6 +356,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(v1_chat_completions))
         .route("/v1/completions", post(v1_completions))
         .route("/v1/embeddings", post(v1_embeddings))
+        .layer(axum::extract::DefaultBodyLimit::disable())
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            body_limit_middleware,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             api_auth_middleware,
@@ -307,8 +368,10 @@ pub fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/health", get(health))
+        .route("/ready", get(ready))
         .route("/", get(engine_index))
         .merge(api_routes)
+        .layer(middleware::from_fn(request_id_middleware))
         .with_state(state)
 }
 
@@ -646,233 +709,4 @@ async fn api_status(State(state): State<AppState>) -> Json<Value> {
         "supervisor": sup,
         "busy": state.active_requests.load(Ordering::Relaxed) > 0,
     }))
-}
-
-async fn api_models(State(state): State<AppState>) -> Json<Value> {
-    let cfg = state.config.read().await.clone();
-    let repo_root = state.repo_root.clone();
-    let cache = state.cache.clone();
-    let models = tokio::task::spawn_blocking(move || {
-        let dirs = default_model_scan_dirs(repo_root.as_deref(), cfg.model_dirs.as_deref());
-        list_local_models_with_inspector(&dirs, cfg.llama_server_model.as_deref(), |p| {
-            // Check read lock first and perform GGUF disk parsing OUTSIDE the cache lock
-            // so concurrent /api/status and /api/chat requests are never stalled.
-            if let Some(hit) = cache.blocking_read().peek_fresh_gguf(p) {
-                return Some(hit);
-            }
-            let parsed = zwaan_core::gguf::inspect_gguf_layout(p, false).ok()?;
-            cache.blocking_write().insert_gguf(p, parsed.clone());
-            Some(parsed)
-        })
-    })
-    .await
-    .unwrap_or_default();
-    Json(json!({ "models": models }))
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ModelSwitchReq {
-    pub model_path: String,
-    #[serde(default = "default_true")]
-    pub enable_vision: bool,
-    pub num_ctx: Option<u32>,
-    pub vram_profile: Option<String>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-async fn api_switch_model(
-    State(state): State<AppState>,
-    Json(req): Json<ModelSwitchReq>,
-) -> Response {
-    let canon = match ensure_valid_gguf_switch_path(&req.model_path) {
-        Ok(p) => p,
-        Err(msg) => {
-            return (StatusCode::BAD_REQUEST, Json(json!({ "detail": msg }))).into_response();
-        }
-    };
-    if let Some(ref prof) = req.vram_profile {
-        if !VRAM_PROFILES.contains(&prof.as_str()) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "detail": format!(
-                        "Geçersiz vram_profile: {prof:?} (izin verilen: {})",
-                        VRAM_PROFILES.join(", ")
-                    )
-                })),
-            )
-                .into_response();
-        }
-    }
-
-    // Serialize model switches and cancel/drain active requests cleanly.
-    let _switch_guard = state.switch_lock.lock().await;
-    state.trigger_cancel();
-    let _slot_guard = state.slot_lock.lock().await;
-
-    let prev_cfg = state.config.read().await.clone();
-    let mut next_cfg = prev_cfg.clone();
-    next_cfg.llama_server_model = Some(canon.to_string_lossy().into_owned());
-    let mmproj = if req.enable_vision {
-        match_mmproj_for_model(&canon)
-    } else {
-        None
-    };
-    next_cfg.mmproj = mmproj.clone();
-    next_cfg.vision_enabled = req.enable_vision;
-    if let Some(ctx) = req.num_ctx.filter(|&c| c >= 4096 && c != AUTO_NUM_CTX) {
-        next_cfg.num_ctx = ctx;
-    }
-    if let Some(prof) = req.vram_profile {
-        next_cfg.vram_profile = prof;
-    }
-    if next_cfg.load_mode.is_none() {
-        next_cfg.load_mode = Some("auto".into());
-    }
-    next_cfg.spec_type = None;
-
-    let tel = state.telemetry.read().await.clone();
-    // The shared launcher resolves context/KV before planning adapter memory.
-    // Don't estimate adapter VRAM here using unresolved auto sentinels.
-    if !next_cfg.uses_auto_memory_config() {
-        let extra_lora_dirs: Vec<PathBuf> = next_cfg
-            .lora_dirs
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .map(PathBuf::from)
-            .collect();
-        let planned = plan_multi_lora_scales(
-            &canon,
-            &MultiLoraPlanRequest {
-                free_vram_mib: tel.gpu.available.then_some(tel.gpu.free_mib),
-                num_ctx: next_cfg.num_ctx,
-                kv_cache_type: &next_cfg.kv_cache_type,
-                configured_lora_scales: next_cfg.lora_scales.as_deref(),
-                configured_lora_paths: next_cfg.lora_paths.as_deref(),
-                extra_dirs: &extra_lora_dirs,
-                repo_root: state.repo_root.as_deref(),
-                max_adapters: next_cfg.lora_max_adapters,
-                vram_reserve_mib: next_cfg.vram_reserve_mib.unwrap_or(512.0),
-            },
-        );
-        if !planned.is_empty() {
-            next_cfg.lora_scales = Some(
-                planned
-                    .into_iter()
-                    .map(|(p, s)| LoraScaleEntry::Pair(p, s))
-                    .collect(),
-            );
-            next_cfg.lora_paths = None;
-        } else {
-            next_cfg.lora_scales = None;
-            next_cfg.lora_paths = None;
-        }
-    } else if prev_cfg.llama_server_model.as_deref() != next_cfg.llama_server_model.as_deref() {
-        // Clear previous model's explicit LoRAs so the auto launcher re-discovers for the new GGUF.
-        next_cfg.lora_scales = None;
-        next_cfg.lora_paths = None;
-    }
-
-    if let Err(e) = next_cfg.save_atomic(&state.config_path) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "detail": format!("Config kaydedilemedi: {e}") })),
-        )
-            .into_response();
-    }
-    *state.config.write().await = next_cfg.clone();
-    *state.last_lora_sig.lock().await = None;
-    state.invalidate_all_caches().await;
-
-    if let Some(ref rt) = state.inprocess {
-        let load_res = rt
-            .load_from_config(
-                &next_cfg,
-                &tel.gpu,
-                tel.ram.as_ref().map(|r| r.available_mib),
-                state.repo_root.as_deref(),
-            )
-            .await;
-        if let Err(err) = load_res {
-            error!(error = %err, "in-process model switch failed; rolling back");
-            let _ = prev_cfg.save_atomic(&state.config_path);
-            *state.config.write().await = prev_cfg.clone();
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({
-                    "ok": false,
-                    "rolled_back": true,
-                    "detail": format!("In-process model yüklenemedi ({err}); önceki konfigürasyona dönüldü."),
-                })),
-            )
-                .into_response();
-        }
-    } else if state.supervisor.is_managed() {
-        let launch_res = state
-            .supervisor
-            .launch_from_config(
-                &next_cfg,
-                &tel.gpu,
-                tel.ram.as_ref().map(|r| r.available_mib),
-                &state.client,
-                &state.upstream_base,
-                state.switch_ready_timeout,
-            )
-            .await;
-
-        if let Err(err) = launch_res {
-            error!(error = %err, "model switch failed; rolling back to previous working config");
-            let mut rolled_back = false;
-            if prev_cfg.save_atomic(&state.config_path).is_ok() {
-                *state.config.write().await = prev_cfg.clone();
-                if prev_cfg.llama_server_model.is_some() {
-                    rolled_back = state
-                        .supervisor
-                        .launch_from_config(
-                            &prev_cfg,
-                            &tel.gpu,
-                            tel.ram.as_ref().map(|r| r.available_mib),
-                            &state.client,
-                            &state.upstream_base,
-                            state.switch_ready_timeout,
-                        )
-                        .await
-                        .is_ok();
-                } else {
-                    state.supervisor.stop_child().await;
-                    rolled_back = true;
-                }
-            }
-            return (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({
-                    "ok": false,
-                    "rolled_back": rolled_back,
-                    "detail": format!("Yeni model başlatılamadı ({err}); önceki konfigürasyona dönüldü."),
-                })),
-            )
-                .into_response();
-        }
-    }
-
-    let model_name = canon
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("model")
-        .to_string();
-    info!(model = %model_name, profile = %next_cfg.vram_profile, "model switch complete");
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "model_name": model_name,
-            "vram_profile": next_cfg.vram_profile,
-            "mmproj": mmproj,
-        })),
-    )
-        .into_response()
 }

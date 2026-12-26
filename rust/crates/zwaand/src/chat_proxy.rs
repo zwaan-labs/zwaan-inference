@@ -1,9 +1,4 @@
-use std::convert::Infallible;
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
-
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -12,10 +7,14 @@ use axum::Json;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::convert::Infallible;
+use std::path::Path;
 use tokio::sync::watch;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::api::AppState;
+use crate::body_limit::parse_json_value;
+use crate::request_id::{current_request_id, typed_json_error};
 
 #[derive(Deserialize)]
 pub struct ChatReq {
@@ -63,15 +62,11 @@ pub(crate) fn build_layer_k_profile(n_layers: usize, edge_k: u32, mid_k: u32) ->
         .collect()
 }
 
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
 fn sse_event(name: &str, data: Value) -> Result<Event, Infallible> {
     Ok(Event::default().event(name).data(data.to_string()))
-}
-
-pub(crate) struct ActiveRequestGuard(pub(crate) Arc<AtomicUsize>);
-impl Drop for ActiveRequestGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
 }
 
 pub(crate) struct ResolvedLoraIsolation {
@@ -175,20 +170,81 @@ pub async fn api_chat_stop(State(state): State<AppState>) -> Json<Value> {
     Json(json!({ "ok": true, "stopped": stopped }))
 }
 
-pub async fn api_chat(State(state): State<AppState>, Json(req): Json<ChatReq>) -> Response {
+pub async fn api_chat(State(state): State<AppState>, bytes: Bytes) -> Response {
+    let raw = match parse_json_value(&bytes, false) {
+        Ok(v) => v,
+        Err(resp) => {
+            state.metrics.record_invalid();
+            return resp;
+        }
+    };
+    let req: ChatReq = match serde_json::from_value(raw) {
+        Ok(r) => r,
+        Err(e) => {
+            state.metrics.record_invalid();
+            return typed_json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!("Invalid /api/chat payload: {e}"),
+            );
+        }
+    };
+    if req.messages.is_empty() {
+        state.metrics.record_invalid();
+        return typed_json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_value",
+            "'messages' must contain at least one message",
+        );
+    }
+    if req.max_tokens == 0 || req.max_tokens > state.max_tokens_limit {
+        state.metrics.record_invalid();
+        return typed_json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_value",
+            format!(
+                "'max_tokens' must be in 1..={} (got {})",
+                state.max_tokens_limit, req.max_tokens
+            ),
+        );
+    }
+    if state.draining.load(Ordering::Acquire) {
+        state.metrics.record_not_ready();
+        let mut resp = typed_json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_draining",
+            "Server is draining active requests for shutdown.",
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        return resp;
+    }
     let permit = match state.queue_permits.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
-            return (
+            state.metrics.record_queue_full();
+            let mut resp = typed_json_error(
                 StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({
-                    "error": "queue_full",
-                    "message": "Zwaan istek kuyruğu dolu; lütfen aktif isteğin bitmesini bekleyin."
-                })),
-            )
-                .into_response();
+                "queue_full",
+                "Zwaan istek kuyruğu dolu; lütfen aktif isteğin bitmesini bekleyin.",
+            );
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            return resp;
         }
     };
+    if state.draining.load(Ordering::Acquire) {
+        drop(permit);
+        state.metrics.record_not_ready();
+        let mut resp = typed_json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_draining",
+            "Server is draining active requests for shutdown.",
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        return resp;
+    }
     if let Some(ref rt) = state.inprocess {
         return crate::inprocess_http::handle_api_chat_inprocess(
             state.clone(),
@@ -202,25 +258,27 @@ pub async fn api_chat(State(state): State<AppState>, Json(req): Json<ChatReq>) -
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
     let cancel_rx = state.cancel_tx.subscribe();
     let cancel_epoch = *cancel_rx.borrow();
+    let active_guard = state.begin_request_guard();
+    let http_req_id = current_request_id();
 
     tokio::spawn(async move {
         let _permit = permit;
+        let _active_guard = active_guard;
         let _slot = state.slot_lock.lock().await;
-        state.active_requests.fetch_add(1, Ordering::SeqCst);
-        let _active_guard = ActiveRequestGuard(state.active_requests.clone());
 
         let timeout_secs = state.config.read().await.request_timeout_secs.max(5);
+        let req_timeout = state.effective_request_timeout(timeout_secs);
         let run = run_chat_stream(&state, req, &tx, cancel_rx, cancel_epoch);
-        if tokio::time::timeout(Duration::from_secs(timeout_secs), run)
-            .await
-            .is_err()
-        {
-            let _ = tx
-                .send(sse_event(
-                    "error",
-                    json!({ "message": format!("İstek zaman aşımına uğradı ({timeout_secs}s)") }),
-                ))
-                .await;
+        if tokio::time::timeout(req_timeout, run).await.is_err() {
+            state.metrics.record_timed_out();
+            let mut err = json!({
+                "code": "request_timeout",
+                "message": format!("İstek zaman aşımına uğradı ({:.1}s)", req_timeout.as_secs_f64()),
+            });
+            if let Some(ref id) = http_req_id {
+                err["request_id"] = json!(id);
+            }
+            let _ = tx.send(sse_event("error", err)).await;
         }
     });
 

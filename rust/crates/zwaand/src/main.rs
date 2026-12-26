@@ -243,8 +243,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = ctrl_c => {}
             _ = terminate => {}
         }
-        warn!("received shutdown signal; draining active work and stopping backend");
-        shutdown_state.trigger_cancel();
+        warn!("received shutdown signal; draining active requests before stopping backend");
+        let drained = shutdown_state
+            .begin_shutdown_drain(shutdown_state.drain_timeout)
+            .await;
+        if drained {
+            info!("all active requests drained cleanly");
+        }
         let _ = shutdown_tx.send(true);
         if let Some(ref rt) = shutdown_state.inprocess {
             rt.unload().await;

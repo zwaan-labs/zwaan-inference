@@ -685,4 +685,41 @@ mod tests {
             FloorStatus::Unavailable
         );
     }
+
+    #[test]
+    fn cgroup_saturated_zero_breaches_host_floor_while_missing_ram_stays_unavailable() {
+        let mut r_sat = ram_fx(32768.0, 16384.0, 0.0, 0.0);
+        r_sat.cgroup_limit_mib = Some(4096.0);
+        r_sat.cgroup_available_mib = Some(0.0);
+        let rep_sat = SafetyFloorTracker::new(
+            "linux",
+            Some(&r_sat),
+            &GpuTelemetry::cpu_only(),
+            MemorySafetyFloorConfig::default(),
+        )
+        .finalize();
+        let host_sat = rep_sat
+            .floors
+            .iter()
+            .find(|f| f.name == "host_available_floor_bytes")
+            .unwrap();
+        assert_eq!(host_sat.status, FloorStatus::Breach);
+        assert_eq!(host_sat.observed_min, Some(0));
+        assert_eq!(host_sat.configured, Some(256 * MIB));
+
+        let rep_unk = SafetyFloorTracker::new(
+            "linux",
+            None,
+            &GpuTelemetry::cpu_only(),
+            MemorySafetyFloorConfig::default(),
+        )
+        .finalize();
+        let host_unk = rep_unk
+            .floors
+            .iter()
+            .find(|f| f.name == "host_available_floor_bytes")
+            .unwrap();
+        assert_eq!(host_unk.status, FloorStatus::Unavailable);
+        assert_eq!(host_unk.observed_min, None);
+    }
 }

@@ -293,13 +293,14 @@ pub struct ContextParams {
 
 impl Default for ContextParams {
     fn default() -> Self {
+        let (n_threads, n_threads_batch) = crate::planner::default_cpu_threads();
         Self {
             n_ctx: 4096,
             n_batch: 0,
             n_ubatch: 512,
             n_seq_max: 1,
-            n_threads: 4,
-            n_threads_batch: 8,
+            n_threads: n_threads.clamp(1, i32::MAX as usize) as i32,
+            n_threads_batch: n_threads_batch.clamp(1, i32::MAX as usize) as i32,
             kv_offload: true,
             flash_attn: true,
             force_ubatch: false,

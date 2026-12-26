@@ -1,0 +1,421 @@
+// Zwaan Native Dense & MoE Tensor Layout Validator (split from zwaan_arch_desc.cpp).
+// Zero llama.cpp dependencies (links against zwaan_native_core + libggml-base only).
+
+#include "zwaan_arch_desc.h"
+#include "ggml.h"
+
+#include <sstream>
+
+namespace zwaan::native::detail {
+
+ArchValidationResult fail_arch(const std::string & msg) {
+    return ArchValidationResult{false, msg};
+}
+
+bool is_valid_ggml_weight_type(int32_t type_id) {
+    if (type_id < 0 || type_id >= static_cast<int32_t>(GGML_TYPE_COUNT)) {
+        return false;
+    }
+    // Track MXFP4 (39) explicitly as unsupported in Z4.1 until kernel verification lands.
+    const auto t = static_cast<ggml_type>(type_id);
+    if (t == GGML_TYPE_MXFP4) {
+        return false;
+    }
+    if (ggml_type_size(t) == 0 || ggml_blck_size(t) <= 0) {
+        return false;
+    }
+    return true;
+}
+
+bool is_valid_norm_or_bias_type(int32_t type_id) {
+    if (!is_valid_ggml_weight_type(type_id)) { return false; }
+    const auto t = static_cast<ggml_type>(type_id);
+    return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16;
+}
+
+ArchValidationResult check_tensor_1d(
+        const NativeGgufModel &           model,
+        const std::string &               name,
+        int64_t                           expected_ne0,
+        bool                              required,
+        bool                              must_be_dense_float,
+        bool &                            out_present,
+        std::map<std::string, uint32_t> & dtype_counts) {
+    out_present = false;
+    const TensorDesc * td = model.find_tensor(name);
+    if (!td) {
+        if (required) {
+            return fail_arch("missing required tensor '" + name + "'");
+        }
+        return {true, {}};
+    }
+    if (td->n_dims != 1 || td->ne[0] != expected_ne0) {
+        std::ostringstream oss;
+        oss << "tensor '" << name << "' shape mismatch: expected [" << expected_ne0
+            << "] (1D), got n_dims=" << td->n_dims << " [" << td->ne[0] << ", " << td->ne[1] << "]";
+        return fail_arch(oss.str());
+    }
+    if (must_be_dense_float ? !is_valid_norm_or_bias_type(td->quant.type_id)
+                            : !is_valid_ggml_weight_type(td->quant.type_id)) {
+        return fail_arch("tensor '" + name + "' has unsupported dtype '" + td->quant.type_name + "'");
+    }
+    out_present = true;
+    dtype_counts[td->quant.type_name]++;
+    return {true, {}};
+}
+
+ArchValidationResult check_tensor_2d(
+        const NativeGgufModel &           model,
+        const std::string &               name,
+        int64_t                           expected_ne0,
+        int64_t                           expected_ne1,
+        bool                              required,
+        bool &                            out_present,
+        int32_t &                         out_dtype,
+        std::map<std::string, uint32_t> & dtype_counts) {
+    out_present = false;
+    out_dtype   = -1;
+    const TensorDesc * td = model.find_tensor(name);
+    if (!td) {
+        if (required) {
+            return fail_arch("missing required tensor '" + name + "'");
+        }
+        return {true, {}};
+    }
+    if (td->n_dims != 2 || td->ne[0] != expected_ne0 || td->ne[1] != expected_ne1) {
+        std::ostringstream oss;
+        oss << "tensor '" << name << "' shape mismatch: expected [" << expected_ne0
+            << ", " << expected_ne1 << "] (2D), got n_dims=" << td->n_dims
+            << " [" << td->ne[0] << ", " << td->ne[1] << "]";
+        return fail_arch(oss.str());
+    }
+    if (!is_valid_ggml_weight_type(td->quant.type_id)) {
+        return fail_arch("tensor '" + name + "' has unsupported dtype '" + td->quant.type_name + "'");
+    }
+    const int64_t blck = ggml_blck_size(static_cast<ggml_type>(td->quant.type_id));
+    if (blck <= 0 || (expected_ne0 % blck) != 0) {
+        std::ostringstream oss;
+        oss << "tensor '" << name << "' ne[0]=" << expected_ne0
+            << " is not divisible by dtype '" << td->quant.type_name << "' block size " << blck;
+        return fail_arch(oss.str());
+    }
+    out_present = true;
+    out_dtype   = td->quant.type_id;
+    dtype_counts[td->quant.type_name]++;
+    return {true, {}};
+}
+
+ArchValidationResult check_tensor_3d(
+        const NativeGgufModel &           model,
+        const std::string &               name,
+        int64_t                           expected_ne0,
+        int64_t                           expected_ne1,
+        int64_t                           expected_ne2,
+        bool                              required,
+        bool &                            out_present,
+        std::map<std::string, uint32_t> & dtype_counts) {
+    out_present = false;
+    const TensorDesc * td = model.find_tensor(name);
+    if (!td) {
+        if (required) {
+            return fail_arch("missing required tensor '" + name + "'");
+        }
+        return {true, {}};
+    }
+    if (td->n_dims != 3 || td->ne[0] != expected_ne0 ||
+        td->ne[1] != expected_ne1 || td->ne[2] != expected_ne2) {
+        std::ostringstream oss;
+        oss << "tensor '" << name << "' shape mismatch: expected [" << expected_ne0
+            << ", " << expected_ne1 << ", " << expected_ne2 << "] (3D), got n_dims="
+            << td->n_dims << " [" << td->ne[0] << ", " << td->ne[1] << ", " << td->ne[2] << "]";
+        return fail_arch(oss.str());
+    }
+    if (!is_valid_ggml_weight_type(td->quant.type_id)) {
+        return fail_arch("tensor '" + name + "' has unsupported dtype '" + td->quant.type_name + "'");
+    }
+    const int64_t blck = ggml_blck_size(static_cast<ggml_type>(td->quant.type_id));
+    if (blck <= 0 || (expected_ne0 % blck) != 0) {
+        std::ostringstream oss;
+        oss << "tensor '" << name << "' ne[0]=" << expected_ne0
+            << " is not divisible by dtype '" << td->quant.type_name << "' block size " << blck;
+        return fail_arch(oss.str());
+    }
+    out_present = true;
+    dtype_counts[td->quant.type_name]++;
+    return {true, {}};
+}
+
+ArchValidationResult validate_dense_moe_arch_and_tensors(
+        const NativeGgufModel & model,
+        ModelArchDesc &         out_desc) {
+    const ModelMetadata & meta = model.metadata();
+    const bool is_gemma4_any = (out_desc.kind == ArchKind::Gemma4Dense || out_desc.kind == ArchKind::Gemma4Moe);
+
+    // Validate global tensors before any allocation.
+    bool present = false;
+    int32_t dtype_tmp = -1;
+    auto r = check_tensor_2d(model, "token_embd.weight", out_desc.n_embd, out_desc.n_vocab,
+                             true, present, out_desc.token_embd_dtype, out_desc.tensor_dtype_counts);
+    if (!r) { return r; }
+
+    r = check_tensor_1d(model, "output_norm.weight", out_desc.n_embd, true, true,
+                        present, out_desc.tensor_dtype_counts);
+    if (!r) { return r; }
+
+    bool has_output_w = false;
+    r = check_tensor_2d(model, "output.weight", out_desc.n_embd, out_desc.n_vocab,
+                        false, has_output_w, out_desc.output_dtype, out_desc.tensor_dtype_counts);
+    if (!r) { return r; }
+    if (!has_output_w) {
+        out_desc.tie_word_embeddings = true;
+        out_desc.output_dtype = out_desc.token_embd_dtype;
+    }
+
+    r = check_tensor_1d(model, "output.bias", out_desc.n_vocab, false, true,
+                        out_desc.has_output_bias, out_desc.tensor_dtype_counts);
+    if (!r) { return r; }
+
+    if (out_desc.ple_dim > 0) {
+        r = check_tensor_2d(model, "per_layer_token_embd.weight",
+                            out_desc.ple_dim * out_desc.n_layers, out_desc.n_vocab,
+                            true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+        if (!r) { return r; }
+        r = check_tensor_2d(model, "per_layer_model_proj.weight",
+                            out_desc.n_embd, out_desc.ple_dim * out_desc.n_layers,
+                            true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+        if (!r) { return r; }
+        r = check_tensor_1d(model, "per_layer_proj_norm.weight",
+                            out_desc.ple_dim, true, true, present, out_desc.tensor_dtype_counts);
+        if (!r) { return r; }
+    }
+
+    if (is_gemma4_any && model.find_tensor("rope_freqs.weight") != nullptr) {
+        r = check_tensor_1d(model, "rope_freqs.weight", out_desc.rope_dim / 2, true, true,
+                            present, out_desc.tensor_dtype_counts);
+        if (!r) { return r; }
+    }
+
+    // Validate every transformer layer's tensors.
+    const bool req_pre_norm  = (out_desc.residual_style != ResidualStyle::PostNorm);
+    const bool req_post_norm = (out_desc.residual_style != ResidualStyle::PreNorm);
+
+    out_desc.layer_biases.resize(static_cast<size_t>(out_desc.n_layers));
+    for (int64_t il = 0; il < out_desc.n_layers; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        auto & bf = out_desc.layer_biases[static_cast<size_t>(il)];
+        const int64_t hd_k = out_desc.head_dim_k_at(il);
+        const int64_t hd_v = out_desc.head_dim_v_at(il);
+        const int64_t hkv_l = out_desc.head_kv_at(il);
+        const int64_t q_dim_l = out_desc.n_head * hd_k;
+        const int64_t kv_k_l  = hkv_l * hd_k;
+        const int64_t kv_v_l  = hkv_l * hd_v;
+        const bool has_kv_l   = (out_desc.kv_source_at(il) < 0);
+        bf.has_kv = has_kv_l;
+        const int64_t q_norm_dim = out_desc.qk_norm_full_width ? q_dim_l : hd_k;
+        const int64_t k_norm_dim = (out_desc.kind == ArchKind::Olmoe)
+            ? out_desc.n_embd
+            : (out_desc.qk_norm_full_width ? kv_k_l : hd_k);
+
+        r = check_tensor_1d(model, p + "attn_norm.weight", out_desc.n_embd, req_pre_norm, true,
+                            bf.has_attn_norm, out_desc.tensor_dtype_counts);
+        if (!r) { return r; }
+
+        r = check_tensor_2d(model, p + "attn_q.weight", out_desc.n_embd, q_dim_l,
+                            true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+        if (!r) { return r; }
+        r = check_tensor_1d(model, p + "attn_q.bias", q_dim_l, false, true,
+                            bf.has_q_bias, out_desc.tensor_dtype_counts);
+        if (!r) { return r; }
+
+        if (has_kv_l) {
+            r = check_tensor_2d(model, p + "attn_k.weight", out_desc.n_embd, kv_k_l,
+                                true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = check_tensor_1d(model, p + "attn_k.bias", kv_k_l, false, true,
+                                bf.has_k_bias, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+
+            r = check_tensor_2d(model, p + "attn_v.weight", out_desc.n_embd, kv_v_l,
+                                !is_gemma4_any, bf.has_v_weight, dtype_tmp, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = check_tensor_1d(model, p + "attn_v.bias", kv_v_l, false, true,
+                                bf.has_v_bias, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+        } else {
+            bf.has_v_weight = false;
+        }
+
+        r = check_tensor_2d(model, p + "attn_output.weight", q_dim_l, out_desc.n_embd,
+                            true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+        if (!r) { return r; }
+        r = check_tensor_1d(model, p + "attn_output.bias", out_desc.n_embd, false, true,
+                            bf.has_o_bias, out_desc.tensor_dtype_counts);
+        if (!r) { return r; }
+
+        if (out_desc.use_qk_norm) {
+            r = check_tensor_1d(model, p + "attn_q_norm.weight", q_norm_dim, true, true,
+                                bf.has_q_norm, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+            if (has_kv_l) {
+                r = check_tensor_1d(model, p + "attn_k_norm.weight", k_norm_dim, true, true,
+                                    bf.has_k_norm, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+            }
+        }
+
+        if (is_gemma4_any) {
+            if (!out_desc.is_swa_layer[static_cast<size_t>(il)] && model.find_tensor("rope_freqs.weight") != nullptr) {
+                bf.has_rope_freqs = true;
+            }
+            r = check_tensor_1d(model, p + "layer_output_scale.weight", 1, false, true,
+                                bf.has_out_scale, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+        }
+
+        if (req_post_norm) {
+            r = check_tensor_1d(model, p + "post_attention_norm.weight", out_desc.n_embd, true, true,
+                                bf.has_attn_post_norm, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+        }
+
+        r = check_tensor_1d(model, p + "ffn_norm.weight", out_desc.n_embd, req_pre_norm, true,
+                            bf.has_ffn_norm, out_desc.tensor_dtype_counts);
+        if (!r) { return r; }
+
+        // Check MoE vs dense FFN per layer (allows mixed leading dense + MoE layers).
+        bool has_router = false;
+        if (out_desc.moe.enabled) {
+            r = check_tensor_2d(model, p + "ffn_gate_inp.weight", out_desc.n_embd, out_desc.moe.n_expert,
+                                il >= meta.leading_dense_block_count,
+                                has_router, dtype_tmp, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+        } else if (model.find_tensor(p + "ffn_gate_inp.weight") != nullptr) {
+            return fail_arch("unexpected MoE router tensor '" + p + "ffn_gate_inp.weight' in dense architecture '" +
+                             meta.architecture + "'");
+        }
+
+        if (out_desc.moe.enabled && has_router) {
+            bf.has_moe = true;
+            r = check_tensor_1d(model, p + "ffn_gate_inp.bias", out_desc.moe.n_expert, false, true,
+                                bf.has_moe_router_bias, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+
+            r = check_tensor_3d(model, p + "ffn_gate_up_exps.weight",
+                                out_desc.n_embd, out_desc.moe.n_ff_exp * 2, out_desc.moe.n_expert,
+                                false, bf.has_fused_gate_up_exps, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+            if (!bf.has_fused_gate_up_exps) {
+                r = check_tensor_3d(model, p + "ffn_gate_exps.weight",
+                                    out_desc.n_embd, out_desc.moe.n_ff_exp, out_desc.moe.n_expert,
+                                    true, present, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = check_tensor_3d(model, p + "ffn_up_exps.weight",
+                                    out_desc.n_embd, out_desc.moe.n_ff_exp, out_desc.moe.n_expert,
+                                    true, present, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+            }
+            r = check_tensor_3d(model, p + "ffn_down_exps.weight",
+                                out_desc.moe.n_ff_exp, out_desc.n_embd, out_desc.moe.n_expert,
+                                true, present, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = check_tensor_1d(model, p + "ffn_down_exps.scale", out_desc.moe.n_expert,
+                                false, true, bf.has_down_exps_scale, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+
+            if (out_desc.kind == ArchKind::Gemma4Moe) {
+                r = check_tensor_1d(model, p + "ffn_gate_inp.scale", out_desc.n_embd,
+                                    true, true, bf.has_moe_router_scale, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = check_tensor_1d(model, p + "pre_ffw_norm_2.weight", out_desc.n_embd,
+                                    true, true, present, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = check_tensor_1d(model, p + "post_ffw_norm_1.weight", out_desc.n_embd,
+                                    true, true, present, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = check_tensor_1d(model, p + "post_ffw_norm_2.weight", out_desc.n_embd,
+                                    true, true, present, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                bf.has_gemma4_moe_norms = true;
+                // Gemma 4 MoE executes a parallel shared dense FFN alongside routed experts.
+                r = check_tensor_2d(model, p + "ffn_gate.weight", out_desc.n_embd, out_desc.n_ff,
+                                    true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = check_tensor_2d(model, p + "ffn_up.weight", out_desc.n_embd, out_desc.n_ff,
+                                    true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = check_tensor_2d(model, p + "ffn_down.weight", out_desc.n_ff, out_desc.n_embd,
+                                    true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+            }
+
+            if (out_desc.moe.has_shared_expert && out_desc.moe.n_ff_shexp > 0) {
+                r = check_tensor_2d(model, p + "ffn_gate_shexp.weight", out_desc.n_embd, out_desc.moe.n_ff_shexp,
+                                    true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = check_tensor_2d(model, p + "ffn_up_shexp.weight", out_desc.n_embd, out_desc.moe.n_ff_shexp,
+                                    true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = check_tensor_2d(model, p + "ffn_down_shexp.weight", out_desc.moe.n_ff_shexp, out_desc.n_embd,
+                                    true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                bf.has_shared_expert = true;
+                if (out_desc.moe.has_shared_expert_gate) {
+                    r = check_tensor_1d(model, p + "ffn_gate_inp_shexp.weight", out_desc.n_embd,
+                                        true, true, bf.has_shared_expert_gate, out_desc.tensor_dtype_counts);
+                    if (!r) { return r; }
+                }
+            }
+        } else {
+            r = check_tensor_2d(model, p + "ffn_gate.weight", out_desc.n_embd, out_desc.n_ff,
+                                true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = check_tensor_1d(model, p + "ffn_gate.bias", out_desc.n_ff, false, true,
+                                bf.has_ffn_gate_bias, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+
+            r = check_tensor_2d(model, p + "ffn_up.weight", out_desc.n_embd, out_desc.n_ff,
+                                true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = check_tensor_1d(model, p + "ffn_up.bias", out_desc.n_ff, false, true,
+                                bf.has_ffn_up_bias, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+
+            r = check_tensor_2d(model, p + "ffn_down.weight", out_desc.n_ff, out_desc.n_embd,
+                                true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = check_tensor_1d(model, p + "ffn_down.bias", out_desc.n_embd, false, true,
+                                bf.has_ffn_down_bias, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+        }
+
+        if (req_post_norm) {
+            r = check_tensor_1d(model, p + "post_ffw_norm.weight", out_desc.n_embd, true, true,
+                                bf.has_ffn_post_norm, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+        }
+
+        if (out_desc.ple_dim > 0) {
+            r = check_tensor_2d(model, p + "inp_gate.weight", out_desc.n_embd, out_desc.ple_dim,
+                                true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = check_tensor_2d(model, p + "proj.weight", out_desc.ple_dim, out_desc.n_embd,
+                                true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = check_tensor_1d(model, p + "post_norm.weight", out_desc.n_embd,
+                                true, true, present, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+            bf.has_ple = true;
+        }
+
+        if (bf.has_q_bias || bf.has_k_bias || bf.has_v_bias) {
+            out_desc.any_qkv_bias = true;
+        }
+        if (bf.has_o_bias) {
+            out_desc.any_wo_bias = true;
+        }
+    }
+
+    return {true, {}};
+}
+
+} // namespace zwaan::native::detail

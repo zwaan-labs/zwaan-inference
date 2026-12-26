@@ -93,6 +93,20 @@ pub fn read_cgroup_v2_memory_from(
     )
 }
 
+pub fn parse_proc_stat_majflt(text: &str) -> Option<u64> {
+    // Process comm field in `/proc/self/stat` can contain spaces and `)`; anchor at the last `)`.
+    let after_comm = text.rsplit_once(')')?.1;
+    // Fields after `)` start at field 3 (`state`); `majflt` is field 12 => index 9 (0-based).
+    after_comm.split_whitespace().nth(9)?.parse::<u64>().ok()
+}
+
+pub fn parse_proc_io_read_bytes(text: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let mut it = line.split_whitespace();
+        (it.next() == Some("read_bytes:")).then(|| it.next().and_then(|v| v.parse::<u64>().ok()))?
+    })
+}
+
 pub fn read_ram_metrics_from(meminfo_path: &Path) -> Option<RamMetrics> {
     let text = fs::read_to_string(meminfo_path).ok()?;
     let mut total_kb: Option<u64> = None;
@@ -130,6 +144,7 @@ pub fn read_ram_metrics_from(meminfo_path: &Path) -> Option<RamMetrics> {
         psi_full_avg10: None,
         available_is_estimated: None,
         memory_pressure_level: None,
+        ..Default::default()
     })
 }
 
@@ -144,6 +159,12 @@ pub(crate) fn read_ram_metrics_linux() -> Option<RamMetrics> {
         let (s10, f10) = parse_psi_memory_text(&psi_text);
         m.psi_some_avg10 = s10;
         m.psi_full_avg10 = f10;
+    }
+    if let Ok(stat_text) = fs::read_to_string("/proc/self/stat") {
+        m.major_page_faults = parse_proc_stat_majflt(&stat_text);
+    }
+    if let Ok(io_text) = fs::read_to_string("/proc/self/io") {
+        m.disk_read_bytes = parse_proc_io_read_bytes(&io_text);
     }
     Some(m)
 }

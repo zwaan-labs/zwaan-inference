@@ -51,5 +51,8 @@ pub(crate) fn read_ram_metrics_windows() -> Option<RamMetrics> {
         psi_full_avg10: None,
         available_is_estimated: None,
         memory_pressure_level: None,
+        win_commit_total_mib: Some(round1((ms.ull_total_page_file as f64) / (1024.0 * 1024.0))),
+        win_commit_avail_mib: Some(round1((ms.ull_avail_page_file as f64) / (1024.0 * 1024.0))),
+        ..Default::default()
     })
 }

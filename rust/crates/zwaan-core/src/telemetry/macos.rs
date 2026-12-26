@@ -38,15 +38,15 @@ pub(crate) fn read_ram_metrics_macos() -> Option<RamMetrics> {
         }
     }
 
-    let memory_pressure_level = crate::hw_discovery::macos_cpu::sysctl_u64(
-        "kern.memorystatus_vm_pressure_level",
-    )
-    .map(|level| match level {
+    let raw_pressure_level =
+        crate::hw_discovery::macos_cpu::sysctl_u64("kern.memorystatus_vm_pressure_level");
+    let memory_pressure_level = raw_pressure_level.map(|level| match level {
         1 => "normal".to_string(),
         2 => "warn".to_string(),
         4 => "critical".to_string(),
         other => format!("unknown({other})"),
     });
+    let memorystatus_pressure_level = raw_pressure_level.and_then(|l| u32::try_from(l).ok());
 
     let total_mib = (total_bytes as f64) / (1024.0 * 1024.0);
     let avail_mib = (avail_bytes as f64) / (1024.0 * 1024.0);
@@ -65,5 +65,7 @@ pub(crate) fn read_ram_metrics_macos() -> Option<RamMetrics> {
         psi_full_avg10: None,
         available_is_estimated: Some(true),
         memory_pressure_level,
+        memorystatus_pressure_level,
+        ..Default::default()
     })
 }

@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -94,7 +95,22 @@ struct ZwaanHostMemorySnapshot {
         return avail;
     }
 
-    // Effective free host RAM excluding clean file cache (0 = unknown on Win32 / synthetic fixtures).
+    // Distinguishes unknown free RAM (mem_free_bytes == 0 && cgroup_limit_bytes == 0)
+    // from a genuinely exhausted cgroup ceiling (cgroup_limit_bytes > 0 && current >= limit -> 0).
+    bool has_effective_free_bytes() const {
+        return mem_free_bytes > 0 || cgroup_limit_bytes > 0;
+    }
+
+    std::optional<size_t> effective_free_bytes_opt() const {
+        if (!has_effective_free_bytes()) {
+            return std::nullopt;
+        }
+        return effective_free_bytes();
+    }
+
+    // Effective free host RAM excluding clean file cache.
+    // Note: 0 is ambiguous for callers that do not check has_effective_free_bytes() /
+    // effective_free_bytes_opt() (e.g., Win32/unknown vs exhausted cgroup ceiling).
     size_t effective_free_bytes() const {
         size_t f = mem_free_bytes;
         if (cgroup_limit_bytes > 0) {

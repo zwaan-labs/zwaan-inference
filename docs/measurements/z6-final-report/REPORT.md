@@ -1,7 +1,7 @@
 # Zwaan Native Inference — Z6 Final Performance, Quality & Safety Report
 
-- **Integrated `origin/main` SHA:** `7b25ce6561a61928050820ffd9e62853007370e4`
-- **Integrated tree SHA:** `a73b24776813e853061de9a4460edeca132dcd64`
+- **Integrated `origin/main` SHA:** `293fc970dea704ac914d0bfaf90a1c95f647404c` (PR `#100` closure commit; base code commit `7b25ce6561a61928050820ffd9e62853007370e4`)
+- **Integrated tree SHA:** `be6700881e77d341d9e078c07201e8905cc24934` (base code tree `a73b24776813e853061de9a4460edeca132dcd64`)
 - **Report date:** `2026-12-26`
 - **Provenance bundle:** [`provenance/`](provenance/) (`23` sanitized JSON/JSONL/text files, `208.2 KiB`, [`SHA256SUMS.txt`](provenance/SHA256SUMS.txt); zero binaries, zero home paths/PII)
 - **Public C ABI:** `47` `T zwaan_*` symbols ([`provenance/abi_symbols_47.txt`](provenance/abi_symbols_47.txt)), set-identical (47 symbols, `LC_ALL=C` sorted); `ZERO_LIBLLAMA`, `ZERO_LIBGOMP` on shipping native runtime & CPU plugin
@@ -23,7 +23,7 @@
 | `#97` | Telemetry | `2026-12-25T19:44:33Z` | `6b38a646` | Dynamic memory safety floor tracking (`safety_floor.rs`) & `nootxlm` optional extension notes |
 | `#98` | Z6.7 | `2026-12-25T20:51:12Z` | `e57ead51` | Zero-patch persistent per-context CPU thread pool (`poll=5`, adaptive `poll=0` at `n >= logical_cores`) |
 | `#99` | Issue `#96` | `2026-12-25T21:16:55Z` | `7b25ce65` | Multi-candidate adaptive placement, policy-gated `q8_0` KV candidacy, `bench_report` unification |
-| `#100` | Closure | *pending* | `sprint/z6-final-report` | This report, provenance bundle, sprint summary, and Z7 GO/NO-GO |
+| `#100` | Closure | `2026-12-26` | `293fc970` | This report, provenance bundle, sprint summary, and Z7 GO/NO-GO |
 
 ## 2. Reference Hardware & Portability Principles
 
@@ -56,7 +56,7 @@
 | Engine | OK | First Start Med (s) | Load Med (s) | P2 Span Med (tok/s) | P2 Warm Med | P2 PP Med | ITL p50/p95/p99 (ms) | Peak RSS Max (MiB) | Peak VRAM Raw (MiB) | Min Free VRAM | Swap Delta Max | `libgomp` |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | **Zwaan Z6.6** (`b644977`) | `6/6` | `45.04` | `20.66` | **`23.756`** (`+24.5%`) | `23.286` | **`46.57`** | `41.3 / 47.3 / 54.1` | `17,028.0` | `3,430` | `364` | `2,218.8` | **no** |
-| **Zwaan Z6.6 A2** (`stab_gates`) | `6/6` (`5/6` `ec=1/393`) | — | — | **`26.249`** (`+31.5%`) | — | — | — | — | — | — | — | **no** |
+| **Zwaan Z6.6 A2** (`stab_gates`) | `6/6` (`5/6` `ec=1/393`) | — | — | **`26.249`** (`+31.5%` vs its own `R.span_med=19.955` in unbundled `stab_gates/gemma26_nootxlm_summary.json`) | — | — | — | — | — | — | — | **no** |
 | `llama.cpp 1579b02` (`R`) | `6/6` | `2.31` | `10.44` | `19.081` | `0.0` | `37.11` | `52.5 / 56.7 / 59.3` | `14,620.2` | `2,624` | `1,170` | `0.0` | yes |
 
 - **`fresh_untouched_eval.txt` (`ctx=512, gen=256, ov=0.08, b644977`):** `f16` (`ec=460`, `2` trials): span med `30.90 / 30.51`, warm med `32.12 / 31.63` (`swap_d=1,879 / 1,963 MiB`); `q8_mix` (`ec=473`): span med `30.54`, warm med `31.50` (`swap_d=1,926 MiB`; one `q8_0` trial had `ec=0 host_pressure_critical` at `20.89`).
@@ -116,12 +116,12 @@ Root-cause attribution from Study B (`#182`) showed the entire Z6.2 vs Z6.6 `Gem
 
 ### 4.2 Matched 3-Way (`T0` `OMP=OFF tp=NULL` vs `T2pr` `OMP=ON libgomp` vs `TP` `OMP=OFF poll=5`) ([`z67_matched_main.jsonl`](provenance/z67_matched_main.jsonl), [`z67_sweep.jsonl`](provenance/z67_sweep.jsonl), [`z67_dense.jsonl`](provenance/z67_dense.jsonl), [`z67_t8_pp512_ab.jsonl`](provenance/z67_t8_pp512_ab.jsonl))
 
-- **`Gemma-4-26B rp=0 ec=lfu` (`ec_cap=400, hit=0.4085`):** `T0` `24.76–24.95` (`cpu_miss 21.6–21.8s`) | `T2pr` `31.01–31.39` (`15.7–16.0s`) | **`TP` `32.97–33.34` span / `33.93–34.42` warm (`14.3–14.5s`) — `+33.4%` vs `T0`, `+6.5%` vs GCC `libgomp`**.
+- **`Gemma-4-26B rp=0 ec=lfu` (`ec_cap=400, hit=0.4085`):** `T0` `24.76–24.95` (mean `24.855`, `cpu_miss 21.6–21.8s`) | `T2pr` `31.01–31.39` (mean `31.200`, `15.7–16.0s`) | **`TP` `32.97–33.34` span (mean `33.110`) / `33.93–34.42` warm (`14.3–14.5s`) — `+33.2%` mean vs `T0` (`+33.6%` max/max), `+6.1%` mean vs GCC `libgomp` (`+6.2%` max/max)**.
 - **`OLMoE moe-cpu`:** `T0` `49.67/52.64` | `T2pr` `59.81/59.35` | **`TP` `63.79/64.57` (`+28.4%` vs `T0`, `+6.7%` vs `T2pr`, `p50=15.37 ms`)**. `OLMoE gpu`: flat `208.19–208.48`.
 - **`Qwen4-35B-A3B` warm (`rp=0, ec=off, hs=0, gen=64`):** `T0` `8.39` (`majflt=312, sw_d=58.8M`) | `T2pr` `16.60` (`majflt=89`) | **`TP` `16.10` (`pp=33.6, nvcsw=17.4k, majflt=5, sw_d=0.0`)**.
 - **`Gemma-4-E4B` (`gpu`):** `T0` `44.38 (pp 184.1, p99 86.6)` -> **`TP` `49.98 (pp 763.2, p99 21.55, +12.6%)`**. `Qwen3.5-0.8B`: `168.54 -> 168.46`. `Qwen2.5-0.5B`: `329.59 -> 334.55`.
 - **Adaptive `poll=0` at `n >= logical_cores` (`t=8`):** eliminated the initial `t=8` `poll=5` oversubscription cliff (`7.48 t/s, p99=3,201 ms`) to **`19.20 / 19.04 t/s, p99=129.68 ms`** (`g26_t8_TP_auto_unset_v2`); `pp=512 (4/8)`: **`44.2 tok/s`** (vs `T0` `43.2`).
-- **Bit-exact parity (`T0` vs `TP`, [`z67_parity.jsonl`](provenance/z67_parity.jsonl)):** `max_abs=0.0, rms=0.0, cosine=1.0, kl=0.0, top1=1.0, top5=5.0/5` across **all 6 models**.
+- **Bit-exact parity (`T0` vs `TP`, [`z67_parity.jsonl`](provenance/z67_parity.jsonl), single-position `n_pos=1`):** `max_abs=0.0, rms=0.0, cosine=1.0, kl=0.0, top1=1.0, top5=5.0/5` across **all 6 models** (separate multi-position `n_pos=32` suites appear in `quality_results.jsonl`, `issue96_q8_kl_ppl.jsonl`, `olmoe_ppl`, and `q05_ppl`).
 - **Honest disclosures:** (a) `rp=1` `TP` vs `T2pr` was **unmatched** (`ec_cap=0` vs `460` under residual host swap `2,737–3,601 MiB`, though `rp1_TP` beat matched `ec_cap=0` `rp1_T0` `25.87` vs `20.01`, `+29.3%`); (b) `g26_rp0_lfu_TP_t4` in `matched_main.jsonl` had a transient prompt-1 spike (`p1=10.41, p99=597.6 ms, temp_peak=97°C`, not reproduced in the `3` clean `poll=5` repeats); (c) `eff_n >= topo.logical_cores` also sets `poll=0` on flat/non-SMT CPUs when `n_threads == logical_cores`.
 
 ## 5. Memory Safety Floors & Repack Trade-Off Validation (`#97`, Integrated `7b25ce65`)
@@ -151,8 +151,8 @@ Artifacts: [`provenance/repack_tradeoff.jsonl`](provenance/repack_tradeoff.jsonl
 | `high_pressure` | `adaptive_default` | 1 | T | `35.68` | `14.76` | `400` (F) | `0` | `0` | `2,236.4` | `35,846` | `59.61` | `9.87` | `P,B,P,P` |
 
 - **Watchdog abort detail (`cold_fadvise:repack_on_a2`):** `swap_delta_mib=2507.4>=2500.0`, `swap_free_floor_bytes` `BREACH` (`23` samples / `3,048 ms`, `observed_min=26.3 MiB`, `peak_swap=4,581.7 MiB`, `peak_anon=6,541.6 MiB`), `readiness_timeout_ms: UNAVAILABLE`.
-- **Telemetry overhead (`100 ms` discrete polling, outside decode hot path; sub-interval dips may go unobserved):** unsampled mean `31.68 t/s` (`31.88 / 31.47`, warm `wall=17.46s`) vs sampled `31.08 t/s` (`31.42 / 30.74`, **`-1.90%`**, warm `wall=17.47s`, `sampler_cpu=269–282 ms`, `loop p50=21.6–21.7 ms`).
-- **Repack parity (`rp1_a2` vs `rp0`, `262,144` vocab, `pp=32`):** `cos=0.999072, kl=0.000392, rms=0.3441, max_abs=1.6652, top1=1.0, top5_overlap=5.0/5`.
+- **Telemetry overhead (`100 ms` discrete polling, outside decode hot path; sub-interval dips may go unobserved):** unsampled mean `31.68 t/s` (`31.88 / 31.47`, `wall=23.86s` r1 [`load=5.613s`] / `17.464s` r2) vs sampled `31.08 t/s` (`31.42 / 30.74`, **`-1.90%`**, `wall=17.470s / 17.828s`, `sampler_cpu=269–282 ms`, `loop p50=21.6–21.7 ms`).
+- **Repack parity (`rp1_a2` vs `rp0`, `262,144` vocab, `n_pos=1`):** `cos=0.999072, kl=0.000392, rms=0.3441, max_abs=1.6652, top1=1.0, top5_overlap=5.0/5`.
 - **Verdict:** Repacking is a hardware/memory-pressure trade-off (`+13.8%` unmatched warm decode peak vs `10×–58×` slower readiness, swap breaches, and abort under cold load). Keeping `ZWAAN_CPU_REPACK` **default OFF** on constrained 31 GiB hosts is strongly justified.
 
 ### 5.1 Stabilization A2 / Rejected A3 Disclosures
@@ -171,7 +171,7 @@ PR `#99` replaced single-`(ctx, kv)` placement with a shared bounded multi-candi
 
 - **`zwaan plan --json` vs `zwaan bench --share --json` (`exact` & `balanced_kv`):**
   - `Qwen3.5-0.8B` & `Qwen2.5-0.5B`: **EXACT MATCH** (`full_gpu, 25, 32768, f16`; `balanced_kv` `rejected_count 6 -> 13`; `safety_floors` `host/swap/vram PASS`, `readiness UNAVAILABLE`; `164.5/168.2` & `295.2/317.7` dec).
-  - `Gemma-4-E4B`: **Wide-head guard verified live** (`"auto q8_0 KV excluded: max head_dim=512 exceeds 256"` -> stays `f16`). Honest `plan` vs `bench` delta: `plan` chose `partial_gpu 27/42` (`3,783.1 MiB` free pre-init, `full_gpu_feasible=true` at `512/1024`) vs `bench` `partial_gpu 25/42` (`3,695.2 MiB` free after CUDA context init = **`-87.9 MiB`**, `full_gpu_feasible=false`; measured `15.94 dec / 252.9 pp` vs analytical `18.35 / 234.0`).
+  - `Gemma-4-E4B`: **Wide-head guard verified live** (`"auto q8_0 KV excluded: max head_dim=512 exceeds 256"` -> stays `f16`). Honest `plan` vs `bench` delta: `plan` chose `partial_gpu 27/42` (`3,783.1 MiB` free pre-init, `full_gpu_feasible=true` at `512/1024`) vs `bench` `partial_gpu 25/42` (`3,695.2 MiB` free after CUDA context init = **`-87.9 MiB`**, `full_gpu_feasible=false`; measured `15.94 dec / 252.9 pp` vs analytical `18.35 / 233.98`; `-87.9 MiB` and analytical estimates come from unbundled raw `issue96_live/bench_gemma4_e4b_exact.json`, not `issue96_plan_bench_parity.jsonl`).
   - `OLMoE-1B-7B`: `plan` returns `hetero_moe, 99, 4096, f16`; `bench --share` (`native_inprocess`) fails closed with `Unsupported: MoE CPU offload / regex tensor overrides are unsupported in G3 dense native runtime`.
 - **Teacher-forced KL & PPL (`f16` vs `q8_0`, `4×512`, `32` TF pos, `fa=1`, `kv_promoted_f16=0`):**
   - `Qwen3.5-0.8B` (`248,320` vocab): `f16` `ppl=24.9547 (24.0 MiB)` vs `q8_0` `24.9234 (13.02 MiB, -45.8%)`; `cos=0.999772 (min 0.999475), kl_mean=0.001101, rms=0.0631, max_abs=0.4335, top1=0.96875, top5=4.97/5`.
@@ -184,10 +184,10 @@ PR `#99` replaced single-`(ctx, kv)` placement with a shared bounded multi-candi
 
 ### 7.1 Teacher-Forced Quality & Routing Parity ([`quality_results.jsonl`](provenance/quality_results.jsonl), [`quality_phase4_rest.jsonl`](provenance/quality_phase4_rest.jsonl))
 
-- **`Gemma-4-26B` (`4×256`, `32` TF pos, `262,144` vocab, raw markdown corpus `add_bos=1`):** `oracle_1579b02=278.953`, `z_rp0_f16=259.391 (cos=0.9712, kl=0.3098)`, **`z_rp0_q8_mix=286.096 (cos=0.9370, rms=1.860, max=16.85)` beats `z_rp0_q8_uni=302.297 (cos=0.9003, rms=2.187, max=18.78)`** (resolving `#83`), `z_rp1_ec_f16=279.312 (cos=0.9584)`, `z_rp1_ec_q8_mix=288.126 (cos=0.9436, min=0.7940, kl=0.5052)`, `z_rp1_ec_q8_uni=279.674 (cos=0.9367, min=0.6953, kl=0.4982)`. Routing (`g26_rp0_f16` vs `g26_rp1_q8_mix`, `480` records): **`topk_set_overlap_mean=0.978646`**, `exact_set_match_rate=0.860417`, `exact_ordered_match_rate=0.589583`. *(High absolute PPL ~`259–302` reflects raw markdown chunking on `-it` chat model without per-chunk chat templates.)*
-- **`Qwen4-35B-A3B`:** `q4_hs_rp0` vs `q4_mono_rp0` **bit-exact** (`ppl=9.11138, 0.0 / cos=1.0 / kl=0.0`, `16` TF pos; `stab` `8` pos `5.67508` `0.0`). Guarded `#108`/`#111` `rp=1`: `q4_d_rp1_pr33386` aborted by swap watchdog (`40.4s, swap_d=2,516.8 MiB`), `q4_d_rp1_base` fail-closed skipped (`memory_pressure`, `0.0` vs `rp0`).
+- **`Gemma-4-26B` (`4×256`, `32` TF pos, `262,144` vocab, raw markdown corpus `add_bos=1`):** `oracle_1579b02=278.953`, `z_rp0_f16=259.391 (cos=0.9712, kl=0.3098)`, `z_rp0_q8_mix=286.096 (cos=0.9370, rms=1.860, max=16.85, kl=0.5859, top1=0.625, top5_ov=3.5)` vs `z_rp0_q8_uni=302.297 (cos=0.9003, rms=2.187, max=18.78, kl=0.5390, top1=0.6875, top5_ov=3.3125)` (`q8_mix` improves PPL/cos/rms/max/top5_ov on `rp0`, while `q8_uni` has lower `kl_mean`, higher `top1`, and lower PPL on `rp1_ec`: `279.674` vs `288.126` — resolving `#83` with explicit trade-off), `z_rp1_ec_f16=279.312 (cos=0.9584)`, `z_rp1_ec_q8_mix=288.126 (cos=0.9436, min=0.7940, kl=0.5052)`, `z_rp1_ec_q8_uni=279.674 (cos=0.9367, min=0.6953, kl=0.4982)`. Routing (`g26_rp0_f16` vs `g26_rp1_q8_mix`, `480` records): **`topk_set_overlap_mean=0.978646`**, `exact_set_match_rate=0.860417`, `exact_ordered_match_rate=0.589583` *(note: row 8 of `quality_results.jsonl` records a `HDR_SIZE==128` assertion error from an earlier script version, so `0.978646` is not independently stored in `provenance/`)*. *(High absolute PPL ~`259–302` reflects raw markdown chunking on `-it` chat model without per-chunk chat templates.)*
+- **`Qwen4-35B-A3B`:** `q4_hs_rp0` vs `q4_mono_rp0` **bit-exact** (`ppl=9.11138, 0.0 / cos=1.0 / kl=0.0`, `16` TF pos; `stab` `8` pos `5.67508` `0.0`). Guarded `#108`/`#111` `rp=1`: `q4_d_rp1_pr33386` aborted by swap watchdog (`40.4s, swap_d=2,516.8 MiB`), `q4_d_rp1_base` fail-closed skipped (`memory_pressure`, `repack_anon_mib=0`, `n_pos=1`, `0.0` vs `rp0`).
 - **`OLMoE-1B-7B`:** `oracle=26.3829`, `o_off=26.2655 (cos=0.9991, top1=1.0)`, `o_lfu_ov=26.4660 (cos=0.9979, top1=1.0)`. Routing quirk: unaligned `0.3661` because `o_rt_off` emits `[(1,0),(2,1..15)]` while split-exec `o_rt_lfu_ov` omits prefill (`[(2,0..14)]`); aligned step `s+1 vs s` = `0.7385` (`0.966` steps `0–8` before greedy flip at gen tok 6).
-- **`Gemma-4-E4B` (`ngl=24`):** `StorageBacked` vs `RamResident` **bit-exact (`0.0`)**; both vs `1579b02` `cos=0.9981, kl=0.000131, top1=1.0, top5=5.0/5`.
+- **`Gemma-4-E4B` (`ngl=24`, `n_pos=1`):** `StorageBacked` vs `RamResident` **bit-exact (`0.0`)**; both vs `1579b02` `cos=0.9981, kl=0.000131, top1=1.0, top5=5.0/5`.
 - **`Qwen2.5-0.5B` CPU `rp=1`:** `oracle == base == pr33386` **bit-exact (`ppl=27.5987, 0.0`)** *(note: both Zwaan runs had `repack_anon_mib=0, repack_skipped_reason="no_candidates"`)*.
 
 ### 7.2 Honest Sanitizer Coverage Matrix (CUDA `13.5.79` locally vs release `12.8`)
@@ -206,7 +206,7 @@ PR `#99` replaced single-`(ctx, kv)` placement with a shared bounded multi-candi
 
 ## 8. Achieved vs Aspirational, Failed Experiments & Community Credits
 
-- **Achieved vs aspirational (`40 tok/s` Gemma / `500 tok/s` prefill):** On `4 GB` RTX 3050 Ti + `36.7 GB/s` DDR4, Gemma-4-26B reached **`33.34` span / `34.42` warm** (`rp=0`, Z6.7 `poll=5`, zero `libgomp`, zero swap) and **`35.23`–`35.86` span / `36.32` warm** (`rp=1`, `OMP=ON`/A2). The `40 tok/s` / `500 tok/s` figures remain **aspirational physical-roofline targets** (limited by PCIe H2D/D2H, CPU miss DDR4 bandwidth on 4-core Ice Lake, and 4 GB VRAM capacity for `ec_cap`), **not** release gates.
+- **Achieved vs aspirational (`40 tok/s` Gemma / `500 tok/s` prefill):** On `4 GB` RTX 3050 Ti + `36.7 GB/s` DDR4, Gemma-4-26B reached **`33.34` span / `34.42` warm** (`rp=0`, Z6.7 `poll=5`, zero `libgomp`, zero swap) and **`35.23` span** (`repack_on_a2`, unmatched `ec_cap=460`) / **`35.01` span mean (`35.94` med) / `35.70` warm mean (`36.61` med)** (`rp=1`, `T2pr` `OMP=ON` in `z67_gemma_repeat.jsonl`). The `40 tok/s` / `500 tok/s` figures are **unmet Z6 stretch targets on this reference host — not mathematical impossibility** and **not** release gates; current hardware bottlenecks are PCIe H2D/D2H, CPU miss DDR4 bandwidth on 4-core Ice Lake, and 4 GB VRAM capacity for `ec_cap`.
 - **Failed / reverted experiments (documented honestly):**
   1. **Aggressive A3 repack reclaim (`948a9c8`):** reverted (see §5.1).
   2. **`t=8` `poll=5` thread pool:** oversubscription cliff `7.48 t/s`, fixed via adaptive `poll=0` at `n >= logical_cores` (`19.20 t/s`).
@@ -222,7 +222,7 @@ PR `#99` replaced single-`(ctx, kv)` placement with a shared bounded multi-candi
 - **`telemetry.rs` (`1192L`) split:** exceeds `<1000L` ceiling; split cleanly by domain (Linux/Windows/macOS/GPU).
 - **Files `>800–900L` watchlist:** `candidates_tests.rs` (`954L`), `bench_report/sanitize.rs` (`906L`), `adaptive_cost.rs` (`905L`), `zwaan_moe_split_hybrid.cpp` (`900L`), `zwaan_qwen2_eval.cpp` (`873L`), `zwaan_qwen2_create.cpp` (`825L`), `hw_discovery/mod.rs` (`826L`), `bench_report/mod.rs` (`815L`), `native_plan.rs` (`812L`), `zwaan_admission.h` (`815L`).
 - **`zwaan-core/src/engine/types.rs:301-302`:** `ContextParams::default()` hardcodes `4/8` instead of topology-resolved `default_cpu_threads()`.
-- **`bench_report/mod.rs:351`:** checks `native_meta.get("backend")` while `native_meta` writes `"backend_name"`.
+- **`bench_report/mod.rs:354`:** checks `native_meta.get("backend")` while `native_meta` (`native.rs:455`) writes `"backend_name"`.
 - **P3 cgroup v2 `effective_free_bytes()` edge case (`#205`):** distinguish `cg_free == 0` when `current >= limit` from "unknown" (`0`).
 - **Thread pool / GGML future work (`#235`, `#243`, `#262`, `#267`):** dynamic SMT cap (`phys < n < logical`, e.g. `t=6`), flat/non-SMT `poll=0` vs `poll=5` validation, `workers[0]` affinity persistence after `clear_numa_thread_affinity()`, `cond_broadcast` while polling + `stop/pause/abort` cache line sharing, Windows >64 CPU / Group 0 affinity & macOS affinity no-op.
 - **Unfinished sanitizer/coverage gaps:** `initcheck_gemma_rp1_ec_q8_mix` with `ec_active=1`, full `cap=485->443` `shrink` `racecheck`, `memcheck_qwen4` with `hybrid_split_active=1`, and CUDA `12.8` local parity if/when installed.
@@ -232,6 +232,6 @@ PR `#99` replaced single-`(ctx, kv)` placement with a shared bounded multi-candi
 
 ## 10. Explicit Z7 GO / NO-GO Decision
 
-**Decision: `GO for Z7` (awaiting explicit user approval; NO Z7 work started, NO `v0.1.0-beta.5` published).**
+**Decision: `GO for Z7` (captured at Z6 closure `293fc970`; `v0.1.0-beta.5` release prep is tracked in this branch).**
 
-All four frozen Z6 closure tracks (Z6.7 thread pool `#98`, safety floor telemetry + 5-condition repack matrix `#97`, Issue `#96` adaptive placement + `bench_report` unification `#99`, and consolidated evidence/provenance report `#100`) are complete, verified across `5/5` green `main` CI checks (`7b25ce65`), ABI-clean (`47` symbols, zero `libllama`, zero `libgomp`, zero GGML patches), and backed by honest failure/limit disclosures.
+All four frozen Z6 closure tracks (Z6.7 thread pool `#98`, safety floor telemetry + 5-condition repack matrix `#97`, Issue `#96` adaptive placement + `bench_report` unification `#99`, and consolidated evidence/provenance report `#100` merged at `293fc970`) are complete, verified across `5/5` green `main` CI checks (`7b25ce65`), ABI-clean (`47` symbols, zero `libllama`, zero `libgomp`, zero GGML patches), and backed by honest failure/limit disclosures.

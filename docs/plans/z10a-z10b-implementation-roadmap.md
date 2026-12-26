@@ -1,9 +1,9 @@
 # Z10-A -> Z10-B Canonical Implementation Roadmap (Deliverable 12 — Expanded `Z10-B.0`..`Z10-B.8`)
 
 > [!CAUTION]
-> **DO NOT AUTO-START Z10-B.** Z10-A research is **accepted** (`2026-12-26`), and Z10-B scope (`D-01`..`D-10`) is **locked**, but execution remains strictly gated on: (1) Z7.7, Z8, and Z9 integration into `main`, and (2) explicit maintainer **start approval**. **Zero auto-merge to `main`, zero unapproved ABI changes, zero auto version bumps/tags/releases, and zero external announcements without user approval.**
+> **DO NOT AUTO-START Z10-B.** Z10-A research is **accepted** (`2026-12-26`), and Z10-B scope (`D-01`..`D-11`) is **locked**, but execution remains strictly gated on: (1) Z7.7, Z8, and Z9 integration into `main`, and (2) explicit maintainer **start approval**. **Zero auto-merge to `main`, zero unapproved ABI changes, zero auto version bumps/tags/releases, and zero external announcements without user approval.**
 
-- **Decision ledger (binding authority):** [`../research/z10a/12-research-decision-ledger.md`](../research/z10a/12-research-decision-ledger.md) (`D-01`..`D-10`)
+- **Decision ledger (binding authority):** [`../research/z10a/12-research-decision-ledger.md`](../research/z10a/12-research-decision-ledger.md) (`D-01`..`D-11`)
 - **Audited baseline:** `origin/main` @ `6c909ff7f98e293c7ae020b31b5ac0ac7cdaf79b` (`0.1.0-beta.5`, C ABI v1 `47` frozen `T zwaan_*` symbols, GGML pin `1579b02545274244eb159d204218d8dfab37baf0`)
 - **Backlog source:** [`../research/z10a/11-ranked-optimization-backlog.md`](../research/z10a/11-ranked-optimization-backlog.md)
 - **Prototype evidence branch (unmerged, never merge directly):** `sprint/z10a-prototypes` @ `8edfcea289c876d345b3ce63d06c20f27809e4c4`
@@ -93,7 +93,7 @@ Before opening Phase `B.1+` PRs, diff merged `main` against `6c909ff7` across ev
 ### `Z10-B.0` — Integrated Architecture Re-Audit (`0` Production Code Changes)
 - Diff merged `main` (post-Z7.7 + Z9 + Z8) against `6c909ff7`; update atlas deltas and verify `Z77-01..07` stayed closed.
 - Document the **current interim `pr33386` CPU CI/release patch dependency** accurately across CI/build/docs (`D-04` interim honesty rule — do NOT claim "zero GGML patches" while it remains active).
-- Inventory all format loaders/layouts/execution paths introduced by Z8 for `D-10` decoupling; confirm zero duplicate work against Z7.7/Z8/Z9.
+- Inventory all format loaders/layouts/execution paths introduced by Z8 for `D-10` decoupling; re-audit residual-pressure, allocator-fragmentation, and observed-vs-enforced telemetry boundaries (`D-11`); confirm zero duplicate work against Z7.7/Z8/Z9.
 - **Exit gate:** Re-audit delta doc signed off; exact file list & `wc -l` census updated.
 
 ### `Z10-B.1` — Correctness, Technical Debt and Algorithm Consolidation
@@ -133,10 +133,14 @@ Before opening Phase `B.1+` PRs, diff merged `main` against `6c909ff7` across ev
   - Target **full removal** of `ggml-cpu-q40-repack-pr33386.patch` and any hidden patch dependency on **unmodified GGML substrate** — **without accepting a performance regression**.
   - Evaluate Zwaan-owned strategy across **all 11 axes**: (1) native weight layout & repacking, (2) CPU cache locality, (3) quantized compute paths, (4) hardware-adaptive kernel dispatch, (5) persistent thread pool behavior, (6) buffer ownership & lifetime, (7) file-backed vs anonymous memory, (8) memory amplification, (9) cold/warm execution, (10) CPU/GPU overlap, (11) quantization-specific execution.
   - Preserve GGML substrate; zero `libllama`; zero mandatory `libgomp`; no unnecessary permanent GGML fork.
-  - **Gate:** Remove `pr33386` from all 6 CPU CI/release workflows + `scripts/build_backend.sh:162` **only after** matched numerical correctness, resource safety, and performance validation pass. If a superior non-regressing replacement cannot be established, retain the documented interim path and **report the blocker explicitly**.
+  - **Gate:** Remove `pr33386` from all 6 CPU CI/release workflows + `scripts/build_backend.sh:162` **only after** matched numerical correctness, resource safety, `D-11` **Experiment C (Matched-Capacity Repacking)**, the 6-factor **falsifiable sequential-repacking hypothesis**, and performance validation pass (do NOT assume intrinsic amplification before measuring; default==repack-OFF is NOT proof of validated adaptive selection). If a superior non-regressing replacement cannot be established, retain the documented interim path and **report the blocker explicitly**.
 
 ### `Z10-B.4` — Global Adaptive Control and Heterogeneous Execution Consolidation
 - Consolidate Rust (`adaptive_control`, `safety_floor`, `scheduler/policy`) and C++ (`zwaan_residency`, `zwaan_admission`, `Z10-B.2` Meta-Adaptive Expert Cache) into **one single authoritative closed-loop hierarchy** with zero conflicting feedback loops.
+- **Sequence-Aware Adaptive Resource Management (`D-11`, `nootxlm` addendum — extend existing controller, zero competing controllers):**
+  - Account for all 8 factors: residual pressure, RAM/VRAM/swap/compressed-memory trends, load/unload history, allocator fragmentation, file-backed vs anonymous residency, outstanding async transfers/allocations, reclamation/recovery latency, and next-workload predicted peak — distinguishing **immediately available** vs **post-reclamation expected** capacity.
+  - Pre-admission actions (6): proceed normally, lower-memory strategy, trim optional caches, defer admission, reclaim engine-owned resources, or reject with actionable diagnostics. **Never** clear OS caches, disable swap, touch `sysctl`, or kill unrelated processes.
+  - Maintain all 8 observed-vs-enforced safety distinctions (configured floors, predicted/observed violations, enforced limits, watchdogs, aborts, recovery outcomes, unobserved sampling gaps — *"a sampled measurement is not proof a floor was continuously maintained"*); add event-driven checks at critical allocation/transfer/model-transition boundaries and measure overhead & detection latency.
 - **Performance stretch-target re-evaluation (`D-06`, `Z10B-36`):**
   - Keep **`40+` sustained decode tok/s** as stretch target.
   - Keep **`500+` prefill tok/s** as **exploratory stretch target** — re-evaluate PCIe roofline assumptions against **alternative execution strategies**, layer-major processing, batching, expert reuse, and transfer amortization (do NOT dismiss as universally impossible based solely on current streaming strategy).
@@ -150,19 +154,37 @@ Before opening Phase `B.1+` PRs, diff merged `main` against `6c909ff7` across ev
 - **Boundary:** Zero unilateral license/ownership changes, enforcement actions, or commercial launches.
 
 ### `Z10-B.6` — Full Validation and Matched Competitive Benchmarks (`Z10B-23..24`, `Z10B-37`, `Z10B-43..50`)
-- Turnkey `#38` `nootxlm` 6-session `Z,R,Z,R,Z,R` harness + community second-reader run invite.
+- Extend existing `#38` `nootxlm` protocol (`docs/benchmarks/nootxlm-matched-comparison-protocol.md`, zero duplication!) with turnkey 6-session `Z,R,Z,R,Z,R` harness + **Sequence Validation Experiments A–D** (`D-11`: A accumulated pressure `>=3` cold starts; B controlled recovery w/ explicit timeout failure; C matched-capacity repacking; D 8 mixed workload transitions), **13 sequence-level metrics** (separating measured/estimated/unavailable), raw/failed/aborted retention, community second-reader invite, and **`nootxlm` attribution** (sequence-condition hypothesis, controlled recovery experiment, observed-vs-enforced distinction).
 - `#39` `2K–64K` long-context state-reuse suite (`8%` vs `100%` amortized economics) + live `BENNY-9.3` 4-way expert-residency sweep (strictly disjoint SHA-256 prompt sets).
 - Matched `nootxlm` runs vs `FerrousLLM v0.4.1` Linux (`#72`) and `ik_llama.cpp` (pinned SHAs, matched GGUF SHA-256).
 - External HW & Colab gate (`>=48 GB RAM` Qwen4 `#28/#27`, Win11 hybrid `#69`, `@Alias4D` `#96`, `8–80 GB`/multi-GPU `#42/#45`, Metal/Vulkan/ROCm/MI300X `#71`, local CUDA `12.8`); unavailable physical HW explicitly marked **`NOT_TESTED`**.
 - Lane B/C upstream GGML PR submissions (`#33` barrier, `#35` FA FP16 accum, `#36` MMQ tail-zero, `#69 L6` MSVC `expf`, `#30` block-table FA RFC, `#34` `cudaEventQuery` deadline).
 
 ### `Z10-B.7` — Complete Documentation and Project Visibility Overhaul (`Z10B-51`)
-All **28 mandatory deliverables** (strictly distinguishing **verified**, **experimental**, and **planned** features; **never** advertising synthetic multi-GPU results as physical benchmarks; **external publication requires explicit user approval**):
+All **28 mandatory deliverables** (strictly distinguishing **verified**, **experimental**, and **planned** features; **never** advertising synthetic multi-GPU results as physical benchmarks; **external publication requires explicit user approval**; explicitly documenting `D-11` sequence-aware resource safety, observed-vs-enforced sampling caveats, and `nootxlm` sequence benchmark attribution):
 1. Complete `README` modernization (`README.md` / `README_TR.md`) · 2. Accurate architecture diagrams · 3. Installation & quickstart guides · 4. CLI reference · 5. Python API reference · 6. Native C ABI reference · 7. HTTP/OpenAI-compatible serving docs · 8. Supported model architecture matrix · 9. Supported format & quantization matrix · 10. Hardware/backend compatibility matrix · 11. Single-GPU, multi-GPU & distributed execution guides · 12. Adaptive planner & kernel dispatch docs · 13. Configuration reference · 14. Troubleshooting & diagnostics · 15. Benchmark methodology & reproducibility guides · 16. Verified benchmark results · 17. Security & resource safety docs · 18. Known limitations & `NOT_TESTED` matrix · 19. Developer & contributor guides · 20. License, attribution & provenance docs · 21. Migration guide & changelog · 22. Roadmap synchronization · 23. GitHub repo description, topics & discoverability review · 24. PyPI metadata & package docs · 25. Documentation website structure & search discoverability · 26. GitHub Discussions & community announcement drafts · 27. Hugging Face, Hacker News, Reddit, DEV & LinkedIn announcement drafts · 28. Accurate competitive positioning without unsupported superiority claims.
 
 ### `Z10-B.8` — Release Candidate, Final Release Readiness and Stable Release Preparation (`Z10B-52`)
-All **16 mandatory release criteria** (NO release with unresolved correctness or resource-safety blockers; unavailable physical HW marked **`NOT_TESTED`**; NO automatic version bump, tag creation, release publication, or external announcement without explicit user approval):
-1. Clean reproducible builds · 2. Linux, Windows & macOS package validation · 3. CPU & available accelerator backend validation · 4. PyPI package validation · 5. Installation, upgrade & uninstall testing · 6. Artifact SHA-256 manifests · 7. SBOM & provenance attestations · 8. Signed release tag preparation · 9. External hardware & Colab validation · 10. Long-duration serving & resource-pressure testing · 11. Security regression testing · 12. Model correctness & matched performance matrices · 13. Release notes & migration docs · 14. Known limitations · 15. Rollback procedure · 16. Independent final verifier decision.
+All **16 mandatory release criteria + formal sequence-level resource safety gate (`D-11`)** (NO release with unresolved correctness or resource-safety blockers; unavailable physical HW marked **`NOT_TESTED`**; NO automatic version bump, tag creation, release publication, or external announcement without explicit user approval):
+1. Clean reproducible builds · 2. Linux, Windows & macOS package validation · 3. CPU & available accelerator backend validation · 4. PyPI package validation · 5. Installation, upgrade & uninstall testing · 6. Artifact SHA-256 manifests · 7. SBOM & provenance attestations · 8. Signed release tag preparation · 9. External hardware & Colab validation · 10. Long-duration serving, resource-pressure & **formal `D-11` sequence-level resource safety gate (Experiments A–D)** · 11. Security regression testing · 12. Model correctness & matched performance matrices · 13. Release notes & migration docs · 14. Known limitations · 15. Rollback procedure · 16. Independent final verifier decision.
+
+---
+
+## 5b. Decision-to-Issue Mapping (`D-01`..`D-11` -> GitHub Issues & Phases)
+
+| Decision | GitHub Issues / Refs | Z10-B Phase(s) | Backlog IDs |
+|---|---|---|---|
+| `D-01` | `#29`, `#33`, `#30`, `BENNY-9.3`, `BRANCH-PLE-01` | `Z10-B.2`, `Z10-B.3` | `Z10B-01..04`, `Z10B-21..22` |
+| `D-02` | `BENNY-9.3`, `#29` | `Z10-B.2` | `Z10B-01b` (legacy LRU `NO-GO`) |
+| `D-03` | `#30`, `#43`, `#45`, `#69`, `#96`, `#54` | `Z10-B.0`, `Z10-B.1` | `Z10B-05..20`, `Z10B-28..31`, `Z10B-38` |
+| `D-04` | `#33`, `pr33386` | `Z10-B.0`, `Z10-B.3` | `Z10B-40` |
+| `D-05` | `#29`, `#33`, `#34`, `#69` | `Z10-B.3` | `Z10B-25`, `Z10B-26` |
+| `D-06` | `STRETCH-TARGETS` | `Z10-B.4` | `Z10B-36` |
+| `D-07` | IP / provenance (`10`) | `Z10-B.5` | `Z10B-41`, `Z10B-42` |
+| `D-08` | `#38`, `#39`, `#42`, `#45`, `#69`, `#71`, `#72`, `#96` | `Z10-B.6`–`Z10-B.8` | `Z10B-23..24`, `Z10B-37`, `Z10B-50..52` |
+| `D-09` | Global integration queue (`z77`, `z8`, `z9`) | Pre-`Z10-B.0` | Execution gate |
+| `D-10` | `#26`, `#27`, `#28`, `#32`, `#37`, `#51–#55`, `#96` | `Z10-B.3` | `Z10B-40b` |
+| `D-11` | `#29`, `#38`, `#45`, `#96` (`nootxlm` addendum) | `Z10-B.0`, `B.3`, `B.4`, `B.6`, `B.7`, `B.8` | `Z10B-05b`, `Z10B-23`, `Z10B-40`, `Z10B-52` |
 
 ---
 

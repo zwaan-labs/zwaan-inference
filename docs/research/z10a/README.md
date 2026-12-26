@@ -1,15 +1,15 @@
 # Z10-A Architecture Intelligence — Master Index & Executive Handoff
 
-> **Status:** **ACCEPTED & APPROVED (`2026-12-26`)** — Z10-A Closed; `Z10-B.0`..`Z10-B.8` Scope & `D-01`..`D-10` Locked · **Z10-B is NOT started.**  
+> **Status:** **ACCEPTED & APPROVED (`2026-12-26`)** — Z10-A Closed; `Z10-B.0`..`Z10-B.8` Scope & `D-01`..`D-11` Locked · **Z10-B is NOT started.**  
 > **Audited Base:** `origin/main` @ `6c909ff7f98e293c7ae020b31b5ac0ac7cdaf79b` (`0.1.0-beta.5`, C ABI v1 `47` frozen `T zwaan_*` symbols, GGML pin `1579b02545274244eb159d204218d8dfab37baf0`)  
-> **Research Branch:** `sprint/z10a-architecture-intelligence` (`0166a2ef` Wave 1 · `a24cf28d` verifier fixes · `ed3ece2d` Wave 2 · `74ca9942` Wave 3 · decision-ledger sync commit)  
+> **Research Branch:** `sprint/z10a-architecture-intelligence` (`0166a2ef` · `a24cf28d` · `ed3ece2d` · `74ca9942` · `532a60ff` · `D-11` sync commit)  
 > **Prototype Branch (unmerged):** `sprint/z10a-prototypes` @ `8edfcea289c876d345b3ce63d06c20f27809e4c4` (`experiments/z10a/`, force-added; `.gitignore` covers `experiments/`)
 
 ---
 
 ## 1. Morning Executive Summary
 
-Z10-A delivered a **100% read-only, evidence-grounded** audit of Zwaan's full stack (`94,229` LOC across Rust/Python/C++), reconstructed Z0–Z7 history and archive provenance, audited `21` competitive ecosystems, ran `4` isolated prototypes (`P1`–`P4`) + `PLE` branch re-evaluation, inventoried Apache-2.0/supply-chain hygiene, ranked **54 actionable Z10-B items** (plus `7` already fixed in Z7.7 PR-ready branches and `23` rejected/do-not-repeat entries), locked decisions **`D-01`..`D-10`**, and finalized the gated **expanded `Z10-B.0`..`Z10-B.8` roadmap**.
+Z10-A delivered a **100% read-only, evidence-grounded** audit of Zwaan's full stack (`94,229` LOC across Rust/Python/C++), reconstructed Z0–Z7 history and archive provenance, audited `21` competitive ecosystems, ran `4` isolated prototypes (`P1`–`P4`) + `PLE` branch re-evaluation, inventoried Apache-2.0/supply-chain hygiene, ranked **55 actionable Z10-B items** (plus `7` already fixed in Z7.7 PR-ready branches and `23` rejected/do-not-repeat entries), locked decisions **`D-01`..`D-11`** (incl. `nootxlm` sequence-aware resource safety addendum), and finalized the gated **expanded `Z10-B.0`..`Z10-B.8` roadmap**.
 
 **Headline takeaway:** Zwaan's architecture is fundamentally sound (`ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, `47/47` C ABI, decayed-LFU MoE split-tier winning `+24.5%..+31.5%` vs `llama.cpp`), **but Z10-A uncovered concrete, high-ROI zero-ABI/zero-GGML-patch wins** (`fair_rr` `+9.64 pp` cold / `-15.1%` H2D, `P4` prefix attach `687x–782x` at `32K`, `P3` unified probe fixing `2.37x` DDR underestimate, `P1` `w[0]` pin `-32.4%` MoE p99) **and one major policy contradiction** (`ggml-cpu-q40-repack-pr33386.patch` IS applied in all 6 CPU CI/release workflows while Z6/Z7 docs state "zero GGML patches").
 
@@ -30,15 +30,15 @@ Maps all **12 required deliverables + `00-historical-reconstruction.md` + compan
 | 4 | Competitive Architecture Comparison (21 Ecosystems, `#72` Delta) | [`docs/research/z10a/04-competitive-architecture-comparison.md`](04-competitive-architecture-comparison.md) | `177` | Complete (`0166a2ef` / `a24cf28d`) |
 | 4a | Companion Competitive Findings Ledger (`CF-01..CF-22`, 12-field) | [`docs/research/z10a/04a-competitive-findings-ledger.md`](04a-competitive-findings-ledger.md) | `343` | Complete (`0166a2ef` / `a24cf28d`) |
 | 5 | Hardware Capability & Kernel-Selection Matrix | [`docs/research/z10a/05-hardware-capability-matrix.md`](05-hardware-capability-matrix.md) | `140` | Complete (`0166a2ef` / `a24cf28d`) |
-| 6 | Roofline, Critical-Path Bottleneck & Benny Labs Analysis | [`docs/research/z10a/06-roofline-and-bottleneck-analysis.md`](06-roofline-and-bottleneck-analysis.md) | `178` | Complete (`0166a2ef` / `a24cf28d`) |
+| 6 | Roofline, Critical-Path Bottleneck & Benny Labs Analysis | [`docs/research/z10a/06-roofline-and-bottleneck-analysis.md`](06-roofline-and-bottleneck-analysis.md) | `179` | Accepted (`2026-12-26`) |
 | 7 | RFC: Adaptive Kernel Dispatch (Lanes A/B/C, 0 ABI) | [`docs/research/z10a/07-adaptive-kernel-dispatch-rfc.md`](07-adaptive-kernel-dispatch-rfc.md) | `131` | Complete (`0166a2ef` / `a24cf28d`) |
 | 8 | RFC: Bounded, Reproducible Autotuning Framework (`zwaan.autotune.profile.v1`) | [`docs/research/z10a/08-autotuning-rfc.md`](08-autotuning-rfc.md) | `228` | Complete (`0166a2ef` / `a24cf28d`) |
 | 9 | Experimental Prototype Results (`P1`–`P4` + `PLE` `f2b3614`) | [`docs/research/z10a/09-experimental-prototype-results.md`](09-experimental-prototype-results.md) | `289` | Complete (`ed3ece2d`) |
 | 10 | License, Attribution & Technical Provenance Inventory | [`docs/research/z10a/10-license-and-provenance.md`](10-license-and-provenance.md) | `135` | Complete (`0166a2ef`) |
-| 11 | Ranked Z10-B Optimization Backlog (54 items + Z7.7 + 23 NO-GO) | [`docs/research/z10a/11-ranked-optimization-backlog.md`](11-ranked-optimization-backlog.md) | `136` | Accepted (`2026-12-26`) |
-| 12 | Expanded Z10-B Implementation Roadmap (`Z10-B.0`..`Z10-B.8`, gated) | [`docs/plans/z10a-z10b-implementation-roadmap.md`](../../plans/z10a-z10b-implementation-roadmap.md) | `177` | Approved Scope (NOT started) |
-| 12b | Research Decision Ledger (`D-01`..`D-10`, `2026-12-26`) | [`docs/research/z10a/12-research-decision-ledger.md`](12-research-decision-ledger.md) | `188` | Approved (`2026-12-26`) |
-| — | Master Index & Executive Handoff (this file) | [`docs/research/z10a/README.md`](README.md) | `89` | Accepted (`2026-12-26`) |
+| 11 | Ranked Z10-B Optimization Backlog (55 items + Z7.7 + 23 NO-GO) | [`docs/research/z10a/11-ranked-optimization-backlog.md`](11-ranked-optimization-backlog.md) | `139` | Accepted (`2026-12-26`) |
+| 12 | Expanded Z10-B Implementation Roadmap (`Z10-B.0`..`Z10-B.8`, gated) | [`docs/plans/z10a-z10b-implementation-roadmap.md`](../../plans/z10a-z10b-implementation-roadmap.md) | `199` | Approved Scope (NOT started) |
+| 12b | Research Decision Ledger (`D-01`..`D-11`, `2026-12-26`) | [`docs/research/z10a/12-research-decision-ledger.md`](12-research-decision-ledger.md) | `259` | Approved (`2026-12-26`) |
+| — | Master Index & Executive Handoff (this file) | [`docs/research/z10a/README.md`](README.md) | `90` | Accepted (`2026-12-26`) |
 
 ---
 
@@ -57,7 +57,7 @@ Maps all **12 required deliverables + `00-historical-reconstruction.md` + compan
 
 ---
 
-## 4. Approved Maintainer Decisions (`D-01`..`D-10`, `2026-12-26`) & Pre-Start Gates
+## 4. Approved Maintainer Decisions (`D-01`..`D-11`, `2026-12-26`) & Pre-Start Gates
 
 Full binding record: [`12-research-decision-ledger.md`](12-research-decision-ledger.md).
 
@@ -67,7 +67,8 @@ Full binding record: [`12-research-decision-ledger.md`](12-research-decision-led
 4. **GGML Patch Independence (`D-04`):** Prior Option A/B exception **rejected**. `Z10-B.3` targets full removal of `pr33386` (and hidden patch deps) via a superior Zwaan-owned unmodified-GGML strategy across 11 axes without regression, retaining the documented interim path until validated and reporting any blocker explicitly.
 5. **Adaptive kernels & Format Execution Independence (`D-05`, `D-10`):** Modular backend dispatch + bounded autotuning (no RTX 3050 Ti overfitting) + strict 4-layer decoupling (`Serialization -> Quantization Representation -> Read-Only HW-Adaptive Internal Layout -> Execution Strategy`) across GGUF, SafeTensors, and approved formats; GGML as substrate, not authority.
 6. **Targets, IP, Expanded Scope (`D-06`, `D-07`, `D-08`):** `40+` decode & exploratory `500+` prefill stretch preserved; Apache-2.0 core / NOTICE / SPDX / SBOM / signed tags / attestations / Free Engine, Paid Expertise approved; expanded `Z10-B.0`..`Z10-B.8` roadmap (incl. `B.7` 28-item docs/visibility overhaul & `B.8` 16-gate RC/release prep).
-7. **Remaining pre-start gates (`D-09`):** Z7.7/Z8/Z9 integration into `main` + explicit maintainer **Z10-B start GO** (plus approval gates for ABI changes, version bumps, tags, releases, and external announcements).
+7. **Sequence-Aware Adaptive Resource Management (`D-11`, `nootxlm` addendum):** Extend existing closed-loop controller & `#38` `nootxlm` protocol (zero duplication!) with 8 sequence factors, 6 pre-admission actions (no OS cache/swap/`sysctl`/foreign-PID tampering), 8 observed-vs-enforced safety distinctions + event-driven checks, Experiments A–D, 13 sequence metrics, 6-factor falsifiable sequential-repacking hypothesis, and formal **`Z10-B.8` sequence-level resource safety release gate** (crediting `nootxlm`).
+8. **Remaining pre-start gates (`D-09`):** Z7.7/Z8/Z9 integration into `main` + explicit maintainer **Z10-B start GO** (plus approval gates for ABI changes, version bumps, tags, releases, and external announcements).
 
 ---
 

@@ -1,8 +1,8 @@
-# Z10-A Research Decision Ledger (`D-01`..`D-10`)
+# Z10-A Research Decision Ledger (`D-01`..`D-11`)
 
 > **Date:** `2026-12-26`  
-> **Decision Authority:** Maintainer Approval (`APPROVED — Z10-A Research Acceptance & Z10-B Scope Revision` + `Z10-B — Format Compatibility & Execution Independence`)  
-> **Accepted Research Baseline:** `sprint/z10a-architecture-intelligence` @ `74ca99421a99d6f9eb8d0b59533f836ec8646828` (base `origin/main` @ `6c909ff7f98e293c7ae020b31b5ac0ac7cdaf79b`; verifier sign-off `P0=0, P1=0`)  
+> **Decision Authority:** Maintainer Approval (`APPROVED — Z10-A Research Acceptance & Z10-B Scope Revision`, `Z10-B — Format Compatibility & Execution Independence`, and `Z10-B ADDENDUM — Sequence-Aware Adaptive Resource Management` [nootxlm technical feedback])  
+> **Accepted Research Baseline:** `sprint/z10a-architecture-intelligence` @ `74ca99421a99d6f9eb8d0b59533f836ec8646828` (base `origin/main` @ `6c909ff7f98e293c7ae020b31b5ac0ac7cdaf79b`; verifier sign-off `P0=0, P1=0`; `D-01`..`D-10` recorded at `532a60ff`)  
 > **Prototype Evidence Branch (unmerged):** `sprint/z10a-prototypes` @ `8edfcea289c876d345b3ce63d06c20f27809e4c4`  
 > **Execution Boundary:** **Z10-A is CLOSED/ACCEPTED. Z10-B is NOT started** (gated on Z7.7, Z8, and Z9 integration + explicit user start approval).
 
@@ -22,6 +22,7 @@
 | **`D-08`** | Expanded Z10-B roadmap (`Z10-B.0`..`Z10-B.8`) | `APPROVED` | `Z10-B.0`–`Z10-B.8` | Adds full docs/visibility (`B.7`, 28 items) & release prep (`B.8`, 16 gates) |
 | **`D-09`** | Execution boundary & integration gates | `LOCKED` | Pre-`Z10-B.0` | Z10-B NOT started; awaits Z7.7/Z8/Z9 merge + explicit GO |
 | **`D-10`** | **Format Compatibility & Execution Independence** (NEW) | `APPROVED` | `Z10-B.3` | 4-layer decoupling; GGML as substrate, not architecture authority |
+| **`D-11`** | **Sequence-Aware Adaptive Resource Management** (`nootxlm` Addendum) | `APPROVED` | `Z10-B.0/B.3/B.4/B.6/B.7/B.8` | Formal sequence-level resource safety release gate; extends `#38` |
 
 ---
 
@@ -186,3 +187,73 @@ Canonical roadmap (`docs/plans/z10a-z10b-implementation-roadmap.md`) is expanded
   - Avoid unnecessary reimplementation and permanent substrate forks.
 - **Strategic objective:** Execute supported models **more efficiently** than originating engines (e.g. `llama.cpp`, `vLLM`) by selecting the best available computation, memory, scheduling, and data movement strategies per hardware/workload combination.
 - **Mandatory acceptance gate:** All new execution paths MUST pass matched **correctness**, **performance**, **memory safety**, and **cross-platform regression** gates.
+
+---
+
+## `D-11` — Sequence-Aware Adaptive Resource Management (`nootxlm` Addendum)
+
+- **Attribution:** Credit **`nootxlm`** for the sequence-condition hypothesis, controlled recovery experiment, and observed-versus-enforced safety distinction.
+- **No-duplication rule:** Extend existing adaptive controller and existing `nootxlm` benchmark protocol (`#38`, `docs/benchmarks/nootxlm-matched-comparison-protocol.md`) — do **not** create duplicate controllers or parallel benchmark protocols.
+
+### 1. Sequence-Aware Resource Safety (8 Required Factors)
+Evaluate resource safety across **consecutive workloads**, not only isolated inference runs. Extend the existing adaptive resource controller to account for:
+1. Residual memory pressure from previous workloads
+2. RAM, VRAM, swap, and compressed-memory trends
+3. Model loading and unloading history
+4. Allocator fragmentation
+5. File-backed versus anonymous memory residency
+6. Outstanding asynchronous transfers and allocations
+7. Resource reclamation and recovery latency
+8. Predicted peak resource requirements of the next workload
+
+Explicitly distinguish **immediately available capacity** from **capacity expected to become available after reclamation**.
+
+### 2. Adaptive Recovery & Admission (6 Actions, Strict OS Safety)
+Before admitting a new workload, evaluate both instantaneous resource availability and accumulated resource pressure. Permitted controller actions:
+1. Proceed normally
+2. Select a lower-memory execution strategy
+3. Reduce optional cache allocations
+4. Defer admission until sufficient resources recover
+5. Perform safe reclamation of **engine-owned** resources
+6. Reject the workload with actionable diagnostics
+
+**OS safety prohibitions:** Do **not** forcibly clear operating-system caches, disable swap, modify `sysctl` settings, or terminate unrelated processes. Reuse the existing closed-loop architecture (`adaptive_control/`, `safety_floor.rs`, `zwaan_residency.cpp`, `zwaan_admission.h`); **avoid introducing competing resource controllers**.
+
+### 3. Observed vs Enforced Safety (8 Explicit Distinctions)
+1. Configured resource floors
+2. Predicted floor violations
+3. Observed floor violations
+4. Actively enforced admission limits
+5. Watchdog interventions
+6. Aborted workloads
+7. Recovery outcomes
+8. Unobserved intervals between telemetry samples
+
+> **Invariant statement:** *"A sampled measurement is not proof that a resource floor was continuously maintained."*
+
+Investigate event-driven checks at critical allocation, transfer, and model-transition boundaries alongside bounded periodic telemetry; measure both **monitoring overhead** and **detection latency**.
+
+### 4. Mandatory Sequence Validation (`nootxlm` Protocol Extension)
+- **Experiment A — Accumulated Pressure:** `>= 3` consecutive cold-model starts without artificially resetting residual system pressure between runs.
+- **Experiment B — Controlled Recovery:** Repeat the same sequence with swap and relevant memory-pressure indicators returning to a predefined baseline tolerance between runs. If natural recovery cannot complete within the configured timeout, **record the failure explicitly**.
+- **Experiment C — Matched-Capacity Repacking:** Compare repack ON, repack OFF, current default, and the proposed Zwaan-owned replacement (`D-04`) using **identical expert-cache capacities** and matched execution configurations.
+- **Experiment D — Mixed Workload Sequences:** Validate all 8 transitions: (1) repeated loading of the same model, (2) switching between different model architectures, (3) switching between different quantization formats, (4) short-to-long context transitions, (5) concurrent serving followed by model switching, (6) failed allocation followed by a valid workload, (7) cancellation and subsequent recovery, (8) multi-GPU placement changes where physical hardware is available.
+
+Preserve raw measurements, failed runs, and aborted sequences.
+
+### 5. Sequence-Level Metrics (13 Required — Separate Measured / Estimated / Unavailable)
+1. Peak and cumulative additional swap · 2. Minimum resource headroom · 3. Observed and enforced floor violations · 4. Time spent below configured floors · 5. Resource recovery time · 6. Admission and rejection decisions · 7. Model readiness latency · 8. Per-run and sequence-level throughput · 9. Memory reclamation efficiency · 10. Residual allocations and fragmentation · 11. Telemetry overhead · 12. Watchdog interventions · 13. Successful workload completion ratio.
+
+### 6. Falsifiable Hypothesis
+Determine empirically whether sequential repacking failures arise from:
+1. Intrinsic repacking memory amplification
+2. Residual state accumulated between runs
+3. Allocator fragmentation
+4. Operating-system memory reclamation behaviour
+5. Incorrect resource admission
+6. Interactions between these factors
+
+Do **not** assume the conclusion in advance. The current default matching repack OFF must **not** be presented as proof that adaptive policy selection has already been validated.
+
+### 7. Release Integration
+Integrated across **`Z10-B.0`**, **`Z10-B.3`**, **`Z10-B.4`**, **`Z10-B.6`**, **`Z10-B.7`**, and **`Z10-B.8`**. **Sequence-level resource safety is a formal release gate** (`Z10-B.8`). Production implementation remains subject to the existing Z10-B start gate (`D-09`).

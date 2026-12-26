@@ -165,6 +165,7 @@ Plugging verified reference host bandwidths (`B_pcie = 3.14 GB/s`, `B_ddr,moe �
   4. **Early-EOS & first-divergence logit diagnostics:** In Z6.6 `gemma26_nootxlm_summary.json`, `P1` stopped at `R=3` tok vs `Z=256` tok (`first_diff=2`), `P2` at `R=89` vs `Z=256` (`first_diff=41`) — harness must emit exact `span_tokens`, stop timestamps, `prompt_ids_match`, and top-k/margin at first divergence.
   5. **`serving_ext.rs` validation nits** (handled by `z77-fix`): `scrub_text` + enforcing `eval_in_domain != eval_out_of_domain` digest inequality.
   6. **Independent second-reader reproduction** by `@nootxlm` once harness ships.
+  7. **`D-11` Sequence Validation extension (`12-research-decision-ledger.md#D-11`, crediting `nootxlm`):** Extend `#38` (zero duplication) with Experiments A–D (accumulated pressure `>=3` cold starts, controlled recovery, matched-capacity repacking, 8 mixed workload transitions), 13 sequence-level metrics (separating measured/estimated/unavailable), observed-vs-enforced safety distinctions, raw/failed/aborted retention, and the 6-factor falsifiable sequential-repacking hypothesis (`Z10-B.8` formal release gate).
 
 ### 6.2 `#39` Long-Context `2K–64K` State-Reuse Benchmark Design
 

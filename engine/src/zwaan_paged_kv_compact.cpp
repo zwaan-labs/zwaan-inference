@@ -179,6 +179,13 @@ PagedKvStatus PagedKvCache::compact_tier(
         ++moved;
     }
 
+    if (moved > 0u) {
+        s.free_slots.clear();
+        for (uint32_t slot = 0u; slot < s.total_blocks; ++slot) {
+            if (!s.slot_used[slot]) { s.free_slots.push_back(slot); }
+        }
+        ++layout_epoch_;
+    }
     if (out_moved) { *out_moved = moved; }
     return PagedKvStatus::Ok;
 }

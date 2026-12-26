@@ -423,24 +423,48 @@ PagedKvStatus PagedKvCache::fork_seq_prefix(
         block_pids[lb] = std::move(pid);
     }
 
-    // Seal source blocks as immutable shared blocks and retain for dst (with rollback on error).
+    // Seal source blocks as immutable shared blocks and retain for dst (with full rollback on error).
+    struct SealBackup {
+        BlockHandle handle{};
+        bool        was_sealed = false;
+        BlockState  prev_state = BlockState::PrivateWritable;
+        bool        prev_has_checksum = false;
+        uint64_t    prev_checksum = 0;
+    };
     std::vector<BlockHandle> shared_handles;
+    std::vector<SealBackup>  seal_backups;
     shared_handles.reserve(n_blocks);
+    seal_backups.reserve(n_blocks);
     for (uint32_t lb = 0; lb < n_blocks; ++lb) {
         const BlockHandle h = src.blocks[lb];
+        SealBackup bk{h, false, blocks_[h.id].state, blocks_[h.id].has_checksum, blocks_[h.id].checksum};
         if (!keep_existing_seal[lb]) {
+            const bool already_sealed = blocks_[h.id].sealed_prefix;
             PagedKvStatus st = seal_block_locked(h, block_pids[lb], err_out);
             if (st != PagedKvStatus::Ok) {
-                for (const auto & rh : shared_handles) {
+                for (size_t i = shared_handles.size(); i > 0; --i) {
+                    const auto & rh = shared_handles[i - 1];
+                    const auto & sb = seal_backups[i - 1];
                     if (blocks_[rh.id].ref_count > 0) { blocks_[rh.id].ref_count -= 1; }
+                    if (!sb.was_sealed) {
+                        unindex_prefix_locked(rh.id);
+                        blocks_[rh.id].sealed_prefix = false;
+                        blocks_[rh.id].state = sb.prev_state;
+                        blocks_[rh.id].has_checksum = sb.prev_has_checksum;
+                        blocks_[rh.id].checksum = sb.prev_checksum;
+                    }
                 }
                 return st;
             }
+            bk.was_sealed = already_sealed;
+        } else {
+            bk.was_sealed = true;
         }
         BlockEntry & b = blocks_[h.id];
         b.ref_count += 1;
         b.last_access_tick = ++tick_;
         shared_handles.push_back(h);
+        seal_backups.push_back(bk);
     }
 
     dst.blocks = std::move(shared_handles);

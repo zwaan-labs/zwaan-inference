@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <sstream>
+#include <unordered_set>
 
 namespace zwaan::native {
 
@@ -517,6 +518,8 @@ bool NativeKvCache::prepare_batch_write(
     plan.seq_ids.reserve(n_tokens);
     plan.positions.reserve(n_tokens);
 
+    std::unordered_set<uint64_t> seen_pairs;
+    if (n_tokens > 32) { seen_pairs.reserve(n_tokens * 2u); }
     for (size_t i = 0; i < n_tokens; ++i) {
         const int32_t s = seq_ids ? seq_ids[i] : 0;
         const int32_t p = positions[i];
@@ -535,11 +538,21 @@ bool NativeKvCache::prepare_batch_write(
                 : ("invalid negative pos=" + std::to_string(p));
             return false;
         }
-        for (size_t k = 0; k < i; ++k) {
-            if (plan.seq_ids[k] == s && plan.positions[k] == p) {
+        if (n_tokens > 32) {
+            const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(s)) << 32) |
+                                 static_cast<uint64_t>(static_cast<uint32_t>(p));
+            if (!seen_pairs.insert(key).second) {
                 abort_batch_write(plan);
                 plan.error = "duplicate (seq_id, pos) in batch: (" + std::to_string(s) + ", " + std::to_string(p) + ")";
                 return false;
+            }
+        } else {
+            for (size_t k = 0; k < i; ++k) {
+                if (plan.seq_ids[k] == s && plan.positions[k] == p) {
+                    abort_batch_write(plan);
+                    plan.error = "duplicate (seq_id, pos) in batch: (" + std::to_string(s) + ", " + std::to_string(p) + ")";
+                    return false;
+                }
             }
         }
         const size_t su = static_cast<size_t>(s);

@@ -273,6 +273,7 @@ private:
 
     MoEStreamExtendedStats          ext_stats_{};
     MoERoutingTelemetry             routing_{};
+    std::vector<uint8_t>            routing_seen_scratch_;
 
     std::atomic<bool>               cancel_flag_{false};
     std::atomic<bool>               fail_next_transfer_{false};

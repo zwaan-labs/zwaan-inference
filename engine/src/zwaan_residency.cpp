@@ -329,10 +329,9 @@ uint64_t ResidencyController::reclaim_repacked_file_sources(bool evict_os_page_c
     if (ps == 0 || (ps & (ps - 1)) != 0) { return 0; }
     const auto & tensors = model_.tensors();
 
-    // Collect full page ranges of non-repacked file-backed tensors per shard so aliased/overlapping
-    // ranges are never evicted from a live mmap reader.
-    std::vector<std::tuple<uint32_t, uint64_t, uint64_t>> protected_ranges;
-    protected_ranges.reserve(policies_.size());
+    // Collect full page ranges of non-repacked file-backed tensors per shard and sort
+    // for O((R + S) log S) overlap checks instead of O(R * S).
+    std::map<uint32_t, std::vector<std::pair<uint64_t, uint64_t>>> protected_by_shard;
     for (const auto & pol : policies_) {
         if (pol.domain != TensorMemoryDomain::FileBackedLazy &&
             pol.domain != TensorMemoryDomain::FileBackedStreaming) {
@@ -340,7 +339,21 @@ uint64_t ResidencyController::reclaim_repacked_file_sources(bool evict_os_page_c
         }
         const TensorDesc & td = tensors[pol.tensor_index];
         if (td.nbytes == 0 || td.file_offset > UINT64_MAX - td.nbytes) { continue; }
-        protected_ranges.emplace_back(td.shard_index, td.file_offset, td.file_offset + td.nbytes);
+        protected_by_shard[td.shard_index].emplace_back(td.file_offset, td.file_offset + td.nbytes);
+    }
+    for (auto & [sidx, vec] : protected_by_shard) {
+        (void) sidx;
+        std::sort(vec.begin(), vec.end());
+        std::vector<std::pair<uint64_t, uint64_t>> merged;
+        merged.reserve(vec.size());
+        for (const auto & r : vec) {
+            if (!merged.empty() && r.first <= merged.back().second) {
+                merged.back().second = std::max(merged.back().second, r.second);
+            } else {
+                merged.push_back(r);
+            }
+        }
+        vec.swap(merged);
     }
 
     uint64_t reclaimed = 0;
@@ -355,10 +368,12 @@ uint64_t ResidencyController::reclaim_repacked_file_sources(bool evict_os_page_c
         const uint64_t iend = (td.file_offset + td.nbytes) & ~(static_cast<uint64_t>(ps) - 1);
         if (iend <= ibeg) { continue; }
         bool overlaps_live = false;
-        for (const auto & [sidx, pbeg, pend] : protected_ranges) {
-            if (sidx == td.shard_index && !(iend <= pbeg || pend <= ibeg)) {
-                overlaps_live = true;
-                break;
+        if (auto it = protected_by_shard.find(td.shard_index); it != protected_by_shard.end()) {
+            const auto & merged = it->second;
+            auto lb = std::lower_bound(merged.begin(), merged.end(), std::make_pair(iend, uint64_t{0}));
+            if (lb != merged.begin()) {
+                --lb;
+                if (lb->second > ibeg) { overlaps_live = true; }
             }
         }
         if (overlaps_live) { continue; }

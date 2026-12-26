@@ -653,6 +653,11 @@ private:
     PinnedHostBuf             pinned_scalars_; // [0..3]=int32 argmax, [4..7]=float logits_sum
     int32_t                   cached_mask_pos_ = -2;
     int32_t                   cached_mask_nkv_ = 0;
+    int32_t                   cached_mask_seq_id_ = -1;
+    uint64_t                  cached_mask_paged_epoch_ = 0;
+    uint64_t                  cached_auto_oo_free_vram_ = 0;
+    uint64_t                  cached_auto_oo_tot_vram_  = 0;
+    uint64_t                  auto_oo_vram_query_step_  = 0;
 
     // Lazy full-logits / GPU greedy argmax state (zero 608 KB D2H unless caller asks for logits!)
     mutable bool              logits_host_valid_  = false;

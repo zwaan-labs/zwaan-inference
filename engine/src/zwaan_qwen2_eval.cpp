@@ -24,11 +24,8 @@ inline uint64_t elapsed_us(
         std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
 }
 
-inline uint16_t f32_to_f16_mask(float v) {
-    if (v == 0.0f) { return 0x0000u; }
-    if (std::isinf(v) && v < 0.0f) { return 0xFC00u; }
-    return ggml_fp32_to_fp16(v);
-}
+constexpr uint16_t kMaskF16Zero   = 0x0000u;
+constexpr uint16_t kMaskF16NegInf = 0xFC00u;
 
 } // namespace
 
@@ -242,9 +239,16 @@ ExecResult Qwen2Runner::eval_ubatch(
                             split_exec_ && split_exec_->ready();
     if (cfg_.op_offload_mode == OpOffloadMode::Auto && gpu_backend_ && cpu_exp_bytes_ > 0 && !qsa_active_ &&
         !(n_tokens > 1 && ec_all_fit)) {
-        size_t free_vram = 0, tot_vram = 0;
-        ggml_backend_dev_t gdev = ggml_backend_get_device(gpu_backend_);
-        if (gdev) { ggml_backend_dev_memory(gdev, &free_vram, &tot_vram); }
+        size_t free_vram = static_cast<size_t>(cached_auto_oo_free_vram_);
+        size_t tot_vram  = static_cast<size_t>(cached_auto_oo_tot_vram_);
+        if (n_tokens > 1 || tot_vram == 0 || (auto_oo_vram_query_step_++ & 15u) == 0u) {
+            ggml_backend_dev_t gdev = ggml_backend_get_device(gpu_backend_);
+            if (gdev) {
+                ggml_backend_dev_memory(gdev, &free_vram, &tot_vram);
+                cached_auto_oo_free_vram_ = static_cast<uint64_t>(free_vram);
+                cached_auto_oo_tot_vram_  = static_cast<uint64_t>(tot_vram);
+            }
+        }
         OpOffloadModelInput mi{};
         mi.n_tokens                    = n_tokens;
         mi.n_moe_layers                = static_cast<int32_t>(arch.n_layers);
@@ -638,31 +642,60 @@ ExecResult Qwen2Runner::eval_ubatch(
         if (!target) { return; }
         const size_t mask_elems = static_cast<size_t>(eff_n_kv) * static_cast<size_t>(n_tokens);
         if (use_flash_attn_) {
-            const uint16_t h_zero = f32_to_f16_mask(0.0f);
-            const uint16_t h_ninf = f32_to_f16_mask(-INFINITY);
             buf.ensure_bytes(mask_elems * sizeof(uint16_t));
             uint16_t * mptr = buf.as<uint16_t>();
-            if (allow_delta && !use_ring && single_seq_fast && reusing_cached && n_tokens == 1 &&
-                cached_mask_nkv_ == eff_n_kv && plan_positions[0] == cached_mask_pos_ + 1 &&
-                plan_positions[0] >= 0 && plan_positions[0] < eff_n_kv) {
-                mptr[plan_positions[0]] = h_zero;
+            const bool contig_delta = allow_delta && !cfg_.paged_kv && !use_ring && single_seq_fast &&
+                reusing_cached && n_tokens == 1 && cached_mask_nkv_ == eff_n_kv &&
+                plan_positions[0] == cached_mask_pos_ + 1 &&
+                plan_positions[0] >= 0 && plan_positions[0] < eff_n_kv;
+            const uint64_t cur_pkv_epoch = cfg_.paged_kv ? pkv_.layout_epoch() : 0u;
+            const bool paged_delta = allow_delta && cfg_.paged_kv && !use_ring && swa_window == 0 &&
+                !plan_is_overwrite && reusing_cached && n_tokens == 1 &&
+                cached_mask_nkv_ == eff_n_kv &&
+                cached_mask_seq_id_ == plan_seq_ids[0] &&
+                cached_mask_paged_epoch_ == cur_pkv_epoch &&
+                plan_positions[0] == cached_mask_pos_ + 1 &&
+                plan_kv_idxs[0] >= 0 && plan_kv_idxs[0] < eff_n_kv;
+            if (contig_delta) {
+                const size_t col = static_cast<size_t>(plan_positions[0]);
+                mptr[col] = kMaskF16Zero;
                 cached_mask_pos_ = plan_positions[0];
+                set_input_pinned(target, mptr, 0, mask_elems * sizeof(uint16_t));
+            } else if (paged_delta) {
+                const size_t col = static_cast<size_t>(plan_kv_idxs[0]);
+                mptr[col] = kMaskF16Zero;
+                cached_mask_pos_ = plan_positions[0];
+                set_input_pinned(target, mptr, 0, mask_elems * sizeof(uint16_t));
             } else {
-                if (cfg_.paged_kv) { fill_paged_mask_rows(mptr, h_ninf, swa_window); }
-                else { fill_contig_mask_rows(mptr, h_zero, h_ninf, swa_window, eff_n_kv, use_ring); }
+                if (cfg_.paged_kv) { fill_paged_mask_rows(mptr, kMaskF16NegInf, swa_window); }
+                else { fill_contig_mask_rows(mptr, kMaskF16Zero, kMaskF16NegInf, swa_window, eff_n_kv, use_ring); }
                 if (allow_delta) {
-                    if (single_seq_fast && can_cache_decode && n_tokens == 1) {
-                        cached_mask_pos_ = plan_positions[0]; cached_mask_nkv_ = eff_n_kv;
-                    } else { cached_mask_pos_ = -2; cached_mask_nkv_ = 0; }
+                    if (!use_ring && can_cache_decode && n_tokens == 1 &&
+                        ((!cfg_.paged_kv && single_seq_fast) || (cfg_.paged_kv && swa_window == 0))) {
+                        cached_mask_pos_ = plan_positions[0];
+                        cached_mask_nkv_ = eff_n_kv;
+                        cached_mask_seq_id_ = plan_seq_ids[0];
+                        cached_mask_paged_epoch_ = cur_pkv_epoch;
+                    } else {
+                        cached_mask_pos_ = -2;
+                        cached_mask_nkv_ = 0;
+                        cached_mask_seq_id_ = -1;
+                        cached_mask_paged_epoch_ = 0;
+                    }
                 }
+                set_input_pinned(target, mptr, 0, mask_elems * sizeof(uint16_t));
             }
-            set_input_pinned(target, mptr, 0, mask_elems * sizeof(uint16_t));
         } else {
             buf.ensure_bytes(mask_elems * sizeof(float));
             float * mptr = buf.as<float>();
             if (cfg_.paged_kv) { fill_paged_mask_rows(mptr, -INFINITY, swa_window); }
             else { fill_contig_mask_rows(mptr, 0.0f, -INFINITY, swa_window, eff_n_kv, use_ring); }
-            if (allow_delta) { cached_mask_pos_ = -2; cached_mask_nkv_ = 0; }
+            if (allow_delta) {
+                cached_mask_pos_ = -2;
+                cached_mask_nkv_ = 0;
+                cached_mask_seq_id_ = -1;
+                cached_mask_paged_epoch_ = 0;
+            }
             set_input_pinned(target, mptr, 0, mask_elems * sizeof(float));
         }
     };

@@ -10,6 +10,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -815,46 +816,80 @@ inline bool pin_current_thread_to_p_cores() {
 
 inline double cpu_package_temp_c() {
 #if defined(__linux__)
-    auto read_trimmed = [](const std::string & p) -> std::string {
-        std::ifstream f(p);
-        std::string s;
-        if (!std::getline(f, s)) { return {}; }
-        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) { s.pop_back(); }
-        return s;
+    struct CachedTempFd {
+        std::mutex mu;
+        int        fd     = -1;
+        bool       probed = false;
+        ~CachedTempFd() {
+            if (fd >= 0) { ::close(fd); fd = -1; }
+        }
     };
-    if (DIR * dir = opendir("/sys/class/hwmon")) {
-        double found = -1.0;
-        while (struct dirent * ent = readdir(dir)) {
-            if (ent->d_name[0] == '.') { continue; }
-            const std::string base = std::string("/sys/class/hwmon/") + ent->d_name + "/";
-            const std::string name = read_trimmed(base + "name");
-            if (name == "coretemp" || name == "k10temp" || name == "zenpower") {
-                const std::string raw = read_trimmed(base + "temp1_input");
-                if (!raw.empty()) {
-                    const long mc = std::strtol(raw.c_str(), nullptr, 10);
-                    if (mc > 0 && mc < 150000) { found = static_cast<double>(mc) / 1000.0; break; }
+    static CachedTempFd cache;
+
+    auto read_fd_mc = [](int fd) -> double {
+        if (fd < 0) { return -1.0; }
+        char buf[32];
+        const ssize_t n = ::pread(fd, buf, sizeof(buf) - 1, 0);
+        if (n <= 0) { return -1.0; }
+        buf[n] = '\0';
+        char * end = nullptr;
+        const long mc = std::strtol(buf, &end, 10);
+        if (end == buf || mc <= 0 || mc >= 150000) { return -1.0; }
+        return static_cast<double>(mc) / 1000.0;
+    };
+    auto discover_fd = []() -> int {
+        auto read_trimmed = [](const std::string & p) -> std::string {
+            std::ifstream f(p);
+            std::string s;
+            if (!std::getline(f, s)) { return {}; }
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) { s.pop_back(); }
+            return s;
+        };
+        if (DIR * dir = opendir("/sys/class/hwmon")) {
+            int found_fd = -1;
+            while (struct dirent * ent = readdir(dir)) {
+                if (ent->d_name[0] == '.') { continue; }
+                const std::string base = std::string("/sys/class/hwmon/") + ent->d_name + "/";
+                const std::string name = read_trimmed(base + "name");
+                if (name == "coretemp" || name == "k10temp" || name == "zenpower") {
+                    const std::string tp = base + "temp1_input";
+                    const int fd = ::open(tp.c_str(), O_RDONLY | O_CLOEXEC);
+                    if (fd >= 0) { found_fd = fd; break; }
                 }
             }
+            closedir(dir);
+            if (found_fd >= 0) { return found_fd; }
         }
-        closedir(dir);
-        if (found >= 0.0) { return found; }
+        if (DIR * dir = opendir("/sys/class/thermal")) {
+            int found_fd = -1;
+            while (struct dirent * ent = readdir(dir)) {
+                if (std::strncmp(ent->d_name, "thermal_zone", 12) != 0) { continue; }
+                const std::string base = std::string("/sys/class/thermal/") + ent->d_name + "/";
+                const std::string type = read_trimmed(base + "type");
+                if (type == "x86_pkg_temp" || type == "TCPU") {
+                    const std::string tp = base + "temp";
+                    const int fd = ::open(tp.c_str(), O_RDONLY | O_CLOEXEC);
+                    if (fd >= 0) { found_fd = fd; break; }
+                }
+            }
+            closedir(dir);
+            if (found_fd >= 0) { return found_fd; }
+        }
+        return -1;
+    };
+
+    std::lock_guard<std::mutex> lk(cache.mu);
+    if (cache.fd >= 0) {
+        const double tc = read_fd_mc(cache.fd);
+        if (tc >= 0.0) { return tc; }
+        ::close(cache.fd);
+        cache.fd = -1;
+        cache.probed = false;
     }
-    if (DIR * dir = opendir("/sys/class/thermal")) {
-        double found = -1.0;
-        while (struct dirent * ent = readdir(dir)) {
-            if (std::strncmp(ent->d_name, "thermal_zone", 12) != 0) { continue; }
-            const std::string base = std::string("/sys/class/thermal/") + ent->d_name + "/";
-            const std::string type = read_trimmed(base + "type");
-            if (type == "x86_pkg_temp" || type == "TCPU") {
-                const std::string raw = read_trimmed(base + "temp");
-                if (!raw.empty()) {
-                    const long mc = std::strtol(raw.c_str(), nullptr, 10);
-                    if (mc > 0 && mc < 150000) { found = static_cast<double>(mc) / 1000.0; break; }
-                }
-            }
-        }
-        closedir(dir);
-        if (found >= 0.0) { return found; }
+    if (!cache.probed) {
+        cache.fd = discover_fd();
+        cache.probed = true;
+        return read_fd_mc(cache.fd);
     }
 #endif
     return -1.0;

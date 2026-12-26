@@ -1,10 +1,12 @@
 // Zwaan Native Hybrid Recurrent State — Snapshots, Checkpoints, Fork & Tier Migration (Z4.2 / #27).
 // Zero llama.cpp dependencies (wraps ZwaanBufferPool + libggml directly).
 
+#include "zwaan_checked_math.h"
 #include "zwaan_recurrent_state.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -17,14 +19,9 @@ inline bool set_err(std::string * err_out, const std::string & msg) {
     return false;
 }
 
-inline bool checked_align_up(size_t v, size_t align, size_t & out) {
-    if (align <= 1) { out = v; return true; }
-    const size_t r = v % align;
-    if (r == 0) { out = v; return true; }
-    const size_t pad = align - r;
-    if (v > std::numeric_limits<size_t>::max() - pad) { return false; }
-    out = v + pad;
-    return true;
+inline bool d2d_backup_env_enabled_ckpt() {
+    const char * v = std::getenv("ZWAAN_RECR_D2D_BACKUP");
+    return !(v && std::strcmp(v, "0") == 0);
 }
 
 } // namespace
@@ -337,6 +334,7 @@ RecurrentStatus RecurrentStateStore::migrate_all_tier(
     rows.reserve(seqs_.size());
     uint64_t moved_bytes = 0;
     for (int32_t s = 0; s < cfg_.n_seq_max; ++s) {
+        if (!seqs_[static_cast<size_t>(s)].active) { continue; }
         SavedRow sr;
         sr.s = s;
         if (!read_seq_bytes_locked(s, sr.c, sr.m, sr.p, err_out)) {
@@ -368,7 +366,7 @@ RecurrentStatus RecurrentStateStore::migrate_all_tier(
     bool new_has_shadow = false;
     if (!allocate_tier_buffers_locked(dst_tier, new_layers, new_handles, new_ctx, new_bytes, err_out, &new_has_shadow, /*allow_gpu_shadow=*/true)) {
         const bool can_retry_no_shadow =
-            dst_tier == KvTier::Gpu && cfg_.enable_tx_backups && gpu_backend_ &&
+            dst_tier == KvTier::Gpu && cfg_.enable_tx_backups && gpu_backend_ && d2d_backup_env_enabled_ckpt() &&
             (!err_out || err_out->find("overflow") == std::string::npos);
         if (!can_retry_no_shadow ||
             !allocate_tier_buffers_locked(dst_tier, new_layers, new_handles, new_ctx, new_bytes, err_out, &new_has_shadow, /*allow_gpu_shadow=*/false)) {
@@ -442,6 +440,7 @@ rollback_mig:
     return RecurrentStatus::IntegrityMismatch;
 }
 
+#ifdef ZWAAN_ENABLE_TEST_HOOKS
 bool RecurrentStateStore::corrupt_seq_byte_for_test(int32_t seq_id, size_t offset) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!allocated_ || seq_id < 0 || seq_id >= cfg_.n_seq_max) { return false; }
@@ -457,6 +456,7 @@ bool RecurrentStateStore::corrupt_seq_byte_for_test(int32_t seq_id, size_t offse
     }
     return false;
 }
+#endif
 
 RecurrentStats RecurrentStateStore::stats() const {
     std::lock_guard<std::mutex> lk(mu_);

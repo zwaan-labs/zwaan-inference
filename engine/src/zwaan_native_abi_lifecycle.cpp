@@ -192,6 +192,7 @@ ZWAAN_API zwaan_status_t zwaan_engine_create(
         eng->quiet_logs    = eff.quiet_logs;
         eng->enable_timing = eff.enable_timing;
         eng->capability_flags = ZWAAN_CAP_FLASH_ATTN
+                              | ZWAAN_CAP_KV_HOST_MIRROR
                               | ZWAAN_CAP_TOKENIZER
                               | ZWAAN_CAP_CHAT_TEMPLATE
                               | ZWAAN_CAP_MID_PREFILL_ABORT;
@@ -207,6 +208,9 @@ ZWAAN_API zwaan_status_t zwaan_engine_create(
                 ? "gpu"
                 : zwaan_backend_kind_name(bk);
             eng->capability_flags |= ZWAAN_CAP_P3_LAYER_MAJOR;
+            if (gpu_caps.has_async_p3_dma) {
+                eng->capability_flags |= ZWAAN_CAP_P3_ASYNC_DMA;
+            }
         } else {
             eng->primary_backend_name = "cpu";
         }

@@ -274,9 +274,9 @@ TokenizerResult render_chat_template(
     if (!tmpl_override.empty()) {
         const ChatFamily fam = detect_family_override(tmpl_override);
         if (fam == ChatFamily::Unknown) {
-            // Allow verbatim recognized ChatML override only if it explicitly matches known marker without Jinja.
+            // Fail closed unless override is an explicit literal ChatML template with both markers and no Jinja.
             if (contains(tmpl_override, "{{") || contains(tmpl_override, "{%") ||
-                !contains(tmpl_override, "<|im_start|>")) {
+                !contains(tmpl_override, "<|im_start|>") || !contains(tmpl_override, "<|im_end|>")) {
                 return {false, "unsupported custom chat template override '" + tmpl_override + "'"};
             }
         }
@@ -336,7 +336,7 @@ TokenizerResult render_chat_template(
                 if (m.role == "assistant") { out_prompt += e; }
                 out_prompt += "\n";
             }
-            if (add_assistant) { out_prompt += "<|assistant|>\n"; }
+            if (add_assistant) { out_prompt += "<|assistant|>"; }
             break;
         }
         case ChatFamily::Zephyr:

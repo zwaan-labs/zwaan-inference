@@ -1,6 +1,7 @@
 // Zwaan Native Hybrid Recurrent, Convolution, PLE-Conv & QSA K-Pool State Store (Z4.2 / #27).
 // Zero llama.cpp dependencies (wraps ZwaanBufferPool + libggml directly).
 
+#include "zwaan_checked_math.h"
 #include "zwaan_recurrent_state.h"
 
 #include <algorithm>
@@ -32,26 +33,9 @@ inline uint64_t fnv1a_update(uint64_t h, const void * data, size_t len) {
     return h;
 }
 
-inline bool checked_align_up(size_t v, size_t align, size_t & out) {
-    if (align <= 1) { out = v; return true; }
-    const size_t r = v % align;
-    if (r == 0) { out = v; return true; }
-    const size_t pad = align - r;
-    if (v > std::numeric_limits<size_t>::max() - pad) { return false; }
-    out = v + pad;
-    return true;
-}
-
 inline bool d2d_backup_env_enabled() {
     const char * v = std::getenv("ZWAAN_RECR_D2D_BACKUP");
     return !(v && std::strcmp(v, "0") == 0);
-}
-
-inline bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t & out) {
-    if (a == 0 || b == 0) { out = 0; return true; }
-    if (a > std::numeric_limits<uint64_t>::max() / b) { return false; }
-    out = a * b;
-    return true;
 }
 
 } // namespace

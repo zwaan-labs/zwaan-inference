@@ -608,6 +608,7 @@ bool PleStorageTable::gather_batch(
     std::vector<UniqueMiss> unique_misses;
     std::vector<DupCopy> dup_copies;
     std::unordered_map<uint64_t, size_t> miss_first_pos;
+    miss_first_pos.reserve(count);
     uint64_t hit_count = 0;
     uint64_t miss_count = 0;
 

@@ -806,7 +806,8 @@ void NativeMoEStreamer::record_routing_selections(
     }
     auto & hist = routing_.hit_histogram[static_cast<size_t>(layer_idx)];
     const int32_t n_exp = static_cast<int32_t>(hist.size());
-    std::vector<uint8_t> seen(static_cast<size_t>(n_exp), 0);
+    routing_seen_scratch_.assign(static_cast<size_t>(n_exp), 0u);
+    auto & seen = routing_seen_scratch_;
     uint32_t unique_cnt = 0;
     const int64_t total = static_cast<int64_t>(n_used) * static_cast<int64_t>(n_tokens);
     for (int64_t i = 0; i < total; ++i) {

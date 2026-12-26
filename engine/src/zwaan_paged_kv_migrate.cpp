@@ -169,9 +169,10 @@ PagedKvStatus PagedKvCache::migrate_seq(int32_t seq_id, KvTier dst_tier, bool as
     SeqState & sq = seqs_[static_cast<size_t>(seq_id)];
     std::vector<BlockHandle> handles = sq.blocks;
     // Pin already-migrated blocks so evict/demote during later blocks cannot undo earlier ones,
-    // and roll back moved blocks on partial failure in synchronous mode.
+    // and roll back moved/pending blocks on partial failure (including async fallback to sync).
     std::vector<BlockHandle> local_pins;
     std::vector<std::pair<BlockHandle, KvTier>> moved;
+    std::vector<BlockHandle> pending_async;
     std::unordered_set<uint32_t> seen_ids;
     for (const auto & h : handles) {
         if (!h.valid()) { continue; }
@@ -179,6 +180,7 @@ PagedKvStatus PagedKvCache::migrate_seq(int32_t seq_id, KvTier dst_tier, bool as
         PagedKvStatus lk_st = PagedKvStatus::Ok;
         const BlockEntry * b = lookup_block_locked(h, lk_st);
         if (!b) {
+            for (const auto & ph : pending_async) { (void)complete_migration_locked(ph, nullptr); }
             for (const auto & p : local_pins) { blocks_[p.id].exec_pins -= 1; }
             set_err(err_out, paged_kv_status_name(lk_st));
             return lk_st;
@@ -186,15 +188,22 @@ PagedKvStatus PagedKvCache::migrate_seq(int32_t seq_id, KvTier dst_tier, bool as
         const KvTier prev_tier = b->tier;
         PagedKvStatus st = migrate_block_locked(h, dst_tier, async_transfer, err_out);
         if (st != PagedKvStatus::Ok) {
-            if (!async_transfer) {
-                for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
-                    migrate_block_locked(it->first, it->second, false, nullptr);
+            // Complete any already-dispatched async block migrations before rolling back so
+            // no block is left stranded in Migrating state after migrate_seq fails.
+            for (const auto & ph : pending_async) {
+                if (complete_migration_locked(ph, nullptr) == PagedKvStatus::Ok) {
+                    moved.emplace_back(ph, prev_tier);
                 }
             }
             for (const auto & p : local_pins) { blocks_[p.id].exec_pins -= 1; }
+            for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
+                (void)migrate_block_locked(it->first, it->second, false, nullptr);
+            }
             return st;
         }
-        if (!async_transfer) {
+        if (blocks_[h.id].mig_pending) {
+            pending_async.push_back(h);
+        } else {
             if (prev_tier != dst_tier) {
                 moved.emplace_back(h, prev_tier);
             }
@@ -300,6 +309,7 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
         PagedBatchPlan & plan) {
     plan = PagedBatchPlan{};
     plan.exec_tier = exec_tier;
+    std::lock_guard<std::mutex> lk(mu_);
     if (!allocated_ || !tokens || !seq_ids || !positions || n_tokens == 0) {
         plan.error = "invalid arguments to prepare_batch_write";
         plan.status = PagedKvStatus::InvalidArgument;
@@ -311,7 +321,6 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
         return plan.status;
     }
 
-    std::lock_guard<std::mutex> lk(mu_);
     // Snapshot all sequences before mutating anything for full transactional rollback.
     plan.saved_seq_n_used.resize(seqs_.size(), 0);
     plan.saved_seq_swa_evicted.resize(seqs_.size(), 0);

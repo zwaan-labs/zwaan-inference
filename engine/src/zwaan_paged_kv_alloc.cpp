@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <sstream>
 
@@ -423,6 +424,10 @@ PagedKvStatus PagedKvCache::allocate(
         const size_t align = std::max<size_t>(ggml_backend_buft_get_alignment(buft), 32);
         out.total_blocks = n_blocks;
         out.slot_used.assign(n_blocks, false);
+        out.free_slots.resize(n_blocks);
+        for (uint32_t i = 0; i < n_blocks; ++i) {
+            out.free_slots[i] = i; // ascending array satisfies std::greater min-heap invariant
+        }
         out.k_layers.resize(static_cast<size_t>(cfg.n_layers), nullptr);
         out.v_layers.resize(static_cast<size_t>(cfg.n_layers), nullptr);
         std::vector<size_t> k_offs(static_cast<size_t>(cfg.n_layers), 0);
@@ -757,10 +762,14 @@ PagedKvStatus PagedKvCache::alloc_tier_slot_locked(KvTier tier, uint32_t & out_s
     if (tier == KvTier::Gpu && fault_.force_gpu_exhaustion) {
         return PagedKvStatus::OutOfMemory;
     }
-    for (uint32_t i = 0; i < s.total_blocks; ++i) {
-        if (!s.slot_used[i]) {
-            s.slot_used[i] = true;
-            out_slot = i;
+    while (!s.free_slots.empty()) {
+        std::pop_heap(s.free_slots.begin(), s.free_slots.end(), std::greater<uint32_t>{});
+        const uint32_t slot = s.free_slots.back();
+        s.free_slots.pop_back();
+        if (slot < s.slot_used.size() && !s.slot_used[slot]) {
+            s.slot_used[slot] = true;
+            ++layout_epoch_;
+            out_slot = slot;
             return PagedKvStatus::Ok;
         }
     }
@@ -769,8 +778,11 @@ PagedKvStatus PagedKvCache::alloc_tier_slot_locked(KvTier tier, uint32_t & out_s
 
 void PagedKvCache::free_tier_slot_locked(KvTier tier, uint32_t slot) {
     TierSlab & s = slab(tier);
-    if (slot < s.slot_used.size()) {
+    if (slot < s.slot_used.size() && s.slot_used[slot]) {
         s.slot_used[slot] = false;
+        s.free_slots.push_back(slot);
+        std::push_heap(s.free_slots.begin(), s.free_slots.end(), std::greater<uint32_t>{});
+        ++layout_epoch_;
     }
 }
 

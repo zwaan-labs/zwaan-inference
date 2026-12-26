@@ -225,8 +225,10 @@ public:
     RecurrentStatus verify_seq_integrity(int32_t seq_id, uint64_t expected_checksum, std::string * err_out = nullptr) const;
     RecurrentStatus migrate_all_tier(KvTier dst_tier, bool verify_checksum, std::string * err_out = nullptr);
 
-    // Test-only negative-control hook to flip a byte in live state (never exposed on C ABI).
+#ifdef ZWAAN_ENABLE_TEST_HOOKS
+    // Test-only negative-control hook to flip a byte in live state (never compiled into production or C ABI).
     bool corrupt_seq_byte_for_test(int32_t seq_id, size_t offset);
+#endif
 
     RecurrentStats stats() const;
 

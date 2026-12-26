@@ -130,6 +130,8 @@ void Qwen2Runner::invalidate_cached_graph() {
     cached_decode_ = GraphHandles{};
     cached_mask_pos_ = -2;
     cached_mask_nkv_ = 0;
+    cached_mask_seq_id_ = -1;
+    cached_mask_paged_epoch_ = 0;
     last_logits_tensor_ = nullptr;
     logits_host_valid_  = false;
     gpu_argmax_ready_   = false;
@@ -260,7 +262,7 @@ bool Qwen2Runner::resolve_attention_dispatch(std::string & err_out) {
         arch.head_dim_k, arch.head_dim_v,
         arch.head_dim_k_per_layer, arch.head_dim_v_per_layer,
         arch.kv_source_layer, use_gpu_kv, /*flash_attn=*/true,
-        cfg_.enable_mixed_kv_dtype && !cfg_.paged_kv, eff_k, eff_v);
+        cfg_.enable_mixed_kv_dtype, eff_k, eff_v);
     bool kv_is_f32 = false;
     bool v_quantized = false;
     for (int64_t il = 0; il < arch.n_layers; ++il) {
@@ -332,11 +334,24 @@ bool Qwen2Runner::resolve_attention_dispatch(std::string & err_out) {
         return false;
     }
     if (decision.fell_back_to_std) {
+        if (cfg_.paged_kv && cfg_.paged_prefix_cache) {
+            // Z77-FAOFF-01: refuse silent FA disable when paged prefix-reuse holes can occur
+            // (measured max_abs=0.4457, 15/16 drift on FA=OFF vs 0.00000000 on FA=ON in Z7).
+            err_out = "Refusing silent FlashAttention fallback to Standard with paged_kv prefix reuse enabled "
+                      "(Z77-FAOFF-01: non-FA masked-hole drift observed on prefix reuse). "
+                      "Use a FlashAttention-capable head_dim/KV dtype or explicitly pass Standard attention.";
+            return false;
+        }
         std::fprintf(stderr,
             "[zwaan-native] Auto attention fell back to Standard (FlashAttention unsupported for head_dim=%lld, KV=%s/%s)\n",
             static_cast<long long>(arch.head_dim_k),
             ggml_type_name(cfg_.kv_type_k),
             ggml_type_name(cfg_.kv_type_v));
+    }
+    if (!decision.use_flash_attn && cfg_.paged_kv && cfg_.paged_prefix_cache) {
+        std::fprintf(stderr,
+            "[zwaan-native] WARNING (Z77-FAOFF-01): Standard attention (FA=OFF) with paged_kv prefix reuse "
+            "can exhibit masked-hole numerical drift; prefer FlashAttention=ON.\n");
     }
     use_flash_attn_ = decision.use_flash_attn;
     return true;

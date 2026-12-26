@@ -370,6 +370,7 @@ public:
     // Single-lock physical slot snapshot for a sequence's logical blocks (UINT32_MAX on invalid handle).
     bool seq_block_slots(int32_t seq_id, std::vector<uint32_t> & out_slots) const;
     PagedKvStats stats() const;
+    uint64_t     layout_epoch() const { std::lock_guard<std::mutex> lk(mu_); return layout_epoch_; }
     bool check_invariants(std::string * err_out = nullptr) const;
 
 private:
@@ -409,6 +410,7 @@ private:
     struct TierSlab {
         uint32_t                   total_blocks = 0;
         std::vector<bool>          slot_used;
+        std::vector<uint32_t>      free_slots;
         std::vector<ggml_tensor *> k_layers;
         std::vector<ggml_tensor *> v_layers;
         std::vector<BufferHandle>  handles;
@@ -462,6 +464,7 @@ private:
     std::vector<size_t>  v_row_bytes_layer_;
     uint64_t             block_bytes_all_layers_ = 0;
     uint64_t             tick_         = 1;
+    uint64_t             layout_epoch_ = 1;
     int32_t              alloc_calls_  = 0;
     int32_t              copy_calls_   = 0;
 

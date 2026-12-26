@@ -1,0 +1,44 @@
+{
+  "probe": "chat_template_single_turn_P1",
+  "results": {
+    "qwen2.5-0.5b": {
+      "nat_ok": true,
+      "ref_ok": true,
+      "byte_exact": false,
+      "reason": "Native zwaan_chat_template.cpp emits the model's embedded default system message; 1579b02 llama_chat_apply_template omits default system prompt."
+    },
+    "SmolLM2-135M": {
+      "nat_ok": true,
+      "ref_ok": true,
+      "byte_exact": false,
+      "reason": "Native emits embedded SmolLM default system message; 1579b02 omits it."
+    },
+    "Qwen3-0.6B": {
+      "nat_ok": true,
+      "ref_ok": true,
+      "byte_exact": true
+    },
+    "Qwen3.5-0.8B": {
+      "nat_ok": true,
+      "ref_ok": true,
+      "byte_exact": true
+    },
+    "gemma-3-270m": {
+      "nat_ok": true,
+      "ref_ok": true,
+      "byte_exact": true
+    },
+    "olmoe-1b-7b": {
+      "nat_ok": true,
+      "ref_ok": true,
+      "byte_exact": false,
+      "reason": "Native emits trailing newline after <|assistant|> ('\\n<|assistant|>\\n'); 1579b02 omits trailing newline ('\\n<|assistant|>')."
+    },
+    "gemma-4-E4B": {
+      "nat_ok": true,
+      "ref_ok": false,
+      "byte_exact": false,
+      "reason": "Native supports Gemma 4 '<|turn>user\\n...<turn|>\\n<|turn>model\\n'; 1579b02 built-in llama_chat_apply_template returns unsupported."
+    }
+  }
+}

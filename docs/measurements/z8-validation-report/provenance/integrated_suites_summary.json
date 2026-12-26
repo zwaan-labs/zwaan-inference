@@ -1,0 +1,24 @@
+{
+  "build_branch": "sprint/z8-validation",
+  "base_commit": "11e52927f3e0235f367d3f545a689b28f2cb7145",
+  "abi_symbols_match": "47/47 exact match vs docs/measurements/z6-final-report/provenance/abi_symbols_47.txt",
+  "needed_deps_gate": "ZERO_LIBLLAMA and ZERO_LIBGOMP on libzwaan_native_{core,runtime,engine}.so, z8_eval_metrics, and all 7 native C++ test binaries; libllama.so.1 isolated to z8_eval_metrics_oracle and z8_oracle_dump",
+  "suites": {
+    "test_zwaan_z8_tokenizer_native": "321 passed, 0 failed",
+    "test_zwaan_z8_format_quant": "234 PASS, 0 FAIL",
+    "test_zwaan_z8_arch_expansion": "126 PASS, 0 FAIL (gpu=CUDA0, matched use_extra_bufts=false oracle)",
+    "test_zwaan_z4_architectures": "264 PASS, 0 FAIL",
+    "test_zwaan_z4_hybrid": "329 PASS, 0 FAIL (gpu=false, worst_max_abs=0.000e+00)",
+    "test_zwaan_z4_hetero_kv": "23 PASS, 0 FAIL (gpu=false, gemma4_dense cross_shape=0.000e+00)",
+    "test_zwaan_z72_paged_kv": "234 passed, 0 failed (digest-no-rss rss_file_delta=0 KiB)",
+    "test_zwaan_c99_abi": "PASS (impl=zwaan_native backend=cuda devices=2)"
+  },
+  "total_numeric_checks": {
+    "pass": 1531,
+    "fail": 0
+  },
+  "source_line_counts": {
+    "tools/validation/z8_eval_metrics.cpp": 858,
+    "tools/validation/z8_model_matrix_harness.py": 846
+  }
+}

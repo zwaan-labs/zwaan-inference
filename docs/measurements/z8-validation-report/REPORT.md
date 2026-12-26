@@ -19,7 +19,7 @@
 Out-of-tree integrated build combines all Wave 1 `cmake_patch.txt` additions (`format`, `tokenizer`, `arch`) without touching `engine/CMakeLists.txt` (`z9`-claimed) or `include/zwaan_engine.h`.
 
 - **C ABI Exports:** `47/47` exact `T zwaan_*` match vs `docs/measurements/z6-final-report/provenance/abi_symbols_47.txt`.
-- **Dynamic Dependencies (`readelf -d`):** `ZERO_LIBLLAMA` and `ZERO_LIBGOMP` on `libzwaan_native_{core,runtime,engine}.so.1.0.0`, `z8_eval_metrics`, and all 7 native C++ test binaries. `libllama.so.1` is strictly isolated to `z8_eval_metrics_oracle` and `z8_oracle_dump`.
+- **Dynamic Dependencies (`readelf -d`):** `ZERO_LIBLLAMA` and `ZERO_LIBGOMP` on `libzwaan_native_{core,runtime,engine}.so.1.0.0`, `z8_eval_metrics`, and all 8 native C++ test binaries (including `test_zwaan_c99_abi`). `libllama.so.1` is strictly isolated to `z8_eval_metrics_oracle` and `z8_oracle_dump`.
 - **Integrated Suites (`1,531 PASS, 0 FAIL` + C99 ABI PASS; provenance: [`integrated_suites_summary.json`](provenance/integrated_suites_summary.json)):**
 
 | Suite | Result | Notes |
@@ -126,4 +126,5 @@ All 10 fail-closed checks rejected cleanly: `corrupt_gguf`, `unsupported_arch_ma
 
 - **`VERIFIED_SYNTHETIC` (`13` entries — NOT physically tested on real released checkpoints):** `phi3_longrope_short_std`, `phi3_longrope_long_std`, `phimoe_std`, `mistral3_yarn_std`, `mistral3_moe_linear_std`, `openai_moe_non_mxfp4_std` (`gpt-oss`), `openai_moe_non_mxfp4_fa` (`gpt-oss`), `deepseek2_mla_grouped_moe_std`, `deepseek2_lite_mla_std`, plus `mxfp4` (`mul_mat_id` unprobed), `tq1_0`/`tq2_0` (CPU only; `UNSUPPORTED` on SM86), `t5` UGM, and non-local pre-tokenizers (`llama-bpe`, `deepseek-*`, `tekken*`, `glm4`).
 - **`NOT_RUN` (`10` entries):** `Qwen4-35B pp > 2048` (`HARDWARE_BLOCKED >=48 GB RAM`), external Colab T4 `SM75` Z8 integrated build, Apple Metal, AMD ROCm/HIP, Vulkan, local CUDA `12.8` (host runs `13.5.79`), and real GGUFs for `deepseek2`, `gpt-oss`, `phi3`/`phimoe`, and `mistral3`.
-- **Observed performance gaps / caveats:** `Qwen3.5-0.8B` SM86 sustained decode (`162.2–166.3 tok/s`) trails `1579b02` (`193.4–196.5 tok/s`) by `~15–17%` despite `KL=0.0` and `4/4` exact `P1–P4`; prefill TTFT on tiny `P2`/`P3` prompts is higher than `1579b02` (`8–14 ms` vs `3–4 ms`) due to per-call launch overhead; `compute-sanitizer --tool memcheck` was not re-run in Wave 3.
+- **Observed performance gaps / caveats:** `Qwen3.5-0.8B` SM86 sustained decode (`162.2–166.3 tok/s`) trails `1579b02` (`193.4–196.5 tok/s`) by `~15–17%` despite `KL=0.0` and `4/4` exact `P1–P4`; prefill TTFT on tiny `P2`/`P3` prompts is higher than `1579b02` (`8–14 ms` vs `3–4 ms`) due to per-call launch overhead.
+- **CUDA Memcheck (host `/opt/cuda/bin/compute-sanitizer --tool memcheck --error-exitcode=1`):** `test_zwaan_z8_arch_expansion` synthetic CPU+SM86 suite (`gpu=CUDA0`, all 9 new Z8 arch/attention cases; real `gemma-4-E4B`/`olmoe` skipped under memcheck via unset env vars) — **`86 PASS, 0 FAIL, ERROR SUMMARY: 0 errors`**.

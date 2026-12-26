@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use mock::{
     base_compat, collide_compat, collide_tok, drain_completed, make_sched, make_spec, run_to_idle,
-    seq_tokens, PrefixMockEngine,
+    seq_tokens, test_cfg, PrefixMockEngine,
 };
 use zwaan_core::scheduler::{
     evaluate_prefix_cache_support, AdmissionError, PrefixCacheCompatKey, PrefixCacheConfig,
@@ -19,14 +19,7 @@ use zwaan_core::scheduler::{
 
 #[test]
 fn exact_longest_prefix_and_hash_collision_disambiguation() {
-    let cfg = PrefixCacheConfig {
-        enabled: true,
-        max_retained_entries: 16,
-        max_cached_blocks: 0,
-        align_to_block_size: false,
-        retain_completed_seqs: true,
-        min_prefix_tokens: 1,
-    };
+    let cfg = test_cfg(16, 0, false);
     let mut cache =
         PrefixRadixCache::new(cfg, base_compat("t1", 16), PrefixCacheSupport::Supported)
             .expect("cache");
@@ -102,14 +95,7 @@ fn exact_longest_prefix_and_hash_collision_disambiguation() {
 fn single_token_divergence_cow_fork_exact_isolation() {
     // Sub-test 1: exact token boundary (`align_to_block_size = false`), 1-token divergence at idx 17.
     let mut sched = make_sched(128, 4, true, 16, 128);
-    let cfg = PrefixCacheConfig {
-        enabled: true,
-        max_retained_entries: 8,
-        max_cached_blocks: 32,
-        align_to_block_size: false,
-        retain_completed_seqs: true,
-        min_prefix_tokens: 1,
-    };
+    let cfg = test_cfg(8, 32, false);
     sched
         .enable_prefix_cache(cfg, base_compat("", 16), false)
         .expect("enable");
@@ -166,14 +152,7 @@ fn single_token_divergence_cow_fork_exact_isolation() {
 
     // Sub-test 2: block-aligned mode (`block_size = 16`), divergence at token 16 reuses 1 full block.
     let mut sched_aligned = make_sched(128, 4, true, 16, 128);
-    let cfg_aligned = PrefixCacheConfig {
-        enabled: true,
-        max_retained_entries: 8,
-        max_cached_blocks: 32,
-        align_to_block_size: true,
-        retain_completed_seqs: true,
-        min_prefix_tokens: 1,
-    };
+    let cfg_aligned = test_cfg(8, 32, true);
     sched_aligned
         .enable_prefix_cache(cfg_aligned, base_compat("", 16), false)
         .expect("enable");
@@ -199,14 +178,7 @@ fn single_token_divergence_cow_fork_exact_isolation() {
 
 #[test]
 fn every_compat_key_field_mismatch_rejected() {
-    let cfg = PrefixCacheConfig {
-        enabled: true,
-        max_retained_entries: 8,
-        max_cached_blocks: 32,
-        align_to_block_size: false,
-        retain_completed_seqs: true,
-        min_prefix_tokens: 1,
-    };
+    let cfg = test_cfg(8, 32, false);
     let base = base_compat("tenant-a", 16);
     let mut cache =
         PrefixRadixCache::new(cfg, base.clone(), PrefixCacheSupport::Supported).expect("cache");
@@ -269,14 +241,7 @@ fn every_compat_key_field_mismatch_rejected() {
 
     // Also verify end-to-end through `Scheduler` via `RequestSpec::prefix_compat_key`.
     let mut sched = make_sched(128, 4, true, 16, 128);
-    let scfg = PrefixCacheConfig {
-        enabled: true,
-        max_retained_entries: 8,
-        max_cached_blocks: 32,
-        align_to_block_size: true,
-        retain_completed_seqs: true,
-        min_prefix_tokens: 1,
-    };
+    let scfg = test_cfg(8, 32, true);
     sched
         .enable_prefix_cache(scfg, base_compat("", 16), false)
         .expect("enable");
@@ -305,14 +270,7 @@ fn every_compat_key_field_mismatch_rejected() {
 #[test]
 fn strict_tenant_isolation_empty_private_and_reserved_prefix() {
     let mut sched = make_sched(128, 4, true, 16, 128);
-    let cfg = PrefixCacheConfig {
-        enabled: true,
-        max_retained_entries: 8,
-        max_cached_blocks: 32,
-        align_to_block_size: true,
-        retain_completed_seqs: true,
-        min_prefix_tokens: 1,
-    };
+    let cfg = test_cfg(8, 32, true);
     let mut cache = PrefixRadixCache::new(cfg, base_compat("", 16), PrefixCacheSupport::Supported)
         .expect("cache");
     cache.set_hash_fns_for_test(collide_tok, collide_compat);
@@ -506,18 +464,7 @@ fn refcount_lru_and_pressure_band_eviction_and_freeze() {
     let headroom = Arc::new(SafetyFloorHeadroom::new());
     sched.set_safety_floor_headroom(Arc::clone(&headroom));
     sched
-        .enable_prefix_cache(
-            PrefixCacheConfig {
-                enabled: true,
-                max_retained_entries: 4,
-                max_cached_blocks: 32,
-                align_to_block_size: true,
-                retain_completed_seqs: true,
-                min_prefix_tokens: 1,
-            },
-            base_compat("", 16),
-            false,
-        )
+        .enable_prefix_cache(test_cfg(4, 32, true), base_compat("", 16), false)
         .expect("enable");
     let (s1, _r1) = SyncChannelSink::channel(16);
     sched
@@ -575,18 +522,7 @@ fn cancellation_step_failure_preemption_and_slot_exhaustion_cleanup() {
     // 1. Cancel warm child + parent, then fork failure rollback, then step failure.
     let mut sched = make_sched(128, 3, true, 16, 128);
     sched
-        .enable_prefix_cache(
-            PrefixCacheConfig {
-                enabled: true,
-                max_retained_entries: 4,
-                max_cached_blocks: 32,
-                align_to_block_size: true,
-                retain_completed_seqs: true,
-                min_prefix_tokens: 1,
-            },
-            base_compat("", 16),
-            false,
-        )
+        .enable_prefix_cache(test_cfg(4, 32, true), base_compat("", 16), false)
         .expect("enable");
 
     let parent_spec = make_spec(seq_tokens(1, 32), 5, Some("t-clean"));
@@ -689,18 +625,7 @@ fn cancellation_step_failure_preemption_and_slot_exhaustion_cleanup() {
     // 3. Slot exhaustion (`n_seq_max = 2`): 2 retained entries; 3rd hits #1 (pinned) and evicts #2!
     let mut small = make_sched(128, 2, true, 16, 128);
     small
-        .enable_prefix_cache(
-            PrefixCacheConfig {
-                enabled: true,
-                max_retained_entries: 4,
-                max_cached_blocks: 32,
-                align_to_block_size: true,
-                retain_completed_seqs: true,
-                min_prefix_tokens: 1,
-            },
-            base_compat("", 16),
-            false,
-        )
+        .enable_prefix_cache(test_cfg(4, 32, true), base_compat("", 16), false)
         .expect("enable");
     let (a, _ra) = SyncChannelSink::channel(16);
     let (b, _rb) = SyncChannelSink::channel(16);
@@ -744,18 +669,7 @@ fn cancellation_step_failure_preemption_and_slot_exhaustion_cleanup() {
     let headroom = Arc::new(SafetyFloorHeadroom::new());
     sp_sched.set_safety_floor_headroom(Arc::clone(&headroom));
     sp_sched
-        .enable_prefix_cache(
-            PrefixCacheConfig {
-                enabled: true,
-                max_retained_entries: 4,
-                max_cached_blocks: 32,
-                align_to_block_size: true,
-                retain_completed_seqs: true,
-                min_prefix_tokens: 1,
-            },
-            base_compat("", 16),
-            false,
-        )
+        .enable_prefix_cache(test_cfg(4, 32, true), base_compat("", 16), false)
         .expect("enable");
     let (p1, _rp1) = SyncChannelSink::channel(16);
     sp_sched
@@ -864,18 +778,7 @@ fn unsupported_arch_safe_fallback_to_uncached_prefill() {
 fn cold_vs_warm_telemetry_separation_and_serde_backward_compat() {
     let mut sched = make_sched(256, 4, true, 16, 256);
     sched
-        .enable_prefix_cache(
-            PrefixCacheConfig {
-                enabled: true,
-                max_retained_entries: 8,
-                max_cached_blocks: 32,
-                align_to_block_size: true,
-                retain_completed_seqs: true,
-                min_prefix_tokens: 1,
-            },
-            base_compat("", 16),
-            false,
-        )
+        .enable_prefix_cache(test_cfg(8, 32, true), base_compat("", 16), false)
         .expect("enable");
 
     let (s_cold, r_cold) = SyncChannelSink::channel(16);
@@ -927,4 +830,102 @@ fn cold_vs_warm_telemetry_separation_and_serde_backward_compat() {
     let decoded: SchedulerSnapshot = serde_json::from_value(val).expect("deserialize legacy");
     assert_eq!(decoded.prefix_cache.hits, 0);
     assert_eq!(decoded.prefix_cache.misses, 0);
+}
+
+#[test]
+fn split_node_three_siblings_and_multi_tenant_shadowing_regression() {
+    let slot = |seq_id: i32, generation: u64| SeqSlot { seq_id, generation };
+    // 1. Canonical 3-sibling split-node workload for both aligned and unaligned modes,
+    //    covering all 3 exit paths: pos >= limit, missing child bucket, colliding hash bucket.
+    for align in [true, false] {
+        let cfg = test_cfg(16, 0, align);
+        let key_a = base_compat("tenant-a", 16);
+        let mut cache = PrefixRadixCache::new(cfg, key_a.clone(), PrefixCacheSupport::Supported)
+            .expect("cache");
+        let shared = seq_tokens(1, 16);
+        let mut p1 = shared.clone();
+        p1.extend(seq_tokens(101, 16));
+        let mut p2 = shared.clone();
+        p2.extend(seq_tokens(201, 16));
+        let (e1, _) = cache
+            .insert_active(key_a.clone(), &p1, RequestId(1), slot(1, 1))
+            .unwrap();
+        let (e2, _) = cache
+            .insert_active(key_a.clone(), &p2, RequestId(2), slot(2, 2))
+            .unwrap();
+        assert!(e1.is_some() && e2.is_some());
+
+        // Exit path A: pos >= limit at split node (limit = 16 for aligned, 16 for unaligned).
+        let mut p3_short = shared.clone();
+        p3_short.extend(seq_tokens(301, 16));
+        let hit_limit = cache
+            .lookup_longest_prefix(&key_a, &p3_short, 16)
+            .unwrap()
+            .expect("hit at limit");
+        assert_eq!(hit_limit.matched_len, 16);
+        cache.release_pin(hit_limit.entry_id);
+
+        // Exit path B: missing child bucket at split node (limit = 32 > 16).
+        let mut p3_long = shared.clone();
+        p3_long.extend(seq_tokens(301, 32));
+        let hit_miss_b = cache
+            .lookup_longest_prefix(&key_a, &p3_long, 32)
+            .unwrap()
+            .expect("hit missing bucket");
+        assert_eq!(hit_miss_b.matched_len, 16);
+        cache.release_pin(hit_miss_b.entry_id);
+
+        // Exit path C: colliding bucket hash with lcp == 0 at split node (set before inserts).
+        let mut c_col = PrefixRadixCache::new(
+            test_cfg(16, 0, align),
+            key_a.clone(),
+            PrefixCacheSupport::Supported,
+        )
+        .unwrap();
+        c_col.set_hash_fns_for_test(collide_tok, collide_compat);
+        c_col
+            .insert_active(key_a.clone(), &p1, RequestId(1), slot(1, 1))
+            .unwrap();
+        c_col
+            .insert_active(key_a.clone(), &p2, RequestId(2), slot(2, 2))
+            .unwrap();
+        let before_col = c_col.telemetry().hash_collisions;
+        let hit_col = c_col
+            .lookup_longest_prefix(&key_a, &p3_long, 32)
+            .unwrap()
+            .expect("hit colliding bucket");
+        assert_eq!(hit_col.matched_len, 16);
+        assert!(c_col.telemetry().hash_collisions > before_col);
+        c_col.release_pin(hit_col.entry_id);
+    }
+
+    // 2. Multi-tenant shadowing: tenant-a at depth 32, tenant-b extending to depth 64;
+    //    tenant-b query diverging after 32 hits tenant-b at 32 with zero double-counting.
+    let cfg = test_cfg(16, 0, true);
+    let key_a = base_compat("tenant-a", 16);
+    let key_b = base_compat("tenant-b", 16);
+    let mut cache =
+        PrefixRadixCache::new(cfg, key_a.clone(), PrefixCacheSupport::Supported).unwrap();
+    let p_a32 = seq_tokens(1, 32);
+    let p_b64 = seq_tokens(1, 64);
+    let (_, _) = cache
+        .insert_active(key_a.clone(), &p_a32, RequestId(1), slot(0, 1))
+        .unwrap();
+    let (eb, _) = cache
+        .insert_active(key_b.clone(), &p_b64, RequestId(2), slot(1, 2))
+        .unwrap();
+    let eb = eb.unwrap();
+
+    let mut q_b = seq_tokens(1, 32);
+    q_b.extend(seq_tokens(901, 32));
+    let before_rej = cache.telemetry().incompatible_rejections;
+    let hit_b = cache
+        .lookup_longest_prefix(&key_b, &q_b, 63)
+        .unwrap()
+        .expect("tenant-b hit at 32");
+    assert_eq!(hit_b.entry_id, eb);
+    assert_eq!(hit_b.matched_len, 32);
+    // Exactly one rejection for tenant-a at depth 32 (never double-counted by sibling scan).
+    assert_eq!(cache.telemetry().incompatible_rejections - before_rej, 1);
+    cache.release_pin(hit_b.entry_id);
 }

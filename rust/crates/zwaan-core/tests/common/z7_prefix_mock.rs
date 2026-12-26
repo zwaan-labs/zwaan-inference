@@ -4,9 +4,24 @@ use std::collections::HashMap;
 
 use zwaan_core::engine::{EngineError, EngineResult, EngineStatus, PagedKvStats, SamplingExParams};
 use zwaan_core::scheduler::{
-    BatchEngine, EngineCapsSnapshot, ExecStatsSnapshot, PrefixCacheCompatKey, RequestSpec,
-    RequestStats, Scheduler, SchedulerConfig, SchedulerEvent,
+    BatchEngine, EngineCapsSnapshot, ExecStatsSnapshot, PrefixCacheCompatKey, PrefixCacheConfig,
+    RequestSpec, RequestStats, Scheduler, SchedulerConfig, SchedulerEvent,
 };
+
+pub fn test_cfg(
+    max_retained_entries: usize,
+    max_cached_blocks: usize,
+    align_to_block_size: bool,
+) -> PrefixCacheConfig {
+    PrefixCacheConfig {
+        enabled: true,
+        max_retained_entries,
+        max_cached_blocks,
+        align_to_block_size,
+        retain_completed_seqs: true,
+        min_prefix_tokens: 1,
+    }
+}
 
 pub struct PrefixMockEngine {
     pub n_ctx: usize,

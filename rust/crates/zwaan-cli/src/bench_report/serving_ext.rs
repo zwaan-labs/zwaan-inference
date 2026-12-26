@@ -385,14 +385,30 @@ impl ServingExtension {
                 {
                     errs.push("expert_residency_validation NOT_RUN must keep metrics null".into());
                 }
-            } else if let Some(ref prof) = ev.profile_prompt_set_sha256 {
-                if ev.eval_in_domain_sha256.as_deref() == Some(prof.as_str())
-                    || ev.eval_out_of_domain_sha256.as_deref() == Some(prof.as_str())
-                {
-                    errs.push(
-                        "expert_residency_validation profile and eval prompt sets must be disjoint"
-                            .into(),
-                    );
+            } else {
+                let norm = |s: Option<&str>| {
+                    s.map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_ascii_lowercase)
+                };
+                let prof = norm(ev.profile_prompt_set_sha256.as_deref());
+                let in_dom = norm(ev.eval_in_domain_sha256.as_deref());
+                let out_dom = norm(ev.eval_out_of_domain_sha256.as_deref());
+                if let Some(ref p) = prof {
+                    if in_dom.as_ref() == Some(p) || out_dom.as_ref() == Some(p) {
+                        errs.push(
+                            "expert_residency_validation profile and eval prompt sets must be disjoint"
+                                .into(),
+                        );
+                    }
+                }
+                if let (Some(ref i), Some(ref o)) = (&in_dom, &out_dom) {
+                    if i == o {
+                        errs.push(
+                            "expert_residency_validation eval_in_domain and eval_out_of_domain prompt sets must be disjoint"
+                                .into(),
+                        );
+                    }
                 }
             }
         }
@@ -435,6 +451,81 @@ fn scrub_opt(field: &mut Option<String>) {
     }
 }
 
+fn is_sensitive_path(s: &str) -> bool {
+    let trimmed = s.trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | '\'' | '"' | ',' | ';'));
+    let is_posix = trimmed.starts_with("/home/")
+        || trimmed.starts_with("/Users/")
+        || trimmed.starts_with("/root/")
+        || trimmed.starts_with("/tmp/")
+        || trimmed.starts_with("/var/");
+    let is_win = trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/');
+    is_posix || is_win
+}
+
+fn is_token_value(s: &str) -> bool {
+    let trimmed = s.trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | '\'' | '"' | ',' | ';'));
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("ghp_")
+        || lower.starts_with("gho_")
+        || lower.starts_with("hf_")
+        || lower.starts_with("sk-")
+}
+
+fn is_secret_key(k: &str) -> bool {
+    let key = k
+        .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | '\'' | '"' | ',' | ';' | '-'))
+        .to_ascii_lowercase();
+    matches!(
+        key.as_str(),
+        "api_token"
+            | "api_key"
+            | "apikey"
+            | "authorization"
+            | "auth"
+            | "token"
+            | "secret"
+            | "password"
+            | "bearer"
+    )
+}
+
+fn scrub_segment(seg: &str) -> String {
+    if is_token_value(seg) {
+        return "[redacted]".to_string();
+    }
+    if is_sensitive_path(seg) {
+        return "[path]".to_string();
+    }
+    if let Some((k, v)) = seg.split_once('=') {
+        if is_secret_key(k) {
+            return "[redacted]".to_string();
+        }
+        if is_token_value(v) {
+            return format!("{k}=[redacted]");
+        }
+        if is_sensitive_path(v) {
+            return format!("{k}=[path]");
+        }
+    }
+    if let Some((k, v)) = seg.split_once(':') {
+        if k.len() > 1 {
+            if is_secret_key(k) && !v.trim().is_empty() {
+                return "[redacted]".to_string();
+            }
+            if is_token_value(v) {
+                return format!("{k}:[redacted]");
+            }
+            if is_sensitive_path(v) {
+                return format!("{k}:[path]");
+            }
+        }
+    }
+    seg.to_string()
+}
+
 /// Remove absolute POSIX/Windows paths, PCI bus IDs, and common bearer/API token patterns.
 pub fn scrub_text(raw: &str) -> String {
     let no_bdf = sanitize_gpu_name(raw);
@@ -446,39 +537,20 @@ pub fn scrub_text(raw: &str) -> String {
             redact_next = false;
             continue;
         }
-        let lower = tok.to_ascii_lowercase();
-        if lower == "bearer" {
+        let clean_lower = tok
+            .trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | '\'' | '"' | ',' | ';' | ':'))
+            .to_ascii_lowercase();
+        if clean_lower == "bearer" {
             out.push("Bearer".to_string());
             redact_next = true;
             continue;
         }
-        let is_token = lower.starts_with("ghp_")
-            || lower.starts_with("gho_")
-            || lower.starts_with("hf_")
-            || lower.starts_with("sk-")
-            || lower.starts_with("api_token=")
-            || lower.starts_with("authorization=")
-            || lower.starts_with("token=");
-        if is_token {
-            out.push("[redacted]".to_string());
-            continue;
+        if tok.contains(',') {
+            let parts: Vec<String> = tok.split(',').map(scrub_segment).collect();
+            out.push(parts.join(","));
+        } else {
+            out.push(scrub_segment(tok));
         }
-        let trimmed =
-            tok.trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | '\'' | '"' | ',' | ';'));
-        let is_posix_path = trimmed.starts_with("/home/")
-            || trimmed.starts_with("/Users/")
-            || trimmed.starts_with("/root/")
-            || trimmed.starts_with("/tmp/")
-            || trimmed.starts_with("/var/");
-        let is_win_path = trimmed.len() >= 3
-            && trimmed.as_bytes()[0].is_ascii_alphabetic()
-            && trimmed.as_bytes()[1] == b':'
-            && (trimmed.as_bytes()[2] == b'\\' || trimmed.as_bytes()[2] == b'/');
-        if is_posix_path || is_win_path {
-            out.push("[path]".to_string());
-            continue;
-        }
-        out.push(tok.to_string());
     }
     out.join(" ")
 }
@@ -551,19 +623,24 @@ mod tests {
         let mut ext = ServingExtension::not_run(
             WorkloadKind::PhysicalGpu,
             "d0ec16d6",
-            r"failed at /home/alice/models/foo.gguf and C:\Users\bob\m.gguf on 0000:01:00.0 with Bearer supersecret123 hf_abc123 ghp_xyz999 api_token=secret",
+            r#"failed at /home/alice/models/foo.gguf key=/home/charlie/k.gguf model="/tmp/secret.gguf" win="C:\Users\bob\m.gguf" path='/var/run/x',ok=1 and "auth":"hf_quoted123" on 0000:01:00.0 with Bearer "supersecret123" hf_abc123 ghp_xyz999 api_token=secret key=sk-embed456"#,
         );
         ext.scrub_pii();
         let dumped = serde_json::to_string(&ext).unwrap();
         for forbidden in [
             "alice",
+            "charlie",
             "/home/",
+            "/tmp/",
+            "/var/",
             "C:\\Users",
             "bob",
             "0000:01:00.0",
             "supersecret123",
             "hf_abc123",
+            "hf_quoted123",
             "ghp_xyz999",
+            "sk-embed456",
             "api_token=secret",
         ] {
             assert!(
@@ -571,6 +648,10 @@ mod tests {
                 "leaked '{forbidden}' in {dumped}"
             );
         }
+        assert!(
+            dumped.contains("ok=1"),
+            "non-sensitive segment must survive: {dumped}"
+        );
     }
 
     #[test]
@@ -587,10 +668,18 @@ mod tests {
         ext.expert_residency_validation = Some(ev);
         assert!(ext.validate().is_err());
 
-        ext.expert_residency_validation
-            .as_mut()
-            .unwrap()
-            .eval_in_domain_sha256 = Some("ccc".into());
+        // Overlapping eval_in_domain and eval_out_of_domain must fail even with distinct/absent profile.
+        {
+            let ev_mut = ext.expert_residency_validation.as_mut().unwrap();
+            ev_mut.profile_prompt_set_sha256 = None;
+            ev_mut.eval_in_domain_sha256 = Some("BBB".into());
+            ev_mut.eval_out_of_domain_sha256 = Some("bbb".into());
+        }
+        assert!(ext.validate().is_err());
+
+        let ev_mut = ext.expert_residency_validation.as_mut().unwrap();
+        ev_mut.profile_prompt_set_sha256 = Some("aaa".into());
+        ev_mut.eval_in_domain_sha256 = Some("ccc".into());
         assert!(ext.validate().is_ok());
     }
 }

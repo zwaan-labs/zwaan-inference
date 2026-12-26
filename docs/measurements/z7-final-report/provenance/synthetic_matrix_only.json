@@ -1,0 +1,32 @@
+{
+  "schema_version": "zwaan.nootxlm.serving.v1",
+  "workload_kind": "synthetic_test",
+  "status": "PASS",
+  "not_run_reason": null,
+  "matched_z6_single_req_gate": {
+    "status": "NOT_RUN",
+    "baseline_ref": "d0ec16d6",
+    "model_sha256": null,
+    "decode_span_tok_s_delta_pct": null,
+    "prefill_tok_s_delta_pct": null,
+    "peak_rss_delta_mib": null,
+    "peak_vram_delta_mib": null,
+    "logit_parity_ok": null,
+    "not_run_reason": "Synthetic scheduler capability scaling matrix (unit tests in zwaan-core), not a physical benchmark."
+  },
+  "concurrency_matrix": [],
+  "synthetic_hardware_profiles_tested": [
+    "discrete_8gb",
+    "discrete_12gb",
+    "discrete_16gb",
+    "discrete_24gb",
+    "discrete_48gb",
+    "discrete_80gb",
+    "uma_unified"
+  ],
+  "test_refs": [
+    "rust/crates/zwaan-core/tests/z7_scheduler_adaptive.rs::synthetic_hardware_matrix_scales_without_hardcoded_gpu_names_or_uma_double_count",
+    "rust/crates/zwaan-core/tests/z7_adaptive_control.rs"
+  ],
+  "sampling_caveat": "Synthetic unit-test hardware profiles only; zero physical GPU throughput or latency claims."
+}

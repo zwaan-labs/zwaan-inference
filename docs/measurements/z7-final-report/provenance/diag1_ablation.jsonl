@@ -1,0 +1,6 @@
+{"case":"A_matched_prefix_fa_on","flash_attn":true,"steps":16,"top1_match":16,"first_diff":-1,"max_abs":0.00000000,"worst_cos":1.00000000,"worst_kl":0.00000000}
+{"case":"B_matched_prefix_fa_off","flash_attn":false,"steps":16,"top1_match":15,"first_diff":9,"max_abs":0.44567084,"worst_cos":0.99935997,"worst_kl":0.00237876}
+{"case":"C_matched_prefix_no_hole_fa_on","flash_attn":true,"steps":16,"top1_match":16,"first_diff":-1,"max_abs":0.00000000,"worst_cos":1.00000000,"worst_kl":0.00000000}
+{"case":"D_unmatched_batch_baseline","flash_attn":true,"steps":16,"top1_match":16,"first_diff":-1,"max_abs":0.48760700,"worst_cos":0.99895183,"worst_kl":0.00477221}
+{"case":"E_full_a_288_hole_fa_on","flash_attn":true,"steps":16,"top1_match":16,"first_diff":-1,"max_abs":0.47545099,"worst_cos":0.99922416,"worst_kl":0.00308161}
+{"case":"F_full_a_288_hole_fa_off","flash_attn":false,"steps":16,"top1_match":16,"first_diff":-1,"max_abs":0.44275188,"worst_cos":0.99916273,"worst_kl":0.00418302}

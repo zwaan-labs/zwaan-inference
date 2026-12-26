@@ -140,7 +140,8 @@ struct PagedKvFaultConfig {
     bool    force_hash_collision     = false; // negative control: constant hash forces bucket collision
     bool    force_gpu_exhaustion     = false; // simulate GPU slot exhaustion without multi-GB alloc
     int32_t corrupt_block_id         = -1;    // negative control: corrupt block checksum on read check
-    bool    bypass_refcount_guard    = false; // test negative control only (used by harness tests)
+    bool    bypass_refcount_guard        = false; // test negative control only (used by harness tests)
+    bool    force_compat_digest_mismatch = false; // negative control: perturb compat_digest in prefix lookup/fork
 };
 
 struct PagedKvStats {

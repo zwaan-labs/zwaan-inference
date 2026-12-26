@@ -208,7 +208,7 @@ def _run_cell(cell: dict[str, Any], ref_env: dict[str, Any], out_jsonl: Path) ->
             "pre_env_drift": detect_environment_drift(ref_env, pre_env),
         }
 
-    cool = wait_for_cooldown(DEFAULT_PRE_GPU_MAX_C, DEFAULT_PRE_CPU_MAX_C, timeout_s=180.0, poll_s=2.0)
+    cool = wait_for_cooldown(DEFAULT_PRE_GPU_MAX_C, 65.0, timeout_s=180.0, poll_s=2.0)
     if not cool["ok"]:
         return {
             "id": cell_id,

@@ -261,7 +261,7 @@ def _run_z5_step(
     abort_swap_delta_mib: float = 1536.0,
     ref_env: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    cool = wait_for_cooldown(DEFAULT_PRE_GPU_MAX_C, DEFAULT_PRE_CPU_MAX_C, timeout_s=180.0)
+    cool = wait_for_cooldown(DEFAULT_PRE_GPU_MAX_C, 65.0, timeout_s=180.0)
     if not cool["ok"]:
         return {"tag": tag, "status": "ABORTED", "abort_reason": f"cooldown_timeout:{cool['reasons']}", "admitted": False}
 
@@ -461,6 +461,11 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=Path("z10b-sequence-out"))
     parser.add_argument("--ref-env", type=Path)
     parser.add_argument("--matched-ec-slots", type=int, default=400)
+    parser.add_argument("--mode", default="moe-cpu", choices=("gpu", "cpu", "moe-cpu", "moe-stream", "moe-mixed"))
+    parser.add_argument("--ngl", type=int, default=99)
+    parser.add_argument("--ctx", type=int, default=1024)
+    parser.add_argument("--pp", type=int, default=128)
+    parser.add_argument("--gen", type=int, default=64)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--recovery-timeout-s", type=float, default=60.0)
     args = parser.parse_args()
@@ -498,7 +503,7 @@ def main() -> int:
 
     if args.run_exp == "A":
         for i in range(max(3, args.runs)):
-            runs.append(_run_z5_step(args.binary, args.lib_dir, args.ggml_dir, args.model, "moe-cpu", 99, 1024, 128, 64, f"expA_r{i+1}", ref_env=ref_env))
+            runs.append(_run_z5_step(args.binary, args.lib_dir, args.ggml_dir, args.model, args.mode, args.ngl, args.ctx, args.pp, args.gen, f"expA_r{i+1}", ref_env=ref_env))
         _save_experiment_record(args.out_dir, "experiment_a_accumulated_pressure", runs, power_profile=pre_snap["platform_profile"])
     elif args.run_exp == "B":
         for i in range(max(3, args.runs)):
@@ -509,7 +514,7 @@ def main() -> int:
                     timed_out = True
                     runs.append({"tag": f"expB_recovery_r{i+1}", "status": "FAILED", "admitted": False, "abort_reason": rec["reason"]})
                     break
-            runs.append(_run_z5_step(args.binary, args.lib_dir, args.ggml_dir, args.model, "moe-cpu", 99, 1024, 128, 64, f"expB_r{i+1}", ref_env=ref_env))
+            runs.append(_run_z5_step(args.binary, args.lib_dir, args.ggml_dir, args.model, args.mode, args.ngl, args.ctx, args.pp, args.gen, f"expB_r{i+1}", ref_env=ref_env))
         _save_experiment_record(args.out_dir, "experiment_b_controlled_recovery", runs, recovery_timed_out=timed_out, recovery_times_ms=rec_times, power_profile=pre_snap["platform_profile"])
     elif args.run_exp == "C":
         for label, extra_env in (("repack_off", {"ZWAAN_CPU_REPACK": "0"}), ("repack_on", {"ZWAAN_CPU_REPACK": "1"}), ("default", {})):

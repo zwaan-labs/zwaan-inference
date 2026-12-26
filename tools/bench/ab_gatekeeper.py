@@ -117,7 +117,7 @@ def _run_arm(
     gen: int,
     ref_env: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    wait_for_cooldown(DEFAULT_PRE_GPU_MAX_C, DEFAULT_PRE_CPU_MAX_C, timeout_s=180.0)
+    wait_for_cooldown(DEFAULT_PRE_GPU_MAX_C, 65.0, timeout_s=180.0)
     pre = capture_env_snapshot(note=f"ab:{arm}")
     with tempfile.NamedTemporaryFile(prefix=f"ab_{arm}_", suffix=".jsonl", delete=False) as tf:
         tmp = Path(tf.name)

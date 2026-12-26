@@ -8,12 +8,20 @@ pub mod candidates;
 pub mod dense;
 pub mod memory_config;
 pub mod moe;
+pub mod native_contract;
 pub mod native_plan;
 mod ple_cost;
 
 pub use candidates::{PlanExplainability, RejectedCandidateSummary};
 pub use memory_config::EffectiveMemoryConfig;
-pub use native_plan::{default_cpu_threads, plan_native_placement, NativeExecutionPlan};
+pub use native_contract::{
+    reconcile_native_placement_after_init, validate_native_runtime_support, NativeRuntimeCaps,
+    VramHeadroomReconciliation, VramMeasurementPhase,
+};
+pub use native_plan::{
+    default_cpu_threads, plan_native_placement, plan_native_placement_with_caps,
+    NativeExecutionPlan,
+};
 
 /// Backward-compatible re-export shim for callers importing `crate::planner::policies::*`.
 pub mod policies {

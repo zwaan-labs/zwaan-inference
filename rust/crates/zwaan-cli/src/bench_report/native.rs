@@ -12,13 +12,16 @@ use zwaan_core::engine::{
     ChatMessage, ContextParams, DeviceKind, EngineParams, KvDtype, LazyMode, LoadMode, ModelParams,
     NativeEngine, SamplingParams,
 };
-use zwaan_core::planner::{plan_native_placement, NativeExecutionPlan};
+use zwaan_core::planner::{
+    plan_native_placement, reconcile_native_placement_after_init, NativeExecutionPlan,
+    NativeRuntimeCaps,
+};
 use zwaan_core::safety_floor::{MemorySafetyFloorConfig, SafetyFloorTracker};
 use zwaan_core::telemetry::collect_host_telemetry;
 
 use super::sanitize::round1;
 use super::ShareBenchOptions;
-use crate::bench::{build_synthetic_prompt, gpu_temp_now, summarize_stats};
+use crate::bench::{build_synthetic_prompt_calibrated, gpu_temp_now, summarize_stats};
 use crate::tuner::read_swap_used_mib;
 
 pub struct NativeShareOutput {
@@ -246,10 +249,17 @@ pub(crate) fn apply_native_plan_params(
     let use_gpu = engine_has_gpu && pl.mode != zwaan_core::planner::PlacementMode::CpuOnly;
     let effective_bus_id = use_gpu.then_some(pci_bus_id).flatten();
     let n_gpu_layers = if use_gpu { pl.n_gpu_layers } else { 0 };
-    let n_cpu_moe = pl
-        .n_cpu_moe
-        .map(|v| v as i32)
-        .unwrap_or_else(|| plan_cfg.n_cpu_moe.map(|v| v as i32).unwrap_or(-1));
+    let n_cpu_moe = if let Some(explicit) = plan_cfg.n_cpu_moe {
+        explicit as i32
+    } else if pl.mode == zwaan_core::planner::PlacementMode::FullGpu
+        && pl.n_cpu_moe == Some(0)
+        && pl.tensor_overrides.is_empty()
+    {
+        // All MoE layers fit resident on GPU; keep C ABI n_cpu_moe=-1 so G3 dense guard accepts it.
+        -1
+    } else {
+        pl.n_cpu_moe.map(|v| v as i32).unwrap_or(-1)
+    };
     let mp = ModelParams {
         n_gpu_layers,
         n_cpu_moe,
@@ -287,6 +297,12 @@ pub fn run_native_share_bench(
 ) -> Result<NativeShareOutput, String> {
     validate_native_share_request(effective_workload, opts.ks_explicit.as_deref())?;
 
+    let pre_init_tel = collect_host_telemetry(true);
+    let pre_ram_mib = pre_init_tel
+        .ram
+        .as_ref()
+        .map(|r| r.effective_available_mib());
+
     let engine = NativeEngine::open(&EngineParams {
         quiet_logs: true,
         enable_timing: true,
@@ -303,11 +319,43 @@ pub fn run_native_share_bench(
             .iter()
             .any(|d| d.device_kind != DeviceKind::Cpu);
 
-    let tel_start = collect_host_telemetry(true);
-    let free_ram_mib = tel_start.ram.as_ref().map(|r| r.effective_available_mib());
     let plan_cfg = build_native_share_plan_cfg(cfg, opts, model_path, engine_has_gpu);
-    let np = plan_native_placement(&plan_cfg, &tel_start.gpu, free_ram_mib, model_path)
+    let runtime_caps = NativeRuntimeCaps::g3_dense_native();
+    let pre_plan = engine_has_gpu
+        .then(|| plan_native_placement(&plan_cfg, &pre_init_tel.gpu, pre_ram_mib, model_path))
+        .transpose()
         .map_err(|e| format!("native placement plan failed: {e}"))?;
+
+    let mut tel_start = collect_host_telemetry(true);
+    // Never overestimate post-CUDA-init VRAM if engine_devices reports lower live free memory.
+    for dev in &engine_devices {
+        if dev.device_kind != DeviceKind::Cpu && dev.free_vram_bytes > 0 {
+            let dev_free_mib = dev.free_vram_bytes as f64 / 1_048_576.0;
+            if let Some(g) = tel_start
+                .gpu
+                .gpus
+                .iter_mut()
+                .find(|g| g.bus_id.eq_ignore_ascii_case(&dev.pci_bus_id))
+            {
+                if dev_free_mib < g.free_mib {
+                    g.free_mib = round1(dev_free_mib);
+                }
+            }
+            if tel_start.gpu.free_mib > dev_free_mib && tel_start.gpu.gpus.len() == 1 {
+                tel_start.gpu.free_mib = round1(dev_free_mib);
+            }
+        }
+    }
+    let free_ram_mib = tel_start.ram.as_ref().map(|r| r.effective_available_mib());
+    let np = reconcile_native_placement_after_init(
+        &plan_cfg,
+        pre_plan.as_ref(),
+        &tel_start.gpu,
+        free_ram_mib,
+        model_path,
+        runtime_caps,
+    )
+    .map_err(|e| format!("native placement reconciliation failed: {e}"))?;
     let pci_bus_id = if engine_has_gpu {
         np.selected_gpu_bus_id.clone().filter(|id| {
             engine_devices.is_empty()
@@ -350,8 +398,22 @@ pub fn run_native_share_bench(
         },
     );
 
+    let count_rendered = |prompt: &str| -> Option<usize> {
+        let msgs = [ChatMessage {
+            role: "user".into(),
+            content: prompt.to_string(),
+        }];
+        let rendered = model
+            .apply_chat_template(None, &msgs, true)
+            .unwrap_or_else(|_| format!("user: {prompt}\nassistant: "));
+        model.tokenize(&rendered, true, true).ok().map(|t| t.len())
+    };
     for w in 0..opts.warmups {
-        let wp = build_synthetic_prompt(opts.prompt_tokens.min(64), &format!("nw{w}"));
+        let wp = build_synthetic_prompt_calibrated(
+            opts.prompt_tokens.min(64),
+            &format!("nw{w}"),
+            count_rendered,
+        );
         run_single_native_call(&model, &mut ctx, &wp, 16)
             .map_err(|e| format!("native warmup {w} failed: {e}"))?;
     }
@@ -362,13 +424,18 @@ pub fn run_native_share_bench(
     let mut wall_ms_list = Vec::with_capacity(opts.repeats);
     let mut prompt_n_last = 0u64;
     let mut pred_n_last = 0u64;
-    let first_prompt = build_synthetic_prompt(opts.prompt_tokens, "native_r0");
+    let first_prompt =
+        build_synthetic_prompt_calibrated(opts.prompt_tokens, "native_r0", count_rendered);
 
     for r_idx in 0..opts.repeats {
         let prompt = if r_idx == 0 {
             first_prompt.clone()
         } else {
-            build_synthetic_prompt(opts.prompt_tokens, &format!("native_r{r_idx}"))
+            build_synthetic_prompt_calibrated(
+                opts.prompt_tokens,
+                &format!("native_r{r_idx}"),
+                count_rendered,
+            )
         };
         let m = run_single_native_call(&model, &mut ctx, &prompt, opts.gen_tokens)
             .map_err(|e| format!("native benchmark iter {r_idx} failed: {e}"))?;
@@ -457,6 +524,7 @@ pub fn run_native_share_bench(
         "kv_dtype": eff_kv,
         "model_sha256": model_sha256,
         "prompt_sha256": prompt_sha256,
+        "vram_reconciliation": np.vram_reconciliation,
     });
 
     let floor_report = floor_tracker.finalize();
@@ -601,6 +669,14 @@ mod tests {
         assert_eq!(cp.n_threads_batch, 8);
         assert_eq!(res, Some(512u64 << 20));
         assert_eq!(cp.vram_margin_bytes, 512u64 << 20);
+
+        // FullGpu MoE plan (n_cpu_moe=Some(0), no overrides, no explicit cfg.n_cpu_moe) passes -1 to C ABI.
+        np.placement.mode = zwaan_core::planner::PlacementMode::FullGpu;
+        np.placement.n_cpu_moe = Some(0);
+        np.placement.tensor_overrides.clear();
+        let (mp_fg, _, _) =
+            apply_native_plan_params(&np, &cfg, true, Some("0000:01:00.0".into())).unwrap();
+        assert_eq!(mp_fg.n_cpu_moe, -1);
 
         // CpuOnly plan on a GPU-capable engine must disable GPU offload, bus pinning, and VRAM reserve.
         np.placement.mode = zwaan_core::planner::PlacementMode::CpuOnly;

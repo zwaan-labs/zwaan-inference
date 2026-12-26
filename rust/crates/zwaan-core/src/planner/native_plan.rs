@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::capabilities::{DetectionConfidence, ModelKind};
 use crate::config::{ZwaanConfig, AUTO_NUM_CTX};
+use crate::engine::EngineStatus;
 use crate::error::{Result, ZwaanError};
 use crate::gguf::{inspect_gguf_layout, GgufLayout};
 use crate::hw_discovery::{discover_cpu_topology, GpuBackendKind};
@@ -25,6 +26,10 @@ use crate::planner::candidates::{
     RejectedCandidateSummary,
 };
 use crate::planner::memory_config::EffectiveMemoryConfig;
+use crate::planner::native_contract::{
+    validate_native_runtime_support, NativeRuntimeCaps, VramHeadroomReconciliation,
+    VramMeasurementPhase,
+};
 use crate::planner::{
     plan_universal_placement, required_host_ram_for_plan_mib, validate_host_ram_admission,
     MemoryRegime, PlacementMode, PlacementPlan, UniversalPlanRequest,
@@ -46,6 +51,12 @@ pub struct NativeExecutionPlan {
     pub effective_memory_config: Option<EffectiveMemoryConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explainability: Option<PlanExplainability>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_measurement_phase: Option<VramMeasurementPhase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_free_vram_mib: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_reconciliation: Option<VramHeadroomReconciliation>,
 }
 
 /// Recommended `(decode, batch)` CPU thread counts from host topology discovery.
@@ -241,13 +252,34 @@ fn native_vram_req_bytes(plan: &PlacementPlan) -> u64 {
     }
 }
 
-/// Compute a backend-neutral placement and memory plan for native in-process execution.
+/// Compute a backend-neutral placement and memory plan for native in-process execution
+/// using the current G3 dense native runtime capability contract and pre-CUDA-init VRAM phase.
 /// Never touches `llama-server`, reference binaries, or `ARGUS_*` env vars.
 pub fn plan_native_placement(
     cfg: &ZwaanConfig,
     gpu: &GpuTelemetry,
     free_ram_mib: Option<f64>,
     model_path: &Path,
+) -> Result<NativeExecutionPlan> {
+    plan_native_placement_with_caps(
+        cfg,
+        gpu,
+        free_ram_mib,
+        model_path,
+        NativeRuntimeCaps::g3_dense_native(),
+        VramMeasurementPhase::PreCudaInit,
+    )
+}
+
+/// Compute a native placement plan validated against explicit `NativeRuntimeCaps` and tagged
+/// with `measurement_phase` (`pre_cuda_init` vs `post_cuda_init`).
+pub fn plan_native_placement_with_caps(
+    cfg: &ZwaanConfig,
+    gpu: &GpuTelemetry,
+    free_ram_mib: Option<f64>,
+    model_path: &Path,
+    runtime_caps: NativeRuntimeCaps,
+    measurement_phase: VramMeasurementPhase,
 ) -> Result<NativeExecutionPlan> {
     cfg.validate()?;
     let mut base_cfg = cfg.clone();
@@ -268,14 +300,28 @@ pub fn plan_native_placement(
                 "Auto Memory Config could not read the selected GGUF layout; native engine was not started. Check the file and its shards.".into(),
             ));
         }
-        return plan_native_once(&base_cfg, gpu, free_ram_mib, None);
+        return plan_native_once(
+            &base_cfg,
+            gpu,
+            free_ram_mib,
+            None,
+            runtime_caps,
+            measurement_phase,
+        );
     };
     let caps = &layout_ref.capabilities;
     if !uses_auto
         && (caps.detection_confidence != DetectionConfidence::Full
             || caps.model_kind != ModelKind::CausalLm)
     {
-        return plan_native_once(&base_cfg, gpu, free_ram_mib, Some(layout_ref));
+        return plan_native_once(
+            &base_cfg,
+            gpu,
+            free_ram_mib,
+            Some(layout_ref),
+            runtime_caps,
+            measurement_phase,
+        );
     }
 
     let (selected_gpu, active_backend, free_vram_mib, is_uma) =
@@ -327,6 +373,7 @@ pub fn plan_native_placement(
     let mut evaluated_pairs = 0usize;
     let mut full_gpu_feasible_under_policy = false;
     let mut last_budget_err: Option<String> = None;
+    let mut last_unsupported_err: Option<ZwaanError> = None;
 
     for &ctx in &grid.selectable_contexts {
         attempted_contexts.push(ctx);
@@ -338,7 +385,14 @@ pub fn plan_native_placement(
             if uses_auto {
                 eff_cfg.memory_fit_preflight = true;
             }
-            match plan_native_once(&eff_cfg, gpu, eff_free_ram_mib, Some(layout_ref)) {
+            match plan_native_once(
+                &eff_cfg,
+                gpu,
+                eff_free_ram_mib,
+                Some(layout_ref),
+                runtime_caps,
+                measurement_phase,
+            ) {
                 Ok(p) => {
                     if uses_auto && p.placement.use_upstream_fit {
                         return Err(ZwaanError::InvalidConfig(
@@ -374,12 +428,46 @@ pub fn plan_native_placement(
                         reasons: vec![msg],
                     });
                 }
+                Err(
+                    err @ ZwaanError::Engine(crate::engine::EngineError::Native {
+                        status: EngineStatus::Unsupported,
+                        ..
+                    }),
+                ) => {
+                    let msg = err.to_string();
+                    last_unsupported_err = Some(err);
+                    explain_rejected.push(RejectedCandidateSummary {
+                        ctx,
+                        kv_type: kv.clone(),
+                        placement: "unsupported_runtime".into(),
+                        n_gpu_layers: 0,
+                        total_layers: layout_ref.block_count,
+                        policy_eligible: true,
+                        estimated_vram_required_bytes: 0,
+                        estimated_ram_required_bytes: 0,
+                        estimated_decode_tok_s: 0.0,
+                        estimated_prefill_tok_s: 0.0,
+                        reasons: vec![msg],
+                    });
+                }
                 Err(e) => return Err(e),
             }
         }
     }
 
     if feasible.is_empty() {
+        if let Some(unsup) = last_unsupported_err {
+            return if let Some(budget_msg) = last_budget_err {
+                Err(ZwaanError::Engine(crate::engine::EngineError::Native {
+                    status: EngineStatus::Unsupported,
+                    message: format!(
+                        "{unsup}; other candidates failed memory budget: {budget_msg}"
+                    ),
+                }))
+            } else {
+                Err(unsup)
+            };
+        }
         let msg = last_budget_err.unwrap_or_else(|| "no feasible candidate".into());
         return Err(if grid.auto_context {
             ZwaanError::MemoryBudget(format!(
@@ -480,7 +568,14 @@ pub fn plan_native_placement(
             alt_cfg.num_ctx = alt_ctx;
             alt_cfg.kv_cache_type = alt_kv.clone();
             alt_cfg.kv_cache_type_explicit = true;
-            if let Ok(ap) = plan_native_once(&alt_cfg, gpu, eff_free_ram_mib, Some(layout_ref)) {
+            if let Ok(ap) = plan_native_once(
+                &alt_cfg,
+                gpu,
+                eff_free_ram_mib,
+                Some(layout_ref),
+                runtime_caps,
+                measurement_phase,
+            ) {
                 if ap.placement.mode == PlacementMode::FullGpu {
                     full_gpu_feasible = true;
                 }
@@ -599,6 +694,8 @@ fn plan_native_once(
     gpu: &GpuTelemetry,
     free_ram_mib: Option<f64>,
     layout: Option<&GgufLayout>,
+    runtime_caps: NativeRuntimeCaps,
+    measurement_phase: VramMeasurementPhase,
 ) -> Result<NativeExecutionPlan> {
     let (selected_gpu, active_backend, free_vram_mib, is_uma) =
         resolve_target_gpu_budget(cfg, gpu)?;
@@ -692,6 +789,13 @@ fn plan_native_once(
         placement.n_cpu_moe = cfg.n_cpu_moe;
     }
 
+    validate_native_runtime_support(
+        &placement,
+        cfg.n_cpu_moe,
+        cfg.tensor_overrides.as_deref().unwrap_or(&[]),
+        runtime_caps,
+    )?;
+
     let selected_gpu_bus_id = selected_gpu
         .map(|g| g.bus_id.clone())
         .filter(|s| !s.is_empty());
@@ -733,6 +837,9 @@ fn plan_native_once(
         summary,
         effective_memory_config: None,
         explainability: None,
+        vram_measurement_phase: Some(measurement_phase),
+        planned_free_vram_mib: gpu_usable.then_some(super::round1(free_vram_mib)),
+        vram_reconciliation: None,
     })
 }
 

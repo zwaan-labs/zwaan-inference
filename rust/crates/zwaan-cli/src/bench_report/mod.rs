@@ -351,7 +351,10 @@ pub async fn run_share_bench(opts: ShareBenchOptions) -> i32 {
     if let Some(native_bench) = precomputed_benchmark {
         effective_workload = "chat";
         benchmark_val = native_bench;
-        let nb = native_meta.get("backend").and_then(Value::as_str);
+        let nb = native_meta
+            .get("backend_name")
+            .or_else(|| native_meta.get("backend"))
+            .and_then(Value::as_str);
         if should_wake_gpu_for_share_bench(
             opts.hardware_only,
             &cfg_loaded.device_mode,
@@ -797,6 +800,25 @@ mod wake_tests {
             "auto",
             Some("CPU"),
             false
+        ));
+    }
+
+    #[test]
+    fn share_bench_reads_backend_name_key_from_native_meta() {
+        let meta = serde_json::json!({ "backend_name": "cpu" });
+        let nb = meta
+            .get("backend_name")
+            .or_else(|| meta.get("backend"))
+            .and_then(serde_json::Value::as_str);
+        assert_eq!(nb, Some("cpu"));
+        assert!(!should_wake_gpu_for_share_bench(false, "auto", nb, false));
+        let gpu_meta = serde_json::json!({ "backend_name": "cuda" });
+        let gpu_nb = gpu_meta
+            .get("backend_name")
+            .or_else(|| gpu_meta.get("backend"))
+            .and_then(serde_json::Value::as_str);
+        assert!(should_wake_gpu_for_share_bench(
+            false, "auto", gpu_nb, false
         ));
         assert!(!should_wake_gpu_for_share_bench(
             false,

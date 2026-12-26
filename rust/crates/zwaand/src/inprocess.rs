@@ -422,6 +422,12 @@ impl InProcessRuntime {
     /// Test-only seam to attach a real `SchedulerWorker` backed by a deterministic mock
     /// `BatchEngine` and `TextCodec` without requiring a GPU or GGUF fixture.
     #[doc(hidden)]
+    pub async fn mark_stopping(&self) {
+        let mut st = self.status.write().await;
+        st.ready = false;
+        st.state = "STOPPING".into();
+    }
+
     pub async fn attach_scheduler_for_test(
         &self,
         model_name: String,
@@ -434,16 +440,6 @@ impl InProcessRuntime {
         self.unload().await;
         let handle = worker.handle();
         *self.active_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
-        {
-            let mut st = self.status.write().await;
-            st.ready = true;
-            st.state = "READY".into();
-            st.model_name = model_name;
-            st.model_path = String::new();
-            st.n_ctx = n_ctx;
-            st.n_layers = 0;
-            st.last_error = None;
-        }
         *self.loaded.write().await = Some(LoadedBackend::Custom {
             codec,
             has_chat_template,
@@ -451,6 +447,14 @@ impl InProcessRuntime {
             worker: Some(worker),
             output_buffer_capacity: output_buffer_capacity.max(1),
         });
+        let mut st = self.status.write().await;
+        st.ready = true;
+        st.state = "READY".into();
+        st.model_name = model_name;
+        st.model_path = String::new();
+        st.n_ctx = n_ctx;
+        st.n_layers = 0;
+        st.last_error = None;
     }
 
     pub async fn load_from_config(
@@ -571,6 +575,9 @@ impl InProcessRuntime {
                 hw_snap,
                 caps,
             )) => {
+                *self.active_handle.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(loaded.handle());
+                *self.loaded.write().await = Some(loaded);
                 {
                     let mut st = self.status.write().await;
                     st.ready = true;
@@ -585,9 +592,6 @@ impl InProcessRuntime {
                     st.scheduler_config = Some(sched_cfg);
                     st.hardware = Some(hw_snap);
                 }
-                *self.active_handle.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(loaded.handle());
-                *self.loaded.write().await = Some(loaded);
                 info!(summary = %summary, "in-process continuous-batching scheduler ready (no llama-server spawned)");
                 Ok(summary)
             }

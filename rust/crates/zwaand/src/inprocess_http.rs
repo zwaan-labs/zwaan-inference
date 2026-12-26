@@ -242,6 +242,21 @@ pub async fn handle_openai_inprocess(
     };
 
     let active_guard = state.begin_request_guard();
+    if state
+        .inprocess
+        .as_ref()
+        .and_then(|r| r.try_status())
+        .is_some_and(|s| !s.ready)
+    {
+        state.metrics.record_not_ready();
+        return openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "model_not_ready",
+            None,
+            "In-process engine is not ready or is unloading.",
+        );
+    }
     let active = match rt.submit_runtime_request(gen_req).await {
         Ok(a) => a,
         Err(e) => return map_submit_error(&state, e),
@@ -561,10 +576,21 @@ pub async fn handle_api_chat_inprocess(
 ) -> Response {
     if state.draining.load(Ordering::Acquire) {
         state.metrics.record_not_ready();
-        return crate::request_id::typed_json_error(
+        let mut resp = crate::request_id::typed_json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "server_draining",
             "Server is draining active requests for shutdown.",
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        return resp;
+    }
+    if rt.try_status().is_some_and(|s| !s.ready) {
+        state.metrics.record_not_ready();
+        return crate::request_id::typed_json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "model_not_ready",
+            "In-process engine is not ready or is unloading.",
         );
     }
     let req_timeout =
@@ -581,6 +607,14 @@ pub async fn handle_api_chat_inprocess(
         stop_sequences: Vec::new(),
     };
     let active_guard = state.begin_request_guard();
+    if rt.try_status().is_some_and(|s| !s.ready) {
+        state.metrics.record_not_ready();
+        return crate::request_id::typed_json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "model_not_ready",
+            "In-process engine is not ready or is unloading.",
+        );
+    }
     let active = match rt.submit_runtime_request(gen_req).await {
         Ok(a) => a,
         Err(e) => return map_submit_error(&state, e),

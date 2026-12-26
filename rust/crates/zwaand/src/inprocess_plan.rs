@@ -133,26 +133,29 @@ pub(crate) fn validate_paged_kv_model_compat(
     if !cfg.inprocess_paged_kv || !is_native || !model_path.is_file() {
         return Ok(());
     }
-    if let Ok(layout) = zwaan_core::gguf::inspect_gguf_layout(model_path, false) {
-        let caps = &layout.capabilities;
-        if caps.has_recurrent() {
-            return Err(format!(
-                "inprocess_paged_kv=true is unsupported for hybrid/recurrent architecture '{}' in native mode until Z7.2 joint paged checkpointing lands; disable inprocess_paged_kv",
-                layout.architecture
-            ));
-        }
-        if caps.attention.swa_layers > 0 {
-            return Err(format!(
-                "inprocess_paged_kv=true is unsupported for sliding-window attention architecture '{}' ({} SWA layers) in native mode until Z7.2 paged SWA ring lands; disable inprocess_paged_kv",
-                layout.architecture, caps.attention.swa_layers
-            ));
-        }
-        if caps.has_routed_moe() {
-            return Err(format!(
-                "inprocess_paged_kv=true is unsupported for routed MoE architecture '{}' in native mode until G4 MoE ABI routing lands; disable inprocess_paged_kv",
-                layout.architecture
-            ));
-        }
+    let layout = zwaan_core::gguf::inspect_gguf_layout(model_path, false).map_err(|e| {
+        format!(
+            "inprocess_paged_kv=true requires readable GGUF metadata to verify architecture compatibility ({e}); fix the GGUF file or disable inprocess_paged_kv"
+        )
+    })?;
+    let caps = &layout.capabilities;
+    if caps.has_recurrent() {
+        return Err(format!(
+            "inprocess_paged_kv=true is unsupported for hybrid/recurrent architecture '{}' in native mode until Z7.2 joint paged checkpointing lands; disable inprocess_paged_kv",
+            layout.architecture
+        ));
+    }
+    if caps.attention.swa_layers > 0 {
+        return Err(format!(
+            "inprocess_paged_kv=true is unsupported for sliding-window attention architecture '{}' ({} SWA layers) in native mode until Z7.2 paged SWA ring lands; disable inprocess_paged_kv",
+            layout.architecture, caps.attention.swa_layers
+        ));
+    }
+    if caps.has_routed_moe() {
+        return Err(format!(
+            "inprocess_paged_kv=true is unsupported for routed MoE architecture '{}' in native mode until G4 MoE ABI routing lands; disable inprocess_paged_kv",
+            layout.architecture
+        ));
     }
     Ok(())
 }

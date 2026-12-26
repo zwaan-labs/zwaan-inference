@@ -17,10 +17,10 @@
 
 ---
 
-- **Zero `libllama` native engine:** Independent GGUF loader, contiguous (default) and opt-in paged KV cache (heterogeneous per-layer KV, prefix sealing/forking, COW, synchronous `Host<->Gpu` migration), hybrid DeltaNet/HC/QSA/PLE recurrent state, opt-in layer-major MoE streaming, BPE/`gemma4` tokenizers, seeded stochastic sampling, and continuous batching directly over isolated `libggml` (`47` `zwaan_*` C99 ABI symbols).
-- **Up to `331.8 tok/s` (`+11.5%` decode vs. vanilla `llama.cpp` `1579b02`):** Measured on RTX 3050 Ti 4 GB (`Qwen2.5-0.5B-Instruct`, `Q4_0`, `n=5`, `7/7` exact greedy hash parity).
-- **`~268 MiB` lower peak VRAM & `1.30–1.55×` faster warm load:** Dynamic `n_outputs=1` logits workspace on tested `Q4` configs (allocation breakdown and prefill trade-offs disclosed below).
-- **Single-command Linux `x86_64` wheels:** `pip install --pre zwaan-inference` (`6.36 MiB`, zero Python deps) or `pip install --pre "zwaan-inference[cuda]"` (disjoint CUDA 12.8 plugin, zero bundled NVIDIA binaries).
+- **Zero `libllama` native engine (`47/47` frozen C99 ABI v1):** Independent GGUF v2/v3 loader (`split.*`, `quantize.imatrix.*`), contiguous (default) and opt-in paged KV cache (`O(B·bs)` ABA-guarded chained prefix attach, heterogeneous per-layer KV, COW, migration), hybrid DeltaNet/HC/QSA/PLE state, layer-major MoE streaming (`n_cpu_moe` + `P3` wired), `52/52` exact tokenizers across 9 local families (`gemma3` SPM, `gemma4`, `olmoe`, `Qwen2/3/3.5/4`, `SmolLM2`), fail-closed chat templates, and closed-loop `D-11` sequence-aware safety (`zwaan.d11_boundary.v1`).
+- **GGML patch honesty (`D-04`):** Z8/Z9/Z10-B added **0** new GGML patches; pre-existing CPU-only `engine/patches/ggml-cpu-q40-repack-pr33386.patch` (`SHA-256 9b1f8482...`) remains **`INTERIM_RETAINED`** across 6 CPU CI/release workflows + `scripts/build_backend.sh:162` until Zwaan-owned native `ZwaanBlockQ4_0x8` passes real-model graph wiring, `Q4_K`/`Q2_K`, and `D-11` Exp C gates.
+- **Stage 4 verified highlights (`i5-11300H` + `RTX 3050 Ti` 4 GB, `no_turbo=0 @ 4.4 GHz`, Dynamic Boost `60–90 W`):** Up to **`344.0 tok/s`** `Qwen2.5-0.5B Q4_0` decode (`b9894d9c` baseline; prior `G3-P` matched vs vanilla `1579b02`: `331.8` vs `297.5 tok/s`, `+11.5%`, `~268 MiB` lower peak VRAM on tested `Q4` configs — prefill trade-offs disclosed below). Integrated Z10-B.6 final suite: `[PENDING_B6_INTEGRATED]`.
+- **Single-command Linux `x86_64` wheels:** `pip install --pre "zwaan-inference==0.1.0b5"` (zero Python deps, `ZERO_LIBGOMP`) or `pip install --pre "zwaan-inference[cuda]==0.1.0b5"` (disjoint CUDA 12.8 plugin, zero bundled NVIDIA binaries). *Apache-2.0 core — Free Engine, Paid Expertise; zero telemetry/phone-home.*
 
 <p align="center">
   <img src="assets/branding/benchmark-overview.svg" alt="Zwaan Native vs Vanilla llama.cpp 1579b02 Decode Throughput and Peak VRAM chart">
@@ -97,19 +97,21 @@ for ev in client.chat_stream([{"role": "user", "content": "Explain KV cache pagi
 
 ## Supported Architectures
 
-| Architecture / Family | Native Engine (`libzwaan_native_engine` / `zwaan_native_engine.dll`) | Reference Adapter (`llama.cpp` transition) | Notes (`v0.1.0-beta.2` matrix; non-Qwen2 Windows runs `NOT_TESTED`) |
-| --- | --- | --- | --- |
-| **Qwen2 Dense** (`qwen2`, `Q4_0`/`F16`/`Q4_K_M`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Supported | Native tokenizer (`gpt2`/`qwen2`), contig & paged KV (`F16`/`Q8_0`; `Q4_0` KV experimental), Z1/Z3 scheduler |
-| **Qwen3 Dense** (`qwen3`, `Q4_0`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Supported | Per-head Q/K RMSNorm; tokenizer `PARTIAL` (`qwen2` BPE, no `qwen3` audit) |
-| **Llama Dense** (`llama`, `SmolLM2-135M Q4_0`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Supported | `llama-bpe`/SPM tokenizer pending `#54` |
-| **Gemma 3 Dense** (`gemma3`, `270M Q4_0`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Supported | 5:1 SWA, Q/K & sandwich norm; SPM tokenizer pending `#54` |
-| **OLMoE MoE** (`olmoe`, `1B-7B Q2_K`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Supported | 64-exp/top-8 MoE, Z4.3 streaming; `olmo` pre-tok pending `#54` |
-| **Gemma 4 Dense / MoE** (`gemma4`, `E4B Q4_K_M`, `26B Q4_0`) | **`VERIFIED_REAL_MODEL`** CPU / **`PARTIAL`** SM 8.6 | Supported | `gemma4` tokenizer (`9/9`), hetero SWA/full KV, PLE, shared KV layers; SM 7.5 real checkpoint not yet run |
-| **Qwen3.5 Dense Hybrid** (`qwen35`, `0.8B Q4_0`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6) | Supported | 18 DeltaNet + 6 Gated Attn, IMRoPE, O(1) recurrent state; SM 7.5 `VERIFIED_SYNTHETIC` |
-| **Qwen4 Hybrid MoE** (`qwen4exp`, `35B-A3B Q4_K_M`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6) | Supported | DeltaNet + HC=4 + QSA + PLE + 256-exp MoE + Z4.3 streaming; real `pp > 2048` needle retrieval HW-limited on 32 GB RAM |
-| **Other Families** (`deepseek*`, `phi*`, `mistral3/4`, `mamba*`, `rwkv*`, `bitnet`, etc.) | **`UNSUPPORTED`** (fail-closed) | Supported (subset) | See full matrix in [`docs/architecture/z4-architecture-matrix.md`](docs/architecture/z4-architecture-matrix.md) |
+Full 15-dimension / 20-family matrix: [`docs/architecture/z8-capability-matrix.md`](docs/architecture/z8-capability-matrix.md) & [`docs/guides/matrices-and-limitations.md`](docs/guides/matrices-and-limitations.md).
 
-> Native execution never silently falls back to the reference backend. Unsupported architectures return `ZWAAN_STATUS_UNSUPPORTED` with an explicit diagnostic message.
+| Architecture / Family | Status Label (`61c1824`, `ZERO_LIBLLAMA`) | Notes |
+| --- | --- | --- |
+| **Qwen2 / Qwen3 Dense** (`qwen2`, `qwen3`) | **`VERIFIED_REAL_MODEL`** | CPU + SM86 (`KL=0.0`); `52/52` tokenizer exact; `F16` KV default (`Q4_0` KV `EXPERIMENTAL` off-default: `PPL 774.173`) |
+| **Llama Dense** (`SmolLM2-135M Q4_0`) | **`VERIFIED_REAL_MODEL`** | CPU + SM86 (`KL=0.0`); `52/52` tokenizer exact (`llama-bpe` synthetic-only for Llama 3) |
+| **Gemma 3 Dense** (`270M Q4_0`) | **`VERIFIED_REAL_MODEL`** | 5:1 SWA, **real SPM tokenizer `52/52` exact**, `<start_of_turn>` byte-exact |
+| **OLMoE MoE** (`1B-7B Q2_K`) | **`VERIFIED_REAL_MODEL`** | 64-exp/top-8 MoE; C ABI `n_cpu_moe` + `P3` wired (`206e52d`); `52/52` tokenizer exact |
+| **Gemma 4 Dense / MoE** (`E4B`, `26B-A4B`) | **`VERIFIED_REAL_MODEL`** (`E4B` CPU+SM86 `prune_shared`; `26B` CPU smoke/Z6) | `26B` Stage 4 baseline `THERMAL_ABORTED` at `CPU=95°C`; SM75 post-Z8 `NOT_TESTED` |
+| **Qwen3.5 Dense Hybrid** (`0.8B Q4_0`) | **`VERIFIED_REAL_MODEL`** | 18 DeltaNet + 6 Gated Attn; SM86 decode gap (`Z10B-53`) open |
+| **Qwen4 Hybrid MoE** (`qwen4exp`, `35B-A3B`) | **`PARTIAL`** | Z8 3-shard header/tokenizer verified; Z4/Z6 `pp=64` real; `pp>2048` **`HARDWARE_BLOCKED`** (`>=48 GB` RAM) |
+| **12 Expanded Families** (`phi3/phimoe`, `mistral3`, `deepseek2` MLA, `openai-moe` non-MXFP4, `qwen2/3moe`, `gemma2`, `olmo2`, `qwen35moe`, `qwen3next`, `llama_moe`) | **`VERIFIED_SYNTHETIC`** | Real released checkpoints **`NOT_TESTED`** |
+| **Unsupported Families** (`llama4`, `mistral4`, `mamba*`, `rwkv*`, `bitnet`, `kimi*`, `glm*`, `mmproj`, `mtp`) | **`UNSUPPORTED`** (fail-closed) | Explicit `ZWAAN_STATUS_UNSUPPORTED`; zero silent fallback |
+
+> Native execution never silently falls back to the legacy reference backend. Original model files are always opened read-only (`D-10`). Multi-GPU (`zwaan_mgpu_*`) and distributed (`zwaan_core::distributed`) modules are **`VERIFIED_SYNTHETIC` only** — physical multi-GPU remains **`HARDWARE_BLOCKED` / `NOT_TESTED`**.
 
 ## Hardware Support Matrix
 
@@ -246,14 +248,12 @@ See [Building from Source](docs/installation/building-from-source.md) for:
 
 ## Documentation
 
-- [Quickstart Guide](docs/getting-started/quickstart.md) · [Troubleshooting](docs/getting-started/troubleshooting.md)
-- [Building from Source](docs/installation/building-from-source.md) · [Windows Installation](docs/installation/windows.md) · [macOS Installation](docs/installation/macos.md)
-- [Architecture Overview](docs/architecture/overview.md) · [Memory Planning](docs/architecture/memory-planning.md) · [macOS Matrix (Z4.5)](docs/architecture/macos-compatibility-matrix.md)
-- [Public C99 ABI Reference](docs/api/c-abi.md)
-- [Hardware Compatibility Matrix](docs/hardware/compatibility.md)
-- [Benchmark Methodology](docs/benchmarks/methodology.md)
-- [Migration from ARGUS](docs/development/migration-from-argus.md) · [v0.1.0-beta.5 Notes](docs/releases/v0.1.0-beta.5.md) · [v0.1.0-beta.4 Notes](docs/releases/v0.1.0-beta.4.md) · [v0.1.0-beta.3 Notes](docs/releases/v0.1.0-beta.3.md) · [v0.1.0-beta.2 Notes](docs/releases/v0.1.0-beta.2.md) · [v0.1.0-beta.1 Notes](docs/releases/v0.1.0-beta.1.md) · [v0.1.0-alpha.5 Notes](docs/releases/v0.1.0-alpha.5.md) · [Z2 Audit & Validation](docs/development/z2-paged-kv-validation.md) · [Release Strategy](docs/roadmap/release-strategy-v3.md)
-- [AI Policy](AI_POLICY.md) · [Coding Agent Guide](AGENTS.md) · [RFC Template](docs/rfc/0000-template.md)
+- **Z10-B Guides:** [Architecture & Adaptive Control (`D-02/D-10/D-11`)](docs/guides/architecture-and-adaptive-control.md) · [CLI, Python, C99 ABI & HTTP](docs/guides/cli-python-http-reference.md) · [Config & Troubleshooting](docs/guides/config-and-troubleshooting.md) · [Matrices & `NOT_TESTED`](docs/guides/matrices-and-limitations.md) · [Benchmarks, Security & Provenance](docs/guides/benchmarks-security-and-contributing.md)
+- **Getting Started & Install:** [Quickstart Guide](docs/getting-started/quickstart.md) · [Troubleshooting](docs/getting-started/troubleshooting.md) · [Building from Source](docs/installation/building-from-source.md) · [Windows](docs/installation/windows.md) · [macOS](docs/installation/macos.md)
+- **Deep Specs & Governance:** [Z8 Capability Matrix](docs/architecture/z8-capability-matrix.md) · [Z8 Format/Quant Contract](docs/architecture/z8-format-quant-contract.md) · [Public C99 ABI](docs/api/c-abi.md) · [`nootxlm` Protocol](docs/benchmarks/nootxlm-matched-comparison-protocol.md) · [Z10-B Security & Provenance](docs/security/b5-security-provenance-report.md) · [Z10-B Roadmap](docs/plans/z10a-z10b-implementation-roadmap.md) · [B.8 RC Readiness](docs/plans/z10b-release-readiness.md)
+- **Policies & History:** [Migration from ARGUS](docs/development/migration-from-argus.md) · [v0.1.0-beta.5 Notes](docs/releases/v0.1.0-beta.5.md) · [AI Policy](AI_POLICY.md) · [Coding Agent Guide](AGENTS.md) · [Security](SECURITY.md)
+
+*Observed-vs-enforced safety caveat (`D-11`):* "A sampled measurement is not proof that a resource floor was continuously maintained."
 
 ## Roadmap
 
@@ -266,7 +266,7 @@ See [Building from Source](docs/installation/building-from-source.md) for:
 - **Z5 (`v0.1.0-beta.4`, PR `#74`, `#29`):** Adaptive execution planner (`zwaan plan --adaptive`) with multi-threaded DDR probing, E1 GPU D2D recurrent shadow backups (`Qwen3.5-0.8B` SM 8.6 CUDA `13.5`: `8.10×` decode / `4.04×` prefill, `32/32` bit-exact), opt-in E2 (`ZWAAN_SCHED_OP_OFFLOAD=0`) and E4 (`ZWAAN_CPU_REPACK=1`, `Q4_0`/`Q4_K` only; `Q2_K` disabled), `#68` native `f16` KV default fix, `#48` CUDA cache `--require-provenance`, hybrid multi-seq migration rollback (`690/690`), and `#72` competitive study. See [`docs/releases/v0.1.0-beta.4.md`](docs/releases/v0.1.0-beta.4.md) and [`docs/measurements/z5-baseline-post-reboot/REPORT.md`](docs/measurements/z5-baseline-post-reboot/REPORT.md).
 - **Z5.1 / Z5.2 (Completed on `main` post-`beta.4`):** Native-only transition (patched `llama.cpp` removed from production, GGUF/GGML retained), CUDA Graph error `910` offset bucketing (`#34`), live `zwaan doctor` (`#46`), native `zwaan bench --share` (`#40`), cross-platform CI hardening.
 - **Z6 (`v0.1.0-beta.5`, PRs `#84`/`#89`/`#90`/`#91`/`#92`/`#95`/`#97`/`#98`/`#99`/`#100` @ `293fc970`):** Zero-patch persistent CPU thread pool (`poll=5`, zero `libgomp`), VRAM hot-expert cache & split-tier MoE decode, SWA ring KV, ISA probe & P-core affinity, MIT PR `#33386` `Q4_0` repack patch, storage-backed PLE & Qwen4 hybrid split decode, A2 repack reclaim & `initcheck` `280 -> 0`, dynamic safety-floor telemetry, and shared multi-candidate adaptive placement (`#96`). See [`docs/releases/v0.1.0-beta.5.md`](docs/releases/v0.1.0-beta.5.md) and [`docs/measurements/z6-final-report/REPORT.md`](docs/measurements/z6-final-report/REPORT.md).
-- **Z7+ (Planned):** Production serving operational readiness (`#45`), persistent KV & hybrid-state serialization manifest (`#31`), post-Z6 backlog ledger (`REPORT.md` §9), ternary/packed KV (`#37`), speculative decoding / multi-GPU (`#44`).
+- **Z7–Z10-B (`sprint/z10b-integrated` @ `61c1824`):** Integrated Z7.7 (`#110`/`#111`), Z9 (`#112`, synthetic multi-GPU/distributed foundations), Z8 (`#113`, 9 real families, `52/52` tokenizer exact, `n_cpu_moe`/`P3` C ABI, `prune_shared`), and Z10-B.1–B.5 (hard-ceiling splits, Python `47/47` ABI parity, `O(B·bs)` prefix attach, fair-RR LFU + default-OFF 9-policy meta-cache, `zwaan.hw_probe.v1`, `ZwaanBlockQ4_0x8` native `Q4_0` AVX2/AVX-512/VNNI, `D-11` `zwaan.d11_boundary.v1`, `NOTICE`/`REUSE.toml`/`deny.toml`/SBOM). B.6 integrated validation: `[PENDING_B6_INTEGRATED]`. See [`docs/plans/z10a-z10b-implementation-roadmap.md`](docs/plans/z10a-z10b-implementation-roadmap.md) and [`docs/plans/z10b-release-readiness.md`](docs/plans/z10b-release-readiness.md).
 
 *Future Zwaan Labs ecosystem concepts* (not active repositories yet): `Feather` (quantization), `Wing` (hardware kernels), `Beak` (tokenization/sampling), `Nest` (model storage), `Flock` (distributed), `Pond` (benchmarking), `Glide` (serving), `Cygnet` (edge). Components will only be extracted if reuse and maintenance justify separation.
 
@@ -285,8 +285,8 @@ Community discussions live on [GitHub Discussions](https://github.com/zwaan-labs
 
 ## Acknowledgements
 
-Zwaan Inference uses [GGML](https://github.com/ggml-org/ggml) as a swappable compute substrate and retains [GGUF](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) compatibility. [llama.cpp](https://github.com/ggml-org/llama.cpp) serves as our temporary reference implementation and differential correctness oracle during native migration.
+Zwaan Inference uses [GGML](https://github.com/ggml-org/ggml) as a reusable compute substrate (not execution-architecture authority — `D-10`) and retains [GGUF](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) compatibility. [llama.cpp](https://github.com/ggml-org/llama.cpp) (`1579b02`) serves as an isolated differential correctness oracle. We also acknowledge: **`nootxlm`** (matched 6-session benchmark protocol + `D-11` sequence-condition hypothesis, controlled recovery experiment & observed-vs-enforced safety distinction), **Benny Labs** (`BENNY-9.3` expert-residency methodology), **Shifu / `project-zero`** (MIT study; GPL/LGPL `lut_mm` excluded), **`MrDiyaRoy`** (upstream PR `#33386` MIT interim `Q4_0` repack base), and **`@Alias4D`** (Windows `beta.5` 32K `q4_0` feedback, `#96`). See [`NOTICE`](NOTICE) and [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt).
 
 ## License
 
-Licensed under the [Apache License 2.0](LICENSE).
+Licensed under the [Apache License 2.0](LICENSE). Core engine remains free and unrestricted (*Free Engine, Paid Expertise*).

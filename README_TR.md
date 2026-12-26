@@ -17,10 +17,10 @@
 
 ---
 
-- **`libllama`'sız yerel motor:** Bağımsız GGUF yükleyici, bitişik (varsayılan) ve isteğe bağlı sayfalı KV önbellek (heterojen katman başı KV, açık prefix fork, COW, senkron `Host<->Gpu` taşıma), hibrit DeltaNet/HC/QSA/PLE durumu, isteğe bağlı katman öncelikli MoE streaming, BPE/`gemma4` tokenizer'lar, tohumlu stokastik örnekleme ve izole `libggml` üzerinde sürekli batching (`47` `zwaan_*` C99 ABI sembolü).
-- **`331.8 tok/s`'ye kadar (`+11.5%` daha hızlı decode — vanilla `llama.cpp` `1579b02`'ye karşı):** RTX 3050 Ti 4 GB üzerinde (`Qwen2.5-0.5B-Instruct`, `Q4_0`, `n=5`, `7/7` birebir greedy hash eşitliği).
-- **`~268 MiB` daha az tepe VRAM ve `1.30–1.55×` daha hızlı sıcak yükleme:** Test edilen `Q4` konfigürasyonlarında dinamik `n_outputs=1` logits alanı (bellek dökümü ve prefill kısıtları aşağıda açıkça paylaşılmıştır).
-- **Tek komutla Linux `x86_64` kurulumu:** `pip install --pre zwaan-inference` (`6.36 MiB`, sıfır Python bağımlılığı) veya `pip install --pre "zwaan-inference[cuda]"` (ayrık CUDA 12.8 eklentisi, gömülü NVIDIA ikilisi yok).
+- **`libllama`'sız yerel motor (`47/47` dondurulmuş C99 ABI v1):** Bağımsız GGUF v2/v3 yükleyici (`split.*`, `quantize.imatrix.*`), bitişik (varsayılan) ve isteğe bağlı sayfalı KV önbellek (`O(B·bs)` ABA korumalı zincirli prefix attach, heterojen KV, COW, taşıma), hibrit DeltaNet/HC/QSA/PLE durumu, katman öncelikli MoE streaming (`n_cpu_moe` + `P3` bağlı), 9 yerel ailede `52/52` birebir tokenizer (`gemma3` SPM, `gemma4`, `olmoe`, `Qwen2/3/3.5/4`, `SmolLM2`), fail-closed chat template ve `D-11` dizi-farkındalıklı güvenlik (`zwaan.d11_boundary.v1`).
+- **GGML yama şeffaflığı (`D-04`):** Z8/Z9/Z10-B **0** yeni GGML yaması ekledi; önceden mevcut CPU-yalnız `engine/patches/ggml-cpu-q40-repack-pr33386.patch` (`SHA-256 9b1f8482...`) 6 CPU CI/release iş akışı ve `scripts/build_backend.sh:162`'de **`INTERIM_RETAINED`** durumundadır (`ZwaanBlockQ4_0x8` graf bağlantısı, `Q4_K`/`Q2_K` ve `D-11` Exp C geçene kadar "sıfır GGML yaması" iddiası yapılmaz).
+- **Aşama 4 doğrulanmış özet (`i5-11300H` + `RTX 3050 Ti` 4 GB, `no_turbo=0 @ 4.4 GHz`, Dynamic Boost `60–90 W`):** `Qwen2.5-0.5B Q4_0` decode **`344,0 tok/s`**'ye kadar (`b9894d9c` taban; önceki `G3-P` ham `1579b02`'ye karşı `331,8` vs `297,5 tok/s`, `+%11,5`, test edilen `Q4` configlerde `~268 MiB` düşük tepe VRAM). Entegre Z10-B.6 final paketi: `[PENDING_B6_INTEGRATED]`.
+- **Tek komutla Linux `x86_64` kurulumu:** `pip install --pre "zwaan-inference==0.1.0b5"` (sıfır Python bağımlılığı, `ZERO_LIBGOMP`) veya `pip install --pre "zwaan-inference[cuda]==0.1.0b5"` (ayrık CUDA 12.8 eklentisi, gömülü NVIDIA ikilisi yok). *Apache-2.0 çekirdek — Free Engine, Paid Expertise; sıfır telemetri.*
 
 <p align="center">
   <img src="assets/branding/benchmark-overview.svg" alt="Zwaan Native vs Vanilla llama.cpp 1579b02 Decode Hızı ve Tepe VRAM grafiği">
@@ -97,19 +97,21 @@ for ev in client.chat_stream([{"role": "user", "content": "KV önbellek sayfalam
 
 ## Desteklenen Mimariler
 
-| Mimari / Aile | Yerel Motor (`libzwaan_native_engine` / `zwaan_native_engine.dll`) | Referans Adaptör (`llama.cpp` geçiş) | Notlar (`v0.1.0-beta.2` matrisi; Qwen2 dışı Windows koşuları `NOT_TESTED`) |
-| --- | --- | --- | --- |
-| **Qwen2 Dense** (`qwen2`, `Q4_0`/`F16`/`Q4_K_M`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Destekleniyor | Yerel tokenizer (`gpt2`/`qwen2`), bitişik & sayfalı KV (`F16`/`Q8_0`; `Q4_0` KV deneysel), Z1/Z3 scheduler |
-| **Qwen3 Dense** (`qwen3`, `Q4_0`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Destekleniyor | Head başı Q/K RMSNorm; tokenizer `PARTIAL` (`qwen2` BPE, `qwen3` denetimi yok) |
-| **Llama Dense** (`llama`, `SmolLM2-135M Q4_0`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Destekleniyor | `llama-bpe`/SPM tokenizer `#54`'te bekleniyor |
-| **Gemma 3 Dense** (`gemma3`, `270M Q4_0`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Destekleniyor | 5:1 SWA, Q/K ve sandwich norm; SPM tokenizer `#54`'te bekleniyor |
-| **OLMoE MoE** (`olmoe`, `1B-7B Q2_K`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6, SM 7.5) | Destekleniyor | 64-exp/top-8 MoE, Z4.3 streaming; `olmo` pre-tok `#54`'te bekleniyor |
-| **Gemma 4 Dense / MoE** (`gemma4`, `E4B Q4_K_M`, `26B Q4_0`) | **`VERIFIED_REAL_MODEL`** CPU / **`PARTIAL`** SM 8.6 | Destekleniyor | `gemma4` tokenizer (`9/9`), heterojen SWA/full KV, PLE, paylaşılan KV; SM 7.5 gerçek checkpoint henüz koşulmadı |
-| **Qwen3.5 Dense Hibrit** (`qwen35`, `0.8B Q4_0`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6) | Destekleniyor | 18 DeltaNet + 6 Gated Attn, IMRoPE, O(1) tekrarlayan durum; SM 7.5 `VERIFIED_SYNTHETIC` |
-| **Qwen4 Hibrit MoE** (`qwen4exp`, `35B-A3B Q4_K_M`) | **`VERIFIED_REAL_MODEL`** (CPU, SM 8.6) | Destekleniyor | DeltaNet + HC=4 + QSA + PLE + 256-exp MoE + Z4.3 streaming; 32 GB RAM'de `pp > 2048` iğne testi donanım sınırlı |
-| **Diğer Aileler** (`deepseek*`, `phi*`, `mistral3/4`, `mamba*`, `rwkv*`, `bitnet` vb.) | **`UNSUPPORTED`** (fail-closed) | Destekleniyor (alt küme) | Tam matris: [`docs/architecture/z4-architecture-matrix.md`](docs/architecture/z4-architecture-matrix.md) |
+Tam 15 boyutlu / 20 ailelik matris: [`docs/architecture/z8-capability-matrix.md`](docs/architecture/z8-capability-matrix.md) ve [`docs/guides/matrices-and-limitations.md`](docs/guides/matrices-and-limitations.md).
 
-> Yerel yürütme hiçbir zaman sessizce referans backend'e düşmez. Desteklenmeyen mimariler açık hata mesajıyla `ZWAAN_STATUS_UNSUPPORTED` döndürür.
+| Mimari / Aile | Durum Etiketi (`61c1824`, `ZERO_LIBLLAMA`) | Notlar |
+| --- | --- | --- |
+| **Qwen2 / Qwen3 Dense** (`qwen2`, `qwen3`) | **`VERIFIED_REAL_MODEL`** | CPU + SM86 (`KL=0.0`); `52/52` birebir tokenizer; `F16` KV varsayılan (`Q4_0` KV `EXPERIMENTAL` kapalı: `PPL 774.173`) |
+| **Llama Dense** (`SmolLM2-135M Q4_0`) | **`VERIFIED_REAL_MODEL`** | CPU + SM86 (`KL=0.0`); `52/52` birebir tokenizer (Llama 3 `llama-bpe` sentetik) |
+| **Gemma 3 Dense** (`270M Q4_0`) | **`VERIFIED_REAL_MODEL`** | 5:1 SWA, **gerçek SPM tokenizer `52/52` birebir**, `<start_of_turn>` byte-exact |
+| **OLMoE MoE** (`1B-7B Q2_K`) | **`VERIFIED_REAL_MODEL`** | 64-exp/top-8 MoE; C ABI `n_cpu_moe` + `P3` bağlı (`206e52d`); `52/52` birebir tokenizer |
+| **Gemma 4 Dense / MoE** (`E4B`, `26B-A4B`) | **`VERIFIED_REAL_MODEL`** (`E4B` CPU+SM86 `prune_shared`; `26B` CPU smoke/Z6) | `26B` Aşama 4 taban `CPU=95°C` `THERMAL_ABORTED`; SM75 Z8 sonrası `NOT_TESTED` |
+| **Qwen3.5 Dense Hibrit** (`0.8B Q4_0`) | **`VERIFIED_REAL_MODEL`** | 18 DeltaNet + 6 Gated Attn; SM86 decode farkı (`Z10B-53`) açık |
+| **Qwen4 Hibrit MoE** (`qwen4exp`, `35B-A3B`) | **`PARTIAL`** | Z8 3-parça başlık/tokenizer doğrulandı; Z4/Z6 `pp=64` gerçek; `pp>2048` **`HARDWARE_BLOCKED`** (`>=48 GB` RAM) |
+| **12 Genişletilen Aile** (`phi3/phimoe`, `mistral3`, `deepseek2` MLA, `openai-moe` non-MXFP4 vb.) | **`VERIFIED_SYNTHETIC`** | Gerçek checkpoint koşuları **`NOT_TESTED`** |
+| **Desteklenmeyen Aileler** (`llama4`, `mistral4`, `mamba*`, `rwkv*`, `bitnet`, `kimi*`, `glm*`, `mmproj`, `mtp`) | **`UNSUPPORTED`** (fail-closed) | Açık `ZWAAN_STATUS_UNSUPPORTED`; sessiz geri düşüş yok |
+
+> Yerel yürütme asla sessizce referans backend'e düşmez; kaynak model dosyaları her zaman salt okunurdur (`D-10`). Çoklu GPU (`zwaan_mgpu_*`) ve dağıtık (`zwaan_core::distributed`) modülleri **yalnızca `VERIFIED_SYNTHETIC`**'tir — fiziksel çoklu GPU **`HARDWARE_BLOCKED` / `NOT_TESTED`** durumundadır.
 
 ## Donanım Destek Matrisi
 
@@ -246,14 +248,12 @@ Yürütme **taşıma biçimi** (`--engine subprocess|inprocess`) ile motor **imp
 
 ## Dokümantasyon
 
-- [Hızlı Başlangıç](docs/getting-started/quickstart.md) · [Sorun Giderme](docs/getting-started/troubleshooting.md)
-- [Kaynaktan Derleme](docs/installation/building-from-source.md) · [Windows Kurulumu](docs/installation/windows.md) · [macOS Kurulumu](docs/installation/macos.md)
-- [Mimari Genel Bakış](docs/architecture/overview.md) · [Bellek Planlaması](docs/architecture/memory-planning.md) · [macOS Matrisi (Z4.5)](docs/architecture/macos-compatibility-matrix.md)
-- [C99 ABI Referansı](docs/api/c-abi.md)
-- [Donanım Uyumluluğu](docs/hardware/compatibility.md)
-- [Benchmark Metodolojisi](docs/benchmarks/methodology.md)
-- [ARGUS'tan Geçiş](docs/development/migration-from-argus.md) · [v0.1.0-beta.5 Notları](docs/releases/v0.1.0-beta.5.md) · [v0.1.0-beta.4 Notları](docs/releases/v0.1.0-beta.4.md) · [v0.1.0-beta.3 Notları](docs/releases/v0.1.0-beta.3.md) · [v0.1.0-beta.2 Notları](docs/releases/v0.1.0-beta.2.md) · [v0.1.0-beta.1 Notları](docs/releases/v0.1.0-beta.1.md) · [v0.1.0-alpha.5 Notları](docs/releases/v0.1.0-alpha.5.md) · [Z2 Denetim ve Doğrulama](docs/development/z2-paged-kv-validation.md) · [Sürüm Stratejisi](docs/roadmap/release-strategy-v3.md)
-- [AI Politikası](AI_POLICY.md) · [Ajan Rehberi](AGENTS.md) · [RFC Şablonu](docs/rfc/0000-template.md)
+- **Z10-B Rehberleri:** [Mimari & Uyarlanabilir Kontrol (`D-02/D-10/D-11`)](docs/guides/architecture-and-adaptive-control.md) · [CLI, Python, C99 ABI & HTTP](docs/guides/cli-python-http-reference.md) · [Yapılandırma & Sorun Giderme](docs/guides/config-and-troubleshooting.md) · [Matrisler & `NOT_TESTED`](docs/guides/matrices-and-limitations.md) · [Benchmark, Güvenlik & Köken](docs/guides/benchmarks-security-and-contributing.md)
+- **Kurulum ve Başlangıç:** [Hızlı Başlangıç](docs/getting-started/quickstart.md) · [Sorun Giderme](docs/getting-started/troubleshooting.md) · [Kaynaktan Derleme](docs/installation/building-from-source.md) · [Windows](docs/installation/windows.md) · [macOS](docs/installation/macos.md)
+- **Teknik Şartnameler & Yönetim:** [Z8 Yetenek Matrisi](docs/architecture/z8-capability-matrix.md) · [Z8 Format/Quant Sözleşmesi](docs/architecture/z8-format-quant-contract.md) · [C99 ABI](docs/api/c-abi.md) · [`nootxlm` Protokolü](docs/benchmarks/nootxlm-matched-comparison-protocol.md) · [Z10-B Güvenlik & Köken](docs/security/b5-security-provenance-report.md) · [Z10-B Yol Haritası](docs/plans/z10a-z10b-implementation-roadmap.md) · [B.8 RC Hazırlığı](docs/plans/z10b-release-readiness.md)
+- **Politikalar ve Tarihçe:** [ARGUS'tan Geçiş](docs/development/migration-from-argus.md) · [v0.1.0-beta.5 Notları](docs/releases/v0.1.0-beta.5.md) · [AI Politikası](AI_POLICY.md) · [Ajan Rehberi](AGENTS.md) · [Güvenlik](SECURITY.md)
+
+*Gözlemlenen vs. uygulanan güvenlik uyarısı (`D-11`):* "A sampled measurement is not proof that a resource floor was continuously maintained." *(Örneklenmiş bir ölçüm, bir kaynak tabanının sürekli korunduğunun kanıtı değildir.)*
 
 ## Yol Haritası
 
@@ -266,7 +266,7 @@ Yürütme **taşıma biçimi** (`--engine subprocess|inprocess`) ile motor **imp
 - **Z5 (`v0.1.0-beta.4`, PR `#74`, `#29`):** Çok iş parçacıklı DDR ölçümü destekli uyarlanabilir planlayıcı (`zwaan plan --adaptive`), E1 GPU D2D tekrarlayan durum gölge yedekleri (`Qwen3.5-0.8B` SM 8.6 CUDA `13.5`: `8.10×` decode / `4.04×` prefill, `32/32` bit-exact), isteğe bağlı E2 (`ZWAAN_SCHED_OP_OFFLOAD=0`) ve E4 (`ZWAAN_CPU_REPACK=1`, yalnızca `Q4_0`/`Q4_K`; `Q2_K` devre dışı), `#68` native `f16` KV varsayılan düzeltmesi, `#48` CUDA cache `--require-provenance`, hibrit çoklu dizi taşıma rollback (`690/690`) ve `#72` rekabet analizi. Bkz. [`docs/releases/v0.1.0-beta.4.md`](docs/releases/v0.1.0-beta.4.md) ve [`docs/measurements/z5-baseline-post-reboot/REPORT.md`](docs/measurements/z5-baseline-post-reboot/REPORT.md).
 - **Z5.1 / Z5.2 (`beta.4` sonrası `main` üzerinde tamamlandı):** Yalnızca native geçiş (üretimden yamalı `llama.cpp` çıkarıldı, GGUF/GGML korundu), CUDA Graph `910` ofset gruplama (`#34`), canlı `zwaan doctor` (`#46`), native `zwaan bench --share` (`#40`), çapraz platform CI sağlamlaştırma.
 - **Z6 (`v0.1.0-beta.5`, PR `#84`/`#89`/`#90`/`#91`/`#92`/`#95`/`#97`/`#98`/`#99`/`#100` @ `293fc970`):** Yamasız kalıcı CPU thread pool (`poll=5`, sıfır `libgomp`), VRAM hot-expert cache ve split-tier MoE decode, SWA ring KV, ISA probu ve P-core affinity, MIT PR `#33386` `Q4_0` repack yaması, depolama destekli PLE ve Qwen4 hibrit split decode, A2 repack geri kazanımı ve `initcheck` `280 -> 0`, dinamik güvenlik tabanı telemetrisi ve paylaşımlı çok adaylı uyarlanabilir yerleşim (`#96`). Bkz. [`docs/releases/v0.1.0-beta.5.md`](docs/releases/v0.1.0-beta.5.md) ve [`docs/measurements/z6-final-report/REPORT.md`](docs/measurements/z6-final-report/REPORT.md).
-- **Z7+ (Planlandı):** Üretim sunum operasyonel hazırlığı (`#45`), kalıcı KV ve hibrit-durum serileştirme manifesti (`#31`), Z6 sonrası borç listesi (`REPORT.md` §9), üçlü/paketli KV (`#37`), spekülatif decode / çoklu GPU (`#44`).
+- **Z7–Z10-B (`sprint/z10b-integrated` @ `61c1824`):** Z7.7 (`#110`/`#111`), Z9 (`#112`, sentetik çoklu GPU/dağıtık temel), Z8 (`#113`, 9 gerçek aile, `52/52` birebir tokenizer, `n_cpu_moe`/`P3` C ABI, `prune_shared`) ve Z10-B.1–B.5 entegre edildi. B.6 entegre doğrulama: `[PENDING_B6_INTEGRATED]`. Bkz. [`docs/plans/z10a-z10b-implementation-roadmap.md`](docs/plans/z10a-z10b-implementation-roadmap.md) ve [`docs/plans/z10b-release-readiness.md`](docs/plans/z10b-release-readiness.md).
 
 *Gelecek Zwaan Labs ekosistem fikirleri* (henüz aktif repo değildir): `Feather` (quantization), `Wing` (donanım kernelleri), `Beak` (tokenization/sampling), `Nest` (model depolama), `Flock` (dağıtık çıkarım), `Pond` (benchmark), `Glide` (hafif sunum), `Cygnet` (uç cihazlar). Bileşenler yalnızca yeniden kullanım ve bakım maliyeti gerekçelendirdiğinde ayrılacaktır.
 
@@ -285,8 +285,8 @@ Topluluk tartışmaları [GitHub Discussions](https://github.com/zwaan-labs/zwaa
 
 ## Teşekkürler
 
-Zwaan Inference, değiştirilebilir hesaplama katmanı olarak [GGML](https://github.com/ggml-org/ggml) kullanır ve [GGUF](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) formatını korur. [llama.cpp](https://github.com/ggml-org/llama.cpp), yerel geçiş sürecinde geçici referans implementasyon ve diferansiyel doğrulama aracı olarak kullanılmaktadır.
+Zwaan Inference, yeniden kullanılabilir hesaplama altyapısı olarak [GGML](https://github.com/ggml-org/ggml) kullanır (yürütme mimarisi otoritesi değil — `D-10`) ve [GGUF](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) uyumluluğunu korur. [llama.cpp](https://github.com/ggml-org/llama.cpp) (`1579b02`) yalıtılmış doğrulama referansıdır. Teşekkürler: **`nootxlm`** (eşleştirilmiş 6-oturumlu benchmark protokolü + `D-11` dizi-koşul hipotezi, kontrollü toparlanma deneyi ve gözlemlenen/uygulanan güvenlik ayrımı), **Benny Labs** (`BENNY-9.3`), **Shifu / `project-zero`** (MIT çalışması; GPL/LGPL `lut_mm` hariç), **`MrDiyaRoy`** (PR `#33386` MIT geçici `Q4_0` repack tabanı) ve **`@Alias4D`** (Windows `beta.5` 32K `q4_0` raporu, `#96`). Bkz. [`NOTICE`](NOTICE) ve [`THIRD_PARTY_LICENSES.txt`](THIRD_PARTY_LICENSES.txt).
 
 ## Lisans
 
-[Apache License 2.0](LICENSE) ile lisanslanmıştır.
+[Apache License 2.0](LICENSE) ile lisanslanmıştır. Çekirdek motor ücretsiz ve kısıtlamasız kalır (*Free Engine, Paid Expertise*).

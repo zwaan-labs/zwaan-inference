@@ -19,7 +19,7 @@
 
 ## 2. C++ GGML Multi-Device Execution & Transfer (Z9.3)
 
-Strictly internal to `engine/`, zero `libllama` dependencies, zero GGML patches, zero `ARGUS_*` shims.
+Strictly internal to `engine/`, zero `libllama` dependencies, zero new GGML patches (interim CI `engine/patches/ggml-cpu-q40-repack-pr33386.patch` remains `INTERIM_RETAINED` under `D-04`/`Z10B-40`), zero `ARGUS_*` shims.
 
 ### 2.1 Module Responsibilities
 

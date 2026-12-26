@@ -11,7 +11,7 @@ Zwaan Inference tracks rapidly evolving open-weight LLM architectures, GGUF quan
 
 - **No silent chasing:** New upstream architectures are triaged by reusable architectural primitives (MLA, SWA, QSA, MoE routing, recurrent state, RoPE variants, quant dtypes, pre-tokenizers), never by ad-hoc per-model hacks.
 - **Deduplication rule:** Before opening any new tracking issue, cross-check existing umbrella and primitive issues (`#26`–`#28`, `#32`, `#37`, `#43`, `#51`–`#55`, `#96`) and Discussion `#62`.
-- **Single native runtime:** All expansion preserves `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, zero GGML patches, and the frozen `47` `T zwaan_*` C ABI v1 exports (unless a separate ABI RFC is explicitly approved).
+- **Single native runtime:** All expansion preserves `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, zero new GGML patches (note pre-existing interim `engine/patches/ggml-cpu-q40-repack-pr33386.patch` tracked for removal under `D-04`/`Z10B-40`), and the frozen `47` `T zwaan_*` C ABI v1 exports (unless a separate ABI RFC is explicitly approved).
 
 ## 2. Classification, Admission & Promotion Policy
 

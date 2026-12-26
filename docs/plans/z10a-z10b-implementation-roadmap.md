@@ -1,7 +1,7 @@
 # Z10-A -> Z10-B Canonical Implementation Roadmap (Deliverable 12 — Expanded `Z10-B.0`..`Z10-B.8`)
 
-> [!CAUTION]
-> **DO NOT AUTO-START Z10-B.** Z10-A research is **accepted** (`2026-12-26`), and Z10-B scope (`D-01`..`D-11`) is **locked**, but execution remains strictly gated on: (1) Z7.7, Z8, and Z9 integration into `main`, and (2) explicit maintainer **start approval**. **Zero auto-merge to `main`, zero unapproved ABI changes, zero auto version bumps/tags/releases, and zero external announcements without user approval.**
+> [!NOTE]
+> **Z10-B Live Execution Sync (`2026-12-26`, `sprint/z10b-integrated` @ `61c1824`):** B.0 re-audit (`28b201ab`), Stage 4 Dynamic Boost canonical baseline (`f588efbb`), B.1 (`04ccf3a`/`3830179`), B.2 (`47bac5d`), B.3 (`9d4d993` + `ed63a6a`/`2e51cb1`/`2e5efb5`), B.4 (`ac48c1e`/`61c1824`), and B.5 (`e61f554f`/`ed9b956a`) are verifier-passed and integrated. B.6 final validation is in progress (`#57`); B.7 docs/visibility drafts are staged on `sprint/z10b-docs` ([`b7-deliverables-index.md`](../research/z10b/b7-deliverables-index.md)); B.8 RC matrix is in [`z10b-release-readiness.md`](z10b-release-readiness.md). **Zero auto-merge to `main`, zero unapproved ABI changes, zero auto version bumps/tags/releases, and zero external announcements without user approval.**
 
 - **Decision ledger (binding authority):** [`../research/z10a/12-research-decision-ledger.md`](../research/z10a/12-research-decision-ledger.md) (`D-01`..`D-11`)
 - **Audited baseline:** `origin/main` @ `6c909ff7f98e293c7ae020b31b5ac0ac7cdaf79b` (`0.1.0-beta.5`, C ABI v1 `47` frozen `T zwaan_*` symbols, GGML pin `1579b02545274244eb159d204218d8dfab37baf0`)

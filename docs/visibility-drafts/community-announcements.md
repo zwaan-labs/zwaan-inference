@@ -1,0 +1,49 @@
+# Visibility Drafts — Community Announcements & Positioning (Z10-B.7 Items #26–#28)
+
+> **DRAFTS ONLY — NEVER POST OR PUBLISH** without explicit maintainer approval (`D-08`).  
+> Before publishing any draft below, replace `[PENDING_B6_INTEGRATED]` placeholders with verified numbers from `docs/measurements/z10b-validation/b6-integrated-final-report.md` and re-check against Stage 4 disclosures.
+
+---
+
+## 1. Accurate Competitive Positioning Guardrails (#28)
+
+- **State only what we physically measured:**
+  - Verified native single-GPU/CPU runs on `i5-11300H` + `RTX 3050 Ti` 4 GB (`SM86`) against pinned `llama.cpp` `1579b02` only.
+  - **Where Zwaan trails or is unverified:** single-shot cold/warm 1st-call prefill vs `1579b02` on `Qwen2.5-0.5B` (prior `G3-P` disclosure); `Qwen3.5-0.8B` SM86 decode gap (`Z10B-53`); `Q4_0` KV cache (`EXPERIMENTAL`, collapsed to `PPL 774.173` on `qwen2.5-q4_k_m`); `FerrousLLM` (`e0fa06a`) & `ik_llama.cpp` (`NOT_TESTED` locally — never cite unverified README numbers as comparisons); physical multi-GPU / multi-node (`HARDWARE_BLOCKED` / `NOT_TESTED` — Z9 is synthetic only); `pr33386` CPU repack patch (`INTERIM_RETAINED` under `D-04` — never claim zero GGML patches yet).
+  - **Do NOT attribute hardware changes (`low-power -> performance + Dynamic Boost 60–90 W + no_turbo=0`) to Z10-B software.**
+  - **Credit honestly:** `nootxlm` (matched benchmark protocol + `D-11` sequence-condition hypothesis, controlled recovery experiment & observed-vs-enforced safety distinction), Benny Labs (`BENNY-9.3`), Shifu/`project-zero`, `MrDiyaRoy` (PR `#33386` MIT), and `@Alias4D` (`#96` Windows report).
+
+---
+
+## 2. GitHub Discussions Draft (#26)
+
+**Title:** `Zwaan Inference Z10-B Update — Sequence-Aware Safety, 4-Layer Decoupling & Honest Benchmark Isolation`
+
+We just completed the Z10-B engineering pass on top of Z7.7, Z8, and Z9 (remaining strictly `Apache-2.0`, zero `libllama`, zero `libgomp`, frozen `47/47` C99 ABI):
+
+- **Correctness & hard-ceiling splits (`B.1`):** Unified Rust/C++ memory/PSI thresholds (`1:1`), single-pass NVML polling, Optimus GPU selection fix, Python ctypes `47/47` ABI parity, `zwaand` fail-closed HTTP `400` validation (`num_ctx < 4096` and unsupported OpenAI params), Windows CUDA `12/13` DLL diagnostics, and `<1000L` splits across core Rust/C++/Python modules.
+- **Algorithms & caching (`B.2`):** Linear-time `O(B·bs)` chained prefix attach (`attach_1024 = 0.009 ms`, ABA-guarded), fair-RR LFU promotion window, lazy `O(k)` decay, opt-in zero-alloc 9-policy `MetaAdaptiveExpertController` (default OFF; legacy naive dynamic LRU remains `NO-GO`), and persistent `MoESplitPrefillScratch`.
+- **Format independence & patch exit track (`B.3`):** Unified `zwaan.hw_probe.v1` probe (`pinned H2D/D2H`, `4 KiB` latency, MT DDR sweep), standalone SafeTensors loader (`VERIFIED_SYNTHETIC`), and `ZwaanBlockQ4_0x8` native `Q4_0` AVX2/AVX-512/VNNI kernel (`36/0`, `mad=3.576e-07`, beats `base` `1.20–1.34×` and `pr33386` `1.04–1.22×` on synthetic microbench). `ggml-cpu-q40-repack-pr33386.patch` remains honestly **`INTERIM_RETAINED`** until graph wiring, `Q4_K`/`Q2_K`, and real-model `D-11` Exp C pass.
+- **Sequence-aware safety (`B.4`, credit: `nootxlm`):** Shared `zwaan.d11_boundary.v1` across Rust and C++ modeling 8 sequence factors, 6 OS-safe actions, and 8 observed-vs-enforced safety distinctions (*"A sampled measurement is not proof that a resource floor was continuously maintained."*).
+- **Supply chain (`B.5`):** `NOTICE`, `REUSE.toml` (`929/929` files), `deny.toml`, stdlib CycloneDX/SPDX SBOM generator, digest-pinned Dockerfiles, and `verify_provenance.py` in CI.
+- **Integrated validation (`B.6`):** `[PENDING_B6_INTEGRATED]`. Note: physical multi-GPU, `>=48 GB` RAM `Qwen4 pp>2048`, Windows post-`beta.2`, physical macOS/Metal, and ROCm/Vulkan remain **`NOT_TESTED` / `HARDWARE_BLOCKED`** — community hardware reports welcome in `#42`, `#69`, `#71`, `#96`!
+
+---
+
+## 3. Platform-Specific Announcement Drafts (#27)
+
+### Hugging Face Model/Community Post
+- **Angle:** Developer-focused note on running GGUF models with strict `dtype` separation (`F16` KV default; `Q4_0` KV flagged `EXPERIMENTAL` due to measured `PPL 774.173` collapse on `qwen2.5-q4_k_m`), `52/52` exact tokenizer parity across 9 local models (incl. `gemma-3-270m` SPM and `gemma-4`), zero-`libllama` runtime, and honest `VERIFIED_REAL_MODEL` vs `VERIFIED_SYNTHETIC` labeling. Insert `[PENDING_B6_INTEGRATED]` matrix link.
+
+### Hacker News (`Show HN` / Update Comment)
+- **Title:** `Zwaan Inference: Native zero-libllama GGUF engine in Rust/C++/CUDA (Apache-2.0)`
+- **Draft copy:** Lead with engineering tradeoffs, not hype: why 4 GB VRAM laptops expose allocator/PCIe/thermal walls; why we reject silent `Q4_0` KV defaults and legacy dynamic LRU (`-73.9s` modeled loss on `gemma26`); why we keep `pr33386` documented as interim until our native `ZwaanBlockQ4_0x8` clears real-model Exp C; how we caught our own Dynamic Boost `60->80->90 W` environment drift mid-benchmark and invalidated transitional runs; and our `nootxlm`-credited sequence-aware safety caveat. Link repo + `[PENDING_B6_INTEGRATED]` report.
+
+### Reddit (`r/LocalLLaMA` / `r/rust`)
+- **Angle:** Transparent benchmark + systems design post: single-GPU `RTX 3050 Ti` 4 GB verified numbers separated strictly from synthetic multi-GPU tests, exact `47/47` C99 ABI, zero Python runtime deps, `D-11` sequence-level safety (no OS cache drops/swap hacks/`sysctl` mutations), and explicit invitation for community `SM75/80/89`, Windows, and Apple Silicon verification (`tools/validation/z9_external_hw_kit.py`). Insert `[PENDING_B6_INTEGRATED]`.
+
+### DEV.to / Engineering Blog Post
+- **Outline:** (1) Why "sampled telemetry != continuously enforced floor" (`nootxlm` credit); (2) Isolating a 4-stage laptop power/Dynamic Boost transition without faking software gains; (3) Profiling scalar `std::lrintf` `Q8_0` quant (64% of kernel time -> `9.6×` speedup with AVX-512F/AVX2!); (4) `O(B²·bs) -> O(B·bs)` chained prefix attach (`attach_1024 = 0.009 ms`); (5) Honest `NOT_TESTED` & `INTERIM_RETAINED` scorecard `[PENDING_B6_INTEGRATED]`.
+
+### LinkedIn Post
+- **Angle:** *Free Engine, Paid Expertise* Apache-2.0 open-source engineering update — disciplined supply-chain hygiene (`NOTICE`, `REUSE.toml`, deterministic CycloneDX/SPDX SBOM, `deny.toml`), reproducible hardware-isolated benchmarking, and honest status reporting over vanity numbers. Insert `[PENDING_B6_INTEGRATED]`.

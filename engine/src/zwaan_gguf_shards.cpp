@@ -166,9 +166,16 @@ LoaderError open_and_validate_shard(
         return make_err(LoaderErrorCode::InvalidMagicOrVersion, "invalid GGUF magic in '" + path + "'");
     }
     const uint32_t version = read_le32(hdr + 4);
-    if (version != 2u && version != 3u) {
+    if (version == 1u) {
         return make_err(LoaderErrorCode::InvalidMagicOrVersion,
-            "unsupported GGUF version " + std::to_string(version) + " in '" + path + "'");
+            "GGUF v1 is deprecated and unsupported by pinned libggml-base in '" + path +
+            "'; convert to GGUF v2 or v3");
+    }
+    if (version != 2u && version != 3u) {
+        const bool endian_hint = (version != 0u && (version & 0x0000FFFFu) == 0u);
+        return make_err(LoaderErrorCode::InvalidMagicOrVersion,
+            "unsupported GGUF version " + std::to_string(version) +
+            (endian_hint ? " (possible endianness mismatch)" : "") + " in '" + path + "'");
     }
     const uint64_t raw_n_tensors = read_le64(hdr + 8);
     const uint64_t raw_n_kv      = read_le64(hdr + 16);
@@ -376,7 +383,12 @@ LoaderError open_and_validate_shard(
     out_info.data_offset  = data_offset;
     out_info.tensor_count = static_cast<uint64_t>(n_tensors);
     out_info.tensor_bytes = shard_tensor_bytes;
-    if (auto sp_no = safe_kv_u64(gctx.get(), "split.no")) {
+    if (gguf_find_key(gctx.get(), "split.no") >= 0) {
+        const auto sp_no = safe_kv_u64(gctx.get(), "split.no");
+        if (!sp_no || *sp_no > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+            return make_err(LoaderErrorCode::InconsistentShardMetadata,
+                "invalid split.no value/type in '" + path + "'");
+        }
         out_info.split_no = static_cast<uint32_t>(*sp_no);
     } else {
         out_info.split_no = shard_index;
@@ -430,9 +442,16 @@ std::vector<std::string> discover_gguf_shard_paths(
         return {path};
     }
 
+    const uint32_t idx_from_name = static_cast<uint32_t>(std::strtoul(idx_s.c_str(), nullptr, 10));
     const uint32_t total_from_name = static_cast<uint32_t>(std::strtoul(total_s.c_str(), nullptr, 10));
     const uint32_t total = (split_count_hint > 1u) ? split_count_hint : total_from_name;
     if (total <= 1u) {
+        return {path};
+    }
+    if (split_count_hint == 0u && (idx_from_name == 0u || idx_from_name > total_from_name)) {
+        // Leave caller with the original invalid path so open() fails closed rather than silently rewriting.
+        out_expected_count   = total_from_name;
+        out_is_split_pattern = true;
         return {path};
     }
     out_expected_count   = total;
@@ -484,12 +503,49 @@ LoaderError NativeGgufModel::open(
         return err;
     }
 
-    const uint32_t kv_split_count = static_cast<uint32_t>(
-        detail::safe_kv_u64(primary_gguf.get(), "split.count").value_or(1ULL));
-    const uint32_t kv_split_no = static_cast<uint32_t>(
-        detail::safe_kv_u64(primary_gguf.get(), "split.no").value_or(0ULL));
-    const std::optional<uint64_t> kv_split_tensors_total =
-        detail::safe_kv_u64(primary_gguf.get(), "split.tensors.count");
+    auto parse_strict_split_u32 = [](const gguf_context * ctx, const char * key, bool & out_present, uint32_t & out_val, const std::string & shard_path) -> LoaderError {
+        out_present = false;
+        out_val = 0;
+        if (gguf_find_key(ctx, key) < 0) { return {}; }
+        out_present = true;
+        const auto v = detail::safe_kv_u64(ctx, key);
+        if (!v || *v > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+            return make_err(LoaderErrorCode::InconsistentShardMetadata,
+                std::string("invalid ") + key + " value/type in '" + shard_path + "'");
+        }
+        out_val = static_cast<uint32_t>(*v);
+        return {};
+    };
+    auto parse_strict_split_u64 = [](const gguf_context * ctx, const char * key, std::optional<uint64_t> & out_val, const std::string & shard_path) -> LoaderError {
+        out_val.reset();
+        if (gguf_find_key(ctx, key) < 0) { return {}; }
+        const auto v = detail::safe_kv_u64(ctx, key);
+        if (!v) {
+            return make_err(LoaderErrorCode::InconsistentShardMetadata,
+                std::string("invalid ") + key + " value/type in '" + shard_path + "'");
+        }
+        out_val = *v;
+        return {};
+    };
+
+    if (is_split_pattern && shard_paths.size() == 1 && shard_paths[0] == path && expected_shards > 1u) {
+        return make_err(LoaderErrorCode::InconsistentShardMetadata,
+            "invalid split shard filename index in '" + path + "'");
+    }
+
+    bool has_kv_split_count = false, has_kv_split_no = false;
+    uint32_t kv_split_count = 1u, kv_split_no = 0u;
+    std::optional<uint64_t> kv_split_tensors_total;
+    if (LoaderError ke = parse_strict_split_u32(primary_gguf.get(), "split.count", has_kv_split_count, kv_split_count, shard_paths[0]); !ke.ok()) {
+        return ke;
+    }
+    if (!has_kv_split_count) { kv_split_count = 1u; }
+    if (LoaderError ke = parse_strict_split_u32(primary_gguf.get(), "split.no", has_kv_split_no, kv_split_no, shard_paths[0]); !ke.ok()) {
+        return ke;
+    }
+    if (LoaderError ke = parse_strict_split_u64(primary_gguf.get(), "split.tensors.count", kv_split_tensors_total, shard_paths[0]); !ke.ok()) {
+        return ke;
+    }
 
     if (kv_split_count == 0u || kv_split_count > options.max_shards) {
         return make_err(LoaderErrorCode::InconsistentShardMetadata,
@@ -506,7 +562,7 @@ LoaderError NativeGgufModel::open(
             "GGUF declares split.count=" + std::to_string(kv_split_count) +
             " but path '" + path + "' has no sibling shard naming pattern");
     }
-    if (kv_split_count > 1u && kv_split_no != 0u) {
+    if ((kv_split_count > 1u || has_kv_split_no) && kv_split_no != 0u) {
         return make_err(LoaderErrorCode::InconsistentShardMetadata,
             "primary shard '" + shard_paths[0] + "' has split.no=" + std::to_string(kv_split_no) + " (expected 0)");
     }
@@ -553,13 +609,23 @@ LoaderError NativeGgufModel::open(
             return serr;
         }
 
-        const auto sc = detail::safe_kv_u64(sg.get(), "split.count");
-        const auto sno = detail::safe_kv_u64(sg.get(), "split.no");
-        if (!sc || *sc != kv_split_count) {
+        bool has_sc = false, has_sno = false;
+        uint32_t sc = 0, sno = 0;
+        std::optional<uint64_t> stot;
+        if (LoaderError ke = parse_strict_split_u32(sg.get(), "split.count", has_sc, sc, shard_paths[s]); !ke.ok()) {
+            return ke;
+        }
+        if (LoaderError ke = parse_strict_split_u32(sg.get(), "split.no", has_sno, sno, shard_paths[s]); !ke.ok()) {
+            return ke;
+        }
+        if (LoaderError ke = parse_strict_split_u64(sg.get(), "split.tensors.count", stot, shard_paths[s]); !ke.ok()) {
+            return ke;
+        }
+        if (!has_sc || sc != kv_split_count) {
             return make_err(LoaderErrorCode::InconsistentShardMetadata,
                 "shard '" + shard_paths[s] + "' split.count mismatch (expected " + std::to_string(kv_split_count) + ")");
         }
-        if (!sno || *sno != s || !seen_split_nos.insert(static_cast<uint32_t>(*sno)).second) {
+        if (!has_sno || sno != s || !seen_split_nos.insert(sno).second) {
             return make_err(LoaderErrorCode::InconsistentShardMetadata,
                 "shard '" + shard_paths[s] + "' split.no mismatch (expected " + std::to_string(s) + ")");
         }
@@ -569,10 +635,15 @@ LoaderError NativeGgufModel::open(
                     "shard '" + shard_paths[s] + "' architecture '" + *sarch + "' != primary '" + primary_arch + "'");
             }
         }
-        if (auto stot = detail::safe_kv_u64(sg.get(), "split.tensors.count")) {
+        if (stot) {
             if (kv_split_tensors_total && *stot != *kv_split_tensors_total) {
                 return make_err(LoaderErrorCode::InconsistentShardMetadata,
                     "shard '" + shard_paths[s] + "' split.tensors.count mismatch");
+            }
+            if (!kv_split_tensors_total) {
+                return make_err(LoaderErrorCode::InconsistentShardMetadata,
+                    "shard '" + shard_paths[s] + "' declares split.tensors.count=" + std::to_string(*stot) +
+                    " but primary shard omits it");
             }
         }
 

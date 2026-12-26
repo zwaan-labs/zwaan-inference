@@ -816,3 +816,156 @@ fn cancellation_and_failure_reclaim_all_slots_and_serde_defaults_stay_backward_c
     let _ = serde_json::to_string(&StepTelemetry::default()).expect("step json");
     let _ = serde_json::to_string(&RequestStats::default()).expect("stats json");
 }
+
+#[test]
+fn safety_floor_headroom_seqlock_never_returns_torn_snapshots() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let state_a = SafetyFloorHeadroomSnapshot {
+        pressure_band: PressureBand::Critical,
+        host_headroom_bytes: Some(-100),
+        vram_headroom_bytes: Some(-200),
+        swap_headroom_bytes: Some(-50),
+        is_unified_memory: false,
+        has_discrete_vram: true,
+        update_seq: 0,
+    };
+    let state_b = SafetyFloorHeadroomSnapshot {
+        pressure_band: PressureBand::Normal,
+        host_headroom_bytes: Some(500),
+        vram_headroom_bytes: None,
+        swap_headroom_bytes: None,
+        is_unified_memory: true,
+        has_discrete_vram: false,
+        update_seq: 0,
+    };
+    let hd = Arc::new(SafetyFloorHeadroom::new());
+    hd.update(state_a);
+    let done = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+    for wi in 0..2 {
+        let hd_w = Arc::clone(&hd);
+        handles.push(thread::spawn(move || {
+            for i in 0..5_000usize {
+                hd_w.update(if (i + wi) % 2 == 0 { state_a } else { state_b });
+            }
+        }));
+    }
+    for _ in 0..2 {
+        let hd_r = Arc::clone(&hd);
+        let done_r = Arc::clone(&done);
+        handles.push(thread::spawn(move || {
+            let mut prev_seq = 0u64;
+            let mut seen = 0usize;
+            while !done_r.load(Ordering::Acquire) || seen < 1_000 {
+                let s = hd_r.snapshot();
+                assert!(
+                    s.update_seq >= prev_seq,
+                    "seqlock generation regressed: {} < {}",
+                    s.update_seq,
+                    prev_seq
+                );
+                prev_seq = s.update_seq;
+                let matches_a = s.pressure_band == state_a.pressure_band
+                    && s.host_headroom_bytes == state_a.host_headroom_bytes
+                    && s.vram_headroom_bytes == state_a.vram_headroom_bytes
+                    && s.swap_headroom_bytes == state_a.swap_headroom_bytes
+                    && s.is_unified_memory == state_a.is_unified_memory
+                    && s.has_discrete_vram == state_a.has_discrete_vram;
+                let matches_b = s.pressure_band == state_b.pressure_band
+                    && s.host_headroom_bytes == state_b.host_headroom_bytes
+                    && s.vram_headroom_bytes == state_b.vram_headroom_bytes
+                    && s.swap_headroom_bytes == state_b.swap_headroom_bytes
+                    && s.is_unified_memory == state_b.is_unified_memory
+                    && s.has_discrete_vram == state_b.has_discrete_vram;
+                assert!(matches_a || matches_b, "observed torn snapshot: {s:?}");
+                seen += 1;
+            }
+        }));
+    }
+    for h in handles.drain(..2) {
+        h.join().expect("writer");
+    }
+    done.store(true, Ordering::Release);
+    for h in handles {
+        h.join().expect("reader");
+    }
+}
+
+#[test]
+fn host_offload_restore_failure_fallback_skips_stale_fork_from_req() {
+    let mut eng = AdaptiveMockEngine::new(64, 32, 4, true);
+    eng.support_host_offload = true;
+    let cfg = SchedulerConfig {
+        max_active_seqs: 4,
+        max_batch_tokens: 32,
+        prefill_chunk_size: 16,
+        paged_kv: true,
+        paged_host_blocks: 8,
+        preemption_enabled: true,
+        preemption_mode: PreemptionMode::HostTierOffload,
+        ..Default::default()
+    };
+    let mut sched = Scheduler::new(eng, cfg).expect("sched");
+    let sf = Arc::new(SafetyFloorHeadroom::new());
+    sched.set_safety_floor_headroom(Arc::clone(&sf));
+
+    let mut parent_spec = spec(4, 3);
+    parent_spec.isolation_domain = Some("tenant-a".into());
+    let (sp, _rp) = SyncChannelSink::channel(32);
+    let pid = sched.submit(parent_spec, Box::new(sp)).expect("parent");
+    sched.step(); // parent prefills + decodes token 0 (remaining=2)
+
+    let mut child_spec = spec(4, 5);
+    child_spec.isolation_domain = Some("tenant-a".into());
+    child_spec.fork_from_req = Some(pid);
+    child_spec.fork_prefix_len = 3;
+    let (sc, rc) = SyncChannelSink::channel(32);
+    sched.submit(child_spec, Box::new(sc)).expect("child");
+    sched.step(); // child forks on initial admission, prefills last token, emits token 0 (remaining=4 > parent remaining=1)
+
+    // Trigger Critical pressure to offload child (largest remaining output).
+    sf.update_from_floors(
+        PressureBand::Critical,
+        Some(64 * MIB),
+        Some(256 * MIB),
+        Some(64 * MIB),
+        Some(256 * MIB),
+        None,
+        None,
+        false,
+        true,
+    );
+    sched.step();
+    assert_eq!(sched.engine().offload_calls, 1);
+
+    // Force kv_restore_from_host failure and record fork_calls before re-admission.
+    let forks_before_restore = sched.engine().fork_calls;
+    sched.engine_mut().fail_next_restore = true;
+    sf.update_from_floors(
+        PressureBand::Normal,
+        Some(4 * GIB),
+        Some(256 * MIB),
+        Some(4 * GIB),
+        Some(256 * MIB),
+        None,
+        None,
+        false,
+        true,
+    );
+    let (mut tc, mut termc) = (Vec::new(), Vec::new());
+    for _ in 0..20 {
+        if !sched.has_pending_work() {
+            break;
+        }
+        sched.step();
+        drain_events(&rc, &mut tc, &mut termc);
+    }
+    assert_eq!(
+        sched.engine().fork_calls,
+        forks_before_restore,
+        "restore fallback to recompute_from_prefix must NOT run seq_fork_prefix"
+    );
+    assert_eq!(termc.len(), 1);
+    let idx: Vec<usize> = tc.iter().map(|(_, s)| *s).collect();
+    assert_eq!(idx, vec![0, 1, 2, 3, 4]);
+}

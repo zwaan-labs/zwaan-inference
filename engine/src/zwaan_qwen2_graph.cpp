@@ -291,6 +291,14 @@ bool Qwen2Runner::build_graph(
 
     const int32_t n_outputs = static_cast<int32_t>(out_ids.size());
     const bool slice_last_layer = (n_outputs > 0 && n_outputs < n_tokens);
+    // Gemma 4 KV-shared layers (il >= n_layer_kv_from_start) never write KV cache,
+    // so prune non-output rows before the first shared layer (matching llama.cpp gemma4.cpp:241-255).
+    // Safely disabled when full-prompt logits are requested (n_outputs == n_tokens) or n_outputs == 0.
+    const bool prune_shared =
+        (arch.kind == ArchKind::Gemma4Dense || arch.kind == ArchKind::Gemma4Moe) &&
+        arch.n_layer_kv_from_start > 0 &&
+        arch.n_layer_kv_from_start < arch.n_layers &&
+        slice_last_layer;
     ggml_tensor * inp_out_id = nullptr;
     if (slice_last_layer) {
         inp_out_id = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_outputs);
@@ -402,6 +410,11 @@ bool Qwen2Runner::build_graph(
         ggml_set_name(res_hc, "hc_init");
     }
 
+    int32_t       cur_n_rows   = n_tokens;
+    ggml_tensor * cur_pos      = inp_pos;
+    ggml_tensor * cur_mask     = inp_mask;
+    ggml_tensor * cur_mask_swa = inp_mask_swa;
+
     for (int64_t il = 0; il < arch.n_layers; ++il) {
         const auto & lw = model_->layers()[static_cast<size_t>(il)];
         const int32_t layer_idx = static_cast<int32_t>(il);
@@ -496,6 +509,22 @@ bool Qwen2Runner::build_graph(
             }
             continue;
         }
+        if (prune_shared && il == arch.n_layer_kv_from_start) {
+            inpL = ggml_get_rows(ctx, inpL, inp_out_id);
+            cur_pos = ggml_reshape_1d(
+                ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, cur_pos, 1, n_tokens), inp_out_id), n_outputs);
+            if (cur_mask) {
+                ggml_tensor * m2 = ggml_get_rows(ctx, ggml_reshape_2d(ctx, cur_mask, n_kv, n_tokens), inp_out_id);
+                if (m2->type != mask_type) { m2 = ggml_cast(ctx, m2, mask_type); }
+                cur_mask = ggml_reshape_4d(ctx, m2, n_kv, n_outputs, 1, 1);
+            }
+            if (cur_mask_swa) {
+                ggml_tensor * ms2 = ggml_get_rows(ctx, ggml_reshape_2d(ctx, cur_mask_swa, n_kv_swa, n_tokens), inp_out_id);
+                if (ms2->type != mask_type) { ms2 = ggml_cast(ctx, ms2, mask_type); }
+                cur_mask_swa = ggml_reshape_4d(ctx, ms2, n_kv_swa, n_outputs, 1, 1);
+            }
+            cur_n_rows = n_outputs;
+        }
         const bool is_swa = arch.any_swa_layer && il < static_cast<int64_t>(arch.is_swa_layer.size()) &&
                             arch.is_swa_layer[static_cast<size_t>(il)] != 0;
         const int64_t hd_k = arch.head_dim_k_at(il);
@@ -508,7 +537,7 @@ bool Qwen2Runner::build_graph(
             : (1.0f / std::sqrt(static_cast<float>(hd_k)));
         const float kq_scale = arch.prescale_q ? 1.0f : attn_scale;
         const bool has_kv_l = (lw.wk != nullptr);
-        ggml_tensor * layer_mask = is_swa ? inp_mask_swa : inp_mask;
+        ggml_tensor * layer_mask = is_swa ? cur_mask_swa : cur_mask;
         ggml_tensor * inpSA = inpL;
 
         // 3a. Attention pre-norm (skipped for PostNorm-only architectures such as OLMo2)
@@ -523,7 +552,7 @@ bool Qwen2Runner::build_graph(
         ggml_tensor * Qcur = ggml_mul_mat(ctx, lw.wq, cur);
         if (lw.bq) { Qcur = ggml_add(ctx, Qcur, lw.bq); }
         ops::set_indexed_name(Qcur, "Qcur_proj", layer_idx);
-        Qcur = ggml_reshape_3d(ctx, Qcur, hd_k, arch.n_head, n_tokens);
+        Qcur = ggml_reshape_3d(ctx, Qcur, hd_k, arch.n_head, cur_n_rows);
 
         ggml_tensor * Kcur = nullptr;
         ggml_tensor * Vcur = nullptr;
@@ -534,32 +563,32 @@ bool Qwen2Runner::build_graph(
             // Gemma 4 v_fallback_to_k: when attn_v.weight is absent, V reads raw pre-norm Kcur.
             Vcur = lw.wv ? ggml_mul_mat(ctx, lw.wv, cur) : Kcur;
             if (lw.bv) { Vcur = ggml_add(ctx, Vcur, lw.bv); }
-            Kcur = ggml_reshape_3d(ctx, Kcur, hd_k, hkv_l, n_tokens);
+            Kcur = ggml_reshape_3d(ctx, Kcur, hd_k, hkv_l, cur_n_rows);
         }
 
         // 3c. Optional Q/K normalization (Qwen3, Qwen3MoE, Gemma3, Gemma4, OLMo2, OLMoE) + Gemma4 V norm
         if (arch.use_qk_norm) {
             Qcur = ops::build_qk_norm(ctx, Qcur, lw.attn_q_norm, arch.norm_kind, arch.norm_eps,
-                                      hd_k, arch.n_head, n_tokens);
+                                      hd_k, arch.n_head, cur_n_rows);
             ops::set_indexed_name(Qcur, "Qcur_normed", layer_idx);
             if (has_kv_l) {
                 Kcur = ops::build_qk_norm(ctx, Kcur, lw.attn_k_norm, arch.norm_kind, arch.norm_eps,
-                                          hd_k, hkv_l, n_tokens);
+                                          hd_k, hkv_l, cur_n_rows);
                 ops::set_indexed_name(Kcur, "Kcur_normed", layer_idx);
             }
         }
         if (has_kv_l && arch.v_unscaled_rms_norm) {
-            Vcur = ggml_reshape_3d(ctx, Vcur, hd_v, hkv_l, n_tokens);
+            Vcur = ggml_reshape_3d(ctx, Vcur, hd_v, hkv_l, cur_n_rows);
             Vcur = ggml_rms_norm(ctx, Vcur, arch.norm_eps);
             ops::set_indexed_name(Vcur, "Vcur_normed", layer_idx);
         }
 
         // 3d. RoPE (Normal / NeoX / optional SWA base / optional proportional rope_freqs)
-        Qcur = ops::build_rope(ctx, Qcur, inp_pos, lw.rope_freqs, arch.rope_mode,
+        Qcur = ops::build_rope(ctx, Qcur, cur_pos, lw.rope_freqs, arch.rope_mode,
                                rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale);
         ops::set_indexed_name(Qcur, "Qcur", layer_idx);
         if (has_kv_l) {
-            Kcur = ops::build_rope(ctx, Kcur, inp_pos, lw.rope_freqs, arch.rope_mode,
+            Kcur = ops::build_rope(ctx, Kcur, cur_pos, lw.rope_freqs, arch.rope_mode,
                                    rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale);
             ops::set_indexed_name(Kcur, "Kcur", layer_idx);
             ops::set_indexed_name(Vcur, "Vcur", layer_idx);
@@ -586,16 +615,16 @@ bool Qwen2Runner::build_graph(
         const int32_t layer_n_kv = layer_is_ring ? n_kv_swa : n_kv;
         ggml_tensor * layer_kv_idxs = layer_is_ring ? inp_kv_idxs_swa : inp_kv_idxs;
         if (has_kv_l) {
-            ggml_tensor * k_flat = ggml_view_2d(ctx, Kcur, hd_k * hkv_l, n_tokens, Kcur->nb[2], 0);
-            ggml_tensor * v_flat = ggml_reshape_2d(ctx, Vcur, hd_v * hkv_l, n_tokens);
+            ggml_tensor * k_flat = ggml_view_2d(ctx, Kcur, hd_k * hkv_l, cur_n_rows, Kcur->nb[2], 0);
+            ggml_tensor * v_flat = ggml_reshape_2d(ctx, Vcur, hd_v * hkv_l, cur_n_rows);
             ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_k_layer(layer_idx), k_flat, layer_kv_idxs));
             ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_v_layer(layer_idx), v_flat, layer_kv_idxs));
         }
 
         // 3f. Causal GQA/MQA/MHA Attention (FlashAttention or Standard) + optional softcap
         ggml_tensor * q4 = ggml_view_4d(
-            ctx, Qcur, Qcur->ne[0], Qcur->ne[1], n_tokens, 1,
-            Qcur->nb[1], Qcur->nb[2], Qcur->nb[2] * n_tokens, 0);
+            ctx, Qcur, Qcur->ne[0], Qcur->ne[1], cur_n_rows, 1,
+            Qcur->nb[1], Qcur->nb[2], Qcur->nb[2] * cur_n_rows, 0);
         ggml_tensor * q_perm = ggml_permute(ctx, q4, 0, 2, 1, 3);
         ggml_tensor * k_perm = ggml_permute(ctx, kv_build_k_read_view(ctx, layer_idx, layer_n_kv), 0, 2, 1, 3);
         ggml_tensor * v_perm = ggml_permute(ctx, kv_build_v_read_view(ctx, layer_idx, layer_n_kv), 0, 2, 1, 3);
@@ -612,7 +641,7 @@ bool Qwen2Runner::build_graph(
             if (ggml_tensor * v_rot = kv_v_rot_at(layer_idx)) {
                 cur = ops::apply_hadamard_rot(ctx, cur, v_rot);
             }
-            cur = ggml_reshape_2d(ctx, cur, hd_v * arch.n_head, n_tokens);
+            cur = ggml_reshape_2d(ctx, cur, hd_v * arch.n_head, cur_n_rows);
         } else {
             ggml_tensor * kq = ggml_mul_mat(ctx, k_perm, q_perm);
             ggml_prec_set_acc(kq, GGML_PREC_F32);
@@ -626,7 +655,7 @@ bool Qwen2Runner::build_graph(
             ggml_tensor * v_t = ggml_cont(ctx, ggml_transpose(ctx, v_perm));
             ggml_tensor * kqv = ggml_mul_mat(ctx, v_t, kq);
             cur = ggml_permute(ctx, kqv, 0, 2, 1, 3);
-            cur = ggml_cont_2d(ctx, cur, hd_v * arch.n_head, n_tokens);
+            cur = ggml_cont_2d(ctx, cur, hd_v * arch.n_head, cur_n_rows);
         }
 
         // 3g. Attention output projection + optional bias
@@ -635,7 +664,7 @@ bool Qwen2Runner::build_graph(
         ops::set_indexed_name(cur, "attn_out", layer_idx);
 
         // On last layer, slice to only the requested output token rows BEFORE running the final FFN!
-        if (il == arch.n_layers - 1 && slice_last_layer) {
+        if (!prune_shared && il == arch.n_layers - 1 && slice_last_layer) {
             cur   = ggml_get_rows(ctx, cur, inp_out_id);
             inpSA = ggml_get_rows(ctx, inpSA, inp_out_id);
         }
@@ -708,7 +737,8 @@ bool Qwen2Runner::build_graph(
             ggml_tensor * inp_this = ggml_view_2d(
                 ctx, inp_per_layer, inp_per_layer->ne[0], inp_per_layer->ne[1],
                 inp_per_layer->nb[1], static_cast<size_t>(il) * inp_per_layer->nb[2]);
-            if (il == arch.n_layers - 1 && slice_last_layer) {
+            if ((prune_shared && il >= arch.n_layer_kv_from_start) ||
+                (!prune_shared && il == arch.n_layers - 1 && slice_last_layer)) {
                 inp_this = ggml_get_rows(ctx, inp_this, inp_out_id);
             }
             pe = ggml_mul(ctx, pe, inp_this);

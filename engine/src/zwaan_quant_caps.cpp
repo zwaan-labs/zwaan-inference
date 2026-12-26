@@ -412,7 +412,7 @@ MixedQuantSummary inspect_mixed_quantization(const NativeGgufModel & model) {
     return out;
 }
 
-const char * gguf_llama_file_type_name(uint32_t file_type) {
+const char * gguf_file_type_name(uint32_t file_type) {
     switch (file_type) {
         case 0:    return "ALL_F32";
         case 1:    return "MOSTLY_F16";

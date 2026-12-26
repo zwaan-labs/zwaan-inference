@@ -386,6 +386,7 @@ fn plan_launch_once(
             kv_cache_type: &cfg.kv_cache_type,
             profile: &cfg.vram_profile,
             vram_reserve_mib: cfg.vram_reserve_mib,
+            explicit_ram_reserve_mib: cfg.ram_reserve_mib(),
             kv_offload: eff_kv_override,
             has_ref_extensions,
             prefer_p3_prefill: has_ref_extensions && !is_looped_conservative,
@@ -724,7 +725,10 @@ fn plan_launch_once(
             );
             env.insert("ARGUS_DYNAMIC_RAM".into(), "1".into());
             if let Some(ram_res) = cfg.ram_reserve {
-                env.insert("ARGUS_RAM_RESERVE_MIB".into(), ram_res.to_string());
+                env.insert(
+                    "ARGUS_RAM_RESERVE_MIB".into(),
+                    u64::from(ram_res).saturating_mul(1024).to_string(),
+                );
             }
         }
         if let Some(ref vd) = cfg.voc_dir {

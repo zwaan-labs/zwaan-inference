@@ -31,8 +31,8 @@ use crate::planner::native_contract::{
     VramMeasurementPhase,
 };
 use crate::planner::{
-    plan_universal_placement, required_host_ram_for_plan_mib, validate_host_ram_admission,
-    MemoryRegime, PlacementMode, PlacementPlan, UniversalPlanRequest,
+    plan_universal_placement, required_host_ram_for_plan_mib, validate_explicit_ram_reserve,
+    validate_host_ram_admission, MemoryRegime, PlacementMode, PlacementPlan, UniversalPlanRequest,
 };
 use crate::telemetry::{read_ram_metrics, GpuDeviceMetrics, GpuTelemetry, RamMetrics};
 use crate::vram_planner::VramBudgetPlan;
@@ -731,6 +731,7 @@ fn plan_native_once(
             kv_cache_type: &cfg.kv_cache_type,
             profile: &cfg.vram_profile,
             vram_reserve_mib: cfg.vram_reserve_mib,
+            explicit_ram_reserve_mib: cfg.ram_reserve_mib(),
             kv_offload: cfg.kv_offload.resolve_explicit(),
             has_ref_extensions: false,
             prefer_p3_prefill: false,
@@ -767,7 +768,7 @@ fn plan_native_once(
 
     if cfg.n_cpu_moe.is_some() && cfg.tensor_overrides.as_deref().unwrap_or(&[]).is_empty() {
         if let (Some(explicit_ncmoe), Some(lay), Some(avail_ram)) =
-            (cfg.n_cpu_moe, layout, free_ram_mib)
+            (cfg.n_cpu_moe, layout, eff_free_ram_mib)
         {
             let eff_host_moe: f64 = lay
                 .moe_layers_mib
@@ -784,6 +785,12 @@ fn plan_native_once(
             } else {
                 0.0
             };
+            validate_explicit_ram_reserve(
+                Some(avail_ram),
+                live_ram.as_ref().map(|r| r.total_mib),
+                eff_host_moe + host_kv + uma_vram,
+                cfg.ram_reserve_mib(),
+            )?;
             validate_host_ram_admission(avail_ram, eff_host_moe, host_kv, uma_vram)?;
         }
         placement.n_cpu_moe = cfg.n_cpu_moe;

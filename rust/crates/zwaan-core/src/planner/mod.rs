@@ -251,6 +251,7 @@ pub struct UniversalPlanRequest<'a> {
     pub kv_cache_type: &'a str,
     pub profile: &'a str,
     pub vram_reserve_mib: Option<f64>,
+    pub explicit_ram_reserve_mib: Option<f64>,
     pub kv_offload: Option<bool>,
     pub has_ref_extensions: bool,
     pub prefer_p3_prefill: bool,
@@ -290,6 +291,7 @@ impl<'a> Default for UniversalPlanRequest<'a> {
             kv_cache_type: "f16",
             profile: "balanced",
             vram_reserve_mib: None,
+            explicit_ram_reserve_mib: None,
             kv_offload: None,
             has_ref_extensions: false,
             prefer_p3_prefill: true,
@@ -598,13 +600,70 @@ pub(crate) fn required_host_ram_for_plan_mib(
     estimate_required_host_ram_mib_with_total(eff_weights, non_reclaimable, uma_vram, total_ram_mib)
 }
 
-/// Joint Host RAM + VRAM hard admission guard executed on every non-upstream-fit placement plan.
+pub(crate) fn validate_explicit_ram_reserve(
+    avail_ram_mib: Option<f64>,
+    total_ram_mib: Option<f64>,
+    resident_mib: f64,
+    explicit_ram_reserve_mib: Option<f64>,
+) -> Result<()> {
+    let Some(res_mib) = explicit_ram_reserve_mib.filter(|v| v.is_finite() && *v > 0.0) else {
+        return Ok(());
+    };
+    let Some(avail_ram) = avail_ram_mib.filter(|v| v.is_finite() && *v > 0.0) else {
+        return Err(ZwaanError::MemoryBudget(format!(
+            "Memory admission rejected (Host RAM reserve guard): explicit ram_reserve ({res_mib:.1} MiB) cannot be verified without available host RAM telemetry."
+        )));
+    };
+    let res_clean = resident_mib.max(0.0);
+    let overhead = if res_clean > 0.0 {
+        (256.0 + 0.15 * res_clean).min(RUNTIME_RAM_OVERHEAD_MAX_MIB)
+    } else {
+        0.0
+    };
+    let margin = dynamic_os_ram_reserve_mib(total_ram_mib, res_clean).max(res_mib);
+    let required = round1(res_clean + overhead + margin);
+    if required > avail_ram {
+        return Err(ZwaanError::MemoryBudget(format!(
+            "Memory admission rejected (Host RAM reserve guard): need ~{required:.1} MiB host RAM (resident={res_clean:.1} MiB, overhead={overhead:.1} MiB, reserve={margin:.1} MiB), but only {avail_ram:.1} MiB available. Reduce ram_reserve, context length, or model size."
+        )));
+    }
+    Ok(())
+}
+
+/// Joint Host RAM + VRAM hard admission guard executed on every placement plan.
 pub fn validate_memory_admission(
     plan: &PlacementPlan,
     req: &UniversalPlanRequest<'_>,
 ) -> Result<()> {
+    let (eff_weights, non_reclaimable, uma_vram) = host_ram_components_for_plan(plan);
+    let resident_mib = eff_weights.max(0.0) + non_reclaimable.max(0.0) + uma_vram.max(0.0);
+    validate_explicit_ram_reserve(
+        req.free_ram_mib,
+        req.total_ram_mib,
+        resident_mib,
+        req.explicit_ram_reserve_mib,
+    )?;
     if plan.use_upstream_fit {
         return Ok(());
+    }
+    let explicit_gpu = matches!(
+        req.device_mode.to_ascii_lowercase().as_str(),
+        "gpu" | "cuda" | "rocm" | "vulkan" | "metal"
+    );
+    if explicit_gpu
+        && req.gpu_usable
+        && req.explicit_n_gpu_layers != Some(0)
+        && plan.mode == PlacementMode::CpuOnly
+        && req
+            .vram_reserve_mib
+            .is_some_and(|r| r.is_finite() && r > 0.0)
+    {
+        return Err(ZwaanError::MemoryBudget(format!(
+            "Memory admission rejected (VRAM reserve conflict): explicit device_mode={} cannot satisfy vram_reserve_mib={:.1} MiB on {:.1} MiB free VRAM without falling back to CPU-only. Lower --vram-reserve-mib or use --device auto.",
+            req.device_mode,
+            req.vram_reserve_mib.unwrap_or(0.0),
+            req.free_vram_mib
+        )));
     }
     if req.gpu_usable
         && plan.mode != PlacementMode::CpuOnly
@@ -622,7 +681,6 @@ pub fn validate_memory_admission(
     }
     // Enforce host RAM admission whenever available RAM is explicitly supplied (or on large host weight plans).
     if let Some(avail_ram) = req.free_ram_mib {
-        let (eff_weights, non_reclaimable, uma_vram) = host_ram_components_for_plan(plan);
         validate_host_ram_admission_with_total(
             avail_ram,
             eff_weights,
@@ -743,5 +801,98 @@ mod tests {
         let b_uma = build_resource_budget(&plan, None, &req_uma);
         assert!(b_uma.is_unified_memory);
         assert_eq!(b_uma.pinned_host_bytes, 0);
+    }
+
+    #[test]
+    fn impossible_ram_reserve_fails_closed_even_on_cpu_and_upstream_fit() {
+        let req_cpu = UniversalPlanRequest {
+            device_mode: "cpu",
+            gpu_usable: false,
+            free_ram_mib: Some(24_000.0),
+            total_ram_mib: Some(32_768.0),
+            explicit_ram_reserve_mib: Some(99_999.0 * 1024.0),
+            ..Default::default()
+        };
+        let err = plan_universal_placement(None, &req_cpu).unwrap_err();
+        assert!(
+            matches!(err, ZwaanError::MemoryBudget(_)),
+            "impossible ram_reserve on CPU-only must fail closed, got {err:?}"
+        );
+
+        let req_upstream = UniversalPlanRequest {
+            device_mode: "cuda",
+            backend_kind: GpuBackendKind::Cuda,
+            gpu_usable: true,
+            free_vram_mib: 8_192.0,
+            free_ram_mib: Some(24_000.0),
+            total_ram_mib: Some(32_768.0),
+            explicit_ram_reserve_mib: Some(99_999.0 * 1024.0),
+            ..Default::default()
+        };
+        let err_up = plan_universal_placement(None, &req_upstream).unwrap_err();
+        assert!(
+            matches!(err_up, ZwaanError::MemoryBudget(_)),
+            "impossible ram_reserve must fail closed even on upstream fit, got {err_up:?}"
+        );
+
+        let req_no_ram_tel = UniversalPlanRequest {
+            device_mode: "cpu",
+            free_ram_mib: None,
+            explicit_ram_reserve_mib: Some(1024.0),
+            ..Default::default()
+        };
+        assert!(matches!(
+            plan_universal_placement(None, &req_no_ram_tel),
+            Err(ZwaanError::MemoryBudget(_))
+        ));
+
+        let req_valid = UniversalPlanRequest {
+            device_mode: "cpu",
+            free_ram_mib: Some(24_000.0),
+            total_ram_mib: Some(32_768.0),
+            explicit_ram_reserve_mib: Some(4_096.0),
+            ..Default::default()
+        };
+        assert!(plan_universal_placement(None, &req_valid).is_ok());
+    }
+
+    #[test]
+    fn explicit_gpu_vram_reserve_conflict_fails_closed_while_auto_falls_back_to_cpu() {
+        let mut plan = dense::plan_cpu_only(None, &UniversalPlanRequest::default());
+        plan.host_weights_mib = 512.0;
+
+        let req_cuda = UniversalPlanRequest {
+            device_mode: "cuda",
+            backend_kind: GpuBackendKind::Cuda,
+            gpu_usable: true,
+            free_vram_mib: 3_754.0,
+            free_ram_mib: Some(24_000.0),
+            vram_reserve_mib: Some(999_999.0),
+            ..Default::default()
+        };
+        let err = validate_memory_admission(&plan, &req_cuda).unwrap_err();
+        assert!(
+            matches!(err, ZwaanError::MemoryBudget(_))
+                && err.to_string().contains("VRAM reserve conflict"),
+            "explicit device_mode=cuda forced to CPU by vram_reserve_mib must fail closed, got {err:?}"
+        );
+
+        let req_auto = UniversalPlanRequest {
+            device_mode: "auto",
+            ..req_cuda
+        };
+        assert!(
+            validate_memory_admission(&plan, &req_auto).is_ok(),
+            "device_mode=auto may validly fall back to CPU when host RAM fits"
+        );
+
+        let req_auto_bad_ram = UniversalPlanRequest {
+            explicit_ram_reserve_mib: Some(99_999.0 * 1024.0),
+            ..req_auto
+        };
+        assert!(matches!(
+            validate_memory_admission(&plan, &req_auto_bad_ram),
+            Err(ZwaanError::MemoryBudget(_))
+        ));
     }
 }

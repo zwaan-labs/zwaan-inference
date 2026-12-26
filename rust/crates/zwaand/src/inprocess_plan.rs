@@ -775,4 +775,82 @@ mod tests {
         assert!(snap.is_unified_memory);
         assert_eq!(snap.vram_headroom_bytes, None);
     }
+
+    #[test]
+    fn direct_zwaand_defaults_legacy_kv_to_f16_and_enforces_reserves() {
+        let tmp = TempDir::new().unwrap();
+        let dense_path = tmp.path().join("dense.gguf");
+        write_test_gguf(&dense_path, "qwen2", 8, &[], 64 * 1_048_576);
+        let cpu_caps = EngineCapabilities {
+            capability_flags: 0,
+            implementation_name: "zwaan_native_engine".into(),
+            backend_name: "cpu".into(),
+        };
+        let cfg_default = ZwaanConfig {
+            device_mode: "cpu".into(),
+            num_ctx: 2048,
+            ..Default::default()
+        };
+        let resolved_def = resolve_inprocess_params(
+            &cfg_default,
+            &GpuTelemetry::cpu_only(),
+            Some(16_384.0),
+            None,
+            &dense_path,
+            &cpu_caps,
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved_def.ctx_params.kv_type_k, KvDtype::F16);
+        assert_eq!(resolved_def.ctx_params.kv_type_v, KvDtype::F16);
+
+        let cfg_explicit_q4 = ZwaanConfig {
+            kv_cache_type: "q4_0".into(),
+            kv_cache_type_explicit: true,
+            ..cfg_default.clone()
+        };
+        let resolved_q4 = resolve_inprocess_params(
+            &cfg_explicit_q4,
+            &GpuTelemetry::cpu_only(),
+            Some(16_384.0),
+            None,
+            &dense_path,
+            &cpu_caps,
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved_q4.ctx_params.kv_type_k, KvDtype::Q4_0);
+        assert_eq!(resolved_q4.ctx_params.kv_type_v, KvDtype::Q4_0);
+
+        let cfg_bad_ram = ZwaanConfig {
+            ram_reserve: Some(99_999),
+            ..cfg_default
+        };
+        let err_ram = preflight_inprocess_plan(
+            EngineImplementation::Native,
+            &cfg_bad_ram,
+            &GpuTelemetry::cpu_only(),
+            Some(16_384.0),
+            &dense_path,
+        )
+        .expect_err("impossible ram_reserve must fail closed");
+        assert!(err_ram.contains("Host RAM reserve guard"), "err={err_ram}");
+
+        let cfg_bad_vram = ZwaanConfig {
+            device_mode: "cuda".into(),
+            num_ctx: 2048,
+            vram_reserve_mib: Some(999_999.0),
+            ..Default::default()
+        };
+        let gpu = GpuTelemetry::simulated(4_096.0, GpuBackendKind::Cuda, false);
+        let err_vram = preflight_inprocess_plan(
+            EngineImplementation::Native,
+            &cfg_bad_vram,
+            &gpu,
+            Some(16_384.0),
+            &dense_path,
+        )
+        .expect_err("explicit cuda + huge vram_reserve_mib must fail closed");
+        assert!(err_vram.contains("VRAM reserve conflict"), "err={err_vram}");
+    }
 }

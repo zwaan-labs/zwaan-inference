@@ -286,12 +286,17 @@ pub(crate) async fn api_switch_model(
             .iter()
             .map(PathBuf::from)
             .collect();
+        let kv_for_lora = if next_cfg.engine_backend == "native" {
+            next_cfg.effective_native_kv_cache_type()
+        } else {
+            next_cfg.kv_cache_type.as_str()
+        };
         let planned = plan_multi_lora_scales(
             &canon,
             &MultiLoraPlanRequest {
                 free_vram_mib: tel.gpu.available.then_some(tel.gpu.free_mib),
                 num_ctx: next_cfg.num_ctx,
-                kv_cache_type: &next_cfg.kv_cache_type,
+                kv_cache_type: kv_for_lora,
                 configured_lora_scales: next_cfg.lora_scales.as_deref(),
                 configured_lora_paths: next_cfg.lora_paths.as_deref(),
                 extra_dirs: &extra_lora_dirs,

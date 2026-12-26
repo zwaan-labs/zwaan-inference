@@ -168,8 +168,34 @@ void populate_model_metadata(const gguf_context * gctx, uint32_t split_count, Mo
     if (auto s = safe_kv_str(gctx, "general.name"))               { m.general_name = *s; }
     if (auto s = safe_kv_str(gctx, "general.type"))               { m.general_type = *s; }
     if (auto s = safe_kv_str(gctx, "tokenizer.chat_template"))    { m.chat_template = *s; }
-    if (auto u = safe_kv_u64(gctx, "general.file_type"))          { m.file_type = static_cast<uint32_t>(*u); }
-    if (auto u = safe_kv_u64(gctx, "general.quantization_version")) { m.quant_version = static_cast<uint32_t>(*u); }
+    if (auto u = safe_kv_u64(gctx, "general.file_type");
+        u && *u <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        m.has_file_type = true;
+        m.file_type = static_cast<uint32_t>(*u);
+    }
+    if (auto u = safe_kv_u64(gctx, "general.quantization_version");
+        u && *u <= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        m.has_quant_version = true;
+        m.quant_version = static_cast<uint32_t>(*u);
+    }
+    if (auto s = safe_kv_str(gctx, "quantize.imatrix.file")) {
+        m.imatrix.present = true;
+        m.imatrix.file = *s;
+    }
+    if (auto s = safe_kv_str(gctx, "quantize.imatrix.dataset")) {
+        m.imatrix.present = true;
+        m.imatrix.dataset = *s;
+    }
+    if (auto u = safe_kv_u64(gctx, "quantize.imatrix.entries_count")) {
+        m.imatrix.present = true;
+        m.imatrix.has_entries_count = true;
+        m.imatrix.entries_count = *u;
+    }
+    if (auto u = safe_kv_u64(gctx, "quantize.imatrix.chunks_count")) {
+        m.imatrix.present = true;
+        m.imatrix.has_chunks_count = true;
+        m.imatrix.chunks_count = *u;
+    }
     if (auto i = safe_kv_i64(gctx, "tokenizer.ggml.bos_token_id"))  { m.bos_token_id = *i; }
     if (auto i = safe_kv_i64(gctx, "tokenizer.ggml.eos_token_id"))  { m.eos_token_id = *i; }
     if (auto i = safe_kv_i64(gctx, "tokenizer.ggml.padding_token_id")) { m.pad_token_id = *i; }
@@ -396,7 +422,7 @@ void NativeGgufModel::stream_tokenizer_kv(
                 } else {
                     const size_t eb = elem_bytes(et);
                     const void * raw = gguf_get_arr_data(gctx, id);
-                    if (raw && eb > 0 && n > 0) {
+                    if (raw && eb > 0 && n > 0 && n <= std::numeric_limits<size_t>::max() / eb) {
                         sink(user, raw, eb * n);
                     }
                 }

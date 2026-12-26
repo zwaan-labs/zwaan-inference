@@ -90,6 +90,17 @@ struct ShardInfo {
     bool        is_mapped      = false;
 };
 
+// Optional quantization importance-matrix provenance extracted from `quantize.imatrix.*`.
+struct ImatrixMetadata {
+    bool        present           = false;
+    std::string file;
+    std::string dataset;
+    uint64_t    entries_count     = 0;
+    uint64_t    chunks_count      = 0;
+    bool        has_entries_count = false;
+    bool        has_chunks_count  = false;
+};
+
 // Architecture-neutral model metadata extracted strictly from GGUF KV pairs.
 struct ModelMetadata {
     std::string          architecture;
@@ -171,6 +182,9 @@ struct ModelMetadata {
     int64_t              wkv_head_size      = 0;
     int64_t              pad_token_id       = -1;
     uint64_t             total_kv_pairs     = 0;
+    bool                 has_file_type      = false;
+    bool                 has_quant_version  = false;
+    ImatrixMetadata      imatrix;
 };
 
 struct MappedShard;

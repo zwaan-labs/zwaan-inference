@@ -56,8 +56,9 @@ jobs:
           cmake --build ggml-substrate/build -j4
           GGML_LIB_DIR="$(dirname "$(find ggml-substrate/build -name 'libggml.so' | head -n1)")"
           c++ -std=c++17 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
-            -Iengine/include_internal -Iggml-substrate/ggml/include \
-            engine/src/zwaan_gguf_loader.cpp engine/src/zwaan_gguf_kv.cpp \
+            -Iengine/include_internal -Iengine/src -Iggml-substrate/ggml/include \
+            engine/src/zwaan_gguf_loader.cpp engine/src/zwaan_gguf_shards.cpp \
+            engine/src/zwaan_gguf_kv.cpp engine/src/zwaan_quant_caps.cpp \
             engine/src/zwaan_buffer_pool.cpp engine/src/zwaan_residency.cpp \
             tests/cpp/test_zwaan_native_loader.cpp \
             -L"$PWD/$GGML_LIB_DIR" -Wl,-rpath,"$PWD/$GGML_LIB_DIR" \

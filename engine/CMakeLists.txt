@@ -70,8 +70,10 @@ endif()
 
 add_library(zwaan_native_core_objs OBJECT
     src/zwaan_gguf_loader.cpp
+    src/zwaan_gguf_shards.cpp
     src/zwaan_gguf_kv.cpp
     src/zwaan_gguf_digest.cpp
+    src/zwaan_quant_caps.cpp
     src/zwaan_buffer_pool.cpp
     src/zwaan_cpu_isa.cpp
     src/zwaan_residency.cpp
@@ -86,7 +88,9 @@ target_include_directories(zwaan_native_core_objs
 
 add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_arch_desc.cpp
+    src/zwaan_arch_dense_moe_desc.cpp
     src/zwaan_arch_hybrid_desc.cpp
+    src/zwaan_arch_mla.cpp
     src/zwaan_arch_ops.cpp
     src/zwaan_hybrid_ops.cpp
     src/zwaan_qsa_ops.cpp
@@ -122,6 +126,9 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_qwen2_lifecycle_seq.cpp
     src/zwaan_sampling.cpp
     src/zwaan_tokenizer.cpp
+    src/zwaan_tokenizer_pretok.cpp
+    src/zwaan_tokenizer_spm.cpp
+    src/zwaan_chat_template.cpp
     src/zwaan_mgpu_topology.cpp
     src/zwaan_mgpu_transfer.cpp
     src/zwaan_mgpu_exec.cpp
@@ -316,6 +323,23 @@ if(ZWAAN_BUILD_TESTS)
     include("${ZWAAN_REPO_ROOT}/tests/cpp/CMakeLists.txt")
     zwaan_add_native_cpp_test(test_zwaan_z72_paged_kv "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zwaan_z72_paged_kv.cpp")
     zwaan_add_native_cpp_test(test_zwaan_z9_mgpu "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zwaan_z9_mgpu.cpp")
+    add_executable(test_zwaan_z8_format_quant
+        "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z8_format_quant.cpp"
+        src/zwaan_gguf_loader.cpp
+        src/zwaan_gguf_shards.cpp
+        src/zwaan_gguf_kv.cpp
+        src/zwaan_quant_caps.cpp
+    )
+    target_include_directories(test_zwaan_z8_format_quant PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_z8_format_quant PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_z8_format_quant PRIVATE ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_z8_format_quant PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
     add_executable(test_zwaan_z72_abi_info "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zwaan_z72_abi_info.cpp")
     target_include_directories(test_zwaan_z72_abi_info PRIVATE "${ZWAAN_REPO_ROOT}/include")
     target_link_libraries(test_zwaan_z72_abi_info PRIVATE ${CMAKE_DL_LIBS})

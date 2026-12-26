@@ -300,6 +300,38 @@ ArchValidationResult extract_and_validate_arch(
     ModelArchDesc &         out_desc);
 
 namespace detail {
+ArchValidationResult fail_arch(const std::string & msg);
+bool is_valid_ggml_weight_type(int32_t type_id);
+bool is_valid_norm_or_bias_type(int32_t type_id);
+ArchValidationResult check_tensor_1d(
+    const NativeGgufModel &           model,
+    const std::string &               name,
+    int64_t                           expected_ne0,
+    bool                              required,
+    bool                              must_be_dense_float,
+    bool &                            out_present,
+    std::map<std::string, uint32_t> & dtype_counts);
+ArchValidationResult check_tensor_2d(
+    const NativeGgufModel &           model,
+    const std::string &               name,
+    int64_t                           expected_ne0,
+    int64_t                           expected_ne1,
+    bool                              required,
+    bool &                            out_present,
+    int32_t &                         out_dtype,
+    std::map<std::string, uint32_t> & dtype_counts);
+ArchValidationResult check_tensor_3d(
+    const NativeGgufModel &           model,
+    const std::string &               name,
+    int64_t                           expected_ne0,
+    int64_t                           expected_ne1,
+    int64_t                           expected_ne2,
+    bool                              required,
+    bool &                            out_present,
+    std::map<std::string, uint32_t> & dtype_counts);
+ArchValidationResult validate_dense_moe_arch_and_tensors(
+    const NativeGgufModel & model,
+    ModelArchDesc &         out_desc);
 ArchValidationResult validate_hybrid_arch_and_tensors(
     const NativeGgufModel & model,
     ModelArchDesc &         out_desc);

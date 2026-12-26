@@ -8,6 +8,153 @@ const MIB: u64 = 1024 * 1024;
 const HOST_MIN_RESERVE_BYTES: u64 = 256 * MIB;
 const HOST_MAX_RESERVE_BYTES: u64 = 2048 * MIB;
 
+/// Verbatim D-11 §3 invariant: sampled observations do not prove continuous floor compliance.
+pub const UNOBSERVED_INTERVAL_CAVEAT: &str =
+    "A sampled measurement is not proof that a resource floor was continuously maintained.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryOutcome {
+    Succeeded,
+    TimedOut,
+    Failed,
+    NotAttempted,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryOutcomeCounts {
+    pub succeeded: u64,
+    pub timed_out: u64,
+    pub failed: u64,
+    pub not_attempted: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnobservedIntervalSummary {
+    pub interval_count: u64,
+    pub max_gap_ms: u64,
+    pub total_gap_ms: u64,
+    pub event_driven_boundary_checks: u64,
+    pub caveat: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundaryLatencySummary {
+    pub max_detection_latency_ms: u64,
+    pub total_eval_overhead_ns: u64,
+    pub mean_eval_overhead_ns: Option<u64>,
+    pub max_eval_overhead_ns: u64,
+}
+
+/// D-11 §3 observed-vs-enforced safety audit separating all 8 explicit distinctions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequenceSafetyAudit {
+    pub configured_floors: Vec<SafetyFloorCheck>,
+    pub predicted_violations: u64,
+    pub observed_violations: u64,
+    pub enforced_admission_limits: u64,
+    pub watchdog_interventions: u64,
+    pub aborted_workloads: u64,
+    pub recovery_outcomes: RecoveryOutcomeCounts,
+    pub unobserved_intervals: UnobservedIntervalSummary,
+    pub detection_latency: BoundaryLatencySummary,
+}
+
+impl SequenceSafetyAudit {
+    pub fn new(report: &MemorySafetyFloorReport) -> Self {
+        Self {
+            configured_floors: report.floors.clone(),
+            predicted_violations: 0,
+            observed_violations: 0,
+            enforced_admission_limits: 0,
+            watchdog_interventions: 0,
+            aborted_workloads: 0,
+            recovery_outcomes: RecoveryOutcomeCounts::default(),
+            unobserved_intervals: UnobservedIntervalSummary {
+                interval_count: 0,
+                max_gap_ms: 0,
+                total_gap_ms: 0,
+                event_driven_boundary_checks: 0,
+                caveat: UNOBSERVED_INTERVAL_CAVEAT.into(),
+            },
+            detection_latency: BoundaryLatencySummary::default(),
+        }
+    }
+
+    pub fn record_boundary_outcome(
+        &mut self,
+        predicted_violation: bool,
+        observed_violation: bool,
+        enforced_limit: bool,
+        watchdog_intervention: bool,
+        eval_overhead_ns: u64,
+    ) {
+        self.unobserved_intervals.event_driven_boundary_checks = self
+            .unobserved_intervals
+            .event_driven_boundary_checks
+            .saturating_add(1);
+        if predicted_violation {
+            self.predicted_violations = self.predicted_violations.saturating_add(1);
+        }
+        if observed_violation {
+            self.observed_violations = self.observed_violations.saturating_add(1);
+        }
+        if enforced_limit {
+            self.enforced_admission_limits = self.enforced_admission_limits.saturating_add(1);
+        }
+        if watchdog_intervention {
+            self.watchdog_interventions = self.watchdog_interventions.saturating_add(1);
+        }
+        self.detection_latency.total_eval_overhead_ns = self
+            .detection_latency
+            .total_eval_overhead_ns
+            .saturating_add(eval_overhead_ns);
+        self.detection_latency.max_eval_overhead_ns = self
+            .detection_latency
+            .max_eval_overhead_ns
+            .max(eval_overhead_ns);
+    }
+
+    pub fn record_sample_gap(&mut self, gap_ms: u64) {
+        if gap_ms > 0 {
+            self.unobserved_intervals.interval_count =
+                self.unobserved_intervals.interval_count.saturating_add(1);
+            self.unobserved_intervals.max_gap_ms = self.unobserved_intervals.max_gap_ms.max(gap_ms);
+            self.unobserved_intervals.total_gap_ms = self
+                .unobserved_intervals
+                .total_gap_ms
+                .saturating_add(gap_ms);
+        }
+    }
+
+    pub fn record_recovery(&mut self, outcome: RecoveryOutcome) {
+        match outcome {
+            RecoveryOutcome::Succeeded => self.recovery_outcomes.succeeded += 1,
+            RecoveryOutcome::TimedOut => self.recovery_outcomes.timed_out += 1,
+            RecoveryOutcome::Failed => self.recovery_outcomes.failed += 1,
+            RecoveryOutcome::NotAttempted => self.recovery_outcomes.not_attempted += 1,
+        }
+    }
+
+    pub fn record_abort(&mut self) {
+        self.aborted_workloads = self.aborted_workloads.saturating_add(1);
+    }
+
+    pub fn record_detection_latency_ms(&mut self, latency_ms: u64) {
+        self.detection_latency.max_detection_latency_ms = self
+            .detection_latency
+            .max_detection_latency_ms
+            .max(latency_ms);
+    }
+
+    pub fn finalize(mut self) -> Self {
+        let checks = self.unobserved_intervals.event_driven_boundary_checks;
+        self.detection_latency.mean_eval_overhead_ns =
+            (checks > 0).then(|| self.detection_latency.total_eval_overhead_ns / checks);
+        self
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum FloorStatus {

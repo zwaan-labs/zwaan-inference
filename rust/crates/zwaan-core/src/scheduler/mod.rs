@@ -26,9 +26,9 @@ pub use hardware::{
 };
 pub use policy::{
     compute_dynamic_prefill_chunk, compute_dynamic_prefill_chunk_with_bw, derive_adaptive_policy,
-    AdaptivePolicyRecommendation, ChunkShrinkCause, ComputeTier, HardwarePolicyInput,
-    PolicyOverrideFlags, PressureBand, SafetyFloorHeadroom, SafetyFloorHeadroomSnapshot,
-    SchedulerOverrides, SloTargets,
+    derive_sequence_policy_gate, AdaptivePolicyRecommendation, ChunkShrinkCause, ComputeTier,
+    HardwarePolicyInput, PolicyOverrideFlags, PressureBand, SafetyFloorHeadroom,
+    SafetyFloorHeadroomSnapshot, SchedulerOverrides, SequencePolicyGate, SloTargets,
 };
 pub use preemption::{
     resolve_preemption_action, select_preemption_victim, PreemptionCandidate, PreemptionDecision,

@@ -16,6 +16,9 @@ use crate::scheduler::{
     compute_dynamic_prefill_chunk, PressureBand, SafetyFloorHeadroom, SafetyFloorHeadroomSnapshot,
 };
 
+use super::sequence::{
+    BoundaryEventKind, SequenceBoundaryDecision, SequenceResourceContext, SequenceTracker,
+};
 use super::{
     headroom_diff, AdaptiveControlAction, CacheBudgetAction, ControlTransitionRecord,
     ExplicitControlBounds, HardFloorBreachReason, PrefillDecodeBalance, RuntimeControlObservation,
@@ -238,6 +241,7 @@ pub struct ClosedLoopController<const RING_CAP: usize = DEFAULT_TRANSITION_RING_
     last_cache_update_ms: Option<u64>,
     last_action: Option<AdaptiveControlAction>,
     transitions: TransitionRing<RING_CAP>,
+    sequence: SequenceTracker,
 }
 
 impl ClosedLoopController<DEFAULT_TRANSITION_RING_CAP> {
@@ -260,7 +264,37 @@ impl<const RING_CAP: usize> ClosedLoopController<RING_CAP> {
             last_cache_update_ms: None,
             last_action: None,
             transitions: TransitionRing::new(),
+            sequence: SequenceTracker::default(),
         })
+    }
+
+    pub fn sequence_tracker(&self) -> &SequenceTracker {
+        &self.sequence
+    }
+
+    pub fn sequence_tracker_mut(&mut self) -> &mut SequenceTracker {
+        &mut self.sequence
+    }
+
+    /// Event-driven D-11 boundary check reusing this controller's pressure evaluator (zero competing loops).
+    pub fn evaluate_boundary(
+        &mut self,
+        event: BoundaryEventKind,
+        obs: &RuntimeControlObservation,
+        ctx: &SequenceResourceContext,
+    ) -> SequenceBoundaryDecision {
+        let eval = self.evaluate_pressure(obs);
+        let hard_breach = eval.hard_floor_reason != HardFloorBreachReason::None;
+        let bound_conflict = eval.hard_floor_reason == HardFloorBreachReason::ExplicitBoundConflict;
+        let eff_band = if hard_breach {
+            PressureBand::Critical
+        } else if (eval.demand as u8) > (self.band as u8) {
+            eval.demand
+        } else {
+            self.band
+        };
+        self.sequence
+            .evaluate_boundary(event, obs, ctx, eff_band, hard_breach, bound_conflict)
     }
 
     pub fn config(&self) -> &ControllerConfig {
@@ -487,6 +521,7 @@ impl<const RING_CAP: usize> ClosedLoopController<RING_CAP> {
             });
         }
 
+        self.sequence.update_from_observation(obs, self.band);
         self.last_action = Some(action);
         action
     }

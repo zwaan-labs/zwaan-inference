@@ -9,8 +9,14 @@
 //! - Zero OS mutations (`sysctl`, `drop_caches`, swappiness, MGLRU).
 
 mod controller;
+mod sequence;
 
 pub use controller::{ClosedLoopController, ControllerConfig};
+pub use sequence::{
+    BoundaryEventKind, CapacityBreakdown, SequenceAdmissionAction, SequenceBoundaryDecision,
+    SequenceDiagnosticCode, SequenceLifecycleEvent, SequenceResourceContext, SequenceTracker,
+    BOUNDARY_CHECK_SCHEMA_VERSION, DEFAULT_RECLAIM_TIMEOUT_MS, HIGH_FRAGMENTATION_THRESHOLD,
+};
 
 use serde::{Deserialize, Serialize};
 

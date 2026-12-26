@@ -776,7 +776,8 @@ pub fn derive_adaptive_policy(
 }
 
 /// Zero-allocation reason returned alongside dynamic prefill chunk size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChunkShrinkCause {
     None,
     ItlSlo,
@@ -874,6 +875,70 @@ pub fn compute_dynamic_prefill_chunk(
         pcie_transfer_cost_weight,
         None,
     )
+}
+
+/// Gate translating a D-11 `SequenceAdmissionAction` into scheduler admission/chunk directives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SequencePolicyGate {
+    pub admit: bool,
+    pub prefill_chunk_size: usize,
+    pub cause: ChunkShrinkCause,
+    pub trim_optional_caches: bool,
+    pub reclaim_engine_resources: bool,
+}
+
+/// Apply a D-11 OS-safe sequence action to scheduler admission and prefill chunk sizing.
+pub fn derive_sequence_policy_gate(
+    base_chunk: usize,
+    max_batch_tokens: usize,
+    action: crate::adaptive_control::SequenceAdmissionAction,
+) -> SequencePolicyGate {
+    use crate::adaptive_control::SequenceAdmissionAction as A;
+    let ceiling = base_chunk.min(max_batch_tokens).max(1);
+    match action {
+        A::ProceedNormal => SequencePolicyGate {
+            admit: true,
+            prefill_chunk_size: ceiling,
+            cause: ChunkShrinkCause::None,
+            trim_optional_caches: false,
+            reclaim_engine_resources: false,
+        },
+        A::LowerMemoryStrategy => SequencePolicyGate {
+            admit: true,
+            prefill_chunk_size: (ceiling / 2).max(16.min(ceiling)),
+            cause: ChunkShrinkCause::PressureBand,
+            trim_optional_caches: false,
+            reclaim_engine_resources: false,
+        },
+        A::TrimOptionalCaches => SequencePolicyGate {
+            admit: false,
+            prefill_chunk_size: (ceiling / 2).max(16.min(ceiling)),
+            cause: ChunkShrinkCause::PressureBand,
+            trim_optional_caches: true,
+            reclaim_engine_resources: false,
+        },
+        A::DeferAdmission => SequencePolicyGate {
+            admit: false,
+            prefill_chunk_size: 0,
+            cause: ChunkShrinkCause::PressureBand,
+            trim_optional_caches: false,
+            reclaim_engine_resources: false,
+        },
+        A::ReclaimEngineResources => SequencePolicyGate {
+            admit: false,
+            prefill_chunk_size: 0,
+            cause: ChunkShrinkCause::PressureBand,
+            trim_optional_caches: true,
+            reclaim_engine_resources: true,
+        },
+        A::RejectWithDiagnostics => SequencePolicyGate {
+            admit: false,
+            prefill_chunk_size: 0,
+            cause: ChunkShrinkCause::PressureBand,
+            trim_optional_caches: false,
+            reclaim_engine_resources: false,
+        },
+    }
 }
 
 #[cfg(test)]

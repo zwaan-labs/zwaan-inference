@@ -421,8 +421,8 @@ def main() -> int:
     parser.add_argument("--inside-lock", action="store_true", help="Internal flag when already under hw_lock.sh.")
     parser.add_argument("--cells", nargs="*", help="Optional subset of cell IDs to run.")
     parser.add_argument("--skip-sha", action="store_true", help="Skip SHA-256 recomputation for quick retries.")
-    parser.add_argument("--ref-env", type=Path, default=OUT_DIR / "env_telemetry_perf_turbo_on.json", help="Canonical reference env snapshot JSON.")
-    parser.add_argument("--out-prefix", default="perf_turbo_on_b9894d9c", help="Output filename prefix under scratch/z10b-results/b0/.")
+    parser.add_argument("--ref-env", type=Path, default=OUT_DIR / "env_telemetry_final_dynamic_boost.json", help="Canonical reference env snapshot JSON.")
+    parser.add_argument("--out-prefix", default="stage4_db_b9894d9c", help="Output filename prefix under scratch/z10b-results/b0/.")
     args = parser.parse_args()
 
     if args.inside_lock:

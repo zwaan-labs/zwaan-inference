@@ -41,7 +41,7 @@ impl<E: BatchEngine> Scheduler<E> {
                 fork_len,
                 offloaded_sid,
                 offloaded_tokens,
-                recomputing,
+                mut recomputing,
                 has_output,
             )) = self.requests.get(&rid).map(|r| {
                 (
@@ -132,6 +132,7 @@ impl<E: BatchEngine> Scheduler<E> {
                     _ => {
                         let _ = self.engine.seq_destroy(off_sid);
                         self.snap.seq_reclaim_count += 1;
+                        recomputing = has_output;
                         if let Some(req) = self.requests.get_mut(&rid) {
                             req.offloaded_seq_id = None;
                             req.offloaded_tokens = 0;

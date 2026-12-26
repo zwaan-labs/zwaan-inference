@@ -22,6 +22,8 @@ pub struct AdaptiveMockEngine {
     pub eval_history: Vec<(usize, usize, bool)>,
     pub offload_calls: u64,
     pub restore_calls: u64,
+    pub fail_next_restore: bool,
+    pub fork_calls: u64,
     pub destroy_calls: u64,
     pub fail_next_eval: bool,
     pub cancel_on_sample_req_flag: Option<Arc<AtomicBool>>,
@@ -62,6 +64,8 @@ impl AdaptiveMockEngine {
             eval_history: Vec::new(),
             offload_calls: 0,
             restore_calls: 0,
+            fail_next_restore: false,
+            fork_calls: 0,
             destroy_calls: 0,
             fail_next_eval: false,
             cancel_on_sample_req_flag: None,
@@ -133,6 +137,7 @@ impl BatchEngine for AdaptiveMockEngine {
             message: "bad dst".into(),
         })?;
         *d = prefix.clone();
+        self.fork_calls += 1;
         Ok(prefix.len() as i32)
     }
 
@@ -255,7 +260,8 @@ impl BatchEngine for AdaptiveMockEngine {
     }
 
     fn kv_restore_from_host(&mut self, seq_id: i32) -> EngineResult<bool> {
-        if !self.support_host_offload {
+        if !self.support_host_offload || self.fail_next_restore {
+            self.fail_next_restore = false;
             return Ok(false);
         }
         if let Some(st) = self.offloaded_seqs.remove(&seq_id) {

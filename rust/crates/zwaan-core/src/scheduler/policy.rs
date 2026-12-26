@@ -4,7 +4,8 @@
 //! host RAM and GPU VRAM share one pool and are never summed. Explicit user overrides always win
 //! and conflicting hard invariants fail closed instead of silently mutating settings.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -84,15 +85,18 @@ impl SafetyFloorHeadroomSnapshot {
     }
 }
 
-/// Wait-free atomic headroom bridge allowing `SafetyFloorTracker` updates outside the hot loop
-/// to throttle scheduler admission and chunk sizing without holding any mutex on the hot path.
+/// Wait-free reader / mutex-serialized writer seqlock headroom bridge allowing
+/// `SafetyFloorTracker` updates outside the hot loop to throttle scheduler admission
+/// and chunk sizing without holding any mutex on the read path or returning torn snapshots.
 pub struct SafetyFloorHeadroom {
+    writer_lock: Mutex<()>,
     pressure_band: AtomicU8,
     host_headroom: AtomicI64,
     vram_headroom: AtomicI64,
     swap_headroom: AtomicI64,
     is_unified_memory: AtomicBool,
     has_discrete_vram: AtomicBool,
+    /// Even = committed snapshot, odd = write in progress.
     update_seq: AtomicU64,
 }
 
@@ -105,6 +109,7 @@ impl Default for SafetyFloorHeadroom {
 impl SafetyFloorHeadroom {
     pub fn new() -> Self {
         Self {
+            writer_lock: Mutex::new(()),
             pressure_band: AtomicU8::new(PressureBand::Normal as u8),
             host_headroom: AtomicI64::new(UNKNOWN_HEADROOM),
             vram_headroom: AtomicI64::new(UNKNOWN_HEADROOM),
@@ -115,12 +120,20 @@ impl SafetyFloorHeadroom {
         }
     }
 
+    /// Publish a coherent headroom snapshot. Caller-supplied `snap.update_seq` is ignored;
+    /// `snapshot().update_seq` returns the monotonic committed seqlock generation (`seq >> 1`).
     pub fn update(&self, snap: SafetyFloorHeadroomSnapshot) {
         let vram_val = if snap.is_unified_memory || !snap.has_discrete_vram {
             UNKNOWN_HEADROOM
         } else {
             encode_headroom(snap.vram_headroom_bytes)
         };
+        let _guard = self.writer_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = self.update_seq.load(Ordering::Relaxed);
+        // Transition even -> odd before writing payload so concurrent readers retry cleanly.
+        self.update_seq
+            .store(seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
         self.is_unified_memory
             .store(snap.is_unified_memory, Ordering::Relaxed);
         self.has_discrete_vram.store(
@@ -133,8 +146,10 @@ impl SafetyFloorHeadroom {
         self.swap_headroom
             .store(encode_headroom(snap.swap_headroom_bytes), Ordering::Relaxed);
         self.pressure_band
-            .store(snap.pressure_band as u8, Ordering::Release);
-        self.update_seq.fetch_add(1, Ordering::Release);
+            .store(snap.pressure_band as u8, Ordering::Relaxed);
+        // Transition odd -> even with Release to publish all payload updates atomically.
+        self.update_seq
+            .store(seq.wrapping_add(2), Ordering::Release);
     }
 
     /// Update directly from raw `(available, floor)` byte pairs matching `SafetyFloorTracker`.
@@ -171,28 +186,43 @@ impl SafetyFloorHeadroom {
             swap_headroom_bytes: diff(swap_free_bytes, swap_floor_bytes),
             is_unified_memory,
             has_discrete_vram: has_discrete_vram && !is_unified_memory,
+            // Ignored by `update()`; committed generation is assigned by the seqlock.
             update_seq: 0,
         });
     }
 
     #[inline]
     pub fn snapshot(&self) -> SafetyFloorHeadroomSnapshot {
-        let seq = self.update_seq.load(Ordering::Acquire);
-        let band = PressureBand::from_u8(self.pressure_band.load(Ordering::Acquire));
-        let is_uma = self.is_unified_memory.load(Ordering::Relaxed);
-        let has_disc = self.has_discrete_vram.load(Ordering::Relaxed) && !is_uma;
-        SafetyFloorHeadroomSnapshot {
-            pressure_band: band,
-            host_headroom_bytes: decode_headroom(self.host_headroom.load(Ordering::Relaxed)),
-            vram_headroom_bytes: if has_disc {
-                decode_headroom(self.vram_headroom.load(Ordering::Relaxed))
-            } else {
-                None
-            },
-            swap_headroom_bytes: decode_headroom(self.swap_headroom.load(Ordering::Relaxed)),
-            is_unified_memory: is_uma,
-            has_discrete_vram: has_disc,
-            update_seq: seq,
+        loop {
+            let seq1 = self.update_seq.load(Ordering::Acquire);
+            if (seq1 & 1) != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let is_uma = self.is_unified_memory.load(Ordering::Relaxed);
+            let has_disc = self.has_discrete_vram.load(Ordering::Relaxed) && !is_uma;
+            let host_hd = decode_headroom(self.host_headroom.load(Ordering::Relaxed));
+            let vram_raw = self.vram_headroom.load(Ordering::Relaxed);
+            let swap_hd = decode_headroom(self.swap_headroom.load(Ordering::Relaxed));
+            let band = PressureBand::from_u8(self.pressure_band.load(Ordering::Relaxed));
+            fence(Ordering::Acquire);
+            let seq2 = self.update_seq.load(Ordering::Relaxed);
+            if seq1 == seq2 {
+                return SafetyFloorHeadroomSnapshot {
+                    pressure_band: band,
+                    host_headroom_bytes: host_hd,
+                    vram_headroom_bytes: if has_disc {
+                        decode_headroom(vram_raw)
+                    } else {
+                        None
+                    },
+                    swap_headroom_bytes: swap_hd,
+                    is_unified_memory: is_uma,
+                    has_discrete_vram: has_disc,
+                    update_seq: seq1 >> 1,
+                };
+            }
+            std::hint::spin_loop();
         }
     }
 

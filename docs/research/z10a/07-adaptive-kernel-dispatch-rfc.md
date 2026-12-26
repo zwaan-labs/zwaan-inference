@@ -5,7 +5,7 @@
 - **Hard invariants:**
   1. **Frozen `47` `T zwaan_*` public C ABI symbols** (`docs/measurements/z6-final-report/provenance/abi_symbols_47.txt`) — **0 new exported symbols** and **0 POD struct changes** inside `ZWAAN_ENGINE_ABI_VERSION == 1`.
   2. **`ZERO_LIBLLAMA`** and **`ZERO_LIBGOMP`** across shipping runtime and CPU plugins.
-  3. **Zero permanent patches to GGML substrate `1579b02545274244eb159d204218d8dfab37baf0`**. Every optimization requiring a GGML source change is explicitly placed in **Lane B (isolated research patch branch)** or **Lane C (upstream `ggml-org/llama.cpp` PR)**.
+  3. **No new permanent patches to GGML substrate `1579b02545274244eb159d204218d8dfab37baf0`** (CUDA substrate cache & local Z6–Z7 builds are unpatched; CPU CI/release workflows + `scripts/build_backend.sh:162` already apply `engine/patches/ggml-cpu-q40-repack-pr33386.patch`). Every additional optimization requiring a GGML source change is explicitly placed in **Lane B (isolated research patch branch)** or **Lane C (upstream `ggml-org/llama.cpp` PR)**.
   4. **Zero machine-specific hardcoding:** All selection predicates consume live discovered capabilities and bounded measurements — never GPU model names or laptop-specific constants.
 
 ---

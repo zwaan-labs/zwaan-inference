@@ -357,7 +357,7 @@ Zwaan contains **zero raw `.cu` kernels** inside `engine/src/` (legacy `argus_ca
 - **Runtime Cost**: One-time startup probe.
 - **Failure Modes**: Windows/TSan set `exec_verified = false` (`zwaan_cpu_isa.cpp:254,278,284,385`), relying on OS-reported flags only.
 - **Tests**: `tests/cpp/test_zwaan_cpu_isa.cpp` (CMake).
-- **Technical Debt**: `engine/patches/ggml-cpu-q40-repack-pr33386.patch` (611L, MrDiyaRoy MIT PR #33386, LUT-free `Q4_0_8x8` x86 GEMM/GEMV w/ XOR fix) is present as a patch file (`[UNCHECKED]` whether active GGML pin already incorporates it).
+- **Technical Debt**: `engine/patches/ggml-cpu-q40-repack-pr33386.patch` (611L, MrDiyaRoy MIT PR #33386, LUT-free `Q4_0_8x8` x86 GEMM/GEMV w/ XOR fix) is applied to CPU plugins by `scripts/build_backend.sh:162` and all 6 CPU CI/release workflows (`ci.yml:225,401`, `macos-ci.yml:173,584`, `publish-pypi.yml:114`, `release-macos.yml:174`, `release-windows.yml:112,281`, `windows-ci.yml:99`); CUDA substrate cache & local Z6–Z7 benchmark builds remain unpatched `1579b02`.
 - **Cross-Platform Behavior**: Full POSIX SIGILL probe; Win32 SEH helper present but probe marks `exec_verified=false`; ARM64 NEON + x86 AVX2/AVX-512 paths.
 
 ---

@@ -2,7 +2,7 @@
 
 > **Snapshot:** `6c909ff7f98e293c7ae020b31b5ac0ac7cdaf79b` (read-only static audit; zero production edits, zero deletions)  
 > **Mandate:** 13 antipatterns, `CROSS-REF-30-BLKTBL`, exact `wc -l` census (`>=700L`), and mandatory safety checks before any `REMOVE_CANDIDATE` label.  
-> **Hard invariants:** 47 frozen C ABI symbols (`include/zwaan_engine.h`), zero `libllama`, zero `libgomp`, zero GGML substrate patches (`1579b02`).  
+> **Hard invariants:** 47 frozen C ABI symbols (`include/zwaan_engine.h`), zero `libllama`, zero `libgomp`, unpatched CUDA/local Z6–Z7 GGML `1579b02` (CPU CI/release workflows + `scripts/build_backend.sh:162` apply `engine/patches/ggml-cpu-q40-repack-pr33386.patch`).  
 > **Epistemic labels:** `[VERIFIED-SRC]` = verified directly in `6c909ff7` source; `[MEASURED-REF]` = from `handoffs/z77-to-z10a-issues.json`; `[ESTIMATED]` = analytical formula/cost.
 
 ---
@@ -212,9 +212,9 @@ Five independent controllers react to overlapping memory/latency signals **witho
 | FA KV DRAM/VRAM tiles scanned (`n_kv=8192`, `2048` live) | Scans all `8192` rows (**4× wasted bandwidth**, holes masked to `-INF`) | Scans only `128` live blocks (`2048` rows) | **4× less KV traffic** |
 | Non-FA masked-hole drift (`CROSS-REF-FA-OFF`) | Exposed to `-INF` hole reduction drift (`max_abs=0.4457`, `[MEASURED-REF]`) | Eliminated (never visits unallocated holes) | Exact sparsity |
 | Compaction stalls (`compact_tier`) | Needed to shrink `slot_end` | **Not needed** (free blocks anywhere usable at 0 penalty) | Eliminates `mu_` copy stall |
-| GGML patch requirement | **Zero patches** (`1579b02` native `set_rows` + `flash_attn_ext`) | **Requires new CUDA/CPU kernel** (`ggml_flash_attn_paged` or upstream PR) | Blocked by zero-patch invariant |
+| GGML patch requirement | **Zero new patches** (CUDA/local Z6–Z7 unpatched `1579b02` `set_rows` + `flash_attn_ext`; CPU CI/release + `scripts/build_backend.sh:162` apply only `pr33386` Q4_0 repack) | **Requires new CUDA/CPU kernel** (`ggml_flash_attn_paged` or upstream PR) | Blocked by no-new-GGML-patch invariant |
 
-**Recommendation:** Short-term (Z10-B, **zero GGML patch**): implement paged single-token delta `KQ_mask` update (`ALG-15`) + chained $O(N)$ prefix hash (`ALG-18`) + non-blocking compaction. Medium-term (isolated research branch / upstream `ggml-org/llama.cpp` RFC): prototype indirect block-table `flash_attn_ext` kernel and measure SM86/SM75 throughput at 8K–64K (`#39`).
+**Recommendation:** Short-term (Z10-B, **zero new GGML patch** beyond existing CPU CI/build `pr33386`): implement paged single-token delta `KQ_mask` update (`ALG-15`) + chained $O(N)$ prefix hash (`ALG-18`) + non-blocking compaction. Medium-term (isolated research branch / upstream `ggml-org/llama.cpp` RFC): prototype indirect block-table `flash_attn_ext` kernel and measure SM86/SM75 throughput at 8K–64K (`#39`).
 
 ---
 

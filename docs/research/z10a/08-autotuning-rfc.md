@@ -2,7 +2,7 @@
 
 - **Status:** Draft RFC (`Z10-A` research track — **NO production code edits**)
 - **Base commit:** `6c909ff7f98e293c7ae020b31b5ac0ac7cdaf79b` (`wt-zwaan-z10a-research`)
-- **Hard invariants:** Frozen `47` `T zwaan_*` C ABI symbols · `ZERO_LIBLLAMA` · `ZERO_LIBGOMP` · zero GGML patches (`1579b02`) · **explicit user settings always override tuned profiles** · **zero quality regression allowed**.
+- **Hard invariants:** Frozen `47` `T zwaan_*` C ABI symbols · `ZERO_LIBLLAMA` · `ZERO_LIBGOMP` · unpatched CUDA/local Z6–Z7 GGML `1579b02` (CPU CI/release + `scripts/build_backend.sh:162` apply `engine/patches/ggml-cpu-q40-repack-pr33386.patch`) · **explicit user settings always override tuned profiles** · **zero quality regression allowed**.
 - **Scope:** Reuses existing `rust/crates/zwaan-core/src/hw_discovery/*`, `rust/crates/zwaan-core/src/planner/candidates.rs`, `rust/crates/zwaan-cli/src/tuner/*`, and `engine/include_internal/zwaan_adaptive_exec.h` — **no second planner or duplicate benchmark framework**.
 
 ---
@@ -119,7 +119,7 @@ A profile MUST embed and strictly match ALL of the following before loading:
 ### Req 8 — Thermal Stability
 Reference evidence (`z67_matched_main.jsonl:3`, `z67_t8_pp512_ab.jsonl`): `i5-11300H` hit `93–98 °C` during clean Z6.7 Gemma runs, and a single `97 °C` spike tanked decode from `33.11 → 22.12 tok/s` (`p99 = 597.6 ms`!). Thermal blindness **completely invalidates** autotuning!
 - **Pre-tune gate:** Read CPU package temp (`zwaan_platform.h:816-861`: `coretemp`/`k10temp`/`zenpower`/`x86_pkg_temp`) and GPU temp/clocks/power via NVML/sysfs. Wait up to `30 s` if `cpu_temp > 75 °C` or `gpu_temp > 72 °C` before starting `T1`/`T2`; if sensor unavailable (`-1.0`), record `thermal_verified: false` and widen win margin from `3%` to `6%`.
-- **In-tune throttle detection:** Flag any candidate sample as `thermally_tainted = true` if: (a) CPU hits `>= 90 °C` (matching `zwaan_qwen2_eval.cpp:225` hysteresis `>=90` / `<80 °C`), (b) GPU clocks drop `> 10%` below boost/baseline or NVML reports thermal/power throttle bit, or (c) `cpu_temp_end - cpu_temp_start` climbs disproportionately relative to paired baseline.
+- **In-tune throttle detection:** Flag any candidate sample as `thermally_tainted = true` if: (a) CPU hits `>= 92.0 °C` (matching `zwaan_qwen2_eval.cpp:224-225` and `zwaan_adaptive_exec.h:421-422` hysteresis `>= 92.0 °C` / `< 80.0 °C`), (b) GPU clocks drop `> 10%` below boost/baseline or NVML reports thermal/power throttle bit, or (c) `cpu_temp_end - cpu_temp_start` climbs disproportionately relative to paired baseline.
 - **Mitigation:** Alternate candidate evaluation order (`A, B, B, A` — matching `nootxlm` drift symmetry!), discard tainted samples (max `1` retry after cool-down); if `>= 2` retries taint, abort tuning and fall back deterministically (Req 4).
 
 ### Req 9 — User Override & Explainability

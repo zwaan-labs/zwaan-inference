@@ -105,7 +105,7 @@ flowchart TB
         TP["CpuThreadpool & cpu_isa (SIGILL/SEH)"]
     end
 
-    subgraph Sub["GGML Substrate (Pin 1579b02, Zero Patches)"]
+    subgraph Sub["GGML Substrate (Pin 1579b02; CPU CI/build pr33386, CUDA unpatched)"]
         GB["libggml / libggml-base"]
         GCPU["libggml-cpu (GGML_BACKEND_DL plugin)"]
         GGPU["libggml-cuda / metal / vulkan / rocm plugin"]
@@ -418,5 +418,6 @@ Read-only snapshot from `scratch/global-coordination/ownership.json` (updated `2
 
 **Hard-Ceiling (`<1000L`) Watchlist**:
 - **Over / at 1000L (Rust)**: `rust/crates/zwaan-core/src/engine/mod.rs` (`1200L` — exceeds ceiling) and `rust/crates/zwaan-cli/src/main.rs` (`1000L` — at ceiling).
+- **Near 1000L (`>=950L` Rust, matching `03:27-30`)**: `rust/crates/zwaan-core/src/config.rs` (`975L`), `rust/crates/zwaan-cli/src/bench.rs` (`955L`), `rust/crates/zwaan-core/src/planner/candidates_tests.rs` (`954L`) — split before adding new paths.
 - **Near 1000L (C++ verified via `wc -l`)**: `engine/src/zwaan_qwen2_lifecycle_seq.cpp` (`992L`), `engine/src/zwaan_gguf_loader.cpp` (`966L`), `engine/src/zwaan_arch_desc.cpp` (`929L`), `engine/src/zwaan_moe_split_hybrid.cpp` (`900L`) — split before adding new paths.
 - **Frozen Paths (`ownership.json:4-18`)**: `include/zwaan_engine.h`, `pyproject.toml`, `rust/Cargo.{toml,lock}`, `CHANGELOG.md`, `docs/releases`, release workflows, Z6/Z7 final reports & sprint summaries.

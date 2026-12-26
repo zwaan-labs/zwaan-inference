@@ -256,3 +256,75 @@ fn discovers_cache_when_cpu0_is_offline_and_caps_system_health_by_cgroup() {
     );
     assert_eq!(GpuBackendKind::parse_device_mode("hippo"), None);
 }
+
+#[test]
+fn partial_smt_4p_8l_and_flat_non_smt_topologies() {
+    let tmp = TempDir::new().unwrap();
+
+    // 4 physical / 8 logical uniform SMT CPU (no P/E frequency asymmetry).
+    let smt_cpu = tmp.path().join("smt_cpu");
+    let smt_node = tmp.path().join("smt_node");
+    for core_id in 0u32..4 {
+        let sib_a = core_id as usize;
+        let sib_b = (core_id + 4) as usize;
+        let sibs = format!("{sib_a},{sib_b}\n");
+        for id in [sib_a, sib_b] {
+            let d = smt_cpu.join(format!("cpu{id}"));
+            fs::create_dir_all(d.join("topology")).unwrap();
+            fs::create_dir_all(d.join("cpufreq")).unwrap();
+            fs::write(d.join("topology/physical_package_id"), "0\n").unwrap();
+            fs::write(d.join("topology/core_id"), format!("{core_id}\n")).unwrap();
+            fs::write(d.join("topology/core_cpus_list"), &sibs).unwrap();
+            fs::write(d.join("cpufreq/cpuinfo_max_freq"), "4500000\n").unwrap();
+        }
+    }
+    fs::create_dir_all(smt_node.join("node0")).unwrap();
+    fs::write(smt_node.join("node0/cpulist"), "0-7\n").unwrap();
+    let smt_info = tmp.path().join("smt_cpuinfo");
+    fs::write(&smt_info, "model name\t: Test 4P/8L SMT CPU\n").unwrap();
+
+    let smt = discover_cpu_topology_from(&smt_cpu, &smt_node, &smt_info);
+    assert_eq!(smt.physical_cores, 4);
+    assert_eq!(smt.logical_cores, 8);
+    assert!(smt.smt_enabled);
+    assert!(!smt.is_hybrid_pe);
+    assert_eq!(smt.p_core_logical_ids, vec![0, 1, 2, 3]);
+    assert!(smt.e_core_logical_ids.is_empty());
+    assert_eq!(smt.recommended_decode_threads, 4);
+    assert_eq!(smt.recommended_batch_threads, 8);
+    // Partial SMT request (phys < n < logical, e.g., n = 6): strictly above physical core IDs
+    // and strictly below full logical count, so caller must NOT assume P-core-only pinning covers n.
+    let requested_partial_smt = 6usize;
+    assert!(
+        smt.p_core_logical_ids.len() < requested_partial_smt
+            && requested_partial_smt < smt.logical_cores
+    );
+
+    // Flat 4 physical / 4 logical non-SMT CPU.
+    let flat_cpu = tmp.path().join("flat_cpu");
+    let flat_node = tmp.path().join("flat_node");
+    for id in 0..4usize {
+        let d = flat_cpu.join(format!("cpu{id}"));
+        fs::create_dir_all(d.join("topology")).unwrap();
+        fs::create_dir_all(d.join("cpufreq")).unwrap();
+        fs::write(d.join("topology/physical_package_id"), "0\n").unwrap();
+        fs::write(d.join("topology/core_id"), format!("{id}\n")).unwrap();
+        fs::write(d.join("topology/core_cpus_list"), format!("{id}\n")).unwrap();
+        fs::write(d.join("cpufreq/cpuinfo_max_freq"), "3800000\n").unwrap();
+    }
+    fs::create_dir_all(flat_node.join("node0")).unwrap();
+    fs::write(flat_node.join("node0/cpulist"), "0-3\n").unwrap();
+    let flat_info = tmp.path().join("flat_cpuinfo");
+    fs::write(&flat_info, "model name\t: Test 4P/4L Flat CPU\n").unwrap();
+
+    let flat = discover_cpu_topology_from(&flat_cpu, &flat_node, &flat_info);
+    assert_eq!(flat.physical_cores, 4);
+    assert_eq!(flat.logical_cores, 4);
+    assert!(!flat.smt_enabled);
+    assert!(!flat.is_hybrid_pe);
+    assert_eq!(flat.p_core_logical_ids, vec![0, 1, 2, 3]);
+    assert!(flat.e_core_logical_ids.is_empty());
+    assert_eq!(flat.recommended_decode_threads, 4);
+    assert_eq!(flat.recommended_batch_threads, 4);
+    assert_eq!(flat.p_core_cpu_mask, None);
+}

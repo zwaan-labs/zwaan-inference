@@ -83,7 +83,7 @@ impl AtomicHistogram {
     pub fn snapshot(&self) -> Value {
         let count = self.count.load(Ordering::Relaxed);
         let sum_ms = self.sum_us.load(Ordering::Relaxed) as f64 / 1000.0;
-        let mean_ms = (count > 0).then(|| sum_ms / count as f64);
+        let mean_ms = (count > 0).then_some(sum_ms / count as f64);
         let max_ms = (count > 0).then(|| self.max_us.load(Ordering::Relaxed) as f64 / 1000.0);
         json!({
             "count": count,

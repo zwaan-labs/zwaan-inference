@@ -26,7 +26,7 @@
   ],
   "test_refs": [
     "rust/crates/zwaan-core/tests/z7_scheduler_adaptive.rs::synthetic_hardware_matrix_scales_without_hardcoded_gpu_names_or_uma_double_count",
-    "rust/crates/zwaan-core/tests/z7_adaptive_control.rs"
+    "rust/crates/zwaan-core/tests/z7_closed_loop_adaptation.rs"
   ],
   "sampling_caveat": "Synthetic unit-test hardware profiles only; zero physical GPU throughput or latency claims."
 }

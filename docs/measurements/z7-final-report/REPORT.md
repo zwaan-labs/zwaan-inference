@@ -163,7 +163,7 @@ Executed post-fix (`4d79218`) over HTTP/SSE with zero `libllama` and zero `libgo
 | **Queue saturation (`429`)** | `max_active=1, max_queue=1`, 6 concurrent requests: `[429, 200, 429, 429, 429, 429]`, all 5 `429` responses included `Retry-After: 1`, `X-Request-Id` echoed on 6/6. |
 | **Security & typed limits** | `/health=200`, `/ready=200`, unauth `/api/models/unload=401`, oversize body=`413`, ctx overflow=`400`, native `/v1/embeddings=501`, `/metrics=200` (contains `zwaand_model_ready`); `X-Request-Id` echoed on all error responses. |
 | **Paged KV fail-closed guards** | `qwen35` (hybrid) and `gemma-4-E4B` (`35` SWA layers) both rejected `inprocess_paged_kv=true` fail-closed at startup with explicit messages. |
-| **Controlled reserve pressure** | `vram_reserve_mib=999999.0` gracefully degraded to `CPU-only (ngl=0)` (`ready=604.8 ms`, zero GPU VRAM overrun). Note: `ram_reserve=99999` (GiB) started `READY` on CPU-only — tracked as minor Z7.5/planner follow-up (no host RAM exhaustion was attempted). |
+| **Controlled reserve pressure** | `vram_reserve_mib=999999.0` fell back to `CPU-only (ngl=0)` (`ready=604.8 ms`, zero GPU VRAM overrun; recorded `READY_UNEXPECTED` in provenance against the harness's fail-closed expectation). `ram_reserve=99999` (GiB) also started `READY` on CPU-only (`READY_UNEXPECTED`) — tracked as a Z7.5/planner follow-up (no host RAM exhaustion was attempted). |
 | **5× `/api/models/switch` + `/api/models/unload`** | 5/5 cycles: `qwen2.5 -> qwen3.5 (200, /ready 200) -> unload (200, /ready 503, /health 200) -> qwen2.5 (200, /ready 200)`. **VRAM flat at `1108.0 MiB` (`0 MiB` leak)**; RSS `1232.0 -> 1315.2 -> 1398.3 -> 1434.7 -> 1436.8 MiB` (`+204.8 MiB` total, decelerating to `+2.1 MiB` on cycle 4). |
 
 ---
@@ -194,7 +194,7 @@ Executed post-fix (`4d79218`) over HTTP/SSE with zero `libllama` and zero `libgo
 
 Stored separately in `provenance/synthetic_matrix_only.json` (never mixed with physical GPU throughput tables):
 
-- Covered via `rust/crates/zwaan-core/tests/z7_scheduler_adaptive.rs::synthetic_hardware_matrix_scales_without_hardcoded_gpu_names_or_uma_double_count` and `z7_adaptive_control.rs`:
+- Covered via `rust/crates/zwaan-core/tests/z7_scheduler_adaptive.rs::synthetic_hardware_matrix_scales_without_hardcoded_gpu_names_or_uma_double_count` and `z7_closed_loop_adaptation.rs`:
   - `discrete_8gb`, `discrete_12gb`, `discrete_16gb`, `discrete_24gb`, `discrete_48gb`, `discrete_80gb`, `uma_unified`.
 - Verifies monotonic scaling without hardcoded GPU names, zero UMA double-counting (`free_ram + free_vram`), and hysteresis / anti-oscillation control logic. Zero physical throughput claims are made for these tiers.
 

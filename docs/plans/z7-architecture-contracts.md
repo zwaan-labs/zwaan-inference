@@ -351,9 +351,9 @@ Integrates cleanly into Z7.6 validation using the existing telemetry, routing-ri
 
 ---
 
-## 10. Z7.0 Dependency Maintenance & Dependabot Triage (Backlog — Read-Only Inventory)
+## 10. Z7.0 Dependency Maintenance & Dependabot Triage (COMPLETED — Phase A `origin/main @ 856dccc`)
 
-> **Status:** **Maintenance backlog (read-only inventory performed `2026-12-26` against `origin/main @ 293fc970`).** Do **NOT** merge any dependency PR, touch release workflows, or invalidate release caches while the `v0.1.0-beta.5` merge barrier is `ACTIVE`. Execute in dedicated PRs separate from functional Z7 changes at the next safe post-barrier checkpoint (ideally before integrating Z7.1/Z7.3 serving/scheduler waves).
+> **Status (`2026-12-26`):** Phase A **COMPLETED** post-`v0.1.0-beta.5` barrier: `#86` (`7f8e7aa`), `#88` (`06d453c`), `#87` (`b6ec6f7`, `xcode-27` fallback `51932470496`), and `#85` (`856dccc`, normal `macos-15` `19/19` green) all merged via normal `--rebase`; `0` stale remote `dependabot/*` branches remain on `origin`. Historical triage inventory preserved below.
 > **Invariants preserved:** `47` `T zwaan_*` public C ABI symbols, `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, zero GGML patches, zero weakened CI gates.
 
 ### 10.1 Open Dependabot PR Inventory (`4` PRs, all `MERGEABLE` / `BEHIND` `main`)
@@ -396,7 +396,7 @@ Corresponding PRs were closed unmerged (`#3`, `#5`, `#6`, `#7`, `#8`, `#10`, `#1
 
 ## 11. Queued Master Roadmap Extension — Z10: Global Architecture Consolidation & Adaptive Optimization
 
-> **Status:** **Roadmap extension queued only — DO NOT begin Z10 implementation during Z7.** Held here until the next safe post-`v0.1.0-beta.5` documentation integration checkpoint, when this section will be recorded in canonical `docs/roadmap/post-alpha-backlog.md` (and Z7 closure roadmap notes). Does not interrupt active Z7 workers or Beta.5 release operations.
+> **Status (`2026-12-26`):** **Recorded in canonical [`docs/roadmap/post-alpha-backlog.md`](../roadmap/post-alpha-backlog.md) — QUEUED ONLY, DO NOT start Z10 without explicit user approval.**
 
 ### Canonical Sprint Order
 
@@ -439,3 +439,9 @@ Corresponding PRs were closed unmerged (`#3`, `#5`, `#6`, `#7`, `#8`, `#10`, `#1
   - Revisit previously unmet stretch targets, including `40+` decode tok/s and `500+` prefill tok/s on the reference `4 GB` GPU host, without sacrificing correctness or safety.
   - Preserve public ABI and native-runtime independence contracts unless explicitly authorized otherwise.
   - Produce a final architecture map, algorithm inventory, optimization report, and reproducible benchmark provenance.
+
+---
+
+## 12. Permanent External Hardware & Architecture Validation Gate
+
+> **Status (`2026-12-26`):** Recorded canonically in [`docs/roadmap/release-strategy-v3.md §5`](../roadmap/release-strategy-v3.md#5-permanent-external-hardware--architecture-validation-gate-pre-release--stable) and cross-referenced in [`docs/roadmap/post-alpha-backlog.md`](../roadmap/post-alpha-backlog.md) (reusable Colab notebooks over published packages/immutable RCs, dynamic HW discovery, Dense/MoE/Hybrid/Recurrent/PLE matrix, `nootxlm` protocol reuse, explicit `NOT_TESTED` for absent hardware, strict CI isolation from Colab availability). Not part of Z7 implementation scope.

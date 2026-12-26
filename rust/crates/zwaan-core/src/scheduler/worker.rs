@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use super::backend::BatchEngine;
 use super::core::Scheduler;
+use super::policy::SafetyFloorHeadroom;
 use super::types::{
     AdmissionError, EventSink, RequestId, RequestSpec, SchedulerConfig, SchedulerSnapshot,
     SubmitError,
@@ -133,8 +134,19 @@ pub fn start_scheduler_worker<E: BatchEngine + 'static>(
     engine: E,
     cfg: SchedulerConfig,
 ) -> Result<SchedulerWorker, String> {
+    start_scheduler_worker_with_headroom(engine, cfg, None)
+}
+
+pub fn start_scheduler_worker_with_headroom<E: BatchEngine + 'static>(
+    engine: E,
+    cfg: SchedulerConfig,
+    safety_floor_headroom: Option<Arc<SafetyFloorHeadroom>>,
+) -> Result<SchedulerWorker, String> {
     let max_inbox = cfg.max_queue_depth.saturating_mul(2).max(4);
     let mut sched = Scheduler::new(engine, cfg)?;
+    if let Some(headroom) = safety_floor_headroom {
+        sched.set_safety_floor_headroom(headroom);
+    }
     let initial_snap = sched.snapshot();
     let ctrl = Arc::new((
         Mutex::new(SharedControl {

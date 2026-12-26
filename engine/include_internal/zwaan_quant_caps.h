@@ -162,6 +162,6 @@ TiedEmbeddingCheckResult validate_tied_embeddings(
 MixedQuantSummary inspect_mixed_quantization(const NativeGgufModel & model);
 
 // Canonical llama.cpp `general.file_type` enum name (accurate past id 14 where deprecated ggml_ftype diverges).
-const char * gguf_llama_file_type_name(uint32_t file_type);
+const char * gguf_file_type_name(uint32_t file_type);
 
 } // namespace zwaan::native

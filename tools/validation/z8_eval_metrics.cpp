@@ -311,7 +311,7 @@ int run_header_only(const Opts & o) {
                 gguf->shards().size(), gguf->tensor_count(),
                 static_cast<unsigned long long>(gguf->total_tensor_bytes()),
                 static_cast<unsigned long long>(gguf->total_mapped_bytes()),
-                gguf_llama_file_type_name(md.file_type), tr.ok ? "true" : "false",
+                gguf_file_type_name(md.file_type), tr.ok ? "true" : "false",
                 tr.ok ? json_esc(tok->tokenizer_model()).c_str() : "", tr.ok ? json_esc(tok->pre_type()).c_str() : "",
                 tr.ok ? tok->vocab_size() : 0, en_ids.size(), tr_ids.size(), th_ids.size(),
                 (tr.ok && tr_dec == tr_probe) ? "true" : "false");

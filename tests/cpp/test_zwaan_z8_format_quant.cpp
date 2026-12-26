@@ -179,8 +179,8 @@ void test_gguf_versions_and_hardening(const fs::path & tmp) {
             const auto & md = m->metadata();
             check(md.gguf_version == 2u, "v2 version reported");
             check(md.has_file_type && md.file_type == 15u, "file_type=15 parsed");
-            check(std::string(gguf_llama_file_type_name(md.file_type)) == "MOSTLY_Q4_K_M", "file_type 15 name");
-            check(std::string(gguf_llama_file_type_name(32u)) == "MOSTLY_BF16", "file_type 32 name");
+            check(std::string(gguf_file_type_name(md.file_type)) == "MOSTLY_Q4_K_M", "file_type 15 name");
+            check(std::string(gguf_file_type_name(32u)) == "MOSTLY_BF16", "file_type 32 name");
             check(md.has_quant_version && md.quant_version == 2u, "quant_version=2 parsed");
             check(md.imatrix.present && md.imatrix.file == "imatrix.gguf" &&
                   md.imatrix.dataset == "calib.txt" &&
@@ -466,7 +466,7 @@ void test_real_models_root(const fs::path & models_root) {
                   << " arch=" << m->metadata().architecture
                   << " shards=" << m->shards().size()
                   << " tensors=" << m->tensor_count()
-                  << " ftype=" << gguf_llama_file_type_name(m->metadata().file_type)
+                  << " ftype=" << gguf_file_type_name(m->metadata().file_type)
                   << " imatrix=" << (m->metadata().imatrix.present ? 1 : 0)
                   << " bpw=" << mq.estimated_bits_per_weight
                   << " dtypes=";

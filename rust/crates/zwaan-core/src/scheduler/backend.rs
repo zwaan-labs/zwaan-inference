@@ -215,6 +215,14 @@ impl NativeBatchEngine {
     pub fn model(&self) -> &Arc<NativeModel> {
         &self.model
     }
+
+    /// Override modeled GPU/host weight split using the reconciled placement plan so partial-GPU
+    /// and heterogeneous MoE executions do not attribute 100% of model bytes to VRAM (Z10B-29).
+    pub fn with_weight_split(mut self, gpu_bytes: u64, host_bytes: u64) -> Self {
+        self.caps.model_weight_gpu_bytes = gpu_bytes;
+        self.caps.model_weight_host_bytes = host_bytes;
+        self
+    }
 }
 
 impl BatchEngine for NativeBatchEngine {

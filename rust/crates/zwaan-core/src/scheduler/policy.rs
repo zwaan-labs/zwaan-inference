@@ -372,6 +372,15 @@ fn derive_vram_floor(total: Option<u64>, explicit: Option<u64>, is_discrete: boo
     Some(derived)
 }
 
+fn pcie_bw_factor(pcie_link_bw_gbs: Option<f64>) -> f64 {
+    match pcie_link_bw_gbs.filter(|b| b.is_finite() && *b > 0.0) {
+        Some(bw) if bw < 8.0 => 1.5,
+        Some(bw) if bw < 16.0 => 1.25,
+        Some(bw) if bw < 32.0 => 1.1,
+        _ => 1.0,
+    }
+}
+
 fn compute_pcie_penalty(input: &HardwarePolicyInput, is_cpu: bool) -> f64 {
     if is_cpu || input.is_unified_memory {
         return 1.0;
@@ -382,12 +391,7 @@ fn compute_pcie_penalty(input: &HardwarePolicyInput, is_cpu: bool) -> f64 {
     } else {
         0.0
     };
-    let bw_factor = match input.pcie_link_bw_gbs.filter(|b| b.is_finite() && *b > 0.0) {
-        Some(bw) if bw < 8.0 => 1.5,
-        Some(bw) if bw < 16.0 => 1.25,
-        Some(bw) if bw < 32.0 => 1.1,
-        _ => 1.0,
-    };
+    let bw_factor = pcie_bw_factor(input.pcie_link_bw_gbs);
     if w > 0.0 {
         (1.0 + w * 0.5 * bw_factor).clamp(1.0, 3.0)
     } else {
@@ -780,8 +784,10 @@ pub enum ChunkShrinkCause {
     PressureBand,
 }
 
-/// Pure, zero-allocation per-step dynamic prefill chunk sizing protecting decode ITL and headroom.
-pub fn compute_dynamic_prefill_chunk(
+/// Pure, zero-allocation per-step dynamic prefill chunk sizing protecting decode ITL, headroom,
+/// and low-bandwidth PCIe links (`bw_factor` aligned with `compute_pcie_penalty`, Z10B-19).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_dynamic_prefill_chunk_with_bw(
     base_chunk: usize,
     max_batch_tokens: usize,
     active_decodes: usize,
@@ -789,6 +795,7 @@ pub fn compute_dynamic_prefill_chunk(
     target_itl_ms: Option<f64>,
     pressure_band: PressureBand,
     pcie_transfer_cost_weight: f64,
+    pcie_link_bw_gbs: Option<f64>,
 ) -> (usize, ChunkShrinkCause) {
     let ceiling = base_chunk.min(max_batch_tokens).max(1);
     let min_chunk = 16.min(ceiling).max(1);
@@ -830,7 +837,8 @@ pub fn compute_dynamic_prefill_chunk(
     }
 
     if pcie_transfer_cost_weight.is_finite() && pcie_transfer_cost_weight > 0.0 {
-        let factor = (1.0 + pcie_transfer_cost_weight.min(4.0) * 0.5).clamp(1.0, 3.0);
+        let bw_factor = pcie_bw_factor(pcie_link_bw_gbs);
+        let factor = (1.0 + pcie_transfer_cost_weight.min(4.0) * 0.5 * bw_factor).clamp(1.0, 3.0);
         chunk = ((chunk as f64) / factor).round() as usize;
         if cause == ChunkShrinkCause::None && chunk < ceiling {
             cause = ChunkShrinkCause::DecodeLoad;
@@ -842,5 +850,62 @@ pub fn compute_dynamic_prefill_chunk(
         (ceiling, ChunkShrinkCause::None)
     } else {
         (final_chunk, cause)
+    }
+}
+
+/// Backward-compatible overload of [`compute_dynamic_prefill_chunk_with_bw`] without link BW.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_dynamic_prefill_chunk(
+    base_chunk: usize,
+    max_batch_tokens: usize,
+    active_decodes: usize,
+    rolling_itl_ms: Option<f64>,
+    target_itl_ms: Option<f64>,
+    pressure_band: PressureBand,
+    pcie_transfer_cost_weight: f64,
+) -> (usize, ChunkShrinkCause) {
+    compute_dynamic_prefill_chunk_with_bw(
+        base_chunk,
+        max_batch_tokens,
+        active_decodes,
+        rolling_itl_ms,
+        target_itl_ms,
+        pressure_band,
+        pcie_transfer_cost_weight,
+        None,
+    )
+}
+
+#[cfg(test)]
+mod bw_tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_prefill_chunk_applies_pcie_bw_factor() {
+        let (gen3, cause3) = compute_dynamic_prefill_chunk_with_bw(
+            256,
+            512,
+            1,
+            None,
+            None,
+            PressureBand::Normal,
+            1.0,
+            Some(3.1),
+        );
+        let (gen5, _) = compute_dynamic_prefill_chunk_with_bw(
+            256,
+            512,
+            1,
+            None,
+            None,
+            PressureBand::Normal,
+            1.0,
+            Some(64.0),
+        );
+        assert_eq!(cause3, ChunkShrinkCause::DecodeLoad);
+        assert!(
+            gen3 < gen5,
+            "gen3={gen3} should be smaller than gen5={gen5}"
+        );
     }
 }

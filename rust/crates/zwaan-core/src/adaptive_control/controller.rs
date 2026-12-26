@@ -24,6 +24,19 @@ use super::{
 
 const MIB: u64 = 1024 * 1024;
 
+// Canonical shared pressure thresholds synchronized 1:1 with `engine/include_internal/zwaan_admission.h` (Z10B-05).
+pub const PSI_SOME_ELEV_ENTER: f64 = 15.0;
+pub const PSI_SOME_ELEV_EXIT: f64 = 10.0;
+pub const PSI_FULL_ELEV_ENTER: f64 = 5.0;
+pub const PSI_FULL_ELEV_EXIT: f64 = 3.0;
+pub const PSI_SOME_CRIT_ENTER: f64 = 35.0;
+pub const PSI_SOME_CRIT_EXIT: f64 = 15.0;
+pub const PSI_FULL_CRIT_ENTER: f64 = 15.0;
+pub const PSI_FULL_CRIT_EXIT: f64 = 5.0;
+pub const RESERVE_ELEV_ENTER_RATIO: f64 = 0.25;
+pub const RESERVE_ELEV_EXIT_RATIO: f64 = 0.50;
+pub const RESERVE_CRIT_EXIT_RATIO: f64 = 0.25;
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ControllerConfig {
     /// Configured baseline upper bounds (never exceeded by adaptive control).
@@ -90,17 +103,17 @@ impl Default for ControllerConfig {
             base_prefix_cache_max_blocks: 64,
             target_itl_ms: None,
             pcie_transfer_cost_weight: 0.0,
-            reserve_elevated_enter_margin_ratio: 0.25,
-            reserve_elevated_exit_margin_ratio: 0.50,
-            reserve_critical_exit_margin_ratio: 0.25,
-            psi_some_elevated_enter: 15.0,
-            psi_some_elevated_exit: 10.0,
-            psi_full_elevated_enter: 5.0,
-            psi_full_elevated_exit: 3.0,
-            psi_some_critical_enter: 35.0,
-            psi_some_critical_exit: 15.0,
-            psi_full_critical_enter: 15.0,
-            psi_full_critical_exit: 5.0,
+            reserve_elevated_enter_margin_ratio: RESERVE_ELEV_ENTER_RATIO,
+            reserve_elevated_exit_margin_ratio: RESERVE_ELEV_EXIT_RATIO,
+            reserve_critical_exit_margin_ratio: RESERVE_CRIT_EXIT_RATIO,
+            psi_some_elevated_enter: PSI_SOME_ELEV_ENTER,
+            psi_some_elevated_exit: PSI_SOME_ELEV_EXIT,
+            psi_full_elevated_enter: PSI_FULL_ELEV_ENTER,
+            psi_full_elevated_exit: PSI_FULL_ELEV_EXIT,
+            psi_some_critical_enter: PSI_SOME_CRIT_ENTER,
+            psi_some_critical_exit: PSI_SOME_CRIT_EXIT,
+            psi_full_critical_enter: PSI_FULL_CRIT_ENTER,
+            psi_full_critical_exit: PSI_FULL_CRIT_EXIT,
             swap_delta_elevated_enter_ratio: 0.0625,
             swap_delta_elevated_exit_ratio: 0.02,
             majflt_elevated_enter_delta: 64,
@@ -140,13 +153,63 @@ impl ControllerConfig {
         {
             return Err("base_prefill_chunk_size must be in 1..=base_max_batch_tokens".into());
         }
-        if self.reserve_elevated_exit_margin_ratio < self.reserve_elevated_enter_margin_ratio {
-            return Err("reserve_elevated_exit_margin_ratio must be >= enter".into());
+        if !self.reserve_elevated_enter_margin_ratio.is_finite()
+            || !self.reserve_elevated_exit_margin_ratio.is_finite()
+            || !self.reserve_critical_exit_margin_ratio.is_finite()
+            || self.reserve_elevated_enter_margin_ratio < 0.0
+            || self.reserve_critical_exit_margin_ratio < 0.0
+            || self.reserve_elevated_exit_margin_ratio < self.reserve_elevated_enter_margin_ratio
+        {
+            return Err("reserve margin ratios must be finite, >= 0, and exit >= enter".into());
         }
         if self.psi_some_elevated_exit > self.psi_some_elevated_enter
             || self.psi_full_elevated_exit > self.psi_full_elevated_enter
+            || self.psi_some_critical_exit > self.psi_some_critical_enter
+            || self.psi_full_critical_exit > self.psi_full_critical_enter
+            || self.psi_some_critical_enter < self.psi_some_elevated_enter
+            || self.psi_full_critical_enter < self.psi_full_elevated_enter
         {
-            return Err("PSI elevated exit thresholds must be <= enter thresholds".into());
+            return Err(
+                "PSI thresholds must satisfy exit <= enter and critical_enter >= elevated_enter"
+                    .into(),
+            );
+        }
+        if !self.kv_occupancy_elevated_enter.is_finite()
+            || !self.kv_occupancy_elevated_exit.is_finite()
+            || !self.kv_occupancy_critical_enter.is_finite()
+            || !self.kv_occupancy_critical_exit.is_finite()
+            || !(0.0..=1.0).contains(&self.kv_occupancy_elevated_enter)
+            || !(0.0..=1.0).contains(&self.kv_occupancy_elevated_exit)
+            || !(0.0..=1.0).contains(&self.kv_occupancy_critical_enter)
+            || !(0.0..=1.0).contains(&self.kv_occupancy_critical_exit)
+            || self.kv_occupancy_elevated_exit > self.kv_occupancy_elevated_enter
+            || self.kv_occupancy_critical_exit > self.kv_occupancy_critical_enter
+            || self.kv_occupancy_critical_enter < self.kv_occupancy_elevated_enter
+        {
+            return Err(
+                "KV occupancy thresholds must be in 0.0..=1.0 with exit <= enter and critical >= elevated"
+                    .into(),
+            );
+        }
+        if !self.kv_frag_elevated_enter.is_finite()
+            || !self.kv_frag_elevated_exit.is_finite()
+            || !(0.0..=1.0).contains(&self.kv_frag_elevated_enter)
+            || !(0.0..=1.0).contains(&self.kv_frag_elevated_exit)
+            || self.kv_frag_elevated_exit > self.kv_frag_elevated_enter
+        {
+            return Err(
+                "KV fragmentation thresholds must be in 0.0..=1.0 with exit <= enter".into(),
+            );
+        }
+        if !self.swap_delta_elevated_enter_ratio.is_finite()
+            || !self.swap_delta_elevated_exit_ratio.is_finite()
+            || self.swap_delta_elevated_exit_ratio > self.swap_delta_elevated_enter_ratio
+            || self.majflt_elevated_exit_delta > self.majflt_elevated_enter_delta
+            || !self.itl_elevated_enter_ratio.is_finite()
+            || !self.itl_elevated_exit_ratio.is_finite()
+            || self.itl_elevated_exit_ratio > self.itl_elevated_enter_ratio
+        {
+            return Err("swap/majflt/ITL exit thresholds must be finite and <= enter".into());
         }
         if self.min_healthy_samples_to_recover == 0 {
             return Err("min_healthy_samples_to_recover must be >= 1".into());
@@ -832,4 +895,50 @@ fn quantize_down_u64(value: u64, quantum: u64) -> u64 {
 
 fn quantize_down_usize(value: usize, quantum: usize) -> usize {
     value.checked_div(quantum).map_or(value, |q| q * quantum)
+}
+
+#[cfg(test)]
+mod validate_tests {
+    use super::*;
+
+    #[test]
+    fn validates_extended_hysteresis_and_bounds() {
+        assert!(ControllerConfig::default().validate().is_ok());
+
+        let bad_psi = ControllerConfig {
+            psi_some_critical_exit: 40.0,
+            ..Default::default()
+        };
+        assert!(bad_psi.validate().is_err());
+
+        let bad_psi_order = ControllerConfig {
+            psi_full_critical_enter: 2.0,
+            ..Default::default()
+        };
+        assert!(bad_psi_order.validate().is_err());
+
+        let bad_kv = ControllerConfig {
+            kv_occupancy_critical_enter: 1.2,
+            ..Default::default()
+        };
+        assert!(bad_kv.validate().is_err());
+
+        let bad_frag = ControllerConfig {
+            kv_frag_elevated_exit: 0.5,
+            ..Default::default()
+        };
+        assert!(bad_frag.validate().is_err());
+
+        let bad_res = ControllerConfig {
+            reserve_critical_exit_margin_ratio: -0.1,
+            ..Default::default()
+        };
+        assert!(bad_res.validate().is_err());
+
+        let bad_itl = ControllerConfig {
+            itl_elevated_exit_ratio: 0.99,
+            ..Default::default()
+        };
+        assert!(bad_itl.validate().is_err());
+    }
 }

@@ -1,4 +1,5 @@
 use std::fs::{self, OpenOptions};
+#[cfg(unix)]
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -156,21 +157,53 @@ pub struct ProcessSupervisor {
     shutdown_tx: watch::Sender<bool>,
 }
 
+fn fill_os_csprng(buf: &mut [u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(buf))
+            .map_err(|e| format!("failed to read /dev/urandom: {e}"))
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                alg: *mut std::ffi::c_void,
+                buffer: *mut u8,
+                count: u32,
+                flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let len = u32::try_from(buf.len()).map_err(|_| "CSPRNG buffer too large".to_string())?;
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "BCryptGenRandom failed with NTSTATUS 0x{status:08x}"
+            ))
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = buf;
+        Err("no OS CSPRNG available on this platform".to_string())
+    }
+}
+
 fn generate_ephemeral_backend_key() -> String {
     let mut bytes = [0u8; 32];
-    let ok = fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_ok();
-    if !ok {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let pid = std::process::id() as u128;
-        let seed = now ^ (pid << 64) ^ 0xA5A5_5A5A_1234_5678u128;
-        for (i, b) in bytes.iter_mut().enumerate() {
-            *b = ((seed >> ((i % 16) * 8)) as u8) ^ ((i as u8).wrapping_mul(31));
-        }
+    if let Err(err) = fill_os_csprng(&mut bytes) {
+        panic!("refusing to generate ephemeral backend API key without OS CSPRNG: {err}");
     }
     let mut hex = String::with_capacity(64);
     for b in bytes {

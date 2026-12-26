@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use super::round1;
-use crate::hw_discovery::gpu::{discover_gpus_with_paths, GpuBackendKind, GpuProfile};
+use crate::hw_discovery::gpu::{discover_gpus_with_nvml_paths, GpuBackendKind, GpuProfile};
 use crate::hw_discovery::providers::{
-    normalize_pci_bus_id, query_nvidia_smi_fallback, query_nvml_by_bus_ids, NvmlDeviceInfo,
+    normalize_pci_bus_id, query_nvidia_smi_fallback, NvmlDeviceInfo,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -139,10 +139,8 @@ impl GpuTelemetry {
     }
 
     pub fn primary_backend(&self) -> GpuBackendKind {
-        if let Some(first) = self.gpus.first() {
-            if first.total_mib > 0.0 && first.backend != GpuBackendKind::CpuOnly {
-                return first.backend;
-            }
+        if let Some(primary) = self.select_gpu(None, None) {
+            return primary.backend;
         }
         if !self.available {
             return GpuBackendKind::CpuOnly;
@@ -155,10 +153,7 @@ impl GpuTelemetry {
     }
 
     pub fn is_unified_memory(&self) -> bool {
-        self.gpus
-            .first()
-            .map(|g| g.is_unified_memory)
-            .unwrap_or(false)
+        !self.gpus.is_empty() && self.gpus.iter().all(|g| g.is_unified_memory)
     }
 
     pub fn gpu_for_backend(&self, kind: GpuBackendKind) -> Option<&GpuDeviceMetrics> {
@@ -382,7 +377,16 @@ fn summarize_gpu_devices(
         }
     }
     let active = deduplicate_gpu_devices(active);
-    let primary = active.first();
+    let primary = active
+        .iter()
+        .filter(|g| g.total_mib > 0.0 && g.backend != GpuBackendKind::CpuOnly)
+        .max_by(|a, b| {
+            (!a.is_unified_memory)
+                .cmp(&(!b.is_unified_memory))
+                .then_with(|| b.backend.cmp(&a.backend))
+                .then_with(|| a.free_mib.total_cmp(&b.free_mib))
+        })
+        .or_else(|| active.first());
     GpuTelemetry {
         available: primary.map(|p| p.total_mib > 0.0).unwrap_or(false),
         all_suspended: false,
@@ -410,7 +414,7 @@ pub fn collect_gpu_telemetry_with_paths(
     allow_wake: bool,
 ) -> GpuTelemetry {
     let nv_pci_devs = discover_nvidia_pci_devices(pci_root);
-    let profiles = discover_gpus_with_paths(
+    let (profiles, nvml_map) = discover_gpus_with_nvml_paths(
         pci_root,
         meminfo_path,
         vulkan_icd_dirs,
@@ -423,14 +427,7 @@ pub fn collect_gpu_telemetry_with_paths(
     let usable_profiles: Vec<&GpuProfile> = profiles.iter().filter(|g| g.usable).collect();
 
     if !usable_profiles.is_empty() {
-        // Fetch live GPU utilization for active NVIDIA devices without touching suspended ones.
-        let active_nv_buses: Vec<String> = usable_profiles
-            .iter()
-            .filter(|g| g.cuda_usable)
-            .map(|g| g.bus_id.clone())
-            .collect();
-        let nvml_map = query_nvml_by_bus_ids(&active_nv_buses);
-
+        // Reuse the NVML map collected by `discover_gpus_with_nvml_paths` (zero duplicate NVML poll).
         let mut devices: Vec<GpuDeviceMetrics> = Vec::with_capacity(profiles.len());
         for g in &usable_profiles {
             let idx = devices.len();
@@ -540,4 +537,50 @@ pub fn collect_gpu_telemetry_with_pci(pci_root: &Path, allow_wake: bool) -> GpuT
         Path::new("/dev/kfd"),
         allow_wake,
     )
+}
+
+#[cfg(test)]
+mod optimus_tests {
+    use super::*;
+
+    #[test]
+    fn hybrid_igpu_first_picks_discrete_cuda_gpu() {
+        let igpu = GpuDeviceMetrics {
+            index: 0,
+            bus_id: "0000:00:02.0".into(),
+            uuid: None,
+            name: "iGPU".into(),
+            backend: GpuBackendKind::Vulkan,
+            supported_backends: vec![GpuBackendKind::Vulkan],
+            is_unified_memory: true,
+            runtime_status: "active".into(),
+            used_mib: 0.0,
+            free_mib: 8192.0,
+            total_mib: 16_384.0,
+            utilization_pct: 0.0,
+            temperature_c: None,
+            pcie_max_bw_gbs: 0.0,
+        };
+        let dgpu = GpuDeviceMetrics {
+            index: 1,
+            bus_id: "0000:01:00.0".into(),
+            uuid: Some("GPU-1".into()),
+            name: "dGPU".into(),
+            backend: GpuBackendKind::Cuda,
+            supported_backends: vec![GpuBackendKind::Cuda],
+            is_unified_memory: false,
+            runtime_status: "active".into(),
+            used_mib: 100.0,
+            free_mib: 3900.0,
+            total_mib: 4000.0,
+            utilization_pct: 2.5,
+            temperature_c: Some(45),
+            pcie_max_bw_gbs: 3.1,
+        };
+        let tel = summarize_gpu_devices("hybrid", vec![igpu, dgpu], &[]);
+        assert_eq!(tel.primary_backend(), GpuBackendKind::Cuda);
+        assert!(!tel.is_unified_memory());
+        assert_eq!(tel.free_mib, 3900.0);
+        assert_eq!(tel.gpu_name, "dGPU");
+    }
 }

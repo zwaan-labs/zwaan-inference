@@ -7,6 +7,7 @@ pub mod gpu;
 pub mod isa;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos_cpu;
+pub mod probe_bridge;
 pub mod providers;
 #[cfg(any(windows, test))]
 mod windows_cpu;
@@ -637,8 +638,7 @@ pub fn read_system_health_from(meminfo_path: &Path, psi_path: &Path) -> SystemHe
         }
     }
 
-    let desktop_session =
-        std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some();
+    let desktop_session = detect_desktop_session();
     let recommended_vram_reserve_mib = if desktop_session { 512.0 } else { 256.0 };
     let recommended_ram_reserve_mib = round1((ram_total_mib * 0.12).max(3584.0));
 
@@ -684,6 +684,35 @@ pub fn detect_storage_rotational(path: &Path) -> Option<bool> {
     }
 }
 
+/// Shared 64-bit FNV-1a hash helper (zero external crates).
+pub fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Shared 64-bit FNV-1a hex digest for strings.
+pub fn fnv1a_64_hex(text: &str) -> String {
+    format!("{:016x}", fnv1a_64_bytes(text.as_bytes()))
+}
+
+fn detect_desktop_session() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        // WDDM desktop sessions reserve compositor VRAM even without X11/Wayland env vars (#69).
+        return std::env::var("SESSIONNAME")
+            .map(|s| !s.trim().eq_ignore_ascii_case("Services"))
+            .unwrap_or(true);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some()
+    }
+}
+
 pub fn compute_hardware_fingerprint(
     cpu: &CpuTopology,
     gpus: &[GpuProfile],
@@ -717,12 +746,7 @@ pub fn compute_hardware_fingerprint(
         ram_bucket_gib,
         gpu_sig,
     );
-    let mut h: u64 = 0xcbf29ce484222325;
-    for b in raw.as_bytes() {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    format!("hw-{h:016x}")
+    format!("hw-{}", fnv1a_64_hex(&raw))
 }
 
 pub fn discover_hardware_profile_from(

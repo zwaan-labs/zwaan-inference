@@ -272,3 +272,71 @@ class ModelInfo:
     eos_token: int
     has_chat_template: bool
     model_size_bytes: int
+    n_experts: int = 0
+    n_experts_used: int = 0
+    has_recurrent_state: bool = False
+    has_sparse_indexer: bool = False
+    has_per_layer_embd: bool = False
+
+
+class _LogitsView(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("abi_version", ctypes.c_uint32),
+        ("data", ctypes.POINTER(ctypes.c_float)),
+        ("vocab_size", ctypes.c_int32),
+        ("_pad", ctypes.c_uint32),
+        ("generation", ctypes.c_uint64),
+    ]
+
+
+class _Telemetry(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("abi_version", ctypes.c_uint32),
+        ("eval_prefill_calls", ctypes.c_uint64),
+        ("eval_decode_calls", ctypes.c_uint64),
+        ("tokens_prefilled", ctypes.c_uint64),
+        ("tokens_decoded", ctypes.c_uint64),
+        ("last_eval_us", ctypes.c_uint64),
+        ("last_logits_view_us", ctypes.c_uint64),
+        ("last_cancel_us", ctypes.c_uint64),
+        ("kv_mirror_cells", ctypes.c_uint64),
+        ("kv_total_cells", ctypes.c_uint64),
+        ("p3_calls", ctypes.c_uint64),
+        ("p3_arena_bytes", ctypes.c_uint64),
+        ("p3_buffers_active", ctypes.c_int32),
+        ("p3_ready", ctypes.c_bool),
+        ("context_invalid", ctypes.c_bool),
+        ("_pad", ctypes.c_uint8 * 2),
+        ("vram_free_bytes", ctypes.c_uint64),
+        ("vram_total_bytes", ctypes.c_uint64),
+    ]
+
+
+class _ExecStats(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("abi_version", ctypes.c_uint32),
+        ("graph_builds", ctypes.c_uint64),
+        ("graph_allocs", ctypes.c_uint64),
+        ("graph_reuses", ctypes.c_uint64),
+        ("sync_calls", ctypes.c_uint64),
+        ("last_graph_build_us", ctypes.c_uint64),
+        ("last_graph_alloc_us", ctypes.c_uint64),
+        ("last_compute_us", ctypes.c_uint64),
+        ("last_logits_d2h_us", ctypes.c_uint64),
+        ("compute_workspace_gpu", ctypes.c_uint64),
+        ("compute_workspace_cpu", ctypes.c_uint64),
+        ("kv_cache_bytes", ctypes.c_uint64),
+        ("last_sched_splits", ctypes.c_int32),
+        ("last_n_outputs", ctypes.c_uint32),
+        ("using_flash_attn", ctypes.c_bool),
+        ("using_gpu_argmax", ctypes.c_bool),
+        ("using_pinned_host", ctypes.c_bool),
+        ("paged_kv_active", ctypes.c_bool),
+        ("_pad", ctypes.c_uint8 * 4),
+    ]
+
+
+_ABORT_CALLBACK_FN = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p)

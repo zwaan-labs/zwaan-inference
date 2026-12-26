@@ -93,6 +93,15 @@ impl SchedulerHandle {
             .clone()
     }
 
+    /// Gracefully stop accepting new requests and let in-flight work drain to completion (Z10B-29).
+    pub fn request_drain(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let (lock, cv) = &*self.ctrl;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.shutdown = true;
+        cv.notify_all();
+    }
+
     pub fn request_shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         let (lock, cv) = &*self.ctrl;
@@ -111,6 +120,14 @@ pub struct SchedulerWorker {
 impl SchedulerWorker {
     pub fn handle(&self) -> SchedulerHandle {
         self.handle.clone()
+    }
+
+    /// Drain in-flight requests cleanly before joining the worker thread (Z10B-29).
+    pub fn drain(mut self) {
+        self.handle.request_drain();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
     }
 
     pub fn shutdown(mut self) {

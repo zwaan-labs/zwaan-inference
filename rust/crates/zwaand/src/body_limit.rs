@@ -14,9 +14,9 @@ use crate::request_id::typed_json_error;
 pub const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_TOKENS_LIMIT: u32 = 32_768;
 
-fn payload_too_large_response(path: &str, max_bytes: usize) -> Response {
+fn payload_too_large_response(is_v1: bool, max_bytes: usize) -> Response {
     let msg = format!("Request body exceeds maximum allowed size of {max_bytes} bytes");
-    if path.starts_with("/v1/") {
+    if is_v1 {
         openai_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "invalid_request_error",
@@ -40,7 +40,7 @@ pub async fn body_limit_middleware(
         return next.run(req).await;
     }
     let max_bytes = state.max_body_bytes;
-    let path = req.uri().path().to_string();
+    let is_v1 = req.uri().path().starts_with("/v1/");
 
     if let Some(cl) = req
         .headers()
@@ -50,7 +50,7 @@ pub async fn body_limit_middleware(
     {
         if cl > max_bytes {
             state.metrics.record_too_large();
-            return payload_too_large_response(&path, max_bytes);
+            return payload_too_large_response(is_v1, max_bytes);
         }
     }
 
@@ -62,7 +62,7 @@ pub async fn body_limit_middleware(
         }
         Err(_) => {
             state.metrics.record_too_large();
-            payload_too_large_response(&path, max_bytes)
+            payload_too_large_response(is_v1, max_bytes)
         }
     }
 }

@@ -52,6 +52,8 @@ pub const MID_VRAM_REGIME_THRESHOLD_MIB: f64 = 10_240.0;
 pub const RUNTIME_RAM_OVERHEAD_MAX_MIB: f64 = 1536.0;
 /// OS safety headroom for large host-resident weight allocations (protects Swap=0 hosts such as T4 12 GiB).
 pub const HOST_RAM_ADMISSION_MARGIN_MIB: f64 = 1024.0;
+/// Conservative static mmap residency fraction matching `zwaan_admission.h::kDefaultFileResidencyFrac` (Z10B-05).
+pub const DEFAULT_FILE_RESIDENCY_FRAC: f64 = 0.85;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -571,7 +573,7 @@ fn host_ram_components_for_plan(plan: &PlacementPlan) -> (f64, f64, f64) {
         && plan.memory_regime != MemoryRegime::R4UnifiedUma
         && plan.host_weights_mib > 0.0;
     let effective_weights_mib = if is_file_backed_mmap {
-        plan.host_weights_mib * 0.85
+        plan.host_weights_mib * DEFAULT_FILE_RESIDENCY_FRAC
     } else {
         plan.host_weights_mib
     };

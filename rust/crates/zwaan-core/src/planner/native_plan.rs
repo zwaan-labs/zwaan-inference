@@ -307,6 +307,7 @@ pub fn plan_native_placement_with_caps(
             None,
             runtime_caps,
             measurement_phase,
+            default_cpu_threads(),
         );
     };
     let caps = &layout_ref.capabilities;
@@ -321,6 +322,7 @@ pub fn plan_native_placement_with_caps(
             Some(layout_ref),
             runtime_caps,
             measurement_phase,
+            default_cpu_threads(),
         );
     }
 
@@ -375,6 +377,7 @@ pub fn plan_native_placement_with_caps(
     let mut last_budget_err: Option<String> = None;
     let mut last_unsupported_err: Option<ZwaanError> = None;
 
+    let def_threads = default_cpu_threads();
     for &ctx in &grid.selectable_contexts {
         attempted_contexts.push(ctx);
         for kv in &grid.selectable_kvs {
@@ -392,6 +395,7 @@ pub fn plan_native_placement_with_caps(
                 Some(layout_ref),
                 runtime_caps,
                 measurement_phase,
+                def_threads,
             ) {
                 Ok(p) => {
                     if uses_auto && p.placement.use_upstream_fit {
@@ -575,6 +579,7 @@ pub fn plan_native_placement_with_caps(
                 Some(layout_ref),
                 runtime_caps,
                 measurement_phase,
+                def_threads,
             ) {
                 if ap.placement.mode == PlacementMode::FullGpu {
                     full_gpu_feasible = true;
@@ -696,6 +701,7 @@ fn plan_native_once(
     layout: Option<&GgufLayout>,
     runtime_caps: NativeRuntimeCaps,
     measurement_phase: VramMeasurementPhase,
+    precomputed_threads: (usize, usize),
 ) -> Result<NativeExecutionPlan> {
     let (selected_gpu, active_backend, free_vram_mib, is_uma) =
         resolve_target_gpu_budget(cfg, gpu)?;
@@ -706,7 +712,7 @@ fn plan_native_once(
         ));
     }
 
-    let (def_threads, def_threads_batch) = default_cpu_threads();
+    let (def_threads, def_threads_batch) = precomputed_threads;
     let threads = cfg.threads.unwrap_or(def_threads);
     let threads_batch = cfg.threads_batch.unwrap_or(def_threads_batch);
     let live_ram = free_ram_mib.is_none().then(read_ram_metrics).flatten();

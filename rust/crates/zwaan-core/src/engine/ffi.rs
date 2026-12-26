@@ -657,7 +657,7 @@ impl ZwaanEngineSymbols {
             kv_migrate_seq: opt_sym!(b"zwaan_kv_migrate_seq\0"),
             context_get_exec_stats: opt_sym!(b"zwaan_context_get_exec_stats\0"),
             tokenize: sym!(b"zwaan_tokenize\0", b"argus_tokenize\0"),
-            token_to_piece: sym!(b"zwaan_token_to_piece\0", b"zwaan_token_to_piece\0"),
+            token_to_piece: sym!(b"zwaan_token_to_piece\0", b"argus_token_to_piece\0"),
             detokenize: sym!(b"zwaan_detokenize\0", b"argus_detokenize\0"),
             token_is_eog: sym!(b"zwaan_token_is_eog\0", b"argus_token_is_eog\0"),
             apply_chat_template: sym!(

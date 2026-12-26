@@ -260,7 +260,9 @@ impl<E: BatchEngine> Scheduler<E> {
             if recreated {
                 self.snap.context_recreations += 1;
                 self.prev_exec_stats = self.engine.exec_stats();
+                self.seq_owner_gen.clear();
                 self.clear_prefix_state_after_recreate();
+                self.admission.reset_all();
             }
             for rid in all_active {
                 self.finish_and_reclaim(
@@ -325,7 +327,9 @@ impl<E: BatchEngine> Scheduler<E> {
         }
 
         if !req.state.is_terminal_outcome() && req.state != RequestState::Reclaimed {
-            let _ = req.transition(outcome);
+            if let Err(err) = req.transition(outcome) {
+                tracing::debug!(req_id = req_id.0, from = ?req.state, to = ?outcome, error = %err, "unexpected terminal state transition");
+            }
         }
 
         // Release prefix-cache pins and either retain a cleanly completed slot or reclaim it.

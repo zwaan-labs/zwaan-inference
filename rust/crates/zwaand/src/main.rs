@@ -236,10 +236,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         #[cfg(unix)]
         let terminate = async {
-            if let Ok(mut sig) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            {
-                sig.recv().await;
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sig) => {
+                    sig.recv().await;
+                }
+                Err(err) => {
+                    error!(error = %err, "failed to install SIGTERM handler; falling back to Ctrl+C");
+                    std::future::pending::<()>().await;
+                }
             }
         };
         #[cfg(not(unix))]

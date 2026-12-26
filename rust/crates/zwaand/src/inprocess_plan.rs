@@ -109,6 +109,7 @@ pub(crate) struct ResolvedInProcessPlan {
     pub summary: String,
     pub hw_snap: HardwareExecutionSnapshot,
     pub vram_reserve_bytes: Option<u64>,
+    pub weight_split_bytes: Option<(u64, u64)>,
 }
 
 /// Minimal tokenizer/chat-template adapter so unit/integration tests can exercise the full
@@ -478,7 +479,7 @@ pub(crate) fn resolve_inprocess_params(
         vram_margin_bytes: cfg
             .vram_reserve_mib
             .filter(|&m| m > 0.0)
-            .map(|m| (m * 1_048_576.0) as u64)
+            .map(|m| (m * 1_048_576.0).round() as u64)
             .unwrap_or(0),
         ram_reserve_bytes: cfg
             .ram_reserve
@@ -495,7 +496,17 @@ pub(crate) fn resolve_inprocess_params(
         .filter(|m| m.is_finite() && *m > 0.0)
         .map(|m| (m * 1_048_576.0).round() as u64);
 
+    let mut weight_split_bytes: Option<(u64, u64)> = None;
     if let Some(pl) = placement {
+        let gpu_w = pl.resource_budget.gpu_weights_bytes;
+        let host_w = if pl.host_weights_mib.is_finite() && pl.host_weights_mib > 0.0 {
+            (pl.host_weights_mib * 1_048_576.0).round() as u64
+        } else {
+            0
+        };
+        if gpu_w > 0 || host_w > 0 {
+            weight_split_bytes = Some((gpu_w, host_w));
+        }
         mp.n_gpu_layers = pl.n_gpu_layers;
         if let Some(explicit) = cfg.n_cpu_moe {
             mp.n_cpu_moe = explicit as i32;
@@ -595,6 +606,7 @@ pub(crate) fn resolve_inprocess_params(
         summary,
         hw_snap,
         vram_reserve_bytes: planned_vram_reserve_bytes,
+        weight_split_bytes,
     })
 }
 

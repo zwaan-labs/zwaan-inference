@@ -397,8 +397,14 @@ impl SafetyFloorTracker {
             }
         }
         if self.caps.has_discrete_vram {
-            if let Some(free_b) = mib_to_bytes(gpu.free_mib) {
-                self.vram.observe(free_b, phase, dt_ms);
+            if let Some(free_mib) = gpu
+                .select_gpu(None, None)
+                .map(|g| g.free_mib)
+                .or_else(|| gpu.gpus.is_empty().then_some(gpu.free_mib))
+            {
+                if let Some(free_b) = mib_to_bytes(free_mib) {
+                    self.vram.observe(free_b, phase, dt_ms);
+                }
             }
         }
     }

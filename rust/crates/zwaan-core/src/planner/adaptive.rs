@@ -577,6 +577,31 @@ pub struct AdaptivePlanReport {
     pub explainability: Option<PlanExplainability>,
 }
 
+impl AdaptiveHwSnapshot {
+    /// Apply validated measurements from a `zwaan.hw_probe.v1` report (`Z10B-03`), preserving
+    /// analytical fallbacks whenever PCIe/DDR probing was skipped (UMA/D3cold) or exceeded IQR bounds.
+    pub fn apply_live_probe(
+        &mut self,
+        probe: &crate::hw_discovery::probe_bridge::AdaptiveProbeReport,
+        runtime_status: &str,
+    ) {
+        if let Some((ddr_gbs, threads)) = probe.reliable_ddr_peak_gbs() {
+            self.ddr_peak_gbs = ddr_gbs;
+            self.ddr_optimal_threads = threads;
+            self.ddr_bw_measured = true;
+        }
+        if let Some(ref mut gpu) = self.gpu {
+            if let Some((h2d_pin, _d2h_pin, h2d_pageable)) =
+                probe.reliable_pcie_gbs(gpu.is_unified_memory, runtime_status)
+            {
+                gpu.pcie_h2d_pinned_gbs = h2d_pin;
+                gpu.pcie_h2d_pageable_gbs = h2d_pageable;
+                gpu.pcie_bw_measured = true;
+            }
+        }
+    }
+}
+
 /// D1-D5 entrypoint: enumerate candidates, score analytically, explain rejections, and refuse unsafe fits.
 pub fn plan_adaptive_execution(
     layout: &GgufLayout,

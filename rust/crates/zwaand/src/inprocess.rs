@@ -142,6 +142,8 @@ pub struct GenerationRequest {
     pub prompt: String,
     pub messages: Option<Vec<ChatMessage>>,
     pub sampling: SamplingParams,
+    pub frequency_penalty: f32,
+    pub presence_penalty: f32,
     pub max_tokens: u32,
     pub stop_sequences: Vec<String>,
 }
@@ -586,6 +588,7 @@ impl InProcessRuntime {
             let sched_cfg = resolved.sched_cfg;
             let summary = resolved.summary;
             let hw_snap = resolved.hw_snap;
+            let weight_split_bytes = resolved.weight_split_bytes;
             let model = Arc::new(
                 engine
                     .load_model(&model_path, &model_params)
@@ -601,7 +604,7 @@ impl InProcessRuntime {
                     .create_context(&ctx_params)
                     .map_err(|e| e.to_string())?
             };
-            let batch_engine = NativeBatchEngine::new(
+            let mut batch_engine = NativeBatchEngine::new(
                 Arc::clone(&model),
                 ctx,
                 ctx_params.clone(),
@@ -609,6 +612,9 @@ impl InProcessRuntime {
                 caps.backend_name.clone(),
             )
             .map_err(|e| e.to_string())?;
+            if let Some((gpu_w, host_w)) = weight_split_bytes {
+                batch_engine = batch_engine.with_weight_split(gpu_w, host_w);
+            }
             let out_cap = sched_cfg.output_buffer_capacity;
             let worker = start_scheduler_worker_with_headroom(
                 batch_engine,
@@ -780,6 +786,8 @@ impl InProcessRuntime {
 
         let sampling_ex = SamplingExParams {
             base: req.sampling,
+            frequency_penalty: req.frequency_penalty,
+            presence_penalty: req.presence_penalty,
             ..SamplingExParams::default()
         };
         let cancel_flag = Arc::new(AtomicBool::new(false));

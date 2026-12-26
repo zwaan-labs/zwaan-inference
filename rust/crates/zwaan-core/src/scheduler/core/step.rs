@@ -30,6 +30,7 @@ impl<E: BatchEngine> Scheduler<E> {
         did_work |= self.sweep_cancellations(t_sched0);
 
         // 3. Fault-injection test hook: verify invalid state transition guard catches bad transitions.
+        #[cfg(any(test, debug_assertions))]
         if self.faults.inject_invalid_state_transition {
             self.faults.inject_invalid_state_transition = false;
             if let Some(&rid) = self.queue.front() {
@@ -121,16 +122,22 @@ impl<E: BatchEngine> Scheduler<E> {
                 let end = item.start_pos + item.tokens_len;
                 for p in item.start_pos..end {
                     let tok = req.token_at_pos(p);
+                    #[cfg(any(test, debug_assertions))]
                     let bad_pos = if self.faults.corrupt_prompt_position && p == item.start_pos {
                         (p as i32) + 7
                     } else {
                         p as i32
                     };
+                    #[cfg(not(any(test, debug_assertions)))]
+                    let bad_pos = p as i32;
+                    #[cfg(any(test, debug_assertions))]
                     let mapped_sid = if self.faults.corrupt_req_to_seq_map {
                         item.seq_slot.seq_id + 99
                     } else {
                         item.seq_slot.seq_id
                     };
+                    #[cfg(not(any(test, debug_assertions)))]
+                    let mapped_sid = item.seq_slot.seq_id;
                     batch_tokens.push(tok);
                     batch_pos.push(bad_pos);
                     batch_sids.push(mapped_sid);
@@ -142,15 +149,27 @@ impl<E: BatchEngine> Scheduler<E> {
                 }
                 prefill_tokens_total += item.tokens_len;
             } else {
-                let last_tok = *req
-                    .output_tokens
-                    .last()
-                    .expect("decoding req has output token");
+                let Some(&last_tok) = req.output_tokens.last() else {
+                    let broken_id = item.req_id;
+                    self.fail_batch(
+                        &plan,
+                        &format!(
+                            "invariant violation: decoding req {} has no output token",
+                            broken_id.0
+                        ),
+                        t_sched0,
+                        false,
+                    );
+                    return true;
+                };
+                #[cfg(any(test, debug_assertions))]
                 let mapped_sid = if self.faults.corrupt_req_to_seq_map {
                     item.seq_slot.seq_id + 99
                 } else {
                     item.seq_slot.seq_id
                 };
+                #[cfg(not(any(test, debug_assertions)))]
+                let mapped_sid = item.seq_slot.seq_id;
                 batch_tokens.push(last_tok);
                 batch_pos.push(item.start_pos as i32);
                 batch_sids.push(mapped_sid);
@@ -162,6 +181,7 @@ impl<E: BatchEngine> Scheduler<E> {
 
         // Verify ownership & invariant before invoking native engine.
         for (&sid, _) in batch_sids.iter().zip(batch_pos.iter()) {
+            #[cfg(any(test, debug_assertions))]
             if self.faults.corrupt_req_to_seq_map {
                 let _ = self.validate_seq_owner_map(&batch_sids, &plan);
                 self.faults.corrupt_req_to_seq_map = false;
@@ -185,6 +205,7 @@ impl<E: BatchEngine> Scheduler<E> {
         }
 
         // Fault-injection check for prompt position continuity.
+        #[cfg(any(test, debug_assertions))]
         if self.faults.corrupt_prompt_position {
             self.faults.corrupt_prompt_position = false;
             if let Err(msg) = self.validate_batch_positions(&plan, &batch_pos) {
@@ -194,6 +215,7 @@ impl<E: BatchEngine> Scheduler<E> {
         }
 
         // Fault-injection check for shared KV corruption detection.
+        #[cfg(any(test, debug_assertions))]
         if self.faults.inject_corrupt_shared_kv_detect {
             self.faults.inject_corrupt_shared_kv_detect = false;
             self.fail_batch(
@@ -270,6 +292,7 @@ impl<E: BatchEngine> Scheduler<E> {
 
         // 8. Execute single shared native graph evaluation.
         let t_eval0 = Instant::now();
+        #[cfg(any(test, debug_assertions))]
         let eval_res = if self.faults.fail_eval_on_step == Some(self.snap.steps_executed) {
             self.faults.fail_eval_on_step = None;
             Err(crate::engine::EngineError::Native {
@@ -280,6 +303,10 @@ impl<E: BatchEngine> Scheduler<E> {
             self.engine
                 .eval_batch(&batch_tokens, &batch_pos, &batch_sids, &batch_mask)
         };
+        #[cfg(not(any(test, debug_assertions)))]
+        let eval_res = self
+            .engine
+            .eval_batch(&batch_tokens, &batch_pos, &batch_sids, &batch_mask);
         let eval_us = t_eval0.elapsed().as_micros() as u64;
 
         if let Err(err) = eval_res {
@@ -355,8 +382,14 @@ impl<E: BatchEngine> Scheduler<E> {
             }
         }
 
+        #[cfg(any(test, debug_assertions))]
         let mut output_routing_fault = self.faults.corrupt_output_routing;
-        self.faults.corrupt_output_routing = false;
+        #[cfg(any(test, debug_assertions))]
+        {
+            self.faults.corrupt_output_routing = false;
+        }
+        #[cfg(not(any(test, debug_assertions)))]
+        let output_routing_fault = false;
 
         let mut to_complete: Vec<(RequestId, FinishReason)> = Vec::new();
         let mut to_cancel: Vec<RequestId> = Vec::new();
@@ -366,10 +399,16 @@ impl<E: BatchEngine> Scheduler<E> {
 
         for (out_idx, (_, req_id, expected_slot, was_prefill)) in output_order.iter().enumerate() {
             // Optional fault-injection check for misrouted output slots.
+            #[cfg(any(test, debug_assertions))]
             let routed_req_id = if output_routing_fault && output_order.len() > 1 && out_idx == 0 {
                 output_routing_fault = false;
                 output_order[1].1
             } else {
+                *req_id
+            };
+            #[cfg(not(any(test, debug_assertions)))]
+            let routed_req_id = {
+                let _ = output_routing_fault;
                 *req_id
             };
             if routed_req_id != *req_id {
@@ -420,6 +459,7 @@ impl<E: BatchEngine> Scheduler<E> {
             }
 
             let step_index = req.output_tokens.len();
+            #[cfg(any(test, debug_assertions))]
             if self.faults.inject_duplicate_token && step_index > 0 {
                 self.faults.inject_duplicate_token = false;
                 to_fail.push((
@@ -491,6 +531,11 @@ impl<E: BatchEngine> Scheduler<E> {
                         continue;
                     }
                     SlowConsumerPolicy::PauseScheduling { .. } => {
+                        let hard_cap = self.cfg.output_buffer_capacity.saturating_mul(4).max(64);
+                        if req.pending_events.len() >= hard_cap {
+                            to_complete.push((*req_id, FinishReason::OutputBackpressureTimeout));
+                            continue;
+                        }
                         req.pending_events.push_back(ev);
                         req.paused_since.get_or_insert(after_exec);
                     }

@@ -54,7 +54,9 @@ pub fn cached_hardware_snapshot(backend_name: &str, refresh: bool) -> HardwareEx
     let profile = discover_hardware_profile(false);
     let tel = collect_host_telemetry(true);
     let primary_gpu = profile.primary_gpu();
-    let gpu_metric = tel.gpu.gpus.first();
+    let gpu_metric = tel
+        .gpu
+        .select_gpu(primary_gpu.map(|g| g.bus_id.as_str()), None);
     let is_cpu_backend = backend_name.eq_ignore_ascii_case("cpu")
         || profile.primary_backend == GpuBackendKind::CpuOnly;
 

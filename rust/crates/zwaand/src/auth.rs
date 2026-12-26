@@ -16,8 +16,9 @@ use crate::request_id::typed_json_error;
 
 const MIN_REMOTE_TOKEN_LEN: usize = 16;
 
-/// Constant-time byte-slice equality without early return on length mismatch.
-/// Uses `std::hint::black_box` to inhibit compiler short-circuiting.
+/// Constant-time-style byte-slice equality over `0..max(a.len(), b.len())` with no early return.
+/// Compares raw bytes directly (no SHA-256 hashing); uses `std::hint::black_box` to inhibit
+/// short-circuiting. Note: loop iteration count tracks `max(a.len(), b.len())`.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let max_len = a.len().max(b.len());
     let mut diff: u64 = (a.len() ^ b.len()) as u64;

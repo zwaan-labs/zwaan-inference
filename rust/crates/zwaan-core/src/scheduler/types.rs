@@ -682,7 +682,8 @@ pub struct SchedulerSnapshot {
     pub prefix_cache: PrefixCacheTelemetry,
 }
 
-/// Test-only deterministic fault-injection knobs (all disabled by default).
+/// Test/debug-only deterministic fault-injection knobs (compiled out in release builds, Z10B-08).
+#[cfg(any(test, debug_assertions))]
 #[derive(Debug, Clone, Default)]
 pub struct SchedulerFaultConfig {
     pub corrupt_req_to_seq_map: bool,

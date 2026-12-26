@@ -1,8 +1,10 @@
 //! Compressed radix trie node storage, hashing, edge splitting, and pruning.
 
+use super::types::PrefixCacheCompatKey;
 use std::collections::HashMap;
 
-use super::types::PrefixCacheCompatKey;
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
 pub(super) struct TrieNode {
     pub(super) parent: Option<u64>,
@@ -13,25 +15,20 @@ pub(super) struct TrieNode {
 }
 
 pub(super) fn default_token_hash(tok: i32) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for b in tok.to_le_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+    crate::hw_discovery::fnv1a_64_bytes(&tok.to_le_bytes())
 }
 
 pub(super) fn fnv1a_str(h: &mut u64, s: &str) {
-    for b in s.as_bytes() {
-        *h ^= *b as u64;
-        *h = h.wrapping_mul(0x0100_0000_01b3);
+    for &b in s.as_bytes() {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(FNV_PRIME);
     }
     *h ^= 0xff;
-    *h = h.wrapping_mul(0x0100_0000_01b3);
+    *h = h.wrapping_mul(FNV_PRIME);
 }
 
 pub(super) fn default_compat_hash(k: &PrefixCacheCompatKey) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut h = FNV_OFFSET;
     fnv1a_str(&mut h, &k.isolation_domain);
     fnv1a_str(&mut h, &k.model_sha256);
     fnv1a_str(&mut h, &k.model_revision);
@@ -43,8 +40,8 @@ pub(super) fn default_compat_hash(k: &PrefixCacheCompatKey) -> u64 {
     fnv1a_str(&mut h, &k.kv_dtype_v);
     fnv1a_str(&mut h, &k.exec_config_digest);
     for b in k.block_size.to_le_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
     }
     fnv1a_str(&mut h, &k.position_semantics);
     h
@@ -139,18 +136,15 @@ impl RadixTrie {
         let mut pos = 0usize;
         while pos < tokens.len() {
             let h = (self.token_hash_fn)(tokens[pos]);
-            let bucket = self.nodes[&cur]
-                .children
-                .get(&h)
-                .cloned()
-                .unwrap_or_default();
             let mut match_info: Option<(u64, usize, usize)> = None;
-            for cid in bucket {
-                let edge = &self.nodes[&cid].edge_tokens;
-                let lcp = common_prefix_len(edge, &tokens[pos..]);
-                if lcp > 0 {
-                    match_info = Some((cid, lcp, edge.len()));
-                    break;
+            if let Some(bucket) = self.nodes[&cur].children.get(&h) {
+                for &cid in bucket {
+                    let edge = &self.nodes[&cid].edge_tokens;
+                    let lcp = common_prefix_len(edge, &tokens[pos..]);
+                    if lcp > 0 {
+                        match_info = Some((cid, lcp, edge.len()));
+                        break;
+                    }
                 }
             }
             let Some((cid, lcp, edge_len)) = match_info else {
@@ -183,7 +177,10 @@ impl RadixTrie {
             }
             let mid_id = self.next_node_id;
             self.next_node_id = self.next_node_id.saturating_add(1);
-            let old_edge = self.nodes[&cid].edge_tokens.clone();
+            let old_edge = {
+                let node = self.nodes.get_mut(&cid).expect("child node exists");
+                std::mem::take(&mut node.edge_tokens)
+            };
             let prefix_edge = old_edge[..lcp].to_vec();
             let suffix_edge = old_edge[lcp..].to_vec();
             let mid_depth = self.nodes[&cur].depth_tokens + lcp;

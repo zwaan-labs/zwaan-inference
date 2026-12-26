@@ -212,6 +212,7 @@ pub struct ZwaanConfig {
     pub p3_buffers: P3BuffersSetting,
     pub vram_profile: String,
     pub vram_reserve_mib: Option<f64>,
+    /// Explicit host RAM reserve in GiB (enforced by admission and closed-loop control).
     pub ram_reserve: Option<u32>,
     pub no_host: Option<bool>,
     pub mmap_policy: Option<String>,
@@ -473,6 +474,11 @@ pub fn validate_safe_path_str(raw: &str, label: &str, forbid_parent_dir: bool) -
 impl ZwaanConfig {
     pub fn uses_auto_memory_config(&self) -> bool {
         self.num_ctx == AUTO_NUM_CTX || self.kv_cache_type == "auto"
+    }
+
+    /// Convert explicit `ram_reserve` (GiB) to MiB for admission planning.
+    pub fn ram_reserve_mib(&self) -> Option<f64> {
+        self.ram_reserve.map(|g| f64::from(g) * 1024.0)
     }
 
     /// Resolve effective KV dtype for the native engine: absent legacy schema-v3 defaults

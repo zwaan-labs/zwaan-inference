@@ -27,9 +27,12 @@ namespace zwaan::native {
 
 struct Qwen2LayerWeights {
     ggml_tensor * attn_norm          = nullptr;
+    ggml_tensor * attn_norm_b        = nullptr;
     ggml_tensor * attn_q_norm        = nullptr;
     ggml_tensor * attn_k_norm        = nullptr;
     ggml_tensor * attn_post_norm     = nullptr;
+    ggml_tensor * wqkv_dense         = nullptr; // fused attn_qkv.weight (phi3/phimoe/mistral3/openai-moe)
+    ggml_tensor * bqkv_dense         = nullptr;
     ggml_tensor * wq                 = nullptr;
     ggml_tensor * bq                 = nullptr;
     ggml_tensor * wk                 = nullptr;
@@ -38,7 +41,17 @@ struct Qwen2LayerWeights {
     ggml_tensor * bv                 = nullptr;
     ggml_tensor * wo                 = nullptr;
     ggml_tensor * bo                 = nullptr;
+    ggml_tensor * attn_sinks         = nullptr; // openai-moe learned attention sinks [n_head]
+    // MLA tensors (deepseek2)
+    ggml_tensor * wq_a               = nullptr;
+    ggml_tensor * wq_a_norm          = nullptr;
+    ggml_tensor * wq_b               = nullptr;
+    ggml_tensor * wkv_a_mqa          = nullptr;
+    ggml_tensor * wkv_a_norm         = nullptr;
+    ggml_tensor * wk_b               = nullptr;
+    ggml_tensor * wv_b               = nullptr;
     ggml_tensor * ffn_norm           = nullptr;
+    ggml_tensor * ffn_norm_b         = nullptr;
     ggml_tensor * ffn_post_norm      = nullptr;
     ggml_tensor * ffn_gate           = nullptr;
     ggml_tensor * ffn_gate_b         = nullptr;
@@ -47,6 +60,8 @@ struct Qwen2LayerWeights {
     ggml_tensor * ffn_down           = nullptr;
     ggml_tensor * ffn_down_b         = nullptr;
     ggml_tensor * rope_freqs          = nullptr;
+    ggml_tensor * rope_long           = nullptr;
+    ggml_tensor * rope_short          = nullptr;
     ggml_tensor * layer_out_scale     = nullptr;
     ggml_tensor * per_layer_inp_gate  = nullptr;
     ggml_tensor * per_layer_proj      = nullptr;
@@ -54,10 +69,14 @@ struct Qwen2LayerWeights {
     // MoE tensors (nullptr on dense layers)
     ggml_tensor * ffn_gate_inp       = nullptr;
     ggml_tensor * ffn_gate_inp_b     = nullptr;
+    ggml_tensor * ffn_exp_probs_b    = nullptr; // DeepSeek V3 selection bias [n_expert]
     ggml_tensor * ffn_gate_inp_s     = nullptr; // Gemma 4 MoE router input scale
     ggml_tensor * ffn_gate_exps      = nullptr;
+    ggml_tensor * ffn_gate_exps_b    = nullptr; // openai-moe [n_ff_exp, n_expert]
     ggml_tensor * ffn_up_exps        = nullptr;
+    ggml_tensor * ffn_up_exps_b      = nullptr; // openai-moe [n_ff_exp, n_expert]
     ggml_tensor * ffn_down_exps      = nullptr;
+    ggml_tensor * ffn_down_exps_b    = nullptr; // openai-moe [n_embd, n_expert]
     ggml_tensor * ffn_down_exps_s    = nullptr; // Gemma 4 per-expert down scale
     ggml_tensor * ffn_gate_up_exps   = nullptr;
     ggml_tensor * ffn_pre_norm_2     = nullptr; // Gemma 4 MoE expert branch pre-norm
@@ -213,6 +232,7 @@ public:
 
     ggml_tensor * tok_embd() const { return tok_embd_; }
     ggml_tensor * output_norm() const { return output_norm_; }
+    ggml_tensor * output_norm_b() const { return output_norm_b_; }
     ggml_tensor * output() const { return output_; }
     ggml_tensor * output_b() const { return output_b_; }
     ggml_tensor * per_layer_tok_embd() const { return per_layer_tok_embd_; }
@@ -241,6 +261,7 @@ private:
 
     ggml_tensor *                        tok_embd_             = nullptr;
     ggml_tensor *                        output_norm_          = nullptr;
+    ggml_tensor *                        output_norm_b_        = nullptr;
     ggml_tensor *                        output_               = nullptr;
     ggml_tensor *                        output_b_             = nullptr;
     ggml_tensor *                        per_layer_tok_embd_   = nullptr;

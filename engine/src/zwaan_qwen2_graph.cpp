@@ -536,34 +536,64 @@ bool Qwen2Runner::build_graph(
             ? arch.attn_scale
             : (1.0f / std::sqrt(static_cast<float>(hd_k)));
         const float kq_scale = arch.prescale_q ? 1.0f : attn_scale;
-        const bool has_kv_l = (lw.wk != nullptr);
+        const bool has_kv_l = (lw.wk != nullptr || lw.wqkv_dense != nullptr || lw.wkv_a_mqa != nullptr);
         ggml_tensor * layer_mask = is_swa ? cur_mask_swa : cur_mask;
         ggml_tensor * inpSA = inpL;
+        ggml_tensor * eff_rope_factors = lw.rope_freqs;
+        if (!eff_rope_factors && arch.rope_scaling.type == RopeScalingType::LongRope) {
+            const bool use_long = (arch.rope_scaling.n_ctx_orig > 0 && cfg_.n_ctx > arch.rope_scaling.n_ctx_orig);
+            eff_rope_factors = use_long ? lw.rope_long : lw.rope_short;
+        }
 
         // 3a. Attention pre-norm (skipped for PostNorm-only architectures such as OLMo2)
         ggml_tensor * cur = (lw.attn_norm != nullptr)
-            ? ops::build_norm(ctx, inpL, lw.attn_norm, nullptr, arch.norm_kind, arch.norm_eps)
+            ? ops::build_norm(ctx, inpL, lw.attn_norm, lw.attn_norm_b, arch.norm_kind, arch.norm_eps)
             : inpL;
         if (lw.attn_norm != nullptr) {
             ops::set_indexed_name(cur, "attn_norm", layer_idx);
         }
 
-        // 3b. Q projection (+ K/V projections when layer owns KV cache)
-        ggml_tensor * Qcur = ggml_mul_mat(ctx, lw.wq, cur);
-        if (lw.bq) { Qcur = ggml_add(ctx, Qcur, lw.bq); }
-        ops::set_indexed_name(Qcur, "Qcur_proj", layer_idx);
-        Qcur = ggml_reshape_3d(ctx, Qcur, hd_k, arch.n_head, cur_n_rows);
-
+        if (arch.is_mla_arch()) {
+            const bool layer_is_ring = false;
+            const int32_t layer_n_kv = layer_is_ring ? n_kv_swa : n_kv;
+            cur = mla::build_mla_attention(
+                ctx, gf, cur, lw, arch, cur_pos, inp_kv_idxs, layer_mask,
+                kv_k_layer(layer_idx), kv_v_layer(layer_idx),
+                kv_build_k_read_view(ctx, layer_idx, layer_n_kv),
+                kv_build_v_read_view(ctx, layer_idx, layer_n_kv),
+                use_flash_attn_, cur_n_rows, layer_idx, eff_rope_factors);
+        } else {
+        // 3b. Q projection (+ K/V projections when layer owns KV cache; supports fused attn_qkv)
+        ggml_tensor * Qcur = nullptr;
         ggml_tensor * Kcur = nullptr;
         ggml_tensor * Vcur = nullptr;
-        if (has_kv_l) {
-            Kcur = ggml_mul_mat(ctx, lw.wk, cur);
-            if (lw.bk) { Kcur = ggml_add(ctx, Kcur, lw.bk); }
-            ops::set_indexed_name(Kcur, "Kcur_proj", layer_idx);
-            // Gemma 4 v_fallback_to_k: when attn_v.weight is absent, V reads raw pre-norm Kcur.
-            Vcur = lw.wv ? ggml_mul_mat(ctx, lw.wv, cur) : Kcur;
-            if (lw.bv) { Vcur = ggml_add(ctx, Vcur, lw.bv); }
+        if (lw.wqkv_dense) {
+            ggml_tensor * qkv = ggml_mul_mat(ctx, lw.wqkv_dense, cur);
+            if (lw.bqkv_dense) { qkv = ggml_add(ctx, qkv, lw.bqkv_dense); }
+            const int64_t q_dim = arch.n_head * hd_k;
+            const int64_t k_dim = hkv_l * hd_k;
+            const int64_t v_dim = hkv_l * hd_v;
+            const size_t  esize = ggml_element_size(qkv);
+            Qcur = ggml_cont(ctx, ggml_view_2d(ctx, qkv, q_dim, cur_n_rows, qkv->nb[1], 0));
+            Kcur = ggml_cont(ctx, ggml_view_2d(ctx, qkv, k_dim, cur_n_rows, qkv->nb[1], static_cast<size_t>(q_dim) * esize));
+            Vcur = ggml_cont(ctx, ggml_view_2d(ctx, qkv, v_dim, cur_n_rows, qkv->nb[1], static_cast<size_t>(q_dim + k_dim) * esize));
+            Qcur = ggml_reshape_3d(ctx, Qcur, hd_k, arch.n_head, cur_n_rows);
             Kcur = ggml_reshape_3d(ctx, Kcur, hd_k, hkv_l, cur_n_rows);
+        } else {
+            Qcur = ggml_mul_mat(ctx, lw.wq, cur);
+            if (lw.bq) { Qcur = ggml_add(ctx, Qcur, lw.bq); }
+            ops::set_indexed_name(Qcur, "Qcur_proj", layer_idx);
+            Qcur = ggml_reshape_3d(ctx, Qcur, hd_k, arch.n_head, cur_n_rows);
+
+            if (has_kv_l) {
+                Kcur = ggml_mul_mat(ctx, lw.wk, cur);
+                if (lw.bk) { Kcur = ggml_add(ctx, Kcur, lw.bk); }
+                ops::set_indexed_name(Kcur, "Kcur_proj", layer_idx);
+                // Gemma 4 v_fallback_to_k: when attn_v.weight is absent, V reads raw pre-norm Kcur.
+                Vcur = lw.wv ? ggml_mul_mat(ctx, lw.wv, cur) : Kcur;
+                if (lw.bv) { Vcur = ggml_add(ctx, Vcur, lw.bv); }
+                Kcur = ggml_reshape_3d(ctx, Kcur, hd_k, hkv_l, cur_n_rows);
+            }
         }
 
         // 3c. Optional Q/K normalization (Qwen3, Qwen3MoE, Gemma3, Gemma4, OLMo2, OLMoE) + Gemma4 V norm
@@ -583,18 +613,20 @@ bool Qwen2Runner::build_graph(
             ops::set_indexed_name(Vcur, "Vcur_normed", layer_idx);
         }
 
-        // 3d. RoPE (Normal / NeoX / optional SWA base / optional proportional rope_freqs)
-        Qcur = ops::build_rope(ctx, Qcur, cur_pos, lw.rope_freqs, arch.rope_mode,
-                               rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale);
+        // 3d. RoPE (Normal / NeoX / SWA base / linear/YaRN/LongRoPE scaling)
+        Qcur = ops::build_rope(ctx, Qcur, cur_pos, eff_rope_factors, arch.rope_mode,
+                               rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale,
+                               nullptr, &arch.rope_scaling);
         ops::set_indexed_name(Qcur, "Qcur", layer_idx);
         if (has_kv_l) {
-            Kcur = ops::build_rope(ctx, Kcur, cur_pos, lw.rope_freqs, arch.rope_mode,
-                                   rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale);
+            Kcur = ops::build_rope(ctx, Kcur, cur_pos, eff_rope_factors, arch.rope_mode,
+                                   rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale,
+                                   nullptr, &arch.rope_scaling);
             ops::set_indexed_name(Kcur, "Kcur", layer_idx);
             ops::set_indexed_name(Vcur, "Vcur", layer_idx);
         }
 
-        // 3d-scale. Gemma2/Gemma3 pre-scale Q so attn_logit_softcap applies cleanly to Q*K^T.
+        // 3d-scale. Gemma2/Gemma3/Phi3 pre-scale Q so softcap/precision matches oracle.
         if (arch.prescale_q) {
             Qcur = ggml_scale(ctx, Qcur, attn_scale);
         }
@@ -621,7 +653,7 @@ bool Qwen2Runner::build_graph(
             ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_v_layer(layer_idx), v_flat, layer_kv_idxs));
         }
 
-        // 3f. Causal GQA/MQA/MHA Attention (FlashAttention or Standard) + optional softcap
+        // 3f. Causal GQA/MQA/MHA Attention (FlashAttention or Standard) + optional softcap & sinks
         ggml_tensor * q4 = ggml_view_4d(
             ctx, Qcur, Qcur->ne[0], Qcur->ne[1], cur_n_rows, 1,
             Qcur->nb[1], Qcur->nb[2], Qcur->nb[2] * cur_n_rows, 0);
@@ -632,6 +664,9 @@ bool Qwen2Runner::build_graph(
         if (use_flash_attn_) {
             cur = ggml_flash_attn_ext(ctx, q_perm, k_perm, v_perm, layer_mask,
                                       kq_scale, 0.0f, arch.attn_logit_softcap);
+            if (lw.attn_sinks) {
+                ggml_flash_attn_ext_set_sinks(cur, lw.attn_sinks);
+            }
             const int32_t fa_n_kv_max = (is_swa && arch.sliding_window > 0)
                 ? static_cast<int32_t>(std::min<int64_t>(arch.sliding_window, layer_n_kv))
                 : 0;
@@ -652,6 +687,9 @@ bool Qwen2Runner::build_graph(
             } else {
                 kq = ggml_soft_max_ext(ctx, kq, layer_mask, kq_scale, 0.0f);
             }
+            if (lw.attn_sinks) {
+                ggml_soft_max_add_sinks(kq, lw.attn_sinks);
+            }
             ggml_tensor * v_t = ggml_cont(ctx, ggml_transpose(ctx, v_perm));
             ggml_tensor * kqv = ggml_mul_mat(ctx, v_t, kq);
             cur = ggml_permute(ctx, kqv, 0, 2, 1, 3);
@@ -662,6 +700,7 @@ bool Qwen2Runner::build_graph(
         cur = ggml_mul_mat(ctx, lw.wo, cur);
         if (lw.bo) { cur = ggml_add(ctx, cur, lw.bo); }
         ops::set_indexed_name(cur, "attn_out", layer_idx);
+        } // end non-MLA attention
 
         // On last layer, slice to only the requested output token rows BEFORE running the final FFN!
         if (!prune_shared && il == arch.n_layers - 1 && slice_last_layer) {
@@ -669,8 +708,8 @@ bool Qwen2Runner::build_graph(
             inpSA = ggml_get_rows(ctx, inpSA, inp_out_id);
         }
 
-        // Optional post-attention norm (OLMo2, Gemma2, Gemma3)
-        if (lw.attn_post_norm != nullptr) {
+        // Optional post-attention norm (OLMo2, Gemma2, Gemma3; openai-moe applies attn_post_norm after residual!)
+        if (lw.attn_post_norm != nullptr && !arch.has_attn_post_norm_only) {
             cur = ops::build_norm(ctx, cur, lw.attn_post_norm, nullptr, arch.norm_kind, arch.norm_eps);
             ops::set_indexed_name(cur, "attn_post_norm", layer_idx);
         }
@@ -701,11 +740,16 @@ bool Qwen2Runner::build_graph(
             cur = ggml_add(ctx, mlp, cur_moe);
             ops::set_indexed_name(cur, "ffn_moe_combined", layer_idx);
         } else {
-            cur = (lw.ffn_norm != nullptr)
-                ? ops::build_norm(ctx, ffn_inp, lw.ffn_norm, nullptr, arch.norm_kind, arch.norm_eps)
-                : ffn_inp;
-            if (lw.ffn_norm != nullptr) {
-                ops::set_indexed_name(cur, "ffn_norm", layer_idx);
+            if (arch.has_attn_post_norm_only && lw.attn_post_norm != nullptr) {
+                cur = ops::build_norm(ctx, ffn_inp, lw.attn_post_norm, nullptr, arch.norm_kind, arch.norm_eps);
+                ops::set_indexed_name(cur, "attn_post_norm", layer_idx);
+            } else {
+                cur = (lw.ffn_norm != nullptr)
+                    ? ops::build_norm(ctx, ffn_inp, lw.ffn_norm, lw.ffn_norm_b, arch.norm_kind, arch.norm_eps)
+                    : ffn_inp;
+                if (lw.ffn_norm != nullptr) {
+                    ops::set_indexed_name(cur, "ffn_norm", layer_idx);
+                }
             }
 
             if (lw.ffn_gate_inp != nullptr) {
@@ -767,7 +811,7 @@ bool Qwen2Runner::build_graph(
                 ctx, res_hc, model_->hc_head_norm(), model_->hc_head_down(), model_->hc_head_up(),
                 nullptr, nullptr, arch.n_embd, arch.hc.count, arch.norm_eps, -1).mixed;
         } else {
-            cur = ops::build_norm(ctx, inpL, model_->output_norm(), nullptr, arch.norm_kind, arch.norm_eps);
+            cur = ops::build_norm(ctx, inpL, model_->output_norm(), model_->output_norm_b(), arch.norm_kind, arch.norm_eps);
         }
         ggml_set_name(cur, "result_norm");
 

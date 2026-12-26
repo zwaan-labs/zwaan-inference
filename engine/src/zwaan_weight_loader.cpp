@@ -176,7 +176,7 @@ MaterializeResult NativeWeightModel::materialize(
     size_t max_tensors = 0;
     size_t meta_mem_size = 0;
     if (arch.n_layers < 0 ||
-        !checked_mul_add_size(static_cast<size_t>(arch.n_layers), 44u, 24u, max_tensors) ||
+        !checked_mul_add_size(static_cast<size_t>(arch.n_layers), 56u, 32u, max_tensors) ||
         !checked_mul_add_size(ggml_tensor_overhead(), max_tensors, 4096u, meta_mem_size)) {
         return {false, "weight tensor metadata size overflow"};
     }
@@ -229,6 +229,9 @@ MaterializeResult NativeWeightModel::materialize(
         if (auto r = register_tensor(p_hc_u, offload_output, model->hc_head_up_); !r) { return r; }
     } else {
         if (auto r = register_tensor("output_norm.weight", offload_output, model->output_norm_); !r) { return r; }
+        if (arch.has_output_norm_bias) {
+            if (auto r = register_tensor("output_norm.bias", offload_output, model->output_norm_b_); !r) { return r; }
+        }
     }
 
     if (arch.tie_word_embeddings) {
@@ -272,6 +275,16 @@ MaterializeResult NativeWeightModel::materialize(
         // Placed on CPU or first GPU layer so ggml_rope_ext reads it directly.
         if (auto r = register_tensor("rope_freqs.weight", gpu_layers > 0, shared_rope_freqs); !r) { return r; }
     }
+    ggml_tensor * shared_rope_long  = nullptr;
+    ggml_tensor * shared_rope_short = nullptr;
+    if (arch.rope_scaling.has_longrope_factors) {
+        if (model->gguf_->find_tensor("rope_factors_long.weight") != nullptr) {
+            if (auto r = register_tensor("rope_factors_long.weight", gpu_layers > 0, shared_rope_long); !r) { return r; }
+        }
+        if (model->gguf_->find_tensor("rope_factors_short.weight") != nullptr) {
+            if (auto r = register_tensor("rope_factors_short.weight", gpu_layers > 0, shared_rope_short); !r) { return r; }
+        }
+    }
 
     // Per-layer tensors
     model->layers_.resize(static_cast<size_t>(arch.n_layers));
@@ -310,6 +323,9 @@ MaterializeResult NativeWeightModel::materialize(
         }
         if (bf.has_attn_norm) {
             if (auto r = register_tensor(p + "attn_norm.weight", lgpu, lw.attn_norm); !r) { return r; }
+            if (bf.has_attn_norm_bias) {
+                if (auto r = register_tensor(p + "attn_norm.bias", lgpu, lw.attn_norm_b); !r) { return r; }
+            }
         }
         if (bf.is_recurrent) {
             if (bf.has_fused_qkv_gate) {
@@ -333,6 +349,28 @@ MaterializeResult NativeWeightModel::materialize(
             }
             if (auto r = register_tensor(p + "ssm_norm.weight", lgpu, lw.ssm_norm); !r) { return r; }
             if (auto r = register_tensor(p + "ssm_out.weight", lgpu, lw.ssm_out); !r) { return r; }
+        } else if (arch.is_mla_arch()) {
+            if (bf.has_mla_q_a) {
+                if (auto r = register_tensor(p + "attn_q_a.weight", lgpu, lw.wq_a); !r) { return r; }
+                if (auto r = register_tensor(p + "attn_q_a_norm.weight", lgpu, lw.wq_a_norm); !r) { return r; }
+                if (auto r = register_tensor(p + "attn_q_b.weight", lgpu, lw.wq_b); !r) { return r; }
+            } else {
+                if (auto r = register_tensor(p + "attn_q.weight", lgpu, lw.wq); !r) { return r; }
+            }
+            if (auto r = register_tensor(p + "attn_kv_a_mqa.weight", lgpu, lw.wkv_a_mqa); !r) { return r; }
+            if (auto r = register_tensor(p + "attn_kv_a_norm.weight", lgpu, lw.wkv_a_norm); !r) { return r; }
+            if (auto r = register_tensor(p + "attn_k_b.weight", lgpu, lw.wk_b); !r) { return r; }
+            if (auto r = register_tensor(p + "attn_v_b.weight", lgpu, lw.wv_b); !r) { return r; }
+            if (auto r = register_tensor(p + "attn_output.weight", lgpu, lw.wo); !r) { return r; }
+        } else if (bf.has_fused_qkv) {
+            if (auto r = register_tensor(p + "attn_qkv.weight", lgpu, lw.wqkv_dense); !r) { return r; }
+            if (bf.has_q_bias) {
+                if (auto r = register_tensor(p + "attn_qkv.bias", lgpu, lw.bqkv_dense); !r) { return r; }
+            }
+            if (auto r = register_tensor(p + "attn_output.weight", lgpu, lw.wo); !r) { return r; }
+            if (bf.has_o_bias) {
+                if (auto r = register_tensor(p + "attn_output.bias", lgpu, lw.bo); !r) { return r; }
+            }
         } else {
             if (auto r = register_tensor(p + "attn_q.weight", lgpu, lw.wq); !r) { return r; }
             if (bf.has_q_bias) {
@@ -361,6 +399,9 @@ MaterializeResult NativeWeightModel::materialize(
                 if (auto r = register_tensor(p + "indexer.k_norm.weight", lgpu, lw.indexer_k_norm); !r) { return r; }
             }
         }
+        if (bf.has_attn_sinks) {
+            if (auto r = register_tensor(p + "attn_sinks.weight", lgpu, lw.attn_sinks); !r) { return r; }
+        }
         if (bf.has_q_norm) {
             if (auto r = register_tensor(p + "attn_q_norm.weight", lgpu, lw.attn_q_norm); !r) { return r; }
         }
@@ -370,6 +411,8 @@ MaterializeResult NativeWeightModel::materialize(
         if (bf.has_rope_freqs && shared_rope_freqs) {
             lw.rope_freqs = shared_rope_freqs;
         }
+        lw.rope_long  = shared_rope_long;
+        lw.rope_short = shared_rope_short;
         if (bf.has_out_scale) {
             if (auto r = register_tensor(p + "layer_output_scale.weight", lgpu, lw.layer_out_scale); !r) { return r; }
         }
@@ -378,12 +421,18 @@ MaterializeResult NativeWeightModel::materialize(
         }
         if (bf.has_ffn_norm) {
             if (auto r = register_tensor(p + "ffn_norm.weight", lgpu, lw.ffn_norm); !r) { return r; }
+            if (bf.has_ffn_norm_bias) {
+                if (auto r = register_tensor(p + "ffn_norm.bias", lgpu, lw.ffn_norm_b); !r) { return r; }
+            }
         }
         if (bf.has_moe) {
             const bool exp_gpu = lgpu && options.offload_routed_experts;
             if (auto r = register_tensor(p + "ffn_gate_inp.weight", lgpu, lw.ffn_gate_inp); !r) { return r; }
             if (bf.has_moe_router_bias) {
                 if (auto r = register_tensor(p + "ffn_gate_inp.bias", lgpu, lw.ffn_gate_inp_b); !r) { return r; }
+            }
+            if (bf.has_moe_exp_probs_b) {
+                if (auto r = register_tensor(p + "exp_probs_b.bias", lgpu, lw.ffn_exp_probs_b); !r) { return r; }
             }
             if (bf.has_moe_router_scale) {
                 if (auto r = register_tensor(p + "ffn_gate_inp.scale", lgpu, lw.ffn_gate_inp_s); !r) { return r; }
@@ -394,7 +443,16 @@ MaterializeResult NativeWeightModel::materialize(
                 if (auto r = register_tensor(p + "ffn_gate_exps.weight", exp_gpu, lw.ffn_gate_exps); !r) { return r; }
                 if (auto r = register_tensor(p + "ffn_up_exps.weight", exp_gpu, lw.ffn_up_exps); !r) { return r; }
             }
+            if (bf.has_moe_gate_exp_bias) {
+                if (auto r = register_tensor(p + "ffn_gate_exps.bias", exp_gpu, lw.ffn_gate_exps_b); !r) { return r; }
+            }
+            if (bf.has_moe_up_exp_bias) {
+                if (auto r = register_tensor(p + "ffn_up_exps.bias", exp_gpu, lw.ffn_up_exps_b); !r) { return r; }
+            }
             if (auto r = register_tensor(p + "ffn_down_exps.weight", exp_gpu, lw.ffn_down_exps); !r) { return r; }
+            if (bf.has_moe_down_exp_bias) {
+                if (auto r = register_tensor(p + "ffn_down_exps.bias", exp_gpu, lw.ffn_down_exps_b); !r) { return r; }
+            }
             if (bf.has_down_exps_scale) {
                 if (auto r = register_tensor(p + "ffn_down_exps.scale", exp_gpu, lw.ffn_down_exps_s); !r) { return r; }
             }
@@ -415,9 +473,11 @@ MaterializeResult NativeWeightModel::materialize(
                 }
             }
         } else {
-            if (auto r = register_tensor(p + "ffn_gate.weight", lgpu, lw.ffn_gate); !r) { return r; }
-            if (bf.has_ffn_gate_bias) {
-                if (auto r = register_tensor(p + "ffn_gate.bias", lgpu, lw.ffn_gate_b); !r) { return r; }
+            if (!bf.has_fused_ffn_up) {
+                if (auto r = register_tensor(p + "ffn_gate.weight", lgpu, lw.ffn_gate); !r) { return r; }
+                if (bf.has_ffn_gate_bias) {
+                    if (auto r = register_tensor(p + "ffn_gate.bias", lgpu, lw.ffn_gate_b); !r) { return r; }
+                }
             }
             if (auto r = register_tensor(p + "ffn_up.weight", lgpu, lw.ffn_up); !r) { return r; }
             if (bf.has_ffn_up_bias) {

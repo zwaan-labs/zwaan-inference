@@ -40,18 +40,20 @@ ggml_tensor * build_qk_norm(
     int64_t        n_heads,
     int64_t        n_tokens);
 
-// RoPE supporting Normal, NeoX, IMRoPE (multi-section interleaved), optional frequency factors, and None (no-op).
+// RoPE supporting Normal, NeoX, IMRoPE (multi-section interleaved), optional frequency factors,
+// linear/YaRN/LongRoPE scaling parameters, and None (no-op).
 ggml_tensor * build_rope(
-    ggml_context * ctx,
-    ggml_tensor *  x_3d,
-    ggml_tensor *  inp_pos,
-    ggml_tensor *  rope_freqs,
-    RopeMode       mode,
-    int64_t        rope_dim,
-    int64_t        n_ctx_train,
-    float          freq_base,
-    float          freq_scale,
-    const int32_t * rope_sections = nullptr);
+    ggml_context *          ctx,
+    ggml_tensor *           x_3d,
+    ggml_tensor *           inp_pos,
+    ggml_tensor *           rope_freqs,
+    RopeMode                mode,
+    int64_t                 rope_dim,
+    int64_t                 n_ctx_train,
+    float                   freq_base,
+    float                   freq_scale,
+    const int32_t *         rope_sections = nullptr,
+    const RopeScalingSpec * scaling       = nullptr);
 
 // Softcapping: cap * tanh(x / cap). Returns x unchanged when cap <= 0.
 ggml_tensor * build_softcap(ggml_context * ctx, ggml_tensor * x, float cap);
@@ -94,3 +96,28 @@ ggml_tensor * build_moe_ffn(
     ggml_tensor *        override_down_s    = nullptr);
 
 } // namespace zwaan::native::ops
+
+namespace zwaan::native::mla {
+
+// Absorbed DeepSeek V2/V3 Multi-head Latent Attention (matching llama.cpp deepseek2.cpp:495-586).
+// Writes compressed latent K ([kv_lora_rank + n_rot, 1, n_tokens]) and V ([kv_lora_rank, 1, n_tokens])
+// directly into the 1-head KV cache and applies wk_b / wv_b absorption.
+ggml_tensor * build_mla_attention(
+    ggml_context *       ctx,
+    ggml_cgraph *        gf,
+    ggml_tensor *        cur,
+    const LayerWeights & lw,
+    const ModelArchDesc & arch,
+    ggml_tensor *        inp_pos,
+    ggml_tensor *        inp_kv_idxs,
+    ggml_tensor *        layer_mask,
+    ggml_tensor *        kv_k_dst,
+    ggml_tensor *        kv_v_dst,
+    ggml_tensor *        kv_k_read,
+    ggml_tensor *        kv_v_read,
+    bool                 use_flash_attn,
+    int32_t              n_tokens,
+    int32_t              layer_idx,
+    ggml_tensor *        rope_factors = nullptr);
+
+} // namespace zwaan::native::mla

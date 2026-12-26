@@ -5,6 +5,8 @@
 
 #include "zwaan_native_q40.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
@@ -15,6 +17,36 @@
 #endif
 
 namespace zwaan::native::q40 {
+
+void quantize_zwaan_q8_0_scalar(
+        const float *    src,
+        ZwaanBlockQ8_0 * dst,
+        int64_t          k,
+        int64_t          n_rows) {
+    if (!src || !dst || k <= 0 || n_rows <= 0 || (k % kQ40BlockSize) != 0) { return; }
+    const int64_t nb = k / kQ40BlockSize;
+    for (int64_t row = 0; row < n_rows; ++row) {
+        const float * rp = src + row * k;
+        ZwaanBlockQ8_0 * dp = dst + row * nb;
+        for (int64_t b = 0; b < nb; ++b) {
+            const float * x = rp + b * kQ40BlockSize;
+            float amax = 0.0f;
+            for (int i = 0; i < kQ40BlockSize; ++i) {
+                amax = std::max(amax, std::fabs(x[i]));
+            }
+            const float d  = amax / 127.0f;
+            const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+            int32_t sum_q = 0;
+            dp[b].d = d;
+            for (int i = 0; i < kQ40BlockSize; ++i) {
+                const int32_t q = std::clamp<int32_t>(static_cast<int32_t>(std::lrintf(x[i] * id)), -127, 127);
+                dp[b].qs[i] = static_cast<int8_t>(q);
+                sum_q += q;
+            }
+            dp[b].asum8 = sum_q * 8;
+        }
+    }
+}
 
 void matmul_zwaan_q40_scalar(
         const ZwaanBlockQ4_0x8 * w_tiles,
@@ -59,6 +91,87 @@ void matmul_zwaan_q40_scalar(
 }
 
 #if ZWAAN_HAVE_X86_TARGETS
+
+__attribute__((target("avx2,fma")))
+void quantize_zwaan_q8_0_avx2(
+        const float *    src,
+        ZwaanBlockQ8_0 * dst,
+        int64_t          k,
+        int64_t          n_rows) {
+    if (!src || !dst || k <= 0 || n_rows <= 0 || (k % kQ40BlockSize) != 0) { return; }
+    const int64_t nb = k / kQ40BlockSize;
+    const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256i v_lo = _mm256_set1_epi32(-127);
+    const __m256i v_hi = _mm256_set1_epi32(127);
+    for (int64_t row = 0; row < n_rows; ++row) {
+        const float * rp = src + row * k;
+        ZwaanBlockQ8_0 * dp = dst + row * nb;
+        for (int64_t b = 0; b < nb; ++b) {
+            const float * x = rp + b * kQ40BlockSize;
+            const __m256 v0 = _mm256_loadu_ps(x + 0);
+            const __m256 v1 = _mm256_loadu_ps(x + 8);
+            const __m256 v2 = _mm256_loadu_ps(x + 16);
+            const __m256 v3 = _mm256_loadu_ps(x + 24);
+            __m256 mv = _mm256_max_ps(
+                _mm256_max_ps(_mm256_and_ps(v0, abs_mask), _mm256_and_ps(v1, abs_mask)),
+                _mm256_max_ps(_mm256_and_ps(v2, abs_mask), _mm256_and_ps(v3, abs_mask)));
+            __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(mv), _mm256_extractf128_ps(mv, 1));
+            m128 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+            m128 = _mm_max_ss(m128, _mm_shuffle_ps(m128, m128, 1));
+            const float d = _mm_cvtss_f32(m128) / 127.0f;
+            const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+            const __m256 vid = _mm256_set1_ps(id);
+            const __m256i q0 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v0, vid)), v_lo), v_hi);
+            const __m256i q1 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v1, vid)), v_lo), v_hi);
+            const __m256i q2 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v2, vid)), v_lo), v_hi);
+            const __m256i q3 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(v3, vid)), v_lo), v_hi);
+            const __m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), 0xD8);
+            const __m256i p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q2, q3), 0xD8);
+            const __m256i p8  = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
+            _mm256_storeu_si256(reinterpret_cast<__m256i *>(dp[b].qs), p8);
+            const __m256i s8 = _mm256_add_epi32(_mm256_add_epi32(q0, q1), _mm256_add_epi32(q2, q3));
+            __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(s8), _mm256_extracti128_si256(s8, 1));
+            s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(1, 0, 3, 2)));
+            s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(0, 0, 0, 1)));
+            dp[b].d = d;
+            dp[b].asum8 = _mm_cvtsi128_si32(s4) * 8;
+        }
+    }
+}
+
+__attribute__((target("avx512f")))
+void quantize_zwaan_q8_0_avx512(
+        const float *    src,
+        ZwaanBlockQ8_0 * dst,
+        int64_t          k,
+        int64_t          n_rows) {
+    if (!src || !dst || k <= 0 || n_rows <= 0 || (k % kQ40BlockSize) != 0) { return; }
+    const int64_t nb = k / kQ40BlockSize;
+    const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
+    const __m512i v_lo = _mm512_set1_epi32(-127);
+    const __m512i v_hi = _mm512_set1_epi32(127);
+    for (int64_t row = 0; row < n_rows; ++row) {
+        const float * rp = src + row * k;
+        ZwaanBlockQ8_0 * dp = dst + row * nb;
+        for (int64_t b = 0; b < nb; ++b) {
+            const float * x = rp + b * kQ40BlockSize;
+            const __m512 v0 = _mm512_loadu_ps(x + 0);
+            const __m512 v1 = _mm512_loadu_ps(x + 16);
+            const __m512 a0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v0), abs_mask));
+            const __m512 a1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(v1), abs_mask));
+            const float amax = _mm512_reduce_max_ps(_mm512_max_ps(a0, a1));
+            const float d = amax / 127.0f;
+            const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
+            const __m512 vid = _mm512_set1_ps(id);
+            const __m512i q0 = _mm512_min_epi32(_mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v0, vid)), v_lo), v_hi);
+            const __m512i q1 = _mm512_min_epi32(_mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v1, vid)), v_lo), v_hi);
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(dp[b].qs + 0),  _mm512_cvtepi32_epi8(q0));
+            _mm_storeu_si128(reinterpret_cast<__m128i *>(dp[b].qs + 16), _mm512_cvtepi32_epi8(q1));
+            dp[b].d = d;
+            dp[b].asum8 = _mm512_reduce_add_epi32(_mm512_add_epi32(q0, q1)) * 8;
+        }
+    }
+}
 
 __attribute__((target("avx2,fma,f16c")))
 void matmul_zwaan_q40_avx2(
@@ -474,6 +587,16 @@ void matmul_zwaan_q40_avx512_vnni(
 }
 
 #else
+
+void quantize_zwaan_q8_0_avx2(
+        const float * src, ZwaanBlockQ8_0 * dst, int64_t k, int64_t n_rows) {
+    quantize_zwaan_q8_0_scalar(src, dst, k, n_rows);
+}
+
+void quantize_zwaan_q8_0_avx512(
+        const float * src, ZwaanBlockQ8_0 * dst, int64_t k, int64_t n_rows) {
+    quantize_zwaan_q8_0_scalar(src, dst, k, n_rows);
+}
 
 void matmul_zwaan_q40_avx2(
         const ZwaanBlockQ4_0x8 * w_tiles, const ZwaanBlockQ8_0 * x_q8, float * y_f32,

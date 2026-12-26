@@ -88,6 +88,13 @@ void quantize_f32_to_zwaan_q8_0(
     int64_t          k,
     int64_t          n_rows);
 
+void quantize_f32_to_zwaan_q8_0_isa(
+    const float *    src,
+    ZwaanBlockQ8_0 * dst,
+    int64_t          k,
+    int64_t          n_rows,
+    Q40SimdBackend   backend);
+
 // Full FP32 reference matrix-vector/matrix-matrix multiply (oracle for parity tests).
 void matmul_q4_0_ref_f32(
     const void *  src_raw_q4_0,
@@ -112,6 +119,12 @@ void matmul_zwaan_q4_0x8_q8_0_slice(
     Q40SimdBackend           backend);
 
 // Internal per-ISA implementations (defined in zwaan_native_q40_simd.cpp).
+void quantize_zwaan_q8_0_scalar(
+    const float * src, ZwaanBlockQ8_0 * dst, int64_t k, int64_t n_rows);
+void quantize_zwaan_q8_0_avx2(
+    const float * src, ZwaanBlockQ8_0 * dst, int64_t k, int64_t n_rows);
+void quantize_zwaan_q8_0_avx512(
+    const float * src, ZwaanBlockQ8_0 * dst, int64_t k, int64_t n_rows);
 void matmul_zwaan_q40_scalar(
     const ZwaanBlockQ4_0x8 * w_tiles, const ZwaanBlockQ8_0 * x_q8, float * y_f32,
     int64_t k, int64_t m, int64_t n_tokens, int64_t tile_beg, int64_t tile_end);

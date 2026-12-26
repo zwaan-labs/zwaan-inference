@@ -142,34 +142,32 @@ void unpack_zwaan_8x8_to_q4_0(
     }
 }
 
+void quantize_f32_to_zwaan_q8_0_isa(
+        const float *    src,
+        ZwaanBlockQ8_0 * dst,
+        int64_t          k,
+        int64_t          n_rows,
+        Q40SimdBackend   backend) {
+    switch (backend) {
+        case Q40SimdBackend::Avx512Vnni:
+        case Q40SimdBackend::Avx512:
+            quantize_zwaan_q8_0_avx512(src, dst, k, n_rows);
+            break;
+        case Q40SimdBackend::Avx2:
+            quantize_zwaan_q8_0_avx2(src, dst, k, n_rows);
+            break;
+        case Q40SimdBackend::Scalar:
+            quantize_zwaan_q8_0_scalar(src, dst, k, n_rows);
+            break;
+    }
+}
+
 void quantize_f32_to_zwaan_q8_0(
         const float *    src,
         ZwaanBlockQ8_0 * dst,
         int64_t          k,
         int64_t          n_rows) {
-    if (!src || !dst || k <= 0 || n_rows <= 0 || (k % kQ40BlockSize) != 0) { return; }
-    const int64_t nb = k / kQ40BlockSize;
-    for (int64_t row = 0; row < n_rows; ++row) {
-        const float * rp = src + row * k;
-        ZwaanBlockQ8_0 * dp = dst + row * nb;
-        for (int64_t b = 0; b < nb; ++b) {
-            const float * x = rp + b * kQ40BlockSize;
-            float amax = 0.0f;
-            for (int i = 0; i < kQ40BlockSize; ++i) {
-                amax = std::max(amax, std::fabs(x[i]));
-            }
-            const float d  = amax / 127.0f;
-            const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
-            int32_t sum_q = 0;
-            dp[b].d = d;
-            for (int i = 0; i < kQ40BlockSize; ++i) {
-                const int32_t q = std::clamp<int32_t>(static_cast<int32_t>(std::lrintf(x[i] * id)), -127, 127);
-                dp[b].qs[i] = static_cast<int8_t>(q);
-                sum_q += q;
-            }
-            dp[b].asum8 = sum_q * 8;
-        }
-    }
+    quantize_f32_to_zwaan_q8_0_isa(src, dst, k, n_rows, select_q40_simd_backend());
 }
 
 void matmul_q4_0_ref_f32(
@@ -280,7 +278,7 @@ void custom_q40_mul_mat_fn(struct ggml_tensor * dst, int ith, int nth, void * us
         heap_q8.resize(static_cast<size_t>(need));
         q8_ptr = heap_q8.data();
     }
-    quantize_f32_to_zwaan_q8_0(static_cast<const float *>(a->data), q8_ptr, k, n_tokens);
+    quantize_f32_to_zwaan_q8_0_isa(static_cast<const float *>(a->data), q8_ptr, k, n_tokens, ctx->backend);
 
     const int64_t per_t = (n_tiles + nth - 1) / nth;
     const int64_t beg   = std::min<int64_t>(n_tiles, ith * per_t);
@@ -333,7 +331,7 @@ void custom_q40_mul_mat_id_fn(struct ggml_tensor * dst, int ith, int nth, void *
             continue;
         }
         const float * x_row = x_has_slot_dim ? (x_base + job * k) : (x_base + tok * k);
-        quantize_f32_to_zwaan_q8_0(x_row, q8_ptr, k, 1);
+        quantize_f32_to_zwaan_q8_0_isa(x_row, q8_ptr, k, 1, ctx->backend);
         matmul_zwaan_q4_0x8_q8_0_slice(
             ctx->weight->expert_tiles(eid), q8_ptr, y_base + job * m,
             k, m, 1, 0, n_tiles, ctx->backend);

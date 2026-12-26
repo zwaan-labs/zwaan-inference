@@ -212,10 +212,27 @@ void test_and_bench_d04_native_q40() {
               "^0x08 GGML pre-XORed block_q4_0x8 converts bit-exact to ZwaanBlockQ4_0x8");
     }
 
-    // 3. Numerical parity: Scalar == AVX2 == AVX-512 == AVX-512-VNNI vs FP32 oracle
-    // across N=1 (GEMV), N=8 (8-token tile), and N=13 (8 + 4 + 1 tail paths).
+    // 3. Numerical parity: Scalar == AVX2 == AVX-512 == AVX-512-VNNI (both Q8_0 quant and matmul).
     std::vector<q40::ZwaanBlockQ8_0> x_q8(static_cast<size_t>(N_TOKENS * (K / 32)));
-    q40::quantize_f32_to_zwaan_q8_0(x_f32.data(), x_q8.data(), K, N_TOKENS);
+    std::vector<q40::ZwaanBlockQ8_0> x_q8_a2(x_q8.size()), x_q8_a5(x_q8.size());
+    q40::quantize_zwaan_q8_0_scalar(x_f32.data(), x_q8.data(), K, N_TOKENS);
+    q40::quantize_zwaan_q8_0_avx2(x_f32.data(), x_q8_a2.data(), K, N_TOKENS);
+    const auto & isa = probe_cpu_isa_verified();
+    bool q8_a2_eq = true, q8_a5_eq = true;
+    for (size_t i = 0; i < x_q8.size(); ++i) {
+        if (x_q8[i].asum8 != x_q8_a2[i].asum8 || std::memcmp(x_q8[i].qs, x_q8_a2[i].qs, 32) != 0) {
+            q8_a2_eq = false;
+        }
+    }
+    if (isa.avx512f) {
+        q40::quantize_zwaan_q8_0_avx512(x_f32.data(), x_q8_a5.data(), K, N_TOKENS);
+        for (size_t i = 0; i < x_q8.size(); ++i) {
+            if (x_q8[i].asum8 != x_q8_a5[i].asum8 || std::memcmp(x_q8[i].qs, x_q8_a5[i].qs, 32) != 0) {
+                q8_a5_eq = false;
+            }
+        }
+    }
+    check(q8_a2_eq && q8_a5_eq, "SIMD Q8_0 quantizer matches Scalar bit-exact (qs + asum8)");
 
     std::vector<float> y_ref(static_cast<size_t>(M * N_TOKENS), 0.0f);
     std::vector<float> y_sc(static_cast<size_t>(M * N_TOKENS), 0.0f);
@@ -225,7 +242,6 @@ void test_and_bench_d04_native_q40() {
     q40::matmul_q4_0_ref_f32(raw_q40.data(), x_f32.data(), y_ref.data(), K, M, N_TOKENS);
     q40::matmul_zwaan_q40_scalar(owned.tiles.data(), x_q8.data(), y_sc.data(), K, M, N_TOKENS, 0, M / 8);
     q40::matmul_zwaan_q40_avx2(owned.tiles.data(), x_q8.data(), y_a2.data(), K, M, N_TOKENS, 0, M / 8);
-    const auto & isa = probe_cpu_isa_verified();
     if (isa.avx512f && isa.avx512bw && isa.avx512vl && isa.fma && isa.f16c) {
         q40::matmul_zwaan_q40_avx512(owned.tiles.data(), x_q8.data(), y_a5.data(), K, M, N_TOKENS, 0, M / 8);
     } else {
@@ -337,7 +353,7 @@ void test_and_bench_d04_native_q40() {
         }
     }
 
-    for (int64_t nt : {int64_t{1}, int64_t{8}}) {
+    for (int64_t nt : {int64_t{1}, int64_t{4}, int64_t{8}}) {
         std::vector<float> y_raw, y_rp, y_zw;
         double ms_raw = 0, ms_rp = 0, ms_zw = 0;
         const bool ok_raw = bench_graph(nullptr, false, nt, y_raw, ms_raw);

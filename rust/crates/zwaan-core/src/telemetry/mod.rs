@@ -24,7 +24,10 @@ pub use gpu::{
     collect_gpu_telemetry_with_paths, collect_gpu_telemetry_with_pci, deduplicate_gpu_devices,
     discover_nvidia_pci_devices, GpuDeviceMetrics, GpuTelemetry, PciNvidiaDevice,
 };
-pub use linux::{parse_psi_memory_text, read_cgroup_v2_memory_from, read_ram_metrics_from};
+pub use linux::{
+    parse_proc_io_read_bytes, parse_proc_stat_majflt, parse_psi_memory_text,
+    read_cgroup_v2_memory_from, read_ram_metrics_from,
+};
 
 const DEFAULT_PCI_DEVICES_DIR: &str = "/sys/bus/pci/devices";
 
@@ -51,6 +54,21 @@ pub struct RamMetrics {
     pub available_is_estimated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_pressure_level: Option<String>,
+    /// Darwin `kern.memorystatus_vm_pressure_level` numeric code (`1=normal, 2=warn, 4=critical`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memorystatus_pressure_level: Option<u32>,
+    /// Windows `MEMORYSTATUSEX.ullTotalPageFile` (commit limit, distinct from Linux swap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub win_commit_total_mib: Option<f64>,
+    /// Windows `MEMORYSTATUSEX.ullAvailPageFile` (available commit, distinct from Linux swap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub win_commit_avail_mib: Option<f64>,
+    /// Linux process major page faults (`/proc/self/stat` field `majflt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub major_page_faults: Option<u64>,
+    /// Linux process storage read bytes (`/proc/self/io` `read_bytes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_read_bytes: Option<u64>,
 }
 
 impl RamMetrics {

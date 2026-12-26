@@ -91,3 +91,14 @@ Every release workflow will emit:
 - Unavailable hardware **MUST** be explicitly marked **`NOT_TESTED`**.
 - **Never** substitute synthetic tests for physical hardware validation or claim unsupported architecture coverage.
 - Google Colab resource availability **MUST NOT** become an uncontrolled CI dependency: strictly separate mandatory deterministic release CI gates from availability-dependent extended external hardware validation.
+
+---
+
+## 6. Pre-Release IP, License & Provenance Integrity Gate
+
+> **Policy status (`2026-12-26`):** Recorded alongside the permanent Competitive Intelligence & Open-Source IP Protection Program and Zwaan Commercial Strategy v1 (*Free Engine, Paid Expertise*). Maintainer-gated; does **not** alter Apache-2.0 licensing or initiate any external enforcement action.
+
+- **License & attribution survival:** Verify Apache-2.0 `LICENSE`, `NOTICE`, SPDX identifiers, third-party dependency licenses, and upstream GGML attribution survive across **every** distribution path (PyPI wheels, sdists, GitHub Release tarballs/ZIPs, and native binaries).
+- **Provenance & integrity:** Emit `SHA256SUMS` manifests, immutable release records, and source-to-binary traceability; evaluate signed release tags/commits, SBOM generation, and GitHub Artifact Attestations / Sigstore without duplicating existing CI or release workflows.
+- **Monitoring & escalation boundary:** Periodic public-source compliance checks must respect rate limits/ToS and distinguish legitimate Apache-2.0 reuse, independent implementations, and properly attributed forks from potential license noncompliance or trademark misuse. Zero automatic accusations, takedowns, license changes, or pricing/commercial commitments without explicit maintainer approval.
+- **Commercial invariant:** Zwaan Inference Core remains free, open-source, and Apache-2.0 licensed with full local performance (`docs/roadmap/post-alpha-backlog.md`).

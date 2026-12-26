@@ -6,6 +6,7 @@
 #include "zwaan_platform.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -72,6 +73,21 @@ void advise_mapped_file_range(const uint8_t * ptr, uint64_t len, AccessPatternAd
 #else
     (void) ptr; (void) len; (void) advice;
 #endif
+}
+
+void record_reclaim_stats(
+        ZwaanSequenceTracker &                tracker,
+        std::chrono::steady_clock::time_point t0,
+        uint64_t                              reclaimed) {
+    const uint64_t elapsed_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    ZwaanSequenceLifecycleEvent ev{};
+    ev.event        = ZwaanBoundaryEventKind::PostReclaim;
+    ev.timestamp_ms = zwaan_sequence_monotonic_ms();
+    ev.latency_ms   = elapsed_ms;
+    tracker.record_lifecycle_event(ev);
+    tracker.record_recovery_outcome(
+        true, reclaimed > 0, elapsed_ms > zwaan_d11_boundary::kDefaultReclaimTimeoutMs);
 }
 
 } // namespace
@@ -309,6 +325,7 @@ size_t ResidencyController::apply_advice_policy(const ZwaanHostMemorySnapshot & 
 
 uint64_t ResidencyController::reclaim_offloaded_file_pages(bool evict_os_page_cache) {
     if (!model_.is_mapped()) { return 0; }
+    const auto t0 = std::chrono::steady_clock::now();
     uint64_t reclaimed = 0;
     const auto & tensors = model_.tensors();
     for (const auto & pol : policies_) {
@@ -321,11 +338,13 @@ uint64_t ResidencyController::reclaim_offloaded_file_pages(bool evict_os_page_ca
         }
     }
     reclaimed_file_bytes_ += reclaimed;
+    record_reclaim_stats(sequence_tracker_, t0, reclaimed);
     return reclaimed;
 }
 
 uint64_t ResidencyController::reclaim_repacked_file_sources(bool evict_os_page_cache) {
     if (!model_.is_mapped()) { return 0; }
+    const auto t0 = std::chrono::steady_clock::now();
     const size_t ps = host_page_size();
     if (ps == 0 || (ps & (ps - 1)) != 0) { return 0; }
     const auto & tensors = model_.tensors();
@@ -384,11 +403,13 @@ uint64_t ResidencyController::reclaim_repacked_file_sources(bool evict_os_page_c
         }
     }
     reclaimed_file_bytes_ += reclaimed;
+    record_reclaim_stats(sequence_tracker_, t0, reclaimed);
     return reclaimed;
 }
 
 uint64_t ResidencyController::reclaim_streaming_under_pressure(uint64_t target_reclaim_bytes) {
     if (!model_.is_mapped() || target_reclaim_bytes == 0) { return 0; }
+    const auto t0 = std::chrono::steady_clock::now();
     const auto & tensors = model_.tensors();
 
     // Group FileBackedStreaming tensors by layer descending (reclaim tail layers first, preserving early layers).
@@ -412,6 +433,7 @@ uint64_t ResidencyController::reclaim_streaming_under_pressure(uint64_t target_r
         if (reclaimed >= target_reclaim_bytes) { break; }
     }
     reclaimed_file_bytes_ += reclaimed;
+    record_reclaim_stats(sequence_tracker_, t0, reclaimed);
     return reclaimed;
 }
 
@@ -492,6 +514,30 @@ void ResidencyController::populate_expert_cache_residency_signals(
     const ResidencySnapshot snap = snapshot(host_mem);
     out_moe_residency_frac = snap.moe_residency_fraction;
     out_pressure           = snap.pressure_level;
+}
+
+ZwaanSequenceBoundaryDecision ResidencyController::evaluate_boundary(
+        ZwaanBoundaryEventKind               event,
+        const ZwaanHostMemorySnapshot &      host_mem,
+        uint64_t                             timestamp_ms,
+        const ZwaanSequenceResourceContext & ctx,
+        bool                                 is_unified_memory,
+        bool                                 has_discrete_vram,
+        std::optional<uint64_t>              vram_free_bytes,
+        std::optional<uint64_t>              vram_floor_bytes,
+        bool                                 explicit_bound_conflict) const {
+    const ZwaanBoundaryObservation obs = ZwaanBoundaryObservation::from_host_snapshot(
+        host_mem, timestamp_ms, is_unified_memory, has_discrete_vram, vram_free_bytes, vram_floor_bytes);
+    const ZwaanPressureLevel band = host_mem.pressure_level();
+    // Evaluate against prior rolling trends/timestamp so detection latency reflects the sampling gap.
+    const ZwaanSequenceBoundaryDecision dec = sequence_tracker_.evaluate_boundary(
+        event, obs, ctx, band, /*hard_floor_breach=*/false, explicit_bound_conflict);
+    sequence_tracker_.update_from_observation(obs, band);
+    return dec;
+}
+
+void ResidencyController::record_lifecycle_event(const ZwaanSequenceLifecycleEvent & ev) const {
+    sequence_tracker_.record_lifecycle_event(ev);
 }
 
 } // namespace zwaan::native

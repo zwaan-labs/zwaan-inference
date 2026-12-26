@@ -396,7 +396,9 @@ ZWAAN_API zwaan_status_t zwaan_model_load(
         wopt.offload_routed_experts = (eff.n_cpu_moe <= 0);
 
         std::unique_ptr<NativeWeightModel> weights;
+        const uint64_t t_load0_ms = zwaan_sequence_monotonic_ms();
         auto wres = NativeWeightModel::load(model_path, wopt, weights);
+        const uint64_t load_elapsed_ms = zwaan_sequence_monotonic_ms() - t_load0_ms;
         if (!wres.ok) {
             set_last_error(wres.error);
             if (wres.error.find("unsupported") != std::string::npos ||
@@ -420,6 +422,13 @@ ZWAAN_API zwaan_status_t zwaan_model_load(
                 ? ZWAAN_STATUS_UNSUPPORTED : ZWAAN_STATUS_INVALID_ARGUMENT;
         }
 
+        ZwaanSequenceLifecycleEvent load_ev{};
+        load_ev.event      = ZwaanBoundaryEventKind::PostModelLoad;
+        load_ev.timestamp_ms = zwaan_sequence_monotonic_ms();
+        load_ev.cold_load  = true;
+        load_ev.latency_ms = load_elapsed_ms;
+        weights->residency().record_lifecycle_event(load_ev);
+
         auto m = std::make_unique<zwaan_model>();
         m->engine     = engine;
         m->weights    = std::move(weights);
@@ -440,7 +449,15 @@ ZWAAN_API zwaan_status_t zwaan_model_load(
 
 ZWAAN_API void zwaan_model_free(zwaan_model_t * model) {
     if (!model) { return; }
-    try { delete model; } catch (...) {}
+    try {
+        if (model->weights) {
+            ZwaanSequenceLifecycleEvent pre_unload{};
+            pre_unload.event = ZwaanBoundaryEventKind::PreModelUnload;
+            pre_unload.timestamp_ms = zwaan_sequence_monotonic_ms();
+            model->weights->residency().record_lifecycle_event(pre_unload);
+        }
+        delete model;
+    } catch (...) {}
 }
 
 ZWAAN_API zwaan_status_t zwaan_model_get_info(

@@ -887,6 +887,7 @@ static void test_thread_ownership_and_cpu_split_runtime(const ScopedTempDir & tm
 }
 
 #include "test_zwaan_expert_cache_b2.inl"
+#include "test_zwaan_expert_cache_b4.inl"
 
 int main() {
     ScopedTempDir tmp;
@@ -896,6 +897,7 @@ int main() {
     test_production_expert_cache_runtime(tmp);
     test_thread_ownership_and_cpu_split_runtime(tmp);
     test_b2_meta_controller_and_traces(tmp);
+    test_b4_d11_sequence_boundary(tmp);
     std::puts("ALL Z6.2 EXPERT CACHE UNIT & RUNTIME CONCURRENCY TESTS PASSED");
     return 0;
 }

@@ -619,7 +619,13 @@ ExecResult Qwen2Runner::create(
             r->stats_.ple_io_backend     = ple_io_backend_name(r->ple_table_.io_backend());
             const uint64_t rows_per_tok = arch.ple_ngram.enabled ? static_cast<uint64_t>(arch.ple_ngram.n_heads) : 1u;
             const uint64_t row_f32_elems = static_cast<uint64_t>(model.per_layer_tok_embd()->ne[0]);
-            r->pinned_ple_raw_.ensure_bytes(static_cast<size_t>(ubatch_sz * rows_per_tok * row_f32_elems * sizeof(float)));
+            const uint64_t raw_ple_bytes = static_cast<uint64_t>(ubatch_sz * rows_per_tok * row_f32_elems * sizeof(float));
+            ZwaanSequenceResourceContext bctx{};
+            bctx.next_workload_peak_host_bytes = raw_ple_bytes;
+            bctx.optional_cache_host_bytes     = explicit_cache;
+            (void) model.residency().evaluate_boundary(
+                ZwaanBoundaryEventKind::PreLargeAlloc, hsnap, zwaan_sequence_monotonic_ms(), bctx);
+            r->pinned_ple_raw_.ensure_bytes(static_cast<size_t>(raw_ple_bytes));
         } else if (model.per_layer_tok_embd()->data == nullptr) {
             return {ExecStatus::InternalError, "unbound per_layer_token_embd.weight without active PLE storage"};
         }

@@ -9,15 +9,16 @@ use std::time::Instant;
 use serde_json::{json, Map, Value};
 use zwaan_core::config::{ZwaanConfig, AUTO_NUM_CTX, DEFAULT_NUM_CTX};
 use zwaan_core::engine::{
-    ChatMessage, ContextParams, DeviceKind, EngineParams, KvDtype, LazyMode, LoadMode, ModelParams,
-    NativeEngine, SamplingParams,
+    ChatMessage, ContextParams, DeviceInfo, DeviceKind, EngineParams, KvDtype, LazyMode, LoadMode,
+    ModelParams, NativeEngine, SamplingParams,
 };
+use zwaan_core::hw_discovery::providers::normalize_pci_bus_id;
 use zwaan_core::planner::{
     plan_native_placement, reconcile_native_placement_after_init, NativeExecutionPlan,
     NativeRuntimeCaps,
 };
 use zwaan_core::safety_floor::{MemorySafetyFloorConfig, SafetyFloorTracker};
-use zwaan_core::telemetry::collect_host_telemetry;
+use zwaan_core::telemetry::{collect_host_telemetry, GpuTelemetry};
 
 use super::sanitize::round1;
 use super::ShareBenchOptions;
@@ -289,6 +290,46 @@ pub(crate) fn apply_native_plan_params(
     Ok((mp, cp, vram_reserve_bytes))
 }
 
+pub(crate) fn should_compute_pre_init_plan(engine_has_gpu: bool, pre_gpu: &GpuTelemetry) -> bool {
+    engine_has_gpu
+        && !pre_gpu.all_suspended
+        && !pre_gpu.gpus.iter().any(|g| g.runtime_status == "suspended")
+}
+
+/// Never overestimate post-CUDA-init VRAM if `engine_devices` reports lower live free memory.
+/// Matches by normalized PCI bus ID; for a single unmatched GPU, clamps both `gpus[0]` and top-level.
+pub(crate) fn clamp_post_init_gpu_free_vram(gpu: &mut GpuTelemetry, engine_devices: &[DeviceInfo]) {
+    for dev in engine_devices {
+        if dev.device_kind == DeviceKind::Cpu || dev.free_vram_bytes == 0 {
+            continue;
+        }
+        let dev_free_mib = round1(dev.free_vram_bytes as f64 / 1_048_576.0);
+        let norm_dev_bus = normalize_pci_bus_id(&dev.pci_bus_id);
+        let matched_idx = (!norm_dev_bus.is_empty() && norm_dev_bus != "unknown")
+            .then(|| {
+                gpu.gpus
+                    .iter()
+                    .position(|g| normalize_pci_bus_id(&g.bus_id) == norm_dev_bus)
+            })
+            .flatten();
+        if let Some(idx) = matched_idx {
+            if dev_free_mib < gpu.gpus[idx].free_mib {
+                gpu.gpus[idx].free_mib = dev_free_mib;
+            }
+            if idx == 0 && dev_free_mib < gpu.free_mib {
+                gpu.free_mib = dev_free_mib;
+            }
+        } else if gpu.gpus.len() == 1 {
+            if dev_free_mib < gpu.gpus[0].free_mib {
+                gpu.gpus[0].free_mib = dev_free_mib;
+            }
+            if dev_free_mib < gpu.free_mib {
+                gpu.free_mib = dev_free_mib;
+            }
+        }
+    }
+}
+
 pub fn run_native_share_bench(
     opts: &ShareBenchOptions,
     cfg: &ZwaanConfig,
@@ -321,31 +362,13 @@ pub fn run_native_share_bench(
 
     let plan_cfg = build_native_share_plan_cfg(cfg, opts, model_path, engine_has_gpu);
     let runtime_caps = NativeRuntimeCaps::g3_dense_native();
-    let pre_plan = engine_has_gpu
+    let pre_plan = should_compute_pre_init_plan(engine_has_gpu, &pre_init_tel.gpu)
         .then(|| plan_native_placement(&plan_cfg, &pre_init_tel.gpu, pre_ram_mib, model_path))
         .transpose()
         .map_err(|e| format!("native placement plan failed: {e}"))?;
 
     let mut tel_start = collect_host_telemetry(true);
-    // Never overestimate post-CUDA-init VRAM if engine_devices reports lower live free memory.
-    for dev in &engine_devices {
-        if dev.device_kind != DeviceKind::Cpu && dev.free_vram_bytes > 0 {
-            let dev_free_mib = dev.free_vram_bytes as f64 / 1_048_576.0;
-            if let Some(g) = tel_start
-                .gpu
-                .gpus
-                .iter_mut()
-                .find(|g| g.bus_id.eq_ignore_ascii_case(&dev.pci_bus_id))
-            {
-                if dev_free_mib < g.free_mib {
-                    g.free_mib = round1(dev_free_mib);
-                }
-            }
-            if tel_start.gpu.free_mib > dev_free_mib && tel_start.gpu.gpus.len() == 1 {
-                tel_start.gpu.free_mib = round1(dev_free_mib);
-            }
-        }
-    }
+    clamp_post_init_gpu_free_vram(&mut tel_start.gpu, &engine_devices);
     let free_ram_mib = tel_start.ram.as_ref().map(|r| r.effective_available_mib());
     let np = reconcile_native_placement_after_init(
         &plan_cfg,
@@ -696,6 +719,85 @@ mod tests {
         assert!(validate_native_share_request("embeddings", None).is_err());
         assert!(validate_native_share_request("chat", Some(&[4, 8])).is_err());
         assert!(validate_native_share_request("chat", None).is_ok());
+    }
+
+    #[test]
+    fn skips_pre_init_plan_when_any_gpu_is_d3cold_suspended() {
+        let active = GpuTelemetry::simulated(
+            3783.1,
+            zwaan_core::hw_discovery::GpuBackendKind::Cuda,
+            false,
+        );
+        assert!(should_compute_pre_init_plan(true, &active));
+        assert!(!should_compute_pre_init_plan(false, &active));
+
+        let mut optimus_susp = active.clone();
+        optimus_susp
+            .gpus
+            .push(zwaan_core::telemetry::GpuDeviceMetrics {
+                index: 1,
+                bus_id: "0000:01:00.0".into(),
+                uuid: None,
+                name: "NVIDIA dGPU [D3cold]".into(),
+                backend: zwaan_core::hw_discovery::GpuBackendKind::Cuda,
+                supported_backends: vec![zwaan_core::hw_discovery::GpuBackendKind::Cuda],
+                is_unified_memory: false,
+                runtime_status: "suspended".into(),
+                used_mib: 0.0,
+                free_mib: 0.0,
+                total_mib: 4096.0,
+                utilization_pct: 0.0,
+                temperature_c: None,
+                pcie_max_bw_gbs: 0.0,
+            });
+        assert!(!should_compute_pre_init_plan(true, &optimus_susp));
+
+        let mut all_susp = active;
+        all_susp.all_suspended = true;
+        assert!(!should_compute_pre_init_plan(true, &all_susp));
+    }
+
+    #[test]
+    fn clamp_post_init_normalizes_pci_bus_id_and_updates_gpus_zero() {
+        let mk_dev = |bus: &str, free_mib: u64| DeviceInfo {
+            device_kind: DeviceKind::DiscreteGpu,
+            backend_kind: zwaan_core::engine::BackendKind::Cuda,
+            supports_async: true,
+            supports_events: true,
+            supports_pinned_host: true,
+            supports_p3_async_dma: false,
+            free_vram_bytes: free_mib << 20,
+            total_vram_bytes: 4096 << 20,
+            pci_bus_id: bus.into(),
+            name: "Test CUDA".into(),
+        };
+
+        // Domain-prefixed bus ID matches normalized host bus ID and clamps both fields.
+        let mut g_dom = GpuTelemetry::simulated(
+            3800.0,
+            zwaan_core::hw_discovery::GpuBackendKind::Cuda,
+            false,
+        );
+        g_dom.gpus[0].bus_id = "01:00.0".into();
+        clamp_post_init_gpu_free_vram(&mut g_dom, &[mk_dev("00000000:01:00.0", 3695)]);
+        assert!((g_dom.gpus[0].free_mib - 3695.0).abs() < 0.1);
+        assert!((g_dom.free_mib - 3695.0).abs() < 0.1);
+
+        // Empty pci_bus_id on single GPU still clamps BOTH gpus[0].free_mib and top-level free_mib.
+        let mut g_empty = GpuTelemetry::simulated(
+            3800.0,
+            zwaan_core::hw_discovery::GpuBackendKind::Cuda,
+            false,
+        );
+        g_empty.gpus[0].bus_id = "0000:01:00.0".into();
+        clamp_post_init_gpu_free_vram(&mut g_empty, &[mk_dev("", 3600)]);
+        assert!((g_empty.gpus[0].free_mib - 3600.0).abs() < 0.1);
+        assert!((g_empty.free_mib - 3600.0).abs() < 0.1);
+
+        // Higher device free VRAM never inflates host telemetry.
+        clamp_post_init_gpu_free_vram(&mut g_empty, &[mk_dev("0000:01:00.0", 3900)]);
+        assert!((g_empty.gpus[0].free_mib - 3600.0).abs() < 0.1);
+        assert!((g_empty.free_mib - 3600.0).abs() < 0.1);
     }
 
     #[test]

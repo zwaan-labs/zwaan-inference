@@ -20,6 +20,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -204,17 +205,169 @@ void test_sha256_and_equal_size_ggufs() {
     CHECK(m_base->total_tensor_bytes() == m_w->total_tensor_bytes());
     CHECK(m_base->total_tensor_bytes() == m_t->total_tensor_bytes());
 
-    std::string mb, tb, mb2, tb2, mw, tw, mt, tt;
-    CHECK(compute_gguf_identity_digests(*m_base, mb, tb).ok());
-    CHECK(compute_gguf_identity_digests(*m_base2, mb2, tb2).ok());
-    CHECK(compute_gguf_identity_digests(*m_w, mw, tw).ok());
-    CHECK(compute_gguf_identity_digests(*m_t, mt, tt).ok());
+    GgufIdentityDigests db{}, db2{}, dw{}, dt{};
+    CHECK(compute_gguf_identity_digests(*m_base, db).ok());
+    CHECK(compute_gguf_identity_digests(*m_base2, db2).ok());
+    CHECK(compute_gguf_identity_digests(*m_w, dw).ok());
+    CHECK(compute_gguf_identity_digests(*m_t, dt).ok());
+    const std::string & mb = db.verified_model_sha256, & tb = db.tokenizer_sha256;
+    const std::string & mb2 = db2.verified_model_sha256, & tb2 = db2.tokenizer_sha256;
+    const std::string & mw = dw.verified_model_sha256, & tw = dw.tokenizer_sha256;
+    const std::string & mt = dt.verified_model_sha256, & tt = dt.tokenizer_sha256;
 
+    CHECK(db.kind == ModelIdentityKind::VerifiedFullSha256 && db.sampled_fingerprint.empty());
+    CHECK(!db.shard_replaced_on_disk && !db.instance_scoped_id.empty());
     CHECK(mb.size() == 64 && tb.size() == 64);
     CHECK(mb.rfind("gguf_bytes:", 0) != 0);
     CHECK(mb == mb2 && tb == tb2);       // deterministic across opens
     CHECK(mb != mw && tb == tw);         // weight change alters model_sha256 only
     CHECK(mb != mt && tb != tt);         // tokenizer mutation alters BOTH digests
+
+    // Repeated calls must return cached digests without touching the file descriptor or mmap.
+    {
+        GgufIdentityDigests dc{}, dm{};
+        m_base->unmap();
+        CHECK(!m_base->is_mapped());
+        CHECK(compute_gguf_identity_digests(*m_base, dc).ok());
+        CHECK(dc.verified_model_sha256 == mb && dc.tokenizer_sha256 == tb);
+        CHECK(dc.instance_scoped_id == db.instance_scoped_id);
+        NativeGgufModel moved(std::move(*m_base));
+        CHECK(compute_gguf_identity_digests(moved, dm).ok());
+        CHECK(dm.verified_model_sha256 == mb && dm.tokenizer_sha256 == tb);
+        CHECK(dm.instance_scoped_id == db.instance_scoped_id);
+    }
+
+    auto write_sized_gguf = [](const fs::path & p, uint64_t tensor_bytes, uint64_t mut_off, uint8_t mut_val, bool fill_dense) -> uint64_t {
+        BufWriter w;
+        w.u32(0x46554747u); w.u32(3u); w.u64(1u); w.u64(4u);
+        w.kv_str("general.architecture", "qwen2");
+        w.kv_u32("general.alignment", 32u);
+        w.kv_str("tokenizer.ggml.model", "gpt2");
+        w.kv_str_arr("tokenizer.ggml.tokens", {"alfa", "beta"});
+        w.str("blk.0.attn_norm.weight"); w.u32(1u); w.u64(tensor_bytes / sizeof(float));
+        w.u32(static_cast<uint32_t>(GGML_TYPE_F32)); w.u64(0u); w.pad_to(32u);
+        const uint64_t data_off = w.buf.size();
+        w.write_file(p);
+        if (fill_dense) {
+            std::ofstream f(p, std::ios::binary | std::ios::app);
+            CHECK(f.good());
+            std::vector<uint8_t> chunk(64ULL << 10, 0x3Cu);
+            for (uint64_t rem = tensor_bytes; rem > 0;) {
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(rem, chunk.size()));
+                f.write(reinterpret_cast<const char *>(chunk.data()), static_cast<std::streamsize>(n));
+                rem -= n;
+            }
+            CHECK(f.good());
+        } else {
+            fs::resize_file(p, data_off + tensor_bytes);
+        }
+        if (mut_off < tensor_bytes) {
+            std::fstream f(p, std::ios::in | std::ios::out | std::ios::binary);
+            CHECK(f.good());
+            f.seekp(static_cast<std::streamoff>(data_off + mut_off));
+            const char b = static_cast<char>(mut_val);
+            f.write(&b, 1);
+            CHECK(f.good());
+        }
+        return data_off;
+    };
+
+    // Difference strictly outside sampled 4x4 KiB windows (parameterized threshold for speed).
+    {
+        constexpr uint64_t kBytes = 256ULL << 10;
+        constexpr uint64_t kSmallThreshold = 16ULL << 10;
+        constexpr uint64_t kOutsideOff = 8ULL << 10; // strictly between window 0 [0,4K) and window 1 [84K,88K)
+        const fs::path p_oa = dir / "outside_a.gguf", p_ob = dir / "outside_b.gguf";
+        (void) write_sized_gguf(p_oa, kBytes, kOutsideOff, 0x11u, true);
+        (void) write_sized_gguf(p_ob, kBytes, kOutsideOff, 0x22u, true);
+        std::unique_ptr<NativeGgufModel> m_oa, m_ob;
+        CHECK(NativeGgufModel::open(p_oa.string(), opt, m_oa).ok());
+        CHECK(NativeGgufModel::open(p_ob.string(), opt, m_ob).ok());
+        GgufIdentityDigests da{}, db_s{}, daf{}, dbf{};
+        CHECK(compute_gguf_identity_digests(*m_oa, da, kSmallThreshold).ok());
+        CHECK(compute_gguf_identity_digests(*m_ob, db_s, kSmallThreshold).ok());
+        CHECK(da.kind == ModelIdentityKind::SampledFingerprint && db_s.kind == ModelIdentityKind::SampledFingerprint);
+        CHECK(da.verified_model_sha256.empty() && db_s.verified_model_sha256.empty());
+        CHECK(da.sampled_fingerprint.rfind("sampled-fp-v1:", 0) == 0);
+        CHECK(da.sampled_fingerprint == db_s.sampled_fingerprint); // diff lies strictly outside sampled windows
+        CHECK(da.instance_scoped_id.rfind("instance-scoped:", 0) == 0);
+        CHECK(da.instance_scoped_id != db_s.instance_scoped_id);
+        // Cross-instance PrefixIdentity and unverified StateCompatDescriptor MUST be rejected.
+        PrefixIdentity pa{}, pb{};
+        pa.model_sha256 = da.instance_scoped_id; pa.tokenizer_sha256 = da.tokenizer_sha256; pa.token_ids = {1, 2};
+        pb.model_sha256 = db_s.instance_scoped_id; pb.tokenizer_sha256 = db_s.tokenizer_sha256; pb.token_ids = {1, 2};
+        CHECK(!(pa == pb));
+        StateCompatDescriptor sua{}, sub{};
+        sua.model_identity_verified = false; sua.model_sampled_fingerprint = da.sampled_fingerprint;
+        sub = sua;
+        CHECK(!evaluate_state_compatibility(sua, sub, StateTransitionKind::ReuseInPlace).compatible());
+        // Explicit full SHA-256 distinguishes the two files cleanly and upgrades cache.
+        CHECK(compute_gguf_full_sha256(*m_oa, daf).ok() && compute_gguf_full_sha256(*m_ob, dbf).ok());
+        CHECK(daf.kind == ModelIdentityKind::VerifiedFullSha256 && dbf.kind == ModelIdentityKind::VerifiedFullSha256);
+        CHECK(daf.verified_model_sha256.size() == 64 && daf.verified_model_sha256 != dbf.verified_model_sha256);
+    }
+
+    // Cache invalidation on in-place mutation and atomic temp+rename shard replacement.
+    {
+        const fs::path p_mut = dir / "mutate.gguf";
+        const uint64_t data_off = write_sized_gguf(p_mut, 32ULL << 10, 0u, 0x01u, true);
+        std::unique_ptr<NativeGgufModel> m_mut;
+        CHECK(NativeGgufModel::open(p_mut.string(), opt, m_mut).ok());
+        GgufIdentityDigests d0{}, d1{}, d2{};
+        CHECK(compute_gguf_identity_digests(*m_mut, d0).ok());
+        CHECK(d0.kind == ModelIdentityKind::VerifiedFullSha256 && !d0.shard_replaced_on_disk);
+        // In-place mutation (same inode, bumped mtime) invalidates cache and rotates instance_scoped_id.
+        {
+            std::fstream f(p_mut, std::ios::in | std::ios::out | std::ios::binary);
+            CHECK(f.good());
+            f.seekp(static_cast<std::streamoff>(data_off));
+            const char b = 0x7Fu;
+            f.write(&b, 1);
+            CHECK(f.good());
+        }
+        fs::last_write_time(p_mut, fs::last_write_time(p_mut) + std::chrono::seconds(2));
+        CHECK(compute_gguf_identity_digests(*m_mut, d1).ok());
+        CHECK(d1.kind == ModelIdentityKind::VerifiedFullSha256 && !d1.shard_replaced_on_disk);
+        CHECK(d1.verified_model_sha256 != d0.verified_model_sha256);
+        CHECK(d1.instance_scoped_id != d0.instance_scoped_id);
+        // Atomic temp+rename changes inode while open fd persists -> shard_replaced_on_disk=true.
+        const fs::path p_tmp = dir / "mutate.gguf.tmp";
+        (void) write_sized_gguf(p_tmp, 32ULL << 10, 0u, 0x55u, true);
+        fs::rename(p_tmp, p_mut);
+        CHECK(compute_gguf_identity_digests(*m_mut, d2).ok());
+        CHECK(d2.shard_replaced_on_disk && d2.verified_model_sha256.empty());
+        CHECK(d2.kind == ModelIdentityKind::SampledFingerprint);
+        CHECK(d2.instance_scoped_id != d1.instance_scoped_id);
+    }
+
+#if defined(__linux__)
+    // Linux RssFile guard: full-hashing a 16 MiB mmap-backed tensor via read_*_slice_no_rss must NOT fault pages into RssFile.
+    {
+        auto read_rss_file_kib = []() -> int64_t {
+            std::ifstream st("/proc/self/status");
+            std::string line;
+            while (std::getline(st, line)) {
+                if (line.rfind("RssFile:", 0) == 0) { return std::strtoll(line.c_str() + 8, nullptr, 10); }
+            }
+            return -1;
+        };
+        const fs::path p_rss = dir / "rss_check_16m.gguf";
+        const uint64_t data_off = write_sized_gguf(p_rss, 16ULL << 20, 0u, 0x5Au, true);
+        std::unique_ptr<NativeGgufModel> m_rss;
+        CHECK(NativeGgufModel::open(p_rss.string(), opt, m_rss).ok());
+        CHECK(m_rss->is_mapped() && m_rss->shard_fd(0) >= 0);
+        uint8_t byte0 = 0;
+        CHECK(m_rss->read_shard_slice_no_rss(0u, data_off, 1u, &byte0).ok() && byte0 == 0x5Au);
+        const int64_t rss_before = read_rss_file_kib();
+        GgufIdentityDigests dr{};
+        CHECK(compute_gguf_identity_digests(*m_rss, dr).ok());
+        const int64_t rss_after = read_rss_file_kib();
+        CHECK(rss_before >= 0 && rss_after >= 0);
+        const int64_t rss_delta_kib = rss_after - rss_before;
+        std::printf("  [digest-no-rss] tensor=16MiB rss_file_delta=%lld KiB\n", static_cast<long long>(rss_delta_kib));
+        CHECK(rss_delta_kib <= 256);
+    }
+#endif
 
     // PrefixIdentity & StateCompatDescriptor must distinguish tokenizer_sha256.
     PrefixIdentity id1{}, id2{};

@@ -7,6 +7,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstring>
@@ -449,10 +450,58 @@ std::vector<std::string> discover_gguf_shard_paths(
     return out;
 }
 
-NativeGgufModel::NativeGgufModel() = default;
+namespace {
+
+std::atomic<uint64_t> g_next_model_instance_id{1};
+
+void move_model_fields_locked(NativeGgufModel & dst, NativeGgufModel & src,
+        std::vector<ShardInfo> & ds, std::vector<ShardInfo> & ss,
+        std::vector<TensorDesc> & dt, std::vector<TensorDesc> & st,
+        std::unordered_map<std::string, size_t> & dti, std::unordered_map<std::string, size_t> & sti,
+        std::vector<std::unique_ptr<MappedShard>> & dm, std::vector<std::unique_ptr<MappedShard>> & sm,
+        ModelMetadata & dmeta, ModelMetadata & smeta,
+        uint64_t & dtb, uint64_t & stb, uint64_t & dmb, uint64_t & smb,
+        bool & dmap, bool & smap,
+        NativeGgufModel::DigestCacheState & dc, NativeGgufModel::DigestCacheState & sc) noexcept {
+    (void) dst; (void) src;
+    dmeta = std::move(smeta); ds = std::move(ss); dt = std::move(st);
+    dti = std::move(sti); dm = std::move(sm);
+    dtb = stb; dmb = smb; dmap = smap; stb = 0; smb = 0; smap = false;
+    dc.valid = sc.valid; dc.shard_replaced_on_disk = sc.shard_replaced_on_disk;
+    dc.instance_id = sc.instance_id; dc.instance_gen = sc.instance_gen;
+    dc.digests = std::move(sc.digests); dc.shard_stats = std::move(sc.shard_stats);
+    sc.valid = false; sc.shard_replaced_on_disk = false;
+    sc.instance_id = g_next_model_instance_id.fetch_add(1u, std::memory_order_relaxed);
+    sc.instance_gen = 1u;
+}
+
+} // namespace
+
+NativeGgufModel::NativeGgufModel() {
+    digest_cache_.instance_id = g_next_model_instance_id.fetch_add(1u, std::memory_order_relaxed);
+}
 NativeGgufModel::~NativeGgufModel() { unmap(); }
-NativeGgufModel::NativeGgufModel(NativeGgufModel &&) noexcept = default;
-NativeGgufModel & NativeGgufModel::operator=(NativeGgufModel &&) noexcept = default;
+
+NativeGgufModel::NativeGgufModel(NativeGgufModel && other) noexcept {
+    std::lock_guard<std::mutex> lock(other.digest_cache_.mu);
+    kv_store_ = std::move(other.kv_store_);
+    move_model_fields_locked(*this, other, shards_, other.shards_, tensors_, other.tensors_,
+        tensor_index_, other.tensor_index_, mappings_, other.mappings_, meta_, other.meta_,
+        total_tensor_bytes_, other.total_tensor_bytes_, total_mapped_bytes_, other.total_mapped_bytes_,
+        mapped_, other.mapped_, digest_cache_, other.digest_cache_);
+}
+
+NativeGgufModel & NativeGgufModel::operator=(NativeGgufModel && other) noexcept {
+    if (this == &other) { return *this; }
+    std::scoped_lock lock(digest_cache_.mu, other.digest_cache_.mu);
+    unmap();
+    kv_store_ = std::move(other.kv_store_);
+    move_model_fields_locked(*this, other, shards_, other.shards_, tensors_, other.tensors_,
+        tensor_index_, other.tensor_index_, mappings_, other.mappings_, meta_, other.meta_,
+        total_tensor_bytes_, other.total_tensor_bytes_, total_mapped_bytes_, other.total_mapped_bytes_,
+        mapped_, other.mapped_, digest_cache_, other.digest_cache_);
+    return *this;
+}
 
 void NativeGgufModel::unmap() {
     for (size_t i = 0; i < mappings_.size(); ++i) {
@@ -661,6 +710,33 @@ LoaderError NativeGgufModel::read_tensor_bytes(const TensorDesc & desc, void * d
     return read_tensor_slice(desc, 0, desc.nbytes, dst);
 }
 
+namespace {
+
+LoaderError pread_shard_range(
+        const MappedShard * ms,
+        uint64_t            offset,
+        uint64_t            nbytes,
+        void *              dst,
+        const char *        what) {
+    auto * out = static_cast<uint8_t *>(dst);
+    uint64_t done = 0;
+    while (done < nbytes) {
+        const size_t chunk = static_cast<size_t>(
+            std::min<uint64_t>(nbytes - done, static_cast<uint64_t>(std::numeric_limits<size_t>::max())));
+        const int64_t n = ms->pread_exact(out + done, chunk, offset + done);
+        if (n < 0) {
+            return make_err(LoaderErrorCode::IoError, std::string("positional read failed for ") + what);
+        }
+        if (n == 0) {
+            return make_err(LoaderErrorCode::TruncatedFile, std::string("unexpected EOF reading ") + what);
+        }
+        done += static_cast<uint64_t>(n);
+    }
+    return {};
+}
+
+} // namespace
+
 LoaderError NativeGgufModel::read_shard_slice(
         uint32_t shard_index,
         uint64_t offset,
@@ -687,21 +763,120 @@ LoaderError NativeGgufModel::read_shard_slice(
     if (!ms || !ms->is_open()) {
         return make_err(LoaderErrorCode::IoError, "shard handle closed; cannot read shard bytes");
     }
-    auto * out = static_cast<uint8_t *>(dst);
-    uint64_t done = 0;
-    while (done < nbytes) {
-        const size_t chunk = static_cast<size_t>(
-            std::min<uint64_t>(nbytes - done, static_cast<uint64_t>(std::numeric_limits<size_t>::max())));
-        const int64_t n = ms->pread_exact(out + done, chunk, offset + done);
-        if (n < 0) {
-            return make_err(LoaderErrorCode::IoError, "positional read failed for shard header");
-        }
-        if (n == 0) {
-            return make_err(LoaderErrorCode::TruncatedFile, "unexpected EOF reading shard header");
-        }
-        done += static_cast<uint64_t>(n);
+    return pread_shard_range(ms, offset, nbytes, dst, "shard header");
+}
+
+LoaderError NativeGgufModel::read_shard_slice_no_rss(
+        uint32_t shard_index,
+        uint64_t offset,
+        uint64_t nbytes,
+        void *   dst) const {
+    if (!dst) {
+        return make_err(LoaderErrorCode::IoError, "destination buffer is NULL");
     }
-    return {};
+    if (shard_index >= shards_.size() || shard_index >= mappings_.size()) {
+        return make_err(LoaderErrorCode::OutOfBoundsLayout, "shard index out of range");
+    }
+    const uint64_t fsz = shards_[shard_index].file_size;
+    if (offset > fsz || nbytes > fsz - offset) {
+        return make_err(LoaderErrorCode::OutOfBoundsLayout, "shard slice out of bounds");
+    }
+    if (nbytes == 0) {
+        return {};
+    }
+    const MappedShard * ms = mappings_[shard_index].get();
+    if (ms && ms->is_open()) {
+        return pread_shard_range(ms, offset, nbytes, dst, "shard slice");
+    }
+    if (ms && ms->base && offset <= ms->length && nbytes <= ms->length - offset) {
+        std::memcpy(dst, ms->base + offset, static_cast<size_t>(nbytes));
+        return {};
+    }
+    return make_err(LoaderErrorCode::IoError, "shard handle closed; cannot read shard bytes");
+}
+
+LoaderError NativeGgufModel::read_tensor_slice_no_rss(
+        const TensorDesc & desc,
+        uint64_t           offset,
+        uint64_t           nbytes,
+        void *             dst) const {
+    if (!dst) {
+        return make_err(LoaderErrorCode::IoError, "destination buffer is NULL");
+    }
+    if (offset > desc.nbytes || nbytes > desc.nbytes - offset) {
+        return make_err(LoaderErrorCode::OutOfBoundsLayout, "tensor slice out of bounds for '" + desc.name + "'");
+    }
+    if (nbytes == 0) {
+        return {};
+    }
+    if (desc.file_offset > std::numeric_limits<uint64_t>::max() - offset) {
+        return make_err(LoaderErrorCode::IntegerOverflow, "tensor slice file offset overflow for '" + desc.name + "'");
+    }
+    return read_shard_slice_no_rss(desc.shard_index, desc.file_offset + offset, nbytes, dst);
+}
+
+bool NativeGgufModel::query_shard_file_stat(
+        uint32_t        shard_index,
+        bool &          out_is_open,
+        ShardFileStat & out_fd_stat,
+        bool &          out_fd_ok,
+        ShardFileStat & out_path_stat,
+        bool &          out_path_ok) const {
+    out_is_open = false;
+    out_fd_ok = false;
+    out_path_ok = false;
+    out_fd_stat = ShardFileStat{};
+    out_path_stat = ShardFileStat{};
+    if (shard_index >= shards_.size() || shard_index >= mappings_.size()) {
+        return false;
+    }
+    const std::string & path = shards_[shard_index].path;
+    const MappedShard * ms = mappings_[shard_index].get();
+    out_is_open = (ms != nullptr && ms->is_open());
+#if defined(_WIN32)
+    auto fill = [](HANDLE h, const std::string & p, ShardFileStat & out) -> bool {
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(h, &info)) { return false; }
+        out.path      = p;
+        out.file_size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+        out.dev       = static_cast<uint64_t>(info.dwVolumeSerialNumber);
+        out.ino       = (static_cast<uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+        const uint64_t ft = (static_cast<uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+                            info.ftLastWriteTime.dwLowDateTime;
+        out.mtime_sec  = static_cast<int64_t>(ft / 10000000ULL);
+        out.mtime_nsec = static_cast<int64_t>((ft % 10000000ULL) * 100ULL);
+        return true;
+    };
+    if (out_is_open) { out_fd_ok = fill(ms->file_handle, path, out_fd_stat); }
+    const std::wstring wpath = platform::to_win32_extended_path(platform::utf8_to_wide(path));
+    if (!wpath.empty()) {
+        HANDLE ph = CreateFileW(wpath.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (ph != INVALID_HANDLE_VALUE) {
+            out_path_ok = fill(ph, path, out_path_stat);
+            (void) CloseHandle(ph);
+        }
+    }
+#else
+    auto fill = [](const struct stat & st, const std::string & p, ShardFileStat & out) {
+        out.path      = p;
+        out.file_size = static_cast<uint64_t>(st.st_size);
+        out.dev       = static_cast<uint64_t>(st.st_dev);
+        out.ino       = static_cast<uint64_t>(st.st_ino);
+#if defined(__APPLE__)
+        out.mtime_sec  = static_cast<int64_t>(st.st_mtimespec.tv_sec);
+        out.mtime_nsec = static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+#else
+        out.mtime_sec  = static_cast<int64_t>(st.st_mtim.tv_sec);
+        out.mtime_nsec = static_cast<int64_t>(st.st_mtim.tv_nsec);
+#endif
+    };
+    struct stat st{};
+    if (out_is_open && fstat(ms->fd, &st) == 0) { fill(st, path, out_fd_stat); out_fd_ok = true; }
+    if (stat(path.c_str(), &st) == 0) { fill(st, path, out_path_stat); out_path_ok = true; }
+#endif
+    return true;
 }
 
 LoaderError NativeGgufModel::read_tensor_slice(

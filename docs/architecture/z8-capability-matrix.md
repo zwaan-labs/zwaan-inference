@@ -32,7 +32,7 @@ Every cell uses **both** the Z8 executive tier and the repository's exact 6-labe
 
 ## 3. Real Local GGUF Inventory Summary (`models_inventory.json`)
 
-Parsed read-only from headers/tensor tables of all **18** GGUF v3 files under `scratch/models/` (`fit=True, tail=0` on all 18; exact byte totals match file sizes):
+Parsed read-only from headers/tensor tables of all **18** GGUF v3 files under `scratch/models/` (`data_offset + max_tensor_end == file_size`, `tail=0` on `18/18`; `13/18` also have `data_offset + sum(tensor_bytes) == file_size`, while `5/18` contain inter-tensor alignment padding: `gemma-4-26B` `+840 B`, `gemma-4-E4B` `+1,176 B`, `mmproj-gemma-4-E4B` `+25,984 B`, `mtp-gemma-4-26B` `+112 B`, `mtp-gemma-4-E4B` `+112 B`):
 
 | Role | File (relative to `scratch/models/`) | Arch | `file_type` | `T` | `tok.model / pre` | Special / Tied / `imatrix` | Tensor Dtypes |
 | --- | --- | --- | --- | ---: | --- | --- | --- |

@@ -31,7 +31,7 @@ Grounded in `engine/src/zwaan_gguf_loader.cpp` (`966L` — watchlist for split i
 
 ## 3. Weight Quantization Matrix (`ggml.h` @ `1579b02`)
 
-Block sizes (`QK`) and bytes match `ggml-common.h` (`1579b02`) verified byte-for-byte against all 18 files in `models_inventory.json`.
+Block sizes (`QK`) and bytes match `ggml-common.h` (`1579b02`). Across the 18 files in `models_inventory.json`, `13` dtypes appear on disk (`BF16, F16, F32, IQ4_NL, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_K, Q6_K, Q8_0`) and satisfy `data_offset + max_tensor_end == file_size` (`tail=0`); all other rows are derived from `1579b02` headers only and are not file-verified on disk here.
 
 | Group | `ggml_type` (ID) | Block / Bytes | Real Local Evidence (`scratch/models/`) | Contract Status (`6c909ff7`) |
 | --- | --- | --- | --- | --- |

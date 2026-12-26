@@ -200,3 +200,101 @@ As agreed with `nootxlm` in [post #13](https://discuss.huggingface.co/t/zwaan-in
 - Independent second-reader run archive links (`docs/measurements/...`) when completed.
 - **Memory safety floor telemetry** (`benchmark.safety_floors`, optional & additive): dynamic runtime-matched floors (`host_available_floor_bytes = clamp(6% effective_total_ram, 256 MiB, 2048 MiB)`, Linux `swap_free_floor_bytes = swap_total / 8` or `NOT_APPLICABLE`, discrete `vram_free_floor_bytes = vram_reserve_bytes` or `NOT_APPLICABLE` on UMA/CPU-only, Windows commit limit tracked separately from Linux swap) alongside observational `readiness_timeout_ms`. Each floor reports configured value, observed minimum, headroom, breach count, breach duration (ms), max breach magnitude (bytes), breach phases (`readiness`/`prefill`/`decode`), enforcement mode (`runtime_enforced` vs `benchmark_observational`), and status (`PASS` / `BREACH` / `NOT_APPLICABLE` / `UNAVAILABLE`). Unmeasurable metrics remain JSON `null` / `UNAVAILABLE` (never coerced to `0`), paired with `peak_anon`, `peak_rss`, `peak_swap`, `swap_peak_delta`, `peak_file_backed`, `major_page_faults`, `disk_read_bytes`, `psi_some`/`psi_full`, `repack_strategy`, `expert_cache_status`, `fallback_reason`, sampling interval, and discrete-polling caveat.
 - **Repack trade-off matrix** (optional & additive): compares `CPU_REPACK=OFF`, `CPU_REPACK=ON` (with `MADV_COLD` + `MemFree`-gated reclaim), and adaptive/default across normal, warm-cache, user-space `posix_fadvise(DONTNEED)` cold-model, 3× sequential, and guarded high-pressure conditions (zero OS `sysctl`/swappiness/MGLRU/zram edits; unmatched `ec_cap` or strategy explicitly labeled).
+
+### Serving & Production Validation Extension (`zwaan.nootxlm.serving.v1`, Additive)
+
+Extends the preserved single-request `nootxlm` run sheet above for multi-request native serving, prefix caching, closed-loop resource adaptation, and matched Z6 regression gating — **without creating a second benchmark framework** or altering any table in the original run sheet. Implemented as additive Rust types and validation helpers in `rust/crates/zwaan-cli/src/bench_report/serving_ext.rs` (attached optionally under `benchmark.serving_extension`).
+
+```json
+{
+  "schema_version": "zwaan.nootxlm.serving.v1",
+  "workload_kind": "physical_gpu | synthetic_test | hardware_only",
+  "status": "PASS | FAIL | NOT_RUN",
+  "not_run_reason": null,
+  "matched_z6_single_req_gate": {
+    "status": "PASS | FAIL | NOT_RUN",
+    "baseline_ref": "d0ec16d6",
+    "model_sha256": "<hex>",
+    "decode_span_tok_s_delta_pct": 0.0,
+    "prefill_tok_s_delta_pct": 0.0,
+    "peak_rss_delta_mib": 0.0,
+    "peak_vram_delta_mib": 0.0,
+    "logit_parity_ok": true,
+    "not_run_reason": null
+  },
+  "concurrency_matrix": [
+    {
+      "clients": 1,
+      "status": "PASS | FAIL | NOT_RUN",
+      "not_run_reason": null,
+      "arrival_pattern": "closed_loop | poisson_rps",
+      "target_rps": null,
+      "requests_total": 0,
+      "requests_completed": 0,
+      "requests_rejected_429": 0,
+      "requests_cancelled": 0,
+      "requests_timed_out_504": 0,
+      "requests_failed": 0,
+      "throughput_tok_s_total": null,
+      "slo_config": {
+        "ttft_p95_ms": null,
+        "itl_p95_ms": null,
+        "e2e_p99_ms": null
+      },
+      "slo_goodput_req_s": null,
+      "slo_goodput_pct": null,
+      "ttft_with_queue_ms": { "p50": null, "p95": null, "p99": null },
+      "ttft_without_queue_ms": { "p50": null, "p95": null, "p99": null },
+      "queue_wait_ms": { "p50": null, "p95": null, "p99": null },
+      "itl_ms": { "p50": null, "p95": null, "p99": null },
+      "e2e_ms": { "p50": null, "p95": null, "p99": null },
+      "prefix_cache": {
+        "hits": 0,
+        "misses": 0,
+        "compatible_hits": 0,
+        "reused_tokens": 0,
+        "evictions": 0,
+        "cow_copies": 0,
+        "cow_bytes": 0,
+        "lookup_us_mean": null,
+        "restore_us_mean": null,
+        "amortized_e2e_ratio_vs_cold": null
+      },
+      "vram_headroom": {
+        "measurement_phase": "post_cuda_init",
+        "pre_init_free_bytes": null,
+        "post_init_free_bytes": null,
+        "headroom_delta_bytes": null
+      },
+      "safety_floors_ref": "benchmark.safety_floors"
+    }
+  ],
+  "expert_residency_validation": {
+    "status": "NOT_RUN",
+    "not_run_reason": "Optional Benny Labs 4-way matched-capacity generalization backlog.",
+    "attribution": "Benny Labs",
+    "strategy": null,
+    "cache_capacity_slots": null,
+    "prefill_hit_rate": null,
+    "decode_hit_rate": null,
+    "profile_prompt_set_sha256": null,
+    "eval_in_domain_sha256": null,
+    "eval_out_of_domain_sha256": null,
+    "h2d_bytes": null,
+    "d2h_bytes": null,
+    "transfer_ms": null,
+    "saved_compute_ms": null
+  },
+  "sampling_caveat": "Discrete polling outside decode hot path; sub-interval dips may go unobserved."
+}
+```
+
+Rules (enforced by `serving_ext.rs`):
+
+- **Physical vs synthetic separation:** Every record MUST set `workload_kind` (`physical_gpu`, `synthetic_test`, or `hardware_only`). Synthetic profiles/fixtures (`synthetic_test`) are NEVER merged into physical GPU throughput tables or cited as roofline claims.
+- **`NOT_RUN` null semantics:** Unexecuted tiers (missing `8–80 GB` physical GPUs, physical Apple Metal, Vulkan, AMD ROCm/MI300X, local CUDA `12.8`, or concurrency counts exceeding host VRAM) MUST emit `"status": "NOT_RUN"`, a non-empty `"not_run_reason"`, and JSON `null` for unmeasured metrics (never coerced to `0` or `false`).
+- **Cold vs warm separation:** Warm prefix-cache hits MUST be reported via `prefix_cache` telemetry and separated from uncached prefill metrics.
+- **SLO goodput & tail latency:** Report `ttft_with_queue_ms` and `ttft_without_queue_ms` separately, full `p50/p95/p99` ITL and E2E percentiles, `429`/`504`/cancelled counts, and `slo_goodput_req_s` over total *offered* requests.
+- **Safety floor reuse:** Reuses `benchmark.safety_floors` verbatim via `safety_floors_ref` rather than duplicating floor fields.
+- **Expert-residency generalization backlog (credit: Benny Labs):** Optional `expert_residency_validation` tracks phase-separated prefill/decode hit rates, H2D/D2H transfer cost vs saved compute, and strictly disjoint prompt-set SHA-256 digests (`profile` vs held-out `in_domain` / `out_of_domain`) across static pinning, adaptive caching, frozen domain-profile, and domain-profile + adaptive arms. Unrun arms stay `NOT_RUN`.
+- **Privacy preservation (`#40`):** Scrub filesystem paths, usernames, hostnames, PCI bus IDs, and bearer/API tokens before emitting any shareable artifact.

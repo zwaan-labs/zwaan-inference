@@ -1,0 +1,36 @@
+{
+  "schema": "zwaan.c_abi_parity.v1",
+  "baseline_ref": "d0ec16d6",
+  "candidate_ref": "715c950",
+  "note": "Identical dlopen harness (z6_z7_parity.cpp), 16 teacher-forced steps + free-running greedy. Commit 4081a82/4d79218 touched only GGUF digest/no-RSS/identity checks (zero graph/kernel math changes).",
+  "cells": {
+    "qwen25_05b_gpu": {
+      "free_match": true,
+      "max_abs": 0.0,
+      "worst_cos": 1.0,
+      "worst_kl": 0.0,
+      "steps": 16
+    },
+    "qwen25_05b_cpu": {
+      "free_match": true,
+      "max_abs": 0.0,
+      "worst_cos": 1.0,
+      "worst_kl": 0.0,
+      "steps": 16
+    },
+    "gemma4_e4b_partial_ngl21": {
+      "free_match": true,
+      "max_abs": 0.0,
+      "worst_cos": 1.0,
+      "worst_kl": 0.0,
+      "steps": 16
+    },
+    "qwen35_08b_gpu": {
+      "free_match": true,
+      "max_abs": 0.0,
+      "worst_cos": 1.0,
+      "worst_kl": 0.0,
+      "steps": 16
+    }
+  }
+}

@@ -4,6 +4,7 @@
 
 mod native;
 pub mod sanitize;
+pub mod serving_ext;
 
 use std::fs;
 use std::path::PathBuf;

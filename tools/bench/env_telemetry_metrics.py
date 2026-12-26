@@ -110,42 +110,112 @@ def stats_summary(vals: list[float], *, decimals: int = 2) -> dict[str, float | 
     }
 
 
+def _dedup_legacy_core_map(entries: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], str]:
+    """Deduplicate legacy per_core dicts by (physical_package_id, core_id) when metadata exists."""
+    has_topo = any(
+        isinstance(v, dict) and v.get("core_id") is not None for v in entries.values()
+    )
+    if not has_topo:
+        return entries, "legacy_untagged"
+    grouped: dict[tuple[int, int], list[tuple[str, dict[str, Any]]]] = {}
+    for cpu_name, rec in sorted(entries.items()):
+        if not isinstance(rec, dict):
+            continue
+        pkg = int(rec.get("physical_package_id") or 0)
+        core = rec.get("core_id")
+        if core is None:
+            return entries, "legacy_untagged"
+        grouped.setdefault((pkg, int(core)), []).append((cpu_name, rec))
+    dedup: dict[str, dict[str, Any]] = {}
+    for (pkg, core), members in sorted(grouped.items()):
+        members.sort(key=lambda item: item[0])
+        dedup[f"pkg{pkg}:core{core}"] = members[0][1]
+    return dedup, "legacy_physical_topology"
+
+
 def compute_throttle_deltas(start: dict[str, Any] | None, end: dict[str, Any] | None) -> dict[str, Any]:
-    """Compute per-core and package thermal throttle counter deltas between two readings."""
+    """Compute topology-deduplicated physical-core and package thermal throttle deltas."""
     if not start or not end or not start.get("available") or not end.get("available"):
         return {"available": False}
-    sp, ep = start.get("per_core") or {}, end.get("per_core") or {}
+    if isinstance(start.get("per_physical_core"), dict) and isinstance(end.get("per_physical_core"), dict):
+        sp = start["per_physical_core"]
+        ep = end["per_physical_core"]
+        dedup_mode = str(end.get("deduplication") or start.get("deduplication") or "physical_topology")
+    else:
+        sp_raw, mode_s = _dedup_legacy_core_map(start.get("per_core") or {})
+        ep_raw, mode_e = _dedup_legacy_core_map(end.get("per_core") or {})
+        sp, ep = sp_raw, ep_raw
+        dedup_mode = mode_e if mode_s == mode_e else "legacy_untagged"
+
     core_deltas: dict[str, dict[str, int | None]] = {}
     core_cnt_d = 0
     core_ms_d = 0
     any_core = False
-    for cpu, ev in ep.items():
-        sv = sp.get(cpu) or {}
+    for core_key, ev in sorted(ep.items()):
+        sv = sp.get(core_key) or {}
         dc = (
-            ev["core_throttle_count"] - sv["core_throttle_count"]
+            max(0, ev["core_throttle_count"] - sv["core_throttle_count"])
             if ev.get("core_throttle_count") is not None and sv.get("core_throttle_count") is not None
             else None
         )
         dm = (
-            ev["core_throttle_total_time_ms"] - sv["core_throttle_total_time_ms"]
+            max(0, ev["core_throttle_total_time_ms"] - sv["core_throttle_total_time_ms"])
             if ev.get("core_throttle_total_time_ms") is not None and sv.get("core_throttle_total_time_ms") is not None
             else None
         )
-        core_deltas[cpu] = {"core_throttle_count_delta": dc, "core_throttle_total_time_ms_delta": dm}
+        core_deltas[core_key] = {"core_throttle_count_delta": dc, "core_throttle_total_time_ms_delta": dm}
         if dc is not None:
-            core_cnt_d += max(0, dc)
+            core_cnt_d += dc
             any_core = True
         if dm is not None:
-            core_ms_d += max(0, dm)
+            core_ms_d += dm
             any_core = True
-    sc, ec = start.get("package_throttle_count"), end.get("package_throttle_count")
-    sm, em = start.get("package_throttle_total_time_ms"), end.get("package_throttle_total_time_ms")
+
+    pkg_deltas: dict[str, dict[str, int | None]] = {}
+    if isinstance(start.get("per_package"), dict) and isinstance(end.get("per_package"), dict):
+        spkg, epkg = start["per_package"], end["per_package"]
+        pkg_cnt_d = 0
+        pkg_ms_d = 0
+        any_pkg_cnt = any_pkg_ms = False
+        for pkey, ev in sorted(epkg.items()):
+            sv = spkg.get(pkey) or {}
+            pc = (
+                max(0, ev["package_throttle_count"] - sv["package_throttle_count"])
+                if ev.get("package_throttle_count") is not None and sv.get("package_throttle_count") is not None
+                else None
+            )
+            pm = (
+                max(0, ev["package_throttle_total_time_ms"] - sv["package_throttle_total_time_ms"])
+                if ev.get("package_throttle_total_time_ms") is not None and sv.get("package_throttle_total_time_ms") is not None
+                else None
+            )
+            pkg_deltas[pkey] = {
+                "package_throttle_count_delta": pc,
+                "package_throttle_total_time_ms_delta": pm,
+            }
+            if pc is not None:
+                pkg_cnt_d += pc
+                any_pkg_cnt = True
+            if pm is not None:
+                pkg_ms_d += pm
+                any_pkg_ms = True
+        pkg_cnt_out: int | None = pkg_cnt_d if any_pkg_cnt else None
+        pkg_ms_out: int | None = pkg_ms_d if any_pkg_ms else None
+    else:
+        sc, ec = start.get("package_throttle_count"), end.get("package_throttle_count")
+        sm, em = start.get("package_throttle_total_time_ms"), end.get("package_throttle_total_time_ms")
+        pkg_cnt_out = max(0, ec - sc) if (ec is not None and sc is not None) else None
+        pkg_ms_out = max(0, em - sm) if (em is not None and sm is not None) else None
+
     return {
         "available": True,
+        "deduplication": dedup_mode,
         "core_throttle_count_delta_sum": core_cnt_d if any_core else None,
         "core_throttle_total_time_ms_delta_sum": core_ms_d if any_core else None,
-        "package_throttle_count_delta": max(0, ec - sc) if (ec is not None and sc is not None) else None,
-        "package_throttle_total_time_ms_delta": max(0, em - sm) if (em is not None and sm is not None) else None,
+        "package_throttle_count_delta": pkg_cnt_out,
+        "package_throttle_total_time_ms_delta": pkg_ms_out,
+        "per_physical_core": core_deltas,
+        "per_package": pkg_deltas,
         "per_core": core_deltas,
     }
 
@@ -201,6 +271,26 @@ def evaluate_taint(
     """Evaluate thermal/slowdown taint, Dynamic Boost power, sustained clocks, and NVML glitches."""
     gpu_temps = [s["gpu_temp_c"] for s in samples if s.get("gpu_temp_c") is not None]
     cpu_temps = [s["cpu_temp_c"] for s in samples if s.get("cpu_temp_c") is not None]
+    cpu_pkg_temps = [float(s["cpu_package_temp_c"]) for s in samples if s.get("cpu_package_temp_c") is not None]
+    x86_pkg_temps = [float(s["x86_pkg_temp_c"]) for s in samples if s.get("x86_pkg_temp_c") is not None]
+    cpu_per_sensor_peak: dict[str, float] = {}
+    cpu_peak: float | None = None
+    cpu_peak_sensor: str | None = None
+    for s in samples:
+        ct = s.get("cpu_temp_c")
+        if ct is not None and (cpu_peak is None or ct > cpu_peak):
+            cpu_peak = ct
+            cpu_peak_sensor = s.get("cpu_hot_sensor")
+        per_s = s.get("cpu_per_sensor_temps_c")
+        if isinstance(per_s, dict):
+            for skey, sval in per_s.items():
+                if sval is None:
+                    continue
+                fv = float(sval)
+                if skey not in cpu_per_sensor_peak or fv > cpu_per_sensor_peak[skey]:
+                    cpu_per_sensor_peak[skey] = fv
+    t_monos = [float(s["t_mono"]) for s in samples if s.get("t_mono") is not None]
+    sampling_dts = [round(t_monos[i] - t_monos[i - 1], 4) for i in range(1, len(t_monos)) if t_monos[i] >= t_monos[i - 1]]
     gpu_pwrs = [float(s["gpu_power_w"]) for s in samples if s.get("gpu_power_w") is not None]
     enforced_lims = [float(s["gpu_enforced_limit_w"]) for s in samples if s.get("gpu_enforced_limit_w") is not None]
     glitch_raw = [s["gpu_power_raw_w"] for s in samples if s.get("nvml_power_glitch")]
@@ -238,6 +328,11 @@ def evaluate_taint(
         "taint_reasons": reasons,
         "gpu_temp_peak_c": gpu_peak,
         "cpu_temp_peak_c": max(cpu_temps) if cpu_temps else None,
+        "cpu_temp_peak_sensor": cpu_peak_sensor,
+        "cpu_package_temp_peak_c": max(cpu_pkg_temps) if cpu_pkg_temps else None,
+        "cpu_per_sensor_peak_c": dict(sorted(cpu_per_sensor_peak.items())),
+        "x86_pkg_temp_peak_c": max(x86_pkg_temps) if x86_pkg_temps else None,
+        "sampling_dt_s_stats": stats_summary(sampling_dts, decimals=4),
         "gpu_power_peak_w": round(max(gpu_pwrs), 2) if gpu_pwrs else None,
         "gpu_power_mean_w": round(sum(gpu_pwrs) / len(gpu_pwrs), 2) if gpu_pwrs else None,
         "gpu_power_draw_w_stats": stats_summary(gpu_pwrs, decimals=2),

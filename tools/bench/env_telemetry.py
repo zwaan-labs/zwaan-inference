@@ -103,24 +103,86 @@ def _read_cpu_freqs_mhz() -> dict[str, float]:
     return freqs
 
 
-def _read_cpu_thermal_throttle() -> dict[str, Any]:
-    per_core: dict[str, dict[str, int | None]] = {}
-    entries = glob.glob("/sys/devices/system/cpu/cpu[0-9]*/thermal_throttle")
-    core_cnt_sum = core_ms_sum = 0
-    any_core = False
-    pkg_cnt = pkg_ms = None
-    for tdir in sorted(entries, key=lambda p: int(m.group(1)) if (m := re.search(r"/cpu(\d+)/", p)) else 0):
+def _parse_first_sibling_id(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    nums = [int(n) for n in re.findall(r"\d+", raw)]
+    return min(nums) if nums else None
+
+
+def _read_cpu_thermal_throttle(sys_cpu_root: str | Path = "/sys/devices/system/cpu") -> dict[str, Any]:
+    root = Path(sys_cpu_root)
+    entries = glob.glob(str(root / "cpu[0-9]*" / "thermal_throttle"))
+    entries.sort(key=lambda p: int(m.group(1)) if (m := re.search(r"/cpu(\d+)/", p)) else 0)
+    per_logical: dict[str, dict[str, Any]] = {}
+    core_groups: dict[tuple[int, int, str], list[tuple[int, str, dict[str, Any]]]] = {}
+    pkg_groups: dict[int, list[tuple[int, str, dict[str, Any]]]] = {}
+    used_core_id = 0
+    used_sib = 0
+    used_logical = 0
+
+    for tdir in entries:
         m = re.search(r"/cpu(\d+)/", tdir)
-        name = f"cpu{m.group(1)}" if m else Path(tdir).parent.name
+        cpu_id = int(m.group(1)) if m else 0
+        name = f"cpu{cpu_id}" if m else Path(tdir).parent.name
+        topo_dir = Path(tdir).parent / "topology"
+        pkg_raw = parse_int(_read_text(topo_dir / "physical_package_id"))
+        core_raw = parse_int(_read_text(topo_dir / "core_id"))
+        sib_raw = _read_text(topo_dir / "thread_siblings_list")
+        sib_first = _parse_first_sibling_id(sib_raw)
+        pkg_id = pkg_raw if pkg_raw is not None else 0
+
         c_cnt = parse_int(_read_text(f"{tdir}/core_throttle_count"))
         c_ms = parse_int(_read_text(f"{tdir}/core_throttle_total_time_ms"))
         p_cnt = parse_int(_read_text(f"{tdir}/package_throttle_count"))
         p_ms = parse_int(_read_text(f"{tdir}/package_throttle_total_time_ms"))
-        per_core[name] = {
+
+        rec = {
+            "physical_package_id": pkg_raw,
+            "core_id": core_raw,
+            "thread_siblings_list": sib_raw,
             "core_throttle_count": c_cnt,
             "core_throttle_total_time_ms": c_ms,
             "package_throttle_count": p_cnt,
             "package_throttle_total_time_ms": p_ms,
+        }
+        per_logical[name] = rec
+        if core_raw is not None:
+            gkey = (pkg_id, core_raw, f"pkg{pkg_id}:core{core_raw}")
+            used_core_id += 1
+        elif sib_first is not None:
+            gkey = (pkg_id, sib_first, f"pkg{pkg_id}:sib{sib_first}")
+            used_sib += 1
+        else:
+            gkey = (pkg_id, cpu_id, name)
+            used_logical += 1
+        core_groups.setdefault(gkey, []).append((cpu_id, name, rec))
+        pkg_groups.setdefault(pkg_id, []).append((cpu_id, name, rec))
+
+    if not per_logical:
+        dedup_mode = "unavailable"
+    elif used_logical == 0 and used_sib == 0:
+        dedup_mode = "physical_topology"
+    elif used_logical == 0:
+        dedup_mode = "thread_siblings"
+    else:
+        dedup_mode = "logical_fallback"
+
+    per_physical_core: dict[str, dict[str, Any]] = {}
+    core_cnt_sum = core_ms_sum = 0
+    any_core = False
+    for (_pkg_id, _id_val, key), members in sorted(core_groups.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2])):
+        members.sort(key=lambda item: item[0])
+        _rep_id, rep_name, rep = members[0]
+        c_cnt = rep["core_throttle_count"]
+        c_ms = rep["core_throttle_total_time_ms"]
+        per_physical_core[key] = {
+            "physical_package_id": rep["physical_package_id"] if rep["physical_package_id"] is not None else _pkg_id,
+            "core_id": rep["core_id"],
+            "representative_cpu": rep_name,
+            "logical_cpus": [name for _, name, _ in members],
+            "core_throttle_count": c_cnt,
+            "core_throttle_total_time_ms": c_ms,
         }
         if c_cnt is not None:
             core_cnt_sum += c_cnt
@@ -128,17 +190,43 @@ def _read_cpu_thermal_throttle() -> dict[str, Any]:
         if c_ms is not None:
             core_ms_sum += c_ms
             any_core = True
-        if pkg_cnt is None and p_cnt is not None:
-            pkg_cnt = p_cnt
-        if pkg_ms is None and p_ms is not None:
-            pkg_ms = p_ms
+
+    per_package: dict[str, dict[str, Any]] = {}
+    pkg_cnt_sum = pkg_ms_sum = 0
+    any_pkg_cnt = any_pkg_ms = False
+    for pkg_id, members in sorted(pkg_groups.items()):
+        members.sort(key=lambda item: item[0])
+        _rep_id, rep_name, rep = members[0]
+        p_cnt = rep["package_throttle_count"]
+        p_ms = rep["package_throttle_total_time_ms"]
+        per_package[f"pkg{pkg_id}"] = {
+            "physical_package_id": pkg_id,
+            "representative_cpu": rep_name,
+            "logical_cpus": [name for _, name, _ in members],
+            "package_throttle_count": p_cnt,
+            "package_throttle_total_time_ms": p_ms,
+        }
+        if p_cnt is not None:
+            pkg_cnt_sum += p_cnt
+            any_pkg_cnt = True
+        if p_ms is not None:
+            pkg_ms_sum += p_ms
+            any_pkg_ms = True
+
     return {
-        "available": bool(per_core),
-        "per_core": per_core,
+        "available": bool(per_logical),
+        "deduplication": dedup_mode,
+        "physical_package_count": len(per_package),
+        "physical_core_count": len(per_physical_core),
+        "logical_cpu_count": len(per_logical),
+        "per_physical_core": per_physical_core,
+        "per_package": per_package,
+        "per_core": per_physical_core,
+        "per_logical_cpu": per_logical,
         "core_throttle_count_sum": core_cnt_sum if any_core else None,
         "core_throttle_total_time_ms_sum": core_ms_sum if any_core else None,
-        "package_throttle_count": pkg_cnt,
-        "package_throttle_total_time_ms": pkg_ms,
+        "package_throttle_count": pkg_cnt_sum if any_pkg_cnt else None,
+        "package_throttle_total_time_ms": pkg_ms_sum if any_pkg_ms else None,
     }
 
 
@@ -167,11 +255,14 @@ def _read_rapl_package_0() -> dict[str, Any]:
     }
 
 
-def read_hwmon() -> tuple[dict[str, dict[str, float]], float | None, dict[str, int] | str]:
+def read_hwmon(
+    hwmon_root: str | Path = "/sys/class/hwmon",
+) -> tuple[dict[str, dict[str, float]], float | None, dict[str, int] | str]:
     temps: dict[str, dict[str, float]] = {}
     cpu_temps: list[float] = []
     fans: dict[str, int] = {}
-    for hdir in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+    root = Path(hwmon_root)
+    for hdir in sorted(glob.glob(str(root / "hwmon*"))):
         hname = Path(hdir).name
         chip = _read_text(f"{hdir}/name") or "unknown"
         chip_temps: dict[str, float] = {}
@@ -192,6 +283,59 @@ def read_hwmon() -> tuple[dict[str, dict[str, float]], float | None, dict[str, i
             if rpm is not None:
                 fans[f"{hname}:{chip}:{stem}"] = rpm
     return temps, (max(cpu_temps) if cpu_temps else None), (fans if fans else "UNAVAILABLE")
+
+
+def extract_cpu_sensor_details(temps: dict[str, dict[str, float]]) -> dict[str, Any]:
+    """Extract sorted per-sensor CPU readings, hot sensor identity, and package temperature."""
+    per_sensor: dict[str, float] = {}
+    for hkey in sorted(temps):
+        chip = hkey.split(":", 1)[1].lower() if ":" in hkey else hkey.lower()
+        if chip not in _CPU_TEMP_CHIPS:
+            continue
+        for tkey in sorted(temps[hkey]):
+            per_sensor[f"{hkey}:{tkey}"] = temps[hkey][tkey]
+    hot_sensor: str | None = None
+    cpu_max_c: float | None = None
+    pkg_temp_c: float | None = None
+    for skey, tc in sorted(per_sensor.items()):
+        if cpu_max_c is None or tc > cpu_max_c:
+            cpu_max_c = tc
+            hot_sensor = skey
+        label = skey.rsplit(":", 1)[-1].lower()
+        if pkg_temp_c is None and any(tok in label for tok in ("package", "tctl", "tdie")):
+            pkg_temp_c = tc
+    return {
+        "cpu_per_sensor_temps_c": per_sensor,
+        "cpu_max_c": cpu_max_c,
+        "cpu_hot_sensor": hot_sensor,
+        "cpu_package_temp_c": pkg_temp_c,
+    }
+
+
+def read_thermal_zones(thermal_root: str | Path = "/sys/class/thermal") -> dict[str, Any]:
+    """Read Linux thermal_zone* temperatures and expose uncached x86_pkg_temp / TCPU readings."""
+    root = Path(thermal_root)
+    zdirs = glob.glob(str(root / "thermal_zone*"))
+    zdirs.sort(key=lambda p: int(m.group(1)) if (m := re.search(r"thermal_zone(\d+)$", p)) else 0)
+    zones: dict[str, float] = {}
+    paths: dict[str, str] = {}
+    x86_pkg_c: float | None = None
+    tcpu_c: float | None = None
+    for zdir in zdirs:
+        zname = Path(zdir).name
+        ztype = _read_text(f"{zdir}/type") or "unknown"
+        tpath = f"{zdir}/temp"
+        raw_mc = parse_float(_read_text(tpath))
+        if raw_mc is not None:
+            tc = round(raw_mc / 1000.0, 2)
+            zones[f"{zname}:{ztype}"] = tc
+            if ztype == "x86_pkg_temp" and x86_pkg_c is None:
+                x86_pkg_c = tc
+                paths["x86_pkg_temp"] = tpath
+            elif ztype == "TCPU" and tcpu_c is None:
+                tcpu_c = tc
+                paths["TCPU"] = tpath
+    return {"zones": zones, "x86_pkg_temp_c": x86_pkg_c, "tcpu_temp_c": tcpu_c, "paths": paths}
 
 
 def read_gpu_telemetry() -> dict[str, Any]:
@@ -258,6 +402,8 @@ def read_ac_online() -> dict[str, str]:
 
 def capture_env_snapshot(note: str = "", user_reported_fan_mode: str = "UNAVAILABLE") -> dict[str, Any]:
     temps, cpu_max_c, fan_rpm = read_hwmon()
+    cpu_details = extract_cpu_sensor_details(temps)
+    tz_info = read_thermal_zones()
     choices_raw = _read_text("/sys/firmware/acpi/platform_profile_choices")
     freqs = _read_cpu_freqs_mhz()
     loadavg = _read_text("/proc/loadavg")
@@ -290,6 +436,12 @@ def capture_env_snapshot(note: str = "", user_reported_fan_mode: str = "UNAVAILA
         "gpu": read_gpu_telemetry(),
         "hwmon_temps_c": temps,
         "cpu_max_temp_c": cpu_max_c,
+        "cpu_hot_sensor": cpu_details["cpu_hot_sensor"],
+        "cpu_package_temp_c": cpu_details["cpu_package_temp_c"],
+        "cpu_per_sensor_temps_c": cpu_details["cpu_per_sensor_temps_c"],
+        "thermal_zones_c": tz_info["zones"],
+        "x86_pkg_temp_c": tz_info["x86_pkg_temp_c"],
+        "tcpu_temp_c": tz_info["tcpu_temp_c"],
         "memory_mib": read_meminfo_mib(),
     }
 
@@ -341,6 +493,7 @@ class LoadSampler:
         self.on_abort = on_abort
         self.samples: list[dict[str, Any]] = []
         self.abort_reason: str | None = None
+        self.abort_sensor: str | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._swap0: float | None = None
@@ -348,11 +501,23 @@ class LoadSampler:
         self._throttle_end: dict[str, Any] | None = None
         self._rapl_start_uj: int | None = None
         self._rapl_end_uj: int | None = None
+        self._tz_paths: dict[str, str] = {}
+        self._next_sample_t: float | None = None
         self._t0: float | None = None
         self._t1: float | None = None
 
+    def _read_tz_cached(self, key: str) -> float | None:
+        path = self._tz_paths.get(key)
+        if not path:
+            return None
+        raw_mc = parse_float(_read_text(path))
+        return round(raw_mc / 1000.0, 2) if raw_mc is not None else None
+
     def _sample_once(self) -> dict[str, Any]:
-        _, cpu_c, _ = read_hwmon()
+        temps, cpu_c, _ = read_hwmon()
+        cpu_details = extract_cpu_sensor_details(temps)
+        x86_pkg_c = self._read_tz_cached("x86_pkg_temp")
+        tcpu_c = self._read_tz_cached("TCPU")
         freqs = _read_cpu_freqs_mhz()
         gpu = read_gpu_telemetry()
         mem = read_meminfo_mib()
@@ -363,6 +528,11 @@ class LoadSampler:
         return {
             "t_mono": round(time.monotonic(), 4),
             "cpu_temp_c": cpu_c,
+            "cpu_hot_sensor": cpu_details["cpu_hot_sensor"],
+            "cpu_package_temp_c": cpu_details["cpu_package_temp_c"],
+            "cpu_per_sensor_temps_c": cpu_details["cpu_per_sensor_temps_c"],
+            "x86_pkg_temp_c": x86_pkg_c,
+            "tcpu_temp_c": tcpu_c,
             "cpu_cur_mhz": freqs,
             "cpu_mhz_max": max(freqs.values()) if freqs else None,
             "cpu_mhz_mean": round(sum(freqs.values()) / len(freqs), 1) if freqs else None,
@@ -385,14 +555,24 @@ class LoadSampler:
         }
 
     def _loop(self) -> None:
+        next_t = self._next_sample_t if self._next_sample_t is not None else (time.monotonic() + self.interval_s)
         while not self._stop.is_set():
+            wait_s = next_t - time.monotonic()
+            if wait_s > 0.0:
+                if self._stop.wait(wait_s):
+                    return
+            elif self._stop.is_set():
+                return
             s = self._sample_once()
             self.samples.append(s)
             reason = None
+            abort_sensor = None
             if s["gpu_temp_c"] is not None and s["gpu_temp_c"] >= self.abort_gpu_c:
                 reason = f"thermal_abort:gpu={s['gpu_temp_c']:.1f}C>={self.abort_gpu_c:.1f}C"
+                abort_sensor = "gpu:temperature.gpu"
             elif s["cpu_temp_c"] is not None and s["cpu_temp_c"] >= self.abort_cpu_c:
                 reason = f"thermal_abort:cpu={s['cpu_temp_c']:.1f}C>={self.abort_cpu_c:.1f}C"
+                abort_sensor = s.get("cpu_hot_sensor")
             elif (
                 self.abort_swap_delta_mib is not None
                 and self._swap0 is not None
@@ -400,18 +580,26 @@ class LoadSampler:
                 and (s["swap_used_mib"] - self._swap0) >= self.abort_swap_delta_mib
             ):
                 reason = f"swap_abort:delta={s['swap_used_mib'] - self._swap0:.1f}MiB>={self.abort_swap_delta_mib:.1f}MiB"
+                abort_sensor = "memory:SwapUsed_mib"
             if reason and self.abort_reason is None:
                 self.abort_reason = reason
+                self.abort_sensor = abort_sensor
                 if self.on_abort is not None:
                     self.on_abort(reason)
                 return
-            self._stop.wait(self.interval_s)
+            next_t += self.interval_s
+            now = time.monotonic()
+            if next_t < now:
+                # Re-anchor after sample overrun to prevent catch-up burst storms.
+                next_t = now
 
     def __enter__(self) -> "LoadSampler":
+        self._tz_paths = read_thermal_zones()["paths"]
         self._t0 = time.monotonic()
         self._throttle_start = _read_cpu_thermal_throttle()
         self._rapl_start_uj = _read_rapl_energy_uj()
         self.samples.append(self._sample_once())
+        self._next_sample_t = self._t0 + self.interval_s
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
         return self
@@ -444,6 +632,7 @@ class LoadSampler:
             rapl_power=self._rapl_power_summary(),
         )
         out["abort_reason"] = self.abort_reason
+        out["abort_sensor"] = self.abort_sensor
         out["sampling_interval_s"] = self.interval_s
         out["sampling_caveat"] = "Discrete polling outside decode hot path; sub-interval peaks/slowdowns may go unobserved."
         return out
@@ -481,6 +670,9 @@ def _self_test() -> int:
 
     snap = capture_env_snapshot(note="self_test")
     assert snap["schema_version"] == "zwaan.env_telemetry.v2" and "nvidia_powerd" in snap
+    assert "cpu_hot_sensor" in snap and "cpu_per_sensor_temps_c" in snap
+    assert "thermal_zones_c" in snap and "deduplication" in snap["cpu"]["thermal_throttle"]
+    assert DEFAULT_ABORT_CPU_C == 95.0 and DEFAULT_ABORT_GPU_C == 90.0
     print("env_telemetry self-test PASS")
     return 0
 

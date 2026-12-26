@@ -11,10 +11,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 from env_telemetry import (  # noqa: E402
+    DEFAULT_ABORT_CPU_C,
+    DEFAULT_ABORT_GPU_C,
     DEFAULT_PRE_CPU_MAX_C,
     DEFAULT_PRE_GPU_MAX_C,
     LoadSampler,
@@ -104,6 +108,93 @@ def evaluate_ab_gate(
     }
 
 
+def _terminate_pg(pid: int, sig: int) -> None:
+    try:
+        os.killpg(os.getpgid(pid), sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _run_guarded_command(
+    cmd: list[str],
+    env: dict[str, str],
+    *,
+    timeout_s: float = 300.0,
+    interval_s: float = 0.25,
+    abort_gpu_c: float = DEFAULT_ABORT_GPU_C,
+    abort_cpu_c: float = DEFAULT_ABORT_CPU_C,
+    abort_swap_delta_mib: float | None = None,
+    sigkill_grace_s: float = 3.0,
+) -> tuple[int, dict[str, Any]]:
+    """Run cmd in its own process group under LoadSampler with SIGTERM->SIGKILL abort callback."""
+    proc_holder: dict[str, subprocess.Popen[str] | None] = {"p": None}
+    aborted: dict[str, str | None] = {"reason": None}
+    lock = threading.Lock()
+    timers: list[threading.Timer] = []
+
+    def _escalate_kill(pid: int, proc: subprocess.Popen[str]) -> None:
+        if proc.poll() is None:
+            _terminate_pg(pid, signal.SIGKILL)
+
+    def _on_abort(reason: str) -> None:
+        with lock:
+            if aborted["reason"] is None:
+                aborted["reason"] = reason
+            p = proc_holder["p"]
+            if p is None or p.poll() is not None:
+                return
+            _terminate_pg(p.pid, signal.SIGTERM)
+            timer = threading.Timer(sigkill_grace_s, _escalate_kill, args=(p.pid, p))
+            timer.daemon = True
+            timers.append(timer)
+            timer.start()
+
+    rc: int | None = None
+    with LoadSampler(
+        interval_s=interval_s,
+        abort_gpu_c=abort_gpu_c,
+        abort_cpu_c=abort_cpu_c,
+        abort_swap_delta_mib=abort_swap_delta_mib,
+        on_abort=_on_abort,
+    ) as sampler:
+        p = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        with lock:
+            proc_holder["p"] = p
+            early_reason = aborted["reason"]
+        if early_reason is not None:
+            _on_abort(early_reason)
+        try:
+            try:
+                p.communicate(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                _terminate_pg(p.pid, signal.SIGTERM)
+                try:
+                    p.wait(timeout=min(2.0, sigkill_grace_s))
+                except subprocess.TimeoutExpired:
+                    _terminate_pg(p.pid, signal.SIGKILL)
+                p.communicate()
+                if sampler.abort_reason is None:
+                    sampler.abort_reason = f"timeout:{int(timeout_s)}s"
+        finally:
+            for timer in timers:
+                timer.cancel()
+            if p.poll() is None:
+                _terminate_pg(p.pid, signal.SIGKILL)
+                try:
+                    p.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            rc = p.returncode
+    return (rc if rc is not None else -1), sampler.summary()
+
+
 def _run_arm(
     arm: str,
     binary: Path,
@@ -129,15 +220,13 @@ def _run_arm(
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = f"{lib_dir}:{ggml_dir}"
     env["ZWAAN_BACKEND_DIR"] = str(ggml_dir)
-    with LoadSampler(interval_s=0.25) as sampler:
-        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=300, check=False)
-    tel = sampler.summary()
+    rc, tel = _run_guarded_command(cmd, env, timeout_s=300.0)
     raw = json.loads(tmp.read_text(encoding="utf-8").splitlines()[-1]) if tmp.is_file() and tmp.read_text(encoding="utf-8").strip() else {}
     tmp.unlink(missing_ok=True)
     drift = detect_environment_drift(ref_env, pre)["drift_detected"] if ref_env else False
     return {
         "arm": arm,
-        "exit_code": proc.returncode,
+        "exit_code": rc,
         "decode_tok_s": raw.get("decode_tok_s"),
         "prefill_tok_s": raw.get("prefill_tok_s"),
         "rss_mib": raw.get("rss_mib"),
@@ -146,6 +235,11 @@ def _run_arm(
         "tainted": tel["tainted"],
         "taint_reasons": tel["taint_reasons"],
         "abort_reason": tel["abort_reason"],
+        "abort_sensor": tel.get("abort_sensor"),
+        "cpu_temp_peak_c": tel.get("cpu_temp_peak_c"),
+        "cpu_temp_peak_sensor": tel.get("cpu_temp_peak_sensor"),
+        "x86_pkg_temp_peak_c": tel.get("x86_pkg_temp_peak_c"),
+        "sampling_dt_s_stats": tel.get("sampling_dt_s_stats"),
         "gpu_power_peak_w": tel["gpu_power_peak_w"],
         "nvml_power_glitch_samples": tel["nvml_power_glitch_samples"],
         "cpu_clock_mhz_stats_all_cores": tel["cpu_clock_mhz_stats_all_cores"],
@@ -163,6 +257,10 @@ def _self_test() -> int:
     b_bad = [{"decode_tok_s": 90.0, "prefill_tok_s": 500.0, "rss_mib": 400.0, "vram_delta_mib": 300.0, "gen_tokens": [1, 9], "tainted": True, "taint_reasons": ["gpu_sw_thermal_slowdown"], "swap_delta_peak_mib": 12.0, "drift_detected": True}]
     res = evaluate_ab_gate(a, b_bad)
     assert res["verdict"] == "REJECT" and len(res["reasons"]) >= 4
+
+    b_abort = [{"decode_tok_s": 105.0, "prefill_tok_s": 510.0, "rss_mib": 400.0, "vram_delta_mib": 300.0, "gen_tokens": [1, 2], "tainted": False, "abort_reason": "thermal_abort:cpu=96.0C>=95.0C", "swap_delta_peak_mib": 0.0, "drift_detected": False}]
+    assert evaluate_ab_gate(a, b_abort)["verdict"] == "REJECT"
+    assert DEFAULT_ABORT_CPU_C == 95.0 and DEFAULT_ABORT_GPU_C == 90.0
     print("ab_gatekeeper self-test PASS")
     return 0
 

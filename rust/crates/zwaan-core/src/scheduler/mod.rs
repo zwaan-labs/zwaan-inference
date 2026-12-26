@@ -12,6 +12,8 @@ pub mod admission;
 pub mod backend;
 pub mod core;
 pub mod hardware;
+pub mod policy;
+pub mod preemption;
 pub mod types;
 pub mod worker;
 
@@ -21,9 +23,19 @@ pub use core::Scheduler;
 pub use hardware::{
     cached_hardware_snapshot, conservative_defaults_for, HardwareExecutionSnapshot,
 };
+pub use policy::{
+    compute_dynamic_prefill_chunk, derive_adaptive_policy, AdaptivePolicyRecommendation,
+    ChunkShrinkCause, ComputeTier, HardwarePolicyInput, PolicyOverrideFlags, PressureBand,
+    SafetyFloorHeadroom, SafetyFloorHeadroomSnapshot, SchedulerOverrides, SloTargets,
+};
+pub use preemption::{
+    resolve_preemption_action, select_preemption_victim, PreemptionCandidate, PreemptionDecision,
+    PreemptionMode, PreemptionPolicy,
+};
 pub use types::{
-    AdmissionError, EventSink, FinishReason, PushResult, RequestId, RequestSpec, RequestState,
-    RequestStats, SchedulerConfig, SchedulerEvent, SchedulerFaultConfig, SchedulerSnapshot,
-    SeqSlot, SlowConsumerPolicy, StepTelemetry, SubmitError, SyncChannelSink,
+    AdmissionError, DecisionReason, EventSink, FinishReason, PushResult, RequestId, RequestSpec,
+    RequestState, RequestStats, SchedulerConfig, SchedulerEvent, SchedulerFaultConfig,
+    SchedulerSnapshot, SchedulingDecision, SchedulingDecisionCounters, SeqSlot, SlowConsumerPolicy,
+    StepTelemetry, SubmitError, SyncChannelSink,
 };
 pub use worker::{start_scheduler_worker, SchedulerHandle, SchedulerWorker};

@@ -80,6 +80,16 @@ pub trait BatchEngine: Send {
     fn is_invalid(&self) -> bool;
     fn kv_seq_pos_max(&self, seq_id: i32) -> EngineResult<i32>;
     fn kv_rollback(&mut self, seq_id: i32, pos_min: i32, pos_max: i32) -> EngineResult<()>;
+    /// Optional opt-in host-tier offload hook for paged KV preemption.
+    /// Returns `Ok(true)` if the sequence KV was offloaded to host memory and its GPU slot released.
+    fn kv_offload_to_host(&mut self, _seq_id: i32) -> EngineResult<bool> {
+        Ok(false)
+    }
+    /// Optional opt-in restore hook paired with `kv_offload_to_host`.
+    /// Returns `Ok(true)` if the sequence KV is back in execution tier and ready to resume.
+    fn kv_restore_from_host(&mut self, _seq_id: i32) -> EngineResult<bool> {
+        Ok(false)
+    }
     fn exec_stats(&self) -> ExecStatsSnapshot;
     fn paged_stats(&self) -> Option<PagedKvStats>;
     fn reset_all(&mut self) -> EngineResult<()>;

@@ -4,9 +4,12 @@
 //! compute workspace, temporary graph buffers, alignment padding, and migration staging.
 //! Never silently truncates context or downgrades KV quantization.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
-use super::types::AdmissionError;
+use super::policy::{PressureBand, SafetyFloorHeadroom, SafetyFloorHeadroomSnapshot};
+use super::types::{AdmissionError, DecisionReason};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResourceBudget {
@@ -27,6 +30,16 @@ pub struct ResourceBudget {
     pub kv_token_capacity: usize,
     pub paged_kv: bool,
     pub paged_block_size: u32,
+    #[serde(default)]
+    pub expert_cache_gpu_bytes: u64,
+    #[serde(default)]
+    pub recurrent_state_gpu_bytes: u64,
+    #[serde(default)]
+    pub recurrent_state_host_bytes: u64,
+    #[serde(default)]
+    pub kv_fragmentation_overhead_ratio: f64,
+    #[serde(default)]
+    pub pcie_transfer_cost_weight: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -50,6 +63,7 @@ pub struct AdmissionController {
     active_seqs: usize,
     kv_tokens_reserved: usize,
     kv_tokens_committed: usize,
+    safety_floor: Option<Arc<SafetyFloorHeadroom>>,
 }
 
 impl AdmissionController {
@@ -66,6 +80,55 @@ impl AdmissionController {
             active_seqs: 0,
             kv_tokens_reserved: 0,
             kv_tokens_committed: 0,
+            safety_floor: None,
+        }
+    }
+
+    /// Attach a lock-free `SafetyFloorHeadroom` bridge for live admission gating.
+    pub fn set_safety_floor_headroom(&mut self, headroom: Arc<SafetyFloorHeadroom>) {
+        self.safety_floor = Some(headroom);
+    }
+
+    pub fn safety_floor_headroom(&self) -> Option<&Arc<SafetyFloorHeadroom>> {
+        self.safety_floor.as_ref()
+    }
+
+    #[inline]
+    pub fn safety_floor_snapshot(&self) -> SafetyFloorHeadroomSnapshot {
+        match &self.safety_floor {
+            Some(sf) => sf.snapshot(),
+            None => SafetyFloorHeadroomSnapshot::default(),
+        }
+    }
+
+    #[inline]
+    pub fn pressure_band(&self) -> PressureBand {
+        match &self.safety_floor {
+            Some(sf) => sf.snapshot().pressure_band,
+            None => PressureBand::Normal,
+        }
+    }
+
+    #[inline]
+    pub fn safety_floor_allows_admission(&self) -> bool {
+        match &self.safety_floor {
+            Some(sf) => sf.allows_admission(),
+            None => true,
+        }
+    }
+
+    /// Effective KV token capacity after reserving `kv_fragmentation_overhead_ratio`.
+    #[inline]
+    pub fn effective_kv_token_capacity(&self) -> usize {
+        let ratio = if self.budget.kv_fragmentation_overhead_ratio.is_finite() {
+            self.budget.kv_fragmentation_overhead_ratio.clamp(0.0, 0.95)
+        } else {
+            0.0
+        };
+        if ratio <= 0.0 {
+            self.budget.kv_token_capacity
+        } else {
+            ((self.budget.kv_token_capacity as f64) * (1.0 - ratio)).floor() as usize
         }
     }
 
@@ -136,12 +199,12 @@ impl AdmissionController {
                 n_ctx: self.budget.n_ctx,
             });
         }
+        let eff_cap = self.effective_kv_token_capacity();
         let needed = self.tokens_needed(prompt_tokens, max_tokens);
-        if needed > self.budget.kv_token_capacity {
+        if needed > eff_cap {
             let required_bytes =
                 (needed as u64).saturating_mul(self.budget.kv_row_bytes_all_layers);
-            let budget_bytes = (self.budget.kv_token_capacity as u64)
-                .saturating_mul(self.budget.kv_row_bytes_all_layers);
+            let budget_bytes = (eff_cap as u64).saturating_mul(self.budget.kv_row_bytes_all_layers);
             return Err(AdmissionError::MemoryBudgetExceeded {
                 required_bytes,
                 budget_bytes,
@@ -159,7 +222,9 @@ impl AdmissionController {
                 .model_weight_gpu_bytes
                 .saturating_add(self.budget.kv_reserved_gpu_bytes)
                 .saturating_add(self.budget.compute_workspace_gpu_bytes)
-                .saturating_add(self.budget.temp_graph_buffer_bytes);
+                .saturating_add(self.budget.temp_graph_buffer_bytes)
+                .saturating_add(self.budget.expert_cache_gpu_bytes)
+                .saturating_add(self.budget.recurrent_state_gpu_bytes);
             if gpu_floor > self.budget.gpu_memory_budget_bytes {
                 return Err(AdmissionError::MemoryBudgetExceeded {
                     required_bytes: gpu_floor,
@@ -173,7 +238,8 @@ impl AdmissionController {
                 .budget
                 .kv_reserved_host_bytes
                 .saturating_add(self.budget.compute_workspace_cpu_bytes)
-                .saturating_add(self.budget.migration_staging_bytes);
+                .saturating_add(self.budget.migration_staging_bytes)
+                .saturating_add(self.budget.recurrent_state_host_bytes);
             if host_floor > self.budget.host_memory_budget_bytes {
                 return Err(AdmissionError::MemoryBudgetExceeded {
                     required_bytes: host_floor,
@@ -185,13 +251,29 @@ impl AdmissionController {
         Ok(())
     }
 
-    /// Check whether a valid queued request fits RIGHT NOW without evicting in-flight state.
-    pub fn can_admit_now(&self, prompt_tokens: usize, max_tokens: u32) -> bool {
+    /// Return `None` when a valid queued request fits RIGHT NOW, else a zero-alloc wait reason.
+    pub fn admission_block_reason(
+        &self,
+        prompt_tokens: usize,
+        max_tokens: u32,
+    ) -> Option<DecisionReason> {
+        if !self.safety_floor_allows_admission() {
+            return Some(DecisionReason::SafetyFloorThrottle);
+        }
         if self.active_seqs >= self.max_active_seqs {
-            return false;
+            return Some(DecisionReason::SlotCapWait);
         }
         let needed = self.tokens_needed(prompt_tokens, max_tokens);
-        self.kv_tokens_reserved.saturating_add(needed) <= self.budget.kv_token_capacity
+        if self.kv_tokens_reserved.saturating_add(needed) > self.effective_kv_token_capacity() {
+            return Some(DecisionReason::KvBudgetWait);
+        }
+        None
+    }
+
+    /// Check whether a valid queued request fits RIGHT NOW without evicting in-flight state.
+    pub fn can_admit_now(&self, prompt_tokens: usize, max_tokens: u32) -> bool {
+        self.admission_block_reason(prompt_tokens, max_tokens)
+            .is_none()
     }
 
     pub fn reserve(
@@ -199,16 +281,18 @@ impl AdmissionController {
         prompt_tokens: usize,
         max_tokens: u32,
     ) -> Result<usize, AdmissionError> {
+        let eff_cap = self.effective_kv_token_capacity();
         if !self.can_admit_now(prompt_tokens, max_tokens) {
             return Err(AdmissionError::MemoryBudgetExceeded {
                 required_bytes: (self.tokens_needed(prompt_tokens, max_tokens) as u64)
                     .saturating_mul(self.budget.kv_row_bytes_all_layers),
-                budget_bytes: (self
-                    .budget
-                    .kv_token_capacity
-                    .saturating_sub(self.kv_tokens_reserved) as u64)
+                budget_bytes: (eff_cap.saturating_sub(self.kv_tokens_reserved) as u64)
                     .saturating_mul(self.budget.kv_row_bytes_all_layers),
-                tier: "active_kv_reservation".to_string(),
+                tier: if !self.safety_floor_allows_admission() {
+                    "safety_floor_throttle".to_string()
+                } else {
+                    "active_kv_reservation".to_string()
+                },
             });
         }
         let needed = self.tokens_needed(prompt_tokens, max_tokens);
@@ -219,11 +303,12 @@ impl AdmissionController {
 
     /// Non-conservative mode checks each decode token before expanding KV usage.
     pub fn try_grow_committed(&mut self, delta: usize, reserved_for_req: &mut usize) -> bool {
-        if self.kv_tokens_committed.saturating_add(delta) > self.budget.kv_token_capacity {
+        let eff_cap = self.effective_kv_token_capacity();
+        if self.kv_tokens_committed.saturating_add(delta) > eff_cap {
             return false;
         }
         if !self.conservative_output_reservation {
-            if self.kv_tokens_reserved.saturating_add(delta) > self.budget.kv_token_capacity {
+            if self.kv_tokens_reserved.saturating_add(delta) > eff_cap {
                 return false;
             }
             self.kv_tokens_reserved = self.kv_tokens_reserved.saturating_add(delta);
@@ -267,7 +352,7 @@ impl AdmissionController {
             max_active_seqs: self.max_active_seqs,
             kv_tokens_committed: self.kv_tokens_committed,
             kv_tokens_reserved: self.kv_tokens_reserved,
-            kv_tokens_capacity: self.budget.kv_token_capacity,
+            kv_tokens_capacity: self.effective_kv_token_capacity(),
             kv_reserved_bytes,
             kv_live_bytes_est,
             kv_reclaimable_bytes_est,
@@ -276,13 +361,16 @@ impl AdmissionController {
                 .model_weight_gpu_bytes
                 .saturating_add(self.budget.kv_reserved_gpu_bytes)
                 .saturating_add(self.budget.compute_workspace_gpu_bytes)
-                .saturating_add(self.budget.temp_graph_buffer_bytes),
+                .saturating_add(self.budget.temp_graph_buffer_bytes)
+                .saturating_add(self.budget.expert_cache_gpu_bytes)
+                .saturating_add(self.budget.recurrent_state_gpu_bytes),
             total_committed_host_bytes: self
                 .budget
                 .model_weight_host_bytes
                 .saturating_add(self.budget.kv_reserved_host_bytes)
                 .saturating_add(self.budget.compute_workspace_cpu_bytes)
-                .saturating_add(self.budget.migration_staging_bytes),
+                .saturating_add(self.budget.migration_staging_bytes)
+                .saturating_add(self.budget.recurrent_state_host_bytes),
         }
     }
 }

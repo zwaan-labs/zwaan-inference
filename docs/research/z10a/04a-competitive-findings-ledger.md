@@ -154,7 +154,7 @@
 5. **Hardware requirements:** Cross-vendor (CPU/CUDA/ROCm/Vulkan/Metal/SYCL).
 6. **Published measurement conditions:** Upstream PRs vary; `#35`/`#36` inherited `ggml-cuda` defects remain unfixed in `1579b02` (`repro_ggml_fattn_row_offset.cpp`, `repro_ggml_mmq_initcheck.cpp`).
 7. **Limitations:** Virtual cell shifting instead of true multi-seq non-contiguous block-table PagedAttention; `#35` FP16 `VKQ_C` drift & `#36` `MMQ` initcheck uninitialized reads.
-8. **License considerations:** `MIT` (already Zwaan's pinned compute substrate `libggml` `1579b02` with zero patches).
+8. **License considerations:** `MIT` (already Zwaan's pinned compute substrate `libggml` `1579b02`: unpatched on CUDA & local Z6–Z7 builds; CPU CI/release workflows + `scripts/build_backend.sh:162` apply `engine/patches/ggml-cpu-q40-repack-pr33386.patch`).
 9. **Existing Zwaan equivalent (`6c909ff7`):** `engine/src/zwaan_expert_cache.cpp` + `rust/crates/zwaan-core/src/planner/adaptive.rs` (auto-sized arena + checked VRAM budget) + `engine/src/zwaan_weight_loader.cpp` (selective `pread`/PLE bypass).
 10. **Potential integration cost:** Low for evaluating `#35518`-style skip-prefetch behavior inside Zwaan's own `zwaan_weight_loader.cpp`; **do not** bump/patch `libggml` `1579b02` without explicit approval.
 11. **Expected bottleneck impact:** Medium startup TTFT & RSS spike reduction on cold MoE loads (`Qwen4-35B` 31.6 GiB).

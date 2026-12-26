@@ -1,7 +1,7 @@
 # Z10-A.4 — Hardware Capability & Kernel-Selection Matrix
 
 - **Base commit audited:** `6c909ff7f98e293c7ae020b31b5ac0ac7cdaf79b` (`wt-zwaan-z10a-research`)
-- **Substrate pin:** Unpatched GGML from `llama.cpp` `1579b02545274244eb159d204218d8dfab37baf0` (`ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, `47` frozen `T zwaan_*` C ABI symbols)
+- **Substrate pin:** GGML from `llama.cpp` `1579b02545274244eb159d204218d8dfab37baf0` — unpatched on CUDA substrate cache & local Z6–Z7 builds; CPU CI/release workflows + `scripts/build_backend.sh:162` apply `engine/patches/ggml-cpu-q40-repack-pr33386.patch` (`ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, `47` frozen `T zwaan_*` C ABI symbols)
 - **Design rule:** Every capability, dispatch rule, and fallback below is derived from **live discovered hardware/runtime properties** — never hardcoded to a single laptop SKU (`i5-11300H` / RTX 3050 Ti appears solely as one measured SM86/Ice Lake reference point).
 - **Epistemic labels:** `[VERIFIED]` measured or read in repo source · `[INFERRED]` derived from verified source/measurements · `[NOT_RUN]` hardware/toolchain not locally executed · `[RESEARCH]` isolated branch/upstream track only (zero production GGML patch).
 

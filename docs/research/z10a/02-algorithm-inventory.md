@@ -2,7 +2,7 @@
 
 > **Snapshot:** `6c909ff7f98e293c7ae020b31b5ac0ac7cdaf79b` (read-only static audit; zero production edits)  
 > **Scope:** `engine/`, `rust/crates/{zwaan-core,zwaan-cli,zwaand}/`, `zwaan/`  
-> **Invariants:** 47 frozen `zwaan_*` C ABI symbols (`include/zwaan_engine.h`), zero `libllama`, zero `libgomp`, zero GGML substrate patches (`1579b02`).  
+> **Invariants:** 47 frozen `zwaan_*` C ABI symbols (`include/zwaan_engine.h`), zero `libllama`, zero `libgomp`, unpatched CUDA/local Z6–Z7 GGML `1579b02` (CPU CI/release workflows + `scripts/build_backend.sh:162` apply `engine/patches/ggml-cpu-q40-repack-pr33386.patch`).  
 > **Epistemic labels:** `[VERIFIED-SRC]` = directly observed in source at `file:line`; `[MEASURED-REF]` = cited from `handoffs/z77-to-z10a-issues.json`; `[ESTIMATED]` = analytical cost from complexity/code shape (unmeasured on target hardware).
 
 ## 1. Classification Summary (38 Algorithms)
@@ -176,7 +176,7 @@ Each card lists dimensions `1–11`: **(1) Big-O time | (2) Practical cost | (3)
 - 6. None (pure computation over snapshot).
 - 7. `Vec<String>` feasibility/rejection reasons per candidate.
 - 8. DRAM only.
-- 9. Analytical estimate (`PERFORMANCE_BASIS_ANALYTICAL = "analytical_estimate_not_measured"`, `candidates.rs:32`) — no active PCIe H2D/D2H probe yet (`#29` `[MEASURED-REF]`).
+- 9. Analytical estimate (`PERFORMANCE_BASIS_ANALYTICAL = "analytical_estimate_not_measured"`, `candidates.rs:32`) — Rust planner lacks an active PCIe H2D/D2H probe (C++ `engine/include_internal/zwaan_adaptive_exec.h:206-242` already runs a pinned 16 MiB H2D-only probe, missing D2H / Rust bridge; `#29` `[MEASURED-REF]`).
 - 10. Uses fallback constants (`FALLBACK_DDR_GBS=24.0`, `FALLBACK_PCIE_PINNED_GBS=3.0`, `FALLBACK_VRAM_BW_DISCRETE_GBS=192.0`, `adaptive.rs:23-26`).
 - 11. Unify with `vram_planner.rs` + `zwaan_memory_estimate.cpp`; plug in active PCIe H2D/D2H probe (`#29`).
 
@@ -263,7 +263,7 @@ Each card lists dimensions `1–11`: **(1) Big-O time | (2) Practical cost | (3)
 - 7. Per-layer K/V handles & GGML tensors at init.
 - 8. H2D/D2H only on tier migration; GPU slab reads scatter across full span.
 - 9. Exact; pads GPU FA slabs to 256 rows for `gqa_opt` (comment `zwaan_qwen2_create.cpp:268-270`).
-- 10. Required because unpatched GGML `1579b02` lacks native indirect block-table `flash_attn_ext` kernel.
+- 10. Required because GGML `1579b02` (unpatched on CUDA & local Z6–Z7; CPU CI/release + `scripts/build_backend.sh:162` apply only `pr33386` Q4_0 repack) lacks native indirect block-table `flash_attn_ext` kernel.
 - 11. True block-table paged FlashAttention kernel (isolated research branch / upstream GGML PR; detailed in `03-dead-code-and-consolidation.md` §3 `CROSS-REF-30-BLKTBL`).
 
 #### ALG-15 — Paged KV Dense `KQ_mask` Fill (No Decode Delta Reuse) · `REPLACE_CANDIDATE`
@@ -616,4 +616,4 @@ Each card lists dimensions `1–11`: **(1) Big-O time | (2) Practical cost | (3)
 - **Highest algorithmic win (scaling 2K–64K `#39`):** **ALG-18** (`attach_cached_prefix` $O(B^2 \cdot \text{bs})$ -> $O(N)$ chained hash), **ALG-15** (paged `KQ_mask` dense fill -> delta update or block-table kernel), **ALG-14** (true block-table paged attention vs slab padding).
 - **Highest prefill/decode CPU+driver win:** **ALG-20** (per-layer prefill graph rebuild + `gpu_tmp` alloc/free + dense `hS`), **ALG-30** (`std::list` special-token split -> Aho-Corasick/trie), **ALG-23** (lazy LFU decay + sampled eviction), **ALG-31** (scratch-buffer reuse in `sample_logits`).
 - **Highest control-plane consistency win:** **ALG-07/08/09** (single memory/planning model), **ALG-35** (reconcile `controller.rs` vs `zwaan_admission.h` thresholds), **ALG-37** (remove double NVML poll).
-- **Key gap confirmed missing on `6c909ff7`:** Active runtime PCIe H2D/D2H probe (`#29`), dynamic-shape CUDA Graph bucketization (`#34`), PGO/LTO (`#33`), and dynamic expert LRU (intentionally absent/rejected).
+- **Key gaps vs partial implementations on `6c909ff7`:** Unified Rust+C++ PCIe H2D/D2H probe (`#29`: Rust lacks an active probe; C++ `zwaan_adaptive_exec.h:206-242` already has a pinned 16 MiB H2D-only probe), multi-shape CUDA Graph warmup/tuning (`#34`: `zwaan_qwen2_create.cpp:672-675` + `zwaan_qwen2_graph.cpp:152-177` already implement `256×64B` LRU `graph_meta_buf_` buckets), PGO/LTO (`#33`), and dynamic expert LRU (intentionally absent/rejected).

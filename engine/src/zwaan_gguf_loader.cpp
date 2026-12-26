@@ -661,6 +661,49 @@ LoaderError NativeGgufModel::read_tensor_bytes(const TensorDesc & desc, void * d
     return read_tensor_slice(desc, 0, desc.nbytes, dst);
 }
 
+LoaderError NativeGgufModel::read_shard_slice(
+        uint32_t shard_index,
+        uint64_t offset,
+        uint64_t nbytes,
+        void *   dst) const {
+    if (!dst) {
+        return make_err(LoaderErrorCode::IoError, "destination buffer is NULL");
+    }
+    if (shard_index >= shards_.size() || shard_index >= mappings_.size()) {
+        return make_err(LoaderErrorCode::OutOfBoundsLayout, "shard index out of range");
+    }
+    const uint64_t fsz = shards_[shard_index].file_size;
+    if (offset > fsz || nbytes > fsz - offset) {
+        return make_err(LoaderErrorCode::OutOfBoundsLayout, "shard slice out of bounds");
+    }
+    if (nbytes == 0) {
+        return {};
+    }
+    const MappedShard * ms = mappings_[shard_index].get();
+    if (ms && ms->base && offset <= ms->length && nbytes <= ms->length - offset) {
+        std::memcpy(dst, ms->base + offset, static_cast<size_t>(nbytes));
+        return {};
+    }
+    if (!ms || !ms->is_open()) {
+        return make_err(LoaderErrorCode::IoError, "shard handle closed; cannot read shard bytes");
+    }
+    auto * out = static_cast<uint8_t *>(dst);
+    uint64_t done = 0;
+    while (done < nbytes) {
+        const size_t chunk = static_cast<size_t>(
+            std::min<uint64_t>(nbytes - done, static_cast<uint64_t>(std::numeric_limits<size_t>::max())));
+        const int64_t n = ms->pread_exact(out + done, chunk, offset + done);
+        if (n < 0) {
+            return make_err(LoaderErrorCode::IoError, "positional read failed for shard header");
+        }
+        if (n == 0) {
+            return make_err(LoaderErrorCode::TruncatedFile, "unexpected EOF reading shard header");
+        }
+        done += static_cast<uint64_t>(n);
+    }
+    return {};
+}
+
 LoaderError NativeGgufModel::read_tensor_slice(
         const TensorDesc & desc,
         uint64_t           offset,

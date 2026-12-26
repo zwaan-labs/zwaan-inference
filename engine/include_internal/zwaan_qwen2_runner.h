@@ -67,6 +67,7 @@ struct Qwen2ContextConfig {
     uint64_t          pool_budget_bytes = 0; // 0 = unlimited (governed by live VRAM admission)
     // Opt-in Z2 heterogeneous paged KV cache (contiguous NativeKvCache remains default oracle).
     bool              paged_kv           = false;
+    bool              g3_abi_boundary    = false;
     uint32_t          paged_block_size   = 16;
     uint32_t          paged_gpu_blocks   = 0; // 0 = auto from n_ctx when GPU active
     uint32_t          paged_host_blocks  = 0; // 0 = auto from n_ctx (host tier)
@@ -534,8 +535,8 @@ private:
     KvTier active_exec_tier() const { return cfg_.paged_kv ? pkv_.default_exec_tier() : (kv_.on_gpu() ? KvTier::Gpu : KvTier::Host); }
     ggml_tensor * kv_k_rot() const { return cfg_.paged_kv ? pkv_.k_rot() : kv_.k_rot(); }
     ggml_tensor * kv_v_rot() const { return cfg_.paged_kv ? pkv_.v_rot() : kv_.v_rot(); }
-    ggml_tensor * kv_k_rot_at(int32_t il) const { return cfg_.paged_kv ? pkv_.k_rot() : kv_.k_rot_at(il); }
-    ggml_tensor * kv_v_rot_at(int32_t il) const { return cfg_.paged_kv ? pkv_.v_rot() : kv_.v_rot_at(il); }
+    ggml_tensor * kv_k_rot_at(int32_t il) const { return cfg_.paged_kv ? pkv_.k_rot_at(il) : kv_.k_rot_at(il); }
+    ggml_tensor * kv_v_rot_at(int32_t il) const { return cfg_.paged_kv ? pkv_.v_rot_at(il) : kv_.v_rot_at(il); }
     ggml_tensor * kv_k_layer(int32_t il) const { return cfg_.paged_kv ? pkv_.k_layer(il, pkv_.default_exec_tier()) : kv_.k_layer(il); }
     ggml_tensor * kv_v_layer(int32_t il) const { return cfg_.paged_kv ? pkv_.v_layer(il, pkv_.default_exec_tier()) : kv_.v_layer(il); }
     ggml_tensor * kv_build_k_read_view(ggml_context * ctx, int32_t il, int32_t n_kv) const {

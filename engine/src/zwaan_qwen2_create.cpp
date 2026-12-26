@@ -1,7 +1,9 @@
 // Zwaan Native Qwen2 / Hybrid Runner — Context Creation & Memory Estimate.
 // Split out of zwaan_qwen2_runner.cpp to keep translation units cohesive and <850 lines.
 
+#include "zwaan_gguf_digest.h"
 #include "zwaan_kv_policy.h"
+#include "zwaan_paged_kv_caps.h"
 #include "zwaan_qwen2_runner.h"
 #include "zwaan_repack_loader.h"
 
@@ -116,20 +118,45 @@ ExecResult Qwen2Runner::create(
     }
 
     const bool use_gpu_kv_eff = cfg.kv_offload && (gpu_dev != nullptr);
+    PagedKvCapDecision pkv_cap{};
+    if (cfg.paged_kv) {
+        PagedKvCapRequest creq{};
+        creq.arch                        = &arch;
+        creq.type_k                      = cfg.kv_type_k;
+        creq.type_v                      = cfg.kv_type_v;
+        creq.flash_attn                  = r->use_flash_attn_;
+        creq.block_size                  = cfg.paged_block_size > 0 ? cfg.paged_block_size : 16u;
+        creq.kv_offload                  = cfg.kv_offload;
+        creq.has_gpu                     = (gpu_dev != nullptr);
+        creq.n_seq_max                   = cfg.n_seq_max;
+        creq.explicit_paged_request      = true;
+        creq.g3_abi_boundary             = cfg.g3_abi_boundary;
+        creq.enable_mixed_kv_dtype       = r->cfg_.enable_mixed_kv_dtype;
+        creq.enable_swa_reclaim          = true;
+        creq.enable_recurrent_tx_backups = cfg.enable_recurrent_tx_backups;
+        pkv_cap = evaluate_paged_kv_capabilities(creq);
+        if (!pkv_cap.allowed) {
+            return {ExecStatus::Unsupported, pkv_cap.reason};
+        }
+    }
     std::vector<ggml_type> eff_kv_k;
     std::vector<ggml_type> eff_kv_v;
-    const uint32_t kv_promoted = !cfg.paged_kv
-        ? resolve_mixed_kv_dtypes(
+    const uint32_t kv_promoted = cfg.paged_kv
+        ? (eff_kv_k = pkv_cap.eff_type_k, eff_kv_v = pkv_cap.eff_type_v, pkv_cap.promoted_mixed_layers)
+        : resolve_mixed_kv_dtypes(
             arch.n_layers, cfg.kv_type_k, cfg.kv_type_v,
             arch.head_dim_k, arch.head_dim_v,
             arch.head_dim_k_per_layer, arch.head_dim_v_per_layer,
             arch.kv_source_layer, use_gpu_kv_eff, r->use_flash_attn_,
-            r->cfg_.enable_mixed_kv_dtype, eff_kv_k, eff_kv_v)
-        : 0u;
-    if (cfg.paged_kv) {
-        eff_kv_k.assign(static_cast<size_t>(arch.n_layers), cfg.kv_type_k);
-        eff_kv_v.assign(static_cast<size_t>(arch.n_layers), cfg.kv_type_v);
+            r->cfg_.enable_mixed_kv_dtype, eff_kv_k, eff_kv_v);
+
+    std::string computed_model_sha;
+    std::string computed_tok_sha;
+    const LoaderError dig_err = compute_gguf_identity_digests(model.gguf(), computed_model_sha, computed_tok_sha);
+    if (!dig_err.ok()) {
+        return {ExecStatus::InternalError, "failed to compute GGUF identity digests: " + dig_err.message};
     }
+    const std::string eff_model_sha = !cfg.model_sha256.empty() ? cfg.model_sha256 : computed_model_sha;
 
     // Build canonical StateCompatDescriptor (covers identity, KV layout, effective attention & recurrent schema).
     uint64_t kv_dig = 14695981039346656037ULL;
@@ -156,7 +183,8 @@ ExecResult Qwen2Runner::create(
     const char * env_rd_compat = std::getenv("ZWAAN_KV_ROT_DISABLE");
     const bool kv_rot_on = !(env_rd_compat && std::strcmp(env_rd_compat, "1") == 0) && any_kv_quant;
     StateCompatDescriptor cd{};
-    cd.model_sha256       = !cfg.model_sha256.empty() ? cfg.model_sha256 : ("gguf_bytes:" + std::to_string(model.gguf().total_tensor_bytes()));
+    cd.model_sha256       = eff_model_sha;
+    cd.tokenizer_sha256   = computed_tok_sha;
     cd.model_revision     = cfg.model_revision;
     cd.arch_name          = arch.arch_name;
     cd.arch_kind          = arch_kind_name(arch.kind);
@@ -206,6 +234,7 @@ ExecResult Qwen2Runner::create(
         compat_digest ^= v + 0x9e3779b97f4a7c15ULL + (compat_digest << 6) + (compat_digest >> 2);
     };
     hstr(cd.arch_kind); hstr(cd.rope_config);
+    hstr(cd.tokenizer_sha256);
     hstr(cd.attn_semantics.backend_name); hstr(cd.attn_semantics.device_arch);
     hstr(cd.attn_semantics.kernel_version); hstr(cd.attn_semantics.numerical_flags);
     hu64(static_cast<uint64_t>(cd.attn_semantics.impl));
@@ -244,18 +273,26 @@ ExecResult Qwen2Runner::create(
         pcfg.host_blocks         = use_gpu_kv ? cfg.paged_host_blocks : (cfg.paged_host_blocks > 0 ? cfg.paged_host_blocks : std::max<uint32_t>(1u, ctx_blks));
         pcfg.type_k              = cfg.kv_type_k;
         pcfg.type_v              = cfg.kv_type_v;
+        pcfg.type_k_per_layer    = eff_kv_k;
+        pcfg.type_v_per_layer    = eff_kv_v;
+        pcfg.sliding_window      = arch.sliding_window;
+        pcfg.is_swa_layer        = arch.is_swa_layer;
+        pcfg.enable_swa_reclaim  = pkv_cap.swa_reclaim_supported;
         pcfg.kv_offload          = use_gpu_kv;
         pcfg.flash_attn          = r->use_flash_attn_;
         pcfg.use_pinned_host     = cfg.paged_pinned_host;
         pcfg.enable_prefix_cache = cfg.paged_prefix_cache;
         pcfg.enable_checksums    = cfg.paged_checksums;
         pcfg.max_cached_blocks   = cfg.paged_max_cached_blocks;
-        pcfg.model_sha256        = !cfg.model_sha256.empty() ? cfg.model_sha256 : ("gguf_bytes:" + std::to_string(model.gguf().total_tensor_bytes()));
+        pcfg.model_sha256        = eff_model_sha;
+        pcfg.tokenizer_sha256    = computed_tok_sha;
         pcfg.model_revision      = cfg.model_revision;
         pcfg.arch_kind           = arch.arch_name;
         pcfg.rope_config         = "dim=" + std::to_string(arch.rope_dim) + ",base=" + std::to_string(arch.rope_freq_base) + ",scale=" + std::to_string(arch.rope_freq_scale);
         pcfg.adapter_id          = cfg.adapter_id;
-        pcfg.exec_config         = std::string(ggml_type_name(cfg.kv_type_k)) + "/" + ggml_type_name(cfg.kv_type_v) + "/fa=" + (r->use_flash_attn_ ? "1" : "0");
+        pcfg.exec_config         = std::string(ggml_type_name(cfg.kv_type_k)) + "/" + ggml_type_name(cfg.kv_type_v) +
+                                   "/fa=" + (r->use_flash_attn_ ? "1" : "0") +
+                                   "/mixed=" + std::to_string(kv_promoted);
         {
             const char * env_rd = std::getenv("ZWAAN_KV_ROT_DISABLE");
             pcfg.enable_kv_rotation = !(env_rd && std::strcmp(env_rd, "1") == 0);

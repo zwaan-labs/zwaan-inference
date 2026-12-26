@@ -4,6 +4,8 @@
 
 #include "zwaan_gguf_internal.h"
 
+#include <algorithm>
+#include <cstring>
 #include <limits>
 #include <utility>
 
@@ -322,6 +324,87 @@ std::optional<std::vector<int64_t>> NativeGgufModel::kv_i64_array(const std::str
 
 std::optional<std::vector<std::string>> NativeGgufModel::kv_string_array(const std::string & key) const {
     return (kv_store_ && kv_store_->primary) ? detail::safe_kv_str_array(kv_store_->primary.get(), key.c_str()) : std::nullopt;
+}
+
+void NativeGgufModel::stream_tokenizer_kv(
+        void (*sink)(void * user, const void * data, size_t len),
+        void * user) const {
+    if (!sink || !kv_store_ || !kv_store_->primary) { return; }
+    const gguf_context * gctx = kv_store_->primary.get();
+    auto emit_u32 = [&](uint32_t v) { sink(user, &v, sizeof(v)); };
+    auto emit_u64 = [&](uint64_t v) { sink(user, &v, sizeof(v)); };
+    auto emit_cstr = [&](const char * s) {
+        const size_t n = s ? std::strlen(s) : 0u;
+        emit_u64(static_cast<uint64_t>(n));
+        if (n > 0) { sink(user, s, n); }
+    };
+    auto elem_bytes = [](enum gguf_type t) -> size_t {
+        switch (t) {
+            case GGUF_TYPE_UINT8:
+            case GGUF_TYPE_INT8:
+            case GGUF_TYPE_BOOL:    return 1u;
+            case GGUF_TYPE_UINT16:
+            case GGUF_TYPE_INT16:   return 2u;
+            case GGUF_TYPE_UINT32:
+            case GGUF_TYPE_INT32:
+            case GGUF_TYPE_FLOAT32: return 4u;
+            case GGUF_TYPE_UINT64:
+            case GGUF_TYPE_INT64:
+            case GGUF_TYPE_FLOAT64: return 8u;
+            default:                return 0u;
+        }
+    };
+
+    const int64_t n_kv = gguf_get_n_kv(gctx);
+    std::vector<std::pair<std::string, int64_t>> keys;
+    for (int64_t i = 0; i < n_kv; ++i) {
+        const char * k = gguf_get_key(gctx, i);
+        if (k && std::strncmp(k, "tokenizer.", 10) == 0) {
+            keys.emplace_back(k, i);
+        }
+    }
+    std::sort(keys.begin(), keys.end(), [](const auto & a, const auto & b) {
+        return a.first < b.first;
+    });
+    emit_u64(static_cast<uint64_t>(keys.size()));
+    for (const auto & [key, id] : keys) {
+        emit_cstr(key.c_str());
+        const enum gguf_type kt = gguf_get_kv_type(gctx, id);
+        emit_u32(static_cast<uint32_t>(kt));
+        switch (kt) {
+            case GGUF_TYPE_UINT8:   { const uint8_t v = gguf_get_val_u8(gctx, id); sink(user, &v, 1); break; }
+            case GGUF_TYPE_INT8:    { const int8_t v = gguf_get_val_i8(gctx, id); sink(user, &v, 1); break; }
+            case GGUF_TYPE_UINT16:  { const uint16_t v = gguf_get_val_u16(gctx, id); sink(user, &v, 2); break; }
+            case GGUF_TYPE_INT16:   { const int16_t v = gguf_get_val_i16(gctx, id); sink(user, &v, 2); break; }
+            case GGUF_TYPE_UINT32:  { const uint32_t v = gguf_get_val_u32(gctx, id); sink(user, &v, 4); break; }
+            case GGUF_TYPE_INT32:   { const int32_t v = gguf_get_val_i32(gctx, id); sink(user, &v, 4); break; }
+            case GGUF_TYPE_FLOAT32: { const float v = gguf_get_val_f32(gctx, id); sink(user, &v, 4); break; }
+            case GGUF_TYPE_BOOL:    { const uint8_t v = gguf_get_val_bool(gctx, id) ? 1u : 0u; sink(user, &v, 1); break; }
+            case GGUF_TYPE_UINT64:  { const uint64_t v = gguf_get_val_u64(gctx, id); sink(user, &v, 8); break; }
+            case GGUF_TYPE_INT64:   { const int64_t v = gguf_get_val_i64(gctx, id); sink(user, &v, 8); break; }
+            case GGUF_TYPE_FLOAT64: { const double v = gguf_get_val_f64(gctx, id); sink(user, &v, 8); break; }
+            case GGUF_TYPE_STRING:  { emit_cstr(gguf_get_val_str(gctx, id)); break; }
+            case GGUF_TYPE_ARRAY: {
+                const enum gguf_type et = gguf_get_arr_type(gctx, id);
+                const size_t n = gguf_get_arr_n(gctx, id);
+                emit_u32(static_cast<uint32_t>(et));
+                emit_u64(static_cast<uint64_t>(n));
+                if (et == GGUF_TYPE_STRING) {
+                    for (size_t j = 0; j < n; ++j) {
+                        emit_cstr(gguf_get_arr_str(gctx, id, j));
+                    }
+                } else {
+                    const size_t eb = elem_bytes(et);
+                    const void * raw = gguf_get_arr_data(gctx, id);
+                    if (raw && eb > 0 && n > 0) {
+                        sink(user, raw, eb * n);
+                    }
+                }
+                break;
+            }
+            default: break;
+        }
+    }
 }
 
 } // namespace zwaan::native

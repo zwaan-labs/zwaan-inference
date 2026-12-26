@@ -41,6 +41,7 @@ inline uint64_t hash_str(uint64_t h, const std::string & s) {
 bool PrefixIdentity::operator==(const PrefixIdentity & o) const {
     return isolation_domain == o.isolation_domain
         && model_sha256     == o.model_sha256
+        && tokenizer_sha256 == o.tokenizer_sha256
         && model_revision   == o.model_revision
         && arch_kind        == o.arch_kind
         && rope_config      == o.rope_config
@@ -61,6 +62,7 @@ uint64_t PagedKvCache::hash_prefix_locked(const PrefixIdentity & id) const {
     uint64_t h = 14695981039346656037ULL;
     h = hash_str(h, id.isolation_domain);
     h = hash_str(h, id.model_sha256);
+    h = hash_str(h, id.tokenizer_sha256);
     h = hash_str(h, id.model_revision);
     h = hash_str(h, id.arch_kind);
     h = hash_str(h, id.rope_config);
@@ -84,6 +86,7 @@ PrefixIdentity PagedKvCache::make_block_prefix_id_locked(int32_t seq_id, uint32_
     PrefixIdentity id;
     id.isolation_domain = sq.isolation_domain.empty() ? default_private_domain(seq_id, sq.seq_gen) : sq.isolation_domain;
     id.model_sha256     = cfg_.model_sha256;
+    id.tokenizer_sha256 = cfg_.tokenizer_sha256;
     id.model_revision   = cfg_.model_revision;
     id.arch_kind        = cfg_.arch_kind;
     id.rope_config      = cfg_.rope_config;
@@ -246,6 +249,10 @@ PagedKvStatus PagedKvCache::can_seal_seq_prefix_locked(int32_t seq_id, int32_t p
         return PagedKvStatus::InvalidArgument;
     }
     if (prefix_len == 0) { return PagedKvStatus::Ok; }
+    if (sq.swa_evicted_blocks > 0) {
+        set_err(err_out, "cannot seal prefix across SWA-evicted window");
+        return PagedKvStatus::InvalidArgument;
+    }
 
     const uint32_t n_blocks = (static_cast<uint32_t>(prefix_len) + cfg_.block_size - 1u) / cfg_.block_size;
     for (uint32_t lb = 0; lb < n_blocks; ++lb) {
@@ -339,6 +346,10 @@ PagedKvStatus PagedKvCache::fork_seq_prefix(
         return PagedKvStatus::InvalidArgument;
     }
     if (len == 0) { return PagedKvStatus::Ok; }
+    if (src.swa_evicted_blocks > 0) {
+        set_err(err_out, "cannot fork sequence across SWA-evicted window");
+        return PagedKvStatus::InvalidArgument;
+    }
 
     // Enforce isolation domain policy when both specify explicit non-empty domains.
     if (!src.isolation_domain.empty() && !dst.isolation_domain.empty() &&
@@ -357,6 +368,7 @@ PagedKvStatus PagedKvCache::fork_seq_prefix(
 
     auto matches_non_domain = [](const PrefixIdentity & a, const PrefixIdentity & b) -> bool {
         return a.model_sha256   == b.model_sha256
+            && a.tokenizer_sha256 == b.tokenizer_sha256
             && a.model_revision == b.model_revision
             && a.arch_kind      == b.arch_kind
             && a.rope_config    == b.rope_config
@@ -470,6 +482,7 @@ PagedKvStatus PagedKvCache::attach_cached_prefix(
         PrefixIdentity query;
         query.isolation_domain = sq.isolation_domain;
         query.model_sha256     = cfg_.model_sha256;
+        query.tokenizer_sha256 = cfg_.tokenizer_sha256;
         query.model_revision   = cfg_.model_revision;
         query.arch_kind        = cfg_.arch_kind;
         query.rope_config      = cfg_.rope_config;

@@ -110,8 +110,8 @@ ggml_tensor * MoESplitDecodeExecutor::build_layer_pre_moe(
         const PagedKvCache *  kv_paged) {
     const auto & arch = model_->arch();
     const auto & lw = model_->layers()[static_cast<size_t>(il)];
-    ggml_tensor * k_rot = kv_paged ? kv_paged->k_rot() : kv_contig->k_rot_at(il);
-    ggml_tensor * v_rot = kv_paged ? kv_paged->v_rot() : kv_contig->v_rot_at(il);
+    ggml_tensor * k_rot = kv_paged ? kv_paged->k_rot_at(il) : kv_contig->k_rot_at(il);
+    ggml_tensor * v_rot = kv_paged ? kv_paged->v_rot_at(il) : kv_contig->v_rot_at(il);
     const bool is_swa = arch.any_swa_layer && il < static_cast<int64_t>(arch.is_swa_layer.size()) &&
                         arch.is_swa_layer[static_cast<size_t>(il)] != 0;
     const int64_t hd_k = arch.head_dim_k_at(il);

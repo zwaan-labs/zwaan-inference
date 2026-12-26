@@ -72,6 +72,7 @@ struct BlockHandle {
 struct PrefixIdentity {
     std::string          isolation_domain;
     std::string          model_sha256;
+    std::string          tokenizer_sha256;
     std::string          model_revision;
     std::string          arch_kind;
     std::string          rope_config;
@@ -112,8 +113,16 @@ struct PagedKvConfig {
     std::vector<int64_t> head_dim_k_per_layer;
     std::vector<int64_t> head_dim_v_per_layer;
     std::vector<int32_t> kv_source_layer;
+    // Optional per-layer KV dtypes (empty = uniform type_k / type_v across all layers).
+    std::vector<ggml_type> type_k_per_layer;
+    std::vector<ggml_type> type_v_per_layer;
+    // Optional sliding-window page reclamation (enabled safely only when all KV-owning layers are SWA).
+    int64_t              sliding_window     = 0;
+    std::vector<uint8_t> is_swa_layer;
+    bool                 enable_swa_reclaim = false;
     uint64_t             compat_digest = 0;
     std::string model_sha256;
+    std::string tokenizer_sha256;
     std::string model_revision;
     std::string arch_kind;
     std::string rope_config;
@@ -162,6 +171,16 @@ struct PagedKvStats {
     uint64_t hash_collisions        = 0;
     uint64_t active_sequences       = 0;
     uint64_t total_logical_tokens   = 0;
+    // Fragmentation & slab-span accounting (internal C++ stats; zero C ABI change).
+    uint64_t live_slots             = 0;
+    uint64_t span_slots             = 0;
+    uint64_t gpu_span_slots         = 0;
+    uint64_t host_span_slots        = 0;
+    uint32_t reclaimable_blocks     = 0;
+    uint64_t swa_blocks_reclaimed   = 0;
+    uint64_t compacted_blocks       = 0;
+    uint64_t compacted_bytes        = 0;
+    double   span_waste_ratio       = 0.0;
 };
 
 struct PagedBatchPlan {
@@ -184,6 +203,7 @@ struct PagedBatchPlan {
     bool                     aborted       = false;
     bool                     pins_released = false;
     std::vector<int32_t>     saved_seq_n_used;
+    std::vector<uint32_t>    saved_seq_swa_evicted;
     std::vector<std::vector<BlockHandle>> saved_seq_blocks;
     std::vector<std::vector<int32_t>>     saved_seq_tokens;
     std::vector<std::pair<BlockHandle, uint32_t>> saved_block_valid;
@@ -251,9 +271,25 @@ public:
     void set_fault_config(const PagedKvFaultConfig & fc);
     PagedKvFaultConfig fault_config() const;
 
-    // Rotation tensors (shared across tiers and layers when quantized KV rotation is active).
+    ggml_type type_k_at(int32_t il) const {
+        if (il >= 0 && static_cast<size_t>(il) < cfg_.type_k_per_layer.size()) {
+            return cfg_.type_k_per_layer[static_cast<size_t>(il)];
+        }
+        return cfg_.type_k;
+    }
+    ggml_type type_v_at(int32_t il) const {
+        if (il >= 0 && static_cast<size_t>(il) < cfg_.type_v_per_layer.size()) {
+            return cfg_.type_v_per_layer[static_cast<size_t>(il)];
+        }
+        return cfg_.type_v;
+    }
+    bool swa_reclaim_active() const { return swa_reclaim_active_; }
+    uint32_t seq_swa_evicted_blocks(int32_t seq_id) const;
+    // Rotation tensors (shared across tiers and quantized layers when KV rotation is active).
     ggml_tensor * k_rot() const { return k_rot_; }
     ggml_tensor * v_rot() const { return v_rot_; }
+    ggml_tensor * k_rot_at(int32_t il) const { return ggml_is_quantized(type_k_at(il)) ? k_rot_ : nullptr; }
+    ggml_tensor * v_rot_at(int32_t il) const { return ggml_is_quantized(type_v_at(il)) ? v_rot_ : nullptr; }
     int32_t n_rot_k() const { return n_rot_k_; }
     int32_t n_rot_v() const { return n_rot_v_; }
 
@@ -282,6 +318,15 @@ public:
     PagedKvStatus inspect_block(BlockHandle h, PagedBlockInfo & out_info) const;
     PagedKvStatus resolve_position(int32_t seq_id, int32_t pos, KvTier & out_tier, int64_t & out_phys_slot, BlockHandle * out_h = nullptr) const;
     uint32_t      reclaim_unused_blocks(KvTier tier, uint32_t max_count = std::numeric_limits<uint32_t>::max());
+    // Reclaims whole logical blocks strictly outside the sliding window (pos + block_size <= max_pos - swa_window)
+    // when pure-SWA reclamation is active and blocks are unpinned & non-migrating.
+    uint32_t      reclaim_swa_blocks(int32_t seq_id = -1);
+    // Safe unpinned idle tail-trim / hole compaction preserving all BlockHandles, refs, and seals.
+    PagedKvStatus compact_tier(
+        KvTier        tier,
+        uint32_t      max_moves = std::numeric_limits<uint32_t>::max(),
+        uint32_t *    out_moved = nullptr,
+        std::string * err_out   = nullptr);
 
     // Prefix sharing, sealing & COW (Z2.2).
     PagedKvStatus can_seal_seq_prefix(int32_t seq_id, int32_t prefix_len, std::string * err_out = nullptr) const;
@@ -349,9 +394,10 @@ private:
     };
 
     struct SeqState {
-        bool                     active   = false;
-        uint32_t                 seq_gen  = 1;
-        int32_t                  n_used   = 0;
+        bool                     active             = false;
+        uint32_t                 seq_gen            = 1;
+        int32_t                  n_used             = 0;
+        uint32_t                 swa_evicted_blocks = 0;
         std::string              isolation_domain;
         std::vector<int32_t>     token_ids;
         std::vector<BlockHandle> blocks;
@@ -372,6 +418,8 @@ private:
     PagedKvStatus alloc_tier_slot_locked(KvTier tier, uint32_t & out_slot);
     void          free_tier_slot_locked(KvTier tier, uint32_t slot);
     uint32_t      reclaim_unused_locked(KvTier tier, uint32_t max_count);
+    uint32_t      reclaim_swa_blocks_locked(int32_t seq_id);
+    uint64_t      block_bytes_for_entry_locked(const BlockEntry & b) const;
     PagedKvStatus allocate_block_locked(KvTier tier, BlockHandle & out_h, std::string * err_out);
     PagedKvStatus release_block_locked(BlockHandle h, std::string * err_out);
     PagedKvStatus evict_or_demote_for_tier_locked(KvTier target_tier, std::string * err_out);
@@ -403,6 +451,7 @@ private:
     PagedKvFaultConfig   fault_{};
     bool                 allocated_    = false;
     bool                 has_gpu_      = false;
+    bool                 swa_reclaim_active_ = false;
     size_t               k_row_bytes_  = 0;
     size_t               v_row_bytes_  = 0;
     uint64_t             row_bytes_all_layers_ = 0;

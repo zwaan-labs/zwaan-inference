@@ -288,6 +288,7 @@ PagedKvStatus PagedKvCache::create_seq(int32_t requested_seq_id, int32_t & out_s
     sq.active = true;
     sq.seq_gen = next_generation(sq.seq_gen);
     sq.n_used = 0;
+    sq.swa_evicted_blocks = 0;
     sq.isolation_domain.clear();
     sq.token_ids.clear();
     sq.blocks.clear();
@@ -304,6 +305,7 @@ void PagedKvCache::release_seq_blocks_locked(SeqState & s) {
     s.blocks.clear();
     s.token_ids.clear();
     s.n_used = 0;
+    s.swa_evicted_blocks = 0;
 }
 
 PagedKvStatus PagedKvCache::destroy_seq(int32_t seq_id, std::string * err_out) {
@@ -437,6 +439,9 @@ PagedKvStatus PagedKvCache::resolve_position(
         return PagedKvStatus::InvalidArgument;
     }
     const uint32_t lb = static_cast<uint32_t>(pos) / cfg_.block_size;
+    if (lb < sq.swa_evicted_blocks) {
+        return PagedKvStatus::InvalidArgument;
+    }
     const uint32_t off = static_cast<uint32_t>(pos) % cfg_.block_size;
     if (lb >= sq.blocks.size()) { return PagedKvStatus::InternalError; }
     const BlockHandle h = sq.blocks[lb];
@@ -523,22 +528,45 @@ void PagedKvCache::refresh_stats_locked(PagedKvStats & out) const {
     out.migrating_blocks = 0;
     out.active_sequences = 0;
     out.total_logical_tokens = 0;
+    out.live_slots = 0;
+    out.span_slots = 0;
+    out.gpu_span_slots = 0;
+    out.host_span_slots = 0;
+    out.reclaimable_blocks = 0;
+    out.span_waste_ratio = 0.0;
 
+    uint32_t gpu_max_slot_end = 0;
+    uint32_t host_max_slot_end = 0;
     for (const auto & b : blocks_) {
         if (b.state == BlockState::Free) { continue; }
+        out.live_slots += static_cast<uint64_t>(std::min(b.valid_tokens, cfg_.block_size));
+        const uint32_t slot_end = b.slot_index + 1u;
         if (b.tier == KvTier::Gpu) {
             out.gpu_blocks_used += 1;
             if (b.exec_pins > 0) { out.gpu_blocks_pinned += 1; }
+            if (slot_end > gpu_max_slot_end) { gpu_max_slot_end = slot_end; }
         } else {
             out.host_blocks_used += 1;
             if (b.exec_pins > 0) { out.host_blocks_pinned += 1; }
+            if (slot_end > host_max_slot_end) { host_max_slot_end = slot_end; }
         }
         if (b.state == BlockState::SharedImmutable) {
-            if (b.ref_count == 0) { out.cached_unreferenced += 1; }
-            else if (b.ref_count > 1) { out.shared_blocks += 1; }
+            if (b.ref_count == 0) {
+                out.cached_unreferenced += 1;
+                if (b.exec_pins == 0 && !b.mig_pending) { out.reclaimable_blocks += 1; }
+            } else if (b.ref_count > 1) {
+                out.shared_blocks += 1;
+            }
         } else if (b.state == BlockState::Migrating) {
             out.migrating_blocks += 1;
         }
+    }
+    out.gpu_span_slots = static_cast<uint64_t>(gpu_max_slot_end) * static_cast<uint64_t>(cfg_.block_size);
+    out.host_span_slots = static_cast<uint64_t>(host_max_slot_end) * static_cast<uint64_t>(cfg_.block_size);
+    out.span_slots = out.gpu_span_slots + out.host_span_slots;
+    if (out.span_slots > 0) {
+        const uint64_t clamped_live = std::min(out.live_slots, out.span_slots);
+        out.span_waste_ratio = 1.0 - (static_cast<double>(clamped_live) / static_cast<double>(out.span_slots));
     }
     for (const auto & s : seqs_) {
         if (!s.active) { continue; }
@@ -576,8 +604,20 @@ bool PagedKvCache::check_invariants(std::string * err_out) const {
         if (sq.blocks.size() != expected_blks) {
             return set_err(err_out, "sequence block table length mismatch");
         }
+        if (sq.swa_evicted_blocks > sq.blocks.size()) {
+            return set_err(err_out, "sequence swa_evicted_blocks exceeds block table length");
+        }
+        if (sq.swa_evicted_blocks > 0 && !swa_reclaim_active_) {
+            return set_err(err_out, "sequence has evicted SWA blocks while SWA reclamation is inactive");
+        }
         for (size_t lb = 0; lb < sq.blocks.size(); ++lb) {
             const BlockHandle h = sq.blocks[lb];
+            if (lb < sq.swa_evicted_blocks) {
+                if (h.valid()) {
+                    return set_err(err_out, "evicted SWA block slot still holds a valid handle");
+                }
+                continue;
+            }
             PagedKvStatus st = PagedKvStatus::Ok;
             const BlockEntry * b = lookup_block_locked(h, st);
             if (!b) {

@@ -154,9 +154,11 @@ def _read_cpu_model() -> str:
 def _read_cpu_freqs_mhz() -> dict[str, float]:
     freqs: dict[str, float] = {}
     entries = glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_cur_freq")
+
     def _cpu_key(p: str) -> int:
         m = re.search(r"/cpu(\d+)/", p)
         return int(m.group(1)) if m else 0
+
     for path in sorted(entries, key=_cpu_key):
         val = _parse_float(_read_text(path))
         if val is not None:
@@ -164,6 +166,120 @@ def _read_cpu_freqs_mhz() -> dict[str, float]:
             name = f"cpu{m.group(1)}" if m else Path(path).parent.parent.name
             freqs[name] = round(val / 1000.0, 1)
     return freqs
+
+
+def _read_cpu_thermal_throttle() -> dict[str, Any]:
+    """Read Linux sysfs CPU thermal throttle counters across cpu0..cpuN (read-only)."""
+    per_core: dict[str, dict[str, int | None]] = {}
+    entries = glob.glob("/sys/devices/system/cpu/cpu[0-9]*/thermal_throttle")
+
+    def _cpu_key(p: str) -> int:
+        m = re.search(r"/cpu(\d+)/", p)
+        return int(m.group(1)) if m else 0
+
+    core_cnt_sum = 0
+    core_ms_sum = 0
+    any_core = False
+    pkg_cnt: int | None = None
+    pkg_ms: int | None = None
+
+    for tdir in sorted(entries, key=_cpu_key):
+        m = re.search(r"/cpu(\d+)/", tdir)
+        name = f"cpu{m.group(1)}" if m else Path(tdir).parent.name
+        c_cnt = _parse_int(_read_text(f"{tdir}/core_throttle_count"))
+        c_ms = _parse_int(_read_text(f"{tdir}/core_throttle_total_time_ms"))
+        p_cnt = _parse_int(_read_text(f"{tdir}/package_throttle_count"))
+        p_ms = _parse_int(_read_text(f"{tdir}/package_throttle_total_time_ms"))
+        per_core[name] = {
+            "core_throttle_count": c_cnt,
+            "core_throttle_total_time_ms": c_ms,
+            "package_throttle_count": p_cnt,
+            "package_throttle_total_time_ms": p_ms,
+        }
+        if c_cnt is not None:
+            core_cnt_sum += c_cnt
+            any_core = True
+        if c_ms is not None:
+            core_ms_sum += c_ms
+            any_core = True
+        if pkg_cnt is None and p_cnt is not None:
+            pkg_cnt = p_cnt
+        if pkg_ms is None and p_ms is not None:
+            pkg_ms = p_ms
+
+    return {
+        "available": bool(per_core),
+        "per_core": per_core,
+        "core_throttle_count_sum": core_cnt_sum if any_core else None,
+        "core_throttle_total_time_ms_sum": core_ms_sum if any_core else None,
+        "package_throttle_count": pkg_cnt,
+        "package_throttle_total_time_ms": pkg_ms,
+    }
+
+
+def compute_throttle_deltas(start: dict[str, Any] | None, end: dict[str, Any] | None) -> dict[str, Any]:
+    """Compute per-core and package thermal throttle counter deltas between two readings."""
+    if not start or not end or not start.get("available") or not end.get("available"):
+        return {"available": False}
+    sp, ep = start.get("per_core") or {}, end.get("per_core") or {}
+    core_deltas: dict[str, dict[str, int | None]] = {}
+    core_cnt_d = 0
+    core_ms_d = 0
+    any_core = False
+    for cpu, ev in ep.items():
+        sv = sp.get(cpu) or {}
+        dc = (ev["core_throttle_count"] - sv["core_throttle_count"]) if (ev.get("core_throttle_count") is not None and sv.get("core_throttle_count") is not None) else None
+        dm = (ev["core_throttle_total_time_ms"] - sv["core_throttle_total_time_ms"]) if (ev.get("core_throttle_total_time_ms") is not None and sv.get("core_throttle_total_time_ms") is not None) else None
+        core_deltas[cpu] = {"core_throttle_count_delta": dc, "core_throttle_total_time_ms_delta": dm}
+        if dc is not None:
+            core_cnt_d += max(0, dc)
+            any_core = True
+        if dm is not None:
+            core_ms_d += max(0, dm)
+            any_core = True
+    sc, ec = start.get("package_throttle_count"), end.get("package_throttle_count")
+    sm, em = start.get("package_throttle_total_time_ms"), end.get("package_throttle_total_time_ms")
+    return {
+        "available": True,
+        "core_throttle_count_delta_sum": core_cnt_d if any_core else None,
+        "core_throttle_total_time_ms_delta_sum": core_ms_d if any_core else None,
+        "package_throttle_count_delta": max(0, ec - sc) if (ec is not None and sc is not None) else None,
+        "package_throttle_total_time_ms_delta": max(0, em - sm) if (em is not None and sm is not None) else None,
+        "per_core": core_deltas,
+    }
+
+
+def _pct(vals: list[float], p: float) -> float | None:
+    if not vals:
+        return None
+    s = sorted(vals)
+    idx = (p / 100.0) * (len(s) - 1)
+    lo = int(idx)
+    hi = min(lo + 1, len(s) - 1)
+    frac = idx - lo
+    return round(s[lo] * (1.0 - frac) + s[hi] * frac, 1)
+
+
+def _stats_mhz(vals: list[float]) -> dict[str, float | None]:
+    if not vals:
+        return {"min": None, "p50": None, "mean": None, "p95": None, "max": None}
+    return {
+        "min": round(min(vals), 1),
+        "p50": _pct(vals, 50.0),
+        "mean": round(sum(vals) / len(vals), 1),
+        "p95": _pct(vals, 95.0),
+        "max": round(max(vals), 1),
+    }
+
+
+def filter_nvml_power_glitch(power_w: float | None, max_power_limit_w: float | None) -> tuple[float | None, bool, float]:
+    """Flag implausible NVML power spikes (> 2.0 * power.max_limit, fallback 180.0 W)."""
+    threshold = round(2.0 * max_power_limit_w, 2) if (max_power_limit_w and max_power_limit_w > 0) else 180.0
+    if power_w is None:
+        return None, False, threshold
+    if power_w > threshold:
+        return None, True, threshold
+    return power_w, False, threshold
 
 
 def _read_rapl_package_0() -> dict[str, Any]:
@@ -230,16 +346,22 @@ def read_gpu_telemetry() -> dict[str, Any]:
         return {"available": False, "error": f"unexpected nvidia-smi csv: {line}"}
     vals = dict(zip(_NVIDIA_QUERY_FIELDS, parts))
     reasons = decode_clocks_event_reasons(vals["clocks_event_reasons.active"])
+    raw_pwr = _parse_float(vals["power.draw"])
+    max_lim = _parse_float(vals["power.max_limit"])
+    filt_pwr, pwr_glitch, pwr_thresh = filter_nvml_power_glitch(raw_pwr, max_lim)
     return {
         "available": True,
         "name": vals["name"],
         "driver_version": vals["driver_version"],
         "pstate": vals["pstate"],
         "temperature_c": _parse_float(vals["temperature.gpu"]),
-        "power_draw_w": _parse_float(vals["power.draw"]),
+        "power_draw_w": filt_pwr,
+        "power_draw_raw_w": raw_pwr,
+        "nvml_power_glitch": pwr_glitch,
+        "nvml_power_glitch_threshold_w": pwr_thresh,
         "power_limit_w": _parse_float(vals["power.limit"]),
         "enforced_power_limit_w": _parse_float(vals["enforced.power.limit"]),
-        "max_power_limit_w": _parse_float(vals["power.max_limit"]),
+        "max_power_limit_w": max_lim,
         "sm_clock_mhz": _parse_float(vals["clocks.current.sm"]),
         "sm_max_clock_mhz": _parse_float(vals["clocks.max.sm"]),
         "mem_clock_mhz": _parse_float(vals["clocks.current.memory"]),
@@ -309,6 +431,7 @@ def capture_env_snapshot(note: str = "", user_reported_fan_mode: str = "UNAVAILA
             "cur_mhz": freqs,
             "cur_mhz_max": max(freqs.values()) if freqs else None,
             "cur_mhz_mean": round(sum(freqs.values()) / len(freqs), 1) if freqs else None,
+            "thermal_throttle": _read_cpu_thermal_throttle(),
             "rapl_package_0": _read_rapl_package_0(),
         },
         "gpu": read_gpu_telemetry(),
@@ -354,6 +477,7 @@ def detect_environment_drift(baseline: dict[str, Any], current: dict[str, Any]) 
         ("cpu.scaling_governor", _dig(baseline, "cpu", "scaling_governor"), _dig(current, "cpu", "scaling_governor")),
         ("cpu.energy_performance_preference", _dig(baseline, "cpu", "energy_performance_preference"), _dig(current, "cpu", "energy_performance_preference")),
         ("cpu.intel_pstate_no_turbo", _dig(baseline, "cpu", "intel_pstate_no_turbo"), _dig(current, "cpu", "intel_pstate_no_turbo")),
+        ("cpu.scaling_max_freq_khz", _dig(baseline, "cpu", "scaling_max_freq_khz"), _dig(current, "cpu", "scaling_max_freq_khz")),
         ("cpu.rapl.pl1_uw", _rapl_val(baseline, "pl1_long_term_uw", "pl1_long_term_uw"), _rapl_val(current, "pl1_long_term_uw", "pl1_long_term_uw")),
         ("cpu.rapl.pl2_uw", _rapl_val(baseline, "pl2_short_term_uw", "pl2_short_term_uw"), _rapl_val(current, "pl2_short_term_uw", "pl2_short_term_uw")),
         ("gpu.driver_version", _gpu_field(baseline, "driver_version", 1), _gpu_field(current, "driver_version", 1)),
@@ -417,15 +541,22 @@ def wait_for_cooldown(
 def evaluate_taint(
     samples: list[dict[str, Any]],
     taint_gpu_c: float = DEFAULT_TAINT_GPU_C,
+    throttle_deltas: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate thermal/slowdown taint strictly from recorded load samples."""
+    """Evaluate thermal/slowdown taint, sustained CPU clocks, and NVML glitch stats."""
     gpu_temps = [s["gpu_temp_c"] for s in samples if s.get("gpu_temp_c") is not None]
     cpu_temps = [s["cpu_temp_c"] for s in samples if s.get("cpu_temp_c") is not None]
     gpu_pwrs = [s["gpu_power_w"] for s in samples if s.get("gpu_power_w") is not None]
+    glitch_raw = [s["gpu_power_raw_w"] for s in samples if s.get("nvml_power_glitch")]
     sm_clks = [s["gpu_sm_mhz"] for s in samples if s.get("gpu_sm_mhz") is not None]
     mem_clks = [s["gpu_mem_mhz"] for s in samples if s.get("gpu_mem_mhz") is not None]
     cpu_mhzs = [s["cpu_mhz_max"] for s in samples if s.get("cpu_mhz_max") is not None]
     cpu_mean_mhzs = [s["cpu_mhz_mean"] for s in samples if s.get("cpu_mhz_mean") is not None]
+    all_core_mhzs: list[float] = []
+    for s in samples:
+        cm = s.get("cpu_cur_mhz")
+        if isinstance(cm, dict):
+            all_core_mhzs.extend(float(v) for v in cm.values() if v is not None)
     mem_avails = [s["mem_avail_mib"] for s in samples if s.get("mem_avail_mib") is not None]
     swaps = [s["swap_used_mib"] for s in samples if s.get("swap_used_mib") is not None]
     vrams = [s["gpu_mem_used_mib"] for s in samples if s.get("gpu_mem_used_mib") is not None]
@@ -452,11 +583,16 @@ def evaluate_taint(
         "cpu_temp_peak_c": max(cpu_temps) if cpu_temps else None,
         "gpu_power_peak_w": max(gpu_pwrs) if gpu_pwrs else None,
         "gpu_power_mean_w": round(sum(gpu_pwrs) / len(gpu_pwrs), 2) if gpu_pwrs else None,
+        "nvml_power_glitch_samples": len(glitch_raw),
+        "nvml_power_glitch_raw_values_w": glitch_raw,
         "gpu_sm_clock_peak_mhz": max(sm_clks) if sm_clks else None,
         "gpu_sm_clock_mean_mhz": round(sum(sm_clks) / len(sm_clks), 1) if sm_clks else None,
         "gpu_mem_clock_peak_mhz": max(mem_clks) if mem_clks else None,
         "cpu_max_core_clock_peak_mhz": max(cpu_mhzs) if cpu_mhzs else None,
         "cpu_mean_clock_mean_mhz": round(sum(cpu_mean_mhzs) / len(cpu_mean_mhzs), 1) if cpu_mean_mhzs else None,
+        "cpu_clock_mhz_stats_all_cores": _stats_mhz(all_core_mhzs),
+        "cpu_clock_mhz_stats_core_max": _stats_mhz(cpu_mhzs),
+        "cpu_thermal_throttle_deltas": throttle_deltas or {"available": False},
         "gpu_mem_used_peak_mib": max(vrams) if vrams else None,
         "mem_avail_min_mib": min(mem_avails) if mem_avails else None,
         "swap_used_start_mib": swaps[0] if swaps else None,
@@ -490,6 +626,8 @@ class LoadSampler:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._swap0: float | None = None
+        self._throttle_start: dict[str, Any] | None = None
+        self._throttle_end: dict[str, Any] | None = None
 
     def _sample_once(self) -> dict[str, Any]:
         _, cpu_c, _ = read_hwmon()
@@ -503,10 +641,13 @@ class LoadSampler:
         return {
             "t_mono": round(time.monotonic(), 4),
             "cpu_temp_c": cpu_c,
+            "cpu_cur_mhz": freqs,
             "cpu_mhz_max": max(freqs.values()) if freqs else None,
             "cpu_mhz_mean": round(sum(freqs.values()) / len(freqs), 1) if freqs else None,
             "gpu_temp_c": gpu.get("temperature_c") if gpu.get("available") else None,
             "gpu_power_w": gpu.get("power_draw_w") if gpu.get("available") else None,
+            "gpu_power_raw_w": gpu.get("power_draw_raw_w") if gpu.get("available") else None,
+            "nvml_power_glitch": bool(gpu.get("nvml_power_glitch")) if gpu.get("available") else False,
             "gpu_sm_mhz": gpu.get("sm_clock_mhz") if gpu.get("available") else None,
             "gpu_mem_mhz": gpu.get("mem_clock_mhz") if gpu.get("available") else None,
             "gpu_mem_used_mib": gpu.get("memory_used_mib") if gpu.get("available") else None,
@@ -544,6 +685,7 @@ class LoadSampler:
             self._stop.wait(self.interval_s)
 
     def __enter__(self) -> "LoadSampler":
+        self._throttle_start = _read_cpu_thermal_throttle()
         self.samples.append(self._sample_once())
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -555,9 +697,11 @@ class LoadSampler:
             self._thread.join(timeout=5.0)
         if not self.abort_reason:
             self.samples.append(self._sample_once())
+        self._throttle_end = _read_cpu_thermal_throttle()
 
     def summary(self) -> dict[str, Any]:
-        out = evaluate_taint(self.samples)
+        deltas = compute_throttle_deltas(self._throttle_start, self._throttle_end)
+        out = evaluate_taint(self.samples, throttle_deltas=deltas)
         out["abort_reason"] = self.abort_reason
         out["sampling_interval_s"] = self.interval_s
         out["sampling_caveat"] = (
@@ -603,6 +747,32 @@ def _self_test() -> int:
     drift = detect_environment_drift(base_v0, cur_bad)
     assert drift["status"] == "ENVIRONMENT_DRIFT"
     assert len(drift["drifts"]) == 2
+
+    # 2b. scaling_max_freq_khz drift (3.1 GHz -> 4.4 GHz)
+    base_f = json.loads(json.dumps(cur_ok))
+    base_f["cpu"]["scaling_max_freq_khz"] = 3100000
+    cur_f = json.loads(json.dumps(cur_ok))
+    cur_f["cpu"]["scaling_max_freq_khz"] = 4400000
+    assert detect_environment_drift(base_f, cur_f)["status"] == "ENVIRONMENT_DRIFT"
+
+    # 2c. NVML power glitch filter (752.67 W > 2 * 90 W = 180 W)
+    val, gl, th = filter_nvml_power_glitch(752.67, 90.0)
+    assert val is None and gl is True and th == 180.0
+    val2, gl2, _ = filter_nvml_power_glitch(59.9, 90.0)
+    assert val2 == 59.9 and gl2 is False
+
+    # 2d. Throttle deltas & sustained clock stats
+    td = compute_throttle_deltas(
+        {"available": True, "package_throttle_count": 10, "package_throttle_total_time_ms": 100, "per_core": {"cpu0": {"core_throttle_count": 5, "core_throttle_total_time_ms": 50}}},
+        {"available": True, "package_throttle_count": 13, "package_throttle_total_time_ms": 145, "per_core": {"cpu0": {"core_throttle_count": 7, "core_throttle_total_time_ms": 80}}},
+    )
+    assert td["package_throttle_count_delta"] == 3 and td["core_throttle_count_delta_sum"] == 2
+    ev = evaluate_taint([
+        {"gpu_temp_c": 60.0, "gpu_power_w": None, "gpu_power_raw_w": 752.67, "nvml_power_glitch": True, "cpu_cur_mhz": {"cpu0": 4400.0, "cpu1": 4200.0}, "cpu_mhz_max": 4400.0},
+        {"gpu_temp_c": 62.0, "gpu_power_w": 58.5, "gpu_power_raw_w": 58.5, "nvml_power_glitch": False, "cpu_cur_mhz": {"cpu0": 4000.0, "cpu1": 4100.0}, "cpu_mhz_max": 4100.0},
+    ], throttle_deltas=td)
+    assert ev["gpu_power_peak_w"] == 58.5 and ev["nvml_power_glitch_samples"] == 1
+    assert ev["cpu_clock_mhz_stats_all_cores"]["max"] == 4400.0 and ev["cpu_clock_mhz_stats_all_cores"]["min"] == 4000.0
 
     # 3. Taint evaluation
     clean = evaluate_taint([{"gpu_temp_c": 65.0, "cpu_temp_c": 78.0, "swap_used_mib": 100.0}])

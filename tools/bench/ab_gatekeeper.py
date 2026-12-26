@@ -75,6 +75,8 @@ def evaluate_ab_gate(
         for r in rows:
             if r.get("tainted"):
                 reasons.append(f"{label} run tainted: {r.get('taint_reasons')}")
+            if r.get("abort_reason"):
+                reasons.append(f"{label} aborted: {r.get('abort_reason')}")
             if r.get("drift_detected"):
                 reasons.append(f"{label} ENVIRONMENT_DRIFT detected")
             sd = r.get("swap_delta_peak_mib")
@@ -143,6 +145,11 @@ def _run_arm(
         "gen_tokens": raw.get("gen_tokens"),
         "tainted": tel["tainted"],
         "taint_reasons": tel["taint_reasons"],
+        "abort_reason": tel["abort_reason"],
+        "gpu_power_peak_w": tel["gpu_power_peak_w"],
+        "nvml_power_glitch_samples": tel["nvml_power_glitch_samples"],
+        "cpu_clock_mhz_stats_all_cores": tel["cpu_clock_mhz_stats_all_cores"],
+        "cpu_thermal_throttle_deltas": tel["cpu_thermal_throttle_deltas"],
         "swap_delta_peak_mib": tel["swap_delta_peak_mib"],
         "drift_detected": drift,
     }

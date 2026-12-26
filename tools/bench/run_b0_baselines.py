@@ -198,7 +198,7 @@ def _run_cell(cell: dict[str, Any], ref_env: dict[str, Any], out_jsonl: Path) ->
     if not model_path.is_file():
         return {"id": cell_id, "status": "HARDWARE_BLOCKED", "reason": f"missing model: {model_path.name}"}
 
-    pre_env = capture_env_snapshot(note=f"pre:{cell_id}", user_reported_fan_mode="maximum_fan_speed")
+    pre_env = capture_env_snapshot(note=f"pre:{cell_id}", user_reported_fan_mode="maximum_external_cooling")
     avail_mib = pre_env["memory_mib"].get("MemAvailable_mib", 0.0)
     if avail_mib < cell["min_ram_avail_mib"]:
         return {
@@ -280,7 +280,7 @@ def _run_cell(cell: dict[str, Any], ref_env: dict[str, Any], out_jsonl: Path) ->
     wall_s = round(time.monotonic() - t0, 3)
 
     load_summary = sampler.summary()
-    post_env = capture_env_snapshot(note=f"post:{cell_id}", user_reported_fan_mode="maximum_fan_speed")
+    post_env = capture_env_snapshot(note=f"post:{cell_id}", user_reported_fan_mode="maximum_external_cooling")
     post_drift = detect_environment_drift(ref_env, post_env)
 
     raw_trials: list[dict[str, Any]] = []
@@ -291,7 +291,7 @@ def _run_cell(cell: dict[str, Any], ref_env: dict[str, Any], out_jsonl: Path) ->
                 rec = json.loads(line)
                 rec["cell_id"] = cell_id
                 rec["power_profile"] = pre_env["platform_profile"]
-                rec["user_reported_fan_mode"] = "maximum_fan_speed"
+                rec["user_reported_fan_mode"] = "maximum_external_cooling"
                 rec["tainted"] = load_summary["tainted"]
                 rec["taint_reasons"] = load_summary["taint_reasons"]
                 raw_trials.append(rec)
@@ -355,11 +355,11 @@ def _run_cell(cell: dict[str, Any], ref_env: dict[str, Any], out_jsonl: Path) ->
     return summary
 
 
-def _run_inner(cells_filter: set[str] | None, skip_sha: bool) -> int:
+def _run_inner(cells_filter: set[str] | None, skip_sha: bool, ref_env_path: Path, out_prefix: str) -> int:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    ref_env = json.loads(REF_ENV_SNAP.read_text(encoding="utf-8"))
-    out_jsonl = OUT_DIR / "perf_mode_b9894d9c_raw.jsonl"
-    out_summary = OUT_DIR / "perf_mode_b9894d9c_summary.json"
+    ref_env = json.loads(ref_env_path.read_text(encoding="utf-8"))
+    out_jsonl = OUT_DIR / f"{out_prefix}_raw.jsonl"
+    out_summary = OUT_DIR / f"{out_prefix}_summary.json"
     out_jsonl.write_text("", encoding="utf-8")
 
     # Model SHA-256 inventory (read-only).
@@ -371,7 +371,7 @@ def _run_inner(cells_filter: set[str] | None, skip_sha: bool) -> int:
                 print(f"[b0] hashing {mp.name}...", file=sys.stderr, flush=True)
                 seen_models[mp.name] = _sha256_file(mp)
 
-    start_snap = capture_env_snapshot(note="b0_run_start", user_reported_fan_mode="maximum_fan_speed")
+    start_snap = capture_env_snapshot(note="b0_run_start", user_reported_fan_mode="maximum_external_cooling")
     results: list[dict[str, Any]] = []
     for cell in CELLS:
         if cells_filter and cell["id"] not in cells_filter:
@@ -390,13 +390,13 @@ def _run_inner(cells_filter: set[str] | None, skip_sha: bool) -> int:
             flush=True,
         )
 
-    end_snap = capture_env_snapshot(note="b0_run_end", user_reported_fan_mode="maximum_fan_speed")
+    end_snap = capture_env_snapshot(note="b0_run_end", user_reported_fan_mode="maximum_external_cooling")
     payload = {
         "schema_version": "zwaan.z10b.b0_perf_baseline.v1",
         "baseline_commit": "b9894d9c72d5bb536492a3b91015d87205f4bf1c",
         "binary": str(BIN.relative_to(ROOT)),
         "ggml_substrate": str(GGML_LIB.relative_to(ROOT)),
-        "reference_env_snapshot": str(REF_ENV_SNAP.relative_to(ROOT)),
+        "reference_env_snapshot": str(ref_env_path.relative_to(ROOT)),
         "start_env": start_snap,
         "end_env": end_snap,
         "overall_drift_vs_ref": detect_environment_drift(ref_env, end_snap),
@@ -421,10 +421,12 @@ def main() -> int:
     parser.add_argument("--inside-lock", action="store_true", help="Internal flag when already under hw_lock.sh.")
     parser.add_argument("--cells", nargs="*", help="Optional subset of cell IDs to run.")
     parser.add_argument("--skip-sha", action="store_true", help="Skip SHA-256 recomputation for quick retries.")
+    parser.add_argument("--ref-env", type=Path, default=OUT_DIR / "env_telemetry_perf_turbo_on.json", help="Canonical reference env snapshot JSON.")
+    parser.add_argument("--out-prefix", default="perf_turbo_on_b9894d9c", help="Output filename prefix under scratch/z10b-results/b0/.")
     args = parser.parse_args()
 
     if args.inside_lock:
-        return _run_inner(set(args.cells) if args.cells else None, args.skip_sha)
+        return _run_inner(set(args.cells) if args.cells else None, args.skip_sha, args.ref_env, args.out_prefix)
 
     cmd = [
         str(HW_LOCK),
@@ -434,6 +436,8 @@ def main() -> int:
         "--gpu-idle-gate",
         "--",
         sys.executable, str(Path(__file__).resolve()), "--inside-lock",
+        "--ref-env", str(args.ref_env),
+        "--out-prefix", args.out_prefix,
     ]
     if args.skip_sha:
         cmd.append("--skip-sha")

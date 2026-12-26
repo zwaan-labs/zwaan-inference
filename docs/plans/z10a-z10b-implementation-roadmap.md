@@ -5,7 +5,8 @@
 
 - **Decision ledger (binding authority):** [`../research/z10a/12-research-decision-ledger.md`](../research/z10a/12-research-decision-ledger.md) (`D-01`..`D-11`)
 - **Audited baseline:** `origin/main` @ `6c909ff7f98e293c7ae020b31b5ac0ac7cdaf79b` (`0.1.0-beta.5`, C ABI v1 `47` frozen `T zwaan_*` symbols, GGML pin `1579b02545274244eb159d204218d8dfab37baf0`)
-- **Backlog source:** [`../research/z10a/11-ranked-optimization-backlog.md`](../research/z10a/11-ranked-optimization-backlog.md)
+- **Integrated prerequisite baseline:** `origin/main` @ `4ddafffc63311b1022ac040626220b991e600f15` (Z7.7 PRs `#110`/`#111`, Z9 PR `#112`, and Z8 PR `#113` merged; `Q4_0` KV remains `EXPERIMENTAL` off-default; physical multi-GPU & non-local checkpoints `NOT_TESTED`; `Z10-B` NOT started)
+- **Backlog source:** [`../research/z10a/11-ranked-optimization-backlog.md`](../research/z10a/11-ranked-optimization-backlog.md) (consolidated through Z8/Z9: `Z10B-53..55` added, duplicates folded)
 - **Prototype evidence branch (unmerged, never merge directly):** `sprint/z10a-prototypes` @ `8edfcea289c876d345b3ce63d06c20f27809e4c4`
 - **Global integrator:** `z77` (`auto_merge_enabled: false`, `requires_user_approval: true`, `merge_method: rebase`, `ci_bypass_allowed: false` per `scratch/global-coordination/integration-queue.json`)
 
@@ -41,10 +42,11 @@ flowchart LR
 ```mermaid
 flowchart LR
     BASE["origin/main @ 6c909ff7"]
-    Z77F["1. z77/stabilization @ 1f04b59"]
-    Z77G["2. z77/governance-roadmap @ 049fa39"]
-    Z9["3. Z9 (sprint/z9-integrated @ a05f0bf1)"]
-    Z8["4. Z8 (sprint/z8-integrated + CMake)"]
+    Z77F["1. PR #110 (08afb971) MERGED"]
+    Z77G["2. PR #111 (83f93657) MERGED"]
+    Z9["3. Z9 PR #112 (3f462cbc) MERGED"]
+    Z8["4. Z8 PR #113 (4ddafffc) MERGED"]
+    Z10A["5. Z10-A docs PR (accepted, D-01..D-11)"]
     B0["Z10-B.0: Integrated Re-Audit"]
     B1["Z10-B.1: Correctness & Debt"]
     B2["Z10-B.2: Algos & Meta-Cache"]
@@ -55,14 +57,14 @@ flowchart LR
     B7["Z10-B.7: Docs & Visibility (28 items)"]
     B8["Z10-B.8: RC & Stable Release Prep (16 gates)"]
 
-    BASE --> Z77F --> Z77G --> Z9 --> Z8 --> B0
+    BASE --> Z77F --> Z77G --> Z9 --> Z8 --> Z10A --> B0
     B0 --> B1 --> B2 --> B3 --> B4 --> B5 --> B6 --> B7 --> B8
 ```
 
-- **Sequencing rules:**
-  1. `z77/stabilization` -> `z77/governance-roadmap` first (closes `lock.rs`, `READY_UNEXPECTED`, `#81`, `#68`, `serving_ext.rs` scrub/digests, `paged_kv_share` `compat_digest`, planner NaN/Inf/neg guards — do NOT re-implement).
-  2. `engine/CMakeLists.txt` sequencing (`z8-to-z77-cmake-001` / `z9-to-z8-cmake-001-reply`): Z9 merges first, then Z8 applies additive entries.
-  3. ABI gates stay frozen at `47` symbols unless explicitly approved (`[ABI-APPROVAL-NEEDED #1/#2/#3]`, `RFC-Z9-ABI-04`, `RFC-Z9-DEP-01`).
+- **Sequencing rules (prerequisites `#110`–`#113` completed; `Z10-B` still gated on explicit maintainer start approval per `D-09`):**
+  1. **MERGED:** Z7.7 PR `#110` (`08afb971`) + PR `#111` (`83f93657`), Z9 PR `#112` (`3f462cbc`, `engine/CMakeLists.txt` `+4L`), Z8 PR `#113` (`4ddafffc`, consolidated CMake/CI after Z9, `Q4_0` KV `PPL 774.173` off-default, `Z10B-53..55` consolidated in backlog `11`).
+  2. External HW kit `tools/validation/z9_external_hw_kit.py` is live on `main` via PR `#112`; physical multi-GPU & non-local checkpoints remain `NOT_TESTED`.
+  3. ABI/dependency gates stay frozen at `47` symbols unless explicitly approved (`[ABI-APPROVAL-NEEDED #1/#2/#3]`, `RFC-Z9-ABI-01..04`, `RFC-Z9-DEP-01`).
 
 ---
 

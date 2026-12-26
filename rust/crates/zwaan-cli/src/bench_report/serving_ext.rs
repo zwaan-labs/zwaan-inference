@@ -206,6 +206,229 @@ pub struct ExpertResidencyValidation {
     pub saved_compute_ms: Option<f64>,
 }
 
+/// Provenance tag separating measured values, estimates, and unavailable telemetry (D-11 §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricBasis {
+    Measured,
+    Estimated,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BasisMetric<T> {
+    pub value: Option<T>,
+    pub basis: MetricBasis,
+}
+
+impl<T> BasisMetric<T> {
+    pub fn unavailable() -> Self {
+        Self {
+            value: None,
+            basis: MetricBasis::Unavailable,
+        }
+    }
+    pub fn validate(&self, name: &str, errs: &mut Vec<String>) {
+        if self.basis == MetricBasis::Unavailable && self.value.is_some() {
+            errs.push(format!(
+                "{name}: unavailable metric must be null (never coerced)"
+            ));
+        } else if self.basis != MetricBasis::Unavailable && self.value.is_none() {
+            errs.push(format!(
+                "{name}: measured/estimated metric must have a value"
+            ));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SequenceExperimentKind {
+    #[serde(rename = "experiment_a_accumulated_pressure")]
+    AccumulatedPressure,
+    #[serde(rename = "experiment_b_controlled_recovery")]
+    ControlledRecovery,
+    #[serde(rename = "experiment_c_matched_capacity_repack")]
+    MatchedCapacityRepack,
+    #[serde(rename = "experiment_d_mixed_transitions")]
+    MixedTransitions,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MixedTransitionKind {
+    RepeatedSameModel,
+    ArchitectureSwitch,
+    QuantizationSwitch,
+    ShortToLongContext,
+    ServingThenModelSwitch,
+    FailedAllocThenValidWorkload,
+    CancelThenRecovery,
+    MultiGpuPlacementChange,
+}
+
+pub const DEFAULT_UNOBSERVED_CAVEAT: &str =
+    "A sampled measurement is not proof that a resource floor was continuously maintained.";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObservedVsEnforcedSafety {
+    pub configured_floors: Vec<String>,
+    pub predicted_floor_violations: u64,
+    pub observed_floor_violations: u64,
+    pub enforced_admission_limits: u64,
+    pub watchdog_interventions: u64,
+    pub aborted_workloads: u64,
+    pub recovery_outcomes: Vec<String>,
+    pub unobserved_interval_caveat: String,
+}
+
+impl Default for ObservedVsEnforcedSafety {
+    fn default() -> Self {
+        Self {
+            configured_floors: Vec::new(),
+            predicted_floor_violations: 0,
+            observed_floor_violations: 0,
+            enforced_admission_limits: 0,
+            watchdog_interventions: 0,
+            aborted_workloads: 0,
+            recovery_outcomes: Vec::new(),
+            unobserved_interval_caveat: DEFAULT_UNOBSERVED_CAVEAT.into(),
+        }
+    }
+}
+
+/// All 13 D-11 §5 sequence-level metrics (measured / estimated / unavailable separated).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SequenceMetrics13 {
+    pub peak_additional_swap_mib: BasisMetric<f64>,
+    pub cumulative_additional_swap_mib: BasisMetric<f64>,
+    pub min_resource_headroom_mib: BasisMetric<f64>,
+    pub observed_floor_violations: BasisMetric<u64>,
+    pub enforced_floor_violations: BasisMetric<u64>,
+    pub time_below_floor_ms: BasisMetric<f64>,
+    pub resource_recovery_time_ms: BasisMetric<f64>,
+    pub admission_count: BasisMetric<u64>,
+    pub rejection_count: BasisMetric<u64>,
+    pub model_readiness_latency_ms: BasisMetric<f64>,
+    #[serde(default)]
+    pub per_run_decode_tok_s: Vec<f64>,
+    pub sequence_throughput_tok_s: BasisMetric<f64>,
+    pub reclamation_efficiency_pct: BasisMetric<f64>,
+    pub residual_allocations_mib: BasisMetric<f64>,
+    pub fragmentation_ratio: BasisMetric<f64>,
+    pub telemetry_overhead_pct: BasisMetric<f64>,
+    pub watchdog_interventions: BasisMetric<u64>,
+    pub successful_completion_ratio: BasisMetric<f64>,
+}
+
+impl SequenceMetrics13 {
+    pub fn unavailable() -> Self {
+        Self {
+            peak_additional_swap_mib: BasisMetric::unavailable(),
+            cumulative_additional_swap_mib: BasisMetric::unavailable(),
+            min_resource_headroom_mib: BasisMetric::unavailable(),
+            observed_floor_violations: BasisMetric::unavailable(),
+            enforced_floor_violations: BasisMetric::unavailable(),
+            time_below_floor_ms: BasisMetric::unavailable(),
+            resource_recovery_time_ms: BasisMetric::unavailable(),
+            admission_count: BasisMetric::unavailable(),
+            rejection_count: BasisMetric::unavailable(),
+            model_readiness_latency_ms: BasisMetric::unavailable(),
+            per_run_decode_tok_s: Vec::new(),
+            sequence_throughput_tok_s: BasisMetric::unavailable(),
+            reclamation_efficiency_pct: BasisMetric::unavailable(),
+            residual_allocations_mib: BasisMetric::unavailable(),
+            fragmentation_ratio: BasisMetric::unavailable(),
+            telemetry_overhead_pct: BasisMetric::unavailable(),
+            watchdog_interventions: BasisMetric::unavailable(),
+            successful_completion_ratio: BasisMetric::unavailable(),
+        }
+    }
+    fn validate(&self, require_unavailable: bool, errs: &mut Vec<String>) {
+        macro_rules! check {
+            ($($field:ident),+ $(,)?) => {
+                $(
+                    self.$field.validate(stringify!($field), errs);
+                    if require_unavailable && self.$field.basis != MetricBasis::Unavailable {
+                        errs.push(format!("sequence_validation NOT_RUN requires {} unavailable", stringify!($field)));
+                    }
+                )+
+            };
+        }
+        check!(
+            peak_additional_swap_mib,
+            cumulative_additional_swap_mib,
+            min_resource_headroom_mib,
+            observed_floor_violations,
+            enforced_floor_violations,
+            time_below_floor_ms,
+            resource_recovery_time_ms,
+            admission_count,
+            rejection_count,
+            model_readiness_latency_ms,
+            sequence_throughput_tok_s,
+            reclamation_efficiency_pct,
+            residual_allocations_mib,
+            fragmentation_ratio,
+            telemetry_overhead_pct,
+            watchdog_interventions,
+            successful_completion_ratio,
+        );
+        if require_unavailable && !self.per_run_decode_tok_s.is_empty() {
+            errs.push("sequence_validation NOT_RUN must have empty per_run_decode_tok_s".into());
+        }
+    }
+}
+
+/// Additive D-11 sequence-aware validation record (credit: nootxlm).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SequenceValidationRecord {
+    pub attribution: String,
+    pub experiment: SequenceExperimentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_kind: Option<MixedTransitionKind>,
+    pub status: GateStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_run_reason: Option<String>,
+    #[serde(default)]
+    pub recovery_timed_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_expert_cache_slots: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_drift_detected: Option<bool>,
+    pub safety_distinctions: ObservedVsEnforcedSafety,
+    pub metrics: SequenceMetrics13,
+    #[serde(default)]
+    pub raw_run_refs: Vec<String>,
+    #[serde(default)]
+    pub failed_or_aborted_run_refs: Vec<String>,
+}
+
+impl SequenceValidationRecord {
+    pub fn not_run(
+        experiment: SequenceExperimentKind,
+        transition_kind: Option<MixedTransitionKind>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            attribution: "nootxlm".into(),
+            experiment,
+            transition_kind,
+            status: GateStatus::NotRun,
+            not_run_reason: Some(reason.into()),
+            recovery_timed_out: false,
+            matched_expert_cache_slots: None,
+            power_profile: None,
+            environment_drift_detected: None,
+            safety_distinctions: ObservedVsEnforcedSafety::default(),
+            metrics: SequenceMetrics13::unavailable(),
+            raw_run_refs: Vec::new(),
+            failed_or_aborted_run_refs: Vec::new(),
+        }
+    }
+}
+
 impl ExpertResidencyValidation {
     pub fn not_run(reason: impl Into<String>) -> Self {
         Self {
@@ -237,6 +460,8 @@ pub struct ServingExtension {
     pub concurrency_matrix: Vec<ConcurrencyMatrixEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expert_residency_validation: Option<ExpertResidencyValidation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_validation: Option<SequenceValidationRecord>,
     pub sampling_caveat: String,
 }
 
@@ -255,6 +480,7 @@ impl ServingExtension {
             matched_z6_single_req_gate: MatchedZ6SingleReqGate::not_run(baseline_ref, reason),
             concurrency_matrix: Vec::new(),
             expert_residency_validation: None,
+            sequence_validation: None,
             sampling_caveat: DEFAULT_SAMPLING_CAVEAT.into(),
         }
     }
@@ -413,6 +639,34 @@ impl ServingExtension {
             }
         }
 
+        if let Some(sv) = &self.sequence_validation {
+            if sv
+                .safety_distinctions
+                .unobserved_interval_caveat
+                .trim()
+                .is_empty()
+            {
+                errs.push(
+                    "sequence_validation unobserved_interval_caveat must be non-empty".into(),
+                );
+            }
+            if sv.status == GateStatus::NotRun {
+                if !has_non_empty(sv.not_run_reason.as_deref()) {
+                    errs.push(
+                        "sequence_validation NOT_RUN requires non-empty not_run_reason".into(),
+                    );
+                }
+                sv.metrics.validate(true, &mut errs);
+            } else {
+                if sv.experiment == SequenceExperimentKind::MixedTransitions
+                    && sv.transition_kind.is_none()
+                {
+                    errs.push("Experiment D requires transition_kind".into());
+                }
+                sv.metrics.validate(false, &mut errs);
+            }
+        }
+
         if errs.is_empty() {
             Ok(())
         } else {
@@ -437,6 +691,21 @@ impl ServingExtension {
             scrub_opt(&mut ev.not_run_reason);
             scrub_opt(&mut ev.strategy);
             ev.attribution = scrub_text(&ev.attribution);
+        }
+        if let Some(sv) = &mut self.sequence_validation {
+            sv.attribution = scrub_text(&sv.attribution);
+            scrub_opt(&mut sv.not_run_reason);
+            sv.safety_distinctions.unobserved_interval_caveat =
+                scrub_text(&sv.safety_distinctions.unobserved_interval_caveat);
+            for item in &mut sv.safety_distinctions.recovery_outcomes {
+                *item = scrub_text(item);
+            }
+            for item in &mut sv.raw_run_refs {
+                *item = scrub_text(item);
+            }
+            for item in &mut sv.failed_or_aborted_run_refs {
+                *item = scrub_text(item);
+            }
         }
     }
 }
@@ -681,5 +950,35 @@ mod tests {
         ev_mut.profile_prompt_set_sha256 = Some("aaa".into());
         ev_mut.eval_in_domain_sha256 = Some("ccc".into());
         assert!(ext.validate().is_ok());
+    }
+
+    #[test]
+    fn sequence_validation_enforces_basis_and_experiment_d_fields() {
+        let mut ext = ServingExtension::not_run(WorkloadKind::PhysicalGpu, "b9894d9c", "unrun");
+        let sv = SequenceValidationRecord::not_run(
+            SequenceExperimentKind::AccumulatedPressure,
+            None,
+            "queued for B.6",
+        );
+        ext.sequence_validation = Some(sv);
+        assert!(ext.validate().is_ok());
+
+        let mut bad = ext.clone();
+        let bsv = bad.sequence_validation.as_mut().unwrap();
+        bsv.metrics.peak_additional_swap_mib.value = Some(0.0);
+        assert!(bad.validate().is_err());
+
+        let mut exp_d = ext.clone();
+        {
+            let dsv = exp_d.sequence_validation.as_mut().unwrap();
+            dsv.experiment = SequenceExperimentKind::MixedTransitions;
+            dsv.status = GateStatus::Fail;
+            dsv.not_run_reason = None;
+            dsv.recovery_timed_out = true;
+        }
+        assert!(exp_d.validate().is_err());
+        exp_d.sequence_validation.as_mut().unwrap().transition_kind =
+            Some(MixedTransitionKind::CancelThenRecovery);
+        assert!(exp_d.validate().is_ok());
     }
 }

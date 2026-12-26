@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::SamplingExParams;
 
+use super::policy::PressureBand;
+use super::preemption::PreemptionMode;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RequestId(pub u64);
 
@@ -65,6 +68,125 @@ impl RequestState {
                 Self::Reclaimed
             )
         )
+    }
+
+    /// Explicit opt-in preemption transition back to `Queued` (recompute or host-offload).
+    /// Separate from `can_transition_to()` so the default 8-state lifecycle matrix stays strict.
+    pub fn can_preempt_to_queued(self) -> bool {
+        matches!(self, Self::Admitted | Self::Prefilling | Self::Decoding)
+    }
+}
+
+/// Compact zero-allocation decision reason code recorded on scheduling events.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionReason {
+    Admitted = 0,
+    QueueHolSkip = 1,
+    KvBudgetWait = 2,
+    SlotCapWait = 3,
+    SafetyFloorThrottle = 4,
+    PrefillChunkShrunkItl = 5,
+    PrefillChunkShrunkLoad = 6,
+    PrefillChunkShrunkPressure = 7,
+    AgingPriorityBoost = 8,
+    PreemptRecompute = 9,
+    PreemptHostOffload = 10,
+    PreemptRefusedHybrid = 11,
+    PreemptRefusedLivelock = 12,
+    RejectedContextExceeded = 13,
+    RejectedKvCapacity = 14,
+    RejectedInvalid = 15,
+    RejectedQueueFull = 16,
+    ReclaimedCompleted = 17,
+    ReclaimedCancelled = 18,
+    ReclaimedFailed = 19,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchedulingDecision {
+    pub reason: DecisionReason,
+    pub req_id: u64,
+    pub value: u32,
+}
+
+/// Fixed-size zero-allocation decision counters surfaced in `SchedulerSnapshot`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchedulingDecisionCounters {
+    pub admitted: u64,
+    pub queue_hol_skips: u64,
+    pub kv_budget_waits: u64,
+    pub slot_cap_waits: u64,
+    pub safety_floor_throttles: u64,
+    pub chunk_shrunk_itl: u64,
+    pub chunk_shrunk_load: u64,
+    pub chunk_shrunk_pressure: u64,
+    pub aging_priority_boosts: u64,
+    pub preempt_recompute: u64,
+    pub preempt_host_offload: u64,
+    pub preempt_refused_hybrid: u64,
+    pub preempt_refused_livelock: u64,
+    pub rejected_context_exceeded: u64,
+    pub rejected_kv_capacity: u64,
+    pub rejected_invalid: u64,
+    pub rejected_queue_full: u64,
+    pub reclaimed_completed: u64,
+    pub reclaimed_cancelled: u64,
+    pub reclaimed_failed: u64,
+}
+
+impl SchedulingDecisionCounters {
+    #[inline]
+    pub fn record(&mut self, reason: DecisionReason) {
+        let slot = match reason {
+            DecisionReason::Admitted => &mut self.admitted,
+            DecisionReason::QueueHolSkip => &mut self.queue_hol_skips,
+            DecisionReason::KvBudgetWait => &mut self.kv_budget_waits,
+            DecisionReason::SlotCapWait => &mut self.slot_cap_waits,
+            DecisionReason::SafetyFloorThrottle => &mut self.safety_floor_throttles,
+            DecisionReason::PrefillChunkShrunkItl => &mut self.chunk_shrunk_itl,
+            DecisionReason::PrefillChunkShrunkLoad => &mut self.chunk_shrunk_load,
+            DecisionReason::PrefillChunkShrunkPressure => &mut self.chunk_shrunk_pressure,
+            DecisionReason::AgingPriorityBoost => &mut self.aging_priority_boosts,
+            DecisionReason::PreemptRecompute => &mut self.preempt_recompute,
+            DecisionReason::PreemptHostOffload => &mut self.preempt_host_offload,
+            DecisionReason::PreemptRefusedHybrid => &mut self.preempt_refused_hybrid,
+            DecisionReason::PreemptRefusedLivelock => &mut self.preempt_refused_livelock,
+            DecisionReason::RejectedContextExceeded => &mut self.rejected_context_exceeded,
+            DecisionReason::RejectedKvCapacity => &mut self.rejected_kv_capacity,
+            DecisionReason::RejectedInvalid => &mut self.rejected_invalid,
+            DecisionReason::RejectedQueueFull => &mut self.rejected_queue_full,
+            DecisionReason::ReclaimedCompleted => &mut self.reclaimed_completed,
+            DecisionReason::ReclaimedCancelled => &mut self.reclaimed_cancelled,
+            DecisionReason::ReclaimedFailed => &mut self.reclaimed_failed,
+        };
+        *slot = slot.saturating_add(1);
+    }
+
+    pub fn get(&self, reason: DecisionReason) -> u64 {
+        match reason {
+            DecisionReason::Admitted => self.admitted,
+            DecisionReason::QueueHolSkip => self.queue_hol_skips,
+            DecisionReason::KvBudgetWait => self.kv_budget_waits,
+            DecisionReason::SlotCapWait => self.slot_cap_waits,
+            DecisionReason::SafetyFloorThrottle => self.safety_floor_throttles,
+            DecisionReason::PrefillChunkShrunkItl => self.chunk_shrunk_itl,
+            DecisionReason::PrefillChunkShrunkLoad => self.chunk_shrunk_load,
+            DecisionReason::PrefillChunkShrunkPressure => self.chunk_shrunk_pressure,
+            DecisionReason::AgingPriorityBoost => self.aging_priority_boosts,
+            DecisionReason::PreemptRecompute => self.preempt_recompute,
+            DecisionReason::PreemptHostOffload => self.preempt_host_offload,
+            DecisionReason::PreemptRefusedHybrid => self.preempt_refused_hybrid,
+            DecisionReason::PreemptRefusedLivelock => self.preempt_refused_livelock,
+            DecisionReason::RejectedContextExceeded => self.rejected_context_exceeded,
+            DecisionReason::RejectedKvCapacity => self.rejected_kv_capacity,
+            DecisionReason::RejectedInvalid => self.rejected_invalid,
+            DecisionReason::RejectedQueueFull => self.rejected_queue_full,
+            DecisionReason::ReclaimedCompleted => self.reclaimed_completed,
+            DecisionReason::ReclaimedCancelled => self.reclaimed_cancelled,
+            DecisionReason::ReclaimedFailed => self.reclaimed_failed,
+        }
     }
 }
 
@@ -145,6 +267,48 @@ pub struct SchedulerConfig {
     pub paged_block_size: u32,
     /// Reserve `max_tokens` KV capacity upfront at admission (prevents predictable mid-decode OOM).
     pub conservative_output_reservation: bool,
+    /// Optional target ITL p95 SLO in milliseconds guiding dynamic prefill chunk shrinking.
+    #[serde(default)]
+    pub target_itl_ms: Option<f64>,
+    /// Optional target TTFT SLO in milliseconds guiding adaptive chunk sizing.
+    #[serde(default)]
+    pub target_ttft_ms: Option<f64>,
+    /// Queue wait threshold (ms) after which waiting requests gain monotonic aging priority boost.
+    /// Set to `0` to disable time-based boost while keeping `max_hol_skips` active.
+    #[serde(default = "default_aging_boost_interval_ms")]
+    pub aging_boost_interval_ms: u64,
+    /// Opt-in safe preemption under overcommit or critical pressure (default `false`).
+    #[serde(default)]
+    pub preemption_enabled: bool,
+    /// Maximum preemptions allowed per request before anti-livelock refusal.
+    #[serde(default = "default_max_preemptions_per_request")]
+    pub max_preemptions_per_request: u32,
+    /// Preferred preemption mechanism (`HostTierOffload` requires `paged_kv && paged_host_blocks > 0`).
+    #[serde(default)]
+    pub preemption_mode: PreemptionMode,
+    /// True when the active model holds hybrid/recurrent state (forbids unverified preemption).
+    #[serde(default)]
+    pub is_hybrid_recurrent: bool,
+    /// True only when hybrid/recurrent checkpoint restore has been verified end-to-end.
+    #[serde(default)]
+    pub hybrid_checkpoint_verified: bool,
+    /// Number of host KV blocks available when `paged_kv == true` (gates `HostTierOffload`).
+    #[serde(default)]
+    pub paged_host_blocks: usize,
+    /// Optional PCIe transfer cost weight (`0.0` disables penalty).
+    #[serde(default)]
+    pub pcie_transfer_cost_weight: f64,
+    /// Fraction of KV capacity reserved for fragmentation overhead (`0.0..=0.95`).
+    #[serde(default)]
+    pub kv_fragmentation_overhead_ratio: f64,
+}
+
+fn default_aging_boost_interval_ms() -> u64 {
+    2_000
+}
+
+fn default_max_preemptions_per_request() -> u32 {
+    2
 }
 
 impl Default for SchedulerConfig {
@@ -166,6 +330,17 @@ impl Default for SchedulerConfig {
             paged_kv: false,
             paged_block_size: 16,
             conservative_output_reservation: true,
+            target_itl_ms: None,
+            target_ttft_ms: None,
+            aging_boost_interval_ms: default_aging_boost_interval_ms(),
+            preemption_enabled: false,
+            max_preemptions_per_request: default_max_preemptions_per_request(),
+            preemption_mode: PreemptionMode::default(),
+            is_hybrid_recurrent: false,
+            hybrid_checkpoint_verified: false,
+            paged_host_blocks: 0,
+            pcie_transfer_cost_weight: 0.0,
+            kv_fragmentation_overhead_ratio: 0.0,
         }
     }
 }
@@ -206,6 +381,30 @@ impl SchedulerConfig {
             return Err(format!(
                 "paged_block_size must be in 1..=1024; got {}",
                 self.paged_block_size
+            ));
+        }
+        if let Some(itl) = self.target_itl_ms {
+            if !itl.is_finite() || itl <= 0.0 {
+                return Err(format!("target_itl_ms must be finite and > 0; got {itl}"));
+            }
+        }
+        if let Some(ttft) = self.target_ttft_ms {
+            if !ttft.is_finite() || ttft <= 0.0 {
+                return Err(format!("target_ttft_ms must be finite and > 0; got {ttft}"));
+            }
+        }
+        if !self.kv_fragmentation_overhead_ratio.is_finite()
+            || !(0.0..=0.95).contains(&self.kv_fragmentation_overhead_ratio)
+        {
+            return Err(format!(
+                "kv_fragmentation_overhead_ratio must be in 0.0..=0.95; got {}",
+                self.kv_fragmentation_overhead_ratio
+            ));
+        }
+        if !self.pcie_transfer_cost_weight.is_finite() || self.pcie_transfer_cost_weight < 0.0 {
+            return Err(format!(
+                "pcie_transfer_cost_weight must be finite and >= 0.0; got {}",
+                self.pcie_transfer_cost_weight
             ));
         }
         Ok(())
@@ -322,6 +521,10 @@ pub struct RequestStats {
     pub max_itl_ms: f64,
     pub finish_reason: String,
     pub context_recreated: bool,
+    #[serde(default)]
+    pub hol_skips: usize,
+    #[serde(default)]
+    pub preemption_count: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -403,6 +606,10 @@ pub struct StepTelemetry {
     pub kv_reserved_bytes: u64,
     pub kv_live_bytes: u64,
     pub kv_logical_bytes: u64,
+    #[serde(default)]
+    pub effective_prefill_chunk_size: usize,
+    #[serde(default)]
+    pub aging_promoted_req_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -449,6 +656,20 @@ pub struct SchedulerSnapshot {
     pub paged_kv: bool,
     pub active_output_buffer_items: usize,
     pub last_step: Option<StepTelemetry>,
+    #[serde(default)]
+    pub decision_counters: SchedulingDecisionCounters,
+    #[serde(default)]
+    pub last_decision: Option<SchedulingDecision>,
+    #[serde(default)]
+    pub effective_prefill_chunk_size: usize,
+    #[serde(default)]
+    pub rolling_itl_p95_ms: f64,
+    #[serde(default)]
+    pub pressure_band: PressureBand,
+    #[serde(default)]
+    pub preemptions_total: u64,
+    #[serde(default)]
+    pub aging_promotions_total: u64,
 }
 
 /// Test-only deterministic fault-injection knobs (all disabled by default).

@@ -120,16 +120,9 @@ fn fnv1a_hex(text: &str) -> String {
     format!("{h:016x}")
 }
 
-pub(crate) fn build_synthetic_prompt(target_tokens: usize, tag: &str) -> String {
-    let base = "Adaptive inference balances GPU attention, recurrent state, and host DDR bandwidth across PCIe latency boundaries. ";
-    let reps = (target_tokens / 19).max(1);
-    let mut s = String::with_capacity(reps * base.len() + 128);
-    for i in 0..reps {
-        s.push_str(&format!("[{tag}:{i}] {base}"));
-    }
-    s.push_str("\nSummarize the key hardware bottleneck in two concise sentences.");
-    s
-}
+#[path = "bench_prompt.rs"]
+mod bench_prompt;
+pub(crate) use bench_prompt::{build_synthetic_prompt, build_synthetic_prompt_calibrated};
 
 #[derive(Debug, Clone)]
 pub struct SingleCallMetrics {

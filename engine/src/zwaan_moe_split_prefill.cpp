@@ -96,8 +96,8 @@ void build_pp_pre_moe(
     const auto & arch = model.arch();
     const auto & lw = model.layers()[static_cast<size_t>(il)];
     const PpBuffers & pp = *in.pp;
-    ggml_tensor * k_rot = in.kv_p ? in.kv_p->k_rot() : in.kv_c->k_rot_at(il);
-    ggml_tensor * v_rot = in.kv_p ? in.kv_p->v_rot() : in.kv_c->v_rot_at(il);
+    ggml_tensor * k_rot = in.kv_p ? in.kv_p->k_rot_at(il) : in.kv_c->k_rot_at(il);
+    ggml_tensor * v_rot = in.kv_p ? in.kv_p->v_rot_at(il) : in.kv_c->v_rot_at(il);
     const bool is_swa = arch.any_swa_layer && il < static_cast<int64_t>(arch.is_swa_layer.size()) &&
                         arch.is_swa_layer[static_cast<size_t>(il)] != 0;
     const int64_t hd_k = arch.head_dim_k_at(il);

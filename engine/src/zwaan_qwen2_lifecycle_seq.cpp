@@ -966,6 +966,9 @@ ExecResult Qwen2Runner::eval_batch(
     stats_.last_graph_alloc_us = sum_alloc;
     stats_.last_compute_us     = sum_comp;
     stats_.last_logits_d2h_us  = sum_d2h;
+    if (cfg_.paged_kv && pkv_.swa_reclaim_active()) {
+        (void)pkv_.reclaim_swa_blocks(-1);
+    }
 
     if (n_tokens == 1) {
         stats_.eval_decode_calls++;

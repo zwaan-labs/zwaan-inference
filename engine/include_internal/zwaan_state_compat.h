@@ -124,6 +124,7 @@ struct RecurrentStateSchema {
 struct StateCompatDescriptor {
     std::string            isolation_domain;
     std::string            model_sha256;
+    std::string            tokenizer_sha256;
     std::string            model_revision;
     std::string            arch_name;
     std::string            arch_kind;
@@ -180,6 +181,7 @@ inline StateCompatResult evaluate_state_compatibility(
     }
     if (saved.isolation_domain != current.isolation_domain ||
         saved.model_sha256 != current.model_sha256 ||
+        saved.tokenizer_sha256 != current.tokenizer_sha256 ||
         saved.model_revision != current.model_revision ||
         saved.arch_name != current.arch_name ||
         saved.arch_kind != current.arch_kind ||

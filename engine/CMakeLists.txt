@@ -71,6 +71,7 @@ endif()
 add_library(zwaan_native_core_objs OBJECT
     src/zwaan_gguf_loader.cpp
     src/zwaan_gguf_kv.cpp
+    src/zwaan_gguf_digest.cpp
     src/zwaan_buffer_pool.cpp
     src/zwaan_cpu_isa.cpp
     src/zwaan_residency.cpp
@@ -110,6 +111,8 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_paged_kv_seq.cpp
     src/zwaan_paged_kv_share.cpp
     src/zwaan_paged_kv_migrate.cpp
+    src/zwaan_paged_kv_compact.cpp
+    src/zwaan_paged_kv_caps.cpp
     src/zwaan_qwen2_graph.cpp
     src/zwaan_qwen2_layer_major.cpp
     src/zwaan_qwen2_runner.cpp
@@ -308,4 +311,14 @@ endif()
 
 if(ZWAAN_BUILD_TESTS)
     include("${ZWAAN_REPO_ROOT}/tests/cpp/CMakeLists.txt")
+    zwaan_add_native_cpp_test(test_zwaan_z72_paged_kv "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zwaan_z72_paged_kv.cpp")
+    add_executable(test_zwaan_z72_abi_info "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zwaan_z72_abi_info.cpp")
+    target_include_directories(test_zwaan_z72_abi_info PRIVATE "${ZWAAN_REPO_ROOT}/include")
+    target_link_libraries(test_zwaan_z72_abi_info PRIVATE ${CMAKE_DL_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_z72_abi_info PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+    zwaan_add_native_cpp_test(test_zwaan_paged_kv "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_paged_kv.cpp")
+    zwaan_add_native_cpp_test(test_zwaan_z2_boundary "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z2_boundary.cpp")
+    zwaan_add_native_cpp_test(test_zwaan_z2_integration "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z2_integration.cpp")
 endif()

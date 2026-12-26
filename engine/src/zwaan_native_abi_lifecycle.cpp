@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <exception>
+#include <limits>
 #include <mutex>
 
 using namespace zwaan::native;
@@ -444,14 +445,16 @@ ZWAAN_API zwaan_status_t zwaan_model_get_info(
         out_info->n_layers            = static_cast<int32_t>(a.n_layers);
         out_info->n_embd              = static_cast<int32_t>(a.n_embd);
         out_info->n_ctx_train         = static_cast<int32_t>(a.n_ctx_train);
-        out_info->n_experts           = 0;
-        out_info->n_experts_used      = 0;
+        out_info->n_experts           = (a.moe.enabled && a.moe.n_expert > 0 && a.moe.n_expert <= std::numeric_limits<int32_t>::max())
+                                        ? static_cast<int32_t>(a.moe.n_expert) : 0;
+        out_info->n_experts_used      = (a.moe.enabled && a.moe.n_expert_used > 0 && a.moe.n_expert_used <= std::numeric_limits<int32_t>::max())
+                                        ? static_cast<int32_t>(a.moe.n_expert_used) : 0;
         out_info->bos_token           = a.bos_token_id;
         out_info->eos_token           = a.eos_token_id;
         out_info->has_chat_template   = model->tokenizer && model->tokenizer->has_chat_template();
-        out_info->has_recurrent_state = false;
-        out_info->has_sparse_indexer  = false;
-        out_info->has_per_layer_embd  = false;
+        out_info->has_recurrent_state = a.recurrent.active() || is_hybrid_arch(a.kind);
+        out_info->has_sparse_indexer  = a.indexer.enabled;
+        out_info->has_per_layer_embd  = (a.ple_dim > 0) || a.ple_ngram.enabled;
         out_info->model_size_bytes    = model->weights->gguf().total_tensor_bytes();
         copy_cstr(out_info->arch_name, sizeof(out_info->arch_name), a.arch_name);
         return ZWAAN_STATUS_OK;
@@ -524,6 +527,7 @@ static zwaan_status_t create_context_impl(
 
     if (paged_params) {
         cfg.paged_kv                = true;
+        cfg.g3_abi_boundary         = true;
         cfg.paged_block_size        = paged_params->block_size > 0 ? paged_params->block_size : 16u;
         cfg.paged_gpu_blocks        = paged_params->gpu_blocks;
         cfg.paged_host_blocks       = paged_params->host_blocks;

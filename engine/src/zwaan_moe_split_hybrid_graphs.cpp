@@ -271,8 +271,8 @@ ggml_tensor * MoESplitHybridExecutor::build_layer_pre_moe(
         v_cache = kv_paged ? kv_paged->v_layer(il, tier) : kv_contig->v_layer(il);
         k_read  = kv_paged ? kv_paged->build_k_read_view(ctx, il, tier, n_kv) : kv_contig->build_k_read_view(ctx, il, n_kv);
         v_read  = kv_paged ? kv_paged->build_v_read_view(ctx, il, tier, n_kv) : kv_contig->build_v_read_view(ctx, il, n_kv);
-        k_rot   = kv_paged ? kv_paged->k_rot() : kv_contig->k_rot_at(il);
-        v_rot   = kv_paged ? kv_paged->v_rot() : kv_contig->v_rot_at(il);
+        k_rot   = kv_paged ? kv_paged->k_rot_at(il) : kv_contig->k_rot_at(il);
+        v_rot   = kv_paged ? kv_paged->v_rot_at(il) : kv_contig->v_rot_at(il);
     }
 
     ggml_tensor * attn_inj = nullptr, * attn_out = nullptr;

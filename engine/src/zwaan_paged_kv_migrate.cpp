@@ -174,6 +174,7 @@ PagedKvStatus PagedKvCache::migrate_seq(int32_t seq_id, KvTier dst_tier, bool as
     std::vector<std::pair<BlockHandle, KvTier>> moved;
     std::unordered_set<uint32_t> seen_ids;
     for (const auto & h : handles) {
+        if (!h.valid()) { continue; }
         if (!seen_ids.insert(h.id).second) { continue; }
         PagedKvStatus lk_st = PagedKvStatus::Ok;
         const BlockEntry * b = lookup_block_locked(h, lk_st);
@@ -213,6 +214,7 @@ bool PagedKvCache::has_other_seq_tier_mismatch(int32_t seq_id, KvTier target_tie
         const SeqState & sq = seqs_[static_cast<size_t>(s)];
         if (!sq.active) { continue; }
         for (const auto & h : sq.blocks) {
+            if (!h.valid()) { continue; }
             PagedKvStatus st = PagedKvStatus::Ok;
             const BlockEntry * b = lookup_block_locked(h, st);
             if (b && b->tier != target_tier) {
@@ -231,6 +233,7 @@ bool PagedKvCache::seq_block_tiers(int32_t seq_id, std::vector<std::pair<BlockHa
     }
     std::unordered_set<uint32_t> seen;
     for (const auto & h : seqs_[static_cast<size_t>(seq_id)].blocks) {
+        if (!h.valid()) { continue; }
         if (!seen.insert(h.id).second) { continue; }
         PagedKvStatus st = PagedKvStatus::Ok;
         const BlockEntry * b = lookup_block_locked(h, st);
@@ -311,10 +314,12 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
     std::lock_guard<std::mutex> lk(mu_);
     // Snapshot all sequences before mutating anything for full transactional rollback.
     plan.saved_seq_n_used.resize(seqs_.size(), 0);
+    plan.saved_seq_swa_evicted.resize(seqs_.size(), 0);
     plan.saved_seq_blocks.resize(seqs_.size());
     plan.saved_seq_tokens.resize(seqs_.size());
     for (size_t s = 0; s < seqs_.size(); ++s) {
         plan.saved_seq_n_used[s] = seqs_[s].n_used;
+        plan.saved_seq_swa_evicted[s] = seqs_[s].swa_evicted_blocks;
         plan.saved_seq_blocks[s] = seqs_[s].blocks;
         plan.saved_seq_tokens[s] = seqs_[s].token_ids;
     }
@@ -346,6 +351,7 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
         plan.pinned_blocks.clear();
         for (size_t s = 0; s < seqs_.size(); ++s) {
             seqs_[s].n_used = plan.saved_seq_n_used[s];
+            seqs_[s].swa_evicted_blocks = plan.saved_seq_swa_evicted[s];
             seqs_[s].blocks = plan.saved_seq_blocks[s];
             seqs_[s].token_ids = plan.saved_seq_tokens[s];
         }
@@ -396,7 +402,7 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
     // first, preventing promotion of one block from evicting/demoting another block in the same batch.
     for (int32_t sid : batch_seqs) {
         SeqState & sq = seqs_[static_cast<size_t>(sid)];
-        for (size_t lb = 0; lb < sq.blocks.size(); ++lb) {
+        for (size_t lb = sq.swa_evicted_blocks; lb < sq.blocks.size(); ++lb) {
             const BlockHandle h = sq.blocks[lb];
             PagedKvStatus st = PagedKvStatus::Ok;
             BlockEntry * b = lookup_block_locked(h, st);
@@ -411,7 +417,7 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
     }
     for (int32_t sid : batch_seqs) {
         SeqState & sq = seqs_[static_cast<size_t>(sid)];
-        for (size_t lb = 0; lb < sq.blocks.size(); ++lb) {
+        for (size_t lb = sq.swa_evicted_blocks; lb < sq.blocks.size(); ++lb) {
             const BlockHandle h = sq.blocks[lb];
             PagedKvStatus st = PagedKvStatus::Ok;
             BlockEntry * b = lookup_block_locked(h, st);
@@ -430,7 +436,9 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
     int32_t max_phys_row_seen = 0;
     for (int32_t sid : batch_seqs) {
         const SeqState & sq = seqs_[static_cast<size_t>(sid)];
-        for (const auto & h : sq.blocks) {
+        for (size_t lb = sq.swa_evicted_blocks; lb < sq.blocks.size(); ++lb) {
+            const BlockHandle h = sq.blocks[lb];
+            if (!h.valid()) { continue; }
             const BlockEntry & b = blocks_[h.id];
             const int32_t end_row = static_cast<int32_t>((b.slot_index + 1u) * cfg_.block_size);
             if (end_row > max_phys_row_seen) { max_phys_row_seen = end_row; }
@@ -443,6 +451,10 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
         const int32_t tok = tokens[i];
         SeqState & sq = seqs_[static_cast<size_t>(sid)];
 
+        const int32_t evicted_pos = static_cast<int32_t>(sq.swa_evicted_blocks * cfg_.block_size);
+        if (pos < evicted_pos) {
+            return fail_plan(PagedKvStatus::InvalidArgument, "position evicted by sliding window");
+        }
         if (pos < sq.n_used) {
             plan.is_overwrite = true;
         } else if (pos > sq.n_used) {
@@ -541,6 +553,7 @@ void PagedKvCache::commit_batch_write(PagedBatchPlan & plan) {
     plan.deferred_releases.clear();
     plan.new_allocs.clear();
     plan.saved_seq_n_used.clear();
+    plan.saved_seq_swa_evicted.clear();
     plan.saved_seq_blocks.clear();
     plan.saved_seq_tokens.clear();
     plan.saved_block_valid.clear();
@@ -571,6 +584,9 @@ void PagedKvCache::abort_batch_write(PagedBatchPlan & plan) {
     if (plan.saved_seq_n_used.size() == seqs_.size()) {
         for (size_t s = 0; s < seqs_.size(); ++s) {
             seqs_[s].n_used = plan.saved_seq_n_used[s];
+            if (plan.saved_seq_swa_evicted.size() == seqs_.size()) {
+                seqs_[s].swa_evicted_blocks = plan.saved_seq_swa_evicted[s];
+            }
             seqs_[s].blocks = plan.saved_seq_blocks[s];
             seqs_[s].token_ids = plan.saved_seq_tokens[s];
         }
@@ -586,6 +602,7 @@ void PagedKvCache::abort_batch_write(PagedBatchPlan & plan) {
     plan.new_allocs.clear();
     plan.deferred_releases.clear();
     plan.saved_seq_n_used.clear();
+    plan.saved_seq_swa_evicted.clear();
     plan.saved_seq_blocks.clear();
     plan.saved_seq_tokens.clear();
     plan.saved_block_valid.clear();
@@ -633,6 +650,11 @@ PagedKvStatus PagedKvCache::rollback_seq_range(int32_t seq_id, int32_t pos_min, 
             return PagedKvStatus::InvalidArgument;
         }
         if (p0 >= sq.n_used) { continue; }
+        const int32_t evicted_pos = static_cast<int32_t>(sq.swa_evicted_blocks * cfg_.block_size);
+        if (p0 < evicted_pos) {
+            set_err(err_out, "cannot roll back past SWA-evicted window");
+            return PagedKvStatus::InvalidArgument;
+        }
         if (p1 < sq.n_used) {
             set_err(err_out, "interior deletion unsupported in paged sequence table");
             return PagedKvStatus::InvalidArgument;
@@ -660,9 +682,12 @@ PagedKvStatus PagedKvCache::rollback_seq_range(int32_t seq_id, int32_t pos_min, 
         if (p0 >= sq.n_used) { continue; }
         const size_t keep_blks = p0 == 0 ? 0u : (static_cast<size_t>(p0) + cfg_.block_size - 1u) / cfg_.block_size;
         for (size_t lb = keep_blks; lb < sq.blocks.size(); ++lb) {
-            release_block_locked(sq.blocks[lb], nullptr);
+            if (sq.blocks[lb].valid()) {
+                release_block_locked(sq.blocks[lb], nullptr);
+            }
         }
         sq.blocks.resize(keep_blks);
+        if (keep_blks == 0u) { sq.swa_evicted_blocks = 0u; }
         sq.token_ids.resize(static_cast<size_t>(p0));
         if (keep_blks > 0) {
             const uint32_t rem = static_cast<uint32_t>(p0) % cfg_.block_size;

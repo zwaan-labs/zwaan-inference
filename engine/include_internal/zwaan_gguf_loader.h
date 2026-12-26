@@ -211,6 +211,10 @@ public:
     // (uses cross-platform FileMapping::pread_exact) or from mmap when mapped.
     LoaderError read_tensor_bytes(const TensorDesc & desc, void * dst, size_t max_bytes) const;
     LoaderError read_tensor_slice(const TensorDesc & desc, uint64_t offset, uint64_t nbytes, void * dst) const;
+    LoaderError read_shard_slice(uint32_t shard_index, uint64_t offset, uint64_t nbytes, void * dst) const;
+
+    // Stream sorted "tokenizer.*" KV metadata entries (keys, types, values, arrays) into `sink`.
+    void stream_tokenizer_kv(void (*sink)(void * user, const void * data, size_t len), void * user) const;
 
     // Compute FNV-1a 64-bit content digest of a tensor (works in both mapped and inspect-only modes).
     LoaderError tensor_content_hash64(const TensorDesc & desc, uint64_t & out_hash) const;

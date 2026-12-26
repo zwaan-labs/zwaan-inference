@@ -3,9 +3,17 @@
 use std::time::Instant;
 
 use super::super::backend::BatchEngine;
-use super::super::types::{FinishReason, PushResult, RequestId, RequestState, SchedulerEvent};
+use super::super::preemption::{
+    select_preemption_victim, PreemptionCandidate, PreemptionDecision, PreemptionMode,
+    PreemptionPolicy,
+};
+use super::super::types::{
+    DecisionReason, FinishReason, PushResult, RequestId, RequestState, SchedulerEvent, SeqSlot,
+};
 use super::request::PlannedItem;
 use super::Scheduler;
+
+const MAX_CANDIDATES: usize = 64;
 
 impl<E: BatchEngine> Scheduler<E> {
     pub(super) fn sweep_cancellations(&mut self, now: Instant) -> bool {
@@ -35,7 +43,10 @@ impl<E: BatchEngine> Scheduler<E> {
         let zeros: Vec<RequestId> = self
             .requests
             .values()
-            .filter(|r| r.state == RequestState::Admitted && r.spec.max_tokens == 0)
+            .filter(|r| {
+                r.state == RequestState::Admitted
+                    && (r.spec.max_tokens == 0 || r.remaining_output_budget() == 0)
+            })
             .map(|r| r.id)
             .collect();
         if zeros.is_empty() {
@@ -54,6 +65,159 @@ impl<E: BatchEngine> Scheduler<E> {
             );
         }
         true
+    }
+
+    /// Deterministically preempt one active request using stack-only candidate selection.
+    /// Returns the `PreemptionDecision` so callers can audit hybrid/livelock refusals cleanly.
+    pub(super) fn try_preempt_victim(
+        &mut self,
+        excluded: &[RequestId],
+        now: Instant,
+    ) -> PreemptionDecision {
+        let policy = PreemptionPolicy {
+            enabled: self.cfg.preemption_enabled,
+            preferred_mode: self.cfg.preemption_mode,
+            max_preemptions_per_request: self.cfg.max_preemptions_per_request,
+            is_hybrid_recurrent: self.cfg.is_hybrid_recurrent,
+            hybrid_checkpoint_verified: self.cfg.hybrid_checkpoint_verified,
+        };
+        if !policy.enabled {
+            return PreemptionDecision::RefusedDisabled;
+        }
+        if policy.is_hybrid_recurrent && !policy.hybrid_checkpoint_verified {
+            self.record_decision(DecisionReason::PreemptRefusedHybrid, 0, 0);
+            return PreemptionDecision::RefusedHybridRecurrent;
+        }
+
+        let mut buf = [PreemptionCandidate {
+            req_id: RequestId(0),
+            seq_slot: SeqSlot {
+                seq_id: 0,
+                generation: 0,
+            },
+            priority: 0,
+            preemption_count: 0,
+            remaining_output_tokens: 0,
+            arrival_seq: 0,
+            committed_kv_tokens: 0,
+        }; MAX_CANDIDATES];
+        let mut len = 0usize;
+        for req in self.requests.values() {
+            if len >= MAX_CANDIDATES {
+                break;
+            }
+            if !req.state.can_preempt_to_queued() || excluded.contains(&req.id) {
+                continue;
+            }
+            let Some(slot) = req.seq_slot else {
+                continue;
+            };
+            let aged_bonus = i32::from(req.is_aged(
+                now,
+                self.cfg.max_hol_skips,
+                self.cfg.aging_boost_interval_ms,
+            ));
+            buf[len] = PreemptionCandidate {
+                req_id: req.id,
+                seq_slot: slot,
+                priority: req.priority_boost.saturating_add(aged_bonus),
+                preemption_count: req.preemption_count,
+                remaining_output_tokens: (req.spec.max_tokens as usize)
+                    .saturating_sub(req.output_tokens.len()),
+                arrival_seq: req.arrival_seq,
+                committed_kv_tokens: req.committed_kv_tokens,
+            };
+            len += 1;
+        }
+
+        let decision = select_preemption_victim(
+            &buf[..len],
+            &policy,
+            self.cfg.paged_kv,
+            self.cfg.paged_host_blocks,
+        );
+        match decision {
+            PreemptionDecision::Victim { req_id, action } => {
+                let actual = self.execute_preemption(req_id, action);
+                PreemptionDecision::Victim {
+                    req_id,
+                    action: actual,
+                }
+            }
+            PreemptionDecision::RefusedAllMaxPreemptions => {
+                self.record_decision(
+                    DecisionReason::PreemptRefusedLivelock,
+                    0,
+                    self.cfg.max_preemptions_per_request,
+                );
+                decision
+            }
+            other => other,
+        }
+    }
+
+    fn execute_preemption(&mut self, req_id: RequestId, action: PreemptionMode) -> PreemptionMode {
+        let Some((slot, reserved, committed, has_output)) =
+            self.requests.get(&req_id).and_then(|r| {
+                r.seq_slot.map(|s| {
+                    (
+                        s,
+                        r.reserved_tokens,
+                        r.committed_kv_tokens,
+                        !r.output_tokens.is_empty(),
+                    )
+                })
+            })
+        else {
+            return PreemptionMode::RecomputeFromPrefix;
+        };
+
+        let mut offloaded = false;
+        if action == PreemptionMode::HostTierOffload && !self.engine.is_invalid() {
+            offloaded = matches!(self.engine.kv_offload_to_host(slot.seq_id), Ok(true));
+        }
+
+        if self.seq_owner_gen.get(&slot.seq_id).copied() == Some((req_id, slot.generation)) {
+            self.seq_owner_gen.remove(&slot.seq_id);
+            if !offloaded && !self.engine.is_invalid() {
+                let _ = self.engine.seq_destroy(slot.seq_id);
+                self.snap.seq_reclaim_count += 1;
+            }
+        }
+        self.admission.release(reserved, committed);
+
+        let mut new_count = 0u32;
+        if let Some(req) = self.requests.get_mut(&req_id) {
+            req.seq_slot = None;
+            req.reserved_tokens = 0;
+            req.committed_kv_tokens = 0;
+            req.prefill_cursor = 0;
+            req.admitted_at = None;
+            req.paused_since = None;
+            req.preemption_count = req.preemption_count.saturating_add(1);
+            req.priority_boost = req.priority_boost.saturating_add(1);
+            new_count = req.preemption_count;
+            if offloaded {
+                req.offloaded_seq_id = Some(slot.seq_id);
+                req.offloaded_tokens = committed;
+                req.recomputing_from_prefix = false;
+            } else {
+                req.offloaded_seq_id = None;
+                req.offloaded_tokens = 0;
+                req.recomputing_from_prefix = has_output;
+            }
+            let _ = req.transition_preempt_to_queued();
+        }
+        self.queue.push_front(req_id);
+        self.snap.preemptions_total = self.snap.preemptions_total.saturating_add(1);
+
+        if offloaded {
+            self.record_decision(DecisionReason::PreemptHostOffload, req_id.0, new_count);
+            PreemptionMode::HostTierOffload
+        } else {
+            self.record_decision(DecisionReason::PreemptRecompute, req_id.0, new_count);
+            PreemptionMode::RecomputeFromPrefix
+        }
     }
 
     pub(super) fn handle_eval_failure(
@@ -145,7 +309,7 @@ impl<E: BatchEngine> Scheduler<E> {
             let _ = req.transition(outcome);
         }
 
-        // Reclaim native sequence slot + KV budget exactly once.
+        // Reclaim native sequence slot (or host-offloaded slot) + KV budget exactly once.
         if let Some(slot) = req.seq_slot {
             if self.seq_owner_gen.get(&slot.seq_id).copied() == Some((req_id, slot.generation)) {
                 self.seq_owner_gen.remove(&slot.seq_id);
@@ -156,16 +320,31 @@ impl<E: BatchEngine> Scheduler<E> {
             }
             self.admission
                 .release(req.reserved_tokens, req.committed_kv_tokens);
+        } else if let Some(off_sid) = req.offloaded_seq_id.take() {
+            if !self.engine.is_invalid() && !recreated {
+                let _ = self.engine.seq_destroy(off_sid);
+            }
+            self.snap.seq_reclaim_count += 1;
         }
         req.reclaimed = true;
         let _ = req.transition(RequestState::Reclaimed);
 
-        match outcome {
-            RequestState::Completed => self.snap.completed_total += 1,
-            RequestState::Cancelled => self.snap.cancelled_total += 1,
-            _ => self.snap.failed_total += 1,
-        }
+        let reclaim_reason = match outcome {
+            RequestState::Completed => {
+                self.snap.completed_total += 1;
+                DecisionReason::ReclaimedCompleted
+            }
+            RequestState::Cancelled => {
+                self.snap.cancelled_total += 1;
+                DecisionReason::ReclaimedCancelled
+            }
+            _ => {
+                self.snap.failed_total += 1;
+                DecisionReason::ReclaimedFailed
+            }
+        };
         self.snap.reclaimed_total += 1;
+        self.record_decision(reclaim_reason, req_id.0, req.output_tokens.len() as u32);
 
         if !req.terminal_emitted {
             req.terminal_emitted = true;

@@ -80,6 +80,7 @@ pub(crate) async fn ready(State(state): State<AppState>) -> Response {
         }
         let reason = match st.state.as_str() {
             "STARTING" => "model_loading",
+            "STOPPING" => "model_unloading",
             "ERROR" => "model_error",
             "STOPPED" => "model_unloaded",
             _ => "model_not_loaded",
@@ -161,6 +162,9 @@ fn default_true() -> bool {
 pub(crate) async fn api_unload_model(State(state): State<AppState>) -> Response {
     let _switch_guard = state.switch_lock.lock().await;
     state.backend_healthy.store(false, Ordering::Release);
+    if let Some(ref rt) = state.inprocess {
+        rt.mark_stopping().await;
+    }
     state.trigger_cancel();
     wait_active_drain_briefly(&state, std::time::Duration::from_secs(2)).await;
     let _slot_guard = state.slot_lock.lock().await;
@@ -244,10 +248,10 @@ pub(crate) async fn api_switch_model(
     next_cfg.spec_type = None;
 
     let tel = state.telemetry.read().await.clone();
+    let free_ram = tel.ram.as_ref().map(|r| r.effective_available_mib());
     // Run canonical placement/feature admission preflight on in-process native mode BEFORE
     // cancelling active requests, overwriting config.json, or unloading the live model.
     if let Some(ref rt) = state.inprocess {
-        let free_ram = tel.ram.as_ref().map(|r| r.available_mib);
         if let Err(err) = rt
             .preflight_config(&next_cfg, &tel.gpu, free_ram, state.repo_root.as_deref())
             .await
@@ -327,24 +331,38 @@ pub(crate) async fn api_switch_model(
 
     if let Some(ref rt) = state.inprocess {
         let load_res = rt
-            .load_from_config(
-                &next_cfg,
-                &tel.gpu,
-                tel.ram.as_ref().map(|r| r.available_mib),
-                state.repo_root.as_deref(),
-            )
+            .load_from_config(&next_cfg, &tel.gpu, free_ram, state.repo_root.as_deref())
             .await;
         if let Err(err) = load_res {
-            error!(error = %err, "in-process model switch failed; rolling back");
-            state.backend_healthy.store(false, Ordering::Release);
-            let _ = prev_cfg.save_atomic(&state.config_path);
-            *state.config.write().await = prev_cfg.clone();
+            error!(error = %err, "in-process model switch failed; attempting rollback");
+            let mut rolled_back = false;
+            if prev_cfg.save_atomic(&state.config_path).is_ok() {
+                *state.config.write().await = prev_cfg.clone();
+                if prev_cfg.llama_server_model.is_some() {
+                    rolled_back = rt
+                        .load_from_config(&prev_cfg, &tel.gpu, free_ram, state.repo_root.as_deref())
+                        .await
+                        .is_ok();
+                } else {
+                    rt.unload().await;
+                    rolled_back = true;
+                }
+            }
+            state.backend_healthy.store(
+                rolled_back && prev_cfg.llama_server_model.is_some(),
+                Ordering::Release,
+            );
+            let detail = if rolled_back {
+                format!("In-process model yüklenemedi ({err}); önceki konfigürasyona dönüldü.")
+            } else {
+                format!("In-process model yüklenemedi ({err}); önceki model yeniden yüklenemedi.")
+            };
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(with_req_id(json!({
                     "ok": false,
-                    "rolled_back": true,
-                    "detail": format!("In-process model yüklenemedi ({err}); önceki konfigürasyona dönüldü."),
+                    "rolled_back": rolled_back,
+                    "detail": detail,
                 }))),
             )
                 .into_response();
@@ -356,7 +374,7 @@ pub(crate) async fn api_switch_model(
             .launch_from_config(
                 &next_cfg,
                 &tel.gpu,
-                tel.ram.as_ref().map(|r| r.available_mib),
+                free_ram,
                 &state.client,
                 &state.upstream_base,
                 state.switch_ready_timeout,
@@ -374,7 +392,7 @@ pub(crate) async fn api_switch_model(
                         .launch_from_config(
                             &prev_cfg,
                             &tel.gpu,
-                            tel.ram.as_ref().map(|r| r.available_mib),
+                            free_ram,
                             &state.client,
                             &state.upstream_base,
                             state.switch_ready_timeout,

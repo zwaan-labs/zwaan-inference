@@ -165,7 +165,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .load_from_config(
                         &boot_cfg,
                         &initial_tel.gpu,
-                        initial_tel.ram.as_ref().map(|r| r.available_mib),
+                        initial_tel
+                            .ram
+                            .as_ref()
+                            .map(|r| r.effective_available_mib()),
                         boot_state.repo_root.as_deref(),
                     )
                     .await
@@ -198,7 +201,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .launch_from_config(
                     &boot_cfg,
                     &initial_tel.gpu,
-                    initial_tel.ram.as_ref().map(|r| r.available_mib),
+                    initial_tel
+                        .ram
+                        .as_ref()
+                        .map(|r| r.effective_available_mib()),
                     &boot_state.client,
                     &boot_state.upstream_base,
                     Duration::from_secs(120),

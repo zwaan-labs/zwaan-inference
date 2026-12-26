@@ -86,6 +86,45 @@ fn write_gguf(
         .unwrap();
     f.write_all(&buf).unwrap();
     if total_bytes > buf.len() as u64 {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn DeviceIoControl(
+                    device: *mut std::ffi::c_void,
+                    control_code: u32,
+                    in_buf: *mut std::ffi::c_void,
+                    in_len: u32,
+                    out_buf: *mut std::ffi::c_void,
+                    out_len: u32,
+                    bytes_returned: *mut u32,
+                    overlapped: *mut std::ffi::c_void,
+                ) -> i32;
+            }
+            let mut returned: u32 = 0;
+            // Mark synthetic multi-GiB GGUF fixture sparse on NTFS so set_len() consumes ~0 disk bytes (#81).
+            unsafe {
+                let ok = DeviceIoControl(
+                    f.as_raw_handle(),
+                    FSCTL_SET_SPARSE,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                );
+                if ok == 0 {
+                    eprintln!(
+                        "warn: DeviceIoControl(FSCTL_SET_SPARSE) failed for {}: {}",
+                        path.display(),
+                        std::io::Error::last_os_error()
+                    );
+                }
+            }
+        }
         f.set_len(total_bytes).unwrap();
     }
 }

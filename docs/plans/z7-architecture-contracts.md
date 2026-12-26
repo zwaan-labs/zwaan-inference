@@ -327,3 +327,24 @@ Extends [`docs/benchmarks/nootxlm-matched-comparison-protocol.md`](../benchmarks
 - **SLO goodput & tail latency:** Report `ttft_with_queue_ms` and `ttft_without_queue_ms` separately, full `p50/p95/p99` ITL and e2e distributions (never mean-only), `429`/`504`/cancelled counts, and `slo_goodput_req_s` (% of total *offered* requests meeting **both** TTFT and ITL SLOs without error/timeout).
 - **Zero telemetry / privacy preservation (`#40`):** Keep `zwaan bench --share` strictly local/anonymized (strip paths, usernames, PCI IDs, tokens).
 - **Reuses `benchmark.safety_floors`:** References the existing `SafetyFloorTracker` schema (`nootxlm-matched-comparison-protocol.md:201`) verbatim rather than duplicating memory floor fields.
+
+### 9.3 Expert Residency & Domain-Profile Generalization Validation (Backlog — Credit: Benny Labs)
+
+> **Status:** **Backlog validation task for Z7.6** — *not* a scope expansion or immediate implementation order. Does not interrupt active Wave 1–3 workers or parallel `v0.1.0-beta.5` release operations.
+> **Attribution:** Suggested by **Benny Labs** (community feedback).
+
+Integrates cleanly into Z7.6 validation using the existing telemetry, routing-ring, and `nootxlm` benchmark infrastructure (zero second benchmark framework, zero unconditional hot-path instrumentation — any extra per-layer/reuse-distance collection MUST remain opt-in/gated off the default decode hot path):
+
+- **Phase-separated hit rates:** Report **prefill** and **decode** expert-cache hit rates separately (never blended into one aggregate rate).
+- **Per-layer & expert distributions:** Capture per-layer hit/miss rates and expert-access distributions (skew/concentration across routed experts).
+- **Cache dynamics:** Record promotion/eviction counts, reuse distance distribution, and warm-up behavior (cold-start trajectory vs steady state).
+- **Cost-benefit accounting:** Measure actual transfer cost (H2D/D2H/PCIe bytes & duration) directly against saved compute — never treat hit rate alone as net speedup.
+- **Matched-capacity 4-way comparison:** Under identical cache slot capacity, model, quant, context, threads, and hardware state, compare:
+  1. Static pinning
+  2. Adaptive caching
+  3. Domain-profile initialization (frozen)
+  4. Domain-profile initialization + adaptive updates
+- **Strict dataset hygiene & generalization:**
+  - Profiling prompts and held-out evaluation prompts MUST be **strictly disjoint** (zero evaluation-set leakage; record separate prompt-set digests/SHA-256s).
+  - Run both **in-domain** and **out-of-domain** held-out validation splits to measure domain-profile generalization and regression risk under shift.
+- **Claim discipline:** Do **not** publish unsupported cartridge performance claims; any unrun configuration or missing hardware/trace remains `NOT_RUN` per §9.2.

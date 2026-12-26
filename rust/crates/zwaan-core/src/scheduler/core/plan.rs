@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use super::super::backend::BatchEngine;
-use super::super::types::{FinishReason, RequestId, RequestState, SeqSlot};
+use super::super::policy::{compute_dynamic_prefill_chunk, ChunkShrinkCause};
+use super::super::types::{DecisionReason, FinishReason, RequestId, RequestState, SeqSlot};
 use super::request::{ActiveRequest, PlannedItem};
 use super::Scheduler;
 
@@ -13,30 +14,73 @@ impl<E: BatchEngine> Scheduler<E> {
         let mut admitted_any = false;
         let mut idx = 0usize;
         while idx < self.queue.len() {
+            if !self.admission.safety_floor_allows_admission() {
+                let qid = self.queue[idx].0;
+                self.record_decision(
+                    DecisionReason::SafetyFloorThrottle,
+                    qid,
+                    self.admission.pressure_band() as u32,
+                );
+                break;
+            }
             if self.admission.snapshot().active_seqs >= self.admission.max_active_seqs() {
+                let qid = self.queue[idx].0;
+                self.record_decision(
+                    DecisionReason::SlotCapWait,
+                    qid,
+                    self.admission.max_active_seqs() as u32,
+                );
                 break;
             }
             let rid = self.queue[idx];
-            let Some((prompt_len, max_tokens, seed, fork_parent, fork_len)) =
-                self.requests.get(&rid).map(|r| {
-                    (
-                        r.spec.prompt_tokens.len(),
-                        r.spec.max_tokens,
-                        r.spec.sampling.base.seed,
-                        r.spec.fork_from_req,
-                        r.spec.fork_prefix_len,
-                    )
-                })
+            let Some((
+                eff_prompt_len,
+                rem_max_tokens,
+                seed,
+                fork_parent,
+                fork_len,
+                offloaded_sid,
+                offloaded_tokens,
+                recomputing,
+                has_output,
+            )) = self.requests.get(&rid).map(|r| {
+                (
+                    r.effective_prefill_len(),
+                    r.remaining_output_budget(),
+                    r.spec.sampling.base.seed,
+                    r.spec.fork_from_req,
+                    r.spec.fork_prefix_len,
+                    r.offloaded_seq_id,
+                    r.offloaded_tokens,
+                    r.recomputing_from_prefix,
+                    !r.output_tokens.is_empty(),
+                )
+            })
             else {
                 self.queue.remove(idx);
                 continue;
             };
 
-            if !self.admission.can_admit_now(prompt_len, max_tokens) {
-                // Bounded HOL-skip anti-starvation: only allow later requests to bypass if
-                // this queued head hasn't already exceeded `max_hol_skips`.
+            if let Some(block_reason) = self
+                .admission
+                .admission_block_reason(eff_prompt_len, rem_max_tokens)
+            {
+                self.record_decision(block_reason, rid.0, eff_prompt_len as u32);
+                // Bounded HOL-skip & monotonic aging anti-starvation: stop bypassing any queued
+                // request once it hits `max_hol_skips` or the time-based aging threshold.
                 if let Some(req) = self.requests.get(&rid) {
-                    if req.hol_skips >= self.cfg.max_hol_skips {
+                    if req.is_aged(
+                        now,
+                        self.cfg.max_hol_skips,
+                        self.cfg.aging_boost_interval_ms,
+                    ) {
+                        self.snap.aging_promotions_total =
+                            self.snap.aging_promotions_total.saturating_add(1);
+                        self.record_decision(
+                            DecisionReason::AgingPriorityBoost,
+                            rid.0,
+                            req.hol_skips as u32,
+                        );
                         break;
                     }
                 }
@@ -44,69 +88,117 @@ impl<E: BatchEngine> Scheduler<E> {
                 continue;
             }
 
-            // If we skipped an earlier waiting request, bump its skip counter.
+            // Bump HOL-skip counter on every skipped earlier request so none can starve.
             if idx > 0 {
-                if let Some(head_id) = self.queue.front().copied() {
-                    if let Some(head) = self.requests.get_mut(&head_id) {
-                        head.hol_skips += 1;
+                let skipped_ids: Vec<RequestId> = self.queue.iter().take(idx).copied().collect();
+                for sid in skipped_ids {
+                    let promote_val = if let Some(skipped) = self.requests.get_mut(&sid) {
+                        skipped.hol_skips = skipped.hol_skips.saturating_add(1);
+                        let reached = skipped.hol_skips >= self.cfg.max_hol_skips;
+                        if reached {
+                            skipped.priority_boost = skipped.priority_boost.saturating_add(1);
+                        }
+                        (skipped.hol_skips as u32, reached)
+                    } else {
+                        continue;
+                    };
+                    self.record_decision(DecisionReason::QueueHolSkip, sid.0, promote_val.0);
+                    if promote_val.1 {
+                        self.snap.aging_promotions_total =
+                            self.snap.aging_promotions_total.saturating_add(1);
+                        self.record_decision(
+                            DecisionReason::AgingPriorityBoost,
+                            sid.0,
+                            promote_val.0,
+                        );
                     }
                 }
             }
 
-            let reserved = match self.admission.reserve(prompt_len, max_tokens) {
+            let reserved = match self.admission.reserve(eff_prompt_len, rem_max_tokens) {
                 Ok(n) => n,
                 Err(_) => break,
             };
 
-            let seq_call = self.seq_create_calls;
-            self.seq_create_calls += 1;
-            let seq_res = if self.faults.fail_seq_create_on_call == Some(seq_call) {
-                self.faults.fail_seq_create_on_call = None;
-                Err(crate::engine::EngineError::Native {
-                    status: crate::engine::EngineStatus::OutOfMemory,
-                    message: "injected seq_create failure".to_string(),
-                })
-            } else {
-                self.engine.seq_create()
-            };
+            // If this request was previously offloaded to host tier, try restoring it first.
+            let mut restored_tokens = 0usize;
+            let mut restored_sid: Option<i32> = None;
+            if let Some(off_sid) = offloaded_sid {
+                match self.engine.kv_restore_from_host(off_sid) {
+                    Ok(true) => {
+                        restored_sid = Some(off_sid);
+                        restored_tokens = offloaded_tokens;
+                    }
+                    _ => {
+                        let _ = self.engine.seq_destroy(off_sid);
+                        self.snap.seq_reclaim_count += 1;
+                        if let Some(req) = self.requests.get_mut(&rid) {
+                            req.offloaded_seq_id = None;
+                            req.offloaded_tokens = 0;
+                            req.recomputing_from_prefix = has_output;
+                        }
+                    }
+                }
+            }
 
-            let seq_id = match seq_res {
-                Ok(sid) => sid,
-                Err(err) => {
+            let seq_id = if let Some(sid) = restored_sid {
+                sid
+            } else {
+                let seq_call = self.seq_create_calls;
+                self.seq_create_calls += 1;
+                let seq_res = if self.faults.fail_seq_create_on_call == Some(seq_call) {
+                    self.faults.fail_seq_create_on_call = None;
+                    Err(crate::engine::EngineError::Native {
+                        status: crate::engine::EngineStatus::OutOfMemory,
+                        message: "injected seq_create failure".to_string(),
+                    })
+                } else {
+                    self.engine.seq_create()
+                };
+
+                let sid = match seq_res {
+                    Ok(sid) => sid,
+                    Err(err) => {
+                        self.admission.release(reserved, 0);
+                        self.queue.remove(idx);
+                        self.finish_and_reclaim(
+                            rid,
+                            RequestState::Failed,
+                            FinishReason::Error(format!("seq_create failed: {err}")),
+                            now,
+                            false,
+                        );
+                        continue;
+                    }
+                };
+                self.snap.seq_alloc_count += 1;
+
+                if let Err(err) = self.engine.seq_set_seed(sid, seed) {
+                    let _ = self.engine.seq_destroy(sid);
+                    self.snap.seq_reclaim_count += 1;
                     self.admission.release(reserved, 0);
                     self.queue.remove(idx);
                     self.finish_and_reclaim(
                         rid,
                         RequestState::Failed,
-                        FinishReason::Error(format!("seq_create failed: {err}")),
+                        FinishReason::Error(format!("seq_set_seed failed: {err}")),
                         now,
                         false,
                     );
                     continue;
                 }
+                sid
             };
-            self.snap.seq_alloc_count += 1;
-
-            if let Err(err) = self.engine.seq_set_seed(seq_id, seed) {
-                let _ = self.engine.seq_destroy(seq_id);
-                self.snap.seq_reclaim_count += 1;
-                self.admission.release(reserved, 0);
-                self.queue.remove(idx);
-                self.finish_and_reclaim(
-                    rid,
-                    RequestState::Failed,
-                    FinishReason::Error(format!("seq_set_seed failed: {err}")),
-                    now,
-                    false,
-                );
-                continue;
-            }
 
             // Optional explicit sequence-to-sequence prefix fork (never automatic global lookup).
             // Enforce exact token-prefix equality, parent slot generation, isolation domain match,
             // and cap at `prompt_len - 1` so at least one prompt token executes to produce logits.
-            let mut forked_tokens = 0usize;
-            if self.cfg.paged_kv {
+            let mut forked_tokens = restored_tokens;
+            if restored_sid.is_some() {
+                if restored_tokens > 0 {
+                    self.admission.record_committed(restored_tokens);
+                }
+            } else if self.cfg.paged_kv && !recomputing {
                 if let Some(parent_id) = fork_parent {
                     let child_info = self.requests.get(&rid).map(|r| {
                         (
@@ -169,19 +261,34 @@ impl<E: BatchEngine> Scheduler<E> {
                     seq_id,
                     generation: gen,
                 });
+                req.offloaded_seq_id = None;
+                req.offloaded_tokens = 0;
                 req.reserved_tokens = reserved;
                 req.committed_kv_tokens = forked_tokens;
                 req.prefill_cursor = forked_tokens;
                 req.admitted_at = Some(now);
                 let _ = req.transition(RequestState::Admitted);
+                if restored_sid.is_some()
+                    && !req.output_tokens.is_empty()
+                    && forked_tokens
+                        >= (req.spec.prompt_tokens.len() + req.output_tokens.len())
+                            .saturating_sub(1)
+                {
+                    let _ = req.transition(RequestState::Prefilling);
+                    let _ = req.transition(RequestState::Decoding);
+                }
                 self.snap.admitted_total += 1;
                 admitted_any = true;
             }
+            self.record_decision(DecisionReason::Admitted, rid.0, reserved as u32);
         }
         admitted_any
     }
 
-    pub(super) fn build_step_plan(&mut self) -> Result<Vec<PlannedItem>, String> {
+    pub(super) fn build_step_plan(
+        &mut self,
+        now: Instant,
+    ) -> Result<(Vec<PlannedItem>, usize, Option<u64>), String> {
         let mut decoding_ids: Vec<RequestId> = Vec::new();
         let mut prefill_ids: Vec<RequestId> = Vec::new();
 
@@ -197,7 +304,7 @@ impl<E: BatchEngine> Scheduler<E> {
                     decoding_ids.push(req.id);
                 }
                 RequestState::Admitted | RequestState::Prefilling
-                    if req.prefill_cursor < req.spec.prompt_tokens.len() =>
+                    if req.prefill_cursor < req.effective_prefill_len() =>
                 {
                     prefill_ids.push(req.id);
                 }
@@ -207,14 +314,79 @@ impl<E: BatchEngine> Scheduler<E> {
         decoding_ids.sort_unstable();
         prefill_ids.sort_unstable();
 
+        // Promote aged/boosted prefill requests ahead of unboosted peers while preserving
+        // exact deterministic RR ordering when all requests share the same priority tier.
+        let mut aging_promoted_req_id: Option<u64> = None;
+        let max_skips = self.cfg.max_hol_skips;
+        let boost_ms = self.cfg.aging_boost_interval_ms;
+        if prefill_ids.len() > 1 {
+            let has_boosted = prefill_ids.iter().any(|id| {
+                self.requests
+                    .get(id)
+                    .is_some_and(|r| r.is_aged(now, max_skips, boost_ms))
+            });
+            if has_boosted {
+                prefill_ids.sort_by(|a, b| {
+                    let ra = &self.requests[a];
+                    let rb = &self.requests[b];
+                    let ka = (
+                        !ra.is_aged(now, max_skips, boost_ms),
+                        std::cmp::Reverse(ra.priority_boost),
+                        std::cmp::Reverse(ra.hol_skips),
+                        ra.arrival_seq,
+                    );
+                    let kb = (
+                        !rb.is_aged(now, max_skips, boost_ms),
+                        std::cmp::Reverse(rb.priority_boost),
+                        std::cmp::Reverse(rb.hol_skips),
+                        rb.arrival_seq,
+                    );
+                    ka.cmp(&kb)
+                });
+                aging_promoted_req_id = Some(prefill_ids[0].0);
+            }
+        }
+
         if decoding_ids.is_empty() && prefill_ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), self.cfg.prefill_chunk_size, None));
         }
 
         // Fault-injection check for stale sequence generation.
         if self.faults.inject_stale_seq_generation {
             self.faults.inject_stale_seq_generation = false;
             return Err("detected stale sequence slot generation mismatch".to_string());
+        }
+
+        let rolling_itl = self.rolling_itl_p95_ms();
+        let (effective_chunk, shrink_cause) = compute_dynamic_prefill_chunk(
+            self.cfg.prefill_chunk_size,
+            self.cfg.max_batch_tokens,
+            decoding_ids.len(),
+            rolling_itl,
+            self.cfg.target_itl_ms,
+            self.admission.pressure_band(),
+            self.cfg.pcie_transfer_cost_weight,
+        );
+        self.snap.effective_prefill_chunk_size = effective_chunk;
+        if !prefill_ids.is_empty() {
+            match shrink_cause {
+                ChunkShrinkCause::ItlSlo => self.record_decision(
+                    DecisionReason::PrefillChunkShrunkItl,
+                    prefill_ids[0].0,
+                    effective_chunk as u32,
+                ),
+                ChunkShrinkCause::DecodeLoad => self.record_decision(
+                    DecisionReason::PrefillChunkShrunkLoad,
+                    prefill_ids[0].0,
+                    effective_chunk as u32,
+                ),
+                ChunkShrinkCause::PressureBand => self.record_decision(
+                    DecisionReason::PrefillChunkShrunkPressure,
+                    prefill_ids[0].0,
+                    effective_chunk as u32,
+                ),
+                ChunkShrinkCause::None => {}
+            }
         }
 
         let budget = self.cfg.max_batch_tokens;
@@ -297,12 +469,13 @@ impl<E: BatchEngine> Scheduler<E> {
                 if owners.get(&slot.seq_id).copied() != Some((rid, slot.generation)) {
                     return Err(format!("stale sequence generation for req {}", rid.0));
                 }
-                let remaining = req.spec.prompt_tokens.len() - req.prefill_cursor;
+                let eff_len = req.effective_prefill_len();
+                let remaining = eff_len - req.prefill_cursor;
                 let take = remaining.min(chunk_limit).min(budget - *used);
                 if take == 0 {
                     continue;
                 }
-                let want_logits = req.prefill_cursor + take == req.spec.prompt_tokens.len();
+                let want_logits = req.prefill_cursor + take == eff_len;
                 let prev_pos_max = engine.kv_seq_pos_max(slot.seq_id).unwrap_or(-1);
                 plan.push(PlannedItem {
                     req_id: rid,
@@ -334,7 +507,7 @@ impl<E: BatchEngine> Scheduler<E> {
                 &self.requests,
                 &self.engine,
                 &self.seq_owner_gen,
-                self.cfg.prefill_chunk_size,
+                effective_chunk,
             )?;
             if self.cfg.enable_mixed_batch || plan.is_empty() {
                 pick_decode(
@@ -363,7 +536,7 @@ impl<E: BatchEngine> Scheduler<E> {
                     &self.requests,
                     &self.engine,
                     &self.seq_owner_gen,
-                    self.cfg.prefill_chunk_size,
+                    effective_chunk,
                 )?;
             }
         } else {
@@ -374,7 +547,7 @@ impl<E: BatchEngine> Scheduler<E> {
                 &self.requests,
                 &self.engine,
                 &self.seq_owner_gen,
-                self.cfg.prefill_chunk_size,
+                effective_chunk,
             )?;
             if self.cfg.enable_mixed_batch || plan.is_empty() {
                 pick_decode(
@@ -388,7 +561,7 @@ impl<E: BatchEngine> Scheduler<E> {
             }
         }
 
-        Ok(plan)
+        Ok((plan, effective_chunk, aging_promoted_req_id))
     }
 
     pub(super) fn validate_seq_owner_map(

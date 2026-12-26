@@ -4,6 +4,8 @@
 use std::time::Instant;
 
 use super::super::backend::BatchEngine;
+use super::super::policy::PressureBand;
+use super::super::preemption::PreemptionDecision;
 use super::super::types::{
     FinishReason, PushResult, RequestId, RequestState, SchedulerEvent, SeqSlot, SlowConsumerPolicy,
     StepTelemetry,
@@ -46,14 +48,24 @@ impl<E: BatchEngine> Scheduler<E> {
             }
         }
 
-        // 4. Admit queued requests using FIFO with bounded HOL-skip anti-starvation.
+        // 4. Admit queued requests using FIFO with bounded HOL-skip & aging anti-starvation.
         did_work |= self.admit_queued(t_sched0);
+
+        // 4b. Under opt-in preemption + Critical safety-floor pressure, shed one victim cleanly.
+        if self.cfg.preemption_enabled
+            && self.admission.pressure_band() == PressureBand::Critical
+            && self.active_count() > 0
+        {
+            if let PreemptionDecision::Victim { .. } = self.try_preempt_victim(&[], t_sched0) {
+                return true;
+            }
+        }
 
         // 5. Handle zero-`max_tokens` admitted requests cleanly without invoking the model.
         did_work |= self.finish_zero_budget_requests(t_sched0);
 
-        // 6. Build the dynamic step plan (continuous batching + chunked prefill + fairness).
-        let plan = match self.build_step_plan() {
+        // 6. Build the dynamic step plan (continuous batching + dynamic chunked prefill + fairness).
+        let (plan, effective_chunk, aging_promoted_req_id) = match self.build_step_plan(t_sched0) {
             Ok(p) => p,
             Err(err) => {
                 // Fault detected during batch planning (e.g., stale generation or corrupted mapping).
@@ -107,14 +119,8 @@ impl<E: BatchEngine> Scheduler<E> {
                 }
                 req.prefill_chunks += 1;
                 let end = item.start_pos + item.tokens_len;
-                for (p, &tok) in req
-                    .spec
-                    .prompt_tokens
-                    .iter()
-                    .enumerate()
-                    .take(end)
-                    .skip(item.start_pos)
-                {
+                for p in item.start_pos..end {
+                    let tok = req.token_at_pos(p);
                     let bad_pos = if self.faults.corrupt_prompt_position && p == item.start_pos {
                         (p as i32) + 7
                     } else {
@@ -227,6 +233,14 @@ impl<E: BatchEngine> Scheduler<E> {
                 }
             }
             if !over_budget.is_empty() {
+                // Opt-in safe preemption under non-conservative overcommit pressure.
+                if self.cfg.preemption_enabled {
+                    if let PreemptionDecision::Victim { .. } =
+                        self.try_preempt_victim(&[], t_sched0)
+                    {
+                        return true;
+                    }
+                }
                 for (rid, _) in over_budget {
                     self.finish_and_reclaim(
                         rid,
@@ -295,7 +309,10 @@ impl<E: BatchEngine> Scheduler<E> {
         self.faults.corrupt_output_routing = false;
 
         let mut to_complete: Vec<(RequestId, FinishReason)> = Vec::new();
+        let mut to_cancel: Vec<RequestId> = Vec::new();
         let mut to_fail: Vec<(RequestId, String)> = Vec::new();
+        let mut new_itl_samples: [f64; 64] = [0.0; 64];
+        let mut new_itl_len = 0usize;
 
         for (out_idx, (_, req_id, expected_slot, was_prefill)) in output_order.iter().enumerate() {
             // Optional fault-injection check for misrouted output slots.
@@ -327,6 +344,7 @@ impl<E: BatchEngine> Scheduler<E> {
                 continue;
             }
             if req.is_cancelled() {
+                to_cancel.push(*req_id);
                 continue;
             }
 
@@ -344,6 +362,7 @@ impl<E: BatchEngine> Scheduler<E> {
             };
 
             if *was_prefill && req.state == RequestState::Prefilling {
+                req.recomputing_from_prefix = false;
                 if let Err(e) = req.transition(RequestState::Decoding) {
                     to_fail.push((*req_id, e));
                     continue;
@@ -370,6 +389,10 @@ impl<E: BatchEngine> Scheduler<E> {
                 req.itl_sum_ms += itl;
                 req.itl_max_ms = req.itl_max_ms.max(itl);
                 req.itl_count += 1;
+                if new_itl_len < new_itl_samples.len() {
+                    new_itl_samples[new_itl_len] = itl;
+                    new_itl_len += 1;
+                }
             }
             req.last_token_at = Some(after_exec);
             req.output_tokens.push(tok);
@@ -410,6 +433,18 @@ impl<E: BatchEngine> Scheduler<E> {
             }
         }
 
+        for &itl in &new_itl_samples[..new_itl_len] {
+            self.record_itl_sample(itl);
+        }
+        for rid in to_cancel {
+            self.finish_and_reclaim(
+                rid,
+                RequestState::Cancelled,
+                FinishReason::Cancelled,
+                after_exec,
+                false,
+            );
+        }
         for (rid, reason) in to_complete {
             let state = match reason {
                 FinishReason::Stop | FinishReason::Length => RequestState::Completed,
@@ -512,6 +547,8 @@ impl<E: BatchEngine> Scheduler<E> {
             kv_reserved_bytes,
             kv_live_bytes,
             kv_logical_bytes,
+            effective_prefill_chunk_size: effective_chunk,
+            aging_promoted_req_id,
         };
 
         self.snap.steps_executed += 1;

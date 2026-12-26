@@ -61,3 +61,33 @@ Every release workflow will emit:
 - `SHA256SUMS` covering all uploaded tarballs, shared libraries, wheels, and sdists.
 - GitHub Artifact Attestations (`actions/attest-build-provenance`, pinned by SHA) when publishing official `v3.0.0` tags.
 - `cargo audit` + `cargo deny` pass gate before tag promotion.
+
+---
+
+## 5. Permanent External Hardware & Architecture Validation Gate (Pre-Release & Stable)
+
+> **Policy status (`2026-12-26`):** Recorded as a permanent release checklist gate for future pre-release and stable cuts. Does **not** alter `v0.1.0-beta.5` or expand Z7 implementation scope.
+
+### 5.1 Reusable Validation Harness Requirements (Google Colab & External Hosts)
+
+- Maintain reusable Google Colab validation notebooks operating on **published Zwaan packages and immutable release candidates** (never floating `main` HEADs).
+- Dynamically discover GPU architecture, available VRAM, host RAM, CPU capabilities/ISA, CUDA runtime, and storage constraints at runtime (no hardcoded host assumptions).
+- Cover all supported model architecture families: **Dense, MoE, Hybrid, Recurrent, and PLE**.
+- Validate **CPU-only, full GPU offload, partial offload, adaptive placement, supported quantizations, and context scaling**.
+- Measure **numerical parity against pinned reference implementations**, throughput, TTFT, ITL, memory usage, and resource safety floors.
+- Validate **serving concurrency, prefix reuse, cancellation, model switching, and failure recovery** where supported by the runtime/architecture.
+- Reuse the existing [`docs/benchmarks/nootxlm-matched-comparison-protocol.md`](../benchmarks/nootxlm-matched-comparison-protocol.md) methodology (no incompatible second benchmark framework).
+- Export machine-readable results, hardware fingerprints (scrubbed of PII), package SHA-256 hashes, verified model identities, and reproducible configuration manifests.
+
+### 5.2 Release Gate Policy
+
+| Release Tier | Required External Hardware & Architecture Validation |
+|---|---|
+| **Pre-release (`alpha` / `beta` / `rc`)** | Representative architecture and hardware coverage; correctness and packaging smoke tests on published packages / immutable RC; explicit regression gates vs prior release baseline. |
+| **Stable release (`vX.Y.Z`)** | Expanded hardware and architecture matrix; matched performance comparisons; extended stress and soak tests; controlled resource-pressure and failure-recovery validation. |
+
+### 5.3 Honesty & CI Isolation Rules
+
+- Unavailable hardware **MUST** be explicitly marked **`NOT_TESTED`**.
+- **Never** substitute synthetic tests for physical hardware validation or claim unsupported architecture coverage.
+- Google Colab resource availability **MUST NOT** become an uncontrolled CI dependency: strictly separate mandatory deterministic release CI gates from availability-dependent extended external hardware validation.

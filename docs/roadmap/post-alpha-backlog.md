@@ -1,8 +1,8 @@
-# Post-Alpha Backlog (`Z7+` / Post-`v0.1.0-beta.5`)
+# Post-Alpha Backlog (`Z7+` / Post-`v0.1.0-beta.5` / Z7 Closed)
 
-> **Status (`2026-12-26`, reconciled at `v0.1.0-beta.5` prep):** Z1–Z6 are **COMPLETE** (see §0 below). Z7+ items remain open backlog unless marked `COMPLETED`. Historical Sprint 01/Z5 planning context is preserved below for provenance.
+> **Status (`2026-12-26`, reconciled at Z7 closure on `origin/main @ 57b5dee`):** Z1–Z7 are **COMPLETE** (Z7 verdict: **`CONDITIONAL GO`**; see §0 below). Z8–Z10 and Final competitive validation remain **queued backlog — DO NOT start without explicit user approval**. Historical Sprint 01/Z5 planning context is preserved below for provenance.
 
-## 0. Completed Milestone Reconciliation (Z3–Z6)
+## 0. Completed Milestone Reconciliation (Z3–Z7)
 
 | Milestone | Release / PRs | Status | Summary |
 | --- | --- | --- | --- |
@@ -13,12 +13,29 @@
 | **Z5** | `v0.1.0-beta.4` (PR `#74`) | `COMPLETED` | Adaptive execution planner (`zwaan plan --adaptive`), multi-threaded DDR sweep, E1 GPU D2D recurrent shadow backups, opt-in E2/E4 levers. |
 | **Z5.1 / Z5.2** | `main` post-`beta.4` | `COMPLETED` | Native-only transition (patched `llama.cpp` removed from production), CUDA Graph error `910` offset bucketing (`#34`), `zwaan doctor` live diagnostics (`#46`), native `bench --share` (`#40`), cross-platform CI hardening. |
 | **Z6 (Z6.1–Z6.7 & Closure)** | `v0.1.0-beta.5` (PRs `#84`, `#89`, `#90`, `#91`, `#92`, `#95`, `#97`, `#98`, `#99`, `#100` @ `293fc970`) | `COMPLETED` | Adaptive placement (`#96`), expert residency & split-tier MoE decode, SWA ring KV, ISA probe & P-core affinity, MIT PR `#33386` Q4_0 repack patch, storage-backed PLE & Qwen4 hybrid split decode, A2 repack reclaim & `initcheck` `280 -> 0`, safety floor telemetry, zero-patch persistent CPU thread pool (`poll=5`), and final report/provenance bundle ([`REPORT.md`](../measurements/z6-final-report/REPORT.md)). |
+| **Z7 (Z7.0–Z7.6 & Dependabot)** | Post-`beta.5` `main` (PRs `#86`, `#88`, `#87`, `#85`, `#103`–`#108` @ `57b5dee` + PR 7 closure docs) | `COMPLETED` (`CONDITIONAL GO`) | Dependency maintenance (`tokio 1.55.0`, `libc 0.2.192`, `paths-filter v4`, `install-action 2.91.7`), `telemetry.rs`/`scheduler/core.rs` splits (`<1000L`), `ContextParams::default()` topology threads, `#94` fix & canonical planner/runtime alignment (`Refs #96`), G4 Paged KV caps/mixed-dtype/SWA reclaim/compaction/`model_info`/`#205`/no-RSS cached digest + `#56` identity guard (`4081a82`), hardened native `zwaand` serving (`Refs #45`), hardware-adaptive scheduler & seqlock headroom, zero-ABI Radix prefix cache (`Refs #30`), closed-loop adaptation, and matched Z6/Z7 + `75s` soak validation ([`REPORT.md`](../measurements/z7-final-report/REPORT.md), [`z7-sprint-summary.md`](../development/z7-sprint-summary.md)). `47` C ABI preserved, `ZERO_LIBLLAMA`/`ZERO_LIBGOMP`, zero GGML patches. `ZWAAN_PLE_CONT=1` (`f2b3614`) kept opt-in/unmerged. |
 
-### Active Z7+ Vision & Post-Z6 Backlog
-- **`#45` — Production serving operational readiness (Z7):** soak tests, auth, OpenAI parity, metrics, backpressure/cancellation/isolation.
-- **`#31` — Persistent KV & hybrid-state serialization manifest (Z7):** versioned manifest, atomic writes, bounded deserialization, integrity & isolation guarantees.
-- **Post-Z6 backlog ledger (see [`REPORT.md` §9](../measurements/z6-final-report/REPORT.md#9-post-z6-backlog-ledger-backlog-note-out-of-z6-scope)):** MoE `hetero_moe` native `zwaan bench --share`, `telemetry.rs` (`1192L`) split + 10 watchlist files (`812–954L`), `ContextParams::default()` topology-resolved threads, `bench_report/mod.rs:354` `"backend"` vs `native.rs:455` `"backend_name"`, cgroup v2 `effective_free_bytes()` edge case, SMT/flat-CPU thread pool follow-ups, remaining sanitizer gaps (`initcheck_gemma` `ec_active=1`, full `shrink` `racecheck`, `memcheck_qwen4` `hs=1`), OLMoE routing dump alignment, pre-/post-CUDA-init VRAM headroom visibility (`-87.9 MiB`), and Issue `#96` disposition.
-- **`Z8`+:** Ternary/packed KV research (`#37`), speculative decoding / multi-GPU (`#44`), physical Mac/ROCm/Vulkan validation.
+### Canonical Master Sprint Sequence (`Z7 -> Z8 -> Z9 -> Z10 -> Final`)
+
+1. **Z7 — Production Serving & Adaptive Runtime** (`COMPLETED` / `CONDITIONAL GO`, `origin/main @ 57b5dee` + PR 7 docs)
+2. **Z8 — Model & Format Expansion** (`QUEUED` — do NOT start without approval)
+3. **Z9 — Multi-GPU & Distributed Execution** (`QUEUED`)
+4. **Z10 — Global Architecture Consolidation & Adaptive Optimization** (`QUEUED — NOT STARTED`)
+   - **Z10.0 Complete Architecture Mapping:** map the *actually implemented* module dependencies, ownership, execution paths, memory lifecycles, sync boundaries, hardware resource flows, duplicate responsibilities, competing control loops, and bottlenecks.
+   - **Z10.1 Comprehensive Algorithm Audit:** evaluate every Z0–Z9 performance-critical algorithm (complexity, data movement, numerical stability, scalability, hardware suitability, heuristics/thresholds/fallbacks, obsolete early assumptions) via matched benchmarks.
+   - **Z10.2 Architectural Simplification:** remove demonstrably redundant/obsolete/counterproductive code, consolidate overlapping paths, cut unneeded allocations/copies/sync/abstraction overhead while preserving required hardware fallbacks and correctness/regression proof.
+   - **Z10.3 Hardware-Adaptive Kernels & Autotuning:** audit CPU/CUDA/Metal/other backend kernels; capability-aware selection (topology, ISA, shape, quant, batch, context, measured latency), fusion/tiling/vectorization/launch/coalescing/async, bounded reproducible autotuning with invalidation rules, safe fallbacks and numerical guarantees.
+   - **Z10.4 Global Resource Optimization:** jointly optimize CPU/GPU/RAM/VRAM/storage/interconnect along the full token critical path, compute/transfer overlap, heterogeneous execution, expert residency, KV, prefill/decode, and distributed execution.
+   - **Z10.5 Adaptive Control Consolidation:** reconcile policies across placement, scheduler, KV cache, expert cache, kernel dispatch, and multi-device execution; eliminate conflicting decisions, oscillation, duplicate telemetry, and unstable loops with consistent ownership, safety floors, hysteresis, priorities, and no centralized hot-path bottleneck.
+   - **Z10.6 Final Optimization & Validation:** matched before/after benchmarks, correctness/stability/safety/cross-platform checks, revisit unmet stretch targets (`40+` decode tok/s and `500+` prefill tok/s on reference `4 GB` GPU host) without sacrificing correctness/safety/ABI, and produce final architecture map, algorithm inventory, optimization report, and reproducible provenance.
+5. **Final — Matched Competitive Validation** (`QUEUED`)
+
+### Active Post-Z7 Backlog & Permanent Validation Gates
+- **`#31` — Persistent KV & hybrid-state serialization manifest (deferred):** versioned manifest, atomic writes, bounded deserialization, integrity & isolation guarantees.
+- **`[ABI-APPROVAL-NEEDED #1/#2]` (deferred):** async request-level DMA migration across C ABI (`#1`); C ABI `isolation_domain` / `attach_cached_prefix` / `seal_seq_prefix` (`#2`) for HTTP cross-request prefix reuse.
+- **Benny Labs Expert-Residency & Domain-Profile Generalization Validation (backlog — credit: Benny Labs):** phase-separated prefill/decode expert-cache hit rates; per-layer hit/miss & expert-access distributions; promotion/eviction counts, reuse distance, and warm-up behavior; actual transfer cost vs saved compute; matched-capacity 4-way comparison (static pinning, adaptive caching, frozen domain-profile init, domain-profile init + adaptive updates); strictly disjoint profiling vs held-out in-domain and out-of-domain evaluation prompts (zero leakage, separate prompt-set SHA-256 digests); reuse existing telemetry/benchmark infra with zero unconditional hot-path overhead; zero unsupported cartridge performance claims.
+- **Permanent External Hardware & Architecture Validation Gate:** mandatory policy for pre-release and stable releases is canonically recorded in [`docs/roadmap/release-strategy-v3.md §5`](release-strategy-v3.md#5-permanent-external-hardware--architecture-validation-gate-pre-release--stable) (Colab reusable notebooks, dynamic HW discovery, Dense/MoE/Hybrid/Recurrent/PLE matrix, `nootxlm` protocol reuse, explicit `NOT_TESTED` for absent hardware, strict isolation from mandatory CI).
+- **Remaining technical debt:** `#96` (still open), `#45`, `#30`, `#68`, `#69`, `#71`, `#81`, `#18`; file-size watchlist (`zwaan_qwen2_lifecycle_seq.cpp` `992L`, `zwaan_gguf_loader.cpp` `966L`); `ram_reserve=99999` / `vram_reserve_mib=999999.0` CPU-only fallback review; non-FA (`flash_attn=false`) masked-hole drift; `serving_ext.rs` minor scrub/digest nits; `ZWAAN_PLE_CONT=1` (`f2b3614`) opt-in evaluation.
 
 ## 1. Native Engine Expansion (Z1 Completed in `alpha.3`; Z2+ / G4 Deferred)
 - **Stochastic native sampling (`COMPLETED` in `v0.1.0-alpha.3` / Z1.0):** `temperature`, `top_k`, `top_p`, `min_p`, `repeat_penalty`, `frequency_penalty`, `presence_penalty`, independent per-sequence PCG32 RNG (`zwaan_seq_set_seed`), EOS/`stop_tokens` (`zwaan_sample_next_ex`), and streaming-safe UTF-8/`stop_sequences` filtering.

@@ -283,6 +283,7 @@ impl PrefixRadixCache {
         let mut collisions = 0u64;
         let mut rejections = 0u64;
 
+        let mut skip_child: Option<u64> = None;
         loop {
             let cur_depth = self.trie.nodes[&cur].depth_tokens;
             let aligned_here =
@@ -343,8 +344,45 @@ impl PrefixRadixCache {
                 ) {
                     best = Some((eid, partial_aligned));
                 }
+                skip_child = Some(cid);
             }
             break;
+        }
+
+        // Split internal nodes have empty `entries` and deeper compatible entries can shadow
+        // an incompatible ancestor; walk back up scanning only unvisited sibling subtrees so
+        // `cur.entries` and already-probed subtrees are never double-counted.
+        let mut scan_node = cur;
+        while scan_node != 0 {
+            let depth = self.trie.nodes[&scan_node].depth_tokens;
+            let aligned = align_down(depth, self.cfg.align_to_block_size, compat.block_size);
+            if aligned < self.cfg.min_prefix_tokens || aligned <= best.map_or(0, |(_, len)| len) {
+                break;
+            }
+            if aligned <= limit {
+                let mut sibling_entries = Vec::new();
+                if let Some(node) = self.trie.nodes.get(&scan_node) {
+                    for bucket in node.children.values() {
+                        for &cid in bucket {
+                            if Some(cid) != skip_child {
+                                self.trie.collect_subtree_entries(cid, &mut sibling_entries);
+                            }
+                        }
+                    }
+                }
+                if let Some(eid) = self.pick_compatible_entry(
+                    &sibling_entries,
+                    compat,
+                    req_compat_hash,
+                    &mut collisions,
+                    &mut rejections,
+                ) {
+                    best = Some((eid, aligned));
+                    break;
+                }
+            }
+            skip_child = Some(scan_node);
+            scan_node = self.trie.nodes[&scan_node].parent.unwrap_or(0);
         }
 
         self.telemetry.hash_collisions = self.telemetry.hash_collisions.saturating_add(collisions);

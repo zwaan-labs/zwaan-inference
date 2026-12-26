@@ -182,15 +182,14 @@ pub fn reconcile_native_placement_after_init(
                 && post_plan.placement.remaining_prefill_vram_mib + 0.1 < r
         });
 
-        if delta_bytes.is_some_and(|d| d < 0)
-            && (explicit_ctx_violated
-                || explicit_ngl_violated
-                || explicit_kv_violated
-                || explicit_reserve_violated)
+        if explicit_ctx_violated
+            || explicit_ngl_violated
+            || explicit_kv_violated
+            || explicit_reserve_violated
         {
             return Err(ZwaanError::MemoryBudget(format!(
-                "Post-CUDA-init VRAM headroom dropped by {:.1} MiB ({:.1} -> {:.1} MiB), invalidating explicit placement ({} ngl={} ctx={} kv={} -> {} ngl={} ctx={} kv={}); refusing silent mutation.",
-                init_reserve_bytes as f64 / 1_048_576.0,
+                "Post-CUDA-init VRAM headroom delta {:+.1} MiB ({:.1} -> {:.1} MiB) invalidated explicit placement ({} ngl={} ctx={} kv={} -> {} ngl={} ctx={} kv={}); refusing silent mutation.",
+                delta_bytes.unwrap_or(0) as f64 / 1_048_576.0,
                 pre.planned_free_vram_mib.unwrap_or(0.0),
                 post_plan.planned_free_vram_mib.unwrap_or(0.0),
                 pre.placement.mode.as_str(),

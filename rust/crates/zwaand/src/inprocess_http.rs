@@ -1,8 +1,8 @@
 //! HTTP / OpenAI SSE & JSON handlers backed directly by `InProcessRuntime` (`zwaan_core::scheduler`).
 //!
 //! Multiple HTTP/SSE clients execute concurrently without acquiring `state.slot_lock`.
-//! Each request owns an independent `RequestCancelHandle` so client disconnect cancels ONLY
-//! that request and never interferes with unrelated peers.
+//! Each request owns an independent `RequestCancelHandle` so client disconnect or timeout cancels
+//! ONLY that request and never interferes with unrelated peers.
 
 use std::convert::Infallible;
 use std::sync::atomic::Ordering;
@@ -15,14 +15,36 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Map, Value};
 use tokio::sync::{mpsc, OwnedSemaphorePermit};
-use zwaan_core::engine::{ChatMessage, SamplingParams};
+use zwaan_core::engine::SamplingParams;
 
 use crate::api::AppState;
-use crate::chat_proxy::{ActiveRequestGuard, ChatReq};
+use crate::chat_proxy::ChatReq;
 use crate::inprocess::{
-    CancelOnDropStream, GenerationEvent, GenerationRequest, InProcessRuntime, RuntimeSubmitError,
+    extract_chat_messages, CancelOnDropStream, GenerationEvent, GenerationRequest,
+    InProcessRuntime, RequestCancelHandle, RuntimeSubmitError,
 };
-use crate::openai_validate::openai_error;
+use crate::openai_validate::{openai_error, openai_error_with_retry_after};
+use crate::request_id::current_request_id;
+
+const RECLAIM_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Cancels a non-streaming request immediately if the HTTP client disconnects before completion.
+struct CancelGuard {
+    cancel: Option<RequestCancelHandle>,
+    finished: bool,
+    metrics: Arc<crate::metrics::DaemonMetrics>,
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            if let Some(tok) = self.cancel.take() {
+                self.metrics.record_cancelled();
+                tok.cancel();
+            }
+        }
+    }
+}
 
 fn now_unix_secs() -> u64 {
     SystemTime::now()
@@ -65,66 +87,82 @@ fn parse_sampling(obj: &Map<String, Value>) -> SamplingParams {
     sp
 }
 
-fn extract_chat_messages(raw: &[Value]) -> Vec<ChatMessage> {
-    raw.iter()
-        .map(|m| {
-            let role = m
-                .get("role")
-                .and_then(|v| v.as_str())
-                .unwrap_or("user")
-                .to_string();
-            let content = match m.get("content") {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Array(parts)) => parts
-                    .iter()
-                    .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                _ => String::new(),
-            };
-            ChatMessage { role, content }
-        })
-        .collect()
+fn map_submit_error(state: &AppState, err: RuntimeSubmitError) -> Response {
+    match err {
+        RuntimeSubmitError::NotReady(m) => {
+            state.metrics.record_not_ready();
+            openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "model_not_ready",
+                None,
+                m,
+            )
+        }
+        RuntimeSubmitError::QueueFull(m) => {
+            state.metrics.record_queue_full();
+            openai_error_with_retry_after(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "queue_full",
+                None,
+                m,
+                1,
+            )
+        }
+        RuntimeSubmitError::ContextExceeded(m) => {
+            state.metrics.record_invalid();
+            openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "context_length_exceeded",
+                None,
+                m,
+            )
+        }
+        RuntimeSubmitError::ResourceExhausted(m) => {
+            state.metrics.record_resource_reject();
+            openai_error(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "server_error",
+                "resource_exhausted",
+                None,
+                m,
+            )
+        }
+        RuntimeSubmitError::InvalidRequest(m) => {
+            state.metrics.record_invalid();
+            openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_request",
+                None,
+                m,
+            )
+        }
+        RuntimeSubmitError::EngineInvalid(m) => {
+            state.metrics.record_failed();
+            openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "inprocess_engine_error",
+                None,
+                m,
+            )
+        }
+    }
 }
 
-fn map_submit_error(err: RuntimeSubmitError) -> Response {
-    match err {
-        RuntimeSubmitError::NotReady(m) => openai_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "server_error",
-            "model_not_ready",
-            None,
-            m,
-        ),
-        RuntimeSubmitError::QueueFull(m) => openai_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limit_error",
-            "queue_full",
-            None,
-            m,
-        ),
-        RuntimeSubmitError::ResourceExhausted(m) => openai_error(
-            StatusCode::INSUFFICIENT_STORAGE,
-            "server_error",
-            "resource_exhausted",
-            None,
-            m,
-        ),
-        RuntimeSubmitError::InvalidRequest(m) => openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "invalid_request",
-            None,
-            m,
-        ),
-        RuntimeSubmitError::EngineInvalid(m) => openai_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "inprocess_engine_error",
-            None,
-            m,
-        ),
+fn sse_error_payload(code: &str, message: String, req_id: Option<&str>) -> Value {
+    let mut err = json!({
+        "message": message,
+        "type": "server_error",
+        "code": code,
+    });
+    if let Some(id) = req_id {
+        err["request_id"] = json!(id);
     }
+    json!({ "error": err })
 }
 
 pub async fn handle_openai_inprocess(
@@ -136,8 +174,20 @@ pub async fn handle_openai_inprocess(
     include_usage: bool,
     permit: OwnedSemaphorePermit,
 ) -> Response {
+    if state.draining.load(Ordering::Acquire) {
+        state.metrics.record_not_ready();
+        return openai_error_with_retry_after(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "server_draining",
+            None,
+            "Server is draining active requests for shutdown.",
+            5,
+        );
+    }
     let st = rt.status().await;
     if !st.ready {
+        state.metrics.record_not_ready();
         return openai_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "server_error",
@@ -151,10 +201,13 @@ pub async fn handle_openai_inprocess(
         .get("max_tokens")
         .or_else(|| obj.get("max_completion_tokens"))
         .and_then(|v| v.as_u64())
-        .map(|v| v.min(u32::MAX as u64) as u32)
-        .unwrap_or(512);
+        .map(|v| v as u32)
+        .unwrap_or_else(|| 512.min(state.max_tokens_limit));
     let sampling = parse_sampling(&obj);
     let stop_sequences = parse_stop_sequences(obj.get("stop"));
+    let req_timeout =
+        state.effective_request_timeout(state.config.read().await.request_timeout_secs);
+    let http_req_id = current_request_id();
 
     let gen_req = if is_chat {
         let msgs = obj
@@ -188,10 +241,12 @@ pub async fn handle_openai_inprocess(
         }
     };
 
-    let active = match rt.submit_request(gen_req).await {
+    let active_guard = state.begin_request_guard();
+    let active = match rt.submit_runtime_request(gen_req).await {
         Ok(a) => a,
-        Err(e) => return map_submit_error(e),
+        Err(e) => return map_submit_error(&state, e),
     };
+    state.metrics.record_admitted();
     let req_id = format!(
         "{}-zwaan-{}-{}",
         if is_chat { "chatcmpl" } else { "cmpl" },
@@ -202,32 +257,55 @@ pub async fn handle_openai_inprocess(
 
     if !stream_mode {
         let _permit = permit;
-        state.active_requests.fetch_add(1, Ordering::SeqCst);
-        let _guard = ActiveRequestGuard(state.active_requests.clone());
+        let _guard = active_guard;
+        let cancel_handle = active.cancel.clone();
+        let mut cancel_guard = CancelGuard {
+            cancel: Some(cancel_handle.clone()),
+            finished: false,
+            metrics: state.metrics.clone(),
+        };
 
         let (tx, mut rx) = mpsc::channel::<GenerationEvent>(64);
         let runner = tokio::spawn(async move {
-            InProcessRuntime::stream_generation(active, tx).await;
+            InProcessRuntime::stream_runtime_generation(active, tx).await;
         });
 
         let mut text = String::new();
         let mut final_stats = None;
         let mut cancelled = false;
         let mut err_msg = None;
-        while let Some(ev) = rx.recv().await {
-            match ev {
-                GenerationEvent::Delta(d) => text.push_str(&d),
-                GenerationEvent::Done(s) => final_stats = Some(s),
-                GenerationEvent::Cancelled(s) => {
-                    cancelled = true;
-                    final_stats = Some(s);
+        let collect = async {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    GenerationEvent::Delta(d) => text.push_str(&d),
+                    GenerationEvent::Done(s) => final_stats = Some(s),
+                    GenerationEvent::Cancelled(s) => {
+                        cancelled = true;
+                        final_stats = Some(s);
+                    }
+                    GenerationEvent::Error(e) => err_msg = Some(e),
                 }
-                GenerationEvent::Error(e) => err_msg = Some(e),
             }
+        };
+
+        if tokio::time::timeout(req_timeout, collect).await.is_err() {
+            cancel_guard.finished = true;
+            cancel_handle.cancel();
+            let _ = tokio::time::timeout(RECLAIM_JOIN_TIMEOUT, runner).await;
+            state.metrics.record_timed_out();
+            return openai_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "server_error",
+                "request_timeout",
+                None,
+                format!("Request timed out after {:.1}s", req_timeout.as_secs_f64()),
+            );
         }
+        cancel_guard.finished = true;
         let _ = runner.await;
 
         if let Some(e) = err_msg {
+            state.metrics.record_failed();
             return openai_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -237,6 +315,7 @@ pub async fn handle_openai_inprocess(
             );
         }
         if cancelled {
+            state.metrics.record_cancelled();
             return openai_error(
                 StatusCode::from_u16(499).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
                 "server_error",
@@ -246,6 +325,11 @@ pub async fn handle_openai_inprocess(
             );
         }
         let s = final_stats.unwrap_or_default();
+        state.metrics.record_completed(
+            s.ttft_with_queue_ms,
+            s.mean_itl_ms,
+            s.queue_wait_ms + s.prompt_ms + s.predicted_ms,
+        );
         let usage = json!({
             "prompt_tokens": s.prompt_tokens,
             "completion_tokens": s.completion_tokens,
@@ -259,6 +343,7 @@ pub async fn handle_openai_inprocess(
             "queue_wait_ms": s.queue_wait_ms,
             "ttft_with_queue_ms": s.ttft_with_queue_ms,
             "ttft_without_queue_ms": s.ttft_without_queue_ms,
+            "mean_itl_ms": s.mean_itl_ms,
         });
         let body = if is_chat {
             json!({
@@ -296,123 +381,163 @@ pub async fn handle_openai_inprocess(
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     let cancel_on_drop = active.cancel.clone();
     let cancel_on_send_err = active.cancel.clone();
+    let cancel_on_timeout = active.cancel.clone();
     tokio::spawn(async move {
         let _permit = permit;
-        state.active_requests.fetch_add(1, Ordering::SeqCst);
-        let _guard = ActiveRequestGuard(state.active_requests.clone());
+        let _guard = active_guard;
 
         let (gen_tx, mut gen_rx) = mpsc::channel::<GenerationEvent>(64);
         let worker = tokio::spawn(async move {
-            InProcessRuntime::stream_generation(active, gen_tx).await;
+            InProcessRuntime::stream_runtime_generation(active, gen_tx).await;
         });
 
-        while let Some(ev) = gen_rx.recv().await {
-            match ev {
-                GenerationEvent::Delta(delta) => {
-                    let chunk = if is_chat {
-                        json!({
-                            "id": req_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_id,
-                            "choices": [{
-                                "index": 0,
-                                "delta": { "content": delta },
-                                "finish_reason": Value::Null,
-                            }],
-                        })
-                    } else {
-                        json!({
-                            "id": req_id,
-                            "object": "text_completion",
-                            "created": created,
-                            "model": model_id,
-                            "choices": [{
-                                "index": 0,
-                                "text": delta,
-                                "finish_reason": Value::Null,
-                            }],
-                        })
-                    };
-                    if sse_tx
-                        .send(Ok(Event::default().data(chunk.to_string())))
-                        .await
-                        .is_err()
-                    {
-                        cancel_on_send_err.cancel();
-                        break;
+        let mut terminal_recorded = false;
+        let pump = async {
+            while let Some(ev) = gen_rx.recv().await {
+                match ev {
+                    GenerationEvent::Delta(delta) => {
+                        let chunk = if is_chat {
+                            json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": { "content": delta },
+                                    "finish_reason": Value::Null,
+                                }],
+                            })
+                        } else {
+                            json!({
+                                "id": req_id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "text": delta,
+                                    "finish_reason": Value::Null,
+                                }],
+                            })
+                        };
+                        if sse_tx
+                            .send(Ok(Event::default().data(chunk.to_string())))
+                            .await
+                            .is_err()
+                        {
+                            cancel_on_send_err.cancel();
+                            if !terminal_recorded {
+                                state.metrics.record_cancelled();
+                                terminal_recorded = true;
+                            }
+                            break;
+                        }
                     }
-                }
-                GenerationEvent::Done(s) => {
-                    let finish_chunk = if is_chat {
-                        json!({
-                            "id": req_id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_id,
-                            "choices": [{
-                                "index": 0,
-                                "delta": {},
-                                "finish_reason": s.finish_reason,
-                            }],
-                            "timings": {
-                                "prompt_n": s.prompt_tokens,
-                                "prompt_ms": s.prompt_ms,
-                                "predicted_n": s.completion_tokens,
-                                "predicted_ms": s.predicted_ms,
-                                "queue_wait_ms": s.queue_wait_ms,
-                                "ttft_with_queue_ms": s.ttft_with_queue_ms,
-                                "ttft_without_queue_ms": s.ttft_without_queue_ms,
-                            }
-                        })
-                    } else {
-                        json!({
-                            "id": req_id,
-                            "object": "text_completion",
-                            "created": created,
-                            "model": model_id,
-                            "choices": [{
-                                "index": 0,
-                                "text": "",
-                                "finish_reason": s.finish_reason,
-                            }],
-                        })
-                    };
-                    let _ = sse_tx
-                        .send(Ok(Event::default().data(finish_chunk.to_string())))
-                        .await;
-                    if include_usage {
-                        let usage_chunk = json!({
-                            "id": req_id,
-                            "object": if is_chat { "chat.completion.chunk" } else { "text_completion" },
-                            "created": created,
-                            "model": model_id,
-                            "choices": [],
-                            "usage": {
-                                "prompt_tokens": s.prompt_tokens,
-                                "completion_tokens": s.completion_tokens,
-                                "total_tokens": s.prompt_tokens + s.completion_tokens,
-                            }
-                        });
+                    GenerationEvent::Done(s) => {
+                        state.metrics.record_completed(
+                            s.ttft_with_queue_ms,
+                            s.mean_itl_ms,
+                            s.queue_wait_ms + s.prompt_ms + s.predicted_ms,
+                        );
+                        terminal_recorded = true;
+                        let finish_chunk = if is_chat {
+                            json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {},
+                                    "finish_reason": s.finish_reason,
+                                }],
+                                "timings": {
+                                    "prompt_n": s.prompt_tokens,
+                                    "prompt_ms": s.prompt_ms,
+                                    "predicted_n": s.completion_tokens,
+                                    "predicted_ms": s.predicted_ms,
+                                    "queue_wait_ms": s.queue_wait_ms,
+                                    "ttft_with_queue_ms": s.ttft_with_queue_ms,
+                                    "ttft_without_queue_ms": s.ttft_without_queue_ms,
+                                    "mean_itl_ms": s.mean_itl_ms,
+                                }
+                            })
+                        } else {
+                            json!({
+                                "id": req_id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "text": "",
+                                    "finish_reason": s.finish_reason,
+                                }],
+                            })
+                        };
                         let _ = sse_tx
-                            .send(Ok(Event::default().data(usage_chunk.to_string())))
+                            .send(Ok(Event::default().data(finish_chunk.to_string())))
                             .await;
+                        if include_usage {
+                            let usage_chunk = json!({
+                                "id": req_id,
+                                "object": if is_chat { "chat.completion.chunk" } else { "text_completion" },
+                                "created": created,
+                                "model": model_id,
+                                "choices": [],
+                                "usage": {
+                                    "prompt_tokens": s.prompt_tokens,
+                                    "completion_tokens": s.completion_tokens,
+                                    "total_tokens": s.prompt_tokens + s.completion_tokens,
+                                }
+                            });
+                            let _ = sse_tx
+                                .send(Ok(Event::default().data(usage_chunk.to_string())))
+                                .await;
+                        }
+                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
                     }
-                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
-                }
-                GenerationEvent::Cancelled(_) => {
-                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
-                }
-                GenerationEvent::Error(e) => {
-                    let err_json = json!({
-                        "error": { "message": e, "type": "server_error", "code": "inprocess_engine_error" }
-                    });
-                    let _ = sse_tx
-                        .send(Ok(Event::default().data(err_json.to_string())))
-                        .await;
-                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    GenerationEvent::Cancelled(_) => {
+                        if !terminal_recorded {
+                            state.metrics.record_cancelled();
+                            terminal_recorded = true;
+                        }
+                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    }
+                    GenerationEvent::Error(e) => {
+                        state.metrics.record_failed();
+                        terminal_recorded = true;
+                        let err_json =
+                            sse_error_payload("inprocess_engine_error", e, http_req_id.as_deref());
+                        let _ = sse_tx
+                            .send(Ok(Event::default().data(err_json.to_string())))
+                            .await;
+                        let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
+                    }
                 }
             }
+        };
+
+        if tokio::time::timeout(req_timeout, pump).await.is_err() {
+            cancel_on_timeout.cancel();
+            if !terminal_recorded {
+                state.metrics.record_timed_out();
+            }
+            let err_json = sse_error_payload(
+                "request_timeout",
+                format!(
+                    "Streaming request timed out after {:.1}s",
+                    req_timeout.as_secs_f64()
+                ),
+                http_req_id.as_deref(),
+            );
+            let _ = sse_tx
+                .send(Ok(Event::default().data(err_json.to_string())))
+                .await;
+            let _ = sse_tx.send(Ok(Event::default().data("[DONE]"))).await;
+            let _ = tokio::time::timeout(RECLAIM_JOIN_TIMEOUT, worker).await;
+            return;
         }
         let _ = worker.await;
     });
@@ -434,6 +559,17 @@ pub async fn handle_api_chat_inprocess(
     req: ChatReq,
     permit: OwnedSemaphorePermit,
 ) -> Response {
+    if state.draining.load(Ordering::Acquire) {
+        state.metrics.record_not_ready();
+        return crate::request_id::typed_json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_draining",
+            "Server is draining active requests for shutdown.",
+        );
+    }
+    let req_timeout =
+        state.effective_request_timeout(state.config.read().await.request_timeout_secs);
+    let http_req_id = current_request_id();
     let gen_req = GenerationRequest {
         prompt: String::new(),
         messages: Some(extract_chat_messages(&req.messages)),
@@ -444,20 +580,22 @@ pub async fn handle_api_chat_inprocess(
         max_tokens: req.max_tokens,
         stop_sequences: Vec::new(),
     };
-    let active = match rt.submit_request(gen_req).await {
+    let active_guard = state.begin_request_guard();
+    let active = match rt.submit_runtime_request(gen_req).await {
         Ok(a) => a,
-        Err(e) => return map_submit_error(e),
+        Err(e) => return map_submit_error(&state, e),
     };
+    state.metrics.record_admitted();
 
     let (sse_tx, sse_rx) = mpsc::channel::<Result<Event, Infallible>>(64);
     let cancel_on_drop = active.cancel.clone();
     let cancel_on_send_err = active.cancel.clone();
+    let cancel_on_timeout = active.cancel.clone();
     let routing = req.routing;
 
     tokio::spawn(async move {
         let _permit = permit;
-        state.active_requests.fetch_add(1, Ordering::SeqCst);
-        let _guard = ActiveRequestGuard(state.active_requests.clone());
+        let _guard = active_guard;
 
         let _ = sse_tx
             .send(Ok(Event::default().event("meta").data(
@@ -468,59 +606,100 @@ pub async fn handle_api_chat_inprocess(
 
         let (gen_tx, mut gen_rx) = mpsc::channel::<GenerationEvent>(64);
         let worker = tokio::spawn(async move {
-            InProcessRuntime::stream_generation(active, gen_tx).await;
+            InProcessRuntime::stream_runtime_generation(active, gen_tx).await;
         });
 
-        while let Some(ev) = gen_rx.recv().await {
-            match ev {
-                GenerationEvent::Delta(d) => {
-                    if sse_tx
-                        .send(Ok(Event::default()
-                            .event("token")
-                            .data(json!({ "content": d }).to_string())))
-                        .await
-                        .is_err()
-                    {
-                        cancel_on_send_err.cancel();
-                        break;
+        let mut terminal_recorded = false;
+        let pump = async {
+            while let Some(ev) = gen_rx.recv().await {
+                match ev {
+                    GenerationEvent::Delta(d) => {
+                        if sse_tx
+                            .send(Ok(Event::default()
+                                .event("token")
+                                .data(json!({ "content": d }).to_string())))
+                            .await
+                            .is_err()
+                        {
+                            cancel_on_send_err.cancel();
+                            if !terminal_recorded {
+                                state.metrics.record_cancelled();
+                                terminal_recorded = true;
+                            }
+                            break;
+                        }
+                    }
+                    GenerationEvent::Done(s) => {
+                        state.metrics.record_completed(
+                            s.ttft_with_queue_ms,
+                            s.mean_itl_ms,
+                            s.queue_wait_ms + s.prompt_ms + s.predicted_ms,
+                        );
+                        terminal_recorded = true;
+                        let tps = if s.predicted_ms > 0.0 {
+                            s.completion_tokens as f64 / (s.predicted_ms / 1000.0)
+                        } else {
+                            0.0
+                        };
+                        let _ = sse_tx
+                            .send(Ok(Event::default().event("done").data(
+                                json!({
+                                    "prompt_tokens": s.prompt_tokens,
+                                    "completion_tokens": s.completion_tokens,
+                                    "tps": tps,
+                                    "finish_reason": s.finish_reason,
+                                    "queue_wait_ms": s.queue_wait_ms,
+                                    "ttft_with_queue_ms": s.ttft_with_queue_ms,
+                                    "ttft_without_queue_ms": s.ttft_without_queue_ms,
+                                    "mean_itl_ms": s.mean_itl_ms,
+                                })
+                                .to_string(),
+                            )))
+                            .await;
+                    }
+                    GenerationEvent::Cancelled(_) => {
+                        if !terminal_recorded {
+                            state.metrics.record_cancelled();
+                            terminal_recorded = true;
+                        }
+                        let _ = sse_tx
+                            .send(Ok(Event::default()
+                                .event("done")
+                                .data(json!({ "stopped": true }).to_string())))
+                            .await;
+                    }
+                    GenerationEvent::Error(e) => {
+                        state.metrics.record_failed();
+                        terminal_recorded = true;
+                        let mut err = json!({ "message": e });
+                        if let Some(ref id) = http_req_id {
+                            err["request_id"] = json!(id);
+                        }
+                        let _ = sse_tx
+                            .send(Ok(Event::default().event("error").data(err.to_string())))
+                            .await;
                     }
                 }
-                GenerationEvent::Done(s) => {
-                    let tps = if s.predicted_ms > 0.0 {
-                        s.completion_tokens as f64 / (s.predicted_ms / 1000.0)
-                    } else {
-                        0.0
-                    };
-                    let _ = sse_tx
-                        .send(Ok(Event::default().event("done").data(
-                            json!({
-                                "prompt_tokens": s.prompt_tokens,
-                                "completion_tokens": s.completion_tokens,
-                                "tps": tps,
-                                "finish_reason": s.finish_reason,
-                                "queue_wait_ms": s.queue_wait_ms,
-                                "ttft_with_queue_ms": s.ttft_with_queue_ms,
-                                "ttft_without_queue_ms": s.ttft_without_queue_ms,
-                            })
-                            .to_string(),
-                        )))
-                        .await;
-                }
-                GenerationEvent::Cancelled(_) => {
-                    let _ = sse_tx
-                        .send(Ok(Event::default()
-                            .event("done")
-                            .data(json!({ "stopped": true }).to_string())))
-                        .await;
-                }
-                GenerationEvent::Error(e) => {
-                    let _ = sse_tx
-                        .send(Ok(Event::default()
-                            .event("error")
-                            .data(json!({ "message": e }).to_string())))
-                        .await;
-                }
             }
+        };
+
+        if tokio::time::timeout(req_timeout, pump).await.is_err() {
+            cancel_on_timeout.cancel();
+            if !terminal_recorded {
+                state.metrics.record_timed_out();
+            }
+            let mut err = json!({
+                "code": "request_timeout",
+                "message": format!("Request timed out after {:.1}s", req_timeout.as_secs_f64()),
+            });
+            if let Some(ref id) = http_req_id {
+                err["request_id"] = json!(id);
+            }
+            let _ = sse_tx
+                .send(Ok(Event::default().event("error").data(err.to_string())))
+                .await;
+            let _ = tokio::time::timeout(RECLAIM_JOIN_TIMEOUT, worker).await;
+            return;
         }
         let _ = worker.await;
     });

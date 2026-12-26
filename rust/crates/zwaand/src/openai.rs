@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -16,14 +17,16 @@ use tokio::sync::{watch, OwnedSemaphorePermit};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::api::AppState;
-use crate::chat_proxy::{build_layer_k_profile, resolve_lora_isolation, ActiveRequestGuard};
+use crate::body_limit::parse_json_value;
+use crate::chat_proxy::{build_layer_k_profile, resolve_lora_isolation};
 pub use crate::openai_validate::openai_error;
 use crate::openai_validate::{
-    ensure_usage_object, reject_unknown_keys, validate_model_architecture_params,
-    validate_response_format, validate_single_slot_n, validate_stream_options,
-    validate_zwaan_routing_and_k, CHAT_ALLOWED_KEYS, COMPLETIONS_ALLOWED_KEYS,
-    EMBEDDINGS_ALLOWED_KEYS,
+    ensure_usage_object, openai_error_with_retry_after, reject_unknown_keys, validate_max_tokens,
+    validate_messages_non_empty, validate_model_architecture_params, validate_response_format,
+    validate_single_slot_n, validate_stream_options, validate_zwaan_routing_and_k,
+    CHAT_ALLOWED_KEYS, COMPLETIONS_ALLOWED_KEYS, EMBEDDINGS_ALLOWED_KEYS,
 };
+use crate::request_id::current_request_id;
 
 async fn apply_zwaan_extensions_and_isolation(
     state: &AppState,
@@ -157,19 +160,54 @@ async fn apply_zwaan_extensions_and_isolation(
 }
 
 fn acquire_queue_permit(state: &AppState) -> Result<OwnedSemaphorePermit, Response> {
-    state
+    if state.draining.load(Ordering::Acquire) {
+        state.metrics.record_not_ready();
+        return Err(openai_error_with_retry_after(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "server_draining",
+            None,
+            "Server is draining active requests for shutdown.",
+            5,
+        ));
+    }
+    let permit = state
         .queue_permits
         .clone()
         .try_acquire_owned()
         .map_err(|_| {
-            openai_error(
+            state.metrics.record_queue_full();
+            openai_error_with_retry_after(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
                 "queue_full",
                 None,
                 "Zwaan request queue is full; retry after the active request finishes.",
+                1,
             )
-        })
+        })?;
+    if state.draining.load(Ordering::Acquire) {
+        drop(permit);
+        state.metrics.record_not_ready();
+        return Err(openai_error_with_retry_after(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "server_draining",
+            None,
+            "Server is draining active requests for shutdown.",
+            5,
+        ));
+    }
+    Ok(permit)
+}
+
+fn loaded_inprocess_n_ctx(state: &AppState) -> Option<u32> {
+    state
+        .inprocess
+        .as_ref()
+        .and_then(|rt| rt.try_status())
+        .filter(|s| s.ready && s.n_ctx > 0)
+        .map(|s| s.n_ctx)
 }
 
 async fn resolve_active_model_entries(state: &AppState) -> Vec<Value> {
@@ -325,12 +363,13 @@ async fn forward_openai_json_or_sse(
     let cancel_rx = state.cancel_tx.subscribe();
     let cancel_epoch = *cancel_rx.borrow();
     let timeout_secs = state.config.read().await.request_timeout_secs.max(5);
+    let req_timeout = state.effective_request_timeout(timeout_secs);
+    let http_req_id = current_request_id();
 
     if !stream_mode {
         let _permit = permit;
+        let _guard = state.begin_request_guard();
         let _slot = state.slot_lock.lock().await;
-        state.active_requests.fetch_add(1, Ordering::SeqCst);
-        let _guard = ActiveRequestGuard(state.active_requests.clone());
 
         if let Some(allow_voc) = apply_isolation {
             apply_zwaan_extensions_and_isolation(&state, &mut payload, allow_voc).await;
@@ -345,6 +384,7 @@ async fn forward_openai_json_or_sse(
 
         let resp_res = tokio::select! {
             _ = cancel_rx.changed() => {
+                state.metrics.record_cancelled();
                 return openai_error(
                     StatusCode::from_u16(499).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
                     "server_error",
@@ -353,12 +393,13 @@ async fn forward_openai_json_or_sse(
                     "Request cancelled before completion.",
                 );
             }
-            r = tokio::time::timeout(Duration::from_secs(timeout_secs), send_fut) => r,
+            r = tokio::time::timeout(req_timeout, send_fut) => r,
         };
 
         let resp = match resp_res {
             Ok(Ok(r)) => r,
             Ok(Err(e)) => {
+                state.metrics.record_failed();
                 return openai_error(
                     StatusCode::BAD_GATEWAY,
                     "server_error",
@@ -368,12 +409,13 @@ async fn forward_openai_json_or_sse(
                 );
             }
             Err(_) => {
+                state.metrics.record_timed_out();
                 return openai_error(
                     StatusCode::GATEWAY_TIMEOUT,
                     "server_error",
                     "request_timeout",
                     None,
-                    format!("Request timed out after {timeout_secs}s"),
+                    format!("Request timed out after {:.1}s", req_timeout.as_secs_f64()),
                 );
             }
         };
@@ -400,11 +442,11 @@ async fn forward_openai_json_or_sse(
     }
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
+    let active_guard = state.begin_request_guard();
     tokio::spawn(async move {
         let _permit = permit;
+        let _guard = active_guard;
         let _slot = state.slot_lock.lock().await;
-        state.active_requests.fetch_add(1, Ordering::SeqCst);
-        let _guard = ActiveRequestGuard(state.active_requests.clone());
 
         if let Some(allow_voc) = apply_isolation {
             apply_zwaan_extensions_and_isolation(&state, &mut payload, allow_voc).await;
@@ -419,17 +461,17 @@ async fn forward_openai_json_or_sse(
             cancel_rx,
             cancel_epoch,
         );
-        if tokio::time::timeout(Duration::from_secs(timeout_secs), run)
-            .await
-            .is_err()
-        {
-            let err_json = json!({
-                "error": {
-                    "message": format!("Streaming request timed out after {timeout_secs}s"),
-                    "type": "server_error",
-                    "code": "request_timeout",
-                }
+        if tokio::time::timeout(req_timeout, run).await.is_err() {
+            state.metrics.record_timed_out();
+            let mut err = json!({
+                "message": format!("Streaming request timed out after {:.1}s", req_timeout.as_secs_f64()),
+                "type": "server_error",
+                "code": "request_timeout",
             });
+            if let Some(ref id) = http_req_id {
+                err["request_id"] = json!(id);
+            }
+            let err_json = json!({ "error": err });
             let _ = tx
                 .send(Ok(Event::default().data(err_json.to_string())))
                 .await;
@@ -582,11 +624,16 @@ async fn relay_openai_sse(
     }
 }
 
-pub async fn v1_chat_completions(
-    State(state): State<AppState>,
-    Json(body): Json<Value>,
-) -> Response {
+pub async fn v1_chat_completions(State(state): State<AppState>, bytes: Bytes) -> Response {
+    let body = match parse_json_value(&bytes, true) {
+        Ok(v) => v,
+        Err(resp) => {
+            state.metrics.record_invalid();
+            return resp;
+        }
+    };
     let Some(obj) = body.as_object().cloned() else {
+        state.metrics.record_invalid();
         return openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -596,24 +643,29 @@ pub async fn v1_chat_completions(
         );
     };
     if let Err(resp) = reject_unknown_keys(&obj, CHAT_ALLOWED_KEYS, "/v1/chat/completions") {
+        state.metrics.record_invalid();
         return resp;
     }
-    if !obj.get("messages").map(|m| m.is_array()).unwrap_or(false) {
-        return openai_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "missing_required_parameter",
-            Some("messages"),
-            "Missing or invalid required parameter: 'messages' (array)",
-        );
+    if let Err(resp) = validate_messages_non_empty(&obj) {
+        state.metrics.record_invalid();
+        return resp;
+    }
+    if let Err(resp) =
+        validate_max_tokens(&obj, state.max_tokens_limit, loaded_inprocess_n_ctx(&state))
+    {
+        state.metrics.record_invalid();
+        return resp;
     }
     if let Err(resp) = validate_single_slot_n(&obj, "/v1/chat/completions") {
+        state.metrics.record_invalid();
         return resp;
     }
     if let Err(resp) = validate_response_format(&obj) {
+        state.metrics.record_invalid();
         return resp;
     }
     if let Err(resp) = validate_zwaan_routing_and_k(&obj) {
+        state.metrics.record_invalid();
         return resp;
     }
     if let Some(layout) = state.active_model_layout().await {
@@ -622,12 +674,16 @@ pub async fn v1_chat_completions(
             layout.capabilities.has_routed_moe(),
             &layout.capabilities.architecture_class_label(),
         ) {
+            state.metrics.record_invalid();
             return resp;
         }
     }
     let include_usage = match validate_stream_options(&obj) {
         Ok(u) => u,
-        Err(resp) => return resp,
+        Err(resp) => {
+            state.metrics.record_invalid();
+            return resp;
+        }
     };
     let stream_mode = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let permit = match acquire_queue_permit(&state) {
@@ -659,8 +715,16 @@ pub async fn v1_chat_completions(
     .await
 }
 
-pub async fn v1_completions(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+pub async fn v1_completions(State(state): State<AppState>, bytes: Bytes) -> Response {
+    let body = match parse_json_value(&bytes, true) {
+        Ok(v) => v,
+        Err(resp) => {
+            state.metrics.record_invalid();
+            return resp;
+        }
+    };
     let Some(obj) = body.as_object().cloned() else {
+        state.metrics.record_invalid();
         return openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -670,9 +734,11 @@ pub async fn v1_completions(State(state): State<AppState>, Json(body): Json<Valu
         );
     };
     if let Err(resp) = reject_unknown_keys(&obj, COMPLETIONS_ALLOWED_KEYS, "/v1/completions") {
+        state.metrics.record_invalid();
         return resp;
     }
     if obj.get("prompt").map(|v| v.is_null()).unwrap_or(true) {
+        state.metrics.record_invalid();
         return openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -681,10 +747,18 @@ pub async fn v1_completions(State(state): State<AppState>, Json(body): Json<Valu
             "Missing required parameter: 'prompt'",
         );
     }
+    if let Err(resp) =
+        validate_max_tokens(&obj, state.max_tokens_limit, loaded_inprocess_n_ctx(&state))
+    {
+        state.metrics.record_invalid();
+        return resp;
+    }
     if let Err(resp) = validate_single_slot_n(&obj, "/v1/completions") {
+        state.metrics.record_invalid();
         return resp;
     }
     if let Err(resp) = validate_zwaan_routing_and_k(&obj) {
+        state.metrics.record_invalid();
         return resp;
     }
     if let Some(layout) = state.active_model_layout().await {
@@ -693,12 +767,16 @@ pub async fn v1_completions(State(state): State<AppState>, Json(body): Json<Valu
             layout.capabilities.has_routed_moe(),
             &layout.capabilities.architecture_class_label(),
         ) {
+            state.metrics.record_invalid();
             return resp;
         }
     }
     let include_usage = match validate_stream_options(&obj) {
         Ok(u) => u,
-        Err(resp) => return resp,
+        Err(resp) => {
+            state.metrics.record_invalid();
+            return resp;
+        }
     };
     let stream_mode = obj.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
     let permit = match acquire_queue_permit(&state) {
@@ -730,8 +808,16 @@ pub async fn v1_completions(State(state): State<AppState>, Json(body): Json<Valu
     .await
 }
 
-pub async fn v1_embeddings(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+pub async fn v1_embeddings(State(state): State<AppState>, bytes: Bytes) -> Response {
+    let body = match parse_json_value(&bytes, true) {
+        Ok(v) => v,
+        Err(resp) => {
+            state.metrics.record_invalid();
+            return resp;
+        }
+    };
     let Some(obj) = body.as_object().cloned() else {
+        state.metrics.record_invalid();
         return openai_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -774,6 +860,16 @@ pub async fn v1_embeddings(State(state): State<AppState>, Json(body): Json<Value
         ) {
             return resp;
         }
+    }
+    if state.inprocess.is_some() {
+        state.metrics.record_invalid();
+        return openai_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "server_error",
+            "unsupported_endpoint",
+            None,
+            "/v1/embeddings is not supported in native in-process mode yet; use explicit --engine subprocess --engine-backend reference",
+        );
     }
     let permit = match acquire_queue_permit(&state) {
         Ok(p) => p,

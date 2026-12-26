@@ -829,6 +829,44 @@ void test_fragmentation_and_compaction() {
     CHECK(kv.check_invariants(&err));
 }
 
+void test_nested_private_fork_rejects_compat_digest_mismatch() {
+    ZwaanBufferPool pool;
+    PagedKvCache kv;
+    PagedKvConfig c{};
+    c.n_layers = 2; c.n_head_kv = 2; c.head_dim_k = 64; c.head_dim_v = 64;
+    c.n_ctx = 64; c.n_seq_max = 4; c.block_size = 16; c.host_blocks = 8;
+    c.type_k = GGML_TYPE_F16; c.type_v = GGML_TYPE_F16;
+    c.kv_offload = false; c.enable_kv_rotation = false; c.enable_checksums = false;
+    c.compat_digest = 0x123456789ABCDEF0ULL;
+    c.model_sha256 = "nested-priv-compat-test";
+    std::string err;
+    CHECK(kv.allocate(pool, nullptr, nullptr, nullptr, c, &err) == PagedKvStatus::Ok);
+
+    // Private seq 0 (empty isolation_domain) -> fork to private seq 1 (seals with __private_seq_0_g1).
+    append_tokens(kv, 0, std::vector<int32_t>(16, 42), KvTier::Host);
+    int32_t s1 = -1, s2 = -1, s3 = -1, reused = 0;
+    CHECK(kv.create_seq(-1, s1, &err) == PagedKvStatus::Ok);
+    CHECK(kv.fork_seq_prefix(0, s1, 16, reused, &err) == PagedKvStatus::Ok);
+    CHECK(reused == 16);
+
+    // Matching compat_digest allows nested private fork (s1 -> s2) preserving original private seal.
+    CHECK(kv.create_seq(-1, s2, &err) == PagedKvStatus::Ok);
+    CHECK(kv.fork_seq_prefix(s1, s2, 16, reused, &err) == PagedKvStatus::Ok);
+    CHECK(reused == 16);
+
+    // Differing compat_digest MUST fail closed even on nested private forks.
+    CHECK(kv.create_seq(-1, s3, &err) == PagedKvStatus::Ok);
+    PagedKvFaultConfig fc{};
+    fc.force_compat_digest_mismatch = true;
+    kv.set_fault_config(fc);
+    reused = -1;
+    CHECK(kv.fork_seq_prefix(s1, s3, 16, reused, &err) == PagedKvStatus::InvalidArgument);
+    CHECK(reused == 0);
+    fc.force_compat_digest_mismatch = false;
+    kv.set_fault_config(fc);
+    CHECK(kv.check_invariants(&err));
+}
+
 } // namespace
 
 int main() {
@@ -859,6 +897,7 @@ int main() {
         std::fprintf(stderr, "[WARN] CPU backend unavailable; skipping SWA FA parity\n");
     }
     test_fragmentation_and_compaction();
+    test_nested_private_fork_rejects_compat_digest_mismatch();
 
     if (gpu_be) { ggml_backend_free(gpu_be); }
     if (cpu_be) { ggml_backend_free(cpu_be); }

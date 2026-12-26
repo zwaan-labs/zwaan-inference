@@ -96,7 +96,7 @@ PrefixIdentity PagedKvCache::make_block_prefix_id_locked(int32_t seq_id, uint32_
     id.type_v           = cfg_.type_v;
     id.block_size       = cfg_.block_size;
     id.pos_start        = static_cast<int32_t>(logical_blk * cfg_.block_size);
-    id.compat_digest    = cfg_.compat_digest;
+    id.compat_digest    = fault_.force_compat_digest_mismatch ? (cfg_.compat_digest ^ 1ULL) : cfg_.compat_digest;
     const size_t end_tok = std::min<size_t>(sq.token_ids.size(), static_cast<size_t>(id.pos_start) + n_valid);
     id.token_ids.assign(sq.token_ids.begin(), sq.token_ids.begin() + static_cast<std::ptrdiff_t>(end_tok));
     return id;
@@ -378,6 +378,7 @@ PagedKvStatus PagedKvCache::fork_seq_prefix(
             && a.type_v         == b.type_v
             && a.block_size     == b.block_size
             && a.pos_start      == b.pos_start
+            && a.compat_digest  == b.compat_digest
             && a.token_ids      == b.token_ids;
     };
 

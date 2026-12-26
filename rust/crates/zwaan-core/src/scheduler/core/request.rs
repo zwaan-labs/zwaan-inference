@@ -37,6 +37,11 @@ pub(super) struct ActiveRequest {
     pub(super) recomputing_from_prefix: bool,
     pub(super) offloaded_seq_id: Option<i32>,
     pub(super) offloaded_tokens: usize,
+    pub(super) prefix_cache_pin: Option<u64>,
+    pub(super) prefix_cache_indexed: Option<u64>,
+    pub(super) prefix_cache_hit: bool,
+    pub(super) prefix_reused_tokens: usize,
+    pub(super) prefix_stats_recorded: bool,
     pub(super) terminal_emitted: bool,
     pub(super) reclaimed: bool,
 }
@@ -168,6 +173,8 @@ impl ActiveRequest {
             context_recreated: recreated,
             hol_skips: self.hol_skips,
             preemption_count: self.preemption_count,
+            prefix_cache_hit: self.prefix_cache_hit,
+            prefix_reused_tokens: self.prefix_reused_tokens,
         }
     }
 

@@ -14,6 +14,7 @@ pub mod core;
 pub mod hardware;
 pub mod policy;
 pub mod preemption;
+pub mod prefix_cache;
 pub mod types;
 pub mod worker;
 
@@ -31,6 +32,11 @@ pub use policy::{
 pub use preemption::{
     resolve_preemption_action, select_preemption_victim, PreemptionCandidate, PreemptionDecision,
     PreemptionMode, PreemptionPolicy,
+};
+pub use prefix_cache::{
+    evaluate_prefix_cache_support, validate_isolation_domain, PrefixCacheCompatKey,
+    PrefixCacheConfig, PrefixCacheError, PrefixCacheSupport, PrefixCacheTelemetry, PrefixLookupHit,
+    PrefixRadixCache, RESERVED_PRIVATE_SEQ_PREFIX,
 };
 pub use types::{
     AdmissionError, DecisionReason, EventSink, FinishReason, PushResult, RequestId, RequestSpec,

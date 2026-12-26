@@ -23,9 +23,14 @@ use std::time::Instant;
 use super::admission::{AdmissionController, ResourceBudget};
 use super::backend::{BatchEngine, ExecStatsSnapshot};
 use super::policy::SafetyFloorHeadroom;
+use super::prefix_cache::{
+    evaluate_prefix_cache_support, validate_isolation_domain, PrefixCacheCompatKey,
+    PrefixCacheConfig, PrefixCacheSupport, PrefixRadixCache,
+};
 use super::types::{
     AdmissionError, DecisionReason, EventSink, FinishReason, RequestId, RequestSpec, RequestState,
     SchedulerConfig, SchedulerEvent, SchedulerFaultConfig, SchedulerSnapshot, SchedulingDecision,
+    SeqSlot,
 };
 use request::ActiveRequest;
 
@@ -40,6 +45,8 @@ pub struct Scheduler<E: BatchEngine> {
     next_seq_gen: u64,
     next_arrival_seq: u64,
     seq_owner_gen: HashMap<i32, (RequestId, u64)>,
+    retained_prefix_slots: HashMap<i32, SeqSlot>,
+    prefix_cache: Option<PrefixRadixCache>,
     queue: VecDeque<RequestId>,
     requests: HashMap<RequestId, ActiveRequest>,
     /// Bounded tail buffer for requests already reclaimed whose final SSE/channel events
@@ -116,6 +123,8 @@ impl<E: BatchEngine> Scheduler<E> {
             next_seq_gen: 1,
             next_arrival_seq: 1,
             seq_owner_gen: HashMap::new(),
+            retained_prefix_slots: HashMap::new(),
+            prefix_cache: None,
             queue: VecDeque::new(),
             requests: HashMap::new(),
             draining_tails: VecDeque::new(),
@@ -135,6 +144,97 @@ impl<E: BatchEngine> Scheduler<E> {
     /// Attach a lock-free `SafetyFloorHeadroom` bridge read during admission and step sizing.
     pub fn set_safety_floor_headroom(&mut self, headroom: Arc<SafetyFloorHeadroom>) {
         self.admission.set_safety_floor_headroom(headroom);
+    }
+
+    /// Enable the Z7.4a in-memory RadixAttention prefix cache using engine-derived capability gating.
+    pub fn enable_prefix_cache(
+        &mut self,
+        cfg: PrefixCacheConfig,
+        base_compat: PrefixCacheCompatKey,
+        has_swa_non_paged: bool,
+    ) -> Result<(), String> {
+        let support = evaluate_prefix_cache_support(
+            self.engine.caps().paged_kv,
+            self.cfg.is_hybrid_recurrent,
+            self.cfg.hybrid_checkpoint_verified,
+            has_swa_non_paged,
+        );
+        let cache = PrefixRadixCache::new(cfg, base_compat, support).map_err(|e| e.to_string())?;
+        self.clear_prefix_cache();
+        self.prefix_cache = Some(cache);
+        Ok(())
+    }
+
+    /// Attach a pre-constructed `PrefixRadixCache` (forcing `Unsupported` if engine is non-paged).
+    pub fn set_prefix_cache(&mut self, mut cache: PrefixRadixCache) {
+        if !self.engine.caps().paged_kv && cache.support().is_supported() {
+            cache.set_support(PrefixCacheSupport::Unsupported {
+                reason: "paged_kv disabled on active engine; falling back to uncached prefill"
+                    .to_string(),
+            });
+        }
+        self.clear_prefix_cache();
+        self.prefix_cache = Some(cache);
+    }
+
+    pub fn prefix_cache(&self) -> Option<&PrefixRadixCache> {
+        self.prefix_cache.as_ref()
+    }
+
+    pub fn prefix_cache_mut(&mut self) -> Option<&mut PrefixRadixCache> {
+        self.prefix_cache.as_mut()
+    }
+
+    /// Drop all cached prefix entries and destroy any cache-owned retained sequence slots.
+    pub fn clear_prefix_cache(&mut self) {
+        let invalid = self.engine.is_invalid();
+        if let Some(cache) = self.prefix_cache.as_mut() {
+            let slots = cache.clear();
+            for slot in slots {
+                self.destroy_retained_prefix_slot(slot, invalid);
+            }
+        }
+        let leftover: Vec<SeqSlot> = self.retained_prefix_slots.values().copied().collect();
+        self.retained_prefix_slots.clear();
+        for slot in leftover {
+            if !invalid {
+                let _ = self.engine.seq_destroy(slot.seq_id);
+            }
+            self.snap.seq_reclaim_count += 1;
+        }
+    }
+
+    pub(super) fn destroy_retained_prefix_slot(&mut self, slot: SeqSlot, skip_engine_call: bool) {
+        if self.retained_prefix_slots.get(&slot.seq_id).copied() == Some(slot) {
+            self.retained_prefix_slots.remove(&slot.seq_id);
+            if !skip_engine_call && !self.engine.is_invalid() {
+                let _ = self.engine.seq_destroy(slot.seq_id);
+            }
+            self.snap.seq_reclaim_count += 1;
+        }
+    }
+
+    pub(super) fn reclaim_prefix_slots(&mut self, slots: Vec<SeqSlot>) {
+        let invalid = self.engine.is_invalid();
+        for slot in slots {
+            self.destroy_retained_prefix_slot(slot, invalid);
+        }
+    }
+
+    pub(super) fn sync_prefix_pressure(&mut self) {
+        let band = self.admission.pressure_band();
+        let evicted = match self.prefix_cache.as_mut() {
+            Some(cache) => cache.on_pressure_band(band),
+            None => return,
+        };
+        self.reclaim_prefix_slots(evicted);
+    }
+
+    pub(super) fn clear_prefix_state_after_recreate(&mut self) {
+        if let Some(cache) = self.prefix_cache.as_mut() {
+            let _ = cache.clear();
+        }
+        self.retained_prefix_slots.clear();
     }
 
     /// Record a measured inter-token latency sample (ms) into the fixed-size zero-alloc ring.
@@ -229,6 +329,9 @@ impl<E: BatchEngine> Scheduler<E> {
         s.kv_tokens_capacity = self.admission.effective_kv_token_capacity();
         s.pressure_band = self.admission.pressure_band();
         s.rolling_itl_p95_ms = self.rolling_itl_p95_ms().unwrap_or(0.0);
+        if let Some(cache) = self.prefix_cache.as_ref() {
+            s.prefix_cache = cache.telemetry();
+        }
         s.active_output_buffer_items = self
             .requests
             .values()
@@ -271,9 +374,34 @@ impl<E: BatchEngine> Scheduler<E> {
                 );
             }
             self.seq_owner_gen.clear();
+            self.clear_prefix_state_after_recreate();
             self.admission.reset_all();
             self.snap.context_recreations += 1;
             self.prev_exec_stats = self.engine.exec_stats();
+        }
+
+        // Fail closed on reserved `"__private_seq_"` domains or conflicting compat-key domains.
+        if let Some(cache) = self.prefix_cache.as_ref() {
+            if let Err(err) = cache.resolve_compat_key(
+                spec.isolation_domain.as_deref(),
+                spec.prefix_compat_key.as_ref(),
+            ) {
+                self.snap.rejected_total += 1;
+                self.record_decision(
+                    DecisionReason::RejectedInvalid,
+                    0,
+                    spec.prompt_tokens.len() as u32,
+                );
+                return Err(AdmissionError::InvalidRequest(err.to_string()));
+            }
+        } else if let Err(err) = validate_isolation_domain(spec.isolation_domain.as_deref()) {
+            self.snap.rejected_total += 1;
+            self.record_decision(
+                DecisionReason::RejectedInvalid,
+                0,
+                spec.prompt_tokens.len() as u32,
+            );
+            return Err(AdmissionError::InvalidRequest(err.to_string()));
         }
 
         // Reject permanently impossible requests immediately (never silently truncate or deadlock queue).
@@ -343,6 +471,11 @@ impl<E: BatchEngine> Scheduler<E> {
             recomputing_from_prefix: false,
             offloaded_seq_id: None,
             offloaded_tokens: 0,
+            prefix_cache_pin: None,
+            prefix_cache_indexed: None,
+            prefix_cache_hit: false,
+            prefix_reused_tokens: 0,
+            prefix_stats_recorded: false,
             terminal_emitted: false,
             reclaimed: false,
         };

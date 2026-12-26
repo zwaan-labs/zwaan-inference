@@ -292,8 +292,11 @@ impl<E: BatchEngine> Scheduler<E> {
         let per_tok_ms = eval_ms / (batch_tokens.len().max(1) as f64);
         let after_exec = Instant::now();
 
+        if self.prefix_cache.is_some() {
+            self.sync_prefix_pressure();
+        }
         for item in &plan {
-            if let Some(req) = self.requests.get_mut(&item.req_id) {
+            let index_candidate = if let Some(req) = self.requests.get_mut(&item.req_id) {
                 if item.is_prefill {
                     req.prefill_cursor += item.tokens_len;
                     req.prefill_ms += per_tok_ms * (item.tokens_len as f64);
@@ -302,6 +305,53 @@ impl<E: BatchEngine> Scheduler<E> {
                 }
                 req.committed_kv_tokens += item.tokens_len;
                 self.admission.record_committed(item.tokens_len);
+                if item.is_prefill
+                    && !req.recomputing_from_prefix
+                    && req.prefix_cache_indexed.is_none()
+                    && req.prefill_cursor >= req.spec.prompt_tokens.len()
+                    && self.prefix_cache.is_some()
+                {
+                    req.seq_slot.map(|slot| {
+                        (
+                            req.id,
+                            slot,
+                            req.spec.isolation_domain.clone(),
+                            req.spec.prefix_compat_key.clone(),
+                            req.spec.prompt_tokens.clone(),
+                            req.prefix_reused_tokens,
+                        )
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((rid, slot, req_dom, req_compat_ov, prompt_toks, reused)) = index_candidate
+            {
+                let insert_out = self.prefix_cache.as_mut().and_then(|cache| {
+                    let compat = cache
+                        .resolve_compat_key(req_dom.as_deref(), req_compat_ov.as_ref())
+                        .ok()?;
+                    let aligned = if cache.config().align_to_block_size && compat.block_size > 1 {
+                        let bs = compat.block_size as usize;
+                        (prompt_toks.len() / bs) * bs
+                    } else {
+                        prompt_toks.len()
+                    };
+                    if aligned == 0 || aligned <= reused {
+                        return None;
+                    }
+                    cache.insert_active(compat, &prompt_toks, rid, slot).ok()
+                });
+                if let Some((entry_opt, evicted)) = insert_out {
+                    if let Some(eid) = entry_opt {
+                        if let Some(req) = self.requests.get_mut(&rid) {
+                            req.prefix_cache_indexed = Some(eid);
+                        }
+                    }
+                    self.reclaim_prefix_slots(evicted);
+                }
             }
         }
 
@@ -384,6 +434,28 @@ impl<E: BatchEngine> Scheduler<E> {
 
             if req.first_token_at.is_none() {
                 req.first_token_at = Some(after_exec);
+                if !req.prefix_stats_recorded {
+                    req.prefix_stats_recorded = true;
+                    let ttft_us = after_exec
+                        .saturating_duration_since(req.admitted_at.unwrap_or(req.spec.arrived_at))
+                        .as_micros() as u64;
+                    let prefill_us = (req.prefill_ms * 1000.0).round() as u64;
+                    let uncached_toks = req
+                        .spec
+                        .prompt_tokens
+                        .len()
+                        .saturating_sub(req.prefix_reused_tokens)
+                        as u64;
+                    let is_warm = req.prefix_cache_hit;
+                    if let Some(cache) = self.prefix_cache.as_mut() {
+                        cache.record_request_prefill_outcome(
+                            is_warm,
+                            uncached_toks,
+                            prefill_us,
+                            ttft_us,
+                        );
+                    }
+                }
             } else if let Some(prev) = req.last_token_at {
                 let itl = after_exec.saturating_duration_since(prev).as_secs_f64() * 1000.0;
                 req.itl_sum_ms += itl;

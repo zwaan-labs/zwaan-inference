@@ -11,6 +11,7 @@ use super::Scheduler;
 
 impl<E: BatchEngine> Scheduler<E> {
     pub(super) fn admit_queued(&mut self, now: Instant) -> bool {
+        self.sync_prefix_pressure();
         let mut admitted_any = false;
         let mut idx = 0usize;
         while idx < self.queue.len() {
@@ -142,12 +143,85 @@ impl<E: BatchEngine> Scheduler<E> {
                 }
             }
 
+            // Z7.4a automatic radix prefix lookup runs BEFORE `seq_create()` so matching entries
+            // are pinned (protected from LRU eviction if allocating a destination slot needs to
+            // reclaim an unreferenced retained slot).
+            let mut prefix_hit: Option<(u64, usize, Option<RequestId>, SeqSlot, bool)> = None;
+            let mut prefix_hit_flag = false;
+            if restored_sid.is_none() && !recomputing && fork_parent.is_none() {
+                let req_meta = self.requests.get(&rid).map(|r| {
+                    (
+                        r.spec.isolation_domain.clone(),
+                        r.spec.prefix_compat_key.clone(),
+                        r.spec.prompt_tokens.clone(),
+                    )
+                });
+                if let Some((req_dom, req_compat_ov, prompt_toks)) = req_meta {
+                    if prompt_toks.len() >= 2 {
+                        let max_reuse = prompt_toks.len() - 1;
+                        let lookup_res = self.prefix_cache.as_mut().and_then(|cache| {
+                            let compat = cache
+                                .resolve_compat_key(req_dom.as_deref(), req_compat_ov.as_ref())
+                                .ok()?;
+                            cache
+                                .lookup_longest_prefix(&compat, &prompt_toks, max_reuse)
+                                .ok()
+                                .flatten()
+                        });
+                        if let Some(hit) = lookup_res {
+                            let source_valid = if hit.retained_by_cache {
+                                self.retained_prefix_slots
+                                    .get(&hit.source_slot.seq_id)
+                                    .copied()
+                                    == Some(hit.source_slot)
+                            } else if let Some(owner_id) = hit.source_req_id {
+                                self.seq_owner_gen.get(&hit.source_slot.seq_id).copied()
+                                    == Some((owner_id, hit.source_slot.generation))
+                            } else {
+                                false
+                            };
+                            if source_valid {
+                                prefix_hit = Some((
+                                    hit.entry_id,
+                                    hit.matched_len,
+                                    hit.source_req_id,
+                                    hit.source_slot,
+                                    hit.retained_by_cache,
+                                ));
+                            } else {
+                                let evicted = self
+                                    .prefix_cache
+                                    .as_mut()
+                                    .map(|c| c.abort_lookup_hit(hit.entry_id, hit.matched_len))
+                                    .unwrap_or_default();
+                                self.reclaim_prefix_slots(evicted);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Reclaim unreferenced retained prefix cache slots if active + retained demand exceeds
+            // effective KV token capacity (never evicts the pinned hit above).
+            if self.prefix_cache.is_some() {
+                let adm_snap = self.admission.snapshot();
+                let avail_for_cache = adm_snap
+                    .kv_tokens_capacity
+                    .saturating_sub(adm_snap.kv_tokens_reserved);
+                let evicted = self
+                    .prefix_cache
+                    .as_mut()
+                    .map(|c| c.evict_to_token_budget(avail_for_cache))
+                    .unwrap_or_default();
+                self.reclaim_prefix_slots(evicted);
+            }
+
             let seq_id = if let Some(sid) = restored_sid {
                 sid
             } else {
                 let seq_call = self.seq_create_calls;
                 self.seq_create_calls += 1;
-                let seq_res = if self.faults.fail_seq_create_on_call == Some(seq_call) {
+                let mut seq_res = if self.faults.fail_seq_create_on_call == Some(seq_call) {
                     self.faults.fail_seq_create_on_call = None;
                     Err(crate::engine::EngineError::Native {
                         status: crate::engine::EngineStatus::OutOfMemory,
@@ -156,10 +230,33 @@ impl<E: BatchEngine> Scheduler<E> {
                 } else {
                     self.engine.seq_create()
                 };
+                // Free unreferenced retained prefix cache slots on slot exhaustion and retry.
+                while matches!(
+                    seq_res,
+                    Err(crate::engine::EngineError::Native {
+                        status: crate::engine::EngineStatus::OutOfMemory,
+                        ..
+                    })
+                ) {
+                    let evicted_slot = self.prefix_cache.as_mut().and_then(|c| c.evict_one_lru());
+                    let Some(slot) = evicted_slot else {
+                        break;
+                    };
+                    self.destroy_retained_prefix_slot(slot, false);
+                    seq_res = self.engine.seq_create();
+                }
 
                 let sid = match seq_res {
                     Ok(sid) => sid,
                     Err(err) => {
+                        if let Some((eid, mlen, _, _, _)) = prefix_hit.take() {
+                            let evicted = self
+                                .prefix_cache
+                                .as_mut()
+                                .map(|c| c.abort_lookup_hit(eid, mlen))
+                                .unwrap_or_default();
+                            self.reclaim_prefix_slots(evicted);
+                        }
                         self.admission.release(reserved, 0);
                         self.queue.remove(idx);
                         self.finish_and_reclaim(
@@ -175,6 +272,14 @@ impl<E: BatchEngine> Scheduler<E> {
                 self.snap.seq_alloc_count += 1;
 
                 if let Err(err) = self.engine.seq_set_seed(sid, seed) {
+                    if let Some((eid, mlen, _, _, _)) = prefix_hit.take() {
+                        let evicted = self
+                            .prefix_cache
+                            .as_mut()
+                            .map(|c| c.abort_lookup_hit(eid, mlen))
+                            .unwrap_or_default();
+                        self.reclaim_prefix_slots(evicted);
+                    }
                     let _ = self.engine.seq_destroy(sid);
                     self.snap.seq_reclaim_count += 1;
                     self.admission.release(reserved, 0);
@@ -191,13 +296,40 @@ impl<E: BatchEngine> Scheduler<E> {
                 sid
             };
 
-            // Optional explicit sequence-to-sequence prefix fork (never automatic global lookup).
+            // Optional explicit sequence-to-sequence prefix fork or Z7.4a radix cache COW fork.
             // Enforce exact token-prefix equality, parent slot generation, isolation domain match,
             // and cap at `prompt_len - 1` so at least one prompt token executes to produce logits.
             let mut forked_tokens = restored_tokens;
+            let mut pinned_entry_id: Option<u64> = None;
             if restored_sid.is_some() {
                 if restored_tokens > 0 {
                     self.admission.record_committed(restored_tokens);
+                }
+            } else if let Some((eid, matched_len, _, src_slot, _)) = prefix_hit.take() {
+                let t_fork0 = Instant::now();
+                match self
+                    .engine
+                    .seq_fork_prefix(src_slot.seq_id, seq_id, matched_len as i32)
+                {
+                    Ok(reused) if reused == matched_len as i32 => {
+                        let restore_us = t_fork0.elapsed().as_micros() as u64;
+                        forked_tokens = matched_len;
+                        prefix_hit_flag = true;
+                        pinned_entry_id = Some(eid);
+                        self.admission.record_committed(forked_tokens);
+                        if let Some(cache) = self.prefix_cache.as_mut() {
+                            cache.record_cow_fork_ok(restore_us);
+                        }
+                    }
+                    Ok(_) | Err(_) => {
+                        let _ = self.engine.seq_reset(seq_id);
+                        let evicted = self
+                            .prefix_cache
+                            .as_mut()
+                            .map(|c| c.abort_lookup_hit(eid, matched_len))
+                            .unwrap_or_default();
+                        self.reclaim_prefix_slots(evicted);
+                    }
                 }
             } else if self.cfg.paged_kv && !recomputing {
                 if let Some(parent_id) = fork_parent {
@@ -264,6 +396,9 @@ impl<E: BatchEngine> Scheduler<E> {
                 });
                 req.offloaded_seq_id = None;
                 req.offloaded_tokens = 0;
+                req.prefix_cache_pin = pinned_entry_id;
+                req.prefix_cache_hit = prefix_hit_flag;
+                req.prefix_reused_tokens = if prefix_hit_flag { forked_tokens } else { 0 };
                 req.reserved_tokens = reserved;
                 req.committed_kv_tokens = forked_tokens;
                 req.prefill_cursor = forked_tokens;

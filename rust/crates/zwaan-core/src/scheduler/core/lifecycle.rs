@@ -187,7 +187,7 @@ impl<E: BatchEngine> Scheduler<E> {
         self.admission.release(reserved, committed);
 
         let mut new_count = 0u32;
-        if let Some(req) = self.requests.get_mut(&req_id) {
+        let (pin_id, indexed_id) = if let Some(req) = self.requests.get_mut(&req_id) {
             req.seq_slot = None;
             req.reserved_tokens = 0;
             req.committed_kv_tokens = 0;
@@ -197,6 +197,10 @@ impl<E: BatchEngine> Scheduler<E> {
             req.preemption_count = req.preemption_count.saturating_add(1);
             req.priority_boost = req.priority_boost.saturating_add(1);
             new_count = req.preemption_count;
+            let pins = (req.prefix_cache_pin.take(), req.prefix_cache_indexed.take());
+            req.prefix_cache_hit = false;
+            req.prefix_reused_tokens = 0;
+            req.prefix_stats_recorded = false;
             if offloaded {
                 req.offloaded_seq_id = Some(slot.seq_id);
                 req.offloaded_tokens = committed;
@@ -207,6 +211,20 @@ impl<E: BatchEngine> Scheduler<E> {
                 req.recomputing_from_prefix = has_output;
             }
             let _ = req.transition_preempt_to_queued();
+            pins
+        } else {
+            (None, None)
+        };
+        if let Some(cache) = self.prefix_cache.as_mut() {
+            let mut evicted = Vec::new();
+            if let Some(eid) = pin_id {
+                evicted.extend(cache.release_pin(eid));
+            }
+            if let Some(eid) = indexed_id {
+                let (_, more) = cache.finish_owner(eid, false);
+                evicted.extend(more);
+            }
+            self.reclaim_prefix_slots(evicted);
         }
         self.queue.push_front(req_id);
         self.snap.preemptions_total = self.snap.preemptions_total.saturating_add(1);
@@ -242,6 +260,7 @@ impl<E: BatchEngine> Scheduler<E> {
             if recreated {
                 self.snap.context_recreations += 1;
                 self.prev_exec_stats = self.engine.exec_stats();
+                self.clear_prefix_state_after_recreate();
             }
             for rid in all_active {
                 self.finish_and_reclaim(
@@ -309,14 +328,44 @@ impl<E: BatchEngine> Scheduler<E> {
             let _ = req.transition(outcome);
         }
 
+        // Release prefix-cache pins and either retain a cleanly completed slot or reclaim it.
+        self.sync_prefix_pressure();
+        let pin_id = req.prefix_cache_pin.take();
+        let indexed_id = req.prefix_cache_indexed.take();
+        let slot_owned = req.seq_slot.is_some_and(|s| {
+            self.seq_owner_gen.get(&s.seq_id).copied() == Some((req_id, s.generation))
+        });
+        let allow_retain = outcome == RequestState::Completed
+            && !recreated
+            && !self.engine.is_invalid()
+            && self.engine.caps().n_seq_max > 1
+            && slot_owned;
+        let mut retained_owner_slot = false;
+        let mut prefix_evicted = Vec::new();
+        if let Some(cache) = self.prefix_cache.as_mut() {
+            if let Some(eid) = pin_id {
+                prefix_evicted.extend(cache.release_pin(eid));
+            }
+            if let Some(eid) = indexed_id {
+                let (retained, more) = cache.finish_owner(eid, allow_retain);
+                retained_owner_slot = retained;
+                prefix_evicted.extend(more);
+            }
+        }
+        self.reclaim_prefix_slots(prefix_evicted);
+
         // Reclaim native sequence slot (or host-offloaded slot) + KV budget exactly once.
         if let Some(slot) = req.seq_slot {
             if self.seq_owner_gen.get(&slot.seq_id).copied() == Some((req_id, slot.generation)) {
                 self.seq_owner_gen.remove(&slot.seq_id);
-                if !self.engine.is_invalid() && !recreated {
-                    let _ = self.engine.seq_destroy(slot.seq_id);
+                if retained_owner_slot {
+                    self.retained_prefix_slots.insert(slot.seq_id, slot);
+                } else {
+                    if !self.engine.is_invalid() && !recreated {
+                        let _ = self.engine.seq_destroy(slot.seq_id);
+                    }
+                    self.snap.seq_reclaim_count += 1;
                 }
-                self.snap.seq_reclaim_count += 1;
             }
             self.admission
                 .release(req.reserved_tokens, req.committed_kv_tokens);

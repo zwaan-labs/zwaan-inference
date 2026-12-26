@@ -11,6 +11,7 @@ use crate::engine::SamplingExParams;
 
 use super::policy::PressureBand;
 use super::preemption::PreemptionMode;
+use super::prefix_cache::{PrefixCacheCompatKey, PrefixCacheTelemetry};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RequestId(pub u64);
@@ -484,6 +485,8 @@ pub struct RequestSpec {
     /// Automatic global cross-request prefix caching is intentionally disabled.
     pub fork_from_req: Option<RequestId>,
     pub fork_prefix_len: i32,
+    /// Optional per-request prefix-cache compatibility key override (never bypasses isolation checks).
+    pub prefix_compat_key: Option<PrefixCacheCompatKey>,
     pub arrived_at: Instant,
     pub cancel_flag: Arc<AtomicBool>,
 }
@@ -497,6 +500,7 @@ impl RequestSpec {
             isolation_domain: None,
             fork_from_req: None,
             fork_prefix_len: -1,
+            prefix_compat_key: None,
             arrived_at: Instant::now(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
         }
@@ -525,6 +529,10 @@ pub struct RequestStats {
     pub hol_skips: usize,
     #[serde(default)]
     pub preemption_count: u32,
+    #[serde(default)]
+    pub prefix_cache_hit: bool,
+    #[serde(default)]
+    pub prefix_reused_tokens: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -670,6 +678,8 @@ pub struct SchedulerSnapshot {
     pub preemptions_total: u64,
     #[serde(default)]
     pub aging_promotions_total: u64,
+    #[serde(default)]
+    pub prefix_cache: PrefixCacheTelemetry,
 }
 
 /// Test-only deterministic fault-injection knobs (all disabled by default).

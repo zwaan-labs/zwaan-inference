@@ -391,3 +391,51 @@ Corresponding PRs were closed unmerged (`#3`, `#5`, `#6`, `#7`, `#8`, `#10`, `#1
 - `docker/Dockerfile.cuda` `12.6.3 -> 12.8.0` alignment (evaluate alongside release/packaging maintenance).
 - Explicit `rust-version` MSRV pin in `rust/Cargo.toml` (add with deliberate compatibility policy rather than inside a Dependabot lockfile bump).
 - Any modifications to `publish-pypi.yml`, `release-*.yml`, or release-owned version files.
+
+---
+
+## 11. Queued Master Roadmap Extension — Z10: Global Architecture Consolidation & Adaptive Optimization
+
+> **Status:** **Roadmap extension queued only — DO NOT begin Z10 implementation during Z7.** Held here until the next safe post-`v0.1.0-beta.5` documentation integration checkpoint, when this section will be recorded in canonical `docs/roadmap/post-alpha-backlog.md` (and Z7 closure roadmap notes). Does not interrupt active Z7 workers or Beta.5 release operations.
+
+### Canonical Sprint Order
+
+1. **Z7** — Production Serving & Adaptive Runtime
+2. **Z8** — Model & Format Expansion
+3. **Z9** — Multi-GPU & Distributed Execution
+4. **Z10** — Global Architecture Consolidation & Adaptive Optimization
+5. **Final** — Matched Competitive Validation
+
+### Z10 Scope (Z10.0–Z10.6)
+
+- **Z10.0 — Complete Architecture Mapping:**
+  - Generate a complete architecture map of the integrated system as *actually implemented* (never the intended design).
+  - Map module dependencies, ownership, execution paths, memory lifecycles, synchronization boundaries, and hardware resource flows.
+  - Identify duplicated responsibilities, competing control loops, unnecessary abstraction layers, and architectural bottlenecks.
+- **Z10.1 — Comprehensive Algorithm Audit:**
+  - Review every performance-critical algorithm introduced across Z0–Z9 (time/space complexity, data movement, numerical stability, scalability, hardware suitability).
+  - Compare existing algorithms against credible alternatives using matched benchmarks.
+  - Audit heuristics, thresholds, fallback paths, scheduling policies, cache policies, placement strategies, and admission decisions; identify obsolete early-sprint assumptions.
+- **Z10.2 — Architectural Simplification:**
+  - Remove demonstrably redundant, obsolete, or counterproductive algorithms; consolidate overlapping implementations where correctness and hardware coverage permit.
+  - Eliminate unnecessary allocations, copies, synchronization, and abstraction overhead while preserving necessary hardware-specific fallback paths.
+  - Require correctness and regression evidence before removing any implementation; prefer simpler implementations when performance and correctness are equivalent.
+- **Z10.3 — Hardware-Adaptive Kernels & Autotuning:**
+  - Audit CPU, CUDA, Metal, and other supported backend kernels; implement capability-aware kernel selection based on topology, ISA, tensor shapes, quantization, batch size, context length, and measured execution characteristics.
+  - Evaluate kernel fusion, tiling, vectorization, launch overhead, memory coalescing, and asynchronous execution.
+  - Introduce bounded autotuning with reproducible, hardware-specific tuning profiles; account for tuning overhead and invalidate profiles when relevant hardware, software, or model characteristics change.
+  - Maintain safe fallback implementations and numerical quality guarantees.
+- **Z10.4 — Global Resource Optimization:**
+  - Optimize CPU, GPU, RAM, VRAM, storage, and interconnect utilization jointly; analyze the complete token execution critical path.
+  - Minimize unnecessary data movement and synchronization; improve compute/transfer overlap and heterogeneous execution.
+  - Optimize expert residency, KV management, prefill, decode, and distributed execution as an integrated system.
+- **Z10.5 — Adaptive Control Consolidation:**
+  - Reconcile adaptive policies across placement, scheduler, KV cache, expert cache, kernel dispatch, and multi-device execution.
+  - Detect conflicting decisions, oscillation, duplicated telemetry, and unstable feedback loops; establish consistent resource ownership, safety floors, hysteresis, and policy priorities.
+  - Avoid introducing centralized hot-path bottlenecks; optimize for workload-specific objectives (latency, throughput, memory safety, energy efficiency, serving goodput).
+- **Z10.6 — Final Optimization & Validation:**
+  - Run matched before/after benchmarks for all significant changes; validate numerical correctness, long-running stability, resource safety, and cross-platform compatibility.
+  - Evaluate single-request decode, prefill, concurrent serving, long-context workloads, and distributed inference.
+  - Revisit previously unmet stretch targets, including `40+` decode tok/s and `500+` prefill tok/s on the reference `4 GB` GPU host, without sacrificing correctness or safety.
+  - Preserve public ABI and native-runtime independence contracts unless explicitly authorized otherwise.
+  - Produce a final architecture map, algorithm inventory, optimization report, and reproducible benchmark provenance.

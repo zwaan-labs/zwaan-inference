@@ -122,6 +122,8 @@ struct PagedKvConfig {
     bool                 enable_swa_reclaim = false;
     uint64_t             compat_digest = 0;
     std::string model_sha256;
+    std::string model_sampled_fingerprint;
+    bool        model_identity_verified = true;
     std::string tokenizer_sha256;
     std::string model_revision;
     std::string arch_kind;

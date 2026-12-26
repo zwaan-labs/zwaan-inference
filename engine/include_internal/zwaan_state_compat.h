@@ -123,7 +123,9 @@ struct RecurrentStateSchema {
 
 struct StateCompatDescriptor {
     std::string            isolation_domain;
-    std::string            model_sha256;
+    std::string            model_sha256; // verified full-content SHA-256 ONLY (empty when unverified)
+    std::string            model_sampled_fingerprint;
+    bool                   model_identity_verified = true;
     std::string            tokenizer_sha256;
     std::string            model_revision;
     std::string            arch_name;
@@ -180,7 +182,9 @@ inline StateCompatResult evaluate_state_compatibility(
                 "lossless physical migration requires verified checksum integrity"};
     }
     if (saved.isolation_domain != current.isolation_domain ||
+        !saved.model_identity_verified || !current.model_identity_verified ||
         saved.model_sha256 != current.model_sha256 ||
+        saved.model_sampled_fingerprint != current.model_sampled_fingerprint ||
         saved.tokenizer_sha256 != current.tokenizer_sha256 ||
         saved.model_revision != current.model_revision ||
         saved.arch_name != current.arch_name ||

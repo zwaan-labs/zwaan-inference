@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -213,6 +214,53 @@ public:
     LoaderError read_tensor_slice(const TensorDesc & desc, uint64_t offset, uint64_t nbytes, void * dst) const;
     LoaderError read_shard_slice(uint32_t shard_index, uint64_t offset, uint64_t nbytes, void * dst) const;
 
+    // Positional reads that bypass mmap (`pread_exact`) whenever the shard handle is open,
+    // preventing cold hashing/inspection from faulting file-backed pages into process RssFile.
+    // Falls back to mmap memcpy only if the OS file handle is closed.
+    LoaderError read_tensor_slice_no_rss(const TensorDesc & desc, uint64_t offset, uint64_t nbytes, void * dst) const;
+    LoaderError read_shard_slice_no_rss(uint32_t shard_index, uint64_t offset, uint64_t nbytes, void * dst) const;
+
+    // Live OS metadata for validating cached GGUF digests across mutations/atomic replacements.
+    struct ShardFileStat {
+        std::string path;
+        uint64_t    file_size  = 0;
+        int64_t     mtime_sec  = 0;
+        int64_t     mtime_nsec = 0;
+        uint64_t    dev        = 0;
+        uint64_t    ino        = 0;
+        bool operator==(const ShardFileStat & o) const {
+            return path == o.path && file_size == o.file_size &&
+                   mtime_sec == o.mtime_sec && mtime_nsec == o.mtime_nsec &&
+                   dev == o.dev && ino == o.ino;
+        }
+        bool operator!=(const ShardFileStat & o) const { return !(*this == o); }
+    };
+    struct CachedGgufDigests {
+        bool        is_full_sha256         = false;
+        std::string verified_model_sha256;
+        std::string sampled_fingerprint;
+        std::string tokenizer_sha256;
+        std::string instance_scoped_id;
+        bool        shard_replaced_on_disk = false;
+    };
+    struct DigestCacheState {
+        mutable std::mutex         mu;
+        bool                       valid                  = false;
+        bool                       shard_replaced_on_disk = false;
+        uint64_t                   instance_id            = 0;
+        uint64_t                   instance_gen           = 1;
+        CachedGgufDigests          digests;
+        std::vector<ShardFileStat> shard_stats;
+    };
+    bool query_shard_file_stat(
+        uint32_t        shard_index,
+        bool &          out_is_open,
+        ShardFileStat & out_fd_stat,
+        bool &          out_fd_ok,
+        ShardFileStat & out_path_stat,
+        bool &          out_path_ok) const;
+    DigestCacheState & digest_cache() const { return digest_cache_; }
+
     // Stream sorted "tokenizer.*" KV metadata entries (keys, types, values, arrays) into `sink`.
     void stream_tokenizer_kv(void (*sink)(void * user, const void * data, size_t len), void * user) const;
 
@@ -243,6 +291,7 @@ private:
     uint64_t                               total_tensor_bytes_ = 0;
     uint64_t                               total_mapped_bytes_ = 0;
     bool                                   mapped_ = false;
+    mutable DigestCacheState               digest_cache_;
 };
 
 // Discover expected shard paths for a single-file or split GGUF (`*-00001-of-0000N.gguf`).

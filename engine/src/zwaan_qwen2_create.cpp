@@ -150,13 +150,24 @@ ExecResult Qwen2Runner::create(
             arch.kv_source_layer, use_gpu_kv_eff, r->use_flash_attn_,
             r->cfg_.enable_mixed_kv_dtype, eff_kv_k, eff_kv_v);
 
-    std::string computed_model_sha;
-    std::string computed_tok_sha;
-    const LoaderError dig_err = compute_gguf_identity_digests(model.gguf(), computed_model_sha, computed_tok_sha);
+    GgufIdentityDigests digests{};
+    const LoaderError dig_err = compute_gguf_identity_digests(model.gguf(), digests);
     if (!dig_err.ok()) {
         return {ExecStatus::InternalError, "failed to compute GGUF identity digests: " + dig_err.message};
     }
-    const std::string eff_model_sha = !cfg.model_sha256.empty() ? cfg.model_sha256 : computed_model_sha;
+    const bool caller_verified_sha = !cfg.model_sha256.empty();
+    const bool model_id_verified = !digests.shard_replaced_on_disk && (caller_verified_sha ||
+        (digests.kind == ModelIdentityKind::VerifiedFullSha256 && !digests.verified_model_sha256.empty()));
+    const std::string eff_verified_model_sha = model_id_verified
+        ? (caller_verified_sha ? cfg.model_sha256 : digests.verified_model_sha256)
+        : std::string();
+    // Never bind sampled fingerprints into model_sha256. When identity is not fully verified,
+    // bind intra-context PagedKvConfig::model_sha256 strictly to instance_scoped_id.
+    const std::string eff_paged_model_id = model_id_verified
+        ? eff_verified_model_sha
+        : digests.instance_scoped_id;
+    const std::string eff_sampled_fp = model_id_verified ? std::string() : digests.sampled_fingerprint;
+    const std::string & computed_tok_sha = digests.tokenizer_sha256;
 
     // Build canonical StateCompatDescriptor (covers identity, KV layout, effective attention & recurrent schema).
     uint64_t kv_dig = 14695981039346656037ULL;
@@ -183,8 +194,10 @@ ExecResult Qwen2Runner::create(
     const char * env_rd_compat = std::getenv("ZWAAN_KV_ROT_DISABLE");
     const bool kv_rot_on = !(env_rd_compat && std::strcmp(env_rd_compat, "1") == 0) && any_kv_quant;
     StateCompatDescriptor cd{};
-    cd.model_sha256       = eff_model_sha;
-    cd.tokenizer_sha256   = computed_tok_sha;
+    cd.model_sha256              = eff_verified_model_sha;
+    cd.model_sampled_fingerprint = eff_sampled_fp;
+    cd.model_identity_verified   = model_id_verified;
+    cd.tokenizer_sha256          = computed_tok_sha;
     cd.model_revision     = cfg.model_revision;
     cd.arch_name          = arch.arch_name;
     cd.arch_kind          = arch_kind_name(arch.kind);
@@ -235,6 +248,8 @@ ExecResult Qwen2Runner::create(
     };
     hstr(cd.arch_kind); hstr(cd.rope_config);
     hstr(cd.tokenizer_sha256);
+    hstr(cd.model_sampled_fingerprint);
+    hu64(cd.model_identity_verified ? 1u : 0u);
     hstr(cd.attn_semantics.backend_name); hstr(cd.attn_semantics.device_arch);
     hstr(cd.attn_semantics.kernel_version); hstr(cd.attn_semantics.numerical_flags);
     hu64(static_cast<uint64_t>(cd.attn_semantics.impl));
@@ -284,8 +299,10 @@ ExecResult Qwen2Runner::create(
         pcfg.enable_prefix_cache = cfg.paged_prefix_cache;
         pcfg.enable_checksums    = cfg.paged_checksums;
         pcfg.max_cached_blocks   = cfg.paged_max_cached_blocks;
-        pcfg.model_sha256        = eff_model_sha;
-        pcfg.tokenizer_sha256    = computed_tok_sha;
+        pcfg.model_sha256              = eff_paged_model_id;
+        pcfg.model_sampled_fingerprint = eff_sampled_fp;
+        pcfg.model_identity_verified   = model_id_verified;
+        pcfg.tokenizer_sha256          = computed_tok_sha;
         pcfg.model_revision      = cfg.model_revision;
         pcfg.arch_kind           = arch.arch_name;
         pcfg.rope_config         = "dim=" + std::to_string(arch.rope_dim) + ",base=" + std::to_string(arch.rope_freq_base) + ",scale=" + std::to_string(arch.rope_freq_scale);

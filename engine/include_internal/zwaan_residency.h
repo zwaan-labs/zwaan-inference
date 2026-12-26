@@ -150,6 +150,13 @@ public:
     // Full non-double-counted residency + kernel memory pressure snapshot.
     ResidencySnapshot snapshot(const ZwaanHostMemorySnapshot & host_mem) const;
 
+    // Z10B-01b (D-02): feed live ResidencySnapshot pressure + MoE residency fraction
+    // directly into ExpertCache's single meta-adaptive controller (zero competing loops).
+    void populate_expert_cache_residency_signals(
+        const ZwaanHostMemorySnapshot & host_mem,
+        double &                        out_moe_residency_frac,
+        ZwaanPressureLevel &            out_pressure) const;
+
     const std::vector<TensorResidencyPolicy> & policies() const { return policies_; }
 
 private:

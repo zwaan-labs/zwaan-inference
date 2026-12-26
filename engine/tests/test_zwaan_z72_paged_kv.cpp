@@ -869,6 +869,7 @@ void test_nested_private_fork_rejects_compat_digest_mismatch() {
 }
 
 #include "test_zwaan_z72_paged_kv_b1.inl"
+#include "test_zwaan_z72_paged_kv_b2.inl"
 
 } // namespace
 
@@ -902,6 +903,7 @@ int main() {
     test_fragmentation_and_compaction();
     test_nested_private_fork_rejects_compat_digest_mismatch();
     test_b1_pressure_hysteresis_and_checked_math();
+    test_b2_chained_prefix_attach_and_aba();
 
     if (gpu_be) { ggml_backend_free(gpu_be); }
     if (cpu_be) { ggml_backend_free(cpu_be); }

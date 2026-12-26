@@ -386,6 +386,8 @@ private:
         bool           has_prefix_key    = false;
         bool           has_checksum      = false;
         uint64_t       prefix_hash       = 0;
+        uint32_t       prev_block_id     = std::numeric_limits<uint32_t>::max();
+        uint32_t       prev_block_gen    = 0;
         PrefixIdentity prefix_key;
         uint64_t       checksum          = 0;
         uint64_t       last_access_tick  = 0;
@@ -430,9 +432,17 @@ private:
     PagedKvStatus evict_or_demote_for_tier_locked(KvTier target_tier, std::string * err_out);
     PagedKvStatus copy_all_layers_locked(KvTier src_tier, uint32_t src_slot, KvTier dst_tier, uint32_t dst_slot, uint32_t n_rows, bool async_transfer, ggml_backend_event_t * out_event, std::string * err_out);
     PagedKvStatus can_seal_seq_prefix_locked(int32_t seq_id, int32_t prefix_len, std::string * err_out) const;
-    PagedKvStatus seal_block_locked(BlockHandle h, const PrefixIdentity & id, std::string * err_out);
+    PagedKvStatus seal_block_locked(
+        BlockHandle            h,
+        const PrefixIdentity & id,
+        std::string *          err_out,
+        BlockHandle            prev_h = {},
+        uint64_t               chained_hash = 0,
+        bool                   use_chained_hash = false);
     bool          try_get_slab_offset_locked(KvTier tier, uint32_t slot, int32_t il, bool is_k, size_t & out_off, size_t & out_bytes) const;
     void          unindex_prefix_locked(uint32_t block_id);
+    uint64_t      hash_meta_base_locked(const PrefixIdentity & id) const;
+    uint64_t      hash_chain_step_locked(uint64_t prev_hash, int32_t pos_start, const int32_t * tokens, uint32_t n_valid) const;
     uint64_t      hash_prefix_locked(const PrefixIdentity & id) const;
     PrefixIdentity make_block_prefix_id_locked(int32_t seq_id, uint32_t logical_blk, uint32_t n_valid) const;
     uint64_t      compute_checksum_locked(const BlockEntry & b) const;

@@ -800,6 +800,8 @@ void PagedKvCache::unindex_prefix_locked(uint32_t block_id) {
     }
     b.has_prefix_key = false;
     b.prefix_hash = 0;
+    b.prev_block_id = std::numeric_limits<uint32_t>::max();
+    b.prev_block_gen = 0;
     b.prefix_key = {};
 }
 

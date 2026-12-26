@@ -81,6 +81,7 @@ void MoESplitDecodeExecutor::free_io_buffers() {
     h_embd_ = h_moe_in_ = h_weights_ = h_hit_weights_ = h_miss_sum_ = h_logits_sum_ = nullptr;
     h_d2h_pkt_ = h_hit_pkt_ = nullptr;
     h_topk_ = h_hit_slots_ = h_pos_ = h_argmax_ = nullptr; h_kv_idx_ = h_kv_idx_swa_ = nullptr;
+    pp_scratch_.release();
 }
 
 void MoESplitDecodeExecutor::release_buffers() {

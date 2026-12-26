@@ -14,6 +14,7 @@
 // Dynamic LRU and uncached Markov decode prefetch remain disabled/rejected on PCIe Gen3 x4.
 
 #include "zwaan_admission.h"
+#include "zwaan_expert_cache_meta.h"
 #include "zwaan_routing_trace.h"
 #include "zwaan_weight_loader.h"
 #include "ggml.h"
@@ -306,6 +307,14 @@ struct ExpertCacheConfig {
     uint32_t        lfu_cooldown_tokens  = 8;
     uint32_t        lfu_max_promos_per_tok = 2;
     bool            lfu_warm_start       = true; // Seed from static profile if provided
+    // Z10B-01 (P2): rotating fair-RR layer promotion window (eliminates L0-L5 starvation).
+    bool            lfu_fair_layer_rr    = true;
+    uint32_t        lfu_fair_window_mult = 3u;
+    // Z10B-01b (D-02): opt-in meta-adaptive policy controller (default OFF until live A/B passes).
+    bool            meta_controller_enabled = false;
+    MetaCacheOverrides meta_overrides{};
+    // Z10B-32: opt-in zero-eviction shadow prefetch slots reserved at tail of arena (0 = OFF).
+    uint32_t        shadow_scratch_slots = 0u;
     // Phase C overlap toggle (kept separate so static serial vs overlapped can be isolated).
     bool            overlap_cpu_gpu      = false;
     // Failure/fallback injection for unit/robustness tests only.
@@ -472,6 +481,15 @@ public:
         const int32_t * expert_ids,
         int32_t         n_ids,
         uint64_t        step);
+    // Z10B-32: opt-in zero-eviction shadow prefetch into reserved tail slots (no eviction).
+    int32_t  try_stage_shadow_expert(int32_t layer, int32_t expert_id, uint64_t step);
+    uint32_t main_capacity() const {
+        const uint32_t cap = capacity_slots_.load(std::memory_order_acquire);
+        const uint32_t sh  = std::min(shadow_slots_, cap);
+        return cap - sh;
+    }
+    uint32_t shadow_capacity() const { return std::min(shadow_slots_, capacity_slots_.load(std::memory_order_acquire)); }
+    ExpertCachePolicy active_meta_policy() const { return meta_ctrl_.current_policy(); }
     ExpertArenaTensors arena() const { return arena_; }
     ExpertCacheStats   stats() const;
     ExpertSlotState    slot_state(uint32_t slot) const;
@@ -521,6 +539,7 @@ private:
     void start_promoter();
     void stop_promoter();
     void promoter_loop();
+    float decayed_lfu_score_mut(size_t idx, uint64_t step);
     void maybe_schedule_lfu_promo(int32_t layer, int32_t expert_id, uint64_t step);
 
     const NativeWeightModel * model_           = nullptr;
@@ -556,8 +575,13 @@ private:
 
     // Host-side decayed LFU tracking (accessed only on decode thread).
     std::vector<float>        lfu_scores_;
+    std::vector<uint32_t>     lfu_last_decay_step_;
     uint64_t                  cur_step_        = 0;
     uint32_t                  promos_this_step_ = 0;
+    uint32_t                  victim_scan_cursor_ = 0;
+    uint32_t                  shadow_slots_    = 0;
+    uint32_t                  shadow_cursor_   = 0;
+    MetaAdaptiveExpertController meta_ctrl_{};
 
     // Background promoter state.
     std::mutex                promo_mu_;

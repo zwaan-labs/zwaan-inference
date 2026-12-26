@@ -119,6 +119,21 @@ bool load_argetrc_v1_profile(
     return true;
 }
 
+float ExpertCache::decayed_lfu_score_mut(size_t idx, uint64_t step) {
+    if (idx >= lfu_scores_.size()) { return 0.0f; }
+    if (idx < lfu_last_decay_step_.size() && cfg_.lfu_decay > 0.0 && cfg_.lfu_decay < 1.0) {
+        const uint32_t s32 = static_cast<uint32_t>(step);
+        const uint32_t last = lfu_last_decay_step_[idx];
+        if (s32 > last) {
+            const uint32_t dt = std::min<uint32_t>(s32 - last, 100000u);
+            lfu_scores_[idx] *= std::pow(static_cast<float>(cfg_.lfu_decay), static_cast<float>(dt));
+            if (lfu_scores_[idx] < 1e-4f) { lfu_scores_[idx] = 0.0f; }
+            lfu_last_decay_step_[idx] = s32;
+        }
+    }
+    return lfu_scores_[idx];
+}
+
 void ExpertCache::begin_decode_step(uint64_t step) {
     ScopedDecodeOwner owner_guard(decode_owner_);
     if (!owner_guard) { return; }
@@ -126,13 +141,7 @@ void ExpertCache::begin_decode_step(uint64_t step) {
     cur_step_ = step;
     promos_this_step_ = 0;
     tokens_obs_.fetch_add(1, std::memory_order_relaxed);
-    if (cfg_.mode == ExpertCacheMode::Lfu && cfg_.lfu_decay > 0.0 && cfg_.lfu_decay < 1.0) {
-        const float d = static_cast<float>(cfg_.lfu_decay);
-        for (float & v : lfu_scores_) {
-            v *= d;
-            if (v < 1e-4f) { v = 0.0f; }
-        }
-    }
+    // Z10B-14: lazy O(k) decay replaces the eager O(L*E) float sweep in begin_decode_step.
 }
 
 void ExpertCache::observe_layer_decode(
@@ -155,9 +164,20 @@ void ExpertCache::observe_layer_decode(
         const int32_t eid = topk_ids[j];
         if (eid < 0 || static_cast<uint32_t>(eid) >= n_experts_) { continue; }
         const size_t idx = static_cast<size_t>(layer) * n_experts_ + static_cast<uint32_t>(eid);
-        lfu_scores_[idx] += 1.0f;
+        lfu_scores_[idx] = decayed_lfu_score_mut(idx, step) + 1.0f;
+        if (idx < lfu_last_decay_step_.size()) { lfu_last_decay_step_[idx] = static_cast<uint32_t>(step); }
     }
-    if (promos_this_step_ >= cfg_.lfu_max_promos_per_tok || cancel_flag_.load(std::memory_order_acquire)) { return; }
+    const uint32_t max_promos = cfg_.meta_controller_enabled
+        ? meta_ctrl_.current_params().promotion_budget_per_tok
+        : cfg_.lfu_max_promos_per_tok;
+    if (promos_this_step_ >= max_promos || cancel_flag_.load(std::memory_order_acquire)) { return; }
+    // Z10B-01 (P2): fair round-robin rotating layer window eliminates L0-L5 promotion starvation.
+    if (cfg_.lfu_fair_layer_rr && n_layers_ > 0) {
+        const uint32_t mp = std::max<uint32_t>(1u, max_promos);
+        const uint32_t start_l = static_cast<uint32_t>((step * mp) % n_layers_);
+        const uint32_t dist = (static_cast<uint32_t>(layer) + n_layers_ - start_l) % n_layers_;
+        if (dist >= mp * std::max<uint32_t>(1u, cfg_.lfu_fair_window_mult)) { return; }
+    }
     // Consider the highest-scored missed expert in this layer for low-churn promotion.
     int32_t best_eid = -1;
     float best_sc = static_cast<float>(cfg_.lfu_min_admit_score);
@@ -166,8 +186,9 @@ void ExpertCache::observe_layer_decode(
         if (eid < 0 || static_cast<uint32_t>(eid) >= n_experts_) { continue; }
         const size_t idx = static_cast<size_t>(layer) * n_experts_ + static_cast<uint32_t>(eid);
         if (lookup_[idx].load(std::memory_order_acquire) >= 0) { continue; }
-        if (lfu_scores_[idx] >= best_sc) {
-            best_sc = lfu_scores_[idx];
+        const float sc = decayed_lfu_score_mut(idx, step);
+        if (sc >= best_sc) {
+            best_sc = sc;
             best_eid = eid;
         }
     }
@@ -178,7 +199,7 @@ void ExpertCache::observe_layer_decode(
 
 void ExpertCache::maybe_schedule_lfu_promo(int32_t layer, int32_t expert_id, uint64_t step) {
     const size_t cand_idx = static_cast<size_t>(layer) * n_experts_ + static_cast<uint32_t>(expert_id);
-    const float cand_sc = lfu_scores_[cand_idx];
+    const float cand_sc = decayed_lfu_score_mut(cand_idx, step);
 
     // Prevent queueing the same (layer, expert_id) into two slots concurrently.
     {
@@ -188,32 +209,48 @@ void ExpertCache::maybe_schedule_lfu_promo(int32_t layer, int32_t expert_id, uin
         }
     }
 
-    // Prefer any Free slot first (zero eviction).
+    // Z10B-32: never evict reserved zero-eviction shadow scratch tail slots.
+    const uint32_t main_cap = main_capacity();
+    if (main_cap == 0u) { return; }
+
+    // Z10B-32: when shadow slots exist, check total capacity so free main slots aren't missed.
+    const bool may_have_free = (shadow_slots_ > 0u)
+        ? (resident_slots_.load(std::memory_order_acquire) < arena_.capacity)
+        : (resident_slots_.load(std::memory_order_acquire) < main_cap);
+    const uint32_t n_scan = may_have_free ? main_cap : std::min<uint32_t>(main_cap, 16u);
+    const uint32_t start = victim_scan_cursor_ % main_cap;
     int32_t victim_slot = -1;
     float victim_sc = std::numeric_limits<float>::max();
-    for (uint32_t si = 0; si < arena_.capacity; ++si) {
+    uint32_t scanned = 0u;
+    for (; scanned < n_scan; ++scanned) {
+        const uint32_t si = (start + scanned) % main_cap;
         SlotEntry & s = slots_[si];
         const auto st = static_cast<ExpertSlotState>(s.state.load(std::memory_order_acquire));
         if (st == ExpertSlotState::Free) {
             victim_slot = static_cast<int32_t>(si);
             victim_sc = -1.0f;
+            ++scanned;
             break;
         }
         if (st != ExpertSlotState::Ready || s.refcount.load(std::memory_order_acquire) != 0) { continue; }
         if (step >= s.last_promo_step && (step - s.last_promo_step) < cfg_.lfu_cooldown_tokens) { continue; }
         const float ps = (s.layer >= 0 && s.expert_id >= 0)
-            ? lfu_scores_[static_cast<size_t>(s.layer) * n_experts_ + static_cast<uint32_t>(s.expert_id)]
+            ? decayed_lfu_score_mut(static_cast<size_t>(s.layer) * n_experts_ + static_cast<uint32_t>(s.expert_id), step)
             : 0.0f;
         if (ps < victim_sc) {
             victim_sc = ps;
             victim_slot = static_cast<int32_t>(si);
         }
     }
+    victim_scan_cursor_ = (start + std::max<uint32_t>(1u, scanned)) % main_cap;
     if (victim_slot < 0) {
         promos_busy_.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    if (victim_sc >= 0.0f && cand_sc <= static_cast<float>(cfg_.lfu_hysteresis) * std::max(victim_sc, 1e-6f)) {
+    const double eff_hyst = cfg_.meta_controller_enabled
+        ? meta_ctrl_.current_params().admission_aggressiveness
+        : cfg_.lfu_hysteresis;
+    if (victim_sc >= 0.0f && cand_sc <= static_cast<float>(eff_hyst) * std::max(victim_sc, 1e-6f)) {
         return;
     }
 
@@ -397,6 +434,79 @@ uint32_t ExpertCache::try_fill_free_slots_for_prefill(
     return filled;
 }
 
+int32_t ExpertCache::try_stage_shadow_expert(int32_t layer, int32_t expert_id, uint64_t step) {
+    ScopedDecodeOwner owner_guard(decode_owner_);
+    if (!owner_guard) { return -1; }
+    const uint32_t sh_cap = shadow_capacity();
+    if (sh_cap == 0u || !active_.load(std::memory_order_acquire) || !xfer_backend_ || !stage_ptr_ ||
+        layer < 0 || static_cast<uint32_t>(layer) >= n_layers_ || !raw_descs_[static_cast<size_t>(layer)].valid ||
+        expert_id < 0 || static_cast<uint32_t>(expert_id) >= n_experts_) {
+        return -1;
+    }
+    const size_t idx = static_cast<size_t>(layer) * n_experts_ + static_cast<uint32_t>(expert_id);
+    if (lookup_[idx].load(std::memory_order_acquire) >= 0) {
+        return lookup_[idx].load(std::memory_order_acquire);
+    }
+    flush_promotions();
+    const uint32_t base = main_capacity();
+    for (uint32_t k = 0; k < sh_cap; ++k) {
+        const uint32_t slot = base + ((shadow_cursor_ + k) % sh_cap);
+        SlotEntry & s = slots_[slot];
+        if (s.refcount.load(std::memory_order_acquire) != 0) { continue; }
+        const auto st = static_cast<ExpertSlotState>(s.state.load(std::memory_order_acquire));
+        if (st != ExpertSlotState::Free && st != ExpertSlotState::Ready) { continue; }
+        const int32_t old_l = s.layer;
+        const int32_t old_e = s.expert_id;
+        uint8_t exp_st = static_cast<uint8_t>(st);
+        if (!s.state.compare_exchange_strong(exp_st, static_cast<uint8_t>(ExpertSlotState::Promoting),
+                                             std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            continue;
+        }
+        // Wait for any in-flight GPU compute reading the previous shadow occupant before overwrite.
+        if (s.use_pending.load(std::memory_order_acquire)) {
+            const bool force_sync = s.needs_compute_sync.load(std::memory_order_acquire);
+            if (!force_sync && s.use_event) {
+                ggml_backend_event_synchronize(s.use_event);
+            } else if (!force_sync && s.last_use_event) {
+                ggml_backend_event_synchronize(s.last_use_event);
+            } else if (compute_backend_) {
+                ggml_backend_synchronize(compute_backend_);
+                null_event_sync_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+            }
+            s.last_use_event = nullptr;
+            s.needs_compute_sync.store(false, std::memory_order_relaxed);
+            s.use_pending.store(false, std::memory_order_release);
+        }
+        if (st == ExpertSlotState::Ready && old_l >= 0 && old_e >= 0) {
+            int32_t exp_slot = static_cast<int32_t>(slot);
+            if (lookup_[static_cast<size_t>(old_l) * n_experts_ + static_cast<uint32_t>(old_e)]
+                    .compare_exchange_strong(exp_slot, -1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                resident_slots_.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        }
+        uint64_t bytes = 0;
+        if (!copy_expert_sync_on_backend(xfer_backend_, slot, layer, expert_id, stage_ptr_, stage_cap_, bytes, nullptr, true)) {
+            s.layer = -1;
+            s.expert_id = -1;
+            s.state.store(static_cast<uint8_t>(ExpertSlotState::Free), std::memory_order_release);
+            promos_fail_.fetch_add(1, std::memory_order_relaxed);
+            return -1;
+        }
+        s.layer = layer;
+        s.expert_id = expert_id;
+        s.last_promo_step = step;
+        s.last_use_step = step;
+        resident_slots_.fetch_add(1, std::memory_order_acq_rel);
+        lookup_[idx].store(static_cast<int32_t>(slot), std::memory_order_release);
+        s.state.store(static_cast<uint8_t>(ExpertSlotState::Ready), std::memory_order_release);
+        promo_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+        promos_done_.fetch_add(1, std::memory_order_relaxed);
+        shadow_cursor_ = (shadow_cursor_ + k + 1u) % sh_cap;
+        return static_cast<int32_t>(slot);
+    }
+    return -1;
+}
+
 void ExpertCache::promoter_loop() {
     while (true) {
         PromoJob job{};
@@ -524,8 +634,9 @@ bool ExpertCache::resize_slots(uint32_t new_slots, std::string * err_out) {
             const auto st = static_cast<ExpertSlotState>(slots_[i].state.load(std::memory_order_acquire));
             if ((st == ExpertSlotState::Ready || st == ExpertSlotState::InUse) &&
                 slots_[i].layer >= 0 && slots_[i].expert_id >= 0) {
-                const float sc = lfu_scores_[static_cast<size_t>(slots_[i].layer) * n_experts_ +
-                                             static_cast<uint32_t>(slots_[i].expert_id)];
+                const float sc = decayed_lfu_score_mut(
+                    static_cast<size_t>(slots_[i].layer) * n_experts_ + static_cast<uint32_t>(slots_[i].expert_id),
+                    cur_step_);
                 saved.push_back({sc, slots_[i].layer, slots_[i].expert_id,
                                  slots_[i].last_use_step, slots_[i].last_promo_step});
             }

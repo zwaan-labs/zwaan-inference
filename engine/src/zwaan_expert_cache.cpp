@@ -598,6 +598,17 @@ bool ExpertCache::init(
         lookup_[i].store(-1, std::memory_order_relaxed);
     }
     lfu_scores_.assign(total_pairs, 0.0f);
+    lfu_last_decay_step_.assign(total_pairs, 0u);
+    victim_scan_cursor_ = 0u;
+    shadow_slots_ = (cfg.shadow_scratch_slots > 0u && arena_.capacity > 1u)
+        ? std::min<uint32_t>(cfg.shadow_scratch_slots, arena_.capacity - 1u)
+        : 0u;
+    shadow_cursor_ = 0u;
+    if (cfg.meta_controller_enabled) {
+        ExpertCacheControlBounds b{};
+        b.max_capacity_slots = arena_.capacity - shadow_slots_;
+        meta_ctrl_ = MetaAdaptiveExpertController(cfg.meta_overrides, b);
+    }
     {
         std::lock_guard<std::mutex> lk(promo_mu_);
         in_flight_promo_.assign(total_pairs, 0);
@@ -606,11 +617,20 @@ bool ExpertCache::init(
     // Pin global top-ranked experts from calibration trace (static or warm-start LFU).
     const uint64_t t_pin0 = now_us_ec();
     uint32_t pinned = 0;
+    const uint32_t pin_limit = arena_.capacity - shadow_slots_;
+    uint64_t max_prof_cnt = 1u;
+    if (has_prof && !prof.ranked_global.empty()) {
+        const auto & [tl, te] = prof.ranked_global[0];
+        if (tl < n_layers_ && te < n_experts_) {
+            max_prof_cnt = std::max<uint64_t>(1u, prof.counts[static_cast<size_t>(tl) * n_experts_ + te]);
+        }
+    }
     if (has_prof && (cfg.mode == ExpertCacheMode::Static || cfg.lfu_warm_start)) {
         for (const auto & [l_u16, e_u16] : prof.ranked_global) {
-            if (pinned >= arena_.capacity) { break; }
+            if (pinned >= pin_limit) { break; }
             if (l_u16 >= n_layers_ || !raw_descs_[l_u16].valid || e_u16 >= n_experts_) { continue; }
-            if (prof.counts[static_cast<size_t>(l_u16) * n_experts_ + e_u16] == 0) { break; }
+            const uint64_t cnt = prof.counts[static_cast<size_t>(l_u16) * n_experts_ + e_u16];
+            if (cnt == 0) { break; }
             uint64_t bytes = 0;
             std::string cerr;
             if (!copy_expert_sync_on_backend(xfer_backend_, pinned, l_u16, e_u16, stage_ptr_, stage_cap_, bytes, &cerr)) {
@@ -622,11 +642,15 @@ bool ExpertCache::init(
             s.expert_id = e_u16;
             s.last_use_step = 0;
             s.last_promo_step = 0;
-            lookup_[static_cast<size_t>(l_u16) * n_experts_ + e_u16].store(static_cast<int32_t>(pinned), std::memory_order_release);
+            const size_t idx = static_cast<size_t>(l_u16) * n_experts_ + e_u16;
+            lookup_[idx].store(static_cast<int32_t>(pinned), std::memory_order_release);
             s.state.store(static_cast<uint8_t>(ExpertSlotState::Ready), std::memory_order_release);
             if (cfg.mode == ExpertCacheMode::Lfu) {
-                // Seed LFU scores gently proportional to normalized rank so warm pins aren't immediately thrashed.
-                lfu_scores_[static_cast<size_t>(l_u16) * n_experts_ + e_u16] = 2.0f;
+                // Z10B-14 (P2): rank/count-normalized warm-start score (replaces flat 2.0f) so
+                // genuinely hotter profile experts stay protected over borderline tail pins.
+                const float norm = static_cast<float>(cnt) / static_cast<float>(max_prof_cnt);
+                lfu_scores_[idx] = std::max(1.0f, static_cast<float>(cfg.lfu_min_admit_score) * (1.0f + norm));
+                lfu_last_decay_step_[idx] = 0u;
             }
             pinned++;
         }

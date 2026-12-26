@@ -2,6 +2,7 @@
 // Links ONLY against libggml-base (ZERO libllama dependency, ZERO global singletons).
 
 #include "zwaan_residency.h"
+#include "zwaan_expert_cache_meta.h"
 #include "zwaan_platform.h"
 
 #include <algorithm>
@@ -482,6 +483,15 @@ ResidencySnapshot ResidencyController::snapshot(const ZwaanHostMemorySnapshot & 
     snap.file_resident_bytes    = all_file_res;
     snap.moe_residency_fraction = (moe_tot > 0) ? (static_cast<double>(moe_res) / static_cast<double>(moe_tot)) : 0.0;
     return snap;
+}
+
+void ResidencyController::populate_expert_cache_residency_signals(
+        const ZwaanHostMemorySnapshot & host_mem,
+        double &                        out_moe_residency_frac,
+        ZwaanPressureLevel &            out_pressure) const {
+    const ResidencySnapshot snap = snapshot(host_mem);
+    out_moe_residency_frac = snap.moe_residency_fraction;
+    out_pressure           = snap.pressure_level;
 }
 
 } // namespace zwaan::native

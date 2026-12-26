@@ -47,32 +47,29 @@ inline void emit_pp_io(
     }
 }
 
-struct PpBuffers {
-    ggml_context *        ctx         = nullptr;
-    ggml_backend_buffer_t buf         = nullptr;
-    ggml_gallocr_t        gpu_galloc  = nullptr;
-    ggml_gallocr_t        cpu_galloc  = nullptr;
-    ggml_tensor *         h_state     = nullptr;
-    ggml_tensor *         ffn_inp     = nullptr;
-    ggml_tensor *         moe_in      = nullptr;
-    ggml_tensor *         topk        = nullptr;
-    ggml_tensor *         weights     = nullptr;
-    ggml_tensor *         mlp_out     = nullptr;
-    ggml_tensor *         hit_sum     = nullptr;
-    ggml_tensor *         miss_sum    = nullptr;
-    ggml_tensor *         pos         = nullptr;
-    ggml_tensor *         kv_idx      = nullptr;
-    ggml_tensor *         kv_idx_swa  = nullptr;
-    ggml_tensor *         mask        = nullptr;
-    ggml_tensor *         mask_swa    = nullptr;
+using PpBuffers = MoESplitPrefillScratch;
 
-    ~PpBuffers() {
-        if (cpu_galloc) { ggml_gallocr_free(cpu_galloc); }
-        if (gpu_galloc) { ggml_gallocr_free(gpu_galloc); }
-        if (ctx)        { ggml_free(ctx); }
-        if (buf)        { ggml_backend_buffer_free(buf); }
-    }
-};
+inline bool ensure_reusable_buft_buf(
+        ggml_backend_buffer_type_t buft,
+        ggml_backend_buffer_t &    buf,
+        size_t &                   cap,
+        size_t                     need,
+        size_t                     align) {
+    if (need == 0) { return true; }
+    if (buf && cap >= need) { return true; }
+    const size_t old_cap = cap;
+    if (buf) { ggml_backend_buffer_free(buf); buf = nullptr; cap = 0; }
+    const size_t alloc_sz = align_up_pp(std::max(need, old_cap + old_cap / 2u), align);
+    buf = ggml_backend_buft_alloc_buffer(buft, alloc_sz);
+    if (!buf) { return false; }
+    cap = alloc_sz;
+    return true;
+}
+
+inline ggml_context * init_ctx_from_scratch(std::vector<uint8_t> & scratch, size_t meta_bytes) {
+    if (scratch.size() < meta_bytes) { scratch.resize(meta_bytes); }
+    return ggml_init({meta_bytes, scratch.data(), true});
+}
 
 struct PpPreInputs {
     int32_t               n_tokens = 0;
@@ -389,54 +386,72 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
         return res;
     }
 
-    PpBuffers pp{};
-    pp.ctx = ggml_init({ggml_tensor_overhead() * 24u + 2048u, nullptr, true});
-    if (!pp.ctx) { res.fallback_monolithic = true; return res; }
-    pp.h_state  = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_embd_, n_tokens);
-    pp.ffn_inp  = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_embd_, n_tokens);
-    pp.moe_in   = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_embd_, n_tokens);
-    pp.topk     = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_I32, n_used_, n_tokens);
-    pp.weights  = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_used_, n_tokens);
-    pp.mlp_out  = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_embd_, n_tokens);
-    pp.hit_sum  = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_embd_, n_tokens);
-    pp.miss_sum = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_embd_, n_tokens);
-    pp.pos      = ggml_new_tensor_1d(pp.ctx, GGML_TYPE_I32, n_tokens);
-    pp.kv_idx   = ggml_new_tensor_1d(pp.ctx, GGML_TYPE_I64, n_tokens);
-    if (has_swa_l_)    { pp.kv_idx_swa = ggml_new_tensor_1d(pp.ctx, GGML_TYPE_I64, n_tokens); }
-    if (has_global_l_) { pp.mask       = ggml_new_tensor_4d(pp.ctx, mask_t, n_kv, n_tokens, 1, 1); }
-    if (has_swa_l_)    { pp.mask_swa   = ggml_new_tensor_4d(pp.ctx, mask_t, n_kv_swa, n_tokens, 1, 1); }
+    // Z10B-21: reuse persistent prefill IO/scratch buffers across calls (grow only when needed).
+    PpBuffers & pp = pp_scratch_;
+    const bool shape_match =
+        pp.ctx && pp.buf && pp.gpu_galloc && pp.cpu_galloc &&
+        pp.shape_nt == n_tokens && pp.shape_nkv == n_kv && pp.shape_nkv_swa == n_kv_swa &&
+        pp.shape_mask_t == mask_t && pp.shape_swa_l == has_swa_l_ && pp.shape_glob_l == has_global_l_;
+    if (!shape_match) {
+        if (pp.ctx) { ggml_free(pp.ctx); pp.ctx = nullptr; }
+        pp.h_state = pp.ffn_inp = pp.moe_in = pp.topk = pp.weights = pp.mlp_out = nullptr;
+        pp.hit_sum = pp.miss_sum = pp.pos = pp.kv_idx = pp.kv_idx_swa = pp.mask = pp.mask_swa = nullptr;
+        pp.ctx = ggml_init({ggml_tensor_overhead() * 24u + 2048u, nullptr, true});
+        if (!pp.ctx) { res.fallback_monolithic = true; return res; }
+        pp.h_state  = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_embd_, n_tokens);
+        pp.ffn_inp  = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_embd_, n_tokens);
+        pp.moe_in   = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_embd_, n_tokens);
+        pp.topk     = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_I32, n_used_, n_tokens);
+        pp.weights  = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_used_, n_tokens);
+        pp.mlp_out  = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_embd_, n_tokens);
+        pp.hit_sum  = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_embd_, n_tokens);
+        pp.miss_sum = ggml_new_tensor_2d(pp.ctx, GGML_TYPE_F32, n_embd_, n_tokens);
+        pp.pos      = ggml_new_tensor_1d(pp.ctx, GGML_TYPE_I32, n_tokens);
+        pp.kv_idx   = ggml_new_tensor_1d(pp.ctx, GGML_TYPE_I64, n_tokens);
+        if (has_swa_l_)    { pp.kv_idx_swa = ggml_new_tensor_1d(pp.ctx, GGML_TYPE_I64, n_tokens); }
+        if (has_global_l_) { pp.mask       = ggml_new_tensor_4d(pp.ctx, mask_t, n_kv, n_tokens, 1, 1); }
+        if (has_swa_l_)    { pp.mask_swa   = ggml_new_tensor_4d(pp.ctx, mask_t, n_kv_swa, n_tokens, 1, 1); }
 
-    size_t io_cur = 0;
-    auto plan_t = [&](ggml_tensor * t) -> size_t {
-        if (!t) { return 0; }
-        const size_t off = align_up_pp(io_cur, align);
-        io_cur = off + ggml_backend_buft_get_alloc_size(gpu_buft, t);
-        return off;
-    };
-    const size_t o_h   = plan_t(pp.h_state),  o_fi  = plan_t(pp.ffn_inp), o_mi  = plan_t(pp.moe_in);
-    const size_t o_tk  = plan_t(pp.topk),     o_w   = plan_t(pp.weights), o_mlp = plan_t(pp.mlp_out);
-    const size_t o_hs  = plan_t(pp.hit_sum),  o_ms  = plan_t(pp.miss_sum), o_pos = plan_t(pp.pos);
-    const size_t o_ki  = plan_t(pp.kv_idx),   o_kis = plan_t(pp.kv_idx_swa);
-    const size_t o_mg  = plan_t(pp.mask),     o_msw = plan_t(pp.mask_swa);
+        size_t io_cur = 0;
+        auto plan_t = [&](ggml_tensor * t) -> size_t {
+            if (!t) { return 0; }
+            const size_t off = align_up_pp(io_cur, align);
+            io_cur = off + ggml_backend_buft_get_alloc_size(gpu_buft, t);
+            return off;
+        };
+        const size_t o_h   = plan_t(pp.h_state),  o_fi  = plan_t(pp.ffn_inp), o_mi  = plan_t(pp.moe_in);
+        const size_t o_tk  = plan_t(pp.topk),     o_w   = plan_t(pp.weights), o_mlp = plan_t(pp.mlp_out);
+        const size_t o_hs  = plan_t(pp.hit_sum),  o_ms  = plan_t(pp.miss_sum), o_pos = plan_t(pp.pos);
+        const size_t o_ki  = plan_t(pp.kv_idx),   o_kis = plan_t(pp.kv_idx_swa);
+        const size_t o_mg  = plan_t(pp.mask),     o_msw = plan_t(pp.mask_swa);
 
-    pp.buf = ggml_backend_buft_alloc_buffer(gpu_buft, align_up_pp(io_cur, align));
-    pp.gpu_galloc = ggml_gallocr_new(gpu_buft);
-    pp.cpu_galloc = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
-    if (!pp.buf || !pp.gpu_galloc || !pp.cpu_galloc) {
-        res.fallback_monolithic = true;
-        return res;
-    }
-    uint8_t * base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(pp.buf));
-    auto bind_t = [&](ggml_tensor * t, size_t off) -> bool {
-        return !t || ggml_backend_tensor_alloc(pp.buf, t, base + off) == GGML_STATUS_SUCCESS;
-    };
-    if (!(bind_t(pp.h_state, o_h) && bind_t(pp.ffn_inp, o_fi) && bind_t(pp.moe_in, o_mi) &&
-          bind_t(pp.topk, o_tk) && bind_t(pp.weights, o_w) && bind_t(pp.mlp_out, o_mlp) &&
-          bind_t(pp.hit_sum, o_hs) && bind_t(pp.miss_sum, o_ms) && bind_t(pp.pos, o_pos) &&
-          bind_t(pp.kv_idx, o_ki) && bind_t(pp.kv_idx_swa, o_kis) &&
-          bind_t(pp.mask, o_mg) && bind_t(pp.mask_swa, o_msw))) {
-        res.fallback_monolithic = true;
-        return res;
+        if (!ensure_reusable_buft_buf(gpu_buft, pp.buf, pp.buf_cap, align_up_pp(io_cur, align), align)) {
+            pp.release();
+            res.fallback_monolithic = true;
+            return res;
+        }
+        if (!pp.gpu_galloc) { pp.gpu_galloc = ggml_gallocr_new(gpu_buft); }
+        if (!pp.cpu_galloc) { pp.cpu_galloc = ggml_gallocr_new(ggml_backend_cpu_buffer_type()); }
+        if (!pp.gpu_galloc || !pp.cpu_galloc) {
+            pp.release();
+            res.fallback_monolithic = true;
+            return res;
+        }
+        uint8_t * base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(pp.buf));
+        auto bind_t = [&](ggml_tensor * t, size_t off) -> bool {
+            return !t || ggml_backend_tensor_alloc(pp.buf, t, base + off) == GGML_STATUS_SUCCESS;
+        };
+        if (!(bind_t(pp.h_state, o_h) && bind_t(pp.ffn_inp, o_fi) && bind_t(pp.moe_in, o_mi) &&
+              bind_t(pp.topk, o_tk) && bind_t(pp.weights, o_w) && bind_t(pp.mlp_out, o_mlp) &&
+              bind_t(pp.hit_sum, o_hs) && bind_t(pp.miss_sum, o_ms) && bind_t(pp.pos, o_pos) &&
+              bind_t(pp.kv_idx, o_ki) && bind_t(pp.kv_idx_swa, o_kis) &&
+              bind_t(pp.mask, o_mg) && bind_t(pp.mask_swa, o_msw))) {
+            pp.release();
+            res.fallback_monolithic = true;
+            return res;
+        }
+        pp.shape_nt = n_tokens; pp.shape_nkv = n_kv; pp.shape_nkv_swa = n_kv_swa;
+        pp.shape_mask_t = mask_t; pp.shape_swa_l = has_swa_l_; pp.shape_glob_l = has_global_l_;
     }
 
     const auto arena = cache_->arena();
@@ -450,11 +465,11 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
     ggml_backend_tensor_set(pp.pos, positions, 0, nt * sizeof(int32_t));
     ggml_backend_tensor_set(pp.kv_idx, kv_slots, 0, nt * sizeof(int64_t));
     if (pp.kv_idx_swa) {
-        std::vector<int64_t> swa_slots(nt);
+        pp.swa_slots.resize(nt);
         for (size_t i = 0; i < nt; ++i) {
-            swa_slots[i] = swa_ring ? static_cast<int64_t>(kv_contig->swa_kv_slot(positions[i])) : kv_slots[i];
+            pp.swa_slots[i] = swa_ring ? static_cast<int64_t>(kv_contig->swa_kv_slot(positions[i])) : kv_slots[i];
         }
-        ggml_backend_tensor_set(pp.kv_idx_swa, swa_slots.data(), 0, nt * sizeof(int64_t));
+        ggml_backend_tensor_set(pp.kv_idx_swa, pp.swa_slots.data(), 0, nt * sizeof(int64_t));
     }
     if (pp.mask && mask_global && mask_global_bytes > 0) {
         ggml_backend_tensor_set(pp.mask, mask_global, 0, mask_global_bytes);
@@ -463,14 +478,18 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
         ggml_backend_tensor_set(pp.mask_swa, mask_swa, 0, mask_swa_bytes);
     }
 
-    std::vector<int32_t> h_topk(nu * nt);
-    std::vector<float>   h_weights;
-    std::vector<float>   h_moe_in;
-    std::vector<float>   h_miss_sum;
-    std::vector<int32_t> acquired_slots;
+    pp.h_topk.resize(nu * nt);
+    auto & h_topk         = pp.h_topk;
+    auto & h_weights      = pp.h_weights;
+    auto & h_moe_in       = pp.h_moe_in;
+    auto & h_miss_sum     = pp.h_miss_sum;
+    auto & acquired_slots = pp.acquired_slots;
+    auto & exp_slot_map   = pp.exp_slot_map;
+    auto & uniq_miss      = pp.uniq_miss;
+    acquired_slots.clear();
     acquired_slots.reserve(static_cast<size_t>(std::max<int64_t>(1, arch.moe.n_expert)));
-    std::vector<int32_t> exp_slot_map(static_cast<size_t>(arch.moe.n_expert), -1);
-    std::vector<int32_t> uniq_miss;
+    exp_slot_map.assign(static_cast<size_t>(arch.moe.n_expert), -1);
+    uniq_miss.clear();
 
     bool kv_mutated = false;
     uint64_t syncs = 0;
@@ -508,7 +527,7 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
         {
             const size_t cap = 256;
             const size_t meta = ggml_tensor_overhead() * cap + ggml_graph_overhead_custom(cap, false) + 12288;
-            ggml_context * ctx = ggml_init({meta, nullptr, true});
+            ggml_context * ctx = init_ctx_from_scratch(pp.meta_gpu, meta);
             if (!ctx) { return fail_pp(false, "pp pre_moe ctx alloc failed"); }
             ggml_cgraph * gf = ggml_new_graph_custom(ctx, cap, false);
             build_pp_pre_moe(ctx, gf, *model_, il, pre_in);
@@ -566,20 +585,20 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
 
         if (n_misses == 0) {
             // Fast all-hit GPU path: batched mul_mat_id straight on cache arena + shared FFN + post_moe.
-            std::vector<int32_t> slot_ids(nu * nt);
+            pp.slot_ids.resize(nu * nt);
+            auto & slot_ids = pp.slot_ids;
             for (size_t i = 0; i < nu * nt; ++i) {
                 slot_ids[i] = exp_slot_map[static_cast<size_t>(h_topk[i])];
             }
             const size_t cap = static_cast<size_t>(160 + n_used_ * 4);
             const size_t meta = ggml_tensor_overhead() * cap + ggml_graph_overhead_custom(cap, false) + 8192;
-            ggml_context * ctx = ggml_init({meta, nullptr, true});
+            ggml_context * ctx = init_ctx_from_scratch(pp.meta_gpu, meta);
             if (!ctx) { return fail_pp(false, "pp all-hit ctx alloc failed"); }
             ggml_cgraph * gf = ggml_new_graph_custom(ctx, cap, false);
             ggml_tensor * ids_t = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used_, n_tokens);
-            ggml_backend_buffer_t ids_buf = ggml_backend_buft_alloc_buffer(
-                gpu_buft, ggml_backend_buft_get_alloc_size(gpu_buft, ids_t));
-            if (!ids_buf || ggml_backend_tensor_alloc(ids_buf, ids_t, ggml_backend_buffer_get_base(ids_buf)) != GGML_STATUS_SUCCESS) {
-                if (ids_buf) { ggml_backend_buffer_free(ids_buf); }
+            const size_t ids_need = align_up_pp(ggml_backend_buft_get_alloc_size(gpu_buft, ids_t), align);
+            if (!ensure_reusable_buft_buf(gpu_buft, pp.gpu_tmp_buf, pp.gpu_tmp_cap, ids_need, align) ||
+                ggml_backend_tensor_alloc(pp.gpu_tmp_buf, ids_t, ggml_backend_buffer_get_base(pp.gpu_tmp_buf)) != GGML_STATUS_SUCCESS) {
                 ggml_free(ctx);
                 return fail_pp(false, "pp all-hit ids alloc failed");
             }
@@ -612,7 +631,6 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
             const bool ok = run_gpu_graph(gpu_backend_, pp.gpu_galloc, gf, syncs, /*sync_after=*/false, nullptr, &launched);
             if (!ok) {
                 if (launched) { ggml_backend_synchronize(gpu_backend_); syncs++; }
-                ggml_backend_buffer_free(ids_buf);
                 ggml_free(ctx);
                 return fail_pp(false, "pp all-hit gpu compute failed");
             }
@@ -621,7 +639,6 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
             acquired_slots.clear();
             ggml_backend_synchronize(gpu_backend_);
             syncs++;
-            ggml_backend_buffer_free(ids_buf);
             ggml_free(ctx);
             continue;
         }
@@ -634,14 +651,12 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
             ggml_backend_tensor_get(pp.weights, h_weights.data(), 0, nu * nt * sizeof(float));
             ggml_backend_tensor_get(pp.moe_in, h_moe_in.data(), 0, ne * nt * sizeof(float));
         }
-        std::vector<int32_t> hit_tok, hit_slot, miss_tok, miss_eid;
-        std::vector<float>   hit_w, miss_w;
-        hit_tok.reserve(static_cast<size_t>(n_hits));
-        hit_slot.reserve(static_cast<size_t>(n_hits));
-        hit_w.reserve(static_cast<size_t>(n_hits));
-        miss_tok.reserve(static_cast<size_t>(n_misses));
-        miss_eid.reserve(static_cast<size_t>(n_misses));
-        miss_w.reserve(static_cast<size_t>(n_misses));
+        auto & hit_tok  = pp.hit_tok;  hit_tok.clear();  hit_tok.reserve(static_cast<size_t>(n_hits));
+        auto & hit_slot = pp.hit_slot; hit_slot.clear(); hit_slot.reserve(static_cast<size_t>(n_hits));
+        auto & hit_w    = pp.hit_w;    hit_w.clear();    hit_w.reserve(static_cast<size_t>(n_hits));
+        auto & miss_tok = pp.miss_tok; miss_tok.clear(); miss_tok.reserve(static_cast<size_t>(n_misses));
+        auto & miss_eid = pp.miss_eid; miss_eid.clear(); miss_eid.reserve(static_cast<size_t>(n_misses));
+        auto & miss_w   = pp.miss_w;   miss_w.clear();   miss_w.reserve(static_cast<size_t>(n_misses));
         for (int32_t t = 0; t < n_tokens; ++t) {
             for (int32_t j = 0; j < n_used_; ++j) {
                 const size_t idx = static_cast<size_t>(t) * nu + static_cast<size_t>(j);
@@ -657,13 +672,13 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
         }
 
         ggml_context * gpu_ctx = nullptr;
-        ggml_backend_buffer_t gpu_tmp = nullptr;
         const bool has_sh = is_gemma4_moe_
             ? (lw.ffn_gate && lw.ffn_up && lw.ffn_down)
             : (lw.ffn_gate_shexp && lw.ffn_up_shexp && lw.ffn_down_shexp);
         if (n_hits > 0 || has_sh) {
             const size_t cap = 160;
-            gpu_ctx = ggml_init({ggml_tensor_overhead() * cap + ggml_graph_overhead_custom(cap, false) + 8192, nullptr, true});
+            gpu_ctx = init_ctx_from_scratch(
+                pp.meta_gpu, ggml_tensor_overhead() * cap + ggml_graph_overhead_custom(cap, false) + 8192);
             if (!gpu_ctx) { return fail_pp(false, "pp partial gpu ctx alloc failed"); }
             ggml_cgraph * gf = ggml_new_graph_custom(gpu_ctx, cap, false);
             if (has_sh) {
@@ -677,22 +692,32 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
                 const size_t s1 = align_up_pp(ggml_backend_buft_get_alloc_size(gpu_buft, htok_t), align);
                 const size_t s2 = align_up_pp(ggml_backend_buft_get_alloc_size(gpu_buft, hid_t), align);
                 const size_t s3 = align_up_pp(ggml_backend_buft_get_alloc_size(gpu_buft, hS_t), align);
-                gpu_tmp = ggml_backend_buft_alloc_buffer(gpu_buft, s1 + s2 + s3);
-                if (!gpu_tmp) { ggml_free(gpu_ctx); return fail_pp(false, "pp partial hit tmp alloc failed"); }
-                uint8_t * tb = static_cast<uint8_t *>(ggml_backend_buffer_get_base(gpu_tmp));
-                if (ggml_backend_tensor_alloc(gpu_tmp, htok_t, tb) != GGML_STATUS_SUCCESS ||
-                    ggml_backend_tensor_alloc(gpu_tmp, hid_t,  tb + s1) != GGML_STATUS_SUCCESS ||
-                    ggml_backend_tensor_alloc(gpu_tmp, hS_t,   tb + s1 + s2) != GGML_STATUS_SUCCESS) {
-                    ggml_backend_buffer_free(gpu_tmp); ggml_free(gpu_ctx);
+                if (!ensure_reusable_buft_buf(gpu_buft, pp.gpu_tmp_buf, pp.gpu_tmp_cap, s1 + s2 + s3, align)) {
+                    ggml_free(gpu_ctx); return fail_pp(false, "pp partial hit tmp alloc failed");
+                }
+                uint8_t * tb = static_cast<uint8_t *>(ggml_backend_buffer_get_base(pp.gpu_tmp_buf));
+                if (ggml_backend_tensor_alloc(pp.gpu_tmp_buf, htok_t, tb) != GGML_STATUS_SUCCESS ||
+                    ggml_backend_tensor_alloc(pp.gpu_tmp_buf, hid_t,  tb + s1) != GGML_STATUS_SUCCESS ||
+                    ggml_backend_tensor_alloc(pp.gpu_tmp_buf, hS_t,   tb + s1 + s2) != GGML_STATUS_SUCCESS) {
+                    ggml_free(gpu_ctx);
                     return fail_pp(false, "pp partial hit tmp bind failed");
                 }
-                std::vector<float> hS(static_cast<size_t>(n_hits) * nt, 0.0f);
+                // Z10B-21: sparse O(n_hits) scatter reset + write on persistent buffer (zero allocs / zero full memset).
+                const size_t hs_elems = static_cast<size_t>(n_hits) * nt;
+                if (pp.hS.size() < hs_elems) { pp.hS.resize(hs_elems, 0.0f); }
+                for (size_t zidx : pp.hS_nz_idx) {
+                    if (zidx < pp.hS.size()) { pp.hS[zidx] = 0.0f; }
+                }
+                pp.hS_nz_idx.clear();
+                pp.hS_nz_idx.reserve(static_cast<size_t>(n_hits));
                 for (int32_t hi = 0; hi < n_hits; ++hi) {
-                    hS[static_cast<size_t>(hit_tok[static_cast<size_t>(hi)]) * static_cast<size_t>(n_hits) + static_cast<size_t>(hi)] = hit_w[static_cast<size_t>(hi)];
+                    const size_t flat = static_cast<size_t>(hit_tok[static_cast<size_t>(hi)]) * static_cast<size_t>(n_hits) + static_cast<size_t>(hi);
+                    pp.hS[flat] = hit_w[static_cast<size_t>(hi)];
+                    pp.hS_nz_idx.push_back(flat);
                 }
                 ggml_backend_tensor_set(htok_t, hit_tok.data(),  0, static_cast<size_t>(n_hits) * sizeof(int32_t));
                 ggml_backend_tensor_set(hid_t,  hit_slot.data(), 0, static_cast<size_t>(n_hits) * sizeof(int32_t));
-                ggml_backend_tensor_set(hS_t,   hS.data(),       0, hS.size() * sizeof(float));
+                ggml_backend_tensor_set(hS_t,   pp.hS.data(),    0, hs_elems * sizeof(float));
 
                 ggml_tensor * b_hit = ggml_reshape_3d(gpu_ctx, ggml_get_rows(gpu_ctx, pp.moe_in, htok_t), n_embd_, 1, n_hits);
                 ggml_tensor * gate = nullptr, * up = nullptr;
@@ -716,7 +741,6 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
             bool launched = false;
             if (!run_gpu_graph(gpu_backend_, pp.gpu_galloc, gf, syncs, /*sync_after=*/!overlap_cpu_gpu_, nullptr, &launched)) {
                 if (launched) { ggml_backend_synchronize(gpu_backend_); syncs++; }
-                if (gpu_tmp) { ggml_backend_buffer_free(gpu_tmp); }
                 ggml_free(gpu_ctx);
                 return fail_pp(false, "pp partial gpu branch failed");
             }
@@ -725,9 +749,9 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
         // Run CPU compacted misses concurrently when overlap_cpu_gpu_ is enabled.
         h_miss_sum.assign(ne * nt, 0.0f);
         if (n_misses > 0) {
-            ggml_context * cctx = ggml_init({ggml_tensor_overhead() * 96u + ggml_graph_overhead_custom(96, false) + 4096u, nullptr, true});
+            ggml_context * cctx = init_ctx_from_scratch(
+                pp.meta_cpu, ggml_tensor_overhead() * 96u + ggml_graph_overhead_custom(96, false) + 4096u);
             if (!cctx) {
-                if (gpu_tmp) { ggml_backend_buffer_free(gpu_tmp); }
                 if (gpu_ctx) { ggml_free(gpu_ctx); }
                 return fail_pp(false, "pp partial cpu ctx alloc failed");
             }
@@ -735,12 +759,22 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
             ggml_tensor * c_in   = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, n_embd_, n_tokens);
             ggml_tensor * c_mtok = ggml_new_tensor_1d(cctx, GGML_TYPE_I32, n_misses);
             ggml_tensor * c_mid  = ggml_new_tensor_2d(cctx, GGML_TYPE_I32, 1, n_misses);
-            ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors_from_buft(cctx, ggml_backend_cpu_buffer_type());
-            if (!cbuf) {
+            ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+            const size_t c1 = align_up_pp(ggml_backend_buft_get_alloc_size(cpu_buft, c_in), 64u);
+            const size_t c2 = align_up_pp(ggml_backend_buft_get_alloc_size(cpu_buft, c_mtok), 64u);
+            const size_t c3 = align_up_pp(ggml_backend_buft_get_alloc_size(cpu_buft, c_mid), 64u);
+            if (!ensure_reusable_buft_buf(cpu_buft, pp.cpu_tmp_buf, pp.cpu_tmp_cap, c1 + c2 + c3, 64u)) {
                 ggml_free(cctx);
-                if (gpu_tmp) { ggml_backend_buffer_free(gpu_tmp); }
                 if (gpu_ctx) { ggml_free(gpu_ctx); }
                 return fail_pp(false, "pp partial cpu io alloc failed");
+            }
+            uint8_t * cb = static_cast<uint8_t *>(ggml_backend_buffer_get_base(pp.cpu_tmp_buf));
+            if (ggml_backend_tensor_alloc(pp.cpu_tmp_buf, c_in, cb) != GGML_STATUS_SUCCESS ||
+                ggml_backend_tensor_alloc(pp.cpu_tmp_buf, c_mtok, cb + c1) != GGML_STATUS_SUCCESS ||
+                ggml_backend_tensor_alloc(pp.cpu_tmp_buf, c_mid, cb + c1 + c2) != GGML_STATUS_SUCCESS) {
+                ggml_free(cctx);
+                if (gpu_ctx) { ggml_free(gpu_ctx); }
+                return fail_pp(false, "pp partial cpu io bind failed");
             }
             std::memcpy(c_in->data, h_moe_in.data(), ne * nt * sizeof(float));
             std::memcpy(c_mtok->data, miss_tok.data(), static_cast<size_t>(n_misses) * sizeof(int32_t));
@@ -772,10 +806,8 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
                     for (size_t d = 0; d < ne; ++d) { dst[d] += w * src[d]; }
                 }
             }
-            ggml_backend_buffer_free(cbuf);
             ggml_free(cctx);
             if (!cok) {
-                if (gpu_tmp) { ggml_backend_buffer_free(gpu_tmp); }
                 if (gpu_ctx) { ggml_free(gpu_ctx); }
                 return fail_pp(false, "pp partial cpu miss compute failed");
             }
@@ -788,14 +820,14 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
         }
         if (gpu_ctx) {
             if (overlap_cpu_gpu_) { ggml_backend_synchronize(gpu_backend_); syncs++; }
-            if (gpu_tmp) { ggml_backend_buffer_free(gpu_tmp); }
             ggml_free(gpu_ctx);
         }
 
         // Combine hit_sum + miss_sum + shared_ffn -> h_state for next layer.
         ggml_backend_tensor_set(pp.miss_sum, h_miss_sum.data(), 0, ne * nt * sizeof(float));
         {
-            ggml_context * pctx = ggml_init({ggml_tensor_overhead() * 64u + ggml_graph_overhead_custom(64, false) + 4096u, nullptr, true});
+            ggml_context * pctx = init_ctx_from_scratch(
+                pp.meta_aux, ggml_tensor_overhead() * 64u + ggml_graph_overhead_custom(64, false) + 4096u);
             if (!pctx) { return fail_pp(false, "pp partial post ctx alloc failed"); }
             ggml_cgraph * pgf = ggml_new_graph_custom(pctx, 64, false);
             ggml_tensor * moe = (n_hits == 0) ? pp.miss_sum : ggml_add(pctx, pp.hit_sum, pp.miss_sum);
@@ -812,14 +844,14 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
     if (!out_ids.empty()) {
         const int32_t n_out = static_cast<int32_t>(out_ids.size());
         const bool reuse_io_logits = (n_out == 1 && want_gpu_argmax && io_logits_ && io_argmax_ && io_logits_sum_);
-        ggml_context * lctx = ggml_init({ggml_tensor_overhead() * 64u + ggml_graph_overhead_custom(64, false) + 4096u, nullptr, true});
+        ggml_context * lctx = init_ctx_from_scratch(
+            pp.meta_aux, ggml_tensor_overhead() * 64u + ggml_graph_overhead_custom(64, false) + 4096u);
         if (!lctx) { return fail_pp(false, "pp lm_head ctx alloc failed"); }
         ggml_cgraph * lgf = ggml_new_graph_custom(lctx, 64, false);
         ggml_tensor * oid_t = ggml_new_tensor_1d(lctx, GGML_TYPE_I32, n_out);
-        ggml_backend_buffer_t obuf = ggml_backend_buft_alloc_buffer(
-            gpu_buft, ggml_backend_buft_get_alloc_size(gpu_buft, oid_t));
-        if (!obuf || ggml_backend_tensor_alloc(obuf, oid_t, ggml_backend_buffer_get_base(obuf)) != GGML_STATUS_SUCCESS) {
-            if (obuf) { ggml_backend_buffer_free(obuf); }
+        const size_t obuf_need = align_up_pp(ggml_backend_buft_get_alloc_size(gpu_buft, oid_t), align);
+        if (!ensure_reusable_buft_buf(gpu_buft, pp.gpu_tmp_buf, pp.gpu_tmp_cap, obuf_need, align) ||
+            ggml_backend_tensor_alloc(pp.gpu_tmp_buf, oid_t, ggml_backend_buffer_get_base(pp.gpu_tmp_buf)) != GGML_STATUS_SUCCESS) {
             ggml_free(lctx);
             return fail_pp(false, "pp out_ids alloc failed");
         }
@@ -840,7 +872,6 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
         const bool lok = run_gpu_graph(gpu_backend_, pp.gpu_galloc, lgf, syncs, /*sync_after=*/false, nullptr, &launched);
         if (!lok) {
             if (launched) { ggml_backend_synchronize(gpu_backend_); syncs++; }
-            ggml_backend_buffer_free(obuf);
             ggml_free(lctx);
             return fail_pp(false, "pp lm_head compute failed");
         }
@@ -859,7 +890,6 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
             ggml_backend_synchronize(gpu_backend_);
             syncs++;
         }
-        ggml_backend_buffer_free(obuf);
         ggml_free(lctx);
     }
 

@@ -379,6 +379,31 @@ bool Qwen2Runner::build_graph(
         inp_per_layer = ggml_add(ctx, ple_proj, inp_per_layer);
         ggml_set_name(inp_per_layer, "inp_per_layer");
         inp_per_layer = ggml_permute(ctx, inp_per_layer, 0, 2, 1, 3); // [ple_dim, n_tokens, n_layers]
+        // Z10B-22: consumer-aware adaptive PLE contiguity (STRICTLY DEFAULT OFF until A/B passes).
+        // ZWAAN_PLE_CONT: unset/"0" -> off; "1" -> force ggml_cont; "auto" -> enable only when
+        // inp_per_layer originates on GPU while at least one layer PLE consumer resides on CPU.
+        if (const char * ple_env = std::getenv("ZWAAN_PLE_CONT"); ple_env && ple_env[0] != '\0') {
+            bool do_ple_cont = false;
+            if (std::strcmp(ple_env, "1") == 0) {
+                do_ple_cont = true;
+            } else if (std::strcmp(ple_env, "auto") == 0 && gpu_backend_ && model_->per_layer_model_proj()) {
+                const bool proj_on_gpu = model_->per_layer_model_proj()->buffer &&
+                                         !ggml_backend_buffer_is_host(model_->per_layer_model_proj()->buffer);
+                if (proj_on_gpu) {
+                    for (int64_t il_c = 0; il_c < arch.n_layers; ++il_c) {
+                        const auto & lwc = model_->layers()[static_cast<size_t>(il_c)];
+                        if (lwc.per_layer_inp_gate && lwc.per_layer_inp_gate->buffer &&
+                            ggml_backend_buffer_is_host(lwc.per_layer_inp_gate->buffer)) {
+                            do_ple_cont = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (do_ple_cont) {
+                inp_per_layer = ggml_cont(ctx, inp_per_layer);
+            }
+        }
     }
 
     // 3. Transformer blocks [0 .. n_layers - 1]

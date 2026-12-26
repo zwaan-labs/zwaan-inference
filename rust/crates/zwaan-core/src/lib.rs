@@ -1,3 +1,4 @@
+pub mod adaptive_control;
 pub mod calibration;
 pub mod capabilities;
 pub mod command;

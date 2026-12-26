@@ -606,9 +606,17 @@ pub(crate) fn validate_explicit_ram_reserve(
     resident_mib: f64,
     explicit_ram_reserve_mib: Option<f64>,
 ) -> Result<()> {
-    let Some(res_mib) = explicit_ram_reserve_mib.filter(|v| v.is_finite() && *v > 0.0) else {
+    let Some(res_mib) = explicit_ram_reserve_mib else {
         return Ok(());
     };
+    if !res_mib.is_finite() || res_mib < 0.0 {
+        return Err(ZwaanError::MemoryBudget(format!(
+            "Memory admission rejected (Host RAM reserve guard): explicit ram_reserve ({res_mib}) must be a non-negative finite number."
+        )));
+    }
+    if res_mib == 0.0 {
+        return Ok(());
+    }
     let Some(avail_ram) = avail_ram_mib.filter(|v| v.is_finite() && *v > 0.0) else {
         return Err(ZwaanError::MemoryBudget(format!(
             "Memory admission rejected (Host RAM reserve guard): explicit ram_reserve ({res_mib:.1} MiB) cannot be verified without available host RAM telemetry."
@@ -643,13 +651,27 @@ pub fn validate_memory_admission(
         resident_mib,
         req.explicit_ram_reserve_mib,
     )?;
-    if plan.use_upstream_fit {
-        return Ok(());
-    }
     let explicit_gpu = matches!(
         req.device_mode.to_ascii_lowercase().as_str(),
         "gpu" | "cuda" | "rocm" | "vulkan" | "metal"
     );
+    if plan.use_upstream_fit {
+        if explicit_gpu
+            && req.gpu_usable
+            && req.explicit_n_gpu_layers != Some(0)
+            && req
+                .vram_reserve_mib
+                .is_some_and(|r| r.is_finite() && r > 0.0 && r >= req.free_vram_mib)
+        {
+            return Err(ZwaanError::MemoryBudget(format!(
+                "Memory admission rejected (VRAM reserve conflict): explicit device_mode={} cannot satisfy vram_reserve_mib={:.1} MiB on {:.1} MiB free VRAM.",
+                req.device_mode,
+                req.vram_reserve_mib.unwrap_or(0.0),
+                req.free_vram_mib
+            )));
+        }
+        return Ok(());
+    }
     if explicit_gpu
         && req.gpu_usable
         && req.explicit_n_gpu_layers != Some(0)
@@ -894,5 +916,37 @@ mod tests {
             validate_memory_admission(&plan, &req_auto_bad_ram),
             Err(ZwaanError::MemoryBudget(_))
         ));
+    }
+
+    #[test]
+    fn non_finite_or_negative_ram_reserve_and_upstream_vram_conflict_fail_closed() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let err = validate_explicit_ram_reserve(Some(16_384.0), Some(32_768.0), 0.0, Some(bad))
+                .expect_err("invalid explicit_ram_reserve_mib must fail closed");
+            assert!(
+                matches!(err, ZwaanError::MemoryBudget(_)),
+                "bad={bad} err={err:?}"
+            );
+        }
+        assert!(
+            validate_explicit_ram_reserve(Some(16_384.0), Some(32_768.0), 0.0, Some(0.0)).is_ok()
+        );
+
+        let req_up_vram = UniversalPlanRequest {
+            device_mode: "cuda",
+            backend_kind: GpuBackendKind::Cuda,
+            gpu_usable: true,
+            free_vram_mib: 4_096.0,
+            free_ram_mib: Some(24_000.0),
+            vram_reserve_mib: Some(4_096.0),
+            ..Default::default()
+        };
+        let err = plan_universal_placement(None, &req_up_vram)
+            .expect_err("explicit cuda + reserve >= free VRAM on upstream fit must fail closed");
+        assert!(
+            matches!(err, ZwaanError::MemoryBudget(_))
+                && err.to_string().contains("VRAM reserve conflict"),
+            "err={err:?}"
+        );
     }
 }

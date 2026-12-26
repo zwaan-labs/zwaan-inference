@@ -145,6 +145,11 @@ jobs:
               yaml.safe_load(p.read_text(encoding="utf-8"))
           print("All .github YAML files parsed cleanly")
           '
+      - name: Verify REUSE/SPDX provenance, MANIFEST.in, SECURITY.md sync, and SBOM determinism
+        run: |
+          python3 tools/packaging/verify_provenance.py
+          python3 tools/packaging/verify_provenance.py --self-test
+          python3 tools/packaging/generate_sbom.py --self-test
 
   rust-ci:
     needs: [changes]
@@ -165,6 +170,11 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Format check
         run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        with:
+          tool: cargo-deny
+      - name: Cargo Deny license, advisory, ban, and source check
+        run: cargo deny --manifest-path rust/Cargo.toml --config deny.toml check licenses advisories bans sources
       - name: Strict Clippy check (workspace all-targets)
         run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
       - name: Workspace unit, fixture, and integration tests

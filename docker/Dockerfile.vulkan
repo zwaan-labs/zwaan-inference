@@ -1,6 +1,7 @@
 # Zwaan Inference — Native-only cross-vendor Vulkan build (zero libllama, zero argus.patch)
 # Status: Native-only recipe; Vulkan container build and GPU runtime NOT_TESTED in Z5.1.
-FROM ubuntu:24.04 AS builder
+# Base digest verified from Docker Hub OCI index (library/ubuntu:24.04).
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 ARG LLAMA_CPP_REV=1579b02545274244eb159d204218d8dfab37baf0
@@ -48,7 +49,7 @@ RUN git init -q /tmp/ggml-substrate \
  && cp -a /tmp/ggml-build/bin/. /opt/zwaan/lib/ \
  && cp -a /tmp/engine-out/. /opt/zwaan/lib/
 
-FROM ubuntu:24.04 AS runtime
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl3 libvulkan1 mesa-vulkan-drivers ca-certificates curl \

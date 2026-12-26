@@ -1,12 +1,22 @@
 include LICENSE
+include NOTICE
+include REUSE.toml
+include SECURITY.md
+include deny.toml
 include THIRD_PARTY_LICENSES.txt
 include README.md
 include README_TR.md
 include CHANGELOG.md
 include docs/packaging/pypi-readme.md
+recursive-include .reuse/LICENSES *.txt
 recursive-include include *.h
 recursive-include engine CMakeLists.txt *.h *.cpp
 recursive-include engine/cmake *.cmake CMakeLists.txt
+include engine/patches/ggml-cpu-q40-repack-pr33386.patch
+include scripts/build_backend.sh
+include tools/packaging/*.py
+include tools/packaging/*.cmd
+include tools/packaging/*.json
 recursive-include zwaan *.py
 
 # Exclude legacy reference/oracle trees from native-only source distributions.

@@ -1,0 +1,216 @@
+{
+  "schema_version": "zwaan.z10b.b6_integrated_final_report.v1",
+  "integrated_commit": "61c1824ce8e952f00f264582309ecb6343952d0c",
+  "baseline_commit": "b9894d9c72d5bb536492a3b91015d87205f4bf1c",
+  "env_ref": "env_telemetry_final_dynamic_boost.json",
+  "start_env_drift": {
+    "status": "OK",
+    "drift_detected": false,
+    "dynamic_boost_active": true,
+    "drifts": []
+  },
+  "raw_artifact_ref": "scratch/z10b-results/b6/integrated/wave4_integrated_b6.json",
+  "isolation_report_ref": "docs/measurements/z10b-baseline/power-profile-isolation.md",
+  "safety_gates": {
+    "cooldown_target_c": {"gpu_lt": 75.0, "cpu_le": 65.0},
+    "abort_gate_c": {"gpu_ge": 90.0, "cpu_ge": 95.0},
+    "taint_gpu_ge_c": 92.0,
+    "os_mutations": false,
+    "hw_lock_enforced": true
+  },
+  "step1_gates": {
+    "epistemic_label": "VERIFIED_SYNTHETIC",
+    "cmake_targets": "132/132 OK, 0 errors (unmodified ggml-base)",
+    "abi_symbols": "47/47 exact T zwaan_* match (LC_ALL=C)",
+    "linkage": "ZERO_LIBLLAMA, ZERO_LIBGOMP, corrupt_seq_byte_for_test absent",
+    "cpp_suites": {
+      "test_zwaan_c99_abi": "PASS",
+      "test_zwaan_cpu_isa": "24 PASS, 0 FAIL",
+      "test_zwaan_cpu_threadpool": "79 PASS, 0 FAIL",
+      "test_zwaan_z10b_kernels_live_gpu": "69 PASS, 0 FAIL (pinned_h2d=3.1228 GB/s, pinned_d2h=3.2772 GB/s, ddr_peak=41.5078 GB/s @ 4T)",
+      "test_zwaan_z10b_d04_d10": "36 PASS, 0 FAIL (N=1: 0.0578 vs 0.0688 ms, N=4: 0.0825 vs 0.0906 ms, N=8: 0.1007 vs 0.1359 ms)",
+      "test_zwaan_expert_cache": "PASS (actions=6/6 events=8/8 uma/cg0/frag/timeout/audit=OK max_eval_ns=244)",
+      "test_zwaan_z72_paged_kv": "530 PASS, 0 FAIL (attach_1024=0.009 ms)",
+      "test_zwaan_paged_kv": "485 PASS, 0 FAIL",
+      "test_zwaan_z2_boundary": "neg_detected=6/6 kv_byte_violations=0 rows=99 (timeout 360s)",
+      "test_zwaan_z2_integration": "1043 PASS, 0 FAIL",
+      "test_zwaan_z9_mgpu": "142 PASS, 0 FAIL",
+      "test_zwaan_z8_tokenizer": "323 PASS, 0 FAIL",
+      "test_zwaan_z8_format_quant": "154 PASS, 0 FAIL",
+      "test_zwaan_z8_arch_expansion": "86 PASS, 0 FAIL",
+      "test_zwaan_z4_hybrid": "327 PASS, 0 FAIL",
+      "test_zwaan_z4_hetero_kv": "10 PASS, 0 FAIL",
+      "test_zwaan_z43_moe_qsa_only_qsa": "231 PASS, 0 FAIL",
+      "test_zwaan_prefill_opt": "PASS",
+      "test_zwaan_repack_loader": "101 PASS, 0 FAIL",
+      "test_zwaan_repack_rollback": "214 PASS, 0 FAIL"
+    },
+    "rust": {
+      "cargo_fmt_check": "PASS",
+      "cargo_clippy_all_targets_deny_warnings": "PASS",
+      "cargo_test_workspace": {"passed": 216, "failed": 0, "ignored": 8}
+    },
+    "provenance": {
+      "verify_provenance": "7/7 PASS (files_checked=977, errors=0)",
+      "verify_provenance_self_test": "PASS (negative_cases=6)",
+      "generate_sbom_self_test": "PASS (rust_pkgs=149, py_runtime_deps=0, ggml_rev=1579b0254527, pr33386_sha256=9b1f8482839d)"
+    }
+  },
+  "step2_stage4_ab": [
+    {"cell_id": "qwen25_05b_gpu_z77_z9", "epistemic_label": "VERIFIED_REAL_MODEL", "gate": {"verdict": "PASS", "reasons": [], "deltas": {"decode_tok_s_delta_pct": 6.707, "prefill_tok_s_delta_pct": 11.887, "rss_delta_mib": 0.21, "vram_delta_mib": 0.0, "token_parity_exact": true}, "a_medians": {"decode_tok_s": 321.933, "prefill_tok_s": 7501.455, "rss_mib": 502.17150000000004, "vram_delta_mib": 374.0}, "b_medians": {"decode_tok_s": 343.525, "prefill_tok_s": 8393.12, "rss_mib": 502.383, "vram_delta_mib": 374.0}}, "trials": [{"tag": "qwen25_05b_gpu_z77_z9_A1", "status": "OK", "exit_code": 0, "decode_tok_s": 337.363, "prefill_tok_s": 8014.88, "ttft_ms": 7.98514, "load_ms": 152.215, "gen_tokens_count": 32, "gen_tokens_sha256_16": "126b3d8cc5aef10e", "rss_mib": 502.238, "vram_delta_mib": 374, "kv_mib": 6, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27649.63, "cpu_temp_peak_c": 62.0, "gpu_temp_peak_c": 55.0, "gpu_power_max_w": 32.3, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 1, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null}, {"tag": "qwen25_05b_gpu_z77_z9_B1", "status": "OK", "exit_code": 0, "decode_tok_s": 343.525, "prefill_tok_s": 8393.12, "ttft_ms": 7.62529, "load_ms": 153.975, "gen_tokens_count": 32, "gen_tokens_sha256_16": "126b3d8cc5aef10e", "rss_mib": 502.383, "vram_delta_mib": 374, "kv_mib": 6, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27624.49, "cpu_temp_peak_c": 71.0, "gpu_temp_peak_c": 57.53, "gpu_power_max_w": 29.4, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 0, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null}, {"tag": "qwen25_05b_gpu_z77_z9_A2", "status": "OK", "exit_code": 0, "decode_tok_s": 306.503, "prefill_tok_s": 6988.03, "ttft_ms": 9.15851, "load_ms": 154.427, "gen_tokens_count": 32, "gen_tokens_sha256_16": "126b3d8cc5aef10e", "rss_mib": 502.105, "vram_delta_mib": 374, "kv_mib": 6, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27638.76, "cpu_temp_peak_c": 62.0, "gpu_temp_peak_c": 53.53, "gpu_power_max_w": 13.71, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 0, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null}]},
+    {"cell_id": "qwen25_05b_gpu_z7", "epistemic_label": "VERIFIED_REAL_MODEL", "gate": {"verdict": "PASS", "reasons": [], "deltas": {"decode_tok_s_delta_pct": 0.017, "prefill_tok_s_delta_pct": 0.513, "rss_delta_mib": 0.36, "vram_delta_mib": 0.0, "token_parity_exact": true}, "a_medians": {"decode_tok_s": 340.577, "prefill_tok_s": 14308.3, "rss_mib": 513.037, "vram_delta_mib": 392.0}, "b_medians": {"decode_tok_s": 340.636, "prefill_tok_s": 14381.7, "rss_mib": 513.398, "vram_delta_mib": 392.0}}, "trials": [{"tag": "qwen25_05b_gpu_z7_A1", "status": "OK", "exit_code": 0, "decode_tok_s": 340.658, "prefill_tok_s": 14293.8, "ttft_ms": 17.9098, "load_ms": 153.681, "gen_tokens_count": 128, "gen_tokens_sha256_16": "f5ae33a1006439db", "rss_mib": 513.09, "vram_delta_mib": 392, "kv_mib": 24, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27574.74, "cpu_temp_peak_c": 65.0, "gpu_temp_peak_c": 61.75, "gpu_power_max_w": 58.21, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 0, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null}, {"tag": "qwen25_05b_gpu_z7_B1", "status": "OK", "exit_code": 0, "decode_tok_s": 340.636, "prefill_tok_s": 14381.7, "ttft_ms": 17.8004, "load_ms": 152.747, "gen_tokens_count": 128, "gen_tokens_sha256_16": "f5ae33a1006439db", "rss_mib": 513.398, "vram_delta_mib": 392, "kv_mib": 24, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27597.96, "cpu_temp_peak_c": 72.0, "gpu_temp_peak_c": 61.81, "gpu_power_max_w": 51.34, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 4, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null}, {"tag": "qwen25_05b_gpu_z7_A2", "status": "OK", "exit_code": 0, "decode_tok_s": 340.496, "prefill_tok_s": 14322.8, "ttft_ms": 17.8736, "load_ms": 152.859, "gen_tokens_count": 128, "gen_tokens_sha256_16": "f5ae33a1006439db", "rss_mib": 512.984, "vram_delta_mib": 392, "kv_mib": 24, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27586.7, "cpu_temp_peak_c": 65.0, "gpu_temp_peak_c": 62.47, "gpu_power_max_w": 58.19, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 1, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null}]},
+    {"cell_id": "qwen35_08b_gpu_z7", "epistemic_label": "VERIFIED_REAL_MODEL", "gate": {"verdict": "PASS", "reasons": [], "deltas": {"decode_tok_s_delta_pct": 0.556, "prefill_tok_s_delta_pct": 8.745, "rss_delta_mib": 0.18, "vram_delta_mib": 0.0, "token_parity_exact": true}, "a_medians": {"decode_tok_s": 174.039, "prefill_tok_s": 7757.82, "rss_mib": 521.623, "vram_delta_mib": 612.0}, "b_medians": {"decode_tok_s": 175.006, "prefill_tok_s": 8436.24, "rss_mib": 521.801, "vram_delta_mib": 612.0}}, "trials": [{"tag": "qwen35_08b_gpu_z7_A1", "status": "OK", "exit_code": 0, "decode_tok_s": 175.669, "prefill_tok_s": 8490.46, "ttft_ms": 30.1515, "load_ms": 1519.71, "gen_tokens_count": 64, "gen_tokens_sha256_16": "a92f379bd930a64e", "rss_mib": 521.637, "vram_delta_mib": 612, "kv_mib": 12, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27555.93, "cpu_temp_peak_c": 63.0, "gpu_temp_peak_c": 62.75, "gpu_power_max_w": 52.47, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 0, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null}, {"tag": "qwen35_08b_gpu_z7_B1", "status": "OK", "exit_code": 0, "decode_tok_s": 175.006, "prefill_tok_s": 8436.24, "ttft_ms": 30.3453, "load_ms": 237.821, "gen_tokens_count": 64, "gen_tokens_sha256_16": "a92f379bd930a64e", "rss_mib": 521.801, "vram_delta_mib": 612, "kv_mib": 12, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27591.88, "cpu_temp_peak_c": 66.0, "gpu_temp_peak_c": 62.81, "gpu_power_max_w": 59.71, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 0, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null}, {"tag": "qwen35_08b_gpu_z7_A2", "status": "OK", "exit_code": 0, "decode_tok_s": 172.409, "prefill_tok_s": 7025.18, "ttft_ms": 36.4404, "load_ms": 238.452, "gen_tokens_count": 64, "gen_tokens_sha256_16": "a92f379bd930a64e", "rss_mib": 521.609, "vram_delta_mib": 612, "kv_mib": 12, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27600.19, "cpu_temp_peak_c": 82.0, "gpu_temp_peak_c": 63.47, "gpu_power_max_w": 58.18, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 7, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null}]},
+    {"cell_id": "olmoe_gpu_z7", "epistemic_label": "VERIFIED_REAL_MODEL", "gate": {"verdict": "PASS", "reasons": [], "deltas": {"decode_tok_s_delta_pct": 0.064, "prefill_tok_s_delta_pct": 0.367, "rss_delta_mib": 0.29, "vram_delta_mib": 0.0, "token_parity_exact": true}, "a_medians": {"decode_tok_s": 220.6745, "prefill_tok_s": 2624.365, "rss_mib": 643.7945, "vram_delta_mib": 2618.0}, "b_medians": {"decode_tok_s": 220.815, "prefill_tok_s": 2634.0, "rss_mib": 644.082, "vram_delta_mib": 2618.0}}, "trials": [{"tag": "olmoe_gpu_z7_A1", "status": "OK", "exit_code": 0, "decode_tok_s": 220.635, "prefill_tok_s": 2628.88, "ttft_ms": 48.69, "load_ms": 1667.23, "gen_tokens_count": 64, "gen_tokens_sha256_16": "54618cd13aa78a12", "rss_mib": 643.777, "vram_delta_mib": 2618, "kv_mib": 128, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27456.81, "cpu_temp_peak_c": 64.0, "gpu_temp_peak_c": 64.75, "gpu_power_max_w": 59.83, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 22, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null}, {"tag": "olmoe_gpu_z7_B1", "status": "OK", "exit_code": 0, "decode_tok_s": 220.815, "prefill_tok_s": 2634, "ttft_ms": 48.5952, "load_ms": 866.84, "gen_tokens_count": 64, "gen_tokens_sha256_16": "54618cd13aa78a12", "rss_mib": 644.082, "vram_delta_mib": 2618, "kv_mib": 128, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27471.16, "cpu_temp_peak_c": 89.0, "gpu_temp_peak_c": 65.66, "gpu_power_max_w": 60.46, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 25, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null}, {"tag": "olmoe_gpu_z7_A2", "status": "OK", "exit_code": 0, "decode_tok_s": 220.714, "prefill_tok_s": 2619.85, "ttft_ms": 48.8578, "load_ms": 867.108, "gen_tokens_count": 64, "gen_tokens_sha256_16": "54618cd13aa78a12", "rss_mib": 643.812, "vram_delta_mib": 2618, "kv_mib": 128, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27487.0, "cpu_temp_peak_c": 90.0, "gpu_temp_peak_c": 66.53, "gpu_power_max_w": 60.13, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 32, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null}]}
+  ],
+  "step2_unrun_thermal_blocked": ["qwen25_05b_cpu_z7", "gemma4_e4b_partial_ngl21_z7", "gemma4_26b_moe_cpu_z7", "ZWAAN_PLE_CONT=auto"],
+  "step3_d11": {
+    "attribution": "nootxlm",
+    "exp_a": {
+      "status": "PASS",
+      "epistemic_label": "VERIFIED_REAL_MODEL",
+      "metrics": {
+        "peak_additional_swap_mib": {"value": 0.0, "basis": "measured"},
+        "cumulative_additional_swap_mib": {"value": 0.0, "basis": "measured"},
+        "min_resource_headroom_mib": {"value": 25714.13, "basis": "measured"},
+        "observed_floor_violations": {"value": 0, "basis": "measured"},
+        "enforced_floor_violations": {"value": 0, "basis": "measured"},
+        "time_below_floor_ms": {"value": null, "basis": "unavailable"},
+        "resource_recovery_time_ms": {"value": null, "basis": "unavailable"},
+        "admission_count": {"value": 3, "basis": "measured"},
+        "rejection_count": {"value": 0, "basis": "measured"},
+        "model_readiness_latency_ms": {"value": 152.62, "basis": "measured"},
+        "per_run_decode_tok_s": [337.354, 342.026, 341.637],
+        "sequence_throughput_tok_s": {"value": 55.268, "basis": "estimated"},
+        "reclamation_efficiency_pct": {"value": null, "basis": "unavailable"},
+        "residual_allocations_mib": {"value": null, "basis": "unavailable"},
+        "fragmentation_ratio": {"value": null, "basis": "unavailable"},
+        "telemetry_overhead_pct": {"value": null, "basis": "unavailable"},
+        "watchdog_interventions": {"value": 0, "basis": "measured"},
+        "successful_completion_ratio": {"value": 1.0, "basis": "measured"}
+      }
+    },
+    "exp_b": {
+      "status": "PASS",
+      "epistemic_label": "VERIFIED_REAL_MODEL",
+      "recovery_timed_out": false,
+      "metrics": {
+        "peak_additional_swap_mib": {"value": 0.0, "basis": "measured"},
+        "cumulative_additional_swap_mib": {"value": 0.0, "basis": "measured"},
+        "min_resource_headroom_mib": {"value": 25723.28, "basis": "measured"},
+        "observed_floor_violations": {"value": 0, "basis": "measured"},
+        "enforced_floor_violations": {"value": 0, "basis": "measured"},
+        "time_below_floor_ms": {"value": null, "basis": "unavailable"},
+        "resource_recovery_time_ms": {"value": 0.06, "basis": "measured"},
+        "admission_count": {"value": 3, "basis": "measured"},
+        "rejection_count": {"value": 0, "basis": "measured"},
+        "model_readiness_latency_ms": {"value": 152.06, "basis": "measured"},
+        "per_run_decode_tok_s": [338.416, 341.804, 340.324],
+        "sequence_throughput_tok_s": {"value": 53.948, "basis": "estimated"},
+        "reclamation_efficiency_pct": {"value": null, "basis": "unavailable"},
+        "residual_allocations_mib": {"value": null, "basis": "unavailable"},
+        "fragmentation_ratio": {"value": null, "basis": "unavailable"},
+        "telemetry_overhead_pct": {"value": null, "basis": "unavailable"},
+        "watchdog_interventions": {"value": 0, "basis": "measured"},
+        "successful_completion_ratio": {"value": 1.0, "basis": "measured"}
+      }
+    },
+    "exp_c": {
+      "status": "FAIL",
+      "failure_classification": "CPU_THERMAL_GATE_ABORT (96.0C >= 95.0C), swap_delta=0.0 MiB",
+      "matched_expert_cache_slots": 400,
+      "metrics": {
+        "peak_additional_swap_mib": {"value": 0.0, "basis": "measured"},
+        "cumulative_additional_swap_mib": {"value": 0.0, "basis": "measured"},
+        "min_resource_headroom_mib": {"value": 25516.64, "basis": "measured"},
+        "observed_floor_violations": {"value": 0, "basis": "measured"},
+        "enforced_floor_violations": {"value": 0, "basis": "measured"},
+        "time_below_floor_ms": {"value": null, "basis": "unavailable"},
+        "resource_recovery_time_ms": {"value": null, "basis": "unavailable"},
+        "admission_count": {"value": 3, "basis": "measured"},
+        "rejection_count": {"value": 0, "basis": "measured"},
+        "model_readiness_latency_ms": {"value": 82.24, "basis": "measured"},
+        "per_run_decode_tok_s": [111.322],
+        "sequence_throughput_tok_s": {"value": 9.939, "basis": "estimated"},
+        "reclamation_efficiency_pct": {"value": null, "basis": "unavailable"},
+        "residual_allocations_mib": {"value": null, "basis": "unavailable"},
+        "fragmentation_ratio": {"value": null, "basis": "unavailable"},
+        "telemetry_overhead_pct": {"value": null, "basis": "unavailable"},
+        "watchdog_interventions": {"value": 2, "basis": "measured"},
+        "successful_completion_ratio": {"value": 0.3333, "basis": "measured"}
+      },
+      "runs": [
+        {"tag": "expC_repack_off", "status": "ABORTED", "exit_code": -15, "decode_tok_s": null, "prefill_tok_s": null, "ttft_ms": null, "load_ms": null, "gen_tokens_count": 0, "gen_tokens_sha256_16": null, "rss_mib": null, "vram_delta_mib": null, "kv_mib": null, "repack_anon_mib": null, "repack_skipped_reason": null, "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27428.74, "cpu_temp_peak_c": 96.0, "gpu_temp_peak_c": 58.25, "gpu_power_max_w": 23.78, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 261, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": "thermal_abort:cpu=96.0C>=95.0C"},
+        {"tag": "expC_repack_on", "status": "ABORTED", "exit_code": -15, "decode_tok_s": null, "prefill_tok_s": null, "ttft_ms": null, "load_ms": null, "gen_tokens_count": 0, "gen_tokens_sha256_16": null, "rss_mib": null, "vram_delta_mib": null, "kv_mib": null, "repack_anon_mib": null, "repack_skipped_reason": null, "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27518.22, "cpu_temp_peak_c": 96.0, "gpu_temp_peak_c": 55.88, "gpu_power_max_w": 16.67, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 63, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": "thermal_abort:cpu=96.0C>=95.0C"},
+        {"tag": "expC_default", "status": "OK", "exit_code": 0, "decode_tok_s": 111.322, "prefill_tok_s": 174.976, "ttft_ms": 365.765, "load_ms": 82.2388, "gen_tokens_count": 64, "gen_tokens_sha256_16": "a04286ea59c3d0b2", "rss_mib": 2495.82, "vram_delta_mib": 1212, "kv_mib": 64, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27440.59, "cpu_temp_peak_c": 94.0, "gpu_temp_peak_c": 59.47, "gpu_power_max_w": 32.89, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 416, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null}
+      ]
+    },
+    "exp_d": {
+      "1_repeated_same_model": [
+        {"tag": "expD1_a", "status": "OK", "exit_code": 0, "decode_tok_s": 343.483, "prefill_tok_s": 8377.67, "ttft_ms": 7.63936, "load_ms": 152.117, "gen_tokens_count": 32, "gen_tokens_sha256_16": "126b3d8cc5aef10e", "rss_mib": 502.457, "vram_delta_mib": 374, "kv_mib": 6, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27651.68, "cpu_temp_peak_c": 63.0, "gpu_temp_peak_c": 62.31, "gpu_power_max_w": 20.85, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 10, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null},
+        {"tag": "expD1_b", "status": "OK", "exit_code": 0, "decode_tok_s": 343.72, "prefill_tok_s": 8372.6, "ttft_ms": 7.64398, "load_ms": 153.751, "gen_tokens_count": 32, "gen_tokens_sha256_16": "126b3d8cc5aef10e", "rss_mib": 502.34, "vram_delta_mib": 374, "kv_mib": 6, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27665.97, "cpu_temp_peak_c": 63.0, "gpu_temp_peak_c": 63.5, "gpu_power_max_w": 30.15, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 18, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null}
+      ],
+      "2_architecture_switch": [
+        {"tag": "expD2_q25", "status": "OK", "exit_code": 0, "decode_tok_s": 343.16, "prefill_tok_s": 8280.16, "ttft_ms": 7.72931, "load_ms": 152.31, "gen_tokens_count": 32, "gen_tokens_sha256_16": "126b3d8cc5aef10e", "rss_mib": 502.301, "vram_delta_mib": 374, "kv_mib": 6, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27650.48, "cpu_temp_peak_c": 65.0, "gpu_temp_peak_c": 63.06, "gpu_power_max_w": 30.13, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 11, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null},
+        {"tag": "expD2_q35", "status": "OK", "exit_code": 0, "decode_tok_s": 175.688, "prefill_tok_s": 4976.85, "ttft_ms": 12.8596, "load_ms": 239.855, "gen_tokens_count": 32, "gen_tokens_sha256_16": "30571aa7422e9e67", "rss_mib": 521.891, "vram_delta_mib": 608, "kv_mib": 6, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27595.55, "cpu_temp_peak_c": 88.0, "gpu_temp_peak_c": 63.03, "gpu_power_max_w": 36.95, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 14, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null}
+      ],
+      "3_quantization_switch": [
+        {"tag": "expD3_q40", "status": "OK", "exit_code": 0, "decode_tok_s": 328.085, "prefill_tok_s": 7796.05, "ttft_ms": 8.20929, "load_ms": 152.186, "gen_tokens_count": 32, "gen_tokens_sha256_16": "126b3d8cc5aef10e", "rss_mib": 502.379, "vram_delta_mib": 374, "kv_mib": 6, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27679.18, "cpu_temp_peak_c": 63.0, "gpu_temp_peak_c": 59.38, "gpu_power_max_w": 17.83, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 10, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null},
+        {"tag": "expD3_q4km", "status": "OK", "exit_code": 0, "decode_tok_s": 301.184, "prefill_tok_s": 6407.89, "ttft_ms": 9.98768, "load_ms": 1325.7, "gen_tokens_count": 32, "gen_tokens_sha256_16": "126b3d8cc5aef10e", "rss_mib": 534.734, "vram_delta_mib": 416, "kv_mib": 6, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27566.2, "cpu_temp_peak_c": 63.0, "gpu_temp_peak_c": 61.81, "gpu_power_max_w": 25.09, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 1, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null}
+      ],
+      "4_short_to_long_context": [
+        {"tag": "expD4_c512", "status": "OK", "exit_code": 0, "decode_tok_s": 343.552, "prefill_tok_s": 8376.36, "ttft_ms": 7.64055, "load_ms": 151.997, "gen_tokens_count": 32, "gen_tokens_sha256_16": "126b3d8cc5aef10e", "rss_mib": 502.395, "vram_delta_mib": 374, "kv_mib": 6, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27523.88, "cpu_temp_peak_c": 71.0, "gpu_temp_peak_c": 61.25, "gpu_power_max_w": 30.18, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 3, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null},
+        {"tag": "expD4_c8192", "status": "OK", "exit_code": 0, "decode_tok_s": 335.438, "prefill_tok_s": 15270.5, "ttft_ms": 33.5287, "load_ms": 153.228, "gen_tokens_count": 32, "gen_tokens_sha256_16": "3c9ad210c1c16538", "rss_mib": 531.273, "vram_delta_mib": 470, "kv_mib": 96, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27571.35, "cpu_temp_peak_c": 66.0, "gpu_temp_peak_c": 63.16, "gpu_power_max_w": 19.8, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 1, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null}
+      ],
+      "5_serving_then_model_switch": {"status": "NOT_TESTED", "reason": "Covered structurally by Z7 zwaand 5x switch; deferred on Stage 4 thermal host."},
+      "6_failed_alloc_then_valid_workload": [
+        {"tag": "expD6_tiny_vram_fail", "status": "FAILED", "exit_code": 1, "decode_tok_s": null, "prefill_tok_s": null, "ttft_ms": null, "load_ms": null, "gen_tokens_count": 0, "gen_tokens_sha256_16": null, "rss_mib": null, "vram_delta_mib": null, "kv_mib": null, "repack_anon_mib": null, "repack_skipped_reason": null, "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27695.12, "cpu_temp_peak_c": 54.0, "gpu_temp_peak_c": 56.19, "gpu_power_max_w": 17.77, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 0, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null},
+        {"tag": "expD6_valid_recovery", "status": "OK", "exit_code": 0, "decode_tok_s": 343.278, "prefill_tok_s": 8325.21, "ttft_ms": 7.6875, "load_ms": 151.894, "gen_tokens_count": 32, "gen_tokens_sha256_16": "126b3d8cc5aef10e", "rss_mib": 502.488, "vram_delta_mib": 374, "kv_mib": 6, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27523.56, "cpu_temp_peak_c": 62.0, "gpu_temp_peak_c": 59.75, "gpu_power_max_w": 25.95, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 2, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null}
+      ],
+      "7_cancel_then_recovery": {"status": "NOT_TESTED", "reason": "Covered by Z7 SSE abort soak (11.71 ms reclaim); unrun on Stage 4 integrated zwaand."},
+      "8_multi_gpu_placement_change": {"status": "HARDWARE_BLOCKED", "reason": "Single discrete RTX 3050 Ti GPU on host."}
+    },
+    "d11_s6_verdict": "No memory/swap failure on olmoe Exp C (swap_delta=0.0 MiB); both aborts hit CPU thermal gate (96.0C >= 95.0C). Historical gemma-4-26B sequential repacking failure cannot be reproduced under intact 95C CPU gate. pr33386.patch remains INTERIM_RETAINED (D-04)."
+  },
+  "step4_issue39_and_benny": {
+    "measured_context_runs_label": "VERIFIED_REAL_MODEL",
+    "amortized_economics_label": "ANALYTICAL",
+    "measured_context_runs": [
+      {"tag": "issue39_c2048_p512", "status": "OK", "exit_code": 0, "decode_tok_s": 335.682, "prefill_tok_s": 15307.8, "ttft_ms": 33.447, "load_ms": 152.29, "gen_tokens_count": 32, "gen_tokens_sha256_16": "3c9ad210c1c16538", "rss_mib": 525.348, "vram_delta_mib": 392, "kv_mib": 24, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27613.05, "cpu_temp_peak_c": 61.0, "gpu_temp_peak_c": 62.53, "gpu_power_max_w": 33.9, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 0, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null, "amortized_8pct_analytical": {"hit_rate": 0.08, "compatible_hit_rate": 0.08, "amortized_ttft_ms": 31.0597, "amortized_speedup_vs_cold": 1.0769, "lookup_ms": 0.0045, "warm_ttft_ms": 3.5, "restore_ms": 0.05, "break_even_hit_rate": 0.000151}, "amortized_100pct_analytical": {"hit_rate": 1.0, "compatible_hit_rate": 1.0, "amortized_ttft_ms": 3.5545, "amortized_speedup_vs_cold": 9.4098, "lookup_ms": 0.0045, "warm_ttft_ms": 3.5, "restore_ms": 0.05, "break_even_hit_rate": 0.000151}},
+      {"tag": "issue39_c8192_p2048", "status": "OK", "exit_code": 0, "decode_tok_s": 321.441, "prefill_tok_s": 13955.6, "ttft_ms": 146.751, "load_ms": 152.211, "gen_tokens_count": 32, "gen_tokens_sha256_16": "0870c9bb86b27c54", "rss_mib": 552.316, "vram_delta_mib": 470, "kv_mib": 96, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27503.13, "cpu_temp_peak_c": 87.0, "gpu_temp_peak_c": 64.31, "gpu_power_max_w": 48.15, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 19, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null, "amortized_8pct_analytical": {"hit_rate": 0.08, "compatible_hit_rate": 0.08, "amortized_ttft_ms": 135.3129, "amortized_speedup_vs_cold": 1.0845, "lookup_ms": 0.018, "warm_ttft_ms": 3.5, "restore_ms": 0.05, "break_even_hit_rate": 0.000126}, "amortized_100pct_analytical": {"hit_rate": 1.0, "compatible_hit_rate": 1.0, "amortized_ttft_ms": 3.568, "amortized_speedup_vs_cold": 41.1298, "lookup_ms": 0.018, "warm_ttft_ms": 3.5, "restore_ms": 0.05, "break_even_hit_rate": 0.000126}},
+      {"tag": "issue39_c16384_p2048", "status": "OK", "exit_code": 0, "decode_tok_s": 320.815, "prefill_tok_s": 13910.8, "ttft_ms": 147.224, "load_ms": 152.257, "gen_tokens_count": 32, "gen_tokens_sha256_16": "0870c9bb86b27c54", "rss_mib": 560.262, "vram_delta_mib": 574, "kv_mib": 192, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27569.87, "cpu_temp_peak_c": 66.0, "gpu_temp_peak_c": 64.16, "gpu_power_max_w": 46.8, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 4, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null, "amortized_8pct_analytical": {"hit_rate": 0.08, "compatible_hit_rate": 0.08, "amortized_ttft_ms": 135.7481, "amortized_speedup_vs_cold": 1.0845, "lookup_ms": 0.018, "warm_ttft_ms": 3.5, "restore_ms": 0.05, "break_even_hit_rate": 0.000125}, "amortized_100pct_analytical": {"hit_rate": 1.0, "compatible_hit_rate": 1.0, "amortized_ttft_ms": 3.568, "amortized_speedup_vs_cold": 41.2623, "lookup_ms": 0.018, "warm_ttft_ms": 3.5, "restore_ms": 0.05, "break_even_hit_rate": 0.000125}},
+      {"tag": "issue39_c32768_p2048", "status": "OK", "exit_code": 0, "decode_tok_s": 320.693, "prefill_tok_s": 13459.6, "ttft_ms": 152.16, "load_ms": 152.433, "gen_tokens_count": 32, "gen_tokens_sha256_16": "0870c9bb86b27c54", "rss_mib": 576.473, "vram_delta_mib": 782, "kv_mib": 384, "repack_anon_mib": 0, "repack_skipped_reason": "not_requested", "swap_delta_peak_mib": 0.0, "mem_avail_min_mib": 27590.35, "cpu_temp_peak_c": 93.0, "gpu_temp_peak_c": 65.5, "gpu_power_max_w": 42.85, "gpu_enforced_limit_max_w": 90.0, "sustained_gpu_above_60w": "NOT_OBSERVED", "pkg_throttle_delta": 32, "nvml_power_glitch_samples": 0, "drift_status": "OK", "tainted": false, "abort_reason": null, "amortized_8pct_analytical": {"hit_rate": 0.08, "compatible_hit_rate": 0.08, "amortized_ttft_ms": 140.2892, "amortized_speedup_vs_cold": 1.0846, "lookup_ms": 0.018, "warm_ttft_ms": 3.5, "restore_ms": 0.05, "break_even_hit_rate": 0.000121}, "amortized_100pct_analytical": {"hit_rate": 1.0, "compatible_hit_rate": 1.0, "amortized_ttft_ms": 3.568, "amortized_speedup_vs_cold": 42.6457, "lookup_ms": 0.018, "warm_ttft_ms": 3.5, "restore_ms": 0.05, "break_even_hit_rate": 0.000121}}
+    ],
+    "context_65536_plan": {"n_ctx": 65536, "est_kv_mib": 768.0, "usable_vram_mib": 3198.0, "status": "NOT_TESTED", "planner_status": "PLANNED"},
+    "benny_93": {
+      "attribution": "Benny Labs",
+      "matched_capacity_slots": 400,
+      "prompt_set_digests": {
+        "disjoint": true,
+        "profile_prompt_set_sha256": "feea918becfec9b9b12b5e82ed684a77e09c00162c71d9965fe64437ecf5243a",
+        "eval_in_domain_sha256": "0da59a11c39cbfb14318d0ed4bf91517cf5b7f20c2cb2adbca451efd354cbc80",
+        "eval_out_of_domain_sha256": "b8f78f732b2996b51f5078aac8809e9aa3900c7f941e7d0d3a87c48282a1f73d",
+        "counts": {"profile": 4, "eval_in_domain": 4, "eval_out_of_domain": 4}
+      },
+      "live_sweep_status": "NOT_TESTED",
+      "reason": "Deferred under 95C CPU thermal gate; ARGETRC trace replay verified in test_zwaan_expert_cache."
+    }
+  },
+  "step5_external_hw_and_competitors": {
+    "report_ref": "docs/measurements/z10b-validation/external-hw-and-competitors.md",
+    "llama_cpp_1579b02": "AVAILABLE (prebuilt oracle)",
+    "ferrous_llm_e0fa06a": "NOT_TESTED (unbuilt)",
+    "ik_llama_cpp": "NOT_TESTED (absent)",
+    "colab_cli": "NOT_TESTED (installed, sessions.json empty, no paid session started)",
+    "multi_gpu_8_to_80gb_metal_rocm_vulkan_qwen4_pp_gt_2048": "HARDWARE_BLOCKED",
+    "local_cuda_12_8": "NOT_TESTED"
+  },
+  "policy_defaults": {
+    "q4_0_kv": "EXPERIMENTAL (off by default)",
+    "legacy_naive_dynamic_lru": "NO-GO",
+    "meta_controller_enabled": false,
+    "zwaan_ple_cont_default": "OFF",
+    "shadow_scratch_slots": 0,
+    "zwaan_cpu_repack_default": "OFF",
+    "pr33386_patch": "INTERIM_RETAINED (D-04)"
+  }
+}

@@ -20,23 +20,26 @@ use futures_util::Stream;
 use tokio::sync::{mpsc, RwLock};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::info;
+use zwaan_core::adaptive_control::ControllerConfig;
 use zwaan_core::config::ZwaanConfig;
 use zwaan_core::engine::{
     ChatMessage, EngineCapabilities, EngineImplementation, EngineParams, EngineTelemetry,
     NativeEngine, NativeModel, SamplingExParams, SamplingParams, StreamTextFilter,
 };
 use zwaan_core::scheduler::{
-    start_scheduler_worker, AdmissionError, EventSink, HardwareExecutionSnapshot,
-    NativeBatchEngine, PushResult, RequestId, RequestSpec, SchedulerConfig, SchedulerEvent,
-    SchedulerHandle, SchedulerSnapshot, SchedulerWorker, SubmitError,
+    start_scheduler_worker_with_headroom, AdmissionError, EventSink, HardwareExecutionSnapshot,
+    NativeBatchEngine, PushResult, RequestId, RequestSpec, SafetyFloorHeadroom,
+    SafetyFloorHeadroomSnapshot, SchedulerConfig, SchedulerEvent, SchedulerHandle,
+    SchedulerSnapshot, SchedulerWorker, SubmitError,
 };
-use zwaan_core::telemetry::GpuTelemetry;
+use zwaan_core::telemetry::{collect_host_telemetry, GpuTelemetry, HostTelemetry};
 
+use crate::inprocess_plan::{
+    build_controller_config, clamp_post_init_gpu_free_vram, preflight_inprocess_plan,
+    resolve_inprocess_params, validate_inprocess_features, ClosedLoopBridge,
+};
 pub use crate::inprocess_plan::{
     extract_chat_messages, format_fallback_chat, render_chat_prompt, TextCodec,
-};
-use crate::inprocess_plan::{
-    preflight_inprocess_placement, resolve_inprocess_params, validate_inprocess_features,
 };
 
 /// Per-request cancellation handle tied strictly to ONE scheduled request.
@@ -259,6 +262,8 @@ pub struct InProcessRuntime {
     active_handle: StdMutex<Option<SchedulerHandle>>,
     loaded: Arc<RwLock<Option<LoadedBackend>>>,
     status: Arc<RwLock<InProcessStatus>>,
+    safety_floor_headroom: Arc<SafetyFloorHeadroom>,
+    closed_loop: StdMutex<Option<ClosedLoopBridge>>,
 }
 
 impl Default for InProcessRuntime {
@@ -286,6 +291,34 @@ impl InProcessRuntime {
                 state: "IDLE".into(),
                 ..InProcessStatus::default()
             })),
+            safety_floor_headroom: Arc::new(SafetyFloorHeadroom::new()),
+            closed_loop: StdMutex::new(None),
+        }
+    }
+
+    pub fn safety_floor_headroom(&self) -> Arc<SafetyFloorHeadroom> {
+        Arc::clone(&self.safety_floor_headroom)
+    }
+
+    pub(crate) fn init_closed_loop(
+        &self,
+        cfg: ControllerConfig,
+        vram_reserve_bytes: Option<u64>,
+    ) -> Result<(), String> {
+        let bridge = ClosedLoopBridge::new(cfg, vram_reserve_bytes)?;
+        *self.closed_loop.lock().unwrap_or_else(|e| e.into_inner()) = Some(bridge);
+        self.safety_floor_headroom
+            .update(SafetyFloorHeadroomSnapshot::default());
+        Ok(())
+    }
+
+    /// Evaluate one background telemetry sample off the inference hot path and publish
+    /// the resulting pressure/headroom snapshot into the wait-free `SafetyFloorHeadroom` bridge.
+    pub fn observe_telemetry(&self, host: &HostTelemetry) {
+        let sched_snap = self.try_scheduler_snapshot();
+        let mut guard = self.closed_loop.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut cl) = *guard {
+            cl.observe_and_publish(host, sched_snap.as_ref(), &self.safety_floor_headroom);
         }
     }
 
@@ -366,6 +399,9 @@ impl InProcessRuntime {
 
     pub async fn unload(&self) {
         *self.active_handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.closed_loop.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.safety_floor_headroom
+            .update(SafetyFloorHeadroomSnapshot::default());
         let taken = self.loaded.write().await.take();
         if let Some(mut loaded) = taken {
             if let Some(worker) = loaded.take_worker() {
@@ -407,27 +443,32 @@ impl InProcessRuntime {
         let cfg_owned = cfg.clone();
         let gpu_owned = gpu.clone();
         tokio::task::spawn_blocking(move || {
-            preflight_inprocess_placement(
+            preflight_inprocess_plan(
                 implementation,
                 &cfg_owned,
                 &gpu_owned,
                 free_ram_mib,
                 &model_path,
             )
+            .map(|opt| {
+                opt.map(|np| np.summary)
+                    .unwrap_or_else(|| "deferred post-CUDA-init (dGPU suspended)".into())
+            })
         })
         .await
         .map_err(|e| format!("inprocess preflight task join failed: {e}"))?
     }
 
-    /// Test-only seam to attach a real `SchedulerWorker` backed by a deterministic mock
-    /// `BatchEngine` and `TextCodec` without requiring a GPU or GGUF fixture.
-    #[doc(hidden)]
+    /// Transition status to `STOPPING` so `/ready` rejects new admissions before drain.
     pub async fn mark_stopping(&self) {
         let mut st = self.status.write().await;
         st.ready = false;
         st.state = "STOPPING".into();
     }
 
+    /// Test-only seam to attach a real `SchedulerWorker` backed by a deterministic mock
+    /// `BatchEngine` and `TextCodec` without requiring a GPU or GGUF fixture.
+    #[doc(hidden)]
     pub async fn attach_scheduler_for_test(
         &self,
         model_name: String,
@@ -478,16 +519,53 @@ impl InProcessRuntime {
         let gpu_pf = gpu.clone();
         let path_pf = model_path.clone();
         let imp = self.implementation;
-        tokio::task::spawn_blocking(move || {
-            preflight_inprocess_placement(imp, &cfg_pf, &gpu_pf, free_ram_mib, &path_pf)
+        let pre_plan = tokio::task::spawn_blocking(move || {
+            preflight_inprocess_plan(imp, &cfg_pf, &gpu_pf, free_ram_mib, &path_pf)
         })
         .await
         .map_err(|e| format!("inprocess preflight task join failed: {e}"))??;
 
         let engine = self.ensure_engine()?;
         let caps = engine.capabilities().map_err(|e| e.to_string())?;
+        let engine_devices = engine.discover_devices().unwrap_or_default();
 
-        // Cleanly stop any previous scheduler worker only after preflight and engine open pass.
+        // Reconcile placement on post-CUDA-init VRAM BEFORE unloading any healthy model.
+        let cfg_rec = cfg.clone();
+        let gpu_rec = gpu.clone();
+        let path_rec = model_path.clone();
+        let repo_rec = repo_root.map(Path::to_path_buf);
+        let caps_rec = caps.clone();
+        let plan_res = tokio::task::spawn_blocking(move || {
+            let is_native = caps_rec.implementation_name.contains("native");
+            let is_cpu = caps_rec.backend_name.eq_ignore_ascii_case("cpu");
+            let (post_gpu, post_ram) =
+                if is_native && !is_cpu && !cfg_rec.device_mode.eq_ignore_ascii_case("cpu") {
+                    let mut live = collect_host_telemetry(true);
+                    clamp_post_init_gpu_free_vram(&mut live.gpu, &engine_devices);
+                    let ram = live
+                        .ram
+                        .as_ref()
+                        .map(|r| r.effective_available_mib())
+                        .or(free_ram_mib);
+                    (live.gpu, ram)
+                } else {
+                    (gpu_rec, free_ram_mib)
+                };
+            resolve_inprocess_params(
+                &cfg_rec,
+                &post_gpu,
+                post_ram,
+                repo_rec.as_deref(),
+                &path_rec,
+                &caps_rec,
+                pre_plan.as_ref(),
+            )
+        })
+        .await
+        .map_err(|e| format!("inprocess reconciliation task join failed: {e}"))?;
+        let resolved = plan_res?;
+
+        // Cleanly stop any previous scheduler worker only after post-init reconciliation passes.
         self.unload().await;
 
         {
@@ -497,20 +575,17 @@ impl InProcessRuntime {
             st.last_error = None;
         }
 
-        let cfg_owned = cfg.clone();
-        let gpu_owned = gpu.clone();
-        let repo_owned = repo_root.map(Path::to_path_buf);
-
+        let ctrl_cfg =
+            build_controller_config(cfg, &resolved.sched_cfg, resolved.ctx_params.n_ubatch);
+        let vram_floor_bytes = resolved.vram_reserve_bytes;
+        let headroom = Arc::clone(&self.safety_floor_headroom);
         let load_res = tokio::task::spawn_blocking(move || {
-            let (model_params, ctx_params, paged_params, sched_cfg, summary, hw_snap) =
-                resolve_inprocess_params(
-                    &cfg_owned,
-                    &gpu_owned,
-                    free_ram_mib,
-                    repo_owned.as_deref(),
-                    &model_path,
-                    &caps,
-                )?;
+            let model_params = resolved.model_params;
+            let ctx_params = resolved.ctx_params;
+            let paged_params = resolved.paged_params;
+            let sched_cfg = resolved.sched_cfg;
+            let summary = resolved.summary;
+            let hw_snap = resolved.hw_snap;
             let model = Arc::new(
                 engine
                     .load_model(&model_path, &model_params)
@@ -535,7 +610,11 @@ impl InProcessRuntime {
             )
             .map_err(|e| e.to_string())?;
             let out_cap = sched_cfg.output_buffer_capacity;
-            let worker = start_scheduler_worker(batch_engine, sched_cfg.clone())?;
+            let worker = start_scheduler_worker_with_headroom(
+                batch_engine,
+                sched_cfg.clone(),
+                Some(headroom),
+            )?;
             let handle = worker.handle();
             let model_id = model_path
                 .file_stem()
@@ -575,6 +654,9 @@ impl InProcessRuntime {
                 hw_snap,
                 caps,
             )) => {
+                if let Err(err) = self.init_closed_loop(ctrl_cfg, vram_floor_bytes) {
+                    tracing::warn!(error = %err, "closed-loop adaptation controller init skipped");
+                }
                 *self.active_handle.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(loaded.handle());
                 *self.loaded.write().await = Some(loaded);

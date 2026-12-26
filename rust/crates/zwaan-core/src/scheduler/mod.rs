@@ -44,4 +44,6 @@ pub use types::{
     SchedulerSnapshot, SchedulingDecision, SchedulingDecisionCounters, SeqSlot, SlowConsumerPolicy,
     StepTelemetry, SubmitError, SyncChannelSink,
 };
-pub use worker::{start_scheduler_worker, SchedulerHandle, SchedulerWorker};
+pub use worker::{
+    start_scheduler_worker, start_scheduler_worker_with_headroom, SchedulerHandle, SchedulerWorker,
+};

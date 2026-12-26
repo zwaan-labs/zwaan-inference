@@ -306,6 +306,9 @@ impl AppState {
                 match tokio::task::spawn_blocking(move || collect_host_telemetry(allow_wake)).await
                 {
                     Ok(snapshot) => {
+                        if let Some(ref rt) = state.inprocess {
+                            rt.observe_telemetry(&snapshot);
+                        }
                         *state.telemetry.write().await = snapshot;
                     }
                     Err(err) => {

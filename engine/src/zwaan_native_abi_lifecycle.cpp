@@ -206,6 +206,7 @@ ZWAAN_API zwaan_status_t zwaan_engine_create(
             eng->primary_backend_name = (bk == ZWAAN_BACKEND_UNKNOWN || bk == ZWAAN_BACKEND_CPU)
                 ? "gpu"
                 : zwaan_backend_kind_name(bk);
+            eng->capability_flags |= ZWAAN_CAP_P3_LAYER_MAJOR;
         } else {
             eng->primary_backend_name = "cpu";
         }
@@ -340,9 +341,13 @@ ZWAAN_API zwaan_status_t zwaan_model_load(
         if (!validate_pod_in(params, "zwaan_model_params_t")) { return ZWAAN_STATUS_ABI_MISMATCH; }
         const zwaan_model_params_t eff = params ? *params : zwaan_model_default_params();
 
-        if (eff.n_cpu_moe >= 0 || eff.n_tensor_overrides > 0) {
-            set_last_error("MoE CPU offload / regex tensor overrides are unsupported in G3 dense native runtime");
+        if (eff.n_tensor_overrides > 0) {
+            set_last_error("regex tensor overrides are unsupported in native runtime");
             return ZWAAN_STATUS_UNSUPPORTED;
+        }
+        if (eff.n_cpu_moe < -1) {
+            set_last_error("invalid n_cpu_moe (must be >= -1)");
+            return ZWAAN_STATUS_INVALID_ARGUMENT;
         }
 
         ggml_backend_dev_t gpu_dev = nullptr;
@@ -378,9 +383,13 @@ ZWAAN_API zwaan_status_t zwaan_model_load(
         }
 
         WeightMaterializeOptions wopt{};
-        wopt.n_gpu_layers = eff.n_gpu_layers;
-        wopt.gpu_device   = gpu_dev;
-        wopt.use_mmap     = (eff.load_mode != ZWAAN_LOAD_MODE_NONE);
+        wopt.n_gpu_layers           = eff.n_gpu_layers;
+        wopt.gpu_device             = gpu_dev;
+        wopt.use_mmap               = (eff.load_mode != ZWAAN_LOAD_MODE_NONE);
+        // Native WeightMaterializeOptions uses a model-wide expert residency toggle:
+        // n_cpu_moe == 0 keeps all routed experts on GPU; n_cpu_moe > 0 keeps routed experts
+        // zero-copy on CPU mmap (conservative, never exceeds caller's GPU expert request).
+        wopt.offload_routed_experts = (eff.n_cpu_moe <= 0);
 
         std::unique_ptr<NativeWeightModel> weights;
         auto wres = NativeWeightModel::load(model_path, wopt, weights);
@@ -497,12 +506,28 @@ static zwaan_status_t create_context_impl(
     }
     const zwaan_context_params_t eff = params ? *params : zwaan_context_default_params();
 
-    if (eff.prefill_mode == ZWAAN_PREFILL_MODE_LAYER_MAJOR_P3) {
-        set_last_error("P3 layer-major MoE prefill is unsupported in G3 dense native runtime");
+    if (eff.adaptive_mtp) {
+        set_last_error("adaptive_mtp is unsupported in native runtime");
         return ZWAAN_STATUS_UNSUPPORTED;
     }
-    if (eff.adaptive_mtp) {
-        set_last_error("adaptive_mtp is unsupported in G3 native runtime");
+    if (eff.p3_buffers > 2u) {
+        set_last_error("invalid p3_buffers (expected 0=auto, 1=single, or 2=double)");
+        return ZWAAN_STATUS_INVALID_ARGUMENT;
+    }
+    if (eff.prefill_mode != ZWAAN_PREFILL_MODE_AUTO &&
+        eff.prefill_mode != ZWAAN_PREFILL_MODE_BATCH_MAJOR &&
+        eff.prefill_mode != ZWAAN_PREFILL_MODE_LAYER_MAJOR_P3) {
+        set_last_error("invalid prefill_mode enum value");
+        return ZWAAN_STATUS_INVALID_ARGUMENT;
+    }
+    if (eff.prefill_mode == ZWAAN_PREFILL_MODE_LAYER_MAJOR_P3 &&
+        !model->weights->arch().moe.enabled) {
+        set_last_error("ZWAAN_PREFILL_MODE_LAYER_MAJOR_P3 requires an MoE model");
+        return ZWAAN_STATUS_UNSUPPORTED;
+    }
+    if (eff.prefill_mode == ZWAAN_PREFILL_MODE_LAYER_MAJOR_P3 &&
+        !model->weights->gpu_device()) {
+        set_last_error("ZWAAN_PREFILL_MODE_LAYER_MAJOR_P3 requires GPU offload (n_gpu_layers > 0)");
         return ZWAAN_STATUS_UNSUPPORTED;
     }
 
@@ -524,6 +549,11 @@ static zwaan_status_t create_context_impl(
     cfg.kv_type_v       = tv;
     cfg.kv_offload      = eff.kv_offload;
     cfg.attn_dispatch   = eff.flash_attn ? AttentionDispatch::FlashAttn : AttentionDispatch::Standard;
+    if (eff.prefill_mode == ZWAAN_PREFILL_MODE_LAYER_MAJOR_P3) {
+        cfg.moe_policy          = MoEPlacementPolicy::GpuStreamLayerMajor;
+        cfg.moe_ring_slots      = (eff.p3_buffers == 1u) ? 1u : 2u;
+        cfg.vram_reserve_bytes  = eff.vram_margin_bytes > 0 ? eff.vram_margin_bytes : cfg.vram_reserve_bytes;
+    }
 
     if (paged_params) {
         cfg.paged_kv                = true;

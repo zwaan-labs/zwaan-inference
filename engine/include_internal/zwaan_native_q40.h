@@ -49,9 +49,10 @@ struct alignas(16) ZwaanBlockQ8_0 {
 };
 
 enum class Q40SimdBackend : uint8_t {
-    Scalar = 0,
-    Avx2   = 1,
-    Avx512 = 2,
+    Scalar     = 0,
+    Avx2       = 1,
+    Avx512     = 2,
+    Avx512Vnni = 3,
 };
 
 const char * q40_simd_backend_name(Q40SimdBackend b);
@@ -118,6 +119,9 @@ void matmul_zwaan_q40_avx2(
     const ZwaanBlockQ4_0x8 * w_tiles, const ZwaanBlockQ8_0 * x_q8, float * y_f32,
     int64_t k, int64_t m, int64_t n_tokens, int64_t tile_beg, int64_t tile_end);
 void matmul_zwaan_q40_avx512(
+    const ZwaanBlockQ4_0x8 * w_tiles, const ZwaanBlockQ8_0 * x_q8, float * y_f32,
+    int64_t k, int64_t m, int64_t n_tokens, int64_t tile_beg, int64_t tile_end);
+void matmul_zwaan_q40_avx512_vnni(
     const ZwaanBlockQ4_0x8 * w_tiles, const ZwaanBlockQ8_0 * x_q8, float * y_f32,
     int64_t k, int64_t m, int64_t n_tokens, int64_t tile_beg, int64_t tile_end);
 

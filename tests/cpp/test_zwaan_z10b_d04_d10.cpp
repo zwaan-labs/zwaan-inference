@@ -6,6 +6,7 @@
 #include "zwaan_native_q40.h"
 #include "zwaan_tensor_layout.h"
 #include "zwaan_backend_loader.h"
+#include "zwaan_cpu_isa.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 
@@ -211,7 +212,8 @@ void test_and_bench_d04_native_q40() {
               "^0x08 GGML pre-XORed block_q4_0x8 converts bit-exact to ZwaanBlockQ4_0x8");
     }
 
-    // 3. Numerical parity: Scalar == AVX2 == AVX-512 vs FP32 oracle across N=1 (GEMV) and N=8 (GEMM).
+    // 3. Numerical parity: Scalar == AVX2 == AVX-512 == AVX-512-VNNI vs FP32 oracle
+    // across N=1 (GEMV), N=8 (8-token tile), and N=13 (8 + 4 + 1 tail paths).
     std::vector<q40::ZwaanBlockQ8_0> x_q8(static_cast<size_t>(N_TOKENS * (K / 32)));
     q40::quantize_f32_to_zwaan_q8_0(x_f32.data(), x_q8.data(), K, N_TOKENS);
 
@@ -219,20 +221,43 @@ void test_and_bench_d04_native_q40() {
     std::vector<float> y_sc(static_cast<size_t>(M * N_TOKENS), 0.0f);
     std::vector<float> y_a2(static_cast<size_t>(M * N_TOKENS), 0.0f);
     std::vector<float> y_a5(static_cast<size_t>(M * N_TOKENS), 0.0f);
+    std::vector<float> y_vn(static_cast<size_t>(M * N_TOKENS), 0.0f);
     q40::matmul_q4_0_ref_f32(raw_q40.data(), x_f32.data(), y_ref.data(), K, M, N_TOKENS);
     q40::matmul_zwaan_q40_scalar(owned.tiles.data(), x_q8.data(), y_sc.data(), K, M, N_TOKENS, 0, M / 8);
     q40::matmul_zwaan_q40_avx2(owned.tiles.data(), x_q8.data(), y_a2.data(), K, M, N_TOKENS, 0, M / 8);
+    const auto & isa = probe_cpu_isa_verified();
+    if (isa.avx512f && isa.avx512bw && isa.avx512vl && isa.fma && isa.f16c) {
+        q40::matmul_zwaan_q40_avx512(owned.tiles.data(), x_q8.data(), y_a5.data(), K, M, N_TOKENS, 0, M / 8);
+    } else {
+        y_a5 = y_sc;
+    }
     const auto selected = q40::select_q40_simd_backend();
-    q40::matmul_zwaan_q4_0x8_q8_0_slice(owned.tiles.data(), x_q8.data(), y_a5.data(), K, M, N_TOKENS, 0, M / 8, selected);
+    q40::matmul_zwaan_q4_0x8_q8_0_slice(owned.tiles.data(), x_q8.data(), y_vn.data(), K, M, N_TOKENS, 0, M / 8, selected);
 
     const double cos_sc = cosine_sim(y_ref.data(), y_sc.data(), y_ref.size());
     const double mad_a2 = max_abs_diff(y_sc.data(), y_a2.data(), y_sc.size());
     const double mad_a5 = max_abs_diff(y_sc.data(), y_a5.data(), y_sc.size());
+    const double mad_vn = max_abs_diff(y_sc.data(), y_vn.data(), y_sc.size());
     check(cos_sc >= 0.9999, "Scalar Q4_0x8 vs FP32 ref cosine >= 0.9999");
     check(mad_a2 < 1e-4, "AVX2 Q4_0x8 matches Scalar (mad < 1e-4)");
-    check(mad_a5 < 1e-4, "Selected SIMD (" + std::string(q40::q40_simd_backend_name(selected)) + ") matches Scalar (mad < 1e-4)");
-    std::printf("D04_PARITY: cos_sc_vs_f32=%.8f mad_avx2_vs_sc=%.3e mad_%s_vs_sc=%.3e\n",
-                cos_sc, mad_a2, q40::q40_simd_backend_name(selected), mad_a5);
+    check(mad_a5 < 1e-4, "AVX-512 BW/VL Q4_0x8 matches Scalar (mad < 1e-4)");
+    check(mad_vn < 1e-4, "Selected SIMD (" + std::string(q40::q40_simd_backend_name(selected)) + ") matches Scalar (mad < 1e-4)");
+    std::printf("D04_PARITY: cos_sc_vs_f32=%.8f mad_avx2_vs_sc=%.3e mad_avx512_vs_sc=%.3e mad_%s_vs_sc=%.3e\n",
+                cos_sc, mad_a2, mad_a5, q40::q40_simd_backend_name(selected), mad_vn);
+
+    // 3b. Exercise 8 + 4 + 1 token tiling tails explicitly (N=13).
+    {
+        const int64_t n13 = 13;
+        std::vector<float> x13(static_cast<size_t>(K * n13));
+        for (auto & v : x13) { v = rnd(); }
+        std::vector<q40::ZwaanBlockQ8_0> q13(static_cast<size_t>(n13 * (K / 32)));
+        q40::quantize_f32_to_zwaan_q8_0(x13.data(), q13.data(), K, n13);
+        std::vector<float> s13(static_cast<size_t>(M * n13), 0.0f), d13(static_cast<size_t>(M * n13), 0.0f);
+        q40::matmul_zwaan_q40_scalar(owned.tiles.data(), q13.data(), s13.data(), K, M, n13, 0, M / 8);
+        q40::matmul_zwaan_q4_0x8_q8_0_slice(owned.tiles.data(), q13.data(), d13.data(), K, M, n13, 0, M / 8, selected);
+        check(max_abs_diff(s13.data(), d13.data(), s13.size()) < 1e-4,
+              "N=13 (8+4+1 tail) matches Scalar (" + std::string(q40::q40_simd_backend_name(selected)) + ")");
+    }
 
     // 4. Verify unmodified GGML CPU backend executes Zwaan custom op on persistent threads + compare vs GGML mul_mat & CPU_REPACK.
     ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);

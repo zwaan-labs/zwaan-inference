@@ -39,7 +39,8 @@ const char * q40_simd_backend_name(Q40SimdBackend b) {
     switch (b) {
         case Q40SimdBackend::Scalar: return "scalar";
         case Q40SimdBackend::Avx2:   return "avx2_fma_f16c";
-        case Q40SimdBackend::Avx512: return "avx512_bw_dq_vl";
+        case Q40SimdBackend::Avx512:     return "avx512_bw_dq_vl";
+        case Q40SimdBackend::Avx512Vnni: return "avx512_vnni";
     }
     return "unknown";
 }
@@ -47,7 +48,10 @@ const char * q40_simd_backend_name(Q40SimdBackend b) {
 Q40SimdBackend select_q40_simd_backend() {
 #if defined(__x86_64__) || defined(_M_X64)
     const CpuIsaProbeResult & isa = probe_cpu_isa_verified();
-    // Requires AVX-512F+BW+VL+FMA (host Ice Lake also has DQ; we avoid needing DQ in kernel).
+    // Prefer execution-verified AVX-512 VNNI (vpdpbusd) when available.
+    if (isa.avx512f && isa.avx512bw && isa.avx512vl && isa.avx512vnni && isa.fma && isa.f16c) {
+        return Q40SimdBackend::Avx512Vnni;
+    }
     if (isa.avx512f && isa.avx512bw && isa.avx512vl && isa.fma && isa.f16c) {
         return Q40SimdBackend::Avx512;
     }
@@ -212,6 +216,9 @@ void matmul_zwaan_q4_0x8_q8_0_slice(
         Q40SimdBackend           backend) {
     if (!w_tiles || !x_q8 || !y_f32 || row_tile_begin >= row_tile_end) { return; }
     switch (backend) {
+        case Q40SimdBackend::Avx512Vnni:
+            matmul_zwaan_q40_avx512_vnni(w_tiles, x_q8, y_f32, k, m, n_tokens, row_tile_begin, row_tile_end);
+            break;
         case Q40SimdBackend::Avx512:
             matmul_zwaan_q40_avx512(w_tiles, x_q8, y_f32, k, m, n_tokens, row_tile_begin, row_tile_end);
             break;

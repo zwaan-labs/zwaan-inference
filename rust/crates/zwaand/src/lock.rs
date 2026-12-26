@@ -86,6 +86,23 @@ impl InstanceLock {
     }
 }
 
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            // Explicitly unlock the open file description before close() so a concurrent
+            // fork()/posix_spawn() window in another thread cannot pin flock past Drop.
+            let fd = self._file.as_raw_fd();
+            loop {
+                let rc = unsafe { libc::flock(fd, libc::LOCK_UN) };
+                if rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,5 +132,32 @@ mod tests {
         let third = InstanceLock::acquire(&lock_path)
             .expect("acquire must succeed cleanly after first guard drops");
         assert_eq!(third.path(), lock_path.as_path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_unlocks_even_when_open_file_description_is_duplicated() {
+        let tmp = TempDir::new().unwrap();
+        let lock_path = tmp.path().join("zwaand.lock");
+
+        let first = InstanceLock::acquire(&lock_path).expect("first acquire must succeed");
+        let fd_flags = unsafe { libc::fcntl(first._file.as_raw_fd(), libc::F_GETFD) };
+        assert!(
+            fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0,
+            "lock file descriptor must carry FD_CLOEXEC (flags={fd_flags})"
+        );
+        // Simulate a concurrent fork() child briefly inheriting the open file description.
+        let inherited = first
+            ._file
+            .try_clone()
+            .expect("try_clone simulates inherited fd");
+
+        assert!(InstanceLock::acquire(&lock_path).is_err());
+        drop(first);
+
+        let reacquired = InstanceLock::acquire(&lock_path)
+            .expect("Drop must call LOCK_UN so duplicated fd cannot keep flock held");
+        assert_eq!(reacquired.path(), lock_path.as_path());
+        drop(inherited);
     }
 }

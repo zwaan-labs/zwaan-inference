@@ -32,6 +32,11 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+Note: Linux x86_64, Windows x86_64, and macOS x86_64 release builds apply the
+CPU-only patch `engine/patches/ggml-cpu-q40-repack-pr33386.patch` (MIT License,
+MrDiyaRoy, `https://github.com/ggml-org/llama.cpp/pull/33386`, with local `0x08`
+nibble XOR fix for `1579b02` compatibility) to `ggml/src/ggml-cpu/arch/x86/repack.cpp`.
+
 2. Rust Crate Dependencies (statically linked into `zwaan` and `zwaand`)
 ------------------------------------------------------------------------
 All Rust dependencies compiled into `zwaan` and `zwaand` are audited under

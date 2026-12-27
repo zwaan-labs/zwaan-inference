@@ -146,7 +146,7 @@ def parse_logits_topk_lines(text: str) -> list[dict[str, Any]]:
 
 def _run_z5_once(
     binary: Path, env: dict[str, str], model: Path, tag: str, mode: str, ngl: int,
-    ctx: int, pp: int, gen: int, *, extra_args: list[str] | None = None,
+    ctx: int, pp: int, gen: int, *, kv: str = "f16", extra_args: list[str] | None = None,
     extra_env: dict[str, str] | None = None, timeout: int = 300,
 ) -> dict[str, Any]:
     run_env = dict(env)
@@ -157,7 +157,7 @@ def _run_z5_once(
     cmd = [
         str(binary), "--model", str(model), "--mode", mode, "--tag", tag,
         "--ngl", str(ngl), "--ctx", str(ctx), "--pp", str(pp), "--gen", str(gen),
-        "--kv", "f16", "--threads", str(max(1, (os.cpu_count() or 2) // 2)),
+        "--kv", kv, "--threads", str(max(1, (os.cpu_count() or 2) // 2)),
         "--threads-batch", str(max(1, os.cpu_count() or 2)), "--trials", "1",
         "--json-out", str(jout), *(extra_args or []),
     ]
@@ -430,6 +430,82 @@ def _build_pr33386_backend(work: Path, hw: dict[str, Any]) -> dict[str, Any]:
         return {"applied": False, "patch_sha256": _sha256_file(patch), "error": f"pr33386 build failed: {exc}"}
 
 
+def _run_recheck(args: argparse.Namespace) -> int:
+    """Compact #160 recheck: 5 fixed HF models + gpt2 top-k/f32-kv + olmoe_q4km Part C."""
+    from colab_z10b_worker import _discover_hw, _run_env  # noqa: E402
+
+    work = args.work_dir.resolve()
+    out_path = work / "real_models_result.json"
+    models_dir = work / "models"
+    bdir, ggml_dir = work / "build_cand", work / "ggml_backend"
+    binary = bdir / "z5_native_bench"
+    env = _run_env(bdir, ggml_dir)
+    entry_by_key = {e["key"]: e for e in REAL_MODELS_MANIFEST}
+    recheck_keys = ("openelm", "falcon_h1", "plamo2", "rwkv6", "rwkv7", "gpt2")
+    result: dict[str, Any] = {
+        "schema_version": "zwaan.z10f.closure_recheck.v1",
+        "environment": "COLAB_INDEPENDENT_HW",
+        "is_rtx_3050_ti": False,
+        "hw": _discover_hw(),
+        "part_a_recheck": [],
+        "gpt2_kv_f32_diag": None,
+        "part_c_olmoe_q4km": [],
+        "status": "IN_PROGRESS",
+    }
+    _write_atomic(out_path, result)
+
+    for key in recheck_keys:
+        entry = entry_by_key[key]
+        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "recheck_a_dl", "last": key, "alive": True})
+        mp, dl_meta = _download_model(entry, models_dir)
+        row: dict[str, Any] = {"key": key, "gguf_arch": entry["gguf_arch"], "repo": entry["repo"], "rev": entry["rev"], "filename": entry["filename"], "quant": entry["quant"], "dl": dl_meta}
+        if mp is None:
+            row["status"] = "DOWNLOAD_FAILED"
+            result["part_a_recheck"].append(row)
+            _write_atomic(out_path, result)
+            continue
+        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "recheck_a_run", "last": key, "alive": True})
+        eargs = ["--dump-logits-topk", "5"] if key == "gpt2" else None
+        r_gpu = _run_z5_once(binary, env, mp, f"ra_{key}_gpu", "gpu", 99, 512, 64, 16, extra_args=eargs)
+        r_cpu = _run_z5_once(binary, env, mp, f"ra_{key}_cpu", "cpu", 0, 512, 64, 16, extra_args=eargs, timeout=420)
+        tg, tc = r_gpu.get("gen_tokens") or [], r_cpu.get("gen_tokens") or []
+        row.update({"gpu": r_gpu, "cpu": r_cpu, "gpu_vs_cpu_exact": bool(tg and tg == tc),
+                    "status": "OK" if (r_gpu["status"] == "OK" and r_cpu["status"] == "OK") else ("CPU_ONLY_OK" if r_cpu["status"] == "OK" else "FAIL")})
+        if key == "gpt2":
+            g32 = _run_z5_once(binary, env, mp, "ra_gpt2_gpu_f32", "gpu", 99, 512, 64, 16, kv="f32", extra_args=eargs)
+            c32 = _run_z5_once(binary, env, mp, "ra_gpt2_cpu_f32", "cpu", 0, 512, 64, 16, kv="f32", extra_args=eargs, timeout=420)
+            tg32, tc32 = g32.get("gen_tokens") or [], c32.get("gen_tokens") or []
+            result["gpt2_kv_f32_diag"] = {"gpu": g32, "cpu": c32, "gpu_vs_cpu_exact": bool(tg32 and tg32 == tc32)}
+        result["part_a_recheck"].append(row)
+        _write_atomic(out_path, result)
+        mp.unlink(missing_ok=True)
+
+    oe = entry_by_key["olmoe_q4km"]
+    _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "recheck_c_dl", "last": "olmoe_q4km", "alive": True})
+    mp, dl_meta = _download_model(oe, models_dir)
+    if mp is not None:
+        for vlabel, vargs in (("no_ec", []), ("ec256", ["--expert-cache", "lfu", "--expert-cache-slots", "256", "--expert-cache-cold"])):
+            _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "recheck_c_run", "last": f"olmoe_q4km:{vlabel}", "alive": True})
+            arms: dict[str, Any] = {}
+            for albl, eenv in (("off", {"ZWAAN_CPU_REPACK": "0"}), ("native", {"ZWAAN_CPU_REPACK": "native"}), ("ggml_repack", {"ZWAAN_CPU_REPACK": "1"})):
+                arms[albl] = _run_z5_once(binary, env, mp, f"rc_olmoe_q4km_{vlabel}_{albl}", "moe-cpu", 99, 512, 64, 32, extra_args=[*vargs, "--dump-logits-topk", "5"], extra_env=eenv, timeout=420)
+            off_t, nat_t, gg_t = arms["off"].get("gen_tokens") or [], arms["native"].get("gen_tokens") or [], arms["ggml_repack"].get("gen_tokens") or []
+            result["part_c_olmoe_q4km"].append({
+                "key": "olmoe_q4km", "variant": vlabel, "dl": dl_meta,
+                "exact_off_vs_native": bool(off_t and off_t == nat_t),
+                "exact_off_vs_ggml": bool(off_t and off_t == gg_t),
+                "arms": {k: _strip_tokens(v) for k, v in arms.items()},
+            })
+            _write_atomic(out_path, result)
+        mp.unlink(missing_ok=True)
+
+    a_ok = len(result["part_a_recheck"]) == len(recheck_keys) and all(r["status"] == "OK" for r in result["part_a_recheck"])
+    c_ok = len(result["part_c_olmoe_q4km"]) == 2 and all(a["status"] == "OK" for r in result["part_c_olmoe_q4km"] for a in r["arms"].values())
+    result["status"] = "PASS" if (a_ok and c_ok) else ("PARTIAL" if any(r["status"] in ("OK", "CPU_ONLY_OK") for r in result["part_a_recheck"]) else "FAIL")
+    _write_atomic(out_path, result)
+    return 0 if result["status"] == "PASS" else 1
+
+
 def _remote_bootstrap(args: argparse.Namespace) -> int:
     work = args.work_dir.resolve()
     os.environ["Z10B_REMOTE_DIR"] = str(work)
@@ -443,6 +519,12 @@ def _remote_bootstrap(args: argparse.Namespace) -> int:
             _write_atomic(work / "closure_done.json", {"rc": 1, "phase": "c0", "error": c0.get("error", "C0 failed"), "alive": False})
             _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "done", "rc": 1, "alive": False})
             return 1
+        if args.recheck:
+            unmod_status = subprocess.run(["git", "-C", str(work / "llama_ggml"), "status", "--short"], text=True, capture_output=True, check=False).stdout.strip()
+            rc = _run_recheck(args)
+            _write_atomic(work / "closure_done.json", {"rc": rc, "mode": "recheck", "ggml_unmodified_clean": unmod_status == "", "alive": False})
+            _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "done", "rc": rc, "alive": False})
+            return rc
         _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "build_pr33386", "alive": True})
         pr_info = _build_pr33386_backend(work, c0["hw"])
         _write_atomic(work / "pr33386_meta.json", pr_info)
@@ -510,6 +592,7 @@ def _host_launch(args: argparse.Namespace) -> int:
             cmd_args = [
                 "/content/z10b/colab_z10f_real_models.py", "--remote-bootstrap",
                 "--work-dir", "/content/z10b", "--expected-cand-sha", cand_sha, "--cleanup-after",
+                *(["--recheck"] if args.recheck else []),
                 *(["--bc-first"] if args.bc_first else []),
                 *(["--only", *args.only] if args.only else []),
             ]
@@ -628,6 +711,7 @@ def main() -> int:
     parser.add_argument("--max-wait-s", type=int, default=3600)
     parser.add_argument("--only", nargs="*", default=None)
     parser.add_argument("--bc-first", action="store_true")
+    parser.add_argument("--recheck", action="store_true")
     parser.add_argument("--llama-cli", default=None)
     parser.add_argument("--pr33386-ggml-dir", default=None)
     parser.add_argument("--cleanup-after", action="store_true")

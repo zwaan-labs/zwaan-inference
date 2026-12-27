@@ -37,7 +37,9 @@ HB_PATH = WORK / "heartbeat.json"
 GGML_REV = "1579b02545274244eb159d204218d8dfab37baf0"
 GGML_REPO = "https://github.com/ggml-org/llama.cpp.git"
 BASE_SHA = "b9894d9c72d5bb536492a3b91015d87205f4bf1c"
-CAND_BUNDLE = WORK / "z10b.bundle"
+CAND_TAR = WORK / "src_cand.tar.gz"
+BASE_TAR = WORK / "src_base.tar.gz"
+SRC_META = WORK / "src_meta.json"
 CUDA_WHEEL_PKG = "zwaan-inference-cuda==0.1.0b5"
 
 MODELS_SPEC = [
@@ -359,22 +361,39 @@ def _stage_c0(expected_hw: dict[str, Any] | None = None, expected_cand_sha: str 
     compiler = hw["gxx_version"]
     cuda_ver = _cuda_major_minor(hw["nvcc_version"])
 
-    _set_substage("clone_bundle")
+    _set_substage("unpack_sources")
     src_base = WORK / "src_base"
     src_cand = WORK / "src_cand"
-    if not src_cand.exists():
-        _sh(["git", "clone", str(CAND_BUNDLE), str(src_cand)])
-        _sh(["git", "-C", str(src_cand), "checkout", "--detach", "HEAD"])
-    if not src_base.exists():
-        _sh(["git", "clone", str(CAND_BUNDLE), str(src_base)])
-        _sh(["git", "-C", str(src_base), "checkout", "--detach", BASE_SHA])
-    cand_sha = _sh(["git", "-C", str(src_cand), "rev-parse", "HEAD"]).stdout.strip()
-    base_actual = _sh(["git", "-C", str(src_base), "rev-parse", "HEAD"]).stdout.strip()
-    engine_tree_sha = _sh(["git", "-C", str(src_cand), "rev-parse", "HEAD:engine"]).stdout.strip()
+    if CAND_TAR.is_file() and BASE_TAR.is_file() and SRC_META.is_file():
+        smeta = json.loads(SRC_META.read_text(encoding="utf-8"))
+        cand_sha = str(smeta["cand_sha"])
+        base_actual = str(smeta["base_sha"])
+        engine_tree_sha = str(smeta["engine_tree_sha"])
+        if _sha256_file(CAND_TAR) != smeta["cand_tar_sha256"]:
+            raise RuntimeError("src_cand.tar.gz SHA-256 mismatch")
+        if _sha256_file(BASE_TAR) != smeta["base_tar_sha256"]:
+            raise RuntimeError("src_base.tar.gz SHA-256 mismatch")
+        if not src_cand.exists():
+            src_cand.mkdir(parents=True, exist_ok=True)
+            _sh(["tar", "-xzf", str(CAND_TAR), "-C", str(src_cand)])
+        if not src_base.exists():
+            src_base.mkdir(parents=True, exist_ok=True)
+            _sh(["tar", "-xzf", str(BASE_TAR), "-C", str(src_base)])
+    else:
+        cand_bundle = WORK / "z10b.bundle"
+        if not src_cand.exists():
+            _sh(["git", "clone", str(cand_bundle), str(src_cand)])
+            _sh(["git", "-C", str(src_cand), "checkout", "--detach", "HEAD"])
+        if not src_base.exists():
+            _sh(["git", "clone", str(cand_bundle), str(src_base)])
+            _sh(["git", "-C", str(src_base), "checkout", "--detach", BASE_SHA])
+        cand_sha = _sh(["git", "-C", str(src_cand), "rev-parse", "HEAD"]).stdout.strip()
+        base_actual = _sh(["git", "-C", str(src_base), "rev-parse", "HEAD"]).stdout.strip()
+        engine_tree_sha = _sh(["git", "-C", str(src_cand), "rev-parse", "HEAD:engine"]).stdout.strip()
     if expected_cand_sha and cand_sha != expected_cand_sha:
-        raise RuntimeError(f"bundle cand_sha mismatch: {cand_sha} != {expected_cand_sha}")
+        raise RuntimeError(f"source cand_sha mismatch: {cand_sha} != {expected_cand_sha}")
     if base_actual != BASE_SHA:
-        raise RuntimeError(f"bundle base_sha mismatch: {base_actual} != {BASE_SHA}")
+        raise RuntimeError(f"source base_sha mismatch: {base_actual} != {BASE_SHA}")
     substrate_cmake = src_cand / "engine/cmake/ggml_substrate"
 
     _set_substage("fetch_ggml")

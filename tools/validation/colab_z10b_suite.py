@@ -12,6 +12,7 @@ incremental artifact persistence, resumed-VM hardware revalidation, and reliable
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import subprocess
 import sys
@@ -425,8 +426,21 @@ def main() -> int:
 
     cand_sha = subprocess.check_output(["git", "-C", str(args.repo), "rev-parse", "HEAD"], text=True).strip()
     engine_tree_sha = subprocess.check_output(["git", "-C", str(args.repo), "rev-parse", "HEAD:engine"], text=True).strip()
-    bundle_path = out_dir / "z10b.bundle"
-    subprocess.check_call(["git", "-C", str(args.repo), "bundle", "create", str(bundle_path), "HEAD", BASE_SHA])
+    cand_tar = out_dir / "src_cand.tar.gz"
+    base_tar = out_dir / "src_base.tar.gz"
+    src_meta_path = out_dir / "src_meta.json"
+    archive_paths = ("engine", "include", "tests/cpp", "tools/bench")
+    subprocess.check_call(["git", "-C", str(args.repo), "archive", "--format=tar.gz", "-o", str(cand_tar), "HEAD", *archive_paths])
+    subprocess.check_call(["git", "-C", str(args.repo), "archive", "--format=tar.gz", "-o", str(base_tar), BASE_SHA, *archive_paths])
+    src_meta = {
+        "cand_sha": cand_sha,
+        "base_sha": BASE_SHA,
+        "engine_tree_sha": engine_tree_sha,
+        "cand_tar_sha256": hashlib.sha256(cand_tar.read_bytes()).hexdigest(),
+        "base_tar_sha256": hashlib.sha256(base_tar.read_bytes()).hexdigest(),
+        "paths": list(archive_paths),
+    }
+    _save_state(src_meta_path, src_meta)
 
     cu_before = parse_compute_units(invoke_retry(30, 3, 2.0, "usage"))
     run_rec: dict[str, Any] = {
@@ -471,7 +485,9 @@ def main() -> int:
             mkdir_py = Path(ltd) / "mkdir_remote.py"
             mkdir_py.write_text(f"import os\nos.makedirs({REMOTE_DIR!r}, exist_ok=True)\nprint('DIR_OK')\n", encoding="utf-8")
             invoke_retry(40, 3, 2.0, "exec", "--timeout", "30", "-s", args.session, "-f", str(mkdir_py))
-            invoke_retry(180, 3, 3.0, "upload", "-s", args.session, str(bundle_path), f"{REMOTE_DIR}/z10b.bundle")
+            invoke_retry(90, 4, 3.0, "upload", "-s", args.session, str(cand_tar), f"{REMOTE_DIR}/src_cand.tar.gz")
+            invoke_retry(90, 4, 3.0, "upload", "-s", args.session, str(base_tar), f"{REMOTE_DIR}/src_base.tar.gz")
+            invoke_retry(60, 4, 2.0, "upload", "-s", args.session, str(src_meta_path), f"{REMOTE_DIR}/src_meta.json")
             worker_local = SCRIPT_DIR / "colab_z10b_worker.py"
             invoke_retry(60, 3, 2.0, "upload", "-s", args.session, str(worker_local), f"{REMOTE_DIR}/colab_z10b_worker.py")
             worker_args = ["--expected-cand-sha", cand_sha]

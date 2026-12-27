@@ -366,6 +366,15 @@ public:
     ExecResult reset();
     ExecResult kv_rollback(int32_t pos_min, int32_t pos_max);
     ExecResult kv_rollback_seq(int32_t seq_id, int32_t pos_min, int32_t pos_max);
+    RecurrentStatus save_recurrent_snapshot(
+        int32_t                  seq_id,
+        RecurrentStateSnapshot & out_snap,
+        std::string *            err_out = nullptr) const;
+    ExecResult rollback_seq_with_recurrent_snapshot(
+        int32_t                        seq_id,
+        int32_t                        pos_min,
+        const RecurrentStateSnapshot & snap);
+    bool       has_shared_qsa_partial_tail(int32_t seq_id) const;
     int32_t    kv_pos_max(int32_t seq_id = 0) const;
     int32_t    kv_n_used() const;
     bool       is_seq_active(int32_t seq_id) const;

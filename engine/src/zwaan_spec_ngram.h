@@ -22,8 +22,9 @@ size_t ngram_draft_tokens(
     zwaan_token_t *                   out_draft,
     size_t                            out_draft_cap);
 
-// Greedy decode loop with opt-in prompt-lookup drafting + batched verify + KV rollback.
-// Fails closed if zwaan_kv_rollback fails (e.g. non-checkpointed recurrent context).
+// Greedy decode loop with opt-in prompt-lookup drafting + batched verify + rollback.
+// Pure-KV models use zwaan_kv_rollback; hybrid/recurrent models snapshot & restore in place
+// (and fail closed on QSA paged_kv sequences with a shared partial tail block).
 zwaan_status_t ngram_generate(
     zwaan_context_t *                 ctx,
     zwaan_seq_id_t                    seq_id,

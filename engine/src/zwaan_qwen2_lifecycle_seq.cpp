@@ -308,6 +308,88 @@ ExecResult Qwen2Runner::kv_rollback_seq(int32_t seq_id, int32_t pos_min, int32_t
     return {ExecStatus::InvalidArgument, "invalid KV rollback range or inactive seq_id"};
 }
 
+RecurrentStatus Qwen2Runner::save_recurrent_snapshot(
+        int32_t                  seq_id,
+        RecurrentStateSnapshot & out_snap,
+        std::string *            err_out) const {
+    if (invalidated_.load(std::memory_order_acquire)) {
+        if (err_out) { *err_out = "invalidated context cannot snapshot recurrent state"; }
+        return RecurrentStatus::InternalError;
+    }
+    if (!is_hybrid_) {
+        if (err_out) { *err_out = "context has no recurrent state"; }
+        return RecurrentStatus::Unsupported;
+    }
+    return recr_.save_seq_snapshot(seq_id, out_snap, err_out);
+}
+
+bool Qwen2Runner::has_shared_qsa_partial_tail(int32_t seq_id) const {
+    if (!qsa_active_ || !cfg_.paged_kv || !pkv_.is_seq_active(seq_id)) { return false; }
+    const int32_t used = pkv_.seq_n_used(seq_id);
+    const uint32_t bs = pkv_.block_size();
+    if (used <= 0 || bs == 0u || (static_cast<uint32_t>(used) % bs) == 0u) { return false; }
+    const auto handles = pkv_.seq_block_handles(seq_id);
+    if (handles.empty() || !handles.back().valid()) { return false; }
+    PagedBlockInfo info{};
+    if (pkv_.inspect_block(handles.back(), info) != PagedKvStatus::Ok) { return true; }
+    return info.state == BlockState::SharedImmutable || info.ref_count > 1u;
+}
+
+ExecResult Qwen2Runner::rollback_seq_with_recurrent_snapshot(
+        int32_t                        seq_id,
+        int32_t                        pos_min,
+        const RecurrentStateSnapshot & snap) {
+    if (invalidated_.load(std::memory_order_acquire)) {
+        return {ExecStatus::ContextInvalid, "invalidated context cannot roll back recurrent snapshot"};
+    }
+    if (!is_hybrid_) {
+        return {ExecStatus::Unsupported, "rollback_seq_with_recurrent_snapshot requires hybrid/recurrent context"};
+    }
+    if (!snap.valid || pos_min < 0 || pos_min != snap.prefix_len) {
+        return {ExecStatus::InvalidArgument, "recurrent snapshot invalid or prefix_len mismatch"};
+    }
+    release_last_temp_graph();
+    invalidate_cached_graph();
+    logits_generation_++;
+    n_outputs_ = 0;
+    output_seq_ids_.clear();
+    if (qsa_active_) { qsa_dirty_ = true; }
+    std::string rerr;
+    const RecurrentStatus rst = recr_.restore_seq_snapshot(
+        seq_id, snap, compat_desc_, StateTransitionKind::ReuseInPlace, false, &rerr);
+    if (rst != RecurrentStatus::Ok) {
+        if (rst == RecurrentStatus::IntegrityMismatch) {
+            invalidated_.store(true, std::memory_order_release);
+            stats_.context_invalid = true;
+            return {ExecStatus::ContextInvalid, rerr};
+        }
+        return {rst == RecurrentStatus::IncompatibleState ? ExecStatus::Unsupported : ExecStatus::InvalidArgument,
+                rerr.empty() ? recurrent_status_name(rst) : rerr};
+    }
+    if (!has_kv_) {
+        return {ExecStatus::Ok, {}};
+    }
+    if (cfg_.paged_kv) {
+        std::string err;
+        const PagedKvStatus st = pkv_.rollback_seq_range(seq_id, pos_min, -1, &err);
+        if (st != PagedKvStatus::Ok) {
+            invalidated_.store(true, std::memory_order_release);
+            stats_.context_invalid = true;
+            return {ExecStatus::ContextInvalid,
+                    "KV rollback failed after recurrent snapshot restore; context invalidated: " + err};
+        }
+        return {ExecStatus::Ok, {}};
+    }
+    const KvRollbackStatus st = kv_.rollback_seq_range(seq_id, pos_min, -1);
+    if (st != KvRollbackStatus::Ok) {
+        invalidated_.store(true, std::memory_order_release);
+        stats_.context_invalid = true;
+        return {ExecStatus::ContextInvalid,
+                "KV rollback failed after recurrent snapshot restore; context invalidated"};
+    }
+    return {ExecStatus::Ok, {}};
+}
+
 ExecResult Qwen2Runner::seq_create(int32_t requested_seq_id, int32_t & out_seq_id) {
     if (invalidated_.load(std::memory_order_acquire)) {
         return {ExecStatus::ContextInvalid, "invalidated context cannot create sequences"};

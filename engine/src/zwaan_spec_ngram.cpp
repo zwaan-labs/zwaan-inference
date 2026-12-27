@@ -2,6 +2,7 @@
 // Zero libllama dependency; reuses frozen C99 zwaan_eval_batch / zwaan_kv_rollback.
 
 #include "zwaan_spec_ngram.h"
+#include "zwaan_native_abi_internal.h"
 
 #include <algorithm>
 #include <chrono>
@@ -130,7 +131,7 @@ zwaan_status_t ngram_generate(
         size_t *                          out_n_generated,
         zwaan_spec_ngram_stats_t *        out_stats,
         std::string &                     err_out) {
-    if (!ctx || !prompt_tokens || n_prompt == 0 || !out_n_generated) {
+    if (!ctx || !ctx->runner || !prompt_tokens || n_prompt == 0 || !out_n_generated) {
         err_out = "invalid arguments to zwaan_spec_ngram_generate";
         return ZWAAN_STATUS_INVALID_ARGUMENT;
     }
@@ -147,12 +148,41 @@ zwaan_status_t ngram_generate(
     zwaan_spec_ngram_stats_t stats{};
     stats.struct_size = sizeof(zwaan_spec_ngram_stats_t);
     stats.abi_version = ZWAAN_SPEC_ABI_VERSION;
+    size_t generated = 0;
+
+    struct StatsGuard {
+        std::chrono::steady_clock::time_point t0;
+        zwaan_spec_ngram_stats_t &            st;
+        const size_t &                        gen;
+        zwaan_spec_ngram_stats_t *            out;
+        ~StatsGuard() {
+            if (!out) { return; }
+            const uint64_t total_us = elapsed_us(t0, std::chrono::steady_clock::now());
+            st.total_us        = total_us;
+            st.output_tokens   = gen;
+            st.acceptance_rate = (st.draft_proposals > 0)
+                ? (static_cast<double>(st.draft_accepted) / static_cast<double>(st.draft_proposals))
+                : 0.0;
+            st.effective_tok_s = (total_us > 0)
+                ? (static_cast<double>(gen) * 1e6 / static_cast<double>(total_us))
+                : 0.0;
+            *out = st;
+        }
+    } stats_guard{t_start, stats, generated, out_stats};
+
+    auto * runner = ctx->runner.get();
+    const bool is_recurrent = runner->has_recurrent_state();
 
     zwaan_pos_t pos_max = -1;
     zwaan_status_t st = zwaan_kv_seq_pos_max(ctx, seq_id, &pos_max);
     if (st != ZWAAN_STATUS_OK) {
         err_out = std::string("zwaan_kv_seq_pos_max failed: ") + zwaan_last_error_message();
         return st;
+    }
+    // Fail closed before mutating seq_id when a QSA paged_kv tail block is shared (COW skips qsa_kpool).
+    if (p.enabled && is_recurrent && runner->has_shared_qsa_partial_tail(seq_id)) {
+        err_out = "speculative n-gram decode unsupported on QSA paged_kv sequence with shared partial tail block";
+        return ZWAAN_STATUS_UNSUPPORTED;
     }
     zwaan_pos_t cur_pos = (pos_max >= 0) ? (pos_max + 1) : 0;
 
@@ -164,8 +194,6 @@ zwaan_status_t ngram_generate(
     cur_pos += static_cast<zwaan_pos_t>(n_prompt);
 
     if (max_new_tokens == 0) {
-        stats.total_us = elapsed_us(t_start, std::chrono::steady_clock::now());
-        if (out_stats) { *out_stats = stats; }
         return ZWAAN_STATUS_OK;
     }
 
@@ -181,7 +209,6 @@ zwaan_status_t ngram_generate(
         return st;
     }
 
-    size_t generated = 0;
     while (generated < max_new_tokens) {
         out_tokens[generated++] = next_tok;
         history.push_back(next_tok);
@@ -230,6 +257,19 @@ zwaan_status_t ngram_generate(
         bv.logits_mask = verify_mask.data();
         bv.n_tokens    = len;
 
+        zwaan::native::RecurrentStateSnapshot pre_snap{};
+        if (is_recurrent) {
+            std::string serr;
+            const auto rst = runner->save_recurrent_snapshot(seq_id, pre_snap, &serr);
+            if (rst != zwaan::native::RecurrentStatus::Ok) {
+                err_out = std::string("save_recurrent_snapshot failed: ") +
+                          (serr.empty() ? zwaan::native::recurrent_status_name(rst) : serr);
+                return (rst == zwaan::native::RecurrentStatus::Unsupported)
+                    ? ZWAAN_STATUS_UNSUPPORTED
+                    : ZWAAN_STATUS_INTERNAL_ERROR;
+            }
+        }
+
         const auto tv0 = std::chrono::steady_clock::now();
         st = zwaan_eval_batch(ctx, &bv);
         stats.verify_us += elapsed_us(tv0, std::chrono::steady_clock::now());
@@ -264,15 +304,53 @@ zwaan_status_t ngram_generate(
         stats.draft_proposals += k;
         stats.draft_accepted  += n_acc;
 
-        if (stopped) {
-            if (n_acc < k) {
-                const zwaan_pos_t rb_pos = cur_pos + static_cast<zwaan_pos_t>(1u + n_acc);
-                st = zwaan_kv_rollback(ctx, seq_id, rb_pos, -1);
-                if (st != ZWAAN_STATUS_OK) {
-                    err_out = std::string("zwaan_kv_rollback failed on stop trim: ") + zwaan_last_error_message();
-                    return st;
+        auto rollback_after_verify = [&](size_t n_acc_cur, const char * ctx_label) -> zwaan_status_t {
+            const zwaan_pos_t rb_pos = cur_pos + static_cast<zwaan_pos_t>(1u + n_acc_cur);
+            if (!is_recurrent) {
+                const zwaan_status_t rbs = zwaan_kv_rollback(ctx, seq_id, rb_pos, -1);
+                if (rbs != ZWAAN_STATUS_OK) {
+                    err_out = std::string("zwaan_kv_rollback failed ") + ctx_label + ": " + zwaan_last_error_message();
+                    return rbs;
                 }
                 stats.rollback_calls++;
+                return ZWAAN_STATUS_OK;
+            }
+            const auto rr = runner->rollback_seq_with_recurrent_snapshot(seq_id, cur_pos, pre_snap);
+            if (!rr.ok()) {
+                err_out = std::string("recurrent snapshot rollback failed ") + ctx_label + ": " + rr.error;
+                return zwaan_native_abi_detail::map_exec_status(rr.status);
+            }
+            stats.rollback_calls++;
+            const size_t replay_len = 1u + n_acc_cur;
+            if (replay_len == 1u) {
+                const zwaan_status_t rs = zwaan_eval_decode(ctx, seq_id, verify_toks[0], cur_pos, false);
+                if (rs != ZWAAN_STATUS_OK) {
+                    err_out = std::string("recurrent rollback replay decode failed: ") + zwaan_last_error_message();
+                    return rs;
+                }
+            } else {
+                verify_mask.assign(replay_len, 0u);
+                zwaan_batch_view_t rbv{};
+                rbv.struct_size = sizeof(zwaan_batch_view_t);
+                rbv.abi_version = ZWAAN_ENGINE_ABI_VERSION;
+                rbv.tokens      = verify_toks.data();
+                rbv.positions   = verify_pos.data();
+                rbv.seq_ids     = verify_sids.data();
+                rbv.logits_mask = verify_mask.data();
+                rbv.n_tokens    = replay_len;
+                const zwaan_status_t rs = zwaan_eval_batch(ctx, &rbv);
+                if (rs != ZWAAN_STATUS_OK) {
+                    err_out = std::string("recurrent rollback replay batch failed: ") + zwaan_last_error_message();
+                    return rs;
+                }
+            }
+            return ZWAAN_STATUS_OK;
+        };
+
+        if (stopped) {
+            if (n_acc < k) {
+                st = rollback_after_verify(n_acc, "on stop trim");
+                if (st != ZWAAN_STATUS_OK) { return st; }
             }
             break;
         }
@@ -283,30 +361,14 @@ zwaan_status_t ngram_generate(
             }
             cur_pos += static_cast<zwaan_pos_t>(len);
         } else {
-            const zwaan_pos_t rb_pos = cur_pos + static_cast<zwaan_pos_t>(1u + n_acc);
-            st = zwaan_kv_rollback(ctx, seq_id, rb_pos, -1);
-            if (st != ZWAAN_STATUS_OK) {
-                err_out = std::string("zwaan_kv_rollback failed after draft mismatch: ") + zwaan_last_error_message();
-                return st;
-            }
-            stats.rollback_calls++;
-            cur_pos  = rb_pos;
+            st = rollback_after_verify(n_acc, "after draft mismatch");
+            if (st != ZWAAN_STATUS_OK) { return st; }
+            cur_pos  = cur_pos + static_cast<zwaan_pos_t>(1u + n_acc);
             next_tok = corr_tok;
         }
     }
 
-    const uint64_t total_us = elapsed_us(t_start, std::chrono::steady_clock::now());
-    stats.total_us      = total_us;
-    stats.output_tokens = generated;
-    stats.acceptance_rate = (stats.draft_proposals > 0)
-        ? (static_cast<double>(stats.draft_accepted) / static_cast<double>(stats.draft_proposals))
-        : 0.0;
-    stats.effective_tok_s = (total_us > 0)
-        ? (static_cast<double>(generated) * 1e6 / static_cast<double>(total_us))
-        : 0.0;
-
     *out_n_generated = generated;
-    if (out_stats) { *out_stats = stats; }
     return ZWAAN_STATUS_OK;
 }
 

@@ -8,6 +8,7 @@
 
 #include "zwaan_engine.h"
 #include "zwaan_spec.h"
+#include "../../engine/src/zwaan_native_abi_internal.h"
 #include "ggml.h"
 #include "gguf.h"
 
@@ -263,6 +264,485 @@ void test_synthetic_e2e(zwaan_engine_t * eng) {
     zwaan_model_free(model);
 }
 
+struct DetRngHyb {
+    uint64_t s = 0x51a7c3d9e1f04285ULL;
+    float next_f32(float amp = 0.12f) {
+        s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
+        const uint64_t v = s * 2685821657736338717ULL;
+        const float u = static_cast<float>(v >> 40) / static_cast<float>(1ULL << 24);
+        return (u * 2.0f - 1.0f) * amp;
+    }
+};
+
+void add_std_tok_kv(gguf_context * gc, int64_t n_vocab) {
+    std::vector<std::string> toks;
+    std::vector<const char *> ptrs;
+    std::vector<float> scores(static_cast<size_t>(n_vocab), 0.0f);
+    std::vector<int32_t> tt(static_cast<size_t>(n_vocab), 1);
+    for (int64_t i = 0; i < n_vocab; ++i) { toks.push_back("t" + std::to_string(i)); }
+    for (auto & s : toks) { ptrs.push_back(s.c_str()); }
+    gguf_set_val_str(gc, "tokenizer.ggml.model", "llama");
+    gguf_set_arr_str(gc, "tokenizer.ggml.tokens", ptrs.data(), ptrs.size());
+    gguf_set_arr_data(gc, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+    gguf_set_arr_data(gc, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, tt.data(), tt.size());
+    gguf_set_val_u32(gc, "tokenizer.ggml.bos_token_id", 1);
+    gguf_set_val_u32(gc, "tokenizer.ggml.eos_token_id", 2);
+}
+
+std::string write_tiny_qwen35_gguf() {
+    gguf_context * gc = gguf_init_empty();
+    ggml_init_params gp{16ULL << 20, nullptr, false};
+    ggml_context * tc = ggml_init(gp);
+    DetRngHyb rng;
+    auto add_t = [&](const std::string & name, std::vector<int64_t> ne, float amp = 0.1f, float fill = 0.0f, bool is_fill = false) {
+        ggml_tensor * t = (ne.size() == 1) ? ggml_new_tensor_1d(tc, GGML_TYPE_F32, ne[0])
+                                           : ggml_new_tensor_2d(tc, GGML_TYPE_F32, ne[0], ne[1]);
+        ggml_set_name(t, name.c_str());
+        float * d = static_cast<float *>(t->data);
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) { d[i] = is_fill ? fill : rng.next_f32(amp); }
+        gguf_add_tensor(gc, t);
+    };
+    const int64_t n_layers = 4, n_embd = 32, n_ff = 64, n_head = 4, n_kv = 2, hd = 8, n_vocab = 32;
+    const int64_t ssm_k = 4, ssm_ss = 8, ssm_ng = 2, ssm_dt = 2;
+    const int64_t key_d = ssm_ss * ssm_ng, val_d = ssm_ss * ssm_dt, conv_d = 2 * key_d + val_d, qkvz_d = 2 * key_d + 2 * val_d;
+    gguf_set_val_str(gc, "general.architecture", "qwen35");
+    gguf_set_val_u32(gc, "qwen35.block_count", n_layers);
+    gguf_set_val_u32(gc, "qwen35.context_length", 128);
+    gguf_set_val_u32(gc, "qwen35.embedding_length", n_embd);
+    gguf_set_val_u32(gc, "qwen35.feed_forward_length", n_ff);
+    gguf_set_val_u32(gc, "qwen35.attention.head_count", n_head);
+    gguf_set_val_u32(gc, "qwen35.attention.head_count_kv", n_kv);
+    gguf_set_val_u32(gc, "qwen35.attention.key_length", hd);
+    gguf_set_val_u32(gc, "qwen35.attention.value_length", hd);
+    gguf_set_val_f32(gc, "qwen35.attention.layer_norm_rms_epsilon", 1e-6f);
+    gguf_set_val_f32(gc, "qwen35.rope.freq_base", 10000.0f);
+    gguf_set_val_u32(gc, "qwen35.rope.dimension_count", hd);
+    const uint32_t rsecs[4] = {2, 1, 1, 0};
+    gguf_set_arr_data(gc, "qwen35.rope.dimension_sections", GGUF_TYPE_UINT32, rsecs, 4);
+    gguf_set_val_u32(gc, "qwen35.vocab_size", n_vocab);
+    gguf_set_val_u32(gc, "qwen35.ssm.conv_kernel", ssm_k);
+    gguf_set_val_u32(gc, "qwen35.ssm.inner_size", val_d);
+    gguf_set_val_u32(gc, "qwen35.ssm.state_size", ssm_ss);
+    gguf_set_val_u32(gc, "qwen35.ssm.time_step_rank", ssm_dt);
+    gguf_set_val_u32(gc, "qwen35.ssm.group_count", ssm_ng);
+    gguf_set_val_u32(gc, "qwen35.full_attention_interval", 4);
+    const int8_t rf[4] = {1, 1, 1, 0};
+    gguf_set_arr_data(gc, "qwen35.attention.recurrent_layers", GGUF_TYPE_BOOL, rf, 4);
+    add_std_tok_kv(gc, n_vocab);
+
+    add_t("token_embd.weight", {n_embd, n_vocab}, 0.25f);
+    add_t("output_norm.weight", {n_embd}, 0.0f, 1.0f, true);
+    add_t("output.weight", {n_embd, n_vocab}, 0.15f);
+    for (int64_t il = 0; il < n_layers; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        add_t(p + "attn_norm.weight", {n_embd}, 0.0f, 1.0f, true);
+        add_t(p + "post_attention_norm.weight", {n_embd}, 0.0f, 1.0f, true);
+        if (rf[il]) {
+            add_t(p + "attn_qkv_gate.weight", {n_embd, qkvz_d}, 0.08f);
+            add_t(p + "ssm_conv1d.weight", {ssm_k, conv_d}, 0.1f);
+            add_t(p + "ssm_dt.bias", {ssm_dt}, 0.1f);
+            add_t(p + "ssm_a", {ssm_dt}, 0.0f, -0.5f, true);
+            add_t(p + "ssm_beta_alpha.weight", {n_embd, 2 * ssm_dt}, 0.08f);
+            add_t(p + "ssm_norm.weight", {ssm_ss}, 0.0f, 1.0f, true);
+            add_t(p + "ssm_out.weight", {val_d, n_embd}, 0.08f);
+        } else {
+            add_t(p + "attn_q.weight", {n_embd, n_head * hd * 2}, 0.08f);
+            add_t(p + "attn_k.weight", {n_embd, n_kv * hd}, 0.08f);
+            add_t(p + "attn_v.weight", {n_embd, n_kv * hd}, 0.08f);
+            add_t(p + "attn_output.weight", {n_head * hd, n_embd}, 0.08f);
+            add_t(p + "attn_q_norm.weight", {hd}, 0.0f, 1.0f, true);
+            add_t(p + "attn_k_norm.weight", {hd}, 0.0f, 1.0f, true);
+        }
+        add_t(p + "ffn_gate.weight", {n_embd, n_ff}, 0.08f);
+        add_t(p + "ffn_up.weight", {n_embd, n_ff}, 0.08f);
+        add_t(p + "ffn_down.weight", {n_ff, n_embd}, 0.08f);
+    }
+    const std::string path = tmp_dir().file("tiny_qwen35.gguf");
+    gguf_write_to_file(gc, path.c_str(), false);
+    ggml_free(tc);
+    gguf_free(gc);
+    return path;
+}
+
+std::string write_tiny_qwen4exp_gguf() {
+    gguf_context * gc = gguf_init_empty();
+    ggml_init_params gp{32ULL << 20, nullptr, false};
+    ggml_context * tc = ggml_init(gp);
+    DetRngHyb rng;
+    auto add_t = [&](const std::string & name, std::vector<int64_t> ne, float amp = 0.1f, float fill = 0.0f, bool is_fill = false) {
+        ggml_tensor * t = (ne.size() == 1) ? ggml_new_tensor_1d(tc, GGML_TYPE_F32, ne[0])
+                        : (ne.size() == 2) ? ggml_new_tensor_2d(tc, GGML_TYPE_F32, ne[0], ne[1])
+                                           : ggml_new_tensor_3d(tc, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
+        ggml_set_name(t, name.c_str());
+        float * d = static_cast<float *>(t->data);
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) { d[i] = is_fill ? fill : rng.next_f32(amp); }
+        gguf_add_tensor(gc, t);
+    };
+    const int64_t n_embd = 64, n_head = 4, n_kv = 2, n_vocab = 32, n_ff = 128;
+    const int64_t n_layers = 4, hc = 4, hc_lr = 16, n_exp = 4, n_used = 2, n_ff_exp = 32;
+    const int64_t hd = 16, idx_nh = 4, idx_dim = 16, top_k = 4, kpool = 2;
+    const int64_t ssm_k = 4, ssm_d = 16, ssm_nv = 2, ssm_nk = 2;
+    const int64_t key_dim = ssm_d * ssm_nk, val_dim = ssm_d * ssm_nv, conv_dim = 2 * key_dim + val_dim;
+
+    gguf_set_val_str(gc, "general.architecture", "qwen4exp");
+    gguf_set_val_u32(gc, "qwen4exp.block_count", n_layers);
+    gguf_set_val_u32(gc, "qwen4exp.context_length", 128);
+    gguf_set_val_u32(gc, "qwen4exp.embedding_length", n_embd);
+    gguf_set_val_u32(gc, "qwen4exp.feed_forward_length", n_ff);
+    gguf_set_val_u32(gc, "qwen4exp.attention.head_count", n_head);
+    gguf_set_val_u32(gc, "qwen4exp.attention.head_count_kv", n_kv);
+    gguf_set_val_u32(gc, "qwen4exp.attention.key_length", hd);
+    gguf_set_val_u32(gc, "qwen4exp.attention.value_length", hd);
+    gguf_set_val_f32(gc, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    gguf_set_val_f32(gc, "qwen4exp.rope.freq_base", 10000.0f);
+    gguf_set_val_u32(gc, "qwen4exp.rope.dimension_count", hd);
+    const uint32_t rsec[4] = {4, 4, 0, 0};
+    gguf_set_arr_data(gc, "qwen4exp.rope.dimension_sections", GGUF_TYPE_UINT32, rsec, 4);
+    gguf_set_val_u32(gc, "qwen4exp.vocab_size", n_vocab);
+    gguf_set_val_u32(gc, "qwen4exp.expert_count", n_exp);
+    gguf_set_val_u32(gc, "qwen4exp.expert_used_count", n_used);
+    gguf_set_val_u32(gc, "qwen4exp.expert_feed_forward_length", n_ff_exp);
+    gguf_set_val_u32(gc, "qwen4exp.expert_shared_feed_forward_length", n_ff_exp);
+    gguf_set_val_u32(gc, "qwen4exp.ssm.conv_kernel", ssm_k);
+    gguf_set_val_u32(gc, "qwen4exp.ssm.inner_size", val_dim);
+    gguf_set_val_u32(gc, "qwen4exp.ssm.state_size", ssm_d);
+    gguf_set_val_u32(gc, "qwen4exp.ssm.time_step_rank", ssm_nv);
+    gguf_set_val_u32(gc, "qwen4exp.ssm.group_count", ssm_nk);
+    gguf_set_val_u32(gc, "qwen4exp.full_attention_interval", 4);
+    const int8_t rflags[4] = {1, 1, 1, 0};
+    gguf_set_arr_data(gc, "qwen4exp.attention.recurrent_layers", GGUF_TYPE_BOOL, rflags, 4);
+    gguf_set_val_u32(gc, "qwen4exp.hyper_connection.count", hc);
+    gguf_set_val_u32(gc, "qwen4exp.hyper_connection.low_rank", hc_lr);
+    gguf_set_val_u32(gc, "qwen4exp.attention.indexer.head_count", idx_nh);
+    gguf_set_val_u32(gc, "qwen4exp.attention.indexer.key_length", idx_dim);
+    gguf_set_val_u32(gc, "qwen4exp.attention.indexer.top_k", top_k);
+    const int32_t cr[4] = {0, 0, 0, kpool};
+    gguf_set_arr_data(gc, "qwen4exp.attention.compress_ratios", GGUF_TYPE_INT32, cr, 4);
+    add_std_tok_kv(gc, n_vocab);
+
+    add_t("token_embd.weight", {n_embd, n_vocab}, 0.25f);
+    add_t("output.weight", {n_embd, n_vocab}, 0.15f);
+    add_t("output_hc_norm.weight", {n_embd * hc}, 0.0f, 1.0f, true);
+    add_t("output_hc_down.weight", {n_embd * hc, hc_lr}, 0.08f);
+    add_t("output_hc_up.weight", {hc_lr, n_embd * hc}, 0.08f);
+    for (int64_t il = 0; il < n_layers; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        add_t(p + "hc_attn_norm.weight", {n_embd * hc}, 0.0f, 1.0f, true);
+        add_t(p + "hc_attn_down_inject.weight", {n_embd * hc, hc_lr + hc}, 0.08f);
+        add_t(p + "hc_attn_up.weight", {hc_lr, n_embd * hc}, 0.08f);
+        add_t(p + "hc_ffn_norm.weight", {n_embd * hc}, 0.0f, 1.0f, true);
+        add_t(p + "hc_ffn_down_inject.weight", {n_embd * hc, hc_lr + hc}, 0.08f);
+        add_t(p + "hc_ffn_up.weight", {hc_lr, n_embd * hc}, 0.08f);
+        if (il < 3) {
+            add_t(p + "attn_qkv_gate.weight", {n_embd, conv_dim + val_dim}, 0.08f);
+            add_t(p + "ssm_conv1d.weight", {ssm_k, conv_dim}, 0.1f);
+            add_t(p + "ssm_dt.bias", {ssm_nv}, 0.1f);
+            add_t(p + "ssm_a", {ssm_nv}, 0.0f, -0.5f, true);
+            add_t(p + "ssm_beta_alpha.weight", {n_embd, 2 * ssm_nv}, 0.08f);
+            add_t(p + "ssm_norm.weight", {ssm_d}, 0.0f, 1.0f, true);
+            add_t(p + "ssm_out.weight", {val_dim, n_embd}, 0.08f);
+        } else {
+            add_t(p + "attn_q.weight", {n_embd, n_head * hd * 2}, 0.08f);
+            add_t(p + "attn_k.weight", {n_embd, n_kv * hd}, 0.08f);
+            add_t(p + "attn_v.weight", {n_embd, n_kv * hd}, 0.08f);
+            add_t(p + "attn_output.weight", {n_head * hd, n_embd}, 0.08f);
+            add_t(p + "attn_q_norm.weight", {hd}, 0.0f, 1.0f, true);
+            add_t(p + "attn_k_norm.weight", {hd}, 0.0f, 1.0f, true);
+            add_t(p + "indexer.q_proj.weight", {n_embd, idx_nh * idx_dim}, 0.12f);
+            add_t(p + "indexer.k_proj.weight", {n_embd, idx_dim}, 0.12f);
+            add_t(p + "indexer.q_norm.weight", {idx_dim}, 0.0f, 1.0f, true);
+            add_t(p + "indexer.k_norm.weight", {idx_dim}, 0.0f, 1.0f, true);
+        }
+        add_t(p + "ffn_gate_inp.weight", {n_embd, n_exp}, 0.12f);
+        add_t(p + "ffn_gate_exps.weight", {n_embd, n_ff_exp, n_exp}, 0.08f);
+        add_t(p + "ffn_up_exps.weight", {n_embd, n_ff_exp, n_exp}, 0.08f);
+        add_t(p + "ffn_down_exps.weight", {n_ff_exp, n_embd, n_exp}, 0.08f);
+        add_t(p + "ffn_gate_shexp.weight", {n_embd, n_ff_exp}, 0.08f);
+        add_t(p + "ffn_up_shexp.weight", {n_embd, n_ff_exp}, 0.08f);
+        add_t(p + "ffn_down_shexp.weight", {n_ff_exp, n_embd}, 0.08f);
+        add_t(p + "ffn_gate_inp_shexp.weight", {n_embd}, 0.08f);
+    }
+    const std::string path = tmp_dir().file("tiny_qwen4exp.gguf");
+    gguf_write_to_file(gc, path.c_str(), false);
+    ggml_free(tc);
+    gguf_free(gc);
+    return path;
+}
+
+std::string write_tiny_mamba_gguf() {
+    gguf_context * gc = gguf_init_empty();
+    ggml_init_params gp{16ULL << 20, nullptr, false};
+    ggml_context * tc = ggml_init(gp);
+    DetRngHyb rng;
+    auto add_t = [&](const std::string & name, std::vector<int64_t> ne, float amp = 0.12f, float fill = 0.0f, bool is_fill = false) {
+        ggml_tensor * t = (ne.size() == 1) ? ggml_new_tensor_1d(tc, GGML_TYPE_F32, ne[0])
+                                           : ggml_new_tensor_2d(tc, GGML_TYPE_F32, ne[0], ne[1]);
+        ggml_set_name(t, name.c_str());
+        float * d = static_cast<float *>(t->data);
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) { d[i] = is_fill ? fill : rng.next_f32(amp); }
+        gguf_add_tensor(gc, t);
+    };
+    const int64_t n_layers = 2, n_embd = 32, n_vocab = 24, d_conv = 4, d_inner = 64, d_state = 8, dt_rank = 4;
+    gguf_set_val_str(gc, "general.architecture", "mamba");
+    gguf_set_val_u32(gc, "mamba.block_count", n_layers);
+    gguf_set_val_u32(gc, "mamba.embedding_length", n_embd);
+    gguf_set_val_u32(gc, "mamba.context_length", 128);
+    gguf_set_val_u32(gc, "mamba.vocab_size", n_vocab);
+    gguf_set_val_f32(gc, "mamba.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_u32(gc, "mamba.ssm.conv_kernel", d_conv);
+    gguf_set_val_u32(gc, "mamba.ssm.inner_size", d_inner);
+    gguf_set_val_u32(gc, "mamba.ssm.state_size", d_state);
+    gguf_set_val_u32(gc, "mamba.ssm.time_step_rank", dt_rank);
+    add_std_tok_kv(gc, n_vocab);
+    add_t("token_embd.weight", {n_embd, n_vocab}, 0.25f);
+    add_t("output_norm.weight", {n_embd}, 0.0f, 1.0f, true);
+    add_t("output.weight", {n_embd, n_vocab}, 0.15f);
+    for (int64_t il = 0; il < n_layers; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        add_t(p + "attn_norm.weight", {n_embd}, 0.0f, 1.0f, true);
+        add_t(p + "ssm_in.weight", {n_embd, 2 * d_inner});
+        add_t(p + "ssm_conv1d.weight", {d_conv, d_inner});
+        add_t(p + "ssm_conv1d.bias", {d_inner}, 0.0f, 0.0f, true);
+        add_t(p + "ssm_x.weight", {d_inner, dt_rank + 2 * d_state});
+        add_t(p + "ssm_dt.weight", {dt_rank, d_inner});
+        add_t(p + "ssm_dt.bias", {d_inner}, 0.0f, -1.0f, true);
+        add_t(p + "ssm_a", {d_state, d_inner}, 0.0f, -0.5f, true);
+        add_t(p + "ssm_d", {d_inner}, 0.0f, 0.5f, true);
+        add_t(p + "ssm_out.weight", {d_inner, n_embd});
+    }
+    const std::string path = tmp_dir().file("tiny_mamba.gguf");
+    gguf_write_to_file(gc, path.c_str(), false);
+    ggml_free(tc);
+    gguf_free(gc);
+    return path;
+}
+
+void run_recurrent_spec_suite(
+        zwaan_engine_t *    eng,
+        const std::string & path,
+        const std::string & name,
+        bool                paged_kv,
+        bool                expect_qsa) {
+    const std::string tag = name + (paged_kv ? "[paged]" : "[contig]");
+    zwaan_model_params_t mp = zwaan_model_default_params();
+    mp.n_gpu_layers = 0;
+    zwaan_model_t * model = nullptr;
+    if (zwaan_model_load(eng, path.c_str(), &mp, &model) != ZWAAN_STATUS_OK || !model) {
+        check(false, tag + " model load failed: " + zwaan_last_error_message());
+        return;
+    }
+
+    zwaan_context_params_t cp = zwaan_context_default_params();
+    cp.n_ctx = 64; cp.n_batch = 32; cp.n_ubatch = 32; cp.n_seq_max = 1;
+    cp.n_threads = 1; cp.n_threads_batch = 1; cp.kv_offload = false; cp.flash_attn = false;
+    cp.kv_type_k = ZWAAN_KV_DTYPE_F32; cp.kv_type_v = ZWAAN_KV_DTYPE_F32;
+    zwaan_context_t * ctx = nullptr;
+    zwaan_model_t * raw_model_holder = nullptr;
+    zwaan_status_t cst = ZWAAN_STATUS_INTERNAL_ERROR;
+    if (paged_kv && expect_qsa) {
+        // G3 C ABI blocks MoE paged KV (zwaan_paged_kv_caps.cpp:121); construct runner directly
+        // with g3_abi_boundary=false so qwen4exp[paged] + shared QSA tail guard are still exercised.
+        zwaan::native::Qwen2ContextConfig rc{};
+        rc.n_ctx = cp.n_ctx; rc.n_ubatch = cp.n_ubatch; rc.n_seq_max = cp.n_seq_max;
+        rc.n_threads = cp.n_threads; rc.n_threads_batch = cp.n_threads_batch;
+        rc.kv_type_k = GGML_TYPE_F32; rc.kv_type_v = GGML_TYPE_F32;
+        rc.kv_offload = false; rc.attn_dispatch = zwaan::native::AttentionDispatch::Standard;
+        rc.paged_kv = true; rc.g3_abi_boundary = false;
+        rc.paged_block_size = 16; rc.paged_host_blocks = 8;
+        std::unique_ptr<zwaan::native::Qwen2Runner> runner;
+        const auto cr = zwaan::native::Qwen2Runner::create(*model->weights, rc, runner);
+        if (!cr.ok()) {
+            check(false, tag + " runner create failed: " + cr.error);
+            zwaan_model_free(model);
+            return;
+        }
+        auto * c = new zwaan_context{};
+        c->model = model;
+        c->runner = std::move(runner);
+        ctx = c;
+        raw_model_holder = model;
+        cst = ZWAAN_STATUS_OK;
+    } else if (paged_kv) {
+        zwaan_paged_kv_params_t pk = zwaan_paged_kv_default_params();
+        pk.block_size = 16;
+        pk.host_blocks = 8;
+        cst = zwaan_context_create_paged(model, &cp, &pk, &ctx);
+    } else {
+        cst = zwaan_context_create(model, &cp, &ctx);
+    }
+    (void)raw_model_holder;
+    if (cst != ZWAAN_STATUS_OK || !ctx) {
+        check(false, tag + " context create failed: " + zwaan_last_error_message());
+        zwaan_model_free(model);
+        return;
+    }
+    check(ctx->runner->has_recurrent_state(), tag + " has_recurrent_state");
+    if (expect_qsa) { check(ctx->runner->qsa_active(), tag + " qsa_active"); }
+
+    const std::vector<zwaan_token_t> prompt = {3, 4, 5, 6, 3, 4, 5, 6, 3, 4};
+    const size_t max_new = 14;
+    const auto ref = ref_greedy_generate(ctx, 0, prompt, max_new);
+    check(ref.size() == max_new, tag + " ref len ok");
+
+    // 1. Default-OFF exact parity & zero spec overhead.
+    zwaan_context_reset(ctx);
+    zwaan_spec_ngram_params_t p_off = zwaan_spec_ngram_default_params();
+    std::vector<zwaan_token_t> out_off(max_new);
+    size_t n_off = 0;
+    zwaan_spec_ngram_stats_t s_off{};
+    check(zwaan_spec_ngram_generate(ctx, 0, prompt.data(), prompt.size(), max_new, nullptr, 0,
+                                    &p_off, out_off.data(), out_off.size(), &n_off, &s_off) == ZWAAN_STATUS_OK &&
+          n_off == max_new && out_off == ref && s_off.draft_proposals == 0 && s_off.rollback_calls == 0 &&
+          s_off.verify_steps == 0 && s_off.output_tokens == max_new,
+          tag + " default-OFF exact parity & zero spec ops");
+
+    // 2. Enabled speculative decode (n_gram_min=1..4, max_draft=4): exact greedy parity + verify stats.
+    zwaan_context_reset(ctx);
+    zwaan_spec_ngram_params_t p_on = zwaan_spec_ngram_default_params();
+    p_on.enabled = true; p_on.n_gram_min = 1; p_on.n_gram_max = 4; p_on.max_draft_tokens = 4;
+    std::vector<zwaan_token_t> out_on(max_new);
+    size_t n_on = 0;
+    zwaan_spec_ngram_stats_t s_on{};
+    check(zwaan_spec_ngram_generate(ctx, 0, prompt.data(), prompt.size(), max_new, nullptr, 0,
+                                    &p_on, out_on.data(), out_on.size(), &n_on, &s_on) == ZWAAN_STATUS_OK &&
+          n_on == max_new && out_on == ref && s_on.verify_steps > 0 && s_on.draft_proposals > 0 &&
+          s_on.output_tokens == max_new && s_on.total_us > 0,
+          tag + " enabled greedy parity & verify stats");
+
+    // 2b. Force rollback+replay explicitly if prompt 1 happened to accept everything (e.g., mamba full-accept).
+    uint64_t total_rb = s_on.rollback_calls;
+    uint64_t total_acc = s_on.draft_accepted;
+    uint64_t total_props = s_on.draft_proposals;
+    if (total_rb == 0) {
+        const std::vector<zwaan_token_t> p_alt = {
+            ref[0], 11, 12, ref[0], 13, 14, ref[0], 15, 16, ref[0]
+        };
+        const auto ref_alt = ref_greedy_generate(ctx, 0, p_alt, 12);
+        zwaan_context_reset(ctx);
+        std::vector<zwaan_token_t> out_alt(12);
+        size_t n_alt = 0;
+        zwaan_spec_ngram_stats_t s_alt{};
+        check(zwaan_spec_ngram_generate(ctx, 0, p_alt.data(), p_alt.size(), 12, nullptr, 0,
+                                        &p_on, out_alt.data(), out_alt.size(), &n_alt, &s_alt) == ZWAAN_STATUS_OK &&
+              n_alt == 12 && out_alt == ref_alt,
+              tag + " alt rollback prompt greedy parity");
+        total_rb += s_alt.rollback_calls;
+        total_acc += s_alt.draft_accepted;
+        total_props += s_alt.draft_proposals;
+    }
+    check(total_rb > 0 && total_props > 0, tag + " exercised verify + rollback/replay");
+    // Re-run turn1 state cleanly before multi-turn continuation.
+    zwaan_context_reset(ctx);
+    check(zwaan_spec_ngram_generate(ctx, 0, prompt.data(), prompt.size(), max_new, nullptr, 0,
+                                    &p_on, out_on.data(), out_on.size(), &n_on, &s_on) == ZWAAN_STATUS_OK &&
+          n_on == max_new && out_on == ref,
+          tag + " turn1 re-run parity");
+
+    // 3. Multi-turn continuation directly on seq_id=0 after speculative rollback/replay (no reset).
+    zwaan_pos_t pmax_t1 = -1;
+    check(zwaan_kv_seq_pos_max(ctx, 0, &pmax_t1) == ZWAAN_STATUS_OK && pmax_t1 >= static_cast<zwaan_pos_t>(prompt.size()),
+          tag + " turn1 pos_max valid");
+    const size_t t1_eval = static_cast<size_t>(pmax_t1 + 1) - prompt.size();
+    const std::vector<zwaan_token_t> turn2_prompt = {7, 8, 9, 7, 8, 9, 7, 8};
+    std::vector<zwaan_token_t> out_t2(8);
+    size_t n_t2 = 0;
+    zwaan_spec_ngram_stats_t s_t2{};
+    check(zwaan_spec_ngram_generate(ctx, 0, turn2_prompt.data(), turn2_prompt.size(), 8, nullptr, 0,
+                                    &p_on, out_t2.data(), out_t2.size(), &n_t2, &s_t2) == ZWAAN_STATUS_OK &&
+          n_t2 == 8 && !zwaan_context_is_invalid(ctx),
+          tag + " multi-turn continuation ok");
+    std::vector<zwaan_token_t> combined_prompt = prompt;
+    combined_prompt.insert(combined_prompt.end(), out_on.begin(),
+                           out_on.begin() + static_cast<std::ptrdiff_t>(std::min(t1_eval, out_on.size())));
+    combined_prompt.insert(combined_prompt.end(), turn2_prompt.begin(), turn2_prompt.end());
+    const auto ref_t2 = ref_greedy_generate(ctx, 0, combined_prompt, 8);
+    check(out_t2 == ref_t2, tag + " multi-turn continuation exact greedy parity");
+
+    // 4. Stop-token trim parity & state validity.
+    zwaan_context_reset(ctx);
+    const std::vector<zwaan_token_t> stops = {ref[3]};
+    std::vector<zwaan_token_t> out_st(max_new);
+    size_t n_st = 0;
+    zwaan_spec_ngram_stats_t s_st{};
+    check(zwaan_spec_ngram_generate(ctx, 0, prompt.data(), prompt.size(), max_new, stops.data(), stops.size(),
+                                    &p_on, out_st.data(), out_st.size(), &n_st, &s_st) == ZWAAN_STATUS_OK &&
+          n_st == 4 && out_st[3] == ref[3] && !zwaan_context_is_invalid(ctx),
+          tag + " stop-token trim exact");
+
+    // 5. Partial-accept / zero-accept replay coverage with max_draft_tokens=1..4 on second repeating prompt.
+    zwaan_context_reset(ctx);
+    const std::vector<zwaan_token_t> prompt_k1 = {2, 3, 4, 2, 3, 4, 2, 3};
+    const auto ref_k1 = ref_greedy_generate(ctx, 0, prompt_k1, 10);
+    zwaan_context_reset(ctx);
+    zwaan_spec_ngram_params_t p_k1 = zwaan_spec_ngram_default_params();
+    p_k1.enabled = true; p_k1.n_gram_min = 1; p_k1.n_gram_max = 2; p_k1.max_draft_tokens = 2;
+    std::vector<zwaan_token_t> out_k1(10);
+    size_t n_k1 = 0;
+    zwaan_spec_ngram_stats_t s_k1{};
+    check(zwaan_spec_ngram_generate(ctx, 0, prompt_k1.data(), prompt_k1.size(), 10, nullptr, 0,
+                                    &p_k1, out_k1.data(), out_k1.size(), &n_k1, &s_k1) == ZWAAN_STATUS_OK &&
+          n_k1 == 10 && out_k1 == ref_k1,
+          tag + " k=2 repeating parity");
+
+    // 6. Confirm zero leaked sequence slots (n_seq_max=1 -> slot 0 occupied, no extra slots).
+    // Note: pure-recurrent (!has_kv_) seq_create returns InvalidArgument instead of OutOfMemory (pre-existing).
+    zwaan_seq_id_t extra_sid = -1;
+    const zwaan_status_t slot_st = zwaan_seq_create(ctx, -1, &extra_sid);
+    const std::string slot_err = zwaan_last_error_message();
+    check((slot_st == ZWAAN_STATUS_OUT_OF_MEMORY || slot_st == ZWAAN_STATUS_INVALID_ARGUMENT) &&
+          extra_sid == -1 && slot_err.find("no free sequence slots") != std::string::npos,
+          tag + " zero leaked seq slots (n_seq_max=1)");
+
+    // 7. Fail-closed check for QSA paged_kv with SharedImmutable partial tail block.
+    if (expect_qsa && paged_kv) {
+        zwaan_context_reset(ctx);
+        const std::vector<zwaan_token_t> p5 = {3, 4, 5, 6, 7};
+        check(zwaan_eval_prefill(ctx, 0, p5.data(), p5.size(), 0, true) == ZWAAN_STATUS_OK,
+              tag + " qsa partial prefill ok");
+        check(ctx->runner->seq_seal_prefix(0, 5).ok(), tag + " qsa seal partial tail ok");
+        check(ctx->runner->has_shared_qsa_partial_tail(0), tag + " qsa detects shared partial tail");
+        zwaan_spec_ngram_stats_t s_fail{};
+        size_t n_fail = 99;
+        const zwaan_status_t fst = zwaan_spec_ngram_generate(
+            ctx, 0, prompt.data(), 4, 4, nullptr, 0, &p_on, out_st.data(), out_st.size(), &n_fail, &s_fail);
+        zwaan_pos_t pmax_after = -1;
+        check(fst == ZWAAN_STATUS_UNSUPPORTED && n_fail == 0 &&
+              s_fail.struct_size == sizeof(zwaan_spec_ngram_stats_t) &&
+              s_fail.abi_version == ZWAAN_SPEC_ABI_VERSION &&
+              s_fail.verify_steps == 0 && s_fail.draft_proposals == 0 &&
+              s_fail.rollback_calls == 0 && s_fail.output_tokens == 0 &&
+              zwaan_kv_seq_pos_max(ctx, 0, &pmax_after) == ZWAAN_STATUS_OK && pmax_after == 4 &&
+              !zwaan_context_is_invalid(ctx),
+              tag + " shared QSA partial tail fails closed unmutated with stats flushed");
+    }
+
+    std::printf("[SPEC-HYB] %-18s props=%llu acc=%llu verify=%llu rb=%llu tot_rb=%llu total_us=%llu\n",
+                tag.c_str(),
+                static_cast<unsigned long long>(s_on.draft_proposals),
+                static_cast<unsigned long long>(s_on.draft_accepted),
+                static_cast<unsigned long long>(s_on.verify_steps),
+                static_cast<unsigned long long>(s_on.rollback_calls),
+                static_cast<unsigned long long>(total_rb),
+                static_cast<unsigned long long>(s_on.total_us));
+    (void)total_acc;
+
+    zwaan_context_free(ctx);
+    zwaan_model_free(model);
+}
+
+void test_recurrent_hybrid_e2e(zwaan_engine_t * eng) {
+    const std::string q35 = write_tiny_qwen35_gguf();
+    run_recurrent_spec_suite(eng, q35, "qwen35", false, false);
+    run_recurrent_spec_suite(eng, q35, "qwen35", true, false);
+
+    const std::string q4e = write_tiny_qwen4exp_gguf();
+    run_recurrent_spec_suite(eng, q4e, "qwen4exp", false, true);
+    run_recurrent_spec_suite(eng, q4e, "qwen4exp", true, true);
+
+    const std::string m1 = write_tiny_mamba_gguf();
+    run_recurrent_spec_suite(eng, m1, "mamba", false, false);
+}
+
 void test_real_smollm2_workloads(zwaan_engine_t * eng) {
     const std::string model_path = "/home/zwannfrederick/Masaüstü/Sektor/Coding/mamba fix/scratch/models/z4-validation/SmolLM2-135M-Instruct-Q4_0.gguf";
     if (!std::filesystem::exists(model_path)) {
@@ -366,6 +846,7 @@ int main() {
         return 1;
     }
     test_synthetic_e2e(eng);
+    test_recurrent_hybrid_e2e(eng);
     test_real_smollm2_workloads(eng);
     zwaan_engine_free(eng);
 

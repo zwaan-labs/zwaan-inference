@@ -236,7 +236,7 @@ def _c4_status(benny_rc: int | None, benny_res: dict[str, Any] | None, ctx_rows:
 def _run_env(build_dir: Path, ggml_dir: Path) -> dict[str, str]:
     env = os.environ.copy()
     ld_parts = [str(build_dir / "out"), str(ggml_dir), "/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib"]
-    for sp in sys.path:
+    for sp in (str(WORK / "cu12_libs"), *sys.path):
         if not sp:
             continue
         for sub in ("nvidia/cuda_runtime/lib", "nvidia/cublas/lib", "nvidia/cuda_nvrtc/lib"):
@@ -336,6 +336,61 @@ def _discover_hw() -> dict[str, Any]:
         "nvcc_version": " | ".join(nvcc_v),
         "gxx_version": gxx_v[0] if gxx_v else "unknown",
     }
+
+
+def _check_cuda_wheel_sm(so_path: Path, sm_digits: str) -> bool:
+    if not shutil.which("cuobjdump"):
+        return True
+    out = _sh(["cuobjdump", "--list-ptx", str(so_path)], check=False).stdout
+    out_elf = _sh(["cuobjdump", "--list-elf", str(so_path)], check=False).stdout
+    target_int = int(sm_digits)
+    if f"sm_{sm_digits}" in out_elf:
+        return True
+    return any(int(m.group(1)) <= target_int for m in re.finditer(r"sm_(\d+)", out))
+
+
+def _resolve_wheel_cuda_substrate(whl_dir: Path, cuda_so: Path, ggml_dir: Path, sm_digits: str) -> dict[str, Any]:
+    sub_tel: dict[str, Any] = {"source": "none", "fallback_reasons": []}
+    whl_dir.mkdir(parents=True, exist_ok=True)
+    dl = _sh([sys.executable, "-m", "pip", "download", "--no-deps", "--only-binary=:all:", "-d", str(whl_dir), CUDA_WHEEL_PKG], check=False, timeout=180)
+    whls = sorted(whl_dir.glob("zwaan_inference_cuda-*.whl")) if dl.returncode == 0 else []
+    if not whls:
+        sub_tel["fallback_reasons"].append("wheel_download_failed")
+        return sub_tel
+    try:
+        extracted = False
+        with zipfile.ZipFile(whls[0], "r") as zf:
+            for nm in zf.namelist():
+                base = Path(nm).name
+                if base.startswith(("libzwaan_", "libargus_", "libllama")):
+                    continue
+                if base == "libggml-cuda.so" and nm.endswith("_lib/libggml-cuda.so"):
+                    with zf.open(nm) as src, cuda_so.open("wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    extracted = True
+                    break
+        if not extracted:
+            sub_tel["fallback_reasons"].append("wheel_missing_libggml_cuda")
+            return sub_tel
+        if not _check_cuda_wheel_sm(cuda_so, sm_digits):
+            sub_tel["fallback_reasons"].append(f"wheel_missing_sm{sm_digits}")
+            cuda_so.unlink(missing_ok=True)
+            return sub_tel
+        ldd_out = _sh(["ldd", str(cuda_so)], env=_run_env(ggml_dir, ggml_dir), check=False).stdout
+        cu12_pkgs: list[str] = []
+        if "not found" in ldd_out and any(k in ldd_out for k in ("libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12")):
+            cu12_pkgs = ["nvidia-cuda-runtime-cu12", "nvidia-cublas-cu12"]
+            _sh([sys.executable, "-m", "pip", "install", "--no-deps", "--target", str(WORK / "cu12_libs"), *cu12_pkgs], check=False, timeout=300)
+            ldd_out = _sh(["ldd", str(cuda_so)], env=_run_env(ggml_dir, ggml_dir), check=False).stdout
+        if "not found" in ldd_out:
+            sub_tel["fallback_reasons"].append("wheel_ldd_missing: " + "; ".join(ln.strip() for ln in ldd_out.splitlines() if "not found" in ln))
+            cuda_so.unlink(missing_ok=True)
+            return sub_tel
+        return {"source": "release_wheel_substrate_only", "wheel": whls[0].name, "cu12_runtime_pkgs": cu12_pkgs, "sha256": _sha256_file(cuda_so), "fallback_reasons": []}
+    except Exception as exc:
+        sub_tel["fallback_reasons"].append(f"wheel_extract_err: {exc}")
+        cuda_so.unlink(missing_ok=True)
+        return sub_tel
 
 
 def _stage_c0(expected_hw: dict[str, Any] | None = None, expected_cand_sha: str | None = None) -> dict[str, Any]:
@@ -464,53 +519,18 @@ def _stage_c0(expected_hw: dict[str, Any] | None = None, expected_cand_sha: str 
         sub_tel = {"source": f"cached_sm{sm_digits}", "sha256": _sha256_file(cuda_so), "fallback_reasons": []}
     else:
         cuda_so.unlink(missing_ok=True)
-        whl_dir = WORK / "whl_dl"
-        whl_dir.mkdir(parents=True, exist_ok=True)
-        dl = _sh([sys.executable, "-m", "pip", "download", "--no-deps", "--only-binary=:all:", "-d", str(whl_dir), CUDA_WHEEL_PKG], check=False, timeout=180)
-        whls = sorted(whl_dir.glob("zwaan_inference_cuda-*.whl")) if dl.returncode == 0 else []
-        if whls:
-            try:
-                extracted = False
-                with zipfile.ZipFile(whls[0], "r") as zf:
-                    for nm in zf.namelist():
-                        base = Path(nm).name
-                        if base.startswith(("libzwaan_", "libargus_", "libllama")):
-                            continue
-                        if base == "libggml-cuda.so" and nm.endswith("_lib/libggml-cuda.so"):
-                            with zf.open(nm) as src, cuda_so.open("wb") as dst:
-                                shutil.copyfileobj(src, dst)
-                            extracted = True
-                            break
-                if extracted:
-                    ldd_out = _sh(["ldd", str(cuda_so)], env=_run_env(ggml_dir, ggml_dir), check=False).stdout
-                    if "not found" in ldd_out:
-                        sub_tel["fallback_reasons"].append(
-                            "wheel_ldd_missing: " + "; ".join(ln.strip() for ln in ldd_out.splitlines() if "not found" in ln)
-                        )
-                        cuda_so.unlink(missing_ok=True)
-                    else:
-                        sub_tel = {"source": "release_wheel_substrate_only", "wheel": whls[0].name, "sha256": _sha256_file(cuda_so), "fallback_reasons": []}
-            except Exception as exc:
-                sub_tel["fallback_reasons"].append(f"wheel_extract_err: {exc}")
-                cuda_so.unlink(missing_ok=True)
-        else:
-            sub_tel["fallback_reasons"].append("wheel_download_failed")
-
+        sub_tel = _resolve_wheel_cuda_substrate(WORK / "whl_dl", cuda_so, ggml_dir, sm_digits)
         if not cuda_so.is_file():
             _set_substage(f"build_ggml_cuda_sm{sm_digits}")
             gb_cuda = WORK / "build_ggml_cuda"
             if gb_cuda.exists():
                 shutil.rmtree(gb_cuda)
-            _sh(["cmake", "-S", str(substrate_cmake), "-B", str(gb_cuda),
-                 f"-DZWAAN_GGML_SRC_DIR={ggml_src / 'ggml'}", *cuda_flags], timeout=300)
-            _sh(["cmake", "--build", str(gb_cuda), f"-j{os.cpu_count() or 2}", "--target", "ggml-cuda"], timeout=1500)
+            _sh(["cmake", "-S", str(substrate_cmake), "-B", str(gb_cuda), f"-DZWAAN_GGML_SRC_DIR={ggml_src / 'ggml'}", *cuda_flags], timeout=300)
+            _sh(["cmake", "--build", str(gb_cuda), f"-j{os.cpu_count() or 2}", "--target", "ggml-cuda"], timeout=2400)
             shutil.copy2(gb_cuda / "bin/libggml-cuda.so", cuda_so)
             sub_tel["source"] = f"source_build_sm{sm_digits}"
             sub_tel["sha256"] = _sha256_file(cuda_so)
-        cuda_fp = make_build_fingerprint(
-            source_sha=GGML_REV, ggml_rev=GGML_REV, compiler=compiler,
-            cuda_version=cuda_ver, sm_arch=f"sm_{sm_digits}", cmake_flags=cuda_flags, artifact_path=cuda_so,
-        )
+        cuda_fp = make_build_fingerprint(source_sha=GGML_REV, ggml_rev=GGML_REV, compiler=compiler, cuda_version=cuda_ver, sm_arch=f"sm_{sm_digits}", cmake_flags=cuda_flags, artifact_path=cuda_so)
         _write_atomic(cuda_fp_path, cuda_fp)
     build_fps["ggml_cuda"] = json.loads(cuda_fp_path.read_text(encoding="utf-8"))
 
@@ -730,7 +750,7 @@ def _stage_c3() -> dict[str, Any]:
     ]
     for ename, cmd in exp_cmds:
         _set_substage(f"d11:{ename}")
-        p = _sh(cmd, timeout=900, check=False)
+        p = _sh(cmd, env=_run_env(bdir, ggml_dir), timeout=900, check=False)
         d11_exec[ename] = {"rc": p.returncode, "stderr_tail": (p.stderr or "").strip()[-400:]}
 
     d11_summaries = {
@@ -780,7 +800,7 @@ def _stage_c4() -> dict[str, Any]:
         "--ngl", "99", "--ctx", "512", "--gen", "64", "--matched-ec-slots", "256",
         "--threads", str(max(1, (os.cpu_count() or 2) // 2)), "--threads-batch", str(max(1, os.cpu_count() or 2)),
         "--repack-env", "native",
-    ], timeout=1800, check=False)
+    ], env=_run_env(bdir, ggml_dir), timeout=1800, check=False)
     benny_res = _load_opt(bdir_out / "benny93_live_results.json")
     _write_atomic(WORK / "c4_result.json", {
         "stage": "C4", "status": "IN_PROGRESS", "benny93_rc": bp.returncode,

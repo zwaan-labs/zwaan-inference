@@ -401,7 +401,7 @@ def main() -> int:
     parser.add_argument("--preserve-prior", action="store_true", help="Do not overwrite prior C0/hw/worker.log files.")
     parser.add_argument("--session", default="zwaan-z10f-sm75")
     parser.add_argument("--gpu", default="T4")
-    parser.add_argument("--high-mem", action="store_true", default=True)
+    parser.add_argument("--high-mem", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--poll-s", type=int, default=20)
     parser.add_argument("--max-wait-s", type=int, default=5400)
     parser.add_argument("--heartbeat-timeout-s", type=int, default=240)

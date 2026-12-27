@@ -1,0 +1,159 @@
+[2026-12-27T11:22:41Z] === START STAGE C0 ===
+[2026-12-27T11:22:41Z] SUBSTAGE: discover_hw
+[2026-12-27T11:22:41Z] RUN: nvidia-smi --query-gpu=name,driver_version,compute_cap,memory.total,memory.free,power.limit --format=csv,noheader,nounits
+[2026-12-27T11:22:41Z] RUN: lscpu
+[2026-12-27T11:22:41Z] RUN: nvcc --version
+[2026-12-27T11:22:41Z] RUN: g++ --version
+[2026-12-27T11:22:41Z] SUBSTAGE: unpack_sources
+[2026-12-27T11:22:41Z] RUN: tar -xzf /content/z10b/src_cand.tar.gz -C /content/z10b/src_cand
+[2026-12-27T11:22:41Z] RUN: tar -xzf /content/z10b/src_base.tar.gz -C /content/z10b/src_base
+[2026-12-27T11:22:41Z] SUBSTAGE: fetch_ggml
+[2026-12-27T11:22:41Z] RUN: git init /content/z10b/llama_ggml
+[2026-12-27T11:22:41Z] RUN: git -C /content/z10b/llama_ggml remote add origin https://github.com/ggml-org/llama.cpp.git
+[2026-12-27T11:22:41Z] RUN: git -C /content/z10b/llama_ggml fetch --depth 1 origin 1579b02545274244eb159d204218d8dfab37baf0
+[2026-12-27T11:22:46Z] RUN: git -C /content/z10b/llama_ggml checkout --detach FETCH_HEAD
+[2026-12-27T11:22:46Z] SUBSTAGE: build_ggml_cpu
+[2026-12-27T11:22:46Z] RUN: cmake -S /content/z10b/src_cand/engine/cmake/ggml_substrate -B /content/z10b/build_ggml_cpu -DZWAAN_GGML_SRC_DIR=/content/z10b/llama_ggml/ggml -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=ON -DGGML_CUDA=OFF
+[2026-12-27T11:22:48Z] RUN: cmake --build /content/z10b/build_ggml_cpu -j8
+[2026-12-27T11:23:17Z] SUBSTAGE: resolve_ggml_cuda
+[2026-12-27T11:23:17Z] RUN: /usr/bin/python3 -m pip download --no-deps --only-binary=:all: -d /content/z10b/whl_dl zwaan-inference-cuda==0.1.0b5
+[2026-12-27T11:23:19Z] RUN: cuobjdump --list-ptx /content/z10b/ggml_backend/libggml-cuda.so
+[2026-12-27T11:23:21Z] RUN: cuobjdump --list-elf /content/z10b/ggml_backend/libggml-cuda.so
+[2026-12-27T11:23:22Z] RUN: ldd /content/z10b/ggml_backend/libggml-cuda.so
+[2026-12-27T11:23:22Z] RUN: /usr/bin/python3 -m pip install --no-deps --target /content/z10b/cu12_libs nvidia-cuda-runtime-cu12 nvidia-cublas-cu12
+[2026-12-27T11:23:37Z] RUN: ldd /content/z10b/ggml_backend/libggml-cuda.so
+[2026-12-27T11:23:38Z] SUBSTAGE: build_base
+[2026-12-27T11:23:38Z] RUN: cmake -S /content/z10b/src_base/engine -B /content/z10b/build_base -DCMAKE_BUILD_TYPE=Release -DZWAAN_BUILD_TESTS=ON -DZWAAN_GGML_INCLUDE_DIR=/content/z10b/llama_ggml/ggml/include -DZWAAN_GGML_LIB_DIR=/content/z10b/ggml_backend
+[2026-12-27T11:23:39Z] RUN: cmake --build /content/z10b/build_base -j8 --target zwaan_native_engine z5_native_bench
+[2026-12-27T11:24:10Z] SUBSTAGE: build_cand
+[2026-12-27T11:24:10Z] RUN: cmake -S /content/z10b/src_cand/engine -B /content/z10b/build_cand -DCMAKE_BUILD_TYPE=Release -DZWAAN_BUILD_TESTS=ON -DZWAAN_GGML_INCLUDE_DIR=/content/z10b/llama_ggml/ggml/include -DZWAAN_GGML_LIB_DIR=/content/z10b/ggml_backend
+[2026-12-27T11:24:11Z] RUN: cmake --build /content/z10b/build_cand -j8 --target zwaan_native_engine z5_native_bench test_zwaan_z10b_d04_d10 test_zwaan_repack_loader test_zwaan_repack_rollback test_zwaan_z10b_kernels test_zwaan_z72_paged_kv test_zwaan_z9_mgpu test_zwaan_expert_cache test_zwaan_c99_abi test_zwaan_z8_format_quant
+[2026-12-27T11:25:17Z] SUBSTAGE: abi_and_probe
+[2026-12-27T11:25:17Z] RUN: nm -D --defined-only /content/z10b/build_cand/out/libzwaan_native_engine.so
+[2026-12-27T11:25:17Z] RUN: ldd /content/z10b/build_cand/out/libzwaan_native_engine.so
+[2026-12-27T11:25:17Z] RUN: /content/z10b/build_cand/z5_native_bench --probe-bw
+[2026-12-27T11:25:18Z] === END STAGE C0: PASS ===
+[2026-12-27T11:25:18Z] === START STAGE C1 ===
+[2026-12-27T11:25:18Z] SUBSTAGE: test:test_zwaan_z10b_d04_d10
+[2026-12-27T11:25:18Z] RUN: /content/z10b/build_cand/test_zwaan_z10b_d04_d10
+[2026-12-27T11:25:19Z] SUBSTAGE: test:test_zwaan_repack_loader
+[2026-12-27T11:25:19Z] RUN: /content/z10b/build_cand/test_zwaan_repack_loader
+[2026-12-27T11:25:20Z] SUBSTAGE: test:test_zwaan_repack_rollback
+[2026-12-27T11:25:20Z] RUN: /content/z10b/build_cand/test_zwaan_repack_rollback
+[2026-12-27T11:25:20Z] SUBSTAGE: test:test_zwaan_z10b_kernels
+[2026-12-27T11:25:20Z] RUN: /content/z10b/build_cand/test_zwaan_z10b_kernels
+[2026-12-27T11:25:20Z] SUBSTAGE: test:test_zwaan_z72_paged_kv
+[2026-12-27T11:25:20Z] RUN: /content/z10b/build_cand/test_zwaan_z72_paged_kv
+[2026-12-27T11:25:20Z] SUBSTAGE: test:test_zwaan_z9_mgpu
+[2026-12-27T11:25:20Z] RUN: /content/z10b/build_cand/test_zwaan_z9_mgpu
+[2026-12-27T11:25:21Z] SUBSTAGE: test:test_zwaan_expert_cache
+[2026-12-27T11:25:21Z] RUN: /content/z10b/build_cand/test_zwaan_expert_cache
+[2026-12-27T11:25:21Z] SUBSTAGE: test:test_zwaan_c99_abi
+[2026-12-27T11:25:21Z] RUN: /content/z10b/build_cand/test_zwaan_c99_abi
+[2026-12-27T11:25:21Z] SUBSTAGE: test:test_zwaan_z8_format_quant
+[2026-12-27T11:25:21Z] RUN: /content/z10b/build_cand/test_zwaan_z8_format_quant
+[2026-12-27T11:25:21Z] RUN: /content/z10b/build_cand/z5_native_bench --probe-bw
+[2026-12-27T11:25:23Z] === END STAGE C1: PASS ===
+[2026-12-27T11:25:23Z] === START STAGE C2 ===
+[2026-12-27T11:25:23Z] SUBSTAGE: download:qwen25_q40
+[2026-12-27T11:25:23Z] Downloading qwen25_q40: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_0.gguf
+[2026-12-27T11:25:23Z] RUN: curl -fSL --retry 3 --retry-delay 3 -o /content/z10b/models/qwen2.5-0.5b-instruct-q4_0.gguf https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_0.gguf
+[2026-12-27T11:25:27Z] SUBSTAGE: download:qwen25_q4km
+[2026-12-27T11:25:27Z] Downloading qwen25_q4km: https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf
+[2026-12-27T11:25:27Z] RUN: curl -fSL --retry 3 --retry-delay 3 -o /content/z10b/models/qwen2.5-0.5b-instruct-q4_k_m.gguf https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf
+[2026-12-27T11:25:34Z] SUBSTAGE: download:qwen35_q40
+[2026-12-27T11:25:34Z] Downloading qwen35_q40: https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e20/Qwen3.5-0.8B-Q4_0.gguf
+[2026-12-27T11:25:34Z] RUN: curl -fSL --retry 3 --retry-delay 3 -o /content/z10b/models/Qwen3.5-0.8B-Q4_0.gguf https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e20/Qwen3.5-0.8B-Q4_0.gguf
+[2026-12-27T11:25:39Z] SUBSTAGE: download:gemma3_q40
+[2026-12-27T11:25:39Z] Downloading gemma3_q40: https://huggingface.co/unsloth/gemma-3-270m-it-GGUF/resolve/c90975dbd40c/gemma-3-270m-it-Q4_0.gguf
+[2026-12-27T11:25:39Z] RUN: curl -fSL --retry 3 --retry-delay 3 -o /content/z10b/models/gemma-3-270m-it-Q4_0.gguf https://huggingface.co/unsloth/gemma-3-270m-it-GGUF/resolve/c90975dbd40c/gemma-3-270m-it-Q4_0.gguf
+[2026-12-27T11:25:42Z] SUBSTAGE: download:olmoe_q40
+[2026-12-27T11:25:42Z] Downloading olmoe_q40: https://huggingface.co/allenai/OLMoE-1B-7B-0924-Instruct-GGUF/resolve/02ab6ea6894a/olmoe-1b-7b-0924-instruct-q4_0.gguf
+[2026-12-27T11:25:42Z] RUN: curl -fSL --retry 3 --retry-delay 3 -o /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf https://huggingface.co/allenai/OLMoE-1B-7B-0924-Instruct-GGUF/resolve/02ab6ea6894a/olmoe-1b-7b-0924-instruct-q4_0.gguf
+[2026-12-27T11:26:16Z] SUBSTAGE: qwen25_q40:gpu
+[2026-12-27T11:26:16Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/qwen2.5-0.5b-instruct-q4_0.gguf --mode gpu --tag c2_qwen25_q40_gpu --ngl 99 --ctx 1024 --pp 128 --gen 32 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_c2_qwen25_q40_gpu_xuc1wat6.jsonl
+[2026-12-27T11:27:37Z] SUBSTAGE: qwen25_q40:cpu
+[2026-12-27T11:27:37Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/qwen2.5-0.5b-instruct-q4_0.gguf --mode cpu --tag c2_qwen25_q40_cpu --ngl 0 --ctx 1024 --pp 128 --gen 32 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_c2_qwen25_q40_cpu_dnnjcac7.jsonl
+[2026-12-27T11:27:41Z] SUBSTAGE: qwen35_q40:gpu
+[2026-12-27T11:27:41Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/Qwen3.5-0.8B-Q4_0.gguf --mode gpu --tag c2_qwen35_q40_gpu --ngl 99 --ctx 1024 --pp 128 --gen 32 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_c2_qwen35_q40_gpu_v54i2cvt.jsonl
+[2026-12-27T11:29:34Z] SUBSTAGE: qwen35_q40:cpu
+[2026-12-27T11:29:34Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/Qwen3.5-0.8B-Q4_0.gguf --mode cpu --tag c2_qwen35_q40_cpu --ngl 0 --ctx 1024 --pp 128 --gen 32 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_c2_qwen35_q40_cpu_0hgaw3gp.jsonl
+[2026-12-27T11:29:42Z] SUBSTAGE: gemma3_q40:gpu
+[2026-12-27T11:29:42Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/gemma-3-270m-it-Q4_0.gguf --mode gpu --tag c2_gemma3_q40_gpu --ngl 99 --ctx 1024 --pp 128 --gen 32 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_c2_gemma3_q40_gpu_3u7cvicl.jsonl
+[2026-12-27T11:29:43Z] SUBSTAGE: gemma3_q40:cpu
+[2026-12-27T11:29:43Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/gemma-3-270m-it-Q4_0.gguf --mode cpu --tag c2_gemma3_q40_cpu --ngl 0 --ctx 1024 --pp 128 --gen 32 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_c2_gemma3_q40_cpu_n22g5l2e.jsonl
+[2026-12-27T11:29:45Z] SUBSTAGE: olmoe_q40:gpu
+[2026-12-27T11:29:45Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode gpu --tag c2_olmoe_q40_gpu --ngl 99 --ctx 1024 --pp 128 --gen 32 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_c2_olmoe_q40_gpu_td8_pus2.jsonl
+[2026-12-27T11:30:42Z] SUBSTAGE: olmoe_q40:cpu
+[2026-12-27T11:30:42Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode cpu --tag c2_olmoe_q40_cpu --ngl 0 --ctx 1024 --pp 128 --gen 32 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_c2_olmoe_q40_cpu_1nnotpnh.jsonl
+[2026-12-27T11:30:51Z] === END STAGE C2: PASS ===
+[2026-12-27T11:30:51Z] === START STAGE C3 ===
+[2026-12-27T11:30:51Z] SUBSTAGE: d04_olmoe_off
+[2026-12-27T11:30:51Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode moe-cpu --tag d04_olmoe_off --ngl 99 --ctx 512 --pp 64 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_d04_olmoe_off_1xj7y5ly.jsonl
+[2026-12-27T11:31:16Z] SUBSTAGE: d04_olmoe_native
+[2026-12-27T11:31:16Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode moe-cpu --tag d04_olmoe_native --ngl 99 --ctx 512 --pp 64 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_d04_olmoe_native_zv453r9e.jsonl
+[2026-12-27T11:31:22Z] SUBSTAGE: d04_olmoe_ec256_off
+[2026-12-27T11:31:22Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode moe-cpu --tag d04_olmoe_ec256_off --ngl 99 --ctx 512 --pp 64 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_d04_olmoe_ec256_off_4l4189o5.jsonl --expert-cache lfu --expert-cache-slots 256 --expert-cache-cold
+[2026-12-27T11:31:28Z] SUBSTAGE: d04_olmoe_ec256_native
+[2026-12-27T11:31:28Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode moe-cpu --tag d04_olmoe_ec256_native --ngl 99 --ctx 512 --pp 64 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_d04_olmoe_ec256_native_sjxbjql3.jsonl --expert-cache lfu --expert-cache-slots 256 --expert-cache-cold
+[2026-12-27T11:31:33Z] SUBSTAGE: d11:exp_a
+[2026-12-27T11:31:33Z] RUN: /usr/bin/python3 /content/z10b/src_cand/tools/bench/nootxlm_sequence_harness.py --binary /content/z10b/build_cand/z5_native_bench --lib-dir /content/z10b/build_cand/out --ggml-dir /content/z10b/ggml_backend --out-dir /content/z10b/d11 --skip-cooldown --run-exp A --model /content/z10b/models/qwen2.5-0.5b-instruct-q4_0.gguf --mode gpu --ngl 99 --ctx 1024 --pp 128 --gen 64
+[2026-12-27T11:31:38Z] SUBSTAGE: d11:exp_b
+[2026-12-27T11:31:38Z] RUN: /usr/bin/python3 /content/z10b/src_cand/tools/bench/nootxlm_sequence_harness.py --binary /content/z10b/build_cand/z5_native_bench --lib-dir /content/z10b/build_cand/out --ggml-dir /content/z10b/ggml_backend --out-dir /content/z10b/d11 --skip-cooldown --run-exp B --model /content/z10b/models/qwen2.5-0.5b-instruct-q4_0.gguf --mode gpu --ngl 99 --ctx 1024 --pp 128 --gen 64
+[2026-12-27T11:31:42Z] SUBSTAGE: d11:exp_c
+[2026-12-27T11:31:42Z] RUN: /usr/bin/python3 /content/z10b/src_cand/tools/bench/nootxlm_sequence_harness.py --binary /content/z10b/build_cand/z5_native_bench --lib-dir /content/z10b/build_cand/out --ggml-dir /content/z10b/ggml_backend --out-dir /content/z10b/d11 --skip-cooldown --run-exp C --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode moe-cpu --ngl 99 --ctx 512 --pp 64 --gen 64 --matched-ec-slots 256
+[2026-12-27T11:32:07Z] SUBSTAGE: d11:exp_d
+[2026-12-27T11:32:07Z] RUN: /usr/bin/python3 /content/z10b/src_cand/tools/bench/nootxlm_sequence_harness.py --binary /content/z10b/build_cand/z5_native_bench --lib-dir /content/z10b/build_cand/out --ggml-dir /content/z10b/ggml_backend --out-dir /content/z10b/d11 --skip-cooldown --run-exp D --model /content/z10b/models/qwen2.5-0.5b-instruct-q4_0.gguf --model-quant /content/z10b/models/qwen2.5-0.5b-instruct-q4_k_m.gguf --mode gpu --ngl 99 --model-b /content/z10b/models/Qwen3.5-0.8B-Q4_0.gguf
+[2026-12-27T11:33:20Z] === END STAGE C3: PASS ===
+[2026-12-27T11:33:20Z] === START STAGE C4 ===
+[2026-12-27T11:33:20Z] SUBSTAGE: benny93_4way_and_b2_ablations
+[2026-12-27T11:33:20Z] RUN: /usr/bin/python3 /content/z10b/src_cand/tools/bench/state_reuse_and_benny_suite.py --run-benny --include-b2-ablations --binary /content/z10b/build_cand/z5_native_bench --lib-dir /content/z10b/build_cand/out --ggml-dir /content/z10b/ggml_backend --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --out-dir /content/z10b/benny93 --ngl 99 --ctx 512 --gen 64 --matched-ec-slots 256 --threads 4 --threads-batch 8 --repack-env native
+[2026-12-27T11:34:48Z] SUBSTAGE: issue39_c2048_p512
+[2026-12-27T11:34:48Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/qwen2.5-0.5b-instruct-q4_0.gguf --mode gpu --tag issue39_c2048_p512 --ngl 99 --ctx 2048 --pp 512 --gen 32 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_issue39_c2048_p512_eir_fcsy.jsonl
+[2026-12-27T11:34:50Z] SUBSTAGE: issue39_c8192_p2048
+[2026-12-27T11:34:50Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/qwen2.5-0.5b-instruct-q4_0.gguf --mode gpu --tag issue39_c8192_p2048 --ngl 99 --ctx 8192 --pp 2048 --gen 32 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_issue39_c8192_p2048_apl0m2ng.jsonl
+[2026-12-27T11:34:51Z] SUBSTAGE: issue39_c16384_p2048
+[2026-12-27T11:34:51Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/qwen2.5-0.5b-instruct-q4_0.gguf --mode gpu --tag issue39_c16384_p2048 --ngl 99 --ctx 16384 --pp 2048 --gen 32 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_issue39_c16384_p2048_7aj5djz7.jsonl
+[2026-12-27T11:34:52Z] SUBSTAGE: issue39_c32768_p2048
+[2026-12-27T11:34:52Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/qwen2.5-0.5b-instruct-q4_0.gguf --mode gpu --tag issue39_c32768_p2048 --ngl 99 --ctx 32768 --pp 2048 --gen 32 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_issue39_c32768_p2048_jbr3h3vm.jsonl
+[2026-12-27T11:34:54Z] SUBSTAGE: issue39_c65536_p2048
+[2026-12-27T11:34:54Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/qwen2.5-0.5b-instruct-q4_0.gguf --mode gpu --tag issue39_c65536_p2048 --ngl 99 --ctx 65536 --pp 2048 --gen 32 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_issue39_c65536_p2048_5uqxxazh.jsonl
+[2026-12-27T11:34:55Z] === END STAGE C4: PASS ===
+[2026-12-27T11:34:55Z] === START STAGE C5 ===
+[2026-12-27T11:34:55Z] SUBSTAGE: qwen25_05b_gpu:A1
+[2026-12-27T11:34:55Z] RUN: /content/z10b/build_base/z5_native_bench --model /content/z10b/models/qwen2.5-0.5b-instruct-q4_0.gguf --mode gpu --tag qwen25_05b_gpu_A1 --ngl 99 --ctx 2048 --pp 256 --gen 128 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_qwen25_05b_gpu_A1_jipsim2m.jsonl
+[2026-12-27T11:34:57Z] SUBSTAGE: qwen25_05b_gpu:B1
+[2026-12-27T11:34:57Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/qwen2.5-0.5b-instruct-q4_0.gguf --mode gpu --tag qwen25_05b_gpu_B1 --ngl 99 --ctx 2048 --pp 256 --gen 128 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_qwen25_05b_gpu_B1_k2p29ul7.jsonl
+[2026-12-27T11:34:58Z] SUBSTAGE: qwen25_05b_gpu:A2
+[2026-12-27T11:34:58Z] RUN: /content/z10b/build_base/z5_native_bench --model /content/z10b/models/qwen2.5-0.5b-instruct-q4_0.gguf --mode gpu --tag qwen25_05b_gpu_A2 --ngl 99 --ctx 2048 --pp 256 --gen 128 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_qwen25_05b_gpu_A2_70x0yw2s.jsonl
+[2026-12-27T11:35:00Z] SUBSTAGE: qwen35_08b_gpu:A1
+[2026-12-27T11:35:00Z] RUN: /content/z10b/build_base/z5_native_bench --model /content/z10b/models/Qwen3.5-0.8B-Q4_0.gguf --mode gpu --tag qwen35_08b_gpu_A1 --ngl 99 --ctx 1024 --pp 256 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_qwen35_08b_gpu_A1_2sb8p0b9.jsonl
+[2026-12-27T11:35:02Z] SUBSTAGE: qwen35_08b_gpu:B1
+[2026-12-27T11:35:02Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/Qwen3.5-0.8B-Q4_0.gguf --mode gpu --tag qwen35_08b_gpu_B1 --ngl 99 --ctx 1024 --pp 256 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_qwen35_08b_gpu_B1_wrsrudbf.jsonl
+[2026-12-27T11:35:04Z] SUBSTAGE: qwen35_08b_gpu:A2
+[2026-12-27T11:35:04Z] RUN: /content/z10b/build_base/z5_native_bench --model /content/z10b/models/Qwen3.5-0.8B-Q4_0.gguf --mode gpu --tag qwen35_08b_gpu_A2 --ngl 99 --ctx 1024 --pp 256 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_qwen35_08b_gpu_A2_bdmguf1j.jsonl
+[2026-12-27T11:35:06Z] SUBSTAGE: olmoe_q40_gpu:A1
+[2026-12-27T11:35:06Z] RUN: /content/z10b/build_base/z5_native_bench --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode gpu --tag olmoe_q40_gpu_A1 --ngl 99 --ctx 1024 --pp 128 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_olmoe_q40_gpu_A1_d5qsx6vy.jsonl
+[2026-12-27T11:35:08Z] SUBSTAGE: olmoe_q40_gpu:B1
+[2026-12-27T11:35:08Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode gpu --tag olmoe_q40_gpu_B1 --ngl 99 --ctx 1024 --pp 128 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_olmoe_q40_gpu_B1_sz5r4j53.jsonl
+[2026-12-27T11:35:11Z] SUBSTAGE: olmoe_q40_gpu:A2
+[2026-12-27T11:35:11Z] RUN: /content/z10b/build_base/z5_native_bench --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode gpu --tag olmoe_q40_gpu_A2 --ngl 99 --ctx 1024 --pp 128 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_olmoe_q40_gpu_A2_bce1nggj.jsonl
+[2026-12-27T11:35:13Z] SUBSTAGE: olmoe_q40_moecpu_default:A1
+[2026-12-27T11:35:13Z] RUN: /content/z10b/build_base/z5_native_bench --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode moe-cpu --tag olmoe_q40_moecpu_default_A1 --ngl 99 --ctx 512 --pp 64 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_olmoe_q40_moecpu_default_A1_6iar851m.jsonl
+[2026-12-27T11:35:20Z] SUBSTAGE: olmoe_q40_moecpu_default:B1
+[2026-12-27T11:35:20Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode moe-cpu --tag olmoe_q40_moecpu_default_B1 --ngl 99 --ctx 512 --pp 64 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_olmoe_q40_moecpu_default_B1_xxkz2e79.jsonl
+[2026-12-27T11:35:27Z] SUBSTAGE: olmoe_q40_moecpu_default:A2
+[2026-12-27T11:35:27Z] RUN: /content/z10b/build_base/z5_native_bench --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode moe-cpu --tag olmoe_q40_moecpu_default_A2 --ngl 99 --ctx 512 --pp 64 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_olmoe_q40_moecpu_default_A2_nd67n8gh.jsonl
+[2026-12-27T11:35:34Z] SUBSTAGE: olmoe_q40_moecpu_d04_vs_base:A1
+[2026-12-27T11:35:34Z] RUN: /content/z10b/build_base/z5_native_bench --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode moe-cpu --tag olmoe_q40_moecpu_d04_vs_base_A1 --ngl 99 --ctx 512 --pp 64 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_olmoe_q40_moecpu_d04_vs_base_A1_xk6e07wc.jsonl
+[2026-12-27T11:35:41Z] SUBSTAGE: olmoe_q40_moecpu_d04_vs_base:B1
+[2026-12-27T11:35:41Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode moe-cpu --tag olmoe_q40_moecpu_d04_vs_base_B1 --ngl 99 --ctx 512 --pp 64 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_olmoe_q40_moecpu_d04_vs_base_B1_g5dpxzt8.jsonl
+[2026-12-27T11:35:47Z] SUBSTAGE: olmoe_q40_moecpu_d04_vs_base:A2
+[2026-12-27T11:35:47Z] RUN: /content/z10b/build_base/z5_native_bench --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode moe-cpu --tag olmoe_q40_moecpu_d04_vs_base_A2 --ngl 99 --ctx 512 --pp 64 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_olmoe_q40_moecpu_d04_vs_base_A2_b1g2im6b.jsonl
+[2026-12-27T11:35:55Z] SUBSTAGE: olmoe_q40_moecpu_lfu_256:A1
+[2026-12-27T11:35:55Z] RUN: /content/z10b/build_base/z5_native_bench --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode moe-cpu --tag olmoe_q40_moecpu_lfu_256_A1 --ngl 99 --ctx 512 --pp 64 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_olmoe_q40_moecpu_lfu_256_A1_d366dtgu.jsonl --expert-cache lfu --expert-cache-slots 256 --expert-cache-cold
+[2026-12-27T11:36:01Z] SUBSTAGE: olmoe_q40_moecpu_lfu_256:B1
+[2026-12-27T11:36:01Z] RUN: /content/z10b/build_cand/z5_native_bench --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode moe-cpu --tag olmoe_q40_moecpu_lfu_256_B1 --ngl 99 --ctx 512 --pp 64 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_olmoe_q40_moecpu_lfu_256_B1_oeo96q51.jsonl --expert-cache lfu --expert-cache-slots 256 --expert-cache-cold
+[2026-12-27T11:36:07Z] SUBSTAGE: olmoe_q40_moecpu_lfu_256:A2
+[2026-12-27T11:36:07Z] RUN: /content/z10b/build_base/z5_native_bench --model /content/z10b/models/olmoe-1b-7b-0924-instruct-q4_0.gguf --mode moe-cpu --tag olmoe_q40_moecpu_lfu_256_A2 --ngl 99 --ctx 512 --pp 64 --gen 64 --kv f16 --threads 4 --threads-batch 8 --trials 1 --json-out /tmp/z5_olmoe_q40_moecpu_lfu_256_A2_wre801jh.jsonl --expert-cache lfu --expert-cache-slots 256 --expert-cache-cold
+[2026-12-27T11:36:14Z] === END STAGE C5: PARTIAL ===

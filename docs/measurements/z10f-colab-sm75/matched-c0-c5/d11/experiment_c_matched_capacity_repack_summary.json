@@ -1,0 +1,105 @@
+{
+  "attribution": "nootxlm",
+  "experiment": "experiment_c_matched_capacity_repack",
+  "transition_kind": null,
+  "status": "PASS",
+  "not_run_reason": null,
+  "recovery_timed_out": false,
+  "matched_expert_cache_slots": 256,
+  "power_profile": "UNAVAILABLE",
+  "environment_drift_detected": null,
+  "safety_distinctions": {
+    "configured_floors": [
+      "host_available>=1912.1MiB",
+      "swap_free>=576.0MiB",
+      "vram_free>=256.0MiB"
+    ],
+    "predicted_floor_violations": 0,
+    "observed_floor_violations": 0,
+    "enforced_admission_limits": 0,
+    "watchdog_interventions": 0,
+    "aborted_workloads": 0,
+    "recovery_outcomes": [],
+    "unobserved_interval_caveat": "A sampled measurement is not proof that a resource floor was continuously maintained."
+  },
+  "metrics": {
+    "peak_additional_swap_mib": {
+      "value": 0.0,
+      "basis": "measured"
+    },
+    "cumulative_additional_swap_mib": {
+      "value": 0.0,
+      "basis": "measured"
+    },
+    "min_resource_headroom_mib": {
+      "value": 44802.35,
+      "basis": "measured"
+    },
+    "observed_floor_violations": {
+      "value": 0,
+      "basis": "measured"
+    },
+    "enforced_floor_violations": {
+      "value": 0,
+      "basis": "measured"
+    },
+    "time_below_floor_ms": {
+      "value": null,
+      "basis": "unavailable"
+    },
+    "resource_recovery_time_ms": {
+      "value": null,
+      "basis": "unavailable"
+    },
+    "admission_count": {
+      "value": 4,
+      "basis": "measured"
+    },
+    "rejection_count": {
+      "value": 0,
+      "basis": "measured"
+    },
+    "model_readiness_latency_ms": {
+      "value": 476.2,
+      "basis": "measured"
+    },
+    "per_run_decode_tok_s": [
+      65.89,
+      73.097,
+      47.549,
+      61.887
+    ],
+    "sequence_throughput_tok_s": {
+      "value": 10.396,
+      "basis": "estimated"
+    },
+    "reclamation_efficiency_pct": {
+      "value": null,
+      "basis": "unavailable"
+    },
+    "residual_allocations_mib": {
+      "value": null,
+      "basis": "unavailable"
+    },
+    "fragmentation_ratio": {
+      "value": null,
+      "basis": "unavailable"
+    },
+    "telemetry_overhead_pct": {
+      "value": null,
+      "basis": "unavailable"
+    },
+    "watchdog_interventions": {
+      "value": 0,
+      "basis": "measured"
+    },
+    "successful_completion_ratio": {
+      "value": 1.0,
+      "basis": "measured"
+    }
+  },
+  "raw_run_refs": [
+    "experiment_c_matched_capacity_repack_raw.jsonl"
+  ],
+  "failed_or_aborted_run_refs": []
+}

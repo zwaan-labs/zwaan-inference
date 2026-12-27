@@ -1,0 +1,8 @@
+{
+  "ts": 1798371371.4585316,
+  "elapsed_s": 810.1,
+  "stage": "C5",
+  "substage": "olmoe_q40_moecpu_lfu_256:A2",
+  "log_bytes": 23214,
+  "alive": true
+}

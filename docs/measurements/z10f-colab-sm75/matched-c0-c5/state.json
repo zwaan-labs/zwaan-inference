@@ -1,0 +1,51 @@
+{
+  "completed_stages": [
+    "C0",
+    "C1",
+    "C2",
+    "C3",
+    "C4"
+  ],
+  "runs": [
+    {
+      "started_at": "2026-12-27T11:19:01Z",
+      "cand_sha": "b726d195dacc2bea388c0e706f9e1830f26cdc56",
+      "engine_tree_sha": "e8d1bfdf6bc938f47047120db32424a07d03a019",
+      "base_sha": "b9894d9c72d5bb536492a3b91015d87205f4bf1c",
+      "session": "zwaan-z10f-sm75",
+      "stages_requested": [
+        "C0",
+        "C1",
+        "C2",
+        "C3",
+        "C4",
+        "C5"
+      ],
+      "compute_units_before": 3821.04,
+      "session_terminated": true,
+      "outcome": "PARTIAL",
+      "error": "one or more stages reported PARTIAL",
+      "high_mem": true,
+      "compute_units_after": 3820.62,
+      "compute_units_delta": 0.42,
+      "ended_at": "2026-12-27T11:36:51Z",
+      "stage_statuses": {
+        "C0": "PASS",
+        "C1": "PASS",
+        "C2": "PASS",
+        "C3": "PASS",
+        "C4": "PASS",
+        "C5": "PARTIAL"
+      }
+    }
+  ],
+  "cand_sha": "b726d195dacc2bea388c0e706f9e1830f26cdc56",
+  "engine_tree_sha": "e8d1bfdf6bc938f47047120db32424a07d03a019",
+  "base_sha": "b9894d9c72d5bb536492a3b91015d87205f4bf1c",
+  "session": "zwaan-z10f-sm75",
+  "compute_units_before": 3821.04,
+  "high_mem": true,
+  "session_terminated": true,
+  "compute_units_after": 3820.62,
+  "compute_units_delta": 0.42
+}

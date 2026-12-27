@@ -905,6 +905,68 @@ int main() {
             }
             std::filesystem::remove(p);
         }
+
+        // Wave 3B crash-safety regression: real Qwen2-VL-2B layout (swapped ffn_up/ffn_down + mm.0/mm.2 without mm.1
+        // + 32-layer ViT) must encode cleanly, and malformed layer shapes must fail closed (never SIGABRT).
+        {
+            const std::string p_swap = temp_gguf_path("qwen2vl_swapped_32l");
+            const std::string p_bad  = temp_gguf_path("qwen2vl_bad_shape");
+            const int64_t E = 16, O = 16, FF = 32, P = 4, IS = 8, M = 2;
+            auto make_qwen2vl_mm = [&](const std::string & path, bool swap_ffn, bool bad_o_shape, int n_layers) {
+                GgufWriter w;
+                gguf_set_val_str(w.g, "general.architecture", "clip");
+                gguf_set_val_str(w.g, "clip.projector_type", "qwen2vl_merger");
+                gguf_set_val_i64(w.g, "clip.vision.embedding_length", E);
+                gguf_set_val_i64(w.g, "clip.vision.projection_dim", O);
+                gguf_set_val_i64(w.g, "clip.vision.feed_forward_length", FF);
+                gguf_set_val_i64(w.g, "clip.vision.attention.head_count", 2);
+                gguf_set_val_i64(w.g, "clip.vision.block_count", n_layers);
+                gguf_set_val_i64(w.g, "clip.vision.patch_size", P);
+                gguf_set_val_i64(w.g, "clip.vision.temporal_patch_size", 2);
+                gguf_set_val_i64(w.g, "clip.vision.image_size", IS);
+                gguf_set_val_i64(w.g, "clip.vision.spatial_merge_size", M);
+                w.add4("v.patch_embd.weight", P, P, 3, E);
+                for (int il = 0; il < n_layers; ++il) {
+                    const std::string p = "v.blk." + std::to_string(il) + ".";
+                    w.add1(p + "ln1.weight", E, 1.0f, true);
+                    w.add2(p + "attn_qkv.weight", E, 3 * E);
+                    w.add2(p + "attn_out.weight", bad_o_shape ? (E / 2) : E, E);
+                    w.add1(p + "ln2.weight", E, 1.0f, true);
+                    if (swap_ffn) {
+                        w.add2(p + "ffn_up.weight", FF, E); w.add1(p + "ffn_up.bias", E, 0.0f, true);
+                        w.add2(p + "ffn_down.weight", E, FF); w.add1(p + "ffn_down.bias", FF, 0.0f, true);
+                    } else {
+                        w.add2(p + "ffn_up.weight", E, FF); w.add2(p + "ffn_down.weight", FF, E);
+                    }
+                }
+                w.add2("mm.0.weight", E * M * M, E * M * M); w.add1("mm.0.bias", E * M * M, 0.0f, true);
+                w.add2("mm.2.weight", E * M * M, O); w.add1("mm.2.bias", O, 0.0f, true);
+                return w.write(path);
+            };
+            check(make_qwen2vl_mm(p_swap, true, false, 32), "qwen2vl_swap32: write fixture");
+            check(make_qwen2vl_mm(p_bad, false, true, 2), "qwen2vl_badshape: write fixture");
+            zwaan_mm_params_t mp = zwaan_mm_default_params();
+            mp.n_gpu_layers = 0; mp.max_media_vram_bytes = 64ULL << 20;
+            zwaan_mm_context_t * mm = nullptr;
+            check(zwaan_mm_load(nullptr, p_swap.c_str(), &mp, &mm) == ZWAAN_STATUS_OK && mm, "qwen2vl_swap32: load ok");
+            if (mm) {
+                zwaan_media_desc_t d{sizeof(d), ZWAAN_MM_ABI_VERSION, ZWAAN_MEDIA_IMAGE_RGB8, 3, 224, 224, 1, 0, nullptr, 0};
+                std::vector<uint8_t> rgb224(3u * 224u * 224u, 128u);
+                d.data = rgb224.data(); d.data_bytes = rgb224.size();
+                zwaan_media_embd_t * e = nullptr;
+                check(zwaan_mm_encode_media(mm, &d, &e) == ZWAAN_STATUS_OK && e, "qwen2vl_swap32: encode ok (no SIGABRT)");
+                if (e) {
+                    zwaan_media_embd_view_t ev{};
+                    check(zwaan_media_embd_get_view(e, &ev) == ZWAAN_STATUS_OK &&
+                          finite_nondegenerate(ev.data, ev.n_tokens * ev.n_embd), "qwen2vl_swap32: finite non-degenerate");
+                    zwaan_media_embd_free(e);
+                }
+                zwaan_mm_free(mm); mm = nullptr;
+            }
+            check(zwaan_mm_load(nullptr, p_bad.c_str(), &mp, &mm) == ZWAAN_STATUS_INVALID_ARGUMENT && !mm,
+                  "qwen2vl_badshape: rejected cleanly (no SIGABRT)");
+            std::filesystem::remove(p_swap); std::filesystem::remove(p_bad);
+        }
     }
 
     std::printf("[SUMMARY] test_zwaan_mm_sidecar: %d passed, %d failed\n", g_pass, g_fail);

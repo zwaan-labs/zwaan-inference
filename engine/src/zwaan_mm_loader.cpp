@@ -771,15 +771,91 @@ MmResult load_mmproj_model(
         to_copy.emplace_back(td, t);
     }
 
-    // Sanity check patch embedding shape matches configured dimensions.
+    // Sanity check patch embedding & position embedding shapes before buffer allocation.
     if (!loaded->patch_embd_w || ggml_n_dims(loaded->patch_embd_w) < 2) {
         return fail_mm(ZWAAN_STATUS_INVALID_ARGUMENT, "v.patch_embd.weight must be >= 2D");
+    }
+    const ggml_tensor * pw = loaded->patch_embd_w;
+    const bool pw_3d = (c.temporal_patch_size > 1 && ggml_n_dims(pw) == 4 &&
+                        pw->ne[0] == c.patch_size && pw->ne[1] == c.patch_size &&
+                        pw->ne[2] == c.temporal_patch_size && pw->ne[3] == c.n_embd_vis * c.n_channels);
+    const bool pw_2d = (ggml_n_dims(pw) == 4 && pw->ne[0] == c.patch_size && pw->ne[1] == c.patch_size &&
+                        pw->ne[2] == c.n_channels && pw->ne[3] == c.n_embd_vis);
+    const bool pw_lin = (ggml_is_contiguous(pw) &&
+                         ggml_nelements(pw) == c.patch_size * c.patch_size * c.n_channels * c.n_embd_vis);
+    if (!pw_3d && !pw_2d && !pw_lin) {
+        return fail_mm(ZWAAN_STATUS_INVALID_ARGUMENT,
+                       "v.patch_embd.weight shape mismatch [" + std::to_string(pw->ne[0]) + "," +
+                       std::to_string(pw->ne[1]) + "," + std::to_string(pw->ne[2]) + "," +
+                       std::to_string(pw->ne[3]) + "]");
     }
     if (loaded->pos_embd && loaded->pos_embd->ne[0] != c.n_embd_vis) {
         return fail_mm(ZWAAN_STATUS_INVALID_ARGUMENT, "v.position_embd.weight ne[0] mismatch vs embedding_length");
     }
     if (loaded->pos_embd) {
         c.n_pos_embd_rows = loaded->pos_embd->ne[1];
+    }
+
+    // Legacy GGUF exports (e.g. Qwen2-VL, LLaVA, MiniCPM-V, Gemma3) swap ffn_up/ffn_down (mtmd-model.cpp:1736-1765).
+    const bool allow_ffn_swap = (c.arch_kind == ArchKind::MmLlava || c.arch_kind == ArchKind::MmQwen2Vl ||
+                                 c.arch_kind == ArchKind::MmMiniCpmV || c.arch_kind == ArchKind::MmClipMmproj);
+    auto chk_mat = [&](const ggml_tensor * w, const ggml_tensor * b, int64_t in_d, int64_t out_d, const char * tag) -> MmResult {
+        if (!w) { return {}; }
+        if (w->ne[0] != in_d || (out_d > 0 && w->ne[1] != out_d)) {
+            return fail_mm(ZWAAN_STATUS_INVALID_ARGUMENT, std::string(tag) + " shape mismatch [" +
+                           std::to_string(w->ne[0]) + "," + std::to_string(w->ne[1]) + "] expected [" +
+                           std::to_string(in_d) + "," + std::to_string(out_d) + "]");
+        }
+        if (b && b->ne[0] != w->ne[1]) {
+            return fail_mm(ZWAAN_STATUS_INVALID_ARGUMENT, std::string(tag) + " bias shape mismatch");
+        }
+        return {};
+    };
+    for (size_t il = 0; il < loaded->vis_layers.size(); ++il) {
+        auto & l = loaded->vis_layers[il];
+        if (allow_ffn_swap && l.ff_up_w && l.ff_down_w &&
+            l.ff_down_w->ne[0] == c.n_embd_vis && l.ff_up_w->ne[0] != c.n_embd_vis) {
+            std::swap(l.ff_up_w, l.ff_down_w);
+            std::swap(l.ff_up_b, l.ff_down_b);
+        }
+        if (l.ln1_w && l.ln1_w->ne[0] != c.n_embd_vis) { return fail_mm(ZWAAN_STATUS_INVALID_ARGUMENT, "ln1.weight shape mismatch"); }
+        if (l.ln2_w && l.ln2_w->ne[0] != c.n_embd_vis) { return fail_mm(ZWAAN_STATUS_INVALID_ARGUMENT, "ln2.weight shape mismatch"); }
+        if (auto r = chk_mat(l.qkv_w, l.qkv_b, c.n_embd_vis, 3 * c.n_embd_vis, "attn_qkv.weight"); !r) { return r; }
+        if (auto r = chk_mat(l.q_w, l.q_b, c.n_embd_vis, c.n_embd_vis, "attn_q.weight"); !r) { return r; }
+        if (auto r = chk_mat(l.k_w, l.k_b, c.n_embd_vis, c.n_embd_vis, "attn_k.weight"); !r) { return r; }
+        if (auto r = chk_mat(l.v_w, l.v_b, c.n_embd_vis, c.n_embd_vis, "attn_v.weight"); !r) { return r; }
+        if (auto r = chk_mat(l.o_w, l.o_b, c.n_embd_vis, c.n_embd_vis, "attn_out.weight"); !r) { return r; }
+        if (auto r = chk_mat(l.ff_up_w, l.ff_up_b, c.n_embd_vis, 0, "ffn_up.weight"); !r) { return r; }
+        if (l.ff_up_w) {
+            if (auto r = chk_mat(l.ff_gate_w, l.ff_gate_b, c.n_embd_vis, l.ff_up_w->ne[1], "ffn_gate.weight"); !r) { return r; }
+            if (auto r = chk_mat(l.ff_down_w, l.ff_down_b, l.ff_up_w->ne[1], c.n_embd_vis, "ffn_down.weight"); !r) { return r; }
+        }
+    }
+    if (need_mlp && loaded->mm_0_w) {
+        const bool merged_proj = (c.projector == ZWAAN_MM_PROJ_SPATIAL_MERGE_MLP ||
+                                  c.projector == ZWAAN_MM_PROJ_PIXEL_SHUFFLE_MLP);
+        const int64_t mm_in = merged_proj
+            ? ((c.arch_kind == ArchKind::MmPixtral && loaded->mm_patch_merger_w)
+                ? loaded->mm_patch_merger_w->ne[1]
+                : (c.n_embd_vis * c.spatial_merge * c.spatial_merge))
+            : c.n_embd_vis;
+        if (auto r = chk_mat(loaded->mm_0_w, loaded->mm_0_b, mm_in, 0, "mm.0.weight"); !r) { return r; }
+        int64_t cur_d = loaded->mm_0_w->ne[1];
+        if (loaded->mm_1_w) {
+            if (c.projector == ZWAAN_MM_PROJ_MLP_NORM) {
+                if (loaded->mm_1_w->ne[0] != cur_d) { return fail_mm(ZWAAN_STATUS_INVALID_ARGUMENT, "mm.1.weight norm shape mismatch"); }
+            } else {
+                if (auto r = chk_mat(loaded->mm_1_w, loaded->mm_1_b, cur_d, 0, "mm.1.weight"); !r) { return r; }
+                cur_d = loaded->mm_1_w->ne[1];
+            }
+        }
+        if (loaded->mm_2_w) {
+            if (auto r = chk_mat(loaded->mm_2_w, loaded->mm_2_b, cur_d, c.n_embd_out, "mm.2.weight"); !r) { return r; }
+            cur_d = loaded->mm_2_w->ne[1];
+        }
+        if (cur_d != c.n_embd_out) {
+            return fail_mm(ZWAAN_STATUS_INVALID_ARGUMENT, "projector output dim mismatch vs clip.vision.projection_dim");
+        }
     }
 
     if (!cpu_backend) {

@@ -238,17 +238,24 @@ MmResult run_single_tile(
     const int64_t tps = c.temporal_patch_size;
     const int64_t px = tile_w / ps;
     const int64_t py = tile_h / ps;
+    const int64_t merge = c.spatial_merge;
+    if (px <= 0 || py <= 0 || (merge > 1 && ((px % merge) != 0 || (py % merge) != 0))) {
+        return fail_enc(ZWAAN_STATUS_INVALID_ARGUMENT, "tile patch grid invalid or not divisible by spatial_merge");
+    }
     const int64_t n_spatial = px * py;
     const int64_t n_pos = n_spatial + (c.use_cls_token ? 1 : 0);
-    const int64_t merge = c.spatial_merge;
     const int64_t eff_frames = (tps > 1) ? std::max<int64_t>(tps, n_frames) : 1;
     const bool use_3d_conv = (tps > 1 && ggml_n_dims(M.patch_embd_w) == 4 &&
+                              M.patch_embd_w->ne[0] == ps && M.patch_embd_w->ne[1] == ps &&
+                              M.patch_embd_w->ne[2] == tps &&
                               M.patch_embd_w->ne[3] == c.n_embd_vis * c.n_channels);
 
-    CtxGuard cg(16ULL << 20);
+    const size_t max_nodes = std::max<size_t>(4096u, static_cast<size_t>(c.n_layers_vis) * 96u + 512u);
+    const size_t ctx_bytes = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false) + (16ULL << 20);
+    CtxGuard cg(ctx_bytes);
     if (!cg.c) { return fail_enc(ZWAAN_STATUS_OUT_OF_MEMORY, "failed to create vision graph context"); }
     ggml_context * ctx = cg.c;
-    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 4096, false);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
 
     // 1. Patch embedding input (2D conv_2d, im2col, or 3D im2col_3d).
     ggml_tensor * inp_img_2d = nullptr;

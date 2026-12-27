@@ -189,7 +189,7 @@ int main(int argc, char ** argv) {
     cp.n_ctx = 512; cp.n_batch = 512; cp.n_ubatch = 512; cp.n_seq_max = 4; cp.kv_offload = true; cp.flash_attn = true;
     cp.kv_type_k = ZWAAN_KV_DTYPE_F16; cp.kv_type_v = ZWAAN_KV_DTYPE_F16;
     zwaan_paged_kv_params_t pp = zwaan_paged_kv_default_params();
-    pp.block_size = 16; pp.enable_prefix_cache = true; pp.enable_checksums = true; pp.use_pinned_host = true;
+    pp.block_size = 16; pp.host_blocks = 32; pp.enable_prefix_cache = true; pp.enable_checksums = true; pp.use_pinned_host = true;
     zwaan_context_t * ctx = nullptr;
     if (zwaan_context_create_paged(mod, &cp, &pp, &ctx) != ZWAAN_STATUS_OK) {
         std::printf("{\"status\":\"FAIL\",\"err\":\"%s\"}\n", zwaan_last_error_message()); return 1;
@@ -525,6 +525,7 @@ def _self_test() -> int:
     assert {"bge_small", "nomic_embed", "jina_small", "modernbert", "embeddinggemma", "flan_t5_small", "qwen2vl_2b_mm", "bitnet_i2s", "mobilellm", "lfm3", "plamo2_q80"} == set(WAVE3_EXTRA_MANIFEST)
     assert "zwaan_encode_run" in EXT_PROBE_CPP and "zwaan_encdec_decode" in EXT_PROBE_CPP and "zwaan_mm_encode_media" in EXT_PROBE_CPP
     assert "zwaan_seq_fork_prefix" in KV_REUSE_PROBE_CPP and "zwaan_kv_migrate_seq" in KV_REUSE_PROBE_CPP
+    assert "pp.host_blocks = 32;" in KV_REUSE_PROBE_CPP
     assert "errors=\"replace\"" in (SCRIPT_DIR / "colab_z10f_ref_parity.py").read_text(encoding="utf-8")
     total_gb = sum(e["size_bytes"] for e in WAVE3_EXTRA_MANIFEST.values()) / (1024 ** 3)
     print(f"colab_z10f_wave3 self-test PASS (extra_ckpts={len(WAVE3_EXTRA_MANIFEST)}, total_extra_gib={total_gb:.2f})")

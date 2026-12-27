@@ -656,6 +656,63 @@ void test_moe_hetero_mixed_kv_paged_cache() {
     ggml_backend_free(cpu_be);
 }
 
+// #39 regression: migrating to an unallocated tier (0 blocks) fails closed with Unsupported,
+// while same-tier migration is a safe no-op. Note: zwaan_qwen2_create intentionally sets
+// host_blocks=0 when kv_offload=true unless callers request pp.host_blocks > 0.
+void test_kv_migrate_zero_tier_fails_closed() {
+    ensure_ggml_backends_loaded();
+    ggml_backend_t cpu_be = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    check(cpu_be != nullptr, "cpu backend init for zero-tier migrate test");
+    if (!cpu_be) { return; }
+
+    PagedKvConfig c{};
+    c.n_layers = 2;
+    c.n_head_kv = 2;
+    c.head_dim_k = 16;
+    c.head_dim_v = 16;
+    c.n_ctx = 64;
+    c.n_seq_max = 2;
+    c.block_size = 8;
+    c.gpu_blocks = 0;
+    c.host_blocks = 8;
+    c.type_k = GGML_TYPE_F16;
+    c.type_v = GGML_TYPE_F16;
+    c.kv_offload = false;
+    c.enable_checksums = true;
+    c.enable_prefix_cache = true;
+    c.model_sha256 = "z10f-mig-zero-tier";
+
+    PagedKvCache kv;
+    ZwaanBufferPool pool;
+    std::string err;
+    check(kv.allocate(pool, nullptr, nullptr, cpu_be, c, &err) == PagedKvStatus::Ok,
+          "allocate host-only paged KV for migrate regression");
+    int32_t s0 = -1;
+    check(kv.create_seq(0, s0, &err) == PagedKvStatus::Ok || kv.is_seq_active(0), "create seq 0");
+    if (s0 < 0) { s0 = 0; }
+    const std::vector<int32_t> toks{10, 11, 12, 13, 14, 15, 16, 17};
+    const std::vector<int32_t> sids(toks.size(), s0);
+    const std::vector<int32_t> poss{0, 1, 2, 3, 4, 5, 6, 7};
+    PagedBatchPlan bp;
+    check(kv.prepare_batch_write(toks.data(), sids.data(), poss.data(), toks.size(), KvTier::Host, bp) == PagedKvStatus::Ok,
+          "prepare host batch for migrate regression");
+    kv.commit_batch_write(bp);
+    kv.release_exec_pins(bp);
+
+    check(kv.migrate_seq(s0, KvTier::Gpu, false, &err) == PagedKvStatus::Unsupported,
+          "migrate_seq to unallocated/absent GPU tier returns Unsupported");
+    check(kv.migrate_seq(s0, KvTier::Host, false, &err) == PagedKvStatus::Ok,
+          "same-tier migrate_seq Host->Host is a safe no-op");
+    const PagedKvStats st = kv.stats();
+    check(st.mig_d2h_count == 0 && st.mig_h2d_count == 0 && kv.check_invariants(&err),
+          "zero migration counters and valid invariants after rejected/noop migrate");
+
+    check(kv.destroy_seq(s0, &err) == PagedKvStatus::Ok, "destroy seq 0");
+    kv.reclaim_unused_blocks(KvTier::Host);
+    kv.destroy();
+    ggml_backend_free(cpu_be);
+}
+
 } // namespace
 
 int main() {
@@ -668,6 +725,7 @@ int main() {
     test_cpu_repack_helper_null_safe();
     test_native_q4k_repack_and_simd_parity();
     test_moe_hetero_mixed_kv_paged_cache();
+    test_kv_migrate_zero_tier_fails_closed();
     std::printf("test_zwaan_z10f_adaptive_serving: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

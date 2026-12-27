@@ -117,6 +117,7 @@ struct Spec {
     bool is_m1 = false, is_m2 = false, is_shortconv = false, is_parallel = false, is_rwkv = false, is_rwkv7 = false;
     bool is_hybrid_mlp = false, is_plamo2 = false, is_bitnet = false, bitnet_relu_sqr = false;
     bool is_nemotron = false, is_lfm = false, is_jamba = false, is_granite = false;
+    bool real_hf_norms = false;
     bool dt_b_c_rms = false, qk_norm = false, relu_sqr = false, omit_ssm_d = false;
     bool has_moe = false, moe_ungated = false, has_shexp = false, tied = false;
     int64_t n_exp = 4, n_exp_used = 2, n_ff_exp = 32, n_ff_sh = 32, lead_dense = 0;
@@ -246,10 +247,11 @@ void write_ssm_gguf(const Spec & s, const std::string & path) {
         for (int64_t il = 0; il < s.n_layers; ++il) {
             const std::string lp = "blk." + std::to_string(il) + ".";
             b.add1(lp + "attn_norm.weight", s.n_embd, 1.0f, true);
-            b.add1(lp + "ffn_norm.weight", s.n_embd, 1.0f, true);
+            const std::string n2 = (!s.is_hybrid_mlp && s.real_hf_norms) ? "attn_norm_2" : "ffn_norm";
+            b.add1(lp + n2 + ".weight", s.n_embd, 1.0f, true);
             if (!s.is_hybrid_mlp) {
                 b.add1(lp + "attn_norm.bias", s.n_embd, 0.0f, true);
-                b.add1(lp + "ffn_norm.bias", s.n_embd, 0.0f, true);
+                b.add1(lp + n2 + ".bias", s.n_embd, 0.0f, true);
                 b.add1(lp + "time_mix_ln.weight", s.n_embd, 1.0f, true);
                 b.add1(lp + "time_mix_ln.bias", s.n_embd, 0.0f, true);
                 b.add3(lp + "channel_mix_lerp_k.weight", s.n_embd, 1, 1);
@@ -321,6 +323,7 @@ void write_ssm_gguf(const Spec & s, const std::string & path) {
                 b.add2(lp + "shortconv.out_proj.weight", s.n_embd, s.n_embd);
             } else if (s.is_plamo2) {
                 const int64_t dt_dim = std::max<int64_t>(64, s.n_embd / 16);
+                const std::string sfx = s.real_hf_norms ? "" : ".weight";
                 b.add2(lp + "ssm_in.weight", s.n_embd, 2 * s.d_inner);
                 b.add2(lp + "ssm_conv1d.weight", s.d_conv, s.d_inner);
                 b.add2(lp + "ssm_x.weight", s.d_inner, dt_dim + 2 * s.d_state);
@@ -328,9 +331,9 @@ void write_ssm_gguf(const Spec & s, const std::string & path) {
                 b.add1(lp + "ssm_dt.bias", s.dt_rank, -1.0f, true);
                 b.add1(lp + "ssm_a", s.dt_rank, -0.5f, true);
                 b.add1(lp + "ssm_d", s.dt_rank, 0.5f, true);
-                b.add1(lp + "ssm_dt_norm.weight", dt_dim, 1.0f, true);
-                b.add1(lp + "ssm_b_norm.weight", s.d_state, 1.0f, true);
-                b.add1(lp + "ssm_c_norm.weight", s.d_state, 1.0f, true);
+                b.add1(lp + "ssm_dt_norm" + sfx, dt_dim, 1.0f, true);
+                b.add1(lp + "ssm_b_norm" + sfx, s.d_state, 1.0f, true);
+                b.add1(lp + "ssm_c_norm" + sfx, s.d_state, 1.0f, true);
                 b.add2(lp + "ssm_out.weight", s.d_inner, s.n_embd);
             } else if (s.is_m1) {
                 b.add2(lp + "ssm_in.weight", s.n_embd, 2 * s.d_inner);
@@ -378,15 +381,16 @@ void write_ssm_gguf(const Spec & s, const std::string & path) {
             }
         }
         if (s.is_plamo2) {
-            b.add1(lp + "post_attention_norm.weight", s.n_embd, 1.0f, true);
+            const std::string sfx = s.real_hf_norms ? "" : ".weight";
+            b.add1(lp + "post_attention_norm" + sfx, s.n_embd, 1.0f, true);
             b.add1(lp + "ffn_norm.weight", s.n_embd, 1.0f, true);
             b.add2(lp + "ffn_up.weight", s.n_embd, 2 * ff_i);
             b.add2(lp + "ffn_down.weight", ff_i, s.n_embd);
-            b.add1(lp + "post_ffw_norm.weight", s.n_embd, 1.0f, true);
+            b.add1(lp + "post_ffw_norm" + sfx, s.n_embd, 1.0f, true);
             continue;
         }
         if (single_sub && !is_ffn_only) { continue; }
-        if (!single_sub) { b.add1(lp + "ffn_norm.weight", s.n_embd, 1.0f, true); }
+        if (!single_sub) { b.add1(lp + ((s.is_parallel && s.real_hf_norms) ? "ffn_norm" : "ffn_norm.weight"), s.n_embd, 1.0f, true); }
         const bool moe_l = s.has_moe && (s.is_nemotron ? is_ffn_only
                                        : (s.is_jamba ? is_attn : (il >= s.lead_dense)));
         if (moe_l) {
@@ -655,6 +659,12 @@ int main() {
     { Spec s; s.arch = "bitnet"; s.tag = "bitnet_tq2_relusqr"; s.is_bitnet = true; s.bitnet_relu_sqr = true; s.n_layers = 1;
       s.n_embd = 256; s.n_ff = 256; s.n_head = 4; s.n_head_kv = 2; s.hd = 64; s.rope_dim = 64; s.n_vocab = 64; s.tied = true;
       s.weight_qtype = GGML_TYPE_TQ2_0; specs.push_back(s); }
+    // 16. Real HF GGUF tensor-naming regressions (falcon-h1, plamo2 suffixless norms; rwkv6, rwkv7 attn_norm_2.{weight,bias})
+    { Spec s; s.arch = "falcon-h1"; s.tag = "falcon_h1_real_hf"; s.is_parallel = true; s.rope_dim = 8; s.real_hf_norms = true; specs.push_back(s); }
+    { Spec s; s.arch = "plamo2"; s.tag = "plamo2_real_hf"; s.is_m1 = true; s.is_plamo2 = true; s.real_hf_norms = true; s.dt_rank = 8; s.n_group = 0; s.rope_dim = 8;
+      s.h_arr = {4, 4}; s.hkv_arr = {0, 2}; s.ff_arr = {64, 64}; specs.push_back(s); }
+    { Spec s; s.arch = "rwkv6"; s.tag = "rwkv6_real_hf"; s.is_rwkv = true; s.real_hf_norms = true; s.n_embd = 32; s.wkv_hd = 16; specs.push_back(s); }
+    { Spec s; s.arch = "rwkv7"; s.tag = "rwkv7_real_hf"; s.is_rwkv = true; s.is_rwkv7 = true; s.real_hf_norms = true; s.n_embd = 128; s.wkv_hd = 64; specs.push_back(s); }
 
     for (const auto & s : specs) { run_c_abi_e2e(dir, s); }
     run_negative_controls(dir);

@@ -248,6 +248,9 @@ bool build_plamo2_graph(
             q = ops::build_rope(ctx, ops::build_norm(ctx, q, bw.attn_q_norm, nullptr, NormKind::RmsNorm, cfg.norm_eps), out.inp_pos, nullptr, RopeMode::Normal, cfg.rope_dim, rope_ctx, cfg.rope_freq_base, cfg.rope_freq_scale);
             k = ops::build_rope(ctx, ops::build_norm(ctx, k, bw.attn_k_norm, nullptr, NormKind::RmsNorm, cfg.norm_eps), out.inp_pos, nullptr, RopeMode::Normal, cfg.rope_dim, rope_ctx, cfg.rope_freq_base, cfg.rope_freq_scale);
             ggml_tensor * kc = k_layers[i], * vc = v_layers[i];
+            if (kc->ne[1] < n_kv || vc->ne[1] < n_kv || kc->ne[0] != hd_k * hkv || vc->ne[0] != hd_v * hkv) {
+                return false;
+            }
             ggml_build_forward_expand(gf, ggml_set_rows(ctx, kc, ggml_view_2d(ctx, k, hd_k * hkv, n_tokens, k->nb[2], 0), out.inp_kv_idxs));
             ggml_build_forward_expand(gf, ggml_set_rows(ctx, vc, ggml_cont_2d(ctx, v, hd_v * hkv, n_tokens), out.inp_kv_idxs));
             ggml_tensor * kr = ggml_view_4d(ctx, kc, hd_k, hkv, n_kv, 1, ggml_row_size(kc->type, hd_k), ggml_row_size(kc->type, hd_k * hkv), ggml_row_size(kc->type, hd_k * hkv * kc->ne[1]), 0);

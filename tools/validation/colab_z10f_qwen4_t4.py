@@ -23,12 +23,16 @@ from typing import Any
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
-from colab_z10f_real_models import _sha256_file, _strip_tokens, _write_atomic  # noqa: E402
+from colab_z10f_real_models import (  # noqa: E402
+    REAL_MODELS_MANIFEST, _download_model, _run_z5_once, _sha256_file, _strip_tokens, _write_atomic,
+)
 
 MIN_RAM_GIB = 40.0
 MIN_DISK_GIB = 45.0
 COLAB_HIGH_RAM_FLAG = "--high-mem"  # Verified via `colab start --help`.
 EC_SLOT_SWEEP: tuple[int, ...] = (0, 512, 1024)  # 0 = dynamic VRAM-budgeted auto-sizing.
+REQUIRED_NGRAM_SYMBOLS: tuple[str, ...] = ("zwaan_spec_ngram_default_params", "zwaan_spec_ngram_draft", "zwaan_spec_ngram_generate")
+WAVE3A_FIX_KEYS: tuple[str, ...] = ("modernbert", "flan_t5_small", "qwen2vl_2b_mm", "bitnet_i2s", "mobilellm")
 
 # Live-API-verified un-gated (gated=false) 2-shard Qwen4-35B-A3B UD-Q4_K_M (32.77 GiB total).
 QWEN4_SHARDS: tuple[dict[str, Any], ...] = (
@@ -120,6 +124,7 @@ static double ms_between(Clk::time_point a, Clk::time_point b) {
 }
 int main(int argc, char ** argv) {
     const char * mp = nullptr; int ngl = 99, n_ctx = 512, n_pp = 64, n_gen = 32, n_thr = 4;
+    bool cpu_moe = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--model") && i + 1 < argc) mp = argv[++i];
         else if (!std::strcmp(argv[i], "--ngl") && i + 1 < argc) ngl = std::atoi(argv[++i]);
@@ -127,11 +132,21 @@ int main(int argc, char ** argv) {
         else if (!std::strcmp(argv[i], "--pp") && i + 1 < argc) n_pp = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--gen") && i + 1 < argc) n_gen = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--threads") && i + 1 < argc) n_thr = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--cpu-moe")) cpu_moe = true;
     }
     if (!mp) return 2;
     if (const char * bd = std::getenv("ZWAAN_BACKEND_DIR")) ggml_backend_load_all_from_path(bd);
     llama_backend_init();
     auto mpar = llama_model_default_params(); mpar.n_gpu_layers = ngl;
+    llama_model_tensor_buft_override ovs[2] = {{nullptr, nullptr}, {nullptr, nullptr}};
+    if (cpu_moe) {
+        ggml_backend_dev_t cdev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        ggml_backend_buffer_type_t cbuft = cdev ? ggml_backend_dev_buffer_type(cdev) : nullptr;
+        if (cbuft) {
+            ovs[0] = {"blk\\.\\d+\\.ffn_(up|down|gate|gate_up)_(ch|)exps", cbuft};
+            mpar.tensor_buft_overrides = ovs;
+        }
+    }
     llama_model * mod = llama_model_load_from_file(mp, mpar);
     if (!mod) { std::fprintf(stderr, "llama load failed\n"); return 1; }
     const int32_t nv = llama_vocab_n_tokens(llama_model_get_vocab(mod));
@@ -193,11 +208,13 @@ def check_preflight_capacity(hw: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
     return (not reasons), info
 
 
-def _download_shards(models_dir: Path) -> tuple[Path | None, list[dict[str, Any]]]:
+def _download_shards(models_dir: Path, hb_path: Path | None = None) -> tuple[Path | None, list[dict[str, Any]]]:
     models_dir.mkdir(parents=True, exist_ok=True)
     meta: list[dict[str, Any]] = []
     first: Path | None = None
-    for s in QWEN4_SHARDS:
+    for idx, s in enumerate(QWEN4_SHARDS, 1):
+        if hb_path is not None:
+            _write_atomic(hb_path, {"ts": time.time(), "phase": f"download_qwen4_shard_{idx}", "alive": True})
         dst = models_dir / s["filename"]
         url = f"https://huggingface.co/{s['repo']}/resolve/{s['rev']}/{s['path']}"
         if not dst.is_file() or dst.stat().st_size != s["size_bytes"]:
@@ -248,6 +265,135 @@ def _run_z5_metrics(binary: Path, env: dict[str, str], model: Path, tag: str, ct
         jout.unlink(missing_ok=True)
 
 
+Q4_NGRAM_PROBE_CPP = r"""#include "zwaan_engine.h"
+#include "zwaan_spec.h"
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+static std::string fnv1a_tokens_hex(const zwaan_token_t * toks, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t v = static_cast<uint32_t>(toks[i]);
+        for (int b = 0; b < 4; ++b) { h ^= (v >> (b * 8)) & 0xFFu; h *= 1099511628211ULL; }
+    }
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(buf);
+}
+
+static void print_arm(const char * label, zwaan_status_t rc, const std::vector<zwaan_token_t> & toks,
+                      size_t n_gen, const zwaan_spec_ngram_stats_t & st) {
+    const std::string hx = (rc == ZWAAN_STATUS_OK && n_gen > 0) ? fnv1a_tokens_hex(toks.data(), n_gen) : "";
+    std::printf("\"%s\":{\"rc\":%d,\"n_generated\":%zu,\"tokens_fnv1a\":\"%s\",\"tokens\":[",
+                label, static_cast<int>(rc), n_gen, hx.c_str());
+    for (size_t i = 0; i < n_gen; ++i) std::printf("%s%d", i ? "," : "", toks[i]);
+    std::printf("],\"draft_proposals\":%llu,\"draft_accepted\":%llu,\"acceptance_rate\":%.6f,"
+                "\"verify_steps\":%llu,\"rollback_calls\":%llu,\"verify_us\":%llu,\"verify_overhead_ms\":%.3f,"
+                "\"total_us\":%llu,\"total_ms\":%.3f,\"output_tokens\":%llu,\"effective_tok_s\":%.3f}",
+                static_cast<unsigned long long>(st.draft_proposals),
+                static_cast<unsigned long long>(st.draft_accepted), st.acceptance_rate,
+                static_cast<unsigned long long>(st.verify_steps),
+                static_cast<unsigned long long>(st.rollback_calls),
+                static_cast<unsigned long long>(st.verify_us), st.verify_us / 1000.0,
+                static_cast<unsigned long long>(st.total_us), st.total_us / 1000.0,
+                static_cast<unsigned long long>(st.output_tokens), st.effective_tok_s);
+}
+
+int main(int argc, char ** argv) {
+    const char * mp = nullptr; int ngl = 99, n_ctx = 512, n_thr = 4, max_new = 32;
+    bool cpu_moe = false;
+    std::vector<std::pair<std::string, std::string>> wls;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--model") && i + 1 < argc) mp = argv[++i];
+        else if (!std::strcmp(argv[i], "--ngl") && i + 1 < argc) ngl = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--ctx") && i + 1 < argc) n_ctx = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--threads") && i + 1 < argc) n_thr = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--max-new") && i + 1 < argc) max_new = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--cpu-moe")) cpu_moe = true;
+        else if (!std::strcmp(argv[i], "--wl") && i + 2 < argc) { std::string n = argv[++i]; std::string t = argv[++i]; wls.emplace_back(n, t); }
+    }
+    if (!mp || wls.empty() || max_new <= 0) return 2;
+    zwaan_spec_ngram_params_t p_def = zwaan_spec_ngram_default_params();
+    const zwaan_token_t probe_h[4] = {1, 2, 1, 2}; zwaan_token_t probe_d[4] = {0}; size_t probe_dl = 99;
+    const zwaan_status_t dis_rc = zwaan_spec_ngram_draft(probe_h, 4, &p_def, probe_d, 4, &probe_dl);
+    const bool abi_ok = (!p_def.enabled && dis_rc == ZWAAN_STATUS_OK && probe_dl == 0 &&
+                         sizeof(zwaan_spec_ngram_params_t) == 32 && sizeof(zwaan_spec_ngram_stats_t) == 80);
+    if (!abi_ok) {
+        std::printf("{\"status\":\"ABI_CHECK_FAIL\",\"default_enabled\":%s,\"dis_rc\":%d,\"dis_len\":%zu,\"psz\":%zu,\"ssz\":%zu}\n",
+                    p_def.enabled ? "true" : "false", static_cast<int>(dis_rc), probe_dl,
+                    sizeof(zwaan_spec_ngram_params_t), sizeof(zwaan_spec_ngram_stats_t));
+        return 1;
+    }
+    zwaan_engine_params_t ep = zwaan_engine_default_params(); ep.quiet_logs = true;
+    zwaan_engine_t * eng = nullptr;
+    if (zwaan_engine_create(&ep, &eng) != ZWAAN_STATUS_OK || !eng) {
+        std::printf("{\"status\":\"ENGINE_FAIL\",\"err\":\"%s\"}\n", zwaan_last_error_message()); return 1;
+    }
+    zwaan_model_params_t mpar = zwaan_model_default_params();
+    mpar.n_gpu_layers = ngl; mpar.n_cpu_moe = cpu_moe ? 99 : -1; mpar.load_mode = ZWAAN_LOAD_MODE_MMAP;
+    zwaan_model_t * mod = nullptr;
+    if (zwaan_model_load(eng, mp, &mpar, &mod) != ZWAAN_STATUS_OK || !mod) {
+        std::printf("{\"status\":\"LOAD_FAIL\",\"err\":\"%s\"}\n", zwaan_last_error_message());
+        zwaan_engine_free(eng); return 1;
+    }
+    zwaan_context_params_t cp = zwaan_context_default_params();
+    cp.n_ctx = static_cast<uint32_t>(n_ctx); cp.n_batch = static_cast<uint32_t>(std::min(n_ctx, 256));
+    cp.n_ubatch = cp.n_batch; cp.n_seq_max = 1; cp.n_threads = n_thr;
+    cp.n_threads_batch = std::max(n_thr, 8); cp.kv_offload = (ngl > 0); cp.flash_attn = true;
+    cp.kv_type_k = ZWAAN_KV_DTYPE_F16; cp.kv_type_v = ZWAAN_KV_DTYPE_F16;
+    zwaan_context_t * ctx = nullptr;
+    if (zwaan_context_create(mod, &cp, &ctx) != ZWAAN_STATUS_OK || !ctx) {
+        std::printf("{\"status\":\"CTX_FAIL\",\"err\":\"%s\"}\n", zwaan_last_error_message());
+        zwaan_model_free(mod); zwaan_engine_free(eng); return 1;
+    }
+    bool all_ok = true;
+    for (const auto & wl : wls) {
+        zwaan_token_t pbuf[256] = {0}; size_t n_prompt = 0;
+        const zwaan_status_t tst = zwaan_tokenize(mod, wl.second.data(), wl.second.size(), true, false, pbuf, 256, &n_prompt);
+        if (tst != ZWAAN_STATUS_OK || n_prompt == 0) {
+            std::printf("{\"workload\":\"%s\",\"status\":\"TOKENIZE_FAIL\",\"rc\":%d}\n", wl.first.c_str(), static_cast<int>(tst));
+            all_ok = false; continue;
+        }
+        std::vector<zwaan_token_t> out_off(static_cast<size_t>(max_new)), out_on(static_cast<size_t>(max_new));
+        size_t n_off = 0, n_on = 0;
+        zwaan_spec_ngram_stats_t s_off{}, s_on{};
+        zwaan_context_reset(ctx);
+        zwaan_spec_ngram_params_t p_off = zwaan_spec_ngram_default_params();
+        const zwaan_status_t rc_off = zwaan_spec_ngram_generate(ctx, 0, pbuf, n_prompt, static_cast<size_t>(max_new),
+                                                                nullptr, 0, &p_off, out_off.data(), out_off.size(), &n_off, &s_off);
+        zwaan_context_reset(ctx);
+        zwaan_spec_ngram_params_t p_on = zwaan_spec_ngram_default_params();
+        p_on.enabled = true; p_on.n_gram_min = 2; p_on.n_gram_max = 4; p_on.max_draft_tokens = 4;
+        const zwaan_status_t rc_on = zwaan_spec_ngram_generate(ctx, 0, pbuf, n_prompt, static_cast<size_t>(max_new),
+                                                               nullptr, 0, &p_on, out_on.data(), out_on.size(), &n_on, &s_on);
+        const bool ok_off = (rc_off == ZWAAN_STATUS_OK && n_off > 0 && s_off.draft_proposals == 0);
+        const bool ok_on = (rc_on == ZWAAN_STATUS_OK && n_on > 0);
+        const bool exact = ok_off && ok_on && n_off == n_on &&
+                           std::equal(out_off.begin(), out_off.begin() + static_cast<std::ptrdiff_t>(n_off), out_on.begin());
+        if (!ok_off || !ok_on || !exact) all_ok = false;
+        const double delta_tps = s_on.effective_tok_s - s_off.effective_tok_s;
+        const double delta_pct = s_off.effective_tok_s > 1e-6 ? (delta_tps * 100.0 / s_off.effective_tok_s) : 0.0;
+        std::printf("{\"workload\":\"%s\",\"status\":\"%s\",\"n_prompt\":%zu,\"max_new\":%d,\"greedy_token_exact\":%s,"
+                    "\"delta_effective_tok_s\":%.3f,\"delta_effective_pct\":%.2f,",
+                    wl.first.c_str(), (ok_off && ok_on && exact) ? "OK" : "FAIL", n_prompt, max_new,
+                    exact ? "true" : "false", delta_tps, delta_pct);
+        print_arm("native", rc_off, out_off, n_off, s_off);
+        std::printf(",");
+        print_arm("speculative", rc_on, out_on, n_on, s_on);
+        std::printf("}\n");
+    }
+    zwaan_context_free(ctx); zwaan_model_free(mod); zwaan_engine_free(eng);
+    return all_ok ? 0 : 1;
+}
+"""
+
+
 def _probe_stage2_ngram_symbols(ext_so: Path) -> list[str]:
     if not ext_so.is_file():
         return []
@@ -255,25 +401,107 @@ def _probe_stage2_ngram_symbols(ext_so: Path) -> list[str]:
     return sorted(ln.split()[-1] for ln in (p.stdout or "").splitlines() if " T zwaan_spec_ngram_" in ln)
 
 
-def _run_stage2_ngram_spec(work: Path, bdir: Path, ggml_dir: Path, model_p: Path, zenv: dict[str, str]) -> dict[str, Any]:
+def _run_stage2_ngram_spec(work: Path, bdir: Path, ggml_dir: Path, model_p: Path, zenv: dict[str, str], *,
+                           threads: int, max_new: int = 32) -> dict[str, Any]:
     """Unconditional Stage 2 harness: keeps native and opt-in speculative strictly separated."""
     ext_so = bdir / "out/libzwaan_native_ext.so"
     syms = _probe_stage2_ngram_symbols(ext_so)
-    if not syms:
+    missing = sorted(set(REQUIRED_NGRAM_SYMBOLS) - set(syms))
+    if missing:
         return {
-            "status": "PENDING_WAVE25B_SYMBOL",
-            "ext_so_present": ext_so.is_file(),
-            "detected_symbols": [],
+            "status": "PENDING_WAVE25B_SYMBOL", "ext_so_present": ext_so.is_file(),
+            "detected_symbols": syms, "missing_symbols": missing,
             "workloads_configured": list(STAGE2_WORKLOADS),
-            "note": "zwaan_spec_ngram_* symbols absent in this build; run Wave 3B after Wave 2.5b merges.",
         }
-    return {
-        "status": "SYMBOLS_DETECTED_READY",
-        "ext_so_present": True,
-        "detected_symbols": syms,
-        "workloads": {k: {"prompt_chars": len(v), "native": None, "speculative": None} for k, v in STAGE2_WORKLOADS.items()},
-        "note": "Wire final zwaan_spec_ngram_* signature struct fields after Wave 2.5b freezes zwaan_spec.h.",
-    }
+    psrc, pbin = Path("/tmp/q4_ngram_probe.cpp"), Path("/tmp/q4_ngram_probe")
+    psrc.write_text(Q4_NGRAM_PROBE_CPP, encoding="utf-8")
+    try:
+        cp = subprocess.run([
+            "g++", "-std=c++17", "-O2", f"-I{work / 'src_cand/include'}", str(psrc),
+            f"-L{bdir / 'out'}", f"-L{ggml_dir}", f"-Wl,-rpath,{bdir / 'out'}", f"-Wl,-rpath,{ggml_dir}",
+            "-lzwaan_native_ext", "-lzwaan_native_engine", "-lggml", "-lggml-base", "-o", str(pbin),
+        ], text=True, errors="replace", capture_output=True, timeout=120, check=False)
+        if cp.returncode != 0:
+            return {"status": "PROBE_BUILD_FAIL", "detected_symbols": syms, "rc": cp.returncode, "stderr_tail": (cp.stderr or "")[-400:]}
+        cmd = [str(pbin), "--model", str(model_p), "--ngl", "99", "--cpu-moe", "--ctx", "512", "--threads", str(threads), "--max-new", str(max_new)]
+        for k, txt in STAGE2_WORKLOADS.items():
+            cmd.extend(["--wl", k, txt])
+        run_env = dict(zenv)
+        run_env["ZWAAN_CPU_REPACK"] = "native"
+        rp = subprocess.run(cmd, env=run_env, text=True, errors="replace", capture_output=True, timeout=600, check=False)
+        rows = [json.loads(ln) for ln in (rp.stdout or "").splitlines() if ln.strip().startswith("{")]
+        wl_rows = [r for r in rows if "workload" in r]
+        all_exact = bool(wl_rows) and len(wl_rows) == len(STAGE2_WORKLOADS) and all(r.get("greedy_token_exact") for r in wl_rows)
+        all_ok = bool(wl_rows) and len(wl_rows) == len(STAGE2_WORKLOADS) and all(r.get("status") == "OK" for r in wl_rows)
+        return {
+            "status": "PASS" if (rp.returncode == 0 and all_ok and all_exact) else ("PARTIAL" if wl_rows else "FAIL"),
+            "ext_so_present": True, "detected_symbols": syms, "exit_code": rp.returncode,
+            "all_greedy_exact": all_exact, "max_new_tokens": max_new,
+            "metric_basis": "zwaan_spec_ngram_stats_t.effective_tok_s (end-to-end incl. prefill; separate from Stage 1 decode_tok_s)",
+            "workloads": {r["workload"]: r for r in wl_rows},
+            "raw_rows": rows,
+            "stderr_tail": (rp.stderr or "")[-320:] if rp.returncode != 0 else "",
+        }
+    except Exception as exc:
+        return {"status": "FAIL", "detected_symbols": syms, "error": str(exc)}
+    finally:
+        psrc.unlink(missing_ok=True)
+        pbin.unlink(missing_ok=True)
+
+
+def _run_wave3a_fixes_retest(work: Path, bdir: Path, ggml_dir: Path, zenv: dict[str, str], binary: Path, models_dir: Path,
+                             hb_path: Path, on_progress: Any) -> dict[str, Any]:
+    """Re-verify the 5 Wave 3A loader/arch fixes + #39 mig_rc using colab_z10f_wave3 probes."""
+    from colab_z10f_ref_parity import _run_probe  # noqa: E402
+    from colab_z10f_wave3 import EXT_PROBE_CPP, KV_REUSE_PROBE_CPP, WAVE3_EXTRA_MANIFEST  # noqa: E402
+
+    out: dict[str, Any] = {"status": "IN_PROGRESS", "checkpoints": [], "kv_reuse_39": None}
+    esrc, ebin, ksrc, kbin = Path("/tmp/w3f_ext.cpp"), Path("/tmp/w3f_ext"), Path("/tmp/w3f_kv.cpp"), Path("/tmp/w3f_kv")
+    esrc.write_text(EXT_PROBE_CPP, encoding="utf-8")
+    ksrc.write_text(KV_REUSE_PROBE_CPP, encoding="utf-8")
+    try:
+        for src, bin_p, extra_libs in ((esrc, ebin, ("-lzwaan_native_ext",)), (ksrc, kbin, ())):
+            subprocess.check_call([
+                "g++", "-std=c++17", "-O2", f"-I{work / 'src_cand/include'}", str(src),
+                f"-L{bdir / 'out'}", f"-L{ggml_dir}", f"-Wl,-rpath,{bdir / 'out'}", f"-Wl,-rpath,{ggml_dir}",
+                *extra_libs, "-lzwaan_native_engine", "-lggml", "-lggml-base", "-o", str(bin_p),
+            ], timeout=120)
+        for key in WAVE3A_FIX_KEYS:
+            entry = WAVE3_EXTRA_MANIFEST[key]
+            _write_atomic(hb_path, {"ts": time.time(), "phase": f"retest_{key}", "alive": True})
+            mp, dl = _download_model(entry, models_dir)
+            if mp is None:
+                out["checkpoints"].append({"key": key, "kind": entry["kind"], "status": "DOWNLOAD_FAILED", "dl": dl})
+            elif entry["kind"] in ("encode", "encdec", "mm"):
+                cpu_r = _run_probe([str(ebin), "--kind", entry["kind"], "--model", str(mp), "--ngl", "0"], zenv, timeout=240)
+                gpu_r = _run_probe([str(ebin), "--kind", entry["kind"], "--model", str(mp), "--ngl", "99"], zenv, timeout=240)
+                out["checkpoints"].append({"key": key, "kind": entry["kind"], "repo": entry["repo"], "rev": entry["rev"], "dl": dl, "cpu": cpu_r, "gpu": gpu_r})
+            else:
+                gpu_r = _strip_tokens(_run_z5_once(binary, zenv, mp, f"w3f_{key}_gpu", "gpu", 99, 512, 64, 16))
+                cpu_r = _strip_tokens(_run_z5_once(binary, zenv, mp, f"w3f_{key}_cpu", "cpu", 0, 512, 64, 16, timeout=300))
+                out["checkpoints"].append({"key": key, "kind": "gen", "repo": entry["repo"], "rev": entry["rev"], "dl": dl, "gpu": gpu_r, "cpu": cpu_r})
+            if mp is not None:
+                mp.unlink(missing_ok=True)
+            on_progress(out)
+        q2_entry = next(e for e in REAL_MODELS_MANIFEST if e["key"] == "qwen2_q40")
+        _write_atomic(hb_path, {"ts": time.time(), "phase": "retest_kv_39", "alive": True})
+        q2_p, q2_dl = _download_model(q2_entry, models_dir)
+        out["kv_reuse_39"] = {"dl": q2_dl, "result": _run_probe([str(kbin), str(q2_p)], zenv, timeout=180)} if q2_p else {"status": "DOWNLOAD_FAILED", "dl": q2_dl}
+        if q2_p is not None:
+            q2_p.unlink(missing_ok=True)
+        ck_ok = all((c.get("cpu") or {}).get("status") == "OK" and (c.get("gpu") or {}).get("status") == "OK" for c in out["checkpoints"])
+        kv_ok = ((out["kv_reuse_39"] or {}).get("result") or {}).get("status") == "OK"
+        out["status"] = "PASS" if (ck_ok and kv_ok) else "PARTIAL"
+        on_progress(out)
+        return out
+    except Exception as exc:
+        out["status"] = "FAIL"
+        out["error"] = str(exc)
+        on_progress(out)
+        return out
+    finally:
+        for fp in (esrc, ebin, ksrc, kbin):
+            fp.unlink(missing_ok=True)
 
 
 def _remote_qwen4_t4(args: argparse.Namespace) -> int:
@@ -317,8 +545,20 @@ def _remote_qwen4_t4(args: argparse.Namespace) -> int:
             _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "done", "rc": 1, "alive": False})
             return 1
 
+        bdir, ggml_dir = work / "build_cand", work / "ggml_backend"
+        subprocess.check_call(["cmake", "--build", str(bdir), f"-j{os.cpu_count() or 2}", "--target", "zwaan_native_ext"], timeout=600)
+        zenv = zw._run_env(bdir, ggml_dir)
+        binary = bdir / "z5_native_bench"
+        thr = max(1, (os.cpu_count() or 4) // 2)
+        if args.retest_wave3a_fixes:
+            def _save_retest(val: dict[str, Any]) -> None:
+                res["wave3a_fixes_retest"] = val
+                _write_atomic(out_path, res)
+            res["wave3a_fixes_retest"] = _run_wave3a_fixes_retest(work, bdir, ggml_dir, zenv, binary, work / "models_retest", work / "closure_hb.json", _save_retest)
+            _write_atomic(out_path, res)
+
         _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "build_llama_ref", "alive": True})
-        llama_src, lbuild, ggml_dir = work / "llama_ggml", work / "build_llama_ref", work / "ggml_backend"
+        llama_src, lbuild = work / "llama_ggml", work / "build_llama_ref"
         isa = c0["hw"]["cpu_isa"]
         avx512 = "ON" if (isa.get("avx512f") and isa.get("avx512bw") and isa.get("avx512vl")) else "OFF"
         subprocess.check_call([
@@ -337,7 +577,7 @@ def _remote_qwen4_t4(args: argparse.Namespace) -> int:
                                str(psrc), f"-L{lbuild / 'bin'}", f"-Wl,-rpath,{lbuild / 'bin'}", "-lllama", "-lggml", "-lggml-base", "-o", str(pbin)], timeout=120)
 
         _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "download_qwen4", "alive": True})
-        model_p, dl_meta = _download_shards(work / "models/qwen4")
+        model_p, dl_meta = _download_shards(work / "models/qwen4", work / "closure_hb.json")
         res["shards_meta"] = dl_meta
         if model_p is None:
             res["status"] = "DOWNLOAD_FAILED"
@@ -346,11 +586,8 @@ def _remote_qwen4_t4(args: argparse.Namespace) -> int:
             _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "done", "rc": 1, "alive": False})
             return 1
 
-        zenv = zw._run_env(work / "build_cand", ggml_dir)
         lenv = zw._run_env(lbuild, lbuild / "bin")
         lenv["LD_LIBRARY_PATH"] = f"{lbuild / 'bin'}:{lenv['LD_LIBRARY_PATH']}"
-        binary = work / "build_cand/z5_native_bench"
-        thr = max(1, (os.cpu_count() or 4) // 2)
         # Dynamic VRAM-budgeted expert-cache slot sweep (0 = auto-sized from actual free T4 VRAM).
         slot_sweep_rows = []
         best_slots = 0
@@ -379,7 +616,7 @@ def _remote_qwen4_t4(args: argparse.Namespace) -> int:
                         best_dec = max(best_dec, sum(decs) / len(decs))
                 res["stage1_zwaan"].append({"ctx": ctx_len, "pp": pp_len, "kind": temp_lbl, "ec_slots": best_slots, "expert_load": exp_load, **_strip_tokens(rec)})
                 _write_atomic(out_path, res)
-            lp = subprocess.run([str(pbin), "--model", str(model_p), "--ngl", "99", "--ctx", str(ctx_len), "--pp", str(pp_len), "--gen", "32", "--threads", str(thr)],
+            lp = subprocess.run([str(pbin), "--model", str(model_p), "--ngl", "99", "--cpu-moe", "--ctx", str(ctx_len), "--pp", str(pp_len), "--gen", "32", "--threads", str(thr)],
                                 env=lenv, text=True, errors="replace", capture_output=True, timeout=600, check=False)
             ll_row = json.loads([ln for ln in (lp.stdout or "").splitlines() if ln.strip().startswith("{")][-1]) if lp.returncode == 0 else {"status": "FAIL", "rc": lp.returncode, "stderr_tail": (lp.stderr or "")[-300:]}
             res["stage1_llama_ref"].append({"ctx": ctx_len, "pp": pp_len, **ll_row})
@@ -387,7 +624,7 @@ def _remote_qwen4_t4(args: argparse.Namespace) -> int:
 
         # Stage 2 runs UNCONDITIONALLY (decoupled from any 100 tok/s gate); keeps native & speculative separate.
         _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "stage2_ngram", "alive": True})
-        res["stage2_ngram_eval"] = _run_stage2_ngram_spec(work, work / "build_cand", ggml_dir, model_p, zenv)
+        res["stage2_ngram_eval"] = _run_stage2_ngram_spec(work, bdir, ggml_dir, model_p, zenv, threads=thr)
         _write_atomic(out_path, res)
 
         shutil.rmtree(work / "models/qwen4", ignore_errors=True)
@@ -441,11 +678,13 @@ def _host_launch(args: argparse.Namespace) -> int:
             mk = Path(td) / "mk.py"
             mk.write_text("import os\nos.makedirs('/content/z10b', exist_ok=True)\nprint('OK')\n", encoding="utf-8")
             invoke_retry(40, 3, 2.0, "exec", "--timeout", "30", "-s", args.session, "-f", str(mk))
-            for fn in ("colab_z10b_worker.py", "colab_z10f_real_models.py", "colab_z10f_qwen4_t4.py"):
+            for fn in ("colab_z10b_worker.py", "colab_z10f_real_models.py", "colab_z10f_ref_parity.py", "colab_z10f_wave3.py", "colab_z10f_qwen4_t4.py"):
                 invoke_retry(90, 4, 3.0, "upload", "-s", args.session, str(SCRIPT_DIR / fn), f"/content/z10b/{fn}")
             for lp, rp in ((cand_tar, "/content/z10b/src_cand.tar.gz"), (base_tar, "/content/z10b/src_base.tar.gz"), (src_meta_p, "/content/z10b/src_meta.json")):
                 invoke_retry(90, 4, 3.0, "upload", "-s", args.session, str(lp), rp)
             cmd_args = ["/content/z10b/colab_z10f_qwen4_t4.py", "--remote-qwen4-t4", "--work-dir", "/content/z10b", "--expected-cand-sha", cand_sha]
+            if args.retest_wave3a_fixes:
+                cmd_args.append("--retest-wave3a-fixes")
             launch = Path(td) / "launch.py"
             launch.write_text(f"import subprocess, sys\np = subprocess.Popen([sys.executable, '-u', *{cmd_args!r}], stdin=subprocess.DEVNULL, stdout=open('/content/z10b/qwen4_t4.log','w'), stderr=subprocess.STDOUT, start_new_session=True)\nprint('PID=' + str(p.pid))\n", encoding="utf-8")
             print(invoke_retry(40, 3, 2.0, "exec", "--timeout", "30", "-s", args.session, "-f", str(launch)).strip(), flush=True)
@@ -514,7 +753,13 @@ def _self_test() -> int:
     el = summarize_expert_load({"cpu_mmap_mib": 20000.0, "n_layers": 40, "n_experts": 256, "n_experts_used": 8, "ec_hit_rate": 0.75, "sd_cpu_miss_ms": 4.2})
     assert el["active_cpu_experts_per_token"] == 80.0 and 0 < el["active_cpu_expert_bytes_per_token"] < el["total_host_expert_bytes"]
     assert el["critical_path_ms"]["sd_cpu_miss_ms"] == 4.2
-    print(f"colab_z10f_qwen4_t4 self-test PASS (shards={len(QWEN4_SHARDS)}, total_gib={sum(s['size_bytes'] for s in QWEN4_SHARDS) / (1024**3):.2f})")
+    for sym in REQUIRED_NGRAM_SYMBOLS:
+        assert sym in Q4_NGRAM_PROBE_CPP, f"missing {sym}"
+    for fld in ("zwaan_spec_ngram_params_t", "zwaan_spec_ngram_stats_t", "acceptance_rate", "verify_us", "rollback_calls", "effective_tok_s", "greedy_token_exact"):
+        assert fld in Q4_NGRAM_PROBE_CPP, f"missing field {fld}"
+    assert "n_cpu_moe" in Q4_NGRAM_PROBE_CPP and "--cpu-moe" in LLAMA_TIMING_PROBE_CPP
+    assert WAVE3A_FIX_KEYS == ("modernbert", "flan_t5_small", "qwen2vl_2b_mm", "bitnet_i2s", "mobilellm")
+    print(f"colab_z10f_qwen4_t4 self-test PASS (shards={len(QWEN4_SHARDS)}, total_gib={sum(s['size_bytes'] for s in QWEN4_SHARDS) / (1024**3):.2f}, retest_keys={len(WAVE3A_FIX_KEYS)})")
     return 0
 
 
@@ -523,6 +768,7 @@ def main() -> int:
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--remote-qwen4-t4", action="store_true")
     p.add_argument("--host-launch", action="store_true")
+    p.add_argument("--retest-wave3a-fixes", action="store_true")
     p.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
     p.add_argument("--expected-cand-sha", default=None)
     p.add_argument("--work-dir", type=Path, default=Path("/content/z10b"))

@@ -453,6 +453,14 @@ bool RecurrentStateStore::corrupt_seq_byte_for_test(int32_t seq_id, size_t offse
             ggml_backend_tensor_set(lb.ssm, &b, pos, 1);
             return true;
         }
+        if (lb.conv && offset < lb.conv_row_bytes) {
+            uint8_t b = 0;
+            const size_t pos = static_cast<size_t>(seq_id) * lb.conv_row_bytes + offset;
+            ggml_backend_tensor_get(lb.conv, &b, pos, 1);
+            b ^= 0x5Au;
+            ggml_backend_tensor_set(lb.conv, &b, pos, 1);
+            return true;
+        }
     }
     return false;
 }

@@ -33,6 +33,11 @@ const char * arch_kind_name(ArchKind kind) {
         case ArchKind::OpenAiMoe:   return "openai_moe";
         case ArchKind::DeepSeek2:   return "deepseek2";
         case ArchKind::Unsupported: return "unsupported";
+// [Z10F-HYBRID-BEGIN]
+        default:
+            if (const char * hn = hybrid_arch_kind_name(kind)) { return hn; }
+            return "unsupported";
+// [Z10F-HYBRID-END]
     }
     return "unsupported";
 }
@@ -275,6 +280,18 @@ bool map_arch_profile(const ModelMetadata & meta, ModelArchDesc & d, std::string
         }
         return true;
     }
+// [Z10F-HYBRID-BEGIN]
+    if (a == "mamba" || a == "mamba2" || a == "jamba" || a == "falcon-h1" ||
+        a == "nemotron_h" || a == "nemotron_h_moe" || a == "nemotron-h" ||
+        a == "granitehybrid" || a == "lfm2" || a == "lfm2moe" ||
+        a == "kimi-linear" || a == "rwkv6" || a == "rwkv6qwen2" || a == "rwkv7" ||
+        a == "bitnet" || a == "bert" || a == "nomic-bert" ||
+        a == "jina-bert-v2" || a == "modern-bert" || a == "gritlm") {
+        err = "architecture '" + a + "' has Z10F metadata/graph primitives (zwaan_ssm_ops/rwkv/encoder/bitnet) "
+              "but NativeWeightModel/Qwen2Runner runtime dispatch is not yet wired (fail-closed)";
+        return false;
+    }
+// [Z10F-HYBRID-END]
     if (a == "mamba" || a == "mamba2" ||
         a == "rwkv6" || a == "rwkv7" || a == "jamba" || a == "falcon-h1" || a == "nemotron-h") {
         err = "unsupported hybrid/recurrent architecture '" + a + "' (only Qwen DeltaNet hybrids supported)";

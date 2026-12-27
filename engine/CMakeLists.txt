@@ -97,6 +97,11 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_arch_ops.cpp
     src/zwaan_hybrid_ops.cpp
     src/zwaan_qsa_ops.cpp
+# [Z10F-HYBRID-BEGIN]
+    src/zwaan_ssm_ops.cpp
+    src/zwaan_rwkv_ops.cpp
+    src/zwaan_encoder_ops.cpp
+# [Z10F-HYBRID-END]
     src/zwaan_memory_estimate.cpp
     src/zwaan_ple_io_platform.cpp
     src/zwaan_ple_io.cpp
@@ -354,4 +359,8 @@ if(ZWAAN_BUILD_TESTS)
     zwaan_add_native_cpp_test(test_zwaan_paged_kv "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_paged_kv.cpp")
     zwaan_add_native_cpp_test(test_zwaan_z2_boundary "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z2_boundary.cpp")
     zwaan_add_native_cpp_test(test_zwaan_z2_integration "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z2_integration.cpp")
+# [Z10F-HYBRID-BEGIN]
+    zwaan_add_native_cpp_test(test_zwaan_arch_hybrid_ssm "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_arch_hybrid_ssm.cpp")
+    zwaan_add_native_cpp_test(test_zwaan_arch_encoder_embed "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_arch_encoder_embed.cpp")
+# [Z10F-HYBRID-END]
 endif()

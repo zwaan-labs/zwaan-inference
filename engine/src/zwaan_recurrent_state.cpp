@@ -144,7 +144,10 @@ bool RecurrentStateStore::allocate_tier_buffers_locked(
     const bool use_gpu_shadow = allow_gpu_shadow && use_gpu && cfg_.enable_tx_backups && gpu_backend_ && d2d_backup_env_enabled();
     size_t n_tensors = 0;
     for (const auto & ls : cfg_.layers) {
-        if (ls.is_recurrent) { n_tensors += use_gpu_shadow ? 4 : 2; }
+        if (ls.is_recurrent) {
+            if (ls.conv_cols * ls.conv_channels > 0) { n_tensors += use_gpu_shadow ? 2 : 1; }
+            if (ls.ssm_elems > 0)                     { n_tensors += use_gpu_shadow ? 2 : 1; }
+        }
         if (ls.is_ple_conv)  { n_tensors += use_gpu_shadow ? 2 : 1; }
         if (ls.is_qsa_kpool) { n_tensors += 1; }
     }
@@ -183,32 +186,37 @@ bool RecurrentStateStore::allocate_tier_buffers_locked(
         auto & lb = out_layers[i];
         if (ls.is_recurrent) {
             const int64_t conv_row = ls.conv_cols * ls.conv_channels;
-            if (conv_row <= 0 || ls.ssm_elems <= 0) {
+            if (conv_row < 0 || ls.ssm_elems < 0 || (conv_row == 0 && ls.ssm_elems == 0)) {
                 ggml_free(out_ctx); out_ctx = nullptr;
                 return set_err(err_out, "invalid recurrent layer dimensions at layer " + std::to_string(ls.layer_idx));
             }
-            lb.conv = ggml_new_tensor_2d(out_ctx, GGML_TYPE_F32, conv_row, cfg_.n_seq_max);
-            std::snprintf(name_buf, sizeof(name_buf), "zwaan_rc_%s-%d", tag, ls.layer_idx);
-            ggml_set_name(lb.conv, name_buf);
-            lb.conv_row_bytes = static_cast<size_t>(conv_row) * sizeof(float);
-            if (!push_tensor(lb.conv)) { ggml_free(out_ctx); out_ctx = nullptr; return false; }
-
-            lb.ssm = ggml_new_tensor_2d(out_ctx, GGML_TYPE_F32, ls.ssm_elems, cfg_.n_seq_max);
-            std::snprintf(name_buf, sizeof(name_buf), "zwaan_rs_%s-%d", tag, ls.layer_idx);
-            ggml_set_name(lb.ssm, name_buf);
-            lb.ssm_row_bytes = static_cast<size_t>(ls.ssm_elems) * sizeof(float);
-            if (!push_tensor(lb.ssm)) { ggml_free(out_ctx); out_ctx = nullptr; return false; }
-
+            if (conv_row > 0) {
+                lb.conv = ggml_new_tensor_2d(out_ctx, GGML_TYPE_F32, conv_row, cfg_.n_seq_max);
+                std::snprintf(name_buf, sizeof(name_buf), "zwaan_rc_%s-%d", tag, ls.layer_idx);
+                ggml_set_name(lb.conv, name_buf);
+                lb.conv_row_bytes = static_cast<size_t>(conv_row) * sizeof(float);
+                if (!push_tensor(lb.conv)) { ggml_free(out_ctx); out_ctx = nullptr; return false; }
+            }
+            if (ls.ssm_elems > 0) {
+                lb.ssm = ggml_new_tensor_2d(out_ctx, GGML_TYPE_F32, ls.ssm_elems, cfg_.n_seq_max);
+                std::snprintf(name_buf, sizeof(name_buf), "zwaan_rs_%s-%d", tag, ls.layer_idx);
+                ggml_set_name(lb.ssm, name_buf);
+                lb.ssm_row_bytes = static_cast<size_t>(ls.ssm_elems) * sizeof(float);
+                if (!push_tensor(lb.ssm)) { ggml_free(out_ctx); out_ctx = nullptr; return false; }
+            }
             if (use_gpu_shadow) {
-                lb.conv_bak = ggml_new_tensor_2d(out_ctx, GGML_TYPE_F32, conv_row, cfg_.n_seq_max);
-                std::snprintf(name_buf, sizeof(name_buf), "zwaan_rcb_%s-%d", tag, ls.layer_idx);
-                ggml_set_name(lb.conv_bak, name_buf);
-                if (!push_tensor(lb.conv_bak)) { ggml_free(out_ctx); out_ctx = nullptr; return false; }
-
-                lb.ssm_bak = ggml_new_tensor_2d(out_ctx, GGML_TYPE_F32, ls.ssm_elems, cfg_.n_seq_max);
-                std::snprintf(name_buf, sizeof(name_buf), "zwaan_rsb_%s-%d", tag, ls.layer_idx);
-                ggml_set_name(lb.ssm_bak, name_buf);
-                if (!push_tensor(lb.ssm_bak)) { ggml_free(out_ctx); out_ctx = nullptr; return false; }
+                if (lb.conv) {
+                    lb.conv_bak = ggml_new_tensor_2d(out_ctx, GGML_TYPE_F32, conv_row, cfg_.n_seq_max);
+                    std::snprintf(name_buf, sizeof(name_buf), "zwaan_rcb_%s-%d", tag, ls.layer_idx);
+                    ggml_set_name(lb.conv_bak, name_buf);
+                    if (!push_tensor(lb.conv_bak)) { ggml_free(out_ctx); out_ctx = nullptr; return false; }
+                }
+                if (lb.ssm) {
+                    lb.ssm_bak = ggml_new_tensor_2d(out_ctx, GGML_TYPE_F32, ls.ssm_elems, cfg_.n_seq_max);
+                    std::snprintf(name_buf, sizeof(name_buf), "zwaan_rsb_%s-%d", tag, ls.layer_idx);
+                    ggml_set_name(lb.ssm_bak, name_buf);
+                    if (!push_tensor(lb.ssm_bak)) { ggml_free(out_ctx); out_ctx = nullptr; return false; }
+                }
             }
         }
         if (ls.is_ple_conv) {
@@ -664,6 +672,10 @@ RecurrentStatus RecurrentStateStore::prepare_batch_write(
         return RecurrentStatus::InternalError;
     }
     if (n_tokens == 0) { plan.ok = true; return RecurrentStatus::Ok; }
+    if (!tokens || !positions) {
+        plan.error = "null tokens or positions pointer in recurrent batch";
+        return RecurrentStatus::InvalidArgument;
+    }
 
     std::unordered_map<int32_t, size_t> seq_idx;
     std::vector<int32_t> expected_pos(static_cast<size_t>(cfg_.n_seq_max), 0);

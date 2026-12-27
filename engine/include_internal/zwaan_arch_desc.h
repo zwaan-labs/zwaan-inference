@@ -39,6 +39,27 @@ enum class ArchKind : uint8_t {
     Mistral3    = 19,
     OpenAiMoe   = 20,
     DeepSeek2   = 21,
+// [Z10F-HYBRID-BEGIN]
+    Mamba         = 64,
+    Mamba2        = 65,
+    Jamba         = 66,
+    FalconH1      = 67,
+    NemotronH     = 68,
+    NemotronHMoe  = 69,
+    GraniteHybrid = 70,
+    Lfm2          = 71,
+    Lfm2Moe       = 72,
+    KimiLinear    = 73,
+    Rwkv6         = 74,
+    Rwkv6Qwen2    = 75,
+    Rwkv7         = 76,
+    BitNet        = 77,
+    Bert          = 78,
+    NomicBert     = 79,
+    JinaBertV2    = 80,
+    ModernBert    = 81,
+    GritLm        = 82,
+// [Z10F-HYBRID-END]
 };
 
 const char * arch_kind_name(ArchKind kind);
@@ -403,5 +424,32 @@ inline bool is_hybrid_arch(ArchKind kind) {
     return kind == ArchKind::Qwen35Dense || kind == ArchKind::Qwen35Moe ||
            kind == ArchKind::Qwen3Next   || kind == ArchKind::Qwen4Exp;
 }
+
+// [Z10F-HYBRID-BEGIN]
+const char * hybrid_arch_kind_name(ArchKind kind);
+
+inline bool is_ssm_or_recurrent_primitive_arch(ArchKind kind) {
+    return kind == ArchKind::Mamba        || kind == ArchKind::Mamba2       ||
+           kind == ArchKind::Jamba        || kind == ArchKind::FalconH1     ||
+           kind == ArchKind::NemotronH    || kind == ArchKind::NemotronHMoe ||
+           kind == ArchKind::GraniteHybrid|| kind == ArchKind::Lfm2         ||
+           kind == ArchKind::Lfm2Moe      || kind == ArchKind::KimiLinear   ||
+           kind == ArchKind::Rwkv6        || kind == ArchKind::Rwkv6Qwen2   ||
+           kind == ArchKind::Rwkv7;
+}
+
+inline bool is_encoder_primitive_arch(ArchKind kind) {
+    return kind == ArchKind::Bert       || kind == ArchKind::NomicBert  ||
+           kind == ArchKind::JinaBertV2 || kind == ArchKind::ModernBert ||
+           kind == ArchKind::GritLm;
+}
+
+// Strict metadata & tensor validator for Z10-Final SSM, hybrid, RWKV, BitNet, and
+// bidirectional encoder architectures (does NOT enable Qwen2Runner dispatch; runtime
+// callers execute these through zwaan_ssm_ops / zwaan_rwkv_ops / zwaan_encoder_ops).
+ArchValidationResult validate_ssm_rwkv_bitnet_encoder_arch(
+    const NativeGgufModel & model,
+    ModelArchDesc &         out_desc);
+// [Z10F-HYBRID-END]
 
 } // namespace zwaan::native

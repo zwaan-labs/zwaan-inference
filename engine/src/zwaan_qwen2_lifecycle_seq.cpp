@@ -502,7 +502,9 @@ ExecResult Qwen2Runner::kv_migrate_seq(int32_t seq_id, KvTier dst_tier, bool asy
         return {ExecStatus::InternalError, "failed to snapshot sequence KV tiers prior to migration"};
     }
     std::string err;
-    const PagedKvStatus st = pkv_.migrate_seq(seq_id, dst_tier, async_transfer, &err);
+    // Hybrid rollback via restore_block_tiers requires completed (non-Migrating) KV blocks.
+    const bool eff_kv_async = async_transfer && !migrate_recr;
+    const PagedKvStatus st = pkv_.migrate_seq(seq_id, dst_tier, eff_kv_async, &err);
     if (st != PagedKvStatus::Ok) {
         if (st == PagedKvStatus::OutOfMemory) { return {ExecStatus::OutOfMemory, err}; }
         if (st == PagedKvStatus::Unsupported) { return {ExecStatus::Unsupported, err}; }

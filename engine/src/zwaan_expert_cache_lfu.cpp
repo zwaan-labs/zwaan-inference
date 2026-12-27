@@ -651,16 +651,31 @@ bool ExpertCache::resize_slots(uint32_t new_slots, std::string * err_out) {
         lookup_[i].store(-1, std::memory_order_release);
     }
     free_arena();
+    auto sync_layout_after_resize = [&](uint32_t cap) {
+        shadow_slots_ = (cfg_.shadow_scratch_slots > 0u && cap > 1u)
+            ? std::min<uint32_t>(cfg_.shadow_scratch_slots, cap - 1u)
+            : 0u;
+        shadow_cursor_ = 0u;
+        victim_scan_cursor_ = 0u;
+        if (cfg_.meta_controller_enabled) {
+            ExpertCacheControlBounds b{};
+            b.max_capacity_slots = (cap > shadow_slots_) ? (cap - shadow_slots_) : 0u;
+            meta_ctrl_.set_capacity_bounds(b);
+        }
+    };
     if (new_slots == 0) {
+        sync_layout_after_resize(0u);
         active_.store(false, std::memory_order_release);
         status_reason_.store("resized_to_zero", std::memory_order_release);
         return true;
     }
     if (!allocate_arena(new_slots, err_out)) {
+        sync_layout_after_resize(0u);
         active_.store(false, std::memory_order_release);
         status_reason_.store("resize_alloc_failed", std::memory_order_release);
         return false;
     }
+    sync_layout_after_resize(arena_.capacity);
     uint32_t placed = 0;
     for (const auto & se : saved) {
         if (placed >= new_slots) { break; }
@@ -740,6 +755,25 @@ bool ExpertCache::enforce_vram_reserve(std::string * err_out) {
     }
     status_reason_.store("vram_pressure_shrunk", std::memory_order_release);
     return true;
+}
+
+MetaPolicyDecision ExpertCache::update_meta_controller(const MetaCacheSignals & sig) {
+    MetaPolicyDecision out{};
+    out.policy = meta_ctrl_.current_policy();
+    out.params = meta_ctrl_.current_params();
+    if (!cfg_.meta_controller_enabled) {
+        out.reason = "meta_controller_disabled";
+        return out;
+    }
+    ScopedDecodeOwner owner_guard(decode_owner_);
+    if (!owner_guard) {
+        out.reason = "decode_owner_violation";
+        return out;
+    }
+    ExpertCacheControlBounds b{};
+    b.max_capacity_slots = main_capacity();
+    meta_ctrl_.set_capacity_bounds(b);
+    return meta_ctrl_.update(sig);
 }
 
 } // namespace zwaan::native

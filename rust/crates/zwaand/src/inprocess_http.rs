@@ -720,7 +720,7 @@ pub async fn handle_api_chat_inprocess(
                         if sse_tx
                             .send(Ok(Event::default()
                                 .event("token")
-                                .data(json!({ "content": d }).to_string())))
+                                .data(json!({ "content": d, "text": d }).to_string())))
                             .await
                             .is_err()
                         {

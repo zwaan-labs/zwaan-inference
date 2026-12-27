@@ -633,6 +633,12 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
     uint64_t step_syncs = 0;
     const uint64_t cur_gen = cache_->arena_generation();
     if (built_arena_gen_ != cur_gen) {
+        if (has_failed_arena_gen_ && failed_arena_gen_ == cur_gen) {
+            (void)drain_ple(nullptr);
+            res.fallback_monolithic = true;
+            res.error = "hybrid split subgraph rebuild previously failed for current arena generation";
+            return res;
+        }
         ggml_backend_synchronize(gpu_backend_);
         step_syncs++;
         if (!build_static_subgraphs()) {
@@ -645,6 +651,8 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
             res.error = "failed rebuilding hybrid split static subgraphs";
             return res;
         }
+        has_failed_arena_gen_ = false;
+        failed_arena_gen_ = 0;
     }
 
     const int32_t q_np = (qsa_active_ && inp.qsa_plan) ? static_cast<int32_t>(inp.qsa_plan->n_pool) : 0;
@@ -743,7 +751,12 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
         if (!pt) { err = "missing per_layer_tok_embd"; return false; }
         const int64_t n_elems = static_cast<int64_t>(ple_f32_host_.size());
         if (pt->type == GGML_TYPE_F32) {
-            std::memcpy(ple_f32_host_.data(), ple_raw_host_.data(), static_cast<size_t>(n_elems) * sizeof(float));
+            const size_t need_bytes = static_cast<size_t>(n_elems) * sizeof(float);
+            if (ple_raw_host_.size() < need_bytes) {
+                err = "PLE raw host buffer smaller than expected F32 payload";
+                return false;
+            }
+            std::memcpy(ple_f32_host_.data(), ple_raw_host_.data(), need_bytes);
         } else {
             const ggml_type_traits * tr = ggml_get_type_traits(pt->type);
             if (!tr || !tr->to_float) {

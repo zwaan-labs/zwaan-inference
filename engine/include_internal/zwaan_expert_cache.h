@@ -490,6 +490,8 @@ public:
     }
     uint32_t shadow_capacity() const { return std::min(shadow_slots_, capacity_slots_.load(std::memory_order_acquire)); }
     ExpertCachePolicy active_meta_policy() const { return meta_ctrl_.current_policy(); }
+    ExpertCacheControlParams active_meta_params() const { return meta_ctrl_.current_params(); }
+    MetaPolicyDecision update_meta_controller(const MetaCacheSignals & sig);
     ExpertArenaTensors arena() const { return arena_; }
     ExpertCacheStats   stats() const;
     ExpertSlotState    slot_state(uint32_t slot) const;

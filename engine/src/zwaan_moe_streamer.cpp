@@ -171,6 +171,21 @@ MoEStreamStatus NativeMoEStreamer::init(
         dst.is_moe       = (lw.ffn_down_exps != nullptr) &&
                            (lw.ffn_gate_up_exps != nullptr || (lw.ffn_gate_exps != nullptr && lw.ffn_up_exps != nullptr));
         if (dst.is_moe) {
+            const bool has_z40 = lw.ffn_gate_up_exps_z40 || lw.ffn_gate_exps_z40 ||
+                                 lw.ffn_up_exps_z40 || lw.ffn_down_exps_z40;
+            const bool has_cpu_repack =
+                (dst.gate_up_exps && is_cpu_repack_buffer(dst.gate_up_exps->buffer)) ||
+                (dst.gate_exps && is_cpu_repack_buffer(dst.gate_exps->buffer)) ||
+                (dst.up_exps && is_cpu_repack_buffer(dst.up_exps->buffer)) ||
+                (dst.down_exps && is_cpu_repack_buffer(dst.down_exps->buffer)) ||
+                (dst.down_scale && is_cpu_repack_buffer(dst.down_scale->buffer));
+            if (has_z40 || has_cpu_repack) {
+                destroy();
+                if (err_out) {
+                    *err_out = "NativeMoEStreamer cannot stream CPU_REPACK or Zwaan native Q4_0x8 repacked tensors directly to GPU";
+                }
+                return MoEStreamStatus::TransferFailed;
+            }
             if (dst.gate_up_exps) { dst.total_bytes += ggml_nbytes(dst.gate_up_exps); }
             if (dst.gate_exps)    { dst.total_bytes += ggml_nbytes(dst.gate_exps); }
             if (dst.up_exps)      { dst.total_bytes += ggml_nbytes(dst.up_exps); }
@@ -617,6 +632,10 @@ MoEStreamStatus NativeMoEStreamer::prefetch_layer(int32_t layer_idx, std::string
         const size_t nb = ggml_nbytes(st_src);
         if (!st_src->data) {
             if (err_out) { *err_out = "source MoE expert tensor data pointer is null"; }
+            return MoEStreamStatus::TransferFailed;
+        }
+        if (is_cpu_repack_buffer(st_src->buffer)) {
+            if (err_out) { *err_out = "refusing to copy CPU_REPACK tensor bytes directly to GPU"; }
             return MoEStreamStatus::TransferFailed;
         }
         size_t end_off = 0;

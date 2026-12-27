@@ -335,9 +335,6 @@ impl SequenceTracker {
                     if ev.model_id_hash.is_some() {
                         self.last_model_id_hash = ev.model_id_hash;
                     }
-                    if let Some(lat) = ev.latency_ms {
-                        self.last_recovery_latency_ms = Some(lat);
-                    }
                 }
             }
             BoundaryEventKind::PostModelUnload => {
@@ -524,10 +521,17 @@ impl SequenceTracker {
                 SequenceDiagnosticCode::PendingAsyncInFlight,
             )
         } else if predicted_floor_violation {
-            let cache_covers_host = host_short <= ctx.optional_cache_host_bytes;
-            let cache_covers_vram = obs.is_unified_memory
-                || !obs.has_discrete_vram
-                || vram_short <= ctx.optional_cache_vram_bytes;
+            let eff_opt_host = scale_for_fragmentation(
+                ctx.optional_cache_host_bytes,
+                ctx.allocator_fragmentation_ratio,
+            );
+            let eff_opt_vram = scale_for_fragmentation(
+                ctx.optional_cache_vram_bytes,
+                ctx.allocator_fragmentation_ratio,
+            );
+            let cache_covers_host = host_short <= eff_opt_host;
+            let cache_covers_vram =
+                obs.is_unified_memory || !obs.has_discrete_vram || vram_short <= eff_opt_vram;
             if cache_covers_host && cache_covers_vram {
                 suggested_trim_cache_host = host_short;
                 suggested_trim_cache_vram = if obs.is_unified_memory || !obs.has_discrete_vram {
@@ -540,10 +544,10 @@ impl SequenceTracker {
                     SequenceDiagnosticCode::ImmediateTightCacheTrimmable,
                 )
             } else {
-                suggested_trim_cache_host = host_short.min(ctx.optional_cache_host_bytes);
+                suggested_trim_cache_host = host_short.min(eff_opt_host);
                 suggested_reclaim_host = host_short.saturating_sub(suggested_trim_cache_host);
                 if !obs.is_unified_memory && obs.has_discrete_vram {
-                    suggested_trim_cache_vram = vram_short.min(ctx.optional_cache_vram_bytes);
+                    suggested_trim_cache_vram = vram_short.min(eff_opt_vram);
                     suggested_reclaim_vram = vram_short.saturating_sub(suggested_trim_cache_vram);
                 }
                 (
@@ -634,6 +638,13 @@ impl SequenceTracker {
     }
 }
 
+fn scale_for_fragmentation(bytes: u64, frag_ratio: Option<f64>) -> u64 {
+    let frag_keep = frag_ratio
+        .filter(|f| f.is_finite())
+        .map_or(1.0, |f| 1.0 - (f.clamp(0.0, 1.0) * 0.5));
+    ((bytes as f64) * frag_keep).floor().max(0.0) as u64
+}
+
 fn compute_capacity_breakdown(
     obs: &RuntimeControlObservation,
     ctx: &SequenceResourceContext,
@@ -641,11 +652,7 @@ fn compute_capacity_breakdown(
     let inflight = ctx
         .outstanding_async_transfer_bytes
         .saturating_add(ctx.outstanding_pending_alloc_bytes);
-    let frag_keep = ctx
-        .allocator_fragmentation_ratio
-        .filter(|f| f.is_finite())
-        .map_or(1.0, |f| 1.0 - (f.clamp(0.0, 1.0) * 0.5));
-    let scale = |bytes: u64| ((bytes as f64) * frag_keep).floor().max(0.0) as u64;
+    let scale = |bytes: u64| scale_for_fragmentation(bytes, ctx.allocator_fragmentation_ratio);
 
     let immediate_host_bytes = effective_host_available(obs).map(|avail| {
         let floor = obs.host_floor_bytes.unwrap_or(0);

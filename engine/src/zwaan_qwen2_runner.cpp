@@ -259,12 +259,13 @@ bool Qwen2Runner::dequant_tokens_to_host(const int32_t * tokens, int32_t n_token
 bool Qwen2Runner::resolve_attention_dispatch(std::string & err_out) {
     const auto & arch = model_->arch();
     const bool use_gpu_kv = gpu_backend_ && cfg_.kv_offload;
+    const bool req_fa_probe = (cfg_.attn_dispatch != AttentionDispatch::Standard);
     std::vector<ggml_type> eff_k, eff_v;
     resolve_mixed_kv_dtypes(
         arch.n_layers, cfg_.kv_type_k, cfg_.kv_type_v,
         arch.head_dim_k, arch.head_dim_v,
         arch.head_dim_k_per_layer, arch.head_dim_v_per_layer,
-        arch.kv_source_layer, use_gpu_kv, /*flash_attn=*/true,
+        arch.kv_source_layer, use_gpu_kv, req_fa_probe,
         cfg_.enable_mixed_kv_dtype, eff_k, eff_v);
     bool kv_is_f32 = false;
     bool v_quantized = false;

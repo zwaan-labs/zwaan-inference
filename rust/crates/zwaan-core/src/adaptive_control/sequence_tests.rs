@@ -339,3 +339,52 @@ fn sequence_safety_audit_separates_all_eight_distinctions_and_measures_overhead(
     // Sanity bound: boundary evaluation must remain sub-millisecond (zero heap/IO).
     assert!(tr.max_eval_duration_ns < 5_000_000);
 }
+
+#[test]
+fn fragmented_optional_cache_escalates_and_slow_cold_load_skips_recovery_timeout() {
+    let mut ctrl = ClosedLoopController::new(ControllerConfig::default()).expect("valid cfg");
+    let obs = base_obs(1_000, 2 * GIB, GIB, 2 * GIB, 512 * MIB);
+
+    // Slow cold model load must never poison RecoveryTimeoutExceeded under elevated pressure.
+    ctrl.sequence_tracker_mut()
+        .record_lifecycle_event(SequenceLifecycleEvent {
+            event: BoundaryEventKind::PostModelLoad,
+            timestamp_ms: 1_200,
+            cold_load: true,
+            latency_ms: Some(25_000),
+            ..Default::default()
+        });
+    let d_load = ctrl.evaluate_boundary(
+        BoundaryEventKind::PreWorkloadAdmit,
+        &obs,
+        &SequenceResourceContext {
+            residual_pressure_band: PressureBand::Elevated,
+            reclaim_timeout_ms: 5_000,
+            next_workload_peak_host_bytes: Some(256 * MIB),
+            ..Default::default()
+        },
+    );
+    assert_ne!(
+        d_load.reason,
+        SequenceDiagnosticCode::RecoveryTimeoutExceeded
+    );
+
+    // With frag=0.5 (frag_keep=0.75), 1000 MiB optional cache yields 750 MiB < 776 MiB shortfall.
+    let d_frag = ctrl.evaluate_boundary(
+        BoundaryEventKind::PreLargeAlloc,
+        &obs,
+        &SequenceResourceContext {
+            allocator_fragmentation_ratio: Some(0.5),
+            next_workload_peak_host_bytes: Some(1_800 * MIB),
+            optional_cache_host_bytes: 1_000 * MIB,
+            reclaimable_engine_host_bytes: 512 * MIB,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        d_frag.action,
+        SequenceAdmissionAction::ReclaimEngineResources
+    );
+    assert_eq!(d_frag.suggested_trim_cache_host_bytes, 750 * MIB);
+    assert_eq!(d_frag.suggested_reclaim_host_bytes, 26 * MIB);
+}

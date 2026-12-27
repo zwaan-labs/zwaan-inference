@@ -523,6 +523,7 @@ impl<E: BatchEngine> Scheduler<E> {
                     }
                 }
                 PushResult::Closed => {
+                    to_cancel.push(*req_id);
                     continue;
                 }
                 PushResult::Full => match self.cfg.slow_consumer_policy {

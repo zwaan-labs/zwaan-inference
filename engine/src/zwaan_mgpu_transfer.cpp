@@ -669,7 +669,13 @@ MgpuError MgpuTransferEngine::transfer(
     }
 
     const MgpuPeerCapability cap = peer_matrix.capability(src_dev.device_id, dst_dev.device_id);
-    if (cap == MgpuPeerCapability::DirectP2pVerified && ops_.copy_p2p_async) {
+    // ggml_backend_tensor_copy_async only supports full-tensor zero-offset copies; fall back to
+    // staged/pageable transfer for sub-tensor or offset slices instead of failing P2P outright.
+    const bool p2p_slice_ok =
+        src.offset == 0 && dst.offset == 0 &&
+        (!src.tensor || src.size_bytes == ggml_nbytes(src.tensor)) &&
+        (!dst.tensor || dst.size_bytes == ggml_nbytes(dst.tensor));
+    if (cap == MgpuPeerCapability::DirectP2pVerified && ops_.copy_p2p_async && p2p_slice_ok) {
         if (mode_used) { *mode_used = MgpuTransferMode::DirectP2pAsync; }
         return transfer_p2p_async(src_dev, dst_dev, src, dst);
     }

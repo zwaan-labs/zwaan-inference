@@ -199,7 +199,7 @@ public:
         // Build target params from current hardware + overrides.
         ExpertCacheControlParams p = cur_params_;
         p.transfer_compute_breakeven_m = breakeven;
-        p.min_profitable_reuse_m = std::max(breakeven, cur_params_.min_profitable_reuse_m);
+        p.min_profitable_reuse_m = breakeven;
         p.capacity_slots = eff_bounds.max_capacity_slots;
 
         if (overrides_.override_capacity) {
@@ -290,6 +290,11 @@ public:
             reason = "warm_profile_low_churn";
         } else {
             cand = ExpertCachePolicy::LayerAwareFairPromo;
+            p.recency_weight = 0.10;
+            p.frequency_weight = 0.90;
+            p.layer_capacity_balance = 1.0;
+            p.admission_aggressiveness = 1.15;
+            if (!overrides_.override_promo_budget) { p.promotion_budget_per_tok = 2u; }
             reason = "default_fair_rr";
         }
 
@@ -321,6 +326,11 @@ public:
         out.params = cur_params_;
         out.reason = reason;
         return out;
+    }
+
+    void set_capacity_bounds(const ExpertCacheControlBounds & b) {
+        bounds_ = b;
+        cur_params_ = clamp_control_params(cur_params_, bounds_);
     }
 
     ExpertCachePolicy        current_policy() const { return cur_policy_; }

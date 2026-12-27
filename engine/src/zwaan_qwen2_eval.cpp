@@ -170,11 +170,7 @@ ExecResult Qwen2Runner::eval_ubatch(
     bool plan_settled = false;
     auto abort_active_plan = [&]() {
         if (plan_settled) { return; }
-        if (time_phases) {
-        stats_.phase_logits_d2h_us += stats_.last_logits_d2h_us;
-        stats_.phase_eval_count++;
-    }
-    plan_settled = true;
+        plan_settled = true;
         if (cfg_.paged_kv) { pkv_.abort_batch_write(pplan); }
         else               { kv_.abort_batch_write(plan); }
         // When skip_tx_backups is true, eval_batch owns pre_snaps rollback (and invalidates on restore failure).
@@ -188,11 +184,7 @@ ExecResult Qwen2Runner::eval_ubatch(
         if (qsa_active_) { qsa_dirty_ = true; }
     };
     auto release_pins_only = [&]() {
-        if (time_phases) {
-        stats_.phase_logits_d2h_us += stats_.last_logits_d2h_us;
-        stats_.phase_eval_count++;
-    }
-    plan_settled = true;
+        plan_settled = true;
         if (cfg_.paged_kv) { pkv_.release_exec_pins(pplan); }
     };
     // RAII guard ensures exec_pins and staged sequence edits roll back if any allocation throws.
@@ -471,12 +463,12 @@ ExecResult Qwen2Runner::eval_ubatch(
     };
 
     // Helper: non-blocking async H2D from pinned host memory when tensor is on GPU (zero extra syncs!).
-    auto set_input_pinned = [&](ggml_tensor * t, const void * pinned_src, size_t offset, size_t nbytes) {
+    auto set_input_pinned = [&](ggml_tensor * t, const void * pinned_src, size_t offset, size_t nbytes, bool src_is_pinned) {
 // [Z10F-DENSE-BEGIN]
         if (!t || !t->buffer || nbytes == 0) { return; }
 // [Z10F-DENSE-END]
         ggml_backend_t be = ggml_backend_sched_get_tensor_backend(sched_, t);
-        if (be && be == gpu_backend_ && pinned_logits_.is_pinned()) {
+        if (be && be == gpu_backend_ && src_is_pinned) {
             ggml_backend_tensor_set_async(be, t, pinned_src, offset, nbytes);
         } else {
             ggml_backend_tensor_set(t, pinned_src, offset, nbytes);
@@ -493,12 +485,12 @@ ExecResult Qwen2Runner::eval_ubatch(
             abort_active_plan();
             return {ExecStatus::InternalError, "host token embedding dequantization failed"};
         }
-        set_input_pinned(gh.inp_embd, embd_dst, 0, embd_bytes);
+        set_input_pinned(gh.inp_embd, embd_dst, 0, embd_bytes, pinned_embd_.is_pinned());
     } else {
         const size_t tok_bytes = static_cast<size_t>(n_tokens) * sizeof(int32_t);
         pinned_tokens_.ensure_bytes(tok_bytes);
         std::memcpy(pinned_tokens_.data(), tokens, tok_bytes);
-        set_input_pinned(gh.inp_tokens, pinned_tokens_.data(), 0, tok_bytes);
+        set_input_pinned(gh.inp_tokens, pinned_tokens_.data(), 0, tok_bytes, pinned_tokens_.is_pinned());
     }
 
     // 2. Upload positions and KV write indices (I64) from persistent pinned buffers
@@ -518,7 +510,7 @@ ExecResult Qwen2Runner::eval_ubatch(
         std::memcpy(pinned_pos_.data(), plan_positions.data(), pos_bytes);
     }
     std::memcpy(pinned_kv_idxs_.data(), plan_kv_idxs.data(), idx_bytes);
-    set_input_pinned(gh.inp_pos, pinned_pos_.data(), 0, pos_bytes);
+    set_input_pinned(gh.inp_pos, pinned_pos_.data(), 0, pos_bytes, pinned_pos_.is_pinned());
 // [Z10F-DENSE-BEGIN]
     if (gh.inp_attn_scale) {
         const size_t sc_bytes = static_cast<size_t>(n_tokens) * sizeof(float);
@@ -526,24 +518,24 @@ ExecResult Qwen2Runner::eval_ubatch(
         ops::fill_attn_temp_scale(plan_positions.data(), n_tokens,
                                   arch.attn_temp_scale, arch.attn_temp_offset,
                                   arch.attn_temp_floor_scale, pinned_attn_scale_.as<float>());
-        set_input_pinned(gh.inp_attn_scale, pinned_attn_scale_.data(), 0, sc_bytes);
+        set_input_pinned(gh.inp_attn_scale, pinned_attn_scale_.data(), 0, sc_bytes, pinned_attn_scale_.is_pinned());
     }
 // [Z10F-DENSE-END]
-    set_input_pinned(gh.inp_kv_idxs, pinned_kv_idxs_.data(), 0, idx_bytes);
+    set_input_pinned(gh.inp_kv_idxs, pinned_kv_idxs_.data(), 0, idx_bytes, pinned_kv_idxs_.is_pinned());
     if (gh.inp_kv_idxs_swa) {
         pinned_kv_idxs_swa_.ensure_bytes(idx_bytes);
         int64_t * sp = pinned_kv_idxs_swa_.as<int64_t>();
         for (int32_t i = 0; i < n_tokens; ++i) {
             sp[i] = static_cast<int64_t>(kv_.swa_kv_slot(plan_positions[static_cast<size_t>(i)]));
         }
-        set_input_pinned(gh.inp_kv_idxs_swa, sp, 0, idx_bytes);
+        set_input_pinned(gh.inp_kv_idxs_swa, sp, 0, idx_bytes, pinned_kv_idxs_swa_.is_pinned());
     }
 
     if (gh.inp_out_id) {
         const size_t oid_bytes = out_ids.size() * sizeof(int32_t);
         pinned_out_ids_.ensure_bytes(oid_bytes);
         std::memcpy(pinned_out_ids_.data(), out_ids.data(), oid_bytes);
-        set_input_pinned(gh.inp_out_id, pinned_out_ids_.data(), 0, oid_bytes);
+        set_input_pinned(gh.inp_out_id, pinned_out_ids_.data(), 0, oid_bytes, pinned_out_ids_.is_pinned());
     }
 
     if (is_hybrid_ && gh.inp_rs_read && gh.inp_rs_write) {
@@ -558,8 +550,8 @@ ExecResult Qwen2Runner::eval_ubatch(
             rp[s] = sid;
             wp[s] = static_cast<int64_t>(sid);
         }
-        set_input_pinned(gh.inp_rs_read, rp, 0, r_bytes);
-        set_input_pinned(gh.inp_rs_write, wp, 0, w_bytes);
+        set_input_pinned(gh.inp_rs_read, rp, 0, r_bytes, pinned_rs_read_.is_pinned());
+        set_input_pinned(gh.inp_rs_write, wp, 0, w_bytes, pinned_rs_write_.is_pinned());
     }
     if (gh.inp_ple_raw || gh.inp_ple_rows) {
         std::string ple_err;
@@ -685,12 +677,12 @@ ExecResult Qwen2Runner::eval_ubatch(
                 const size_t col = static_cast<size_t>(plan_positions[0]);
                 mptr[col] = kMaskF16Zero;
                 cached_mask_pos_ = plan_positions[0];
-                set_input_pinned(target, mptr, 0, mask_elems * sizeof(uint16_t));
+                set_input_pinned(target, mptr, 0, mask_elems * sizeof(uint16_t), buf.is_pinned());
             } else if (paged_delta) {
                 const size_t col = static_cast<size_t>(plan_kv_idxs[0]);
                 mptr[col] = kMaskF16Zero;
                 cached_mask_pos_ = plan_positions[0];
-                set_input_pinned(target, mptr, 0, mask_elems * sizeof(uint16_t));
+                set_input_pinned(target, mptr, 0, mask_elems * sizeof(uint16_t), buf.is_pinned());
             } else {
                 if (cfg_.paged_kv) { fill_paged_mask_rows(mptr, kMaskF16NegInf, swa_window); }
                 else { fill_contig_mask_rows(mptr, kMaskF16Zero, kMaskF16NegInf, swa_window, eff_n_kv, use_ring); }
@@ -708,7 +700,7 @@ ExecResult Qwen2Runner::eval_ubatch(
                         cached_mask_paged_epoch_ = 0;
                     }
                 }
-                set_input_pinned(target, mptr, 0, mask_elems * sizeof(uint16_t));
+                set_input_pinned(target, mptr, 0, mask_elems * sizeof(uint16_t), buf.is_pinned());
             }
         } else {
             buf.ensure_bytes(mask_elems * sizeof(float));
@@ -721,7 +713,7 @@ ExecResult Qwen2Runner::eval_ubatch(
                 cached_mask_seq_id_ = -1;
                 cached_mask_paged_epoch_ = 0;
             }
-            set_input_pinned(target, mptr, 0, mask_elems * sizeof(float));
+            set_input_pinned(target, mptr, 0, mask_elems * sizeof(float), buf.is_pinned());
         }
     };
     upload_mask(gh.inp_mask,     pinned_mask_,     0,                   n_kv,     false,    true);
@@ -732,7 +724,7 @@ ExecResult Qwen2Runner::eval_ubatch(
             if (!dst || !dst->buffer || nb == 0) { return; }
             buf.ensure_bytes(nb);
             std::memcpy(buf.data(), src, nb);
-            set_input_pinned(dst, buf.data(), 0, nb);
+            set_input_pinned(dst, buf.data(), 0, nb, buf.is_pinned());
         };
         copy_qsa(gh.qsa.pool_cells,    pinned_qsa_pool_cells_, qsa_plan.pool_cells.data(),    qsa_plan.pool_cells.size() * sizeof(int32_t));
         copy_qsa(gh.qsa.pool_idxs,     pinned_qsa_pool_idxs_,  qsa_plan.pool_idxs.data(),     qsa_plan.pool_idxs.size() * sizeof(int32_t));

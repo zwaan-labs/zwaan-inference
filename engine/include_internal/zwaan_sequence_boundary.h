@@ -338,19 +338,22 @@ inline std::optional<int64_t> rate_bytes_per_s(
     return static_cast<int64_t>(delta);
 #endif
 }
+inline uint64_t scale_for_fragmentation(uint64_t bytes, std::optional<double> frag_ratio) {
+    double frag_keep = 1.0;
+    if (frag_ratio.has_value() && std::isfinite(*frag_ratio)) {
+        frag_keep = 1.0 - (std::clamp(*frag_ratio, 0.0, 1.0) * 0.5);
+    }
+    const double v = std::floor(static_cast<double>(bytes) * frag_keep);
+    if (!(v > 0.0)) { return 0u; }
+    constexpr double kMaxU64 = static_cast<double>(std::numeric_limits<uint64_t>::max());
+    return v >= kMaxU64 ? std::numeric_limits<uint64_t>::max() : static_cast<uint64_t>(v);
+}
 inline ZwaanCapacityBreakdown compute_capacity(
         const ZwaanBoundaryObservation & obs, const ZwaanSequenceResourceContext & ctx) {
     ZwaanCapacityBreakdown cap{};
     const uint64_t inflight = sat_add(ctx.outstanding_async_transfer_bytes, ctx.outstanding_pending_alloc_bytes);
-    double frag_keep = 1.0;
-    if (ctx.allocator_fragmentation_ratio.has_value() && std::isfinite(*ctx.allocator_fragmentation_ratio)) {
-        frag_keep = 1.0 - (std::clamp(*ctx.allocator_fragmentation_ratio, 0.0, 1.0) * 0.5);
-    }
-    auto scale = [frag_keep](uint64_t bytes) -> uint64_t {
-        const double v = std::floor(static_cast<double>(bytes) * frag_keep);
-        if (!(v > 0.0)) { return 0u; }
-        constexpr double kMaxU64 = static_cast<double>(std::numeric_limits<uint64_t>::max());
-        return v >= kMaxU64 ? std::numeric_limits<uint64_t>::max() : static_cast<uint64_t>(v);
+    auto scale = [&](uint64_t bytes) -> uint64_t {
+        return scale_for_fragmentation(bytes, ctx.allocator_fragmentation_ratio);
     };
     if (const auto eff_host = obs.effective_host_available(); eff_host.has_value()) {
         const uint64_t imm = sat_sub(sat_sub(*eff_host, obs.host_floor_bytes.value_or(0u)), inflight);
@@ -431,7 +434,6 @@ public:
                     consecutive_cold_loads_ = ev.cold_load
                         ? (consecutive_cold_loads_ == UINT32_MAX ? UINT32_MAX : consecutive_cold_loads_ + 1u) : 0u;
                     if (ev.model_id_hash.has_value()) { last_model_id_hash_ = ev.model_id_hash; }
-                    if (ev.latency_ms.has_value()) { last_recovery_latency_ms_ = ev.latency_ms; }
                 }
                 break;
             case ZwaanBoundaryEventKind::PostModelUnload:
@@ -573,19 +575,23 @@ public:
             d.action = ZwaanSequenceAction::DeferAdmission;
             d.reason = ZwaanSequenceReason::PendingAsyncInFlight;
         } else if (predicted_violation) {
-            const bool cache_covers_host = (host_short <= ctx.optional_cache_host_bytes);
+            const uint64_t eff_opt_host = zwaan_d11_detail::scale_for_fragmentation(
+                ctx.optional_cache_host_bytes, ctx.allocator_fragmentation_ratio);
+            const uint64_t eff_opt_vram = zwaan_d11_detail::scale_for_fragmentation(
+                ctx.optional_cache_vram_bytes, ctx.allocator_fragmentation_ratio);
+            const bool cache_covers_host = (host_short <= eff_opt_host);
             const bool cache_covers_vram = obs.is_unified_memory || !obs.has_discrete_vram
-                || (vram_short <= ctx.optional_cache_vram_bytes);
+                || (vram_short <= eff_opt_vram);
             if (cache_covers_host && cache_covers_vram) {
                 d.suggested_trim_cache_host_bytes = host_short;
                 d.suggested_trim_cache_vram_bytes = (obs.is_unified_memory || !obs.has_discrete_vram) ? 0u : vram_short;
                 d.action = ZwaanSequenceAction::TrimOptionalCaches;
                 d.reason = ZwaanSequenceReason::ImmediateTightCacheTrimmable;
             } else {
-                d.suggested_trim_cache_host_bytes = std::min(host_short, ctx.optional_cache_host_bytes);
+                d.suggested_trim_cache_host_bytes = std::min(host_short, eff_opt_host);
                 d.suggested_reclaim_host_bytes    = zwaan_d11_detail::sat_sub(host_short, d.suggested_trim_cache_host_bytes);
                 if (!obs.is_unified_memory && obs.has_discrete_vram) {
-                    d.suggested_trim_cache_vram_bytes = std::min(vram_short, ctx.optional_cache_vram_bytes);
+                    d.suggested_trim_cache_vram_bytes = std::min(vram_short, eff_opt_vram);
                     d.suggested_reclaim_vram_bytes    = zwaan_d11_detail::sat_sub(vram_short, d.suggested_trim_cache_vram_bytes);
                 }
                 d.action = ZwaanSequenceAction::ReclaimEngineResources;

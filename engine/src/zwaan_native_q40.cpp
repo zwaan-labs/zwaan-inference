@@ -236,16 +236,30 @@ bool OwnedQ40Tensor::pack_from_raw(const void * raw_q4_0, int64_t k_dim, int64_t
     }
     const int64_t nb = k_dim / kQ40BlockSize;
     const int64_t tm = m_dim / kQ40TileRows;
+    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+    const size_t experts_sz = static_cast<size_t>(experts);
+    const size_t tm_sz = static_cast<size_t>(tm);
+    const size_t nb_sz = static_cast<size_t>(nb);
+    const size_t m_sz = static_cast<size_t>(m_dim);
+    if (nb_sz == 0 || tm_sz == 0 ||
+        experts_sz > kMaxSz / tm_sz ||
+        (experts_sz * tm_sz) > kMaxSz / nb_sz ||
+        (experts_sz * tm_sz * nb_sz) > kMaxSz / sizeof(ZwaanBlockQ4_0x8) ||
+        m_sz > kMaxSz / nb_sz ||
+        (m_sz * nb_sz) > kMaxSz / static_cast<size_t>(kQ40RawBytes) ||
+        experts_sz > kMaxSz / (m_sz * nb_sz * static_cast<size_t>(kQ40RawBytes))) {
+        return false;
+    }
     k = k_dim;
     m = m_dim;
     n_experts = experts;
-    tiles.resize(static_cast<size_t>(experts * tm * nb));
-    const size_t raw_exp_bytes = static_cast<size_t>(m_dim * nb * kQ40RawBytes);
+    tiles.resize(experts_sz * tm_sz * nb_sz);
+    const size_t raw_exp_bytes = m_sz * nb_sz * static_cast<size_t>(kQ40RawBytes);
     const auto * src = static_cast<const uint8_t *>(raw_q4_0);
     for (int64_t e = 0; e < experts; ++e) {
         pack_q4_0_to_zwaan_8x8(
             src + static_cast<size_t>(e) * raw_exp_bytes,
-            tiles.data() + e * tm * nb,
+            tiles.data() + static_cast<size_t>(e) * (tm_sz * nb_sz),
             k_dim, m_dim);
     }
     return true;
@@ -313,7 +327,8 @@ void apply_scale_slice(
     if (scale_as->ne[0] == 1 && scale_as->ne[1] == 1) {
         const float s = read_scale(0);
         for (int64_t r = row_beg; r < row_end; ++r) { y_job[r] *= s; }
-    } else if (scale_as->ne[0] == n_exp && scale_as->ne[1] == 1) {
+    } else if ((scale_as->ne[0] == n_exp && scale_as->ne[1] == 1) ||
+               (scale_as->ne[0] == 1 && scale_as->ne[1] == n_exp)) {
         const float s = read_scale(eid);
         for (int64_t r = row_beg; r < row_end; ++r) { y_job[r] *= s; }
     } else if (scale_as->ne[0] == m && scale_as->ne[1] == n_exp) {
@@ -409,7 +424,8 @@ ggml_tensor * build_zwaan_q40_custom_mul_mat(
         ggml_context *       ctx,
         ggml_tensor *        x_f32,
         CustomQ40MatMulCtx * op_ctx) {
-    if (!ctx || !x_f32 || !op_ctx || !op_ctx->weight || x_f32->type != GGML_TYPE_F32) {
+    if (!ctx || !x_f32 || !op_ctx || !op_ctx->weight || x_f32->type != GGML_TYPE_F32 ||
+        x_f32->ne[2] != 1 || x_f32->ne[3] != 1) {
         return nullptr;
     }
     if (!ggml_is_contiguous(x_f32)) {
@@ -442,6 +458,9 @@ ggml_tensor * build_zwaan_q40_custom_mul_mat_id(
         ids_i32 = ggml_cont(ctx, ids_i32);
     }
     if (scale_as) {
+        if (!ggml_is_contiguous(scale_as)) {
+            scale_as = ggml_cont(ctx, scale_as);
+        }
         ggml_tensor * args[3] = { x_f32, ids_i32, scale_as };
         return ggml_custom_4d(
             ctx, GGML_TYPE_F32,

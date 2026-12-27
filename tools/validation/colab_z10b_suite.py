@@ -249,7 +249,9 @@ def poll_worker(
         if any(v == "PARTIAL" for v in stage_statuses.values()):
             return {"outcome": "PARTIAL", "error": "one or more stages reported PARTIAL", "stage_statuses": stage_statuses}
         return {"outcome": "PASS", "error": None, "stage_statuses": stage_statuses}
-    fatal = _load_json(out_dir / "FATAL.json")
+    fatal_path = out_dir / "FATAL.json"
+    download_fn(session, f"{REMOTE_DIR}/done/FATAL.json", fatal_path, 30, invoke_fn)
+    fatal = _load_json(fatal_path)
     if fatal:
         out_lbl = "HW_MISMATCH" if fatal.get("status") == "HW_MISMATCH" else "WORKER_FATAL"
         return {"outcome": out_lbl, "error": str(fatal.get("error")), "stage_statuses": stage_statuses}
@@ -467,13 +469,29 @@ def main() -> int:
     try:
         start_args = ["start", "-s", args.session, "--gpu", args.gpu]
         if args.high_mem:
-            try:
-                invoke(180, *start_args, "--high-mem")
-                started = True
-                run_rec["high_mem"] = True
-                state["high_mem"] = True
-            except Exception as exc:
-                print(f"[warn] --high-mem start failed ({exc}); retrying standard {args.gpu}", file=sys.stderr)
+            if expected_hw is not None:
+                # Matched-HW resume must not silently fall back to standard 2-vCPU T4.
+                for attempt in range(1, 3):
+                    try:
+                        invoke(240, *start_args, "--high-mem")
+                        started = True
+                        run_rec["high_mem"] = True
+                        state["high_mem"] = True
+                        break
+                    except Exception as exc:
+                        print(f"[warn] --high-mem start attempt {attempt}/2 failed ({exc})", file=sys.stderr)
+                        _stop_with_retries(args.session, invoke, retries=2, timeout=30)
+                        if attempt == 2:
+                            raise
+                        time.sleep(5.0)
+            else:
+                try:
+                    invoke(240, *start_args, "--high-mem")
+                    started = True
+                    run_rec["high_mem"] = True
+                    state["high_mem"] = True
+                except Exception as exc:
+                    print(f"[warn] --high-mem start failed ({exc}); retrying standard {args.gpu}", file=sys.stderr)
         if not started:
             invoke_retry(180, 2, 5.0, *start_args)
             started = True

@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "environment": "COLAB_INDEPENDENT_HW",
+  "is_rtx_3050_ti": false,
+  "run_id": "task-502",
+  "session": "zwaan-z10f-recheck-sm75",
+  "runner_commit": "97a1c76d30c651ee23dc3deee921ef3d11326638",
+  "engine_tree_sha": "4eecaa79b3ce9a965ed906e0eb05bf57e7692d1c",
+  "base_integrated_commit": "53677cfd2ab4cb7e3017b47b2723d01c0b12176a",
+  "cu_before": 3818.86,
+  "cu_after": 3818.62,
+  "cu_delta": 0.24,
+  "cumulative_f1_start": 3821.8,
+  "cumulative_f1_end": 3818.62,
+  "cumulative_f1_delta": 3.18,
+  "session_terminated": true,
+  "active_assignments": 0,
+  "usage_rate_hr": 0.0
+}

@@ -18,7 +18,7 @@
 ---
 
 - **Zero `libllama` native engine (`47/47` frozen C99 ABI v1):** Independent GGUF v2/v3 loader (`split.*`, `quantize.imatrix.*`), contiguous (default) and opt-in paged KV cache (`O(B·bs)` ABA-guarded chained prefix attach, heterogeneous per-layer KV, COW, migration), hybrid DeltaNet/HC/QSA/PLE state, layer-major MoE streaming (`n_cpu_moe` + `P3` wired), `52/52` exact tokenizers across 9 local families (`gemma3` SPM, `gemma4`, `olmoe`, `Qwen2/3/3.5/4`, `SmolLM2`), fail-closed chat templates, and closed-loop `D-11` sequence-aware safety (`zwaan.d11_boundary.v1`).
-- **GGML patch honesty (`D-04`):** Z8/Z9/Z10-B added **0** new GGML patches; pre-existing CPU-only `engine/patches/ggml-cpu-q40-repack-pr33386.patch` (`SHA-256 9b1f8482...`) remains **`INTERIM_RETAINED`** across 6 CPU CI/release workflows + `scripts/build_backend.sh:162` until Zwaan-owned native `ZwaanBlockQ4_0x8` passes real-model graph wiring, `Q4_K`/`Q2_K`, and `D-11` Exp C gates.
+- **GGML patch honesty (`D-04`):** Z8/Z9/Z10-B/Z10-F added **0** new GGML patches; pre-existing CPU-only `engine/patches/ggml-cpu-q40-repack-pr33386.patch` (`SHA-256 9b1f8482...`) remains **`INTERIM_RETAINED`** across 6 CPU CI/release workflows + `scripts/build_backend.sh:162` (native `ZwaanBlockQ4_0x8` is graph-wired opt-in and passed Colab SM75 C3 `48` tensors, but native `Q4_K` repack is not added yet).
 - **Stage 4 verified highlights (`i5-11300H` + `RTX 3050 Ti` 4 GB, `no_turbo=0 @ 4.4 GHz`, Dynamic Boost `60–90 W`):** Up to **`344.0 tok/s`** `Qwen2.5-0.5B Q4_0` decode on unmodified `b9894d9c` *(hardware delta `+2.19%..+8.15%` vs `low-power` Stage 1; `>60W` bursts `0.543–0.771s` / `3–4` samples at `73.48–84.22W`, continuous `>=1.0s` `>60W` `NOT_TESTED`)*. Integrated Z10-B.6 (`61c1824` vs `b9894d9c` pure software delta): **parity-neutral / non-regressing (`4/4 PASS`, `tok_eq=True`, `sw_d=0.0 MiB`, `ΔVRAM=0.0 MiB`)**, `132/132` CMake, `20/20` C++ suites, `216/0` Rust tests ([`b6-integrated-final-report.md`](docs/measurements/z10b-validation/b6-integrated-final-report.md)). Prior `G3-P` matched vs vanilla `1579b02`: `331.8` vs `297.5 tok/s` (`+11.5%`, `~268 MiB` lower peak VRAM on tested `Q4` configs — prefill trade-offs disclosed below).
 - **Single-command Linux `x86_64` wheels:** `pip install --pre "zwaan-inference==0.1.0b5"` (zero Python deps, `ZERO_LIBGOMP`) or `pip install --pre "zwaan-inference[cuda]==0.1.0b5"` (disjoint CUDA 12.8 plugin, zero bundled NVIDIA binaries). *Apache-2.0 core — Free Engine, Paid Expertise; zero telemetry/phone-home.*
 
@@ -100,17 +100,16 @@ for ev in client.chat_stream([{"role": "user", "content": "Explain KV cache pagi
 Full 15-dimension / 20-family matrix: [`docs/architecture/z8-capability-matrix.md`](docs/architecture/z8-capability-matrix.md) & [`docs/guides/matrices-and-limitations.md`](docs/guides/matrices-and-limitations.md). *(Auto-refresh markers below are reserved for `tools/validation/generate_compat_docs.py` after Z10-F integration.)*
 
 <!-- GENERATED:COMPAT_TABLE_START -->
-| Architecture / Family | Status Label (`61c1824`, `ZERO_LIBLLAMA`) | Notes |
-| --- | --- | --- |
-| **Qwen2 / Qwen3 Dense** (`qwen2`, `qwen3`) | **`VERIFIED_REAL_MODEL`** | CPU + SM86 (`KL=0.0`); `52/52` tokenizer exact; `F16` KV default (`Q4_0` KV `EXPERIMENTAL` off-default: `PPL 774.173`) |
-| **Llama Dense** (`SmolLM2-135M Q4_0`) | **`VERIFIED_REAL_MODEL`** | CPU + SM86 (`KL=0.0`); `52/52` tokenizer exact (`llama-bpe` synthetic-only for Llama 3) |
-| **Gemma 3 Dense** (`270M Q4_0`) | **`VERIFIED_REAL_MODEL`** | 5:1 SWA, **real SPM tokenizer `52/52` exact**, `<start_of_turn>` byte-exact |
-| **OLMoE MoE** (`1B-7B Q2_K`) | **`VERIFIED_REAL_MODEL`** | 64-exp/top-8 MoE; C ABI `n_cpu_moe` + `P3` wired (`206e52d`); `52/52` tokenizer exact |
-| **Gemma 4 Dense / MoE** (`E4B`, `26B-A4B`) | **`VERIFIED_REAL_MODEL`** (`E4B` CPU+SM86 `prune_shared`; `26B` CPU smoke/Z6) | `26B` Stage 4 baseline `THERMAL_ABORTED` at `CPU=95°C`; SM75 post-Z8 `NOT_TESTED` |
-| **Qwen3.5 Dense Hybrid** (`0.8B Q4_0`) | **`VERIFIED_REAL_MODEL`** | 18 DeltaNet + 6 Gated Attn; SM86 decode gap (`Z10B-53`) open |
-| **Qwen4 Hybrid MoE** (`qwen4exp`, `35B-A3B`) | **`PARTIAL`** | Z8 3-shard header/tokenizer verified; Z4/Z6 `pp=64` real; `pp>2048` **`HARDWARE_BLOCKED`** (`>=48 GB` RAM) |
-| **12 Expanded Families** (`phi3/phimoe`, `mistral3`, `deepseek2` MLA, `openai-moe` non-MXFP4, `qwen2/3moe`, `gemma2`, `olmo2`, `qwen35moe`, `qwen3next`, `llama_moe`) | **`VERIFIED_SYNTHETIC`** | Real released checkpoints **`NOT_TESTED`** |
-| **Unsupported Families** (`llama4`, `mistral4`, `mamba*`, `rwkv*`, `bitnet`, `kimi*`, `glm*`, `mmproj`, `mtp`) | **`UNSUPPORTED`** (fail-closed) | Explicit `ZWAAN_STATUS_UNSUPPORTED`; zero silent fallback |
+<!-- Generated from docs/architecture/compatibility-registry.json (rev 2026-12-27, baseline 600500b) -->
+
+| Status | Count | Representative Architectures (`general.architecture`) |
+| --- | ---: | --- |
+| `VERIFIED_REAL_MODEL` | 7 | `olmoe`, `gemma3`, `gemma4-dense`, `llama`, `qwen2`, `qwen3`, `qwen35` |
+| `VERIFIED_SYNTHETIC` | 65 | `olmo`, `olmo2`, `jamba`, `openelm`, `baichuan`, `starcoder`, `starcoder2`, `bloom`, `codeshell`, `cohere2`, *(+55 more)* |
+| `PARTIAL` | 10 | `bert`, `gritlm`, `jina-bert-v2`, `modern-bert`, `nomic-bert`, `gemma4-moe`, `bitnet`, `kimi-linear`, `qwen4exp`, `rwkv6qwen2` |
+| `UNSUPPORTED` | 77 | `afmoe`, `arcee`, `nanbeige`, `ernie4_5`, `ernie4_5-moe`, `seed_oss`, `cohere2moe`, `deepseek32`, `deepseek4`, `deepseek41`, *(+67 more)* |
+
+*Total tracked canonical entries: **159** (33 reusable primitives, 44 `ggml_type` enums from pinned GGML `1579b02`). Full matrix: [`docs/architecture/compatibility-registry.json`](docs/architecture/compatibility-registry.json).*
 <!-- GENERATED:COMPAT_TABLE_END -->
 
 > Native execution never silently falls back to the legacy reference backend. Original model files are always opened read-only (`D-10`). Multi-GPU (`zwaan_mgpu_*`) and distributed (`zwaan_core::distributed`) modules are **`VERIFIED_SYNTHETIC` only** — physical multi-GPU remains **`HARDWARE_BLOCKED` / `NOT_TESTED`**.
@@ -120,7 +119,7 @@ Full 15-dimension / 20-family matrix: [`docs/architecture/z8-capability-matrix.m
 | Hardware / Backend | Status | Verification Scope |
 | --- | --- | --- |
 | **NVIDIA CUDA (RTX 3050 Ti 4 GB, SM 8.6)** | **Supported (`VERIFIED`)** | Primary dev/test GPU; native Qwen2 (Z0.2 + Z1.0/Z1.1 + PyPI wheels) + reference Gemma-4 / Qwen4 |
-| **NVIDIA CUDA (Tesla T4 SM 7.5)** | **`NOT_TESTED` post-Z8** (`beta.1` verified) | Prior Colab `zwaan-t4` validated PyPI CUDA wheel, Z0.2 27-cell native matrix, and Z1.0/Z1.1 (`v0.1.0-beta.1`); post-Z8/Z10-B/Z10-F Colab C2–C5 re-run pending (`#42`) |
+| **NVIDIA CUDA (Tesla T4 SM 7.5)** | **`VERIFIED` (`COLAB_INDEPENDENT_HW`, `is_rtx_3050_ti: false`)** | Z10-Final Colab T4 C0–C5 + `7b1bb91` rerun (`1.62 CU` total F1, `session_terminated: true`): `C0–C4 PASS` (`16/16` C++ suites incl. 7 new Z10-Final CPU-only synthetic suites, `4/4` real models [`qwen25`/`qwen35` `exact=True`, `gemma3`/`olmoe` `exact=False`], C3 `ZwaanBlockQ4_0x8` `48` tensors + D-11 Exp A–D, `2K..64K` `5/5`, `BENNY-9.3`), **`C5 PARTIAL`** (`5/6 PASS`, `1/6 REJECT` `d04_vs_base` `exact=False`; `outcome.json` exit-race quirk disclosed). See [`docs/measurements/z10f-colab-sm75/REPORT.md`](docs/measurements/z10f-colab-sm75/REPORT.md). |
 | **NVIDIA CUDA (L4 SM 8.9 / A100 SM 8.0)** | **Compiled multi-arch (`NOT_TESTED` physically)** | Included in CUDA 12.8 PTX/SASS targets; physical native matrix **`HARDWARE_BLOCKED` / `NOT_TESTED`** (`#42`) |
 | **CPU x86_64 (Linux, AVX2)** | **Supported (`VERIFIED`)** | Native GGUF loader, tokenizer, Qwen2 CPU execution, Rust CI |
 | **Windows x86_64 CPU (MSVC, AVX2)** | **`NOT_TESTED` post-`beta.2`** (hosted CI verified) | `windows-x86_64-cpu.zip` (GitHub Releases; no Windows PyPI wheel). Prior `v0.1.0-beta.2` Qwen2.5-0.5B `Q4_0` teacher-forced vs Linux CPU: `15/16` (`fa=true`, peak diff `0.675467`, step-12 margin `0.022440`), `16/16` (`fa=false`) |
@@ -231,7 +230,7 @@ Execution **transport** (`--engine subprocess|inprocess`) and engine **implement
 | --- | --- | --- | --- |
 | **Native In-Process** *(current default)* | `--engine inprocess --engine-backend native` | **No** (verified by `readelf`/`ldd`/`nm`) | Independent Zwaan runtime (9 real-model families verified, `qwen4exp` partial, 12 synthetic families; see [Supported Architectures](#supported-architectures)) |
 | **Reference In-Process** *(opt-in)* | `--engine inprocess --engine-backend reference` | Yes (`libzwaan_engine.so`) | Direct C ABI transition path & differential oracle |
-| **Reference Subprocess** *(opt-in legacy)* | `--engine subprocess --engine-backend reference` | Yes (`llama-server`) | Legacy subprocess adapter (`event: token` emits `{"text": ...}` vs `{"content": ...}` on in-process native) |
+| **Reference Subprocess** *(opt-in legacy)* | `--engine subprocess --engine-backend reference` | Yes (`llama-server`) | Legacy subprocess adapter (`event: token` emits `{"text": ...}`; in-process native emits `{"content": d, "text": d}` since `0e3a4e3`) |
 
 ## Benchmark Methodology
 
@@ -269,6 +268,7 @@ See [Building from Source](docs/installation/building-from-source.md) for:
 - **Z5.1 / Z5.2 (Completed on `main` post-`beta.4`):** Native-only transition (patched `llama.cpp` removed from production, GGUF/GGML retained), CUDA Graph error `910` offset bucketing (`#34`), live `zwaan doctor` (`#46`), native `zwaan bench --share` (`#40`), cross-platform CI hardening.
 - **Z6 (`v0.1.0-beta.5`, PRs `#84`/`#89`/`#90`/`#91`/`#92`/`#95`/`#97`/`#98`/`#99`/`#100` @ `293fc970`):** Zero-patch persistent CPU thread pool (`poll=5`, zero `libgomp`), VRAM hot-expert cache & split-tier MoE decode, SWA ring KV, ISA probe & P-core affinity, MIT PR `#33386` `Q4_0` repack patch, storage-backed PLE & Qwen4 hybrid split decode, A2 repack reclaim & `initcheck` `280 -> 0`, dynamic safety-floor telemetry, and shared multi-candidate adaptive placement (`#96`). See [`docs/releases/v0.1.0-beta.5.md`](docs/releases/v0.1.0-beta.5.md) and [`docs/measurements/z6-final-report/REPORT.md`](docs/measurements/z6-final-report/REPORT.md).
 - **Z7–Z10-B (`sprint/z10b-integrated` @ `61c1824`):** Integrated Z7.7 (`#110`/`#111`), Z9 (`#112`, synthetic multi-GPU/distributed foundations), Z8 (`#113`, 9 real families, `52/52` tokenizer exact, `n_cpu_moe`/`P3` C ABI, `prune_shared`), and Z10-B.1–B.6 (`132/132` CMake, `20/20` C++ suites, `216/0` Rust, `4/4` Stage 4 parity-neutral A/B/A, `D-11` Exp A/B `3/3 PASS`, Exp C `1/3` thermal-aborted `96°C` / `sw_d=0.0`, Exp D `#1/#2/#3/#4/#6 PASS` / `#5/#7 NOT_TESTED` / `#8 HARDWARE_BLOCKED`). See [`docs/measurements/z10b-validation/b6-integrated-final-report.md`](docs/measurements/z10b-validation/b6-integrated-final-report.md), [`docs/plans/z10a-z10b-implementation-roadmap.md`](docs/plans/z10a-z10b-implementation-roadmap.md), and [`docs/plans/z10b-release-readiness.md`](docs/plans/z10b-release-readiness.md).
+- **Z10-Final (Integrated, `v0.1.0` draft prepared — not published):** Canonical `159`-arch registry (`7` `VERIFIED_REAL_MODEL`, `65` `VERIFIED_SYNTHETIC` [CPU-only synthetic on new families], `10` `PARTIAL`, `77` `UNSUPPORTED`), `0` code/test files `>=1000L`, `zwaan/native.py` `import os` + `PagedKvParams` re-export fixed, SSE `content+text` unified (`0e3a4e3`), `LICENSES/` added, and independent Colab Tesla T4 `SM75` C0–C5 + `7b1bb91` rerun (`16/16` C++ suites, `C0–C4 PASS`, `C5 PARTIAL` `5/6`, `1.62 CU` total, `session_terminated: true`). Local RTX 3050 Ti cooling maintenance & `pr33386` `Q4_K` replacement remain pending. See [`docs/releases/v0.1.0-draft.md`](docs/releases/v0.1.0-draft.md) and [`docs/plans/z10f-documentation-audit.md`](docs/plans/z10f-documentation-audit.md).
 
 *Future Zwaan Labs ecosystem concepts* (not active repositories yet): `Feather` (quantization), `Wing` (hardware kernels), `Beak` (tokenization/sampling), `Nest` (model storage), `Flock` (distributed), `Pond` (benchmarking), `Glide` (serving), `Cygnet` (edge). Components will only be extracted if reuse and maintenance justify separation.
 

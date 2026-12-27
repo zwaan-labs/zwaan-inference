@@ -2,7 +2,7 @@
 
 > **Branch:** `sprint/z10f-docs` (base commit: `e5c3b3f97e4716f85dccf45314a1054b13dc6be1`).  
 > **Scope discipline:** Zero edits to `pyproject.toml`, `rust/Cargo.toml`, `CHANGELOG.md`, `docs/measurements/**`, or `integrations/llama.cpp/argus.patch`. Zero version bumps, tags, releases, or external posts.  
-> **Status:** Complete for pre-integration pass; ready for quick post-integration table-sync pass (`GENERATED:COMPAT_TABLE_START/END`) once `arch-inventory`, `arch-dense`, `arch-hybrid`, `native-exec`, `colab-val`, and `consolidator` land.
+> **Status:** Wave 2 post-integration doc-sync complete on `sprint/z10f-docs` (synced to `40cb812`; generated compatibility tables injected and verified `--check`). Ready for Phase 3 F10 final audit.
 
 ---
 
@@ -61,24 +61,22 @@ All 6 remaining docs were updated in-place to preserve historical accuracy (*zer
 
 *(Historical `docs/measurements/**` logs and reports were NOT altered.)*
 
-### 2.3 Out-of-Exclusive-Ownership Files Audited Read-Only (Follow-Up Recommended)
+### 2.3 Additional Stale Docs Updated in Wave 2 (Per `#84` Explicit Scope Expansion)
 
-Left unmodified to respect strict worktree/ownership boundaries; exact defects recorded for coordinator-approved cleanup:
-
-| File | Line(s) | Exact Finding |
+| File | Line(s) | Status / Change |
 | --- | --- | --- |
-| `docs/getting-started/troubleshooting.md` | `15`, `28`, `33` | Stale *"Qwen2 dense only; continuous batching and paged KV not yet implemented"*; casually recommends `q4_0` KV without `EXPERIMENTAL` warning; cites removed `ARGUS_RUNTIME_DIR` (`config/mod.rs:378` checks `ZWAAN_RUNTIME_DIR` only). |
-| `docs/getting-started/quickstart.md` | `73` | Lists `qwen4exp` as supported without noting `PARTIAL` / `>=48 GB` RAM `HARDWARE_BLOCKED` for `pp>2048`. |
-| `docs/api/c-abi.md` | `3`, `50`, `60` | States `46` symbols instead of `47` (omits `zwaan_context_get_exec_stats`); writes `zwaan.NativeContext.create_context` (actually on `NativeModel`) and omits that `PagedKvParams` lives in `zwaan.native`, not top-level `zwaan`. |
-| `docs/hardware/compatibility.md` | `10`, `11`, `16` | Marks `Tesla T4 SM75` `VERIFIED` without noting `NOT_TESTED` post-Z8; carries `alpha.3`/`alpha.4` wording on `L4/A100`; cites `ARGUS_HIP`. |
-| `docs/openai-compatibility.md` | `3`, `19`, `23`, `35`, `41`, `46–47` | References legacy `ARGUS_API_TOKEN`/`argus_routing` and single-slot `-np 1` subprocess framing; should distinguish in-process fail-closed HTTP `400` on `tools`/`logprobs`/`logit_bias` (`Z10B-31`). |
-| `docs/packaging/pypi-readme.md` | `1–93` | Needs Z8 9-family summary, `f16` KV default / `Q4_0` experimental warning, `D-04` `pr33386` disclosure, `D-11` caveat, and Stage 4 separation (per `metadata-and-site.md §2`). |
+| `docs/getting-started/troubleshooting.md` | `15`, `28`, `33` | **UPDATED (`#84`):** Replaced stale Qwen2-only text with `159`-entry registry summary + continuous batching/paged KV; flagged `q4_0` KV `EXPERIMENTAL`; removed stale `ARGUS_RUNTIME_DIR`. |
+| `docs/getting-started/quickstart.md` | `73` | **UPDATED (`#84`):** Clarified `qwen4exp` `PARTIAL` (`>=48 GB` RAM) and linked `compatibility-registry.json`. |
+| `docs/api/c-abi.md` | `3`, `50`, `60` | **UPDATED (`#84`):** Fixed `46 -> 47` symbols (`zwaan_context_get_exec_stats`), `NativeModel.create_context`, and top-level `PagedKvParams` re-export. |
+| `docs/hardware/compatibility.md` | `10`, `11`, `16` | **UPDATED (`#84`):** Synced independent Colab Tesla T4 `SM75` C0–C5 + `7b1bb91` rerun (`is_rtx_3050_ti: false`), cleared stale `alpha.3`/`alpha.4` labels on `L4/A100`, replaced `ARGUS_HIP` with `GGML_HIP`. |
+| `docs/openai-compatibility.md` | `3`, `35`, `47` | **UPDATED (`#84`):** Noted default in-process native + SSE `{"content": d, "text": d}`, `Z10B-31` HTTP `400` fail-closed row, and `ZWAAN_*`-only `env.rs`. |
+| `docs/packaging/pypi-readme.md` | `74–80` | **UPDATED (`#84`):** Synced `159`-entry registry counts, `D-04` `pr33386` `INTERIM_RETAINED`, `Q4_0` KV `EXPERIMENTAL` (`PPL 774.173`), and `D-11` caveat. |
 | `docs/launch/PUBLIC_LAUNCH_DRAFTS.md` | `1–146` | Historical `v0.1.0-alpha.2` draft (`35` symbols, `ArgusBufferPool`, Qwen2-only) — **archival banner added** per `#24`. |
 | `docs/MIGRATION_v2.2.md` | `1–66` | Historical ARGUS `v2.1.x -> v2.2.0` Turkish guide (`ev.data["text"]`, `argus` CLI) — **archival banner added** per `#24`. |
-| `AGENTS.md` | `8`, `10`, `77` | Line 8 still cites `0.1.0-alpha.5` as product version; line 77 should cross-link `pr33386` `INTERIM_RETAINED` honesty. |
-| `rust/crates/zwaan-cli/src/cli.rs` | `58`, `147` | Help text mentions `ARGUS_ADAPTIVE_MTP=1` (owned by `native-exec`). |
-| `rust/crates/zwaan-cli/src/profile.rs` | `232` | Message mentions `ARGUS_DECODE_PROFILE=2` (owned by `native-exec`). |
-| `rust/crates/zwaan-cli/src/tuner/{candidates.rs,mod.rs}` | `262`, `228` | Uses `ARGUS_RS_GPU_OPT` (owned by `native-exec`). |
+| `AGENTS.md` | `8`, `77` | **UPDATED (`#84`):** `0.1.0-alpha.5 -> 0.1.0-beta.5` line; cross-linked `compatibility-registry.json` and `pr33386` `INTERIM_RETAINED`. |
+| `rust/crates/zwaan-cli/src/cli.rs` | `58`, `147` | Help text mentions `ARGUS_ADAPTIVE_MTP=1` (left untouched — `rust/**` out of scope; logged for follow-up). |
+| `rust/crates/zwaan-cli/src/profile.rs` | `232` | Message mentions `ARGUS_DECODE_PROFILE=2` (left untouched — `rust/**` out of scope). |
+| `rust/crates/zwaan-cli/src/tuner/{candidates.rs,mod.rs}` | `262`, `228` | Uses `ARGUS_RS_GPU_OPT` (left untouched — `rust/**` out of scope). |
 
 ---
 
@@ -101,12 +99,15 @@ No heavy benchmarks were executed; all checks ran locally and cleanly against `e
 
 ---
 
-## 4. Pending Placeholders Awaiting Post-Integration Sync
+## 4. Wave 2 Sync Status & Remaining Release-Time Placeholders
 
-The following markers and `[PENDING: ...]` placeholders will be refreshed in the quick post-integration table-sync pass:
+Resolved and injected in Wave 2 (base `40cb812`):
+1. **`<!-- GENERATED:COMPAT_TABLE_START --> ... <!-- GENERATED:COMPAT_TABLE_END -->`** injected via `tools/validation/generate_compat_docs.py` (`--mode readme` in `README.md` / `README_TR.md`, `--mode full` in `docs/guides/matrices-and-limitations.md`); `--check` passes cleanly on all 3 files.
+2. **Colab Tesla T4 (`SM75`) C0–C5 + `7b1bb91` rerun** synced across `README.md`, `README_TR.md`, `docs/hardware/compatibility.md`, `docs/guides/matrices-and-limitations.md`, `docs/releases/v0.1.0-draft.md`, and `docs/visibility-drafts/community-announcements.md` (`is_rtx_3050_ti: false`, `1.62 CU` total, `C5 PARTIAL` `5/6`, `outcome.json` exit-race quirk disclosed).
+3. **`D-04` `ggml-cpu-q40-repack-pr33386.patch`** kept **`INTERIM_RETAINED`** (native `ZwaanBlockQ4_0x8` passed C3 `48` tensors; native `Q4_K` repack not added yet).
+4. **Consolidator & `native-exec` fixes synced:** `zwaan/native.py` `import os` + `PagedKvParams` re-export (`9e5c69e..90dd94a`), SSE `{"content": d, "text": d}` (`0e3a4e3`), `0` code/test files `>=1000L`, `LICENSES/` added.
 
-1. **`<!-- GENERATED:COMPAT_TABLE_START --> ... <!-- GENERATED:COMPAT_TABLE_END -->`** in `README.md`, `README_TR.md`, and `docs/guides/matrices-and-limitations.md` -> inject from `arch-inventory`'s `generate_compat_docs.py` after `arch-dense` + `arch-hybrid` merge.
-2. **Colab Tesla T4 (`SM75`) C2–C5 outcomes** -> update `README.md`, `README_TR.md`, `docs/guides/matrices-and-limitations.md`, `docs/releases/v0.1.0-draft.md`, and `docs/visibility-drafts/community-announcements.md` from `docs/measurements/z10f-colab-sm75/REPORT.md`.
-3. **`D-04` `ggml-cpu-q40-repack-pr33386.patch` status** -> retain `INTERIM_RETAINED` unless `native-exec` + `colab-val` C3 verify removal.
-4. **Consolidator F8/F9 results & `zwaan/native.py` fix (`#14`)** -> update `docs/releases/v0.1.0-draft.md §4` and `cli-python-http-reference.md` after `sprint/z10f-consolidate` merges.
-5. **Independent `verifier` F10 verdict** -> link `docs/plans/z10f-final-audit.md` in `docs/releases/v0.1.0-draft.md`.
+Remaining genuine release-time placeholders (do NOT fabricate):
+- Final release wheel/ZIP/tarball SHA-256 manifests and remote PyPI `0.1.0b5 -> 0.1.0` upgrade verification.
+- Independent `verifier` F10 final verdict link (`docs/plans/z10f-final-audit.md`).
+- Explicit maintainer approval for version bump, `git tag -s v0.1.0`, ruleset `29885886` split, and external announcements (`D-08`, `D-09`).

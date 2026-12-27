@@ -58,9 +58,10 @@ We just completed the Z10-B engineering pass on top of Z7.7, Z8, and Z9 (remaini
 
 **Core message (all channels — GitHub Release / Discussions / HF / HN / Reddit / DEV / LinkedIn):**
 - **What ships:** Independent zero-`libllama` native GGUF engine (`47/47` frozen C99 ABI v1, `ZERO_LIBGOMP`, zero Python runtime deps, `Apache-2.0` core), Rust control plane (`zwaan`/`zwaand`), `D-11` sequence-aware admission & resource safety (`zwaan.d11_boundary.v1`), `52/52` exact tokenizers across verified local families, and reproducible supply-chain provenance (`NOTICE`, `REUSE.toml`, deterministic CycloneDX 1.5 / SPDX 2.3 SBOM, `verify_provenance.py`).
-- **Pending verified numbers (replace post-integration):**
-  - Canonical compatibility registry counts: `[PENDING: arch-inventory / arch-dense / arch-hybrid refresh]`
-  - Independent Colab Tesla T4 (`SM75`) C2–C5 status: `[PENDING: colab-val report]`
-  - `D-04` `ggml-cpu-q40-repack-pr33386.patch` status: `[PENDING: INTERIM_RETAINED vs removed after C3]`
+- **Verified Z10-Final snapshot (replace only with release SHA-256 / F10 verdict post-approval):**
+  - Canonical compatibility registry (`159` entries, `33` primitives, `44` `ggml_type` enums): **`7` `VERIFIED_REAL_MODEL`**, **`65` `VERIFIED_SYNTHETIC`** (CPU-only synthetic on new families), **`10` `PARTIAL`**, **`77` `UNSUPPORTED`** (fail-closed).
+  - Independent Colab Tesla T4 (`SM75`, `is_rtx_3050_ti: false`, `1.62 CU` total F1, `session_terminated: true`): `C0–C4 PASS` (`16/16` C++ suites, `4/4` real models, `ZwaanBlockQ4_0x8` `48` tensors + D-11 Exp A–D, `2K..64K` `5/5`, `BENNY-9.3`), **`C5 PARTIAL`** (`5/6 PASS`, `1/6 REJECT` `d04_vs_base` `exact=False`).
+  - `D-04` `ggml-cpu-q40-repack-pr33386.patch` status: **`INTERIM_RETAINED`** (native `Q4_K` repack not added; `no_ec` tok-1 hash matches `ec256_off`).
+  - Release-time placeholders: `[PENDING: final release SHA-256 checksums & F10 verifier verdict]`.
 - **Honest scope disclosure:** State verified stable envelope (`Linux x86_64 CPU + tested NVIDIA SM86 [and SM75 if C2–C5 passes]`, `F16` KV default) strictly separately from `VERIFIED_SYNTHETIC`, `PARTIAL` (`qwen4exp` `pp>2048`), `EXPERIMENTAL` (`Q4_0` KV, `ZWAAN_CPU_REPACK`, `ZWAAN_PLE_CONT`, `meta_controller_enabled`), and `HARDWARE_BLOCKED`/`NOT_TESTED` (physical multi-GPU, physical Apple Silicon Metal, AMD ROCm, Vulkan discrete, Windows post-`beta.2`, `>=48 GB` RAM hosts).
 - **Z-Reset note:** After `v0.1.0` stabilizes and ships, Zwaan enters a **maintenance-first** lifecycle (bug fixes, security patches, correctness/safety, OS/driver/dependency compatibility) — see `SUPPORT.md` and `docs/releases/v0.1.0-draft.md`.

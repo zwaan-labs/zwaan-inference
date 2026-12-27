@@ -12,7 +12,7 @@ export LD_LIBRARY_PATH=/path/to/dir-with-libggml:$LD_LIBRARY_PATH
 
 ## `ZWAAN_STATUS_UNSUPPORTED` on Native Backend
 
-The native runtime currently validates and executes **Qwen2 dense** (`F16`, `Q4_0`, `Q4_K_M`) GGUF models (single-sequence and static single-graph batched multi-sequence execution; continuous batching and paged KV are not yet implemented). For Gemma 4, Qwen4, or other architectures prior to native G4 support, use the temporary reference backend (`--engine-backend reference`).
+Native runtime currently tracks `159` canonical architectures in [`docs/architecture/compatibility-registry.json`](../architecture/compatibility-registry.json) (`7` `VERIFIED_REAL_MODEL`, `65` `VERIFIED_SYNTHETIC`, `10` `PARTIAL`, `77` `UNSUPPORTED` fail-closed) with continuous batching and opt-in paged KV (`--engine inprocess --engine-backend native` is the default). Unsupported architectures/dtypes return `ZWAAN_STATUS_UNSUPPORTED` without silent fallback; use `--engine-backend reference` only when explicitly testing the optional legacy transition adapter.
 
 ## Admission Rejected Before Model Load
 
@@ -25,12 +25,12 @@ zwaan plan --model /path/to/model.gguf
 
 Common fixes:
 - Lower context length (`--num-ctx 8192` or `--num-ctx auto`).
-- Use quantized KV (`--kv-cache-type q8_0` or `q4_0`) on constrained 4 GB GPUs.
+- Use `q8_0` KV (`--kv-cache-type q8_0`) where policy-gated (`hd <= 256`, FlashAttention ON). Keep `q4_0` KV strictly `EXPERIMENTAL` / opt-in only (`PPL 774.173`, `KL=3.7120`, `Top-1=1/9` on `qwen2.5-q4_k_m` SM86).
 - Close GPU desktop consumers before large loads.
 
 ## Legacy ARGUS Config Not Picked Up?
 
-`zwaan` automatically reuses `~/.argus_runtime` when `~/.config/zwaan` does not yet exist and never deletes or moves legacy files. If both exist, `~/.config/zwaan` takes precedence unless `ZWAAN_RUNTIME_DIR` or `ARGUS_RUNTIME_DIR` is explicitly set.
+`zwaan` automatically reuses `~/.argus_runtime` when `~/.config/zwaan` does not yet exist and never deletes or moves legacy files. If both exist, `~/.config/zwaan` takes precedence unless `ZWAAN_RUNTIME_DIR` is explicitly set.
 
 ## Unsupported Platform / Source-Only `pip install`
 

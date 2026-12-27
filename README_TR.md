@@ -18,7 +18,7 @@
 ---
 
 - **`libllama`'sız yerel motor (`47/47` dondurulmuş C99 ABI v1):** Bağımsız GGUF v2/v3 yükleyici (`split.*`, `quantize.imatrix.*`), bitişik (varsayılan) ve isteğe bağlı sayfalı KV önbellek (`O(B·bs)` ABA korumalı zincirli prefix attach, heterojen KV, COW, taşıma), hibrit DeltaNet/HC/QSA/PLE durumu, katman öncelikli MoE streaming (`n_cpu_moe` + `P3` bağlı), 9 yerel ailede `52/52` birebir tokenizer (`gemma3` SPM, `gemma4`, `olmoe`, `Qwen2/3/3.5/4`, `SmolLM2`), fail-closed chat template ve `D-11` dizi-farkındalıklı güvenlik (`zwaan.d11_boundary.v1`).
-- **GGML yama şeffaflığı (`D-04`):** Z8/Z9/Z10-B **0** yeni GGML yaması ekledi; önceden mevcut CPU-yalnız `engine/patches/ggml-cpu-q40-repack-pr33386.patch` (`SHA-256 9b1f8482...`) 6 CPU CI/release iş akışı ve `scripts/build_backend.sh:162`'de **`INTERIM_RETAINED`** durumundadır (`ZwaanBlockQ4_0x8` graf bağlantısı, `Q4_K`/`Q2_K` ve `D-11` Exp C geçene kadar "sıfır GGML yaması" iddiası yapılmaz).
+- **GGML yama şeffaflığı (`D-04`):** Z8/Z9/Z10-B/Z10-F **0** yeni GGML yaması ekledi; önceden mevcut CPU-yalnız `engine/patches/ggml-cpu-q40-repack-pr33386.patch` (`SHA-256 9b1f8482...`) 6 CPU CI/release iş akışı ve `scripts/build_backend.sh:162`'de **`INTERIM_RETAINED`** durumundadır (yerel `ZwaanBlockQ4_0x8` graf bağlantısı Colab SM75 C3'te `48` tensörde geçti, ancak yerel `Q4_K` repack henüz eklenmediğinden "sıfır GGML yaması" iddiası yapılmaz).
 - **Aşama 4 doğrulanmış özet (`i5-11300H` + `RTX 3050 Ti` 4 GB, `no_turbo=0 @ 4.4 GHz`, Dynamic Boost `60–90 W`):** Değiştirilmemiş `b9894d9c` üzerinde **`344,0 tok/s`**'ye kadar `Qwen2.5-0.5B Q4_0` decode *(donanım farkı Aşama 1 `low-power`'a göre `+%2,19..+%8,15`; `>60W` anlık sıçramalar `0,543–0,771 s` / `3–4` örnek `73,48–84,22 W`, sürekli `>=1,0 s` `>60W` `NOT_TESTED`)*. Entegre Z10-B.6 (`61c1824` vs `b9894d9c` saf yazılım farkı): **parite-nötr / regresyonsuz (`4/4 PASS`, `tok_eq=True`, `sw_d=0.0 MiB`, `ΔVRAM=0.0 MiB`)**, `132/132` CMake, `20/20` C++ paketi, `216/0` Rust testi ([`b6-integrated-final-report.md`](docs/measurements/z10b-validation/b6-integrated-final-report.md)). Önceki `G3-P` ham `1579b02` karşılaştırması: `331,8` vs `297,5 tok/s` (`+%11,5`, test edilen `Q4` configlerde `~268 MiB` düşük tepe VRAM).
 - **Tek komutla Linux `x86_64` kurulumu:** `pip install --pre "zwaan-inference==0.1.0b5"` (sıfır Python bağımlılığı, `ZERO_LIBGOMP`) veya `pip install --pre "zwaan-inference[cuda]==0.1.0b5"` (ayrık CUDA 12.8 eklentisi, gömülü NVIDIA ikilisi yok). *Apache-2.0 çekirdek — Free Engine, Paid Expertise; sıfır telemetri.*
 
@@ -100,17 +100,16 @@ for ev in client.chat_stream([{"role": "user", "content": "KV önbellek sayfalam
 Tam 15 boyutlu / 20 ailelik matris: [`docs/architecture/z8-capability-matrix.md`](docs/architecture/z8-capability-matrix.md) ve [`docs/guides/matrices-and-limitations.md`](docs/guides/matrices-and-limitations.md). *(Aşağıdaki işaretleyiciler Z10-F entegrasyonu sonrasında `tools/validation/generate_compat_docs.py` tarafından güncellenmek üzere ayrılmıştır.)*
 
 <!-- GENERATED:COMPAT_TABLE_START -->
-| Mimari / Aile | Durum Etiketi (`61c1824`, `ZERO_LIBLLAMA`) | Notlar |
-| --- | --- | --- |
-| **Qwen2 / Qwen3 Dense** (`qwen2`, `qwen3`) | **`VERIFIED_REAL_MODEL`** | CPU + SM86 (`KL=0.0`); `52/52` birebir tokenizer; `F16` KV varsayılan (`Q4_0` KV `EXPERIMENTAL` kapalı: `PPL 774.173`) |
-| **Llama Dense** (`SmolLM2-135M Q4_0`) | **`VERIFIED_REAL_MODEL`** | CPU + SM86 (`KL=0.0`); `52/52` birebir tokenizer (Llama 3 `llama-bpe` sentetik) |
-| **Gemma 3 Dense** (`270M Q4_0`) | **`VERIFIED_REAL_MODEL`** | 5:1 SWA, **gerçek SPM tokenizer `52/52` birebir**, `<start_of_turn>` byte-exact |
-| **OLMoE MoE** (`1B-7B Q2_K`) | **`VERIFIED_REAL_MODEL`** | 64-exp/top-8 MoE; C ABI `n_cpu_moe` + `P3` bağlı (`206e52d`); `52/52` birebir tokenizer |
-| **Gemma 4 Dense / MoE** (`E4B`, `26B-A4B`) | **`VERIFIED_REAL_MODEL`** (`E4B` CPU+SM86 `prune_shared`; `26B` CPU smoke/Z6) | `26B` Aşama 4 taban `CPU=95°C` `THERMAL_ABORTED`; SM75 Z8 sonrası `NOT_TESTED` |
-| **Qwen3.5 Dense Hibrit** (`0.8B Q4_0`) | **`VERIFIED_REAL_MODEL`** | 18 DeltaNet + 6 Gated Attn; SM86 decode farkı (`Z10B-53`) açık |
-| **Qwen4 Hibrit MoE** (`qwen4exp`, `35B-A3B`) | **`PARTIAL`** | Z8 3-parça başlık/tokenizer doğrulandı; Z4/Z6 `pp=64` gerçek; `pp>2048` **`HARDWARE_BLOCKED`** (`>=48 GB` RAM) |
-| **12 Genişletilen Aile** (`phi3/phimoe`, `mistral3`, `deepseek2` MLA, `openai-moe` non-MXFP4, `qwen2/3moe`, `gemma2`, `olmo2`, `qwen35moe`, `qwen3next`, `llama_moe`) | **`VERIFIED_SYNTHETIC`** | Gerçek checkpoint koşuları **`NOT_TESTED`** |
-| **Desteklenmeyen Aileler** (`llama4`, `mistral4`, `mamba*`, `rwkv*`, `bitnet`, `kimi*`, `glm*`, `mmproj`, `mtp`) | **`UNSUPPORTED`** (fail-closed) | Açık `ZWAAN_STATUS_UNSUPPORTED`; sessiz geri düşüş yok |
+<!-- Generated from docs/architecture/compatibility-registry.json (rev 2026-12-27, baseline 600500b) -->
+
+| Status | Count | Representative Architectures (`general.architecture`) |
+| --- | ---: | --- |
+| `VERIFIED_REAL_MODEL` | 7 | `olmoe`, `gemma3`, `gemma4-dense`, `llama`, `qwen2`, `qwen3`, `qwen35` |
+| `VERIFIED_SYNTHETIC` | 65 | `olmo`, `olmo2`, `jamba`, `openelm`, `baichuan`, `starcoder`, `starcoder2`, `bloom`, `codeshell`, `cohere2`, *(+55 more)* |
+| `PARTIAL` | 10 | `bert`, `gritlm`, `jina-bert-v2`, `modern-bert`, `nomic-bert`, `gemma4-moe`, `bitnet`, `kimi-linear`, `qwen4exp`, `rwkv6qwen2` |
+| `UNSUPPORTED` | 77 | `afmoe`, `arcee`, `nanbeige`, `ernie4_5`, `ernie4_5-moe`, `seed_oss`, `cohere2moe`, `deepseek32`, `deepseek4`, `deepseek41`, *(+67 more)* |
+
+*Total tracked canonical entries: **159** (33 reusable primitives, 44 `ggml_type` enums from pinned GGML `1579b02`). Full matrix: [`docs/architecture/compatibility-registry.json`](docs/architecture/compatibility-registry.json).*
 <!-- GENERATED:COMPAT_TABLE_END -->
 
 > Yerel yürütme asla sessizce referans backend'e düşmez; kaynak model dosyaları her zaman salt okunurdur (`D-10`). Çoklu GPU (`zwaan_mgpu_*`) ve dağıtık (`zwaan_core::distributed`) modülleri **yalnızca `VERIFIED_SYNTHETIC`**'tir — fiziksel çoklu GPU **`HARDWARE_BLOCKED` / `NOT_TESTED`** durumundadır.
@@ -120,7 +119,7 @@ Tam 15 boyutlu / 20 ailelik matris: [`docs/architecture/z8-capability-matrix.md`
 | Donanım / Backend | Durum | Doğrulama Kapsamı |
 | --- | --- | --- |
 | **NVIDIA CUDA (RTX 3050 Ti 4 GB, SM 8.6)** | **Destekleniyor (`VERIFIED`)** | Ana test GPU'su; yerel Qwen2 (Z0.2 + Z1.0/Z1.1 + PyPI wheel) + referans Gemma-4 / Qwen4 |
-| **NVIDIA CUDA (Tesla T4 SM 7.5)** | **Z8 sonrası `NOT_TESTED`** (`beta.1` doğrulandı) | Önceki Colab `zwaan-t4`: PyPI CUDA wheel, Z0.2 27-hücre yerel matris ve Z1.0/Z1.1 (`v0.1.0-beta.1`); Z8/Z10-B/Z10-F sonrası Colab C2–C5 yeniden koşumu bekleniyor (`#42`) |
+| **NVIDIA CUDA (Tesla T4 SM 7.5)** | **`VERIFIED` (`COLAB_INDEPENDENT_HW`, `is_rtx_3050_ti: false`)** | Z10-Final Colab T4 C0–C5 + `7b1bb91` yeniden koşumu (toplam `1,62 CU`, `session_terminated: true`): `C0–C4 PASS` (7 yeni CPU-yalnız sentetik Z10-Final paketi dahil `16/16` C++ paketi, `4/4` gerçek model [`qwen25`/`qwen35` `exact=True`, `gemma3`/`olmoe` `exact=False`], C3 `ZwaanBlockQ4_0x8` `48` tensör + D-11 Exp A–D, `2K..64K` `5/5`, `BENNY-9.3`), **`C5 PARTIAL`** (`5/6 PASS`, `1/6 REJECT` `d04_vs_base` `exact=False`; `outcome.json` çıkış-yarışı notu raporlandı). Bkz. [`docs/measurements/z10f-colab-sm75/REPORT.md`](docs/measurements/z10f-colab-sm75/REPORT.md). |
 | **NVIDIA CUDA (L4 SM 8.9 / A100 SM 8.0)** | **Çoklu mimari derlendi (fiziksel `NOT_TESTED`)** | CUDA 12.8 PTX/SASS hedeflerine dahil; fiziksel yerel matris **`HARDWARE_BLOCKED` / `NOT_TESTED`** (`#42`) |
 | **CPU x86_64 (Linux, AVX2)** | **Destekleniyor (`VERIFIED`)** | Yerel GGUF yükleyici, tokenizer, Qwen2 CPU yürütme, Rust CI |
 | **Windows x86_64 CPU (MSVC, AVX2)** | **`beta.2` sonrası `NOT_TESTED`** (barındırılan CI doğrulandı) | `windows-x86_64-cpu.zip` (GitHub Releases; PyPI Windows wheel yok). Önceki `v0.1.0-beta.2` Qwen2.5-0.5B `Q4_0` teacher-forced Linux CPU karşılaştırması: `15/16` (`fa=true`, tepe fark `0.675467`, adım-12 farkı `0.022440`), `16/16` (`fa=false`) |
@@ -231,7 +230,7 @@ Yürütme **taşıma biçimi** (`--engine subprocess|inprocess`) ile motor **imp
 | --- | --- | --- | --- |
 | **Yerel In-Process** *(mevcut varsayılan)* | `--engine inprocess --engine-backend native` | **Hayır** (`readelf`/`ldd`/`nm` ile doğrulandı) | Bağımsız Zwaan motoru (9 doğrulanmış gerçek aile, `qwen4exp` kısmi, 12 sentetik aile; bkz. [Desteklenen Mimariler](#desteklenen-mimariler)) |
 | **Referans In-Process** *(isteğe bağlı)* | `--engine inprocess --engine-backend reference` | Evet (`libzwaan_engine.so`) | Doğrudan C ABI geçiş yolu ve diferansiyel doğrulama |
-| **Referans Subprocess** *(isteğe bağlı eski mod)* | `--engine subprocess --engine-backend reference` | Evet (`llama-server`) | Eski subprocess adaptörü (`event: token` burada `{"text": ...}`, yerel in-process'te `{"content": ...}` döndürür) |
+| **Referans Subprocess** *(isteğe bağlı eski mod)* | `--engine subprocess --engine-backend reference` | Evet (`llama-server`) | Eski subprocess adaptörü (`event: token` burada `{"text": ...}`; yerel in-process `0e3a4e3` sonrası `{"content": d, "text": d}` döndürür) |
 
 ## Benchmark Metodolojisi
 
@@ -269,6 +268,7 @@ Yürütme **taşıma biçimi** (`--engine subprocess|inprocess`) ile motor **imp
 - **Z5.1 / Z5.2 (`beta.4` sonrası `main` üzerinde tamamlandı):** Yalnızca native geçiş (üretimden yamalı `llama.cpp` çıkarıldı, GGUF/GGML korundu), CUDA Graph `910` ofset gruplama (`#34`), canlı `zwaan doctor` (`#46`), native `zwaan bench --share` (`#40`), çapraz platform CI sağlamlaştırma.
 - **Z6 (`v0.1.0-beta.5`, PR `#84`/`#89`/`#90`/`#91`/`#92`/`#95`/`#97`/`#98`/`#99`/`#100` @ `293fc970`):** Yamasız kalıcı CPU thread pool (`poll=5`, sıfır `libgomp`), VRAM hot-expert cache ve split-tier MoE decode, SWA ring KV, ISA probu ve P-core affinity, MIT PR `#33386` `Q4_0` repack yaması, depolama destekli PLE ve Qwen4 hibrit split decode, A2 repack geri kazanımı ve `initcheck` `280 -> 0`, dinamik güvenlik tabanı telemetrisi ve paylaşımlı çok adaylı uyarlanabilir yerleşim (`#96`). Bkz. [`docs/releases/v0.1.0-beta.5.md`](docs/releases/v0.1.0-beta.5.md) ve [`docs/measurements/z6-final-report/REPORT.md`](docs/measurements/z6-final-report/REPORT.md).
 - **Z7–Z10-B (`sprint/z10b-integrated` @ `61c1824`):** Z7.7 (`#110`/`#111`), Z9 (`#112`, sentetik çoklu GPU/dağıtık temel), Z8 (`#113`, 9 gerçek aile, `52/52` birebir tokenizer, `n_cpu_moe`/`P3` C ABI, `prune_shared`) ve Z10-B.1–B.6 entegre edildi (`132/132` CMake, `20/20` C++ paketi, `216/0` Rust, `4/4` Aşama 4 parite-nötr A/B/A, `D-11` Deney A/B `3/3 PASS`, Deney C `1/3` termal iptal `96°C` / `sw_d=0.0`, Deney D `#1/#2/#3/#4/#6 PASS` / `#5/#7 NOT_TESTED` / `#8 HARDWARE_BLOCKED`). Bkz. [`docs/measurements/z10b-validation/b6-integrated-final-report.md`](docs/measurements/z10b-validation/b6-integrated-final-report.md), [`docs/plans/z10a-z10b-implementation-roadmap.md`](docs/plans/z10a-z10b-implementation-roadmap.md) ve [`docs/plans/z10b-release-readiness.md`](docs/plans/z10b-release-readiness.md).
+- **Z10-Final (Entegre edildi, `v0.1.0` taslağı hazır — yayımlanmadı):** `159` mimarilik kanonik kayıt (`7` `VERIFIED_REAL_MODEL`, `65` `VERIFIED_SYNTHETIC` [yeni aileler CPU-yalnız sentetik], `10` `PARTIAL`, `77` `UNSUPPORTED`), `>=1000L` kod/test dosyası **`0`**, `zwaan/native.py` `import os` + `PagedKvParams` dışa aktarımı düzeltildi, SSE `content+text` birleştirildi (`0e3a4e3`), `LICENSES/` eklendi ve bağımsız Colab Tesla T4 `SM75` C0–C5 + `7b1bb91` yeniden koşumu tamamlandı (`16/16` C++ paketi, `C0–C4 PASS`, `C5 PARTIAL` `5/6`, toplam `1,62 CU`, `session_terminated: true`). Yerel RTX 3050 Ti soğutma bakımı ve `pr33386` `Q4_K` dönüşümü açık kalmaya devam ediyor. Bkz. [`docs/releases/v0.1.0-draft.md`](docs/releases/v0.1.0-draft.md) ve [`docs/plans/z10f-documentation-audit.md`](docs/plans/z10f-documentation-audit.md).
 
 *Gelecek Zwaan Labs ekosistem fikirleri* (henüz aktif repo değildir): `Feather` (quantization), `Wing` (donanım kernelleri), `Beak` (tokenization/sampling), `Nest` (model depolama), `Flock` (dağıtık çıkarım), `Pond` (benchmark), `Glide` (hafif sunum), `Cygnet` (uç cihazlar). Bileşenler yalnızca yeniden kullanım ve bakım maliyeti gerekçelendirdiğinde ayrılacaktır.
 

@@ -47,9 +47,9 @@ Package `zwaan` (`__version__ = "0.1.0b5"`, zero runtime dependencies — stdlib
 
 - **In-process native runtime (`zwaan/native.py`, `_native_abi.py`, `_native_loader.py`):**
   - `NativeEngine` (context manager), `NativeModel`, `NativeContext`, `NativeEngineError`
-  - `DeviceInfo`, `EngineCapabilities`, `ModelInfo` *(Z10-B.1 restored all 5 dropped `_ModelInfo` fields)*, `SamplingParams`, `native_library_path()`, plus `PagedKvParams` in `zwaan.native` *(not re-exported from top-level `zwaan/__init__.py`)*
+  - `DeviceInfo`, `EngineCapabilities`, `ModelInfo` *(Z10-B.1 restored all 5 dropped `_ModelInfo` fields)*, `PagedKvParams` *(re-exported from `zwaan` since `9e5c69e..90dd94a`, also in `zwaan.native`)*, `SamplingParams`, `native_library_path()`
   - **C ABI ctypes parity:** `47/47` `T zwaan_*` exports mapped in Z10-B.1 (upgraded from `39/47`).
-  - **Known defect at `e5c3b3f` (reported on swarm board `#14`):** `zwaan/native.py:240,415` calls `os.fsencode()` / `os.cpu_count()` without `import os`; fix tracked on `sprint/z10f-consolidate`.
+  - **Fixed in Z10-Final (`9e5c69e..90dd94a`):** `zwaan/native.py` missing `import os` (`load_model`/`create_context`) fixed with regression tests in `tests/test_import_hygiene.py`.
 - **HTTP/SSE client SDK (`zwaan/client.py`):**
   - `ZwaanClient`, `SseEvent`, `ZwaanClientError` (connects to `zwaand` OpenAI-compatible endpoints).
 
@@ -95,7 +95,7 @@ Routes registered in `rust/crates/zwaand/src/api.rs`:
 | `/api/profile`, `/api/profile/reset` | `GET` / `POST` | Profiler controls |
 | `/api/models`, `/api/models/switch`, `/api/models/unload` | `GET` / `POST` | List/load/switch/unload (`num_ctx < 4096` returns HTTP **`400`**, `Z10B-13`) |
 | `/api/loras` | `GET` / `POST` | Adapter inspection/selection (where supported by backend) |
-| `/api/chat`, `/api/chat/stop` | `POST` | Native/proxy SSE chat stream & abort (`event: token` emits `{"content": ...}` on `inprocess_http.rs:722-723` vs `{"text": ...}` on legacy `chat_proxy.rs:591`) |
+| `/api/chat`, `/api/chat/stop` | `POST` | Native/proxy SSE chat stream & abort (`event: token` emits `{"content": d, "text": d}` in `inprocess_http.rs:723` since `0e3a4e3`; legacy `chat_proxy.rs:591` emits `{"text": c_tok}`) |
 | `/health`, `/ready`, `/` | `GET` | Liveness, readiness, and lightweight index |
 
 **Hardening notes (Z10-B.1):** `SIGTERM` graceful drain fixed (`zwaand/src/main.rs`), Windows CSPRNG `BCryptGenRandom` request IDs (`request_id.rs`, Windows compile `NOT_TESTED` on Linux), `auth.rs` documentation aligned with code (optional bearer SHA-256 auth; bind loopback unless `--allow-remote` + token). Full API contract: [`docs/openai-compatibility.md`](../openai-compatibility.md).

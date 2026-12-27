@@ -70,7 +70,7 @@ zwaan plan --model /path/to/model.gguf
 
 ## 3. Native In-Process Execution (Zero `libllama`)
 
-Supported architectures on the native backend include **Qwen2, Qwen3, Llama, Gemma 3, OLMoE, Gemma 4 (dense/MoE), Qwen3.5 hybrid, and Qwen4 hybrid MoE** on Linux (see [`docs/architecture/z4-architecture-matrix.md`](../architecture/z4-architecture-matrix.md)). On Windows `x86_64`, physical validation currently covers **Qwen2.5-0.5B-Instruct `Q4_0`** on CPU and RTX 3050 Ti SM 8.6; non-Qwen2 Windows runs and `SM 7.5`/`8.0`/`8.9` Windows execution remain `NOT_TESTED`.
+Canonical compatibility registry (`159` entries: `7` `VERIFIED_REAL_MODEL` [`qwen2`, `qwen3`, `llama`/`SmolLM2-135M`, `gemma3`, `olmoe`, `gemma4-dense`, `qwen35`], `65` `VERIFIED_SYNTHETIC`, `10` `PARTIAL` incl. `qwen4exp` [`pp>2048` `HARDWARE_BLOCKED`, needs `>=48 GB` RAM] and `gemma4-moe`, `77` `UNSUPPORTED` fail-closed): see [`docs/architecture/compatibility-registry.json`](../architecture/compatibility-registry.json). On Windows `x86_64`, physical validation currently covers **Qwen2.5-0.5B-Instruct `Q4_0`** on CPU and RTX 3050 Ti SM 8.6 only (`SM 7.5`/`8.0`/`8.9` and non-Qwen2 Windows runs remain `NOT_TESTED`).
 
 1. Build `libzwaan_native_{core,runtime,engine}.so` (see [Building from Source](../installation/building-from-source.md)).
 2. Point `ZWAAN_NATIVE_ENGINE_LIB` at `libzwaan_native_engine.so` (or place it beside `zwaan`).

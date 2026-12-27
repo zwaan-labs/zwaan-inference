@@ -294,6 +294,65 @@ def test_matrix_harness_registry_diff_clean_drift_and_errors(tmp_path: Path):
         assert "error:" in res.stderr
 
 
+def test_unsupported_partial_grouping_matches_registry():
+    grouping_path = REPO / "docs/architecture/z10f-unsupported-partial-grouping.md"
+    reg = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+    expected = {
+        a["id"]: a["status"]
+        for a in reg["architectures"]
+        if a["status"] in ("PARTIAL", "UNSUPPORTED")
+    }
+    assert sum(1 for s in expected.values() if s == "PARTIAL") == 10
+    assert sum(1 for s in expected.values() if s == "UNSUPPORTED") == 51
+    assert len(expected) == 61
+
+    lines = grouping_path.read_text(encoding="utf-8").splitlines()
+    start = lines.index("## Canonical 61-Architecture Mapping (`10 PARTIAL` + `51 UNSUPPORTED`)")
+    rows: list[tuple[str, str, str, str, str]] = []
+    for line in lines[start + 1 :]:
+        if line.startswith("## "):
+            break
+        if line.startswith("| `"):
+            cols = [c.strip().strip("`") for c in line.strip("|").split("|")]
+            assert len(cols) == 6, f"unexpected column count in row: {line}"
+            rows.append((cols[0], cols[1], cols[2], cols[3], cols[4]))
+
+    ids = [r[0] for r in rows]
+    assert len(ids) == len(set(ids)), "duplicate architecture ID in grouping doc"
+    actual = {r[0]: r[1] for r in rows}
+    assert actual == expected, (
+        f"missing={sorted(set(expected) - set(actual))}, "
+        f"extra={sorted(set(actual) - set(expected))}, "
+        f"status_mismatch={[(k, actual[k], expected[k]) for k in expected if k in actual and actual[k] != expected[k]]}"
+    )
+
+    # Confirm Dimension 1/2/3 tally tables sum exactly to (10 PARTIAL, 51 UNSUPPORTED, 61 total).
+    from collections import Counter
+    for dim_idx, hdr_prefix in (
+        (2, "## Dimension 1"),
+        (3, "## Dimension 2"),
+        (4, "## Dimension 3"),
+    ):
+        derived = Counter((r[dim_idx], r[1]) for r in rows)
+        sec_start = next(i for i, l in enumerate(lines) if l.startswith(hdr_prefix))
+        table_counts: Counter[tuple[str, str]] = Counter()
+        seen_groups: set[str] = set()
+        for line in lines[sec_start + 1 :]:
+            if line.startswith("## "):
+                break
+            if line.startswith("| `"):
+                cols = [c.strip().strip("`") for c in line.strip("|").split("|")]
+                grp, p_n, u_n, t_n = cols[0], int(cols[2]), int(cols[3]), int(cols[4])
+                assert p_n + u_n == t_n, f"bad row sum in {hdr_prefix}: {line}"
+                assert grp not in seen_groups
+                seen_groups.add(grp)
+                if p_n:
+                    table_counts[(grp, "PARTIAL")] = p_n
+                if u_n:
+                    table_counts[(grp, "UNSUPPORTED")] = u_n
+        assert table_counts == derived, f"{hdr_prefix} tally mismatch: {table_counts} != {derived}"
+
+
 def test_registry_files_respect_line_ceiling():
     for p in (
         REGISTRY_PATH,
@@ -302,6 +361,7 @@ def test_registry_files_respect_line_ceiling():
         DISC_PATH,
         HARNESS_PATH,
         REPO / "docs/architecture/z10f-architecture-expansion-plan.md",
+        REPO / "docs/architecture/z10f-unsupported-partial-grouping.md",
         Path(__file__),
     ):
         lines = len(p.read_text(encoding="utf-8").splitlines())

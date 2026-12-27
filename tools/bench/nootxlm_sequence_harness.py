@@ -276,7 +276,8 @@ def _run_z5_step(
         *(extra_args or []),
     ]
     env = os.environ.copy()
-    env["LD_LIBRARY_PATH"] = f"{lib_dir}:{ggml_dir}"
+    prev_ld = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = f"{lib_dir}:{ggml_dir}" + (f":{prev_ld}" if prev_ld else "")
     env["ZWAAN_BACKEND_DIR"] = str(ggml_dir)
     if extra_env:
         env.update(extra_env)

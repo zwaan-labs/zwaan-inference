@@ -283,7 +283,8 @@ def run_benny_sweep(args: argparse.Namespace) -> dict[str, Any]:
     out_dir: Path = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
-    env["LD_LIBRARY_PATH"] = f"{args.lib_dir}:{args.ggml_dir}"
+    prev_ld = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = f"{args.lib_dir}:{args.ggml_dir}" + (f":{prev_ld}" if prev_ld else "")
     env["ZWAAN_BACKEND_DIR"] = str(args.ggml_dir)
     if args.repack_env:
         env["ZWAAN_CPU_REPACK"] = args.repack_env

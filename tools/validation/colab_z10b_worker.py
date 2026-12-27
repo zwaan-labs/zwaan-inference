@@ -168,7 +168,18 @@ def _stage_c0() -> dict[str, Any]:
     cc_str = hw["gpu"]["compute_cap"]
     sm_digits = cc_str.replace(".", "") if "." in cc_str else "75"
 
-    # 1. Clone pinned GGML rev 1579b0254527 (zero patches!).
+    # 1. Unpack git bundle into src_cand & src_base FIRST so engine/cmake/ggml_substrate is available.
+    src_base = WORK / "src_base"
+    src_cand = WORK / "src_cand"
+    if not src_cand.exists():
+        _sh(["git", "clone", str(CAND_BUNDLE), str(src_cand)])
+        _sh(["git", "-C", str(src_cand), "checkout", "--detach", "HEAD"])
+    if not src_base.exists():
+        _sh(["git", "clone", str(CAND_BUNDLE), str(src_base)])
+        _sh(["git", "-C", str(src_base), "checkout", "--detach", BASE_SHA])
+    substrate_cmake = src_cand / "engine/cmake/ggml_substrate"
+
+    # 2. Clone pinned GGML rev 1579b02545274244eb159d204218d8dfab37baf0 (zero patches!).
     ggml_src = WORK / "llama_ggml"
     if not (ggml_src / "ggml/include/ggml.h").is_file():
         _sh(["git", "init", str(ggml_src)])
@@ -187,21 +198,22 @@ def _stage_c0() -> dict[str, Any]:
 
     if not (ggml_dir / "libggml-base.so").exists():
         _sh([
-            "cmake", "-S", str(ggml_src / "ggml"), "-B", str(ggml_build),
+            "cmake", "-S", str(substrate_cmake), "-B", str(ggml_build),
+            f"-DZWAAN_GGML_SRC_DIR={ggml_src / 'ggml'}",
             "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=ON",
             "-DGGML_OPENMP=OFF", "-DGGML_BACKEND_DL=ON", "-DGGML_CPU_ALL_VARIANTS=OFF",
             "-DGGML_NATIVE=OFF", f"-DGGML_AVX2={avx2_flag}", f"-DGGML_FMA={fma_flag}",
             f"-DGGML_F16C={f16c_flag}", f"-DGGML_AVX512={avx512_flag}",
-            "-DGGML_CUDA=OFF", "-DGGML_BUILD_TESTS=OFF", "-DGGML_BUILD_EXAMPLES=OFF",
+            "-DGGML_CUDA=OFF",
         ], timeout=300)
         _sh(["cmake", "--build", str(ggml_build), f"-j{os.cpu_count() or 2}"], timeout=300)
-        for p in (ggml_build / "src").rglob("libggml*.so*"):
+        for p in (ggml_build / "bin").glob("libggml*.so*"):
             dst = ggml_dir / p.name
             if dst.exists() or dst.is_symlink():
                 dst.unlink()
             shutil.copy2(p, dst, follow_symlinks=False)
 
-    # 2. Extract ONLY libggml-cuda.so from release wheel (zero libzwaan_*!), fallback to single-SM build.
+    # 3. Extract ONLY libggml-cuda.so from release wheel (zero libzwaan_*!), fallback to single-SM build.
     sub_tel: dict[str, Any] = {"source": "none", "fallback_reasons": []}
     cuda_so = ggml_dir / "libggml-cuda.so"
     if not cuda_so.is_file():
@@ -239,28 +251,21 @@ def _stage_c0() -> dict[str, Any]:
     if not cuda_so.is_file():
         gb_cuda = WORK / "build_ggml_cuda"
         _sh([
-            "cmake", "-S", str(ggml_src / "ggml"), "-B", str(gb_cuda),
+            "cmake", "-S", str(substrate_cmake), "-B", str(gb_cuda),
+            f"-DZWAAN_GGML_SRC_DIR={ggml_src / 'ggml'}",
             "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=ON",
             "-DGGML_OPENMP=OFF", "-DGGML_BACKEND_DL=ON", "-DGGML_NATIVE=OFF",
-            "-DGGML_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={sm_digits}",
-            "-DGGML_BUILD_TESTS=OFF", "-DGGML_BUILD_EXAMPLES=OFF",
+            "-DGGML_CUDA=ON", "-DGGML_CUDA_FA=ON", "-DGGML_CUDA_FA_ALL_QUANTS=OFF",
+            "-DGGML_CUDA_FA_QUANTS=q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16",
+            "-DGGML_CUDA_GRAPHS=ON", f"-DCMAKE_CUDA_ARCHITECTURES={sm_digits}",
         ], timeout=300)
-        _sh(["cmake", "--build", str(gb_cuda), f"-j{os.cpu_count() or 2}", "--target", "ggml-cuda"], timeout=900)
-        built_cuda = next((gb_cuda / "src").rglob("libggml-cuda.so"))
+        _sh(["cmake", "--build", str(gb_cuda), f"-j{os.cpu_count() or 2}", "--target", "ggml-cuda"], timeout=1200)
+        built_cuda = gb_cuda / "bin/libggml-cuda.so"
         shutil.copy2(built_cuda, cuda_so)
         sub_tel["source"] = f"source_build_sm{sm_digits}"
         sub_tel["sha256"] = _sha256_file(cuda_so)
 
-    # 3. Unpack git bundle into src_base & src_cand, build BOTH.
-    src_base = WORK / "src_base"
-    src_cand = WORK / "src_cand"
-    if not src_cand.exists():
-        _sh(["git", "clone", str(CAND_BUNDLE), str(src_cand)])
-        _sh(["git", "-C", str(src_cand), "checkout", "--detach", "HEAD"])
-    if not src_base.exists():
-        _sh(["git", "clone", str(CAND_BUNDLE), str(src_base)])
-        _sh(["git", "-C", str(src_base), "checkout", "--detach", BASE_SHA])
-
+    # 4. Build BOTH base and candidate engines & test targets.
     cand_sha = _sh(["git", "-C", str(src_cand), "rev-parse", "HEAD"]).stdout.strip()
     inc_dir = ggml_src / "ggml/include"
     for label, sdir, bdir in (("base", src_base, WORK / "build_base"), ("cand", src_cand, WORK / "build_cand")):
@@ -401,6 +406,11 @@ def _stage_c3() -> dict[str, Any]:
     def _load_opt(p: Path) -> Any:
         return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None
 
+    def _load_jsonl(p: Path) -> list[Any]:
+        if not p.is_file():
+            return []
+        return [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
     res = {
         "stage": "C3",
         "status": "PASS" if (d04_off["status"] == "OK" and d04_nat["status"] == "OK") else "FAIL",
@@ -418,6 +428,7 @@ def _stage_c3() -> dict[str, Any]:
             "exp_a": _load_opt(d11_dir / "experiment_a_accumulated_pressure_summary.json"),
             "exp_b": _load_opt(d11_dir / "experiment_b_controlled_recovery_summary.json"),
             "exp_c": _load_opt(d11_dir / "experiment_c_matched_capacity_repack_summary.json"),
+            "exp_c_raw_runs": _load_jsonl(d11_dir / "experiment_c_matched_capacity_repack_raw.jsonl"),
             "exp_d": _load_opt(d11_dir / "experiment_d_mixed_transitions_summary.json"),
             "exp_d_transitions": _load_opt(d11_dir / "experiment_d_transitions.json"),
         },

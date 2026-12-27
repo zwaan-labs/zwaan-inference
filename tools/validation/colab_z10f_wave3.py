@@ -458,7 +458,7 @@ def _host_launch(args: argparse.Namespace) -> int:
                 invoke_retry(90, 4, 3.0, "upload", "-s", args.session, str(lp), rp)
             cmd_args = ["/content/z10b/colab_z10f_wave3.py", "--remote-wave3", "--work-dir", "/content/z10b", "--expected-cand-sha", cand_sha]
             launch = Path(td) / "launch.py"
-            launch.write_text(f"import subprocess, sys\np = subprocess.Popen([sys.executable, '-u', *{cmd_args!r}], stdin=subprocess.DEVNULL, stdout=open('/content/z10b/wave3.log','w'), stderr=subprocess.STDOUT, start_new_session=True)\nprint(f'PID={p.pid}')\n", encoding="utf-8")
+            launch.write_text(f"import subprocess, sys\np = subprocess.Popen([sys.executable, '-u', *{cmd_args!r}], stdin=subprocess.DEVNULL, stdout=open('/content/z10b/wave3.log','w'), stderr=subprocess.STDOUT, start_new_session=True)\nprint('PID=' + str(p.pid))\n", encoding="utf-8")
             print(invoke_retry(40, 3, 2.0, "exec", "--timeout", "30", "-s", args.session, "-f", str(launch)).strip(), flush=True)
         t0, consec_fail, last_marker, last_prog, synced = time.monotonic(), 0, None, time.monotonic(), False
         while (time.monotonic() - t0) < args.max_wait_s:

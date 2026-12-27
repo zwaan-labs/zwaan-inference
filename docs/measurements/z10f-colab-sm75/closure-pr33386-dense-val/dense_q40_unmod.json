@@ -1,0 +1,208 @@
+{
+  "bench": "dense_q40",
+  "threads": 4,
+  "iters": 15,
+  "zwaan_simd": "avx512_bw_dq_vl",
+  "repack_available": true,
+  "results": [
+    {
+      "k": 896,
+      "m": 896,
+      "n": 1,
+      "raw": {
+        "ms": 0.1148,
+        "gflops": 13.99
+      },
+      "zwaan_q40x8": {
+        "ms": 0.0876,
+        "gflops": 18.33,
+        "cos": 0.99999998,
+        "mad": 0.0003862381
+      },
+      "ggml_repack": {
+        "available": true,
+        "ms": 0.1017,
+        "gflops": 15.79,
+        "cos": 1.0,
+        "mad": 3.576279e-07
+      }
+    },
+    {
+      "k": 896,
+      "m": 896,
+      "n": 8,
+      "raw": {
+        "ms": 0.3069,
+        "gflops": 41.86
+      },
+      "zwaan_q40x8": {
+        "ms": 0.1203,
+        "gflops": 106.77,
+        "cos": 0.99999998,
+        "mad": 0.0004802346
+      },
+      "ggml_repack": {
+        "available": true,
+        "ms": 0.1596,
+        "gflops": 80.47,
+        "cos": 1.0,
+        "mad": 4.768372e-07
+      }
+    },
+    {
+      "k": 896,
+      "m": 896,
+      "n": 32,
+      "raw": {
+        "ms": 0.8156,
+        "gflops": 63.0
+      },
+      "zwaan_q40x8": {
+        "ms": 0.2115,
+        "gflops": 242.96,
+        "cos": 0.99999998,
+        "mad": 0.0005610138
+      },
+      "ggml_repack": {
+        "available": true,
+        "ms": 0.3317,
+        "gflops": 154.91,
+        "cos": 1.0,
+        "mad": 5.960464e-07
+      }
+    },
+    {
+      "k": 2048,
+      "m": 2048,
+      "n": 1,
+      "raw": {
+        "ms": 0.1914,
+        "gflops": 43.82
+      },
+      "zwaan_q40x8": {
+        "ms": 0.1776,
+        "gflops": 47.24,
+        "cos": 0.99999998,
+        "mad": 0.0006850362
+      },
+      "ggml_repack": {
+        "available": true,
+        "ms": 0.1982,
+        "gflops": 42.33,
+        "cos": 1.0,
+        "mad": 9.536743e-07
+      }
+    },
+    {
+      "k": 2048,
+      "m": 2048,
+      "n": 8,
+      "raw": {
+        "ms": 0.9495,
+        "gflops": 70.68
+      },
+      "zwaan_q40x8": {
+        "ms": 0.2316,
+        "gflops": 289.73,
+        "cos": 0.99999998,
+        "mad": 0.0007142425
+      },
+      "ggml_repack": {
+        "available": true,
+        "ms": 0.4302,
+        "gflops": 156.0,
+        "cos": 1.0,
+        "mad": 1.192093e-06
+      }
+    },
+    {
+      "k": 2048,
+      "m": 2048,
+      "n": 32,
+      "raw": {
+        "ms": 3.3392,
+        "gflops": 80.39
+      },
+      "zwaan_q40x8": {
+        "ms": 0.6319,
+        "gflops": 424.82,
+        "cos": 0.99999998,
+        "mad": 0.0007528067
+      },
+      "ggml_repack": {
+        "available": true,
+        "ms": 1.1564,
+        "gflops": 232.14,
+        "cos": 1.0,
+        "mad": 1.66893e-06
+      }
+    },
+    {
+      "k": 4096,
+      "m": 4864,
+      "n": 1,
+      "raw": {
+        "ms": 0.6197,
+        "gflops": 64.3
+      },
+      "zwaan_q40x8": {
+        "ms": 0.2307,
+        "gflops": 172.74,
+        "cos": 0.99999998,
+        "mad": 0.001060724
+      },
+      "ggml_repack": {
+        "available": true,
+        "ms": 0.4258,
+        "gflops": 93.59,
+        "cos": 1.0,
+        "mad": 1.907349e-06
+      }
+    },
+    {
+      "k": 4096,
+      "m": 4864,
+      "n": 8,
+      "raw": {
+        "ms": 4.9263,
+        "gflops": 64.71
+      },
+      "zwaan_q40x8": {
+        "ms": 1.0921,
+        "gflops": 291.89,
+        "cos": 0.99999998,
+        "mad": 0.001095764
+      },
+      "ggml_repack": {
+        "available": true,
+        "ms": 2.0983,
+        "gflops": 151.91,
+        "cos": 1.0,
+        "mad": 2.861023e-06
+      }
+    },
+    {
+      "k": 4096,
+      "m": 4864,
+      "n": 32,
+      "raw": {
+        "ms": 19.2059,
+        "gflops": 66.39
+      },
+      "zwaan_q40x8": {
+        "ms": 3.8831,
+        "gflops": 328.37,
+        "cos": 0.99999998,
+        "mad": 0.001459021
+      },
+      "ggml_repack": {
+        "available": true,
+        "ms": 6.4788,
+        "gflops": 196.81,
+        "cos": 1.0,
+        "mad": 2.861023e-06
+      }
+    }
+  ],
+  "status": "OK"
+}

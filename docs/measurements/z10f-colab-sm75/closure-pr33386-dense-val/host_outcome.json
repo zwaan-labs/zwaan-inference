@@ -1,0 +1,13 @@
+{
+  "outcome": "PARTIAL",
+  "error": null,
+  "cand_sha": "abfb6dad1e4a98a6cf1b9f78985174136591f2b4",
+  "engine_tree_sha": "224d230b1a1da0cd1083041b858b682b071a6053",
+  "session": "zwaan-z10f-waveb-sm75",
+  "session_terminated": true,
+  "compute_units_before": 3818.44,
+  "compute_units_after": 3818.1,
+  "compute_units_delta": 0.34,
+  "environment": "COLAB_INDEPENDENT_HW",
+  "is_rtx_3050_ti": false
+}

@@ -1,0 +1,12 @@
+{
+  "rc": 1,
+  "mode": "wave_b",
+  "ggml_unmodified_clean": true,
+  "pr33386": {
+    "applied": true,
+    "pr_dir": "/content/z10b/ggml_backend_pr33386",
+    "patch_sha256": "9b1f8482839d0d8ec8a4fde5467b59a4d9e6818dd2c781d7bf3937d08be94fdb",
+    "libggml_cpu_sha256": "68a55bf831876bf882175093bf3f2f2d7db3232e5005846c850c3d30e78cd30e"
+  },
+  "alive": false
+}

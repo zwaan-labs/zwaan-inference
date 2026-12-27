@@ -5,6 +5,7 @@
 
 #include "zwaan_backend_loader.h"
 #include "zwaan_buffer_pool.h"
+#include "zwaan_cpu_isa.h"
 #include "zwaan_expert_cache.h"
 #include "zwaan_kv_policy.h"
 #include "zwaan_mgpu_transfer.h"
@@ -390,6 +391,8 @@ void test_native_q4k_repack_and_simd_parity() {
     OwnedQ4KTensor bad;
     check(!bad.pack_from_raw(raw_q4k.data(), K, M, std::numeric_limits<int64_t>::max() / 2),
           "Q4_K pack_from_raw rejects overflowing expert count");
+    check(q4k_packed_bytes(K, M, std::numeric_limits<int64_t>::max() / 2) == 0,
+          "q4k_packed_bytes returns 0 on overflowing expert count");
     check(!bad.pack_from_raw(raw_q4k.data(), 128, M, 1),
           "Q4_K pack_from_raw rejects non-256-aligned K");
 
@@ -398,24 +401,32 @@ void test_native_q4k_repack_and_simd_parity() {
     check(std::memcmp(rt.data(), raw_q4k.data() + exp_raw_bytes, exp_raw_bytes) == 0,
           "ZwaanBlockQ4_Kx8 pack/unpack bit-exact round-trip");
 
-    // Q8_K quantizer parity across Scalar / AVX2 / AVX-512.
+    // Q8_K quantizer parity across Scalar and runtime-verified SIMD backends.
+    const auto isa = probe_cpu_isa_verified();
+    const bool has_avx2   = isa.avx2 && isa.fma && isa.f16c;
+    const bool has_avx512 = isa.avx512f && isa.avx512bw && isa.avx512vl && isa.fma && isa.f16c;
+    const bool has_vnni   = has_avx512 && isa.avx512vnni;
     const size_t nq = static_cast<size_t>(N * (K / kQ4KBlockSize));
     std::vector<ZwaanBlockQ8_K> qs(nq), qa2(nq), qa5(nq);
     quantize_zwaan_q8_k_scalar(x_f32.data(), qs.data(), K, N);
-    quantize_f32_to_zwaan_q8_k_isa(x_f32.data(), qa2.data(), K, N, Q4KSimdBackend::Avx2);
-    quantize_f32_to_zwaan_q8_k_isa(x_f32.data(), qa5.data(), K, N, Q4KSimdBackend::Avx512);
+    if (has_avx2) { quantize_f32_to_zwaan_q8_k_isa(x_f32.data(), qa2.data(), K, N, Q4KSimdBackend::Avx2); }
+    if (has_avx512) { quantize_f32_to_zwaan_q8_k_isa(x_f32.data(), qa5.data(), K, N, Q4KSimdBackend::Avx512); }
     bool q8_ok = true;
     for (size_t i = 0; i < nq; ++i) {
-        if (std::memcmp(qs[i].bsums, qa2[i].bsums, sizeof(qs[i].bsums)) != 0 ||
-            std::memcmp(qs[i].qs, qa2[i].qs, sizeof(qs[i].qs)) != 0 ||
-            std::memcmp(qs[i].bsums, qa5[i].bsums, sizeof(qs[i].bsums)) != 0 ||
-            std::memcmp(qs[i].qs, qa5[i].qs, sizeof(qs[i].qs)) != 0) {
+        if (has_avx2 &&
+            (std::memcmp(qs[i].bsums, qa2[i].bsums, sizeof(qs[i].bsums)) != 0 ||
+             std::memcmp(qs[i].qs, qa2[i].qs, sizeof(qs[i].qs)) != 0)) {
+            q8_ok = false;
+        }
+        if (has_avx512 &&
+            (std::memcmp(qs[i].bsums, qa5[i].bsums, sizeof(qs[i].bsums)) != 0 ||
+             std::memcmp(qs[i].qs, qa5[i].qs, sizeof(qs[i].qs)) != 0)) {
             q8_ok = false;
         }
     }
     check(q8_ok, "Q8_K quantizer SIMD matches Scalar bit-exact (qs + bsums)");
 
-    // Matmul parity across Scalar / AVX2 / AVX-512 / selected backend vs FP32 ref.
+    // Matmul parity across Scalar / runtime-verified SIMD / selected backend vs FP32 ref.
     std::vector<float> y_ref(static_cast<size_t>(N * M), 0.0f);
     std::vector<float> y_sc(static_cast<size_t>(N * M), 0.0f);
     std::vector<float> y_a2(static_cast<size_t>(N * M), 0.0f);
@@ -425,26 +436,41 @@ void test_native_q4k_repack_and_simd_parity() {
     const auto sel = select_q4k_simd_backend();
     matmul_q4_k_ref_f32(raw_q4k.data(), x_f32.data(), y_ref.data(), K, M, N);
     matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_sc.data(), K, M, N, 0, M / 8, Q4KSimdBackend::Scalar);
-    matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_a2.data(), K, M, N, 0, M / 8, Q4KSimdBackend::Avx2);
-    matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_a5.data(), K, M, N, 0, M / 8, Q4KSimdBackend::Avx512);
-    matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_vn.data(), K, M, N, 0, M / 8, Q4KSimdBackend::Avx512Vnni);
     matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_sel.data(), K, M, N, 0, M / 8, sel);
     const double cos_sc = cosine_sim_vec(y_ref.data(), y_sc.data(), y_ref.size());
-    const double mad_a2 = max_abs_diff_vec(y_sc.data(), y_a2.data(), y_sc.size());
-    const double mad_a5 = max_abs_diff_vec(y_sc.data(), y_a5.data(), y_sc.size());
-    const double mad_vn = max_abs_diff_vec(y_sc.data(), y_vn.data(), y_sc.size());
     const double mad_sl = max_abs_diff_vec(y_sc.data(), y_sel.data(), y_sc.size());
+    double mad_a2 = -1.0, mad_a5 = -1.0, mad_vn = -1.0;
     check(cos_sc >= 0.9999, "Q4_Kx8 Scalar vs FP32 ref cosine >= 0.9999");
-    check(mad_a2 < 1e-4 && mad_a5 < 1e-4 && mad_vn < 1e-4 && mad_sl < 1e-4,
-          "Q4_Kx8 SIMD backends match Scalar (mad < 1e-4)");
-    // Exercise odd-tile AVX2 tail fallback (tile_end - tile_beg == 3).
-    std::vector<float> y_odd(static_cast<size_t>(N * M), 0.0f);
-    matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_odd.data(), K, M, N, 0, 3, Q4KSimdBackend::Avx512);
-    bool odd_ok = true;
-    for (int64_t t = 0; t < N; ++t) {
-        if (max_abs_diff_vec(y_sc.data() + t * M, y_odd.data() + t * M, 24) >= 1e-4) { odd_ok = false; }
+    check(mad_sl < 1e-4, "Q4_Kx8 selected backend matches Scalar (mad < 1e-4)");
+    if (has_avx2) {
+        matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_a2.data(), K, M, N, 0, M / 8, Q4KSimdBackend::Avx2);
+        mad_a2 = max_abs_diff_vec(y_sc.data(), y_a2.data(), y_sc.size());
+        check(mad_a2 < 1e-4, "Q4_Kx8 AVX2 matches Scalar (mad < 1e-4)");
+    } else {
+        std::printf("[SKIP] Q4_Kx8 AVX2 parity (CPU lacks verified AVX2+FMA+F16C)\n");
     }
-    check(odd_ok, "Q4_Kx8 2-tile AVX-512 odd-tile tail matches Scalar");
+    if (has_avx512) {
+        matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_a5.data(), K, M, N, 0, M / 8, Q4KSimdBackend::Avx512);
+        mad_a5 = max_abs_diff_vec(y_sc.data(), y_a5.data(), y_sc.size());
+        check(mad_a5 < 1e-4, "Q4_Kx8 AVX-512 matches Scalar (mad < 1e-4)");
+        // Exercise odd-tile AVX2 tail fallback (tile_end - tile_beg == 3).
+        std::vector<float> y_odd(static_cast<size_t>(N * M), 0.0f);
+        matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_odd.data(), K, M, N, 0, 3, Q4KSimdBackend::Avx512);
+        bool odd_ok = true;
+        for (int64_t t = 0; t < N; ++t) {
+            if (max_abs_diff_vec(y_sc.data() + t * M, y_odd.data() + t * M, 24) >= 1e-4) { odd_ok = false; }
+        }
+        check(odd_ok, "Q4_Kx8 2-tile AVX-512 odd-tile tail matches Scalar");
+    } else {
+        std::printf("[SKIP] Q4_Kx8 AVX-512 parity + odd-tile tail (CPU lacks verified AVX-512F/BW/VL)\n");
+    }
+    if (has_vnni) {
+        matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_vn.data(), K, M, N, 0, M / 8, Q4KSimdBackend::Avx512Vnni);
+        mad_vn = max_abs_diff_vec(y_sc.data(), y_vn.data(), y_sc.size());
+        check(mad_vn < 1e-4, "Q4_Kx8 AVX-512 VNNI matches Scalar (mad < 1e-4)");
+    } else {
+        std::printf("[SKIP] Q4_Kx8 AVX-512 VNNI parity (CPU lacks verified AVX-512 VNNI)\n");
+    }
     std::printf("D04_Q4K_PARITY: cos_sc_vs_f32=%.8f mad_avx2=%.3e mad_avx512=%.3e mad_vnni=%.3e mad_%s=%.3e\n",
                 cos_sc, mad_a2, mad_a5, mad_vn, q4k_simd_backend_name(sel), mad_sl);
 

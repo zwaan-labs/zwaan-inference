@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace zwaan::native::q4k {
@@ -55,8 +56,16 @@ inline size_t q4k_packed_bytes(int64_t k, int64_t m, int64_t experts = 1) {
     if (k <= 0 || m <= 0 || experts <= 0 || (k % kQ4KBlockSize) != 0 || (m % kQ4KTileRows) != 0) {
         return 0;
     }
-    return static_cast<size_t>(experts) * static_cast<size_t>(m / kQ4KTileRows) *
-           static_cast<size_t>(k / kQ4KBlockSize) * sizeof(ZwaanBlockQ4_Kx8);
+    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+    const size_t e_sz  = static_cast<size_t>(experts);
+    const size_t tm_sz = static_cast<size_t>(m / kQ4KTileRows);
+    const size_t nb_sz = static_cast<size_t>(k / kQ4KBlockSize);
+    if (e_sz > kMaxSz / tm_sz) { return 0; }
+    const size_t et = e_sz * tm_sz;
+    if (et > kMaxSz / nb_sz) { return 0; }
+    const size_t tiles = et * nb_sz;
+    if (tiles > kMaxSz / sizeof(ZwaanBlockQ4_Kx8)) { return 0; }
+    return tiles * sizeof(ZwaanBlockQ4_Kx8);
 }
 
 struct alignas(16) ZwaanBlockQ8_K {

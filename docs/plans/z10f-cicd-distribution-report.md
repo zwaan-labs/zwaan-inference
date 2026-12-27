@@ -1,7 +1,7 @@
 # Z10-Final F9 CI/CD & Distribution Readiness Report
 
 - **Branch / Worktree:** `sprint/z10f-consolidate` (`scratch/wt-zwaan-z10f-consolidate`)
-- **Evaluated Integrated Commit:** `c6f5e8cbef63ecc82e0e69c4ff81b861e853bc63` (prior gates: `17ff7fc92a57c40aa08547e3890e8a198ce5fd3e`, initial pass `e5c3b3f97e4716f85dccf45314a1054b13dc6be1`)
+- **Evaluated Integrated Commit:** `c27d79f05e189d0280474596e668dbfec0088d7e` (prior gates: `5031112`, `c6f5e8c`, `17ff7fc`, initial pass `e5c3b3f`)
 - **Hard Guardrails Honored:** Zero CI gates weakened; zero version bumps (`pyproject.toml`, `rust/Cargo.toml` read-only); zero PyPI/GitHub publishes, tags, or remote mutations; zero fabricated GPU/platform passes.
 
 ---
@@ -117,6 +117,22 @@ All **17** workflows under `.github/workflows/` (incl. opt-in `cuda-sharded-buil
 | `/tmp/test_paged_kv_asan` (`nightly.yml:67-88`, `-Iengine/src` + verified transitive closure of `is_native_supported_arch`) | `test_zwaan_paged_kv: 302 passed, 0 failed` (`[SKIP] test_heterogeneous_migration_and_eviction (no GPU device)`, exit `0`, zero ASan/LSan/UBSan findings) | **`PASS`** |
 | `/tmp/test_zwaan_expert_cache_asan` (`ci.yml:301-307`, synced `EC_PROD_SRCS` + `18` missing Z10-Final `.cpp` files) | `[ec-runtime-lfu] enq=289 done=289 evict=289 busy=109 null_sync=87 fail=0`, `[cpu-split-runtime] parity=0.00e+00`, `[z10b-05b-d11-boundary] actions=6/6 events=8/8 max_eval_ns=1820`, `ALL Z6.2 EXPERT CACHE UNIT & RUNTIME CONCURRENCY TESTS PASSED` (exit `0`, zero ASan/LSan/UBSan findings) | **`PASS`** |
 | `docker/Dockerfile.manylinux-cuda128` (`#50` draft) | Drafted with pinned `MANYLINUX_IMAGE` base digest (`@sha256:70ef1f19...`) and CUDA `12.8` devel RPMs matching `publish-pypi.yml`; clearly marked owner-gated for GHCR publish & `@sha256` pin (`publish-pypi.yml` untouched) | **`DRAFT`** |
+
+### 2.9 Step 3D Final Security, REUSE, SBOM & Distribution Pass (`#181`, `c27d79f05e189d0280474596e668dbfec0088d7e`)
+
+| Check | Exact Output / Result | Status |
+|---|---|---|
+| `uvx reuse --root <wt> lint` | **`1129 / 1129`** files compliant with REUSE 3.3 (`Apache-2.0, MIT`, `0` bad/obsolete/missing/unused/errors) | **`PASS`** |
+| `verify_provenance.py` + `--self-test` | `7/7 PASS`, `files_checked=1136`, `errors=0`, `negative_cases=6` | **`PASS`** |
+| `generate_sbom.py --self-test` | `rust_pkgs=149, py_runtime_deps=0, ggml_rev=1579b0254527, pr33386_sha256=9b1f8482839d, cdx_sha256=200069a59f05, spdx_sha256=5513ded25297` | **`PASS`** |
+| `generate_pep503_index.py --self-test` / `compatibility_discovery.py --self-test` / `bash -n scripts/*.sh` | All **`PASS`** | **`PASS`** |
+| Full `pytest -q` (`NO_PROXY=127.0.0.1,localhost`) | **`262 passed, 24 skipped, 4 subtests passed in 15.85s`** | **`PASS`** |
+| `cargo-audit` / `cargo-deny` | Binaries absent from `PATH` (`~/.cargo/bin` missing; `/tmp/z10f-sec-tools` cleaned earlier). `git diff c6f5e8c..c27d79f` confirmed **0 diff** in `rust/Cargo.{toml,lock}`, `deny.toml`, `rust/deny.toml`, `pyproject.toml`, `CHANGELOG.md`, `include/zwaan_engine.h`, so `c6f5e8c` results stand (`cargo-audit 0.22.1`: `EXIT=0`, `149` crates / `1691` advisories; `cargo-deny 0.19.0`: `advisories ok, licenses ok, sources ok, bans FAILED` solely from `bug[unresolved-workspace-dependency]` on `zwaan-core.workspace = true`). | **`CARRIED` (`0` lockfile diff)** |
+| Fresh `c27d79f` C++ (`-j 2`, `1m 27s`) + Rust (`--offline -j 2`, `2m 14s`) | **`47`** `T zwaan_` exports, `nm -D/-C` test-hook scan `NONE_D`/`NONE_C`, `ZERO_FORBIDDEN_NEEDED`; `zwaan` (`6236.4 KiB` stripped), `zwaand` (`8022.6 KiB` stripped) | **`PASS`** |
+| Fresh `sdist` (`MANIFEST.in`) | `zwaan_inference-0.1.0b5.tar.gz` (**`774K`**, `sha256: abb0a10048efa478f7560f2618781a6659989d707f441fcb217827e7ba7b7266`) | **`PASS`** |
+| Fresh `linux_x86_64` wheel | `zwaan_inference-0.1.0b5-py3-none-linux_x86_64.whl` (**`14.43 MiB`**, `libs=19`, `bins=2`, `sha256: 8b89e5f6cdf86a9c6b747f445ded08babdb30e82681693eb9fa9d2ef18ec6c4a`) | **`PASS`** |
+| `uvx twine check --strict` + `uvx auditwheel show` | `twine`: `PASSED` on both (`TWINE_EXIT=0`); `auditwheel show`: `"linux_x86_64"` (`GLIBC_2.39`/`2.43`/`GLIBCXX_3.4.30` host constraint, `AUDITWHEEL_EXIT=0`) | **`PASS`** |
+| Clean `/tmp` venv install → smoke → uninstall | `zwaan 0.1.0-beta.5` / `zwaand 0.1.0-beta.5`, `SMOKE: zwaan_native cpu 316 [('11th Gen Intel(R) Core(TM) i5-11300H @ 3.10GHz', 'cpu')]`, `RUNTIME_REQS: [] BANNED_IMPORTS: 0`, zero `libllama`/`libgomp` in `/proc/self/maps`, `UNINSTALL_OK`; temp venv & `/tmp/z10f-3d-*` removed | **`PASS`** |
 
 ---
 

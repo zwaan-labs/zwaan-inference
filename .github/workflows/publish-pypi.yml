@@ -179,7 +179,12 @@ jobs:
               devs = eng.devices()
               assert caps.implementation_name == "zwaan_native"
               assert len(devs) >= 1
-              assert "libllama" not in Path("/proc/self/maps").read_text(encoding="utf-8")
+              maps = Path("/proc/self/maps").read_text(encoding="utf-8")
+              assert "libllama" not in maps and "libmtmd" not in maps
+          zdir = Path(zwaan.__file__).resolve().parent
+          assert (zdir / "_lib" / "libzwaan_native_ext.so.1").is_file(), "missing libzwaan_native_ext.so.1"
+          for hdr in ("zwaan_encode.h", "zwaan_encdec.h", "zwaan_mm.h", "zwaan_spec.h", "zwaan_diffusion.h"):
+              assert (zdir / "_include" / hdr).is_file(), f"missing _include/{hdr}"
           print(f"PASS: clean venv verified CPU wheel {meta['Name']}=={meta['Version']} ({zwaan.__file__})")
           EOF
           popd >/dev/null

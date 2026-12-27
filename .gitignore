@@ -21,8 +21,6 @@ build/
 
 # Local Scratch Directory
 scratch/
-
-!scratch/README.md
 .venv-vllm/
 
 # Local archived experiments (not tracked in repo)

@@ -27,7 +27,7 @@ def _make_fake_inputs(tmp_path: Path, *, with_metal: bool = False) -> tuple[Path
         d.mkdir(parents=True, exist_ok=True)
     for exe in ("zwaan", "zwaand"):
         (rust_bin / exe).write_bytes(b"fake-bin")
-    for lib in ("libzwaan_native_core.dylib", "libzwaan_native_runtime.dylib", "libzwaan_native_engine.dylib"):
+    for lib in ("libzwaan_native_core.dylib", "libzwaan_native_runtime.dylib", "libzwaan_native_engine.dylib", "libzwaan_native_ext.dylib"):
         (eng_lib / lib).write_bytes(b"fake-dylib")
     for lib in ("libggml.dylib", "libggml-base.dylib", "libggml-cpu.so", "libggml-blas.so"):
         (ggml_lib / lib).write_bytes(b"fake-ggml")
@@ -60,6 +60,9 @@ def test_build_macos_tarball_cpu_and_metal(tmp_path: Path):
     with tarfile.open(cpu_tar, "r:gz") as tf:
         names = tf.getnames()
         assert not any("metal" in n.lower() for n in names)
+        assert any(n.endswith("/libzwaan_native_ext.dylib") for n in names)
+        for hdr in ("zwaan_encode.h", "zwaan_encdec.h", "zwaan_mm.h", "zwaan_spec.h", "zwaan_diffusion.h"):
+            assert any(n.endswith(f"/include/{hdr}") for n in names), f"missing {hdr}"
         prov_member = next(n for n in names if n.endswith("/BUILD_PROVENANCE.json"))
         prov = json.loads(tf.extractfile(prov_member).read().decode("utf-8"))  # type: ignore[union-attr]
         assert prov["signed"] is False

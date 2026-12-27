@@ -22,7 +22,8 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-FORBIDDEN_SUBSTRINGS = ("libllama", "llama.dll", "cudart", "cublas", "cublaslt", "nvrtc", "cudnn", "libargus")
+FORBIDDEN_SUBSTRINGS = ("libllama", "llama.dll", "libmtmd", "mtmd.dll", "cudart", "cublas", "cublaslt", "nvrtc", "cudnn", "libargus")
+EXT_HEADERS = ("zwaan_encode.h", "zwaan_encdec.h", "zwaan_mm.h", "zwaan_spec.h", "zwaan_diffusion.h")
 
 
 def sha256_file(path: Path) -> str:
@@ -234,6 +235,8 @@ def build_zip(
     engine_dlls = sorted(engine_lib_dir.glob("zwaan_native_*.dll"))
     if not engine_dlls:
         raise FileNotFoundError(f"no zwaan_native_*.dll found in {engine_lib_dir}")
+    if not any(p.name.lower() == "zwaan_native_ext.dll" for p in engine_dlls):
+        raise FileNotFoundError(f"required extension library missing: zwaan_native_ext.dll in {engine_lib_dir}")
     for p in engine_dlls:
         _check_allowed(p.name)
         files.append((p, p.name))
@@ -254,6 +257,10 @@ def build_zip(
         p = repo_root / doc
         if p.is_file():
             files.append((p, doc))
+    for hdr in EXT_HEADERS:
+        p = repo_root / "include" / hdr
+        if p.is_file():
+            files.append((p, f"include/{hdr}"))
 
     provenance = {
         "product": "zwaan-inference",

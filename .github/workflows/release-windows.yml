@@ -129,12 +129,16 @@ jobs:
           cmake --build build-native || exit /b 1
           dumpbin /exports build-native\out\zwaan_native_engine.dll > build-native\exports.txt || exit /b 1
           python -c "import re, pathlib; txt=pathlib.Path('build-native/exports.txt').read_text(); syms=sorted(set(re.findall(r'^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(zwaan_[a-z0-9_]+)\s*$', txt, re.M))); print('Exported zwaan_* symbols:', len(syms)); assert len(syms)==47, syms" || exit /b 1
+          dumpbin /exports build-native\out\zwaan_native_ext.dll > build-native\ext_exports.txt || exit /b 1
+          python -c "import re, pathlib; txt=pathlib.Path('build-native/ext_exports.txt').read_text(); syms=sorted(set(re.findall(r'^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(zwaan_[a-z0-9_]+)\s*$', txt, re.M))); print('Exported ext zwaan_* symbols:', len(syms)); assert len(syms)==51, syms" || exit /b 1
           if not defined VCToolsVersion (echo ERROR: VCToolsVersion not set by vcvars64.bat & exit /b 1)
           echo %VCToolsVersion%> build-native\msvc_toolset.txt
           cl /nologo /W4 /WX /TC /Iinclude tests\cpp\test_zwaan_c99_abi.c /Fe:build-native\test_zwaan_c99_abi.exe /Fo:build-native\test_zwaan_c99_abi.obj || exit /b 1
+          cl /nologo /W4 /WX /TC /Iinclude tests\cpp\test_zwaan_ext_c99_abi.c /Fe:build-native\test_zwaan_ext_c99_abi.exe /Fo:build-native\test_zwaan_ext_c99_abi.obj || exit /b 1
           set "ZWAAN_BACKEND_DIR=%CD%\build-ggml\bin"
           set "PATH=%CD%\build-native\out;%CD%\build-ggml\bin;%PATH%"
           build-native\test_zwaan_c99_abi.exe build-native\out\zwaan_native_engine.dll || exit /b 1
+          build-native\test_zwaan_ext_c99_abi.exe build-native\out\zwaan_native_ext.dll || exit /b 1
           cl /nologo /std:c++17 /EHsc /W4 /utf-8 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Iengine\include_internal tests\cpp\test_win32_platform.cpp /Fe:build-native\test_win32_platform.exe /Fo:build-native\test_win32_platform.obj || exit /b 1
           build-native\test_win32_platform.exe || exit /b 1
           cargo build --manifest-path rust\Cargo.toml --release --bins || exit /b 1

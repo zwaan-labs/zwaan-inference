@@ -252,6 +252,9 @@ jobs:
           SYM_COUNT="$(nm -gU build-native/out/libzwaan_native_engine.dylib | awk '$3 ~ /^_zwaan_/ {print $3}' | sort -u | wc -l | tr -d ' ')"
           echo "Exported zwaan_* symbols: $SYM_COUNT"
           test "$SYM_COUNT" -eq 47
+          EXT_SYM_COUNT="$(nm -gU build-native/out/libzwaan_native_ext.dylib | awk '$3 ~ /^_zwaan_/ {print $3}' | sort -u | wc -l | tr -d ' ')"
+          echo "Exported ext zwaan_* symbols: $EXT_SYM_COUNT"
+          test "$EXT_SYM_COUNT" -eq 51
 
       - name: Compile and run C99 ABI, POSIX/macOS platform, loader, sampling, and paged KV tests
         run: |
@@ -260,6 +263,10 @@ jobs:
           ZWAAN_BACKEND_DIR="$PWD/build-ggml-cpu/bin" \
           DYLD_LIBRARY_PATH="$PWD/build-native/out:$PWD/build-ggml-cpu/bin" \
             /tmp/test_zwaan_c99_abi "$PWD/build-native/out/libzwaan_native_engine.dylib"
+          cc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude tests/cpp/test_zwaan_ext_c99_abi.c -ldl -o /tmp/test_zwaan_ext_c99_abi
+          ZWAAN_BACKEND_DIR="$PWD/build-ggml-cpu/bin" \
+          DYLD_LIBRARY_PATH="$PWD/build-native/out:$PWD/build-ggml-cpu/bin" \
+            /tmp/test_zwaan_ext_c99_abi "$PWD/build-native/out/libzwaan_native_ext.dylib"
 
           c++ -std=c++17 -O2 -Wall -Wextra -Werror -Iengine/include_internal \
             tests/cpp/test_posix_platform.cpp -o /tmp/test_posix_platform

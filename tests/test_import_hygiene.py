@@ -107,10 +107,11 @@ def test_scratch_is_excluded_from_test_collection():
     assert "experiments" in config
 
 
-def test_scratch_is_documented_as_unsupported():
-    readme = REPO / "scratch" / "README.md"
-    assert readme.exists(), "scratch/ must state that it is unsupported"
-    assert "not part of the package" in readme.read_text(encoding="utf-8").lower()
+def test_scratch_is_gitignored_and_not_tracked():
+    assert not (REPO / "scratch" / "README.md").exists(), "scratch/README.md was retired in Wave 4B"
+    gitignore = (REPO / ".gitignore").read_text(encoding="utf-8")
+    assert "scratch/" in gitignore
+    assert "!scratch/README.md" not in gitignore
 
 
 def test_package_import_needs_no_torch():

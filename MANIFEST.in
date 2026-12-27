@@ -11,6 +11,7 @@ include docs/packaging/pypi-readme.md
 recursive-include LICENSES *.txt
 recursive-include .reuse/LICENSES *.txt
 recursive-include include *.h
+include include/zwaan_encode.h include/zwaan_encdec.h include/zwaan_mm.h include/zwaan_spec.h include/zwaan_diffusion.h
 recursive-include engine CMakeLists.txt *.h *.cpp
 recursive-include engine/cmake *.cmake CMakeLists.txt
 include scripts/build_backend.sh

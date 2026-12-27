@@ -125,7 +125,9 @@ bool build_bitnet_kv_graph(
         ggml_tensor * qp = ggml_permute(ctx, ggml_reshape_4d(ctx, q, hd, arch.n_head, n_tokens, 1), 0, 2, 1, 3);
         ggml_tensor * kp = ggml_permute(ctx, kr, 0, 2, 1, 3);
         ggml_tensor * vp = ggml_permute(ctx, vr, 0, 2, 1, 3);
-        ggml_tensor * kq = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, kp, qp), out.inp_mask, kq_scale, 0.0f);
+        ggml_tensor * kq = ggml_mul_mat(ctx, kp, qp);
+        ggml_prec_set_acc(kq, GGML_PREC_F32);
+        kq = ggml_soft_max_ext(ctx, kq, out.inp_mask, kq_scale, 0.0f);
         ggml_tensor * kqv = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, vp)), kq);
         ggml_tensor * attn = ggml_cont_2d(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3), hd * arch.n_head, n_tokens);
         attn = ops::build_norm(ctx, attn, ew.attn_sub_norm, nullptr, NormKind::RmsNorm, arch.norm_eps);
@@ -219,9 +221,12 @@ bool build_plamo2_graph(
             ggml_build_forward_expand(gf, ggml_set_rows(ctx, cs, ggml_cont_2d(ctx, last_c, (d_conv - 1) * d_inner, n_seqs), out.inp_rs_write));
             x = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_x, bw.ssm_conv1d));
             ggml_tensor * x_bcdt = ggml_mul_mat(ctx, ew.ssm_x, x);
-            ggml_tensor * B  = ops::build_norm(ctx, ggml_view_3d(ctx, x_bcdt, d_state, n_seq_tokens, n_seqs, x_bcdt->nb[1], x_bcdt->nb[2], 0), ew.ssm_b_norm, nullptr, NormKind::RmsNorm, cfg.norm_eps);
-            ggml_tensor * C  = ops::build_norm(ctx, ggml_view_3d(ctx, x_bcdt, d_state, n_seq_tokens, n_seqs, x_bcdt->nb[1], x_bcdt->nb[2], static_cast<size_t>(d_state) * ggml_element_size(x_bcdt)), ew.ssm_c_norm, nullptr, NormKind::RmsNorm, cfg.norm_eps);
-            ggml_tensor * dt = ops::build_norm(ctx, ggml_view_3d(ctx, x_bcdt, dt_dim,  n_seq_tokens, n_seqs, x_bcdt->nb[1], x_bcdt->nb[2], static_cast<size_t>(2 * d_state) * ggml_element_size(x_bcdt)), ew.ssm_dt_norm, nullptr, NormKind::RmsNorm, cfg.norm_eps);
+            ggml_tensor * B_v  = ggml_cont(ctx, ggml_view_3d(ctx, x_bcdt, d_state, n_seq_tokens, n_seqs, x_bcdt->nb[1], x_bcdt->nb[2], 0));
+            ggml_tensor * C_v  = ggml_cont(ctx, ggml_view_3d(ctx, x_bcdt, d_state, n_seq_tokens, n_seqs, x_bcdt->nb[1], x_bcdt->nb[2], static_cast<size_t>(d_state) * ggml_element_size(x_bcdt)));
+            ggml_tensor * dt_v = ggml_cont(ctx, ggml_view_3d(ctx, x_bcdt, dt_dim,  n_seq_tokens, n_seqs, x_bcdt->nb[1], x_bcdt->nb[2], static_cast<size_t>(2 * d_state) * ggml_element_size(x_bcdt)));
+            ggml_tensor * B  = ops::build_norm(ctx, B_v,  ew.ssm_b_norm,  nullptr, NormKind::RmsNorm, cfg.norm_eps);
+            ggml_tensor * C  = ops::build_norm(ctx, C_v,  ew.ssm_c_norm,  nullptr, NormKind::RmsNorm, cfg.norm_eps);
+            ggml_tensor * dt = ops::build_norm(ctx, dt_v, ew.ssm_dt_norm, nullptr, NormKind::RmsNorm, cfg.norm_eps);
             dt = ggml_add(ctx, ggml_mul_mat(ctx, ew.ssm_dt_proj, dt), bw.ssm_dt);
             ggml_tensor * A = ggml_reshape_2d(ctx, bw.ssm_a, 1, n_heads_ssm);
             ggml_tensor * x4 = ggml_reshape_4d(ctx, x, ssm_hd, n_heads_ssm, n_seq_tokens, n_seqs);
@@ -241,8 +246,8 @@ bool build_plamo2_graph(
             const int64_t nh = cfg.n_head_per_layer[i], hkv = cfg.n_head_kv_per_layer[i];
             ggml_tensor * qkv = ggml_mul_mat(ctx, bw.wqkv, cur);
             const size_t es = ggml_element_size(qkv);
-            ggml_tensor * q = ggml_view_3d(ctx, qkv, hd_k, nh, n_tokens, hd_k * es, qkv->nb[1], 0);
-            ggml_tensor * k = ggml_view_3d(ctx, qkv, hd_k, hkv, n_tokens, hd_k * es, qkv->nb[1], static_cast<size_t>(hd_k * nh) * es);
+            ggml_tensor * q = ggml_cont(ctx, ggml_view_3d(ctx, qkv, hd_k, nh, n_tokens, hd_k * es, qkv->nb[1], 0));
+            ggml_tensor * k = ggml_cont(ctx, ggml_view_3d(ctx, qkv, hd_k, hkv, n_tokens, hd_k * es, qkv->nb[1], static_cast<size_t>(hd_k * nh) * es));
             ggml_tensor * v = ggml_view_3d(ctx, qkv, hd_v, hkv, n_tokens, hd_v * es, qkv->nb[1], static_cast<size_t>(hd_k * (nh + hkv)) * es);
             const int64_t rope_ctx = arch.n_ctx_train > 0 ? arch.n_ctx_train : n_kv;
             q = ops::build_rope(ctx, ops::build_norm(ctx, q, bw.attn_q_norm, nullptr, NormKind::RmsNorm, cfg.norm_eps), out.inp_pos, nullptr, RopeMode::Normal, cfg.rope_dim, rope_ctx, cfg.rope_freq_base, cfg.rope_freq_scale);
@@ -251,12 +256,14 @@ bool build_plamo2_graph(
             if (kc->ne[1] < n_kv || vc->ne[1] < n_kv || kc->ne[0] != hd_k * hkv || vc->ne[0] != hd_v * hkv) {
                 return false;
             }
-            ggml_build_forward_expand(gf, ggml_set_rows(ctx, kc, ggml_view_2d(ctx, k, hd_k * hkv, n_tokens, k->nb[2], 0), out.inp_kv_idxs));
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx, kc, ggml_cont_2d(ctx, k, hd_k * hkv, n_tokens), out.inp_kv_idxs));
             ggml_build_forward_expand(gf, ggml_set_rows(ctx, vc, ggml_cont_2d(ctx, v, hd_v * hkv, n_tokens), out.inp_kv_idxs));
             ggml_tensor * kr = ggml_view_4d(ctx, kc, hd_k, hkv, n_kv, 1, ggml_row_size(kc->type, hd_k), ggml_row_size(kc->type, hd_k * hkv), ggml_row_size(kc->type, hd_k * hkv * kc->ne[1]), 0);
             ggml_tensor * vr = ggml_view_4d(ctx, vc, hd_v, hkv, n_kv, 1, ggml_row_size(vc->type, hd_v), ggml_row_size(vc->type, hd_v * hkv), ggml_row_size(vc->type, hd_v * hkv * vc->ne[1]), 0);
             ggml_tensor * qp = ggml_permute(ctx, ggml_reshape_4d(ctx, q, hd_k, nh, n_tokens, 1), 0, 2, 1, 3);
-            ggml_tensor * kq = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, ggml_permute(ctx, kr, 0, 2, 1, 3), qp), out.inp_mask, 1.0f / std::sqrt(static_cast<float>(hd_v)), 0.0f);
+            ggml_tensor * kq = ggml_mul_mat(ctx, ggml_permute(ctx, kr, 0, 2, 1, 3), qp);
+            ggml_prec_set_acc(kq, GGML_PREC_F32);
+            kq = ggml_soft_max_ext(ctx, kq, out.inp_mask, 1.0f / std::sqrt(static_cast<float>(hd_v)), 0.0f);
             ggml_tensor * kqv = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, ggml_permute(ctx, vr, 0, 2, 1, 3))), kq);
             cur = ggml_mul_mat(ctx, bw.wo, ggml_cont_2d(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3), hd_v * nh, n_tokens));
         }

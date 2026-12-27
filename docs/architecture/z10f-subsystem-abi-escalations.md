@@ -102,16 +102,176 @@ This document separates:
 
 ---
 
-## 8. Owner Decision Packet (Z11+ Scope & Frozen ABI v1 Escalations)
+## 8. Owner Decision Proposal (`D-ABI-1`, `D-ABI-2`, `D-ABI-3`, `D-SUB-4`)
 
-Zero breaking changes were made to `include/zwaan_engine.h` (`ZWAAN_ENGINE_ABI_VERSION = 1u`, `47/47` symbols frozen). Every remaining `PARTIAL` or `UNSUPPORTED` hybrid/encoder/multimodal/encoder-decoder/looped/diffusion/speculative architecture is listed below with its pinned upstream reference (`scratch/llama.cpp-v240/src/models/`) and required owner decision.
+Zero breaking changes have been made to `include/zwaan_engine.h` (`ZWAAN_ENGINE_ABI_VERSION = 1u`, `47/47` symbols frozen). Real-model Tesla T4 SM75 closure (`docs/measurements/z10f-colab-sm75/closure-recheck/`, `COLAB_INDEPENDENT_HW`) verified `falcon-h1`, `rwkv6`, `rwkv7`, `mamba`, `mamba2`, `lfm2`, and `granitehybrid` end-to-end on SM75 GPU + Xeon CPU (`33/34 OK`), while `plamo2` verified `CPU_ONLY_OK` (Wave A1 adds missing `GGML_PREC_F32` on `kq` + contiguous `rms_norm`/`set_rows` inputs pending Wave B SM75 GPU recheck).
 
-| Decision ID | Scope / Subsystem | Exact Registry IDs (Status) | Pinned Upstream Reference | Concrete ABI v1 / Substrate Blocker | Recommended Option |
+This proposal does **not** automatically defer any decision below. Each item offers three explicit owner-selectable timing tracks:
+- **`Pre-v0.1.0`** — expand scope before tagging `v0.1.0` (delays RC release; adds real-model validation & cross-OS ABI surface work).
+- **`v0.2.0 additive minor`** — ship `v0.1.0` on frozen 47-symbol ABI v1, then deliver additive backward-compatible APIs/headers in `v0.2.0` (zero breaking changes to existing callers).
+- **`Deferred`** — keep fail-closed indefinitely until real checkpoints, hardware, or product demand justify investment.
+
+### Summary Matrix
+
+| Decision ID | Scope | Exact Registry IDs (Status) | Upstream Ref (`llama.cpp-v240/src/`) | ABI Impact | Est. Cost |
 | --- | --- | --- | --- | --- | --- |
-| **`D-ABI-1`** | Bidirectional Encoders, Embeddings & Rerankers | `bert`, `modern-bert`, `nomic-bert`, `jina-bert-v2`, `gritlm` (`PARTIAL`, primitives verified); `nomic-bert-moe`, `jina-bert-v3`, `neo-bert`, `eurobert`, `gemma-embedding`, `gemma-embedding2`, `llama-embed`, `pangu-embedded`, `t5encoder` (`UNSUPPORTED`) | `bert.cpp`, `modern-bert.cpp`, `nomic-bert.cpp`, `nomic-bert-moe.cpp`, `jina-bert-v2.cpp`, `jina-bert-v3.cpp`, `neo-bert.cpp`, `eurobert.cpp`, `gemma-embedding.cpp`, `gemma-embedding2.cpp`, `llama-embed.cpp`, `pangu-embed.cpp`, `t5encoder.cpp` (`gritlm`: not in `1579b02`) | `zwaan_engine.h` exposes LM-head `[vocab_size]` logits only (`zwaan_context_get_logits_view`); no `pooling_type`, `l2_normalize`, `token_type_ids`, padding mask, or KV-less `EncoderRunner` lifecycle. `jina-bert-v3` adds task LoRA; `t5encoder` adds relative bucket bias; `nomic-bert-moe` adds MoE routing. | **Approve additive Z11 ABI** (`zwaan_embedding_params_t`, `zwaan_encode_batch_t`, `zwaan_context_get_embeddings_view`) reusing `zwaan_encoder_ops.cpp`; defer `jina-bert-v3`/`t5encoder` to phase 2. |
-| **`D-ABI-2`** | Multimodal Vision / Audio / OCR & `mmproj` | `gemma3n`, `mllama`, `chameleon`, `llava`, `qwen2vl`, `qwen3vl`, `qwen3vlmoe`, `pixtral`, `minicpmv`, `internvl`, `moondream`, `clip-mmproj`, `cogvlm`, `hunyuan_vl`, `deepseek2-ocr`, `paddleocr` (all `UNSUPPORTED`) | `gemma3n.cpp`, `chameleon.cpp`, `qwen2vl.cpp`, `qwen3vl.cpp`, `qwen3vlmoe.cpp`, `clip.cpp`, `cogvlm.cpp`, `hunyuan-vl.cpp`, `deepseek2ocr.cpp`, `paddleocr.cpp`, `tools/mtmd/models/{llava,pixtral,minicpmv}.cpp` (`mllama`/`moondream`/`internvl`: not in `1579b02`) | `zwaan_model_load()` accepts one GGUF (no `mmproj` sidecar); `zwaan_batch_view_t` accepts `int32_t` tokens only (no image/audio/video tensors or `(t,h,w)` M-RoPE spans); no ViT/SigLIP/Conformer encoder or 4 GB VRAM budget admission. `mllama` needs persistent cross-KV; `gemma3n` adds AltUp/Laurel/MatFormer + multi-layer PLE; `chameleon` adds VQ image tokens. | **Approve separate `include/zwaan_mm.h`** sidecar ABI in Z11+ (keeping `zwaan_engine.h` text-only); zero `libmtmd` dep. Keep all 16 fail-closed until real GGUFs + 4 GB VRAM admission exist. |
-| **`D-ABI-3`** | Encoder-Decoder Split Graph | `t5` (`UNSUPPORTED`) | `t5.cpp` | Requires dual bidirectional-encoder + causal-decoder execution, immutable `seq_id -> encoder_hidden` cross-KV memory, rollback/checkpoint semantics spanning self-KV + cross-KV, and relative position bucket bias (`attn_rel_b.weight`). | **Defer unless seq2seq is requested**; if approved, add `zwaan_encdec_encode(ctx, seq_id, src_tokens, n_src)` in Z11+ rather than bending `zwaan_eval_prefill()`. |
-| **`D-SUB-4`** | Looped, Draft/Speculative, Diffusion, Linear-Hybrid & Ternary GPU | `kimi-linear` (`PARTIAL`); `kimi-k3`, `kimi-k31`, `lfm3`, `minimax-01`, `minimax-m1`, `inkling2`, `inkling2_loop`, `gemma4-assistant`, `eagle3` (sidecar), `dream`, `llada`, `llada-moe`, `rnd1` (`UNSUPPORTED`); `bitnet` CUDA/`I2_S`/`#37` PPL (`PARTIAL`) | `kimi-linear.cpp`, `kimi-k3.cpp`, `kimi-k31.cpp`, `lfm3.cpp`, `minimax-01.cpp`, `inkling2.cpp`, `inkling2-loop.cpp`, `gemma4-assistant.cpp`, `eagle3.cpp`, `dream.cpp`, `llada.cpp`, `llada-moe.cpp`, `rnd1.cpp`, `bitnet.cpp` (`minimax-m1`: not in `1579b02`) | (a) `kimi-linear`/`kimi-k3`/`kimi-k31`: asymmetric NoPE MLA KV widths (`kv_lora_rank + rope_dim` vs `kv_lora_rank`), 3D/4D `ssm_conv1d_{q,k,v}`, `ssm_a` `[1,n_head]` + sparse indexer; no local GGUF. (b) `lfm3`: `llama_memory_hybrid_iswa` + per-layer `rope_freqs` + `wqkv_gate` + sandwich norms + non-causal `decision` mode; no local GGUF. (c) `minimax-01`/`m1`: Lightning Attention needs custom `llm_graph_input_la` inputs (`inp_slopes`, `inp_q_decay`, `inp_k_decay`, `inp_diag_decay`), absent from `ggml-1579b02`. (d) `inkling2`/`inkling2_loop`: ShortConv + rel-pos bias + SiTU + QK clip + virtual-slot loop KV expansion (`n_slot = n_phys + (n_passes-1)*(core_end-core_start)`) + loop controllers. (e) `gemma4-assistant`/`eagle3`: draft/MTP hidden-state input/output speculative sidecar contract outside `zwaan_engine.h`. (f) `dream`/`llada`/`llada-moe`/`rnd1`: non-autoregressive masked diffusion (bidirectional iterative remasking loop incompatible with causal `zwaan_eval_decode()`). (g) `bitnet`: pinned `ggml-cuda 1579b02` lacks `TQ1_0`/`TQ2_0` matmul kernels; `I2_S` absent; real BitNet GGUF PPL gate (#37) pending. | **Keep fail-closed** in Z10-Final. Authorize targeted Z11+ items only when real GGUFs + cooling-cleared GPU hardware exist: prioritize `kimi-linear`/`lfm3` only after real GGUFs arrive; treat `bitnet` CUDA as a `ggml` substrate upgrade decision; keep masked diffusion (`dream`/`llada`/`rnd1`) in a separate non-causal runner API if ever requested. |
+| **`D-ABI-1`** | Bidirectional Encoders, Embeddings & Rerankers | `PARTIAL`: `bert`, `modern-bert`, `nomic-bert`, `jina-bert-v2`, `gritlm`; `UNSUPPORTED`: `nomic-bert-moe`, `jina-bert-v3`, `neo-bert`, `eurobert`, `gemma-embedding`, `gemma-embedding2`, `llama-embed`, `t5encoder` | `models/{bert,modern-bert,nomic-bert,nomic-bert-moe,jina-bert-v2,jina-bert-v3,neo-bert,eurobert,gemma-embedding,gemma-embedding2,llama-embed,t5encoder}.cpp` (`gritlm`: not in `1579b02`) | Additive optional symbols (keeps 47/47 v1 intact) | Medium: `6–9` files, `~700–1,100 LOC` |
+| **`D-ABI-2`** | Multimodal Vision / Audio / OCR & `mmproj` | `UNSUPPORTED` (`16`): `gemma3n`, `mllama`, `chameleon`, `llava`, `qwen2vl`, `qwen3vl`, `qwen3vlmoe`, `pixtral`, `minicpmv`, `internvl`, `moondream`, `clip-mmproj`, `cogvlm`, `hunyuan_vl`, `deepseek2-ocr`, `paddleocr` | `models/{gemma3n,chameleon,qwen2vl,qwen3vl,qwen3vlmoe,clip,cogvlm,hunyuan-vl,deepseek2ocr,paddleocr}.cpp`, `tools/mtmd/models/{llava,pixtral,minicpmv}.cpp` (`mllama`/`moondream`/`internvl`: not in `1579b02`) | New sidecar header `include/zwaan_mm.h` (keeps `zwaan_engine.h` text-only) | High: `12–18` files, `~2,500–4,500 LOC` |
+| **`D-ABI-3`** | Encoder-Decoder Split Graph | `UNSUPPORTED` (`1`): `t5` | `models/t5.cpp` | Additive optional `zwaan_encdec_*` symbols (or separate `include/zwaan_encdec.h`) | Medium-High: `7–10` files, `~900–1,400 LOC` |
+| **`D-SUB-4`** | Linear-Hybrid, Looped, Speculative/Draft, Diffusion & Ternary GPU | `PARTIAL`: `kimi-linear`, `bitnet` (CUDA/`I2_S`/`#37`); `UNSUPPORTED`: `kimi-k3`, `kimi-k31`, `lfm3`, `minimax-01`, `minimax-m1`, `inkling2`, `inkling2_loop`, `gemma4-assistant`, `dream`, `llada`, `llada-moe`, `rnd1` (plus `eagle3` sidecar) | `models/{kimi-linear,kimi-k3,kimi-k31,lfm3,minimax-01,inkling2,inkling2-loop,gemma4-assistant,eagle3,dream,llada,llada-moe,rnd1,bitnet}.cpp` (`minimax-m1`: not in `1579b02`) | Mostly internal/substrate (`kimi-*`, `lfm3`, `bitnet` CUDA); additive sidecar API for `eagle3`/`gemma4-assistant` & non-causal diffusion | Medium to Very High (per sub-family, see §8.4) |
+
+> Other registry entries outside this packet: `plamo2` (`PARTIAL`, Wave A1 fix pending SM75 GPU recheck), `gemma4-moe`/`qwen4exp` (`PARTIAL`, owned by `arch-dense`), and remaining dense/MoE `UNSUPPORTED` entries (`mobilellm`, `gptj`, `graniteswitch`, `glm-dsa`, `deepseek32`, `deepseek4`, `deepseek41`, `minimax-m3`, `hy_v4`, `hy_v4_flash`, `bailingmoe3`, `mistral4`, `mistral-large4`, `glm5-next`) tracked by `arch-dense`.
+
+---
+
+### 8.1 `D-ABI-1` — Bidirectional Encoders, Embeddings & Rerankers
+
+- **Proposed Design (additive optional v1.x symbols; zero `libllama`/`libgomp`):**
+  ```c
+  typedef enum zwaan_pooling_type {
+      ZWAAN_POOLING_NONE = 0, ZWAAN_POOLING_MEAN = 1,
+      ZWAAN_POOLING_CLS  = 2, ZWAAN_POOLING_LAST = 3, ZWAAN_POOLING_RANK = 4
+  } zwaan_pooling_type_t;
+
+  typedef struct zwaan_embedding_params {
+      uint32_t struct_size;
+      uint32_t abi_version;      /* ZWAAN_ENGINE_ABI_VERSION (1u) */
+      uint32_t pooling_type;     /* zwaan_pooling_type_t */
+      bool     l2_normalize;
+      bool     bidirectional;    /* false => causal (GritLM gen mode) */
+      uint8_t  _pad[2];
+  } zwaan_embedding_params_t;
+
+  typedef struct zwaan_encode_batch {
+      uint32_t               struct_size;
+      uint32_t               abi_version;
+      const zwaan_token_t *  tokens;
+      const zwaan_pos_t *    positions;
+      const zwaan_seq_id_t * seq_ids;        /* NULL => all seq 0 */
+      const uint8_t *        token_type_ids; /* NULL => all 0 (sentence pair) */
+      const uint8_t *        attn_mask;      /* NULL => no padding mask */
+      size_t                 n_tokens;
+  } zwaan_encode_batch_t;
+
+  typedef struct zwaan_embedding_view {
+      uint32_t      struct_size;
+      uint32_t      abi_version;
+      const float * data;       /* borrowed host ptr owned by ctx; NEVER free */
+      int32_t       n_rows;     /* n_seqs when pooled, n_tokens when NONE */
+      int32_t       n_embd;     /* 1 when ZWAAN_POOLING_RANK */
+      uint64_t      generation;
+  } zwaan_embedding_view_t;
+
+  ZWAAN_API zwaan_status_t zwaan_encode_context_create(
+      zwaan_model_t * model, const zwaan_context_params_t * cp,
+      const zwaan_embedding_params_t * ep, zwaan_context_t ** out_ctx);
+  ZWAAN_API zwaan_status_t zwaan_eval_encode(
+      zwaan_context_t * ctx, const zwaan_encode_batch_t * batch);
+  ZWAAN_API zwaan_status_t zwaan_context_get_embeddings_view(
+      zwaan_context_t * ctx, zwaan_seq_id_t seq_id, zwaan_embedding_view_t * out_view);
+  ```
+  Backed internally by a KV-less `EncoderRunner` wrapping the already-tested `encoder::build_bidirectional_encoder_graph()` (`engine/src/zwaan_encoder_ops.cpp`). Phase 1 covers the 5 already-primitive-verified families + `neo-bert`/`eurobert`/`llama-embed`/`gemma-embedding*`; Phase 2 adds `nomic-bert-moe` (MoE routing), `jina-bert-v3` (task LoRA), and `t5encoder` (relative bucket bias).
+- **Implementation Cost:** `6–9` files (`zwaan_encoder_runner.{h,cpp}`, `zwaan_native_abi_encode.cpp`, `zwaan_engine.h`, `rust/crates/zwaan-core/src/ffi.rs`, `zwaan/_ffi.py`, `test_zwaan_arch_encoder_embed.cpp`), **`~700–1,100 LOC`**. Tests: C99 ABI test extension, `bge-small`/`nomic-embed-text` parity test (`cos >= 0.999` vs `llama.cpp`), `zwaand` `/v1/embeddings` HTTP test. Prerequisites: 1–2 un-gated `<500 MiB` BERT/Nomic/ModernBERT GGUFs. Risk: **Low–Medium** (graph primitive already passes `40/0`).
+- **Compatibility Implications:** 100% binary backward-compatible with all 47 existing v1 symbols (`50` exported symbols total, or place in optional `include/zwaan_encode.h` to keep `zwaan_engine.h` literally 47/47). Rust FFI and Python `ctypes` require additive bindings only (nullable/optional lookup if absent). Zero KV-cache memory overhead; minimal 4 GB VRAM activation footprint. Rollback/checkpoint APIs return `ZWAAN_STATUS_UNSUPPORTED` on stateless encoder contexts (fail-closed).
+- **Timing Options:**
+  - `[ ] Pre-v0.1.0` — high user utility (enables local RAG embeddings at launch), adds ~1–2 weeks + real-GGUF Colab check before RC.
+  - `[ ] v0.2.0 additive minor` — *(lowest release risk)* ships text-gen `v0.1.0` cleanly now, then lands additive `/v1/embeddings` with zero ABI breakage.
+  - `[ ] Deferred` — skip embeddings if Zwaan remains decode-only.
+
+### 8.2 `D-ABI-2` — Multimodal Vision / Audio / OCR & `mmproj`
+
+- **Proposed Design (separate sidecar header `include/zwaan_mm.h`; zero `libmtmd`/`libllama`/`libgomp`):**
+  ```c
+  typedef enum zwaan_media_kind { ZWAAN_MEDIA_IMAGE_RGB8 = 1, ZWAAN_MEDIA_AUDIO_PCM_F32 = 2 } zwaan_media_kind_t;
+
+  typedef struct zwaan_mm_params {
+      uint32_t struct_size;
+      uint32_t abi_version;
+      int32_t  n_gpu_layers;
+      int32_t  n_threads;
+      size_t   max_media_vram_bytes; /* fail-closed admission cap (e.g. 4 GB host) */
+  } zwaan_mm_params_t;
+
+  typedef struct zwaan_media_desc {
+      uint32_t     struct_size;
+      uint32_t     abi_version;
+      uint32_t     kind;       /* zwaan_media_kind_t */
+      uint32_t     n_channels; /* 3 RGB or 1 mono PCM */
+      uint32_t     width;      /* or sample_count for audio */
+      uint32_t     height;     /* 1 for audio */
+      const void * data;
+      size_t       data_bytes;
+  } zwaan_media_desc_t;
+
+  typedef struct zwaan_media_embd_handle zwaan_media_embd_t; /* opaque: holds soft-tokens + (t,h,w) M-RoPE spans or cross-KV */
+  typedef struct zwaan_mm_context        zwaan_mm_context_t;
+
+  typedef struct zwaan_mixed_batch {
+      uint32_t                    struct_size;
+      uint32_t                    abi_version;
+      const zwaan_token_t *       tokens;
+      const zwaan_pos_t *         positions;  /* or M-RoPE 3x stride when flags set */
+      const zwaan_media_embd_t * const * media_spans;
+      const size_t *              media_offsets;
+      size_t                      n_tokens;
+      size_t                      n_media;
+  } zwaan_mixed_batch_t;
+
+  ZWAAN_API zwaan_status_t zwaan_mm_load(zwaan_engine_t * eng, const char * mmproj_path, const zwaan_mm_params_t * mp, zwaan_mm_context_t ** out_mm);
+  ZWAAN_API void           zwaan_mm_free(zwaan_mm_context_t * mm);
+  ZWAAN_API zwaan_status_t zwaan_mm_encode_media(zwaan_mm_context_t * mm, const zwaan_media_desc_t * desc, zwaan_media_embd_t ** out_embd);
+  ZWAAN_API void           zwaan_media_embd_free(zwaan_media_embd_t * embd);
+  ZWAAN_API zwaan_status_t zwaan_eval_mixed_batch(zwaan_context_t * ctx, const zwaan_mixed_batch_t * batch);
+  ```
+  Pure-`libggml` ViT/SigLIP/Conformer encoders (`ggml_conv_2d`/`im2col_3d`, non-causal patch attn, spatial merge/pixel-shuffle). `qwen2vl`/`qwen3vl*` reuse existing 4-section `IMRoPE`; `mllama` adds persistent cross-KV; `gemma3n` adds AltUp/Laurel/MatFormer + multi-layer PLE; `chameleon` adds discrete VQ tokens.
+- **Implementation Cost:** `12–18` files (new `libzwaan_mm` module or optional target), **`~2,500–4,500 LOC`**. Tests: synthetic patch-conv/projector tests, real `llava`/`qwen2vl`/`gemma3` `mmproj` smoke + golden logits, 4 GB VRAM OOM/fail-closed admission test, Rust `zwaan-core` + `zwaand` multipart/base64 image route tests. Prerequisites: real paired text+`mmproj` GGUFs + cooling-cleared GPU for ViT activation spikes. Risk: **High** (largest subsystem; per-VLM preprocessing/tiling bugs dominate).
+- **Compatibility Implications:** Keeping `zwaan_mm.h` as a separate sidecar library/header preserves `include/zwaan_engine.h` (`47/47`) untouched with zero impact on text-only builds, wheel size, or C99 ABI users. Rust/Python bind it via an optional feature/module. **4 GB VRAM impact:** ViT patch activations can spike `300–1,500 MiB` — MUST be admitted explicitly in `estimate_native_memory()` and `ZwaanBufferPool` (`max_media_vram_bytes`). Prefix rollback invalidates media spans past `n_past` cleanly.
+- **Timing Options:**
+  - `[ ] Pre-v0.1.0` — blocks `v0.1.0` by weeks; not recommended unless launch explicitly requires VLM support.
+  - `[ ] v0.2.0 additive minor` — start with `clip-mmproj` + `llava`/`gemma3` soft-token injection only, then `qwen2vl`/`qwen3vl` M-RoPE, then `mllama`/`chameleon`.
+  - `[ ] Deferred` — keep all 16 `UNSUPPORTED` fail-closed until text-only `v0.1.0` stabilizes on SM86 + SM75.
+
+### 8.3 `D-ABI-3` — Encoder-Decoder Split Graph (`t5`)
+
+- **Proposed Design (additive optional symbols in `zwaan_engine.h` or `include/zwaan_encdec.h`):**
+  ```c
+  typedef struct zwaan_encdec_params {
+      uint32_t struct_size;
+      uint32_t abi_version;
+      int32_t  max_src_tokens;
+      uint32_t _pad;
+  } zwaan_encdec_params_t;
+
+  ZWAAN_API zwaan_status_t zwaan_encdec_encode(
+      zwaan_context_t * ctx, zwaan_seq_id_t seq_id,
+      const zwaan_token_t * src_tokens, size_t n_src,
+      const zwaan_encdec_params_t * params);
+  ZWAAN_API zwaan_status_t zwaan_encdec_clear_encoder_state(
+      zwaan_context_t * ctx, zwaan_seq_id_t seq_id);
+  ```
+  Adds T5 relative position bucket bias op (`attn_rel_b.weight`), immutable per-`seq_id` cross-attention K/V slab separate from decoder self-KV, and decoder graph cross-attention layers reusing `zwaan_eval_decode()`.
+- **Implementation Cost:** `7–10` files, **`~900–1,400 LOC`**. Tests: relative bucket parity test, synthetic enc-dec encode/decode/rollback/isolation tests, real `flan-t5-small` parity. Prerequisites: 1 real T5 GGUF (`<500 MiB`). Risk: **Medium** (rollback & prefix-sharing semantics split cleanly between self-KV and immutable cross-KV, but `t5` demand is narrow compared to causal LLMs).
+- **Compatibility Implications:** 100% binary backward-compatible with v1 (`47/47` intact). Adds optional `zwaan_encdec_*` bindings in Rust/Python only if enabled. Moderate memory increase (`2 * n_layers * n_src * n_head_kv * hd` cross-KV per active seq), accounted in `estimate_native_memory()`. `zwaan_kv_rollback()` truncates decoder self-KV without dropping cross-KV; `zwaan_seq_reset()` clears both.
+- **Timing Options:**
+  - `[ ] Pre-v0.1.0` — low ROI vs delaying RC; only choose if seq2seq translation/summarization is a hard v0.1.0 requirement.
+  - `[ ] v0.2.0 additive minor` — pairs well with `D-ABI-1` Phase 2 because both share T5 relative position bucket bias (`t5encoder`).
+  - `[ ] Deferred` — keep `t5` `UNSUPPORTED` until an explicit seq2seq request lands.
+
+### 8.4 `D-SUB-4` — Linear-Hybrid, Looped, Speculative/Draft, Diffusion & Ternary GPU
+
+Sub-items have independent designs, costs, and ABI impacts (owner may choose per row):
+- **(a) `kimi-linear` (`PARTIAL`), `kimi-k3`, `kimi-k31` (`UNSUPPORTED`):** *Internal only (no ABI change).* Requires asymmetric K/V widths in `NativeKvCache`/`PagedKvCache` (`kv_lora_rank + rope_dim` vs `kv_lora_rank`), 3D/4D `ssm_conv1d_{q,k,v}`, `ssm_a` `[1,n_head]`, sparse indexer for `k3`/`k31`. Cost: `6–9` files, `~800–1,500 LOC`. Needs real GGUFs (`k3` is 2.8T — impractical on 4 GB VRAM). Risk: Medium.
+- **(b) `lfm3` (`UNSUPPORTED`):** *Internal only (no ABI change).* `llama_memory_hybrid_iswa` (ShortConv + mixed full/SWA attn + per-layer `rope_freqs` + `wqkv_gate` + sandwich norms; non-causal `decision` mode would share `D-ABI-1`). Cost: `5–7` files, `~500–800 LOC`. Needs real `lfm3` GGUF. Risk: Medium.
+- **(c) `minimax-01`, `minimax-m1` (`UNSUPPORTED`):** *GGML substrate gap.* Lightning Attention requires `llm_graph_input_la` (`inp_slopes`, `inp_q_decay`, `inp_k_decay`, `inp_diag_decay`) + custom recurrent KV kernel absent from pinned `ggml-1579b02`. Cost: `~600–1,000 LOC` + GGML op upgrade (`minimax-01` is 456B MoE). Risk: High.
+- **(d) `inkling2`, `inkling2_loop` (`UNSUPPORTED`):** *Internal only (no ABI change).* ShortConv + rel-pos bias + SiTU + QK clip; `inkling2_loop` expands virtual KV/conv slots (`n_slot = n_phys + (n_passes-1)*(core_end-core_start)`) + loop controllers. Cost: `6–8` files, `~700–1,100 LOC`. Needs real GGUFs. Risk: Medium.
+- **(e) `gemma4-assistant` (`UNSUPPORTED`), `eagle3` (sidecar):** *Additive sidecar API (`include/zwaan_spec.h` or v2).* Needs hidden-state capture/injection hooks (`zwaan_context_get_hidden_view`, `zwaan_draft_eval_with_hidden`) to wire draft/MTP sidecars behind `zwaan_engine.h` without exposing internal buffers. Cost: `8–12` files, `~900–1,500 LOC`. Risk: Medium–High (rollback + KV truncation coordination between target & draft).
+- **(f) `dream`, `llada`, `llada-moe`, `rnd1` (`UNSUPPORTED`):** *New non-causal runner API (incompatible with `zwaan_eval_decode`).* Masked diffusion runs iterative bidirectional remasking (`zwaan_diffusion_step(ctx, tokens, mask, step, &out_probs)`). Cost: `6–9` files, `~900–1,400 LOC`. Risk: Medium (separate serving scheduler contract; no KV cache).
+- **(g) `bitnet` CUDA / `I2_S` / `#37` PPL (`PARTIAL`, CPU `VERIFIED_SYNTHETIC`):** *GGML substrate upgrade (no ABI change).* Pinned `ggml-cuda 1579b02` lacks `TQ1_0`/`TQ2_0` matmul kernels and `I2_S` enum (and `microsoft/bitnet-b1.58-2B-4T-gguf` ships `I2_S` only). Cost: `~400–800 LOC` custom CUDA kernel (or upstream GGML bump) + real `TQ1_0`/`TQ2_0` GGUF PPL gate (#37). Risk: Medium (ternary dequantization perf & numerical parity).
+- **Compatibility Implications:** Sub-items (a), (b), (d), and (g) keep all 47 v1 symbols untouched and preserve existing rollback/VRAM accounting (except `inkling2_loop` multiplies slot KV budget by `n_passes`). Sub-items (c) and (g) require modifying or bumping pinned `ggml-1579b02` (impacts SBOM/provenance pinning). Sub-items (e) and (f) require additive optional sidecar headers so v1 callers remain 100% binary compatible.
+- **Timing Options:**
+  - `[ ] Pre-v0.1.0` — only feasible for narrow `bitnet` real-model check if a `TQ1_0`/`TQ2_0` GGUF is supplied; NOT recommended for (a)–(f).
+  - `[ ] v0.2.0 additive minor` — prioritize (a) `kimi-linear` or (b) `lfm3` first when real GGUFs exist, then (e) `eagle3`/`gemma4-assistant` speculative sidecar if decode speed demands it, and (g) `bitnet` CUDA when evaluating a pinned GGML substrate bump.
+  - `[ ] Deferred` — keep all fail-closed until real GGUFs, cooling-cleared GPU hardware, or explicit GGML-upgrade approval arrive.
 
 > Note: Dense/MoE catalog entries (`gemma4-moe`, `qwen4exp`, and remaining dense/MoE `UNSUPPORTED` entries in `compatibility-registry.json`) are owned by `arch-dense` and excluded from this hybrid/subsystem packet.
 

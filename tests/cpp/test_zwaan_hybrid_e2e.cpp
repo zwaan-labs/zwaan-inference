@@ -486,7 +486,56 @@ void run_c_abi_e2e(const std::string & dir, const Spec & s) {
         wo.n_gpu_layers = 0; wo.use_mmap = false;
         std::unique_ptr<zwaan::native::NativeWeightModel> wm;
         auto mr = zwaan::native::NativeWeightModel::load(path, wo, wm);
-        check(mr.ok && wm != nullptr, s.arch + " NativeWeightModel::load(ckpt): " + mr.error);
+        check(mr.ok && wm != nullptr, label + " NativeWeightModel::load(ckpt): " + mr.error);
+        if (mr.ok && wm && s.arch == "plamo2") {
+            // Structural CUDA-safety invariants for plamo2 (F16 KV, contiguous rms_norm/set_rows inputs, F32 kq accum).
+            zwaan::native::RecurrentStoreConfig rcfg{};
+            std::string rerr;
+            check(zwaan::native::ssm::build_recurrent_store_config(wm->arch(), 2, false, false, rcfg, &rerr), label + " graph recr cfg: " + rerr);
+            zwaan::native::ZwaanBufferPool pool;
+            ggml_backend_dev_t cdev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            ggml_backend_t cbe = cdev ? ggml_backend_dev_init(cdev, nullptr) : nullptr;
+            check(cbe != nullptr, label + " graph cpu backend init");
+            zwaan::native::RecurrentStateStore rstore;
+            const auto rst = cbe ? rstore.allocate(pool, nullptr, nullptr, cbe, rcfg, &rerr) : zwaan::native::RecurrentStatus::InternalError;
+            check(rst == zwaan::native::RecurrentStatus::Ok, label + " graph recr allocate: " + rerr);
+            if (rst == zwaan::native::RecurrentStatus::Ok) {
+                ggml_init_params gp{8ULL << 20, nullptr, true};
+                ggml_context * gctx = ggml_init(gp);
+                ggml_cgraph * gf = ggml_new_graph_custom(gctx, 2048, false);
+                const auto & a = wm->arch();
+                std::vector<ggml_tensor *> kl(static_cast<size_t>(a.n_layers), nullptr), vl(static_cast<size_t>(a.n_layers), nullptr);
+                for (int64_t il = 0; il < a.n_layers; ++il) {
+                    if (a.kv_source_at(il) >= -1) {
+                        const int64_t w_k = a.head_kv_at(il) * a.head_dim_k_at(il);
+                        const int64_t w_v = a.head_kv_at(il) * a.head_dim_v_at(il);
+                        kl[static_cast<size_t>(il)] = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, w_k, 16);
+                        vl[static_cast<size_t>(il)] = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, w_v, 16);
+                    }
+                }
+                zwaan::native::Z10fHybridGraphInputs hi{};
+                const std::vector<int32_t> oids = {0};
+                check(zwaan::native::build_z10f_hybrid_graph(gctx, gf, *wm, rstore, kl, vl, 1, 1, 1, 8, oids, hi), label + " graph build(F16 KV, dec=1)");
+                int n_rms = 0, n_sr = 0, n_kq = 0;
+                bool rms_cont_ok = true, sr_cont_ok = true, kq_f32_ok = true;
+                const int n_nodes = ggml_graph_n_nodes(gf);
+                for (int ni = 0; ni < n_nodes; ++ni) {
+                    ggml_tensor * nd = ggml_graph_node(gf, ni);
+                    if (nd->op == GGML_OP_RMS_NORM) { ++n_rms; if (!ggml_is_contiguous(nd->src[0])) { rms_cont_ok = false; } }
+                    if (nd->op == GGML_OP_SET_ROWS) { ++n_sr; if (!ggml_is_contiguous(nd->src[1])) { sr_cont_ok = false; } }
+                    if (nd->op == GGML_OP_SOFT_MAX && nd->src[0] && nd->src[0]->op == GGML_OP_MUL_MAT) {
+                        ++n_kq;
+                        if (ggml_prec_get_acc(nd->src[0]) != GGML_PREC_F32) { kq_f32_ok = false; }
+                    }
+                }
+                check(n_rms > 0 && rms_cont_ok, label + " all GGML_OP_RMS_NORM inputs contiguous");
+                check(n_sr > 0 && sr_cont_ok, label + " all GGML_OP_SET_ROWS src1 contiguous");
+                check(n_kq > 0 && kq_f32_ok, label + " attention kq mul_mat uses GGML_PREC_F32");
+                ggml_free(gctx);
+                rstore.destroy();
+            }
+            if (cbe) { ggml_backend_free(cbe); }
+        }
         if (mr.ok && wm) {
             zwaan::native::Qwen2ContextConfig qc{};
             qc.n_ctx = 32; qc.n_ubatch = 8; qc.n_seq_max = 2;

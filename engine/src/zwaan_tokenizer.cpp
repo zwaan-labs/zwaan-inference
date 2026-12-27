@@ -4,6 +4,7 @@
 // in zwaan_tokenizer_spm.cpp, chat templates + clean_spaces in zwaan_chat_template.cpp.
 
 #include "zwaan_tokenizer.h"
+#include "zwaan_tokenizer_plamo2.h"
 
 #include <algorithm>
 #include <cctype>
@@ -257,9 +258,16 @@ TokenizerResult ZwaanTokenizer::load(
         tok->pre_type_ = pre_hint.empty() ? "default" : pre_hint;
         tok->escape_whitespaces_ = true; tok->add_eos_token_ = true;
         tok->bos_token_id_ = -1; tok->eos_token_id_ = 1; tok->unk_token_id_ = 2; tok->pad_token_id_ = 0;
+    } else if (tok_model == "plamo2" || tok_model == "plamo3") {
+        tok->vocab_kind_ = detail::VocabKind::Plamo2;
+        tok->pre_kind_ = detail::PreKind::Default;
+        tok->pre_type_ = pre_hint.empty() ? "default" : pre_hint;
+        tok->add_space_prefix_ = false; tok->escape_whitespaces_ = false;
+        tok->clean_spaces_ = false; tok->add_bos_token_ = false; tok->add_eos_token_ = false;
+        tok->bos_token_id_ = -1; tok->eos_token_id_ = -1; tok->unk_token_id_ = -1;
     } else {
         return {false, "unsupported tokenizer.ggml.model '" + tok_model +
-                       "' (supports 'gpt2', 'gemma4', 'llama' SPM, 't5' UGM)"};
+                       "' (supports 'gpt2', 'gemma4', 'llama' SPM, 't5' UGM, 'plamo2', 'plamo3')"};
     }
 
     auto tokens_it = raw.key_type.find("tokenizer.ggml.tokens");
@@ -310,8 +318,9 @@ TokenizerResult ZwaanTokenizer::load(
         for (float s : tok->scores_) {
             if (!std::isfinite(s)) { return {false, "non-finite value in 'tokenizer.ggml.scores'"}; }
         }
-    } else if (tok->vocab_kind_ == detail::VocabKind::Spm || tok->vocab_kind_ == detail::VocabKind::Ugm) {
-        return {false, "GGUF missing required 'tokenizer.ggml.scores' for SentencePiece/UGM"};
+    } else if (tok->vocab_kind_ == detail::VocabKind::Spm || tok->vocab_kind_ == detail::VocabKind::Ugm ||
+               tok->vocab_kind_ == detail::VocabKind::Plamo2) {
+        return {false, "GGUF missing required 'tokenizer.ggml.scores' for SentencePiece/UGM/PLaMo2"};
     }
     if (tok->vocab_kind_ == detail::VocabKind::Ugm && raw.has_charsmap) {
         const uint32_t ct = raw.arr_type.at("tokenizer.ggml.precompiled_charsmap");
@@ -431,6 +440,10 @@ TokenizerResult ZwaanTokenizer::load(
         auto ures = detail::ugm_build_model(tok->id_to_token_, tok->token_types_, tok->token_flags_,
                                             tok->scores_, raw.precompiled_charsmap, tok->ugm_);
         if (!ures.ok) { return ures; }
+    } else if (tok->vocab_kind_ == detail::VocabKind::Plamo2) {
+        const bool pre_seg = (tok->tokenizer_model_ == "plamo3");
+        auto pres = detail::plamo2_build_model(tok->id_to_token_, tok->token_types_, tok->scores_, pre_seg, tok->plamo2_);
+        if (!pres.ok) { return pres; }
     }
     out_tok = std::move(tok);
     return {true, {}};
@@ -619,6 +632,8 @@ std::vector<int32_t> ZwaanTokenizer::encode(const std::string & text, bool add_s
         } else if (vocab_kind_ == detail::VocabKind::Ugm && ugm_) {
             detail::UgmNormalizeOpts opts{add_space_prefix_, escape_whitespaces_, remove_extra_whitespaces_, treat_ws_as_suffix_, normalizer_nfc_};
             (void)detail::ugm_encode_fragment(*ugm_, frag, unk_token_id_, scores_, token_types_, token_flags_, opts, out);
+        } else if (vocab_kind_ == detail::VocabKind::Plamo2 && plamo2_) {
+            detail::plamo2_encode_fragment(*plamo2_, frag, out);
         } else {
             if (escape_whitespaces_) { detail::replace_all_inplace(frag, " ", 1, detail::kEscapedSpace, 3); }
             if (prepend_first && fit == frags.begin() && frag.rfind(detail::kEscapedSpace, 0) != 0) { frag.insert(0, detail::kEscapedSpace); }
@@ -657,6 +672,8 @@ std::string ZwaanTokenizer::token_to_piece_lstrip(int32_t token_id, int32_t lstr
     } else if (is_byte(token_id)) {
         uint8_t b = 0;
         if (detail::parse_byte_hex_token(raw, b)) { out.assign(1, static_cast<char>(b)); }
+    } else if (vocab_kind_ == detail::VocabKind::Plamo2) {
+        out = raw;
     } else if (vocab_kind_ == detail::VocabKind::Spm || vocab_kind_ == detail::VocabKind::Ugm || escape_whitespaces_) {
         out = raw;
         detail::replace_all_inplace(out, detail::kEscapedSpace, 3, " ", 1);

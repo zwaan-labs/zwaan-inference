@@ -70,6 +70,7 @@ enum class VocabKind : uint8_t {
     RawSpmBpe,
     Spm,
     Ugm,
+    Plamo2,
 };
 
 enum class PreKind : uint8_t {
@@ -128,6 +129,7 @@ struct RawTokKv {
 };
 
 struct UgmModel;
+struct Plamo2Model;
 
 struct UgmNormalizeOpts {
     bool add_space_prefix        = false;
@@ -291,6 +293,7 @@ private:
     std::vector<int32_t>                     special_ids_sorted_;
     std::unordered_set<int32_t>              eog_ids_;
     std::shared_ptr<const detail::UgmModel>  ugm_;
+    std::shared_ptr<const detail::Plamo2Model> plamo2_;
 
     int32_t                                  bos_token_id_  = -1;
     int32_t                                  eos_token_id_  = -1;

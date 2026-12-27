@@ -278,12 +278,13 @@ bool Qwen2Runner::resolve_attention_dispatch(std::string & err_out) {
 
     auto backend_supports_fa = [&](ggml_backend_t be) -> bool {
         if (!be || kv_is_f32) { return false; }
-        auto probe_hd = [&](int64_t hkv, int64_t hd_k, int64_t hd_v, ggml_type tk, ggml_type tv) -> bool {
+        auto probe_hd = [&](int64_t nh, int64_t hkv, int64_t hd_k, int64_t hd_v, ggml_type tk, ggml_type tv) -> bool {
+            if (nh <= 0 || hkv <= 0 || (nh % hkv) != 0) { return false; }
             std::vector<uint8_t> tmp(ggml_tensor_overhead() * 16 + 2048);
             ggml_init_params gp{tmp.size(), tmp.data(), true};
             ggml_context * pctx = ggml_init(gp);
             if (!pctx) { return false; }
-            ggml_tensor * q = ggml_new_tensor_4d(pctx, GGML_TYPE_F32, hd_k, 1, arch.n_head, 1);
+            ggml_tensor * q = ggml_new_tensor_4d(pctx, GGML_TYPE_F32, hd_k, 1, nh, 1);
             ggml_tensor * k = ggml_new_tensor_4d(pctx, tk, hd_k, 256, hkv, 1);
             ggml_tensor * v = ggml_new_tensor_4d(pctx, tv, hd_v, 256, hkv, 1);
             ggml_tensor * m = ggml_new_tensor_4d(pctx, GGML_TYPE_F16, 256, 1, 1, 1);
@@ -295,12 +296,12 @@ bool Qwen2Runner::resolve_attention_dispatch(std::string & err_out) {
             return ok;
         };
         if (arch.n_layers == 0) {
-            return probe_hd(arch.n_head_kv, arch.head_dim_k, arch.head_dim_v, cfg_.kv_type_k, cfg_.kv_type_v);
+            return probe_hd(arch.n_head, arch.n_head_kv, arch.head_dim_k, arch.head_dim_v, cfg_.kv_type_k, cfg_.kv_type_v);
         }
         for (int64_t il = 0; il < arch.n_layers; ++il) {
             if (arch.kv_source_at(il) != -1) { continue; }
             const size_t i = static_cast<size_t>(il);
-            if (!probe_hd(arch.head_kv_at(il), arch.head_dim_k_at(il), arch.head_dim_v_at(il), eff_k[i], eff_v[i])) {
+            if (!probe_hd(arch.head_at(il), arch.head_kv_at(il), arch.head_dim_k_at(il), arch.head_dim_v_at(il), eff_k[i], eff_v[i])) {
                 return false;
             }
         }

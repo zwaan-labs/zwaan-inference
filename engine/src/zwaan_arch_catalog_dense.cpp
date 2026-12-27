@@ -474,6 +474,8 @@ ArchValidationResult finalize_catalog_arch_hparams(const NativeGgufModel & model
                 const int64_t nh = d.n_head_per_layer[static_cast<size_t>(il)];
                 if (nh <= 0) { return fail_arch("openelm invalid per-layer head_count"); }
             }
+        } else if (h_arr && !h_arr->empty()) {
+            return fail_arch("openelm attention.head_count length mismatch vs block_count");
         }
         if (!meta.head_count_kv_per_layer.empty() &&
             static_cast<int64_t>(meta.head_count_kv_per_layer.size()) == d.n_layers) {
@@ -486,6 +488,8 @@ ArchValidationResult finalize_catalog_arch_hparams(const NativeGgufModel & model
                 }
                 if (hkv != d.n_head_kv) { d.has_hetero_kv = true; }
             }
+        } else if (!meta.head_count_kv_per_layer.empty()) {
+            return fail_arch("openelm attention.head_count_kv length mismatch vs block_count");
         }
         if (ff_arr && static_cast<int64_t>(ff_arr->size()) == d.n_layers) {
             d.n_ff_per_layer = *ff_arr;

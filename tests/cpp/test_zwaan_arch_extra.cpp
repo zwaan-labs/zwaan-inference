@@ -85,9 +85,9 @@ struct GgufBuilder {
     ggml_context * ctx  = nullptr;
     DetRng rng;
 
-    GgufBuilder() {
+    GgufBuilder(size_t mem_bytes = 32ULL << 20) {
         gctx = gguf_init_empty();
-        ggml_init_params gp{32ULL << 20, nullptr, false};
+        ggml_init_params gp{mem_bytes, nullptr, false};
         ctx = ggml_init(gp);
     }
     ~GgufBuilder() {
@@ -411,6 +411,249 @@ void test_mxfp4_mul_mat_id_cpu() {
     ggml_backend_free(cpu);
 }
 
+void test_openelm_270m_hetero_heads() {
+    // Mirrors real apple/OpenELM-270M-Instruct per-layer heads (12 % 5 != 0 caught old scalar arch.n_head probe!).
+    const std::vector<uint32_t> nh_arr  = {12, 12, 12, 12, 12, 16, 16, 16, 16, 16, 16, 16, 20, 20, 20, 20};
+    const std::vector<uint32_t> hkv_arr = {3,  3,  3,  3,  3,  4,  4,  4,  4,  4,  4,  4,  5,  5,  5,  5};
+    const std::vector<uint32_t> ff_arr  = {64, 64, 64, 64, 80, 80, 80, 80, 96, 96, 96, 96, 112, 112, 112, 112};
+    constexpr uint32_t n_layers = 16, n_embd = 64, hd = 64, n_vocab = 64, n_ctx = 64;
+
+    GgufBuilder b(64ULL << 20);
+    b.set_str("general.architecture", "openelm");
+    b.set_str("general.name", "z10f_openelm270m_reg");
+    b.set_u32("openelm.block_count", n_layers);
+    b.set_u32("openelm.embedding_length", n_embd);
+    b.set_u32("openelm.attention.key_length", hd);
+    b.set_u32("openelm.attention.value_length", hd);
+    b.set_u32("openelm.context_length", n_ctx);
+    b.set_f32("openelm.attention.layer_norm_rms_epsilon", 1e-5f);
+    b.set_arr_u32("openelm.attention.head_count", nh_arr);
+    b.set_arr_u32("openelm.attention.head_count_kv", hkv_arr);
+    b.set_arr_u32("openelm.feed_forward_length", ff_arr);
+    b.add_vocab(n_vocab);
+    b.add_f32("token_embd.weight", {n_embd, n_vocab});
+    b.add_f32("output_norm.weight", {n_embd}, 0.1f, true);
+    for (uint32_t il = 0; il < n_layers; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        const uint32_t nh = nh_arr[il], hkv = hkv_arr[il], nff = ff_arr[il];
+        b.add_f32(p + "attn_norm.weight", {n_embd}, 0.1f, true);
+        b.add_f32(p + "attn_qkv.weight", {n_embd, (nh + 2 * hkv) * hd}, 0.04f);
+        b.add_f32(p + "attn_q_norm.weight", {hd}, 0.1f, true);
+        b.add_f32(p + "attn_k_norm.weight", {hd}, 0.1f, true);
+        b.add_f32(p + "attn_output.weight", {nh * hd, n_embd}, 0.04f);
+        b.add_f32(p + "ffn_norm.weight", {n_embd}, 0.1f, true);
+        b.add_f32(p + "ffn_gate.weight", {n_embd, nff}, 0.05f);
+        b.add_f32(p + "ffn_up.weight", {n_embd, nff}, 0.05f);
+        b.add_f32(p + "ffn_down.weight", {nff, n_embd}, 0.05f);
+    }
+    const std::string path = tmp_dir().file("openelm_270m_reg.gguf");
+    check(b.write(path), "openelm_270m_reg: write GGUF");
+    std::unique_ptr<NativeWeightModel> wm;
+    auto mr = NativeWeightModel::load(path, WeightMaterializeOptions{}, wm);
+    check(mr.ok, "openelm_270m_reg: load failed: " + mr.error);
+    if (mr.ok) {
+        auto run_case = [&](const char * label, AttentionDispatch disp, bool paged,
+                            std::vector<float> & out_p, std::vector<float> & out_d) -> bool {
+            Qwen2ContextConfig cfg{};
+            cfg.n_ctx = 64; cfg.n_ubatch = 32; cfg.n_threads = 2; cfg.n_threads_batch = 2;
+            cfg.kv_offload = false; cfg.attn_dispatch = disp; cfg.paged_kv = paged;
+            if (paged) { cfg.paged_block_size = 16; cfg.paged_host_blocks = 4; }
+            std::unique_ptr<Qwen2Runner> runner;
+            auto cr = Qwen2Runner::create(*wm, cfg, runner);
+            if (!cr.ok()) { check(false, std::string("openelm_270m_reg ") + label + " create: " + cr.error); return false; }
+            const int32_t prompt[4] = {1, 5, 9, 13};
+            auto er = runner->eval_tokens(prompt, 4, 0, true);
+            if (!er.ok()) { check(false, std::string("openelm_270m_reg ") + label + " prefill: " + er.error); return false; }
+            const int32_t v = runner->vocab_size();
+            out_p.assign(runner->logits_data(-1), runner->logits_data(-1) + v);
+            const int32_t dt = 7;
+            er = runner->eval_tokens(&dt, 1, 4, true);
+            if (!er.ok()) { check(false, std::string("openelm_270m_reg ") + label + " decode: " + er.error); return false; }
+            out_d.assign(runner->logits_data(-1), runner->logits_data(-1) + v);
+            check(all_finite(out_p.data(), out_p.size()) && all_finite(out_d.data(), out_d.size()),
+                  std::string("openelm_270m_reg ") + label + ": finite logits");
+            return true;
+        };
+        std::vector<float> ps, ds, pf, df, pp, dp;
+        if (run_case("Std", AttentionDispatch::Standard, false, ps, ds) &&
+            run_case("FA", AttentionDispatch::FlashAttn, false, pf, df)) {
+            check(max_abs_diff(ps.data(), pf.data(), ps.size()) < 5e-3f &&
+                  max_abs_diff(ds.data(), df.data(), ds.size()) < 5e-3f,
+                  "openelm_270m_reg: Std vs FA parity");
+        }
+        if (run_case("PagedFA", AttentionDispatch::FlashAttn, true, pp, dp) && !ps.empty()) {
+            check(max_abs_diff(ps.data(), pp.data(), ps.size()) < 5e-3f &&
+                  max_abs_diff(ds.data(), dp.data(), ds.size()) < 5e-3f,
+                  "openelm_270m_reg: Std vs PagedFA parity");
+        }
+    }
+
+    // Fail-closed: mismatched openelm head_count_kv array length must reject.
+    GgufBuilder bad;
+    bad.set_str("general.architecture", "openelm");
+    bad.set_u32("openelm.block_count", 16);
+    bad.set_u32("openelm.embedding_length", 64);
+    bad.set_u32("openelm.attention.key_length", 64);
+    bad.set_u32("openelm.attention.value_length", 64);
+    bad.set_u32("openelm.context_length", 64);
+    bad.set_f32("openelm.attention.layer_norm_rms_epsilon", 1e-5f);
+    bad.set_arr_u32("openelm.attention.head_count", nh_arr);
+    bad.set_arr_u32("openelm.attention.head_count_kv", {3u, 4u});
+    bad.set_arr_u32("openelm.feed_forward_length", ff_arr);
+    bad.add_vocab(64);
+    const std::string bad_p = tmp_dir().file("neg_openelm_hkv_len.gguf");
+    if (bad.write(bad_p)) {
+        std::unique_ptr<NativeGgufModel> gm;
+        check(NativeGgufModel::open(bad_p, LoaderOptions{}, gm).ok(), "neg_openelm_hkv_len: open");
+        ModelArchDesc d;
+        check(!extract_and_validate_arch(*gm, d).ok, "neg_openelm_hkv_len: rejected");
+    }
+}
+
+void test_gpt2_reference_parity() {
+    // Independent F32 reference matching llama.cpp gpt2.cpp (pos_embd, LayerNorm, fused wqkv_b, GELU, output_b).
+    constexpr uint32_t L = 2, E = 128, H = 2, HD = 64, FF = 128, V = 32, C = 32;
+    constexpr float eps = 1e-5f;
+    GgufBuilder b(16ULL << 20);
+    b.init_meta("gpt2", L, V, E, H, H, HD, FF, C, /*is_ln=*/true);
+    b.add_f32("token_embd.weight", {E, V});
+    b.add_f32("position_embd.weight", {E, C});
+    b.add_f32("output_norm.weight", {E}, 0.1f, true);
+    b.add_f32("output_norm.bias", {E}, 0.02f);
+    b.add_f32("output.weight", {E, V});
+    b.add_f32("output.bias", {V}, 0.02f);
+    for (uint32_t il = 0; il < L; ++il) {
+        add_std_layers(b, "blk." + std::to_string(il) + ".", E, H, H, HD, FF,
+                       true, true, true, false, true, false, false, false, false,
+                       false, 0, false, 0, 0, false, false, 0, false, false, 0, 0, true, true);
+    }
+    const std::string path = tmp_dir().file("gpt2_ref_parity.gguf");
+    check(b.write(path), "gpt2_ref: write GGUF");
+    auto td = [&](const std::string & n) -> const float * {
+        ggml_tensor * t = ggml_get_tensor(b.ctx, n.c_str());
+        return t ? static_cast<const float *>(t->data) : nullptr;
+    };
+    auto matvec = [](const float * w, const float * bias, const float * x, int in_d, int out_d, float * y) {
+        for (int o = 0; o < out_d; ++o) {
+            double s = bias ? bias[o] : 0.0;
+            const float * wr = w + static_cast<size_t>(o) * in_d;
+            for (int i = 0; i < in_d; ++i) { s += static_cast<double>(wr[i]) * x[i]; }
+            y[o] = static_cast<float>(s);
+        }
+    };
+    auto layernorm = [&](const float * x, const float * w, const float * bias, float * y) {
+        double mean = 0.0;
+        for (uint32_t i = 0; i < E; ++i) { mean += x[i]; }
+        mean /= E;
+        double var = 0.0;
+        for (uint32_t i = 0; i < E; ++i) { double d = x[i] - mean; var += d * d; }
+        const float inv = 1.0f / std::sqrt(static_cast<float>(var / E) + eps);
+        for (uint32_t i = 0; i < E; ++i) {
+            y[i] = (x[i] - static_cast<float>(mean)) * inv * w[i] + bias[i];
+        }
+    };
+    const int32_t seq[5] = {2, 5, 9, 13, 7};
+    constexpr uint32_t T = 5;
+    auto run_ref = [&](bool fp16_gelu, std::vector<float> & out_p, std::vector<float> & out_d) {
+        std::vector<float> h(T * E), tmp(std::max(E * 3, FF)), attn_o(E), ff_h(FF), ff_o(E);
+        const float * te = td("token_embd.weight"), * pe = td("position_embd.weight");
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t i = 0; i < E; ++i) {
+                h[t * E + i] = te[static_cast<size_t>(seq[t]) * E + i] + pe[t * E + i];
+            }
+        }
+        std::vector<float> q(T * E), k(T * E), v(T * E), qkv(3 * E);
+        for (uint32_t il = 0; il < L; ++il) {
+            const std::string p = "blk." + std::to_string(il) + ".";
+            for (uint32_t t = 0; t < T; ++t) {
+                layernorm(&h[t * E], td(p + "attn_norm.weight"), td(p + "attn_norm.bias"), tmp.data());
+                matvec(td(p + "attn_qkv.weight"), td(p + "attn_qkv.bias"), tmp.data(), E, 3 * E, qkv.data());
+                std::copy_n(qkv.data(), E, &q[t * E]);
+                std::copy_n(qkv.data() + E, E, &k[t * E]);
+                std::copy_n(qkv.data() + 2 * E, E, &v[t * E]);
+            }
+            const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+            for (uint32_t t = 0; t < T; ++t) {
+                std::vector<float> ctx_v(E, 0.0f);
+                for (uint32_t hh = 0; hh < H; ++hh) {
+                    std::vector<float> sc(t + 1, 0.0f);
+                    float mx = -1e30f;
+                    for (uint32_t j = 0; j <= t; ++j) {
+                        double dot = 0.0;
+                        for (uint32_t d = 0; d < HD; ++d) { dot += q[t * E + hh * HD + d] * k[j * E + hh * HD + d]; }
+                        sc[j] = static_cast<float>(dot) * scale;
+                        mx = std::max(mx, sc[j]);
+                    }
+                    double sum = 0.0;
+                    for (uint32_t j = 0; j <= t; ++j) { sc[j] = std::exp(sc[j] - mx); sum += sc[j]; }
+                    for (uint32_t j = 0; j <= t; ++j) {
+                        const float w = static_cast<float>(sc[j] / sum);
+                        for (uint32_t d = 0; d < HD; ++d) { ctx_v[hh * HD + d] += w * v[j * E + hh * HD + d]; }
+                    }
+                }
+                matvec(td(p + "attn_output.weight"), td(p + "attn_output.bias"), ctx_v.data(), E, E, attn_o.data());
+                for (uint32_t i = 0; i < E; ++i) { h[t * E + i] += attn_o[i]; }
+                layernorm(&h[t * E], td(p + "ffn_norm.weight"), td(p + "ffn_norm.bias"), tmp.data());
+                matvec(td(p + "ffn_up.weight"), td(p + "ffn_up.bias"), tmp.data(), E, FF, ff_h.data());
+                for (uint32_t i = 0; i < FF; ++i) {
+                    float x = ff_h[i];
+                    if (fp16_gelu) {
+                        if (x <= -10.0f) { ff_h[i] = 0.0f; continue; }
+                        if (x >= 10.0f) { continue; }
+                        x = ggml_fp16_to_fp32(ggml_fp32_to_fp16(x));
+                    }
+                    float g = 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+                    ff_h[i] = fp16_gelu ? ggml_fp16_to_fp32(ggml_fp32_to_fp16(g)) : g;
+                }
+                matvec(td(p + "ffn_down.weight"), td(p + "ffn_down.bias"), ff_h.data(), FF, E, ff_o.data());
+                for (uint32_t i = 0; i < E; ++i) { h[t * E + i] += ff_o[i]; }
+            }
+        }
+        out_p.resize(V); out_d.resize(V);
+        layernorm(&h[3 * E], td("output_norm.weight"), td("output_norm.bias"), tmp.data());
+        matvec(td("output.weight"), td("output.bias"), tmp.data(), E, V, out_p.data());
+        layernorm(&h[4 * E], td("output_norm.weight"), td("output_norm.bias"), tmp.data());
+        matvec(td("output.weight"), td("output.bias"), tmp.data(), E, V, out_d.data());
+    };
+    std::vector<float> ref_p, ref_d, lut_p, lut_d;
+    run_ref(false, ref_p, ref_d);
+    run_ref(true, lut_p, lut_d);
+
+    std::unique_ptr<NativeWeightModel> wm;
+    auto mr = NativeWeightModel::load(path, WeightMaterializeOptions{}, wm);
+    check(mr.ok, "gpt2_ref: load failed: " + mr.error);
+    if (!mr.ok) { return; }
+    std::vector<float> p_f32kv, d_f32kv, p_std, d_std, p_fa, d_fa;
+    auto eval_gpt2 = [&](AttentionDispatch disp, ggml_type kt, std::vector<float> & pv, std::vector<float> & dv) {
+        Qwen2ContextConfig cfg{};
+        cfg.n_ctx = 32; cfg.n_ubatch = 16; cfg.n_threads = 2; cfg.n_threads_batch = 2;
+        cfg.kv_offload = false; cfg.attn_dispatch = disp;
+        cfg.kv_type_k = kt; cfg.kv_type_v = kt;
+        std::unique_ptr<Qwen2Runner> runner;
+        check(Qwen2Runner::create(*wm, cfg, runner).ok(), "gpt2_ref: create");
+        check(runner->eval_tokens(seq, 4, 0, true).ok(), "gpt2_ref: prefill");
+        pv.assign(runner->logits_data(-1), runner->logits_data(-1) + V);
+        check(runner->eval_tokens(&seq[4], 1, 4, true).ok(), "gpt2_ref: decode");
+        dv.assign(runner->logits_data(-1), runner->logits_data(-1) + V);
+    };
+    eval_gpt2(AttentionDispatch::Standard, GGML_TYPE_F32, p_f32kv, d_f32kv);
+    eval_gpt2(AttentionDispatch::Standard, GGML_TYPE_F16, p_std, d_std);
+    eval_gpt2(AttentionDispatch::FlashAttn, GGML_TYPE_F16, p_fa, d_fa);
+    const float err_f32_p = max_abs_diff(ref_p.data(), p_f32kv.data(), V);
+    const float err_f32_d = max_abs_diff(ref_d.data(), d_f32kv.data(), V);
+    const float err_f32_lut_p = max_abs_diff(lut_p.data(), p_f32kv.data(), V);
+    const float err_f32_lut_d = max_abs_diff(lut_d.data(), d_f32kv.data(), V);
+    const float err_p = max_abs_diff(ref_p.data(), p_std.data(), V);
+    const float err_d = max_abs_diff(ref_d.data(), d_std.data(), V);
+    const float err_fa_p = max_abs_diff(p_std.data(), p_fa.data(), V);
+    const float err_fa_d = max_abs_diff(d_std.data(), d_fa.data(), V);
+    std::printf("[GPT2-REF] f32kv_vs_f32gelu=(%.3e, %.3e) f32kv_vs_lut=(%.3e, %.3e) f16kv_vs_f32gelu=(%.3e, %.3e) fa_vs_std=(%.3e, %.3e)\n",
+                err_f32_p, err_f32_d, err_f32_lut_p, err_f32_lut_d, err_p, err_d, err_fa_p, err_fa_d);
+    check(err_f32_lut_p < 1e-4f && err_f32_lut_d < 1e-4f, "gpt2_ref: F32-KV Standard matches GGML CPU FP16-LUT GELU reference");
+    check(err_p < 2e-3f && err_d < 2e-3f, "gpt2_ref: F16-KV Standard within FP16-KV + LUT rounding of analytic F32 reference");
+    check(err_fa_p < 5e-3f && err_fa_d < 5e-3f, "gpt2_ref: FlashAttn matches Standard");
+}
+
 void test_negative_controls() {
     auto expect_fail = [&](const std::string & tag, const std::string & path) {
         std::unique_ptr<NativeGgufModel> m;
@@ -691,6 +934,10 @@ int main() {
 
     // 4. Fail-closed negative controls
     test_negative_controls();
+
+    // 5. Step 1A regressions (OpenELM-270M varying heads + GPT-2 F32 reference parity)
+    test_openelm_270m_hetero_heads();
+    test_gpt2_reference_parity();
 
     std::printf("test_zwaan_arch_extra: archs_verified=%d PASS=%d FAIL=%d\n", g_arch_ok, g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

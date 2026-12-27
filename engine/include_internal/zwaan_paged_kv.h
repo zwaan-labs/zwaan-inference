@@ -23,6 +23,8 @@
 
 namespace zwaan::native {
 
+struct StateCompatDescriptor;
+
 enum class KvTier : uint8_t {
     Host = 0,
     Gpu  = 1,
@@ -82,7 +84,8 @@ struct PrefixIdentity {
     ggml_type            type_v     = GGML_TYPE_F16;
     uint32_t             block_size = 0;
     int32_t              pos_start  = 0;
-    uint64_t             compat_digest = 0;
+    uint64_t             compat_digest   = 0;
+    uint64_t             geometry_digest = 0;
     std::vector<int32_t> token_ids;
 
     bool operator==(const PrefixIdentity & o) const;
@@ -268,6 +271,11 @@ public:
             ? cfg_.kv_source_layer[static_cast<size_t>(il)] : -1;
     }
     bool owns_kv_at(int32_t il) const { return kv_source_at(il) == -1; }
+    bool is_latent_layer(int32_t il) const;
+    bool has_latent_kv() const { return has_latent_kv_; }
+    uint32_t n_latent_layers() const { return n_latent_layers_; }
+    uint64_t geometry_digest() const { return geometry_digest_; }
+    size_t slab_handle_count(KvTier tier) const;
     uint64_t block_bytes_all_layers() const { return block_bytes_all_layers_; }
 
     // Test-only fault injection control.
@@ -467,6 +475,9 @@ private:
     bool                 allocated_    = false;
     bool                 has_gpu_      = false;
     bool                 swa_reclaim_active_ = false;
+    bool                 has_latent_kv_ = false;
+    uint32_t             n_latent_layers_ = 0;
+    uint64_t             geometry_digest_ = 0;
     size_t               k_row_bytes_  = 0;
     size_t               v_row_bytes_  = 0;
     uint64_t             row_bytes_all_layers_ = 0;
@@ -493,7 +504,11 @@ private:
     PagedKvStats            counters_{};
 };
 
-// Overflow-safe validation helper shared by runner & tests.
+// Overflow-safe validation & latent/asymmetric geometry helpers shared by runner & tests.
 bool validate_paged_kv_config(const PagedKvConfig & cfg, bool has_gpu_device, std::string * err_out);
+bool paged_kv_layer_is_latent(const PagedKvConfig & cfg, int64_t il);
+uint64_t compute_paged_kv_geometry_digest(const PagedKvConfig & cfg);
+bool validate_paged_kv_latent_geometry(const PagedKvConfig & cfg, uint32_t * out_latent_count, std::string * err_out);
+void fill_state_compat_kv_geometry(const PagedKvConfig & cfg, StateCompatDescriptor & desc);
 
 } // namespace zwaan::native

@@ -733,6 +733,7 @@ bool PagedKvCache::copy_block_k_to_host(BlockHandle h, int32_t il, std::vector<u
     if (!try_get_slab_offset_locked(b->tier, b->slot_index, il, true, off, nbytes)) { return false; }
     out.resize(nbytes);
     ggml_tensor * t = slab(b->tier).k_layers[static_cast<size_t>(il)];
+    if (!t) { return false; }
     if (b->tier == KvTier::Host) {
         std::memcpy(out.data(), static_cast<const uint8_t *>(t->data) + off, nbytes);
     } else {
@@ -750,6 +751,7 @@ bool PagedKvCache::copy_block_v_to_host(BlockHandle h, int32_t il, std::vector<u
     if (!try_get_slab_offset_locked(b->tier, b->slot_index, il, false, off, nbytes)) { return false; }
     out.resize(nbytes);
     ggml_tensor * t = slab(b->tier).v_layers[static_cast<size_t>(il)];
+    if (!t) { return false; }
     if (b->tier == KvTier::Host) {
         std::memcpy(out.data(), static_cast<const uint8_t *>(t->data) + off, nbytes);
     } else {
@@ -766,6 +768,7 @@ bool PagedKvCache::write_block_k_from_host(BlockHandle h, int32_t il, const std:
     size_t off = 0, nbytes = 0;
     if (!try_get_slab_offset_locked(b->tier, b->slot_index, il, true, off, nbytes) || src.size() != nbytes) { return false; }
     ggml_tensor * t = slab(b->tier).k_layers[static_cast<size_t>(il)];
+    if (!t) { return false; }
     if (b->tier == KvTier::Host) {
         std::memcpy(static_cast<uint8_t *>(t->data) + off, src.data(), nbytes);
     } else {
@@ -784,6 +787,7 @@ bool PagedKvCache::write_block_v_from_host(BlockHandle h, int32_t il, const std:
     size_t off = 0, nbytes = 0;
     if (!try_get_slab_offset_locked(b->tier, b->slot_index, il, false, off, nbytes) || src.size() != nbytes) { return false; }
     ggml_tensor * t = slab(b->tier).v_layers[static_cast<size_t>(il)];
+    if (!t) { return false; }
     if (b->tier == KvTier::Host) {
         std::memcpy(static_cast<uint8_t *>(t->data) + off, src.data(), nbytes);
     } else {

@@ -193,13 +193,14 @@ ExecResult Qwen2Runner::create(
 
     // Build canonical StateCompatDescriptor (covers identity, KV layout, effective attention & recurrent schema).
     uint64_t kv_dig = 14695981039346656037ULL;
-    uint32_t n_attn_l = 0, n_shared_l = 0;
+    uint32_t n_attn_l = 0, n_shared_l = 0, n_latent_l = 0;
     bool any_kv_quant = false;
     for (int64_t il = 0; il < arch.n_layers; ++il) {
         const size_t i = static_cast<size_t>(il);
         const int32_t src = arch.kv_source_at(il);
         if (src == -1) { n_attn_l++; }
         else if (src >= 0) { n_attn_l++; n_shared_l++; }
+        if (src != -2 && arch.head_kv_at(il) == 1 && arch.head_dim_v_at(il) == 0) { n_latent_l++; }
         if (src != -2 && (ggml_is_quantized(eff_kv_k[i]) || ggml_is_quantized(eff_kv_v[i]))) {
             any_kv_quant = true;
         }
@@ -239,10 +240,13 @@ ExecResult Qwen2Runner::create(
     cd.kv_type_v          = cfg.kv_type_v;
     cd.kv_block_size      = cfg.paged_kv ? (cfg.paged_block_size > 0 ? cfg.paged_block_size : 16u) : 256u;
     cd.kv_layout_ver      = cfg.paged_kv ? 2u : 1u;
-    cd.has_hetero_kv      = arch.has_hetero_kv || r->is_hybrid_;
+    cd.has_hetero_kv      = arch.has_hetero_kv || r->is_hybrid_ || (n_latent_l > 0u);
+    cd.has_latent_kv      = (n_latent_l > 0u);
     cd.n_attn_layers      = n_attn_l;
     cd.n_shared_kv_layers = n_shared_l;
+    cd.n_latent_layers    = n_latent_l;
     cd.kv_layout_digest   = kv_dig;
+    cd.kv_geometry_digest = kv_dig;
     cd.attn_semantics.impl            = r->use_flash_attn_ ? AttentionImplKind::FlashAttn : AttentionImplKind::Standard;
     cd.attn_semantics.backend_name    = use_gpu_kv_eff ? (ggml_backend_name(r->gpu_backend_)) : "cpu";
     cd.attn_semantics.device_arch     = use_gpu_kv_eff ? (ggml_backend_dev_description(gpu_dev)) : "cpu";

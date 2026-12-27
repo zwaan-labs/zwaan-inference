@@ -5,8 +5,10 @@
 
 #include "zwaan_backend_loader.h"
 #include "zwaan_qwen2_runner.h"
+#include "zwaan_tokenizer.h"
 #include "zwaan_weight_loader.h"
 #include "ggml.h"
+#include "ggml-backend.h"
 
 #include <chrono>
 #include <cmath>
@@ -377,9 +379,214 @@ int run_real_kv_eval(const char * model_path, int n_prompt, int n_threads) {
     return g_fail == 0 ? 0 : 1;
 }
 
+double log_softmax_nll(const float * logits, int32_t n_vocab, int32_t target) {
+    float mx = logits[0];
+    for (int32_t i = 1; i < n_vocab; ++i) { mx = std::max(mx, logits[i]); }
+    double sum = 0.0;
+    for (int32_t i = 0; i < n_vocab; ++i) {
+        sum += std::exp(static_cast<double>(logits[i] - mx));
+    }
+    return -(static_cast<double>(logits[target] - mx) - std::log(sum));
+}
+
+bool verify_q50_ggml_ops(int n_threads) {
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_t cpu_be = cpu_dev ? ggml_backend_dev_init(cpu_dev, nullptr) : nullptr;
+    if (!cpu_be) { return false; }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(cpu_dev);
+    auto set_nt = reg ? reinterpret_cast<ggml_backend_set_n_threads_t>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads")) : nullptr;
+    if (set_nt) { set_nt(cpu_be, n_threads); }
+
+    constexpr int64_t hd = 64, nh = 2, nkv = 8;
+    std::mt19937 rng(0x50A7E5u);
+    std::normal_distribution<float> nd(0.0f, 0.3f);
+    std::vector<float> q_in(hd * nh), k_in(hd * nh * nkv), v_in(hd * nh * nkv), w_in(hd * 32);
+    for (auto & x : q_in) { x = nd(rng); }
+    for (auto & x : k_in) { x = nd(rng); }
+    for (auto & x : v_in) { x = nd(rng); }
+    for (auto & x : w_in) { x = nd(rng); }
+    std::vector<int64_t> rows(nkv);
+    for (int64_t i = 0; i < nkv; ++i) { rows[static_cast<size_t>(i)] = i; }
+
+    auto run_pair = [&](ggml_type tk, ggml_type tv, std::vector<float> & fa_out, std::vector<float> & mm_out) -> bool {
+        ggml_context * ctx = ggml_init({ggml_tensor_overhead() * 32u + 4096u, nullptr, true});
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, nh, 1);
+        ggml_tensor * ks = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, nkv, nh);
+        ggml_tensor * vs = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, nkv, nh);
+        ggml_tensor * idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, nkv);
+        ggml_tensor * kc = ggml_new_tensor_3d(ctx, tk, hd, nkv, nh);
+        ggml_tensor * vc = ggml_new_tensor_3d(ctx, tv, hd, nkv, nh);
+        ggml_tensor * kw = ggml_set_rows(ctx, kc, ks, idx);
+        ggml_tensor * vw = ggml_set_rows(ctx, vc, vs, idx);
+        ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3);
+        ggml_tensor * fa = ggml_flash_attn_ext(ctx, qp, kw, vw, nullptr, 1.0f / std::sqrt(static_cast<float>(hd)), 0.0f, 0.0f);
+        ggml_prec_set_acc(fa, GGML_PREC_F32);
+        ggml_tensor * mm = ggml_mul_mat(ctx, kw, qp);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu_be);
+        if (!buf) { ggml_free(ctx); return false; }
+        ggml_backend_tensor_set(q, q_in.data(), 0, q_in.size() * sizeof(float));
+        ggml_backend_tensor_set(ks, k_in.data(), 0, k_in.size() * sizeof(float));
+        ggml_backend_tensor_set(vs, v_in.data(), 0, v_in.size() * sizeof(float));
+        ggml_backend_tensor_set(idx, rows.data(), 0, rows.size() * sizeof(int64_t));
+        ggml_context * gctx = ggml_init({ggml_tensor_overhead() * 32u + ggml_graph_overhead(), nullptr, true});
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        ggml_build_forward_expand(gf, fa);
+        ggml_build_forward_expand(gf, mm);
+        const bool ok = (ggml_backend_graph_compute(cpu_be, gf) == GGML_STATUS_SUCCESS);
+        fa_out.resize(static_cast<size_t>(ggml_nelements(fa)));
+        mm_out.resize(static_cast<size_t>(ggml_nelements(mm)));
+        if (ok) {
+            ggml_backend_tensor_get(fa, fa_out.data(), 0, fa_out.size() * sizeof(float));
+            ggml_backend_tensor_get(mm, mm_out.data(), 0, mm_out.size() * sizeof(float));
+        }
+        ggml_free(gctx);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return ok;
+    };
+
+    std::vector<float> ref_fa, ref_mm, q55_fa, q55_mm, q85_fa, q85_mm;
+    const bool ok0 = run_pair(GGML_TYPE_F16, GGML_TYPE_F16, ref_fa, ref_mm);
+    const bool ok1 = run_pair(GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, q55_fa, q55_mm);
+    const bool ok2 = run_pair(GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, q85_fa, q85_mm);
+    ggml_backend_free(cpu_be);
+    if (!ok0 || !ok1 || !ok2) { return false; }
+    const double c55_fa = cosine_sim(ref_fa.data(), q55_fa.data(), ref_fa.size());
+    const double c55_mm = cosine_sim(ref_mm.data(), q55_mm.data(), ref_mm.size());
+    const double c85_fa = cosine_sim(ref_fa.data(), q85_fa.data(), ref_fa.size());
+    const double c85_mm = cosine_sim(ref_mm.data(), q85_mm.data(), ref_mm.size());
+    std::printf("Q5_0_GGML_PROBE q50_q50(fa_cos=%.6f,mm_cos=%.6f) q80_q50(fa_cos=%.6f,mm_cos=%.6f)\n",
+                c55_fa, c55_mm, c85_fa, c85_mm);
+    check(std::isfinite(c55_fa) && c55_fa > 0.99, "Q5_0/Q5_0 flash_attn_ext cosine > 0.99");
+    check(std::isfinite(c55_mm) && c55_mm > 0.99, "Q5_0 mul_mat cosine > 0.99");
+    check(std::isfinite(c85_fa) && c85_fa > 0.99, "Q8_0/Q5_0 flash_attn_ext cosine > 0.99");
+    check(std::isfinite(c85_mm) && c85_mm > 0.99, "Q8_0 mul_mat cosine > 0.99");
+    return c55_fa > 0.99 && c55_mm > 0.99 && c85_fa > 0.99 && c85_mm > 0.99;
+}
+
+int run_asym_kv_eval(const char * gguf_path, int n_prompt, int n_gen, int n_threads) {
+    using namespace zwaan::native;
+    ensure_ggml_backends_loaded();
+    if (!verify_q50_ggml_ops(n_threads)) {
+        std::fprintf(stderr, "ASYM_KV Q5_0 GGML micro-probe failed\n");
+        return 2;
+    }
+    WeightMaterializeOptions wopt{};
+    wopt.use_mmap = true;
+    wopt.n_gpu_layers = 0;
+    std::unique_ptr<NativeWeightModel> wm;
+    auto wr = NativeWeightModel::load(gguf_path, wopt, wm);
+    if (!wr.ok || !wm) {
+        std::fprintf(stderr, "ASYM_KV load failed: %s\n", wr.error.c_str());
+        return 3;
+    }
+    std::unique_ptr<ZwaanTokenizer> tok_obj;
+    std::vector<int32_t> prompt;
+    if (ZwaanTokenizer::load(wm->gguf(), tok_obj).ok && tok_obj) {
+        const std::string text =
+            "The capital of France is Paris, a historic city known for art, architecture, science, and culture along the Seine River.";
+        prompt = tok_obj->encode(text, /*add_special=*/true, /*parse_special=*/false);
+    }
+    if (static_cast<int>(prompt.size()) < 8) {
+        prompt.resize(static_cast<size_t>(n_prompt));
+        for (int i = 0; i < n_prompt; ++i) {
+            prompt[static_cast<size_t>(i)] = static_cast<int32_t>(10 + (i * 17) % 1000);
+        }
+    }
+    const int eff_prompt = static_cast<int>(prompt.size());
+    std::vector<uint8_t> mask_all(prompt.size(), 1u);
+
+    struct Pair { const char * name; ggml_type tk; ggml_type tv; };
+    const Pair pairs[] = {
+        {"f16_f16",  GGML_TYPE_F16,  GGML_TYPE_F16},
+        {"q8_0_q8_0", GGML_TYPE_Q8_0, GGML_TYPE_Q8_0},
+        {"q8_0_q5_0", GGML_TYPE_Q8_0, GGML_TYPE_Q5_0},
+        {"q8_0_q4_0", GGML_TYPE_Q8_0, GGML_TYPE_Q4_0},
+    };
+    uint64_t base_kv_bytes = 0;
+    double base_ppl = 0.0;
+    std::vector<float> base_logits;
+    std::vector<int32_t> base_gen;
+    for (const auto & pr : pairs) {
+        Qwen2ContextConfig ccfg{};
+        ccfg.n_ctx = std::max(64, eff_prompt + n_gen + 16);
+        ccfg.n_ubatch = std::max(64, eff_prompt + 8);
+        ccfg.n_threads = n_threads;
+        ccfg.n_threads_batch = n_threads;
+        ccfg.kv_offload = false;
+        ccfg.paged_kv = false;
+        ccfg.kv_type_k = pr.tk;
+        ccfg.kv_type_v = pr.tv;
+        std::unique_ptr<Qwen2Runner> runner;
+        auto cr = Qwen2Runner::create(*wm, ccfg, runner);
+        if (!cr.ok() || !runner) {
+            std::fprintf(stderr, "ASYM_KV runner create (%s) failed: %s\n", pr.name, cr.error.c_str());
+            return 4;
+        }
+        auto er = runner->eval_tokens_masked(prompt.data(), prompt.size(), 0, mask_all.data());
+        if (!er.ok()) {
+            std::fprintf(stderr, "ASYM_KV eval (%s) failed: %s\n", pr.name, er.error.c_str());
+            return 5;
+        }
+        const int32_t nv = runner->vocab_size();
+        double nll_sum = 0.0;
+        for (int t = 0; t + 1 < eff_prompt; ++t) {
+            const float * lg = runner->logits_data(t);
+            if (!lg) { return 6; }
+            nll_sum += log_softmax_nll(lg, nv, prompt[static_cast<size_t>(t + 1)]);
+        }
+        const double ppl = std::exp(nll_sum / static_cast<double>(std::max(1, eff_prompt - 1)));
+        const float * last_lg = runner->logits_data(eff_prompt - 1);
+        std::vector<float> cur_logits(last_lg, last_lg + nv);
+        std::vector<int32_t> cur_gen;
+        int32_t tok = 0;
+        int32_t pos = eff_prompt;
+        for (int g = 0; g < n_gen; ++g) {
+            auto sr = runner->sample_greedy(g == 0 ? (eff_prompt - 1) : 0, tok);
+            if (!sr.ok()) { return 7; }
+            cur_gen.push_back(tok);
+            if (g + 1 < n_gen) {
+                auto gr = runner->eval_tokens(&tok, 1, pos++, true);
+                if (!gr.ok()) { return 8; }
+            }
+        }
+        const uint64_t kv_bytes = runner->kv_cache().total_bytes();
+        if (base_kv_bytes == 0) {
+            base_kv_bytes = kv_bytes;
+            base_ppl = ppl;
+            base_logits = cur_logits;
+            base_gen = cur_gen;
+        }
+        int match = 0;
+        for (int g = 0; g < n_gen; ++g) {
+            if (cur_gen[static_cast<size_t>(g)] == base_gen[static_cast<size_t>(g)]) { ++match; }
+        }
+        const double ratio = kv_bytes > 0 ? static_cast<double>(base_kv_bytes) / static_cast<double>(kv_bytes) : 0.0;
+        const double bpe = (static_cast<double>(ggml_type_size(pr.tk)) / ggml_blck_size(pr.tk)) +
+                           (static_cast<double>(ggml_type_size(pr.tv)) / ggml_blck_size(pr.tv));
+        const double row_ratio = 4.0 / bpe;
+        const double cosv = cosine_sim(base_logits.data(), cur_logits.data(), cur_logits.size());
+        const double merr = max_abs_err(base_logits.data(), cur_logits.data(), cur_logits.size());
+        check(std::isfinite(ppl) && std::isfinite(cosv) && cosv > 0.90, "asym KV logits finite & coherent");
+        std::printf("ASYM_KV %-10s kv_bytes=%llu buf_ratio=%.3fx row_ratio=%.3fx cos=%.6f max_err=%.3e greedy=%d/%d ppl=%.4f dppl=%+.4f\n",
+                    pr.name, static_cast<unsigned long long>(kv_bytes), ratio, row_ratio, cosv, merr,
+                    match, n_gen, ppl, ppl - base_ppl);
+    }
+    return g_fail == 0 ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
+    if (argc >= 3 && std::strcmp(argv[1], "--asym-kv") == 0) {
+        const int n_prompt = (argc >= 4) ? std::max(8, std::atoi(argv[3])) : 24;
+        const int n_gen = (argc >= 5) ? std::max(1, std::atoi(argv[4])) : 8;
+        const int n_threads = (argc >= 6) ? std::max(1, std::atoi(argv[5])) : 2;
+        const int rc = run_asym_kv_eval(argv[2], n_prompt, n_gen, n_threads);
+        std::printf("test_zwaan_kv_codec_eval --asym-kv: pass=%d fail=%d\n", g_pass, g_fail);
+        return rc;
+    }
     if (argc >= 3 && std::strcmp(argv[1], "--real-kv") == 0) {
         const int n_prompt = (argc >= 4) ? std::max(16, std::atoi(argv[3])) : 16;
         const int n_threads = (argc >= 5) ? std::max(1, std::atoi(argv[4])) : 2;

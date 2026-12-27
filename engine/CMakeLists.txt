@@ -135,6 +135,9 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_recurrent_state.cpp
     src/zwaan_recurrent_checkpoint.cpp
     src/zwaan_paged_kv_alloc.cpp
+# [Z10F-W4-NATIVE-BEGIN]
+    src/zwaan_paged_kv_latent.cpp
+# [Z10F-W4-NATIVE-END]
     src/zwaan_paged_kv_seq.cpp
     src/zwaan_paged_kv_share.cpp
     src/zwaan_paged_kv_migrate.cpp

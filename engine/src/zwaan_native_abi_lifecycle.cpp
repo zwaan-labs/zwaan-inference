@@ -29,10 +29,11 @@ bool map_kv_dtype(uint32_t abi_dtype, ggml_type & out_type, std::string & err) {
         case ZWAAN_KV_DTYPE_F16:  out_type = GGML_TYPE_F16;  return true;
         case ZWAAN_KV_DTYPE_F32:  out_type = GGML_TYPE_F32;  return true;
         case ZWAAN_KV_DTYPE_Q8_0: out_type = GGML_TYPE_Q8_0; return true;
+        case ZWAAN_KV_DTYPE_Q5_0: out_type = GGML_TYPE_Q5_0; return true;
         case ZWAAN_KV_DTYPE_Q4_0: out_type = GGML_TYPE_Q4_0; return true;
         default:
             err = "unsupported KV dtype enum " + std::to_string(abi_dtype) +
-                  " in native runtime (supported: F16 [default], Q8_0, F32; experimental opt-in: Q4_0; unsupported: BF16, Q5_0, Q5_1, Q4_1)";
+                  " in native runtime (supported: F16 [default], Q8_0, F32; experimental opt-in: Q5_0, Q4_0; unsupported: BF16, Q5_1, Q4_1)";
             return false;
     }
 }

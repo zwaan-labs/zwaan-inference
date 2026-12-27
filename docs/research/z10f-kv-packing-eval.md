@@ -50,3 +50,21 @@ Real transformer `F16` KV slabs contain `0.000%` exact zeros, confirming lossles
    - Fixed `1.882x` compression, `5.02–5.06 GB/s` decode, `1.12–2.32 us` per 16-token page, and cosine `>=0.999975` across all three distributions.
 3. **`Q4_0` KV — `KEEP EXPERIMENTAL / OFF-DEFAULT`.**
    - Fixed `3.556x` compression, but outlier/masked activations show `cos=0.994207` and `max_err=9.092e-01` (versus `5.128e-02` for `Q8_0`). No silent promotion; requires explicit user opt-in and real-model perplexity gating.
+
+## Asymmetric KV Quantization & `Q5_0` Probe (`#37` / `Z10B-35`, Wave 1.4)
+
+Executed via `test_zwaan_kv_codec_eval --asym-kv <gguf> 24 8 2` (`pass=8 fail=0` per model, CPU-only, 2 threads, `flash_attn=true`, unmodified GGML `1579b02`, natural English prompt tokenized via `ZwaanTokenizer`, `F16/F16` default unchanged).
+- **Direct GGML `1579b02` `Q5_0` micro-probe (`set_rows` + `mul_mat` + `flash_attn_ext`):** `q50_q50(fa_cos=0.999172, mm_cos=0.998591)`, `q80_q50(fa_cos=0.999147, mm_cos=0.999970)` — clean, so `ZWAAN_KV_DTYPE_Q5_0` is enabled strictly as **experimental opt-in** in `map_kv_dtype` / `is_supported_kv_dtype` (`F16` stays default).
+
+| Model | `K / V` Dtype | KV Bytes (incl. rot) | Buf Ratio | Row Ratio | Logits Cosine | Max Abs Err | Greedy Match | Prompt PPL | Delta PPL |
+|---|---|---:|---:|---:|---:|---:|:---:|---:|---:|
+| `SmolLM2-135M-Instruct-Q4_0` | `f16 / f16` | `5,898,240` | `1.000x` | `1.000x` | `1.000000` | `0.000e+00` | `8/8` | `7.5987` | `+0.0000` |
+| `SmolLM2-135M-Instruct-Q4_0` | `q8_0 / q8_0` | `3,149,824` | `1.873x` | `1.882x` | `0.999597` | `7.326e-01` | `8/8` | `7.4804` | `-0.1184` |
+| `SmolLM2-135M-Instruct-Q4_0` | `q8_0 / q5_0` | `2,596,864` | `2.271x` | `2.286x` | `0.999614` | `7.527e-01` | `8/8` | `7.4049` | `-0.1938` |
+| `SmolLM2-135M-Instruct-Q4_0` | `q8_0 / q4_0` | `2,412,544` | `2.445x` | `2.462x` | `0.999207` | `9.949e-01` | `8/8` | `7.4163` | `-0.1825` |
+| `Qwen3-0.6B-Q4_0` | `f16 / f16` | `29,360,128` | `1.000x` | `1.000x` | `1.000000` | `0.000e+00` | `8/8` | `11.4521` | `+0.0000` |
+| `Qwen3-0.6B-Q4_0` | `q8_0 / q8_0` | `15,679,488` | `1.873x` | `1.882x` | `0.998964` | `6.194e-01` | `3/8` | `11.7471` | `+0.2950` |
+| `Qwen3-0.6B-Q4_0` | `q8_0 / q5_0` | `12,926,976` | `2.271x` | `2.286x` | `0.998666` | `7.289e-01` | `3/8` | `11.8786` | `+0.4265` |
+| `Qwen3-0.6B-Q4_0` | `q8_0 / q4_0` | `12,009,472` | `2.445x` | `2.462x` | `0.997314` | `9.854e-01` | `3/8` | `12.1039` | `+0.6518` |
+
+On `Qwen3-0.6B`, `K=Q8_0/V=Q5_0` (`2.286x` row ratio, `cos=0.998666`, `dppl=+0.4265`) lands cleanly between `Q8_0/Q8_0` (`1.882x`, `dppl=+0.2950`) and `Q8_0/Q4_0` (`2.462x`, `cos=0.997314`, `dppl=+0.6518`), with `SmolLM2-135M` holding `8/8` greedy parity across all pairs. Both `Q5_0` and `Q4_0` remain **experimental / opt-in only**; `F16/F16` stays default. (Long-context multi-hundred-token GPU PPL remains optional Colab validation.)

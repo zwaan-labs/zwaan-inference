@@ -68,7 +68,7 @@ jobs:
             -Iengine/include_internal -Iengine/src -Iggml-substrate/ggml/include \
             engine/src/zwaan_cpu_isa.cpp engine/src/zwaan_buffer_pool.cpp \
             engine/src/zwaan_kv_cache.cpp engine/src/zwaan_recurrent_state.cpp \
-            engine/src/zwaan_paged_kv_alloc.cpp engine/src/zwaan_paged_kv_seq.cpp \
+            engine/src/zwaan_paged_kv_alloc.cpp engine/src/zwaan_paged_kv_latent.cpp engine/src/zwaan_paged_kv_seq.cpp \
             engine/src/zwaan_paged_kv_share.cpp engine/src/zwaan_paged_kv_migrate.cpp \
             engine/src/zwaan_paged_kv_compact.cpp engine/src/zwaan_paged_kv_caps.cpp \
             engine/src/zwaan_gguf_loader.cpp engine/src/zwaan_gguf_shards.cpp \

@@ -471,6 +471,9 @@ bool PagedKvCache::try_get_slab_offset_locked(
         return false;
     }
     const size_t row_bytes = is_k ? k_row_bytes_at(il) : v_row_bytes_at(il);
+    if (row_bytes == 0u || !(is_k ? s.k_layers[static_cast<size_t>(il)] : s.v_layers[static_cast<size_t>(il)])) {
+        return false;
+    }
     size_t row_start = 0;
     if (!checked_mul_sz(slot, cfg_.block_size, row_start) ||
         !checked_mul_sz(row_start, row_bytes, out_off) ||
@@ -489,10 +492,12 @@ uint64_t PagedKvCache::compute_checksum_locked(const BlockEntry & b) const {
     for (int32_t il = 0; il < static_cast<int32_t>(cfg_.n_layers); ++il) {
         if (!owns_kv_at(il)) { continue; }
         for (int is_k = 0; is_k < 2; ++is_k) {
+            if (is_k == 0 && v_row_bytes_at(il) == 0u) { continue; }
             size_t off = 0, full_bytes = 0;
             if (!try_get_slab_offset_locked(b.tier, b.slot_index, il, is_k == 1, off, full_bytes)) { return 0; }
             const size_t nbytes = static_cast<size_t>(n_rows) * (is_k ? k_row_bytes_at(il) : v_row_bytes_at(il));
             ggml_tensor * t = is_k ? s.k_layers[static_cast<size_t>(il)] : s.v_layers[static_cast<size_t>(il)];
+            if (!t) { return 0; }
             if (b.tier == KvTier::Host) {
                 const uint8_t * ptr = static_cast<const uint8_t *>(t->data) + off;
                 h = fnv1a_update(h, ptr, nbytes);

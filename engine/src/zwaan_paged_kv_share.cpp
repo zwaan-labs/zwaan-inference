@@ -52,6 +52,7 @@ bool PrefixIdentity::operator==(const PrefixIdentity & o) const {
         && block_size       == o.block_size
         && pos_start        == o.pos_start
         && compat_digest    == o.compat_digest
+        && geometry_digest  == o.geometry_digest
         && token_ids        == o.token_ids;
 }
 
@@ -72,6 +73,7 @@ uint64_t PagedKvCache::hash_meta_base_locked(const PrefixIdentity & id) const {
     h = hash_mix(h, static_cast<uint64_t>(id.type_v));
     h = hash_mix(h, id.block_size);
     h = hash_mix(h, id.compat_digest);
+    h = hash_mix(h, id.geometry_digest);
     return h;
 }
 
@@ -120,6 +122,7 @@ PrefixIdentity PagedKvCache::make_block_prefix_id_locked(int32_t seq_id, uint32_
     id.block_size       = cfg_.block_size;
     id.pos_start        = static_cast<int32_t>(logical_blk * cfg_.block_size);
     id.compat_digest    = fault_.force_compat_digest_mismatch ? (cfg_.compat_digest ^ 1ULL) : cfg_.compat_digest;
+    id.geometry_digest  = geometry_digest_;
     // Z10B-02 (P4): store only this block's token slice [pos_start, pos_start + n_valid);
     // full-prefix lineage is bound via (prev_block_id, prev_block_gen) and chained hash -> O(B * bs).
     const size_t beg_tok = std::min<size_t>(sq.token_ids.size(), static_cast<size_t>(id.pos_start));
@@ -163,6 +166,7 @@ PagedKvStatus PagedKvCache::copy_all_layers_locked(
         if (!owns_kv_at(il)) { continue; }
         for (int is_v = 0; is_v < 2; ++is_v) {
             const bool is_k = (is_v == 0);
+            if (!is_k && v_row_bytes_at(il) == 0) { continue; }
             size_t src_off = 0, src_full = 0, dst_off = 0, dst_full = 0;
             if (!try_get_slab_offset_locked(src_tier, src_slot, il, is_k, src_off, src_full) ||
                 !try_get_slab_offset_locked(dst_tier, dst_slot, il, is_k, dst_off, dst_full)) {
@@ -172,6 +176,10 @@ PagedKvStatus PagedKvCache::copy_all_layers_locked(
             const size_t nbytes = static_cast<size_t>(n_rows) * (is_k ? k_row_bytes_at(il) : v_row_bytes_at(il));
             ggml_tensor * st = is_k ? src.k_layers[static_cast<size_t>(il)] : src.v_layers[static_cast<size_t>(il)];
             ggml_tensor * dt = is_k ? dst.k_layers[static_cast<size_t>(il)] : dst.v_layers[static_cast<size_t>(il)];
+            if (!st || !dt) {
+                set_err(err_out, "KV copy tensor missing for owned slab");
+                return PagedKvStatus::InternalError;
+            }
 
             if (src_tier == KvTier::Host && dst_tier == KvTier::Host) {
                 const uint8_t * sp = static_cast<const uint8_t *>(st->data) + src_off;
@@ -428,8 +436,9 @@ PagedKvStatus PagedKvCache::fork_seq_prefix(
             && a.type_v         == b.type_v
             && a.block_size     == b.block_size
             && a.pos_start      == b.pos_start
-            && a.compat_digest  == b.compat_digest
-            && a.token_ids      == b.token_ids;
+            && a.compat_digest   == b.compat_digest
+            && a.geometry_digest == b.geometry_digest
+            && a.token_ids       == b.token_ids;
     };
 
     const uint32_t n_blocks = (static_cast<uint32_t>(len) + cfg_.block_size - 1u) / cfg_.block_size;
@@ -592,6 +601,7 @@ PagedKvStatus PagedKvCache::attach_cached_prefix(
     meta.type_v           = cfg_.type_v;
     meta.block_size       = cfg_.block_size;
     meta.compat_digest    = cfg_.compat_digest;
+    meta.geometry_digest  = geometry_digest_;
     uint64_t prev_hash = hash_meta_base_locked(meta);
     uint32_t prev_id   = std::numeric_limits<uint32_t>::max();
     uint32_t prev_gen  = 0u;
@@ -631,6 +641,7 @@ PagedKvStatus PagedKvCache::attach_cached_prefix(
                 pk.type_v == meta.type_v &&
                 pk.block_size == meta.block_size &&
                 pk.compat_digest == meta.compat_digest &&
+                pk.geometry_digest == meta.geometry_digest &&
                 pk.token_ids.size() == static_cast<size_t>(n_valid) &&
                 std::memcmp(pk.token_ids.data(), blk_toks, static_cast<size_t>(n_valid) * sizeof(int32_t)) == 0;
             if (exact_match) {

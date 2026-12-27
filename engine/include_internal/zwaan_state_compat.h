@@ -137,9 +137,12 @@ struct StateCompatDescriptor {
     uint32_t               kv_block_size      = 0;
     uint32_t               kv_layout_ver      = 1;
     bool                   has_hetero_kv      = false;
+    bool                   has_latent_kv      = false;
     uint32_t               n_attn_layers      = 0;
     uint32_t               n_shared_kv_layers = 0;
+    uint32_t               n_latent_layers    = 0;
     uint64_t               kv_layout_digest   = 0;
+    uint64_t               kv_geometry_digest = 0;
     AttentionExecSemantics attn_semantics;
     RecurrentStateSchema   recurrent_schema;
 };
@@ -199,9 +202,12 @@ inline StateCompatResult evaluate_state_compatibility(
         saved.kv_block_size != current.kv_block_size ||
         saved.kv_layout_ver != current.kv_layout_ver ||
         saved.has_hetero_kv != current.has_hetero_kv ||
+        saved.has_latent_kv != current.has_latent_kv ||
         saved.n_attn_layers != current.n_attn_layers ||
         saved.n_shared_kv_layers != current.n_shared_kv_layers ||
-        saved.kv_layout_digest != current.kv_layout_digest) {
+        saved.n_latent_layers != current.n_latent_layers ||
+        saved.kv_layout_digest != current.kv_layout_digest ||
+        saved.kv_geometry_digest != current.kv_geometry_digest) {
         return {StateCompatVerdict::IncompatibleKvFormat,
                 "KV precision, block size, heterogeneity, or physical layout mismatch"};
     }

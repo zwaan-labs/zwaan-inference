@@ -87,7 +87,8 @@ PagedKvCapDecision evaluate_paged_kv_capabilities(const PagedKvCapRequest & req)
             a.head_dim_k, a.head_dim_v,
             a.head_dim_k_per_layer, a.head_dim_v_per_layer,
             a.kv_source_layer, out.eff_type_k, out.eff_type_v,
-            req.flash_attn, &dtype_err)) {
+            req.flash_attn, &dtype_err,
+            a.n_head_kv, a.n_head_kv_per_layer)) {
         return reject(out, req.explicit_paged_request, /*allow_auto_fallback=*/false, dtype_err);
     }
 

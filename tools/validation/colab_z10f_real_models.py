@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -160,19 +161,34 @@ def _run_z5_once(
         "--threads-batch", str(max(1, os.cpu_count() or 2)), "--trials", "1",
         "--json-out", str(jout), *(extra_args or []),
     ]
-    p = subprocess.run(cmd, env=run_env, text=True, capture_output=True, timeout=timeout, check=False)
+    try:
+        p = subprocess.run(cmd, env=run_env, text=True, capture_output=True, timeout=timeout, check=False)
+        rc, out_txt, err_txt = p.returncode, p.stdout or "", p.stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        rc = -9
+        out_txt = (exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
+        err_txt = f"timeout after {timeout}s"
     raw: dict[str, Any] = {}
-    if jout.is_file():
-        lines = [ln.strip() for ln in jout.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        if lines:
-            raw = json.loads(lines[-1])
+    parse_err: str | None = None
+    try:
+        if jout.is_file():
+            lines = [ln.strip() for ln in jout.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            if lines:
+                raw = json.loads(lines[-1])
+    except (ValueError, OSError) as exc:
+        parse_err = f"json_out parse error: {exc}"
+    finally:
         jout.unlink(missing_ok=True)
     toks = raw.get("gen_tokens")
     tok_sha = hashlib.sha256(json.dumps(toks).encode("utf-8")).hexdigest()[:16] if toks is not None else None
-    combined = (p.stdout or "") + "\n" + (p.stderr or "")
+    combined = out_txt + "\n" + err_txt
+    topk_data = raw.get("logits_topk") if isinstance(raw.get("logits_topk"), list) else (
+        parse_logits_topk_lines(combined) if (extra_args and "--dump-logits-topk" in extra_args) else []
+    )
+    status = "TIMEOUT" if rc == -9 else ("OK" if (rc == 0 and raw and not parse_err) else "FAIL")
     return {
-        "tag": tag, "status": "OK" if (p.returncode == 0 and raw) else "FAIL",
-        "exit_code": p.returncode, "decode_tok_s": raw.get("decode_tok_s"),
+        "tag": tag, "status": status,
+        "exit_code": rc, "decode_tok_s": raw.get("decode_tok_s"),
         "prefill_tok_s": raw.get("prefill_tok_s"), "ttft_ms": raw.get("ttft_ms"),
         "load_ms": raw.get("load_ms"), "rss_mib": raw.get("rss_mib"),
         "vram_delta_mib": raw.get("vram_delta_mib"), "swap_delta_mib": raw.get("swap_delta_mib"),
@@ -181,8 +197,8 @@ def _run_z5_once(
         "repack_skipped_reason": raw.get("repack_skipped_reason"),
         "gen_tokens_head_8": toks[:8] if isinstance(toks, list) else None,
         "gen_tokens_sha256_16": tok_sha, "gen_tokens": toks,
-        "logits_topk": parse_logits_topk_lines(combined) if (extra_args and "--dump-logits-topk" in extra_args) else [],
-        "stderr_tail": (p.stderr or "").strip()[-320:],
+        "logits_topk": topk_data,
+        "stderr_tail": (parse_err or err_txt).strip()[-320:],
     }
 
 
@@ -216,7 +232,7 @@ def _run_remote(args: argparse.Namespace) -> int:
     env = _run_env(bdir, ggml_dir)
     hw = _discover_hw()
     only = set(args.only) if args.only else None
-    has_topk = _supports_flag(binary, env, "--dump-logits-topk")
+    has_topk = bool(args.assume_topk) or _supports_flag(binary, env, "--dump-logits-topk")
     llama_cli = Path(args.llama_cli) if args.llama_cli else None
     pr_ggml = Path(args.pr33386_ggml_dir) if args.pr33386_ggml_dir else None
 
@@ -240,6 +256,7 @@ def _run_remote(args: argparse.Namespace) -> int:
         key = entry["key"]
         if only and key not in only:
             continue
+        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "part_a_dl", "done": len(result["part_a_matrix"]), "last": key, "alive": True})
         mp, dl_meta = _download_model(entry, models_dir)
         row: dict[str, Any] = {
             "key": key, "gguf_arch": entry["gguf_arch"], "group": entry["group"],
@@ -254,6 +271,7 @@ def _run_remote(args: argparse.Namespace) -> int:
         if key in ("qwen2_q40", "qwen2_q4km", "olmoe_q40", "olmoe_q4km"):
             d04_paths[key] = mp
 
+        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "part_a_run", "done": len(result["part_a_matrix"]), "last": key, "alive": True})
         r_gpu = _run_z5_once(binary, env, mp, f"a_{key}_gpu", "gpu", 99, 512, 64, 16)
         r_cpu = _run_z5_once(binary, env, mp, f"a_{key}_cpu", "cpu", 0, 512, 64, 16, timeout=420)
         tg, tc = r_gpu.get("gen_tokens") or [], r_cpu.get("gen_tokens") or []
@@ -267,6 +285,7 @@ def _run_remote(args: argparse.Namespace) -> int:
             row["llama_cli_ref"] = {"rc": lp.returncode, "tail": (lp.stdout or "")[-240:]}
         result["part_a_matrix"].append(row)
         _write_atomic(out_path, result)
+        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "part_a", "done": len(result["part_a_matrix"]), "last": key, "alive": True})
         if args.cleanup_after and not entry.get("d04_anchor"):
             mp.unlink(missing_ok=True)
 
@@ -280,8 +299,10 @@ def _run_remote(args: argparse.Namespace) -> int:
             ("ec256_off", ["--expert-cache", "lfu", "--expert-cache-slots", "256", "--expert-cache-cold", "--dump-logits-topk", "5"], {"ZWAAN_CPU_REPACK": "0"}),
             ("ec256_native", ["--expert-cache", "lfu", "--expert-cache-slots", "256", "--expert-cache-cold", "--dump-logits-topk", "5"], {"ZWAAN_CPU_REPACK": "native"}),
         ):
+            _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "part_b", "done": len(b_runs), "last": lbl, "alive": True})
             b_runs[lbl] = _strip_tokens(_run_z5_once(binary, env, olmoe_q40, f"b_{lbl}", "moe-cpu", 99, 512, 64, 16, extra_args=eargs, extra_env=eenv))
-        result["part_b_olmoe_logits_topk"] = {"status": "PASS", "runs": b_runs}
+        b_ok = all(v.get("status") == "OK" for v in b_runs.values())
+        result["part_b_olmoe_logits_topk"] = {"status": "PASS" if b_ok else "PARTIAL", "runs": b_runs}
     elif not has_topk:
         result["part_b_olmoe_logits_topk"] = {"status": "NOT_AVAILABLE", "reason": "z5_native_bench lacks --dump-logits-topk"}
     else:
@@ -289,82 +310,250 @@ def _run_remote(args: argparse.Namespace) -> int:
     _write_atomic(out_path, result)
 
     # Part C: D-04 Q4_0 + Q4_K native repack vs off vs unmodified ggml-base vs optional pr33386
+    topk_args = ["--dump-logits-topk", "5"] if has_topk else []
     for dkey in ("qwen2_q40", "qwen2_q4km", "olmoe_q40", "olmoe_q4km"):
         mp = d04_paths.get(dkey)
         if not mp:
             continue
         mode = "moe-cpu" if dkey.startswith("olmoe") else "cpu"
         ngl = 99 if mode == "moe-cpu" else 0
-        arms: dict[str, Any] = {}
-        for albl, eenv in (("off", {"ZWAAN_CPU_REPACK": "0"}), ("native", {"ZWAAN_CPU_REPACK": "native"}), ("ggml_repack", {"ZWAAN_CPU_REPACK": "1"})):
-            arms[albl] = _run_z5_once(binary, env, mp, f"c_{dkey}_{albl}", mode, ngl, 512, 64, 32, extra_env=eenv, timeout=420)
-        if pr_ggml and pr_ggml.is_dir():
-            pr_env = _run_env(bdir, pr_ggml)
-            arms["pr33386_repack"] = _run_z5_once(binary, pr_env, mp, f"c_{dkey}_pr33386", mode, ngl, 512, 64, 32, extra_env={"ZWAAN_CPU_REPACK": "1"}, timeout=420)
-        off_t = arms["off"].get("gen_tokens") or []
-        nat_t = arms["native"].get("gen_tokens") or []
-        result["part_c_d04_q40_q4k"].append({
-            "key": dkey, "mode": mode, "exact_off_vs_native": bool(off_t and off_t == nat_t),
-            "arms": {k: _strip_tokens(v) for k, v in arms.items()},
-        })
-        _write_atomic(out_path, result)
+        variants = [("no_ec", [])] + ([("ec256", ["--expert-cache", "lfu", "--expert-cache-slots", "256", "--expert-cache-cold"])] if dkey.startswith("olmoe") else [])
+        for vlabel, vargs in variants:
+            _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "part_c", "last": f"{dkey}:{vlabel}", "alive": True})
+            arms: dict[str, Any] = {}
+            for albl, eenv in (("off", {"ZWAAN_CPU_REPACK": "0"}), ("native", {"ZWAAN_CPU_REPACK": "native"}), ("ggml_repack", {"ZWAAN_CPU_REPACK": "1"})):
+                arms[albl] = _run_z5_once(binary, env, mp, f"c_{dkey}_{vlabel}_{albl}", mode, ngl, 512, 64, 32, extra_args=[*vargs, *topk_args], extra_env=eenv, timeout=420)
+            if pr_ggml and pr_ggml.is_dir():
+                pr_env = _run_env(bdir, pr_ggml)
+                arms["pr33386_repack"] = _run_z5_once(binary, pr_env, mp, f"c_{dkey}_{vlabel}_pr33386", mode, ngl, 512, 64, 32, extra_args=[*vargs, *topk_args], extra_env={"ZWAAN_CPU_REPACK": "1"}, timeout=420)
+            off_t = arms["off"].get("gen_tokens") or []
+            nat_t = arms["native"].get("gen_tokens") or []
+            gg_t = arms["ggml_repack"].get("gen_tokens") or []
+            pr_t = arms.get("pr33386_repack", {}).get("gen_tokens") or []
+            result["part_c_d04_q40_q4k"].append({
+                "key": dkey, "variant": vlabel, "mode": mode,
+                "exact_off_vs_native": bool(off_t and off_t == nat_t),
+                "exact_off_vs_ggml": bool(off_t and off_t == gg_t),
+                "exact_native_vs_pr33386": bool(nat_t and pr_t and nat_t == pr_t) if pr_t else None,
+                "arms": {k: _strip_tokens(v) for k, v in arms.items()},
+            })
+            _write_atomic(out_path, result)
 
-    result["status"] = "PASS" if result["part_a_matrix"] and all(r["status"] != "FAIL" for r in result["part_a_matrix"]) else "PARTIAL"
+    result["status"] = _summarize_closure_status(result)
     _write_atomic(out_path, result)
     return 0 if result["status"] == "PASS" else 1
 
 
+def _summarize_closure_status(result: dict[str, Any]) -> str:
+    rows = result.get("part_a_matrix") or []
+    if not rows:
+        return "FAIL"
+    all_a_ok = all(r.get("status") == "OK" for r in rows)
+    b_st = (result.get("part_b_olmoe_logits_topk") or {}).get("status")
+    b_ok = b_st == "PASS"
+    c_rows = result.get("part_c_d04_q40_q4k") or []
+    c_ok = bool(c_rows) and all(
+        arm.get("status") == "OK" for r in c_rows for arm in (r.get("arms") or {}).values()
+    )
+    if all_a_ok and b_ok and c_ok:
+        return "PASS"
+    if any(r.get("status") in ("OK", "CPU_ONLY_OK") for r in rows):
+        return "PARTIAL"
+    return "FAIL"
+
+
+def _build_pr33386_backend(work: Path, hw: dict[str, Any]) -> dict[str, Any]:
+    patch = work / "src_cand/engine/patches/ggml-cpu-q40-repack-pr33386.patch"
+    ggml_src = work / "llama_ggml"
+    pr_src = work / "llama_ggml_pr33386"
+    pr_build = work / "build_ggml_cpu_pr33386"
+    pr_dir = work / "ggml_backend_pr33386"
+    if not patch.is_file():
+        return {"applied": False, "error": "patch missing"}
+    if pr_src.exists():
+        shutil.rmtree(pr_src)
+    shutil.copytree(ggml_src, pr_src, symlinks=True)
+    ap = subprocess.run(["git", "-C", str(pr_src), "apply", str(patch)], text=True, capture_output=True, check=False)
+    if ap.returncode != 0:
+        return {"applied": False, "error": f"patch apply failed rc={ap.returncode}: {(ap.stderr or '')[-240:]}"}
+    isa = hw["cpu_isa"]
+    avx512 = "ON" if (isa.get("avx512f") and isa.get("avx512bw") and isa.get("avx512vl")) else "OFF"
+    flags = [
+        "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=ON",
+        "-DGGML_OPENMP=OFF", "-DGGML_BACKEND_DL=ON", "-DGGML_CPU_ALL_VARIANTS=OFF",
+        "-DGGML_NATIVE=OFF", f"-DGGML_AVX2={'ON' if isa.get('avx2') else 'OFF'}",
+        f"-DGGML_FMA={'ON' if isa.get('fma') else 'OFF'}",
+        f"-DGGML_F16C={'ON' if isa.get('f16c') else 'OFF'}",
+        f"-DGGML_AVX512={avx512}", "-DGGML_CUDA=OFF",
+    ]
+    try:
+        subprocess.check_call(["cmake", "-S", str(work / "src_cand/engine/cmake/ggml_substrate"), "-B", str(pr_build), f"-DZWAAN_GGML_SRC_DIR={pr_src / 'ggml'}", *flags])
+        subprocess.check_call(["cmake", "--build", str(pr_build), f"-j{os.cpu_count() or 2}"])
+        pr_dir.mkdir(parents=True, exist_ok=True)
+        for p in (pr_build / "bin").glob("libggml*.so*"):
+            dst = pr_dir / p.name
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
+            shutil.copy2(p, dst, follow_symlinks=False)
+        cuda_src = work / "ggml_backend/libggml-cuda.so"
+        if cuda_src.is_file():
+            shutil.copy2(cuda_src, pr_dir / "libggml-cuda.so")
+        return {
+            "applied": True, "pr_dir": str(pr_dir),
+            "patch_sha256": _sha256_file(patch),
+            "libggml_cpu_sha256": _sha256_file(pr_dir / "libggml-cpu.so") if (pr_dir / "libggml-cpu.so").is_file() else None,
+        }
+    except Exception as exc:
+        return {"applied": False, "patch_sha256": _sha256_file(patch), "error": f"pr33386 build failed: {exc}"}
+
+
+def _remote_bootstrap(args: argparse.Namespace) -> int:
+    work = args.work_dir.resolve()
+    os.environ["Z10B_REMOTE_DIR"] = str(work)
+    sys.path.insert(0, str(work))
+    try:
+        import colab_z10b_worker as zw  # type: ignore
+
+        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "c0_build", "alive": True})
+        c0 = zw._stage_c0(expected_cand_sha=args.expected_cand_sha)
+        if c0.get("status") != "PASS":
+            _write_atomic(work / "closure_done.json", {"rc": 1, "phase": "c0", "error": c0.get("error", "C0 failed"), "alive": False})
+            _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "done", "rc": 1, "alive": False})
+            return 1
+        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "build_pr33386", "alive": True})
+        pr_info = _build_pr33386_backend(work, c0["hw"])
+        _write_atomic(work / "pr33386_meta.json", pr_info)
+        unmod_status = subprocess.run(["git", "-C", str(work / "llama_ggml"), "status", "--short"], text=True, capture_output=True, check=False).stdout.strip()
+        args.pr33386_ggml_dir = pr_info.get("pr_dir") if pr_info.get("applied") else None
+        args.assume_topk = True
+        rc = _run_remote(args)
+        _write_atomic(work / "closure_done.json", {"rc": rc, "ggml_unmodified_clean": unmod_status == "", "pr33386": pr_info, "alive": False})
+        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "done", "rc": rc, "alive": False})
+        return rc
+    except Exception as exc:
+        _write_atomic(work / "closure_done.json", {"rc": 1, "phase": "bootstrap_exception", "error": str(exc), "alive": False})
+        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "done", "rc": 1, "alive": False})
+        raise
+
+
 def _host_launch(args: argparse.Namespace) -> int:
-    """Launch detached on Colab reusing colab.py + colab_z10b_suite.py teardown/polling."""
+    """Upload SHA256-verified source archives and launch unified closure run detached on Colab."""
     from colab import invoke, invoke_retry  # noqa: E402
     from colab_substrate import parse_compute_units  # noqa: E402
-    from colab_z10b_suite import _download_opt, _stop_with_retries  # noqa: E402
+    from colab_z10b_suite import BASE_SHA, _download_opt, _session_alive, _stop_with_retries  # noqa: E402
 
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    repo = args.repo.resolve()
+    cand_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    engine_tree_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD:engine"], text=True).strip()
+    cand_tar, base_tar, src_meta_p = out_dir / "src_cand.tar.gz", out_dir / "src_base.tar.gz", out_dir / "src_meta.json"
+    apaths = ("engine", "include", "tests/cpp", "tools")
+    subprocess.check_call(["git", "-C", str(repo), "archive", "--format=tar.gz", "-o", str(cand_tar), "HEAD", *apaths])
+    subprocess.check_call(["git", "-C", str(repo), "archive", "--format=tar.gz", "-o", str(base_tar), BASE_SHA, *apaths])
+    _write_atomic(src_meta_p, {
+        "cand_sha": cand_sha, "base_sha": BASE_SHA, "engine_tree_sha": engine_tree_sha,
+        "cand_tar_sha256": _sha256_file(cand_tar), "base_tar_sha256": _sha256_file(base_tar), "paths": list(apaths),
+    })
+
     cu_before = parse_compute_units(invoke_retry(30, 3, 2.0, "usage"))
     started = False
     outcome = "INFRASTRUCTURE_ERROR"
+    err_msg: str | None = None
     try:
-        invoke(240, "start", "-s", args.session, "--gpu", args.gpu, "--high-mem")
-        started = True
+        for attempt in range(2):
+            try:
+                invoke(240, "start", "-s", args.session, "--gpu", args.gpu, "--high-mem")
+                started = True
+                break
+            except Exception as exc:
+                print(f"[start] high-mem attempt {attempt + 1}/2 failed: {exc}", flush=True)
+                _stop_with_retries(args.session, invoke, retries=2, timeout=30)
+                if attempt == 1:
+                    raise
+                time.sleep(5)
         with tempfile.TemporaryDirectory(prefix="z10f_rm_") as td:
             mk = Path(td) / "mk.py"
-            mk.write_text(f"import os\nos.makedirs({REMOTE_DIR!r}, exist_ok=True)\n", encoding="utf-8")
+            mk.write_text("import os\nos.makedirs('/content/z10b', exist_ok=True)\nprint('OK')\n", encoding="utf-8")
             invoke_retry(40, 3, 2.0, "exec", "--timeout", "30", "-s", args.session, "-f", str(mk))
-            invoke_retry(60, 3, 2.0, "upload", "-s", args.session, str(Path(__file__).resolve()), f"{REMOTE_DIR}/colab_z10f_real_models.py")
-            invoke_retry(60, 3, 2.0, "upload", "-s", args.session, str(SCRIPT_DIR / "colab_z10b_worker.py"), f"{REMOTE_DIR}/colab_z10b_worker.py")
+            for lp, rp in (
+                (cand_tar, "/content/z10b/src_cand.tar.gz"),
+                (base_tar, "/content/z10b/src_base.tar.gz"),
+                (src_meta_p, "/content/z10b/src_meta.json"),
+                (SCRIPT_DIR / "colab_z10b_worker.py", "/content/z10b/colab_z10b_worker.py"),
+                (Path(__file__).resolve(), "/content/z10b/colab_z10f_real_models.py"),
+            ):
+                invoke_retry(90, 4, 3.0, "upload", "-s", args.session, str(lp), rp)
+            cmd_args = [
+                "/content/z10b/colab_z10f_real_models.py", "--remote-bootstrap",
+                "--work-dir", "/content/z10b", "--expected-cand-sha", cand_sha, "--cleanup-after",
+            ]
             launch = Path(td) / "launch.py"
             launch.write_text(
-                "import subprocess, sys\n"
-                f"p = subprocess.Popen([sys.executable, '-u', '{REMOTE_DIR}/colab_z10f_real_models.py', '--remote-run', '--work-dir', '/content/z10b', '--cleanup-after'], "
-                "stdin=subprocess.DEVNULL, stdout=open('/content/z10f_real/run.log','w'), stderr=subprocess.STDOUT, start_new_session=True)\n"
+                f"import subprocess, sys\np = subprocess.Popen([sys.executable, '-u', *{cmd_args!r}], "
+                "stdin=subprocess.DEVNULL, stdout=open('/content/z10b/closure.log','w'), stderr=subprocess.STDOUT, start_new_session=True)\n"
                 "print(f'PID={p.pid}')\n",
                 encoding="utf-8",
             )
             print(invoke_retry(40, 3, 2.0, "exec", "--timeout", "30", "-s", args.session, "-f", str(launch)).strip(), flush=True)
-        t0 = time.monotonic()
+        t0, consec_fail = time.monotonic(), 0
+        last_marker, last_prog = None, t0
         while (time.monotonic() - t0) < args.max_wait_s:
             time.sleep(args.poll_s)
-            res_p = out_dir / "real_models_result.json"
-            if _download_opt(args.session, "/content/z10b/real_models_result.json", res_p):
-                obj = json.loads(res_p.read_text(encoding="utf-8"))
-                st = obj.get("status")
-                print(f"[poll {int(time.monotonic()-t0)}s] status={st} done={len(obj.get('part_a_matrix', []))}", flush=True)
-                if st in ("PASS", "PARTIAL", "FAIL"):
-                    outcome = str(st)
+            elapsed = int(time.monotonic() - t0)
+            hb_p = out_dir / "closure_hb.json"
+            if _download_opt(args.session, "/content/z10b/closure_hb.json", hb_p, 45, invoke):
+                consec_fail = 0
+                hb = json.loads(hb_p.read_text(encoding="utf-8"))
+                marker = (hb.get("ts"), hb.get("phase"), hb.get("done"), hb.get("last"))
+                if marker != last_marker:
+                    last_marker, last_prog = marker, time.monotonic()
+                print(f"[poll {elapsed}s] phase={hb.get('phase')} done={hb.get('done')} last={hb.get('last')} alive={hb.get('alive')}", flush=True)
+                _download_opt(args.session, "/content/z10b/real_models_result.json", out_dir / "real_models_result.json", 60, invoke)
+                if hb.get("alive") is False:
                     break
+            else:
+                consec_fail += 1
+                print(f"[poll {elapsed}s] hb download fail ({consec_fail}/12)", flush=True)
+                if consec_fail >= 3 and _session_alive(args.session, invoke) is False:
+                    outcome, err_msg = "SESSION_DEAD", "session vanished"
+                    break
+                if consec_fail >= 12:
+                    outcome, err_msg = "TRANSPORT_FAILURE", "12 consecutive hb failures"
+                    break
+            if (time.monotonic() - last_prog) > 600:
+                outcome, err_msg = "HEARTBEAT_STALL", "hb stalled >600s"
+                break
         else:
-            outcome = "TIMEOUT"
+            outcome, err_msg = "TIMEOUT", f"exceeded max_wait_s={args.max_wait_s}"
+    except Exception as exc:
+        outcome, err_msg = "INFRASTRUCTURE_ERROR", str(exc)
     finally:
-        terminated = _stop_with_retries(args.session, invoke, retries=3, timeout=45) if started else None
+        if started:
+            for rname in ("closure_done.json", "real_models_result.json", "c0_result.json", "hw_fingerprint.json", "build_fingerprints.json", "pr33386_meta.json", "worker.log", "closure.log"):
+                _download_opt(args.session, f"/content/z10b/{rname}", out_dir / rname, 60, invoke)
+            terminated = _stop_with_retries(args.session, invoke, retries=3, timeout=45)
+        else:
+            terminated = None
         cu_after = parse_compute_units(invoke_retry(30, 3, 2.0, "usage")) if started else cu_before
+        rm_p = out_dir / "real_models_result.json"
+        done_p = out_dir / "closure_done.json"
+        if rm_p.is_file() and err_msg is None:
+            rm_st = json.loads(rm_p.read_text(encoding="utf-8")).get("status")
+            if rm_st in ("PASS", "PARTIAL", "FAIL"):
+                outcome = str(rm_st)
+        elif done_p.is_file() and err_msg is None:
+            d = json.loads(done_p.read_text(encoding="utf-8"))
+            err_msg = d.get("error") or f"remote ended rc={d.get('rc')} phase={d.get('phase')}"
+            outcome = "FAIL"
         _write_atomic(out_dir / "host_outcome.json", {
-            "outcome": outcome, "session": args.session, "session_terminated": terminated,
+            "outcome": outcome, "error": err_msg, "cand_sha": cand_sha, "engine_tree_sha": engine_tree_sha,
+            "session": args.session, "session_terminated": terminated,
             "compute_units_before": cu_before, "compute_units_after": cu_after,
             "compute_units_delta": round(cu_before - cu_after, 4) if (cu_before is not None and cu_after is not None) else None,
             "environment": "COLAB_INDEPENDENT_HW", "is_rtx_3050_ti": False,
         })
+        print(f"[cleanup] session={args.session} terminated={terminated} outcome={outcome} err={err_msg}", flush=True)
     return 0 if outcome == "PASS" else 1
 
 
@@ -382,6 +571,11 @@ def _self_test() -> int:
     assert validate_manifest(({**REAL_MODELS_MANIFEST[0], "filename": "x-Q4_0_4_4.gguf"},))
     parsed = parse_logits_topk_lines('noise\n{"step":0,"topk":[{"id":61,"logit":12.1}]}\nstep=1 top1=61 margin=0.02\n')
     assert len(parsed) == 2 and parsed[0]["step"] == 0 and "margin=0.02" in parsed[1]["raw"]
+    # Honest status aggregation: DOWNLOAD_FAILED / CPU_ONLY_OK must never report PASS.
+    assert _summarize_closure_status({"part_a_matrix": [{"status": "DOWNLOAD_FAILED"}], "part_b_olmoe_logits_topk": {"status": "PASS"}, "part_c_d04_q40_q4k": [{"arms": {"off": {"status": "OK"}}}]}) == "FAIL"
+    assert _summarize_closure_status({"part_a_matrix": [{"status": "CPU_ONLY_OK"}], "part_b_olmoe_logits_topk": {"status": "PASS"}, "part_c_d04_q40_q4k": [{"arms": {"off": {"status": "OK"}}}]}) == "PARTIAL"
+    assert _summarize_closure_status({"part_a_matrix": [{"status": "OK"}], "part_b_olmoe_logits_topk": {"status": "PASS"}, "part_c_d04_q40_q4k": [{"arms": {"off": {"status": "OK"}}}]}) == "PASS"
+    assert _summarize_closure_status({"part_a_matrix": [{"status": "OK"}], "part_b_olmoe_logits_topk": {"status": "PARTIAL"}, "part_c_d04_q40_q4k": [{"arms": {"off": {"status": "OK"}}}]}) == "PARTIAL"
     print(f"colab_z10f_real_models self-test PASS (checkpoints={len(REAL_MODELS_MANIFEST)}, unique_archs={len(unique_archs)})")
     return 0
 
@@ -391,7 +585,11 @@ def main() -> int:
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--emit-manifest", type=Path, default=None)
     parser.add_argument("--remote-run", action="store_true")
+    parser.add_argument("--remote-bootstrap", action="store_true")
     parser.add_argument("--host-launch", action="store_true")
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument("--expected-cand-sha", default=None)
+    parser.add_argument("--assume-topk", action="store_true")
     parser.add_argument("--work-dir", type=Path, default=Path("/content/z10b"))
     parser.add_argument("--out-dir", type=Path, default=Path("z10f-real-models-out"))
     parser.add_argument("--session", default="zwaan-z10f-real-sm75")
@@ -420,6 +618,8 @@ def main() -> int:
         _write_atomic(args.emit_manifest, payload)
         print(f"wrote {args.emit_manifest} ({payload['checkpoint_count']} checkpoints, {payload['unique_arch_count']} archs, {payload['total_gib']} GiB)")
         return 0
+    if args.remote_bootstrap:
+        return _remote_bootstrap(args)
     if args.remote_run:
         return _run_remote(args)
     if args.host_launch:

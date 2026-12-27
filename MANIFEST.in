@@ -8,6 +8,7 @@ include README.md
 include README_TR.md
 include CHANGELOG.md
 include docs/packaging/pypi-readme.md
+recursive-include LICENSES *.txt
 recursive-include .reuse/LICENSES *.txt
 recursive-include include *.h
 recursive-include engine CMakeLists.txt *.h *.cpp

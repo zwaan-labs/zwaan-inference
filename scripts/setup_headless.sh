@@ -44,11 +44,11 @@ if ! command -v cargo >/dev/null 2>&1; then
     exit 1
 fi
 
-# 2. Build & install argus + argusd (explicitly without systemd)
+# 2. Build & install zwaan + zwaand (explicitly without systemd)
 echo "[zwaan-headless] Building Rust control plane (zwaan, zwaand)..."
 ZWAAN_INSTALL_BIN="$PREFIX/bin" "$SCRIPT_DIR/install_zwaan.sh"
 
-# 3. Build llama-server + libargus for the chosen backend
+# 3. Build llama-server + reference adapter for the chosen backend
 echo "[zwaan-headless] Building reference llama.cpp backend (backend=$BACKEND)..."
 "$SCRIPT_DIR/build_backend.sh" "$BACKEND"
 

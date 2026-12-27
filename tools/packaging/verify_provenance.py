@@ -29,6 +29,8 @@ REQUIRED_MANIFEST_FILES = (
     "SECURITY.md",
     "deny.toml",
     "THIRD_PARTY_LICENSES.txt",
+    "LICENSES/Apache-2.0.txt",
+    "LICENSES/MIT.txt",
     ".reuse/LICENSES/Apache-2.0.txt",
     ".reuse/LICENSES/MIT.txt",
     "engine/patches/ggml-cpu-q40-repack-pr33386.patch",

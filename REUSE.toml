@@ -40,15 +40,16 @@ SPDX-FileCopyrightText = [
 ]
 SPDX-License-Identifier = "Apache-2.0 AND MIT"
 
-# Standard SPDX license texts bundled under `.reuse/LICENSES/`.
+# Standard SPDX license texts bundled under `.reuse/LICENSES/` and root `LICENSES/`
+# (root `LICENSES/` enables upstream `reuse lint` directly; `.reuse/LICENSES/` kept for compatibility).
 [[annotations]]
-path = ".reuse/LICENSES/Apache-2.0.txt"
+path = [".reuse/LICENSES/Apache-2.0.txt", "LICENSES/Apache-2.0.txt"]
 precedence = "override"
 SPDX-FileCopyrightText = "Apache Software Foundation"
 SPDX-License-Identifier = "Apache-2.0"
 
 [[annotations]]
-path = ".reuse/LICENSES/MIT.txt"
+path = [".reuse/LICENSES/MIT.txt", "LICENSES/MIT.txt"]
 precedence = "override"
 SPDX-FileCopyrightText = [
     "2023-2026 The ggml authors",

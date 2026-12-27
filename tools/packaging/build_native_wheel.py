@@ -120,7 +120,7 @@ def _audit_elf(path: Path, *, is_shared: bool, variant: str, plat_name: str = ""
                 raise RuntimeError(f"Unexpected non-whitelisted DT_NEEDED {lib!r} in CUDA plugin {path.name}")
 
     low_name = path.name.lower()
-    if low_name.startswith(("libcudart", "libcublas", "libnvidia")):
+    if low_name.startswith(("libcudart", "libcublas", "libnvidia", "libnvrtc", "libcudnn")) or low_name == "libcuda.so" or low_name.startswith("libcuda.so."):
         raise RuntimeError(f"FORBIDDEN proprietary NVIDIA library staged inside wheel: {path.name}")
 
     for rp in runpaths:

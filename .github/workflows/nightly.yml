@@ -79,7 +79,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     container:
-      image: rocm/dev-ubuntu-24.04:6.3.3-complete
+      image: rocm/dev-ubuntu-24.04:6.3.3-complete@sha256:7fd3bf472eb53e1c45301e727641086a5273020ed8ce748edb6bbb1fad7d2bd6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

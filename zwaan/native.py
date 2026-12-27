@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import codecs
 import ctypes
+import os
 import platform
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple, Union

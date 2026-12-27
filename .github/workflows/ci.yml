@@ -138,7 +138,7 @@ jobs:
       - name: Validate workflow YAML, issue forms, and shell syntax
         run: |
           pip install pyyaml
-          bash -n scripts/build_backend.sh scripts/rocm_headless_bench.sh scripts/install_zwaan.sh
+          bash -n scripts/*.sh
           python3 -c '
           import pathlib, yaml
           for p in sorted(pathlib.Path(".github").rglob("*.yml")):

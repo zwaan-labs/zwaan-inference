@@ -250,7 +250,10 @@ def build_cyclonedx(inv: dict[str, Any]) -> dict[str, Any]:
 
     deps.append({"ref": root_ref, "dependsOn": sorted(root_depends_on)})
 
-    seed = f"cyclonedx|{inv['name']}|{inv['semver_version']}|{inv['ggml_rev']}|{inv['pr33386_sha256']}|{len(inv['rust_packages'])}"
+    rust_digest = hashlib.sha256(
+        "\n".join(f"{p['name']}@{p['version']}:{p['checksum']}" for p in inv["rust_packages"]).encode("utf-8")
+    ).hexdigest()
+    seed = f"cyclonedx|{inv['name']}|{inv['semver_version']}|{inv['ggml_rev']}|{inv['pr33386_sha256']}|{rust_digest}"
     return {
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
@@ -440,6 +443,24 @@ def run_self_test(repo_root: Path) -> int:
         (out_dir / "sbom.spdx.json").write_text(spdx1, encoding="utf-8")
         assert sha256_file(out_dir / "sbom.cdx.json") == hashlib.sha256(cdx2.encode("utf-8")).hexdigest()
         assert sha256_file(out_dir / "sbom.spdx.json") == hashlib.sha256(spdx2.encode("utf-8")).hexdigest()
+
+    prev_epoch = os.environ.get("SOURCE_DATE_EPOCH")
+    try:
+        os.environ["SOURCE_DATE_EPOCH"] = "1700000000"
+        ep_a1 = collect_inventory(repo_root)
+        ep_a2 = collect_inventory(repo_root)
+        assert ep_a1["timestamp"] == "2023-11-14T22:13:20Z"
+        assert _render_json(build_cyclonedx(ep_a1)) == _render_json(build_cyclonedx(ep_a2))
+        assert _render_json(build_spdx(ep_a1)) == _render_json(build_spdx(ep_a2))
+        os.environ["SOURCE_DATE_EPOCH"] = "1700000001"
+        ep_b = collect_inventory(repo_root)
+        assert ep_b["timestamp"] == "2023-11-14T22:13:21Z"
+        assert build_cyclonedx(ep_a1)["serialNumber"] == build_cyclonedx(ep_b)["serialNumber"]
+    finally:
+        if prev_epoch is None:
+            os.environ.pop("SOURCE_DATE_EPOCH", None)
+        else:
+            os.environ["SOURCE_DATE_EPOCH"] = prev_epoch
 
     print(
         f"PASS: generate_sbom.py self-test "

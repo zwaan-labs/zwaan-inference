@@ -1,6 +1,6 @@
 {
   "owner": "zwaan-labs",
-  "current_name": "argus",
+  "current_name": "zwaan-inference",
   "target_name": "zwaan-inference",
   "description": "Hardware-adaptive LLM inference engine built with Rust, C++ and CUDA. Native GGUF execution and heterogeneous memory management.",
   "topics": [

@@ -142,3 +142,57 @@ def test_ci_llama_cpp_rev_matches_readme():
     m_rd = re.search(r"Pinned upstream revision:\s*`([0-9a-f]{40})`", readme)
     assert m_wf and m_rd, f"Both {wf_path.name} and integrations/llama.cpp/README.md must pin a 40-char SHA"
     assert m_wf.group(1) == m_rd.group(1), f"CI rev {m_wf.group(1)} != README rev {m_rd.group(1)}"
+
+
+def test_native_engine_load_model_and_create_context_use_imported_os():
+    """Regression test: NativeEngine.load_model() and create_context(n_threads=None) must not hit NameError on `os`."""
+    import ctypes
+    from types import SimpleNamespace
+
+    from zwaan.native import NativeEngine, NativeModel
+
+    captured = {}
+
+    class _FakeModelParams(ctypes.Structure):
+        _fields_ = [("n_gpu_layers", ctypes.c_int32), ("pci_bus_id", ctypes.c_char_p)]
+
+    class _FakeCtxParams(ctypes.Structure):
+        _fields_ = [
+            ("n_ctx", ctypes.c_uint32),
+            ("n_batch", ctypes.c_uint32),
+            ("n_ubatch", ctypes.c_uint32),
+            ("n_seq_max", ctypes.c_uint32),
+            ("n_threads", ctypes.c_int32),
+            ("n_threads_batch", ctypes.c_int32),
+            ("kv_offload", ctypes.c_bool),
+            ("flash_attn", ctypes.c_bool),
+            ("kv_type_k", ctypes.c_int32),
+            ("kv_type_v", ctypes.c_int32),
+        ]
+
+    def _fake_load(_h, path_b, _params_ref, _out_ref):
+        captured["path_b"] = path_b
+        return 0
+
+    def _fake_ctx(_h, params_ref, _out_ref):
+        p = params_ref._obj
+        captured["n_threads"] = p.n_threads
+        return 0
+
+    eng = object.__new__(NativeEngine)
+    eng._handle = ctypes.c_void_p(1)
+    eng._lib = SimpleNamespace(
+        zwaan_model_default_params=lambda: _FakeModelParams(),
+        zwaan_model_load=_fake_load,
+        zwaan_context_default_params=lambda: _FakeCtxParams(),
+        zwaan_context_create=_fake_ctx,
+    )
+    eng.devices = lambda: []
+    model = eng.load_model("/tmp/fake-model.gguf", n_gpu_layers=0)
+    assert captured["path_b"] == b"/tmp/fake-model.gguf"
+    assert isinstance(model, NativeModel)
+    ctx = model.create_context(n_ctx=128, n_threads=None)
+    assert captured["n_threads"] >= 1
+    model._handle = ctypes.c_void_p()
+    ctx._handle = ctypes.c_void_p()
+    eng._handle = ctypes.c_void_p()

@@ -9,9 +9,9 @@ REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 
 LLAMA_CPP_REV="1579b02545274244eb159d204218d8dfab37baf0"
 BACKEND="auto"
-PROFILE="${ZWAAN_BUILD_PROFILE:-${ZWAAN_BUILD_PROFILE:-native}}"
-LLAMA_DIR="${ZWAAN_LLAMA_CPP_DIR:-${ZWAAN_LLAMA_CPP_DIR:-$REPO_ROOT/scratch/llama.cpp-v240}}"
-JOBS="${ZWAAN_BUILD_JOBS:-${ZWAAN_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}}"
+PROFILE="${ZWAAN_BUILD_PROFILE:-native}"
+LLAMA_DIR="${ZWAAN_LLAMA_CPP_DIR:-$REPO_ROOT/scratch/llama.cpp-v240}"
+JOBS="${ZWAAN_BUILD_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 EXTRA_CMAKE_ARGS=()
 
 usage() {

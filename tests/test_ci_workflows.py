@@ -487,3 +487,12 @@ def test_windows_jobs_do_not_use_bash_heredoc_without_shell_bash():
                     assert shell == "bash", (
                         f"{wf.name}:{jname}:{step.get('name')} uses bash heredoc with shell={shell!r}"
                     )
+
+
+def test_workflow_container_images_are_digest_pinned():
+    for wf in sorted(WORKFLOWS_DIR.glob("*.yml")):
+        for lineno, line in enumerate(wf.read_text(encoding="utf-8").splitlines(), start=1):
+            if re.match(r"^\s*image:\s*\S+", line):
+                assert re.search(r"@sha256:[0-9a-f]{64}\b", line), (
+                    f"{wf.name}:{lineno} uses unpinned container image: {line.strip()}"
+                )

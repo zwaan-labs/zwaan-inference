@@ -1,0 +1,91 @@
+# Z10-Final F9 CI/CD & Distribution Readiness Report
+
+- **Branch / Worktree:** `sprint/z10f-consolidate` (`scratch/wt-zwaan-z10f-consolidate`)
+- **Base Commit:** `e5c3b3f97e4716f85dccf45314a1054b13dc6be1`
+- **Hard Guardrails Honored:** Zero CI gates weakened; zero version bumps (`pyproject.toml`, `rust/Cargo.toml` read-only); zero PyPI/GitHub publishes, tags, or remote mutations; zero fabricated GPU/platform passes.
+
+---
+
+## 1. Platform & Backend CI/CD Verification Matrix (Honest Separation)
+
+All **16** workflows under `.github/workflows/` pin `uses:` actions to immutable 40-char commit SHAs and, after fixing `.github/workflows/nightly.yml:82`, pin all container `image:` references to immutable `@sha256:` digests.
+
+| Workflow | OS / Arch | Backend | What Actually Runs | Verification Class | Notes / Gaps |
+|---|---|---|---|---|---|
+| `ci.yml` (`python-packaging`, `c99-abi-and-docs`, `rust-ci`, `native-independence`, `native-wheel-linux`) | Linux x86_64 (`ubuntu-latest` + `manylinux_2_28`) | **CPU** (native, zero `libllama`) | `pytest`, `build` + `twine --strict`, clean venv install, C99 ABI (`47/47`), `verify_provenance.py`, `generate_sbom.py --self-test`, `cargo fmt`/`clippy`/`deny`/`test`, ASan/UBSan/TSan `expert_cache`, `manylinux_2_28` wheel + `NativeEngine` smoke, zero-Python `zwaan`/`zwaand` smoke | **Compilation + Synthetic + Physical CPU execution** (pinned Qwen2.5-0.5B model gated behind `workflow_dispatch` `native_model_validation`) | `bash -n` expanded from 3 scripts to `scripts/*.sh` (7/7). `EC_PROD_SRCS` hardcoded list at L301 must stay synced with `engine/CMakeLists.txt`. |
+| `ci.yml` (`llama-cpp-patch-build`, `vulkan-compile`) | Linux x86_64 | **Reference CPU / Vulkan** (`argus.patch`) | Builds **reference** `llama-server` with `argus.patch` + K1/AMTP tests (`llama-cpp-patch-build`); `-DGGML_VULKAN=ON` compile-only (`vulkan-compile`) | **Compilation only** (Vulkan); **Reference oracle** (CPU) | Does **not** compile native `libzwaan_native_engine.so` with Vulkan; zero physical Vulkan GPU execution on hosted runners. |
+| `ci.yml` (`dependency-review`, `ci-gate`) | Linux | Policy | `dependency-review-action` (`fail-on-severity: high`), aggregate fail-closed `ci-gate` | **Policy gate** | Unchanged / unweakened. |
+| `nightly.yml` (`rust-security-audit`, `native-loader-sanitizers`, `rocm-compile-only`) | Linux x86_64 | **CPU** (native ASan/UBSan) / **ROCm** (`gfx942;gfx1100` ref) | `cargo audit` + `cargo deny`, native GGUF loader + paged KV ASan/UBSan, reference `llama-server` ROCm HIP compile-only | **Synthetic/Sanitizer** (CPU); **Compilation only** (ROCm) | Fixed unpinned `rocm/dev-ubuntu-24.04:6.3.3-complete` image → `@sha256:7fd3bf47...`. No physical AMD GPU on hosted runners. |
+| `windows-ci.yml` (`windows-cpu`, `windows-cuda-dryrun`, `linux-cpu-golden`, `windows-cuda-warm-verify`) | Windows x86_64 (`windows-2022`) + Linux x86_64 | **CPU** / **CUDA 12.8** | MSVC CPU build + `47/47` exports + C99 `LoadLibraryExW` + Win32 platform + `expert_cache` + `cargo test` + CPU ZIP; CUDA 12.8 compile-only substrate + dry-run ZIP; Linux pure-CPU golden Qwen2.5-0.5B | **Physical CPU** (Win + Linux); **Compilation only** (Win CUDA) | **Patch drift flagged:** `windows-cuda-dryrun` & `linux-cpu-golden` do **not** apply `pr33386`, whereas `release-windows.yml:281` and `macos-ci.yml:584` **do** apply `pr33386` (align before comparing goldens or sharing caches). Unverified `cuda_12.8.0_windows_network.exe` download. |
+| `macos-ci.yml` (`macos-native`, `macos-parity-compare`) | macOS `arm64` (`macos-15`) & `x86_64` (`macos-15-intel`) | **CPU** / **Metal** (experimental) | Native dylibs + `47/47` exports + C99 + POSIX + loader/sampling/paged_kv/expert_cache + Rust + Qwen2.5-0.5B CPU parity vs Linux + tarball relocation; Metal plugin compiled and probed (`NOT_TESTED_NO_METAL_DEVICE` if no Metal device) | **Physical CPU + Cross-OS parity**; **Compilation only** (Metal unless runner exposes GPU) | `pr33386` applied on `x86_64` only (correct). |
+| `publish-pypi.yml` | Linux x86_64 (`manylinux_2_28`) | **CPU** (`zwaan-inference`) + **CUDA 12.8** (`zwaan-inference-cuda`) | Dual disjoint wheel build, canonical `libggml-base.so.1` SHA-256 parity check, `twine --strict`, dual-package install + zero-overlap + uninstall CPU fallback, OIDC Trusted Publishing (`attestations: true`) | **CPU runtime + CUDA compile-only** (no physical GPU on hosted runner) | Lacks `actions/attest-build-provenance` for GitHub-side non-PyPI artifacts & SBOM attachments (owner-gated). Unverified `sh.rustup.rs` curl-pipe-sh inside container. |
+| `release-windows.yml` | Windows x86_64 | **CPU** + **CUDA 12.8** | Builds CPU & CUDA portable ZIPs + `.sha256` + `BUILD_PROVENANCE.json` + reused Rust bin manifest verification, uploads to GitHub Release | **CPU test + CUDA compile-only** | Missing `actions/attest-build-provenance`, SBOM attachment, and Authenticode signing. Unverified `cuda_12.8.0_windows_network.exe` download. |
+| `release-macos.yml` | macOS `arm64` & `x86_64` | **CPU** + **Metal** (experimental) | Builds CPU & Metal portable `.tar.gz` + `.sha256` + `BUILD_PROVENANCE.json`, verifies `47/47` exports & POSIX test, uploads to GitHub Release | **CPU test + Metal compile-only** | Explicitly disclaims Apple Developer signing/notarization. Missing `actions/attest-build-provenance` & SBOM attachment. |
+| `pr-policy.yml`, `triage.yml`, `release-drafter.yml`, `compatibility-discovery.yml`, `hardware-manual.yml`, `cuda-substrate-cache.yml`, `validate-*.yml` | Linux / Windows | Governance / Cache / Manual | PR policy (`workflow_run`, default-branch checkout only), weekly read-only discovery, cache warming/validation | **Governance / Infrastructure** | `hardware-manual.yml:8,18` declares unused `inputs.runner_label`. Three Z5.2/`#48` `validate-*.yml` workflows remain manual `workflow_dispatch`. |
+
+---
+
+## 2. Local Linux Distribution Validation Results
+
+### 2.1 Strict C99 ABI Header Compile & Check
+
+- Command: `cc -std=c99 -Wall -Wextra -Werror -Iinclude tests/cpp/test_zwaan_c99_abi.c -ldl -o /tmp/test_zwaan_c99_abi && /tmp/test_zwaan_c99_abi`
+- Result: **`PASS: zwaan C99 static ABI check ok` (exit `0`)**
+- Note: `verifier` (#11) additionally confirmed `cc -std=c99 -Wall -Wextra -Werror -pedantic -fsyntax-only -x c include/zwaan_engine.h` passes (`47/47` symbols, `ZWAAN_ENGINE_ABI_VERSION 1u`); `-pedantic` flags POSIX `dlsym` `void*`-to-fn-ptr casts inside `tests/cpp/test_zwaan_c99_abi.c`.
+
+### 2.2 Clean Source Distribution (`sdist`) & `MANIFEST.in` Verification
+
+- Command: `python3 -m build --no-isolation --sdist --outdir /tmp/zwaan-z10f-dist .`
+- Result: **`PASS`** (`zwaan_inference-0.1.0b5.tar.gz`)
+- Included provenance/license files verified via `tar -tzf`:
+  - `LICENSES/Apache-2.0.txt`, `LICENSES/MIT.txt` (newly added for upstream `reuse lint`)
+  - `.reuse/LICENSES/Apache-2.0.txt`, `.reuse/LICENSES/MIT.txt`
+  - `NOTICE`, `REUSE.toml`, `LICENSE`, `THIRD_PARTY_LICENSES.txt`, `SECURITY.md`, `deny.toml`
+  - `engine/patches/ggml-cpu-q40-repack-pr33386.patch`
+- Legacy/oracle exclusions verified: **0 matches** for `argus_cache`, `integrations/`, `argus_engine`, `argus_abi_compat`, `llama_ref`, `test_native_libargus`.
+
+### 2.3 Linux Native CPU Wheel Build & ELF Security Audit
+
+- Inputs (fresh offline Rust release build + existing isolated native/GGML libs):
+  - Rust release binaries: `cargo build --offline --manifest-path rust/Cargo.toml --target-dir /tmp/zwaan-z10f-cargo --release --bins` (`1m 16s`, exit `0`; `zwaan` 6,231.5 KiB stripped, `zwaand` 8,024.5 KiB stripped).
+  - Native engine libs: `scratch/z10b-builds/integrated/cmake/out` (`47` `zwaan_*` symbols, `RUNPATH [$ORIGIN]`, zero `libllama`/`libgomp`/`argus`/`cuda`).
+  - GGML CPU substrate: `scratch/z66-results/build-ggml-pr33386/bin` (`libggml.so.1`, `libggml-base.so.1`, 14 `libggml-cpu-*.so` ISA variants, `RUNPATH [$ORIGIN]`, zero `libllama`/`libgomp`/`cuda`).
+- **`manylinux_2_28_x86_64` gate check:** **Correctly rejected** (`RuntimeError: GLIBC symbols ['GLIBC_2.33', 'GLIBC_2.34', 'GLIBC_2.38'] in libzwaan_native_core.so.1 exceed manylinux cap GLIBC_2.28`), confirming PyPI-portable wheels must build in CI's pinned `manylinux_2_28_x86_64` container.
+- **`linux_x86_64` native CPU wheel build:** **`PASS`** — `zwaan_inference-0.1.0b5-py3-none-linux_x86_64.whl` (**`14.26 MiB`**, well under `95 MiB` cap; `libs=19`, `bins=2`).
+- **Forbidden NVIDIA library guard test:** **`PASS`** — `_audit_elf` rejected `libcudart.so.12`, `libcublas.so.12`, `libnvidia-ml.so.1`, `libnvrtc.so.12`, `libcudnn.so.9`, and `libcuda.so.1`.
+- **Tooling gaps locally:** `patchelf`, `auditwheel`, and `twine` are not installed in the sandbox (`RUNPATH [$ORIGIN]` was already baked at CMake build time and verified with `readelf -d`; `twine check --strict` and `auditwheel show` run in GitHub CI).
+
+### 2.4 Fresh Venv Lifecycle Test (Install → Smoke → Reinstall/Upgrade → Uninstall)
+
+| Step | Command / Assertion | Result |
+|---|---|---|
+| Clean install | `pip install --no-deps --no-index zwaan_inference-0.1.0b5-py3-none-linux_x86_64.whl` | **`PASS`** |
+| Zero runtime deps | `[r for r in md.requires("zwaan-inference") if "extra ==" not in r] == []` | **`PASS`** |
+| CLI entry points | `zwaan --version` → `zwaan 0.1.0-beta.5`; `zwaand --version` → `zwaand 0.1.0-beta.5` | **`PASS`** |
+| `NativeEngine` smoke | `implementation_name='zwaan_native'`, `backend_name='cpu'`, `capability_flags=316`, `devices=[('11th Gen Intel(R) Core(TM) i5-11300H @ 3.10GHz', 'cpu')]` | **`PASS`** |
+| Zero `libllama` / `libgomp` in `/proc/self/maps` | Neither substring present after loading `NativeEngine` | **`PASS`** |
+| Zero banned Python imports | `torch`, `numpy`, `httpx`, `fastapi`, `uvicorn`, `pydantic`, `argus_cache` absent | **`PASS`** |
+| Upgrade from prior `0.1.0b5` | Tested locally via `pip install --no-deps --no-index --force-reinstall` | **`PASS` (local)** / **`NOT_TESTED` (remote PyPI `0.1.0b5` unavailable offline, no cached prior wheel on disk)** |
+| Clean uninstall | `pip uninstall -y zwaan-inference`; `importlib.util.find_spec("zwaan") is None`; `venv/bin/{zwaan,zwaand}` absent | **`PASS`** |
+
+### 2.5 Test Suites & Provenance Tooling
+
+| Suite | Result | Notes |
+|---|---|---|
+| `NO_PROXY=127.0.0.1,localhost python3 -m pytest -q tests/test_import_hygiene.py tests/test_python_client.py tests/test_ci_workflows.py tests/test_pr_policy.py` | **`85 passed in 6.44s`** | Includes 2 new regression tests (`os` import in `zwaan/native.py`, workflow `image:` digest pinning). |
+| `python3 -m pytest -q tests/test_cuda_substrate_cache.py tests/test_rust_bin_artifact.py tests/test_macos_packaging.py tests/test_gpu_impact.py tests/test_triage.py tests/test_fetch_pinned_model.py` | **`80 passed, 1 skipped in 6.38s`** | All packaging/cache/triage checks green. |
+| `python3 tools/packaging/verify_provenance.py` + `--self-test` | **`PASS`** (`files_checked=1000`, `errors=0`, `negative_cases=6`) | Checks `LICENSES/` + `.reuse/LICENSES/`. |
+| `python3 tools/packaging/generate_sbom.py --self-test` | **`PASS`** (`rust_pkgs=149`, `py_runtime_deps=0`, `cdx_sha256=ddd58a2b6c7c`, `spdx_sha256=e1575854f56b`) | Includes `SOURCE_DATE_EPOCH` determinism + variation check. |
+| `bash -n scripts/*.sh` | **`PASS`** (7/7 scripts) | Matches hardened `ci.yml:141`. |
+| `python3 scripts/compare_kv_tiers.py --self-test` + `pytest -q tests/test_eval_kat_paired_risk.py` | **`PASS`** (`3 passed, 4 subtests passed`) | Existing evidence helpers intact. |
+
+---
+
+## 3. Remaining Distribution Blockers / Owner-Gated Pre-Release Actions
+
+1. **TestPyPI / Live `0.1.0b5` → `0.1.0` upgrade test & `twine check --strict`:** Execute on networked runner / maintainer machine before publishing `v0.1.0`.
+2. **Real-world `manylinux_2_28_x86_64` wheel & dual-package CUDA `12.8` check:** Confirm `publish-pypi.yml` dry-run / RC artifacts pass `auditwheel`, `twine --strict`, `ldd`/`nm` dynamic `cudart` audit (`IP-03`), and `zwaan-inference-cuda` uninstall fallback.
+3. **Align `pr33386` patch state across `windows-ci.yml` (`windows-cuda-dryrun`, `linux-cpu-golden`) vs `release-windows.yml` / `macos-ci.yml`:** Decide once Colab C3 resolves whether `pr33386` stays `INTERIM_RETAINED` or is removed.
+4. **GitHub Artifact Attestations + SBOM release attachments:** Pin verified `actions/attest-build-provenance` 40-char SHA and attach `sbom.cdx.json` / `sbom.spdx.json` in `release-windows.yml`, `release-macos.yml`, and `publish-pypi.yml`.
+5. **Physical GPU runtime verification:** CUDA (Colab SM75 / RTX 3050 Ti SM86), Metal, ROCm, and Vulkan remain **`NOT_TESTED` / compile-only** on hosted CI runners; do not claim physical GA support for unverified backends.
+6. **Release signing & tag protection:** GPG/SSH sign `v0.1.0` tag (`git tag -s`) and apply split tag rulesets in `tools/github/config/rulesets.json`.

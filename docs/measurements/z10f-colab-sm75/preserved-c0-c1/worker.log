@@ -1,0 +1,23 @@
+[2026-12-27T09:40:39Z] === START STAGE C0 ===
+[2026-12-27T09:40:39Z] RUN: nvidia-smi --query-gpu=name,driver_version,compute_cap,memory.total,memory.free,power.limit --format=csv,noheader,nounits
+[2026-12-27T09:40:39Z] RUN: lscpu
+[2026-12-27T09:40:39Z] RUN: nvcc --version
+[2026-12-27T09:40:39Z] RUN: g++ --version
+[2026-12-27T09:40:39Z] RUN: git init /content/z10b/llama_ggml
+[2026-12-27T09:40:39Z] RUN: git -C /content/z10b/llama_ggml remote add origin https://github.com/ggml-org/llama.cpp.git
+[2026-12-27T09:40:39Z] RUN: git -C /content/z10b/llama_ggml fetch --depth 1 origin 1579b02545274244eb159d204218d8dfab37baf0
+[2026-12-27T09:40:42Z] RUN: git -C /content/z10b/llama_ggml checkout --detach FETCH_HEAD
+[2026-12-27T09:40:43Z] RUN: cmake -S /content/z10b/llama_ggml/ggml -B /content/z10b/build_ggml_cpu -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=ON -DGGML_CUDA=OFF -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF
+[2026-12-27T09:40:45Z] RC=1 STDERR_TAIL=CMake Error: File /content/z10b/llama_ggml/ggml/ggml.pc.in does not exist.
+CMake Error at CMakeLists.txt:357 (configure_file):
+  configure_file Problem configuring file
+
+
+
+[2026-12-27T09:40:45Z] FATAL in C0: command failed (rc=1): ['cmake', '-S', '/content/z10b/llama_ggml/ggml', '-B', '/content/z10b/build_ggml_cpu', '-DCMAKE_BUILD_TYPE=Release', '-DBUILD_SHARED_LIBS=ON', '-DGGML_OPENMP=OFF', '-DGGML_BACKEND_DL=ON', '-DGGML_CPU_ALL_VARIANTS=OFF', '-DGGML_NATIVE=OFF', '-DGGML_AVX2=ON', '-DGGML_FMA=ON', '-DGGML_F16C=ON', '-DGGML_AVX512=ON', '-DGGML_CUDA=OFF', '-DGGML_BUILD_TESTS=OFF', '-DGGML_BUILD_EXAMPLES=OFF']
+CMake Error: File /content/z10b/llama_ggml/ggml/ggml.pc.in does not exist.
+CMake Error at CMakeLists.txt:357 (configure_file):
+  configure_file Problem configuring file
+
+
+

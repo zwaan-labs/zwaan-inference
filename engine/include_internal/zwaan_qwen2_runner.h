@@ -322,6 +322,30 @@ public:
         const uint8_t * logits_mask,
         size_t          n_tokens);
 
+// [Z10F-W4-MM-BEGIN]
+    struct MixedEmbeddingsInput {
+        int32_t         seq_id             = 0;
+        const int32_t * tokens             = nullptr; // length n_tokens (for KV/prefix tracking)
+        const float *   embeddings         = nullptr; // [n_tokens * n_embd] F32
+        const int32_t * kv_positions       = nullptr; // [n_tokens] monotonic 1D KV positions
+        const int32_t * mrope_pos_4        = nullptr; // optional [n_tokens * 4] [t,h,w,0] planes
+        const float *   deepstack          = nullptr; // optional [n_tokens * n_ds_layers * n_embd]
+        int32_t         n_deepstack_layers = 0;
+        const float *   cross_k            = nullptr; // optional mllama [n_cross_tokens * cross_kv_dim]
+        const float *   cross_v            = nullptr; // optional mllama [n_cross_tokens * cross_kv_dim]
+        int32_t         n_cross_tokens     = 0;
+        int32_t         n_cross_head_kv    = 0;
+        int32_t         cross_head_dim     = 0;
+        int32_t         n_tokens           = 0;
+        bool            use_mrope          = false;
+        bool            compute_last_logits = true;
+        int32_t         vq_mask_begin      = 0;       // chameleon text-only VQ logit clamp [begin, end)
+        int32_t         vq_mask_end        = 0;
+    };
+
+    ExecResult eval_mixed_embeddings(const MixedEmbeddingsInput & input);
+// [Z10F-W4-MM-END]
+
     const float * logits_data(int32_t output_index = -1) const;
     int32_t       n_outputs() const { return n_outputs_; }
     int32_t       vocab_size() const { return static_cast<int32_t>(model_->arch().n_vocab); }

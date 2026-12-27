@@ -255,6 +255,8 @@ target_link_libraries(zwaan_native_engine PRIVATE zwaan_native_runtime zwaan_nat
 zwaan_configure_shared_target(zwaan_native_engine FALSE)
 
 # [Z10F-W4-MM-BEGIN]
+target_sources(zwaan_native_runtime_objs PRIVATE src/zwaan_qwen2_eval_mixed.cpp)
+
 add_library(zwaan_mm_objs OBJECT
     src/zwaan_mm_loader.cpp
     src/zwaan_mm_vision.cpp

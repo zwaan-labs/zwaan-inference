@@ -345,10 +345,11 @@ bool write_synthetic_mmproj(const std::string & path, const MmFixtureSpec & s, b
     return w.write(path);
 }
 
-bool write_synthetic_qwen2_text(const std::string & path, int64_t n_embd = 16, int64_t vocab = 32) {
+bool write_synthetic_qwen2_text(const std::string & path, int64_t n_embd = 16, int64_t vocab = 32,
+                                int64_t n_layers = 6, float last_ffn_down_scale = 1.0f) {
     GgufWriter w;
     gguf_set_val_str(w.g, "general.architecture", "qwen2");
-    gguf_set_val_i64(w.g, "qwen2.block_count", 2);
+    gguf_set_val_i64(w.g, "qwen2.block_count", n_layers);
     gguf_set_val_i64(w.g, "qwen2.embedding_length", n_embd);
     gguf_set_val_i64(w.g, "qwen2.feed_forward_length", n_embd * 2);
     gguf_set_val_i64(w.g, "qwen2.context_length", 64);
@@ -369,7 +370,7 @@ bool write_synthetic_qwen2_text(const std::string & path, int64_t n_embd = 16, i
     w.add2("token_embd.weight", n_embd, vocab);
     w.add1("output_norm.weight", n_embd, 1.0f, true);
     w.add2("output.weight", n_embd, vocab);
-    for (int il = 0; il < 2; ++il) {
+    for (int64_t il = 0; il < n_layers; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
         w.add1(p + "attn_norm.weight", n_embd, 1.0f, true);
         w.add2(p + "attn_q.weight", n_embd, n_embd);
@@ -379,7 +380,15 @@ bool write_synthetic_qwen2_text(const std::string & path, int64_t n_embd = 16, i
         w.add1(p + "ffn_norm.weight", n_embd, 1.0f, true);
         w.add2(p + "ffn_gate.weight", n_embd, n_embd * 2);
         w.add2(p + "ffn_up.weight", n_embd, n_embd * 2);
-        w.add2(p + "ffn_down.weight", n_embd * 2, n_embd);
+        const std::string fd = p + "ffn_down.weight";
+        w.add2(fd, n_embd * 2, n_embd);
+        if (il == n_layers - 1 && last_ffn_down_scale != 1.0f) {
+            ggml_tensor * t = ggml_get_tensor(w.c, fd.c_str());
+            if (t) {
+                float * ptr = static_cast<float *>(t->data);
+                for (int64_t k = 0; k < ggml_nelements(t); ++k) { ptr[k] *= last_ffn_down_scale; }
+            }
+        }
     }
     return w.write(path);
 }
@@ -660,73 +669,111 @@ int main() {
         std::filesystem::remove(p);
     }
 
-    // 2. Paired live frozen C99 ABI v1 zwaan_context_t* test (Qwen2 text + Qwen3VL mmproj + rollback).
+    // 2. Paired live frozen C99 ABI v1 zwaan_context_t* test (6-layer Qwen2 + FFN sensitivity + KV continuation + rollback).
     {
-        const std::string text_p = temp_gguf_path("qwen2_text");
-        const std::string mm_p = temp_gguf_path("qwen3vl_paired");
-        check(write_synthetic_qwen2_text(text_p, 16, 32), "paired: write synthetic qwen2");
-        MmFixtureSpec q3s = archs[3]; // qwen3vl
-        check(write_synthetic_mmproj(mm_p, q3s), "paired: write synthetic qwen3vl mmproj");
+        const std::string text_p  = temp_gguf_path("qwen2_6l_a");
+        const std::string text_p2 = temp_gguf_path("qwen2_6l_ffn_mut");
+        const std::string mm_p    = temp_gguf_path("qwen3vl_paired");
+        const std::string ml_p    = temp_gguf_path("mllama_paired");
+        const std::string ch_p    = temp_gguf_path("chameleon_paired");
+        check(write_synthetic_qwen2_text(text_p, 16, 32, 6, 1.0f), "paired: write 6-layer qwen2");
+        check(write_synthetic_qwen2_text(text_p2, 16, 32, 6, 8.0f), "paired: write 6-layer qwen2 mutated blk.5.ffn_down");
+        check(write_synthetic_mmproj(mm_p, archs[3]), "paired: write qwen3vl mmproj");
+        check(write_synthetic_mmproj(ml_p, archs[14]), "paired: write mllama mmproj");
+        check(write_synthetic_mmproj(ch_p, archs[15]), "paired: write chameleon mmproj");
 
         zwaan_engine_params_t ep = zwaan_engine_default_params();
         ep.quiet_logs = true;
         zwaan_engine_t * eng = nullptr;
         check(zwaan_engine_create(&ep, &eng) == ZWAAN_STATUS_OK && eng != nullptr, "paired: zwaan_engine_create");
 
-        zwaan_model_params_t mmp = zwaan_model_default_params();
-        mmp.n_gpu_layers = 0;
-        zwaan_model_t * model = nullptr;
-        check(zwaan_model_load(eng, text_p.c_str(), &mmp, &model) == ZWAAN_STATUS_OK && model != nullptr, "paired: zwaan_model_load");
-
+        zwaan_model_params_t mmp = zwaan_model_default_params(); mmp.n_gpu_layers = 0;
         zwaan_context_params_t cp = zwaan_context_default_params();
-        cp.n_ctx = 64;
-        cp.n_threads = 2;
-        cp.kv_offload = false;
-        zwaan_context_t * ctx = nullptr;
-        check(zwaan_context_create(model, &cp, &ctx) == ZWAAN_STATUS_OK && ctx != nullptr, "paired: zwaan_context_create");
+        cp.n_ctx = 64; cp.n_threads = 2; cp.kv_offload = false;
+        zwaan_model_t * model = nullptr, * model2 = nullptr;
+        zwaan_context_t * ctx = nullptr, * ctx2 = nullptr;
+        check(zwaan_model_load(eng, text_p.c_str(), &mmp, &model) == ZWAAN_STATUS_OK && model, "paired: load model 6L");
+        check(zwaan_model_load(eng, text_p2.c_str(), &mmp, &model2) == ZWAAN_STATUS_OK && model2, "paired: load model 6L mut");
+        check(zwaan_context_create(model, &cp, &ctx) == ZWAAN_STATUS_OK && ctx, "paired: ctx 6L");
+        check(zwaan_context_create(model2, &cp, &ctx2) == ZWAAN_STATUS_OK && ctx2, "paired: ctx 6L mut");
 
-        zwaan_mm_params_t mp = zwaan_mm_default_params();
-        mp.n_gpu_layers = 0;
-        zwaan_mm_context_t * mm = nullptr;
-        check(zwaan_mm_load(eng, mm_p.c_str(), &mp, &mm) == ZWAAN_STATUS_OK && mm != nullptr, "paired: zwaan_mm_load");
+        zwaan_mm_params_t mp = zwaan_mm_default_params(); mp.n_gpu_layers = 0;
+        zwaan_mm_context_t * mm = nullptr, * mm_ml = nullptr, * mm_ch = nullptr;
+        check(zwaan_mm_load(eng, mm_p.c_str(), &mp, &mm) == ZWAAN_STATUS_OK && mm, "paired: load qwen3vl");
+        check(zwaan_mm_load(eng, ml_p.c_str(), &mp, &mm_ml) == ZWAAN_STATUS_OK && mm_ml, "paired: load mllama");
+        check(zwaan_mm_load(eng, ch_p.c_str(), &mp, &mm_ch) == ZWAAN_STATUS_OK && mm_ch, "paired: load chameleon");
 
         zwaan_media_desc_t desc{sizeof(desc), ZWAAN_MM_ABI_VERSION, ZWAAN_MEDIA_IMAGE_RGB8, 3, 8, 8, 1, 0, img8.data(), img8.size()};
-        zwaan_media_embd_t * embd = nullptr;
-        check(zwaan_mm_encode_media(mm, &desc, &embd) == ZWAAN_STATUS_OK && embd != nullptr, "paired: encode");
+        zwaan_media_embd_t * embd = nullptr, * embd_ml = nullptr, * embd_ch = nullptr;
+        check(zwaan_mm_encode_media(mm, &desc, &embd) == ZWAAN_STATUS_OK && embd, "paired: encode qwen3vl");
+        check(zwaan_mm_encode_media(mm_ml, &desc, &embd_ml) == ZWAAN_STATUS_OK && embd_ml, "paired: encode mllama");
+        check(zwaan_mm_encode_media(mm_ch, &desc, &embd_ch) == ZWAAN_STATUS_OK && embd_ch, "paired: encode chameleon");
 
+        zwaan_media_embd_view_t ev{};
+        check(zwaan_media_embd_get_view(embd, &ev) == ZWAAN_STATUS_OK, "paired: qwen3vl view");
+        const int32_t expected_total = 3 + ev.n_tokens;
         const zwaan_media_embd_t * spans[1] = {embd};
-        float logits[32]{};
+        float logits_a[32]{}, logits_b[32]{};
         zwaan_mixed_batch_t b{};
-        b.struct_size = sizeof(b);
-        b.abi_version = ZWAAN_MM_ABI_VERSION;
-        b.tokens = prompt_toks;
-        b.media_spans = spans;
-        b.media_offsets = media_off;
-        b.n_tokens = 3;
-        b.n_media = 1;
-        b.flags = ZWAAN_MIXED_BATCH_FLAG_MROPE_3D;
-        b.seq_id = 0;
-        b.pos_start = 0;
-        b.mm_ctx = mm;
-        b.out_logits = logits;
-        b.out_logits_len = 32;
-        check(zwaan_eval_mixed_batch(ctx, &b) == ZWAAN_STATUS_OK, "paired: zwaan_eval_mixed_batch w/ live ctx");
-        check(finite_nondegenerate(logits, 32), "paired: live ctx fused logits finite non-degenerate");
+        b.struct_size = sizeof(b); b.abi_version = ZWAAN_MM_ABI_VERSION;
+        b.tokens = prompt_toks; b.media_spans = spans; b.media_offsets = media_off;
+        b.n_tokens = 3; b.n_media = 1; b.flags = ZWAAN_MIXED_BATCH_FLAG_MROPE_3D;
+        b.seq_id = 0; b.pos_start = 0; b.mm_ctx = mm; b.out_logits = logits_a; b.out_logits_len = 32;
+        check(zwaan_eval_mixed_batch(ctx, &b) == ZWAAN_STATUS_OK, "paired: eval_mixed_batch 6L");
+        check(finite_nondegenerate(logits_a, 32), "paired: 6L fused logits finite non-degenerate");
 
-        // Rollback past media span via explicit API AND verify KV rollback coexistence.
-        check(zwaan_eval_prefill(ctx, 0, prompt_toks, 3, 0, true) == ZWAAN_STATUS_OK, "paired: text prefill");
-        check(zwaan_kv_rollback(ctx, 0, 1, -1) == ZWAAN_STATUS_OK, "paired: kv rollback");
+        // Verify runner's logits_view directly (also works when out_logits == nullptr) and layer-5 FFN sensitivity!
+        zwaan_logits_view_t lv{};
+        check(zwaan_context_get_logits_view(ctx, -1, &lv) == ZWAAN_STATUS_OK && lv.vocab_size == 32 &&
+              vec_equal_eps(logits_a, lv.data, 32), "paired: runner logits_view matches eval_mixed_batch");
+        b.out_logits = logits_b;
+        check(zwaan_eval_mixed_batch(ctx2, &b) == ZWAAN_STATUS_OK, "paired: eval_mixed_batch 6L mutated");
+        check(!vec_equal_eps(logits_a, logits_b, 32, 1e-5f),
+              "paired: mutating blk.5.ffn_down strictly alters logits (all 6 layers + FFN active)");
+
+        // Verify real KV-cache write & seamless continuation into zwaan_eval_decode()!
+        zwaan_pos_t pm = -1;
+        check(zwaan_kv_seq_pos_max(ctx, 0, &pm) == ZWAAN_STATUS_OK && pm == expected_total - 1,
+              "paired: kv_seq_pos_max reflects mixed text+media KV length");
+        check(zwaan_eval_decode(ctx, 0, 7, expected_total, true) == ZWAAN_STATUS_OK,
+              "paired: zwaan_eval_decode continues cleanly from mixed-batch KV");
+        check(zwaan_kv_seq_pos_max(ctx, 0, &pm) == ZWAAN_STATUS_OK && pm == expected_total,
+              "paired: kv_seq_pos_max incremented after decode");
+        check(zwaan_context_get_logits_view(ctx, -1, &lv) == ZWAAN_STATUS_OK && finite_nondegenerate(lv.data, 32),
+              "paired: decode continuation logits finite non-degenerate");
+
+        // Rollback past media span invalidates span & allows deterministic replay!
+        check(zwaan_kv_rollback(ctx, 0, 1, -1) == ZWAAN_STATUS_OK, "paired: kv rollback past media");
         size_t invalidated = 0;
         check(zwaan_mm_rollback_media_spans(mm, ctx, 0, 1, &invalidated) == ZWAAN_STATUS_OK && invalidated == 1,
               "paired: rollback invalidates media span past n_past=1");
+        check(zwaan_kv_rollback(ctx, 0, 0, -1) == ZWAAN_STATUS_OK, "paired: reset kv to 0");
+        b.out_logits = nullptr;
+        check(zwaan_eval_mixed_batch(ctx, &b) == ZWAAN_STATUS_OK, "paired: replay w/ out_logits=null");
+        check(zwaan_context_get_logits_view(ctx, -1, &lv) == ZWAAN_STATUS_OK && vec_equal_eps(logits_a, lv.data, 32),
+              "paired: deterministic replay matches original logits");
 
-        zwaan_media_embd_free(embd);
-        zwaan_mm_free(mm);
-        zwaan_context_free(ctx);
-        zwaan_model_free(model);
+        // Live ctx verification of mllama cross-KV and chameleon VQ suppression via eval_mixed_embeddings().
+        check(zwaan_context_reset(ctx) == ZWAAN_STATUS_OK, "paired: reset ctx for mllama/chameleon");
+        const zwaan_media_embd_t * sp_ml[1] = {embd_ml};
+        zwaan_mixed_batch_t bm = b; bm.mm_ctx = mm_ml; bm.media_spans = sp_ml; bm.flags = ZWAAN_MIXED_BATCH_FLAG_CROSS_KV;
+        check(zwaan_eval_mixed_batch(ctx, &bm) == ZWAAN_STATUS_OK, "paired: mllama live ctx eval");
+        check(zwaan_context_get_logits_view(ctx, -1, &lv) == ZWAAN_STATUS_OK && finite_nondegenerate(lv.data, 32),
+              "paired: mllama live logits finite");
+        check(zwaan_context_reset(ctx) == ZWAAN_STATUS_OK, "paired: reset ctx for chameleon");
+        const zwaan_media_embd_t * sp_ch[1] = {embd_ch};
+        zwaan_mixed_batch_t bc = b; bc.mm_ctx = mm_ch; bc.media_spans = sp_ch; bc.flags = ZWAAN_MIXED_BATCH_FLAG_VQ_DISCRETE;
+        check(zwaan_eval_mixed_batch(ctx, &bc) == ZWAAN_STATUS_OK, "paired: chameleon live ctx eval");
+        check(zwaan_context_get_logits_view(ctx, -1, &lv) == ZWAAN_STATUS_OK && finite_nondegenerate(lv.data, 32, true),
+              "paired: chameleon live logits finite");
+
+        zwaan_media_embd_free(embd); zwaan_media_embd_free(embd_ml); zwaan_media_embd_free(embd_ch);
+        zwaan_mm_free(mm); zwaan_mm_free(mm_ml); zwaan_mm_free(mm_ch);
+        zwaan_context_free(ctx); zwaan_context_free(ctx2);
+        zwaan_model_free(model); zwaan_model_free(model2);
         zwaan_engine_free(eng);
-        std::filesystem::remove(text_p);
-        std::filesystem::remove(mm_p);
+        std::filesystem::remove(text_p); std::filesystem::remove(text_p2);
+        std::filesystem::remove(mm_p); std::filesystem::remove(ml_p); std::filesystem::remove(ch_p);
     }
 
     // 3. 4 GB VRAM budget ADMISSION_REJECTED fail-closed tests (load cap + tiling activation spike cap).

@@ -510,7 +510,93 @@ MmResult eval_mixed_batch_fusion(
         }
     }
 
-    // Build and compute pure-libggml fusion forward graph!
+    const bool use_mrope = ((c.fusion == ZWAAN_MM_FUSION_MROPE_3D ||
+                             c.fusion == ZWAAN_MM_FUSION_MROPE_3D_DEEPSTACK ||
+                             (batch.flags & ZWAAN_MIXED_BATCH_FLAG_MROPE_3D) != 0));
+
+    // Wave 2.2: Live bound context executes ALL layers + FFN/MoE + KV-cache write/continuation + GPU
+    // through Qwen2Runner::eval_mixed_embeddings(). Standalone (ctx == nullptr) retains pure-GGML check path.
+    if (ctx && ctx->runner && wm) {
+        const auto & arch = wm->arch();
+        if (fused_embd.size() != static_cast<size_t>(n_total) * static_cast<size_t>(arch.n_embd)) {
+            return fail_fus(ZWAAN_STATUS_INVALID_ARGUMENT, "mixed embedding dimension mismatch vs text model");
+        }
+        std::vector<float> runner_embd = fused_embd;
+        // Apply Gemma3n AltUp/Laurel/MatFormer + multi-layer PLE pre-transformation if active.
+        if (use_gemma3n_ple && !fused_ple.empty()) {
+            CtxGuard cg(16ULL << 20);
+            if (!cg.c) { return fail_fus(ZWAAN_STATUS_OUT_OF_MEMORY, "failed to create gemma3n PLE context"); }
+            ggml_cgraph * gf = ggml_new_graph_custom(cg.c, 1024, false);
+            ggml_tensor * ie = ggml_new_tensor_2d(cg.c, GGML_TYPE_F32, n_embd, n_total);
+            ggml_tensor * ip = ggml_new_tensor_2d(cg.c, GGML_TYPE_F32, ple_row_len, n_total);
+            ggml_set_input(ie); ggml_set_input(ip);
+            ggml_tensor * out_g = build_gemma3n_fusion_graph(cg.c, ie, ip, M, c.norm_eps);
+            ggml_set_output(out_g); ggml_build_forward_expand(gf, out_g);
+            GallocrGuard gag(ggml_backend_get_default_buffer_type(mm->cpu_backend));
+            if (!gag.g || !ggml_gallocr_alloc_graph(gag.g, gf)) {
+                return fail_fus(ZWAAN_STATUS_OUT_OF_MEMORY, "failed to allocate gemma3n PLE graph");
+            }
+            ggml_backend_tensor_set(ie, fused_embd.data(), 0, fused_embd.size() * sizeof(float));
+            ggml_backend_tensor_set(ip, fused_ple.data(), 0, fused_ple.size() * sizeof(float));
+            mm_set_cpu_threads(mm->cpu_backend, mm->n_threads);
+            if (ggml_backend_graph_compute(mm->cpu_backend, gf) != GGML_STATUS_SUCCESS) {
+                return fail_fus(ZWAAN_STATUS_INTERNAL_ERROR, "gemma3n PLE pre-transform failed");
+            }
+            ggml_backend_tensor_get(out_g, runner_embd.data(), 0, runner_embd.size() * sizeof(float));
+        }
+
+        std::vector<int32_t> kv_positions(static_cast<size_t>(n_total));
+        for (int32_t i = 0; i < n_total; ++i) { kv_positions[static_cast<size_t>(i)] = batch.pos_start + i; }
+
+        zwaan::native::Qwen2Runner::MixedEmbeddingsInput mi{};
+        mi.seq_id              = seq_id;
+        mi.tokens              = fused_tokens.data();
+        mi.embeddings          = runner_embd.data();
+        mi.kv_positions        = kv_positions.data();
+        mi.mrope_pos_4         = use_mrope ? pos_imrope.data() : nullptr;
+        mi.deepstack           = (!fused_ds.empty() && max_ds > 0) ? fused_ds.data() : nullptr;
+        mi.n_deepstack_layers  = max_ds;
+        mi.n_tokens            = n_total;
+        mi.use_mrope           = use_mrope;
+        mi.compute_last_logits = true;
+        if (active_ckv) {
+            mi.cross_k         = active_ckv->k.data();
+            mi.cross_v         = active_ckv->v.data();
+            mi.n_cross_tokens  = active_ckv->n_tokens;
+            mi.n_cross_head_kv = active_ckv->n_head_kv;
+            mi.cross_head_dim  = active_ckv->head_dim;
+        }
+        if (use_vq_mode && c.vq_codebook_size > 0) {
+            mi.vq_mask_begin = static_cast<int32_t>(std::max<int64_t>(0, c.vq_token_offset));
+            mi.vq_mask_end   = static_cast<int32_t>(std::min<int64_t>(n_vocab, c.vq_token_offset + c.vq_codebook_size));
+        }
+
+        const auto er = ctx->runner->eval_mixed_embeddings(mi);
+        if (!er.ok()) {
+            return fail_fus(zwaan_native_abi_detail::map_exec_status(er.status), er.error);
+        }
+        const float * lp = ctx->runner->logits_data(-1);
+        if (!lp) {
+            return fail_fus(ZWAAN_STATUS_INTERNAL_ERROR, "runner returned null logits after eval_mixed_embeddings");
+        }
+        mm->last_logits.assign(lp, lp + static_cast<size_t>(n_vocab));
+        for (float v : mm->last_logits) {
+            if (!std::isfinite(v)) {
+                return fail_fus(ZWAAN_STATUS_INTERNAL_ERROR, "non-finite output logits from eval_mixed_embeddings");
+            }
+        }
+        if (batch.out_logits) {
+            if (batch.out_logits_len < mm->last_logits.size()) {
+                return fail_fus(ZWAAN_STATUS_BUFFER_TOO_SMALL, "out_logits_len smaller than output logits");
+            }
+            std::memcpy(batch.out_logits, mm->last_logits.data(), mm->last_logits.size() * sizeof(float));
+        }
+        for (const auto & sr : new_spans) { mm->active_spans.push_back(sr); }
+        mm->generation++;
+        return {};
+    }
+
+    // Build and compute standalone pure-libggml fusion forward graph (ctx == nullptr).
     CtxGuard cg(16ULL << 20);
     if (!cg.c) { return fail_fus(ZWAAN_STATUS_OUT_OF_MEMORY, "failed to create fusion graph context"); }
     ggml_context * gctx = cg.c;
@@ -549,156 +635,56 @@ MmResult eval_mixed_batch_fusion(
     }
 
     ggml_tensor * cur = inp_embd;
-    const bool use_mrope = ((c.fusion == ZWAAN_MM_FUSION_MROPE_3D ||
-                             c.fusion == ZWAAN_MM_FUSION_MROPE_3D_DEEPSTACK ||
-                             (batch.flags & ZWAAN_MIXED_BATCH_FLAG_MROPE_3D) != 0));
-
-    // Apply Gemma3n AltUp/Laurel/MatFormer + multi-layer PLE primitive stack.
     if (use_gemma3n_ple && inp_ple) {
         cur = build_gemma3n_fusion_graph(gctx, cur, inp_ple, M, c.norm_eps);
     }
-
-    // TODO(W2): Wave 1 sidecar fallback executes at most 4 attention-only blocks on mm->cpu_backend
-    // without FFN or persistent KV-cache write/continuation. Wire into Qwen2Runner::eval_mixed_embeddings()
-    // in Wave 2 (all layers + FFN + KV cache + GPU) once arch-dense / arch-hybrid merge.
-    if (wm && !wm->layers().empty()) {
-        const auto & arch = wm->arch();
-        const int64_t n_run = std::min<int64_t>(arch.n_layers, 4);
-        ggml_tensor * inp_mask = ggml_new_tensor_4d(gctx, GGML_TYPE_F32, n_total, n_total, 1, 1);
-        ggml_set_name(inp_mask, "mm_causal_mask");
-        ggml_set_input(inp_mask);
-        std::vector<float> mask_data(static_cast<size_t>(n_total * n_total), 0.0f);
-        for (int32_t q = 0; q < n_total; ++q) {
-            for (int32_t k = q + 1; k < n_total; ++k) {
-                mask_data[static_cast<size_t>(q * n_total + k)] = -INFINITY;
-            }
+    if (inp_ds && max_ds > 0) {
+        for (int32_t ds_i = 0; ds_i < max_ds; ++ds_i) {
+            ggml_tensor * ds_l = ggml_cont(gctx, ggml_view_2d(gctx, inp_ds, n_embd, n_total, inp_ds->nb[1],
+                                                              static_cast<size_t>(ds_i * n_embd) * sizeof(float)));
+            cur = ggml_add(gctx, cur, ds_l);
         }
-        int32_t rsecs[4] = {0, 0, 0, 0};
-        const int64_t hd = arch.head_dim_k;
-        const int64_t nh = arch.n_head;
-        const int64_t nhkv = arch.n_head_kv;
-        if (hd >= 8 && (hd % 8) == 0) {
-            const int32_t half = static_cast<int32_t>(hd / 2);
-            rsecs[0] = half / 2; rsecs[1] = half / 4; rsecs[2] = half - rsecs[0] - rsecs[1]; rsecs[3] = 0;
-        }
-        for (int64_t il = 0; il < n_run; ++il) {
-            const auto & lw = wm->layers()[static_cast<size_t>(il)];
-            if (!lw.wq || !lw.wk || !lw.wv || !lw.wo) { continue; }
-            ggml_tensor * res = cur;
-            ggml_tensor * hn = lw.attn_norm ? ops::build_norm(gctx, cur, lw.attn_norm, nullptr, arch.norm_kind, arch.norm_eps) : cur;
-            ggml_tensor * q = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, lw.wq, hn), hd, nh, n_total);
-            ggml_tensor * k = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, lw.wk, hn), hd, nhkv, n_total);
-            ggml_tensor * v = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, lw.wv, hn), hd, nhkv, n_total);
-            if (use_mrope && rsecs[0] > 0) {
-                q = ops::build_rope(gctx, q, inp_pos, nullptr, RopeMode::Imrope, hd, arch.n_ctx_train,
-                                    arch.rope_freq_base, arch.rope_freq_scale, rsecs);
-                k = ops::build_rope(gctx, k, inp_pos, nullptr, RopeMode::Imrope, hd, arch.n_ctx_train,
-                                    arch.rope_freq_base, arch.rope_freq_scale, rsecs);
-            } else {
-                q = ops::build_rope(gctx, q, ggml_view_1d(gctx, inp_pos, n_total, 0), nullptr, RopeMode::Neox, hd,
-                                    arch.n_ctx_train, arch.rope_freq_base, arch.rope_freq_scale);
-                k = ops::build_rope(gctx, k, ggml_view_1d(gctx, inp_pos, n_total, 0), nullptr, RopeMode::Neox, hd,
-                                    arch.n_ctx_train, arch.rope_freq_base, arch.rope_freq_scale);
-            }
-            ggml_tensor * qp = ggml_permute(gctx, ggml_reshape_4d(gctx, q, hd, nh, n_total, 1), 0, 2, 1, 3);
-            ggml_tensor * kp = ggml_permute(gctx, ggml_reshape_4d(gctx, k, hd, nhkv, n_total, 1), 0, 2, 1, 3);
-            ggml_tensor * vp = ggml_permute(gctx, ggml_reshape_4d(gctx, v, hd, nhkv, n_total, 1), 0, 2, 1, 3);
-            ggml_tensor * kq = ggml_soft_max_ext(gctx, ggml_mul_mat(gctx, kp, qp), inp_mask,
-                                                 1.0f / std::sqrt(static_cast<float>(hd)), 0.0f);
-            ggml_tensor * kqv = ggml_mul_mat(gctx, ggml_cont(gctx, ggml_transpose(gctx, vp)), kq);
-            ggml_tensor * ao = ggml_mul_mat(gctx, lw.wo, ggml_cont_2d(gctx, ggml_permute(gctx, kqv, 0, 2, 1, 3), hd * nh, n_total));
-            cur = ggml_add(gctx, res, ao);
-            if (inp_ds && il < max_ds) {
-                ggml_tensor * ds_l = ggml_cont(gctx, ggml_view_2d(gctx, inp_ds, n_embd, n_total, inp_ds->nb[1],
-                                                                  static_cast<size_t>(il * n_embd) * sizeof(float)));
-                cur = ggml_add(gctx, cur, ds_l);
-            }
-        }
-        // Inject mask upload after gallocr below by saving mask tensor pointer via name lookup.
-        ggml_build_forward_expand(gf, cur);
-        if (active_ckv) {
-            cur = build_mllama_cross_attn(gctx, cur, inp_ck, inp_cv, active_ckv->n_head_kv, active_ckv->head_dim);
-        }
-        ggml_tensor * last_h = ggml_cont(gctx, ggml_view_2d(gctx, cur, n_embd, 1, cur->nb[1],
-                                                            static_cast<size_t>(n_total - 1) * cur->nb[1]));
-        if (wm->output_norm()) {
-            last_h = ops::build_norm(gctx, last_h, wm->output_norm(), nullptr, arch.norm_kind, arch.norm_eps);
-        }
-        ggml_tensor * logits = ggml_mul_mat(gctx, wm->output() ? wm->output() : wm->tok_embd(), last_h);
-        ggml_set_name(logits, "mm_logits");
-        ggml_set_output(logits);
-        ggml_build_forward_expand(gf, logits);
-
-        GallocrGuard gag(ggml_backend_get_default_buffer_type(mm->cpu_backend));
-        if (!gag.g || !ggml_gallocr_alloc_graph(gag.g, gf)) {
-            return fail_fus(ZWAAN_STATUS_OUT_OF_MEMORY, "failed to allocate fusion graph");
-        }
-        ggml_backend_tensor_set(inp_embd, fused_embd.data(), 0, fused_embd.size() * sizeof(float));
-        ggml_backend_tensor_set(inp_pos, pos_imrope.data(), 0, pos_imrope.size() * sizeof(int32_t));
-        ggml_backend_tensor_set(inp_mask, mask_data.data(), 0, mask_data.size() * sizeof(float));
-        if (inp_ds)  { ggml_backend_tensor_set(inp_ds, fused_ds.data(), 0, fused_ds.size() * sizeof(float)); }
-        if (inp_ple) { ggml_backend_tensor_set(inp_ple, fused_ple.data(), 0, fused_ple.size() * sizeof(float)); }
-        if (active_ckv) {
-            const size_t kvb = static_cast<size_t>(active_ckv->n_head_kv * active_ckv->head_dim * active_ckv->n_tokens) * sizeof(float);
-            ggml_backend_tensor_set(inp_ck, active_ckv->k.data(), 0, kvb);
-            ggml_backend_tensor_set(inp_cv, active_ckv->v.data(), 0, kvb);
-        }
-        mm_set_cpu_threads(mm->cpu_backend, mm->n_threads);
-        if (ggml_backend_graph_compute(mm->cpu_backend, gf) != GGML_STATUS_SUCCESS) {
-            return fail_fus(ZWAAN_STATUS_INTERNAL_ERROR, "ggml_backend_graph_compute failed in fusion");
-        }
-        mm->last_logits.resize(static_cast<size_t>(n_vocab));
-        ggml_backend_tensor_get(logits, mm->last_logits.data(), 0, mm->last_logits.size() * sizeof(float));
-    } else {
-        // Standalone sidecar fusion path (no text zwaan_context_t bound).
-        if (inp_ds && max_ds > 0) {
-            for (int32_t ds_i = 0; ds_i < max_ds; ++ds_i) {
-                ggml_tensor * ds_l = ggml_cont(gctx, ggml_view_2d(gctx, inp_ds, n_embd, n_total, inp_ds->nb[1],
-                                                                  static_cast<size_t>(ds_i * n_embd) * sizeof(float)));
-                cur = ggml_add(gctx, cur, ds_l);
-            }
-        }
-        if (active_ckv) {
-            cur = build_mllama_cross_attn(gctx, cur, inp_ck, inp_cv, active_ckv->n_head_kv, active_ckv->head_dim);
-        }
-        if (use_mrope && n_embd >= 8 && (n_embd % 4) == 0) {
-            const int64_t rdim = (n_embd >= 16) ? 16 : n_embd;
-            int rsecs[GGML_MROPE_SECTIONS] = {static_cast<int>(rdim / 4), static_cast<int>(rdim / 4), 0, 0};
-            rsecs[2] = static_cast<int>(rdim / 2) - rsecs[0] - rsecs[1];
-            cur = ggml_reshape_2d(gctx,
-                ggml_rope_multi(gctx, ggml_reshape_3d(gctx, cur, n_embd, 1, n_total), inp_pos, nullptr,
-                                static_cast<int>(rdim), rsecs, GGML_ROPE_TYPE_IMROPE, 4096, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f),
-                n_embd, n_total);
-        }
-        ggml_tensor * last_h = ggml_cont(gctx, ggml_view_2d(gctx, cur, n_embd, 1, cur->nb[1],
-                                                            static_cast<size_t>(n_total - 1) * cur->nb[1]));
-        if (M.fusion_out_norm) {
-            last_h = ggml_mul(gctx, ggml_rms_norm(gctx, last_h, c.norm_eps), M.fusion_out_norm);
-        }
-        ggml_tensor * out_t = M.fusion_lm_head ? ggml_mul_mat(gctx, M.fusion_lm_head, last_h) : last_h;
-        ggml_set_output(out_t);
-        ggml_build_forward_expand(gf, out_t);
-
-        GallocrGuard gag(ggml_backend_get_default_buffer_type(mm->cpu_backend));
-        if (!gag.g || !ggml_gallocr_alloc_graph(gag.g, gf)) {
-            return fail_fus(ZWAAN_STATUS_OUT_OF_MEMORY, "failed to allocate standalone fusion graph");
-        }
-        ggml_backend_tensor_set(inp_embd, fused_embd.data(), 0, fused_embd.size() * sizeof(float));
-        if (inp_pos->buffer) { ggml_backend_tensor_set(inp_pos, pos_imrope.data(), 0, pos_imrope.size() * sizeof(int32_t)); }
-        if (inp_ds && inp_ds->buffer)   { ggml_backend_tensor_set(inp_ds, fused_ds.data(), 0, fused_ds.size() * sizeof(float)); }
-        if (inp_ple && inp_ple->buffer) { ggml_backend_tensor_set(inp_ple, fused_ple.data(), 0, fused_ple.size() * sizeof(float)); }
-        if (active_ckv) {
-            const size_t kvb = static_cast<size_t>(active_ckv->n_head_kv * active_ckv->head_dim * active_ckv->n_tokens) * sizeof(float);
-            ggml_backend_tensor_set(inp_ck, active_ckv->k.data(), 0, kvb);
-            ggml_backend_tensor_set(inp_cv, active_ckv->v.data(), 0, kvb);
-        }
-        mm_set_cpu_threads(mm->cpu_backend, mm->n_threads);
-        if (ggml_backend_graph_compute(mm->cpu_backend, gf) != GGML_STATUS_SUCCESS) {
-            return fail_fus(ZWAAN_STATUS_INTERNAL_ERROR, "ggml_backend_graph_compute failed in standalone fusion");
-        }
-        mm->last_logits.resize(static_cast<size_t>(ggml_nelements(out_t)));
-        ggml_backend_tensor_get(out_t, mm->last_logits.data(), 0, mm->last_logits.size() * sizeof(float));
     }
+    if (active_ckv) {
+        cur = build_mllama_cross_attn(gctx, cur, inp_ck, inp_cv, active_ckv->n_head_kv, active_ckv->head_dim);
+    }
+    if (use_mrope && n_embd >= 8 && (n_embd % 4) == 0) {
+        const int64_t rdim = (n_embd >= 16) ? 16 : n_embd;
+        int rsecs[GGML_MROPE_SECTIONS] = {static_cast<int>(rdim / 4), static_cast<int>(rdim / 4), 0, 0};
+        rsecs[2] = static_cast<int>(rdim / 2) - rsecs[0] - rsecs[1];
+        cur = ggml_reshape_2d(gctx,
+            ggml_rope_multi(gctx, ggml_reshape_3d(gctx, cur, n_embd, 1, n_total), inp_pos, nullptr,
+                            static_cast<int>(rdim), rsecs, GGML_ROPE_TYPE_IMROPE, 4096, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f),
+            n_embd, n_total);
+    }
+    ggml_tensor * last_h = ggml_cont(gctx, ggml_view_2d(gctx, cur, n_embd, 1, cur->nb[1],
+                                                        static_cast<size_t>(n_total - 1) * cur->nb[1]));
+    if (M.fusion_out_norm) {
+        last_h = ggml_mul(gctx, ggml_rms_norm(gctx, last_h, c.norm_eps), M.fusion_out_norm);
+    }
+    ggml_tensor * out_t = M.fusion_lm_head ? ggml_mul_mat(gctx, M.fusion_lm_head, last_h) : last_h;
+    ggml_set_output(out_t);
+    ggml_build_forward_expand(gf, out_t);
+
+    GallocrGuard gag(ggml_backend_get_default_buffer_type(mm->cpu_backend));
+    if (!gag.g || !ggml_gallocr_alloc_graph(gag.g, gf)) {
+        return fail_fus(ZWAAN_STATUS_OUT_OF_MEMORY, "failed to allocate standalone fusion graph");
+    }
+    ggml_backend_tensor_set(inp_embd, fused_embd.data(), 0, fused_embd.size() * sizeof(float));
+    if (inp_pos->buffer) { ggml_backend_tensor_set(inp_pos, pos_imrope.data(), 0, pos_imrope.size() * sizeof(int32_t)); }
+    if (inp_ds && inp_ds->buffer)   { ggml_backend_tensor_set(inp_ds, fused_ds.data(), 0, fused_ds.size() * sizeof(float)); }
+    if (inp_ple && inp_ple->buffer) { ggml_backend_tensor_set(inp_ple, fused_ple.data(), 0, fused_ple.size() * sizeof(float)); }
+    if (active_ckv) {
+        const size_t kvb = static_cast<size_t>(active_ckv->n_head_kv * active_ckv->head_dim * active_ckv->n_tokens) * sizeof(float);
+        ggml_backend_tensor_set(inp_ck, active_ckv->k.data(), 0, kvb);
+        ggml_backend_tensor_set(inp_cv, active_ckv->v.data(), 0, kvb);
+    }
+    mm_set_cpu_threads(mm->cpu_backend, mm->n_threads);
+    if (ggml_backend_graph_compute(mm->cpu_backend, gf) != GGML_STATUS_SUCCESS) {
+        return fail_fus(ZWAAN_STATUS_INTERNAL_ERROR, "ggml_backend_graph_compute failed in standalone fusion");
+    }
+    mm->last_logits.resize(static_cast<size_t>(ggml_nelements(out_t)));
+    ggml_backend_tensor_get(out_t, mm->last_logits.data(), 0, mm->last_logits.size() * sizeof(float));
 
     // Chameleon text-only decoding suppresses discrete image VQ token logits (src/models/chameleon.cpp:180-189).
     if (use_vq_mode && c.vq_codebook_size > 0) {

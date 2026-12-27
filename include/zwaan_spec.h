@@ -32,7 +32,7 @@ extern "C" {
 
 #ifndef ZWAAN_EXT_API
 #  if defined(_WIN32)
-#    if defined(ZWAAN_SPEC_BUILD)
+#    if defined(ZWAAN_EXT_BUILD) || defined(ZWAAN_SPEC_BUILD)
 #      define ZWAAN_EXT_API __declspec(dllexport)
 #    else
 #      define ZWAAN_EXT_API __declspec(dllimport)

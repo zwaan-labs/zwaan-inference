@@ -269,7 +269,7 @@ add_library(zwaan_mm_objs OBJECT
     src/zwaan_mm_fusion.cpp
     src/zwaan_mm_abi.cpp
 )
-target_compile_definitions(zwaan_mm_objs PRIVATE ZWAAN_MM_BUILD=1)
+target_compile_definitions(zwaan_mm_objs PRIVATE ZWAAN_EXT_BUILD=1)
 target_compile_options(zwaan_mm_objs PRIVATE ${ZWAAN_ABI_VIS_FLAGS})
 target_include_directories(zwaan_mm_objs
     PUBLIC
@@ -279,14 +279,6 @@ target_include_directories(zwaan_mm_objs
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${ZWAAN_GGML_INCLUDE_DIR}"
 )
-
-add_library(zwaan_mm_ext SHARED $<TARGET_OBJECTS:zwaan_mm_objs>)
-if(NOT MSVC AND NOT APPLE)
-    target_link_options(zwaan_mm_ext PRIVATE -Wl,--allow-shlib-undefined)
-endif()
-target_link_directories(zwaan_mm_ext PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
-target_link_libraries(zwaan_mm_ext PRIVATE zwaan_native_runtime zwaan_native_core ggml ggml-base ${CMAKE_DL_LIBS} ${ZWAAN_PLATFORM_LIBS})
-zwaan_configure_shared_target(zwaan_mm_ext FALSE)
 # [Z10F-W4-MM-END]
 # [Z10F-W4-NATIVE-EXT-BEGIN]
 add_library(zwaan_spec_objs OBJECT
@@ -294,7 +286,7 @@ add_library(zwaan_spec_objs OBJECT
     src/zwaan_spec_steps.cpp
     src/zwaan_ext_abi_spec.cpp
 )
-target_compile_definitions(zwaan_spec_objs PRIVATE ZWAAN_SPEC_BUILD=1)
+target_compile_definitions(zwaan_spec_objs PRIVATE ZWAAN_EXT_BUILD=1)
 target_compile_options(zwaan_spec_objs PRIVATE ${ZWAAN_ABI_VIS_FLAGS})
 target_include_directories(zwaan_spec_objs
     PUBLIC
@@ -304,14 +296,6 @@ target_include_directories(zwaan_spec_objs
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${ZWAAN_GGML_INCLUDE_DIR}"
 )
-
-add_library(zwaan_spec_ext SHARED $<TARGET_OBJECTS:zwaan_spec_objs>)
-if(NOT MSVC AND NOT APPLE)
-    target_link_options(zwaan_spec_ext PRIVATE -Wl,--allow-shlib-undefined)
-endif()
-target_link_directories(zwaan_spec_ext PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
-target_link_libraries(zwaan_spec_ext PRIVATE zwaan_native_runtime zwaan_native_core ggml ggml-base ${CMAKE_DL_LIBS} ${ZWAAN_PLATFORM_LIBS})
-zwaan_configure_shared_target(zwaan_spec_ext FALSE)
 # [Z10F-W4-NATIVE-EXT-END]
 
 # ---------- Legacy ARGUS Compatibility Shared Libraries (transition) ----------
@@ -444,6 +428,21 @@ if(NOT MSVC)
 endif()
 # [Z10F-W4-HYBRID-EXT-END]
 
+# [Z10F-W4-NATIVE-EXT-BEGIN]
+# Unified optional extension library exporting 48 C99 symbols (encode + encdec + diffusion + mm + spec).
+add_library(zwaan_native_ext SHARED
+    $<TARGET_OBJECTS:zwaan_ext_hybrid_objs>
+    $<TARGET_OBJECTS:zwaan_mm_objs>
+    $<TARGET_OBJECTS:zwaan_spec_objs>
+)
+if(NOT MSVC AND NOT APPLE)
+    target_link_options(zwaan_native_ext PRIVATE -Wl,--allow-shlib-undefined)
+endif()
+target_link_directories(zwaan_native_ext PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+target_link_libraries(zwaan_native_ext PRIVATE zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${CMAKE_DL_LIBS} ${ZWAAN_PLATFORM_LIBS})
+zwaan_configure_shared_target(zwaan_native_ext FALSE)
+# [Z10F-W4-NATIVE-EXT-END]
+
 if(ZWAAN_BUILD_TESTS)
     include("${ZWAAN_REPO_ROOT}/tests/cpp/CMakeLists.txt")
     zwaan_add_native_cpp_test(test_zwaan_z72_paged_kv "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zwaan_z72_paged_kv.cpp")
@@ -497,7 +496,6 @@ if(ZWAAN_BUILD_TESTS)
 # [Z10F-W4-HYBRID-EXT-BEGIN]
     add_executable(test_zwaan_ext_encode_encdec_diff
         "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_ext_encode_encdec_diff.cpp"
-        $<TARGET_OBJECTS:zwaan_ext_hybrid_objs>
     )
     target_include_directories(test_zwaan_ext_encode_encdec_diff PRIVATE
         "${ZWAAN_REPO_ROOT}/include"
@@ -506,7 +504,7 @@ if(ZWAAN_BUILD_TESTS)
         "${ZWAAN_GGML_INCLUDE_DIR}"
     )
     target_link_directories(test_zwaan_ext_encode_encdec_diff PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
-    target_link_libraries(test_zwaan_ext_encode_encdec_diff PRIVATE zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    target_link_libraries(test_zwaan_ext_encode_encdec_diff PRIVATE zwaan_native_ext zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
     if(NOT MSVC)
         target_compile_options(test_zwaan_ext_encode_encdec_diff PRIVATE ${ZWAAN_WARN_FLAGS})
     endif()
@@ -519,7 +517,7 @@ if(ZWAAN_BUILD_TESTS)
         "${ZWAAN_GGML_INCLUDE_DIR}"
     )
     target_link_directories(test_zwaan_mm_sidecar PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
-    target_link_libraries(test_zwaan_mm_sidecar PRIVATE zwaan_mm_ext zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    target_link_libraries(test_zwaan_mm_sidecar PRIVATE zwaan_native_ext zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
     if(NOT MSVC)
         target_compile_options(test_zwaan_mm_sidecar PRIVATE ${ZWAAN_WARN_FLAGS})
     endif()
@@ -533,9 +531,16 @@ if(ZWAAN_BUILD_TESTS)
         "${ZWAAN_GGML_INCLUDE_DIR}"
     )
     target_link_directories(test_zwaan_spec_sidecar PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
-    target_link_libraries(test_zwaan_spec_sidecar PRIVATE zwaan_spec_ext zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    target_link_libraries(test_zwaan_spec_sidecar PRIVATE zwaan_native_ext zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
     if(NOT MSVC)
         target_compile_options(test_zwaan_spec_sidecar PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+    add_executable(test_zwaan_ext_c99_abi "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_ext_c99_abi.c")
+    set_target_properties(test_zwaan_ext_c99_abi PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+    target_include_directories(test_zwaan_ext_c99_abi PRIVATE "${ZWAAN_REPO_ROOT}/include")
+    target_link_libraries(test_zwaan_ext_c99_abi PRIVATE ${CMAKE_DL_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_ext_c99_abi PRIVATE -Wall -Wextra -Werror -pedantic)
     endif()
 # [Z10F-W4-NATIVE-EXT-END]
 endif()

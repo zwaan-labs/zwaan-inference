@@ -8,6 +8,7 @@ pub mod config;
 pub mod distributed;
 pub mod engine;
 pub mod error;
+pub mod ext_ffi;
 pub mod gguf;
 mod gguf_reader;
 pub mod hw_discovery;

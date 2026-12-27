@@ -861,15 +861,35 @@ pub async fn v1_embeddings(State(state): State<AppState>, bytes: Bytes) -> Respo
             return resp;
         }
     }
-    if state.inprocess.is_some() {
-        state.metrics.record_invalid();
-        return openai_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "server_error",
-            "unsupported_endpoint",
-            None,
-            "/v1/embeddings is not supported in native in-process mode yet; use explicit --engine subprocess --engine-backend reference",
-        );
+    if let Some(ref rt) = state.inprocess {
+        let Some(attached) = rt.attached_encoder() else {
+            return crate::inprocess_embeddings::missing_encoder_response(&state, rt);
+        };
+        let inputs = match crate::inprocess_embeddings::parse_embedding_inputs(obj.get("input")) {
+            Ok(v) => v,
+            Err(msg) => {
+                state.metrics.record_invalid();
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "invalid_input",
+                    Some("input"),
+                    msg,
+                );
+            }
+        };
+        let as_base64 = obj
+            .get("encoding_format")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s == "base64");
+        let permit = match acquire_queue_permit(&state) {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+        return crate::inprocess_embeddings::handle_inprocess_embeddings(
+            state, attached, inputs, as_base64, permit,
+        )
+        .await;
     }
     let permit = match acquire_queue_permit(&state) {
         Ok(p) => p,

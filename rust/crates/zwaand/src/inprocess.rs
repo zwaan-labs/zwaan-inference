@@ -258,11 +258,18 @@ impl LoadedBackend {
     }
 }
 
+pub struct AttachedEncoder {
+    pub model_id: String,
+    pub codec: Arc<dyn TextCodec>,
+    pub encoder: Arc<StdMutex<zwaan_core::ext_ffi::EncodeContext>>,
+}
+
 pub struct InProcessRuntime {
     implementation: EngineImplementation,
     engine: StdMutex<Option<NativeEngine>>,
     active_handle: StdMutex<Option<SchedulerHandle>>,
     loaded: Arc<RwLock<Option<LoadedBackend>>>,
+    encoder: StdMutex<Option<Arc<AttachedEncoder>>>,
     status: Arc<RwLock<InProcessStatus>>,
     safety_floor_headroom: Arc<SafetyFloorHeadroom>,
     closed_loop: StdMutex<Option<ClosedLoopBridge>>,
@@ -289,6 +296,7 @@ impl InProcessRuntime {
             engine: StdMutex::new(None),
             active_handle: StdMutex::new(None),
             loaded: Arc::new(RwLock::new(None)),
+            encoder: StdMutex::new(None),
             status: Arc::new(RwLock::new(InProcessStatus {
                 state: "IDLE".into(),
                 ..InProcessStatus::default()
@@ -300,6 +308,21 @@ impl InProcessRuntime {
 
     pub fn safety_floor_headroom(&self) -> Arc<SafetyFloorHeadroom> {
         Arc::clone(&self.safety_floor_headroom)
+    }
+
+    pub fn attach_encoder(&self, enc: AttachedEncoder) {
+        *self.encoder.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(enc));
+    }
+
+    pub fn clear_encoder(&self) {
+        *self.encoder.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn attached_encoder(&self) -> Option<Arc<AttachedEncoder>> {
+        self.encoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub(crate) fn init_closed_loop(
@@ -401,6 +424,7 @@ impl InProcessRuntime {
 
     pub async fn unload(&self) {
         *self.active_handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.clear_encoder();
         *self.closed_loop.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.safety_floor_headroom
             .update(SafetyFloorHeadroomSnapshot::default());

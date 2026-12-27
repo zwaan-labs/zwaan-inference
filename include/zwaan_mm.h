@@ -37,14 +37,16 @@
 extern "C" {
 #endif
 
-#if defined(_WIN32)
-#  if defined(ZWAAN_MM_BUILD)
-#    define ZWAAN_EXT_API __declspec(dllexport)
+#ifndef ZWAAN_EXT_API
+#  if defined(_WIN32)
+#    if defined(ZWAAN_EXT_BUILD) || defined(ZWAAN_MM_BUILD)
+#      define ZWAAN_EXT_API __declspec(dllexport)
+#    else
+#      define ZWAAN_EXT_API __declspec(dllimport)
+#    endif
 #  else
-#    define ZWAAN_EXT_API __declspec(dllimport)
+#    define ZWAAN_EXT_API __attribute__((visibility("default")))
 #  endif
-#else
-#  define ZWAAN_EXT_API __attribute__((visibility("default")))
 #endif
 
 #define ZWAAN_MM_ABI_VERSION 1u

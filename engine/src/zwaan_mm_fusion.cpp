@@ -571,6 +571,9 @@ MmResult eval_mixed_batch_fusion(
             mi.vq_mask_end   = static_cast<int32_t>(std::min<int64_t>(n_vocab, c.vq_token_offset + c.vq_codebook_size));
         }
 
+        if (batch.out_logits && (n_vocab <= 0 || batch.out_logits_len < static_cast<size_t>(n_vocab))) {
+            return fail_fus(ZWAAN_STATUS_BUFFER_TOO_SMALL, "out_logits_len smaller than output logits");
+        }
         const auto er = ctx->runner->eval_mixed_embeddings(mi);
         if (!er.ok()) {
             return fail_fus(zwaan_native_abi_detail::map_exec_status(er.status), er.error);

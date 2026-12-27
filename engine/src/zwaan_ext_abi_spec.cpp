@@ -2,6 +2,7 @@
 // Zero libllama dependency; exception firewall + versioned POD validation.
 
 #include "zwaan_spec.h"
+#include "zwaan_spec_ngram.h"
 #include "zwaan_spec_runner.h"
 #include "zwaan_native_abi_internal.h"
 
@@ -363,6 +364,89 @@ ZWAAN_EXT_API zwaan_status_t zwaan_spec_reset_seq(
     const SpecStatus st = spec->runner->reset_seq(seq_id, err);
     if (st != SpecStatus::Ok) { set_spec_err(err); }
     return map_spec_status(st);
+}
+
+ZWAAN_EXT_API zwaan_spec_ngram_params_t zwaan_spec_ngram_default_params(void) {
+    zwaan_spec_ngram_params_t p{};
+    p.struct_size       = sizeof(zwaan_spec_ngram_params_t);
+    p.abi_version       = ZWAAN_SPEC_ABI_VERSION;
+    p.enabled           = false;
+    p.n_gram_min        = 2;
+    p.n_gram_max        = 4;
+    p.max_draft_tokens  = 4;
+    p.max_lookup_window = 4096u;
+    return p;
+}
+
+ZWAAN_EXT_API zwaan_status_t zwaan_spec_ngram_draft(
+        const zwaan_token_t *             history,
+        size_t                            history_len,
+        const zwaan_spec_ngram_params_t * params,
+        zwaan_token_t *                   out_draft,
+        size_t                            out_draft_cap,
+        size_t *                          out_draft_len) {
+    clear_spec_err();
+    if (!out_draft_len) {
+        set_spec_err("out_draft_len must not be null");
+        return ZWAAN_STATUS_INVALID_ARGUMENT;
+    }
+    *out_draft_len = 0;
+    if (!check_pod(params, "zwaan_spec_ngram_params_t")) {
+        return ZWAAN_STATUS_ABI_MISMATCH;
+    }
+    const zwaan_spec_ngram_params_t eff = params ? *params : zwaan_spec_ngram_default_params();
+    std::string err;
+    if (!validate_ngram_params(eff, err)) {
+        set_spec_err(err);
+        return ZWAAN_STATUS_INVALID_ARGUMENT;
+    }
+    try {
+        *out_draft_len = ngram_draft_tokens(history, history_len, eff, out_draft, out_draft_cap);
+        return ZWAAN_STATUS_OK;
+    } catch (const std::exception & e) {
+        set_spec_err(std::string("exception in zwaan_spec_ngram_draft: ") + e.what());
+        return ZWAAN_STATUS_INTERNAL_ERROR;
+    } catch (...) {
+        set_spec_err("unknown exception in zwaan_spec_ngram_draft");
+        return ZWAAN_STATUS_INTERNAL_ERROR;
+    }
+}
+
+ZWAAN_EXT_API zwaan_status_t zwaan_spec_ngram_generate(
+        zwaan_context_t *                 ctx,
+        zwaan_seq_id_t                    seq_id,
+        const zwaan_token_t *             prompt_tokens,
+        size_t                            n_prompt,
+        size_t                            max_new_tokens,
+        const zwaan_token_t *             stop_tokens,
+        size_t                            n_stop_tokens,
+        const zwaan_spec_ngram_params_t * params,
+        zwaan_token_t *                   out_tokens,
+        size_t                            out_tokens_cap,
+        size_t *                          out_n_generated,
+        zwaan_spec_ngram_stats_t *        out_stats) {
+    clear_spec_err();
+    if (!check_pod(params, "zwaan_spec_ngram_params_t")) {
+        return ZWAAN_STATUS_ABI_MISMATCH;
+    }
+    if (out_stats && !check_pod_out(out_stats, "zwaan_spec_ngram_stats_t")) {
+        return ZWAAN_STATUS_ABI_MISMATCH;
+    }
+    const zwaan_spec_ngram_params_t eff = params ? *params : zwaan_spec_ngram_default_params();
+    try {
+        std::string err;
+        const zwaan_status_t st = ngram_generate(
+            ctx, seq_id, prompt_tokens, n_prompt, max_new_tokens, stop_tokens, n_stop_tokens,
+            eff, out_tokens, out_tokens_cap, out_n_generated, out_stats, err);
+        if (st != ZWAAN_STATUS_OK) { set_spec_err(err); }
+        return st;
+    } catch (const std::exception & e) {
+        set_spec_err(std::string("exception in zwaan_spec_ngram_generate: ") + e.what());
+        return ZWAAN_STATUS_INTERNAL_ERROR;
+    } catch (...) {
+        set_spec_err("unknown exception in zwaan_spec_ngram_generate");
+        return ZWAAN_STATUS_INTERNAL_ERROR;
+    }
 }
 
 } // extern "C"

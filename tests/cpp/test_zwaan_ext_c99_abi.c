@@ -2,7 +2,7 @@
  * Strict C99 -pedantic ABI & dlopen verification for unified libzwaan_native_ext.
  *
  * Includes all 5 extension public headers together to catch macro/typedef collisions,
- * resolves all 48 exported zwaan_* symbols, checks ABI_MISMATCH handling on every API,
+ * resolves all 51 exported zwaan_* symbols, checks ABI_MISMATCH handling on every API,
  * and confirms zero libllama / libmtmd / libgomp / libpython linkage in-process.
  */
 
@@ -42,7 +42,7 @@ static void ext_close(ext_dl_t h) { if (h) dlclose(h); }
 static const char * ext_err(void) { const char * e = dlerror(); return e ? e : "dlopen failed"; }
 #endif
 
-static const char * const k_ext_symbols[48] = {
+static const char * const k_ext_symbols[51] = {
     /* encode (8) */
     "zwaan_encode_abi_version",
     "zwaan_encode_default_params",
@@ -95,7 +95,11 @@ static const char * const k_ext_symbols[48] = {
     "zwaan_spec_draft_step",
     "zwaan_spec_draft_from_target",
     "zwaan_spec_rollback",
-    "zwaan_spec_reset_seq"
+    "zwaan_spec_reset_seq",
+    /* spec ngram (3) */
+    "zwaan_spec_ngram_default_params",
+    "zwaan_spec_ngram_draft",
+    "zwaan_spec_ngram_generate"
 };
 
 #if defined(__linux__)
@@ -129,7 +133,8 @@ static int check_static_headers(void) {
         sizeof(zwaan_mm_info_t) != 112u || sizeof(zwaan_media_desc_t) != 48u ||
         sizeof(zwaan_media_embd_view_t) != 80u || sizeof(zwaan_mixed_batch_t) != 104u ||
         sizeof(zwaan_spec_params_t) != 32u || sizeof(zwaan_spec_info_t) != 104u ||
-        sizeof(zwaan_spec_draft_request_t) != 88u) {
+        sizeof(zwaan_spec_draft_request_t) != 88u ||
+        sizeof(zwaan_spec_ngram_params_t) != 32u || sizeof(zwaan_spec_ngram_stats_t) != 80u) {
         fprintf(stderr, "FAIL: extension POD struct size mismatch on LP64\n");
         return 1;
     }
@@ -148,6 +153,8 @@ typedef zwaan_mm_params_t (*fn_mm_def)(void);
 typedef zwaan_status_t (*fn_mm_load)(zwaan_engine_t *, const char *, const zwaan_mm_params_t *, zwaan_mm_context_t **);
 typedef zwaan_spec_params_t (*fn_spec_def)(void);
 typedef zwaan_status_t (*fn_spec_load)(zwaan_engine_t *, const char *, zwaan_context_t *, const zwaan_spec_params_t *, zwaan_spec_context_t **);
+typedef zwaan_spec_ngram_params_t (*fn_ng_def)(void);
+typedef zwaan_status_t (*fn_ng_draft)(const zwaan_token_t *, size_t, const zwaan_spec_ngram_params_t *, zwaan_token_t *, size_t, size_t *);
 
 static int load_fn(ext_dl_t h, const char * name, void * out_fn_ptr, size_t fn_size) {
     void * sym = ext_sym(h, name);
@@ -174,7 +181,7 @@ int main(int argc, char ** argv) {
 
     int rc = 0;
     size_t i;
-    for (i = 0; i < 48u; ++i) {
+    for (i = 0; i < 51u; ++i) {
         if (!ext_sym(h, k_ext_symbols[i])) {
             fprintf(stderr, "FAIL: missing exported symbol [%lu]: %s\n",
                     (unsigned long) i, k_ext_symbols[i]);
@@ -188,6 +195,7 @@ int main(int argc, char ** argv) {
     fn_diff_def diff_def = NULL; fn_diff_load diff_load = NULL;
     fn_mm_def mm_def = NULL; fn_mm_load mm_load = NULL;
     fn_spec_def spec_def = NULL; fn_spec_load spec_load = NULL;
+    fn_ng_def ng_def = NULL; fn_ng_draft ng_draft = NULL;
 
     rc |= load_fn(h, "zwaan_encode_abi_version", &enc_ver, sizeof(enc_ver));
     rc |= load_fn(h, "zwaan_encode_default_params", &enc_def, sizeof(enc_def));
@@ -204,6 +212,8 @@ int main(int argc, char ** argv) {
     rc |= load_fn(h, "zwaan_spec_abi_version", &spec_ver, sizeof(spec_ver));
     rc |= load_fn(h, "zwaan_spec_default_params", &spec_def, sizeof(spec_def));
     rc |= load_fn(h, "zwaan_spec_load", &spec_load, sizeof(spec_load));
+    rc |= load_fn(h, "zwaan_spec_ngram_default_params", &ng_def, sizeof(ng_def));
+    rc |= load_fn(h, "zwaan_spec_ngram_draft", &ng_draft, sizeof(ng_draft));
 
     if (rc == 0) {
         if (enc_ver() != 1u || ed_ver() != 1u || diff_ver() != 1u ||
@@ -256,6 +266,17 @@ int main(int argc, char ** argv) {
         if (spec_load(NULL, "x.gguf", NULL, &sp, &sc) != ZWAAN_STATUS_ABI_MISMATCH) { fprintf(stderr, "FAIL: spec size\n"); rc = 1; }
         sp = spec_def(); sp.abi_version = 99u;
         if (spec_load(NULL, "x.gguf", NULL, &sp, &sc) != ZWAAN_STATUS_ABI_MISMATCH) { fprintf(stderr, "FAIL: spec ver\n"); rc = 1; }
+
+        /* Spec ngram default-OFF & ABI mismatch */
+        zwaan_spec_ngram_params_t np = ng_def();
+        size_t ng_len = 99u;
+        zwaan_token_t ng_tok = 1, ng_out[4] = {0};
+        if (np.enabled != false || np.struct_size != sizeof(np) || np.abi_version != 1u) { fprintf(stderr, "FAIL: ngram default\n"); rc = 1; }
+        if (ng_draft(&ng_tok, 1u, &np, ng_out, 4u, &ng_len) != ZWAAN_STATUS_OK || ng_len != 0u) { fprintf(stderr, "FAIL: ngram off\n"); rc = 1; }
+        np.struct_size = 4u;
+        if (ng_draft(&ng_tok, 1u, &np, ng_out, 4u, &ng_len) != ZWAAN_STATUS_ABI_MISMATCH) { fprintf(stderr, "FAIL: ngram size\n"); rc = 1; }
+        np = ng_def(); np.abi_version = 99u;
+        if (ng_draft(&ng_tok, 1u, &np, ng_out, 4u, &ng_len) != ZWAAN_STATUS_ABI_MISMATCH) { fprintf(stderr, "FAIL: ngram ver\n"); rc = 1; }
     }
 
 #if defined(__linux__)
@@ -264,7 +285,7 @@ int main(int argc, char ** argv) {
 
     ext_close(h);
     if (rc == 0) {
-        printf("PASS: zwaan_native_ext C99 -pedantic ABI ok (48/48 symbols, 5/5 ABI_MISMATCH, zero forbidden deps)\n");
+        printf("PASS: zwaan_native_ext C99 -pedantic ABI ok (51/51 symbols, 5/5+ngram ABI_MISMATCH, zero forbidden deps)\n");
     }
     return rc;
 }

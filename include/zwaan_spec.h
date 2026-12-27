@@ -157,6 +157,57 @@ ZWAAN_EXT_API zwaan_status_t zwaan_spec_reset_seq(
     zwaan_spec_context_t * spec,
     zwaan_seq_id_t         seq_id);
 
+/* ---------- Opt-In Prompt-Lookup N-gram Speculative Drafter (Default OFF) ---------- */
+
+typedef struct zwaan_spec_ngram_params {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    bool     enabled;              /* default false (opt-in, zero overhead when off) */
+    uint8_t  _pad[3];
+    int32_t  n_gram_min;           /* default 2 (1 <= min <= max <= 16) */
+    int32_t  n_gram_max;           /* default 4 */
+    int32_t  max_draft_tokens;     /* default 4 (1 <= max_draft <= 32) */
+    size_t   max_lookup_window;    /* 0 => default 4096 trailing tokens */
+} zwaan_spec_ngram_params_t;
+
+typedef struct zwaan_spec_ngram_stats {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint64_t draft_proposals;      /* total draft candidate tokens proposed */
+    uint64_t draft_accepted;       /* total draft candidate tokens accepted */
+    uint64_t verify_steps;         /* batched target verify calls executed */
+    uint64_t rollback_calls;       /* KV rollbacks executed */
+    uint64_t verify_us;            /* cumulative verify batch time (us) */
+    uint64_t total_us;             /* cumulative generate wall time (us) */
+    uint64_t output_tokens;        /* emitted output tokens (excluding prompt) */
+    double   acceptance_rate;      /* draft_accepted / draft_proposals */
+    double   effective_tok_s;      /* output_tokens / (total_us / 1e6) */
+} zwaan_spec_ngram_stats_t;
+
+ZWAAN_EXT_API zwaan_spec_ngram_params_t zwaan_spec_ngram_default_params(void);
+
+ZWAAN_EXT_API zwaan_status_t zwaan_spec_ngram_draft(
+    const zwaan_token_t *             history,
+    size_t                            history_len,
+    const zwaan_spec_ngram_params_t * params,
+    zwaan_token_t *                   out_draft,
+    size_t                            out_draft_cap,
+    size_t *                          out_draft_len);
+
+ZWAAN_EXT_API zwaan_status_t zwaan_spec_ngram_generate(
+    zwaan_context_t *                 ctx,
+    zwaan_seq_id_t                    seq_id,
+    const zwaan_token_t *             prompt_tokens,
+    size_t                            n_prompt,
+    size_t                            max_new_tokens,
+    const zwaan_token_t *             stop_tokens,
+    size_t                            n_stop_tokens,
+    const zwaan_spec_ngram_params_t * params,
+    zwaan_token_t *                   out_tokens,
+    size_t                            out_tokens_cap,
+    size_t *                          out_n_generated,
+    zwaan_spec_ngram_stats_t *        out_stats);
+
 #ifdef __cplusplus
 }
 #endif

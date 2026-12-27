@@ -284,6 +284,7 @@ target_include_directories(zwaan_mm_objs
 add_library(zwaan_spec_objs OBJECT
     src/zwaan_spec_runner.cpp
     src/zwaan_spec_steps.cpp
+    src/zwaan_spec_ngram.cpp
     src/zwaan_ext_abi_spec.cpp
 )
 target_compile_definitions(zwaan_spec_objs PRIVATE ZWAAN_EXT_BUILD=1)
@@ -429,7 +430,7 @@ endif()
 # [Z10F-W4-HYBRID-EXT-END]
 
 # [Z10F-W4-NATIVE-EXT-BEGIN]
-# Unified optional extension library exporting 48 C99 symbols (encode + encdec + diffusion + mm + spec).
+# Unified optional extension library exporting 51 C99 symbols (encode + encdec + diffusion + mm + spec/ngram).
 add_library(zwaan_native_ext SHARED
     $<TARGET_OBJECTS:zwaan_ext_hybrid_objs>
     $<TARGET_OBJECTS:zwaan_mm_objs>
@@ -534,6 +535,17 @@ if(ZWAAN_BUILD_TESTS)
     target_link_libraries(test_zwaan_spec_sidecar PRIVATE zwaan_native_ext zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
     if(NOT MSVC)
         target_compile_options(test_zwaan_spec_sidecar PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+    add_executable(test_zwaan_spec_ngram "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_spec_ngram.cpp")
+    target_include_directories(test_zwaan_spec_ngram PRIVATE
+        "${ZWAAN_REPO_ROOT}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_spec_ngram PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_spec_ngram PRIVATE zwaan_native_ext zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_spec_ngram PRIVATE ${ZWAAN_WARN_FLAGS})
     endif()
     add_executable(test_zwaan_ext_c99_abi "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_ext_c99_abi.c")
     set_target_properties(test_zwaan_ext_c99_abi PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)

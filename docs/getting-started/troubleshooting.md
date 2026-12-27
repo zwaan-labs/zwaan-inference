@@ -12,7 +12,7 @@ export LD_LIBRARY_PATH=/path/to/dir-with-libggml:$LD_LIBRARY_PATH
 
 ## `ZWAAN_STATUS_UNSUPPORTED` on Native Backend
 
-Native runtime currently tracks `159` canonical architectures in [`docs/architecture/compatibility-registry.json`](../architecture/compatibility-registry.json) (`7` `VERIFIED_REAL_MODEL`, `65` `VERIFIED_SYNTHETIC`, `10` `PARTIAL`, `77` `UNSUPPORTED` fail-closed) with continuous batching and opt-in paged KV (`--engine inprocess --engine-backend native` is the default). Unsupported architectures/dtypes return `ZWAAN_STATUS_UNSUPPORTED` without silent fallback; use `--engine-backend reference` only when explicitly testing the optional legacy transition adapter.
+Native runtime currently tracks `159` canonical architectures in [`docs/architecture/compatibility-registry.json`](../architecture/compatibility-registry.json) (`34` `VERIFIED_REAL_MODEL`, `64` `VERIFIED_SYNTHETIC`, `10` `PARTIAL` incl. `plamo2`/`bitnet` CPU-only, `51` `UNSUPPORTED` fail-closed) with continuous batching and opt-in paged KV (`--engine inprocess --engine-backend native` is the default). Unsupported architectures/dtypes return `ZWAAN_STATUS_UNSUPPORTED` without silent fallback; use `--engine-backend reference` only when explicitly testing the optional legacy transition adapter.
 
 ## Admission Rejected Before Model Load
 

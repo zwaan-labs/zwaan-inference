@@ -2,7 +2,7 @@
 
 > **Branch:** `sprint/z10f-docs` (base commit: `e5c3b3f97e4716f85dccf45314a1054b13dc6be1`).  
 > **Scope discipline:** Zero edits to `pyproject.toml`, `rust/Cargo.toml`, `CHANGELOG.md`, `docs/measurements/**`, or `integrations/llama.cpp/argus.patch`. Zero version bumps, tags, releases, or external posts.  
-> **Status:** Wave 2 post-integration doc-sync complete on `sprint/z10f-docs` (synced to `40cb812`; generated compatibility tables injected and verified `--check`). Ready for Phase 3 F10 final audit.
+> **Status:** Step 3C final doc-sync complete on `sprint/z10f-docs` (synced to `c26e9fa`; generated compatibility tables regenerated for `34/64/10/51` and verified `--check` `3/3`). Ready for Phase 3 F10 final audit.
 
 ---
 
@@ -99,15 +99,15 @@ No heavy benchmarks were executed; all checks ran locally and cleanly against `e
 
 ---
 
-## 4. Wave 2 Sync Status & Remaining Release-Time Placeholders
+## 4. Step 3C Sync Status (`c26e9fa`) & Remaining Release-Time Placeholders
 
-Resolved and injected in Wave 2 (base `40cb812`):
-1. **`<!-- GENERATED:COMPAT_TABLE_START --> ... <!-- GENERATED:COMPAT_TABLE_END -->`** injected via `tools/validation/generate_compat_docs.py` (`--mode readme` in `README.md` / `README_TR.md`, `--mode full` in `docs/guides/matrices-and-limitations.md`); `--check` passes cleanly on all 3 files.
-2. **Colab Tesla T4 (`SM75`) C0–C5 + `7b1bb91` rerun** synced across `README.md`, `README_TR.md`, `docs/hardware/compatibility.md`, `docs/guides/matrices-and-limitations.md`, `docs/releases/v0.1.0-draft.md`, and `docs/visibility-drafts/community-announcements.md` (`is_rtx_3050_ti: false`, `1.62 CU` total, `C5 PARTIAL` `5/6`, `outcome.json` exit-race quirk disclosed).
-3. **`D-04` `ggml-cpu-q40-repack-pr33386.patch`** kept **`INTERIM_RETAINED`** (native `ZwaanBlockQ4_0x8` passed C3 `48` tensors; native `Q4_K` repack not added yet).
-4. **Consolidator & `native-exec` fixes synced:** `zwaan/native.py` `import os` + `PagedKvParams` re-export (`9e5c69e..90dd94a`), SSE `{"content": d, "text": d}` (`0e3a4e3`), `0` code/test files `>=1000L`, `LICENSES/` added.
+Resolved and injected in Step 3C (base `c26e9fa`):
+1. **`<!-- GENERATED:COMPAT_TABLE_START --> ... <!-- GENERATED:COMPAT_TABLE_END -->`** regenerated via `tools/validation/generate_compat_docs.py` (`--mode readme` in `README.md` / `README_TR.md`, `--mode full` in `docs/guides/matrices-and-limitations.md`); `--check` passes `3/3` (`159` archs: `34` `VERIFIED_REAL_MODEL`, `64` `VERIFIED_SYNTHETIC`, `10` `PARTIAL` incl. `plamo2`/`bitnet` CPU-only, `51` `UNSUPPORTED`; `cuda_sm75=33`, `cpu_x86_64=36`, `cuda_sm86=7` unchanged).
+2. **Colab Tesla T4 (`SM75`) 34-checkpoint matrix & closure recheck** synced (`33/34 OK`, `31/32` archs GPU+CPU, `18` exact, `15` diff, `1/34 CPU_ONLY_OK` `plamo2`, `0/34` crashes, `olmoe_q40` step-1 near-tie `+0.0301`, `gpt2` `f16==f32` KV / `GGML_GELU_FP16` vs `tanhf` F32, `3.18 CU` cumulative F1, `session_terminated: true`, `is_rtx_3050_ti: false`).
+3. **`D-04` `Q4_0x8` + optimized `Q4_Kx8`** synced (`olmoe_q40` `48.64`/`55.04 dec`, `olmoe_q4km` `104.89/42.14` `no_ec` & `108.18/42.43` `ec256`, bit-exact `77e4d280e5e8412f`; `pr33386` stays `INTERIM_RETAINED`, `REMOVAL_CANDIDATE` for all MoE pending owner approval).
+4. **Hardening, tooling & reconciliation synced:** `nightly.yml` ASan/UBSan `302/0` paged KV, `test_zwaan_z8_arch_expansion` `55/0`, Rust `// SAFETY:` (`114`+`9`) + `#![deny(clippy::undocumented_unsafe_blocks)]`, Docker CPU smoke, `reuse 1091/1091`, `cargo-audit EXIT=0`, `twine`/`auditwheel` PASS, `cargo-deny 0.19.0` path-only workspace dep quirk, `35` open issues (`0` `VERIFIED_RESOLVED`, `9` `APPROVAL_BLOCKED`, `4` `HARDWARE_BLOCKED`, `22` `UNRESOLVED`), and Project #2 (`61` deterministic edits, `0` open->`Done`, `0` remote mutations).
 
 Remaining genuine release-time placeholders (do NOT fabricate):
 - Final release wheel/ZIP/tarball SHA-256 manifests and remote PyPI `0.1.0b5 -> 0.1.0` upgrade verification.
 - Independent `verifier` F10 final verdict link (`docs/plans/z10f-final-audit.md`).
-- Explicit maintainer approval for version bump, `git tag -s v0.1.0`, ruleset `29885886` split, and external announcements (`D-08`, `D-09`).
+- Explicit maintainer approval for version bump, `git tag -s v0.1.0`, ruleset `29885886` split, `pr33386` removal, and external announcements (`D-08`, `D-09`).

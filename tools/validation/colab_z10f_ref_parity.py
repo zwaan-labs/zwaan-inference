@@ -325,7 +325,7 @@ def _compare_logits(pa: Path, pb: Path) -> dict[str, Any]:
 
 def _run_probe(cmd: list[str], env: dict[str, str], timeout: int = 300) -> dict[str, Any]:
     try:
-        p = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=timeout, check=False)
+        p = subprocess.run(cmd, env=env, text=True, errors="replace", capture_output=True, timeout=timeout, check=False)
         lines = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip().startswith("{")]
         if lines:
             d = json.loads(lines[-1])

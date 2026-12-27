@@ -3,8 +3,8 @@
   "environment": "COLAB_INDEPENDENT_HW",
   "prior_preserved_balance_before_f1_billing_settle": 3822.51,
   "f1_start_balance": 3821.8,
-  "f1_end_balance": 3820.62,
-  "f1_total_delta_cu": 1.18,
+  "f1_end_balance": 3820.18,
+  "f1_total_delta_cu": 1.62,
   "final_usage_rate_hr": 0.0,
   "final_active_assignments": 0,
   "session_terminated": true,
@@ -13,6 +13,7 @@
     {"id": "task-125", "commit": "6a2f53e", "outcome": "FAIL", "reason": "tools/validation/z8_eval_metrics.cpp excluded from tools/bench archive path (fixed in 2d52e97); 0.15 CU delayed billing from prior settled before start", "cu_before": 3821.65, "cu_after": 3821.04, "cu_delta": 0.61, "session_terminated": true},
     {"id": "task-165", "commit": "2d52e97", "outcome": "HW_MISMATCH", "reason": "--high-mem timed out at 180s and fell back to 2-vCPU T4; caught in 20s (fixed in 546dd2d)", "cu_before": 3821.04, "cu_after": 3821.04, "cu_delta": 0.0, "session_terminated": true},
     {"id": "task-184", "commit": "546dd2d", "outcome": "INFRASTRUCTURE_ERROR", "reason": "--high-mem T4 temporary capacity unavailable (x2)", "cu_before": 3821.04, "cu_after": 3821.04, "cu_delta": 0.0, "session_terminated": true},
-    {"id": "task-206", "commit": "b726d19", "outcome": "PARTIAL", "reason": "Matched single-VM C0-C5 completed (C0-C4 PASS, C5 4/6 PASS + 2/6 honest REJECT)", "cu_before": 3821.04, "cu_after": 3820.62, "cu_delta": 0.42, "session_terminated": true}
+    {"id": "task-206", "commit": "b726d19", "outcome": "PARTIAL", "reason": "Matched single-VM C0-C5 on e5c3b3f engine (C0-C4 PASS, C5 4/6 PASS + 2/6 honest REJECT)", "cu_before": 3821.04, "cu_after": 3820.62, "cu_delta": 0.42, "session_terminated": true},
+    {"id": "task-270", "commit": "5457da8", "outcome": "PARTIAL", "reason": "Integrated 7b1bb91 rerun (C0-C3 PASS incl. 16/16 C++ suites, C5 actual 5/6 PASS + 1/6 honest REJECT; outcome.json recorded PASS because poll broke on alive=False before C5_done.json)", "cu_before": 3820.62, "cu_after": 3820.18, "cu_delta": 0.44, "session_terminated": true}
   ]
 }

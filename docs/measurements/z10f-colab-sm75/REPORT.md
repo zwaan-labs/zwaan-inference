@@ -75,5 +75,26 @@
 ## 4. Compute-Unit Accounting & Session Teardown
 
 - See [`cu_accounting.json`](cu_accounting.json).
-- F1 start balance: `3821.80 CU` -> final balance: **`3820.62 CU`** (total F1 delta: **`1.18 CU`**; matched C0–C5 run `task-206` cost **`0.42 CU`**).
+- F1 start balance: `3821.80 CU` -> final balance (after Section 5 integrated rerun): **`3820.18 CU`** (total F1 delta: **`1.62 CU`**; `task-206` cost `0.42 CU`, `task-270` cost `0.44 CU`).
 - Verified post-run via `colab sessions` + `colab usage`: **`session_terminated: true`**, `No active sessions found on server`, `Usage rate: 0.00/hr`, `Active assignments: 0`.
+
+## 5. Integrated `7b1bb91` SM75 Rerun (`integrated-rerun/`, separate single VM)
+
+- **Commit / Engine tree:** `5457da80fbba54805d412ef4c0aefaea84059e82` (`engine` tree `aab2ee272a139e74f52be756fda66362150f21e1`, identical to `7b1bb91`, containing `arch-dense` `a1f804a`, `native-exec` `0e3a4e3`, `arch-hybrid` `51b5126`).
+- **HW / Substrate:** Identical `Tesla T4` SM75, `8` vCPU AVX-512, `52214 MiB` RAM, driver `580.82.07`, `nvcc 13.0.88`, Tier-1 `0.1.0b5` `libggml-cuda.so` (`sha256: cf0563d4...`) + isolated `cu12` runtime libs (`0.44 CU`, `session_terminated: true`, `0` active).
+- **Stage results:**
+  - **`C0`: `PASS`** (`47/47` `zwaan_*`, `zero_libllama_libgomp: true`).
+  - **`C1`: `PASS` (`16/16` suites on SM75)** — all 9 original suites plus all 7 new Z10-Final suites: `test_zwaan_arch_dense_moe_expanded` (`793/0`, 49 arch configs), `test_zwaan_arch_hybrid_ssm` (`225/0`), `test_zwaan_hybrid_e2e` (`208/0`), `test_zwaan_arch_encoder_embed` (`40/0`), `test_zwaan_z10f_adaptive_serving` (`35/0`), `test_zwaan_z4_architectures` (`rc=0`), `test_zwaan_z4_hybrid` (`rc=0`); `D04_BENCH N=8`: `raw=0.5964 / cpu_repack=0.3676 / zwaan_q40_avx512_bw_dq_vl=0.2754 ms`.
+  - **`C2`: `PASS`** (`4/4` real models OK: `qwen25_q40` `310.91/50.25` exact=`True`, `qwen35_q40` `176.31/13.24` exact=`True`, `gemma3_q40` `290.72/83.57` exact=`False`, `olmoe_q40` `186.32/22.74` exact=`False`).
+  - **`C3`: `PASS`** (`repack=48`, `skip=none`, `swap_delta=0.0 MiB`):
+    - No-EC: `off` `31.51 dec / 77.92 pp` vs `native` **`45.15 dec / 126.64 pp`** (`+43.3% / +62.5%`).
+    - Token-1 diff check (`no_ec_first_diff_pos=1`, **`native_matches_ec256_off=True`**): `off` = `[272, 85, 621, 61, 1669, 1766, 1863, 1095]` (`76a9c537e696ffaf`); `native`, `ec256_off`, and `ec256_native` ALL emit `[272, 61, 1669, 1766, 1863, 1095, 83, 546]` (`d1a5cacdb3ff5b45`). (`z5_native_bench` does not dump raw top-2 logits, so logit margin is `NOT_MEASURED`; `pr33386` stays **`INTERIM_RETAINED`** because native `Q4_K` repack was not added.)
+    - `EC=256`: `off` `56.78 / 79.19` vs `native` **`66.82 / 128.15`** (`exact_ec256=True`).
+    - D-11 Exp A–D: all **`PASS`**, `swap_d=0.0` (Exp C: `native_d04=70.77` > `off=56.70` > `default=50.63` > `ggml=41.23 tok/s`).
+  - **`C5`: `PARTIAL` (`5/6 PASS`, `1/6 REJECT` — actual `c5_result.json` status; note `outcome.json` recorded `PASS` only because `poll_worker` exited on `alive=False` before downloading `C5_done.json`):**
+    - `qwen25_05b_gpu`: **`PASS`** (`dec -0.24%`, `pp -0.26%`, `rss +0.15`, `vram 0.0`, exact=`True`)
+    - `qwen35_08b_gpu`: **`PASS`** (`dec -0.01%`, `pp -1.70%`, `rss +0.60`, `vram 0.0`, exact=`True`)
+    - `olmoe_q40_gpu`: **`PASS`** (`dec -0.63%`, `pp +0.81%`, `rss +0.34`, `vram 0.0`, exact=`True`)
+    - `olmoe_q40_moecpu_default`: **`PASS`** (`dec +2.29%`, `pp -0.73%`, `rss +0.41`, `vram 0.0`, exact=`True` — earlier `-4.38%` was single-trial jitter)
+    - `olmoe_q40_moecpu_lfu_256`: **`PASS`** (**`dec +36.20%`**, `pp +2.31%`, `rss -0.02`, `vram 0.0`, exact=`True`)
+    - `olmoe_q40_moecpu_d04_vs_base`: **`REJECT`** (**`dec +50.24%`**, **`pp +59.84%`**, `rss +49.86 MiB`, exact=`False`: `76a9c537...` vs `d1a5cacd...`)

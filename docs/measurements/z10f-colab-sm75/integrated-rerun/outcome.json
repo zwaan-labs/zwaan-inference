@@ -1,0 +1,28 @@
+{
+  "started_at": "2026-12-27T11:41:23Z",
+  "cand_sha": "5457da80fbba54805d412ef4c0aefaea84059e82",
+  "engine_tree_sha": "aab2ee272a139e74f52be756fda66362150f21e1",
+  "base_sha": "b9894d9c72d5bb536492a3b91015d87205f4bf1c",
+  "session": "zwaan-z10f-int-sm75",
+  "stages_requested": [
+    "C0",
+    "C1",
+    "C2",
+    "C3",
+    "C5"
+  ],
+  "compute_units_before": 3820.62,
+  "session_terminated": true,
+  "outcome": "PASS",
+  "error": null,
+  "high_mem": true,
+  "compute_units_after": 3820.18,
+  "compute_units_delta": 0.44,
+  "ended_at": "2026-12-27T11:55:28Z",
+  "stage_statuses": {
+    "C0": "PASS",
+    "C1": "PASS",
+    "C2": "PASS",
+    "C3": "PASS"
+  }
+}

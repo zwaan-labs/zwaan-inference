@@ -106,6 +106,9 @@ struct Qwen2ContextConfig {
     // Z6.4 kernel/HW efficiency controls.
     bool              enable_mixed_kv_dtype          = true;  // promote hd>256 quantized KV to F16 on GPU FA
     bool              pin_decode_p_cores             = false; // opt-in physical P-core decode thread pinning
+// [Z10F-W4-NATIVE-EXT-BEGIN]
+    bool              enable_hidden_capture          = false; // opt-in zero-overhead hidden-state capture for spec sidecar
+// [Z10F-W4-NATIVE-EXT-END]
 };
 
 enum class ExecStatus : int32_t {
@@ -384,6 +387,12 @@ public:
     void set_node_observer(NodeObserverFn observer, NodeFilterFn filter = {});
     void set_routing_trace_enabled(bool enabled);
     bool routing_trace_enabled() const { return routing_trace_enabled_; }
+// [Z10F-W4-NATIVE-EXT-BEGIN]
+    void set_hidden_capture_layers(const std::vector<int32_t> & layer_ids);
+    bool hidden_capture_enabled() const { return hidden_capture_enabled_; }
+    const float * captured_hidden(int32_t layer_idx, int32_t & out_n_embd, int32_t & out_n_tokens) const;
+    size_t hidden_capture_buffer_bytes() const;
+// [Z10F-W4-NATIVE-EXT-END]
     size_t drain_routing_ring(std::vector<RoutingRingEntry> & out);
     size_t snapshot_routing_ring(std::vector<RoutingRingEntry> & out) const;
     void clear_routing_ring();
@@ -451,6 +460,13 @@ private:
             ggml_tensor * node  = nullptr;
         };
         std::vector<TopkNodeRef> topk_nodes;
+// [Z10F-W4-NATIVE-EXT-BEGIN]
+        struct HiddenNodeRef {
+            int32_t       layer = -1; // -1 = result_norm, >=0 = l_out-<il>
+            ggml_tensor * node  = nullptr;
+        };
+        std::vector<HiddenNodeRef> hidden_nodes;
+// [Z10F-W4-NATIVE-EXT-END]
         int32_t        n_tokens      = 0;
         int32_t        n_seq_tokens  = 0;
         int32_t        n_seqs        = 0;
@@ -556,6 +572,24 @@ private:
         const std::vector<int64_t> & plan_kv_idxs,
         int32_t                      n_tokens,
         std::vector<std::vector<std::pair<int32_t, int32_t>>> & out_cells) const;
+    void upload_attention_mask(
+        ggml_tensor *                target,
+        PinnedHostBuf &              buf,
+        int64_t                      swa_window,
+        int32_t                      eff_n_kv,
+        bool                         use_ring,
+        bool                         allow_delta,
+        int32_t                      n_tokens,
+        bool                         reusing_cached,
+        bool                         can_cache_decode,
+        bool                         plan_is_overwrite,
+        bool                         single_seq_fast,
+        const std::vector<int32_t> & plan_seq_ids,
+        const std::vector<int32_t> & plan_positions,
+        const std::vector<int64_t> & plan_kv_idxs,
+        ggml_backend_t               gpu_be);
+    void capture_routing_trace(const GraphHandles & gh, int32_t n_tokens, bool time_phases);
+    void capture_hidden_states(const GraphHandles & gh);
     void set_cpu_threads(int32_t n_threads, bool is_batch = false);
     bool recreate_sched(bool op_offload);
     bool check_aborted() const;
@@ -742,6 +776,17 @@ private:
     NodeObserverFn            node_observer_;
     NodeFilterFn              node_filter_;
     bool                      routing_trace_enabled_ = false;
+// [Z10F-W4-NATIVE-EXT-BEGIN]
+    bool                      hidden_capture_enabled_ = false;
+    std::vector<int32_t>      hidden_capture_layers_;
+    struct HiddenCaptureBuf {
+        int32_t            layer    = -1;
+        int32_t            n_embd   = 0;
+        int32_t            n_tokens = 0;
+        std::vector<float> data;
+    };
+    std::vector<HiddenCaptureBuf> hidden_capture_bufs_;
+// [Z10F-W4-NATIVE-EXT-END]
     bool                      phase_timers_enabled_  = false;
     uint32_t                  routing_step_          = 0;
     RoutingRingBuffer         routing_ring_;

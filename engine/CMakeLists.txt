@@ -168,6 +168,9 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_qwen2_runner.cpp
     src/zwaan_qwen2_create.cpp
     src/zwaan_qwen2_eval.cpp
+# [Z10F-W4-NATIVE-EXT-BEGIN]
+    src/zwaan_qwen2_eval_helpers.cpp
+# [Z10F-W4-NATIVE-EXT-END]
     src/zwaan_qwen2_eval_split.cpp
     src/zwaan_qwen2_lifecycle_seq.cpp
     src/zwaan_sampling.cpp
@@ -285,6 +288,31 @@ target_link_directories(zwaan_mm_ext PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GG
 target_link_libraries(zwaan_mm_ext PRIVATE zwaan_native_runtime zwaan_native_core ggml ggml-base ${CMAKE_DL_LIBS} ${ZWAAN_PLATFORM_LIBS})
 zwaan_configure_shared_target(zwaan_mm_ext FALSE)
 # [Z10F-W4-MM-END]
+# [Z10F-W4-NATIVE-EXT-BEGIN]
+add_library(zwaan_spec_objs OBJECT
+    src/zwaan_spec_runner.cpp
+    src/zwaan_spec_steps.cpp
+    src/zwaan_ext_abi_spec.cpp
+)
+target_compile_definitions(zwaan_spec_objs PRIVATE ZWAAN_SPEC_BUILD=1)
+target_compile_options(zwaan_spec_objs PRIVATE ${ZWAAN_ABI_VIS_FLAGS})
+target_include_directories(zwaan_spec_objs
+    PUBLIC
+        "${ZWAAN_REPO_ROOT}/include"
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+)
+
+add_library(zwaan_spec_ext SHARED $<TARGET_OBJECTS:zwaan_spec_objs>)
+if(NOT MSVC AND NOT APPLE)
+    target_link_options(zwaan_spec_ext PRIVATE -Wl,--allow-shlib-undefined)
+endif()
+target_link_directories(zwaan_spec_ext PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+target_link_libraries(zwaan_spec_ext PRIVATE zwaan_native_runtime zwaan_native_core ggml ggml-base ${CMAKE_DL_LIBS} ${ZWAAN_PLATFORM_LIBS})
+zwaan_configure_shared_target(zwaan_spec_ext FALSE)
+# [Z10F-W4-NATIVE-EXT-END]
 
 # ---------- Legacy ARGUS Compatibility Shared Libraries (transition) ----------
 
@@ -496,4 +524,18 @@ if(ZWAAN_BUILD_TESTS)
         target_compile_options(test_zwaan_mm_sidecar PRIVATE ${ZWAAN_WARN_FLAGS})
     endif()
 # [Z10F-W4-MM-END]
+# [Z10F-W4-NATIVE-EXT-BEGIN]
+    add_executable(test_zwaan_spec_sidecar "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_spec_sidecar.cpp")
+    target_include_directories(test_zwaan_spec_sidecar PRIVATE
+        "${ZWAAN_REPO_ROOT}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_spec_sidecar PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_spec_sidecar PRIVATE zwaan_spec_ext zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_spec_sidecar PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+# [Z10F-W4-NATIVE-EXT-END]
 endif()

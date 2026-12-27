@@ -275,7 +275,24 @@ ExecResult Qwen2Runner::create(
     cd.n_shared_kv_layers = n_shared_l;
     cd.n_latent_layers    = n_latent_l;
     cd.kv_layout_digest   = kv_dig;
-    cd.kv_geometry_digest = kv_dig;
+    {
+        PagedKvConfig geo_cfg{};
+        geo_cfg.n_layers             = arch.n_layers;
+        geo_cfg.n_head_kv            = arch.n_head_kv;
+        geo_cfg.n_head_kv_per_layer  = arch.n_head_kv_per_layer;
+        geo_cfg.head_dim_k           = arch.head_dim_k;
+        geo_cfg.head_dim_v           = arch.head_dim_v;
+        geo_cfg.head_dim_k_per_layer = arch.head_dim_k_per_layer;
+        geo_cfg.head_dim_v_per_layer = arch.head_dim_v_per_layer;
+        geo_cfg.kv_source_layer      = arch.kv_source_layer;
+        geo_cfg.block_size           = cd.kv_block_size;
+        geo_cfg.type_k               = cfg.kv_type_k;
+        geo_cfg.type_v               = cfg.kv_type_v;
+        geo_cfg.type_k_per_layer     = eff_kv_k;
+        geo_cfg.type_v_per_layer     = eff_kv_v;
+        cd.kv_geometry_digest        = compute_paged_kv_geometry_digest(geo_cfg);
+    }
+    r->hidden_capture_enabled_ = cfg.enable_hidden_capture;
     cd.attn_semantics.impl            = r->use_flash_attn_ ? AttentionImplKind::FlashAttn : AttentionImplKind::Standard;
     cd.attn_semantics.backend_name    = use_gpu_kv_eff ? (ggml_backend_name(r->gpu_backend_)) : "cpu";
     cd.attn_semantics.device_arch     = use_gpu_kv_eff ? (ggml_backend_dev_description(gpu_dev)) : "cpu";

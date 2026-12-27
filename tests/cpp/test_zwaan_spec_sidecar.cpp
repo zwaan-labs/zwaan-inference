@@ -1,0 +1,432 @@
+// Zwaan Z10-Final D-SUB-4(e) Speculative Sidecar Verification Test Suite.
+// Covers: eagle3 (own + borrowed target weights + d2t vocab scatter), gemma4-assistant
+// (mixed SWA/global + rope_freqs + nextn_proj_pre/post), opt-in zero-overhead hidden-state
+// capture in Qwen2Runner, coordinated target+draft KV rollback, admission rejection,
+// malformed GGUF rejects, and C99 POD ABI version/struct_size checks.
+
+#include "zwaan_engine.h"
+#include "zwaan_spec.h"
+#include "zwaan_native_abi_internal.h"
+#include "ggml.h"
+#include "gguf.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <limits>
+#include <random>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+int g_pass = 0;
+int g_fail = 0;
+
+void check(bool cond, const std::string & msg) {
+    if (cond) {
+        ++g_pass;
+    } else {
+        ++g_fail;
+        std::fprintf(stderr, "[FAIL] %s (spec='%s', eng='%s')\n",
+                     msg.c_str(), zwaan_spec_last_error_message(), zwaan_last_error_message());
+    }
+}
+
+bool finite_nondeg(const float * p, size_t n, bool allow_neg_inf = false) {
+    if (!p || n == 0) { return false; }
+    float mn = 1e30f, mx = -1e30f;
+    size_t act = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (allow_neg_inf && p[i] == -std::numeric_limits<float>::infinity()) { continue; }
+        if (!std::isfinite(p[i])) { return false; }
+        mn = std::min(mn, p[i]);
+        mx = std::max(mx, p[i]);
+        ++act;
+    }
+    return act >= 2u && (mx - mn) > 1e-6f;
+}
+
+bool vec_close(const float * a, const float * b, size_t n, float eps = 1e-5f) {
+    for (size_t i = 0; i < n; ++i) {
+        if (std::fabs(a[i] - b[i]) > eps) { return false; }
+    }
+    return true;
+}
+
+struct SynTensor {
+    ggml_tensor * t = nullptr;
+    std::vector<uint8_t> data;
+};
+
+struct GgufBuilder {
+    gguf_context * g = gguf_init_empty();
+    ggml_context * c = ggml_init({ggml_tensor_overhead() * 256u + 4096u, nullptr, true});
+    std::vector<SynTensor> tensors;
+    std::mt19937 rng{0xE3A61E3u};
+
+    ~GgufBuilder() {
+        if (c) { ggml_free(c); }
+        if (g) { gguf_free(g); }
+    }
+
+    void add_f32_2d(const char * name, int64_t ne0, int64_t ne1, float scale = 0.15f) {
+        ggml_tensor * t = ggml_new_tensor_2d(c, GGML_TYPE_F32, ne0, ne1);
+        ggml_set_name(t, name);
+        std::normal_distribution<float> nd(0.0f, scale);
+        std::vector<float> vals(static_cast<size_t>(ne0 * ne1));
+        for (float & v : vals) { v = nd(rng); }
+        SynTensor st{t, std::vector<uint8_t>(vals.size() * sizeof(float))};
+        std::memcpy(st.data.data(), vals.data(), st.data.size());
+        t->data = st.data.data();
+        tensors.push_back(std::move(st));
+        gguf_add_tensor(g, tensors.back().t);
+    }
+
+    void add_f32_1d(const char * name, int64_t ne0, float fill_val) {
+        ggml_tensor * t = ggml_new_tensor_1d(c, GGML_TYPE_F32, ne0);
+        ggml_set_name(t, name);
+        std::vector<float> vals(static_cast<size_t>(ne0), fill_val);
+        SynTensor st{t, std::vector<uint8_t>(vals.size() * sizeof(float))};
+        std::memcpy(st.data.data(), vals.data(), st.data.size());
+        t->data = st.data.data();
+        tensors.push_back(std::move(st));
+        gguf_add_tensor(g, tensors.back().t);
+    }
+
+    void add_i64_1d(const char * name, const std::vector<int64_t> & vals) {
+        ggml_tensor * t = ggml_new_tensor_1d(c, GGML_TYPE_I64, static_cast<int64_t>(vals.size()));
+        ggml_set_name(t, name);
+        SynTensor st{t, std::vector<uint8_t>(vals.size() * sizeof(int64_t))};
+        std::memcpy(st.data.data(), vals.data(), st.data.size());
+        t->data = st.data.data();
+        tensors.push_back(std::move(st));
+        gguf_add_tensor(g, tensors.back().t);
+    }
+
+    bool save(const std::string & path) {
+        return gguf_write_to_file(g, path.c_str(), false);
+    }
+};
+
+std::string make_tmp_path(const char * tag) {
+    return "/tmp/zwaan_spec_" + std::string(tag) + "_" + std::to_string(::getpid()) + ".gguf";
+}
+
+void write_target_llama_gguf(const std::string & path, int64_t n_embd, int64_t n_vocab, int64_t n_layers) {
+    GgufBuilder b;
+    const int64_t n_head = 2, n_head_kv = 2, n_ff = n_embd * 2;
+    gguf_set_val_str(b.g, "general.architecture", "llama");
+    gguf_set_val_u32(b.g, "llama.block_count", static_cast<uint32_t>(n_layers));
+    gguf_set_val_u32(b.g, "llama.embedding_length", static_cast<uint32_t>(n_embd));
+    gguf_set_val_u32(b.g, "llama.feed_forward_length", static_cast<uint32_t>(n_ff));
+    gguf_set_val_u32(b.g, "llama.context_length", 64);
+    gguf_set_val_u32(b.g, "llama.attention.head_count", static_cast<uint32_t>(n_head));
+    gguf_set_val_u32(b.g, "llama.attention.head_count_kv", static_cast<uint32_t>(n_head_kv));
+    gguf_set_val_f32(b.g, "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_f32(b.g, "llama.rope.freq_base", 10000.0f);
+    std::vector<const char *> toks;
+    std::vector<std::string> tok_s;
+    std::vector<float> scores(static_cast<size_t>(n_vocab), 0.0f);
+    std::vector<int32_t> ttypes(static_cast<size_t>(n_vocab), 1);
+    tok_s.reserve(static_cast<size_t>(n_vocab));
+    for (int64_t i = 0; i < n_vocab; ++i) {
+        tok_s.push_back("t" + std::to_string(i));
+        toks.push_back(tok_s.back().c_str());
+    }
+    gguf_set_val_str(b.g, "tokenizer.ggml.model", "gpt2");
+    gguf_set_arr_str(b.g, "tokenizer.ggml.tokens", toks.data(), toks.size());
+    const char * merges[1] = {"t0 t1"};
+    gguf_set_arr_str(b.g, "tokenizer.ggml.merges", merges, 1);
+    gguf_set_arr_data(b.g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+    gguf_set_arr_data(b.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, ttypes.data(), ttypes.size());
+    b.add_f32_2d("token_embd.weight", n_embd, n_vocab, 0.2f);
+    b.add_f32_1d("output_norm.weight", n_embd, 1.0f);
+    b.add_f32_2d("output.weight", n_embd, n_vocab, 0.2f);
+    for (int64_t i = 0; i < n_layers; ++i) {
+        auto p = [&](const char * s) { return "blk." + std::to_string(i) + "." + s; };
+        b.add_f32_1d(p("attn_norm.weight").c_str(), n_embd, 1.0f);
+        b.add_f32_2d(p("attn_q.weight").c_str(), n_embd, n_embd);
+        b.add_f32_2d(p("attn_k.weight").c_str(), n_embd, n_embd);
+        b.add_f32_2d(p("attn_v.weight").c_str(), n_embd, n_embd);
+        b.add_f32_2d(p("attn_output.weight").c_str(), n_embd, n_embd);
+        b.add_f32_1d(p("ffn_norm.weight").c_str(), n_embd, 1.0f);
+        b.add_f32_2d(p("ffn_gate.weight").c_str(), n_embd, n_ff);
+        b.add_f32_2d(p("ffn_up.weight").c_str(), n_embd, n_ff);
+        b.add_f32_2d(p("ffn_down.weight").c_str(), n_ff, n_embd);
+    }
+    check(b.save(path), "save synthetic target llama GGUF");
+}
+
+void write_eagle3_gguf(
+        const std::string & path,
+        int64_t n_embd,
+        int64_t n_embd_tgt,
+        int64_t n_vocab,
+        int64_t n_draft_vocab,
+        bool include_own_embd,
+        bool include_d2t,
+        bool bad_d2t,
+        bool bad_extract,
+        bool drop_fc,
+        bool norm_before_fc = true,
+        bool norm_before_res = true) {
+    GgufBuilder b;
+    gguf_set_val_str(b.g, "general.architecture", "eagle3");
+    gguf_set_val_u32(b.g, "eagle3.block_count", 1);
+    gguf_set_val_u32(b.g, "eagle3.embedding_length", static_cast<uint32_t>(n_embd));
+    gguf_set_val_u32(b.g, "eagle3.target_hidden_size", static_cast<uint32_t>(n_embd_tgt));
+    gguf_set_val_u32(b.g, "eagle3.feed_forward_length", static_cast<uint32_t>(n_embd * 2));
+    gguf_set_val_u32(b.g, "eagle3.vocab_size", static_cast<uint32_t>(n_vocab));
+    gguf_set_val_u32(b.g, "eagle3.attention.head_count", 2);
+    gguf_set_val_u32(b.g, "eagle3.attention.head_count_kv", 2);
+    gguf_set_val_f32(b.g, "eagle3.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_f32(b.g, "eagle3.rope.freq_base", 10000.0f);
+    gguf_set_val_bool(b.g, "eagle3.norm_before_fc", norm_before_fc);
+    gguf_set_val_bool(b.g, "eagle3.norm_before_residual", norm_before_res);
+    const std::vector<int32_t> ext = bad_extract ? std::vector<int32_t>{0, 1} : std::vector<int32_t>{0, 1, 2};
+    gguf_set_arr_data(b.g, "eagle3.extract_layers", GGUF_TYPE_INT32, ext.data(), ext.size());
+    if (!drop_fc) {
+        b.add_f32_2d("fc.weight", n_embd_tgt * 3, n_embd);
+    }
+    if (norm_before_fc) { b.add_f32_1d("enc_output_norm.weight", n_embd_tgt * 3, 1.0f); }
+    b.add_f32_1d("output_norm.weight", n_embd, 1.0f);
+    if (include_own_embd) {
+        b.add_f32_2d("token_embd.weight", n_embd, n_vocab, 0.2f);
+        b.add_f32_2d("output.weight", n_embd, n_draft_vocab, 0.2f);
+    }
+    if (include_d2t) {
+        std::vector<int64_t> d2t(static_cast<size_t>(n_draft_vocab));
+        for (int64_t i = 0; i < n_draft_vocab; ++i) {
+            d2t[static_cast<size_t>(i)] = bad_d2t ? (n_vocab + 5) : i;
+        }
+        b.add_i64_1d("d2t", d2t);
+    }
+    b.add_f32_1d("blk.0.attn_norm.weight", n_embd, 1.0f);
+    b.add_f32_1d("blk.0.attn_norm_2.weight", n_embd, 1.0f);
+    b.add_f32_2d("blk.0.attn_q.weight", n_embd * 2, n_embd);
+    b.add_f32_2d("blk.0.attn_k.weight", n_embd * 2, n_embd);
+    b.add_f32_2d("blk.0.attn_v.weight", n_embd * 2, n_embd);
+    b.add_f32_2d("blk.0.attn_output.weight", n_embd, n_embd);
+    b.add_f32_1d("blk.0.ffn_norm.weight", n_embd, 1.0f);
+    b.add_f32_2d("blk.0.ffn_gate.weight", n_embd, n_embd * 2);
+    b.add_f32_2d("blk.0.ffn_up.weight", n_embd, n_embd * 2);
+    b.add_f32_2d("blk.0.ffn_down.weight", n_embd * 2, n_embd);
+    check(b.save(path), "save synthetic eagle3 GGUF");
+}
+
+void write_gemma4_assistant_gguf(const std::string & path, int64_t n_embd, int64_t n_tgt, int64_t n_vocab) {
+    GgufBuilder b;
+    gguf_set_val_str(b.g, "general.architecture", "gemma4-assistant");
+    gguf_set_val_u32(b.g, "gemma4-assistant.block_count", 2);
+    gguf_set_val_u32(b.g, "gemma4-assistant.embedding_length", static_cast<uint32_t>(n_embd));
+    gguf_set_val_u32(b.g, "gemma4-assistant.embedding_length_out", static_cast<uint32_t>(n_tgt));
+    gguf_set_val_u32(b.g, "gemma4-assistant.feed_forward_length", static_cast<uint32_t>(n_embd * 2));
+    gguf_set_val_u32(b.g, "gemma4-assistant.vocab_size", static_cast<uint32_t>(n_vocab));
+    gguf_set_val_u32(b.g, "gemma4-assistant.attention.head_count", 2);
+    gguf_set_val_u32(b.g, "gemma4-assistant.attention.head_count_kv", 2);
+    gguf_set_val_u32(b.g, "gemma4-assistant.attention.sliding_window", 4);
+    const std::vector<int32_t> swa = {1, 0};
+    gguf_set_arr_data(b.g, "gemma4-assistant.attention.sliding_window_pattern", GGUF_TYPE_INT32, swa.data(), swa.size());
+    gguf_set_val_f32(b.g, "gemma4-assistant.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_f32(b.g, "gemma4-assistant.rope.freq_base", 10000.0f);
+    gguf_set_val_f32(b.g, "gemma4-assistant.rope.freq_base_swa", 1000.0f);
+    b.add_f32_2d("token_embd.weight", n_embd, n_vocab, 0.2f);
+    b.add_f32_1d("output_norm.weight", n_embd, 1.0f);
+    b.add_f32_2d("nextn.proj_pre.weight", n_tgt * 2, n_embd);
+    b.add_f32_2d("nextn.proj_post.weight", n_embd, n_tgt);
+    for (int i = 0; i < 2; ++i) {
+        auto p = [&](const char * s) { return "blk." + std::to_string(i) + "." + s; };
+        b.add_f32_1d(p("attn_norm.weight").c_str(), n_embd, 1.0f);
+        b.add_f32_2d(p("attn_q.weight").c_str(), n_embd, n_embd);
+        b.add_f32_1d(p("attn_q_norm.weight").c_str(), n_embd / 2, 1.0f);
+        b.add_f32_1d(p("attn_post_norm.weight").c_str(), n_embd, 1.0f);
+        b.add_f32_2d(p("attn_output.weight").c_str(), n_embd, n_embd);
+        if (i == 1) { b.add_f32_1d(p("rope_freqs.weight").c_str(), n_embd / 4, 1.0f); }
+        b.add_f32_1d(p("ffn_norm.weight").c_str(), n_embd, 1.0f);
+        b.add_f32_2d(p("ffn_gate.weight").c_str(), n_embd, n_embd * 2);
+        b.add_f32_2d(p("ffn_up.weight").c_str(), n_embd, n_embd * 2);
+        b.add_f32_2d(p("ffn_down.weight").c_str(), n_embd * 2, n_embd);
+        b.add_f32_1d(p("ffn_post_norm.weight").c_str(), n_embd, 1.0f);
+        b.add_f32_1d(p("layer_output_scale.weight").c_str(), 1, 1.0f);
+    }
+    check(b.save(path), "save synthetic gemma4-assistant GGUF");
+}
+
+} // namespace
+
+int main() {
+    std::vector<std::string> cleanup;
+    auto reg_tmp = [&](const char * tag) {
+        std::string p = make_tmp_path(tag);
+        cleanup.push_back(p);
+        return p;
+    };
+
+    check(zwaan_spec_abi_version() == ZWAAN_SPEC_ABI_VERSION, "spec ABI version == 1");
+    zwaan_spec_params_t dp = zwaan_spec_default_params();
+    check(dp.struct_size == sizeof(zwaan_spec_params_t) && dp.abi_version == ZWAAN_SPEC_ABI_VERSION, "default params versioned");
+
+    const std::string p_tgt = reg_tmp("tgt");
+    const std::string p_e3_own = reg_tmp("e3_own");
+    const std::string p_e3_bor = reg_tmp("e3_bor");
+    const std::string p_g4a = reg_tmp("g4a");
+    const std::string p_bad_ext = reg_tmp("bad_ext");
+    const std::string p_bad_d2t = reg_tmp("bad_d2t");
+    const std::string p_bad_fc = reg_tmp("bad_fc");
+
+    write_target_llama_gguf(p_tgt, 32, 24, 4);
+    write_eagle3_gguf(p_e3_own, 32, 32, 24, 16, true, true, false, false, false);
+    write_eagle3_gguf(p_e3_bor, 32, 32, 24, 24, false, false, false, false, false);
+    write_gemma4_assistant_gguf(p_g4a, 16, 32, 24);
+    write_eagle3_gguf(p_bad_ext, 32, 32, 24, 16, true, false, false, true, false);
+    write_eagle3_gguf(p_bad_d2t, 32, 32, 24, 16, true, true, true, false, false);
+    write_eagle3_gguf(p_bad_fc, 32, 32, 24, 16, true, false, false, false, true);
+
+    // 1. Live target engine + zero-overhead hidden-capture off-path.
+    zwaan_engine_t * eng = nullptr;
+    zwaan_engine_params_t ep = zwaan_engine_default_params();
+    check(zwaan_engine_create(&ep, &eng) == ZWAAN_STATUS_OK && eng != nullptr, "target engine create");
+    zwaan_model_t * mdl = nullptr;
+    zwaan_model_params_t mp = zwaan_model_default_params();
+    mp.n_gpu_layers = 0;
+    check(zwaan_model_load(eng, p_tgt.c_str(), &mp, &mdl) == ZWAAN_STATUS_OK && mdl != nullptr, "target model load");
+    zwaan_context_t * ctx = nullptr;
+    zwaan_context_params_t cp = zwaan_context_default_params();
+    cp.n_ctx = 64;
+    cp.n_threads = 2;
+    cp.n_threads_batch = 2;
+    check(zwaan_context_create(mdl, &cp, &ctx) == ZWAAN_STATUS_OK && ctx != nullptr, "target context create");
+    if (!ctx) {
+        if (mdl) { zwaan_model_free(mdl); }
+        zwaan_engine_free(eng);
+        for (const auto & f : cleanup) { std::error_code ec; std::filesystem::remove(f, ec); }
+        std::printf("test_zwaan_spec_sidecar: pass=%d fail=%d\n", g_pass, g_fail);
+        return 1;
+    }
+    check(!ctx->runner->hidden_capture_enabled(), "hidden capture default OFF");
+    check(ctx->runner->hidden_capture_buffer_bytes() == 0u, "hidden capture zero alloc when OFF");
+    const zwaan_token_t ptoks[3] = {1, 2, 3};
+    check(zwaan_eval_prefill(ctx, 0, ptoks, 3, 0, true) == ZWAAN_STATUS_OK, "target prefill with capture OFF");
+    int32_t hne = 0, hnt = 0;
+    check(ctx->runner->captured_hidden(0, hne, hnt) == nullptr, "captured_hidden null when OFF");
+    check(ctx->runner->hidden_capture_buffer_bytes() == 0u, "hidden capture still zero alloc post-eval");
+
+    // 2. EAGLE-3 own weights + d2t vocab scatter + ABI mismatch + admission cap.
+    zwaan_spec_params_t sp = zwaan_spec_default_params();
+    sp.n_ctx = 32;
+    sp.n_seq_max = 2;
+    sp.abi_version = 99u;
+    zwaan_spec_context_t * bad_spec = nullptr;
+    check(zwaan_spec_load(eng, p_e3_own.c_str(), ctx, &sp, &bad_spec) == ZWAAN_STATUS_ABI_MISMATCH, "ABI mismatch rejected");
+    sp = zwaan_spec_default_params();
+    sp.n_ctx = 32;
+    sp.n_seq_max = 2;
+    sp.max_draft_vram_bytes = 256u;
+    check(zwaan_spec_load(eng, p_e3_own.c_str(), ctx, &sp, &bad_spec) == ZWAAN_STATUS_ADMISSION_REJECTED, "admission cap rejected");
+
+    sp.max_draft_vram_bytes = 0;
+    zwaan_spec_context_t * e3 = nullptr;
+    check(zwaan_spec_load(eng, p_e3_own.c_str(), ctx, &sp, &e3) == ZWAAN_STATUS_OK && e3 != nullptr, "eagle3 own load");
+    zwaan_spec_info_t info{};
+    info.struct_size = sizeof(info);
+    info.abi_version = ZWAAN_SPEC_ABI_VERSION;
+    check(zwaan_spec_get_info(e3, &info) == ZWAAN_STATUS_OK && info.arch == ZWAAN_SPEC_ARCH_EAGLE3 &&
+          info.has_d2t && info.n_draft_vocab == 16 && info.n_vocab == 24, "eagle3 info matches");
+
+    // Draft-from-target fails closed while hidden capture is OFF.
+    std::vector<float> lg(24 * 3, 0.0f), hn(32 * 3, 0.0f);
+    const zwaan_pos_t pos3[3] = {0, 1, 2};
+    check(zwaan_spec_draft_from_target(e3, ctx, 0, ptoks, pos3, 3, lg.data(), lg.size(), hn.data(), hn.size()) ==
+          ZWAAN_STATUS_INVALID_ARGUMENT, "draft_from_target fails closed when capture OFF");
+
+    // Enable hidden capture on extract_layers [0, 1, 2] + result_norm (-1).
+    ctx->runner->set_hidden_capture_layers({0, 1, 2, -1});
+    check(zwaan_kv_rollback(ctx, 0, 0, -1) == ZWAAN_STATUS_OK, "reset target before capture");
+    check(zwaan_eval_prefill(ctx, 0, ptoks, 3, 0, true) == ZWAAN_STATUS_OK, "target prefill with capture ON");
+    check(ctx->runner->captured_hidden(0, hne, hnt) != nullptr && hne == 32 && hnt == 3, "captured layer 0 shape exact");
+
+    check(zwaan_spec_draft_from_target(e3, ctx, 0, ptoks, pos3, 3, lg.data(), lg.size(), hn.data(), hn.size()) ==
+          ZWAAN_STATUS_OK, "eagle3 draft_from_target E2E");
+    check(finite_nondeg(lg.data(), 24 * 3, true), "eagle3 d2t logits finite non-degenerate");
+    check(lg[20] == -std::numeric_limits<float>::infinity(), "eagle3 d2t unmapped target vocab is -INF");
+    check(finite_nondeg(hn.data(), 32 * 3), "eagle3 h_next finite non-degenerate");
+
+    // Decode step 3 + determinism check after coordinated rollback.
+    const zwaan_token_t t3 = 4;
+    const zwaan_pos_t p3 = 3;
+    std::vector<float> lg_a(24, 0.0f), lg_b(24, 0.0f), hn_step(32, 0.0f);
+    zwaan_spec_draft_request_t req{};
+    req.struct_size = sizeof(req);
+    req.abi_version = ZWAAN_SPEC_ABI_VERSION;
+    req.seq_id = 0;
+    req.tokens = &t3;
+    req.positions = &p3;
+    req.n_tokens = 1;
+    req.g_embd = hn.data() + 2 * 32;
+    req.g_embd_len = 32;
+    req.out_logits = lg_a.data();
+    req.out_logits_len = lg_a.size();
+    req.out_h_next = hn_step.data();
+    req.out_h_next_len = hn_step.size();
+    check(zwaan_spec_draft_step(e3, &req) == ZWAAN_STATUS_OK, "eagle3 step 3 run A");
+    zwaan_pos_t dpos = -99;
+    check(zwaan_spec_rollback(e3, ctx, 0, -1, &dpos) == ZWAAN_STATUS_INVALID_ARGUMENT, "negative rollback rejected");
+    check(zwaan_spec_rollback(e3, ctx, 0, 3, &dpos) == ZWAAN_STATUS_OK && dpos == 2, "coordinated rollback -> pos_max=2");
+    zwaan_pos_t tpos = -99;
+    check(zwaan_kv_seq_pos_max(ctx, 0, &tpos) == ZWAAN_STATUS_OK && tpos == 2, "target kv_pos_max rolled back to 2");
+    req.out_logits = lg_b.data();
+    check(zwaan_spec_draft_step(e3, &req) == ZWAAN_STATUS_OK, "eagle3 step 3 replay after rollback");
+    check(vec_close(lg_a.data(), lg_b.data(), 24), "eagle3 replay deterministic post-rollback");
+
+    // 3. EAGLE-3 borrowing target tok_embd / output.
+    zwaan_spec_context_t * e3b = nullptr;
+    check(zwaan_spec_load(eng, p_e3_bor.c_str(), ctx, &sp, &e3b) == ZWAAN_STATUS_OK && e3b != nullptr, "eagle3 borrowed target load");
+    check(zwaan_spec_draft_from_target(e3b, ctx, 0, ptoks, pos3, 3, lg.data(), lg.size(), hn.data(), hn.size()) ==
+          ZWAAN_STATUS_OK, "eagle3 borrowed draft_from_target E2E");
+    check(finite_nondeg(lg.data(), 24 * 3), "eagle3 borrowed logits finite non-degenerate");
+    zwaan_spec_free(e3b);
+    zwaan_spec_free(e3);
+
+    // 4. Gemma-4 Assistant E2E (mixed SWA + global with rope_freqs, nextn_proj_pre/post).
+    zwaan_spec_context_t * g4 = nullptr;
+    check(zwaan_spec_load(eng, p_g4a.c_str(), ctx, &sp, &g4) == ZWAAN_STATUS_OK && g4 != nullptr, "gemma4-assistant load");
+    check(zwaan_spec_get_info(g4, &info) == ZWAAN_STATUS_OK && info.arch == ZWAAN_SPEC_ARCH_GEMMA4_ASSISTANT &&
+          info.n_layers == 2 && info.n_embd == 16 && info.n_embd_target == 32, "gemma4-assistant info matches");
+    std::vector<float> g4_lg(24 * 3, 0.0f), g4_hn(32 * 3, 0.0f);
+    // Re-prefill target for 3 tokens so result_norm has 3 rows.
+    check(zwaan_kv_rollback(ctx, 0, 0, -1) == ZWAAN_STATUS_OK, "reset target for gemma4");
+    check(zwaan_eval_prefill(ctx, 0, ptoks, 3, 0, true) == ZWAAN_STATUS_OK, "target prefill for gemma4");
+    // result_norm only has 1 row when compute_last_logits=true on single output; pass 1-token draft_from_target.
+    const zwaan_token_t t_last = 3;
+    const zwaan_pos_t p_last = 2;
+    check(zwaan_spec_draft_from_target(g4, ctx, 0, &t_last, &p_last, 1, g4_lg.data(), 24, g4_hn.data(), 32) ==
+          ZWAAN_STATUS_OK, "gemma4-assistant draft_from_target E2E");
+    check(finite_nondeg(g4_lg.data(), 24), "gemma4-assistant logits finite non-degenerate");
+    check(finite_nondeg(g4_hn.data(), 32), "gemma4-assistant h_next finite non-degenerate");
+    check(zwaan_spec_rollback(g4, nullptr, 0, 1, &dpos) == ZWAAN_STATUS_OK && dpos == 0, "gemma4 draft rollback");
+    check(zwaan_spec_reset_seq(g4, -1) == ZWAAN_STATUS_OK, "gemma4 reset all seqs");
+
+    // 5. NaN input + malformed GGUF rejects.
+    std::vector<float> nan_in(32, std::numeric_limits<float>::quiet_NaN());
+    std::vector<float> dummy_out(32, 0.0f);
+    check(zwaan_spec_encode_features(g4, 0, nan_in.data(), 1, 32, dummy_out.data(), dummy_out.size()) ==
+          ZWAAN_STATUS_INVALID_ARGUMENT, "NaN target hidden rejected");
+    zwaan_spec_free(g4);
+
+    check(zwaan_spec_load(eng, p_bad_ext.c_str(), ctx, &sp, &bad_spec) == ZWAAN_STATUS_INVALID_ARGUMENT, "bad extract_layers rejected");
+    check(zwaan_spec_load(eng, p_bad_d2t.c_str(), ctx, &sp, &bad_spec) == ZWAAN_STATUS_INVALID_ARGUMENT, "out-of-range d2t rejected");
+    check(zwaan_spec_load(eng, p_bad_fc.c_str(), ctx, &sp, &bad_spec) == ZWAAN_STATUS_INVALID_ARGUMENT, "missing fc.weight rejected");
+    check(zwaan_spec_load(eng, p_tgt.c_str(), ctx, &sp, &bad_spec) == ZWAAN_STATUS_UNSUPPORTED, "unsupported draft arch rejected");
+
+    zwaan_context_free(ctx);
+    zwaan_model_free(mdl);
+    zwaan_engine_free(eng);
+    for (const auto & f : cleanup) { std::error_code ec; std::filesystem::remove(f, ec); }
+    std::printf("test_zwaan_spec_sidecar: pass=%d fail=%d\n", g_pass, g_fail);
+    return g_fail == 0 ? 0 : 1;
+}

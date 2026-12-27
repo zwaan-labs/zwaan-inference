@@ -25,9 +25,6 @@ inline uint64_t elapsed_us(
         std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
 }
 
-constexpr uint16_t kMaskF16Zero   = 0x0000u;
-constexpr uint16_t kMaskF16NegInf = 0xFC00u;
-
 } // namespace
 
 void Qwen2Runner::collect_qsa_seq_cells(
@@ -588,159 +585,18 @@ ExecResult Qwen2Runner::eval_ubatch(
         }
     }
 
-    // 3. Upload unpadded causal (+ optional sliding-window) masks (contiguous single-seq fast path,
-    //    coalesced paged block-slot interval fill, and per-(seq_id, pos) multi-seq isolation).
+    // 3. Upload unpadded causal (+ optional sliding-window) masks via extracted helper.
     const bool swa_ring = has_kv_ && !cfg_.paged_kv && kv_.is_swa_ring_active();
     const int32_t n_kv_swa = swa_ring ? std::min<int32_t>(n_kv, kv_.swa_kv_capacity()) : n_kv;
     const bool single_seq_fast = has_kv_ && !cfg_.paged_kv && kv_.is_contiguous_single_seq();
-    auto fill_paged_mask_rows = [&](auto * mptr, auto ninf_val, int64_t swa_window) {
-        using ElemT = std::remove_pointer_t<decltype(mptr)>;
-        const uint32_t bs = pkv_.block_size();
-        const size_t n_seq_cap = static_cast<size_t>(std::max<int32_t>(1, cfg_.n_seq_max));
-        if (pkv_slot_cache_.size() != n_seq_cap) {
-            pkv_slot_cache_.assign(n_seq_cap, {});
-            pkv_slot_cached_.assign(n_seq_cap, 0u);
-        } else {
-            std::fill(pkv_slot_cached_.begin(), pkv_slot_cached_.end(), 0u);
-        }
-        for (int32_t i = 0; i < n_tokens; ++i) {
-            ElemT * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(n_kv);
-            std::fill_n(row, static_cast<size_t>(n_kv), ninf_val);
-            const int32_t s_i = plan_seq_ids[static_cast<size_t>(i)];
-            const int32_t p_i = plan_positions[static_cast<size_t>(i)];
-            if (s_i < 0 || static_cast<size_t>(s_i) >= n_seq_cap || p_i < 0) { continue; }
-// [Z10F-DENSE-BEGIN]
-            const int32_t p_min = (swa_window > 0)
-                ? (arch.swa_chunked
-                    ? (p_i / static_cast<int32_t>(swa_window)) * static_cast<int32_t>(swa_window)
-                    : std::max<int32_t>(0, p_i - static_cast<int32_t>(swa_window) + 1))
-                : 0;
-// [Z10F-DENSE-END]
-            auto & slots = pkv_slot_cache_[static_cast<size_t>(s_i)];
-            if (!pkv_slot_cached_[static_cast<size_t>(s_i)]) {
-                pkv_.seq_block_slots(s_i, slots);
-                pkv_slot_cached_[static_cast<size_t>(s_i)] = 1u;
-            }
-            const size_t min_lb = static_cast<size_t>(p_min) / bs;
-            const size_t max_lb = static_cast<size_t>(p_i) / bs;
-            int32_t run_start = -1, run_end = -1;
-            for (size_t lb = min_lb; lb <= max_lb && lb < slots.size(); ++lb) {
-                const uint32_t slot = slots[lb];
-                if (slot == std::numeric_limits<uint32_t>::max()) { continue; }
-                const int32_t b_start = static_cast<int32_t>(lb * bs);
-                const int32_t off_lo  = std::max<int32_t>(0, p_min - b_start);
-                const int32_t off_hi  = std::min<int32_t>(static_cast<int32_t>(bs), p_i - b_start + 1);
-                const int32_t base    = static_cast<int32_t>(slot * bs) + off_lo;
-                const int32_t end     = std::min<int32_t>(static_cast<int32_t>(slot * bs) + off_hi, n_kv);
-                if (base >= end) { continue; }
-                if (run_start < 0) { run_start = base; run_end = end; }
-                else if (base == run_end) { run_end = end; }
-                else {
-                    std::memset(row + run_start, 0, static_cast<size_t>(run_end - run_start) * sizeof(ElemT));
-                    run_start = base; run_end = end;
-                }
-            }
-            if (run_start >= 0 && run_start < run_end) {
-                std::memset(row + run_start, 0, static_cast<size_t>(run_end - run_start) * sizeof(ElemT));
-            }
-        }
-    };
-    auto fill_contig_mask_rows = [&](auto * mptr, auto zero_val, auto ninf_val, int64_t swa_window, int32_t eff_n_kv, bool use_ring) {
-        using ElemT = std::remove_pointer_t<decltype(mptr)>;
-        for (int32_t i = 0; i < n_tokens; ++i) {
-            ElemT * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(eff_n_kv);
-            const int32_t p_i = plan_positions[static_cast<size_t>(i)];
-// [Z10F-DENSE-BEGIN]
-            const int32_t p_min = (swa_window > 0)
-                ? (arch.swa_chunked
-                    ? (p_i / static_cast<int32_t>(swa_window)) * static_cast<int32_t>(swa_window)
-                    : std::max<int32_t>(0, p_i - static_cast<int32_t>(swa_window) + 1))
-                : 0;
-// [Z10F-DENSE-END]
-            if (use_ring) {
-                for (int32_t c = 0; c < eff_n_kv; ++c) {
-                    const int32_t cp = kv_.swa_cell_pos(c);
-                    row[c] = (cp >= 0 && cp >= p_min && cp <= p_i) ? zero_val : ninf_val;
-                }
-            } else if (single_seq_fast) {
-                const int32_t lo = std::min<int32_t>(std::max<int32_t>(0, p_min), eff_n_kv);
-                const int32_t hi = std::min<int32_t>(std::max<int32_t>(lo, p_i + 1), eff_n_kv);
-                if (lo > 0) { std::fill_n(row, static_cast<size_t>(lo), ninf_val); }
-                if (hi > lo) { std::memset(row + lo, 0, static_cast<size_t>(hi - lo) * sizeof(ElemT)); }
-                if (hi < eff_n_kv) { std::fill_n(row + hi, static_cast<size_t>(eff_n_kv - hi), ninf_val); }
-            } else {
-                const int32_t s_i = plan_seq_ids[static_cast<size_t>(i)];
-                for (int32_t c = 0; c < eff_n_kv; ++c) {
-                    const int32_t cs = kv_.cell_seq_id(c);
-                    const int32_t cp = kv_.cell_pos(c);
-                    row[c] = (cs == s_i && cp >= p_min && cp <= p_i) ? zero_val : ninf_val;
-                }
-            }
-        }
-    };
-    auto upload_mask = [&](ggml_tensor * target, PinnedHostBuf & buf, int64_t swa_window, int32_t eff_n_kv, bool use_ring, bool allow_delta) {
-        if (!target) { return; }
-        const size_t mask_elems = static_cast<size_t>(eff_n_kv) * static_cast<size_t>(n_tokens);
-        if (use_flash_attn_) {
-            buf.ensure_bytes(mask_elems * sizeof(uint16_t));
-            uint16_t * mptr = buf.as<uint16_t>();
-            const bool contig_delta = allow_delta && !cfg_.paged_kv && !use_ring && single_seq_fast &&
-                reusing_cached && n_tokens == 1 && cached_mask_nkv_ == eff_n_kv &&
-                plan_positions[0] == cached_mask_pos_ + 1 &&
-                plan_positions[0] >= 0 && plan_positions[0] < eff_n_kv;
-            const uint64_t cur_pkv_epoch = cfg_.paged_kv ? pkv_.layout_epoch() : 0u;
-            const bool paged_delta = allow_delta && cfg_.paged_kv && !use_ring && swa_window == 0 &&
-                !plan_is_overwrite && reusing_cached && n_tokens == 1 &&
-                cached_mask_nkv_ == eff_n_kv &&
-                cached_mask_seq_id_ == plan_seq_ids[0] &&
-                cached_mask_paged_epoch_ == cur_pkv_epoch &&
-                plan_positions[0] == cached_mask_pos_ + 1 &&
-                plan_kv_idxs[0] >= 0 && plan_kv_idxs[0] < eff_n_kv;
-            if (contig_delta) {
-                const size_t col = static_cast<size_t>(plan_positions[0]);
-                mptr[col] = kMaskF16Zero;
-                cached_mask_pos_ = plan_positions[0];
-                set_input_pinned(target, mptr, 0, mask_elems * sizeof(uint16_t), buf.is_pinned());
-            } else if (paged_delta) {
-                const size_t col = static_cast<size_t>(plan_kv_idxs[0]);
-                mptr[col] = kMaskF16Zero;
-                cached_mask_pos_ = plan_positions[0];
-                set_input_pinned(target, mptr, 0, mask_elems * sizeof(uint16_t), buf.is_pinned());
-            } else {
-                if (cfg_.paged_kv) { fill_paged_mask_rows(mptr, kMaskF16NegInf, swa_window); }
-                else { fill_contig_mask_rows(mptr, kMaskF16Zero, kMaskF16NegInf, swa_window, eff_n_kv, use_ring); }
-                if (allow_delta) {
-                    if (!use_ring && can_cache_decode && n_tokens == 1 &&
-                        ((!cfg_.paged_kv && single_seq_fast) || (cfg_.paged_kv && swa_window == 0))) {
-                        cached_mask_pos_ = plan_positions[0];
-                        cached_mask_nkv_ = eff_n_kv;
-                        cached_mask_seq_id_ = plan_seq_ids[0];
-                        cached_mask_paged_epoch_ = cur_pkv_epoch;
-                    } else {
-                        cached_mask_pos_ = -2;
-                        cached_mask_nkv_ = 0;
-                        cached_mask_seq_id_ = -1;
-                        cached_mask_paged_epoch_ = 0;
-                    }
-                }
-                set_input_pinned(target, mptr, 0, mask_elems * sizeof(uint16_t), buf.is_pinned());
-            }
-        } else {
-            buf.ensure_bytes(mask_elems * sizeof(float));
-            float * mptr = buf.as<float>();
-            if (cfg_.paged_kv) { fill_paged_mask_rows(mptr, -INFINITY, swa_window); }
-            else { fill_contig_mask_rows(mptr, 0.0f, -INFINITY, swa_window, eff_n_kv, use_ring); }
-            if (allow_delta) {
-                cached_mask_pos_ = -2;
-                cached_mask_nkv_ = 0;
-                cached_mask_seq_id_ = -1;
-                cached_mask_paged_epoch_ = 0;
-            }
-            set_input_pinned(target, mptr, 0, mask_elems * sizeof(float), buf.is_pinned());
-        }
-    };
-    upload_mask(gh.inp_mask,     pinned_mask_,     0,                   n_kv,     false,    true);
-    upload_mask(gh.inp_mask_swa, pinned_mask_swa_, arch.sliding_window, n_kv_swa, swa_ring, false);
+    upload_attention_mask(
+        gh.inp_mask, pinned_mask_, 0, n_kv, false, true,
+        n_tokens, reusing_cached, can_cache_decode, plan_is_overwrite, single_seq_fast,
+        plan_seq_ids, plan_positions, plan_kv_idxs, gpu_backend_);
+    upload_attention_mask(
+        gh.inp_mask_swa, pinned_mask_swa_, arch.sliding_window, n_kv_swa, swa_ring, false,
+        n_tokens, reusing_cached, can_cache_decode, plan_is_overwrite, single_seq_fast,
+        plan_seq_ids, plan_positions, plan_kv_idxs, gpu_backend_);
 // [Z10F-W4-HYBRID-BEGIN]
     if (is_z10f_hybrid_ && (gh.dsub4.inp_la_slopes || gh.dsub4.inp_rel_idx_swa || gh.dsub4.inp_rel_idx_full)) {
         std::vector<int32_t> kpos;
@@ -863,52 +719,12 @@ ExecResult Qwen2Runner::eval_ubatch(
                                            std::to_string(static_cast<int>(st))};
     }
 
-    if (routing_trace_enabled_ && !gh.topk_nodes.empty()) {
-        const auto t_rc0 = time_phases ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const uint8_t phase = (n_tokens == 1) ? kRoutingPhaseDecode : kRoutingPhasePrefill;
-        const uint16_t nb = static_cast<uint16_t>(std::min<int32_t>(n_tokens, 65535));
-        const auto & layers = model_->layers();
-        for (const auto & ref : gh.topk_nodes) {
-            const ggml_tensor * t = ref.node;
-            if (!t || t->type != GGML_TYPE_I32) { continue; }
-            const int64_t k_dim = std::min<int64_t>(t->ne[0], 32);
-            const int64_t n_tok = std::max<int64_t>(1, t->ne[1]);
-            const size_t n_elem = static_cast<size_t>(ggml_nelements(t));
-            if (n_elem == 0) { continue; }
-            const int32_t * src_ids = nullptr;
-            if (t->buffer && !ggml_backend_buffer_is_host(t->buffer)) {
-                topk_scratch_.resize(n_elem);
-                ggml_backend_tensor_get(t, topk_scratch_.data(), 0, n_elem * sizeof(int32_t));
-                src_ids = topk_scratch_.data();
-            } else if (t->data) {
-                src_ids = static_cast<const int32_t *>(t->data);
-            } else {
-                continue;
-            }
-            const size_t tok_idx = (phase == kRoutingPhasePrefill) ? static_cast<size_t>(n_tok - 1) : 0u;
-            uint8_t bkind = 0u;
-            if (ref.layer < layers.size()) {
-                const auto & lw = layers[ref.layer];
-                const ggml_tensor * ew = lw.ffn_down_exps ? lw.ffn_down_exps : lw.ffn_gate_exps;
-                if (ew && ew->buffer && !is_host_or_cpu_repack_buffer(ew->buffer)) { bkind = 1u; }
-            }
-            RoutingRingEntry rec{};
-            rec.step           = routing_step_;
-            rec.layer          = ref.layer;
-            rec.k              = static_cast<uint8_t>(k_dim);
-            rec.phase          = phase;
-            rec.n_tokens_batch = nb;
-            rec.backend_kind   = bkind;
-            for (int64_t j = 0; j < k_dim; ++j) {
-                rec.ids[j] = src_ids[tok_idx * static_cast<size_t>(t->ne[0]) + static_cast<size_t>(j)];
-            }
-            routing_ring_.push(rec);
-        }
-        routing_step_++;
-        if (time_phases) {
-            stats_.phase_routing_capture_us += elapsed_us(t_rc0, std::chrono::steady_clock::now());
-        }
+    capture_routing_trace(gh, n_tokens, time_phases);
+// [Z10F-W4-NATIVE-EXT-BEGIN]
+    if (hidden_capture_enabled_ && !gh.hidden_nodes.empty()) {
+        capture_hidden_states(gh);
     }
+// [Z10F-W4-NATIVE-EXT-END]
 
     if (gh.logits && gh.n_outputs > 0) {
         if (async_scalar_queued) {

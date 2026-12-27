@@ -189,6 +189,10 @@ enum class ArchKind : uint8_t {
     MmMllama        = 204,
     MmChameleon     = 205,
 // [Z10F-W4-MM-END]
+// [Z10F-W4-SPEC-BEGIN]
+    SpecEagle3          = 220,
+    SpecGemma4Assistant = 221,
+// [Z10F-W4-SPEC-END]
 };
 
 const char * arch_kind_name(ArchKind kind);

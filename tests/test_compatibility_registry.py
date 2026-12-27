@@ -14,6 +14,7 @@ REGISTRY_PATH = REPO / "docs/architecture/compatibility-registry.json"
 SCHEMA_PATH = REPO / "docs/architecture/compatibility-registry.schema.json"
 GEN_PATH = REPO / "tools/validation/generate_compat_docs.py"
 DISC_PATH = REPO / "tools/validation/compatibility_discovery.py"
+HARNESS_PATH = REPO / "tools/validation/z8_model_matrix_harness.py"
 
 
 def _load_module(name: str, path: Path):
@@ -220,12 +221,86 @@ def test_discovery_reports_safetensors_tokenizer_and_backend_coverage(tmp_path: 
     }
 
 
+def test_matrix_harness_registry_diff_clean_drift_and_errors(tmp_path: Path):
+    harness = _load_module("z8_model_matrix_harness", HARNESS_PATH)
+    reg = harness.load_canonical_registry(REGISTRY_PATH)
+
+    # Real committed Z8 matrix must match canonical registry cleanly (zero missing/drifted/promoted).
+    real_matrix_path = REPO / "docs/measurements/z8-validation-report/matrix.json"
+    real_doc = json.loads(real_matrix_path.read_text(encoding="utf-8"))
+    real_diff, real_md = harness.diff_against_registry(real_doc, reg)
+    assert real_diff["has_findings"] is False, real_diff
+    assert real_diff["matched"]
+    assert "Canonical Registry Diff" in real_md
+
+    ok_cli = subprocess.run(
+        [sys.executable, str(HARNESS_PATH), "--diff-registry", str(real_matrix_path), "--registry", str(REGISTRY_PATH)],
+        capture_output=True, text=True, check=False,
+    )
+    assert ok_cli.returncode == 0, ok_cli.stderr
+
+    # Synthetic drift, promotion, missing arch, kv_drift skip, and NOT_RUN separation (deterministic).
+    mixed_doc = {
+        "host": {"gpu": {"name": "Tesla T4"}},
+        "entries": [
+            {"id": "qwen2_t4", "category": "real_model", "arch": "qwen2", "backend": "cuda_ngl_99", "label": "VERIFIED_REAL_MODEL"},
+            {"id": "phi3_cpu_promo", "category": "real_model", "arch": "phi3", "backend": "cpu_ngl_0", "label": "VERIFIED_REAL_MODEL"},
+            {"id": "qwen3_cpu_reg", "category": "real_model", "arch": "qwen3", "backend": "cpu_ngl_0", "label": "PARTIAL"},
+            {"id": "bitnet_cpu_synth", "category": "real_model", "arch": "bitnet", "backend": "cpu_ngl_0", "label": "PARTIAL"},
+            {"id": "future_arch_run", "category": "real_model", "arch": "zz_future_arch", "backend": "cpu_ngl_0", "label": "VERIFIED_SYNTHETIC"},
+            {"id": "kv_q4_skip", "category": "kv_drift", "arch": "qwen2", "backend": "cuda_ngl_99", "label": "EXPERIMENTAL"},
+            {"id": "notrun_metal", "category": "not_run_gate", "arch": None, "backend": "unavailable", "label": "NOT_RUN"},
+        ],
+    }
+    diff_out = tmp_path / "diff.json"
+    mixed_path = tmp_path / "mixed.json"
+    mixed_path.write_text(json.dumps(mixed_doc), encoding="utf-8")
+    drift_cli = subprocess.run(
+        [sys.executable, str(HARNESS_PATH), "--diff-registry", str(mixed_path), "--registry", str(REGISTRY_PATH), "--diff-out", str(diff_out)],
+        capture_output=True, text=True, check=False,
+    )
+    assert drift_cli.returncode == 1
+    dj = json.loads(diff_out.read_text(encoding="utf-8"))
+    assert dj["has_findings"] is True
+    assert [r["id"] for r in dj["matched"]] == ["bitnet_cpu_synth", "qwen2_t4"]
+    assert dj["matched"][1]["backend_checked"] == "cuda_sm75"
+    assert [r["id"] for r in dj["promoted"]] == ["phi3_cpu_promo"]
+    assert [r["id"] for r in dj["drifted"]] == ["qwen3_cpu_reg"]
+    assert [r["id"] for r in dj["missing_in_registry"]] == ["future_arch_run"]
+    assert dj["skipped_kv_drift"] == ["kv_q4_skip"]
+    assert dj["not_run"] == ["notrun_metal"]
+
+    # --diff OLD NEW --registry REG embeds deterministic registry_diff into output JSON & Markdown.
+    pair_out = tmp_path / "pair.json"
+    pair_cli = subprocess.run(
+        [sys.executable, str(HARNESS_PATH), "--diff", str(real_matrix_path), str(mixed_path), "--registry", str(REGISTRY_PATH), "--diff-out", str(pair_out)],
+        capture_output=True, text=True, check=False,
+    )
+    assert pair_cli.returncode == 0, pair_cli.stderr
+    assert json.loads(pair_out.read_text(encoding="utf-8"))["registry_diff"]["has_findings"] is True
+    assert "Canonical Registry Diff" in pair_cli.stdout
+
+    # Missing, corrupt, and schema-invalid registry must fail loudly (exit 2, never silent catch).
+    corrupt_reg = tmp_path / "corrupt.json"
+    corrupt_reg.write_text("{broken json", encoding="utf-8")
+    bad_schema_reg = tmp_path / "bad_schema.json"
+    bad_schema_reg.write_text(json.dumps({"architectures": [{"id": "x", "status": "FAKE_STATUS"}]}), encoding="utf-8")
+    for bad_path in (tmp_path / "missing.json", corrupt_reg, bad_schema_reg):
+        res = subprocess.run(
+            [sys.executable, str(HARNESS_PATH), "--diff-registry", str(real_matrix_path), "--registry", str(bad_path)],
+            capture_output=True, text=True, check=False,
+        )
+        assert res.returncode == 2
+        assert "error:" in res.stderr
+
+
 def test_registry_files_respect_line_ceiling():
     for p in (
         REGISTRY_PATH,
         SCHEMA_PATH,
         GEN_PATH,
         DISC_PATH,
+        HARNESS_PATH,
         REPO / "docs/architecture/z10f-architecture-expansion-plan.md",
         Path(__file__),
     ):

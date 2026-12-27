@@ -47,7 +47,7 @@ ArchValidationResult extract_rwkv_config(
         if (c.time_mix_extra_dim <= 0 || c.time_decay_extra_dim <= 0) {
             return fail_rwkv(p + " requires positive time_mix_extra_dim and time_decay_extra_dim");
         }
-    } else if (kind == ArchKind::Rwkv7) {
+    } else if (kind == ArchKind::Rwkv7 || kind == ArchKind::Arwkv7) {
         if ((c.wkv_head_size % 64) != 0) {
             return fail_rwkv(p + " requires wkv.head_size to be a multiple of 64 (pinned ggml_rwkv_wkv7 AVX-512 GGML_F32_STEP=64 lacks tail guard)");
         }
@@ -265,14 +265,17 @@ bool build_rwkv_model_graph(
         int32_t                  n_seqs,
         RwkvGraphInputs &        out_inp) {
     out_inp = RwkvGraphInputs{};
-    if (!ctx || !gf || !weights.tok_embd || !weights.tok_norm || !weights.output_norm || !weights.output ||
+    const bool is_v7         = (cfg.kind == ArchKind::Rwkv7 || cfg.kind == ArchKind::Arwkv7);
+    const bool is_hybrid_mlp = (cfg.kind == ArchKind::Rwkv6Qwen2 || cfg.kind == ArchKind::Arwkv7);
+    const NormKind norm_kind = is_hybrid_mlp ? NormKind::RmsNorm : NormKind::LayerNorm;
+    if (!ctx || !gf || !weights.tok_embd || (!is_hybrid_mlp && !weights.tok_norm) ||
+        !weights.output_norm || !weights.output ||
         n_seq_tokens <= 0 || n_seqs <= 0 || static_cast<int64_t>(weights.layers.size()) != cfg.n_layers) {
         return false;
     }
+
     const int64_t n_embd   = cfg.n_embd;
     const int32_t n_tokens = n_seq_tokens * n_seqs;
-    const bool is_v7       = (cfg.kind == ArchKind::Rwkv7);
-
     out_inp.inp_tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
     ggml_set_name(out_inp.inp_tokens, "inp_tokens");
     ggml_set_input(out_inp.inp_tokens);
@@ -284,7 +287,9 @@ bool build_rwkv_model_graph(
     ggml_set_input(out_inp.inp_rs_write);
 
     ggml_tensor * inpL = ggml_get_rows(ctx, weights.tok_embd, out_inp.inp_tokens);
-    inpL = ops::build_norm(ctx, inpL, weights.tok_norm, weights.tok_norm_b, NormKind::LayerNorm, cfg.norm_eps);
+    if (!is_hybrid_mlp) {
+        inpL = ops::build_norm(ctx, inpL, weights.tok_norm, weights.tok_norm_b, norm_kind, cfg.norm_eps);
+    }
     ggml_tensor * v_first = nullptr;
 
     for (int64_t il = 0; il < cfg.n_layers; ++il) {
@@ -300,7 +305,7 @@ bool build_rwkv_model_graph(
         ggml_tensor * att_shift = ggml_view_3d(ctx, tok_shift, n_embd, 1, n_seqs, tok_shift->nb[1], tok_shift->nb[2], 0);
         ggml_tensor * ffn_shift = ggml_view_3d(ctx, tok_shift, n_embd, 1, n_seqs, tok_shift->nb[1], tok_shift->nb[2], static_cast<size_t>(n_embd) * es);
 
-        ggml_tensor * att_n = ops::build_norm(ctx, inpL, lw.attn_norm, lw.attn_norm_b, NormKind::LayerNorm, cfg.norm_eps);
+        ggml_tensor * att_n = ops::build_norm(ctx, inpL, lw.attn_norm, is_hybrid_mlp ? nullptr : lw.attn_norm_b, norm_kind, cfg.norm_eps);
         ggml_tensor * x_prev_att = (n_seq_tokens > 1)
             ? ggml_concat(ctx, att_shift, ggml_view_3d(ctx, att_n, n_embd, n_seq_tokens - 1, n_seqs, att_n->nb[1], att_n->nb[2], 0), 1)
             : ggml_cont(ctx, att_shift);
@@ -311,30 +316,36 @@ bool build_rwkv_model_graph(
         if (!tm_out) { return false; }
 
         ggml_tensor * ffn_inp = ggml_add(ctx, tm_out, inpL);
-        ggml_tensor * ffn_n   = ops::build_norm(ctx, ffn_inp, lw.ffn_norm, lw.ffn_norm_b, NormKind::LayerNorm, cfg.norm_eps);
-        ggml_tensor * x_prev_ffn = (n_seq_tokens > 1)
-            ? ggml_concat(ctx, ffn_shift, ggml_view_3d(ctx, ffn_n, n_embd, n_seq_tokens - 1, n_seqs, ffn_n->nb[1], ffn_n->nb[2], 0), 1)
-            : ggml_cont(ctx, ffn_shift);
-
-        ggml_tensor * new_shift = ggml_concat(ctx,
-            ggml_view_3d(ctx, att_n, n_embd, 1, n_seqs, att_n->nb[1], att_n->nb[2], static_cast<size_t>((n_seq_tokens - 1) * n_embd) * ggml_element_size(att_n)),
-            ggml_view_3d(ctx, ffn_n, n_embd, 1, n_seqs, ffn_n->nb[1], ffn_n->nb[2], static_cast<size_t>((n_seq_tokens - 1) * n_embd) * ggml_element_size(ffn_n)),
-            1);
-        ggml_build_forward_expand(gf, x_prev_ffn);
-        ggml_build_forward_expand(gf, ggml_set_rows(ctx, shift_all, ggml_cont_2d(ctx, new_shift, 2 * n_embd, n_seqs), out_inp.inp_rs_write));
-
-        ggml_tensor * fi2 = ggml_reshape_2d(ctx, ffn_inp, n_embd, n_tokens);
-        ggml_tensor * fn2 = ggml_reshape_2d(ctx, ffn_n, n_embd, n_tokens);
-        ggml_tensor * xp2 = ggml_reshape_2d(ctx, x_prev_ffn, n_embd, n_tokens);
-        ggml_tensor * cm_out = is_v7 ? build_rwkv7_channel_mix(ctx, fn2, xp2, lw) : build_rwkv6_channel_mix(ctx, fn2, xp2, lw);
-        inpL = ggml_add(ctx, cm_out, fi2);
+        ggml_tensor * ffn_n   = ops::build_norm(ctx, ffn_inp, lw.ffn_norm, is_hybrid_mlp ? nullptr : lw.ffn_norm_b, norm_kind, cfg.norm_eps);
+        ggml_tensor * att_last = ggml_view_3d(ctx, att_n, n_embd, 1, n_seqs, att_n->nb[1], att_n->nb[2], static_cast<size_t>((n_seq_tokens - 1) * n_embd) * ggml_element_size(att_n));
+        if (is_hybrid_mlp) {
+            if (!lw.ffn_gate || !lw.ffn_up || !lw.ffn_down) { return false; }
+            ggml_tensor * new_shift = ggml_concat(ctx, att_last, att_last, 1);
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx, shift_all, ggml_cont_2d(ctx, new_shift, 2 * n_embd, n_seqs), out_inp.inp_rs_write));
+            ggml_tensor * fi2 = ggml_reshape_2d(ctx, ffn_inp, n_embd, n_tokens);
+            ggml_tensor * fn2 = ggml_reshape_2d(ctx, ffn_n, n_embd, n_tokens);
+            inpL = ggml_add(ctx, ops::build_dense_ffn(ctx, fn2, lw.ffn_gate, nullptr, lw.ffn_up, nullptr, lw.ffn_down, nullptr, FfnActivation::SwiGlu, li), fi2);
+        } else {
+            ggml_tensor * x_prev_ffn = (n_seq_tokens > 1)
+                ? ggml_concat(ctx, ffn_shift, ggml_view_3d(ctx, ffn_n, n_embd, n_seq_tokens - 1, n_seqs, ffn_n->nb[1], ffn_n->nb[2], 0), 1)
+                : ggml_cont(ctx, ffn_shift);
+            ggml_tensor * new_shift = ggml_concat(ctx, att_last,
+                ggml_view_3d(ctx, ffn_n, n_embd, 1, n_seqs, ffn_n->nb[1], ffn_n->nb[2], static_cast<size_t>((n_seq_tokens - 1) * n_embd) * ggml_element_size(ffn_n)), 1);
+            ggml_build_forward_expand(gf, x_prev_ffn);
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx, shift_all, ggml_cont_2d(ctx, new_shift, 2 * n_embd, n_seqs), out_inp.inp_rs_write));
+            ggml_tensor * fi2 = ggml_reshape_2d(ctx, ffn_inp, n_embd, n_tokens);
+            ggml_tensor * fn2 = ggml_reshape_2d(ctx, ffn_n, n_embd, n_tokens);
+            ggml_tensor * xp2 = ggml_reshape_2d(ctx, x_prev_ffn, n_embd, n_tokens);
+            ggml_tensor * cm_out = is_v7 ? build_rwkv7_channel_mix(ctx, fn2, xp2, lw) : build_rwkv6_channel_mix(ctx, fn2, xp2, lw);
+            inpL = ggml_add(ctx, cm_out, fi2);
+        }
         if (!is_v7 && cfg.rescale_every_n > 0 && ((il + 1) % cfg.rescale_every_n) == 0) {
             inpL = ggml_scale(ctx, inpL, 0.5f);
         }
         ops::set_indexed_name(inpL, "rwkv_l_out", li);
     }
 
-    ggml_tensor * out_n = ops::build_norm(ctx, inpL, weights.output_norm, weights.output_norm_b, NormKind::LayerNorm, cfg.norm_eps);
+    ggml_tensor * out_n = ops::build_norm(ctx, inpL, weights.output_norm, is_hybrid_mlp ? nullptr : weights.output_norm_b, norm_kind, cfg.norm_eps);
     out_inp.logits = ggml_mul_mat(ctx, weights.output, out_n);
     ggml_set_name(out_inp.logits, "result_output");
     ggml_set_output(out_inp.logits);

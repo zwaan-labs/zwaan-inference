@@ -303,6 +303,10 @@ struct RwkvLayerWeights {
     ggml_tensor * cm_key        = nullptr;
     ggml_tensor * cm_value      = nullptr;
     ggml_tensor * cm_receptance = nullptr; // rwkv6
+    // Hybrid SwiGLU MLP (rwkv6qwen2 / arwkv7)
+    ggml_tensor * ffn_gate      = nullptr;
+    ggml_tensor * ffn_up        = nullptr;
+    ggml_tensor * ffn_down      = nullptr;
 };
 
 struct RwkvModelWeights {

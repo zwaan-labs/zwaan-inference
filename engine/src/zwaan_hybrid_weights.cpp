@@ -50,9 +50,13 @@ MaterializeResult register_rwkv_weights(
         bool &                           tied_output_out) {
     ArchValidationResult vr = rwkv::extract_rwkv_config(gguf, arch.kind, extra.rwkv_cfg);
     if (!vr) { return {false, vr.error}; }
+    const bool is_v7         = (arch.kind == ArchKind::Rwkv7 || arch.kind == ArchKind::Arwkv7);
+    const bool is_hybrid_mlp = (arch.kind == ArchKind::Rwkv6Qwen2 || arch.kind == ArchKind::Arwkv7);
     if (auto r = reg_req(gguf, reg, "token_embd.weight", offload_tok, tok_embd); !r) { return r; }
-    if (auto r = reg_req(gguf, reg, "token_embd_norm.weight", offload_tok, tok_norm); !r) { return r; }
-    if (auto r = reg_opt(gguf, reg, "token_embd_norm.bias", offload_tok, tok_norm_b); !r) { return r; }
+    if (!is_hybrid_mlp) {
+        if (auto r = reg_req(gguf, reg, "token_embd_norm.weight", offload_tok, tok_norm); !r) { return r; }
+        if (auto r = reg_opt(gguf, reg, "token_embd_norm.bias", offload_tok, tok_norm_b); !r) { return r; }
+    }
     if (auto r = reg_req(gguf, reg, "output_norm.weight", offload_output, output_norm); !r) { return r; }
     if (auto r = reg_opt(gguf, reg, "output_norm.bias", offload_output, output_norm_b); !r) { return r; }
     if (arch.tie_word_embeddings || !gguf.find_tensor("output.weight")) {
@@ -62,7 +66,6 @@ MaterializeResult register_rwkv_weights(
         return r;
     }
 
-    const bool is_v7 = (arch.kind == ArchKind::Rwkv7);
     base_layers.resize(static_cast<size_t>(arch.n_layers));
     extra.layers.resize(static_cast<size_t>(arch.n_layers));
     for (int64_t il = 0; il < arch.n_layers; ++il) {
@@ -84,9 +87,15 @@ MaterializeResult register_rwkv_weights(
         if (auto r = reg_opt(gguf, reg, p + "time_mix_ln.weight", lgpu, ew.tm_ln); !r) { return r; }
         if (auto r = reg_opt(gguf, reg, p + "time_mix_ln.bias", lgpu, ew.tm_ln_b); !r) { return r; }
 
-        if (auto r = reg_req(gguf, reg, p + "channel_mix_lerp_k.weight", lgpu, ew.cm_lerp_k); !r) { return r; }
-        if (auto r = reg_req(gguf, reg, p + "channel_mix_key.weight", lgpu, ew.cm_key); !r) { return r; }
-        if (auto r = reg_req(gguf, reg, p + "channel_mix_value.weight", lgpu, ew.cm_value); !r) { return r; }
+        if (is_hybrid_mlp) {
+            if (auto r = reg_req(gguf, reg, p + "ffn_gate.weight", lgpu, bw.ffn_gate); !r) { return r; }
+            if (auto r = reg_req(gguf, reg, p + "ffn_up.weight", lgpu, bw.ffn_up); !r) { return r; }
+            if (auto r = reg_req(gguf, reg, p + "ffn_down.weight", lgpu, bw.ffn_down); !r) { return r; }
+        } else {
+            if (auto r = reg_req(gguf, reg, p + "channel_mix_lerp_k.weight", lgpu, ew.cm_lerp_k); !r) { return r; }
+            if (auto r = reg_req(gguf, reg, p + "channel_mix_key.weight", lgpu, ew.cm_key); !r) { return r; }
+            if (auto r = reg_req(gguf, reg, p + "channel_mix_value.weight", lgpu, ew.cm_value); !r) { return r; }
+        }
 
         if (is_v7) {
             if (auto r = reg_req(gguf, reg, p + "time_mix_lerp_fused.weight", lgpu, ew.tm_lerp_fused); !r) { return r; }
@@ -119,15 +128,21 @@ MaterializeResult register_rwkv_weights(
             }
             if (auto r = reg_req(gguf, reg, p + "time_mix_w1.weight", lgpu, ew.tm_w1); !r) { return r; }
             if (auto r = reg_req(gguf, reg, p + "time_mix_w2.weight", lgpu, ew.tm_w2); !r) { return r; }
-            if (auto r = reg_req(gguf, reg, p + "time_mix_first.weight", lgpu, ew.tm_first); !r) { return r; }
+            if (is_hybrid_mlp) {
+                if (auto r = reg_opt(gguf, reg, p + "time_mix_first.weight", lgpu, ew.tm_first); !r) { return r; }
+            } else {
+                if (auto r = reg_req(gguf, reg, p + "time_mix_first.weight", lgpu, ew.tm_first); !r) { return r; }
+            }
             if (auto r = reg_req(gguf, reg, p + "time_mix_decay.weight", lgpu, ew.tm_decay); !r) { return r; }
             if (auto r = reg_req(gguf, reg, p + "time_mix_decay_w1.weight", lgpu, ew.tm_decay_w1); !r) { return r; }
             if (auto r = reg_req(gguf, reg, p + "time_mix_decay_w2.weight", lgpu, ew.tm_decay_w2); !r) { return r; }
             if (auto r = reg_req(gguf, reg, p + "time_mix_gate.weight", lgpu, ew.tm_gate); !r) { return r; }
-            if (auto r = reg_req(gguf, reg, p + "channel_mix_lerp_r.weight", lgpu, ew.cm_lerp_r); !r) { return r; }
-            if (auto r = reg_req(gguf, reg, p + "channel_mix_receptance.weight", lgpu, ew.cm_receptance); !r) { return r; }
-            if (!ew.tm_ln || !ew.tm_ln_b) {
-                return {false, "rwkv6 missing required time_mix_ln.{weight,bias} at layer " + std::to_string(il)};
+            if (!is_hybrid_mlp) {
+                if (auto r = reg_req(gguf, reg, p + "channel_mix_lerp_r.weight", lgpu, ew.cm_lerp_r); !r) { return r; }
+                if (auto r = reg_req(gguf, reg, p + "channel_mix_receptance.weight", lgpu, ew.cm_receptance); !r) { return r; }
+                if (!ew.tm_ln || !ew.tm_ln_b) {
+                    return {false, "rwkv6 missing required time_mix_ln.{weight,bias} at layer " + std::to_string(il)};
+                }
             }
         }
     }
@@ -158,6 +173,89 @@ MaterializeResult register_z10f_hybrid_weights(
             gguf, arch, gpu_layers, offload_output, offload_tok, reg,
             tok_embd, tok_norm, tok_norm_b, output_norm, output_norm_b,
             output, base_layers, extra, tied_output_out);
+    }
+
+    if (arch.kind == ArchKind::BitNet) {
+        if (gpu_layers > 0 || offload_output || offload_tok) {
+            return {false, "bitnet TQ1_0/TQ2_0 requires CPU execution (n_gpu_layers=0); pinned ggml-cuda 1579b02 lacks ternary matmul kernels"};
+        }
+        extra.bitnet_relu_sqr = gguf.kv_bool("bitnet.use_relu_sqr").value_or(false);
+        if (auto r = reg_req(gguf, reg, "token_embd.weight", false, tok_embd); !r) { return r; }
+        if (auto r = reg_req(gguf, reg, "output_norm.weight", false, output_norm); !r) { return r; }
+        if (arch.tie_word_embeddings || !gguf.find_tensor("output.weight")) {
+            output = tok_embd;
+            tied_output_out = true;
+        } else if (auto r = reg_req(gguf, reg, "output.weight", false, output); !r) {
+            return r;
+        }
+        base_layers.resize(static_cast<size_t>(arch.n_layers));
+        extra.layers.resize(static_cast<size_t>(arch.n_layers));
+        for (int64_t il = 0; il < arch.n_layers; ++il) {
+            const size_t i = static_cast<size_t>(il);
+            const std::string p = "blk." + std::to_string(il) + ".";
+            auto & bw = base_layers[i];
+            auto & ew = extra.layers[i];
+            if (auto r = reg_req(gguf, reg, p + "attn_norm.weight", false, bw.attn_norm); !r) { return r; }
+            if (auto r = reg_req(gguf, reg, p + "attn_sub_norm.weight", false, ew.attn_sub_norm); !r) { return r; }
+            if (auto r = reg_req(gguf, reg, p + "attn_q.weight", false, bw.wq); !r) { return r; }
+            if (auto r = reg_req(gguf, reg, p + "attn_k.weight", false, bw.wk); !r) { return r; }
+            if (auto r = reg_req(gguf, reg, p + "attn_v.weight", false, bw.wv); !r) { return r; }
+            if (auto r = reg_req(gguf, reg, p + "attn_output.weight", false, bw.wo); !r) { return r; }
+            if (auto r = reg_opt(gguf, reg, p + "attn_output.bias", false, bw.bo); !r) { return r; }
+            if (auto r = reg_req(gguf, reg, p + "ffn_norm.weight", false, bw.ffn_norm); !r) { return r; }
+            if (auto r = reg_req(gguf, reg, p + "ffn_sub_norm.weight", false, ew.ffn_sub_norm); !r) { return r; }
+            if (auto r = reg_req(gguf, reg, p + "ffn_gate.weight", false, bw.ffn_gate); !r) { return r; }
+            if (auto r = reg_req(gguf, reg, p + "ffn_up.weight", false, bw.ffn_up); !r) { return r; }
+            if (auto r = reg_req(gguf, reg, p + "ffn_down.weight", false, bw.ffn_down); !r) { return r; }
+        }
+        return {true, {}};
+    }
+
+    if (arch.kind == ArchKind::Plamo2) {
+        ArchValidationResult vr = ssm::extract_ssm_hybrid_config(gguf, arch.kind, extra.ssm_cfg);
+        if (!vr) { return {false, vr.error}; }
+        if (auto r = reg_req(gguf, reg, "token_embd.weight", offload_tok, tok_embd); !r) { return r; }
+        if (auto r = reg_req(gguf, reg, "output_norm.weight", offload_output, output_norm); !r) { return r; }
+        if (arch.tie_word_embeddings || !gguf.find_tensor("output.weight")) {
+            output = tok_embd;
+            tied_output_out = true;
+        } else if (auto r = reg_req(gguf, reg, "output.weight", offload_output, output); !r) {
+            return r;
+        }
+        base_layers.resize(static_cast<size_t>(arch.n_layers));
+        extra.layers.resize(static_cast<size_t>(arch.n_layers));
+        for (int64_t il = 0; il < arch.n_layers; ++il) {
+            const size_t i = static_cast<size_t>(il);
+            const bool lgpu = (il < gpu_layers);
+            const std::string p = "blk." + std::to_string(il) + ".";
+            auto & bw = base_layers[i];
+            auto & ew = extra.layers[i];
+            if (auto r = reg_req(gguf, reg, p + "attn_norm.weight", lgpu, bw.attn_norm); !r) { return r; }
+            if (extra.ssm_cfg.layer_kinds[i] == ssm::HybridLayerKind::Mamba1) {
+                if (auto r = reg_req(gguf, reg, p + "ssm_in.weight", lgpu, bw.ssm_in); !r) { return r; }
+                if (auto r = reg_req(gguf, reg, p + "ssm_conv1d.weight", lgpu, bw.ssm_conv1d); !r) { return r; }
+                if (auto r = reg_req(gguf, reg, p + "ssm_x.weight", lgpu, ew.ssm_x); !r) { return r; }
+                if (auto r = reg_req(gguf, reg, p + "ssm_dt.weight", lgpu, ew.ssm_dt_proj); !r) { return r; }
+                if (auto r = reg_req(gguf, reg, p + "ssm_dt.bias", lgpu, bw.ssm_dt); !r) { return r; }
+                if (auto r = reg_req(gguf, reg, p + "ssm_a", lgpu, bw.ssm_a); !r) { return r; }
+                if (auto r = reg_req(gguf, reg, p + "ssm_d", lgpu, ew.ssm_d); !r) { return r; }
+                if (auto r = reg_req(gguf, reg, p + "ssm_out.weight", lgpu, bw.ssm_out); !r) { return r; }
+                if (auto r = reg_req(gguf, reg, p + "ssm_dt_norm.weight", lgpu, ew.ssm_dt_norm); !r) { return r; }
+                if (auto r = reg_req(gguf, reg, p + "ssm_b_norm.weight", lgpu, ew.ssm_b_norm); !r) { return r; }
+                if (auto r = reg_req(gguf, reg, p + "ssm_c_norm.weight", lgpu, ew.ssm_c_norm); !r) { return r; }
+            } else {
+                if (auto r = reg_req(gguf, reg, p + "attn_qkv.weight", lgpu, bw.wqkv); !r) { return r; }
+                if (auto r = reg_req(gguf, reg, p + "attn_q_norm.weight", lgpu, bw.attn_q_norm); !r) { return r; }
+                if (auto r = reg_req(gguf, reg, p + "attn_k_norm.weight", lgpu, bw.attn_k_norm); !r) { return r; }
+                if (auto r = reg_req(gguf, reg, p + "attn_output.weight", lgpu, bw.wo); !r) { return r; }
+            }
+            if (auto r = reg_req(gguf, reg, p + "post_attention_norm.weight", lgpu, bw.attn_post_norm); !r) { return r; }
+            if (auto r = reg_req(gguf, reg, p + "ffn_norm.weight", lgpu, bw.ffn_norm); !r) { return r; }
+            if (auto r = reg_req(gguf, reg, p + "ffn_up.weight", lgpu, bw.ffn_up); !r) { return r; }
+            if (auto r = reg_req(gguf, reg, p + "ffn_down.weight", lgpu, bw.ffn_down); !r) { return r; }
+            if (auto r = reg_req(gguf, reg, p + "post_ffw_norm.weight", lgpu, bw.ffn_post_norm); !r) { return r; }
+        }
+        return {true, {}};
     }
 
     ArchValidationResult vr = ssm::extract_ssm_hybrid_config(gguf, arch.kind, extra.ssm_cfg);

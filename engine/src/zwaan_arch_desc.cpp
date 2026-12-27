@@ -46,12 +46,13 @@ const char * arch_kind_name(ArchKind kind) {
 }
 
 bool is_native_supported_arch(ArchKind kind) {
+// [Z10F-C2-HYBRID-BEGIN]
     if (kind == ArchKind::Unsupported || kind == ArchKind::KimiLinear ||
-        kind == ArchKind::Rwkv6Qwen2 || kind == ArchKind::BitNet ||
         is_encoder_primitive_arch(kind)) {
         return false;
     }
     return true;
+// [Z10F-C2-HYBRID-END]
 }
 
 namespace {
@@ -290,9 +291,11 @@ static bool map_arch_profile(const NativeGgufModel & model, ModelArchDesc & d, s
         return true;
     }
 // [Z10F-HYBRID-BEGIN]
-    if (a == "nemotron-h" || a == "kimi-linear" || a == "rwkv6qwen2" ||
-        a == "bitnet" || a == "bert" || a == "nomic-bert" ||
+// [Z10F-C2-HYBRID-BEGIN]
+    if (a == "nemotron-h" || a == "kimi-linear" ||
+        a == "bert" || a == "nomic-bert" ||
         a == "jina-bert-v2" || a == "modern-bert" || a == "gritlm") {
+// [Z10F-C2-HYBRID-END]
         err = "architecture '" + a + "' has Z10F metadata/graph primitives (zwaan_ssm_ops/rwkv/encoder/bitnet) "
               "but NativeWeightModel/Qwen2Runner runtime dispatch is not yet wired (fail-closed)";
         return false;

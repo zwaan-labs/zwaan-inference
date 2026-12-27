@@ -103,6 +103,10 @@ enum class ArchKind : uint8_t {
     ModernBert    = 81,
     GritLm        = 82,
 // [Z10F-HYBRID-END]
+// [Z10F-C2-HYBRID-BEGIN]
+    Arwkv7        = 83,
+    Plamo2        = 84,
+// [Z10F-C2-HYBRID-END]
 };
 
 const char * arch_kind_name(ArchKind kind);

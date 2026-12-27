@@ -96,7 +96,13 @@ ExecResult Qwen2Runner::create(
         if (arch.kv_source_at(il) >= -1) { any_kv_layer = true; break; }
     }
     r->has_kv_         = !is_z10f_pure_recurrent_arch(arch.kind) && (!r->is_z10f_hybrid_ || any_kv_layer);
-    r->is_hybrid_      = is_hybrid_arch(arch.kind) || r->is_z10f_hybrid_;
+// [Z10F-C2-HYBRID-BEGIN]
+    if (arch.kind == ArchKind::BitNet && gpu_dev != nullptr) {
+        return {ExecStatus::Unsupported,
+                "bitnet TQ1_0/TQ2_0 requires CPU execution (pinned ggml-cuda 1579b02 lacks ternary matmul kernels)"};
+    }
+    r->is_hybrid_      = is_hybrid_arch(arch.kind) || (r->is_z10f_hybrid_ && arch.kind != ArchKind::BitNet);
+// [Z10F-C2-HYBRID-END]
     if (r->is_z10f_hybrid_) {
         r->use_flash_attn_ = false;
         if (r->has_kv_ && (ggml_is_quantized(cfg.kv_type_k) || ggml_is_quantized(cfg.kv_type_v))) {

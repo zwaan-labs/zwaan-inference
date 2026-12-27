@@ -1,10 +1,12 @@
-// Zwaan Z10-Final End-to-End C99 ABI Verification for the 11 Wired SSM/ShortConv/Hybrid/RWKV Families.
+// Zwaan Z10-Final End-to-End C99 ABI Verification for the 15 Wired SSM/ShortConv/Hybrid/RWKV/BitNet Families.
 // Exercises zwaan_engine_create -> zwaan_model_load -> zwaan_model_get_info -> zwaan_context_create(_paged)
 // -> zwaan_eval_prefill -> zwaan_context_get_logits_view -> zwaan_eval_decode -> zwaan_seq_reset
 // -> checkpoint seal/rollback -> cleanup, plus negative fail-closed controls.
 
 #include "zwaan_engine.h"
+#include "zwaan_hybrid_dispatch.h"
 #include "zwaan_qwen2_runner.h"
+#include "zwaan_ssm_ops.h"
 
 #include "ggml.h"
 #include "gguf.h"
@@ -76,6 +78,20 @@ struct GgufBuilder {
         ggml_tensor * t = ggml_new_tensor_2d(c, GGML_TYPE_F32, n0, n1);
         ggml_set_name(t, nm.c_str()); fill(t, fill_val, use_const); gguf_add_tensor(g, t);
     }
+    void add2_q(const std::string & nm, int64_t n0, int64_t n1, ggml_type qtype) {
+        if (qtype == GGML_TYPE_F32) { add2(nm, n0, n1); return; }
+        ggml_tensor * t = ggml_new_tensor_2d(c, qtype, n0, n1);
+        ggml_set_name(t, nm.c_str());
+        std::vector<float> f32(static_cast<size_t>(n0 * n1));
+        for (float & v : f32) { v = rng.next(0.6f); }
+        const ggml_type_traits * tr = ggml_get_type_traits(qtype);
+        const size_t row_b = ggml_row_size(qtype, n0);
+        uint8_t * dst = static_cast<uint8_t *>(t->data);
+        for (int64_t r = 0; r < n1; ++r) {
+            tr->from_float_ref(f32.data() + static_cast<size_t>(r * n0), dst + static_cast<size_t>(r) * row_b, n0);
+        }
+        gguf_add_tensor(g, t);
+    }
     void add3(const std::string & nm, int64_t n0, int64_t n1, int64_t n2, float fill_val = 0.0f, bool use_const = false) {
         ggml_tensor * t = ggml_new_tensor_3d(c, GGML_TYPE_F32, n0, n1, n2);
         ggml_set_name(t, nm.c_str()); fill(t, fill_val, use_const); gguf_add_tensor(g, t);
@@ -92,16 +108,19 @@ struct GgufBuilder {
 
 struct Spec {
     std::string arch;
+    std::string tag;
     int64_t n_layers = 2, n_embd = 32, n_vocab = 24, n_ff = 64;
     int64_t n_head = 4, n_head_kv = 2, hd = 8, rope_dim = 0;
     int64_t d_conv = 4, d_inner = 64, d_state = 8, dt_rank = 4, n_group = 2;
     int64_t l_cache = 3;
     int64_t wkv_hd = 16;
     bool is_m1 = false, is_m2 = false, is_shortconv = false, is_parallel = false, is_rwkv = false, is_rwkv7 = false;
+    bool is_hybrid_mlp = false, is_plamo2 = false, is_bitnet = false, bitnet_relu_sqr = false;
     bool is_nemotron = false, is_lfm = false, is_jamba = false, is_granite = false;
     bool dt_b_c_rms = false, qk_norm = false, relu_sqr = false, omit_ssm_d = false;
     bool has_moe = false, moe_ungated = false, has_shexp = false, tied = false;
     int64_t n_exp = 4, n_exp_used = 2, n_ff_exp = 32, n_ff_sh = 32, lead_dense = 0;
+    ggml_type weight_qtype = GGML_TYPE_F32;
     std::vector<uint32_t> hkv_arr, ff_arr, h_arr;
 };
 
@@ -145,6 +164,9 @@ void write_ssm_gguf(const Spec & s, const std::string & path) {
             gguf_set_val_u32(b.g, (p + ".attention.value_length").c_str(), static_cast<uint32_t>(s.hd));
         }
         if (s.rope_dim > 0) { gguf_set_val_u32(b.g, (p + ".rope.dimension_count").c_str(), static_cast<uint32_t>(s.rope_dim)); }
+        if (s.is_bitnet && s.bitnet_relu_sqr) {
+            gguf_set_val_bool(b.g, "bitnet.use_relu_sqr", true);
+        }
         if (s.is_m1 || s.is_m2 || s.is_parallel) {
             gguf_set_val_u32(b.g, (p + ".ssm.conv_kernel").c_str(), static_cast<uint32_t>(s.d_conv));
             gguf_set_val_u32(b.g, (p + ".ssm.inner_size").c_str(), static_cast<uint32_t>(s.d_inner));
@@ -152,6 +174,8 @@ void write_ssm_gguf(const Spec & s, const std::string & path) {
             gguf_set_val_u32(b.g, (p + ".ssm.time_step_rank").c_str(), static_cast<uint32_t>(s.dt_rank));
             if (s.is_m2 || s.is_parallel) {
                 gguf_set_val_u32(b.g, (p + ".ssm.group_count").c_str(), static_cast<uint32_t>(s.n_group));
+            } else if (s.is_plamo2) {
+                gguf_set_val_u32(b.g, (p + ".ssm.group_count").c_str(), 0);
             }
             if (s.dt_b_c_rms) { gguf_set_val_bool(b.g, (p + ".ssm.dt_b_c_rms").c_str(), true); }
         }
@@ -191,39 +215,69 @@ void write_ssm_gguf(const Spec & s, const std::string & path) {
     }
 
     b.add2("token_embd.weight", s.n_embd, s.n_vocab);
-    if (s.is_rwkv) {
-        b.add1("token_embd_norm.weight", s.n_embd, 1.0f, true);
-        b.add1("token_embd_norm.bias", s.n_embd, 0.0f, true);
+    if (s.is_bitnet) {
         b.add1("output_norm.weight", s.n_embd, 1.0f, true);
-        b.add1("output_norm.bias", s.n_embd, 0.0f, true);
-        b.add2("output.weight", s.n_embd, s.n_vocab);
+        if (!s.tied) { b.add2("output.weight", s.n_embd, s.n_vocab); }
         for (int64_t il = 0; il < s.n_layers; ++il) {
             const std::string lp = "blk." + std::to_string(il) + ".";
             b.add1(lp + "attn_norm.weight", s.n_embd, 1.0f, true);
-            b.add1(lp + "attn_norm.bias", s.n_embd, 0.0f, true);
+            b.add1(lp + "attn_sub_norm.weight", s.n_embd, 1.0f, true);
+            b.add2_q(lp + "attn_q.weight", s.n_embd, s.n_head * s.hd, s.weight_qtype);
+            b.add2_q(lp + "attn_k.weight", s.n_embd, s.n_head_kv * s.hd, s.weight_qtype);
+            b.add2_q(lp + "attn_v.weight", s.n_embd, s.n_head_kv * s.hd, s.weight_qtype);
+            b.add2_q(lp + "attn_output.weight", s.n_head * s.hd, s.n_embd, s.weight_qtype);
             b.add1(lp + "ffn_norm.weight", s.n_embd, 1.0f, true);
-            b.add1(lp + "ffn_norm.bias", s.n_embd, 0.0f, true);
+            b.add1(lp + "ffn_sub_norm.weight", s.n_ff, 1.0f, true);
+            b.add2_q(lp + "ffn_gate.weight", s.n_embd, s.n_ff, s.weight_qtype);
+            b.add2_q(lp + "ffn_up.weight", s.n_embd, s.n_ff, s.weight_qtype);
+            b.add2_q(lp + "ffn_down.weight", s.n_ff, s.n_embd, s.weight_qtype);
+        }
+        b.write(path);
+        return;
+    }
+    if (s.is_rwkv) {
+        if (!s.is_hybrid_mlp) {
+            b.add1("token_embd_norm.weight", s.n_embd, 1.0f, true);
+            b.add1("token_embd_norm.bias", s.n_embd, 0.0f, true);
+            b.add1("output_norm.bias", s.n_embd, 0.0f, true);
+        }
+        b.add1("output_norm.weight", s.n_embd, 1.0f, true);
+        if (!s.tied) { b.add2("output.weight", s.n_embd, s.n_vocab); }
+        for (int64_t il = 0; il < s.n_layers; ++il) {
+            const std::string lp = "blk." + std::to_string(il) + ".";
+            b.add1(lp + "attn_norm.weight", s.n_embd, 1.0f, true);
+            b.add1(lp + "ffn_norm.weight", s.n_embd, 1.0f, true);
+            if (!s.is_hybrid_mlp) {
+                b.add1(lp + "attn_norm.bias", s.n_embd, 0.0f, true);
+                b.add1(lp + "ffn_norm.bias", s.n_embd, 0.0f, true);
+                b.add1(lp + "time_mix_ln.weight", s.n_embd, 1.0f, true);
+                b.add1(lp + "time_mix_ln.bias", s.n_embd, 0.0f, true);
+                b.add3(lp + "channel_mix_lerp_k.weight", s.n_embd, 1, 1);
+                b.add2(lp + "channel_mix_key.weight", s.n_embd, s.n_ff);
+                b.add2(lp + "channel_mix_value.weight", s.n_ff, s.n_embd);
+            } else {
+                b.add2(lp + "ffn_gate.weight", s.n_embd, s.n_ff);
+                b.add2(lp + "ffn_up.weight", s.n_embd, s.n_ff);
+                b.add2(lp + "ffn_down.weight", s.n_ff, s.n_embd);
+            }
             b.add2(lp + "time_mix_key.weight", s.n_embd, s.n_embd);
             b.add2(lp + "time_mix_value.weight", s.n_embd, s.n_embd);
             b.add2(lp + "time_mix_receptance.weight", s.n_embd, s.n_embd);
             b.add2(lp + "time_mix_output.weight", s.n_embd, s.n_embd);
-            b.add1(lp + "time_mix_ln.weight", s.n_embd, 1.0f, true);
-            b.add1(lp + "time_mix_ln.bias", s.n_embd, 0.0f, true);
-            b.add3(lp + "channel_mix_lerp_k.weight", s.n_embd, 1, 1);
-            b.add2(lp + "channel_mix_key.weight", s.n_embd, s.n_ff);
-            b.add2(lp + "channel_mix_value.weight", s.n_ff, s.n_embd);
             if (!s.is_rwkv7) {
                 b.add3(lp + "time_mix_lerp_x.weight", s.n_embd, 1, 1);
                 b.add4(lp + "time_mix_lerp_fused.weight", s.n_embd, 1, 1, 5);
                 b.add2(lp + "time_mix_w1.weight", s.n_embd, 40);
                 b.add3(lp + "time_mix_w2.weight", 8, s.n_embd, 5);
-                b.add2(lp + "time_mix_first.weight", s.wkv_hd, s.n_embd / s.wkv_hd);
+                if (!s.is_hybrid_mlp) {
+                    b.add2(lp + "time_mix_first.weight", s.wkv_hd, s.n_embd / s.wkv_hd);
+                    b.add3(lp + "channel_mix_lerp_r.weight", s.n_embd, 1, 1);
+                    b.add2(lp + "channel_mix_receptance.weight", s.n_embd, s.n_embd);
+                }
                 b.add1(lp + "time_mix_decay.weight", s.n_embd, -1.0f, true);
                 b.add2(lp + "time_mix_decay_w1.weight", s.n_embd, 8);
                 b.add2(lp + "time_mix_decay_w2.weight", 8, s.n_embd);
                 b.add2(lp + "time_mix_gate.weight", s.n_embd, s.n_embd);
-                b.add3(lp + "channel_mix_lerp_r.weight", s.n_embd, 1, 1);
-                b.add2(lp + "channel_mix_receptance.weight", s.n_embd, s.n_embd);
             } else {
                 b.add4(lp + "time_mix_lerp_fused.weight", s.n_embd, 1, 1, 6);
                 b.add1(lp + "time_mix_w0.weight", s.n_embd, -0.5f, true);
@@ -265,6 +319,19 @@ void write_ssm_gguf(const Spec & s, const std::string & path) {
                 b.add2(lp + "shortconv.conv.weight", s.l_cache, s.n_embd);
                 b.add2(lp + "shortconv.in_proj.weight", s.n_embd, 3 * s.n_embd);
                 b.add2(lp + "shortconv.out_proj.weight", s.n_embd, s.n_embd);
+            } else if (s.is_plamo2) {
+                const int64_t dt_dim = std::max<int64_t>(64, s.n_embd / 16);
+                b.add2(lp + "ssm_in.weight", s.n_embd, 2 * s.d_inner);
+                b.add2(lp + "ssm_conv1d.weight", s.d_conv, s.d_inner);
+                b.add2(lp + "ssm_x.weight", s.d_inner, dt_dim + 2 * s.d_state);
+                b.add2(lp + "ssm_dt.weight", dt_dim, s.dt_rank);
+                b.add1(lp + "ssm_dt.bias", s.dt_rank, -1.0f, true);
+                b.add1(lp + "ssm_a", s.dt_rank, -0.5f, true);
+                b.add1(lp + "ssm_d", s.dt_rank, 0.5f, true);
+                b.add1(lp + "ssm_dt_norm.weight", dt_dim, 1.0f, true);
+                b.add1(lp + "ssm_b_norm.weight", s.d_state, 1.0f, true);
+                b.add1(lp + "ssm_c_norm.weight", s.d_state, 1.0f, true);
+                b.add2(lp + "ssm_out.weight", s.d_inner, s.n_embd);
             } else if (s.is_m1) {
                 b.add2(lp + "ssm_in.weight", s.n_embd, 2 * s.d_inner);
                 b.add2(lp + "ssm_conv1d.weight", s.d_conv, s.d_inner);
@@ -293,14 +360,30 @@ void write_ssm_gguf(const Spec & s, const std::string & path) {
             }
         }
         if (is_attn) {
-            b.add2(lp + "attn_q.weight", s.n_embd, s.n_head * s.hd);
-            b.add2(lp + "attn_k.weight", s.n_embd, hkv_i * s.hd);
-            b.add2(lp + "attn_v.weight", s.n_embd, hkv_i * s.hd);
-            b.add2(lp + "attn_output.weight", s.n_head * s.hd, s.n_embd);
-            if (s.qk_norm) {
-                b.add1(lp + "attn_q_norm.weight", s.hd, 1.0f, true);
-                b.add1(lp + "attn_k_norm.weight", s.hd, 1.0f, true);
+            if (s.is_plamo2) {
+                const uint32_t h_i = s.h_arr.empty() ? static_cast<uint32_t>(s.n_head) : s.h_arr[static_cast<size_t>(il)];
+                b.add2(lp + "attn_qkv.weight", s.n_embd, s.hd * (h_i + 2 * hkv_i));
+                b.add2(lp + "attn_q_norm.weight", s.hd, h_i, 1.0f, true);
+                b.add2(lp + "attn_k_norm.weight", s.hd, hkv_i, 1.0f, true);
+                b.add2(lp + "attn_output.weight", h_i * s.hd, s.n_embd);
+            } else {
+                b.add2(lp + "attn_q.weight", s.n_embd, s.n_head * s.hd);
+                b.add2(lp + "attn_k.weight", s.n_embd, hkv_i * s.hd);
+                b.add2(lp + "attn_v.weight", s.n_embd, hkv_i * s.hd);
+                b.add2(lp + "attn_output.weight", s.n_head * s.hd, s.n_embd);
+                if (s.qk_norm) {
+                    b.add1(lp + "attn_q_norm.weight", s.hd, 1.0f, true);
+                    b.add1(lp + "attn_k_norm.weight", s.hd, 1.0f, true);
+                }
             }
+        }
+        if (s.is_plamo2) {
+            b.add1(lp + "post_attention_norm.weight", s.n_embd, 1.0f, true);
+            b.add1(lp + "ffn_norm.weight", s.n_embd, 1.0f, true);
+            b.add2(lp + "ffn_up.weight", s.n_embd, 2 * ff_i);
+            b.add2(lp + "ffn_down.weight", ff_i, s.n_embd);
+            b.add1(lp + "post_ffw_norm.weight", s.n_embd, 1.0f, true);
+            continue;
         }
         if (single_sub && !is_ffn_only) { continue; }
         if (!single_sub) { b.add1(lp + "ffn_norm.weight", s.n_embd, 1.0f, true); }
@@ -337,21 +420,23 @@ void write_ssm_gguf(const Spec & s, const std::string & path) {
 }
 
 void run_c_abi_e2e(const std::string & dir, const Spec & s) {
-    const std::string path = dir + "/" + s.arch + ".gguf";
+    const std::string label = s.tag.empty() ? s.arch : s.tag;
+    const std::string path = dir + "/" + label + ".gguf";
     write_ssm_gguf(s, path);
 
     zwaan_engine_params_t ep = zwaan_engine_default_params();
     zwaan_engine_t * eng = nullptr;
-    check(zwaan_engine_create(&ep, &eng) == ZWAAN_STATUS_OK && eng != nullptr, s.arch + " engine_create");
+    check(zwaan_engine_create(&ep, &eng) == ZWAAN_STATUS_OK && eng != nullptr, label + " engine_create");
     zwaan_model_params_t mp = zwaan_model_default_params();
     mp.n_gpu_layers = 0;
     zwaan_model_t * mdl = nullptr;
     const zwaan_status_t ls = zwaan_model_load(eng, path.c_str(), &mp, &mdl);
-    check(ls == ZWAAN_STATUS_OK && mdl != nullptr, s.arch + " model_load: " + (ls == ZWAAN_STATUS_OK ? "ok" : zwaan_last_error_message()));
+    check(ls == ZWAAN_STATUS_OK && mdl != nullptr, label + " model_load: " + (ls == ZWAAN_STATUS_OK ? "ok" : zwaan_last_error_message()));
     if (ls != ZWAAN_STATUS_OK || !mdl) { zwaan_engine_free(eng); return; }
 
     zwaan_model_info_t info{};
-    check(zwaan_model_get_info(mdl, &info) == ZWAAN_STATUS_OK && info.has_recurrent_state, s.arch + " model_get_info recurrent=1");
+    check(zwaan_model_get_info(mdl, &info) == ZWAAN_STATUS_OK && info.has_recurrent_state == !s.is_bitnet,
+          label + " model_get_info recurrent=" + (s.is_bitnet ? "0" : "1"));
 
     zwaan_context_params_t cp = zwaan_context_default_params();
     cp.n_ctx = 32; cp.n_batch = 8; cp.n_ubatch = 8; cp.n_seq_max = 2;
@@ -359,29 +444,40 @@ void run_c_abi_e2e(const std::string & dir, const Spec & s) {
     cp.n_threads = 2; cp.n_threads_batch = 2;
     zwaan_context_t * ctx = nullptr;
     const zwaan_status_t cs = zwaan_context_create(mdl, &cp, &ctx);
-    check(cs == ZWAAN_STATUS_OK && ctx != nullptr, s.arch + " context_create: " + (cs == ZWAAN_STATUS_OK ? "ok" : zwaan_last_error_message()));
+    check(cs == ZWAAN_STATUS_OK && ctx != nullptr, label + " context_create: " + (cs == ZWAAN_STATUS_OK ? "ok" : zwaan_last_error_message()));
     if (cs == ZWAAN_STATUS_OK && ctx) {
         const zwaan_token_t prompt[4] = {1, 3, 5, 2};
-        check(zwaan_eval_prefill(ctx, 0, prompt, 4, 0, true) == ZWAAN_STATUS_OK, s.arch + " prefill(4)");
+        check(zwaan_eval_prefill(ctx, 0, prompt, 4, 0, true) == ZWAAN_STATUS_OK, label + " prefill(4)");
         zwaan_logits_view_t lv{};
         check(zwaan_context_get_logits_view(ctx, -1, &lv) == ZWAAN_STATUS_OK && lv.vocab_size == s.n_vocab &&
-              finite_nonzero(lv.data, lv.vocab_size), s.arch + " prefill logits finite & non-zero");
+              finite_nonzero(lv.data, lv.vocab_size), label + " prefill logits finite & non-zero");
         std::vector<float> pre_lg(lv.data, lv.data + lv.vocab_size);
-        check(zwaan_eval_decode(ctx, 0, 7, 4, true) == ZWAAN_STATUS_OK, s.arch + " decode(1)");
+        check(zwaan_eval_decode(ctx, 0, 7, 4, true) == ZWAAN_STATUS_OK, label + " decode(1)");
         check(zwaan_context_get_logits_view(ctx, -1, &lv) == ZWAAN_STATUS_OK &&
-              finite_nonzero(lv.data, lv.vocab_size), s.arch + " decode logits finite & non-zero");
-        check(zwaan_seq_reset(ctx, 0) == ZWAAN_STATUS_OK, s.arch + " seq_reset");
-        check(zwaan_eval_prefill(ctx, 0, prompt, 4, 0, true) == ZWAAN_STATUS_OK, s.arch + " post-reset prefill(4)");
-        check(zwaan_context_get_logits_view(ctx, -1, &lv) == ZWAAN_STATUS_OK, s.arch + " post-reset logits");
+              finite_nonzero(lv.data, lv.vocab_size), label + " decode logits finite & non-zero");
+        if (s.is_bitnet) {
+            std::vector<float> dec_lg(lv.data, lv.data + lv.vocab_size);
+            check(zwaan_kv_rollback(ctx, 0, 4, -1) == ZWAAN_STATUS_OK, label + " kv_rollback(4)");
+            check(zwaan_eval_decode(ctx, 0, 7, 4, true) == ZWAAN_STATUS_OK, label + " post-rollback decode(1)");
+            check(zwaan_context_get_logits_view(ctx, -1, &lv) == ZWAAN_STATUS_OK, label + " post-rollback logits");
+            float rd = 0.0f;
+            for (int32_t i = 0; i < lv.vocab_size; ++i) { rd = std::max(rd, std::fabs(lv.data[i] - dec_lg[static_cast<size_t>(i)])); }
+            check(rd < 1e-4f, label + " kv_rollback determinism diff=" + std::to_string(rd));
+        }
+        check(zwaan_seq_reset(ctx, 0) == ZWAAN_STATUS_OK, label + " seq_reset");
+        check(zwaan_eval_prefill(ctx, 0, prompt, 4, 0, true) == ZWAAN_STATUS_OK, label + " post-reset prefill(4)");
+        check(zwaan_context_get_logits_view(ctx, -1, &lv) == ZWAAN_STATUS_OK, label + " post-reset logits");
         float max_d = 0.0f;
         for (int32_t i = 0; i < lv.vocab_size; ++i) { max_d = std::max(max_d, std::fabs(lv.data[i] - pre_lg[static_cast<size_t>(i)])); }
-        check(max_d < 1e-4f, s.arch + " post-reset determinism max_diff=" + std::to_string(max_d));
-        check(zwaan_kv_rollback(ctx, 0, 2, -1) == ZWAAN_STATUS_UNSUPPORTED, s.arch + " uncheckpointed rollback fails closed");
+        check(max_d < 1e-4f, label + " post-reset determinism max_diff=" + std::to_string(max_d));
+        if (!s.is_bitnet) {
+            check(zwaan_kv_rollback(ctx, 0, 2, -1) == ZWAAN_STATUS_UNSUPPORTED, label + " uncheckpointed rollback fails closed");
+        }
         zwaan_context_free(ctx);
     }
 
-    // Paged checkpoint seal/rollback/fork via Qwen2Runner on pure-SSM (mamba2), ShortConv hybrid (lfm2), and rwkv7.
-    if (s.arch == "mamba2" || s.arch == "lfm2" || s.arch == "rwkv7") {
+    // Paged checkpoint seal/rollback/fork via Qwen2Runner on mamba2, lfm2, rwkv7, and plamo2.
+    if (s.arch == "mamba2" || s.arch == "lfm2" || s.arch == "rwkv7" || s.arch == "plamo2") {
         zwaan::native::WeightMaterializeOptions wo{};
         wo.n_gpu_layers = 0; wo.use_mmap = false;
         std::unique_ptr<zwaan::native::NativeWeightModel> wm;
@@ -453,17 +549,50 @@ void run_negative_controls(const std::string & dir) {
         if (m) { zwaan_model_free(m); }
     };
 
-    // 1. rwkv7 unaligned wkv_head_size=16 rejected cleanly
-    { Spec s; s.arch = "rwkv7"; s.is_rwkv = true; s.is_rwkv7 = true; s.n_embd = 32; s.wkv_hd = 16;
-      const std::string p = dir + "/bad_rwkv7.gguf"; write_ssm_gguf(s, p); expect_load_fail(p, "rwkv7 wkv_head_size=16"); }
-    // 2. mamba missing required ssm_d rejected cleanly
+    // 1. rwkv7 & arwkv7 unaligned wkv_head_size=16 rejected cleanly
+    for (const char * ra : {"rwkv7", "arwkv7"}) {
+        Spec s; s.arch = ra; s.is_rwkv = true; s.is_rwkv7 = true; s.is_hybrid_mlp = (std::string(ra) == "arwkv7");
+        s.n_embd = 32; s.wkv_hd = 16;
+        const std::string p = dir + "/bad_" + ra + ".gguf"; write_ssm_gguf(s, p);
+        expect_load_fail(p, std::string(ra) + " wkv_head_size=16");
+    }
+    // 2. bitnet GPU offload rejected cleanly (TQ1_0/TQ2_0 lack ggml-cuda kernels in 1579b02)
+    check(zwaan::native::bitnet::ggml_supports_ternary_type(GGML_TYPE_TQ1_0, false) &&
+          !zwaan::native::bitnet::ggml_supports_ternary_type(GGML_TYPE_TQ1_0, true) &&
+          zwaan::native::bitnet::ggml_supports_ternary_type(GGML_TYPE_TQ2_0, false) &&
+          !zwaan::native::bitnet::ggml_supports_ternary_type(GGML_TYPE_TQ2_0, true),
+          "ternary capability matrix CPU=true GPU=false");
+    {
+        Spec s; s.arch = "bitnet"; s.is_bitnet = true; s.n_layers = 1; s.n_embd = 256; s.n_ff = 256;
+        s.n_head = 4; s.n_head_kv = 2; s.hd = 64; s.rope_dim = 64; s.n_vocab = 64; s.tied = true;
+        s.weight_qtype = GGML_TYPE_TQ1_0;
+        const std::string p = dir + "/bitnet_gpu_neg.gguf"; write_ssm_gguf(s, p);
+        std::unique_ptr<zwaan::native::NativeGgufModel> gg;
+        auto gr = zwaan::native::NativeGgufModel::open(p, zwaan::native::LoaderOptions{}, gg);
+        check(gr.ok() && gg != nullptr, "neg bitnet gguf open");
+        if (gr.ok() && gg) {
+            zwaan::native::ModelArchDesc ad{};
+            auto vr = zwaan::native::extract_and_validate_arch(*gg, ad);
+            check(vr.ok && ad.kind == zwaan::native::ArchKind::BitNet, "neg bitnet arch validate");
+            ggml_tensor * te = nullptr, * tn = nullptr, * tnb = nullptr, * on = nullptr, * onb = nullptr, * out = nullptr;
+            std::vector<zwaan::native::Qwen2LayerWeights> bl;
+            zwaan::native::Z10fHybridExtraWeights ex{};
+            bool tied = false;
+            auto noop_reg = [](const std::string &, bool, ggml_tensor *&) -> zwaan::native::MaterializeResult { return {true, {}}; };
+            auto r1 = zwaan::native::register_z10f_hybrid_weights(*gg, ad, 1, false, false, noop_reg, te, tn, tnb, on, onb, out, bl, ex, tied);
+            auto r2 = zwaan::native::register_z10f_hybrid_weights(*gg, ad, 0, true, false, noop_reg, te, tn, tnb, on, onb, out, bl, ex, tied);
+            auto r3 = zwaan::native::register_z10f_hybrid_weights(*gg, ad, 0, false, true, noop_reg, te, tn, tnb, on, onb, out, bl, ex, tied);
+            check(!r1.ok && !r2.ok && !r3.ok, "neg rejected: bitnet GPU offload (gpu_layers/output/tok)");
+        }
+    }
+    // 3. mamba missing required ssm_d rejected cleanly
     { Spec s; s.arch = "mamba"; s.is_m1 = true; s.omit_ssm_d = true;
       const std::string p = dir + "/bad_mamba_no_d.gguf"; write_ssm_gguf(s, p); expect_load_fail(p, "mamba missing ssm_d"); }
-    // 3. mamba conv_kernel=1 rejected cleanly
+    // 4. mamba conv_kernel=1 rejected cleanly
     { Spec s; s.arch = "mamba"; s.is_m1 = true; s.d_conv = 1;
       const std::string p = dir + "/bad_mamba_k1.gguf"; write_ssm_gguf(s, p); expect_load_fail(p, "mamba conv_kernel=1"); }
-    // 4. Deferred families remain fail-closed (kimi-linear, rwkv6qwen2, bitnet, bert)
-    for (const char * da : {"kimi-linear", "rwkv6qwen2", "bitnet", "bert"}) {
+    // 5. Deferred families remain fail-closed (kimi-linear, bert, lfm3, minimax-01)
+    for (const char * da : {"kimi-linear", "bert", "lfm3", "minimax-01"}) {
         const std::string p = dir + "/deferred_" + da + ".gguf";
         GgufBuilder b;
         gguf_set_val_str(b.g, "general.architecture", da);
@@ -512,6 +641,20 @@ int main() {
     { Spec s; s.arch = "rwkv6"; s.is_rwkv = true; s.n_embd = 32; s.wkv_hd = 16; specs.push_back(s); }
     // 11. rwkv7
     { Spec s; s.arch = "rwkv7"; s.is_rwkv = true; s.is_rwkv7 = true; s.n_embd = 128; s.wkv_hd = 64; specs.push_back(s); }
+    // 12. rwkv6qwen2 (ggml_gated_linear_attn + RMSNorm + SwiGLU MLP)
+    { Spec s; s.arch = "rwkv6qwen2"; s.is_rwkv = true; s.is_hybrid_mlp = true; s.n_embd = 32; s.wkv_hd = 16; specs.push_back(s); }
+    // 13. arwkv7 (WKV7 + RMSNorm + SwiGLU MLP, wkv_head_size=64)
+    { Spec s; s.arch = "arwkv7"; s.is_rwkv = true; s.is_rwkv7 = true; s.is_hybrid_mlp = true; s.n_embd = 128; s.wkv_hd = 64; specs.push_back(s); }
+    // 14. plamo2 (Mamba1 ssm_group_count=0 + B/C/dt RMSNorm + fused attn_qkv + sandwich norms + fused ffn_up)
+    { Spec s; s.arch = "plamo2"; s.is_m1 = true; s.is_plamo2 = true; s.dt_rank = 8; s.n_group = 0; s.rope_dim = 8;
+      s.h_arr = {4, 4}; s.hkv_arr = {0, 2}; s.ff_arr = {64, 64}; specs.push_back(s); }
+    // 15. bitnet CPU TQ1_0 (SiLU) & TQ2_0 (ReLU^2)
+    { Spec s; s.arch = "bitnet"; s.tag = "bitnet_tq1_silu"; s.is_bitnet = true; s.n_layers = 1; s.n_embd = 256; s.n_ff = 256;
+      s.n_head = 4; s.n_head_kv = 2; s.hd = 64; s.rope_dim = 64; s.n_vocab = 64; s.tied = true;
+      s.weight_qtype = GGML_TYPE_TQ1_0; specs.push_back(s); }
+    { Spec s; s.arch = "bitnet"; s.tag = "bitnet_tq2_relusqr"; s.is_bitnet = true; s.bitnet_relu_sqr = true; s.n_layers = 1;
+      s.n_embd = 256; s.n_ff = 256; s.n_head = 4; s.n_head_kv = 2; s.hd = 64; s.rope_dim = 64; s.n_vocab = 64; s.tied = true;
+      s.weight_qtype = GGML_TYPE_TQ2_0; specs.push_back(s); }
 
     for (const auto & s : specs) { run_c_abi_e2e(dir, s); }
     run_negative_controls(dir);

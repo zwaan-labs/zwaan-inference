@@ -29,23 +29,28 @@ inline bool is_z10f_wired_hybrid_arch(ArchKind kind) {
            kind == ArchKind::NemotronH    || kind == ArchKind::NemotronHMoe ||
            kind == ArchKind::GraniteHybrid|| kind == ArchKind::Lfm2         ||
            kind == ArchKind::Lfm2Moe      || kind == ArchKind::Rwkv6        ||
-           kind == ArchKind::Rwkv7;
+           kind == ArchKind::Rwkv6Qwen2   || kind == ArchKind::Rwkv7        ||
+           kind == ArchKind::Arwkv7       || kind == ArchKind::Plamo2       ||
+           kind == ArchKind::BitNet;
 }
 
 inline bool is_z10f_wired_hybrid_name(const std::string & a) {
     return a == "mamba"         || a == "mamba2"        || a == "jamba"         ||
            a == "falcon-h1"     || a == "nemotron_h"    || a == "nemotron_h_moe"||
            a == "granitehybrid" || a == "lfm2"          || a == "lfm2moe"       ||
-           a == "rwkv6"         || a == "rwkv7";
+           a == "rwkv6"         || a == "rwkv6qwen2"    || a == "rwkv7"         ||
+           a == "arwkv7"        || a == "plamo2"        || a == "bitnet";
 }
 
 inline bool is_z10f_pure_recurrent_arch(ArchKind kind) {
     return kind == ArchKind::Mamba || kind == ArchKind::Mamba2 ||
-           kind == ArchKind::Rwkv6 || kind == ArchKind::Rwkv7;
+           kind == ArchKind::Rwkv6 || kind == ArchKind::Rwkv6Qwen2 ||
+           kind == ArchKind::Rwkv7 || kind == ArchKind::Arwkv7;
 }
 
 inline bool is_z10f_rwkv_arch(ArchKind kind) {
-    return kind == ArchKind::Rwkv6 || kind == ArchKind::Rwkv7;
+    return kind == ArchKind::Rwkv6 || kind == ArchKind::Rwkv6Qwen2 ||
+           kind == ArchKind::Rwkv7 || kind == ArchKind::Arwkv7;
 }
 
 struct Z10fHybridExtraLayerWeights {
@@ -61,6 +66,8 @@ struct Z10fHybridExtraLayerWeights {
     ggml_tensor * shortconv_in_proj  = nullptr;
     ggml_tensor * shortconv_out_proj = nullptr;
     ggml_tensor * attn_gate          = nullptr;
+    ggml_tensor * attn_sub_norm      = nullptr;
+    ggml_tensor * ffn_sub_norm       = nullptr;
     ggml_tensor * ffn_latent_down    = nullptr;
     ggml_tensor * ffn_latent_up      = nullptr;
 
@@ -108,6 +115,7 @@ struct Z10fHybridExtraWeights {
     std::vector<Z10fHybridExtraLayerWeights> layers;
     ssm::SsmHybridConfig                     ssm_cfg{};
     rwkv::RwkvConfig                         rwkv_cfg{};
+    bool                                     bitnet_relu_sqr = false;
 };
 
 using HybridRegisterFn = std::function<MaterializeResult(const std::string &, bool, ggml_tensor *&)>;

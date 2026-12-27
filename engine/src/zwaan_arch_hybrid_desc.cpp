@@ -525,6 +525,8 @@ const char * hybrid_arch_kind_name(ArchKind kind) {
         case ArchKind::Rwkv6:         return "rwkv6";
         case ArchKind::Rwkv6Qwen2:    return "rwkv6qwen2";
         case ArchKind::Rwkv7:         return "rwkv7";
+        case ArchKind::Arwkv7:        return "arwkv7";
+        case ArchKind::Plamo2:        return "plamo2";
         case ArchKind::BitNet:        return "bitnet";
         case ArchKind::Bert:          return "bert";
         case ArchKind::NomicBert:     return "nomic-bert";
@@ -562,6 +564,8 @@ ArchValidationResult validate_ssm_rwkv_bitnet_encoder_arch(
     else if (a == "rwkv6")         { d.kind = ArchKind::Rwkv6; }
     else if (a == "rwkv6qwen2")    { d.kind = ArchKind::Rwkv6Qwen2; }
     else if (a == "rwkv7")         { d.kind = ArchKind::Rwkv7; }
+    else if (a == "arwkv7")        { d.kind = ArchKind::Arwkv7; }
+    else if (a == "plamo2")        { d.kind = ArchKind::Plamo2; }
     else if (a == "bitnet")        { d.kind = ArchKind::BitNet; }
     else if (a == "bert")          { d.kind = ArchKind::Bert; }
     else if (a == "nomic-bert")    { d.kind = ArchKind::NomicBert; }
@@ -576,8 +580,11 @@ ArchValidationResult validate_ssm_rwkv_bitnet_encoder_arch(
     int32_t dt = -1;
     ArchValidationResult r{true, {}};
 
-    // 1. RWKV-6 / RWKV-7
-    if (d.kind == ArchKind::Rwkv6 || d.kind == ArchKind::Rwkv6Qwen2 || d.kind == ArchKind::Rwkv7) {
+    // 1. RWKV-6 / RWKV-6-Qwen2 / RWKV-7 / ARWKV-7
+    if (d.kind == ArchKind::Rwkv6 || d.kind == ArchKind::Rwkv6Qwen2 ||
+        d.kind == ArchKind::Rwkv7 || d.kind == ArchKind::Arwkv7) {
+        const bool is_v7         = (d.kind == ArchKind::Rwkv7 || d.kind == ArchKind::Arwkv7);
+        const bool is_hybrid_mlp = (d.kind == ArchKind::Rwkv6Qwen2 || d.kind == ArchKind::Arwkv7);
         rwkv::RwkvConfig rc;
         r = rwkv::extract_rwkv_config(model, d.kind, rc);
         if (!r) { return r; }
@@ -587,13 +594,13 @@ ArchValidationResult validate_ssm_rwkv_bitnet_encoder_arch(
         d.n_ff     = rc.n_ff;
         d.n_ctx_train = m.context_length > 0 ? m.context_length : 0;
         d.norm_eps = rc.norm_eps;
-        d.norm_kind = NormKind::LayerNorm;
+        d.norm_kind = is_hybrid_mlp ? NormKind::RmsNorm : NormKind::LayerNorm;
         d.rope_mode = RopeMode::None;
         d.hybrid.enabled = true;
         d.hybrid.is_recurrent_layer.assign(static_cast<size_t>(d.n_layers), 1u);
         d.kv_source_layer.assign(static_cast<size_t>(d.n_layers), -2);
         auto & rs = d.recurrent;
-        rs.kind = (d.kind == ArchKind::Rwkv7) ? RecurrentStateKind::Rwkv7 : RecurrentStateKind::Rwkv6;
+        rs.kind = is_v7 ? RecurrentStateKind::Rwkv7 : RecurrentStateKind::Rwkv6;
         rs.recurrent_layers  = static_cast<uint32_t>(d.n_layers);
         rs.wkv_head_size     = static_cast<uint64_t>(rc.wkv_head_size);
         rs.shortconv_l_cache = static_cast<uint64_t>(rc.token_shift_count);
@@ -602,12 +609,16 @@ ArchValidationResult validate_ssm_rwkv_bitnet_encoder_arch(
         rs.state_bytes_seq   = rs.conv_bytes_seq + rs.ssm_bytes_seq;
         r = chk2d(model, "token_embd.weight", d.n_embd, d.n_vocab, true, present, d.token_embd_dtype, d.tensor_dtype_counts);
         if (!r) { return r; }
-        r = chk1d(model, "token_embd_norm.weight", d.n_embd, true, true, present, d.tensor_dtype_counts);
-        if (!r) { return r; }
+        if (!is_hybrid_mlp) {
+            r = chk1d(model, "token_embd_norm.weight", d.n_embd, true, true, present, d.tensor_dtype_counts);
+            if (!r) { return r; }
+        }
         r = chk1d(model, "output_norm.weight", d.n_embd, true, true, present, d.tensor_dtype_counts);
         if (!r) { return r; }
-        r = chk2d(model, "output.weight", d.n_embd, d.n_vocab, true, present, d.output_dtype, d.tensor_dtype_counts);
+        bool has_out = false;
+        r = chk2d(model, "output.weight", d.n_embd, d.n_vocab, !is_hybrid_mlp, has_out, d.output_dtype, d.tensor_dtype_counts);
         if (!r) { return r; }
+        if (!has_out) { d.tie_word_embeddings = true; d.output_dtype = d.token_embd_dtype; }
         uint64_t dig = 14695981039346656037ULL;
         for (int64_t il = 0; il < d.n_layers; ++il) {
             const std::string p = "blk." + std::to_string(il) + ".";
@@ -619,10 +630,18 @@ ArchValidationResult validate_ssm_rwkv_bitnet_encoder_arch(
             if (!r) { return r; }
             r = chk2d(model, p + "time_mix_output.weight", d.n_embd, d.n_embd, true, present, dt, d.tensor_dtype_counts);
             if (!r) { return r; }
-            if (d.kind == ArchKind::Rwkv7) {
+            if (is_v7) {
                 r = chk1d(model, p + "time_mix_k_k.weight", d.n_embd, true, true, present, d.tensor_dtype_counts);
                 if (!r) { return r; }
                 r = chk1d(model, p + "time_mix_r_k.weight", d.n_embd, true, true, present, d.tensor_dtype_counts);
+                if (!r) { return r; }
+            }
+            if (is_hybrid_mlp) {
+                r = chk2d(model, p + "ffn_gate.weight", d.n_embd, d.n_ff, true, present, dt, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk2d(model, p + "ffn_up.weight", d.n_embd, d.n_ff, true, present, dt, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk2d(model, p + "ffn_down.weight", d.n_ff, d.n_embd, true, present, dt, d.tensor_dtype_counts);
                 if (!r) { return r; }
             }
             dig = fnv1a_u64(dig, 1u);
@@ -674,13 +693,27 @@ ArchValidationResult validate_ssm_rwkv_bitnet_encoder_arch(
             return fail("bitnet requires positive block_count, embedding_length, feed_forward_length, head_count, key_length, vocab_size");
         }
         d.n_layers = m.block_count; d.n_embd = m.embedding_length; d.n_ff = m.feed_forward_length;
+        d.n_ctx_train = m.context_length > 0 ? m.context_length : 0;
         d.n_head = m.head_count; d.n_head_kv = m.head_count_kv > 0 ? m.head_count_kv : m.head_count;
         d.head_dim_k = m.key_length; d.head_dim_v = m.key_length; d.n_vocab = m.vocab_size;
+        d.head_dim_k_per_layer.assign(static_cast<size_t>(d.n_layers), d.head_dim_k);
+        d.head_dim_v_per_layer.assign(static_cast<size_t>(d.n_layers), d.head_dim_v);
+        d.n_head_kv_per_layer.assign(static_cast<size_t>(d.n_layers), d.n_head_kv);
+        d.is_swa_layer.assign(static_cast<size_t>(d.n_layers), 0u);
+        d.kv_source_layer.assign(static_cast<size_t>(d.n_layers), -1);
+        d.rope_mode = RopeMode::Normal;
+        d.rope_dim = m.rope_dim_count > 0 ? m.rope_dim_count : m.key_length;
+        d.rope_freq_base = m.rope_freq_base > 0.0f ? m.rope_freq_base : 10000.0f;
+        d.rope_freq_scale = 1.0f;
         d.norm_eps = m.rms_norm_eps > 0.0f ? m.rms_norm_eps : 1e-5f;
         r = chk2d(model, "token_embd.weight", d.n_embd, d.n_vocab, true, present, d.token_embd_dtype, d.tensor_dtype_counts);
         if (!r) { return r; }
         r = chk1d(model, "output_norm.weight", d.n_embd, true, true, present, d.tensor_dtype_counts);
         if (!r) { return r; }
+        bool has_out = false;
+        r = chk2d(model, "output.weight", d.n_embd, d.n_vocab, false, has_out, d.output_dtype, d.tensor_dtype_counts);
+        if (!r) { return r; }
+        if (!has_out) { d.tie_word_embeddings = true; d.output_dtype = d.token_embd_dtype; }
         for (int64_t il = 0; il < d.n_layers; ++il) {
             const std::string p = "blk." + std::to_string(il) + ".";
             r = chk1d(model, p + "attn_sub_norm.weight", d.n_embd, true, true, present, d.tensor_dtype_counts);
@@ -726,7 +759,8 @@ ArchValidationResult validate_ssm_rwkv_bitnet_encoder_arch(
     d.kv_source_layer.assign(static_cast<size_t>(d.n_layers), -1);
 
     auto & rs = d.recurrent;
-    const bool is_m1   = (d.kind == ArchKind::Mamba || d.kind == ArchKind::Jamba);
+    const bool is_m1     = (d.kind == ArchKind::Mamba || d.kind == ArchKind::Jamba || d.kind == ArchKind::Plamo2);
+    const bool is_plamo2 = (d.kind == ArchKind::Plamo2);
     const bool is_lfm  = (d.kind == ArchKind::Lfm2 || d.kind == ArchKind::Lfm2Moe);
     const bool is_kimi = (d.kind == ArchKind::KimiLinear);
     rs.kind = is_lfm ? RecurrentStateKind::ShortConv : (is_kimi ? RecurrentStateKind::DeltaNet : RecurrentStateKind::SsmMamba);
@@ -780,6 +814,27 @@ ArchValidationResult validate_ssm_rwkv_bitnet_encoder_arch(
                 if (!r) { return r; }
                 rs.conv_bytes_seq += static_cast<uint64_t>(3 * (sc.ssm_conv_kernel - 1) * d_in) * sizeof(float);
                 rs.ssm_bytes_seq  += static_cast<uint64_t>(sc.kda_head_dim * sc.kda_head_dim * sc.n_head) * sizeof(float);
+            } else if (is_plamo2) {
+                if (sc.ssm_conv_kernel < 2 || sc.ssm_inner_size <= 0 || sc.ssm_state_size <= 0 || sc.ssm_time_step_rank <= 0) {
+                    return fail("plamo2 requires valid ssm.{conv_kernel>=2,inner_size,state_size,time_step_rank}");
+                }
+                const int64_t dt_dim = std::max<int64_t>(64, d.n_embd / 16);
+                r = chk2d(model, p + "ssm_in.weight", d.n_embd, 2 * sc.ssm_inner_size, true, present, dt, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk2d(model, p + "ssm_conv1d.weight", sc.ssm_conv_kernel, sc.ssm_inner_size, true, present, dt, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk2d(model, p + "ssm_x.weight", sc.ssm_inner_size, dt_dim + 2 * sc.ssm_state_size, true, present, dt, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk2d(model, p + "ssm_dt.weight", dt_dim, sc.ssm_time_step_rank, true, present, dt, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk1d(model, p + "ssm_a", sc.ssm_time_step_rank, true, true, present, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk1d(model, p + "ssm_d", sc.ssm_time_step_rank, true, true, present, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = chk2d(model, p + "ssm_out.weight", sc.ssm_inner_size, d.n_embd, true, present, dt, d.tensor_dtype_counts);
+                if (!r) { return r; }
+                rs.conv_bytes_seq += static_cast<uint64_t>((sc.ssm_conv_kernel - 1) * sc.ssm_inner_size) * sizeof(float);
+                rs.ssm_bytes_seq  += static_cast<uint64_t>(sc.ssm_state_size * sc.ssm_inner_size) * sizeof(float);
             } else if (is_m1) {
                 if (sc.ssm_conv_kernel < 2 || sc.ssm_inner_size <= 0 || sc.ssm_state_size <= 0 || sc.ssm_time_step_rank <= 0) {
                     return fail(a + " requires valid ssm.{conv_kernel>=2,inner_size,state_size,time_step_rank}");

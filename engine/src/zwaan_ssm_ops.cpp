@@ -297,8 +297,9 @@ bool build_recurrent_store_config(
     out_cfg.layers.resize(static_cast<size_t>(desc.n_layers));
 
     const int64_t conv_cols_ssm = desc.recurrent.conv_kernel > 1 ? static_cast<int64_t>(desc.recurrent.conv_kernel - 1) : 0;
-    const bool is_mamba1 = (desc.kind == ArchKind::Mamba || desc.kind == ArchKind::Jamba);
-    const bool is_rwkv   = (desc.kind == ArchKind::Rwkv6 || desc.kind == ArchKind::Rwkv6Qwen2 || desc.kind == ArchKind::Rwkv7);
+    const bool is_mamba1 = (desc.kind == ArchKind::Mamba || desc.kind == ArchKind::Jamba || desc.kind == ArchKind::Plamo2);
+    const bool is_rwkv   = (desc.kind == ArchKind::Rwkv6 || desc.kind == ArchKind::Rwkv6Qwen2 ||
+                            desc.kind == ArchKind::Rwkv7 || desc.kind == ArchKind::Arwkv7);
     const bool is_lfm    = (desc.kind == ArchKind::Lfm2 || desc.kind == ArchKind::Lfm2Moe);
     const bool is_kimi   = (desc.kind == ArchKind::KimiLinear);
 
@@ -402,7 +403,7 @@ ArchValidationResult extract_ssm_hybrid_config(
     c.ssm_inner_size     = m.ssm_inner_size;
     c.ssm_state_size     = m.ssm_state_size;
     c.ssm_time_step_rank = m.ssm_time_step_rank;
-    c.ssm_group_count    = m.ssm_group_count > 0 ? m.ssm_group_count : 1;
+    c.ssm_group_count    = (kind == ArchKind::Plamo2) ? 0 : (m.ssm_group_count > 0 ? m.ssm_group_count : 1);
     c.ssm_dt_b_c_rms     = model.kv_bool(p + ".ssm.dt_b_c_rms").value_or(false);
     c.shortconv_l_cache  = m.shortconv_l_cache;
     c.kda_head_dim       = model.kv_i64(p + ".kda.head_dim").value_or(0);
@@ -444,8 +445,9 @@ ArchValidationResult extract_ssm_hybrid_config(
     }
 
     c.use_rope         = (kind == ArchKind::FalconH1 || kind == ArchKind::Lfm2 || kind == ArchKind::Lfm2Moe ||
+                          kind == ArchKind::Plamo2 ||
                           (kind == ArchKind::GraniteHybrid && model.kv_bool(p + ".rope.scaling.finetuned").value_or(true)));
-    c.use_qk_norm      = (kind == ArchKind::Lfm2 || kind == ArchKind::Lfm2Moe);
+    c.use_qk_norm      = (kind == ArchKind::Lfm2 || kind == ArchKind::Lfm2Moe || kind == ArchKind::Plamo2);
     c.use_relu_sqr_ffn = (kind == ArchKind::NemotronH || kind == ArchKind::NemotronHMoe);
 
     c.layer_kinds.resize(static_cast<size_t>(c.n_layers));
@@ -473,6 +475,8 @@ ArchValidationResult extract_ssm_hybrid_config(
         } else if (kind == ArchKind::Lfm2 || kind == ArchKind::Lfm2Moe) {
             c.layer_kinds[i] = (hkv_i == 0) ? HybridLayerKind::ShortConv : HybridLayerKind::Attention;
             c.is_moe_layer[i] = (c.moe.enabled && il >= c.leading_dense_blocks) ? 1u : 0u;
+        } else if (kind == ArchKind::Plamo2) {
+            c.layer_kinds[i] = (hkv_i == 0) ? HybridLayerKind::Mamba1 : HybridLayerKind::Attention;
         } else if (kind == ArchKind::KimiLinear) {
             c.layer_kinds[i] = (hkv_i == 0) ? HybridLayerKind::Kda : HybridLayerKind::MlaAttention;
             c.is_moe_layer[i] = (c.moe.enabled && il >= c.leading_dense_blocks) ? 1u : 0u;

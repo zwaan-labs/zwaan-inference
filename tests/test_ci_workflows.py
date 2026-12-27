@@ -498,25 +498,12 @@ def test_workflow_container_images_are_digest_pinned():
                 )
 
 
-def test_windows_macos_ci_apply_pr33386_consistently():
-    patch_path = "engine/patches/ggml-cpu-q40-repack-pr33386.patch"
-    wci = yaml.safe_load((WORKFLOWS_DIR / "windows-ci.yml").read_text(encoding="utf-8"))
-    for job_name in ("windows-cpu", "linux-cpu-golden", "windows-cuda-dryrun"):
-        assert patch_path in str(wci["jobs"][job_name]["steps"]), (
-            f"windows-ci.yml:{job_name} missing {patch_path}"
-        )
-
-    rwin = yaml.safe_load((WORKFLOWS_DIR / "release-windows.yml").read_text(encoding="utf-8"))
-    for job_name in ("build-windows-cpu", "build-windows-cuda"):
-        assert patch_path in str(rwin["jobs"][job_name]["steps"]), (
-            f"release-windows.yml:{job_name} missing {patch_path}"
-        )
-
-    mci = yaml.safe_load((WORKFLOWS_DIR / "macos-ci.yml").read_text(encoding="utf-8"))
-    for job_name in ("macos-native", "macos-parity-compare"):
-        assert patch_path in str(mci["jobs"][job_name]["steps"]), (
-            f"macos-ci.yml:{job_name} missing {patch_path}"
-        )
+def test_no_workflow_applies_removed_pr33386_patch():
+    patch_token = "ggml-cpu-q40-repack-pr33386.patch"
+    assert not (REPO / "engine" / "patches" / patch_token).exists()
+    for wf in sorted(WORKFLOWS_DIR.glob("*.yml")):
+        text = wf.read_text(encoding="utf-8")
+        assert patch_token not in text, f"{wf.name} must not reference removed {patch_token}"
 
 
 def test_cuda_sharded_build_workflow_is_opt_in_and_isolated():

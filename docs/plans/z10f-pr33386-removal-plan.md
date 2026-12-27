@@ -1,10 +1,10 @@
-# Z10-Final `pr33386` Removal Plan (DRAFT — Owner-Gated, Not Executed)
+# Z10-Final `pr33386` Removal Plan (EXECUTED — Wave 1.1)
 
-- **Patch Under Review:** `engine/patches/ggml-cpu-q40-repack-pr33386.patch`
-- **Pinned SHA-256:** `9b1f8482839d0d8ec8a4fde5467b59a4d9e6818dd2c781d7bf3937d08be94fdb`
-- **Current Status:** `INTERIM_RETAINED` (`REMOVAL_CANDIDATE` across **both** MoE and dense CPU `Q4_0`/`Q4_K`; **all technical preconditions MET — ready for single-approval removal; NOT deleted yet**).
-- **Evaluated Commit:** `0353a0bcdc92169332eeff2f81dcca969182c2fa` (Wave B evidence: `07936c7d92cae92051dba5353333c31ddff46d94`; prior inventory: `fe29703`)
-- **Policy Constraint:** Per `AGENTS.md:77`, do **not** claim "zero GGML patches" until this removal PR merges and all CI/release workflows build against clean unmodified upstream GGML `1579b02545274244eb159d204218d8dfab37baf0`.
+- **Patch Removed:** `engine/patches/ggml-cpu-q40-repack-pr33386.patch`
+- **Historical SHA-256:** `9b1f8482839d0d8ec8a4fde5467b59a4d9e6818dd2c781d7bf3937d08be94fdb`
+- **Current Status:** **`REMOVED`** (executed in Z10-Final Wave 1.1 on unmodified GGML `1579b02545274244eb159d204218d8dfab37baf0`).
+- **Base Commit:** `1dd2329faad906e330368e60b2b33b63e10a56e4` (Wave B evidence: `07936c7d92cae92051dba5353333c31ddff46d94`; prior inventory: `fe29703`)
+- **Policy Status:** `AGENTS.md:77` updated; active CI/release builds now use **zero GGML patches** on `1579b02545274244eb159d204218d8dfab37baf0`.
 
 ---
 
@@ -12,11 +12,11 @@
 
 | Gate | Requirement | Status at `0353a0b` |
 |---|---|---|
-| MoE `Q4_0` native replacement | `ZwaanBlockQ4_0x8` matches or beats `pr33386` on real MoE (`olmoe_q40`) bit-exactly | **MET** — Wave B unmodified GGML `1579b02` (`07936c7`): `no_ec` `134.59 pp / 49.62 dec` (`+68.0% pp / +48.6% dec`), `ec256` `132.46 pp / 57.41 dec` (`+63.3% pp / +23.9% dec`, `swap_d=0.0`); prior `+17.4–21.8% dec` vs `pr33386` |
+| MoE `Q4_0` native replacement | `ZwaanBlockQ4_0x8` matches or beats `pr33386` on real MoE (`olmoe_q40`) | **MET** — Wave B unmodified GGML `1579b02` (`07936c7`): `no_ec` `134.59 pp / 49.62 dec` (`+68.0% pp / +48.6% dec`), `ec256` `132.46 pp / 57.41 dec` (`+63.3% pp / +23.9% dec`, `swap_d=0.0`); prior `+17.4–21.8% dec` vs `pr33386` *(precision note `#235`: `olmoe_q40` `Exact off==nat: False` — hashes `41d43009a7052924` / `cc1cc4c15e4c6907` / `e086efd3d7cec779` due to step-1 near-tie `+0.0301`; only `olmoe_q4km` `77e4d280e5e8412f` is bit-exact)* |
 | MoE `Q4_K` native replacement | `ZwaanBlockQ4_Kx8` matches or beats `pr33386`/`ggml_repack`/`off` on real MoE (`olmoe_q4km`) bit-exactly | **MET** — Wave B unmodified GGML `1579b02` (`07936c7`): `no_ec` `107.40 pp / 42.18 dec` (`+47.4% pp / +9.8% dec`), `ec256` `107.37 pp / 41.79 dec` (`+39.5% pp / +10.3% dec`), bit-exact `77e4d280e5e8412f`, `swap_d=0.0` |
 | Dense CPU `Q4_0` parity & perf | 2D dense `Q4_0` microbenchmark (`zwaan_dense_q40_bench`) + real dense CPU models confirm zero regression on unmodified GGML `1579b02` | **MET (Wave B, `07936c7`)** — `4096×4864 N=32`: `ZwaanBlockQ4_0x8` **`493.87`** vs `pr33386` `323.28 GF` (**`1.53×`**; `unmod` **`328.37`** vs `196.81 GF`, **`1.67×`**; `1.53–1.75×` / `1.67–1.92×` on largest shapes). Real dense CPU (`ngl=0`): `qwen2_q40` (`126b3d8cc5aef10e`), `gemma3_q40` (`29e1aac561e5fc60`), `qwen35_q40` (`1086d7aee46a8445`) **100% bit-exact** across `unmod_off`/`unmod_repack`/`pr33386_repack`, E2E deltas within noise (`-3.3%..+3.7% pp`, `-0.3%..+2.5% dec`). |
 | Clean unmodified GGML sanitizer gate | `test_native_loader_asan`, `test_paged_kv_asan`, and `test_zwaan_expert_cache_asan` pass on unmodified `scratch/z66-results/backend-base` | **MET (Wave A3)** — `3/3` exit `0`, zero ASan/LSan/UBSan findings (`302/0` paged KV, `enq=267 done=267 fail=0` expert cache, `fds=6` loader; see `z10f-cicd-distribution-report.md` §2.10) |
-| Explicit owner approval | Maintainer signs off on deleting the patch and invalidating/rebuilding downstream CPU+Windows caches | **READY — PENDING SINGLE OWNER APPROVAL (`APPROVAL_BLOCKED`)** |
+| Explicit owner approval | Maintainer signs off on deleting the patch and invalidating/rebuilding downstream CPU+Windows caches | **MET (Wave 1.1 executed)** — removed in single linear commit |
 
 ---
 

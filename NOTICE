@@ -8,7 +8,7 @@ artificial feature or performance restrictions. Legal entity assignment (individ
 vs. future Zwaan Labs entity) remains pending maintainer/counsel review.
 
 ================================================================================
-Third-Party Software, Substrates & Interim Patches
+Third-Party Software & Compute Substrates
 ================================================================================
 
 1. GGML / llama.cpp Compute Substrate (MIT License)
@@ -23,23 +23,7 @@ Native Zwaan wheels, ZIPs, tarballs, and Docker images isolate and build only th
 `ggml/` compute substrate (`libggml`, `libggml-base`, `libggml-cpu`, optional
 `libggml-cuda`). Native artifacts contain ZERO `libllama` code or shared libraries.
 
-2. Interim CPU-Only Patch — ggml-cpu Q4_0_8x8 Repack (MIT License)
-------------------------------------------------------------------
-File: engine/patches/ggml-cpu-q40-repack-pr33386.patch
-SHA-256: 9b1f8482839d0d8ec8a4fde5467b59a4d9e6818dd2c781d7bf3937d08be94fdb
-Upstream: https://github.com/ggml-org/llama.cpp/pull/33386
-Author: MrDiyaRoy
-License: MIT License (same license as ggml-org/llama.cpp)
-Status: INTERIM (actively applied in CPU CI/release workflows and
-        `scripts/build_backend.sh`; NOT applied to the CUDA substrate cache).
-Local compatibility modifications included in the patch file:
-  (a) 0x08 nibble XOR inversion in `unpack_q4_nibbles_{avx2,avx512}` for
-      `1579b02` `make_block_q4_0x8` compatibility.
-  (b) Explicit `#include <type_traits>` and `#include <vector>`.
-  (c) Fixed stack buffers (512 * 16 int32_t) in `gemm()` with heap fallback.
-Note: The upstream PR head commit SHA is not yet recorded in the patch header.
-
-3. Rust Crate Dependencies (statically linked into `zwaan` and `zwaand`)
+2. Rust Crate Dependencies (statically linked into `zwaan` and `zwaand`)
 ------------------------------------------------------------------------
 All 146 external crates.io dependencies locked in `rust/Cargo.lock` (149 entries
 including the 3 Zwaan workspace crates) are governed by the permissive license
@@ -47,7 +31,7 @@ allowlist in `deny.toml` and `rust/deny.toml`:
   Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause,
   ISC, MIT, Unicode-3.0, Zlib.
 
-4. Python Runtime & NVIDIA CUDA Runtime Boundaries
+3. Python Runtime & NVIDIA CUDA Runtime Boundaries
 --------------------------------------------------
 The `zwaan-inference` Python package has zero third-party runtime dependencies
 (`dependencies = []` in `pyproject.toml`). Zwaan distributions do NOT bundle or
@@ -56,7 +40,7 @@ redistribute proprietary NVIDIA CUDA runtime libraries (`libcudart`, `libcublas`
 against the user's system NVIDIA driver/runtime or official NVIDIA PyPI runtime
 packages installed separately under NVIDIA's CUDA EULA.
 
-5. Temporary Reference / Oracle Adapter (NOT Bundled)
+4. Temporary Reference / Oracle Adapter (NOT Bundled)
 -----------------------------------------------------
 `integrations/llama.cpp/argus.patch`
 SHA-256: 8fbb1280b88efb3a9d1bf24b4f58478459992e6ba00d4d4be891866185a97acf

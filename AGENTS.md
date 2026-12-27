@@ -74,7 +74,7 @@ powershell -ExecutionPolicy Bypass -File tools\validation\validate-windows-gpu.p
 ## 6. Verification & Performance Reporting Rules
 
 - **Never report unverified results as passing.** Distinguish empirically verified outputs (`VERIFIED`) from unexecuted paths (`NOT TESTED`).
-- Follow [`docs/architecture/compatibility-expansion-policy.md`](docs/architecture/compatibility-expansion-policy.md) (`#60`) and [`docs/architecture/compatibility-registry.json`](docs/architecture/compatibility-registry.json) for architecture/quantization/tokenizer wave taxonomy and fail-closed support promotion. Never claim "zero GGML patches" while `engine/patches/ggml-cpu-q40-repack-pr33386.patch` remains `INTERIM_RETAINED` (`D-04`).
+- Follow [`docs/architecture/compatibility-expansion-policy.md`](docs/architecture/compatibility-expansion-policy.md) (`#60`) and [`docs/architecture/compatibility-registry.json`](docs/architecture/compatibility-registry.json) for architecture/quantization/tokenizer wave taxonomy and fail-closed support promotion. Keep the GGML compute substrate (`1579b02545274244eb159d204218d8dfab37baf0`) unmodified with zero GGML patches (the interim `pr33386` CPU patch was removed in Z10-Final Wave 1.1; never introduce new GGML patches).
 - Separate cold (dropped page cache) and warm (RAM-resident) benchmarks. Always disclose model, quantization, context, KV dtype, backend, hardware, comparison revision, and outliers.
 - Never weaken, skip, or delete existing tests solely to pass CI.
 

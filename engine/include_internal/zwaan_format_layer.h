@@ -185,7 +185,6 @@ enum class ExecutionStrategyKind : uint8_t {
     RejectUnsupported = 0,
     GgmlCpuDefault,       // canonical zero-copy mmap, unpatched GGML substrate
     ZwaanNativeQ40Simd,   // Zwaan-owned Q4_0_8x8 unsigned + AVX2/AVX-512/scalar (zero GGML patch!)
-    GgmlCpuRepackInterim, // interim upstream CPU_REPACK (requires pr33386 patch)
     GpuResident,          // full discrete/UMA GPU residency
     HeteroMoeSplit,       // split-tier CPU experts + GPU attention/shared + cache
 };
@@ -195,7 +194,6 @@ inline const char * execution_strategy_kind_name(ExecutionStrategyKind k) {
         case ExecutionStrategyKind::RejectUnsupported:    return "reject_unsupported";
         case ExecutionStrategyKind::GgmlCpuDefault:       return "ggml_cpu_default";
         case ExecutionStrategyKind::ZwaanNativeQ40Simd:   return "zwaan_native_q40_simd";
-        case ExecutionStrategyKind::GgmlCpuRepackInterim: return "ggml_cpu_repack_interim";
         case ExecutionStrategyKind::GpuResident:          return "gpu_resident";
         case ExecutionStrategyKind::HeteroMoeSplit:       return "hetero_moe_split";
     }
@@ -211,7 +209,6 @@ struct ExecutionStrategyInput {
     bool         prefer_zwaan_native    = true;
     bool         allow_repack_headroom  = false; // true ONLY when dynamic RAM/swap safety gate passed
     bool         has_avx2_or_avx512     = false;
-    bool         interim_pr33386_active = false;
     bool         force_ggml_default     = false; // explicit deterministic fallback override
     bool         silent_dequant_allowed = false; // always false under D-10
 };
@@ -257,16 +254,6 @@ inline ExecutionStrategyDecision select_execution_strategy(const ExecutionStrate
         out.preferred_layout = TensorLayoutKind::ZwaanQ4_0_8x8_U4;
         out.uses_ggml_patch  = false;
         out.reason           = "zwaan_native_q40_unmodified_ggml";
-        return out;
-    }
-    if (in.interim_pr33386_active && in.is_routed_moe_expert && in.allow_repack_headroom &&
-        (in.weight_type_id == 2 /* Q4_0 */ || in.weight_type_id == 12 /* Q4_K */) &&
-        in.ne1 > 0 && (in.ne1 % 8) == 0) {
-        out.strategy         = ExecutionStrategyKind::GgmlCpuRepackInterim;
-        out.preferred_layout = TensorLayoutKind::GgmlRepackLegacy;
-        out.uses_ggml_patch  = true;
-        out.fallback_applied = true;
-        out.reason           = "interim_pr33386_repack";
         return out;
     }
     out.strategy         = ExecutionStrategyKind::GgmlCpuDefault;

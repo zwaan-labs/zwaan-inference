@@ -18,7 +18,6 @@ namespace zwaan::native {
 enum class TensorLayoutKind : uint8_t {
     CanonicalRowMajor = 0, // unmodified source layout (zero-copy mmap or flat row-major)
     ZwaanQ4_0_8x8_U4,      // Zwaan-owned 8-row interleaved unsigned Q4_0 nibbles (no XOR-8 in hot loop)
-    GgmlRepackLegacy,      // interim upstream GGML CPU_REPACK (pre-XORed Q4_0x8; requires pr33386 patch)
     DeviceOpaque,          // GPU backend buffer (opaque driver/runtime layout)
 };
 
@@ -26,7 +25,6 @@ inline const char * tensor_layout_kind_name(TensorLayoutKind k) {
     switch (k) {
         case TensorLayoutKind::CanonicalRowMajor: return "canonical_row_major";
         case TensorLayoutKind::ZwaanQ4_0_8x8_U4:  return "zwaan_q4_0_8x8_u4";
-        case TensorLayoutKind::GgmlRepackLegacy:  return "ggml_repack_legacy";
         case TensorLayoutKind::DeviceOpaque:      return "device_opaque";
     }
     return "unknown";

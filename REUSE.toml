@@ -51,20 +51,7 @@ SPDX-License-Identifier = "Apache-2.0"
 [[annotations]]
 path = [".reuse/LICENSES/MIT.txt", "LICENSES/MIT.txt"]
 precedence = "override"
-SPDX-FileCopyrightText = [
-    "2023-2026 The ggml authors",
-    "MrDiyaRoy (ggml-org/llama.cpp PR #33386)",
-]
-SPDX-License-Identifier = "MIT"
-
-# Interim CPU-only GGML patch (MIT upstream + local 1579b02 compatibility fixes).
-[[annotations]]
-path = "engine/patches/ggml-cpu-q40-repack-pr33386.patch"
-precedence = "override"
-SPDX-FileCopyrightText = [
-    "MrDiyaRoy (ggml-org/llama.cpp PR #33386)",
-    "2026 Muhammed Emin Çelik (local 1579b02 compatibility fixes)",
-]
+SPDX-FileCopyrightText = "2023-2026 The ggml authors"
 SPDX-License-Identifier = "MIT"
 
 # Temporary reference/oracle patch (diff context from MIT llama.cpp + Zwaan changes).

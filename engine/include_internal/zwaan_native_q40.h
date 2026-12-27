@@ -5,7 +5,7 @@
 // Links strictly against UNMODIFIED libggml / libggml-base (executes across GGML's
 // persistent thread pool via GGML_OP_CUSTOM `(ith, nth)` when invoked inside a graph).
 //
-// Layout advantage over upstream PR #33386:
+// Layout advantage over retired interim upstream PR #33386:
 //   - Same compact 144 B per 8x32 tile as 8 raw block_q4_0 blocks (1.000x payload).
 //   - Packs UN-XORED unsigned [0..15] nibbles natively -> zero XOR 0x08 in hot loop
 //     (and provides explicit `^0x08` conversion when ingesting GGML's pre-XORed Q4_0x8).

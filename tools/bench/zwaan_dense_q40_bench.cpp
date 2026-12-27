@@ -133,7 +133,7 @@ bool bench_one(ggml_backend_t cpu_be, ggml_backend_buffer_type_t repack_buft,
     ggml_backend_buffer_free(b_zw);
     ggml_free(ctx_zw);
 
-    // 3. GGML CPU_REPACK (unmodified or pr33386 depending on LD_LIBRARY_PATH).
+    // 3. Unmodified GGML CPU_REPACK (when supported by LD_LIBRARY_PATH backend).
     double ms_rp = -1.0, cos_rp = 0.0, mad_rp = 0.0;
     bool has_rp = false;
     if (repack_buft) {

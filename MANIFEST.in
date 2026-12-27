@@ -13,7 +13,6 @@ recursive-include .reuse/LICENSES *.txt
 recursive-include include *.h
 recursive-include engine CMakeLists.txt *.h *.cpp
 recursive-include engine/cmake *.cmake CMakeLists.txt
-include engine/patches/ggml-cpu-q40-repack-pr33386.patch
 include scripts/build_backend.sh
 include tools/packaging/*.py
 include tools/packaging/*.cmd

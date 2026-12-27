@@ -19,8 +19,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
-PR33386_REL = "engine/patches/ggml-cpu-q40-repack-pr33386.patch"
-PR33386_SHA256 = "9b1f8482839d0d8ec8a4fde5467b59a4d9e6818dd2c781d7bf3937d08be94fdb"
+REMOVED_PR33386_REL = "engine/patches/ggml-cpu-q40-repack-pr33386.patch"
 
 REQUIRED_MANIFEST_FILES = (
     "LICENSE",
@@ -33,7 +32,6 @@ REQUIRED_MANIFEST_FILES = (
     "LICENSES/MIT.txt",
     ".reuse/LICENSES/Apache-2.0.txt",
     ".reuse/LICENSES/MIT.txt",
-    "engine/patches/ggml-cpu-q40-repack-pr33386.patch",
     "scripts/build_backend.sh",
     "tools/packaging/generate_sbom.py",
     "tools/packaging/verify_provenance.py",
@@ -61,11 +59,9 @@ REQUIRED_MANIFEST_EXCLUDES = (
 REQUIRED_NOTICE_TOKENS = (
     "Apache License, Version 2.0",
     "The ggml authors",
-    "MrDiyaRoy",
     "nootxlm",
     "Benny Labs",
     "project-zero",
-    PR33386_SHA256,
 )
 
 DISALLOWED_LICENSE_MARKERS = ("GPL", "LGPL", "AGPL", "SSPL", "BSL-1.1", "CC-BY-NC")
@@ -204,11 +200,13 @@ def check_notice_and_licenses(repo_root: Path) -> list[str]:
         for tok in REQUIRED_NOTICE_TOKENS:
             if tok not in notice_txt:
                 errors.append(f"NOTICE missing required attribution token: {tok!r}")
-    patch = repo_root / PR33386_REL
-    if patch.is_file():
-        actual = _sha256(patch)
-        if actual != PR33386_SHA256:
-            errors.append(f"{PR33386_REL} SHA-256 mismatch: expected {PR33386_SHA256}, got {actual}")
+    if (repo_root / REMOVED_PR33386_REL).exists():
+        errors.append(f"Removed interim patch must not exist: {REMOVED_PR33386_REL}")
+    wf_dir = repo_root / ".github" / "workflows"
+    if wf_dir.is_dir():
+        for wf in sorted(wf_dir.glob("*.yml")):
+            if "ggml-cpu-q40-repack-pr33386.patch" in wf.read_text(encoding="utf-8"):
+                errors.append(f"Workflow still references removed patch {REMOVED_PR33386_REL}: {wf.name}")
     return errors
 
 
@@ -417,7 +415,12 @@ def run_self_test(repo_root: Path) -> int:
         (td / "MANIFEST.in").write_text("include LICENSE\n", encoding="utf-8")
         assert check_manifest(td), "Failed to catch incomplete MANIFEST.in"
 
-    print(f"PASS: verify_provenance.py self-test (live files_checked={live['files_checked']}, negative_cases=6)")
+        bad_patch = td / REMOVED_PR33386_REL
+        bad_patch.parent.mkdir(parents=True, exist_ok=True)
+        bad_patch.write_text("stale patch\n", encoding="utf-8")
+        assert check_notice_and_licenses(td), "Failed to catch resurrected pr33386 patch"
+
+    print(f"PASS: verify_provenance.py self-test (live files_checked={live['files_checked']}, negative_cases=7)")
     return 0
 
 

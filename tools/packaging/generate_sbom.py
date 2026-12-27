@@ -5,8 +5,7 @@ Covers:
   - Root package metadata (`pyproject.toml`, `rust/Cargo.toml`)
   - Python runtime dependencies (`dependencies = []`) and optional/dev extras
   - Locked Rust workspace and crates.io packages (`rust/Cargo.lock`)
-  - Isolated GGML compute substrate pin (`LLAMA_CPP_REV` from `.github/workflows/ci.yml`)
-  - Interim CPU patch provenance (`engine/patches/ggml-cpu-q40-repack-pr33386.patch` SHA-256)
+  - Isolated GGML compute substrate pin (`LLAMA_CPP_REV` from `.github/workflows/ci.yml`, `ggml_patches=0`)
   - Excluded reference/oracle patch metadata (`integrations/llama.cpp/argus.patch` SHA-256)
 
 Stdlib-only; deterministic output when SOURCE_DATE_EPOCH or git HEAD timestamp is fixed.
@@ -28,8 +27,6 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
-PR33386_REL = "engine/patches/ggml-cpu-q40-repack-pr33386.patch"
-PR33386_UPSTREAM = "https://github.com/ggml-org/llama.cpp/pull/33386"
 ARGUS_PATCH_REL = "integrations/llama.cpp/argus.patch"
 GGML_REPO_URL = "https://github.com/ggml-org/llama.cpp.git"
 DEFAULT_EPOCH_ISO = "1970-01-01T00:00:00Z"
@@ -93,8 +90,6 @@ def collect_inventory(repo_root: Path) -> dict[str, Any]:
         )
 
     ggml_rev = parse_llama_cpp_rev(repo_root)
-    pr33386_path = repo_root / PR33386_REL
-    pr33386_sha = sha256_file(pr33386_path) if pr33386_path.is_file() else ""
     argus_path = repo_root / ARGUS_PATCH_REL
     argus_sha = sha256_file(argus_path) if argus_path.is_file() else ""
 
@@ -111,7 +106,7 @@ def collect_inventory(repo_root: Path) -> dict[str, Any]:
         },
         "rust_packages": rust_pkgs,
         "ggml_rev": ggml_rev,
-        "pr33386_sha256": pr33386_sha,
+        "ggml_patches": 0,
         "argus_patch_sha256": argus_sha,
         "timestamp": resolve_timestamp(repo_root),
     }
@@ -206,30 +201,11 @@ def build_cyclonedx(inv: dict[str, Any]) -> dict[str, Any]:
             "properties": [
                 {"name": "zwaan:ecosystem", "value": "cpp"},
                 {"name": "zwaan:isolation", "value": "ggml-only-zero-libllama"},
+                {"name": "zwaan:ggml_patches", "value": "0"},
             ],
         }
     )
     root_depends_on.append(ggml_ref)
-
-    if inv["pr33386_sha256"]:
-        patch_ref = f"patch:ggml-cpu-q40-repack-pr33386@{inv['pr33386_sha256'][:16]}"
-        components.append(
-            {
-                "type": "file",
-                "bom-ref": patch_ref,
-                "name": PR33386_REL,
-                "version": inv["pr33386_sha256"][:16],
-                "hashes": [{"alg": "SHA-256", "content": inv["pr33386_sha256"]}],
-                "licenses": [{"license": {"id": "MIT"}}],
-                "scope": "optional",
-                "externalReferences": [{"type": "advisories", "url": PR33386_UPSTREAM}],
-                "properties": [
-                    {"name": "zwaan:ecosystem", "value": "cpp-patch"},
-                    {"name": "zwaan:author", "value": "MrDiyaRoy"},
-                    {"name": "zwaan:status", "value": "interim-active-cpu-ci-release-only"},
-                ],
-            }
-        )
 
     if inv["argus_patch_sha256"]:
         components.append(
@@ -253,7 +229,7 @@ def build_cyclonedx(inv: dict[str, Any]) -> dict[str, Any]:
     rust_digest = hashlib.sha256(
         "\n".join(f"{p['name']}@{p['version']}:{p['checksum']}" for p in inv["rust_packages"]).encode("utf-8")
     ).hexdigest()
-    seed = f"cyclonedx|{inv['name']}|{inv['semver_version']}|{inv['ggml_rev']}|{inv['pr33386_sha256']}|{rust_digest}"
+    seed = f"cyclonedx|{inv['name']}|{inv['semver_version']}|{inv['ggml_rev']}|patches={inv['ggml_patches']}|{rust_digest}"
     return {
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
@@ -366,23 +342,6 @@ def build_spdx(inv: dict[str, Any]) -> dict[str, Any]:
     )
 
     files: list[dict[str, Any]] = []
-    if inv["pr33386_sha256"]:
-        fid = "SPDXRef-Patch-PR33386"
-        files.append(
-            {
-                "SPDXID": fid,
-                "fileName": PR33386_REL,
-                "checksums": [{"algorithm": "SHA256", "checksumValue": inv["pr33386_sha256"]}],
-                "licenseConcluded": "MIT",
-                "licenseInfoInFiles": ["MIT"],
-                "copyrightText": "MrDiyaRoy (ggml-org/llama.cpp PR #33386); local 1579b02 compatibility fixes",
-                "comment": "Interim CPU-only patch applied in CPU CI/release workflows and scripts/build_backend.sh.",
-            }
-        )
-        relationships.append(
-            {"spdxElementId": ggml_id, "relationshipType": "PATCH_APPLIED", "relatedSpdxElement": fid}
-        )
-
     if inv["argus_patch_sha256"]:
         fid = "SPDXRef-Patch-Argus-Oracle"
         files.append(
@@ -435,7 +394,7 @@ def run_self_test(repo_root: Path) -> int:
     assert inv1["python_runtime_deps"] == [], f"Unexpected Python runtime deps: {inv1['python_runtime_deps']}"
     assert len(inv1["rust_packages"]) >= 140, f"Unexpected Cargo.lock package count: {len(inv1['rust_packages'])}"
     assert inv1["ggml_rev"] == "1579b02545274244eb159d204218d8dfab37baf0"
-    assert len(inv1["pr33386_sha256"]) == 64
+    assert inv1["ggml_patches"] == 0
 
     with tempfile.TemporaryDirectory() as tmp:
         out_dir = Path(tmp)
@@ -465,7 +424,7 @@ def run_self_test(repo_root: Path) -> int:
     print(
         f"PASS: generate_sbom.py self-test "
         f"(rust_pkgs={len(inv1['rust_packages'])}, py_runtime_deps=0, "
-        f"ggml_rev={inv1['ggml_rev'][:12]}, pr33386_sha256={inv1['pr33386_sha256'][:12]}, "
+        f"ggml_rev={inv1['ggml_rev'][:12]}, ggml_patches={inv1['ggml_patches']}, "
         f"cdx_sha256={hashlib.sha256(cdx1.encode('utf-8')).hexdigest()[:12]}, "
         f"spdx_sha256={hashlib.sha256(spdx1.encode('utf-8')).hexdigest()[:12]})"
     )

@@ -1,7 +1,7 @@
 # Z10-Final F9 CI/CD & Distribution Readiness Report
 
 - **Branch / Worktree:** `sprint/z10f-consolidate` (`scratch/wt-zwaan-z10f-consolidate`)
-- **Evaluated Integrated Commit:** `c27d79f05e189d0280474596e668dbfec0088d7e` (prior gates: `5031112`, `c6f5e8c`, `17ff7fc`, initial pass `e5c3b3f`)
+- **Evaluated Integrated Commit:** `0353a0bcdc92169332eeff2f81dcca969182c2fa` (prior gates: `fe29703`, `c27d79f`, `5031112`, `c6f5e8c`, `17ff7fc`, initial pass `e5c3b3f`)
 - **Hard Guardrails Honored:** Zero CI gates weakened; zero version bumps (`pyproject.toml`, `rust/Cargo.toml` read-only); zero PyPI/GitHub publishes, tags, or remote mutations; zero fabricated GPU/platform passes.
 
 ---
@@ -145,6 +145,16 @@ All three sanitizer binaries built with `-std=c++17 -g -O1 -fsanitize=address,un
 | `/tmp/z10f_expert_cache_asan` (`ci.yml:301-307` exact `EC_PROD_SRCS`) | `load_backend: loaded CPU backend from .../scratch/z66-results/backend-base/libggml-cpu-icelake.so`, `[ec-runtime-lfu] enq=267 done=267 evict=267 busy=120 null_sync=100 fail=0`, `[cpu-split-runtime] parity=0.00e+00 rebuild_fail/release/regrowth/midstep/owner OK`, `[SKIP] real ARGETRC v1 traces (set ZWAAN_TRACE_DIR)`, `[z10b-01b/32] meta_controller clamps/overrides/dwell/fallback + shadow_scratch OK`, `[z10b-05b-d11-boundary] actions=6/6 events=8/8 uma/cg0/frag/timeout/audit=OK max_eval_ns=999`, `ALL Z6.2 EXPERT CACHE UNIT & RUNTIME CONCURRENCY TESTS PASSED` (exit `0`, zero findings) | **`PASS`** |
 | `pytest` 3-file leak fix (`tests/test_validation_runner.py`) | Guarded fake `colab` mocks in `test_colab_resume_and_checksum_mismatch` and `test_colab_heartbeat_stall_aborts_with_infrastructure_error` to only write `lpath` on `download` + added `cwd=tmp_path`. Full `NO_PROXY=127.0.0.1,localhost python3 -m pytest -q`: **`262 passed, 24 skipped, 4 subtests passed in 17.49s`**, `0` leaked `s1`/`sessions`/`usage` files in `git status -s`. | **`PASS`** |
 | `docs/plans/z10f-pr33386-removal-plan.md` | Complete file-by-file removal inventory (patch, 6 workflows / 11 apply lines, `build_backend.sh`, `generate_sbom.py`, `verify_provenance.py`, `colab_z10f_real_models.py`, `test_ci_workflows.py`, internal headers, `MANIFEST.in`/`NOTICE`/`REUSE.toml`/`THIRD_PARTY_LICENSES.txt`/`AGENTS.md`, living vs historical docs, cache/SBOM/rollback plan). `pr33386` **not** deleted yet (awaiting Wave B + owner approval). | **`DRAFT`** |
+
+### 2.11 Wave C4 Final REUSE, Provenance, SBOM & `pytest` Pass (`#232`, `0353a0b`)
+
+| Check | Exact Output / Result | Status |
+|---|---|---|
+| `uvx reuse --root <wt> lint` | **`1149 / 1149`** files compliant with REUSE 3.3 (`Apache-2.0, MIT`, `0` bad/obsolete/missing/unused/errors) | **`PASS`** |
+| `verify_provenance.py` + `--self-test` | `7/7 PASS`, `ok=True`, `files_checked=1156`, `errors=0`, `negative_cases=6` | **`PASS`** |
+| `generate_sbom.py --self-test` | `rust_pkgs=149, py_runtime_deps=0, ggml_rev=1579b0254527, pr33386_sha256=9b1f8482839d, cdx_sha256=d92daab6d94a, spdx_sha256=54d8ba9494d2` | **`PASS`** |
+| Full `pytest -q` (`NO_PROXY=127.0.0.1,localhost`) | **`263 passed, 24 skipped, 4 subtests passed in 15.62s`**; `git status -s` completely empty (`0` leaked files) | **`PASS`** |
+| `docs/plans/z10f-pr33386-removal-plan.md` | Updated with Wave B (`07936c7`) dense `Q4_0` + unmodified GGML `1579b02` MoE results — **all technical preconditions MET; ready for single owner approval** (`pr33386` untouched). | **`READY`** |
 
 ---
 

@@ -1,7 +1,7 @@
 # Z10-Final F8 Security, Licensing & Supply Chain Audit
 
 - **Branch / Worktree:** `sprint/z10f-consolidate` (`scratch/wt-zwaan-z10f-consolidate`)
-- **Evaluated Integrated Commit:** `c27d79f05e189d0280474596e668dbfec0088d7e` (prior gates: `c6f5e8c`, `17ff7fc`, initial pass `e5c3b3f`)
+- **Evaluated Integrated Commit:** `0353a0bcdc92169332eeff2f81dcca969182c2fa` (prior gates: `c27d79f`, `c6f5e8c`, `17ff7fc`, initial pass `e5c3b3f`)
 - **Prior Baseline:** [`docs/security/b5-security-provenance-report.md`](b5-security-provenance-report.md) (`b9894d9c`) and [`docs/security/counsel-checklist.md`](counsel-checklist.md) (`Z10B-42`).
 - **Hard Guardrails Honored:** Zero license term or ownership changes; zero remote settings/ruleset/signing mutations; zero new runtime dependencies; `pyproject.toml`, `rust/Cargo.toml`, `LICENSE` untouched.
 
@@ -14,17 +14,17 @@
 
 | Metric | Value | Evidence / Status |
 |---|---|---|
-| Tracked files checked (`verify_provenance.py`) | `1,136` files at `c27d79f`, `0` errors (`7/7` checks PASS; `1,095` at `37f2012`, `1,094` at `17ff7fc`, `1,000` at `e5c3b3f`) | `[VERIFIED]` `verify_provenance.py` + `--self-test` (`6` negative cases) |
+| Tracked files checked (`verify_provenance.py`) | `1,156` files at `0353a0b`, `0` errors (`7/7` checks PASS; `1,136` at `c27d79f`, `1,095` at `37f2012`, `1,094` at `17ff7fc`, `1,000` at `e5c3b3f`) | `[VERIFIED]` `verify_provenance.py` + `--self-test` (`6` negative cases) |
 | Git commits / signature status (`%G?`) | `583` total: `335 E` (signed, key absent locally), `248 N` (unsigned) | `[VERIFIED]` `git rev-list --count HEAD`, `git log --format='%G?'` |
 | Git tags / signed tags | `32` total, **`0` signed** | `[VERIFIED]` `git for-each-ref refs/tags` + `git tag -v` |
 | `rust/Cargo.lock` packages | `149` total (`3` workspace: `zwaan-cli`, `zwaan-core`, `zwaand`; `146` `crates.io`) | `[VERIFIED]` `tomllib` parse |
 | Python runtime dependencies | **`0`** (`dependencies = []`) | `[VERIFIED]` `pyproject.toml` |
 | `deny.toml` vs `rust/deny.toml` | Identical 8 permissive licenses, `wildcards="deny"`, `unknown-registry="deny"`, `unknown-git="deny"`, `advisories.ignore=[]` | `[VERIFIED]` `git diff c6f5e8c..c27d79f` on `rust/Cargo.{toml,lock}`, `deny.toml`, `rust/deny.toml` is empty (tools absent from `PATH` during Step 3D). Prior live `cargo-deny 0.19.0`: `advisories ok, licenses ok, sources ok, bans FAILED` (solely `bug[unresolved-workspace-dependency]` false-positive on path-only `zwaan-core.workspace = true` in `zwaan-cli`/`zwaand`, `wildcards="deny"` preserved!). Prior live `cargo-audit 0.22.1`: **`EXIT=0`** (`149` crates scanned against `1691` advisories, `0` vulnerabilities). |
-| Upstream `reuse lint` | `1129 / 1129` files with copyright & license info, `0` bad/obsolete/missing/unused licenses, `0` errors (`Apache-2.0, MIT`) | `[VERIFIED]` `uvx reuse --root <wt> lint` at `c27d79f` (REUSE 3.3 compliant) |
+| Upstream `reuse lint` | `1149 / 1149` files with copyright & license info, `0` bad/obsolete/missing/unused licenses, `0` errors (`Apache-2.0, MIT`) | `[VERIFIED]` `uvx reuse --root <wt> lint` at `0353a0b` (REUSE 3.3 compliant) |
 | Secret & credential regex scan | **`0` hits** (`AKIA`, `ghp_`, `github_pat_`, `sk-`, `pypi-`, `hf_`, `xox*`, private key blocks) | `[VERIFIED]` `verify_provenance.py` + extended `git grep` |
 | Telemetry/analytics SDK scan | **`0` hits** in `engine/`, `include/`, `rust/`, `zwaan/`, `tools/` | `[VERIFIED]` `verify_provenance.py` |
-| Root `LICENSES/` standard SPDX texts | Added `LICENSES/Apache-2.0.txt` (`sha256:028fc602...`) and `LICENSES/MIT.txt` (`sha256:ea28fbf9...`), verbatim copies of `.reuse/LICENSES/*` | `[VERIFIED]` `sha256sum` + `uvx reuse lint` (`1129/1129` PASS) |
-| SBOM generator (`generate_sbom.py`) | CycloneDX 1.5 + SPDX 2.3 deterministic for fixed `SOURCE_DATE_EPOCH`; full Rust lockfile digest added to `serialNumber` seed | `[VERIFIED]` `--self-test` at `c27d79f` (`cdx_sha256=200069a59f05`, `spdx_sha256=5513ded25297`; prior `37f2012` `f2c3d78fe397`/`dd05af5c3cfd`) |
+| Root `LICENSES/` standard SPDX texts | Added `LICENSES/Apache-2.0.txt` (`sha256:028fc602...`) and `LICENSES/MIT.txt` (`sha256:ea28fbf9...`), verbatim copies of `.reuse/LICENSES/*` | `[VERIFIED]` `sha256sum` + `uvx reuse lint` (`1149/1149` PASS) |
+| SBOM generator (`generate_sbom.py`) | CycloneDX 1.5 + SPDX 2.3 deterministic for fixed `SOURCE_DATE_EPOCH`; full Rust lockfile digest added to `serialNumber` seed | `[VERIFIED]` `--self-test` at `0353a0b` (`cdx_sha256=d92daab6d94a`, `spdx_sha256=54d8ba9494d2`; prior `c27d79f` `200069a59f05`/`5513ded25297`) |
 | Test-hook isolation (`#7b`) | `ZWAAN_ENABLE_TEST_HOOKS` absent from `engine/CMakeLists.txt` (OFF by default); `corrupt_seq_byte_for_test` `#ifdef`-guarded; inline internal C++ `*_for_test` helpers absent from release `.so`s | `[VERIFIED]` `nm -D/-C --defined-only` on `libzwaan_native_{core,runtime,engine}.so`: **`NONE`**; regression test `test_release_build_isolates_test_hooks` PASS |
 | Interim patch `ggml-cpu-q40-repack-pr33386.patch` | `SHA-256 9b1f8482839d0d8ec8a4fde5467b59a4d9e6818dd2c781d7bf3937d08be94fdb` | `[VERIFIED]` `verify_provenance.py` |
 | Reference patch `integrations/llama.cpp/argus.patch` | `SHA-256 8fbb1280b88efb3a9d1bf24b4f58478459992e6ba00d4d4be891866185a97acf` (excluded from sdist/wheel/ZIP/tarball/Docker runtime) | `[VERIFIED]` `MANIFEST.in` + `sdist` listing |
@@ -92,7 +92,7 @@
 2. **Release SBOM Attachment:** Run `SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python3 tools/packaging/generate_sbom.py --format both --out-dir dist-sbom` during release and upload `sbom.cdx.json` + `sbom.spdx.json` (+ `.sha256`) alongside platform archives.
 3. **Signed Tags & Rulesets:** `0/32` tags are currently signed. Require `git tag -s vX.Y.Z` for future releases and apply staged rulesets in `tools/github/config/rulesets.json` replacing live ruleset `29885886`.
 4. **Binary Code Signing (Windows Authenticode / Apple Developer ID Notarization):** Remains absent (`build_macos_tarball.py` explicitly disclaims signing/notarization). Requires legal entity/certificate decision (`IP-09`).
-5. **CI `cargo-deny` 0.19 Workspace-Path Bug:** Live `cargo-deny 0.19.0` reported `advisories ok, licenses ok, sources ok, bans FAILED` solely from `bug[unresolved-workspace-dependency]` on local path-only `zwaan-core.workspace = true` in `zwaan-cli`/`zwaand` (both `--manifest-path rust/Cargo.toml` and `cwd=rust/`). Keep `wildcards = "deny"` intact; track upstream `cargo-deny` fix or explicit `version` field in a dedicated `rust/` PR. (`cargo-audit 0.22.1` exited `0`, `149` crates vs `1691` advisories; `uvx reuse lint` passed `1091/1091`.)
+5. **CI `cargo-deny` 0.19 Workspace-Path Bug:** Live `cargo-deny 0.19.0` reported `advisories ok, licenses ok, sources ok, bans FAILED` solely from `bug[unresolved-workspace-dependency]` on local path-only `zwaan-core.workspace = true` in `zwaan-cli`/`zwaand` (both `--manifest-path rust/Cargo.toml` and `cwd=rust/`). Keep `wildcards = "deny"` intact; track upstream `cargo-deny` fix or explicit `version` field in a dedicated `rust/` PR. (`cargo-audit 0.22.1` exited `0`, `149` crates vs `1691` advisories; `uvx reuse lint` passed `1149/1149` at `0353a0b`.)
 
 ---
 

@@ -387,7 +387,7 @@ void test_negative_controls() {
     s.arch = "deepseek2"; s.kv_lora_rank = 64;
     expect_reject(s, "deepseek2_mla", "MLA");
     s.kv_lora_rank = 0; s.arch = "openai-moe";
-    expect_reject(s, "openai_moe", "MXFP4");
+    expect_reject(s, "openai_moe", "unsupported");
     s.arch = "llama"; s.ssm_state_size = 16;
     expect_reject(s, "llama_ssm", "recurrent");
     s.ssm_state_size = 0; s.ple_dim = 64;

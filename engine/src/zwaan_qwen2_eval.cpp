@@ -741,6 +741,39 @@ ExecResult Qwen2Runner::eval_ubatch(
     };
     upload_mask(gh.inp_mask,     pinned_mask_,     0,                   n_kv,     false,    true);
     upload_mask(gh.inp_mask_swa, pinned_mask_swa_, arch.sliding_window, n_kv_swa, swa_ring, false);
+// [Z10F-W4-HYBRID-BEGIN]
+    if (is_z10f_hybrid_ && (gh.dsub4.inp_la_slopes || gh.dsub4.inp_rel_idx_swa || gh.dsub4.inp_rel_idx_full)) {
+        std::vector<int32_t> kpos;
+        if (gh.dsub4.inp_rel_idx_swa || gh.dsub4.inp_rel_idx_full) {
+            kpos.assign(static_cast<size_t>(n_kv), -1);
+            if (!cfg_.paged_kv) {
+                for (int32_t c = 0; c < n_kv; ++c) { kpos[static_cast<size_t>(c)] = kv_.cell_pos(c); }
+            } else if (n_tokens > 0) {
+                std::vector<uint32_t> slots;
+                const uint32_t bs = pkv_.block_size();
+                for (size_t ti = 0; ti < plan_seq_ids.size(); ++ti) {
+                    const int32_t sid = plan_seq_ids[ti];
+                    if (ti > 0 && sid == plan_seq_ids[ti - 1]) { continue; }
+                    slots.clear();
+                    pkv_.seq_block_slots(sid, slots);
+                    for (size_t lb = 0; lb < slots.size(); ++lb) {
+                        if (slots[lb] == std::numeric_limits<uint32_t>::max()) { continue; }
+                        for (uint32_t o = 0; o < bs; ++o) {
+                            const int32_t cell = static_cast<int32_t>(slots[lb] * bs + o);
+                            if (cell >= 0 && cell < n_kv) { kpos[static_cast<size_t>(cell)] = static_cast<int32_t>(lb * bs + o); }
+                        }
+                    }
+                }
+            }
+            for (int32_t i = 0; i < n_tokens; ++i) {
+                const int64_t c = plan_kv_idxs[static_cast<size_t>(i)];
+                if (c >= 0 && c < n_kv) { kpos[static_cast<size_t>(c)] = plan_positions[static_cast<size_t>(i)]; }
+            }
+        }
+        populate_z10f_dsub4_inputs(gh.dsub4, arch.n_head, n_tokens, n_tokens / eff_n_seqs, eff_n_seqs, n_kv,
+                                   plan_positions.data(), kpos.empty() ? nullptr : kpos.data());
+    }
+// [Z10F-W4-HYBRID-END]
 
     if (qsa_active_ && qsa_plan_ptr && gh.qsa.pool_cells) {
         auto copy_qsa = [&](ggml_tensor * dst, PinnedHostBuf & buf, const void * src, size_t nb) {

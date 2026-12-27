@@ -664,8 +664,9 @@ void run_negative_controls(const std::string & dir) {
     // 4. mamba conv_kernel=1 rejected cleanly
     { Spec s; s.arch = "mamba"; s.is_m1 = true; s.d_conv = 1;
       const std::string p = dir + "/bad_mamba_k1.gguf"; write_ssm_gguf(s, p); expect_load_fail(p, "mamba conv_kernel=1"); }
-    // 5. Deferred families remain fail-closed (kimi-linear, bert, lfm3, minimax-01)
-    for (const char * da : {"kimi-linear", "bert", "lfm3", "minimax-01"}) {
+    // 5. Remaining deferred families stay fail-closed (bert, t5, llava).
+    // Note: kimi-linear, lfm3, and minimax-01 moved to test_zwaan_arch_dsub4_internal.cpp (Wave 1.6).
+    for (const char * da : {"bert", "t5", "llava"}) {
         const std::string p = dir + "/deferred_" + da + ".gguf";
         GgufBuilder b;
         gguf_set_val_str(b.g, "general.architecture", da);

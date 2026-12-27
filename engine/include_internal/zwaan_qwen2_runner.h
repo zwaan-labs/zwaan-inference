@@ -11,6 +11,7 @@
 //   - Atomic cancellation + abort callback teardown barrier + context invalidation contract
 
 #include "zwaan_adaptive_exec.h"
+#include "zwaan_hybrid_dispatch.h"
 #include "zwaan_backend.h"
 #include "zwaan_backend_loader.h"
 #include "zwaan_buffer_pool.h"
@@ -417,6 +418,7 @@ private:
         ggml_tensor *  inp_attn_scale = nullptr; // [1, 1, n_tokens] F32 attn temp tuning
 // [Z10F-DENSE-END]
         qsa::QsaGraphInputs qsa{};
+        Z10fDsub4GraphInputs dsub4{};
         ggml_tensor *  logits        = nullptr;
         ggml_tensor *  argmax        = nullptr; // GPU greedy argmax [1] I32
         ggml_tensor *  logits_sum    = nullptr; // GPU finite guard [1] F32 (catches NaN/Inf)

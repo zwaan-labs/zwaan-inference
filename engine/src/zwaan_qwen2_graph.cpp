@@ -258,8 +258,10 @@ bool Qwen2Runner::build_graph(
         out_h.gctx = ctx; out_h.gf = gf;
         out_h.inp_tokens = hi.inp_tokens; out_h.inp_pos = hi.inp_pos;
         out_h.inp_kv_idxs = hi.inp_kv_idxs; out_h.inp_mask = hi.inp_mask;
+        out_h.inp_mask_swa = hi.inp_mask_swa;
         out_h.inp_out_id = hi.inp_out_id; out_h.inp_rs_read = hi.inp_rs_read;
         out_h.inp_rs_write = hi.inp_rs_write; out_h.logits = hi.logits;
+        out_h.dsub4 = hi.dsub4;
         out_h.n_tokens = n_tokens; out_h.n_seq_tokens = n_st;
         out_h.n_seqs = eff_n_seqs; out_h.n_kv = n_kv;
         out_h.n_outputs = hi.n_outputs; out_h.valid = true;

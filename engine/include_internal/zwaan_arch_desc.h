@@ -149,6 +149,15 @@ enum class ArchKind : uint8_t {
     HyV4          = 132,
     HyV4Flash     = 133,
 // [Z10F-W4-DENSE-END]
+// [Z10F-W4-HYBRID-BEGIN]
+    Inkling2      = 150,
+    Inkling2Loop  = 151,
+    Lfm3          = 152,
+    KimiK3        = 153,
+    KimiK31       = 154,
+    MiniMax01     = 155,
+    MiniMaxM1     = 156,
+// [Z10F-W4-HYBRID-END]
 // [Z10F-W4-MM-BEGIN]
     MmLlava         = 190,
     MmPixtral       = 191,

@@ -2,8 +2,13 @@
 // Maps NativeWeightModel + sidecar Z10fHybridExtraWeights into zwaan_ssm_ops /
 // zwaan_rwkv_ops graph builders without duplicating Qwen2Runner.
 
+#include "zwaan_arch_inkling.h"
+#include "zwaan_arch_kimi.h"
+#include "zwaan_arch_lfm3.h"
+#include "zwaan_arch_lightning.h"
 #include "zwaan_arch_ops.h"
 #include "zwaan_hybrid_dispatch.h"
+#include "zwaan_rel_pos_ops.h"
 #include "zwaan_weight_loader.h"
 
 #include <algorithm>
@@ -382,6 +387,26 @@ bool build_z10f_hybrid_graph(
     if (model.arch().kind == ArchKind::Plamo2) {
         return build_plamo2_graph(ctx, gf, model, *extra, recr, k_layers, v_layers, n_tokens, n_seq_tokens, n_seqs, n_kv, out_ids, out);
     }
+    if (model.arch().kind == ArchKind::Inkling2 || model.arch().kind == ArchKind::Inkling2Loop) {
+        if (!inkling::build_inkling_graph(ctx, gf, model, *extra, recr, k_layers, v_layers, n_tokens, n_seq_tokens, n_seqs, n_kv, out)) { return false; }
+        out.logits = slice_logits_for_out_ids(ctx, gf, out.logits, n_tokens, out_ids, out.inp_out_id, out.n_outputs);
+        return true;
+    }
+    if (model.arch().kind == ArchKind::Lfm3) {
+        if (!lfm3::build_lfm3_graph(ctx, gf, model, *extra, recr, k_layers, v_layers, n_tokens, n_seq_tokens, n_seqs, n_kv, out)) { return false; }
+        out.logits = slice_logits_for_out_ids(ctx, gf, out.logits, n_tokens, out_ids, out.inp_out_id, out.n_outputs);
+        return true;
+    }
+    if (model.arch().kind == ArchKind::KimiLinear || model.arch().kind == ArchKind::KimiK3 || model.arch().kind == ArchKind::KimiK31) {
+        if (!kimi::build_kimi_graph(ctx, gf, model, *extra, recr, k_layers, v_layers, n_tokens, n_seq_tokens, n_seqs, n_kv, out)) { return false; }
+        out.logits = slice_logits_for_out_ids(ctx, gf, out.logits, n_tokens, out_ids, out.inp_out_id, out.n_outputs);
+        return true;
+    }
+    if (model.arch().kind == ArchKind::MiniMax01 || model.arch().kind == ArchKind::MiniMaxM1) {
+        if (!lightning::build_lightning_graph(ctx, gf, model, *extra, recr, k_layers, v_layers, n_tokens, n_seq_tokens, n_seqs, n_kv, out)) { return false; }
+        out.logits = slice_logits_for_out_ids(ctx, gf, out.logits, n_tokens, out_ids, out.inp_out_id, out.n_outputs);
+        return true;
+    }
 
     ssm::SsmModelWeights mw{};
     mw.tok_embd    = model.tok_embd();
@@ -428,6 +453,46 @@ bool build_z10f_hybrid_graph(
     out.inp_rs_write = sinp.inp_rs_write;
     out.logits       = slice_logits_for_out_ids(ctx, gf, sinp.logits, n_tokens, out_ids, out.inp_out_id, out.n_outputs);
     return true;
+}
+
+void populate_z10f_dsub4_inputs(
+        const Z10fDsub4GraphInputs & dsub4,
+        int64_t                      n_head,
+        int32_t                      n_tokens,
+        int32_t                      n_seq_tokens,
+        int32_t                      n_seqs,
+        int32_t                      n_kv,
+        const int32_t *              q_positions,
+        const int32_t *              k_positions) {
+    if (dsub4.inp_la_slopes && dsub4.inp_la_slopes->buffer && n_head > 0) {
+        std::vector<float> slopes(static_cast<size_t>(n_head));
+        std::vector<float> qd(static_cast<size_t>(n_head) * n_seq_tokens * n_seqs);
+        std::vector<float> kd(static_cast<size_t>(n_head) * n_seq_tokens * n_seqs);
+        std::vector<float> dd(static_cast<size_t>(n_seq_tokens) * n_seq_tokens * n_head * n_seqs);
+        lightning::fill_lightning_decay_inputs(n_head, n_seq_tokens, n_seqs, q_positions,
+                                               slopes.data(), qd.data(), kd.data(), dd.data());
+        ggml_backend_tensor_set(dsub4.inp_la_slopes, slopes.data(), 0, slopes.size() * sizeof(float));
+        if (dsub4.inp_la_q_decay && dsub4.inp_la_q_decay->buffer) {
+            ggml_backend_tensor_set(dsub4.inp_la_q_decay, qd.data(), 0, qd.size() * sizeof(float));
+        }
+        if (dsub4.inp_la_k_decay && dsub4.inp_la_k_decay->buffer) {
+            ggml_backend_tensor_set(dsub4.inp_la_k_decay, kd.data(), 0, kd.size() * sizeof(float));
+        }
+        if (dsub4.inp_la_diag_decay && dsub4.inp_la_diag_decay->buffer) {
+            ggml_backend_tensor_set(dsub4.inp_la_diag_decay, dd.data(), 0, dd.size() * sizeof(float));
+        }
+    }
+    if ((dsub4.inp_rel_idx_swa || dsub4.inp_rel_idx_full) && q_positions && k_positions && n_tokens > 0 && n_kv > 0) {
+        std::vector<int32_t> buf(static_cast<size_t>(n_tokens) * static_cast<size_t>(n_kv));
+        if (dsub4.inp_rel_idx_swa && dsub4.inp_rel_idx_swa->buffer && dsub4.rel_extent_swa > 0) {
+            relpos::fill_causal_rel_distances(q_positions, n_tokens, k_positions, n_kv, dsub4.rel_extent_swa, buf.data());
+            ggml_backend_tensor_set(dsub4.inp_rel_idx_swa, buf.data(), 0, buf.size() * sizeof(int32_t));
+        }
+        if (dsub4.inp_rel_idx_full && dsub4.inp_rel_idx_full->buffer && dsub4.rel_extent_full > 0) {
+            relpos::fill_causal_rel_distances(q_positions, n_tokens, k_positions, n_kv, dsub4.rel_extent_full, buf.data());
+            ggml_backend_tensor_set(dsub4.inp_rel_idx_full, buf.data(), 0, buf.size() * sizeof(int32_t));
+        }
+    }
 }
 
 } // namespace zwaan::native

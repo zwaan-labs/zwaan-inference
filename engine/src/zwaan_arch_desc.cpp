@@ -56,8 +56,7 @@ const char * arch_kind_name(ArchKind kind) {
 
 bool is_native_supported_arch(ArchKind kind) {
 // [Z10F-C2-HYBRID-BEGIN]
-    if (kind == ArchKind::Unsupported || kind == ArchKind::KimiLinear ||
-        is_encoder_primitive_arch(kind)) {
+    if (kind == ArchKind::Unsupported || is_encoder_primitive_arch(kind)) {
         return false;
     }
     return true;

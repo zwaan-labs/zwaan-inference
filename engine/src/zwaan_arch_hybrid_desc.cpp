@@ -6,6 +6,10 @@
 // and tensor shapes matching pinned llama.cpp (1579b02).
 
 #include "zwaan_arch_desc.h"
+#include "zwaan_arch_inkling.h"
+#include "zwaan_arch_kimi.h"
+#include "zwaan_arch_lfm3.h"
+#include "zwaan_arch_lightning.h"
 #include "zwaan_ssm_ops.h"
 #include "ggml.h"
 
@@ -527,6 +531,13 @@ const char * hybrid_arch_kind_name(ArchKind kind) {
         case ArchKind::Rwkv7:         return "rwkv7";
         case ArchKind::Arwkv7:        return "arwkv7";
         case ArchKind::Plamo2:        return "plamo2";
+        case ArchKind::Inkling2:      return "inkling2";
+        case ArchKind::Inkling2Loop:  return "inkling2_loop";
+        case ArchKind::Lfm3:          return "lfm3";
+        case ArchKind::KimiK3:        return "kimi-k3";
+        case ArchKind::KimiK31:       return "kimi-k31";
+        case ArchKind::MiniMax01:     return "minimax-01";
+        case ArchKind::MiniMaxM1:     return "minimax-m1";
         case ArchKind::BitNet:        return "bitnet";
         case ArchKind::Bert:          return "bert";
         case ArchKind::NomicBert:     return "nomic-bert";
@@ -560,7 +571,18 @@ ArchValidationResult validate_ssm_rwkv_bitnet_encoder_arch(
     else if (a == "granitehybrid") { d.kind = ArchKind::GraniteHybrid; }
     else if (a == "lfm2")          { d.kind = ArchKind::Lfm2; }
     else if (a == "lfm2moe")       { d.kind = ArchKind::Lfm2Moe; }
-    else if (a == "kimi-linear")   { d.kind = ArchKind::KimiLinear; }
+    else if (a == "kimi-linear" || a == "kimi-k3" || a == "kimi-k31") {
+        return kimi::validate_kimi_arch(model, d);
+    }
+    else if (a == "inkling2" || a == "inkling2_loop") {
+        return inkling::validate_inkling_arch(model, d);
+    }
+    else if (a == "lfm3") {
+        return lfm3::validate_lfm3_arch(model, d);
+    }
+    else if (a == "minimax-01" || a == "minimax-m1") {
+        return lightning::validate_lightning_arch(model, d);
+    }
     else if (a == "rwkv6")         { d.kind = ArchKind::Rwkv6; }
     else if (a == "rwkv6qwen2")    { d.kind = ArchKind::Rwkv6Qwen2; }
     else if (a == "rwkv7")         { d.kind = ArchKind::Rwkv7; }

@@ -1,6 +1,10 @@
 // Zwaan Z10-Final Hybrid/SSM/RWKV Weight Binding & Recurrent Store Config Helpers.
 // Zero llama.cpp dependencies (pure libggml metadata + NativeGgufModel).
 
+#include "zwaan_arch_inkling.h"
+#include "zwaan_arch_kimi.h"
+#include "zwaan_arch_lfm3.h"
+#include "zwaan_arch_lightning.h"
 #include "zwaan_hybrid_dispatch.h"
 #include "zwaan_weight_loader.h"
 
@@ -194,6 +198,26 @@ MaterializeResult register_z10f_hybrid_weights(
             gguf, arch, gpu_layers, offload_output, offload_tok, reg,
             tok_embd, tok_norm, tok_norm_b, output_norm, output_norm_b,
             output, base_layers, extra, tied_output_out);
+    }
+    if (arch.kind == ArchKind::Inkling2 || arch.kind == ArchKind::Inkling2Loop) {
+        return inkling::register_inkling_weights(
+            gguf, arch, gpu_layers, offload_output, offload_tok, reg,
+            tok_embd, tok_norm, output_norm, output, base_layers, extra, tied_output_out);
+    }
+    if (arch.kind == ArchKind::Lfm3) {
+        return lfm3::register_lfm3_weights(
+            gguf, arch, gpu_layers, offload_output, offload_tok, reg,
+            tok_embd, output_norm, output, base_layers, extra, tied_output_out);
+    }
+    if (arch.kind == ArchKind::KimiLinear || arch.kind == ArchKind::KimiK3 || arch.kind == ArchKind::KimiK31) {
+        return kimi::register_kimi_weights(
+            gguf, arch, gpu_layers, offload_output, offload_tok, reg,
+            tok_embd, output_norm, output, base_layers, extra, tied_output_out);
+    }
+    if (arch.kind == ArchKind::MiniMax01 || arch.kind == ArchKind::MiniMaxM1) {
+        return lightning::register_lightning_weights(
+            gguf, arch, gpu_layers, offload_output, offload_tok, reg,
+            tok_embd, output_norm, output, base_layers, extra, tied_output_out);
     }
 
     if (arch.kind == ArchKind::BitNet) {
@@ -405,8 +429,45 @@ bool build_z10f_hybrid_store_config(
         uint32_t                      max_checkpoints,
         const StateCompatDescriptor & compat,
         RecurrentStoreConfig &        out_cfg,
-        std::string *                 err_out) {
-    if (!ssm::build_recurrent_store_config(arch, n_seq_max, offload_to_gpu, enable_tx_backups, out_cfg, err_out)) {
+        std::string *                 err_out,
+        int32_t                       n_ctx) {
+    if (arch.kind == ArchKind::Inkling2 || arch.kind == ArchKind::Inkling2Loop ||
+        arch.kind == ArchKind::Lfm3 || arch.kind == ArchKind::MiniMax01 ||
+        arch.kind == ArchKind::MiniMaxM1 || arch.kind == ArchKind::KimiK3 ||
+        arch.kind == ArchKind::KimiK31 || arch.kind == ArchKind::KimiLinear) {
+        out_cfg = RecurrentStoreConfig{};
+        out_cfg.schema            = arch.recurrent;
+        out_cfg.n_seq_max         = n_seq_max;
+        out_cfg.n_ctx             = n_ctx;
+        out_cfg.offload_to_gpu    = offload_to_gpu;
+        out_cfg.enable_tx_backups = enable_tx_backups;
+        out_cfg.layers.resize(static_cast<size_t>(arch.n_layers));
+        for (int64_t il = 0; il < arch.n_layers; ++il) {
+            auto & ls = out_cfg.layers[static_cast<size_t>(il)];
+            ls.layer_idx = static_cast<int32_t>(il);
+            const bool is_recr = (arch.hybrid.is_recurrent_layer[static_cast<size_t>(il)] != 0);
+            if (arch.kind == ArchKind::Inkling2 || arch.kind == ArchKind::Inkling2Loop) {
+                ls.is_recurrent  = true;
+                ls.conv_cols     = static_cast<int64_t>(arch.recurrent.shortconv_l_cache - 1);
+                ls.conv_channels = static_cast<int64_t>(arch.recurrent.inner_size);
+            } else if (arch.kind == ArchKind::Lfm3 && is_recr) {
+                ls.is_recurrent  = true;
+                ls.conv_cols     = static_cast<int64_t>(arch.recurrent.shortconv_l_cache - 1);
+                ls.conv_channels = arch.n_embd;
+            } else if ((arch.kind == ArchKind::MiniMax01 || arch.kind == ArchKind::MiniMaxM1) && is_recr) {
+                ls.is_recurrent = true;
+                ls.ssm_elems    = arch.head_dim_k * arch.head_dim_k * arch.n_head;
+            } else if (arch.kind == ArchKind::KimiLinear || arch.kind == ArchKind::KimiK3 || arch.kind == ArchKind::KimiK31) {
+                if (is_recr) {
+                    const int64_t hd = static_cast<int64_t>(arch.recurrent.state_size);
+                    ls.is_recurrent  = true;
+                    ls.conv_cols     = static_cast<int64_t>(arch.recurrent.conv_kernel - 1);
+                    ls.conv_channels = 3 * hd * arch.n_head;
+                    ls.ssm_elems     = hd * hd * arch.n_head;
+                }
+            }
+        }
+    } else if (!ssm::build_recurrent_store_config(arch, n_seq_max, offload_to_gpu, enable_tx_backups, out_cfg, err_out)) {
         return false;
     }
     out_cfg.max_checkpoint_bytes = max_checkpoint_bytes;

@@ -120,6 +120,14 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_hybrid_weights.cpp
     src/zwaan_hybrid_dispatch.cpp
 # [Z10F-HYBRID-END]
+# [Z10F-W4-HYBRID-BEGIN]
+    src/zwaan_rel_pos_ops.cpp
+    src/zwaan_bitnet_i2s.cpp
+    src/zwaan_arch_lfm3.cpp
+    src/zwaan_arch_lightning.cpp
+    src/zwaan_arch_inkling.cpp
+    src/zwaan_arch_kimi.cpp
+# [Z10F-W4-HYBRID-END]
     src/zwaan_memory_estimate.cpp
     src/zwaan_ple_io_platform.cpp
     src/zwaan_ple_io.cpp
@@ -422,6 +430,15 @@ if(ZWAAN_BUILD_TESTS)
         target_compile_options(test_zwaan_hybrid_e2e PRIVATE ${ZWAAN_WARN_FLAGS})
     endif()
 # [Z10F-HYBRID-END]
+# [Z10F-W4-HYBRID-BEGIN]
+    add_executable(test_zwaan_arch_dsub4_internal "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_arch_dsub4_internal.cpp")
+    target_include_directories(test_zwaan_arch_dsub4_internal PRIVATE "${ZWAAN_REPO_ROOT}/include" "${CMAKE_CURRENT_SOURCE_DIR}/include_internal" "${ZWAAN_GGML_INCLUDE_DIR}")
+    target_link_directories(test_zwaan_arch_dsub4_internal PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_arch_dsub4_internal PRIVATE zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_arch_dsub4_internal PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+# [Z10F-W4-HYBRID-END]
 # [Z10F-W4-MM-BEGIN]
     add_executable(test_zwaan_mm_sidecar "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_mm_sidecar.cpp")
     target_include_directories(test_zwaan_mm_sidecar PRIVATE

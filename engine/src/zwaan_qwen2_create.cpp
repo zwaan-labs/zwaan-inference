@@ -403,7 +403,7 @@ ExecResult Qwen2Runner::create(
         kv_cfg.n_ubatch = r->cfg_.n_ubatch;
         kv_cfg.is_swa_layer = arch.is_swa_layer;
 // [Z10F-DENSE-BEGIN]
-        kv_cfg.enable_swa_ring = arch.any_swa_layer && !arch.swa_chunked && (cfg.n_seq_max == 1);
+        kv_cfg.enable_swa_ring = arch.any_swa_layer && !arch.swa_chunked && !r->is_z10f_hybrid_ && (cfg.n_seq_max == 1);
 // [Z10F-DENSE-END]
         {
             const char * env_rd = std::getenv("ZWAAN_KV_ROT_DISABLE");
@@ -429,7 +429,8 @@ ExecResult Qwen2Runner::create(
             if (!build_z10f_hybrid_store_config(
                     arch, cfg.n_seq_max, cfg.kv_offload && (gpu_dev != nullptr),
                     cfg.enable_recurrent_tx_backups, cfg.recurrent_max_checkpoint_bytes,
-                    cfg.recurrent_max_checkpoints, r->compat_desc_, rcfg, &rerr)) {
+                    cfg.recurrent_max_checkpoints, r->compat_desc_, rcfg, &rerr,
+                    std::max<int32_t>(cfg.n_ctx, r->kv_tier_row_capacity()))) {
                 return {ExecStatus::InvalidArgument, rerr.empty() ? "failed to build Z10F recurrent config" : rerr};
             }
         } else {

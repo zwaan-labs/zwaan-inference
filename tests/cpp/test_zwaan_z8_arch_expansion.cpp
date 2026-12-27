@@ -723,7 +723,7 @@ void test_synthetic_architectures(ggml_backend_dev_t gpu_dev) {
 void test_fail_closed_contracts() {
     const std::vector<std::string> unsupported = {
         "qwen3.8", "gemma3n", "nemotron-h", "inkling2", "inkling2-moe",
-        "kimi-linear", "kimi-k3", "glm-dsa", "deepseek32", "deepseek4",
+        "kimi-linear", "kimi-k3",
         "pixtral", "t5", "llava"
     };
     for (const auto & a : unsupported) {

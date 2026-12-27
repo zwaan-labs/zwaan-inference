@@ -112,6 +112,11 @@ ExecResult Qwen2Runner::eval_ubatch(
                     "token ID out of vocab range: " + std::to_string(tokens[i])};
         }
     }
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) {
+        return eval_w4_dense_ubatch(tokens, positions, seq_ids, n_tokens, out_ids, n_seqs);
+    }
+// [Z10F-W4-DENSE-END]
 
     BatchKvPlan        plan{};
     PagedBatchPlan     pplan{};

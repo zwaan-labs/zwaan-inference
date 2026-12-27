@@ -7,6 +7,9 @@
 #include "zwaan_paged_kv_caps.h"
 #include "zwaan_qwen2_runner.h"
 #include "zwaan_repack_loader.h"
+// [Z10F-W4-DENSE-BEGIN]
+#include "zwaan_w4_dense.h"
+// [Z10F-W4-DENSE-END]
 
 #include <algorithm>
 #include <cstdio>
@@ -90,6 +93,32 @@ ExecResult Qwen2Runner::create(
     }
 
     const auto & arch = model.arch();
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_custom_arch(arch.kind)) {
+        r->is_z10f_w4_ = true;
+        r->has_kv_ = true;
+        r->use_flash_attn_ = false;
+        r->w4_state_ = std::make_unique<Z10fW4RunnerState>();
+        std::string werr;
+        if (!r->w4_state_->init(model, r->pool_, gpu_dev, r->gpu_backend_, r->cpu_backend_,
+                                cfg.n_ctx, cfg.n_seq_max, werr)) {
+            return {ExecStatus::OutOfMemory, werr};
+        }
+        r->graph_nodes_cap_ = std::max<size_t>(8192u, static_cast<size_t>(arch.n_layers) * 512u + 4096u);
+        r->graph_meta_min_bytes_ = ggml_tensor_overhead() * r->graph_nodes_cap_
+                                 + ggml_graph_overhead_custom(r->graph_nodes_cap_, false) + 65536u;
+        if (!r->recreate_sched(false)) {
+            return {ExecStatus::OutOfMemory, "ggml_backend_sched_new failed for W4 runner"};
+        }
+        r->pinned_logits_.ensure_bytes(static_cast<size_t>(arch.n_vocab) * sizeof(float));
+        r->samplers_.resize(static_cast<size_t>(cfg.n_seq_max));
+        for (int32_t s = 0; s < cfg.n_seq_max; ++s) {
+            r->samplers_[static_cast<size_t>(s)].reset(42u, static_cast<uint64_t>(s) + 1u);
+        }
+        out_runner = std::move(r);
+        return {ExecStatus::Ok, {}};
+    }
+// [Z10F-W4-DENSE-END]
     r->is_z10f_hybrid_ = is_z10f_wired_hybrid_arch(arch.kind);
     bool any_kv_layer = false;
     for (int64_t il = 0; il < arch.n_layers; ++il) {

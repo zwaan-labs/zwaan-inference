@@ -133,6 +133,22 @@ enum class ArchKind : uint8_t {
     Nanbeige      = 107,
     GroveMoe      = 108,
 // [Z10F-C2-DENSE-END]
+// [Z10F-W4-DENSE-BEGIN]
+    Mistral4      = 120,
+    MobileLlm     = 121,
+    GptJ          = 122,
+    GraniteSwitch = 123,
+    DeepSeek32    = 124,
+    DeepSeek4     = 125,
+    DeepSeek41    = 126,
+    GlmDsa        = 127,
+    Glm5Next      = 128,
+    BailingMoe3   = 129,
+    MiniMaxM3     = 130,
+    MistralLarge4 = 131,
+    HyV4          = 132,
+    HyV4Flash     = 133,
+// [Z10F-W4-DENSE-END]
 // [Z10F-W4-MM-BEGIN]
     MmLlava         = 190,
     MmPixtral       = 191,
@@ -555,7 +571,8 @@ struct ModelArchDesc {
                ple_ngram.is_ple_layer[static_cast<size_t>(il)] != 0;
     }
     bool is_mla_arch() const {
-        return (kind == ArchKind::DeepSeek2 || kind == ArchKind::MiniCpm3) && mla.present;
+        return (kind == ArchKind::DeepSeek2 || kind == ArchKind::MiniCpm3 ||
+                kind == ArchKind::Mistral4) && mla.present;
     }
 
     // Composable subsystem specs
@@ -655,7 +672,8 @@ ArchValidationResult finalize_catalog_extra_hparams(const NativeGgufModel & mode
 } // namespace detail
 
 inline bool is_mla_arch(ArchKind kind) {
-    return kind == ArchKind::DeepSeek2 || kind == ArchKind::MiniCpm3;
+    return kind == ArchKind::DeepSeek2 || kind == ArchKind::MiniCpm3 ||
+           kind == ArchKind::Mistral4;
 }
 
 inline bool is_hybrid_arch(ArchKind kind) {

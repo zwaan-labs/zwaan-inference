@@ -4,6 +4,9 @@
 #include "zwaan_hybrid_ops.h"
 #include "zwaan_kv_policy.h"
 #include "zwaan_qwen2_runner.h"
+// [Z10F-W4-DENSE-BEGIN]
+#include "zwaan_w4_dense.h"
+// [Z10F-W4-DENSE-END]
 
 #include <algorithm>
 #include <chrono>
@@ -59,6 +62,9 @@ Qwen2Runner::~Qwen2Runner() {
     recr_.destroy();
     pkv_.destroy();
     kv_.destroy();
+// [Z10F-W4-DENSE-BEGIN]
+    if (w4_state_) { w4_state_->destroy(pool_); w4_state_.reset(); }
+// [Z10F-W4-DENSE-END]
     pool_.destroy_all();
     // Strict teardown order: detach threadpool from CPU backends, free backends, then free pools.
     cpu_tp_.detach_backends();

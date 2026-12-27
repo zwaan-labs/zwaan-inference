@@ -6,6 +6,9 @@
 #include "zwaan_hybrid_dispatch.h"
 #include "zwaan_ple_storage.h"
 #include "zwaan_repack_loader.h"
+// [Z10F-W4-DENSE-BEGIN]
+#include "zwaan_w4_dense.h"
+// [Z10F-W4-DENSE-END]
 
 #include <algorithm>
 #include <chrono>
@@ -224,6 +227,19 @@ MaterializeResult NativeWeightModel::materialize(
     };
 
     // Global tensors
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_custom_arch(arch.kind)) {
+        model->w4_weights_ = std::make_unique<Z10fW4Weights>();
+        bool tied = false;
+        MaterializeResult wr = register_w4_dense_weights(
+            *model->gguf_, arch, gpu_layers, offload_output, offload_tok,
+            register_tensor, model->tok_embd_, model->output_norm_, model->output_,
+            model->per_layer_tok_embd_, model->layers_, *model->w4_weights_, tied);
+        if (!wr) { return wr; }
+        model->stats_.tied_output_weight = tied;
+        if (tied) { model->arch_.tie_word_embeddings = true; }
+    } else
+// [Z10F-W4-DENSE-END]
     if (is_z10f_wired_hybrid_arch(arch.kind)) {
         model->hybrid_extra_ = std::make_unique<Z10fHybridExtraWeights>();
         bool tied = false;

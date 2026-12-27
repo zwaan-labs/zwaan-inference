@@ -1,6 +1,9 @@
 // Zwaan Native Qwen2 Runner: Sampling, Multi-Sequence Lifecycle, Rollback & Observability (Z1.0 / Z1.1).
 
 #include "zwaan_qwen2_runner.h"
+// [Z10F-W4-DENSE-BEGIN]
+#include "zwaan_w4_dense.h"
+// [Z10F-W4-DENSE-END]
 
 #include <cmath>
 #include <limits>
@@ -98,7 +101,34 @@ ExecResult Qwen2Runner::sample_next(
     return {ExecStatus::Ok, {}};
 }
 
+int32_t Qwen2Runner::kv_pos_max(int32_t seq_id) const {
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) { return w4_state_ ? w4_state_->seq_pos_max(seq_id) : -1; }
+// [Z10F-W4-DENSE-END]
+    if (!has_kv_) { return recr_.seq_n_used(seq_id) - 1; }
+    return cfg_.paged_kv ? pkv_.seq_pos_max(seq_id) : kv_.seq_pos_max(seq_id);
+}
+
+bool Qwen2Runner::is_seq_active(int32_t seq_id) const {
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) { return w4_state_ ? w4_state_->is_seq_active(seq_id) : false; }
+// [Z10F-W4-DENSE-END]
+    if (!has_kv_) { return recr_.is_seq_active(seq_id); }
+    return cfg_.paged_kv ? pkv_.is_seq_active(seq_id) : kv_.is_seq_active(seq_id);
+}
+
+int32_t Qwen2Runner::seq_n_used(int32_t seq_id) const {
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) { return w4_state_ ? w4_state_->seq_n_used(seq_id) : 0; }
+// [Z10F-W4-DENSE-END]
+    if (!has_kv_) { return recr_.seq_n_used(seq_id); }
+    return cfg_.paged_kv ? pkv_.seq_n_used(seq_id) : kv_.seq_n_used(seq_id);
+}
+
 int32_t Qwen2Runner::kv_n_used() const {
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) { return w4_state_ ? w4_state_->total_n_used() : 0; }
+// [Z10F-W4-DENSE-END]
     if (!has_kv_) {
         int32_t total = 0;
         for (int32_t s = 0; s < cfg_.n_seq_max; ++s) {
@@ -147,6 +177,17 @@ ExecResult Qwen2Runner::reset() {
     }
     release_last_temp_graph();
     invalidate_cached_graph();
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) {
+        if (w4_state_) { w4_state_->clear_all(); }
+        for (size_t s = 0; s < samplers_.size(); ++s) {
+            samplers_[s].reset(42u, static_cast<uint64_t>(s) + 1u);
+        }
+        n_outputs_ = 0; output_seq_ids_.clear(); logits_generation_++;
+        cancel_flag_.store(false, std::memory_order_release);
+        return {ExecStatus::Ok, {}};
+    }
+// [Z10F-W4-DENSE-END]
     if (!has_kv_) {
         // Pure-recurrent models have no KV cache to clear.
     } else if (cfg_.paged_kv) {
@@ -203,6 +244,15 @@ ExecResult Qwen2Runner::kv_rollback_seq(int32_t seq_id, int32_t pos_min, int32_t
     logits_generation_++;
     n_outputs_ = 0;
     output_seq_ids_.clear();
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) {
+        std::string werr;
+        if (!w4_state_ || !w4_state_->rollback_seq_range(seq_id, pos_min, pos_max, werr)) {
+            return {ExecStatus::InvalidArgument, werr.empty() ? "W4 rollback failed" : werr};
+        }
+        return {ExecStatus::Ok, {}};
+    }
+// [Z10F-W4-DENSE-END]
     if (is_hybrid_) {
         if (pos_max >= 0) {
             invalidated_.store(true, std::memory_order_release);
@@ -263,6 +313,15 @@ ExecResult Qwen2Runner::seq_create(int32_t requested_seq_id, int32_t & out_seq_i
         return {ExecStatus::ContextInvalid, "invalidated context cannot create sequences"};
     }
     std::string err;
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) {
+        if (!w4_state_ || !w4_state_->create_seq(requested_seq_id, out_seq_id, err)) {
+            return {ExecStatus::InvalidArgument, err};
+        }
+        samplers_[static_cast<size_t>(out_seq_id)].reset(42u, static_cast<uint64_t>(out_seq_id) + 1u);
+        return {ExecStatus::Ok, {}};
+    }
+// [Z10F-W4-DENSE-END]
     if (!has_kv_) {
         if (recr_.create_seq(requested_seq_id, out_seq_id, &err) != RecurrentStatus::Ok) {
             return {ExecStatus::InvalidArgument, err};
@@ -297,6 +356,16 @@ ExecResult Qwen2Runner::seq_destroy(int32_t seq_id) {
         return {ExecStatus::ContextInvalid, "invalidated context cannot destroy sequences"};
     }
     std::string err;
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) {
+        if (!w4_state_ || !w4_state_->destroy_seq(seq_id, err)) {
+            return {ExecStatus::InvalidArgument, err};
+        }
+        samplers_[static_cast<size_t>(seq_id)].reset(42u, static_cast<uint64_t>(seq_id) + 1u);
+        for (int32_t & os : output_seq_ids_) { if (os == seq_id) { os = -1; } }
+        return {ExecStatus::Ok, {}};
+    }
+// [Z10F-W4-DENSE-END]
     if (!has_kv_) {
         std::string rerr;
         if (recr_.destroy_seq(seq_id, &rerr) != RecurrentStatus::Ok) {
@@ -337,6 +406,16 @@ ExecResult Qwen2Runner::seq_reset(int32_t seq_id) {
         return {ExecStatus::ContextInvalid, "invalidated context cannot reset sequence"};
     }
     std::string err;
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) {
+        if (!w4_state_ || !w4_state_->reset_seq(seq_id, err)) {
+            return {ExecStatus::InvalidArgument, err};
+        }
+        n_outputs_ = 0; output_seq_ids_.clear(); logits_generation_++;
+        samplers_[static_cast<size_t>(seq_id)].reset(42u, static_cast<uint64_t>(seq_id) + 1u);
+        return {ExecStatus::Ok, {}};
+    }
+// [Z10F-W4-DENSE-END]
     if (!has_kv_) {
         std::string rerr;
         if (recr_.reset_seq(seq_id, &rerr) != RecurrentStatus::Ok) {

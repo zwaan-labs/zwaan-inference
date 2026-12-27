@@ -48,6 +48,10 @@
 namespace zwaan::native {
 
 
+struct Z10fW4RunnerState;
+// [Z10F-W4-DENSE-BEGIN]
+// Helper declared in zwaan_w4_dense.h; keeps Qwen2Runner header lean.
+// [Z10F-W4-DENSE-END]
 enum class AttentionDispatch : uint8_t {
     Auto       = 0,
     FlashAttn  = 1,
@@ -334,19 +338,10 @@ public:
     ExecResult reset();
     ExecResult kv_rollback(int32_t pos_min, int32_t pos_max);
     ExecResult kv_rollback_seq(int32_t seq_id, int32_t pos_min, int32_t pos_max);
-    int32_t    kv_pos_max(int32_t seq_id = 0) const {
-        if (!has_kv_) { return recr_.seq_n_used(seq_id) - 1; }
-        return cfg_.paged_kv ? pkv_.seq_pos_max(seq_id) : kv_.seq_pos_max(seq_id);
-    }
+    int32_t    kv_pos_max(int32_t seq_id = 0) const;
     int32_t    kv_n_used() const;
-    bool       is_seq_active(int32_t seq_id) const {
-        if (!has_kv_) { return recr_.is_seq_active(seq_id); }
-        return cfg_.paged_kv ? pkv_.is_seq_active(seq_id) : kv_.is_seq_active(seq_id);
-    }
-    int32_t    seq_n_used(int32_t seq_id) const {
-        if (!has_kv_) { return recr_.seq_n_used(seq_id); }
-        return cfg_.paged_kv ? pkv_.seq_n_used(seq_id) : kv_.seq_n_used(seq_id);
-    }
+    bool       is_seq_active(int32_t seq_id) const;
+    int32_t    seq_n_used(int32_t seq_id) const;
 
     ExecResult seq_create(int32_t requested_seq_id, int32_t & out_seq_id);
     ExecResult seq_destroy(int32_t seq_id);
@@ -584,6 +579,17 @@ private:
     StateCompatDescriptor     compat_desc_{};
     bool                      is_hybrid_       = false;
     bool                      is_z10f_hybrid_  = false;
+// [Z10F-W4-DENSE-BEGIN]
+    bool                      is_z10f_w4_      = false;
+    std::unique_ptr<Z10fW4RunnerState> w4_state_;
+    ExecResult eval_w4_dense_ubatch(
+        const int32_t *              tokens,
+        const int32_t *              positions,
+        const int32_t *              seq_ids,
+        int32_t                      n_tokens,
+        const std::vector<int32_t> & out_ids,
+        int32_t                      n_seqs);
+// [Z10F-W4-DENSE-END]
     bool                      has_kv_          = true;
     bool                      has_global_attn_ = true;
     bool                      qsa_active_      = false;

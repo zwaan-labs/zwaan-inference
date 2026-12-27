@@ -30,6 +30,9 @@
 namespace zwaan::native {
 
 struct Z10fHybridExtraWeights;
+// [Z10F-W4-DENSE-BEGIN]
+struct Z10fW4Weights;
+// [Z10F-W4-DENSE-END]
 
 struct Qwen2LayerWeights {
     ggml_tensor * attn_norm          = nullptr;
@@ -296,6 +299,9 @@ public:
     ggml_tensor * hc_head_up() const { return hc_head_up_; }
     const std::vector<Qwen2LayerWeights> & layers() const { return layers_; }
     const Z10fHybridExtraWeights * hybrid_extra() const { return hybrid_extra_.get(); }
+// [Z10F-W4-DENSE-BEGIN]
+    const Z10fW4Weights * w4_weights() const { return w4_weights_.get(); }
+// [Z10F-W4-DENSE-END]
 
 private:
     // Member declaration order enforces safe reverse-destruction:
@@ -336,6 +342,9 @@ private:
     ggml_tensor *                        hc_head_up_           = nullptr;
     std::vector<Qwen2LayerWeights>       layers_;
     std::unique_ptr<Z10fHybridExtraWeights> hybrid_extra_;
+// [Z10F-W4-DENSE-BEGIN]
+    std::unique_ptr<Z10fW4Weights> w4_weights_;
+// [Z10F-W4-DENSE-END]
 };
 
 } // namespace zwaan::native

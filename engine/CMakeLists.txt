@@ -99,6 +99,15 @@ add_library(zwaan_native_runtime_objs OBJECT
 # [Z10F-C2-DENSE-BEGIN]
     src/zwaan_arch_catalog_extra.cpp
 # [Z10F-C2-DENSE-END]
+# [Z10F-W4-DENSE-BEGIN]
+    src/zwaan_hc_ops.cpp
+    src/zwaan_sparse_indexer.cpp
+    src/zwaan_arch_granite_switch.cpp
+    src/zwaan_arch_catalog_mla_next.cpp
+    src/zwaan_w4_state.cpp
+    src/zwaan_w4_eval.cpp
+    src/zwaan_arch_mla_next_graph.cpp
+# [Z10F-W4-DENSE-END]
     src/zwaan_arch_hybrid_desc.cpp
     src/zwaan_arch_mla.cpp
     src/zwaan_arch_ops.cpp

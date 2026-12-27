@@ -9,3 +9,8 @@ dist
 __pycache__
 docs/measurements
 org-profile-zwaan-labs
+argus_cache
+integrations
+.env*
+*.pem
+*.key

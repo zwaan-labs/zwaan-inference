@@ -149,7 +149,10 @@ def test_native_engine_load_model_and_create_context_use_imported_os():
     import ctypes
     from types import SimpleNamespace
 
-    from zwaan.native import NativeEngine, NativeModel
+    from zwaan import PagedKvParams as RootPagedKvParams
+    from zwaan.native import NativeEngine, NativeModel, PagedKvParams
+
+    assert RootPagedKvParams is PagedKvParams
 
     captured = {}
 

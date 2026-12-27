@@ -239,8 +239,13 @@ else
   # shellcheck disable=SC2086
   scp ${SSH_OPTS} "${TAR_TMP}" "${SSH_TARGET}:${REMOTE_DIR}/zwaan-src.tar.gz"
   rm -f "${TAR_TMP}"
+  printf -v Q_MODEL '%q' "${MODEL_SPEC}"
+  printf -v Q_MTP '%q' "${MTP_SPEC}"
+  printf -v Q_TARGETS '%q' "${AMDGPU_TARGETS}"
+  printf -v Q_CTX '%q' "${NUM_CTX}"
+  printf -v Q_LONG_CTX '%q' "${LONG_CTX}"
   # shellcheck disable=SC2086
-  ssh ${SSH_OPTS} "${SSH_TARGET}" "tar -xzf ${REMOTE_DIR}/zwaan-src.tar.gz -C ${REMOTE_DIR}/repo && bash ${REMOTE_DIR}/repo/scripts/rocm_headless_bench.sh --local --model '${MODEL_SPEC}' --mtp-model '${MTP_SPEC}' --amdgpu-targets '${AMDGPU_TARGETS}' --ctx '${NUM_CTX}' --long-ctx '${LONG_CTX}' --out-dir ${REMOTE_DIR}/out"
+  ssh ${SSH_OPTS} "${SSH_TARGET}" "tar -xzf ${REMOTE_DIR}/zwaan-src.tar.gz -C ${REMOTE_DIR}/repo && bash ${REMOTE_DIR}/repo/scripts/rocm_headless_bench.sh --local --model ${Q_MODEL} --mtp-model ${Q_MTP} --amdgpu-targets ${Q_TARGETS} --ctx ${Q_CTX} --long-ctx ${Q_LONG_CTX} --out-dir ${REMOTE_DIR}/out"
   # shellcheck disable=SC2086
   scp -r ${SSH_OPTS} "${SSH_TARGET}:${REMOTE_DIR}/out/." "${OUT_LOCAL}/"
   echo "Pulled ROCm validation artifacts to ${OUT_LOCAL}"

@@ -1,6 +1,6 @@
 # Support Matrices, Known Limitations & `NOT_TESTED` Ledger (Z10-B.7 Items #8, #9, #10, #18)
 
-> **Source baseline:** `sprint/z10b-integrated` @ `61c1824` (post-Z7.7/Z8/Z9 + Z10-B.1..B.5).  
+> **Source baseline:** `e5c3b3f` (post-Z7.7/Z8/Z9 + Z10-B.1..B.6 `61c1824` measurements preserved below).  
 > **Authoritative deep matrices:** [`docs/architecture/z8-capability-matrix.md`](../architecture/z8-capability-matrix.md) (15 dimensions, 20 model families) · [`docs/architecture/z8-format-quant-contract.md`](../architecture/z8-format-quant-contract.md) · [`docs/architecture/windows-compatibility-matrix.md`](../architecture/windows-compatibility-matrix.md) · [`docs/architecture/macos-compatibility-matrix.md`](../architecture/macos-compatibility-matrix.md).
 
 ---
@@ -29,7 +29,7 @@
 | **Containers** | GGUF v2, v3, `split.*` shards, `quantize.imatrix.*` read-only (**`VERIFIED_REAL_MODEL`** `18/18` local files) | `zwaan_safetensors_loader.cpp` (wired in `engine/CMakeLists.txt`, **`VERIFIED_SYNTHETIC`**, Z10-B.3) | GGUF v1; AWQ/GPTQ direct load (no silent F16 dequant) |
 | **Weight Quants** | `F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL` (**`VERIFIED_REAL_MODEL`** on disk) | `MXFP4` (`39`, `mul_mat`/`get_rows` CPU+SM86 **`VERIFIED_SYNTHETIC`**); `TQ1_0`/`TQ2_0` (CPU-only); `Q5_1`, `IQ3_*`, `IQ2_S`, `IQ4_XS` | `NVFP4` (`40`), `F8_E4M3` (`43`) non-scaled graphs; removed legacy types (`Q4_2/3`, `*_4_4/8`); implicit lossy LM-head requant (**`REJECTED`**) |
 | **KV Cache Quants** | **`F16`** default (`#68`); **`Q8_0`** policy-gated (`hd<=256`, `FA!=off`, `qwen2.5-q4_k_m` SM86 `+8.114` PPL, `KL=0.0867`, `9/9`) | **`Q4_0` KV** (**`EXPERIMENTAL`**, OFF default; measured **`PPL 774.173`**, `KL=3.7120`, `Top-1=1/9` on `qwen2.5-q4_k_m` SM86!) | `BF16`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ*`, `MXFP4`, `NVFP4`, `FP8` KV; `F32` KV with FA ON |
-| **Internal Layout** | GGML runtime layouts (read-only source); `ZwaanBlockQ4_0x8` native `Q4_0` (**`VERIFIED_SYNTHETIC`**, `36/0`, `mad=3.576e-07`, standalone) | `ZWAAN_CPU_REPACK=1` (`Q4_0`/`Q4_K` opt-in, default OFF); interim `pr33386` CPU patch (`D-04`) | `CPU_REPACK` on `Q2_K` (**`REJECTED`**) |
+| **Internal Layout** | GGML runtime layouts (read-only source); `ZwaanBlockQ4_0x8` native `Q4_0` (**`VERIFIED_SYNTHETIC`**, `36/0`, `mad=3.576e-07`, opt-in graph-wired in `ec940cf`) | `ZWAAN_CPU_REPACK=1` (`Q4_0`/`Q4_K` opt-in) or `native` (`ZwaanBlockQ4_0x8`), default OFF; interim `pr33386` CPU patch (`D-04`) | `CPU_REPACK` on `Q2_K` (**`REJECTED`**) |
 
 ---
 
@@ -49,7 +49,7 @@
 
 ## 4. Known Limitations & Open `NOT_TESTED` / `HARDWARE_BLOCKED` Register (#18)
 
-1. **Interim `pr33386` CPU patch (`D-04`, `Z10B-40`):** `engine/patches/ggml-cpu-q40-repack-pr33386.patch` (`SHA-256 9b1f8482...`) remains **`INTERIM_RETAINED`** across 6 CPU CI/release workflows + `scripts/build_backend.sh:162`. Blockers: `ZwaanBlockQ4_0x8` graph wiring into `Qwen2Runner`, `Q4_K`/`Q2_K` native ports, real-model correctness + `D-11` Exp C (`swap_delta==0`). Zero claims of "zero GGML patches" allowed while active.
+1. **Interim `pr33386` CPU patch (`D-04`, `Z10B-40`):** `engine/patches/ggml-cpu-q40-repack-pr33386.patch` (`SHA-256 9b1f8482...`) remains **`INTERIM_RETAINED`** across 6 CPU CI/release workflows + `scripts/build_backend.sh:162`. `ZwaanBlockQ4_0x8` is wired opt-in via `ZWAAN_CPU_REPACK=native` (`ec940cf`); remaining blockers are `Q4_K`/`Q2_K` native ports, real-model correctness + Colab C3 / `D-11` Exp C (`swap_delta==0`). Zero claims of "zero GGML patches" allowed while active.
 2. **CPU thermal ceiling under `no_turbo=0 @ 4.4 GHz`:** On reference `i5-11300H` (`PL1=60W/PL2=64W`), sustained CPU-bound workloads hit the intact `CPU >= 95°C` abort gate due to verified Core 0/2 thermal saturation (`Core 0` `97°C / 15.5%`, `Core 2` `96°C / 3.6%`, final-5s package PROCHOT `35.2%` vs `Core 1/3 <= 66°C / 0%`, GPU `<= 56.6°C`). Affected runs (`qwen25_05b_cpu_z7`, `gemma4_e4b` `ngl=21`, `gemma4_26b_moe_cpu_z7`, `olmoe` live CPU A/B, Exp C) are marked `THERMAL_ABORTED / NOT_TESTED` pending `2026-12-27` cooling maintenance. Earlier immutable Stage 4 JSONs also carry `2.0×` HT-sibling-inflated `core_throttle_*_delta_sum` values (`package_throttle_*_delta` unaffected); fixed going forward in `env_telemetry.py` ([`thermal-watchdog-audit-and-reconciliation.md`](../measurements/z10b-validation/thermal-watchdog-audit-and-reconciliation.md)).
 3. **Unobserved telemetry caveat (`D-11`):** *"A sampled measurement is not proof that a resource floor was continuously maintained."* Also `fan_rpm_sysfs=UNAVAILABLE` and `intel-rapl:0/energy_uj=UNAVAILABLE` (non-root) on reference laptop.
 4. **C ABI / approval-gated items:** `isolation_domain` HTTP prefix-cache wiring (`Z10B-27`, `[ABI-APPROVAL-NEEDED #2]`), persistent KV manifest (`#31`), `n_tensor_overrides`/`adaptive_mtp`/MoE `PagedKvCache` (`Z10B-30`).

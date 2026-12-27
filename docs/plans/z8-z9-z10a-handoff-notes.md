@@ -1,5 +1,7 @@
 # Z8 -> Z9 -> Z10a -> Z7.7 Final Handoff Notes
 
+> **ARCHIVED SPRINT HANDOFF (Historical Snapshot).** Superseded by Z10-B/Z10-F integration (`e5c3b3f`). See [`docs/plans/z10f-documentation-audit.md`](z10f-documentation-audit.md).
+
 > **Status:** `FINAL` (`2026-12-26`, `sprint/z8-integrated`, base `6c909ff7f98e293c7ae020b31b5ac0ac7cdaf79b`)
 > **Verdict:** **`CONDITIONAL GO`** (PR-ready pending `z77` CMake/CI reconciliation and user merge approval; zero main merge, push, release, or ABI change).
 

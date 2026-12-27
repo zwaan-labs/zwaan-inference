@@ -57,6 +57,8 @@ All 6 remaining docs were updated in-place to preserve historical accuracy (*zer
 5. `docs/releases/v0.1.0-beta.5.md` (line `10` — historical note clarified without altering release history)
 6. `docs/roadmap/post-alpha-backlog.md` (line `16`)
 
+*(Historical sprint plans/handoffs `docs/plans/z5.2-execution-plan.md`, `docs/plans/z8-morning-handoff.md`, `docs/plans/z8-z9-z10a-handoff-notes.md`, and `docs/development/post-g3p-integration.md` also received archival snapshot banners per `#24`; `docs/guides/*` baseline headers updated to `e5c3b3f` and `ZwaanBlockQ4_0x8` opt-in graph wiring at `ec940cf` synced.)*
+
 *(Historical `docs/measurements/**` logs and reports were NOT altered.)*
 
 ### 2.3 Out-of-Exclusive-Ownership Files Audited Read-Only (Follow-Up Recommended)
@@ -71,8 +73,8 @@ Left unmodified to respect strict worktree/ownership boundaries; exact defects r
 | `docs/hardware/compatibility.md` | `10`, `11`, `16` | Marks `Tesla T4 SM75` `VERIFIED` without noting `NOT_TESTED` post-Z8; carries `alpha.3`/`alpha.4` wording on `L4/A100`; cites `ARGUS_HIP`. |
 | `docs/openai-compatibility.md` | `3`, `19`, `23`, `35`, `41`, `46–47` | References legacy `ARGUS_API_TOKEN`/`argus_routing` and single-slot `-np 1` subprocess framing; should distinguish in-process fail-closed HTTP `400` on `tools`/`logprobs`/`logit_bias` (`Z10B-31`). |
 | `docs/packaging/pypi-readme.md` | `1–93` | Needs Z8 9-family summary, `f16` KV default / `Q4_0` experimental warning, `D-04` `pr33386` disclosure, `D-11` caveat, and Stage 4 separation (per `metadata-and-site.md §2`). |
-| `docs/launch/PUBLIC_LAUNCH_DRAFTS.md` | `1–146` | Historical `v0.1.0-alpha.2` draft (`35` symbols, `ArgusBufferPool`, Qwen2-only); add clear *Archived Historical Draft* header to prevent confusion with `v0.1.0-draft.md`. |
-| `docs/MIGRATION_v2.2.md` | `1–66` | Historical ARGUS `v2.1.x -> v2.2.0` Turkish guide (`ev.data["text"]`, `argus` CLI); add *Historical* banner. |
+| `docs/launch/PUBLIC_LAUNCH_DRAFTS.md` | `1–146` | Historical `v0.1.0-alpha.2` draft (`35` symbols, `ArgusBufferPool`, Qwen2-only) — **archival banner added** per `#24`. |
+| `docs/MIGRATION_v2.2.md` | `1–66` | Historical ARGUS `v2.1.x -> v2.2.0` Turkish guide (`ev.data["text"]`, `argus` CLI) — **archival banner added** per `#24`. |
 | `AGENTS.md` | `8`, `10`, `77` | Line 8 still cites `0.1.0-alpha.5` as product version; line 77 should cross-link `pr33386` `INTERIM_RETAINED` honesty. |
 | `rust/crates/zwaan-cli/src/cli.rs` | `58`, `147` | Help text mentions `ARGUS_ADAPTIVE_MTP=1` (owned by `native-exec`). |
 | `rust/crates/zwaan-cli/src/profile.rs` | `232` | Message mentions `ARGUS_DECODE_PROFILE=2` (owned by `native-exec`). |

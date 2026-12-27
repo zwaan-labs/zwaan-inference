@@ -1,6 +1,6 @@
 # Architecture, Adaptive Control & Execution Guide (Z10-B.7 Items #2, #11, #12)
 
-> **Source baseline:** `sprint/z10b-integrated` @ `61c1824` (on top of `origin/main` `b9894d9c`, `0.1.0-beta.5` line; `47/47` frozen `T zwaan_*` C ABI v1 exports, `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`).  
+> **Source baseline:** `e5c3b3f` (post-Z10-B.6 `61c1824` measurements preserved below; `0.1.0-beta.5` line; `47/47` frozen `T zwaan_*` C ABI v1 exports, `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`).  
 > **GGML patch honesty (`D-04`):** Z8/Z9/Z10-B added **0** new GGML patches. Pre-existing `engine/patches/ggml-cpu-q40-repack-pr33386.patch` (`SHA-256 9b1f8482...`) remains **`INTERIM_RETAINED`** across 6 CPU CI/release workflows + `scripts/build_backend.sh:162` until Zwaan-owned native replacement passes matched real-model correctness, `D-11` Experiment C, and performance gates.
 
 ---
@@ -27,7 +27,7 @@ flowchart LR
 | --- | --- | --- |
 | **1. Serialization** | `zwaan_gguf_{loader,shards,kv,digest}.cpp` (GGUF v2/v3, `split.*`, `quantize.imatrix.*`, `pread_exact` no-RSS digest); `zwaan_safetensors_loader.cpp` (wired in `engine/CMakeLists.txt`, Z10-B.3) | GGUF: `VERIFIED_REAL_MODEL` (`18/18` local files); SafeTensors: `VERIFIED_SYNTHETIC` (runner wiring pending) |
 | **2. Quant Representation** | `zwaan_quant_caps.{h,cpp}`, `zwaan_kv_policy.h` (anti-amplification fail-closed; zero silent dequant-to-F16/F32) | 13 on-disk dtypes: `VERIFIED_REAL_MODEL`; `MXFP4` (`39`): `VERIFIED_SYNTHETIC` (`mul_mat_id` unprobed); `NVFP4`/`F8_E4M3`: fail-closed |
-| **3. Internal Tensor Layout** | `zwaan_weight_loader.cpp`, `zwaan_repack_loader.cpp` (`CPU_REPACK` default OFF), `zwaan_native_q40*.cpp` (`ZwaanBlockQ4_0x8`, `1.000x` payload, SIMD `Q8_0` quant) | `ZwaanBlockQ4_0x8`: `VERIFIED_SYNTHETIC` (`36/0`, `mad=3.576e-07`, standalone — **not yet wired into `Qwen2Runner`**) |
+| **3. Internal Tensor Layout** | `zwaan_weight_loader.cpp`, `zwaan_repack_loader.cpp` (`ZWAAN_CPU_REPACK` default OFF; `native`/`zwaan`/`2` opts into `ZwaanBlockQ4_0x8`), `zwaan_native_q40*.cpp` (`1.000x` payload, SIMD `Q8_0` quant) | `ZwaanBlockQ4_0x8`: `VERIFIED_SYNTHETIC` (`36/0`, `mad=3.576e-07`, opt-in graph-wired in `ec940cf`; real-model Colab C3 / `Q4_K`/`Q2_K` gates pending) |
 | **4. Execution Strategy** | `zwaan_arch_*.cpp`, `zwaan_qwen2_{graph,layer_major}.cpp`, `zwaan_moe_split_*.cpp`, `zwaan_moe_streamer.cpp`, `zwaan_kernel_dispatch.cpp`, `zwaan_autotune.cpp`, `zwaan_cpu_threadpool.h` | Core graphs: `VERIFIED_REAL_MODEL` (9 families); dispatch/autotune/thread-pool: `VERIFIED_SYNTHETIC` (`cpu_threadpool 79/0`, `z10b_kernels 69/0`, `z10b_d04_d10 36/0`) |
 
 ---

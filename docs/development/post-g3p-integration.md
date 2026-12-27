@@ -1,5 +1,7 @@
 # Post-G3-P Integration Procedure (`integration/v3-foundation`)
 
+> **ARCHIVED RUNBOOK (Historical Snapshot).** Completed during the G3-P / `v0.1.0-alpha.1` integration cycle; preserved for provenance only.
+
 This runbook defines the exact procedure for combining `faz0/engine-pivot` (once G3-P finishes) with `oss/zwaan-foundation` before opening the `main` pull request and activating GitHub rulesets.
 
 ## Current Branch Topology (Pre-Integration Baseline)

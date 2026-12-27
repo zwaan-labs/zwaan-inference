@@ -1,6 +1,6 @@
 # Benchmarks, Security, Contributing, Provenance & Migration (Z10-B.7 Items #15–#17, #19–#21)
 
-> **Source baseline:** `sprint/z10b-integrated` @ `61c1824`.  
+> **Source baseline:** `e5c3b3f` (preserving verified Z10-B.6 `61c1824` measurements below).  
 > **Key companion docs:** [`docs/benchmarks/nootxlm-matched-comparison-protocol.md`](../benchmarks/nootxlm-matched-comparison-protocol.md) · [`docs/measurements/z10b-baseline/power-profile-isolation.md`](../measurements/z10b-baseline/power-profile-isolation.md) · [`docs/measurements/z10b-validation/b6-live-results-summary.md`](../measurements/z10b-validation/b6-live-results-summary.md) · [`docs/security/b5-security-provenance-report.md`](../security/b5-security-provenance-report.md) · [`docs/security/counsel-checklist.md`](../security/counsel-checklist.md).
 
 ---

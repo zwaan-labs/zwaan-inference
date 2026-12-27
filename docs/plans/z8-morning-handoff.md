@@ -1,5 +1,7 @@
 # Z8 Model & Format Expansion — Morning Executive & Technical Handoff
 
+> **ARCHIVED SPRINT HANDOFF (Historical Snapshot).** Z8 integrated in PR `#113`; current baseline is `e5c3b3f`. See [`docs/plans/z10f-documentation-audit.md`](z10f-documentation-audit.md) and [`docs/guides/matrices-and-limitations.md`](../guides/matrices-and-limitations.md).
+
 > **Date:** `2026-12-26` (overnight autonomous run)
 > **Branch:** `sprint/z8-integrated` (base `6c909ff7f98e293c7ae020b31b5ac0ac7cdaf79b`; root repo `faz0/engine-pivot` untouched)
 > **Verdict:** **`CONDITIONAL GO`** (PR-ready for `z77` integration queue — **NO** main merge, push, release, tag, ABI change, or issue closure executed)

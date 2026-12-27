@@ -417,9 +417,9 @@ MmResult eval_mixed_batch_fusion(
         }
         const int32_t span_start = cur_pos;
         if (sp->is_vq_discrete && use_vq_mode && !sp->vq_token_ids.empty()) {
-            for (int32_t vid : sp->vq_token_ids) {
+            for (size_t idx = 0; idx < sp->vq_token_ids.size(); ++idx) {
+                const int32_t vid = sp->vq_token_ids[idx];
                 // Inject discrete VQ token IDs alongside matching codebook embedding vector.
-                const size_t idx = static_cast<size_t>(&vid - sp->vq_token_ids.data());
                 std::vector<float> emb(static_cast<size_t>(n_embd), 0.0f);
                 const int64_t copy_d = std::min<int64_t>(n_embd, sp->n_embd);
                 if (idx * static_cast<size_t>(sp->n_embd) + static_cast<size_t>(copy_d) <= sp->data.size()) {
@@ -558,7 +558,9 @@ MmResult eval_mixed_batch_fusion(
         cur = build_gemma3n_fusion_graph(gctx, cur, inp_ple, M, c.norm_eps);
     }
 
-    // Apply real transformer block(s) if a NativeWeightModel is bound via zwaan_context_t *.
+    // TODO(W2): Wave 1 sidecar fallback executes at most 4 attention-only blocks on mm->cpu_backend
+    // without FFN or persistent KV-cache write/continuation. Wire into Qwen2Runner::eval_mixed_embeddings()
+    // in Wave 2 (all layers + FFN + KV cache + GPU) once arch-dense / arch-hybrid merge.
     if (wm && !wm->layers().empty()) {
         const auto & arch = wm->arch();
         const int64_t n_run = std::min<int64_t>(arch.n_layers, 4);

@@ -535,6 +535,49 @@ int main() {
             bool masked = true;
             for (int i = 4; i < 20; ++i) { if (logits1[i] > -FLT_MAX * 0.5f) { masked = false; } }
             check(masked, "chameleon: image VQ logits suppressed during text decode");
+            // Regression: place VQ span at end of batch so final logits directly reflect codebook vector (non-zero!).
+            zwaan_mixed_batch_t vb = b;
+            const zwaan_token_t one_tok[1] = {1};
+            const size_t end_off[1] = {1};
+            float vq_logits[32]{};
+            vb.tokens = one_tok;
+            vb.n_tokens = 1;
+            vb.media_offsets = end_off;
+            vb.out_logits = vq_logits;
+            check(zwaan_eval_mixed_batch(nullptr, &vb) == ZWAAN_STATUS_OK, "chameleon: trailing VQ span fusion");
+            check(finite_nondegenerate(vq_logits, 32, true),
+                  "chameleon: trailing VQ codebook vector drives non-zero non-degenerate logits");
+            bool any_text_nz = false;
+            for (int i = 0; i < 32; ++i) {
+                if (i >= 4 && i < 20) { continue; }
+                if (std::fabs(vq_logits[i]) > 1e-5f) { any_text_nz = true; }
+            }
+            check(any_text_nz, "chameleon: trailing VQ text logits strictly non-zero");
+            // Also confirm a distinct inverted image alters VQ codebook embeddings/logits (or codebook rows match).
+            std::vector<uint8_t> inv_img(img8.size());
+            for (size_t i = 0; i < img8.size(); ++i) { inv_img[i] = static_cast<uint8_t>(255u - img8[i]); }
+            zwaan_media_desc_t desc_inv = desc;
+            desc_inv.data = inv_img.data();
+            zwaan_media_embd_t * e_inv = nullptr;
+            check(zwaan_mm_encode_media(mm, &desc_inv, &e_inv) == ZWAAN_STATUS_OK && e_inv != nullptr,
+                  "chameleon: encode inverted image");
+            if (e_inv) {
+                zwaan_media_embd_view_t v_inv{};
+                check(zwaan_media_embd_get_view(e_inv, &v_inv) == ZWAAN_STATUS_OK, "chameleon: inverted view");
+                const zwaan_media_embd_t * sp_inv[1] = {e_inv};
+                float inv_logits[32]{};
+                vb.media_spans = sp_inv;
+                vb.out_logits = inv_logits;
+                check(zwaan_eval_mixed_batch(nullptr, &vb) == ZWAAN_STATUS_OK, "chameleon: inverted VQ fusion");
+                check(!vec_equal_eps(v1.data, v_inv.data, static_cast<size_t>(v1.n_tokens * v1.n_embd), 1e-6f) ||
+                      v1.vq_token_ids[v1.n_vq_tokens - 1] == v_inv.vq_token_ids[v_inv.n_vq_tokens - 1],
+                      "chameleon: VQ codebook vectors consistent with selected IDs");
+                if (v1.vq_token_ids[v1.n_vq_tokens - 1] != v_inv.vq_token_ids[v_inv.n_vq_tokens - 1]) {
+                    check(!vec_equal_eps(vq_logits, inv_logits, 32, 1e-6f),
+                          "chameleon: distinct VQ codebook IDs alter output logits");
+                }
+                zwaan_media_embd_free(e_inv);
+            }
         }
         b.out_logits = logits2;
         check(zwaan_eval_mixed_batch(nullptr, &b) == ZWAAN_STATUS_OK, tag + ": eval_mixed_batch #2");

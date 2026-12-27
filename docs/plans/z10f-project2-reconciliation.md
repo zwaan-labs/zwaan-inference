@@ -1,9 +1,9 @@
 # Z10-Final — GitHub Project #2 Reconciliation (`Zwaan Development`)
 
 - **Target board:** [`zwaan-labs` Project #2 — `Zwaan Development`](https://github.com/orgs/zwaan-labs/projects/2) (`PVT_kwDOFhLmYs4BwSTb`, public, open)
-- **Evaluated repo tree:** `65af0573717dafb582442a9cd17ddd1931d7e572` (cross-checked against [`z10f-issue-evidence-matrix.json`](z10f-issue-evidence-matrix.json) & [`../architecture/compatibility-registry.json`](../architecture/compatibility-registry.json) [`159` archs: **`34` real / `64` synth / `10` partial / `51` unsupported**])
+- **Evaluated repo tree:** `f953b45ad4bf5604691e26c5f5ac10f6e90c2766` (cross-checked against [`z10f-issue-evidence-matrix.json`](z10f-issue-evidence-matrix.json) & [`../architecture/compatibility-registry.json`](../architecture/compatibility-registry.json) [`159` archs: top-level **`34` real / `64` synth / `10` partial / `51` unsupported**; `cpu_x86_64=35/64/9/51`, `cuda_sm75=33`, `cuda_sm86=7`])
 - **Mode:** **STRICTLY READ-ONLY remotely.** Zero remote project edits, zero issue closures, zero release/tag/ruleset mutations performed.
-- **Ready-to-apply update plan:** [`z10f-project2-reconciliation.json`](z10f-project2-reconciliation.json) (`61` field updates, exact `PVTI_*`/`PVTSSF_*`/option IDs, **`0` `Done` promotions for open issues**).
+- **Ready-to-apply update plan:** [`z10f-project2-reconciliation.json`](z10f-project2-reconciliation.json) (`61` deterministic field updates, exact `PVTI_*`/`PVTSSF_*`/option IDs, **`0` `Done` promotions for open issues**).
 
 ---
 
@@ -15,16 +15,16 @@
 | **Issues** | `44` (`35` open, `9` closed) | `44` (`35` open, `9` closed) | **`0` missing, `0` orphans, `0` duplicates** |
 | **Pull requests** | `62` (`0` open) | `63` (`0` open, `52` merged, `11` closed-unmerged) | **`11` closed-unmerged PRs (`#3–#12, #80`) marked `Done`** by `Item closed` |
 | **Draft cards** | `0` | — | Clean |
-| **Status counts** | `Done: 71`, `Backlog: 19`, `Testing: 6`, `Inbox: 5`, `In Review: 3`, `Ready: 1`, `In Progress: 1` | — | **`23` open issues have stale statuses** vs `65af057` |
-| **Closure readiness (`65af057`)** | `0` open proposed `Done` | `9` `APPROVAL_BLOCKED`, `4` `HARDWARE_BLOCKED`, `22` `UNRESOLVED` | Owner closure candidates: `#60`, `#32`, `#61`, `#39` |
+| **Status counts** | `Done: 71`, `Backlog: 19`, `Testing: 6`, `Inbox: 5`, `In Review: 3`, `Ready: 1`, `In Progress: 1` | — | **`23` open issues have stale statuses** vs `f953b45` |
+| **Closure readiness (`f953b45`)** | `0` open proposed `Done` | `9` `APPROVAL_BLOCKED`, `4` `HARDWARE_BLOCKED`, `22` `UNRESOLVED` | Owner closure candidates: `#60`, `#32`, `#61`, `#39` (zero auto-closures) |
 
 ---
 
 ## 2. Proposed Deterministic Update Plan (`61` Changes — Zero `Done` Promotions)
 
-Exact item IDs, field IDs, and option IDs live in [`z10f-project2-reconciliation.json`](z10f-project2-reconciliation.json).
+Exact item IDs, field IDs, and option IDs live in [`z10f-project2-reconciliation.json`](z10f-project2-reconciliation.json) (reason strings refreshed to Wave A/B/C1 evidence at `f953b45`).
 
-| Field | Updates | Key Changes Synced to `65af057` |
+| Field | Updates | Key Changes Synced to `f953b45` |
 | --- | ---: | --- |
 | `Status` | `23` | `In Review` (`#18, #32, #41, #49, #60, #61`), `In Progress` (`#59`), `Testing` (`#29, #30, #33, #34, #37, #38, #39, #45, #51, #53, #54, #69, #96`), `Backlog` (`#35, #36, #44`) |
 | `Target Release` | `13` | Move stale `v0.1.0-beta.1` (`#26, #27, #28, #52`) + unset open (`#18, #32, #35, #36, #37, #44, #71, #72, #96`) -> `Later` |

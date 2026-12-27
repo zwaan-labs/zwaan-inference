@@ -1,8 +1,8 @@
 {
   "schema_version": "zwaan.z10f_project2_reconciliation.v1",
-  "generated_at_utc": "2026-12-27T14:40:00Z",
+  "generated_at_utc": "2026-12-27T15:43:14Z",
   "mode": "READ_ONLY_AUDIT_PLAN_ONLY",
-  "evaluated_commit": "65af0573717dafb582442a9cd17ddd1931d7e572",
+  "evaluated_commit": "f953b45ad4bf5604691e26c5f5ac10f6e90c2766",
   "project": {
     "org": "zwaan-labs",
     "number": 2,
@@ -151,18 +151,47 @@
     60,
     61
   ],
+  "registry_counts_at_head": {
+    "total": 159,
+    "top_level": {
+      "VERIFIED_REAL_MODEL": 34,
+      "VERIFIED_SYNTHETIC": 64,
+      "PARTIAL": 10,
+      "UNSUPPORTED": 51
+    },
+    "cpu_x86_64": {
+      "VERIFIED_REAL_MODEL": 35,
+      "VERIFIED_SYNTHETIC": 64,
+      "PARTIAL": 9,
+      "UNSUPPORTED": 51
+    },
+    "cuda_sm75": {
+      "VERIFIED_REAL_MODEL": 33,
+      "VERIFIED_SYNTHETIC": 1,
+      "IMPLEMENTED_UNVERIFIED": 66,
+      "PARTIAL": 1,
+      "UNSUPPORTED": 58
+    },
+    "cuda_sm86": {
+      "VERIFIED_REAL_MODEL": 7,
+      "VERIFIED_SYNTHETIC": 12,
+      "IMPLEMENTED_UNVERIFIED": 80,
+      "PARTIAL": 2,
+      "UNSUPPORTED": 58
+    }
+  },
   "proposed_changes": [
     {"issue_number": 18, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhSrjUY", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Inbox", "proposed_value": "In Review", "proposed_option_id": "4968ff47", "reason": "ec940cf Risk 1 + 1f01bf4 Risk 2 fixed; Risk 3 (dedicated App / outside-collaborator approval) & protect-main remain APPROVAL_BLOCKED"},
     {"issue_number": 18, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhSrjUY", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": null, "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Post-v0.1.0 CI hardening unless maintainer chooses to configure dedicated App"},
-    {"issue_number": 26, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7Iw", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": "v0.1.0-beta.1", "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Stale v0.1.0-beta.1 tag (beta.1 released 2026-12-20); real GGUF parity across new wave-1/2 archs remains open at 5031112"},
-    {"issue_number": 27, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7PQ", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": "v0.1.0-beta.1", "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Stale v0.1.0-beta.1 tag; 61be727 wired 14 SSM/hybrid/RWKV families E2E (VERIFIED_SYNTHETIC), real checkpoints remain open"},
+    {"issue_number": 26, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7Iw", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": "v0.1.0-beta.1", "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Stale v0.1.0-beta.1 tag; Wave B GELU probe (9.665489e-04) & NeoX 44bf69d landed, plamo2 CPU [0]*16 + GPU non-finite & real GGUF parity remain open at f953b45"},
+    {"issue_number": 27, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7PQ", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": "v0.1.0-beta.1", "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Stale v0.1.0-beta.1 tag; 17301f1/44bf69d NeoX fix (429/0) landed, plamo2 downgraded to cpu_x86_64=PARTIAL (f953b45) & post-NeoX falcon-h1/lfm2 real re-check open"},
     {"issue_number": 28, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7VY", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": "v0.1.0-beta.1", "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Stale v0.1.0-beta.1 tag; primary hold gate is Qwen4-35B-A3B pp=2080 on >=48 GB RAM host (HARDWARE_BLOCKED)"},
-    {"issue_number": 29, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7a0", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "In Review", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "eab2490 Z10B-07/17 + 0454c16/53677cf Q4_Kx8 SIMD (bit-exact speedup beating pr33386 on SM75); local RTX 3050 Ti Exp C & owner pr33386 decision open"},
-    {"issue_number": 30, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7iY", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "47bac5d P4 chained prefix + PR #112 zwaan_mgpu_* merged; Z10B-11/15/27/48 remain open (RFC-Z9-ABI-01 approval-gated)"},
-    {"issue_number": 32, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7r8", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Inbox", "proposed_value": "In Review", "proposed_option_id": "4968ff47", "reason": "eab2490 completed synthetic KV packing eval (24/0, z10f-kv-packing-eval.md: NO-GO custom RLE/BP, GO opt-in Q8_0); owner decides close vs real-dump check"},
+    {"issue_number": 29, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7a0", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "In Review", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "Wave B SM75 dense Q4_0x8 493.87 vs pr33386 323.28 GF (1.53x), bit-exact dense CPU, unmodified GGML MoE pass & removal plan drafted (803dbf8); local RTX 3050 Ti & owner pr33386 approval open"},
+    {"issue_number": 30, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7iY", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "47bac5d P4 + PR #112 zwaan_mgpu_* + Wave A2 Z10B-11/15 audit clean (9b03439) + ASan 302/0 (803dbf8); RFC-Z9-ABI-01/Z10B-27/Z10B-48 approval-gated"},
+    {"issue_number": 32, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7r8", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Inbox", "proposed_value": "In Review", "proposed_option_id": "4968ff47", "reason": "Synth (24/0) + real SmolLM2-135M KV dump (9b03439, 5/0, 0.000% zero, 0.992x NO-GO lossless) complete; kept UNRESOLVED pending owner closure decision vs optional Zstd/LZ4 cold spill"},
     {"issue_number": 32, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7r8", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": null, "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Post-v0.1.0 research track"},
     {"issue_number": 33, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7w4", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "SIGILL ISA + Z10B-04 + AVX-512 VNNI Q4_0x8/Q4_Kx8 (5031112) landed; Z10B-43/44 & Win >64 CPU remain open"},
-    {"issue_number": 34, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE71Y", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "45bc869 adaptive dispatch/autotuner + SM86 Graphs ON landed; Z10B-34/Z10B-49 remain open"},
+    {"issue_number": 34, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE71Y", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "45bc869 adaptive dispatch/autotuner + Wave A2 CudaGraphCircuitBreaker audit (9b03439) + SM86 Graphs ON landed; Z10B-34/Z10B-49 & multi-shape check remain open"},
     {"issue_number": 35, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE79A", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Testing", "proposed_value": "Backlog", "proposed_option_id": "f75ad846", "reason": "Pure upstream ggml-cuda defect (APPROVAL_BLOCKED); no active local test loop"},
     {"issue_number": 35, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE79A", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": null, "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Upstream ggml-org/llama.cpp PR gated on maintainer approval"},
     {"issue_number": 36, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8Ck", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Testing", "proposed_value": "Backlog", "proposed_option_id": "f75ad846", "reason": "Pure upstream ggml-cuda initcheck defect (APPROVAL_BLOCKED); no active local test loop"},
@@ -174,7 +203,7 @@
     {"issue_number": 41, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8b4", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "In Review", "proposed_option_id": "4968ff47", "reason": "1f01bf4 added generate_pep503_index.py + tests; GH Releases publish & SSE4.2 audit remain APPROVAL_BLOCKED"},
     {"issue_number": 44, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE9I0", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Inbox", "proposed_value": "Backlog", "proposed_option_id": "f75ad846", "reason": "Z9 synthetic foundations merged (PR #112); grammar/MTP/real multi-GPU remain long-horizon research"},
     {"issue_number": 44, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE9I0", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": null, "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Post-v0.1.0 research/multi-GPU track"},
-    {"issue_number": 45, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE9PA", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "5031112 Z10B-31 & Rust // SAFETY: + #![deny], eab2490 loopback MoE HTTP E2E test, fa5018e ASan/UBSan 302/0; Z10B-19/soak/Z10B-27 open"},
+    {"issue_number": 45, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE9PA", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "5031112 Z10B-31 + // SAFETY:, eab2490 HTTP E2E, 9b03439 Z10B-19 clean, 803dbf8 pytest 0-leak + ASan 3/3 RC=0; soak & Z10B-27 open"},
     {"issue_number": 49, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTNoLk", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "In Review", "proposed_option_id": "4968ff47", "reason": "1f01bf4 added cuda-sharded-build.yml draft; live GH Actions cold run awaits maintainer push/PR (APPROVAL_BLOCKED)"},
     {"issue_number": 49, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTNoLk", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "current_value": "P2", "proposed_value": "P3", "proposed_option_id": "13945dc4", "reason": "Align board P2 with repo label priority: p3-low"},
     {"issue_number": 49, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTNoLk", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "current_value": null, "proposed_value": "None (CPU only)", "proposed_option_id": "585dff8f", "reason": "Hosted ubuntu-latest CI sharding"},
@@ -193,10 +222,10 @@
     {"issue_number": 59, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRups", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "current_value": null, "proposed_value": "None (CPU only)", "proposed_option_id": "585dff8f", "reason": "Coordination umbrella issue"},
     {"issue_number": 60, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRuwY", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "In Review", "proposed_option_id": "4968ff47", "reason": "Policy, AGENTS.md:77, weekly workflow, registry fail-loud (f099e33), & audit_registry_coverage (1f01bf4) all landed; strongest owner closure candidate"},
     {"issue_number": 60, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRuwY", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "current_value": null, "proposed_value": "None (CPU only)", "proposed_option_id": "585dff8f", "reason": "Metadata-only GitHub Actions workflow"},
-    {"issue_number": 61, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRu1Q", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "In Review", "proposed_option_id": "4968ff47", "reason": "718613f --diff-registry + 7003a00 SM75 34-checkpoint matrix (33/34 OK, 1/34 CPU_ONLY_OK) complete; optional >=48 GB RAM Qwen4 pp=2080 & 1579b02 oracle remain"},
+    {"issue_number": 61, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRu1Q", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "In Review", "proposed_option_id": "4968ff47", "reason": "718613f --diff-registry + 7003a00 SM75 34-checkpoint matrix + 07936c7 Wave B + f953b45 RC=0 0-drift complete; optional >=48 GB RAM Qwen4 pp=2080 & 1579b02 oracle remain"},
     {"issue_number": 61, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRu1Q", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "current_value": null, "proposed_value": "NVIDIA GPU ≥ 8 GB", "proposed_option_id": "b2c95387", "reason": "Requires SM75/SM86 + >=48 GB RAM host for Qwen4 pp=2080"},
     {"issue_number": 67, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTwdHQ", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "current_value": "P1", "proposed_value": "P3", "proposed_option_id": "13945dc4", "reason": "Historical closed issue shows board P1 vs repo label priority: p3-low (keep Done)"},
-    {"issue_number": 69, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTwdec", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "L1/SESSIONNAME/L3/L5/L8/Z10B-12 fixed; Win L2 polish, CUDA 13.5 eval, & L6 MSVC expf remain"},
+    {"issue_number": 69, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTwdec", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "L1/SESSIONNAME/L3/L5/L8/Z10B-12 fixed + 9b03439 windows_cpu.rs/gpu.rs audit clean (0 bare expf); CUDA 13.5 eval & Win L6 MSVC expf remain"},
     {"issue_number": 71, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y7g", "field_name": "Area", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlk", "current_value": null, "proposed_value": "Native Engine", "proposed_option_id": "ad94f842", "reason": "Backfill missing Area (matches repo label area: native-engine)"},
     {"issue_number": 71, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y7g", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": null, "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "HARDWARE_BLOCKED on physical Apple Silicon / Intel Mac"},
     {"issue_number": 72, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y9s", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "current_value": "P2", "proposed_value": "P3", "proposed_option_id": "13945dc4", "reason": "Align board P2 with repo label priority: p3-low"},
@@ -208,7 +237,7 @@
     {"issue_number": 94, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVCFaU", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "current_value": null, "proposed_value": "P3", "proposed_option_id": "13945dc4", "reason": "Backfill closed issue Priority from label priority: p3-low (keep Done)"},
     {"issue_number": 94, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVCFaU", "field_name": "Area", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlk", "current_value": null, "proposed_value": "Rust Control Plane", "proposed_option_id": "aa2192b7", "reason": "Backfill closed issue Area (matches area: rust-control-plane)"},
     {"issue_number": 94, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVCFaU", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "current_value": null, "proposed_value": "None (CPU only)", "proposed_option_id": "585dff8f", "reason": "Pure Rust prompt sizing fix"},
-    {"issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Inbox", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "eab2490 hetero MoE PagedKvCache + loopback MoE HTTP E2E tests landed; @Alias4D Win beta.5 & n_tensor_overrides open"},
+    {"issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Inbox", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "eab2490 hetero MoE PagedKvCache + HTTP E2E + 9b03439 n_tensor_overrides fail-closed verified; @Alias4D Win beta.5 & ABI decision open"},
     {"issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "current_value": null, "proposed_value": "P2", "proposed_option_id": "9e8faf85", "reason": "Backfill missing Priority from label priority: p2-medium"},
     {"issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Area", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlk", "current_value": null, "proposed_value": "Memory Planner", "proposed_option_id": "1268d85f", "reason": "Backfill missing Area (matches primary area: memory-planner)"},
     {"issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": null, "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Pending @Alias4D Windows confirmation & MoE HTTP/PagedKV checks"},

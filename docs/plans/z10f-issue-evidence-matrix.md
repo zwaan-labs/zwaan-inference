@@ -1,14 +1,15 @@
 # Z10-Final Canonical Issue-to-Evidence Matrix
 
-- **Evaluated tree:** `sprint/z10f-inventory` synced to `sprint/z10f-integrated` @ `65af0573717dafb582442a9cd17ddd1931d7e572` (`origin/main` `b9894d9c72d5bb536492a3b91015d87205f4bf1c`; prior `e5c3b3f`, `600500b`, `5031112`)
+- **Evaluated tree:** `sprint/z10f-inventory` synced to `sprint/z10f-integrated` @ `f953b45ad4bf5604691e26c5f5ac10f6e90c2766` (`origin/main` `b9894d9c72d5bb536492a3b91015d87205f4bf1c`; prior `e5c3b3f`, `600500b`, `65af057`)
 - **Live GitHub query:** `gh issue list --state open --limit 200` -> **`35` open issues**; `gh pr list --state open --limit 50` -> **`0` open PRs** (read-only; zero remote mutations)
-- **Companion files:** [`z10f-issue-evidence-matrix.json`](z10f-issue-evidence-matrix.json) · [`z10f-repo-debt-audit.md`](z10f-repo-debt-audit.md) · [`z10f-project2-reconciliation.md`](z10f-project2-reconciliation.md)
-- **Transparency on the "all 35 resolved" goal:** Every local and Colab-reachable engineering fix in Z10-Final is implemented and verified at `65af057`. **Zero issues are falsely closed:** `9` are genuinely `APPROVAL_BLOCKED`, `4` are genuinely `HARDWARE_BLOCKED`, and `22` remain `UNRESOLVED` due to unavailable physical hardware (incl. local RTX 3050 Ti cooling maintenance), upstream oracle runs, or unimplemented optional/research scope (`#32, #39, #60, #61` are flagged as owner closure candidates in §4).
-- **Hardware separation:** All Colab Tesla T4 (`SM75`) results (`7b1bb91`, `600500b`, `7003a00`) are strictly independent (`is_rtx_3050_ti: false`; cumulative CU delta `3.18 CU`; `session_terminated: true`).
+- **Registry snapshot (`f953b45`):** `159` architectures — top-level **`34` `VERIFIED_REAL_MODEL` / `64` `VERIFIED_SYNTHETIC` / `10` `PARTIAL` / `51` `UNSUPPORTED`**; `cpu_x86_64 = 35/64/9/51` (`plamo2` downgraded to `cpu_x86_64: PARTIAL`, `cuda_sm75: PARTIAL`, `cuda_sm75=33`, `cuda_sm86=7`); `--diff-registry` RC=0 (`Matched: 19 | Promoted: 0 | Drifted: 0 | Missing: 0`).
+- **Companion files:** [`z10f-issue-evidence-matrix.json`](z10f-issue-evidence-matrix.json) · [`z10f-repo-debt-audit.md`](z10f-repo-debt-audit.md) · [`z10f-project2-reconciliation.md`](z10f-project2-reconciliation.md) · [`z10f-pr33386-removal-plan.md`](z10f-pr33386-removal-plan.md)
+- **Hardware separation:** All Colab Tesla T4 (`SM75`) results (`7b1bb91`, `600500b`, `7003a00`, `07936c7`) are strictly independent (`is_rtx_3050_ti: false`; cumulative F1 delta **`3.7 CU`**; `session_terminated: true`). Local heavy GPU/CPU benchmarking remains suspended pending cooling maintenance.
+- **Honesty invariant:** **Zero fabricated closures.** `9` issues are `APPROVAL_BLOCKED`, `4` are `HARDWARE_BLOCKED`, and `22` remain `UNRESOLVED` (all `22` individually decomposed in §4; owner closure candidates `#32, #60, #61, #39` detailed per-AC in §5).
 
 ---
 
-## 1. Status Summary (`35` Open Issues at `65af057`)
+## 1. Status Summary (`35` Open Issues at `f953b45`)
 
 | Status | Count | Issues |
 | --- | ---: | --- |
@@ -22,71 +23,118 @@
 
 ---
 
-## 2. Key Integrated Evidence (`e5c3b3f -> 65af057`)
+## 2. Key Integrated Evidence (`e5c3b3f -> f953b45`)
 
-| Commit | Scope & Verified Evidence |
-| --- | --- |
-| `1f01bf4` | CI/Docker/REUSE/packaging parity (`windows-ci.yml` `pr33386`, `cuda-sharded-build.yml` `#49`, `generate_pep503_index.py` `#41`, `pr_policy_check.py` Risk 2 `#18`, `audit_registry_coverage` `#60`, security/consolidation reports) |
-| `98d13c5` | Wave-2 dense/MoE/MLA families (`+24` archs), `kimi-k2` pretokenizer, `MXFP4` fail-closed |
-| `61be727` | Wired `rwkv6qwen2`, `arwkv7`, `plamo2`, and CPU `bitnet` E2E + ABI escalation RFC |
-| `5031112` | `ZwaanBlockQ4_Kx8` repack, top-k logits dump, Rust `// SAFETY:` (`114`+`9`) + `#![deny(clippy::undocumented_unsafe_blocks)]`, `Z10B-31` |
-| `718613f` | `#61` `tools/validation/z8_model_matrix_harness.py --diff-registry` aligned with `compatibility-registry.json` |
-| `eab2490` | `#29` (`Z10B-07` Optimus selection + `Z10B-17`), `#32` (`test_zwaan_kv_codec_eval` `24/0`, `z10f-kv-packing-eval.md`), `#45`/`#96` loopback `zwaand` MoE HTTP E2E, `#52`/`#96` hetero MoE mixed-KV `PagedKvCache` test |
-| `fa5018e` | `nightly.yml` ASan/UBSan paged KV (`302/0`), `ci.yml` `EC_PROD_SRCS` sync, `docker/Dockerfile.manylinux-cuda128` draft (`#50`) |
-| `7f0a552` | Real HF norm tensor names for `falcon-h1`, `plamo2`, `rwkv6`, `rwkv7` |
-| `f2bc25d` | Per-layer query-head probe for `openelm` + `gpt2` parity test |
-| `0454c16`, `53677cf` | `ZwaanBlockQ4_Kx8` SIMD overhaul (pre-decoded transposed scales, lifted `madd_epi16`, 2-tile AVX-512, overflow guard) |
-| `7003a00` | Colab SM75 closure-recheck (`is_rtx_3050_ti: false`): combined **`33/34 OK`**, **`1/34 CPU_ONLY_OK`** (`plamo2`), `0/34` crashes; `Q4_Kx8` bit-exact `77e4d280e5e8412f` (`no_ec` `104.89/42.14`, `ec256` `108.18/42.43 tok/s`) beating `ggml_repack` & `pr33386`; `gpt2` `f16==f32` KV diagnosis |
-| `75af2aa` | Canonical `compatibility-registry.json` (`159` archs: **`34` `VERIFIED_REAL_MODEL` / `64` `VERIFIED_SYNTHETIC` / `10` `PARTIAL` / `51` `UNSUPPORTED`**) |
-| `65af057` | `test_zwaan_z8_arch_expansion` refreshed fail-closed list: **`55 PASS, 0 FAIL`** |
+| Commit | Wave | Scope & Verified Evidence |
+| --- | --- | --- |
+| `1f01bf4`..`65af057` | Prior | CI/Docker/REUSE/packaging (`#18`, `#41`, `#49`, `#50`, `#60`), Wave 1–3 archs (`+24`, `7f0a552`, `f2bc25d`), `Q4_Kx8` SIMD (`5031112`/`0454c16`/`53677cf`), `--diff-registry` (`718613f`), synth KV codec (`eab2490`), SM75 `33/34 OK` (`7003a00`), `z8` test `55/0` (`65af057`) |
+| `40b4d81` | A4 | `docs/architecture/z10f-unsupported-partial-grouping.md` (`133L`, all `61` `PARTIAL`/`UNSUPPORTED` archs) + parity test (`tests/test_compatibility_registry.py` `9/9`) |
+| `9b03439` | A2 | `zwaan_qwen2_layer_major.cpp:415,425,462,473` scalar `arch.n_head` -> `nh_l = arch.head_at(il)`; `#32` real KV dump (`SmolLM2-135M`, `pass=5 fail=0`, `exact_zero_pct=0.000%`, RLE/BP/BPXOR `0.992x` -> `NO-GO`, `Q8_0` `1.882x`, `Q4_0` `3.556x`); `zwaan_dense_q40_bench.cpp` (`234L`); code audits for `#30/#34/#45/#69/#96` |
+| `803dbf8` | A3 | `tests/test_validation_runner.py` 3-file leak fixed (`pytest 262 passed, 24 skipped, 4 subtests, 0 leaks`); clean unmodified GGML `1579b02` ASan/LSan/UBSan `3/3` RC=0 (`native_loader fds=6`, `paged_kv 302/0`, `expert_cache enq=267 done=267 fail=0`); `z10f-pr33386-removal-plan.md` (`83L` draft); `z10f-security-licensing-audit.md:26` (`1129/1129`) |
+| `17301f1` | A1 | `GGML_PREC_F32` + defensive `ggml_cont` in `build_plamo2_graph`/`build_bitnet_kv_graph` (`hybrid_e2e 407/0`); `z10f-subsystem-abi-escalations.md` (`278L`) `D-ABI-1/2/3` & `D-SUB-4` proposal (`pangu-embedded` removed, `eagle3` sidecar-only) |
+| `07936c7` | B | Colab SM75 (`is_rtx_3050_ti: false`, `0.34 CU`, `3.7 CU` cum.): `4096x4864 N=32` `ZwaanBlockQ4_0x8` **`493.87`** vs `pr33386` **`323.28 GF`** (`1.53x`; `unmod` `328.37` vs `196.81 GF`, `1.67x`); dense CPU `qwen2_q40`/`gemma3_q40`/`qwen35_q40` 100% bit-exact within noise (`pr33386` `REMOVAL_CANDIDATE` across BOTH MoE & dense); unmod MoE `olmoe_q40` `134.59/49.62` & `132.46/57.41`, `olmoe_q4km` `107.40/42.18` & `107.37/41.79` (`77e4d280e5e8412f`); `plamo2` still `CPU_ONLY_OK` (GPU non-finite, CPU `[0]*16` `sha16=90b44c0fdcab6576`); pure-GGML GELU probe `max_abs_cpu_vs_cuda=9.665489e-04` (`cpu_vs_tanh=9.666445e-04`, `cuda_vs_tanh=5.045401e-06`) |
+| `44bf69d` | NeoX | Aligned `RopeMode` (`Neox` vs `Normal` vs `None`) with `llama.cpp-v240` across `falcon-h1`, `lfm2`, `lfm2moe`, `bitnet`, `plamo2` (`test_zwaan_hybrid_e2e 429/0`, `arch_hybrid_ssm 225/0`, `z4_hybrid 327/0`) |
+| `f953b45` | C1 | Synced `compatibility-registry.json` (`159` archs, `cpu_x86_64=35/64/9/51`, `plamo2` downgraded to `cpu_x86_64: PARTIAL`, `--diff-registry` RC=0 `0` drift, `verify_provenance.py` `7/7`, `files_checked=1156, errors=0`) |
 
 ---
 
-## 3. Complete 35-Issue Matrix at `65af057`
+## 3. Complete 35-Issue Matrix at `f953b45`
 
-| # | Status (Sec.) | Locally/Colab Done? | Honest Remaining Blocker / Acceptance Criteria |
+| # | Status (Sec.) | Primary Owner | Key Evidence / Remaining Blocker Summary |
+| ---: | --- | --- | --- |
+| `18` | `APPROVAL_BLOCKED` | `consolidator` | Risk 1 (`ec940cf`) + Risk 2 (`1f01bf4`) fixed; Risk 3 (`app_id: 15368`) & `protect-main` await maintainer |
+| `26` | `UNRESOLVED` (`HW`) | `arch-dense` | `34` real / `64` synth; Wave B GELU probe (`9.665489e-04`), NeoX (`44bf69d`); `plamo2`, post-NeoX, `10/51`, RTX 3050 Ti remain (§4) |
+| `27` | `UNRESOLVED` (`HW`) | `arch-hybrid` | `17301f1` + `44bf69d` (`429/0`); `plamo2` `[0]*16` + GPU non-finite, post-NeoX `falcon-h1`/`lfm2`, `Qwen3-Next`/`kimi-linear` (§4) |
+| `28` | `HARDWARE_BLOCKED` | `external-hardware` | Code ready; primary gate: real `Qwen4-35B-A3B` `pp=2080 > 2048` on `>=48 GB` RAM host (local `31 GiB`) |
+| `29` | `UNRESOLVED` (`HW`) | `native-exec` | Wave B dense+MoE `Q4_0`/`Q4_K` + `z10f-pr33386-removal-plan.md` done; local RTX 3050 Ti & owner `pr33386` approval (§4) |
+| `30` | `UNRESOLVED` (`APPR`) | `native-exec` | `P4` + Z9 + Wave A2 `Z10B-11`/`15` audit clean + ASan `302/0`; `RFC-Z9-ABI-01`, `Z10B-27`, `Z10B-48` gated (§4) |
+| `31` | `APPROVAL_BLOCKED` | `maintainer-gate` | `status: blocked` on `#26/#27` semantics + `[ABI-APPROVAL-NEEDED #3]` format freeze |
+| `32` | `UNRESOLVED` | `native-exec` | **Closure candidate (§5):** synth `24/0` + real `SmolLM2-135M` KV `5/0` (`0.000%` zero, `0.992x` NO-GO lossless); optional Zstd/LZ4 (§4) |
+| `33` | `UNRESOLVED` (`APPR`,`HW`) | `native-exec` | `Q4_Kx8` + `Q4_0x8` SIMD done; `Z10B-43`/`44` gated/suspended, Win `>64` CPU affinity HW (§4) |
+| `34` | `UNRESOLVED` (`APPR`) | `native-exec` | Dispatch/autotuner + Wave A2 circuit breaker audit clean; error-910 check, `Z10B-34`, `Z10B-49` (§4) |
+| `35` | `APPROVAL_BLOCKED` (`HW`) | `maintainer-gate` | Pure-GGML `fattn-mma-f16` `VKQ_C` repro done; upstream PR approval / optional L4/A100 profiling |
+| `36` | `APPROVAL_BLOCKED` | `maintainer-gate` | Pure-GGML MMQ `src1_q8_1_padding` `initcheck` repro done; upstream PR approval |
+| `37` | `UNRESOLVED` | `arch-hybrid` | CPU `bitnet` + `GGML_PREC_F32` + NeoX; BitNet CUDA/`I2_S` gap, `Z10B-35`, `0.5B` `Q4_0` KV (§4) |
+| `38` | `UNRESOLVED` (`HW`) | `colab-val` | SM75 C3/C5/Wave B done; local RTX 3050 Ti Exp C & 6-session `Z,R,Z,R,Z,R`, `nootxlm` second-reader (§4) |
+| `39` | `UNRESOLVED` (`HW`) | `colab-val` | **Closure candidate (§5):** SM75 `2K..64K` `5/5` + `BENNY-9.3` `15/15`; local `64K` & `#27` hybrid arms (§4) |
+| `41` | `APPROVAL_BLOCKED` | `consolidator` | `1f01bf4` `generate_pep503_index.py`; GH Releases PEP 503 publish & SSE4.2 audit (maintainer/CI) |
+| `42` | `HARDWARE_BLOCKED` | `external-hardware` | SM75 done; L4/A100/Blackwell, ROCm/HIP, `aarch64`, Windows SM75/80/89 & non-Qwen2, Mac unavailable |
+| `43` | `APPROVAL_BLOCKED` | `consolidator` | G5 `llama.cpp`/`ARGUS` deletion gated on `#26/#27/#28`, oracles, approval (`pr33386` plan separate at `803dbf8`) |
+| `44` | `UNRESOLVED` (`HW`) | `native-exec` | Z9 synth `zwaan_mgpu_*` + `adaptive_mtp` fail-closed; structured outputs/MTP/multi-GPU RFC (§4) |
+| `45` | `UNRESOLVED` (`APPR`) | `native-exec` | `Z10B-31` + `Z10B-19` clean + pytest `0`-leak + ASan `3/3` RC=0; soak & `Z10B-27` gated (§4) |
+| `49` | `APPROVAL_BLOCKED` | `consolidator` | `1f01bf4` `cuda-sharded-build.yml` draft; live GH Actions cold run needs maintainer push/PR |
+| `50` | `APPROVAL_BLOCKED` | `consolidator` | `fa5018e` `Dockerfile.manylinux-cuda128` draft; GHCR publish & `@sha256` pin (maintainer) |
+| `51` | `UNRESOLVED` (`HW`) | `arch-dense` | `deepseek2`/Kimi K2 synth (`793/0`); `PagedKvCache` latent slab & new families / real GGUFs (§4) |
+| `52` | `UNRESOLVED` | `native-exec` | `Z10B-09` + hetero MoE `PagedKvCache` (`77/0`) + `head_at(il)` + ASan `302/0`; real multi-arch (§4) |
+| `53` | `UNRESOLVED` (`HW`) | `arch-dense` | Wave 1–2 primitives + `z8` `55/0`; `MXFP4` real GGUF, `inkling2`, non-Qwen sparse indexers (§4) |
+| `54` | `UNRESOLVED` (`HW`) | `arch-dense` | `52/52` tok + `Z10B-10` + `kimi-k2` (`323/0`); real checkpoints for synth-only tokenizers (§4) |
+| `55` | `UNRESOLVED` (`HW`) | `arch-hybrid` | `61`-arch grouping + `pangu-embedded`/`eagle3` alignment; looped/HC primitives & GGUFs (§4) |
+| `59` | `UNRESOLVED` | `arch-inventory` | Recurring 2-sprint umbrella program tracking active wave issues (§4) |
+| `60` | `UNRESOLVED` | `consolidator` | **Strongest closure candidate (§5):** `6/6` core AC + guardrails done; optional online Basalt omitted (§4) |
+| `61` | `UNRESOLVED` (`HW`) | `colab-val` | **Closure candidate (§5):** `--diff-registry` `0` drift + SM75 `33/34` + Wave B; optional `>=48 GB` & oracle (§4) |
+| `68` | `APPROVAL_BLOCKED` | `maintainer-gate` | `3/4` AC done; schema-v3 breaking retirement of `DEFAULT_KV_CACHE_TYPE="q4_0"` alongside `#43` |
+| `69` | `UNRESOLVED` (`HW`) | `native-exec` | L1/SESSIONNAME/L3/L5/L8/`Z10B-12` + Wave A2 audit clean (`0` bare `expf`); Win L6 & CUDA 13.5 (§4) |
+| `71` | `HARDWARE_BLOCKED` | `external-hardware` | Hosted `macos-15` CPU OK; physical Apple Silicon / Intel Mac Metal unavailable |
+| `72` | `HARDWARE_BLOCKED` | `external-hardware` | Static study complete (`215de0e`); FerrousLLM `src/tiered.rs` is Windows-only Win32 |
+| `96` | `UNRESOLVED` (`HW`) | `native-exec` | Planner/HTTP E2E + `n_tensor_overrides` fail-closed verified; `@Alias4D` Win `beta.5` & ABI (§4) |
+
+---
+
+## 4. Explicit 4-Bucket Breakdown for All `22` `UNRESOLVED` Issues
+
+| # | `completed_ac` | `actionable_local_remaining` | `hw_external_blockers` | `owner_approval_blockers` |
+| ---: | --- | --- | --- | --- |
+| `26` | `98d13c5`/`61be727`/`7f0a552`/`f2bc25d`; `40b4d81` (`61` grouping); `17301f1` `GGML_PREC_F32`+doc align; `44bf69d` NeoX (`429/0`); `07936c7` GELU probe (`9.665489e-04` vs `tanhf` `5.045401e-06`); `f953b45` (`34/64/10/51`, `cpu=35/64/9/51`) | `plamo2` upstream `llama.cpp-v240` check (GPU non-finite + CPU `[0]*16` `sha16=90b44c0fdcab6576`); `gpt2` `llama-cli` parity | Post-NeoX `falcon-h1`/`lfm2`/`plamo2` real re-check; `10 PARTIAL`/`51 UNSUPPORTED` & `MXFP4`/`NVFP4` real GGUFs; RTX 3050 Ti Gemma-4-26B | `D-ABI-1/2/3` & `D-SUB-4` (`z10f-subsystem-abi-escalations.md`) |
+| `27` | `61be727`/`7f0a552`; `17301f1` `plamo2`/`bitnet` `GGML_PREC_F32` (`407/0`); `44bf69d` NeoX (`429/0`, `225/0`, `327/0`); `3830179`+`803dbf8` ASan `302/0`; `f953b45` `plamo2 cpu=PARTIAL` | `plamo2` upstream `llama.cpp-v240` check (GPU non-finite + CPU `[0]*16` `90b44c0fdcab6576`) | Post-NeoX `falcon-h1`/`lfm2`/`plamo2` real re-check; `Qwen3-Next` (`>10 GB`), `kimi-linear`; empirical reuse sweeps | none (`[]`) |
+| `29` | `eab2490` `Z10B-07`/`17`; `Q4_Kx8` SIMD (`77e4d280e5e8412f`); `9b03439` `zwaan_dense_q40_bench.cpp` (`234L`); `07936c7` Wave B (`493.87` vs `323.28 GF`, `1.53x`, dense CPU bit-exact, unmod MoE pass); `803dbf8` removal plan (`83L`) + ASan `3/3` | none (`[]`) | Post-maintenance local RTX 3050 Ti D-11 Exp C & Exp D `#5/#7`; C5 `olmoe_q40_moecpu_d04_vs_base` tok-1 diff | Owner sign-off to delete `pr33386` (`z10f-pr33386-removal-plan.md`) |
+| `30` | `47bac5d` `P4`; PR `#112` `zwaan_mgpu_*`; `Z10B-29`; `9b03439` `Z10B-11` `mu_` guards (`compact:23`, `seq:384,393,398,408`, `share:334,340,788`) & `Z10B-15` `& 15u` (`eval:247,345,687`); `803dbf8` ASan `302/0` | none (`[]`) | none (`[]`) | `RFC-Z9-ABI-01`; `Z10B-27` (`[ABI-APPROVAL-NEEDED #2]`); `Z10B-48` indirect block-table FA |
+| `32` | `eab2490` synth `16 MiB` (`24/0`, restore `us`); `9b03439` real `SmolLM2-135M` KV (`5/0`, `0.000%` zero, `0.992x` / `1.0076-1.0078` amp, `Q8_0` `1.882x` `cos=0.999970`, `Q4_0` `3.556x` `cos=0.992400`); `z10f-kv-packing-eval.md` (`52L`) | none (`[]`) | GPU H2D/D2H transfer reduction & end-to-end reuse economics not measured (local GPU suspended) | Owner decision: close `#32` vs Zstd/LZ4 zero-new-deps cold host-spill follow-up |
+| `33` | `Z10B-04` SIGILL ISA; `Q4_Kx8` SIMD + overflow guard; `07936c7` `Q4_0x8` `493.87 GF` + unmod `olmoe_q4km` `107.40/42.18` | none (`[]`) | Local CPU PGO/LTO A/B suspended; Win `>64` CPU `SetThreadGroupAffinity` | `Z10B-43` upstream barrier PR; `Z10B-44` PGO/LTO release gate |
+| `34` | `45bc869` dispatch/autotuner (`69/0`); SM86 Graphs ON/OFF; `9b03439` `CudaGraphCircuitBreaker` (`zwaan_kernel_dispatch.cpp:231-257,329-334`) & `warmup_prefill` (`L292,343`) clean | none (`[]`) | Multi-shape continuous-batching error-910 & warmup/`token_embd` pre-touch check (post-maintenance) | `Z10B-34` CF-03 indirect MoE Graph; `Z10B-49` Basalt `cudaEventQuery` |
+| `37` | `61be727` CPU `bitnet`; `17301f1` `GGML_PREC_F32` + `D-SUB-4(g)`; `44bf69d` NeoX (`429/0`); `eab2490`+`9b03439` `Q4_0` vs `Q8_0` vs lossless (`max_err=1.071`, off-default) | `Z10B-35` asymmetric `K=Q8_0/V=Q4_0/Q5` eval | BitNet CUDA/`I2_S` absent in `1579b02` & real BitNet GGUF; `0.5B` `Q4_0` KV PPL sweep | `D-SUB-4(g)` BitNet CUDA/`I2_S` scope decision |
+| `38` | Harness/watchdog; `7b1bb91`/`600500b`/`7003a00`/`07936c7` SM75 C3 Exp A–D, C5 `5/6`, Wave B (`swap_d=0.0`) | none (`[]`) | Post-maintenance local RTX 3050 Ti Exp C & 6-session `Z,R,Z,R,Z,R`; `nootxlm` second-reader | none (`[]`) |
+| `39` | `7b1bb91` SM75 C4 `qwen25_q40` `2K..64K` (`5/5 OK`) & `BENNY-9.3` (`15/15 OK`); `803dbf8` ASan `302/0`; local `2K–32K` cold GPU | none (`[]`) | Local RTX 3050 Ti `64K` & live `BENNY-9.3` MoE-CPU; `#27` hybrid/recurrent arms | Owner decision: close `#39` now vs await local `64K` + `#27` |
+| `44` | PR `#112` Z9 synth `zwaan_mgpu_*` + `distributed` (`15/15`); `adaptive_mtp` fail-closed (`zwaan_native_abi_lifecycle.cpp:530`) | none (`[]`) | Physical multi-GPU / multi-node serving unavailable | RFC approval for structured outputs / MTP / multi-node |
+| `45` | `5031112` `Z10B-31` + `// SAFETY:`; `eab2490` HTTP E2E; `9b03439` `Z10B-19` (`policy.rs:375-382`) clean; `803dbf8` pytest `0`-leak + ASan `3/3` RC=0 | none (`[]`) | Long-duration serving soak on post-maintenance host | `Z10B-27` HTTP `isolation_domain` (`[ABI-APPROVAL-NEEDED #2]`) |
+| `51` | `a1f804a`/`98d13c5` `deepseek2` & Kimi K2 MLA synth (`793/0`); `40b4d81` grouping | MLA latent KV slab in `PagedKvCache`/`StateCompatDescriptor` & non-ABI-breaking families (`deepseek32`, `glm-dsa`, `kimi-linear/k3/k31`, `mistral-large4`) | Real released GGUF parity vs `1579b02` | `D-SUB-4(a)` `kimi-*` / GLM / Mistral escalation |
+| `52` | `0e3a4e3` `Z10B-09`; PR `#113` `prune_shared`; `eab2490` hetero MoE `PagedKvCache` (`77/0`); `9b03439` `head_at(il)`; `803dbf8` ASan `302/0` | none (`[]`) | Real multi-arch hetero validation (e.g. DeepSeek 4.1) & local GPU regression | none (`[]`) |
+| `53` | `a1f804a`/`98d13c5` Wave 1–2 primitives (`+24`); `65af057` `z8` `55/0`; `MXFP4`/`NVFP4`/`F8_E4M3` fail-closed | `inkling2` rel-pos bias/SiTU & non-Qwen sparse indexers (non-ABI-breaking) | Real `MXFP4` GGUFs & parity vs `1579b02` | `D-SUB-4(d)` `inkling2*` scope decision |
+| `54` | `Z10B-10` closed; `52/52` tok + `kimi-k2` pretok + `6` templates (`z8_tokenizer 323/0`) | none (`[]`) | Real released GGUFs for synth-only tokenizers (`llama-bpe`/`deepseek-*`/`tekken*`/`glm4`/`t5`/`kimi-k2`) | none (`[]`) |
+| `55` | `40b4d81` `61`-arch grouping; `17301f1` `pangu-embedded`/`eagle3` alignment + `D-SUB-4` | Looped-block / hyper-connection primitives (non-ABI-breaking) | Released GGUFs for `inkling2*`, `deepseek4/4.1`, `glm5-next`, `kimi-k3/k31`, `minimax-m3`, `Qwen 3.8/Flash Next` | `D-SUB-4` decisions (`z10f-subsystem-abi-escalations.md`) |
+| `59` | Z10-Final wave coordination, registry (`f953b45`), `61`-arch grouping (`40b4d81`), ABI proposal (`17301f1`) | none (`[]`) | Tracks downstream HW-gated wave issues (`#26–#29`, `#51–#55`, `#61`) | Recurring 2-sprint program — never auto-closed |
+| `60` | PR `#113` policy; `AGENTS.md:77` + SHA-pinned weekly workflow; `f099e33` + `1f01bf4` `audit_registry_coverage`; tests PASS | none (`[]`) | none (`[]`) | Optional online Basalt feed omitted; owner decides closure |
+| `61` | `718613f` `--diff-registry` (`f953b45` `0` drift); `7003a00` SM75 `34`-ckpt + `16/16` suites; `07936c7` Wave B; `plamo2 cpu=PARTIAL` | none (`[]`) | Optional `>=48 GB` RAM `Qwen4 pp=2080`; independent `1579b02` oracle parity on new Wave 2/3 models | Owner decision: close `#61` now vs await optional cells |
+| `69` | L1/SESSIONNAME/L3/L5/L8/`Z10B-12` (`600500b`); `9b03439` `windows_cpu.rs` & `gpu.rs:580-615` clean (`0` bare `expf` in `engine/src/`) | none (`[]`) | Physical Windows L6 MSVC `/arch:AVX2` scalar CRT `expf` trace (`Z10B-47`) | Separate CUDA 13.5 Windows release migration decision |
+| `96` | PR `#99/#110/#113` planner; `0e3a4e3` `Z10B-09`; `eab2490` hetero MoE + HTTP E2E; `9b03439` `n_tensor_overrides` fail-closed (`zwaan_native_abi_lifecycle.cpp:348-351`) | none (`[]`) | External `@Alias4D` Windows `v0.1.0-beta.5` confirmation | Design/ABI decision on native `n_tensor_overrides` |
+
+---
+
+## 5. Owner Closure Candidates — Exact Acceptance-Criteria Evidence
+
+*(No automatic closures performed. All four remain **`UNRESOLVED`** in §1 and `z10f-issue-evidence-matrix.json`. In particular, `#32` stays **`UNRESOLVED`** because optional Zstd/LZ4 multi-model cold host-spill and GPU H2D/D2H transfer economics are not run — zero fabricated closures.)*
+
+| Issue | Original GitHub Acceptance Criterion | Label | Verified Evidence |
 | ---: | --- | :---: | --- |
-| `18` | `APPROVAL_BLOCKED` | Yes (Risk 1+2) | Risk 3 (dedicated App / outside-collaborator approval for `app_id: 15368`) & `protect-main` gate (maintainer) |
-| `26` | `UNRESOLVED` (`HW`) | Partial (`34` real) | `10` `PARTIAL` / `51` `UNSUPPORTED` archs, `MXFP4`/`NVFP4`, `plamo2` GPU non-finite, `gpt2` `llama-cli` check, local RTX 3050 Ti Gemma-4-26B |
-| `27` | `UNRESOLVED` (`HW`) | Partial (14 E2E) | `plamo2` GPU non-finite, remaining real recurrent checkpoints (`Qwen3-Next` >10 GB, `kimi-linear`), empirical reuse sweeps |
-| `28` | `HARDWARE_BLOCKED` | Code ready | Primary gate: real `Qwen4-35B-A3B` `pp=2080 > 2048` on `>=48 GB` RAM host (local host 31 GiB) |
-| `29` | `UNRESOLVED` (`HW`) | Partial (`Q4_Kx8`!) | Local RTX 3050 Ti Exp C & Exp D `#5/#7`; C5 `d04_vs_base` tok-1 diff; owner decision on `pr33386` removal (`REMOVAL_CANDIDATE` for MoE) |
-| `30` | `UNRESOLVED` (`APPR`) | Partial (`P4`+Z9) | `Z10B-11`/`Z10B-15`, `RFC-Z9-ABI-01`, `Z10B-27` (`[ABI-APPROVAL-NEEDED #2]`), `Z10B-48` indirect block-table paged FA |
-| `31` | `APPROVAL_BLOCKED` | Blocked | `status: blocked` on `#26/#27` semantics + `[ABI-APPROVAL-NEEDED #3]` format freeze |
-| `32` | `UNRESOLVED` | Yes (synth RFC) | **Closure candidate:** `eab2490` `24/0` `NO-GO` custom RLE/BP, `GO` opt-in `Q8_0`; real-model KV dump sparsity check not run |
-| `33` | `UNRESOLVED` (`APPR`,`HW`) | Partial (SIMD!) | `Z10B-44` PGO/LTO A/B (local suspended / gated), `Z10B-43` upstream barrier PR (gated), Win `>64` CPU affinity (HW) |
-| `34` | `UNRESOLVED` (`APPR`) | Partial | Multi-shape continuous-batching error-910 check, warmup pre-touch, `Z10B-34` CF-03, `Z10B-49` (gated) |
-| `35` | `APPROVAL_BLOCKED` (`HW`) | Repro done | Upstream `ggml-cuda` `fattn-mma-f16` `VKQ_C` FP16 accum PR approval; optional L4/A100 profiling |
-| `36` | `APPROVAL_BLOCKED` | Repro done | Upstream `ggml-cuda` MMQ `src1_q8_1_padding` `initcheck` zero-extra-launch PR approval |
-| `37` | `UNRESOLVED` | Partial (CPU `bitnet`) | BitNet CUDA/`I2_S` substrate gap, `Z10B-35` asym `K=Q8_0/V=Q4_0/Q5`, `0.5B` `Q4_0` KV quality research |
-| `38` | `UNRESOLVED` (`HW`) | Partial (SM75 C3/C5) | Post-maintenance local RTX 3050 Ti Exp C & 6-session `Z,R,Z,R,Z,R`; `nootxlm` second-reader run |
-| `39` | `UNRESOLVED` (`HW`) | Partial (SM75 C4) | **Closure candidate:** SM75 `2K..64K` `5/5` + `BENNY-9.3` `15/15`; local RTX 3050 Ti & `#27` hybrid arms pending |
-| `41` | `APPROVAL_BLOCKED` | Yes (indexer) | `1f01bf4` `generate_pep503_index.py`; GH Releases PEP 503 publishing & SSE4.2 audit (maintainer/CI) |
-| `42` | `HARDWARE_BLOCKED` | SM75 done | Physical L4/A100/Blackwell, ROCm/HIP, `aarch64`, Windows SM75/80/89 & non-Qwen2, Mac |
-| `43` | `APPROVAL_BLOCKED` | Blocked | G5 `llama.cpp`/`ARGUS` deletion gated on `#26/#27/#28`, independent oracles, maintainer approval |
-| `44` | `UNRESOLVED` (`HW`) | Partial (Z9 synth) | Structured outputs, MTP/draft research, real multi-GPU/multi-node serving (HW) |
-| `45` | `UNRESOLVED` (`APPR`) | Partial (`Z10B-31`!) | `Z10B-19`, long-duration soak post-maintenance, `Z10B-27` HTTP `isolation_domain` (`[ABI-APPROVAL-NEEDED #2]`) |
-| `49` | `APPROVAL_BLOCKED` | Yes (workflow) | `1f01bf4` `cuda-sharded-build.yml` draft; live GH Actions cold run needs maintainer push/PR |
-| `50` | `APPROVAL_BLOCKED` | Yes (Dockerfile) | `fa5018e` `Dockerfile.manylinux-cuda128` draft; GHCR publish & `@sha256` CI pin (maintainer) |
-| `51` | `UNRESOLVED` (`HW`) | Partial (synth) | `PagedKvCache` latent slab, `deepseek32`/`kimi-*`/`glm-dsa`/`glm5-next`/`mistral-large4`, real GGUF parity |
-| `52` | `UNRESOLVED` | Partial (`Z10B-09`!) | `eab2490` hetero MoE mixed-KV `PagedKvCache` test done; real multi-arch validation & local GPU regression |
-| `53` | `UNRESOLVED` (`HW`) | Partial (Wave 1-2) | Real `MXFP4` GGUF (`mul_mat_id`), `inkling2` rel-pos bias/SiTU, non-Qwen sparse indexers, real GGUF parity |
-| `54` | `UNRESOLVED` (`HW`) | Partial (`kimi-k2`) | Real released checkpoints for synthetic-only tokenizers (`llama-bpe`/`deepseek-*`/`tekken*`/`glm4`/`t5`/`kimi-k2`) |
-| `55` | `UNRESOLVED` (`HW`) | Partial | Released GGUF tracking in `compatibility-registry.json`; looped-block / hyper-conn primitives or escalation |
-| `59` | `UNRESOLVED` | Active umbrella | Recurring 2-sprint Architecture & Compatibility Expansion Wave Program |
-| `60` | `UNRESOLVED` | Yes (5/6 AC) | **Strongest closure candidate:** only external Basalt feed not polled online (`1f01bf4` added `audit_registry_coverage`) |
-| `61` | `UNRESOLVED` (`HW`) | Yes (SM75 `33/34`) | **Closure candidate:** `718613f` `--diff-registry` done; optional `>=48 GB` RAM `Qwen4 pp=2080` & `1579b02` oracle parity |
-| `68` | `APPROVAL_BLOCKED` | Yes (3/4 AC) | Schema-v3 breaking retirement of `DEFAULT_KV_CACHE_TYPE="q4_0"` alongside `#43` (maintainer) |
-| `69` | `UNRESOLVED` (`HW`) | Partial (L1/3/5/8) | Windows L2 polish (`model_name`/cache/`device_id`), CUDA 13.5 eval, L6 MSVC `expf` on Win HW |
-| `71` | `HARDWARE_BLOCKED` | CI CPU OK | Physical Apple Silicon / Intel Mac Metal runtime, UMA, signing/notarization, Intel EOL |
-| `72` | `HARDWARE_BLOCKED` | Study done | FerrousLLM `src/tiered.rs` is Windows-only Win32; requires Windows host for matched runtime benchmark |
-| `96` | `UNRESOLVED` (`HW`) | Partial (E2E!) | External `@Alias4D` Windows `beta.5` check & `n_tensor_overrides` (`zwaan_native_abi_lifecycle.cpp:348`) |
-
----
-
-## 4. Owner Closure Candidates (No Automatic Closures Performed)
-
-1. **`#60` (strongest):** Policy doc, `AGENTS.md:77`, weekly workflow, `compatibility-registry.json` fail-loud (`f099e33`), and `audit_registry_coverage` (`1f01bf4`) all complete; only external Basalt polling omitted.
-2. **`#32` (strong):** `eab2490` synthetic KV packing evaluation complete (`24/0`, `NO-GO` custom RLE/BP, `GO` opt-in `Q8_0`, `Q4_0` experimental off-default); real-model KV dump sparsity check not run.
-3. **`#61` (conditional):** `718613f` `--diff-registry` + `7003a00` SM75 `34`-checkpoint matrix (`33/34 OK`, `1/34 CPU_ONLY_OK`) + `16/16` C++ suites complete; optional `>=48 GB` RAM `Qwen4 pp=2080` & `1579b02` oracle parity remain.
-4. **`#39` (conditional):** SM75 C4 `2K..64K` (`5/5 OK`) & `BENNY-9.3` (`15/15 OK`) complete; local RTX 3050 Ti & `#27` hybrid arms remain.
+| **`#32`** | Separate lossless vs explicit lossy quant; ratio, enc/dec BW, write amp, restore latency | `MET` | `eab2490` (`24/0`, `16 MiB` slabs incl. `16`-tok restore `us`) + `9b03439` (`SmolLM2-135M` real KV `5/0`, `0.000%` zeros, RLE/BP/BPXOR `0.992x` / `1.0076-1.0078` amp, `Q8_0` `1.882x` `cos=0.999970`, `Q4_0` `3.556x` `cos=0.992400`) |
+| **`#32`** | Prefer existing GGML/runtime capabilities over custom formats | `MET` | `docs/research/z10f-kv-packing-eval.md`: `NO-GO` custom RLE/BP/BPXOR hot-path, `GO` opt-in `Q8_0`, `Q4_0` experimental off-default |
+| **`#32`** | Temporary memory & numerical correctness checks | `MET` | Staging buffer noted for lossless RLE; bit-exact vs `cos`/`max_err` verified (`Q8_0` `6.738e-02`, `Q4_0` `1.071e+00`) |
+| **`#32`** | Zstd/LZ4 entropy coding on multi-model cold host-spill dumps | `OPTIONAL` | Not run; deferred under zero-new-deps policy unless cold host-spill is justified |
+| **`#32`** | Real-model GPU H2D/D2H transfer reduction & end-to-end reuse economics | `DEFERRED` | CPU KV dump only; GPU transfer economics unmeasured (local GPU suspended) |
+| **`#60`** | Create `docs/architecture/compatibility-expansion-policy.md` | `MET` | PR `#113` (`4ddafffc`) |
+| **`#60`** | Reference policy from `AGENTS.md` and roadmap docs | `MET` | `AGENTS.md:77` + `ec940cf` cross-links + docs sync |
+| **`#60`** | Weekly SHA-pinned discovery workflow + `workflow_dispatch` | `MET` | `.github/workflows/compatibility-discovery.yml` (`contents: read`, `40`-char SHAs) |
+| **`#60`** | Monitor archs, GGUF metadata, SafeTensors, quant, tokenizers, templates, backends | `MET` | `f099e33` `compatibility-registry.json` + `1f01bf4` `audit_registry_coverage` |
+| **`#60`** | Compare against matrix & open issues; emit structured prioritized report | `MET` | `f953b45` (`159` archs) + `compatibility_discovery.py --self-test` PASS |
+| **`#60`** | Security guardrails (read-only, no auto-PR/merge/release) | `MET` | `test_ci_workflows.py` PASS |
+| **`#60`** | Online external Basalt format interoperability feed polling | `OPTIONAL` | Not polled online; strongest closure candidate (`6/6` core AC + guardrails `MET`) |
+| **`#61`** | Standardize per-wave arch validation runner matrix (CPU, SM75, SM86) | `MET` | `z8_model_matrix_harness.py` + `7003a00` SM75 `34`-ckpt (`33/34 OK`, `1/34 CPU_ONLY_OK`) + `07936c7` Wave B |
+| **`#61`** | Emit JSON/MD diffs using exact 6-label taxonomy | `MET` | `718613f` `--diff-registry`; `f953b45` RC=0 (`Matched: 19 \| Promoted: 0 \| Drifted: 0 \| Missing: 0`) |
+| **`#61`** | Gate promotion on real-model validation, tests, fail-closed behavior | `MET` | `tests/test_compatibility_registry.py` `9/9`; `plamo2` downgraded to `cpu_x86_64: PARTIAL` |
+| **`#61`** | Schedule after `v0.1.0-beta.1` | `MET` | `beta.1` shipped `2026-12-20`; Z8/Z10-Final executed |
+| **`#61`** | Optional `>=48 GB` RAM `Qwen4-35B-A3B` `pp=2080` cell | `OPTIONAL` | Local host `31 GiB` RAM; tracked as primary gate in `#28` |
+| **`#61`** | Independent `1579b02` oracle parity on newly added Wave 2/3 real models | `DEFERRED` | Wave B compared `unmod` vs `pr33386` dense+MoE CPU; Wave 2/3 oracle deferred |
+| **`#39`** | Reproducible `2K, 8K, 16K, 32K, 64K` dense reuse suite (SM75) | `MET` | `7b1bb91` SM75 C4 `qwen25_q40` `5/5 OK` (`c65536=295.24 dec`, `kv=768 MiB`, `is_rtx_3050_ti: false`) |
+| **`#39`** | Hit-rate sweeps & realistic-vs-best-case workloads (`BENNY-9.3`) | `MET` | `7b1bb91` SM75 `BENNY-9.3` `15/15 OK` (Fair-RR `+16.9pp` in-domain / `+11.8pp` OOD) |
+| **`#39`** | Required metrics & lossless migration checks | `MET` | C4 suite + `803dbf8` ASan/LSan/UBSan paged KV `302/0` (energy omitted without reliable telemetry) |
+| **`#39`** | Local RTX 3050 Ti SM86 `64K` cell & live `BENNY-9.3` MoE-CPU sweep | `DEFERRED` | Local `2K–32K` cold GPU verified; `64K` & MoE-CPU paused pending cooling maintenance |
+| **`#39`** | Hybrid/recurrent long-context state-reuse arms (dep `#27`) | `DEFERRED` | Blocked on `#27` real recurrent checkpoints, `plamo2` fix & post-NeoX re-check |

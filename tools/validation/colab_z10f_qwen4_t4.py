@@ -112,6 +112,7 @@ LLAMA_TIMING_PROBE_CPP = r"""#include "llama.h"
 #include "ggml-backend.h"
 #include <chrono>
 #include <cmath>
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -150,7 +151,7 @@ int main(int argc, char ** argv) {
     llama_model * mod = llama_model_load_from_file(mp, mpar);
     if (!mod) { std::fprintf(stderr, "llama load failed\n"); return 1; }
     const int32_t nv = llama_vocab_n_tokens(llama_model_get_vocab(mod));
-    const int32_t vlim = nv > 128 ? nv - 1 : 128;
+    const int32_t vlim = std::max(128, std::min(nv, 50000));
     std::vector<int32_t> prompt((size_t)n_pp);
     for (int i = 0; i < n_pp; ++i) prompt[(size_t)i] = 100 + ((i * 97 + 17) % (vlim - 100));
     auto cpar = llama_context_default_params();
@@ -606,11 +607,13 @@ def _remote_qwen4_t4(args: argparse.Namespace) -> int:
 
         best_dec = 0.0
         for ctx_len, pp_len in ((512, 64), (2048, 256), (8192, 512)):
+            warm_tokens: list[int] | None = None
             for temp_lbl, cold, trials in (("cold", True, 1), ("warm", False, 3)):
                 _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": f"stage1_{ctx_len}_{temp_lbl}", "alive": True})
                 rec = _run_z5_metrics(binary, zenv, model_p, f"q4_{ctx_len}_{temp_lbl}", ctx_len, pp_len, 32, ngl=99, ec_slots=best_slots, cold=cold, threads=thr, trials=trials)
                 exp_load = summarize_expert_load(rec["trials"][-1]) if rec.get("trials") else None
                 if rec.get("status") == "OK" and not cold:
+                    warm_tokens = rec.get("gen_tokens")
                     decs = [float(t.get("decode_tok_s") or 0.0) for t in rec["trials"]]
                     if decs:
                         best_dec = max(best_dec, sum(decs) / len(decs))
@@ -619,6 +622,14 @@ def _remote_qwen4_t4(args: argparse.Namespace) -> int:
             lp = subprocess.run([str(pbin), "--model", str(model_p), "--ngl", "99", "--cpu-moe", "--ctx", str(ctx_len), "--pp", str(pp_len), "--gen", "32", "--threads", str(thr)],
                                 env=lenv, text=True, errors="replace", capture_output=True, timeout=600, check=False)
             ll_row = json.loads([ln for ln in (lp.stdout or "").splitlines() if ln.strip().startswith("{")][-1]) if lp.returncode == 0 else {"status": "FAIL", "rc": lp.returncode, "stderr_tail": (lp.stderr or "")[-300:]}
+            ll_toks = ll_row.get("gen_tokens")
+            if isinstance(warm_tokens, list) and isinstance(ll_toks, list) and ll_toks:
+                mp_len = next((i for i, (a, b) in enumerate(zip(warm_tokens, ll_toks)) if a != b), min(len(warm_tokens), len(ll_toks)))
+                exact = warm_tokens == ll_toks
+                ll_row["greedy_exact_vs_llama"] = exact
+                ll_row["matched_prefix_len"] = mp_len
+                ll_row["first_mismatch_idx"] = None if exact else mp_len
+                ll_row["zwaan_warm_tokens_head_8"] = warm_tokens[:8]
             res["stage1_llama_ref"].append({"ctx": ctx_len, "pp": pp_len, **ll_row})
             _write_atomic(out_path, res)
 

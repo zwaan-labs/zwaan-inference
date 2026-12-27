@@ -153,6 +153,28 @@ def test_discovery_reads_canonical_registry_offline():
     assert not any(r["name"] == "GGML_TYPE_Q4_0" for r in rep["new_quant_candidates"])
 
 
+def test_discovery_reports_corrupt_registry_and_shared_gguf_status(tmp_path: Path):
+    disc = _load_module("compatibility_discovery", DISC_PATH)
+
+    # Corrupt JSON must surface in errors and clear registry_checked (never silently swallow).
+    bad_root = tmp_path / "repo"
+    bad_reg = bad_root / "docs/architecture/compatibility-registry.json"
+    bad_reg.parent.mkdir(parents=True)
+    bad_reg.write_text("{not valid json", encoding="utf-8")
+    rep_bad = disc.build_report(bad_root, offline=True, upstream_models=["qwen2.cpp"], upstream_ggml_types=[])
+    assert rep_bad["registry_checked"] is None
+    assert any("registry_load_failed:" in e for e in rep_bad["errors"])
+
+    # Shared gguf_arch status aggregation must be deterministic and order-independent.
+    arch_map, _, errs = disc.extract_canonical_registry(REGISTRY_PATH)
+    assert errs == []
+    assert arch_map["gemma4"] == "VERIFIED_REAL_MODEL|PARTIAL"
+    assert arch_map["llama"] == "VERIFIED_REAL_MODEL|VERIFIED_SYNTHETIC|UNSUPPORTED"
+    assert arch_map["mobilellm"] == "UNSUPPORTED"
+    assert arch_map["gemma4-dense"] == "VERIFIED_REAL_MODEL"
+    assert arch_map["gemma4-moe"] == "PARTIAL"
+
+
 def test_registry_files_respect_line_ceiling():
     for p in (
         REGISTRY_PATH,

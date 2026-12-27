@@ -73,24 +73,51 @@ def _http_get_text(url: str, timeout: int = 20) -> str:
         return resp.read().decode("utf-8", "replace")
 
 
-def extract_canonical_registry(registry_path: Path) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+STATUS_RANK: tuple[str, ...] = (
+    "VERIFIED_REAL_MODEL",
+    "PARTIAL",
+    "VERIFIED_SYNTHETIC",
+    "IMPLEMENTED_UNVERIFIED",
+    "HARDWARE_BLOCKED",
+    "ACCESS_BLOCKED",
+    "UNSUPPORTED",
+)
+
+
+def _format_status_set(statuses: set[str]) -> str:
+    rank = {s: i for i, s in enumerate(STATUS_RANK)}
+    return "|".join(sorted(statuses, key=lambda s: (rank.get(s, len(rank)), s)))
+
+
+def extract_canonical_registry(
+    registry_path: Path,
+) -> tuple[dict[str, str], dict[str, dict[str, str]], list[str]]:
     """Load exact gguf_arch & ggml_type statuses from docs/architecture/compatibility-registry.json."""
     if not registry_path.is_file():
-        return {}, {}
+        return {}, {}, []
     try:
         reg = json.loads(registry_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}, {}
-    arch_map: dict[str, str] = {}
+        if not isinstance(reg, dict):
+            return {}, {}, [f"registry_load_failed: {registry_path.name} root must be a JSON object"]
+    except (OSError, json.JSONDecodeError) as exc:
+        return {}, {}, [f"registry_load_failed: {exc}"]
+    id_map: dict[str, str] = {}
+    gguf_sets: dict[str, set[str]] = {}
     for a in reg.get("architectures", []):
         if isinstance(a, dict):
+            st = str(a.get("status", ""))
             aid = str(a.get("id", "")).lower()
-            if aid:
-                arch_map[aid] = str(a.get("status", ""))
+            if aid and st:
+                id_map[aid] = st
             gg = a.get("gguf_arch")
-            if isinstance(gg, str) and gg:
-                arch_map[gg.lower()] = str(a.get("status", ""))
-                arch_map[gg.lower().replace("-", "_")] = str(a.get("status", ""))
+            if isinstance(gg, str) and gg and st:
+                gguf_sets.setdefault(gg.lower(), set()).add(st)
+                gguf_sets.setdefault(gg.lower().replace("-", "_"), set()).add(st)
+    arch_map: dict[str, str] = {k: _format_status_set(v) for k, v in gguf_sets.items()}
+    # Exact id entries take precedence unless a shared gguf_arch key explicitly aggregates multiple entries.
+    for aid, st in id_map.items():
+        if aid not in arch_map:
+            arch_map[aid] = st
     quant_map: dict[str, dict[str, str]] = {}
     for g in reg.get("ggml_types", []):
         if isinstance(g, dict):
@@ -100,7 +127,7 @@ def extract_canonical_registry(registry_path: Path) -> tuple[dict[str, str], dic
                     "cpu": str(g.get("cpu_status", "")),
                     "cuda_sm86": str(g.get("cuda_sm86_status", "")),
                 }
-    return arch_map, quant_map
+    return arch_map, quant_map, []
 
 
 def classify_candidate(
@@ -139,8 +166,13 @@ def build_report(
     ]
     registry_path = repo_root / "docs/architecture/compatibility-registry.json"
     local_tokens = extract_local_matrix_tokens(matrices)
-    arch_reg, quant_reg = extract_canonical_registry(registry_path)
-    errors: list[str] = []
+    arch_reg, quant_reg, reg_errors = extract_canonical_registry(registry_path)
+    errors: list[str] = list(reg_errors)
+    registry_checked = (
+        str(registry_path.relative_to(repo_root))
+        if registry_path.is_file() and not reg_errors
+        else None
+    )
     models = list(upstream_models) if upstream_models is not None else []
     gtypes = list(upstream_ggml_types) if upstream_ggml_types is not None else []
 
@@ -169,7 +201,7 @@ def build_report(
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "mode": "offline" if offline else "online_readonly",
         "matrices_checked": [str(p.relative_to(repo_root)) for p in matrices if p.is_file()],
-        "registry_checked": str(registry_path.relative_to(repo_root)) if registry_path.is_file() else None,
+        "registry_checked": registry_checked,
         "upstream_models_count": len(models),
         "upstream_ggml_types_count": len(gtypes),
         "new_model_candidates": [r for r in model_rows if r["status"] == "NEW_CANDIDATE"],

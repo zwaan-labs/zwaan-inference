@@ -1,155 +1,141 @@
-# Zwaan Inference Z10-Final — Independent Final Audit (F10)
+# Zwaan Inference Z10-Final — Independent Final Audit v2 (F10)
 
-- **Auditor:** `verifier` (read-only independent gatekeeper; zero edits to product source code)
-- **Branch / Evaluated Commit:** `sprint/z10f-verify` / `sprint/z10f-integrated` @ `bd39249c7ea02528292746683638bb1ab802f3f7`
-- **Base Commit:** `e5c3b3f97e4716f85dccf45314a1054b13dc6be1` (`24` linear Conventional Commits, `0` merges, `0` `Co-Authored-By` / AI attribution trailers)
-- **Origin/Main Baseline:** `b9894d9c72d5bb536492a3b91015d87205f4bf1c`
-- **Product Versions (untouched):** Python `0.1.0b5` (`dependencies = []`), Rust `0.1.0-beta.5`
-- **C99 Public ABI:** `ZWAAN_ENGINE_ABI_VERSION = 1u`, `47/47` frozen `ZWAAN_API` / `T zwaan_*` exports, `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, `ZERO_PYTHON`
-- **Execution Mode:** Lightweight CPU-only verification (`-j 2`, local heavy GPU/CPU benchmarking suspended pending cooling maintenance) + independent Colab Tesla T4 (`SM75`) artifacts (`is_rtx_3050_ti: false`)
+- **Auditor:** `verifier` (read-only independent gatekeeper; zero product source edits)
+- **Branch / Evaluated Commit:** `sprint/z10f-verify` / `sprint/z10f-integrated` @ `a274ea43caecb28b2a4e7e01bc7402c4e5aba1cb`
+- **History / Linearity:** `48` linear Conventional Commits over `e5c3b3f` (`78` over `origin/main` `b9894d9c`), `0` merges (`MERGES_E5=0`, `MERGES_B9=0`), `0` `Co-Authored-By` / `Generated-By` AI attribution trailers *(single regex hit on `openai-moe` model arch id in `e5f3f81`)*
+- **Frozen Product Versions (untouched):** Python `0.1.0b5` (`dependencies = []`), Rust `0.1.0-beta.5`, `CHANGELOG.md` release headers untouched
+- **C99 Public ABI:** `ZWAAN_ENGINE_ABI_VERSION = 1u`, `47/47` frozen `ZWAAN_API` / `T zwaan_*` exports, `HEADER_PEDANTIC=OK`, `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, `ZERO_PYTHON`, `NO_TEST_HOOKS_D=OK`
+- **Execution Mode:** Lightweight CPU-only verification (`-j 2`, local heavy GPU/CPU benchmarking suspended pending cooling maintenance) + independent Colab Tesla T4 (`SM75`) artifacts (`COLAB_INDEPENDENT_HW`, `is_rtx_3050_ti: false`)
 
 ## Verdict: **`CONDITIONAL GO`**
 
-**Release-candidate preparation (`v0.1.0` owner-gated review) is `CONDITIONAL GO`** strictly within the verified stable envelope (`Linux x86_64 CPU`, tested NVIDIA `SM86` baseline + independent Colab `SM75`, `F16` KV default, all experimental levers OFF by default). **Do NOT auto-tag, auto-publish, remove `pr33386`, or promote synthetic-only/experimental/blocked surfaces to stable.** Zero P0 correctness, security, C ABI, or release-integrity regressions were detected at `bd39249`.
+**Owner-gated `v0.1.0` release-candidate preparation is `CONDITIONAL GO`** strictly inside the verified stable envelope (`Linux x86_64 CPU`, tested NVIDIA `SM86` baseline + independent Colab `SM75`, `F16` KV default, all experimental levers OFF by default: `Q4_0` KV, `ZWAAN_CPU_REPACK`, `ZWAAN_PLE_CONT`, `meta_controller_enabled`, `shadow_scratch_slots`). Zero P0 correctness, memory-safety, security, C ABI, or release-integrity regressions were detected at `a274ea4`.
+
+**Explicit `NO-GO` Boundaries:** Do NOT auto-tag/publish `v0.1.0`, remove `pr33386` without owner approval (now `REMOVAL_CANDIDATE` for all MoE `Q4_0`/`Q4_K`), claim `plamo2` GPU support (`CPU_ONLY_OK`), merge Colab `SM75` figures into RTX 3050 Ti `SM86`, or promote synthetic-only/experimental/blocked surfaces to stable.
 
 **Mandatory Conditions Before Tagging/Publishing `v0.1.0`:**
-1. Lead Maintainer approval for version bump (`0.1.0`), `CHANGELOG.md`, signed tag (`git tag -s v0.1.0`), and split ruleset `29885886`.
-2. Release-time CI artifacts: green `manylinux_2_28_x86_64` wheel build, `release-windows.yml`, `release-macos.yml`, `SHA256SUMS`, `CycloneDX`/`SPDX` SBOM attachments, and `actions/attest-build-provenance` across all platforms.
-3. Legal/policy review of `IP-01..IP-09` (including CUDA 12.8 `cudart` audit) and explicit acceptance of `ggml-cpu-q40-repack-pr33386.patch` remaining `INTERIM_RETAINED`.
-4. Explicit disclosure in release notes that `C5` `olmoe_q40_moecpu_d04_vs_base` returned `REJECT` (`token_parity_exact=False` vs `off`, matching `ec256_off`/`ec256_native`) and that RTX 3050 Ti local post-`bd39249` thermal/Stage 4 re-checks await cooling maintenance.
+1. Lead Maintainer approval for version bump (`0.1.0`), `CHANGELOG.md`, signed tag (`git tag -s v0.1.0`), split ruleset `29885886`, and `pr33386` disposition.
+2. Release-time multi-platform CI builds: green `manylinux_2_28_x86_64` wheel (`Dockerfile.manylinux-cuda128` draft `#50`), `release-windows.yml`, `release-macos.yml`, `SHA256SUMS`, deterministic CycloneDX/SPDX SBOM attachments, and `actions/attest-build-provenance`.
+3. Legal/policy clearance (`IP-01..IP-09`, incl. CUDA 12.8 `cudart` audit) and explicit owner decision on `D-ABI-1..3`, `D-SUB-4`, and `ARGUS`/legacy retirement (`#43`, `#68`).
+4. Release-note disclosure of `plamo2` GPU fail-closed status (`CPU_ONLY_OK`), `gpt2` CPU/GPU divergence (`GGML_GELU_FP16` LUT vs CUDA `tanhf` F32), `C5` `olmoe_q40_moecpu_d04_vs_base` near-tie (`+0.0301`), and RTX 3050 Ti post-cooling re-verification.
 
 ---
 
-## 1. Issue-to-Evidence Matrix Summary
+## 1. Ten Closure-Wave Deliverables (`e5c3b3f -> a274ea4`)
 
-Canonical sources: [`docs/plans/z10f-issue-evidence-matrix.md`](z10f-issue-evidence-matrix.md) and [`docs/plans/z10f-issue-evidence-matrix.json`](z10f-issue-evidence-matrix.json) (`ba33535`, verified `35/35` exact JSON<->MD ID and status parity, `0` mismatches, `0` fabricated closures, `0` open PRs at F0 live `gh` snapshot):
-
-| Status | Count | Issues |
-| --- | ---: | --- |
-| `VERIFIED_RESOLVED` | `0` | — *(zero auto-closures; `#60` strongest owner-gated candidate, `#39`/`#61` conditional)* |
-| `DUPLICATE` | `0` | — |
-| `OBSOLETE` | `0` | — |
-| `APPROVAL_BLOCKED` | `6` | `#31`, `#35`, `#36`, `#43`, `#50`, `#68` |
-| `HARDWARE_BLOCKED` | `4` | `#28` (`>=48 GiB` RAM), `#42` (multi-GPU/other SM), `#71` (physical macOS/Metal), `#72` (Win32 FerrousLLM) |
-| `UNRESOLVED` | `25` | `#18`, `#26`, `#27`, `#29`, `#30`, `#32`, `#33`, `#34`, `#37`, `#38`, `#39`, `#41`, `#44`, `#45`, `#49`, `#51`, `#52`, `#53`, `#54`, `#55`, `#59`, `#60`, `#61`, `#69`, `#96` |
-| **Total** | **`35`** | **Exact match vs live GitHub snapshot** |
-
-Verified Z10-Final closures of sub-items (without fabricating full issue closures): `#14` (`zwaan/native.py` `import os` + SSE `{"content":d,"text":d}`), `#15` (`PagedKvParams` re-export), `Z10B-09` (`zwaan_qwen2_runner.cpp:259` `req_fa_probe`), `engine/types.rs:7` stale comment, `PushResult::Closed` immediate cancel, `MoEStreamer` repacked-tensor guard, `ZwaanBufferPool` overflow + post-alloc cap, `MgpuTransferEngine` offset P2P fallback, `PagedKvCache::migrate_seq` rollback/deferred COW, `D-11` frag scaling + `PostModelLoad` timeout fix, `ExpertCache` resize/meta wiring/ratchet fixes, `nemotron_h` underscore fix, `rwkv7` `wkv_head_size % 64` guard, and `zwaan_arch_mla.cpp` YaRN `ext_factor==0` fix.
-
----
-
-## 2. Canonical Model & Quantization Compatibility Registry
-
-Canonical sources: [`docs/architecture/compatibility-registry.json`](../architecture/compatibility-registry.json) (`40cb812`, `zwaan.compat_registry.v1`), [`docs/architecture/compatibility-registry.schema.json`](../architecture/compatibility-registry.schema.json), [`docs/architecture/z10f-architecture-expansion-plan.md`](../architecture/z10f-architecture-expansion-plan.md), and [`docs/architecture/z10f-subsystem-abi-escalations.md`](../architecture/z10f-subsystem-abi-escalations.md).
-
-- **`159` unique architectures** · **`33` reusable primitives** · **`44` pinned `ggml_type` enums (`1579b02`)** · **`0` missing repo paths in `evidence_refs`** (external citations point strictly to `scratch/llama.cpp-v240/...`).
-- **Status breakdown:** `VERIFIED_REAL_MODEL: 7` (`qwen2`, `qwen3`, `llama` [`SmolLM2-135M`], `gemma3`, `olmoe`, `gemma4-dense`, `qwen35`), `VERIFIED_SYNTHETIC: 65` (`12` prior + `42` `arch-dense` dense/MoE incl. `llama4` Scout/Maverick + `11` `arch-hybrid` E2E SSM/ShortConv/hybrid/RWKV), `PARTIAL: 10` (`gemma4-moe`, `qwen4exp`, `kimi-linear`, `rwkv6qwen2`, `bitnet` [`TQ1_0`/`TQ2_0` CPU-only], `bert`, `nomic-bert`, `jina-bert-v2`, `modern-bert`, `gritlm`), `UNSUPPORTED: 77` (incl. `gemma3n`, `deepseek32/4/41`, `apertus`, `cohere2moe`, `exaone-moe`, `seed_oss`, `jais2`, `ernie4_5*`, `minicpm*`, `step35`, `mimo2`, `plamo2`, T5/multimodal VLMs).
-- **Per-backend honesty:** All `53` newly expanded Z10-Final entries stay `cpu_x86_64: VERIFIED_SYNTHETIC`, `cuda_sm86: IMPLEMENTED_UNVERIFIED`, `cuda_sm75: IMPLEMENTED_UNVERIFIED`, `metal/vulkan/rocm: HARDWARE_BLOCKED`. Only `qwen35` promoted `cuda_sm75` to `VERIFIED_REAL_MODEL` (Colab T4 C2 `176.31/13.24 tok/s`, `exact=True`).
-- **Drift check:** `generate_compat_docs.py --check` passed `3/3` (`README.md`, `README_TR.md`, `docs/guides/matrices-and-limitations.md`); `compatibility_discovery.py --self-test` passed (corrupt registry surfaces `registry_load_failed:` without silent catch).
+| # | Deliverable | Integrated SHA(s) | Status & Evidence |
+| --- | --- | --- | --- |
+| 1 | CI/Docker/REUSE/packaging parity (`windows-ci`, `cuda-sharded-build`, PEP 503, Risk 2, `#60` coverage) | `9e5c69e`, `90dd94a`, `1f01bf4` | `PASS` — non-root `USER zwaan`, `.dockerignore`, root `LICENSES/`, `pr_policy_check.py`, `generate_pep503_index.py` |
+| 2 | Wave-2 dense/MoE/MLA expansion (`+24` archs, `kimi-k2` pretok, `MXFP4` fail-closed) | `a1f804a`, `98d13c5` | `PASS` — `test_zwaan_arch_extra` `24 archs, 297/0`, `test_zwaan_arch_dense_moe_expanded` `793/0` |
+| 3 | Hybrid/SSM/RWKV/BitNet E2E + real HF norm fixes (`falcon-h1`, `plamo2`, `rwkv6`/`7`) | `51b5126`, `61be727`, `7f0a552` | `PASS` — `test_zwaan_hybrid_e2e` `393/0`, `test_zwaan_arch_hybrid_ssm` `225/0`, `test_zwaan_z4_hybrid` `327/0` |
+| 4 | `openelm` per-layer query-head crash fix + `gpt2` parity audit | `f2bc25d` | `PASS` — `probe_hd` uses `arch.head_at(il)` + `nh % hkv != 0` guard; `gpt2` matches `gpt2.cpp` op-for-op |
+| 5 | `ZwaanBlockQ4_Kx8` native repack + pre-decoded scale / 2-tile AVX-512 / overflow & ISA guards | `5031112`, `0454c16`, `53677cf` | `PASS` — `test_zwaan_z10f_adaptive_serving` `77/0` (`cos=0.99999318`, `mad=2.384e-07` on AVX2/AVX-512/VNNI) |
+| 6 | Rust `unsafe` `// SAFETY:` + `#![deny(clippy::undocumented_unsafe_blocks)]` + serving/KV closures | `5031112`, `eab2490` | `PASS` — `124` `// SAFETY:` lines (`114`+`9` blocks/impls), `#![deny]` on all 4 crate roots, `kv_codec_eval` `24/0` |
+| 7 | `nightly.yml` ASan/UBSan fix + `ci.yml` `EC_PROD_SRCS` + `Dockerfile.manylinux-cuda128` draft | `fa5018e` | `PASS` — `test_native_loader_asan` (`fds=6`) & `test_paged_kv_asan` (`302/0`) clean under ASan/LSan/UBSan |
+| 8 | Colab Tesla T4 `SM75` closure validation + targeted recheck (`34` real HF checkpoints) | `7b1bb91`, `600500b`, `ffc6eef`, `7003a00` | `PASS` — `33/34 OK` (`31/32` archs GPU+CPU), `1/34 CPU_ONLY_OK` (`plamo2`), `0/34` crashes, `3.18 CU`, terminated |
+| 9 | Canonical registry (`159`), `--diff-registry`, `z8` test refresh, 35-issue matrix, Project #2 plan | `718613f`, `75af2aa`, `65af057`, `c26e9fa` | `PASS` — `34/64/10/51`, `diff-registry` `19/0/0/0`, `z8` `55/0`, `35` issues (`0/9/4/22`), `61` P2 edits (`0` remote ops) |
+| 10 | Doc sync (`generate_compat_docs.py`), Step 3D REUSE/SBOM/wheel/pytest & F10v2 audit | `c27d79f`, `a274ea4` | `PASS` — `compat_docs --check` `3/3`, `verify_provenance.py` `7/7` (`1136` files), `pytest` `262/24` |
 
 ---
 
-## 3. Independent Final Test & CI Matrix (`bd39249`)
+## 2. Independent Final Verification Matrix (`a274ea4`)
 
-All local builds executed strictly in `/tmp/z10f-final-verify-build` (CPU-only `-j 2`, unmodified `ggml-base` `1579b02` read-only):
+All local builds executed strictly in `/tmp/z10f-f10v2-build` (CPU-only `-j 2`, unmodified `ggml-base`/`ggml-cpu` `1579b02`, temp dirs removed after run):
 
-| Gate / Suite | Result | Measured Output |
-| --- | --- | --- |
-| C99 ABI header (`include/zwaan_engine.h`) | `PASS` | `ZWAAN_ENGINE_ABI_VERSION 1u`, `47/47` unique `ZWAAN_API`, `cc -std=c99 -Wall -Wextra -Werror -pedantic -fsyntax-only` RC=0 |
-| C99 ABI runtime (`test_zwaan_c99_abi.c`) | `PASS` | `cc -std=c99 -Wall -Wextra -Werror -ldl`; `impl=zwaan_native backend=cpu devices=1`; `EXPORTED_T_ZWAAN=47` *(note: `-pedantic` flags POSIX `dlsym` `void*`->fn-ptr casts at L180-186)* |
-| `ldd` closure (all 3 `.so`s) | `PASS` | `libzwaan_native_{core,runtime,engine}.so`: `CLEAN` (`ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, `ZERO_PYTHON`) |
-| `test_zwaan_hybrid_e2e` | `PASS` | **`208 pass, 0 fail`** (11 families E2E via `zwaan_model_load` -> `Qwen2Runner` -> C99 ABI + 7 neg controls) |
-| `test_zwaan_arch_dense_moe_expanded` | `PASS` | **`793 PASS, 0 FAIL`** (`49/49` synthetic configs) |
-| `test_zwaan_arch_hybrid_ssm` | `PASS` | **`225 pass, 0 fail`** |
-| `test_zwaan_arch_encoder_embed` | `PASS` | **`40 pass, 0 fail`** |
-| `test_zwaan_z4_architectures` | `PASS` | **`143 PASS, 0 FAIL`** (`e5f3f81` fixed `neg[openai_moe]`) |
-| `test_zwaan_z4_hybrid` | `PASS` | **`327 PASS, 0 FAIL`** (`worst_max_abs=0.000e+00`) |
-| `test_zwaan_z10b_d04_d10` | `PASS` | **`40 PASS, 0 FAIL`** (`N=8`: `raw=0.3066ms`, `cpu_repack=0.1511ms`, `zwaan_q40_avx512_vnni=0.1148ms`, `cos=0.999993`) |
-| `test_zwaan_z10f_adaptive_serving` | `PASS` | **`35 pass, 0 fail`** |
-| `test_zwaan_repack_loader` | `PASS` | **`112 PASS, 0 FAIL`** |
-| `test_zwaan_repack_rollback` | `PASS` | **`241 PASS, 0 FAIL`** |
-| `test_zwaan_z72_paged_kv` | `PASS` | **`297 passed, 0 failed`** (`attach_1024=0.009 ms`, `rss_file_delta=0 KiB`) |
-| `test_zwaan_z9_mgpu` | `PASS` | **`125 passed, 0 failed`** (synthetic only) |
-| `test_zwaan_expert_cache` | `PASS` | `ALL Z6.2 EXPERT CACHE UNIT & RUNTIME CONCURRENCY TESTS PASSED` (`max_eval_ns=387`) |
-| `test_zwaan_z8_format_quant` | `PASS` | **`154 PASS, 0 FAIL`** |
-| `test_zwaan_z10b_kernels` | `PASS` | **`64 PASS, 0 FAIL`** |
-| `cargo fmt --all -- --check` | `PASS` | RC=0 |
-| `cargo clippy --workspace --all-targets -- -D warnings` | `PASS` | RC=0 (`5.68s`) |
-| `cargo test --workspace -j 2` | `PASS` | **`218 passed, 0 failed, 8 ignored`** *(run w/ `NO_PROXY=127.0.0.1,localhost` due to sandbox proxy)* |
-| `pytest` (5 baseline/registry files) | `PASS` | **`91 passed in 3.36s`** *(run w/ loopback `NO_PROXY`)* |
-| `pytest tests/test_colab_substrate.py` | `PASS` | **`5 passed in 0.16s`** |
-| `verify_provenance.py` | `PASS` | **`7/7 PASS`, `files_checked=1094, errors=0`** |
-| `generate_sbom.py --self-test` | `PASS` | `rust_pkgs=149, py_runtime_deps=0, ggml_rev=1579b0254527, pr33386_sha256=9b1f8482839d` |
-| `generate_compat_docs.py --check` | `PASS` | `3/3 OK` (`README.md`, `README_TR.md`, `docs/guides/matrices-and-limitations.md`) |
-| `compatibility_discovery.py --self-test` | `PASS` | RC=0 |
-| Colab T4 `SM75` `C1` (`7b1bb91` rerun) | `PASS` | **`16/16` C++ suites `rc=0`** on physical Tesla T4 VM (`docs/measurements/z10f-colab-sm75/integrated-rerun/c1_result.json`) |
-| Hosted CI workflows (`16` `.yml` files) | Audited | `100%` SHA-pinned `uses:`; `nightly.yml` ROCm image digest-pinned; `ci.yml` `bash -n scripts/*.sh`; `hardware-manual.yml` dead input removed; `windows-ci.yml` omits `pr33386` (parity gap logged) |
-
-*(Prior ASan/UBSan/LSan CPU subset verified by `native-exec` at `0e3a4e3`: `z10f_adaptive_serving 35/0`, `z10b_d04_d10 40/0`, `z9_mgpu 125/0`, `z72_paged_kv 297/0` — zero leaks; not re-executed in Phase 3.)*
+| Gate / Suite | Execution | Result | Measured Output |
+| --- | --- | --- | --- |
+| C99 ABI header (`include/zwaan_engine.h`) | Live (`a274ea4`) | `PASS` | `cc -std=c99 -Wall -Wextra -Werror -pedantic -fsyntax-only`: `HEADER_PEDANTIC=OK`, `ABI v1`, `47/47` |
+| C99 ABI runtime (`test_zwaan_c99_abi.c`) | Live (`a274ea4`) | `PASS` | `impl=zwaan_native backend=cpu devices=1`, `EXPORTED_T_ZWAAN=47` *(POSIX `dlsym` cast warns under `-pedantic`)* |
+| `ldd` closure & test-hook scan (`libzwaan_native_*.so`) | Live (`a274ea4`) | `PASS` | `LDD_CLEAN=OK` (`ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, `ZERO_PYTHON`); `NO_TEST_HOOKS_D=OK` |
+| `test_zwaan_arch_extra` | Live (`a274ea4`) | `PASS` | `archs_verified=24 PASS=297 FAIL=0` (`MXFP4 rel_err=3.45e-3/3.43e-3`, `gpt2 f32kv_vs_lut=3.576e-07/2.027e-06`) |
+| `test_zwaan_arch_dense_moe_expanded` | Live (`a274ea4`) | `PASS` | `793 PASS, 0 FAIL (49 arch configs verified)` |
+| `test_zwaan_hybrid_e2e` | Live (`a274ea4`) | `PASS` | `pass=393 fail=0` |
+| `test_zwaan_arch_hybrid_ssm` | Live (`a274ea4`) | `PASS` | `pass=225 fail=0` |
+| `test_zwaan_z4_hybrid` | Live (`a274ea4`) | `PASS` | `327 PASS, 0 FAIL` (`worst_max_abs=0.000e+00`, `[SKIP]` real Qwen4) |
+| `test_zwaan_z4_architectures` | Live (`a274ea4`) | `PASS` | `143 PASS, 0 FAIL` |
+| `test_zwaan_z8_arch_expansion` | Live (`a274ea4`) | `PASS` | `55 PASS, 0 FAIL` (`[SKIP]` real Gemma4/OLMoE) |
+| `test_zwaan_z10f_adaptive_serving` | Live (`a274ea4`) | `PASS` | `pass=77 fail=0` (`cos_sc_vs_f32=0.99999318`, `mad_avx2=mad_avx512=mad_vnni=2.384e-07`) |
+| `test_zwaan_z10b_d04_d10` | Live (`a274ea4`) | `PASS` | `40 PASS, 0 FAIL` |
+| `test_zwaan_repack_loader` | Live (`a274ea4`) | `PASS` | `116 PASS, 0 FAIL` |
+| `test_zwaan_repack_rollback` | Live (`a274ea4`) | `PASS` | `241 PASS, 0 FAIL` |
+| `test_zwaan_expert_cache` | Live (`a274ea4`) | `PASS` | `ALL Z6.2 EXPERT CACHE UNIT & RUNTIME CONCURRENCY TESTS PASSED` (`max_eval_ns=252`) |
+| `test_zwaan_kv_codec_eval` | Live (`a274ea4`) | `PASS` | `pass=24 fail=0` |
+| `test_native_loader_asan` (ASan/LSan/UBSan) | Live (`a274ea4`) | `PASS` | `ALL test_zwaan_native_loader PASSED` (`fds=6`, zero sanitizer findings) |
+| `test_paged_kv_asan` (ASan/LSan/UBSan) | Live (`a274ea4`) | `PASS` | `302 passed, 0 failed` (`[SKIP]` GPU migration, zero sanitizer findings) |
+| `cargo fmt --all -- --check` | Live (`a274ea4`) | `PASS` | `CARGO_FMT=OK` |
+| `cargo clippy --workspace --all-targets -- -D warnings` | Live (`a274ea4`) | `PASS` | RC=0 (`23.57s`, `--offline -j 2`) |
+| `cargo test --workspace` | Live (`a274ea4`) | `PASS` | `220 passed, 0 failed, 8 ignored` (`NO_PROXY=127.0.0.1,localhost`) |
+| `python3 -m pytest -q` (full suite) | Live (`a274ea4`) | `PASS` | `262 passed, 24 skipped, 4 subtests passed in 16.14s` *(cleaned 3 leaked files)* |
+| `generate_compat_docs.py --check` | Live (`a274ea4`) | `PASS` | `3/3 OK` (`README.md`, `README_TR.md` readme; `matrices-and-limitations.md` full) |
+| `z8_model_matrix_harness.py --diff-registry` | Live (`a274ea4`) | `PASS` | `Matched: 19 | Promoted: 0 | Drifted: 0 | Missing: 0` |
+| `verify_provenance.py` | Live (`a274ea4`) | `PASS` | `7/7 PASS`, `files_checked=1136, errors=0` |
+| `generate_sbom.py --self-test` | Live (`a274ea4`) | `PASS` | `rust_pkgs=149, py_runtime_deps=0, ggml_rev=1579b0254527, pr33386_sha256=9b1f8482839d` (`cdx=be46697e1825`, `spdx=6198cb56f263`) |
+| `uvx reuse lint` | Carried (`#182`) | `CARRIED` | Sandbox `~/.local/share/uv/tools` read-only; `c27d79f`: `1129/1129` REUSE 3.3 compliant (`0` non-report diffs since) |
+| `cargo-audit` / `cargo-deny` | Carried (`c6f5e8c`) | `CARRIED` | `0` diff `c6f5e8c..a274ea4` on `Cargo.{toml,lock}`/`deny.toml`; `cargo-audit 0.22.1` EXIT=0 (`149`/`1691`); `cargo-deny 0.19.0` false-positive (see §7) |
+| `sdist` / `linux_x86_64` wheel / `twine` / `auditwheel` / venv | Carried (`#182`) | `CARRIED` | `c27d79f`: `sdist 774K` (`abb0a100...`), `wheel 14.43 MiB` (`8b89e5f6...`), `twine` PASS, `auditwheel` `linux_x86_64`, clean venv smoke/uninstall PASS |
 
 ---
 
-## 4. Matched Performance Results (Independent Colab Tesla T4 `SM75`)
+## 3. Canonical Model Registry & Physical vs. Synthetic Coverage
 
-Source: [`docs/measurements/z10f-colab-sm75/REPORT.md`](../measurements/z10f-colab-sm75/REPORT.md) (`COLAB_INDEPENDENT_HW`, `is_rtx_3050_ti: false`, driver `580.82.07`, `8` vCPU Xeon AVX-512, `52214 MiB` RAM, Tier-1 `0.1.0b5` `libggml-cuda.so` + isolated `cu12`; total F1 CU delta **`1.62 CU`**, `3821.80 -> 3820.18 CU`, `session_terminated: true`, `0.00/hr`, `0` active assignments). **Never merged with RTX 3050 Ti data.**
+Source: [`docs/architecture/compatibility-registry.json`](../architecture/compatibility-registry.json) (`75af2aa`, `260L`, `159` architectures, `33` primitives, `44` `ggml_type` enums):
 
-- **Integrated `7b1bb91` rerun (`integrated-rerun/`, `0.44 CU`, `engine` tree `aab2ee272a13`):**
-  - `C2` (`4/4` OK): `qwen25_q40` `310.9/50.2` (`exact=True`), `qwen35_q40` `176.3/13.2` (`exact=True`), `gemma3_q40` `290.7/83.6` (`exact=False`), `olmoe_q40` `186.3/22.7` (`exact=False`).
-  - `C3` (`PASS`, `repack=48`, `skip=none`, `swap_d=0.0`): no-EC `31.51/77.92 -> 45.15/126.64 tok/s` (`+43.3%/+62.5%`, `no_ec_first_diff_pos=1`); EC256 `56.78/79.19 -> 66.82/128.15 tok/s` (`exact=True`); `native == ec256_off == ec256_native` (`d1a5cacdb3ff5b45`) vs `off` (`76a9c537e696ffaf`); raw top-2 logit margin `NOT_MEASURED`. `D-11` Exp A–D `PASS` (`Exp C`: `native_d04=70.77 > off=56.70 > default=50.63 > ggml=41.23 tok/s`).
-  - `C5` (`PARTIAL` in `c5_result.json`, `REPORT.md`, `cu_accounting.json` — `outcome.json` recorded `PASS` due to `poll_worker` exit-race before `C5_done.json`, explicitly disclosed): `5/6 PASS` (`qwen25_05b_gpu` `-0.24%`, `qwen35_08b_gpu` `-0.01%`, `olmoe_q40_gpu` `-0.63%`, `olmoe_q40_moecpu_default` `+2.29% dec / -0.73% pp` `exact=True`, `olmoe_q40_moecpu_lfu_256` **`+36.20%`** `exact=True`); `1/6 REJECT`: `olmoe_q40_moecpu_d04_vs_base` (`dec +50.24%`, `pp +59.84%`, `rss +49.86 MiB`, `token_parity_exact=False`).
-- **Matched `e5c3b3f` run (`matched-c0-c5/`, `0.42 CU`, `C4` included):** `BENNY-9.3` `15/15 OK` (`domain_profile_plus_adaptive` `81.25/62.62 tok/s`), `#39` `qwen25_q40` `2K..64K` `5/5 OK` (`c65536=295.24 dec`, `vram_d=1198 MiB`); `C5` was `4/6 PASS` + `2/6 REJECT` (`olmoe_q40_moecpu_default` recovered to `PASS` in `7b1bb91`).
-- **Patch decision (`D-04`):** `engine/patches/ggml-cpu-q40-repack-pr33386.patch` stays **`INTERIM_RETAINED`** (native `Q4_K` repack absent; `Q2_K` disabled; `no_ec` tok-1 tie logged).
-
----
-
-## 5. Physical vs. Synthetic Verification Coverage
-
-- **Physically Verified (`VERIFIED_REAL_MODEL`):** `7` architectures on Linux CPU / prior RTX 3050 Ti `SM86` (`61c1824`); `4` real models on independent Colab Tesla T4 `SM75` (`qwen2`, `qwen35`, `gemma3`, `olmoe`, w/ `exact=True/False` per model). `ZWAAN_ENGINE_ABI_VERSION = 1u` (`F16` KV default).
-- **Synthetic Only (`VERIFIED_SYNTHETIC` — NOT real-model or GPU-verified):** `65` architectures (`53` new Z10-Final CPU-only synthetic), `zwaan_mgpu_*` (`125/0`), `zwaan_core::distributed` (`15/15`), `zwaan_safetensors_loader.cpp` (compiled, not runner-wired), `ZwaanBlockQ4_0x8` unit microbench (`40/0`; real OLMoE `Q4_0` tested on SM75 C3 only), `Q4_0` KV (`EXPERIMENTAL` off-default: `PPL 774.173`).
-- **Not Tested / Hardware-Blocked:** Local RTX 3050 Ti post-`bd39249` Stage 4 / cooling-suspended cells, `L4`/`A100`/`H100`/Blackwell, physical multi-GPU, physical Apple Silicon / Metal (`#71`), AMD ROCm, discrete Vulkan, Linux ARM64, Windows post-`beta.2`, Win32 FerrousLLM (`#72`), and `>=48 GiB` RAM `qwen4exp pp>2048` (`#28`).
+- **Overall:** **`34` `VERIFIED_REAL_MODEL`**, **`64` `VERIFIED_SYNTHETIC`**, **`10` `PARTIAL`**, **`51` `UNSUPPORTED`** (`0` `IMPLEMENTED_UNVERIFIED`/`HARDWARE_BLOCKED`/`ACCESS_BLOCKED` top-level).
+- **Per-backend (zero inflated `cuda_sm86` claims):**
+  - `cpu_x86_64`: `36` real (`33` SM75+CPU + `gemma4-dense`, `gemma4-moe`, `plamo2`), `64` synth, `8` partial, `51` unsupported.
+  - `cuda_sm75` (`COLAB_INDEPENDENT_HW`, `is_rtx_3050_ti: false`): `33` real (`31` Colab OK `gguf_arch`s + pre-existing `llama`, `qwen3`), `1` synth, `66` impl-unverified, `1` partial (`plamo2`), `58` unsupported.
+  - `cuda_sm86` (RTX 3050 Ti, unchanged): `7` real (`gemma3`, `gemma4-dense`, `llama`, `olmoe`, `qwen2`, `qwen3`, `qwen35`), `12` synth, `80` impl-unverified, `2` partial, `58` unsupported.
+  - `metal`/`vulkan`/`rocm`: `101` `HARDWARE_BLOCKED`, `58` `UNSUPPORTED`.
+- **Combined 34-checkpoint Colab SM75 matrix (`closure-validation/` + `closure-recheck/`):** **`33/34 OK`** (`18` exact GPU==CPU, `15` diff; `openelm`, `falcon_h1`, `rwkv6`, `rwkv7` flipped `FAIL -> OK`), **`1/34 CPU_ONLY_OK`** (`plamo2` GPU `rc=1` clean fail-closed: `non-finite logits encountered during greedy sampling`), **`0/34` hard crashes**. `bitnet` HF checkpoint excluded (`I2_S`-only, absent in GGML `1579b02`).
+- **CU & teardown (`closure-recheck/cu_accounting.json`):** `session_terminated: true`, `active_assignments: 0`, `usage_rate_hr: 0.0`, balance `3818.86 -> 3818.62` (`0.24 CU` recheck; cumulative F1 delta **`3.18 CU`** from `3821.80`).
+- **Still Synthetic-Only / Hardware-Blocked:** `64` synthetic-only archs, `zwaan_mgpu_*` (`125/0`), `zwaan_core::distributed`, `Q4_0` KV (`EXPERIMENTAL`, `PPL 774.173`), local RTX 3050 Ti post-cooling Stage 4 re-check, `L4`/`A100`/`H100`/Blackwell, physical multi-GPU, physical Apple Silicon/Metal (`#71`), ROCm, discrete Vulkan, ARM64, Windows post-`beta.2`, Win32 FerrousLLM (`#72`), and `>=48 GiB` RAM `qwen4exp pp>2048` (`#28`).
 
 ---
 
-## 6. Repository Cleanup & Size-Ceiling Report
+## 4. Matched Diagnoses & `D-04` Performance (`COLAB_INDEPENDENT_HW` T4 `SM75`)
 
-- **Whole-repo scan (`bd39249`, `519` source/test files):** **`0` files `>=1000L`** (baseline `e5c3b3f` had `2`: `v240_cross_vendor.rs` `1177L` and `z3_scheduler_suite.rs` `1122L`, both split cleanly with `6/6` and `9 -> 10` tests preserved). `11` files sit at `950–999L` (`serving_ext.rs` 984, `controller.rs` 979, `policy.rs` 976, `placement.rs` 976, `z7_scheduler_adaptive.rs` 971, `z9_distributed_foundations.rs` 966, `colab_z10b_worker.py` 961, `z9_external_hw_kit.py` 958, `planner/mod.rs` 954, `inprocess.rs` 952, `z7_serving_integration.rs` 950) and `51` at `800–949L`.
-- **Cleanups executed:** `repository.json` `argus -> zwaan-inference`, `rocm_headless_bench.sh` `ARGUS_AUTO=1` + health timeout + SSH `printf %q`, `build_backend.sh` nested defaults, `setup_headless.sh` comments, `engine/types.rs:7` doc comment, `zwaan_arch_desc.cpp` dead shadowed branch & stale `Z4.1b`/`Z8.1` strings. Historical `docs/measurements/**`, `integrations/llama.cpp/argus.patch`, and `pr33386` preserved untouched.
-- **Deferred cleanup (`z10f-repo-debt-audit.md`):** `ARGUS_VOC_DIR`/`ARGUS_RS_GPU_OPT`, `Z10B-28` dedup helpers, `#43` legacy retirement (gated), and remote Dependabot/branch hygiene (no remote mutations executed).
-
----
-
-## 7. Documentation Consistency Report
-
-- Audited in [`docs/plans/z10f-documentation-audit.md`](z10f-documentation-audit.md) (`3c76b81`, `a243202`, `17ff7fc`): all `6` previously unqualified `"zero GGML patches"` docs corrected to `INTERIM_RETAINED` `pr33386`; `inprocess` + `native` defaults synced; `7` expanded stale docs (`AGENTS.md`, `docs/hardware/compatibility.md`, `docs/openai-compatibility.md`, `docs/packaging/pypi-readme.md`, `docs/api/c-abi.md`, `docs/getting-started/quickstart.md`, `docs/getting-started/troubleshooting.md`) updated; archival banners added to superseded launch/sprint drafts.
-- `generate_compat_docs.py --check` `3/3 PASS`; `docs/releases/v0.1.0-draft.md` strictly labeled `DRAFT — NOT PUBLISHED`; frozen `CHANGELOG.md` untouched.
+- **Part B — `olmoe_q40` Step-1 Flip (`--dump-logits-topk 5`):** Confirmed expected near-tie, **NOT** a `ZwaanBlockQ4_0x8` bug. Step 0 agrees across all 4 arms (`272`, `+0.545–0.560`); step 1 separates `85` vs `61` by only **`+0.0301`** logits in `no_ec_off`, flipping to identical `fcf47d8ec4d3e77c` in `no_ec_native`, `ec256_off`, and `ec256_native`.
+- **`gpt2` Step-0 Diagnosis (`--dump-logits-topk 5`):** `f16` KV == `f32` KV **identically** on both GPU (`374f05e2a338edd4`, `s0` `69: -69.6161`, `11: -69.8933`) and CPU (`35b84b9d051c4850`, `s0` `11: -69.8919`, `262: -70.0023`, `287: -70.5812`). Token `11` shifts `0.0014` while token `69` shifts **`>= 0.9651`** logits — consistent with upstream `ggml/src/ggml-cpu/vec.h:46,1029-1043` (`#define GGML_GELU_FP16` LUT) vs `ggml-cuda/unary.cuh:102-107` (`tanhf` F32) compounding across 12 `Q4_K_M` layers.
+- **Part C — `D-04` Native Repacked Kernels (`olmoe_q40` & `olmoe_q4km`, `avx512vnni=false` on Colab Xeon; VNNI verified locally):**
+  - `olmoe_q40` (`ZwaanBlockQ4_0x8`, `closure-validation/`): `no_ec` `48.64 dec / 130.40 pp` vs `pr33386` `41.44 / 95.24` (`+17.4% dec`); `ec256` `55.04 dec` vs `pr33386` `45.18` (`+21.8% dec`).
+  - `olmoe_q4km` (`ZwaanBlockQ4_Kx8`, `closure-recheck/`, `q4k=40`, `skip=none`, `swap_d=0.0`, ALL arms bit-exact **`77e4d280e5e8412f`**):
+    - `no_ec`: `native` **`104.89 pp / 42.14 dec`** (`+65.2% / +32.4%` vs prior native; beats `ggml_repack` `97.58/39.26`, `off` `74.79/40.04`, prior `pr33386` `93.14/34.06`).
+    - `ec256`: `native` **`108.18 pp / 42.43 dec`** (`+67.7% / +40.6%` vs prior native; beats `ggml_repack` `88.59/38.66`, `off` `74.73/40.44`, prior `pr33386` `91.41/33.33`).
+  - **`pr33386` status:** **`INTERIM_RETAINED`** (`REMOVAL_CANDIDATE` for all MoE `Q4_0`/`Q4_K`; pending owner approval / dense CPU `Q4_0` check).
 
 ---
 
-## 8. Security, Licensing & Supply Chain Report
+## 5. Issue Matrix & Project #2 Reconciliation (`0` Remote Mutations)
 
-Source: [`docs/security/z10f-security-licensing-audit.md`](../security/z10f-security-licensing-audit.md) (`9e5c69e`, `90dd94a`, `bd39249`).
+Sources: [`z10f-issue-evidence-matrix.{md,json}`](z10f-issue-evidence-matrix.md) & [`z10f-project2-reconciliation.{md,json}`](z10f-project2-reconciliation.md) (`c26e9fa`, verified `0` mismatches, all cited SHAs verified ancestors, `0` fabricated closures):
 
-- **Fixed in Z10-Final:** root `LICENSES/{Apache-2.0,MIT}.txt` (verbatim copies of `.reuse/LICENSES/*`, zero license term edits), `.dockerignore` exclusions (`argus_cache`, `integrations`, `.env*`, `*.pem`, `*.key`), all 4 Dockerfiles hardened (`USER zwaan`, loopback `127.0.0.1:8090`, auth opt-in documented), `nightly.yml` ROCm digest pin, `build_native_wheel.py` forbidden NVIDIA lib guard (`libnvrtc*`, `libcudnn*`, `libcuda.so*`), `generate_sbom.py` full lockfile digest + `SOURCE_DATE_EPOCH` determinism test, and `rocm_headless_bench.sh` SSH `%q` escaping.
-- **Verified clean:** `verify_provenance.py` `7/7 PASS` (`1094` files, `0` secrets, `0` telemetry SDKs), `100%` SHA-pinned GitHub Actions (`16` workflows).
-- **Open hardening / owner-gated (non-blocking for draft, tracked honestly):** `102/114` Rust `unsafe {` blocks lack `// SAFETY:` comments; unverified `curl sh.rustup.rs` & `cuda_12.8.0_windows_network.exe` downloads in CI/Docker; container builds `NOT_TESTED`; `cargo-deny`, `cargo-audit`, `reuse`, `patchelf`, `auditwheel`, `twine` absent locally; `0/32` signed Git tags; ruleset `29885886` split; `IP-01..IP-09` counsel items (incl. CUDA 12.8 `cudart` audit).
-
----
-
-## 9. Install, Packaging & Distribution Verification
-
-Source: [`docs/plans/z10f-cicd-distribution-report.md`](z10f-cicd-distribution-report.md) (`bd39249`, verified against `17ff7fc` — only docs changed in `17ff7fc..bd39249`):
-
-- Clean `sdist` (`745K`, `sha256: eb398ec8ccee53a5ad1953feb6c764d09b23a1455e317a1f8c4d72090a5f6218`): includes new Z10-Final `.cpp`/`.h` + `LICENSES/*`, excludes legacy/reference trees.
-- Clean `linux_x86_64` wheel (`14.37 MiB`, `libs=19`, `bins=2`, `sha256: 6224c61c866121975e89be83a929b078b37747a4f2665711adc01ff7467b11bc`; `manylinux_2_28` correctly rejected host glibc `>2.28`).
-- Fresh venv lifecycle: clean install `PASS`, `runtime_reqs == []`, `zwaan`/`zwaand 0.1.0-beta.5`, `from zwaan import PagedKvParams`, `NativeEngine` (`zwaan_native`, `cpu`, `capability_flags=316`, zero `libllama`/`libgomp` in `/proc/self/maps`), clean uninstall `PASS`. *(Remote PyPI `0.1.0b5` upgrade and Win/macOS release workflows remain `NOT_TESTED` offline.)*
+- **`35` open issues (`0` open PRs):** `VERIFIED_RESOLVED: 0`, `DUPLICATE: 0`, `OBSOLETE: 0`, **`APPROVAL_BLOCKED: 9`** (`#18, #31, #35, #36, #41, #43, #49, #50, #68`), **`HARDWARE_BLOCKED: 4`** (`#28, #42, #71, #72`), **`UNRESOLVED: 22`** (`#26, #27, #29, #30, #32–#34, #37–#39, #44, #45, #51–#55, #59–#61, #69, #96`). Owner closure candidates: `#60` (strongest), `#32`, `#61`, `#39`.
+- **Project #2 (`Zwaan Development`):** `61` deterministic read-only field updates (`Status: 23`, `Target Release: 13`, `Hardware Required: 13`, `Priority: 7`, `Area: 5`), **`0` open -> `Done` transitions**, **`0` remote mutations**.
 
 ---
 
-## 10. Remaining Hardware, Access & Approval Blockers
+## 6. Owner ABI & Subsystem Decision Packet (`Z11+`)
 
-| Category | Blockers |
-| --- | --- |
-| **Hardware / Cooling** | Local RTX 3050 Ti cooling maintenance (Stage 4 / post-`bd39249` SM86 re-check); `#28` (`>=48 GiB` RAM `qwen4exp pp>2048`); `#42` (multi-GPU / L4 / A100 / H100 / ROCm / Vulkan); `#71` (physical macOS/Metal + signing/notarization); `#72` (Win32 FerrousLLM); Windows post-`beta.2` physical run; real checkpoints for `65` synthetic-only families. |
-| **Technical / Deferred** | `D-04` native `Q4_K` repack (`pr33386` `INTERIM_RETAINED`); `C5` `olmoe_q40_moecpu_d04_vs_base` tok-1 logit-margin capture; `Q4_0` KV quality (`EXPERIMENTAL`); `kimi-linear`/`rwkv6qwen2`/`bitnet` CUDA/encoders (`PARTIAL`); `MXFP4`/`NVFP4`/`F8_E4M3` fail-closed; `windows-ci.yml` `pr33386` parity; `102/114` Rust `unsafe` `// SAFETY:` comments; `outcome.json` exit-race fix in `colab_z10b_suite.py`; `rustup`/CUDA installer SHA pins; `11` files at `950–999L`. |
-| **Access / Offline Tools** | `cargo-deny`, `cargo-audit`, `reuse`, `patchelf`, `auditwheel`, `twine`, `manylinux_2_28` Docker build, remote PyPI `0.1.0b5 -> 0.1.0` upgrade test. |
-| **Maintainer / Legal Approval** | `#31` (persistent KV manifest), `#35`/`#36` (upstream/policy gates), `#43` (G5 legacy retirement), `#50` (repo/release gate), `#68` (schema-v3), `v0.1.0` version bump/`CHANGELOG.md`/`git tag -s`, ruleset `29885886` split, `actions/attest-build-provenance` + SBOM release attachments, `IP-01..IP-09` counsel review, remote branch cleanup. |
+Canonical source: [`docs/architecture/z10f-subsystem-abi-escalations.md`](../architecture/z10f-subsystem-abi-escalations.md) (`L111-114`, zero ABI v1 changes made):
+
+- **`D-ABI-1` (Encoders / Embeddings / Rerankers):** `bert`, `modern-bert`, `nomic-bert`, `jina-bert-v2`, `gritlm` (`PARTIAL`); `nomic-bert-moe`, `jina-bert-v3`, `neo-bert`, `eurobert`, `gemma-embedding*`, `llama-embed`, `pangu-embedded`, `t5encoder` (`UNSUPPORTED`). Needs additive embedding/pooling ABI.
+- **`D-ABI-2` (Multimodal Vision / Audio / OCR & `mmproj`):** `16` families (all `UNSUPPORTED`). Needs separate `include/zwaan_mm.h` sidecar ABI (no `libmtmd`).
+- **`D-ABI-3` (Encoder-Decoder Split Graph):** `t5` (`UNSUPPORTED`). Needs dual encoder+decoder cross-KV API.
+- **`D-SUB-4` (Looped, Speculative, Diffusion, Linear-Hybrid & Ternary GPU):** `kimi-linear` (`PARTIAL`), `kimi-k3*`/`lfm3`/`minimax-01/m1`/`inkling2*`/`gemma4-assistant`/`eagle3`/`dream`/`llada*`/`rnd1` (`UNSUPPORTED`), `bitnet` CUDA/`I2_S`/`#37` (`PARTIAL`). Keep fail-closed pending real GGUFs / substrate decisions.
+
+---
+
+## 7. File-Size Census, Minor Notes & Remaining Debt
+
+- **Whole-repo scan (`725` code/doc files at `a274ea4`):** **`0` files `>=1000L`**, `65` at `800–999L` (top: `serving_ext.rs` `984L`, `z8_model_matrix_harness.py` `982L`, `controller.rs` `979L`, `policy.rs` `976L`, `placement.rs` `976L`). `39` raw `*.json` files `>=1000L` (non-code data, incl. `closure-recheck/real_models_result.json` `1498L`).
+- **Frozen / historical integrity:** `pyproject.toml`, `rust/Cargo.{toml,lock}`, `CHANGELOG.md`, `include/zwaan_engine.h`, `integrations/llama.cpp/argus.patch`, and all prior `docs/measurements/**` dirs verified untouched.
+- **Minor / Out-of-Scope Notes (non-blocking for `CONDITIONAL GO`):**
+  1. `engine/src/zwaan_qwen2_layer_major.cpp:414,424,461` still reads scalar `arch.n_head` (unreachable for dense `openelm`; gated on `moe_streamer_`).
+  2. `plamo2` GPU fails closed on non-finite logits (`CPU_ONLY_OK` on `mmnga/plamo-2-1b-gguf` SM75 `7003a00`).
+  3. `gpt2` CPU/GPU divergence matches upstream `ggml-cpu/vec.h:46` `GGML_GELU_FP16` LUT vs CUDA `tanhf` F32 (not confirmed against `llama-cli` yet).
+  4. `cargo-deny 0.19.0` flags path-only workspace dep `zwaan-core.workspace = true` under `bans` (false-positive; `cargo-audit 0.22.1` EXIT=0).
+  5. `docs/security/z10f-security-licensing-audit.md:26` cites historical `1091/1091` on the `Root LICENSES/` row (row 23 is `1129 / 1129`).
+  6. Full `pytest` leaves 3 untracked 14-byte files (`s1`, `sessions`, `usage`) in repo root (cleaned after audit run).
+  7. `docs/measurements/z10f-colab-sm75/closure-recheck/real_models_result.json` (`1498L`) is immutable raw measurement JSON (non-code).
+  8. **Summary-doc label drift caught in F10v2:** `docs/guides/matrices-and-limitations.md:314` and `docs/releases/v0.1.0-draft.md:66` summarize `D-ABI-1..3` as `(isolation_domain HTTP prefix reuse, async DMA migrate, persistent KV manifest)` and `D-SUB-4` as `(multimodal/encoder-decoder)` — inconsistent with canonical `docs/architecture/z10f-subsystem-abi-escalations.md:111-114` (§6 above); align before publishing `v0.1.0`.
+  9. **Owner-gated release hygiene:** `0/32` signed Git tags, unpinned `rustup`/Windows CUDA installer URLs, `actions/attest-build-provenance` on Win/macOS workflows, `n_tensor_overrides`/`adaptive_mtp` fail-closed (`zwaan_native_abi_lifecycle.cpp:348,530`), `DEFAULT_KV_CACHE_TYPE="q4_0"` schema-v3 (`#68`), and `ARGUS_VOC_DIR`/`ARGUS_RS_GPU_OPT` (`#43`).

@@ -6,17 +6,19 @@
 > **C ABI Freeze:** `ZWAAN_ENGINE_ABI_VERSION = 1u` (`47/47` `T zwaan_*` exports, `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`)
 > **Honesty Rule:** Every status uses strictly the 7 canonical labels (`VERIFIED_REAL_MODEL`, `VERIFIED_SYNTHETIC`, `IMPLEMENTED_UNVERIFIED`, `PARTIAL`, `HARDWARE_BLOCKED`, `ACCESS_BLOCKED`, `UNSUPPORTED`). Zero name-only registrations or stub runners.
 
-## 1. Registry Summary (Baseline `e5c3b3f`)
+## 1. Registry Summary (Baseline `e5c3b3f` -> Post-Wave-2 `600500b`)
 
-| Metric | Count | Details |
-| --- | ---: | --- |
-| Canonical architecture entries | **159** | Covers target families, Meta extras, multimodal, encoders, and upstream `1579b02` GGUF archs |
-| Reusable primitives | **33** | Composable graph building blocks (no per-marketing-model runner duplication) |
-| Pinned `ggml_type` enums (`0..43`) | **44** | `13` `VERIFIED_REAL_MODEL` on disk, `6` synthetic CPU+SM86, `2` synthetic CPU-only (`TQ1_0`/`TQ2_0`), `6` `IMPLEMENTED_UNVERIFIED`, `17` `UNSUPPORTED` |
-| Currently implemented `ArchKind`s | **21** | `7` `VERIFIED_REAL_MODEL`, `2` `PARTIAL` (`gemma4-moe`, `qwen4exp`), `12` `VERIFIED_SYNTHETIC` (incl. `deepseek2` assigned to `arch-dense` for V3/R1/Kimi K2 enhancements) |
-| Total `UNSUPPORTED` catalog entries | **138** | Split cleanly across `arch-dense`, `arch-hybrid`, `abi-escalation`, and `deferred` |
+> **Post-Wave-2 Refresh (`600500b`, rev `2026-12-27`):** `VERIFIED_REAL_MODEL: 7` (`qwen35` SM75 promoted via Colab T4 C2), `VERIFIED_SYNTHETIC: 65` (`12` existing + `30` `arch-dense` dense + `12` `arch-dense` MoE incl. `llama4` + `11` `arch-hybrid` E2E SSM/ShortConv/hybrid/RWKV — all CPU synthetic fixtures, GPU SM86/SM75 kernels remain `IMPLEMENTED_UNVERIFIED`), `PARTIAL: 10` (`gemma4-moe`, `qwen4exp`, plus `8` primitive-only fail-closed entries: `kimi-linear`, `rwkv6qwen2`, `bitnet`, `bert`, `nomic-bert`, `jina-bert-v2`, `modern-bert`, `gritlm`), `UNSUPPORTED: 77`. Total: **`159`** (`0` `gguf_arch` mismatches vs `1579b02`). See [`compatibility-registry.json`](compatibility-registry.json) for authoritative per-cell statuses and Colab T4 SM75 (`is_rtx_3050_ti: false`) evidence refs.
 
-### Status Distribution (`summary_counts.by_status`)
+| Metric | Baseline (`e5c3b3f`) | Post-Wave-2 (`600500b`) | Details |
+| --- | ---: | ---: | --- |
+| Canonical architecture entries | **159** | **159** | Target families, Meta extras, multimodal, encoders, and upstream `1579b02` GGUF archs |
+| Reusable primitives | **33** | **33** | `11` promoted to `VERIFIED_SYNTHETIC`, `2` to `PARTIAL` (`ternary_subln`, `bidi_encoder_pool`) |
+| Pinned `ggml_type` enums (`0..43`) | **44** | **44** | `13` `VERIFIED_REAL_MODEL` on disk, `6` synth CPU+SM86, `2` synth CPU-only (`TQ1_0`/`TQ2_0`), `6` `IMPLEMENTED_UNVERIFIED`, `17` `UNSUPPORTED` |
+| Runnable native `ArchKind`s | **21** | **74** | `7` `VERIFIED_REAL_MODEL`, `2` `PARTIAL` (`gemma4-moe`, `qwen4exp`), `65` `VERIFIED_SYNTHETIC` |
+| Total `UNSUPPORTED` catalog entries | **138** | **77** | `8` additional primitive-only entries moved to `PARTIAL` |
+
+### Baseline Status Distribution (`e5c3b3f`, historical snapshot)
 
 - `VERIFIED_REAL_MODEL`: **7** (`qwen2`, `qwen3`, `llama` [SmolLM2-135M only], `gemma3`, `olmoe`, `gemma4-dense`, `qwen35`)
 - `PARTIAL`: **2** (`gemma4-moe` [CPU verified, SM86 partial/thermal], `qwen4exp` [`pp=64` verified, `pp>2048` hardware-blocked >=48 GiB RAM])

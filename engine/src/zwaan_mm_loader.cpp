@@ -81,22 +81,23 @@ MmResult fail_mm(zwaan_status_t st, const std::string & msg) {
 }
 
 bool match_arch_string(const std::string & s, ArchKind & kind, zwaan_mm_arch_t & abi) {
-    if (s == "llava" || s == "mlp" || s == "mlp_norm" || s == "ldp") {
+    if (s == "llava" || s == "mlp" || s == "mlp_norm" || s == "ldp" || s == "ldpv2") {
         kind = ArchKind::MmLlava; abi = ZWAAN_MM_ARCH_LLAVA; return true;
     }
     if (s == "pixtral") {
         kind = ArchKind::MmPixtral; abi = ZWAAN_MM_ARCH_PIXTRAL; return true;
     }
-    if (s == "qwen2vl" || s == "qwen25vl" || s == "qwen2.5vl") {
+    if (s == "qwen2vl" || s == "qwen2vl_merger" || s == "qwen25vl" || s == "qwen2.5vl" || s == "qwen2.5vl_merger") {
         kind = ArchKind::MmQwen2Vl; abi = ZWAAN_MM_ARCH_QWEN2VL; return true;
     }
-    if (s == "qwen3vl") {
+    if (s == "qwen3vl" || s == "qwen3vl_merger") {
         kind = ArchKind::MmQwen3Vl; abi = ZWAAN_MM_ARCH_QWEN3VL; return true;
     }
     if (s == "qwen3vlmoe" || s == "qwen3vl_moe") {
         kind = ArchKind::MmQwen3VlMoe; abi = ZWAAN_MM_ARCH_QWEN3VLMOE; return true;
     }
-    if (s == "minicpmv" || s == "minicpmo") {
+    if (s == "minicpmv" || s == "minicpmo" || s == "resampler" ||
+        s == "minicpmv4_6" || s == "minicpmv4_7" || s == "minicpm_ocr_1_0") {
         kind = ArchKind::MmMiniCpmV; abi = ZWAAN_MM_ARCH_MINICPMV; return true;
     }
     if (s == "internvl") {
@@ -114,13 +115,13 @@ bool match_arch_string(const std::string & s, ArchKind & kind, zwaan_mm_arch_t &
     if (s == "hunyuan_vl" || s == "hunyuan-vl" || s == "hunyuanvl") {
         kind = ArchKind::MmHunyuanVl; abi = ZWAAN_MM_ARCH_HUNYUAN_VL; return true;
     }
-    if (s == "deepseek2-ocr" || s == "deepseek2ocr") {
+    if (s == "deepseek2-ocr" || s == "deepseek2ocr" || s == "deepseekocr" || s == "deepseekocr2") {
         kind = ArchKind::MmDeepSeek2Ocr; abi = ZWAAN_MM_ARCH_DEEPSEEK2_OCR; return true;
     }
     if (s == "paddleocr") {
         kind = ArchKind::MmPaddleOcr; abi = ZWAAN_MM_ARCH_PADDLEOCR; return true;
     }
-    if (s == "gemma3n") {
+    if (s == "gemma3n" || s == "gemma3nv" || s == "gemma3na") {
         kind = ArchKind::MmGemma3n; abi = ZWAAN_MM_ARCH_GEMMA3N; return true;
     }
     if (s == "mllama" || s == "llama3.2-vision") {
@@ -391,7 +392,8 @@ MmResult load_mmproj_model(
     MmConfig & c = loaded->cfg;
 
     const std::string arch_str = gguf->kv_string("general.architecture").value_or("");
-    const std::string proj_str = gguf->kv_string("clip.projector_type").value_or("");
+    const std::string proj_str = gguf->kv_string("clip.projector_type")
+        .value_or(gguf->kv_string("clip.vision.projector_type").value_or(""));
     if (arch_str.empty()) {
         return fail_mm(ZWAAN_STATUS_INVALID_ARGUMENT, "mmproj missing general.architecture");
     }
@@ -433,6 +435,10 @@ MmResult load_mmproj_model(
     c.window_attn_pattern = kv_i64_any(*gguf, "clip.vision.n_wa_pattern", nullptr, 0);
     c.norm_eps            = static_cast<float>(kv_f64_any(*gguf, "clip.vision.attention.layer_norm_epsilon", nullptr, 1e-5));
     c.rope_theta          = static_cast<float>(kv_f64_any(*gguf, "clip.vision.rope_theta", nullptr, 10000.0));
+    if (proj_str == "qwen2.5vl_merger" || proj_str == "qwen25vl" || proj_str == "qwen2.5vl" ||
+        arch_str == "qwen25vl" || arch_str == "qwen2.5vl") {
+        c.use_rms_norm_vis = true; // tools/mtmd/models/qwen2vl.cpp:13-15
+    }
     c.use_rms_norm_vis    = kv_bool_any(*gguf, "clip.vision.use_rms_norm", nullptr, c.use_rms_norm_vis);
     c.use_gelu_quick      = kv_bool_any(*gguf, "clip.use_gelu", nullptr, false) == false &&
                             gguf->kv_bool("clip.use_quick_gelu").value_or(false);

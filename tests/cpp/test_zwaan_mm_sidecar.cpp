@@ -140,11 +140,12 @@ std::string temp_gguf_path(const std::string & tag) {
     return "/tmp/zwaan_mm_test_" + std::to_string(::getpid()) + "_" + tag + ".gguf";
 }
 
-bool write_synthetic_mmproj(const std::string & path, const MmFixtureSpec & s, bool inject_nan = false, bool skip_patch = false) {
+bool write_synthetic_mmproj(const std::string & path, const MmFixtureSpec & s, bool inject_nan = false, bool skip_patch = false, const char * proj_override = nullptr) {
     GgufWriter w;
-    gguf_set_val_str(w.g, "general.architecture", s.use_clip_alias ? "clip" : s.arch_name);
-    if (s.use_clip_alias) {
-        gguf_set_val_str(w.g, "clip.projector_type", s.is_mlp_norm ? "mlp_norm" : s.arch_name);
+    const bool use_clip = s.use_clip_alias || proj_override != nullptr;
+    gguf_set_val_str(w.g, "general.architecture", use_clip ? "clip" : s.arch_name);
+    if (use_clip) {
+        gguf_set_val_str(w.g, "clip.projector_type", proj_override ? proj_override : (s.is_mlp_norm ? "mlp_norm" : s.arch_name));
     }
     const int64_t E = s.n_embd_vis;
     const int64_t O = s.n_embd_out;
@@ -865,6 +866,45 @@ int main() {
         bad_b.abi_version = ZWAAN_MM_ABI_VERSION;
         check(zwaan_eval_mixed_batch(nullptr, &bad_b) == ZWAAN_STATUS_ABI_MISMATCH,
               "abi: undersized mixed_batch rejected");
+    }
+
+    // 5. Wave 3A regression: canonical upstream clip.projector_type aliases (mtmd-impl.h:643-743) + admission order.
+    {
+        struct ProjAliasCase { const char * proj_type; size_t arch_idx; };
+        const std::vector<ProjAliasCase> aliases = {
+            {"qwen2vl_merger",   2}, {"qwen2.5vl_merger", 2},
+            {"qwen3vl_merger",   3}, {"resampler",        5},
+            {"ldpv2",            0}, {"deepseekocr",     11},
+            {"gemma3nv",        13},
+        };
+        for (const auto & ac : aliases) {
+            const auto & s = archs[ac.arch_idx];
+            const std::string tag = std::string("alias_") + ac.proj_type;
+            const std::string p = temp_gguf_path(tag);
+            check(write_synthetic_mmproj(p, s, false, false, ac.proj_type), tag + ": write fixture");
+            zwaan_mm_context_t * mm = nullptr;
+            if (std::string(ac.proj_type) == "qwen2vl_merger") {
+                zwaan_mm_params_t tight = zwaan_mm_default_params();
+                tight.max_media_vram_bytes = 256;
+                check(zwaan_mm_load(nullptr, p.c_str(), &tight, &mm) == ZWAAN_STATUS_ADMISSION_REJECTED && !mm,
+                      "alias_qwen2vl_merger: admission cap fires cleanly (not UNSUPPORTED)");
+            }
+            zwaan_mm_params_t mp = zwaan_mm_default_params();
+            mp.n_gpu_layers = 0; mp.max_media_vram_bytes = 64ULL << 20;
+            check(zwaan_mm_load(nullptr, p.c_str(), &mp, &mm) == ZWAAN_STATUS_OK && mm != nullptr,
+                  tag + ": zwaan_mm_load");
+            if (mm) {
+                zwaan_mm_info_t info{};
+                check(zwaan_mm_get_info(mm, &info) == ZWAAN_STATUS_OK &&
+                      info.arch == static_cast<uint32_t>(s.abi_arch), tag + ": mapped arch matches");
+                zwaan_media_desc_t d{sizeof(d), ZWAAN_MM_ABI_VERSION, ZWAAN_MEDIA_IMAGE_RGB8, 3, 8, 8, 1, 0, img8.data(), img8.size()};
+                zwaan_media_embd_t * e = nullptr;
+                check(zwaan_mm_encode_media(mm, &d, &e) == ZWAAN_STATUS_OK && e != nullptr, tag + ": encode");
+                zwaan_media_embd_free(e);
+                zwaan_mm_free(mm);
+            }
+            std::filesystem::remove(p);
+        }
     }
 
     std::printf("[SUMMARY] test_zwaan_mm_sidecar: %d passed, %d failed\n", g_pass, g_fail);

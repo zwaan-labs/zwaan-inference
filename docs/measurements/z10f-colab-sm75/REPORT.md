@@ -98,3 +98,11 @@
     - `olmoe_q40_moecpu_default`: **`PASS`** (`dec +2.29%`, `pp -0.73%`, `rss +0.41`, `vram 0.0`, exact=`True` — earlier `-4.38%` was single-trial jitter)
     - `olmoe_q40_moecpu_lfu_256`: **`PASS`** (**`dec +36.20%`**, `pp +2.31%`, `rss -0.02`, `vram 0.0`, exact=`True`)
     - `olmoe_q40_moecpu_d04_vs_base`: **`REJECT`** (**`dec +50.24%`**, **`pp +59.84%`**, `rss +49.86 MiB`, exact=`False`: `76a9c537...` vs `d1a5cacd...`)
+
+## 6. Closure Validation on `5031112` Engine Tree (`closure-validation/`)
+
+- See [`closure-validation/REPORT.md`](closure-validation/REPORT.md) (`engine` tree `9b0d2f13`, two matched 8-vCPU T4 SM75 VMs: `check_hw_compatibility = ([], [])`, `1.32 CU` total, `3818.86 CU` final balance, `session_terminated: true`, `0` active).
+- **Part A (`34/34` un-gated HF checkpoints, `32` archs):** **`29/34 OK`** (`18/29` exact GPU==CPU, `11/29` divergent), **`5/34 FAIL`** (`openelm` `GGML_ASSERT(ggml_can_mul_mat(k, q))`, `falcon_h1`/`rwkv6`/`rwkv7` missing `blk.0.ffn_norm.weight`, `plamo2` missing `blk.0.ssm_dt_norm.weight`).
+- **Part B (`olmoe_q40` `--dump-logits-topk 5`):** **Resolved as expected near-tie (`margin=0.0301` at step 1 between `85` and `61` in `no_ec_off`, flipping to `61` across `no_ec_native` / `ec256_off` / `ec256_native`).**
+- **Part C (D-04 `Q4_0` + `Q4_K` + `pr33386`):** `olmoe_q40` `native Q4_0x8` wins decisively (`48.64`/`55.04` dec vs `pr33386` `41.44`/`45.18` vs `ggml` `38.74`/`42.32` vs `off` `32.36`/`45.85`); `olmoe_q4km` `native Q4_Kx8` (`40` tensors) is **100% bit-exact** (`77e4d280e5e8412f`) across all 4 arms but slower (`31.82`/`30.17` dec vs `off` `38.59`/`39.07`); `ggml_repack == pr33386` bit-identically on 6/6 cells.
+- **CU accounting note:** Section 4 above reflects the balance after Section 5 (`3820.18 CU`); after Section 6 closure, final balance is **`3818.86 CU`** (cumulative F1 delta **`2.94 CU`**, see [`cu_accounting.json`](cu_accounting.json)).

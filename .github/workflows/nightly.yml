@@ -57,7 +57,7 @@ jobs:
           GGML_LIB_DIR="$(dirname "$(find ggml-substrate/build -name 'libggml.so' | head -n1)")"
           c++ -std=c++17 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
             -Iengine/include_internal -Iengine/src -Iggml-substrate/ggml/include \
-            engine/src/zwaan_gguf_loader.cpp engine/src/zwaan_gguf_shards.cpp \
+            engine/src/zwaan_gguf_loader.cpp engine/src/zwaan_gguf_i2s.cpp engine/src/zwaan_bitnet_i2s.cpp engine/src/zwaan_gguf_shards.cpp \
             engine/src/zwaan_gguf_kv.cpp engine/src/zwaan_quant_caps.cpp \
             engine/src/zwaan_buffer_pool.cpp engine/src/zwaan_residency.cpp \
             tests/cpp/test_zwaan_native_loader.cpp \
@@ -71,7 +71,7 @@ jobs:
             engine/src/zwaan_paged_kv_alloc.cpp engine/src/zwaan_paged_kv_latent.cpp engine/src/zwaan_paged_kv_seq.cpp \
             engine/src/zwaan_paged_kv_share.cpp engine/src/zwaan_paged_kv_migrate.cpp \
             engine/src/zwaan_paged_kv_compact.cpp engine/src/zwaan_paged_kv_caps.cpp \
-            engine/src/zwaan_gguf_loader.cpp engine/src/zwaan_gguf_shards.cpp \
+            engine/src/zwaan_gguf_loader.cpp engine/src/zwaan_gguf_i2s.cpp engine/src/zwaan_bitnet_i2s.cpp engine/src/zwaan_gguf_shards.cpp \
             engine/src/zwaan_gguf_kv.cpp engine/src/zwaan_quant_caps.cpp \
             engine/src/zwaan_residency.cpp engine/src/zwaan_arch_desc.cpp \
             engine/src/zwaan_arch_dense_moe_desc.cpp engine/src/zwaan_arch_hybrid_desc.cpp \

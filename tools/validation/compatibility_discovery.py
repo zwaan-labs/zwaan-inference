@@ -73,14 +73,54 @@ def _http_get_text(url: str, timeout: int = 20) -> str:
         return resp.read().decode("utf-8", "replace")
 
 
-def classify_candidate(name: str, local_tokens: set[str]) -> dict[str, Any]:
+def extract_canonical_registry(registry_path: Path) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    """Load exact gguf_arch & ggml_type statuses from docs/architecture/compatibility-registry.json."""
+    if not registry_path.is_file():
+        return {}, {}
+    try:
+        reg = json.loads(registry_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}, {}
+    arch_map: dict[str, str] = {}
+    for a in reg.get("architectures", []):
+        if isinstance(a, dict):
+            aid = str(a.get("id", "")).lower()
+            if aid:
+                arch_map[aid] = str(a.get("status", ""))
+            gg = a.get("gguf_arch")
+            if isinstance(gg, str) and gg:
+                arch_map[gg.lower()] = str(a.get("status", ""))
+                arch_map[gg.lower().replace("-", "_")] = str(a.get("status", ""))
+    quant_map: dict[str, dict[str, str]] = {}
+    for g in reg.get("ggml_types", []):
+        if isinstance(g, dict):
+            ename = str(g.get("enum_name", "")).lower().removeprefix("ggml_type_")
+            if ename:
+                quant_map[ename] = {
+                    "cpu": str(g.get("cpu_status", "")),
+                    "cuda_sm86": str(g.get("cuda_sm86_status", "")),
+                }
+    return arch_map, quant_map
+
+
+def classify_candidate(
+    name: str,
+    local_tokens: set[str],
+    registry_status: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     key = name.lower().removesuffix(".cpp").removeprefix("ggml_type_")
-    present = key in local_tokens
+    norm_key = key.replace("-", "_")
+    reg_hit = None
+    if registry_status is not None:
+        reg_hit = registry_status.get(key) or registry_status.get(norm_key)
+    present = (key in local_tokens) or (norm_key in local_tokens) or (reg_hit is not None)
     dedup_refs = [ref for pat, ref in TRACKED_PRIMITIVE_ISSUES.items() if pat in key]
     return {
         "name": name,
         "key": key,
         "present_in_local_matrices": present,
+        "in_canonical_registry": reg_hit is not None,
+        "registry_status": reg_hit,
         "dedup_refs": dedup_refs,
         "status": "TRACKED_LOCAL" if present else ("DEDUP_OPEN_ISSUE" if dedup_refs else "NEW_CANDIDATE"),
     }
@@ -97,7 +137,9 @@ def build_report(
         repo_root / "docs/architecture/z4-architecture-matrix.md",
         repo_root / "docs/architecture/z8-capability-matrix.md",
     ]
+    registry_path = repo_root / "docs/architecture/compatibility-registry.json"
     local_tokens = extract_local_matrix_tokens(matrices)
+    arch_reg, quant_reg = extract_canonical_registry(registry_path)
     errors: list[str] = []
     models = list(upstream_models) if upstream_models is not None else []
     gtypes = list(upstream_ggml_types) if upstream_ggml_types is not None else []
@@ -120,13 +162,14 @@ def build_report(
         except (urllib.error.URLError, OSError) as exc:
             errors.append(f"ggml_h_fetch_failed: {exc}")
 
-    model_rows = [classify_candidate(m, local_tokens) for m in models]
-    quant_rows = [classify_candidate(q, local_tokens) for q in gtypes]
+    model_rows = [classify_candidate(m, local_tokens, arch_reg) for m in models]
+    quant_rows = [classify_candidate(q, local_tokens, quant_reg) for q in gtypes]
     return {
         "schema_version": "zwaan.compatibility_discovery.v1",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "mode": "offline" if offline else "online_readonly",
         "matrices_checked": [str(p.relative_to(repo_root)) for p in matrices if p.is_file()],
+        "registry_checked": str(registry_path.relative_to(repo_root)) if registry_path.is_file() else None,
         "upstream_models_count": len(models),
         "upstream_ggml_types_count": len(gtypes),
         "new_model_candidates": [r for r in model_rows if r["status"] == "NEW_CANDIDATE"],
@@ -144,6 +187,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"- Generated: `{report['generated_at_utc']}`",
         f"- Mode: `{report['mode']}` (read-only metadata only; zero model weights downloaded)",
         f"- Matrices checked: {', '.join(f'`{m}`' for m in report['matrices_checked'])}",
+        f"- Registry checked: `{report.get('registry_checked') or 'none'}`",
         f"- Upstream models scanned: `{report['upstream_models_count']}`",
         f"- Upstream `ggml_type` enums scanned: `{report['upstream_ggml_types_count']}`",
         f"- New model candidates: `{len(report['new_model_candidates'])}`",

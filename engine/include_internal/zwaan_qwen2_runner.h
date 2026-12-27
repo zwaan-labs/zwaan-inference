@@ -335,13 +335,16 @@ public:
     ExecResult kv_rollback(int32_t pos_min, int32_t pos_max);
     ExecResult kv_rollback_seq(int32_t seq_id, int32_t pos_min, int32_t pos_max);
     int32_t    kv_pos_max(int32_t seq_id = 0) const {
+        if (!has_kv_) { return recr_.seq_n_used(seq_id) - 1; }
         return cfg_.paged_kv ? pkv_.seq_pos_max(seq_id) : kv_.seq_pos_max(seq_id);
     }
     int32_t    kv_n_used() const;
     bool       is_seq_active(int32_t seq_id) const {
+        if (!has_kv_) { return recr_.is_seq_active(seq_id); }
         return cfg_.paged_kv ? pkv_.is_seq_active(seq_id) : kv_.is_seq_active(seq_id);
     }
     int32_t    seq_n_used(int32_t seq_id) const {
+        if (!has_kv_) { return recr_.seq_n_used(seq_id); }
         return cfg_.paged_kv ? pkv_.seq_n_used(seq_id) : kv_.seq_n_used(seq_id);
     }
 
@@ -549,9 +552,11 @@ private:
         return cfg_.paged_kv ? pkv_.build_v_read_view(ctx, il, pkv_.default_exec_tier(), n_kv) : kv_.build_v_read_view(ctx, il, n_kv);
     }
     int32_t kv_tier_row_capacity() const {
+        if (!has_kv_) { return 0; }
         return cfg_.paged_kv ? pkv_.tier_slot_capacity(pkv_.default_exec_tier()) : kv_.kv_size_padded();
     }
     int32_t kv_swa_row_capacity() const {
+        if (!has_kv_) { return 0; }
         return (!cfg_.paged_kv && kv_.is_swa_ring_active()) ? kv_.swa_kv_capacity() : kv_tier_row_capacity();
     }
 
@@ -578,6 +583,8 @@ private:
     RecurrentStateStore       recr_;
     StateCompatDescriptor     compat_desc_{};
     bool                      is_hybrid_       = false;
+    bool                      is_z10f_hybrid_  = false;
+    bool                      has_kv_          = true;
     bool                      has_global_attn_ = true;
     bool                      qsa_active_      = false;
     bool                      qsa_use_li_op_   = false;

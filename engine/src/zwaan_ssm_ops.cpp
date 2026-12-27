@@ -149,8 +149,21 @@ ggml_tensor * build_causal_attn_sublayer(
     ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_cache, k_flat, inp_kv_idxs));
     ggml_build_forward_expand(gf, ggml_set_rows(ctx, v_cache, v_flat, inp_kv_idxs));
 
-    ggml_tensor * k_read = ggml_reshape_4d(ctx, k_cache, hd_k, n_head_kv_l, n_kv, 1);
-    ggml_tensor * v_read = ggml_reshape_4d(ctx, v_cache, hd_v, n_head_kv_l, n_kv, 1);
+    const int64_t kv_cap = k_cache->ne[1];
+    if (kv_cap < n_kv || v_cache->ne[1] < n_kv ||
+        k_cache->ne[0] != hd_k * n_head_kv_l || v_cache->ne[0] != hd_v * n_head_kv_l) {
+        return nullptr;
+    }
+    ggml_tensor * k_read = ggml_view_4d(
+        ctx, k_cache, hd_k, n_head_kv_l, n_kv, 1,
+        ggml_row_size(k_cache->type, hd_k),
+        ggml_row_size(k_cache->type, hd_k * n_head_kv_l),
+        ggml_row_size(k_cache->type, hd_k * n_head_kv_l * kv_cap), 0);
+    ggml_tensor * v_read = ggml_view_4d(
+        ctx, v_cache, hd_v, n_head_kv_l, n_kv, 1,
+        ggml_row_size(v_cache->type, hd_v),
+        ggml_row_size(v_cache->type, hd_v * n_head_kv_l),
+        ggml_row_size(v_cache->type, hd_v * n_head_kv_l * v_cache->ne[1]), 0);
     ggml_tensor * q_perm = ggml_permute(ctx, ggml_reshape_4d(ctx, q, hd_k, n_head_l, n_tokens, 1), 0, 2, 1, 3);
     ggml_tensor * k_perm = ggml_permute(ctx, k_read, 0, 2, 1, 3);
     ggml_tensor * v_perm = ggml_permute(ctx, v_read, 0, 2, 1, 3);
@@ -826,6 +839,7 @@ bool build_hybrid_model_graph(
                                               lw.attn_ffn.ffn_up, lw.attn_ffn.ffn_up_b,
                                               lw.attn_ffn.ffn_down, lw.attn_ffn.ffn_down_b, FfnActivation::SwiGlu, li));
         }
+        if (!cur) { return false; }
 
         if (cfg.residual_scale != 1.0f && !single_sublayer) {
             cur = ggml_scale(ctx, cur, cfg.residual_scale);

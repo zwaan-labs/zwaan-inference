@@ -70,17 +70,17 @@ This document separates:
 
 ---
 
-## 5. Non-ABI-Breaking Internal Runtime Integration Contract (SSM / Hybrid / RWKV / BitNet)
+## 5. Non-ABI-Breaking Internal Runtime Integration Status (SSM / Hybrid / RWKV / BitNet)
 
-The following architectures have **real, validated, tested GGML compute graphs integrated with `RecurrentStateStore`** on `sprint/z10f-arch-hybrid`, yet remain **fail-closed in `extract_and_validate_arch()` / `zwaan_model_load()`** until the non-owned runtime dispatch files are wired during integration:
-
-| Files requiring narrow wiring (outside `arch-hybrid` exclusive ownership) | Required change |
-|---|---|
-| `engine/src/zwaan_arch_desc.cpp` | Switch `map_arch_profile` / `extract_and_validate_arch` to call `validate_ssm_rwkv_bitnet_encoder_arch()` once loader+runner hooks below land. |
-| `engine/src/zwaan_weight_loader.cpp` | Bind `ssm_x`, `ssm_dt` (proj), `ssm_d`, `ssm_conv1d.bias`, `ssm_{dt,b,c}_norm`, `shortconv.*`, `kda_*`, `time_mix_*`, `channel_mix_*`, `attn_sub_norm`, `ffn_sub_norm`, `token_embd_norm`. |
-| `engine/src/zwaan_qwen2_create.cpp` | Call `ssm::build_recurrent_store_config()` for SSM/hybrid/RWKV architectures (allocating zero KV for pure SSM/RWKV and allocating KV only on attention layers for Jamba/Nemotron-H/GraniteHybrid/LFM2/Kimi-Linear; double-buffering `parallel` KV+SSM for Falcon-H1). |
-| `engine/src/zwaan_qwen2_graph.cpp` | Dispatch to `ssm::build_hybrid_model_graph()`, `rwkv::build_rwkv_model_graph()`, or `bitnet::build_bitnet_model_graph()` (note `zwaan_qwen2_graph.cpp` is 914L — add a thin call site only to stay `<1000L`). |
-| `engine/src/zwaan_memory_estimate.cpp` | Account for `ssm_x`, `ssm_d`, `time_mix_*`, `shortconv.*`, `kda_*`, and ShortConv-only `ssm_bytes_seq == 0` slots (reuse `ssm::estimate_recurrent_memory_bytes()`). |
+- **Wired in Wave 2 via `engine/src/zwaan_hybrid_weights.cpp` + `engine/src/zwaan_hybrid_dispatch.cpp` (11 families, frozen 47-symbol C99 ABI v1, zero duplicated runners)**:
+  - Pure-recurrent zero-KV (`has_kv_ == false`): `mamba`, `mamba2`, `rwkv6`, `rwkv7` (`rwkv7` stays fail-closed unless `(wkv_head_size % 64) == 0`).
+  - Dual-store hybrid (`kv_` + `recr_`, or metadata-driven zero-KV when every layer has `kv_source_at(il) == -2` such as `nemotron_h_moe`): `jamba`, `falcon-h1`, `nemotron_h`, `nemotron_h_moe`, `granitehybrid`, `lfm2`, `lfm2moe`.
+  - Current honest status: **`VERIFIED_SYNTHETIC`** end-to-end through `zwaan_model_load` -> `Qwen2Runner` -> C99 ABI (`tests/cpp/test_zwaan_hybrid_e2e.cpp`). Zero real local GGUFs exist for these 11 families, so none are claimed `VERIFIED_REAL_MODEL`. Non-quantized F16/F32 Standard attention is enforced on hybrid attention layers (quantized KV fails closed `Unsupported`).
+- **Remaining fail-closed / deferred (`PARTIAL` — runner dispatch intentionally NOT wired)**:
+  - `kimi-linear`: `Kda` + `MlaAttention` needs `KvCache`/`PagedKvCache` latent-dim alignment audit vs `deepseek2` absorbed MLA + real GGUF shape check.
+  - `rwkv6qwen2`: config/scaffolding only (`is_qrwkv`), untested synthetically.
+  - `bitnet`: CPU `TQ1_0`/`TQ2_0` synthetic graph only (§4; CUDA kernels & `I2_S` missing).
+  - Bidirectional encoders (`bert`, `nomic-bert`, `jina-bert-v2`, `modern-bert`, `gritlm`): C ABI v1 gaps (§1).
 
 ---
 

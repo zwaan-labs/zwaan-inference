@@ -2,6 +2,7 @@
 // Zero llama.cpp dependencies (links against zwaan_native_core + libggml-base only).
 
 #include "zwaan_arch_desc.h"
+#include "zwaan_hybrid_dispatch.h"
 #include "ggml.h"
 
 #include <cmath>
@@ -45,7 +46,12 @@ const char * arch_kind_name(ArchKind kind) {
 }
 
 bool is_native_supported_arch(ArchKind kind) {
-    return kind != ArchKind::Unsupported;
+    if (kind == ArchKind::Unsupported || kind == ArchKind::KimiLinear ||
+        kind == ArchKind::Rwkv6Qwen2 || kind == ArchKind::BitNet ||
+        is_encoder_primitive_arch(kind)) {
+        return false;
+    }
+    return true;
 }
 
 namespace {
@@ -284,10 +290,7 @@ static bool map_arch_profile(const NativeGgufModel & model, ModelArchDesc & d, s
         return true;
     }
 // [Z10F-HYBRID-BEGIN]
-    if (a == "mamba" || a == "mamba2" || a == "jamba" || a == "falcon-h1" ||
-        a == "nemotron_h" || a == "nemotron_h_moe" || a == "nemotron-h" ||
-        a == "granitehybrid" || a == "lfm2" || a == "lfm2moe" ||
-        a == "kimi-linear" || a == "rwkv6" || a == "rwkv6qwen2" || a == "rwkv7" ||
+    if (a == "nemotron-h" || a == "kimi-linear" || a == "rwkv6qwen2" ||
         a == "bitnet" || a == "bert" || a == "nomic-bert" ||
         a == "jina-bert-v2" || a == "modern-bert" || a == "gritlm") {
         err = "architecture '" + a + "' has Z10F metadata/graph primitives (zwaan_ssm_ops/rwkv/encoder/bitnet) "
@@ -295,16 +298,11 @@ static bool map_arch_profile(const NativeGgufModel & model, ModelArchDesc & d, s
         return false;
     }
 // [Z10F-HYBRID-END]
-    if (a == "mamba" || a == "mamba2" ||
-        a == "rwkv6" || a == "rwkv7" || a == "jamba" || a == "falcon-h1" || a == "nemotron-h") {
-        err = "unsupported hybrid/recurrent architecture '" + a + "' (only Qwen DeltaNet hybrids supported)";
-        return false;
-    }
-    if (a == "deepseek32" || a == "deepseek4" || a == "kimi-linear" || a == "kimi-k3" || a == "kimi-k31") {
+    if (a == "deepseek32" || a == "deepseek4" || a == "kimi-k3" || a == "kimi-k31") {
         err = "unsupported MLA/linear architecture '" + a + "' (only deepseek2 MLA supported)";
         return false;
     }
-    if (a == "qwen3.8" || a == "gemma3n" || a == "bitnet" ||
+    if (a == "qwen3.8" || a == "gemma3n" ||
         a == "glm-dsa" || a == "glm5-next" ||
         a == "inkling2" || a == "inkling2-moe") {
         err = "unsupported architecture '" + a + "' in native runtime (fail-closed)";
@@ -339,6 +337,19 @@ ArchValidationResult extract_and_validate_arch(
     if (meta.architecture.empty()) {
         return fail_arch("GGUF missing required metadata key 'general.architecture'");
     }
+// [Z10F-HYBRID-BEGIN]
+    if (is_z10f_wired_hybrid_name(meta.architecture)) {
+        ArchValidationResult hres = validate_ssm_rwkv_bitnet_encoder_arch(model, out_desc);
+        if (!hres) { return hres; }
+        out_desc.bos_token_id    = static_cast<int32_t>(meta.bos_token_id);
+        out_desc.eos_token_id    = static_cast<int32_t>(meta.eos_token_id);
+        out_desc.pad_token_id    = static_cast<int32_t>(model.kv_i64("tokenizer.ggml.padding_token_id").value_or(-1));
+        out_desc.add_bos_token   = model.kv_bool("tokenizer.ggml.add_bos_token").value_or(false);
+        out_desc.tokenizer_model = model.kv_string("tokenizer.ggml.model").value_or("");
+        out_desc.tokenizer_pre   = model.kv_string("tokenizer.ggml.pre").value_or("");
+        return hres;
+    }
+// [Z10F-HYBRID-END]
     out_desc.arch_name = meta.architecture;
 
     // Record unsupported feature descriptors explicitly before dispatch.

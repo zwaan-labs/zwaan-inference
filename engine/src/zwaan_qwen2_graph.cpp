@@ -5,6 +5,7 @@
 // OLMo2 dense, and OLMoE strictly from metadata-driven ModelArchDesc + reusable ops.
 
 #include "zwaan_arch_ops.h"
+#include "zwaan_hybrid_dispatch.h"
 #include "zwaan_hybrid_ops.h"
 #include "zwaan_qwen2_runner.h"
 
@@ -232,6 +233,38 @@ bool Qwen2Runner::build_graph(
     if (!ctx) { return false; }
 
     ggml_cgraph * gf = ggml_new_graph_custom(ctx, graph_nodes_cap, false);
+
+    if (is_z10f_hybrid_) {
+        std::vector<ggml_tensor *> k_layers, v_layers;
+        if (has_kv_) {
+            k_layers.resize(static_cast<size_t>(arch.n_layers), nullptr);
+            v_layers.resize(static_cast<size_t>(arch.n_layers), nullptr);
+            for (int64_t il = 0; il < arch.n_layers; ++il) {
+                if (arch.kv_source_at(il) == -1) {
+                    const int32_t li = static_cast<int32_t>(il);
+                    k_layers[static_cast<size_t>(il)] = kv_k_layer(li);
+                    v_layers[static_cast<size_t>(il)] = kv_v_layer(li);
+                }
+            }
+        }
+        Z10fHybridGraphInputs hi{};
+        const int32_t n_st = n_tokens / eff_n_seqs;
+        if (!build_z10f_hybrid_graph(ctx, gf, *model_, recr_, k_layers, v_layers,
+                                     n_tokens, n_st, eff_n_seqs, n_kv, out_ids, hi)) {
+            ggml_free(ctx);
+            return false;
+        }
+        out_h = GraphHandles{};
+        out_h.gctx = ctx; out_h.gf = gf;
+        out_h.inp_tokens = hi.inp_tokens; out_h.inp_pos = hi.inp_pos;
+        out_h.inp_kv_idxs = hi.inp_kv_idxs; out_h.inp_mask = hi.inp_mask;
+        out_h.inp_out_id = hi.inp_out_id; out_h.inp_rs_read = hi.inp_rs_read;
+        out_h.inp_rs_write = hi.inp_rs_write; out_h.logits = hi.logits;
+        out_h.n_tokens = n_tokens; out_h.n_seq_tokens = n_st;
+        out_h.n_seqs = eff_n_seqs; out_h.n_kv = n_kv;
+        out_h.n_outputs = hi.n_outputs; out_h.valid = true;
+        return true;
+    }
 
     // 1. Graph inputs (all position-dependent indices passed as graph inputs so decode graph is invariant).
     ggml_tensor * inp_tokens = nullptr;

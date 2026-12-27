@@ -3,6 +3,7 @@
 
 #include "zwaan_weight_loader.h"
 #include "zwaan_admission.h"
+#include "zwaan_hybrid_dispatch.h"
 #include "zwaan_ple_storage.h"
 #include "zwaan_repack_loader.h"
 
@@ -220,6 +221,19 @@ MaterializeResult NativeWeightModel::materialize(
     };
 
     // Global tensors
+    if (is_z10f_wired_hybrid_arch(arch.kind)) {
+        model->hybrid_extra_ = std::make_unique<Z10fHybridExtraWeights>();
+        bool tied = false;
+        MaterializeResult hr = register_z10f_hybrid_weights(
+            *model->gguf_, arch, gpu_layers, offload_output, offload_tok,
+            register_tensor,
+            model->tok_embd_, model->tok_norm_, model->tok_norm_b_,
+            model->output_norm_, model->output_norm_b_, model->output_,
+            model->layers_, *model->hybrid_extra_, tied);
+        if (!hr) { return hr; }
+        model->stats_.tied_output_weight = tied;
+        if (tied) { model->arch_.tie_word_embeddings = true; }
+    } else {
 // [Z10F-DENSE-BEGIN]
     if (arch.tok_embd_fallback_out && !model->gguf_->find_tensor("token_embd.weight")) {
         if (auto r = register_tensor("output.weight", offload_tok, model->tok_embd_); !r) { return r; }
@@ -550,6 +564,7 @@ MaterializeResult NativeWeightModel::materialize(
             if (auto r = register_tensor(p + "post_norm.weight", lgpu, lw.per_layer_post_norm); !r) { return r; }
         }
     }
+    } // !is_z10f_wired_hybrid_arch
 
     // Separate CPU and GPU placement lists.
     std::vector<PendingTensor *> gpu_list;

@@ -105,6 +105,8 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_ssm_ops.cpp
     src/zwaan_rwkv_ops.cpp
     src/zwaan_encoder_ops.cpp
+    src/zwaan_hybrid_weights.cpp
+    src/zwaan_hybrid_dispatch.cpp
 # [Z10F-HYBRID-END]
     src/zwaan_memory_estimate.cpp
     src/zwaan_ple_io_platform.cpp
@@ -366,5 +368,12 @@ if(ZWAAN_BUILD_TESTS)
 # [Z10F-HYBRID-BEGIN]
     zwaan_add_native_cpp_test(test_zwaan_arch_hybrid_ssm "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_arch_hybrid_ssm.cpp")
     zwaan_add_native_cpp_test(test_zwaan_arch_encoder_embed "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_arch_encoder_embed.cpp")
+    add_executable(test_zwaan_hybrid_e2e "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_hybrid_e2e.cpp")
+    target_include_directories(test_zwaan_hybrid_e2e PRIVATE "${ZWAAN_REPO_ROOT}/include" "${CMAKE_CURRENT_SOURCE_DIR}/include_internal" "${ZWAAN_GGML_INCLUDE_DIR}")
+    target_link_directories(test_zwaan_hybrid_e2e PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_hybrid_e2e PRIVATE zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_hybrid_e2e PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
 # [Z10F-HYBRID-END]
 endif()

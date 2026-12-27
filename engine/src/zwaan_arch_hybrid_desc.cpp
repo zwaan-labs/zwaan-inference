@@ -585,8 +585,10 @@ ArchValidationResult validate_ssm_rwkv_bitnet_encoder_arch(
         d.n_embd   = rc.n_embd;
         d.n_vocab  = rc.n_vocab;
         d.n_ff     = rc.n_ff;
+        d.n_ctx_train = m.context_length > 0 ? m.context_length : 0;
         d.norm_eps = rc.norm_eps;
         d.norm_kind = NormKind::LayerNorm;
+        d.rope_mode = RopeMode::None;
         d.hybrid.enabled = true;
         d.hybrid.is_recurrent_layer.assign(static_cast<size_t>(d.n_layers), 1u);
         d.kv_source_layer.assign(static_cast<size_t>(d.n_layers), -2);
@@ -700,7 +702,17 @@ ArchValidationResult validate_ssm_rwkv_bitnet_encoder_arch(
     r = ssm::extract_ssm_hybrid_config(model, d.kind, sc);
     if (!r) { return r; }
     d.n_layers = sc.n_layers; d.n_embd = sc.n_embd; d.n_vocab = sc.n_vocab; d.n_ff = sc.n_ff;
+    d.n_ctx_train = m.context_length > 0 ? m.context_length : 0;
     d.n_head = sc.n_head; d.n_head_kv = sc.n_head_kv; d.head_dim_k = sc.head_dim_k; d.head_dim_v = sc.head_dim_v;
+    for (int64_t h : sc.n_head_per_layer)    { if (h > d.n_head)    { d.n_head = h; } }
+    for (int64_t h : sc.n_head_kv_per_layer) { if (h > d.n_head_kv) { d.n_head_kv = h; } }
+    d.head_dim_k_per_layer.assign(static_cast<size_t>(d.n_layers), d.head_dim_k);
+    d.head_dim_v_per_layer.assign(static_cast<size_t>(d.n_layers), d.head_dim_v);
+    d.is_swa_layer.assign(static_cast<size_t>(d.n_layers), 0u);
+    d.rope_mode       = sc.use_rope ? RopeMode::Normal : RopeMode::None;
+    d.rope_dim        = sc.use_rope ? sc.rope_dim : 0;
+    d.rope_freq_base  = sc.rope_freq_base;
+    d.rope_freq_scale = sc.rope_freq_scale;
     d.norm_eps = sc.norm_eps;
     d.moe = sc.moe;
     d.n_head_kv_per_layer = sc.n_head_kv_per_layer;

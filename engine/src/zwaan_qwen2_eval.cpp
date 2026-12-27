@@ -118,7 +118,12 @@ ExecResult Qwen2Runner::eval_ubatch(
     RecurrentBatchPlan rplan{};
     std::vector<int32_t> zero_sids;
     const int32_t * eff_seq_ids = seq_ids;
-    if (cfg_.paged_kv) {
+    if (!has_kv_) {
+        plan.seq_ids.resize(static_cast<size_t>(n_tokens));
+        plan.positions.assign(positions, positions + n_tokens);
+        for (int32_t i = 0; i < n_tokens; ++i) { plan.seq_ids[static_cast<size_t>(i)] = seq_ids ? seq_ids[i] : 0; }
+        eff_seq_ids = plan.seq_ids.data();
+    } else if (cfg_.paged_kv) {
         if (!eff_seq_ids) {
             zero_sids.assign(static_cast<size_t>(n_tokens), 0);
             eff_seq_ids = zero_sids.data();
@@ -146,7 +151,7 @@ ExecResult Qwen2Runner::eval_ubatch(
     }
 
     if (is_hybrid_) {
-        if (cfg_.paged_kv && recr_.is_allocated() && recr_.active_tier() != pplan.exec_tier) {
+        if (has_kv_ && cfg_.paged_kv && recr_.is_allocated() && recr_.active_tier() != pplan.exec_tier) {
             std::string merr;
             const RecurrentStatus mst = recr_.migrate_all_tier(pplan.exec_tier, /*verify_checksum=*/true, &merr);
             if (mst != RecurrentStatus::Ok) {
@@ -160,8 +165,10 @@ ExecResult Qwen2Runner::eval_ubatch(
         const RecurrentStatus rst = recr_.prepare_batch_write(
             tokens, eff_seq_ids, positions, static_cast<size_t>(n_tokens), rplan, skip_tx_backups);
         if (rst != RecurrentStatus::Ok) {
-            if (cfg_.paged_kv) { pkv_.abort_batch_write(pplan); }
-            else               { kv_.abort_batch_write(plan); }
+            if (has_kv_) {
+                if (cfg_.paged_kv) { pkv_.abort_batch_write(pplan); }
+                else               { kv_.abort_batch_write(plan); }
+            }
             return {rst == RecurrentStatus::Unsupported ? ExecStatus::Unsupported : ExecStatus::InvalidArgument,
                     rplan.error.empty() ? recurrent_status_name(rst) : rplan.error};
         }
@@ -171,8 +178,10 @@ ExecResult Qwen2Runner::eval_ubatch(
     auto abort_active_plan = [&]() {
         if (plan_settled) { return; }
         plan_settled = true;
-        if (cfg_.paged_kv) { pkv_.abort_batch_write(pplan); }
-        else               { kv_.abort_batch_write(plan); }
+        if (has_kv_) {
+            if (cfg_.paged_kv) { pkv_.abort_batch_write(pplan); }
+            else               { kv_.abort_batch_write(plan); }
+        }
         // When skip_tx_backups is true, eval_batch owns pre_snaps rollback (and invalidates on restore failure).
         if (is_hybrid_ && !skip_tx_backups) {
             std::string rerr;
@@ -185,7 +194,7 @@ ExecResult Qwen2Runner::eval_ubatch(
     };
     auto release_pins_only = [&]() {
         plan_settled = true;
-        if (cfg_.paged_kv) { pkv_.release_exec_pins(pplan); }
+        if (has_kv_ && cfg_.paged_kv) { pkv_.release_exec_pins(pplan); }
     };
     // RAII guard ensures exec_pins and staged sequence edits roll back if any allocation throws.
     struct PlanGuard {
@@ -193,10 +202,11 @@ ExecResult Qwen2Runner::eval_ubatch(
         const std::function<void()> on_abort;
         ~PlanGuard() { if (!settled) { on_abort(); } }
     } plan_guard{plan_settled, abort_active_plan};
-    const bool plan_is_overwrite = cfg_.paged_kv ? pplan.is_overwrite : plan.is_overwrite;
-    const auto & plan_seq_ids    = cfg_.paged_kv ? pplan.seq_ids      : plan.seq_ids;
-    const auto & plan_positions  = cfg_.paged_kv ? pplan.positions    : plan.positions;
-    const auto & plan_kv_idxs    = cfg_.paged_kv ? pplan.kv_idxs      : plan.kv_idxs;
+    const bool use_pplan         = has_kv_ && cfg_.paged_kv;
+    const bool plan_is_overwrite = use_pplan ? pplan.is_overwrite : plan.is_overwrite;
+    const auto & plan_seq_ids    = use_pplan ? pplan.seq_ids      : plan.seq_ids;
+    const auto & plan_positions  = use_pplan ? pplan.positions    : plan.positions;
+    const auto & plan_kv_idxs    = use_pplan ? pplan.kv_idxs      : plan.kv_idxs;
 
     const auto t_cancel_check = std::chrono::steady_clock::now();
     if (check_aborted()) {
@@ -288,11 +298,13 @@ ExecResult Qwen2Runner::eval_ubatch(
         }
     }
 
-    const bool use_gpu_fa = cfg_.paged_kv && (pplan.exec_tier == KvTier::Gpu) && use_flash_attn_;
-    const int32_t n_kv = cfg_.paged_kv
-        ? (use_gpu_fa ? std::min(pkv_.tier_slot_capacity(pplan.exec_tier), ((pplan.active_kv_pad + 255) / 256) * 256)
-                      : pplan.active_kv_pad)
-        : plan.active_kv_pad;
+    const bool use_gpu_fa = use_pplan && (pplan.exec_tier == KvTier::Gpu) && use_flash_attn_;
+    const int32_t n_kv = !has_kv_
+        ? 0
+        : (cfg_.paged_kv
+            ? (use_gpu_fa ? std::min(pkv_.tier_slot_capacity(pplan.exec_tier), ((pplan.active_kv_pad + 255) / 256) * 256)
+                          : pplan.active_kv_pad)
+            : plan.active_kv_pad);
 
     const bool need_eval_cb = static_cast<bool>(node_observer_) || (abort_cb_ != nullptr);
     if (need_eval_cb != last_eval_cb_) {
@@ -347,8 +359,10 @@ ExecResult Qwen2Runner::eval_ubatch(
             if (!invalidated_.load(std::memory_order_acquire)) { abort_active_plan(); }
             return lm_res;
         }
-        if (cfg_.paged_kv) { pkv_.commit_batch_write(pplan); pkv_.release_exec_pins(pplan); }
-        else               { kv_.commit_batch_write(plan); }
+        if (has_kv_) {
+            if (cfg_.paged_kv) { pkv_.commit_batch_write(pplan); pkv_.release_exec_pins(pplan); }
+            else               { kv_.commit_batch_write(plan); }
+        }
         if (is_hybrid_) { recr_.commit_batch_write(rplan); }
         if (qsa_active_) { qsa_dirty_ = false; }
         if (time_phases) {
@@ -498,19 +512,19 @@ ExecResult Qwen2Runner::eval_ubatch(
     const size_t pos_bytes = static_cast<size_t>(n_tokens) * static_cast<size_t>(n_pos_per_embd) * sizeof(int32_t);
     const size_t idx_bytes = static_cast<size_t>(n_tokens) * sizeof(int64_t);
     pinned_pos_.ensure_bytes(pos_bytes);
-    pinned_kv_idxs_.ensure_bytes(idx_bytes);
-    if (n_pos_per_embd == 4) {
-        // IMRoPE expects [t, y, x, e] planes; 1D text tokens use [p, p, p, 0] (matches llama.cpp).
-        int32_t * pp = pinned_pos_.as<int32_t>();
-        std::memcpy(pp + static_cast<size_t>(n_tokens) * 0, plan_positions.data(), static_cast<size_t>(n_tokens) * sizeof(int32_t));
-        std::memcpy(pp + static_cast<size_t>(n_tokens) * 1, plan_positions.data(), static_cast<size_t>(n_tokens) * sizeof(int32_t));
-        std::memcpy(pp + static_cast<size_t>(n_tokens) * 2, plan_positions.data(), static_cast<size_t>(n_tokens) * sizeof(int32_t));
-        std::memset(pp + static_cast<size_t>(n_tokens) * 3, 0, static_cast<size_t>(n_tokens) * sizeof(int32_t));
-    } else {
-        std::memcpy(pinned_pos_.data(), plan_positions.data(), pos_bytes);
+    if (gh.inp_pos) {
+        if (n_pos_per_embd == 4) {
+            // IMRoPE expects [t, y, x, e] planes; 1D text tokens use [p, p, p, 0] (matches llama.cpp).
+            int32_t * pp = pinned_pos_.as<int32_t>();
+            std::memcpy(pp + static_cast<size_t>(n_tokens) * 0, plan_positions.data(), static_cast<size_t>(n_tokens) * sizeof(int32_t));
+            std::memcpy(pp + static_cast<size_t>(n_tokens) * 1, plan_positions.data(), static_cast<size_t>(n_tokens) * sizeof(int32_t));
+            std::memcpy(pp + static_cast<size_t>(n_tokens) * 2, plan_positions.data(), static_cast<size_t>(n_tokens) * sizeof(int32_t));
+            std::memset(pp + static_cast<size_t>(n_tokens) * 3, 0, static_cast<size_t>(n_tokens) * sizeof(int32_t));
+        } else {
+            std::memcpy(pinned_pos_.data(), plan_positions.data(), pos_bytes);
+        }
+        set_input_pinned(gh.inp_pos, pinned_pos_.data(), 0, pos_bytes, pinned_pos_.is_pinned());
     }
-    std::memcpy(pinned_kv_idxs_.data(), plan_kv_idxs.data(), idx_bytes);
-    set_input_pinned(gh.inp_pos, pinned_pos_.data(), 0, pos_bytes, pinned_pos_.is_pinned());
 // [Z10F-DENSE-BEGIN]
     if (gh.inp_attn_scale) {
         const size_t sc_bytes = static_cast<size_t>(n_tokens) * sizeof(float);
@@ -521,7 +535,11 @@ ExecResult Qwen2Runner::eval_ubatch(
         set_input_pinned(gh.inp_attn_scale, pinned_attn_scale_.data(), 0, sc_bytes, pinned_attn_scale_.is_pinned());
     }
 // [Z10F-DENSE-END]
-    set_input_pinned(gh.inp_kv_idxs, pinned_kv_idxs_.data(), 0, idx_bytes, pinned_kv_idxs_.is_pinned());
+    if (gh.inp_kv_idxs) {
+        pinned_kv_idxs_.ensure_bytes(idx_bytes);
+        std::memcpy(pinned_kv_idxs_.data(), plan_kv_idxs.data(), idx_bytes);
+        set_input_pinned(gh.inp_kv_idxs, pinned_kv_idxs_.data(), 0, idx_bytes, pinned_kv_idxs_.is_pinned());
+    }
     if (gh.inp_kv_idxs_swa) {
         pinned_kv_idxs_swa_.ensure_bytes(idx_bytes);
         int64_t * sp = pinned_kv_idxs_swa_.as<int64_t>();
@@ -567,9 +585,9 @@ ExecResult Qwen2Runner::eval_ubatch(
 
     // 3. Upload unpadded causal (+ optional sliding-window) masks (contiguous single-seq fast path,
     //    coalesced paged block-slot interval fill, and per-(seq_id, pos) multi-seq isolation).
-    const bool swa_ring = !cfg_.paged_kv && kv_.is_swa_ring_active();
+    const bool swa_ring = has_kv_ && !cfg_.paged_kv && kv_.is_swa_ring_active();
     const int32_t n_kv_swa = swa_ring ? std::min<int32_t>(n_kv, kv_.swa_kv_capacity()) : n_kv;
-    const bool single_seq_fast = !cfg_.paged_kv && kv_.is_contiguous_single_seq();
+    const bool single_seq_fast = has_kv_ && !cfg_.paged_kv && kv_.is_contiguous_single_seq();
     auto fill_paged_mask_rows = [&](auto * mptr, auto ninf_val, int64_t swa_window) {
         using ElemT = std::remove_pointer_t<decltype(mptr)>;
         const uint32_t bs = pkv_.block_size();
@@ -899,11 +917,13 @@ ExecResult Qwen2Runner::eval_ubatch(
         release_temp_graph_now();
     }
 
-    if (cfg_.paged_kv) {
-        pkv_.commit_batch_write(pplan);
-        pkv_.release_exec_pins(pplan);
-    } else {
-        kv_.commit_batch_write(plan);
+    if (has_kv_) {
+        if (cfg_.paged_kv) {
+            pkv_.commit_batch_write(pplan);
+            pkv_.release_exec_pins(pplan);
+        } else {
+            kv_.commit_batch_write(plan);
+        }
     }
     if (is_hybrid_) {
         recr_.commit_batch_write(rplan);

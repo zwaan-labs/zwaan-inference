@@ -99,6 +99,13 @@ ExecResult Qwen2Runner::sample_next(
 }
 
 int32_t Qwen2Runner::kv_n_used() const {
+    if (!has_kv_) {
+        int32_t total = 0;
+        for (int32_t s = 0; s < cfg_.n_seq_max; ++s) {
+            if (recr_.is_seq_active(s)) { total += recr_.seq_n_used(s); }
+        }
+        return total;
+    }
     if (!cfg_.paged_kv) { return kv_.n_used(); }
     return static_cast<int32_t>(pkv_.stats().total_logical_tokens);
 }
@@ -140,7 +147,9 @@ ExecResult Qwen2Runner::reset() {
     }
     release_last_temp_graph();
     invalidate_cached_graph();
-    if (cfg_.paged_kv) {
+    if (!has_kv_) {
+        // Pure-recurrent models have no KV cache to clear.
+    } else if (cfg_.paged_kv) {
         for (int32_t s = 0; s < cfg_.n_seq_max; ++s) {
             if (pkv_.is_seq_active(s)) {
                 std::string rerr;
@@ -214,6 +223,14 @@ ExecResult Qwen2Runner::kv_rollback_seq(int32_t seq_id, int32_t pos_min, int32_t
         }
     }
     if (qsa_active_) { qsa_dirty_ = true; }
+    if (!has_kv_) {
+        release_last_temp_graph();
+        invalidate_cached_graph();
+        n_outputs_ = 0;
+        output_seq_ids_.clear();
+        logits_generation_++;
+        return {ExecStatus::Ok, {}};
+    }
     if (cfg_.paged_kv) {
         std::string err;
         const PagedKvStatus st = pkv_.rollback_seq_range(seq_id, pos_min, pos_max, &err);
@@ -246,6 +263,13 @@ ExecResult Qwen2Runner::seq_create(int32_t requested_seq_id, int32_t & out_seq_i
         return {ExecStatus::ContextInvalid, "invalidated context cannot create sequences"};
     }
     std::string err;
+    if (!has_kv_) {
+        if (recr_.create_seq(requested_seq_id, out_seq_id, &err) != RecurrentStatus::Ok) {
+            return {ExecStatus::InvalidArgument, err};
+        }
+        samplers_[static_cast<size_t>(out_seq_id)].reset(42u, static_cast<uint64_t>(out_seq_id) + 1u);
+        return {ExecStatus::Ok, {}};
+    }
     if (cfg_.paged_kv) {
         const PagedKvStatus st = pkv_.create_seq(requested_seq_id, out_seq_id, &err);
         if (st != PagedKvStatus::Ok) {
@@ -273,6 +297,15 @@ ExecResult Qwen2Runner::seq_destroy(int32_t seq_id) {
         return {ExecStatus::ContextInvalid, "invalidated context cannot destroy sequences"};
     }
     std::string err;
+    if (!has_kv_) {
+        std::string rerr;
+        if (recr_.destroy_seq(seq_id, &rerr) != RecurrentStatus::Ok) {
+            return {ExecStatus::InvalidArgument, rerr};
+        }
+        samplers_[static_cast<size_t>(seq_id)].reset(42u, static_cast<uint64_t>(seq_id) + 1u);
+        for (int32_t & os : output_seq_ids_) { if (os == seq_id) { os = -1; } }
+        return {ExecStatus::Ok, {}};
+    }
     if (cfg_.paged_kv) {
         if (pkv_.destroy_seq(seq_id, &err) != PagedKvStatus::Ok) {
             return {ExecStatus::InvalidArgument, err};
@@ -304,6 +337,18 @@ ExecResult Qwen2Runner::seq_reset(int32_t seq_id) {
         return {ExecStatus::ContextInvalid, "invalidated context cannot reset sequence"};
     }
     std::string err;
+    if (!has_kv_) {
+        std::string rerr;
+        if (recr_.reset_seq(seq_id, &rerr) != RecurrentStatus::Ok) {
+            return {ExecStatus::InvalidArgument, rerr};
+        }
+        release_last_temp_graph();
+        invalidate_cached_graph();
+        logits_generation_++;
+        samplers_[static_cast<size_t>(seq_id)].reset(42u, static_cast<uint64_t>(seq_id) + 1u);
+        for (int32_t & os : output_seq_ids_) { if (os == seq_id) { os = -1; } }
+        return {ExecStatus::Ok, {}};
+    }
     if (cfg_.paged_kv) {
         if (pkv_.reset_seq(seq_id, &err) != PagedKvStatus::Ok) {
             return {ExecStatus::InvalidArgument, err};
@@ -352,6 +397,15 @@ ExecResult Qwen2Runner::seq_fork_prefix(int32_t src_seq_id, int32_t dst_seq_id, 
         return {ExecStatus::Unsupported, "seq_fork_prefix requires paged_kv=true"};
     }
     std::string err;
+    if (!has_kv_) {
+        const RecurrentStatus rst = recr_.fork_seq_state(src_seq_id, dst_seq_id, prefix_len, &err);
+        if (rst != RecurrentStatus::Ok) {
+            return {rst == RecurrentStatus::NoCheckpoint ? ExecStatus::Unsupported : ExecStatus::InvalidArgument,
+                    err.empty() ? recurrent_status_name(rst) : err};
+        }
+        out_reused_tokens = prefix_len;
+        return {ExecStatus::Ok, {}};
+    }
     if (is_hybrid_) {
         const RecurrentStatus rst = recr_.fork_seq_state(src_seq_id, dst_seq_id, prefix_len, &err);
         if (rst != RecurrentStatus::Ok) {
@@ -386,6 +440,12 @@ ExecResult Qwen2Runner::seq_set_isolation_domain(int32_t seq_id, const std::stri
         return {ExecStatus::Unsupported, "isolation_domain requires paged_kv=true"};
     }
     std::string err;
+    if (!has_kv_) {
+        if (recr_.set_seq_isolation_domain(seq_id, domain, &err) != RecurrentStatus::Ok) {
+            return {ExecStatus::InvalidArgument, err};
+        }
+        return {ExecStatus::Ok, {}};
+    }
     if (is_hybrid_) {
         const std::string prev_domain = pkv_.seq_isolation_domain(seq_id);
         const PagedKvStatus st = pkv_.set_seq_isolation_domain(seq_id, domain, &err);
@@ -411,6 +471,16 @@ ExecResult Qwen2Runner::seq_seal_prefix(int32_t seq_id, int32_t prefix_len) {
         return {ExecStatus::Unsupported, "seal_prefix requires paged_kv=true"};
     }
     std::string err;
+    if (!has_kv_) {
+        if (!recr_.is_seq_active(seq_id)) { return {ExecStatus::InvalidArgument, "inactive or invalid seq_id"}; }
+        const RecurrentStatus rst = recr_.seal_prefix_checkpoint(seq_id, prefix_len, &err);
+        if (rst != RecurrentStatus::Ok) {
+            return {rst == RecurrentStatus::OutOfMemory ? ExecStatus::OutOfMemory :
+                    rst == RecurrentStatus::NoCheckpoint ? ExecStatus::Unsupported : ExecStatus::InvalidArgument,
+                    err.empty() ? recurrent_status_name(rst) : err};
+        }
+        return {ExecStatus::Ok, {}};
+    }
     if (is_hybrid_) {
         if (!recr_.is_seq_active(seq_id) || !pkv_.is_seq_active(seq_id)) {
             return {ExecStatus::InvalidArgument, "inactive or invalid seq_id"};
@@ -455,6 +525,15 @@ ExecResult Qwen2Runner::seq_attach_prefix(int32_t seq_id, const std::vector<int3
         return {ExecStatus::Unsupported, "attach_prefix requires paged_kv=true"};
     }
     std::string err;
+    if (!has_kv_) {
+        const RecurrentStatus rst = recr_.find_and_restore_prefix_checkpoint(seq_id, tokens, compat_desc_, out_reused_tokens, &err);
+        if (rst != RecurrentStatus::Ok) {
+            return {rst == RecurrentStatus::IntegrityMismatch ? ExecStatus::InternalError :
+                    rst == RecurrentStatus::NoCheckpoint ? ExecStatus::Unsupported : ExecStatus::InvalidArgument,
+                    err.empty() ? recurrent_status_name(rst) : err};
+        }
+        return {ExecStatus::Ok, {}};
+    }
     if (is_hybrid_) {
         int32_t r_reused = 0;
         const RecurrentStatus rst = recr_.find_and_restore_prefix_checkpoint(seq_id, tokens, compat_desc_, r_reused, &err);

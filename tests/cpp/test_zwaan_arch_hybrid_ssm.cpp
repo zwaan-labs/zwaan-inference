@@ -662,12 +662,11 @@ void test_synthetic_gguf_validation_and_fail_closed() {
     ModelArchDesc desc;
     auto vr = validate_ssm_rwkv_bitnet_encoder_arch(*mdl, desc);
     check(vr.ok && desc.kind == ArchKind::Mamba && desc.recurrent.state_bytes_seq > 0, "validate mamba synthetic GGUF: " + vr.error);
-    // Negative control: extract_and_validate_arch MUST remain fail-closed until Qwen2Runner wiring lands.
+    // Positive control: mamba is now wired in extract_and_validate_arch (Wave 2 dispatch).
     ModelArchDesc fc;
     auto fcr = extract_and_validate_arch(*mdl, fc);
-    check(!fcr.ok && (fcr.error.find("fail-closed") != std::string::npos ||
-                      fcr.error.find("unsupported") != std::string::npos),
-          "extract_and_validate_arch remains fail-closed for mamba: " + fcr.error);
+    check(fcr.ok && fc.kind == ArchKind::Mamba && fc.recurrent.state_bytes_seq > 0,
+          "extract_and_validate_arch validates wired mamba: " + fcr.error);
     // Negative control: malformed ssm_conv_kernel rejected cleanly.
     std::string p_bad = std::string(d) + "/mamba_bad.gguf";
     {

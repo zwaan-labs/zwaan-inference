@@ -122,6 +122,56 @@ def _sync_artifacts(
         _download_opt(session, f"{REMOTE_DIR}/{rname}", dst, timeout=45, invoke_fn=invoke_fn)
 
 
+def _drain_pending_stages(
+    *,
+    session: str,
+    out_dir: Path,
+    pending: list[str],
+    downloaded: set[str],
+    stage_statuses: dict[str, str],
+    state: dict[str, Any],
+    state_path: Path,
+    preserve_prior: bool,
+    invoke_fn: Callable[..., str],
+    download_fn: Callable[..., bool],
+) -> None:
+    c0_done_dst = out_dir / ("C0_resumed_done.json" if preserve_prior else "C0_done.json")
+    c0_res_dst = out_dir / ("c0_resumed_result.json" if preserve_prior else "c0_result.json")
+    if "C0" not in downloaded:
+        got_c0_done = download_fn(session, f"{REMOTE_DIR}/done/C0.json", c0_done_dst, 45, invoke_fn)
+        got_c0_res = download_fn(session, f"{REMOTE_DIR}/c0_result.json", c0_res_dst, 60, invoke_fn)
+        if got_c0_done or got_c0_res:
+            download_fn(session, f"{REMOTE_DIR}/build_fingerprints.json", out_dir / "build_fingerprints.json", 45, invoke_fn)
+            downloaded.add("C0")
+            c0_obj = (_load_json(c0_done_dst) if got_c0_done else None) or (_load_json(c0_res_dst) if got_c0_res else None) or {}
+            c0_st = str(c0_obj.get("status", "UNKNOWN"))
+            stage_statuses["C0"] = c0_st
+            if c0_st == "PASS" and "C0" not in state["completed_stages"]:
+                state["completed_stages"].append("C0")
+                _save_state(state_path, state)
+            print(f"[stage] C0 (fresh VM) -> {c0_st}", flush=True)
+
+    for st in pending:
+        if st in downloaded or st == "C0":
+            continue
+        done_local = out_dir / f"{st}_done.json"
+        res_local = out_dir / f"{st.lower()}_result.json"
+        got_done = download_fn(session, f"{REMOTE_DIR}/done/{st}.json", done_local, 45, invoke_fn)
+        got_res = download_fn(session, f"{REMOTE_DIR}/{st.lower()}_result.json", res_local, 60, invoke_fn) if got_done else False
+        if not got_done:
+            # Always probe result JSON as fallback when done marker missed an exit race.
+            got_res = download_fn(session, f"{REMOTE_DIR}/{st.lower()}_result.json", res_local, 60, invoke_fn)
+        if got_done or got_res:
+            downloaded.add(st)
+            done_obj = (_load_json(done_local) if got_done else None) or (_load_json(res_local) if got_res else None) or {}
+            st_status = str(done_obj.get("status", "UNKNOWN"))
+            stage_statuses[st] = st_status
+            if st_status == "PASS" and st not in state["completed_stages"]:
+                state["completed_stages"].append(st)
+                _save_state(state_path, state)
+            print(f"[stage] {st} -> {st_status}", flush=True)
+
+
 def poll_worker(
     *,
     session: str,
@@ -152,7 +202,6 @@ def poll_worker(
     early_dead_polls = 0
     hw_dst = out_dir / ("hw_fingerprint_resumed.json" if preserve_prior else "hw_fingerprint.json")
     log_dst = out_dir / ("worker_resumed.log" if preserve_prior else "worker.log")
-    c0_dst = out_dir / ("c0_resumed_result.json" if preserve_prior else "c0_result.json")
 
     while (clock_fn() - t0) < max_wait_s:
         sleep_fn(poll_s)
@@ -202,36 +251,14 @@ def poll_worker(
                 if errs:
                     return {"outcome": "HW_MISMATCH", "error": "; ".join(errs), "stage_statuses": stage_statuses}
 
-        # Always check fresh C0 completion on resumed VMs too (saved separately when preserve_prior=True).
-        if "C0" not in downloaded and download_fn(session, f"{REMOTE_DIR}/done/C0.json", out_dir / ("C0_resumed_done.json" if preserve_prior else "C0_done.json"), 45, invoke_fn):
-            download_fn(session, f"{REMOTE_DIR}/c0_result.json", c0_dst, 60, invoke_fn)
-            download_fn(session, f"{REMOTE_DIR}/build_fingerprints.json", out_dir / "build_fingerprints.json", 45, invoke_fn)
-            downloaded.add("C0")
-            c0_done = _load_json(out_dir / ("C0_resumed_done.json" if preserve_prior else "C0_done.json")) or {}
-            c0_st = str(c0_done.get("status", "UNKNOWN"))
-            stage_statuses["C0"] = c0_st
-            if c0_st == "HW_MISMATCH":
-                return {"outcome": "HW_MISMATCH", "error": "worker C0 rejected mismatched hardware", "stage_statuses": stage_statuses}
-            if c0_st == "PASS" and "C0" not in state["completed_stages"]:
-                state["completed_stages"].append("C0")
-                _save_state(state_path, state)
-            print(f"[stage] C0 (fresh VM) -> {c0_st}", flush=True)
-
-        for st in pending:
-            if st in downloaded or st == "C0":
-                continue
-            done_local = out_dir / f"{st}_done.json"
-            if download_fn(session, f"{REMOTE_DIR}/done/{st}.json", done_local, 45, invoke_fn):
-                res_local = out_dir / f"{st.lower()}_result.json"
-                download_fn(session, f"{REMOTE_DIR}/{st.lower()}_result.json", res_local, 60, invoke_fn)
-                downloaded.add(st)
-                done_obj = _load_json(done_local) or {}
-                st_status = str(done_obj.get("status", "UNKNOWN"))
-                stage_statuses[st] = st_status
-                if st_status == "PASS" and st not in state["completed_stages"]:
-                    state["completed_stages"].append(st)
-                    _save_state(state_path, state)
-                print(f"[stage] {st} -> {st_status}", flush=True)
+        # Always check fresh C0 + pending stages on every poll before breaking on all_done/alive=False.
+        _drain_pending_stages(
+            session=session, out_dir=out_dir, pending=pending, downloaded=downloaded,
+            stage_statuses=stage_statuses, state=state, state_path=state_path,
+            preserve_prior=preserve_prior, invoke_fn=invoke_fn, download_fn=download_fn,
+        )
+        if stage_statuses.get("C0") == "HW_MISMATCH":
+            return {"outcome": "HW_MISMATCH", "error": "worker C0 rejected mismatched hardware", "stage_statuses": stage_statuses}
 
         if download_fn(session, f"{REMOTE_DIR}/all_done.json", out_dir / "all_done.json", 45, invoke_fn):
             break
@@ -239,6 +266,12 @@ def poll_worker(
         if (clock_fn() - last_progress) > heartbeat_timeout_s:
             return {"outcome": "HEARTBEAT_STALL", "error": f"heartbeat stalled for >{heartbeat_timeout_s}s", "stage_statuses": stage_statuses}
 
+    # Final unconditional drain eliminates alive=False / all_done exit races.
+    _drain_pending_stages(
+        session=session, out_dir=out_dir, pending=pending, downloaded=downloaded,
+        stage_statuses=stage_statuses, state=state, state_path=state_path,
+        preserve_prior=preserve_prior, invoke_fn=invoke_fn, download_fn=download_fn,
+    )
     all_done = _load_json(out_dir / "all_done.json")
     if all_done is None:
         return {"outcome": "TIMEOUT", "error": f"exceeded max_wait_s={max_wait_s}s without all_done.json", "stage_statuses": stage_statuses}
@@ -246,8 +279,11 @@ def poll_worker(
     if rc == 0:
         if any(v == "FAIL" for v in stage_statuses.values()):
             return {"outcome": "FAIL", "error": "one or more stages reported FAIL", "stage_statuses": stage_statuses}
-        if any(v == "PARTIAL" for v in stage_statuses.values()):
-            return {"outcome": "PARTIAL", "error": "one or more stages reported PARTIAL", "stage_statuses": stage_statuses}
+        if any(v in ("PARTIAL", "IN_PROGRESS", "UNKNOWN") for v in stage_statuses.values()):
+            return {"outcome": "PARTIAL", "error": "one or more stages reported PARTIAL/incomplete", "stage_statuses": stage_statuses}
+        missing_st = [s for s in pending if s not in stage_statuses]
+        if missing_st:
+            return {"outcome": "PARTIAL", "error": f"missing stage status after drain: {', '.join(missing_st)}", "stage_statuses": stage_statuses}
         return {"outcome": "PASS", "error": None, "stage_statuses": stage_statuses}
     fatal_path = out_dir / "FATAL.json"
     download_fn(session, f"{REMOTE_DIR}/done/FATAL.json", fatal_path, 30, invoke_fn)
@@ -387,6 +423,28 @@ def _self_test() -> int:
             invoke_fn=lambda _t, *a: "s1\n", download_fn=dl_partial, sleep_fn=slp, clock_fn=clk,
         )
         assert r7["outcome"] == "PARTIAL", r7
+
+        # 8. Exit-race regression (task-270): alive=False + all_done.rc=0 before C5_done.json exists -> falls back to c5_result.json PARTIAL
+        out4 = out / "exit_race"
+        out4.mkdir()
+        def dl_race(_s: str, rp: str, lp: Path, _t: int, _inv: Any) -> bool:
+            if rp.endswith("heartbeat.json"):
+                lp.write_text(json.dumps({"ts": now[0], "elapsed_s": now[0], "log_bytes": 50, "stage": "C5", "alive": False, "rc": 0}))
+                return True
+            if rp.endswith("all_done.json"):
+                lp.write_text(json.dumps({"rc": 0, "elapsed_s": 50.0}))
+                return True
+            if rp.endswith("c5_result.json"):
+                lp.write_text(json.dumps({"stage": "C5", "status": "PARTIAL", "cells": []}))
+                return True
+            return False
+
+        r8 = poll_worker(
+            session="s1", out_dir=out4, pending=["C5"], state={"completed_stages": ["C0", "C1"]}, state_path=out4 / "s.json",
+            preserve_prior=True, poll_s=1, max_wait_s=30, heartbeat_timeout_s=10,
+            invoke_fn=lambda _t, *a: "s1\n", download_fn=dl_race, sleep_fn=slp, clock_fn=clk,
+        )
+        assert r8["outcome"] == "PARTIAL" and r8["stage_statuses"].get("C5") == "PARTIAL", r8
 
     print("colab_z10b_suite self-test PASS")
     return 0

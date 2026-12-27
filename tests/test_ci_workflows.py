@@ -534,3 +534,31 @@ def test_cuda_sharded_build_workflow_is_opt_in_and_isolated():
     assert data["env"]["LLAMA_CPP_REV"] == pub_data["env"]["LLAMA_CPP_REV"]
     assert data["env"]["MANYLINUX_IMAGE"] == pub_data["env"]["MANYLINUX_IMAGE"]
 
+
+def test_sanitizer_source_lists_stay_synced_with_engine_cmake():
+    cmake = (REPO / "engine" / "CMakeLists.txt").read_text(encoding="utf-8")
+    core_m = re.search(r"add_library\(zwaan_native_core_objs OBJECT(.*?)\)", cmake, re.S)
+    rt_m = re.search(r"add_library\(zwaan_native_runtime_objs OBJECT(.*?)\)", cmake, re.S)
+    assert core_m and rt_m
+    expected = {f"engine/{s}" for s in re.findall(r"src/[a-zA-Z0-9_]+\.cpp", core_m.group(1) + rt_m.group(1))}
+
+    ci_text = (WORKFLOWS_DIR / "ci.yml").read_text(encoding="utf-8")
+    ec_m = re.search(r'EC_PROD_SRCS="([^"]+)"', ci_text)
+    assert ec_m
+    actual = set(ec_m.group(1).split())
+    assert actual == expected, (
+        f"EC_PROD_SRCS drift vs engine/CMakeLists.txt: "
+        f"missing={sorted(expected - actual)} extra={sorted(actual - expected)}"
+    )
+
+    nightly_text = (WORKFLOWS_DIR / "nightly.yml").read_text(encoding="utf-8")
+    paged_idx = nightly_text.index("test_zwaan_paged_kv.cpp")
+    paged_cmd = nightly_text[nightly_text.rfind("c++ -std=c++17", 0, paged_idx) : paged_idx]
+    assert "-Iengine/src" in paged_cmd
+    for req in (
+        "engine/src/zwaan_arch_desc.cpp",
+        "engine/src/zwaan_arch_catalog_extra.cpp",
+        "engine/src/zwaan_native_q4k.cpp",
+    ):
+        assert req in paged_cmd, f"nightly.yml test_paged_kv_asan missing {req}"
+

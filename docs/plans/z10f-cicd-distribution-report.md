@@ -134,6 +134,18 @@ All **17** workflows under `.github/workflows/` (incl. opt-in `cuda-sharded-buil
 | `uvx twine check --strict` + `uvx auditwheel show` | `twine`: `PASSED` on both (`TWINE_EXIT=0`); `auditwheel show`: `"linux_x86_64"` (`GLIBC_2.39`/`2.43`/`GLIBCXX_3.4.30` host constraint, `AUDITWHEEL_EXIT=0`) | **`PASS`** |
 | Clean `/tmp` venv install → smoke → uninstall | `zwaan 0.1.0-beta.5` / `zwaand 0.1.0-beta.5`, `SMOKE: zwaan_native cpu 316 [('11th Gen Intel(R) Core(TM) i5-11300H @ 3.10GHz', 'cpu')]`, `RUNTIME_REQS: [] BANNED_IMPORTS: 0`, zero `libllama`/`libgomp` in `/proc/self/maps`, `UNINSTALL_OK`; temp venv & `/tmp/z10f-3d-*` removed | **`PASS`** |
 
+### 2.10 Wave A3 Clean Unmodified GGML `1579b02` ASan/LSan/UBSan & Leak Fix (`#190`, `fe29703`)
+
+All three sanitizer binaries built with `-std=c++17 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer` and executed with `ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1` against **unmodified** `scratch/z66-results/backend-base` (`libggml-cpu-icelake.so`, zero `pr33386` patch). Temp binaries removed after execution.
+
+| Check | Verbatim Output | Status |
+|---|---|---|
+| `/tmp/z10f_native_loader_asan` (`nightly.yml:58-66` flags) | `PASS [valid_2shard_and_inspect_vs_mmap_parity]`, `PASS [zero_fd_leak_after_partial_init_and_unmap] fds=6`, `ALL test_zwaan_native_loader PASSED` (exit `0`, zero findings) | **`PASS`** |
+| `/tmp/z10f_paged_kv_asan` (`nightly.yml:67-88` flags) | `load_backend: loaded CPU backend from .../scratch/z66-results/backend-base/libggml-cpu-icelake.so`, `[SKIP] test_heterogeneous_migration_and_eviction (no GPU device)`, `test_zwaan_paged_kv: 302 passed, 0 failed` (exit `0`, zero findings) | **`PASS`** |
+| `/tmp/z10f_expert_cache_asan` (`ci.yml:301-307` exact `EC_PROD_SRCS`) | `load_backend: loaded CPU backend from .../scratch/z66-results/backend-base/libggml-cpu-icelake.so`, `[ec-runtime-lfu] enq=267 done=267 evict=267 busy=120 null_sync=100 fail=0`, `[cpu-split-runtime] parity=0.00e+00 rebuild_fail/release/regrowth/midstep/owner OK`, `[SKIP] real ARGETRC v1 traces (set ZWAAN_TRACE_DIR)`, `[z10b-01b/32] meta_controller clamps/overrides/dwell/fallback + shadow_scratch OK`, `[z10b-05b-d11-boundary] actions=6/6 events=8/8 uma/cg0/frag/timeout/audit=OK max_eval_ns=999`, `ALL Z6.2 EXPERT CACHE UNIT & RUNTIME CONCURRENCY TESTS PASSED` (exit `0`, zero findings) | **`PASS`** |
+| `pytest` 3-file leak fix (`tests/test_validation_runner.py`) | Guarded fake `colab` mocks in `test_colab_resume_and_checksum_mismatch` and `test_colab_heartbeat_stall_aborts_with_infrastructure_error` to only write `lpath` on `download` + added `cwd=tmp_path`. Full `NO_PROXY=127.0.0.1,localhost python3 -m pytest -q`: **`262 passed, 24 skipped, 4 subtests passed in 17.49s`**, `0` leaked `s1`/`sessions`/`usage` files in `git status -s`. | **`PASS`** |
+| `docs/plans/z10f-pr33386-removal-plan.md` | Complete file-by-file removal inventory (patch, 6 workflows / 11 apply lines, `build_backend.sh`, `generate_sbom.py`, `verify_provenance.py`, `colab_z10f_real_models.py`, `test_ci_workflows.py`, internal headers, `MANIFEST.in`/`NOTICE`/`REUSE.toml`/`THIRD_PARTY_LICENSES.txt`/`AGENTS.md`, living vs historical docs, cache/SBOM/rollback plan). `pr33386` **not** deleted yet (awaiting Wave B + owner approval). | **`DRAFT`** |
+
 ---
 
 ## 3. Remaining Distribution Blockers / Owner-Gated Pre-Release Actions

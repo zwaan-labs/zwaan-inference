@@ -25,6 +25,7 @@ zwaan_add_native_cpp_test(test_zwaan_z4_hetero_kv "${ZWAAN_REPO_ROOT}/tests/cpp/
 zwaan_add_native_cpp_test(test_zwaan_z4_architectures "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z4_architectures.cpp")
 zwaan_add_native_cpp_test(test_zwaan_cuda_graph_stress "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_cuda_graph_stress.cpp")
 zwaan_add_native_cpp_test(test_zwaan_expert_cache "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_expert_cache.cpp")
+zwaan_add_native_cpp_test(test_zwaan_moe_split_groups "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_moe_split_groups.cpp")
 zwaan_add_native_cpp_test(test_zwaan_swa_ring "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_swa_ring.cpp")
 zwaan_add_native_cpp_test(test_zwaan_prefill_opt "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_prefill_opt.cpp")
 zwaan_add_native_cpp_test(test_zwaan_expert_cache_gpu "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_expert_cache_gpu.cpp")

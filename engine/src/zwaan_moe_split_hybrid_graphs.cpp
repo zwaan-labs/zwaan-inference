@@ -34,13 +34,18 @@ void MoESplitHybridExecutor::free_nkv_graphs() {
 }
 
 void MoESplitHybridExecutor::free_static_subgraphs() {
-    for (auto & row : branch_)     { for (auto & sg : row) { free_sg_h(sg.ctx, sg.gf); } }
-    for (auto & sg : hit_experts_) { free_sg_h(sg.ctx, sg.gf); }
-    for (auto & row : cpu_miss_)   { for (auto & sg : row) { free_sg_h(sg.ctx, sg.gf); } }
-    for (int m = 0; m < 3; ++m)    { free_sg_h(post_lm_[m].ctx, post_lm_[m].gf); }
+    for (auto & row : branch_)        { for (auto & sg : row) { free_sg_h(sg.ctx, sg.gf); } }
+    for (auto & sg : hit_experts_)    { free_sg_h(sg.ctx, sg.gf); }
+    for (auto & row : hit_experts_g_) { for (auto & sg : row) { free_sg_h(sg.ctx, sg.gf); } }
+    for (auto & row : cpu_miss_)      { for (auto & sg : row) { free_sg_h(sg.ctx, sg.gf); } }
+    for (int m = 0; m < 3; ++m)       { free_sg_h(post_lm_[m].ctx, post_lm_[m].gf); }
     branch_.clear();
     layer_has_shared_ffn_.clear();
+    layer_is_dense_.clear();
+    layer_mode_.clear();
+    layer_group_id_.clear();
     hit_experts_.clear();
+    hit_experts_g_.clear();
     cpu_miss_.clear();
     built_arena_gen_ = 0;
 }
@@ -94,10 +99,17 @@ ggml_tensor * MoESplitHybridExecutor::build_layer_post_moe(
         int            mode,
         bool           has_mlp) {
     const auto & arch = model_->arch();
-    ggml_tensor * moe = (mode == 0) ? io_miss_sum_
-                      : (mode == 1) ? io_hit_sum_
-                                    : ggml_add(ctx, io_hit_sum_, io_miss_sum_);
-    ggml_tensor * cur = has_mlp ? ggml_add(ctx, moe, io_mlp_out_) : moe;
+    const bool is_dense = (static_cast<size_t>(il) < layer_is_dense_.size() &&
+                           layer_is_dense_[static_cast<size_t>(il)] != 0);
+    ggml_tensor * cur = nullptr;
+    if (is_dense) {
+        cur = io_mlp_out_;
+    } else {
+        ggml_tensor * moe = (mode == 0) ? io_miss_sum_
+                          : (mode == 1) ? io_hit_sum_
+                                        : ggml_add(ctx, io_hit_sum_, io_miss_sum_);
+        cur = has_mlp ? ggml_add(ctx, moe, io_mlp_out_) : moe;
+    }
     if (arch.hc.enabled) {
         return hybrid::build_hc_combine(ctx, io_hc_state_, cur, io_ffn_inject_, n_embd_, hc_, il);
     }
@@ -304,6 +316,11 @@ ggml_tensor * MoESplitHybridExecutor::build_layer_pre_moe(
         moe_in = ops::build_norm(ctx, res_after, lw.attn_post_norm, nullptr, arch.norm_kind, arch.norm_eps);
     }
     emit_io_copy(ctx, gf, moe_in, io_moe_in_);
+    const bool is_dense = (static_cast<size_t>(il) < layer_is_dense_.size() &&
+                           layer_is_dense_[static_cast<size_t>(il)] != 0);
+    if (is_dense) {
+        return res_after;
+    }
 
     ggml_tensor * logits = ggml_mul_mat(ctx, lw.ffn_gate_inp, moe_in);
     if (lw.ffn_gate_inp_b) { logits = ggml_add(ctx, logits, lw.ffn_gate_inp_b); }
@@ -315,8 +332,9 @@ ggml_tensor * MoESplitHybridExecutor::build_layer_pre_moe(
         case MoeGatingFunc::SqrtSoftplus:  probs = ggml_sqrt(ctx, ggml_softplus(ctx, logits)); break;
     }
     const int32_t k_used = plan_.n_expert_used;
+    const int64_t layer_n_exp = lw.ffn_gate_inp->ne[1];
     ggml_tensor * sel = ggml_argsort_top_k(ctx, probs, k_used);
-    ggml_tensor * p3 = ggml_reshape_3d(ctx, probs, 1, arch.moe.n_expert, 1);
+    ggml_tensor * p3 = ggml_reshape_3d(ctx, probs, 1, layer_n_exp, 1);
     ggml_tensor * w2 = ggml_reshape_2d(ctx, ggml_get_rows(ctx, p3, sel), k_used, 1);
     if (arch.moe.gating == MoeGatingFunc::SoftmaxWeight) {
         w2 = ggml_soft_max(ctx, w2);
@@ -335,36 +353,59 @@ ggml_tensor * MoESplitHybridExecutor::build_layer_pre_moe(
 
 bool MoESplitHybridExecutor::build_static_subgraphs() {
     if (!cache_ || !cache_->active() || !gpu_dev_) { return false; }
-    const auto arena = cache_->arena();
-    if (!arena.down || (arena.fused ? !arena.gate_up : (!arena.gate || !arena.up))) {
-        return false;
-    }
+    const uint32_t ng = cache_->num_groups();
+    if (ng == 0) { return false; }
     const auto & arch = model_->arch();
     const int32_t n_layers = plan_.n_layers;
     const int32_t n_used = plan_.n_expert_used;
     ggml_backend_buffer_type_t gpu_buft = ggml_backend_dev_buffer_type(gpu_dev_);
     ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
 
-    auto append_hit_experts = [&](ggml_context * ctx, ggml_cgraph * gf, int32_t h) {
+    auto append_arena_experts = [&](ggml_context * ctx, ggml_cgraph * gf, const ExpertArenaTensors & ar, int32_t h) {
         ggml_tensor * cur3 = ggml_reshape_3d(ctx, io_moe_in_, n_embd_, 1, 1);
         ggml_tensor * ids  = io_hit_slots_[static_cast<size_t>(h)];
         ggml_tensor * gate = nullptr, * up = nullptr;
-        if (arena.fused) {
-            ggml_tensor * gu = ggml_mul_mat_id(ctx, arena.gate_up, cur3, ids);
+        if (ar.fused) {
+            ggml_tensor * gu = ggml_mul_mat_id(ctx, ar.gate_up, cur3, ids);
             const int64_t n_ff = gu->ne[0] / 2;
             gate = ggml_view_3d(ctx, gu, n_ff, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], 0);
             up   = ggml_view_3d(ctx, gu, n_ff, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], static_cast<size_t>(n_ff) * gu->nb[0]);
         } else {
-            gate = ggml_mul_mat_id(ctx, arena.gate, cur3, ids);
-            up   = ggml_mul_mat_id(ctx, arena.up,   cur3, ids);
+            gate = ggml_mul_mat_id(ctx, ar.gate, cur3, ids);
+            up   = ggml_mul_mat_id(ctx, ar.up,   cur3, ids);
         }
         ggml_tensor * act = ops::build_gated_activation(ctx, gate, up, arch.ffn_act);
-        ggml_tensor * down = arena.down_scale
-            ? ggml_mul_mat_id_ext(ctx, arena.down, act, ids, arena.down_scale, nullptr)
-            : ggml_mul_mat_id(ctx, arena.down, act, ids);
+        ggml_tensor * down = ar.down_scale
+            ? ggml_mul_mat_id_ext(ctx, ar.down, act, ids, ar.down_scale, nullptr)
+            : ggml_mul_mat_id(ctx, ar.down, act, ids);
         down = ggml_mul(ctx, down, io_hit_weights_[static_cast<size_t>(h)]);
         ggml_tensor * out = ggml_view_2d(ctx, down, n_embd_, 1, down->nb[2], 0);
         for (int32_t j = 1; j < h; ++j) {
+            out = ggml_add(ctx, out, ggml_view_2d(ctx, down, n_embd_, 1, down->nb[2], static_cast<size_t>(j) * down->nb[1]));
+        }
+        emit_io_copy(ctx, gf, out, io_hit_sum_);
+    };
+
+    auto append_direct_gpu_moe = [&](ggml_context * ctx, ggml_cgraph * gf, const LayerWeights & lw) {
+        ggml_tensor * cur3 = ggml_reshape_3d(ctx, io_moe_in_, n_embd_, 1, 1);
+        ggml_tensor * ids  = io_topk_;
+        ggml_tensor * gate = nullptr, * up = nullptr;
+        if (lw.ffn_gate_up_exps) {
+            ggml_tensor * gu = ggml_mul_mat_id(ctx, lw.ffn_gate_up_exps, cur3, ids);
+            const int64_t n_ff = gu->ne[0] / 2;
+            gate = ggml_view_3d(ctx, gu, n_ff, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], 0);
+            up   = ggml_view_3d(ctx, gu, n_ff, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], static_cast<size_t>(n_ff) * gu->nb[0]);
+        } else {
+            gate = ggml_mul_mat_id(ctx, lw.ffn_gate_exps, cur3, ids);
+            up   = ggml_mul_mat_id(ctx, lw.ffn_up_exps,   cur3, ids);
+        }
+        ggml_tensor * act = ops::build_gated_activation(ctx, gate, up, arch.ffn_act);
+        ggml_tensor * down = lw.ffn_down_exps_s
+            ? ggml_mul_mat_id_ext(ctx, lw.ffn_down_exps, act, ids, lw.ffn_down_exps_s, nullptr)
+            : ggml_mul_mat_id(ctx, lw.ffn_down_exps, act, ids);
+        down = ggml_mul(ctx, down, ggml_reshape_3d(ctx, io_weights_, 1, n_used, 1));
+        ggml_tensor * out = ggml_view_2d(ctx, down, n_embd_, 1, down->nb[2], 0);
+        for (int32_t j = 1; j < n_used; ++j) {
             out = ggml_add(ctx, out, ggml_view_2d(ctx, down, n_embd_, 1, down->nb[2], static_cast<size_t>(j) * down->nb[1]));
         }
         emit_io_copy(ctx, gf, out, io_hit_sum_);
@@ -376,18 +417,48 @@ bool MoESplitHybridExecutor::build_static_subgraphs() {
         std::vector<ggml_cgraph *> cpu_gfs;
 
         layer_has_shared_ffn_.assign(static_cast<size_t>(n_layers), 0u);
+        layer_is_dense_.assign(static_cast<size_t>(n_layers), 0u);
+        layer_mode_.assign(static_cast<size_t>(n_layers), 1u);
+        layer_group_id_.assign(static_cast<size_t>(n_layers), -1);
         branch_.assign(static_cast<size_t>(n_layers), std::vector<Subgraph>(static_cast<size_t>(n_used) + 1));
-        bool need_shared_hit_only = false;
+        std::vector<uint8_t> need_grp_hit_only(ng, 0u);
+
         for (int32_t il = 0; il < n_layers; ++il) {
-            const auto & lw = model_->layers()[static_cast<size_t>(il)];
-            const bool has_sh = lw.ffn_gate_shexp && lw.ffn_up_shexp && lw.ffn_down_shexp;
-            if (!has_sh) { need_shared_hit_only = true; continue; }
-            layer_has_shared_ffn_[static_cast<size_t>(il)] = 1u;
-            for (int32_t h = 0; h <= n_used; ++h) {
-                const size_t cap = static_cast<size_t>(96 + h * 4);
+            const size_t li = static_cast<size_t>(il);
+            const auto & lw = model_->layers()[li];
+            const bool is_dense = (!lw.ffn_gate_inp && lw.ffn_gate && lw.ffn_up && lw.ffn_down);
+            if (is_dense) {
+                layer_is_dense_[li] = 1u;
+                layer_mode_[li] = 0u;
+                layer_has_shared_ffn_[li] = 1u;
+                const size_t cap = 64u;
                 ggml_context * ctx = ggml_init({ggml_tensor_overhead() * cap + ggml_graph_overhead_custom(cap, false) + 4096, nullptr, true});
                 if (!ctx) { free_static_subgraphs(); return false; }
                 ggml_cgraph * gf = ggml_new_graph_custom(ctx, cap, false);
+                ggml_tensor * mlp = ops::build_dense_ffn(
+                    ctx, io_moe_in_, lw.ffn_gate, lw.ffn_gate_b, lw.ffn_up, lw.ffn_up_b,
+                    lw.ffn_down, lw.ffn_down_b, arch.ffn_act, il);
+                emit_io_copy(ctx, gf, mlp, io_mlp_out_);
+                branch_[li][0] = {ctx, gf};
+                static_gpu_gfs.push_back(gf);
+                continue;
+            }
+            const ExpertLayerDisposition disp = cache_->layer_disposition(il);
+            const int32_t gid = cache_->group_for_layer(il);
+            const ExpertArenaTensors ar = (gid >= 0) ? cache_->arena_for_group(gid) : ExpertArenaTensors{};
+            const bool cached_ok = (disp == ExpertLayerDisposition::Cached && gid >= 0 && ar.down &&
+                                    (ar.fused ? ar.gate_up != nullptr : (ar.gate != nullptr && ar.up != nullptr)));
+            if (disp == ExpertLayerDisposition::AlreadyOnGpu) {
+                layer_mode_[li] = 2u;
+            } else if (cached_ok) {
+                layer_mode_[li] = 1u;
+                layer_group_id_[li] = gid;
+            } else {
+                layer_mode_[li] = 3u;
+            }
+
+            const bool has_sh = lw.ffn_gate_shexp && lw.ffn_up_shexp && lw.ffn_down_shexp;
+            auto emit_shared = [&](ggml_context * ctx, ggml_cgraph * gf) {
                 ggml_tensor * mlp = ops::build_dense_ffn(
                     ctx, io_moe_in_, lw.ffn_gate_shexp, nullptr, lw.ffn_up_shexp, nullptr,
                     lw.ffn_down_shexp, nullptr, arch.ffn_act, il);
@@ -395,27 +466,67 @@ bool MoESplitHybridExecutor::build_static_subgraphs() {
                     mlp = ggml_mul(ctx, mlp, ggml_sigmoid(ctx, ggml_mul_mat(ctx, lw.ffn_gate_inp_shexp, io_moe_in_)));
                 }
                 emit_io_copy(ctx, gf, mlp, io_mlp_out_);
-                if (h > 0) { append_hit_experts(ctx, gf, h); }
-                branch_[static_cast<size_t>(il)][static_cast<size_t>(h)] = {ctx, gf};
+            };
+
+            if (layer_mode_[li] == 2u) {
+                if (has_sh) { layer_has_shared_ffn_[li] = 1u; }
+                const size_t cap = static_cast<size_t>(96 + n_used * 4);
+                ggml_context * ctx = ggml_init({ggml_tensor_overhead() * cap + ggml_graph_overhead_custom(cap, false) + 4096, nullptr, true});
+                if (!ctx) { free_static_subgraphs(); return false; }
+                ggml_cgraph * gf = ggml_new_graph_custom(ctx, cap, false);
+                if (has_sh) { emit_shared(ctx, gf); }
+                append_direct_gpu_moe(ctx, gf, lw);
+                branch_[li][0] = {ctx, gf};
+                static_gpu_gfs.push_back(gf);
+                continue;
+            }
+            if (layer_mode_[li] == 3u) {
+                if (has_sh) {
+                    layer_has_shared_ffn_[li] = 1u;
+                    const size_t cap = 96u;
+                    ggml_context * ctx = ggml_init({ggml_tensor_overhead() * cap + ggml_graph_overhead_custom(cap, false) + 4096, nullptr, true});
+                    if (!ctx) { free_static_subgraphs(); return false; }
+                    ggml_cgraph * gf = ggml_new_graph_custom(ctx, cap, false);
+                    emit_shared(ctx, gf);
+                    branch_[li][0] = {ctx, gf};
+                    static_gpu_gfs.push_back(gf);
+                }
+                continue;
+            }
+            if (!has_sh) { need_grp_hit_only[static_cast<size_t>(gid)] = 1u; continue; }
+            layer_has_shared_ffn_[li] = 1u;
+            for (int32_t h = 0; h <= n_used; ++h) {
+                const size_t cap = static_cast<size_t>(96 + h * 4);
+                ggml_context * ctx = ggml_init({ggml_tensor_overhead() * cap + ggml_graph_overhead_custom(cap, false) + 4096, nullptr, true});
+                if (!ctx) { free_static_subgraphs(); return false; }
+                ggml_cgraph * gf = ggml_new_graph_custom(ctx, cap, false);
+                emit_shared(ctx, gf);
+                if (h > 0) { append_arena_experts(ctx, gf, ar, h); }
+                branch_[li][static_cast<size_t>(h)] = {ctx, gf};
                 static_gpu_gfs.push_back(gf);
             }
         }
-        hit_experts_.resize(static_cast<size_t>(n_used) + 1);
-        if (need_shared_hit_only) {
+        hit_experts_g_.assign(ng, std::vector<Subgraph>(static_cast<size_t>(n_used) + 1));
+        for (uint32_t g = 0; g < ng; ++g) {
+            if (!need_grp_hit_only[g]) { continue; }
+            const ExpertArenaTensors ar = cache_->arena_for_group(static_cast<int32_t>(g));
+            if (!ar.down || (ar.fused ? !ar.gate_up : (!ar.gate || !ar.up))) { continue; }
             for (int32_t h = 1; h <= n_used; ++h) {
                 const size_t cap = static_cast<size_t>(48 + h * 4);
                 ggml_context * ctx = ggml_init({ggml_tensor_overhead() * cap + ggml_graph_overhead_custom(cap, false) + 4096, nullptr, true});
                 if (!ctx) { free_static_subgraphs(); return false; }
                 ggml_cgraph * gf = ggml_new_graph_custom(ctx, cap, false);
-                append_hit_experts(ctx, gf, h);
-                hit_experts_[static_cast<size_t>(h)] = {ctx, gf};
+                append_arena_experts(ctx, gf, ar, h);
+                hit_experts_g_[g][static_cast<size_t>(h)] = {ctx, gf};
                 static_gpu_gfs.push_back(gf);
             }
         }
 
         cpu_miss_.assign(static_cast<size_t>(n_layers), std::vector<Subgraph>(static_cast<size_t>(n_used) + 1));
         for (int32_t il = 0; il < n_layers; ++il) {
-            const auto & lw = model_->layers()[static_cast<size_t>(il)];
+            const size_t li = static_cast<size_t>(il);
+            if (layer_mode_[li] == 0u || layer_mode_[li] == 2u) { continue; }
+            const auto & lw = model_->layers()[li];
             for (int32_t m = 1; m <= n_used; ++m) {
                 const size_t cap = static_cast<size_t>(48 + m * 4);
                 ggml_context * ctx = ggml_init({ggml_tensor_overhead() * cap + ggml_graph_overhead_custom(cap, false) + 4096, nullptr, true});
@@ -441,7 +552,7 @@ bool MoESplitHybridExecutor::build_static_subgraphs() {
                     out = ggml_add(ctx, out, ggml_view_2d(ctx, down, n_embd_, 1, down->nb[2], static_cast<size_t>(j) * down->nb[1]));
                 }
                 emit_io_copy(ctx, gf, out, c_miss_sum_);
-                cpu_miss_[static_cast<size_t>(il)][static_cast<size_t>(m)] = {ctx, gf};
+                cpu_miss_[li][static_cast<size_t>(m)] = {ctx, gf};
                 cpu_gfs.push_back(gf);
             }
         }
@@ -466,7 +577,7 @@ bool MoESplitHybridExecutor::build_static_subgraphs() {
 
         size_t cpu_buf_sz = 0;
         const bool gpu_ok = reserve_and_bind_group(static_gpu_galloc_, gpu_buft, static_gpu_gfs, static_gpu_buf_size_);
-        const bool cpu_ok = gpu_ok && reserve_and_bind_group(cpu_galloc_, cpu_buft, cpu_gfs, cpu_buf_sz);
+        const bool cpu_ok = gpu_ok && (cpu_gfs.empty() || reserve_and_bind_group(cpu_galloc_, cpu_buft, cpu_gfs, cpu_buf_sz));
         if (gpu_ok && cpu_ok) {
             built_arena_gen_ = cache_->arena_generation();
             return true;

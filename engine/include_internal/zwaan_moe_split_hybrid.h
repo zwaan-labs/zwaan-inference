@@ -346,7 +346,11 @@ private:
     std::vector<std::vector<Subgraph>>    post_pre_;
     std::vector<std::vector<Subgraph>>    branch_;
     std::vector<uint8_t>                  layer_has_shared_ffn_;
+    std::vector<uint8_t>                  layer_is_dense_;
+    std::vector<uint8_t>                  layer_mode_; // 0=Dense, 1=CachedMoe, 2=GpuDirectMoe, 3=CpuFallbackMoe
+    std::vector<int32_t>                  layer_group_id_;
     std::vector<Subgraph>                 hit_experts_;
+    std::vector<std::vector<Subgraph>>    hit_experts_g_;
     std::vector<std::vector<Subgraph>>    cpu_miss_;
     Subgraph                              post_lm_[3]{};
 };

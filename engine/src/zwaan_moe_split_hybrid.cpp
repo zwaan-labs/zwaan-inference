@@ -109,9 +109,11 @@ HybridSplitPlan validate_hybrid_split_plan_caps(
         if (arch.hc.enabled && (!hc_attn_ok || !hc_ffn_ok)) {
             return fail("hybrid split executor missing HyperConn layer tensors");
         }
-        if (!lw.ffn_gate_inp || !lw.ffn_down_exps ||
-            (!lw.ffn_gate_up_exps && (!lw.ffn_gate_exps || !lw.ffn_up_exps))) {
-            return fail("hybrid split executor requires uniform MoE router + routed expert tensors");
+        const bool is_moe = (lw.ffn_gate_inp != nullptr);
+        const bool is_dense = (!is_moe && lw.ffn_gate && lw.ffn_up && lw.ffn_down);
+        if (!is_dense && (!is_moe || !lw.ffn_down_exps ||
+            (!lw.ffn_gate_up_exps && (!lw.ffn_gate_exps || !lw.ffn_up_exps)))) {
+            return fail("hybrid split executor requires dense FFN or MoE router + routed expert tensors");
         }
     }
 
@@ -674,6 +676,7 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
     bool gpu_submitted = false;
     bool state_mutated = false;
     int32_t pending_hit_slots = 0;
+    int32_t global_hit_slots[32]{};
     auto fail_step = [&](bool aborted, const std::string & msg) -> HybridSplitStepResult {
         (void)drain_ple(nullptr);
         if (gpu_submitted && gpu_backend_) {
@@ -681,7 +684,7 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
             step_syncs++;
         }
         if (pending_hit_slots > 0) {
-            cache_->release_acquired_slots(h_hit_slots_, pending_hit_slots, nullptr, inp.step_id, false);
+            cache_->release_acquired_slots(global_hit_slots, pending_hit_slots, nullptr, inp.step_id, false);
             pending_hit_slots = 0;
         }
         timers_.sync_calls += step_syncs;
@@ -799,33 +802,49 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
             return fail_step(true, "hybrid split decode cancelled");
         }
         const size_t li = static_cast<size_t>(il);
+        const uint8_t lmode = (li < layer_mode_.size()) ? layer_mode_[li] : 1u;
+        const int32_t gid = (li < layer_group_id_.size()) ? layer_group_id_[li] : -1;
         const bool has_sh = (li < layer_has_shared_ffn_.size() && layer_has_shared_ffn_[li] != 0);
         if (model_->arch().is_recurrent_at(il)) { timers_.gdn_layers_exec++; }
         else if (qsa_active_) { timers_.qsa_layers_exec++; }
         if (plan_.has_hyperconn) { timers_.hc_mix_ops += 2; }
 
         int32_t n_hit = 0, n_miss = 0;
-        for (int32_t j = 0; j < n_used; ++j) {
-            const int32_t eid = h_topk_[j];
-            const float   w   = h_weights_[j];
-            const int32_t slot = cache_->lookup_and_acquire(il, eid, true);
-            if (slot >= 0) {
-                h_hit_slots_[n_hit] = slot;
-                h_hit_weights_[n_hit] = w;
-                n_hit++;
-            } else {
-                miss_ids[static_cast<size_t>(n_miss)] = eid;
-                miss_w[static_cast<size_t>(n_miss)] = w;
-                n_miss++;
+        if (lmode == 1u && gid >= 0) {
+            for (int32_t j = 0; j < n_used; ++j) {
+                const int32_t eid = h_topk_[j];
+                const float   w   = h_weights_[j];
+                const int32_t slot = cache_->lookup_and_acquire(il, eid, true);
+                if (slot >= 0) {
+                    global_hit_slots[n_hit] = slot;
+                    h_hit_slots_[n_hit] = static_cast<int32_t>(cache_->arena_slot_index(slot));
+                    h_hit_weights_[n_hit] = w;
+                    n_hit++;
+                } else {
+                    miss_ids[static_cast<size_t>(n_miss)] = eid;
+                    miss_w[static_cast<size_t>(n_miss)] = w;
+                    n_miss++;
+                }
             }
+            pending_hit_slots = n_hit;
+        } else if (lmode == 2u) {
+            n_hit = n_used;
+        } else if (lmode == 3u) {
+            for (int32_t j = 0; j < n_used; ++j) {
+                miss_ids[static_cast<size_t>(j)] = h_topk_[j];
+                miss_w[static_cast<size_t>(j)] = h_weights_[j];
+            }
+            n_miss = n_used;
         }
-        pending_hit_slots = n_hit;
 
         ggml_cgraph * branch_gf = nullptr;
-        if (n_hit > 0) {
+        if (lmode == 0u || lmode == 2u) {
+            branch_gf = branch_[li][0].gf;
+            if (lmode == 2u) { timers_.moe_hit_launches++; }
+        } else if (lmode == 1u && n_hit > 0) {
             const size_t hs = static_cast<size_t>(n_hit);
             ggml_backend_tensor_set_async(gpu_backend_, io_hit_pkt_[hs], h_hit_pkt_, 0, hit_pkt_bytes_[hs]);
-            branch_gf = has_sh ? branch_[li][hs].gf : hit_experts_[hs].gf;
+            branch_gf = has_sh ? branch_[li][hs].gf : hit_experts_g_[static_cast<size_t>(gid)][hs].gf;
             timers_.moe_hit_launches++;
         } else if (has_sh) {
             branch_gf = branch_[li][0].gf;
@@ -856,15 +875,17 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
         }
 
         if (pending_hit_slots > 0) {
-            cache_->release_acquired_slots(h_hit_slots_, pending_hit_slots, nullptr, inp.step_id, true);
+            cache_->release_acquired_slots(global_hit_slots, pending_hit_slots, nullptr, inp.step_id, true);
             pending_hit_slots = 0;
         }
-        cache_->observe_layer_decode(il, h_topk_, n_used, n_hit, inp.step_id);
+        if (lmode == 1u || lmode == 3u) {
+            cache_->observe_layer_decode(il, h_topk_, n_used, n_hit, inp.step_id);
+        }
 
         if (n_miss > 0) {
             ggml_backend_tensor_set_async(gpu_backend_, io_miss_sum_, h_miss_sum_, 0, embd_b);
         }
-        const size_t pmode = (n_hit == 0) ? 0u : ((n_miss == 0) ? 1u : 2u);
+        const size_t pmode = (lmode == 0u) ? 0u : ((n_hit == 0) ? 0u : ((n_miss == 0) ? 1u : 2u));
         if (il + 1 < n_layers) {
             // Wait & upload Layer-(il+1) PLE bytes RIGHT BEFORE post_pre_[il] launches (maximizes blk.0 overlap!).
             if (plan_.has_ple_ngram && (il + 1) == plan_.ple_layer_idx && io_ple_raw_) {

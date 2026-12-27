@@ -719,10 +719,18 @@ int main(int argc, char ** argv) {
             js << ",\"ec_active\":" << (ecs.active ? 1 : 0)
                << ",\"ec_mode\":\"" << expert_cache_mode_name(ecs.mode) << "\""
                << ",\"ec_reason\":\"" << (ecs.status_reason ? ecs.status_reason : "") << "\""
+               << ",\"ec_detail_reason\":\"" << json_escape(ecs.detail_reason) << "\""
                << ",\"ec_cap\":" << ecs.capacity_slots
                << ",\"ec_res\":" << ecs.resident_slots
                << ",\"ec_pinned_load\":" << ecs.pinned_on_load
+               << ",\"ec_groups\":" << ecs.num_groups
+               << ",\"ec_active_groups\":" << ecs.active_groups
+               << ",\"ec_cached_layers\":" << ecs.cached_layers
+               << ",\"ec_fallback_cpu_layers\":" << ecs.fallback_cpu_layers
+               << ",\"ec_already_gpu_layers\":" << ecs.already_gpu_layers
+               << ",\"ec_dense_layers\":" << ecs.dense_layers
                << ",\"ec_arena_mib\":" << (static_cast<double>(ecs.arena_vram_bytes) / (1024.0 * 1024.0))
+               << ",\"ec_unused_vram_mib\":" << (static_cast<double>(ecs.unused_vram_bytes) / (1024.0 * 1024.0))
                << ",\"ec_stg_host_mib\":" << (static_cast<double>(ecs.staging_host_bytes) / (1024.0 * 1024.0))
                << ",\"ec_load_pin_ms\":" << ecs.load_pin_ms
                << ",\"ec_hit_rate\":" << ecs.hit_rate()
@@ -736,11 +744,38 @@ int main(int argc, char ** argv) {
                << ",\"ec_promos_fail\":" << ecs.promotions_failed
                << ",\"ec_evictions\":" << ecs.evictions
                << ",\"ec_promo_tok\":" << ecs.promos_per_tok()
+               << ",\"ec_promo_bytes\":" << ecs.promo_bytes
                << ",\"ec_promo_dma_ms\":" << (static_cast<double>(ecs.promo_dma_us) / 1000.0)
                << ",\"ec_evict_wait_ms\":" << (static_cast<double>(ecs.promo_wait_evict_us) / 1000.0)
                << ",\"ec_null_sync_fallbacks\":" << ecs.null_event_sync_fallbacks
                << ",\"ec_vram_shrinks\":" << ecs.vram_pressure_shrinks
-               << ",\"ec_owner_violations\":" << ecs.owner_violations;
+               << ",\"ec_owner_violations\":" << ecs.owner_violations
+               << ",\"ec_group_stats\":[";
+            for (size_t g = 0; g < ecs.groups.size(); ++g) {
+                const auto & gs = ecs.groups[g];
+                if (g) js << ",";
+                js << "{\"id\":" << gs.group_id
+                   << ",\"active\":" << (gs.active ? 1 : 0)
+                   << ",\"fused\":" << (gs.fused ? 1 : 0)
+                   << ",\"layers\":" << gs.n_layers
+                   << ",\"cap\":" << gs.capacity_slots
+                   << ",\"res\":" << gs.resident_slots
+                   << ",\"slot_bytes\":" << gs.slot_bytes
+                   << ",\"arena_mib\":" << (static_cast<double>(gs.arena_vram_bytes) / (1024.0 * 1024.0))
+                   << ",\"hits\":" << gs.hits
+                   << ",\"misses\":" << gs.misses
+                   << ",\"evictions\":" << gs.evictions
+                   << ",\"promo_bytes\":" << gs.promo_bytes << "}";
+            }
+            js << "],\"ec_layer_hit_rates\":[";
+            for (size_t li = 0; li < ecs.layers.size(); ++li) {
+                const auto & ls = ecs.layers[li];
+                const uint64_t ltot = ls.hits + ls.misses;
+                const double lhr = ltot > 0 ? static_cast<double>(ls.hits) / static_cast<double>(ltot) : 0.0;
+                if (li) js << ",";
+                js << lhr;
+            }
+            js << "]";
         }
         if (runner->split_executor()) {
             const auto sdt = runner->split_executor()->timers();

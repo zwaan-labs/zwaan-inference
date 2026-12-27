@@ -375,7 +375,11 @@ private:
     std::vector<std::vector<Subgraph>>    post_pre_;    // [n_layers - 1][3]: fused post_moe[il] + pre_moe[il+1]
     std::vector<std::vector<Subgraph>>    branch_;      // [n_layers][n_used + 1]: fused shared_ffn[il] + hit_experts[h] (if layer has shared FFN)
     std::vector<uint8_t>                  layer_has_shared_ffn_;
-    std::vector<Subgraph>                 hit_experts_; // [n_used + 1]: shared across layers without shared_ffn
+    std::vector<uint8_t>                  layer_is_dense_;
+    std::vector<uint8_t>                  layer_mode_; // 0=Dense, 1=CachedMoe, 2=GpuDirectMoe, 3=CpuFallbackMoe
+    std::vector<int32_t>                  layer_group_id_;
+    std::vector<Subgraph>                 hit_experts_; // [n_used + 1] (uniform K==1 alias / group 0)
+    std::vector<std::vector<Subgraph>>    hit_experts_g_; // [num_groups][n_used + 1]
     std::vector<std::vector<Subgraph>>    cpu_miss_;    // [n_layers][n_used + 1], indexed by m in [1..n_used]
     Subgraph                              post_lm_[3]{}; // fused post_moe[n_layers - 1][pmode] + lm_head
     double                                pre_only_ema_us_      = 0.0;

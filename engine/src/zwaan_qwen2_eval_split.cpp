@@ -381,7 +381,7 @@ bool Qwen2Runner::try_eval_split_prefill(
         (!cfg_.paged_kv && !kv_.on_gpu())) {
         return false;
     }
-    const bool can_hold_all = (expert_cache_->capacity() >= expert_cache_->total_model_experts());
+    const bool can_hold_all = expert_cache_->all_cached_groups_hold_all();
     // When cache cannot hold the whole model, honor explicit ForceOff/ForceOn and Auto oo=1 on monolithic path.
     if (!can_hold_all && (cfg_.op_offload_mode == OpOffloadMode::ForceOff ||
                           cfg_.op_offload_mode == OpOffloadMode::ForceOn ||

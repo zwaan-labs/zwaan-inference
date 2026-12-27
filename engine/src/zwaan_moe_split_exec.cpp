@@ -46,13 +46,17 @@ void MoESplitDecodeExecutor::free_nkv_graphs() {
 }
 
 void MoESplitDecodeExecutor::free_static_subgraphs() {
-    for (auto & row : branch_)     { for (auto & sg : row) { free_sg(sg.ctx, sg.gf); } }
-    for (auto & sg : hit_experts_) { free_sg(sg.ctx, sg.gf); }
-    for (auto & row : cpu_miss_)   { for (auto & sg : row) { free_sg(sg.ctx, sg.gf); } }
-    for (int m = 0; m < 3; ++m)    { free_sg(post_lm_[m].ctx, post_lm_[m].gf); }
+    for (auto & row : branch_)       { for (auto & sg : row) { free_sg(sg.ctx, sg.gf); } }
+    for (auto & sg : hit_experts_)   { free_sg(sg.ctx, sg.gf); }
+    for (auto & row : hit_experts_g_){ for (auto & sg : row) { free_sg(sg.ctx, sg.gf); } }
+    for (auto & row : cpu_miss_)     { for (auto & sg : row) { free_sg(sg.ctx, sg.gf); } }
+    for (int m = 0; m < 3; ++m)      { free_sg(post_lm_[m].ctx, post_lm_[m].gf); }
     branch_.clear();
     layer_has_shared_ffn_.clear();
+    layer_mode_.clear();
+    layer_group_id_.clear();
     hit_experts_.clear();
+    hit_experts_g_.clear();
     cpu_miss_.clear();
     built_arena_gen_ = 0;
 }
@@ -206,15 +210,25 @@ bool MoESplitDecodeExecutor::init(
         if (err_out) { *err_out = "split executor unsupported for hybrid/PLE/MLA/HC/QSA/gated-Q/invalid n_expert_used"; }
         return false;
     }
-    // Every layer must have non-expert weights on GPU with supported split-QKV attention & MoE layout.
+    // Every layer must have non-expert weights on GPU with split-QKV attention and either dense FFN or MoE.
+    layer_is_dense_.assign(static_cast<size_t>(arch.n_layers), 0u);
     for (int64_t il = 0; il < arch.n_layers; ++il) {
         const auto & lw = model.layers()[static_cast<size_t>(il)];
         if (!lw.on_gpu || !lw.wq || !lw.wo ||
             lw.wqkv || lw.wqkv_z || lw.wqkv_gate || lw.ssm_in ||
-            lw.per_layer_inp_gate || lw.per_layer_proj ||
-            !lw.ffn_gate_inp || !lw.ffn_down_exps ||
+            lw.per_layer_inp_gate || lw.per_layer_proj) {
+            if (err_out) { *err_out = "split executor unsupported attention/non-expert layer layout (requires split Q/O on GPU)"; }
+            return false;
+        }
+        const bool is_moe = (lw.ffn_gate_inp != nullptr);
+        const bool is_dense = (!is_moe && lw.ffn_gate && lw.ffn_up && lw.ffn_down);
+        if (is_dense) {
+            layer_is_dense_[static_cast<size_t>(il)] = 1u;
+            continue;
+        }
+        if (!is_moe || !lw.ffn_down_exps ||
             (!lw.ffn_gate_up_exps && (!lw.ffn_gate_exps || !lw.ffn_up_exps))) {
-            if (err_out) { *err_out = "split executor unsupported layer tensor layout (requires split Q/O and uniform GPU non-expert weights)"; }
+            if (err_out) { *err_out = "split executor unsupported FFN layer layout (neither dense FFN nor MoE)"; }
             return false;
         }
         if (arch.kind == ArchKind::Gemma4Moe &&
@@ -537,13 +551,14 @@ SplitDecodeStepResult MoESplitDecodeExecutor::run_token(
     bool gpu_submitted = false;
     bool kv_mutated = false;
     int32_t pending_hit_slots = 0;
+    int32_t global_hit_slots[32]{};
     auto fail_step = [&](bool aborted, const char * msg) -> SplitDecodeStepResult {
         if (gpu_submitted && gpu_backend_) {
             ggml_backend_synchronize(gpu_backend_);
             step_syncs++;
         }
         if (pending_hit_slots > 0) {
-            cache_->release_acquired_slots(h_hit_slots_, pending_hit_slots, nullptr, step_id, /*gpu_work_submitted=*/false);
+            cache_->release_acquired_slots(global_hit_slots, pending_hit_slots, nullptr, step_id, /*gpu_work_submitted=*/false);
             pending_hit_slots = 0;
         }
         timers_.sync_calls += step_syncs;
@@ -618,27 +633,40 @@ SplitDecodeStepResult MoESplitDecodeExecutor::run_token(
             return fail_step(true, "split decode cancelled");
         }
         const size_t li = static_cast<size_t>(il);
+        const uint8_t lmode = (li < layer_mode_.size()) ? layer_mode_[li] : 1u; // 0=Dense,1=Cached,2=GpuDirect,3=CpuFb
+        const int32_t gid = (li < layer_group_id_.size()) ? layer_group_id_[li] : -1;
         const bool has_sh = (li < layer_has_shared_ffn_.size() && layer_has_shared_ffn_[li] != 0);
 
         // 2b. O(k) partition into GPU cache hits (acquire refcount!) vs CPU misses.
         const uint64_t tp0 = tp ? now_us_se() : 0;
         int32_t n_hit = 0, n_miss = 0;
-        for (int32_t j = 0; j < n_used_; ++j) {
-            const int32_t eid = h_topk_[j];
-            const float   w   = h_weights_[j];
-            const int32_t slot = cache_->lookup_and_acquire(il, eid, true);
-            if (slot >= 0) {
-                h_hit_slots_[n_hit]   = slot;
-                h_hit_weights_[n_hit] = w;
-                n_hit++;
-            } else {
-                miss_ids[static_cast<size_t>(n_miss)] = eid;
-                miss_w[static_cast<size_t>(n_miss)]   = w;
-                n_miss++;
+        if (lmode == 1u && gid >= 0) {
+            for (int32_t j = 0; j < n_used_; ++j) {
+                const int32_t eid = h_topk_[j];
+                const float   w   = h_weights_[j];
+                const int32_t slot = cache_->lookup_and_acquire(il, eid, true);
+                if (slot >= 0) {
+                    global_hit_slots[n_hit] = slot;
+                    h_hit_slots_[n_hit]     = static_cast<int32_t>(cache_->arena_slot_index(slot));
+                    h_hit_weights_[n_hit]   = w;
+                    n_hit++;
+                } else {
+                    miss_ids[static_cast<size_t>(n_miss)] = eid;
+                    miss_w[static_cast<size_t>(n_miss)]   = w;
+                    n_miss++;
+                }
             }
+            pending_hit_slots = n_hit;
+        } else if (lmode == 2u) {
+            n_hit = n_used_;
+        } else if (lmode == 3u) {
+            for (int32_t j = 0; j < n_used_; ++j) {
+                miss_ids[static_cast<size_t>(j)] = h_topk_[j];
+                miss_w[static_cast<size_t>(j)]   = h_weights_[j];
+            }
+            n_miss = n_used_;
         }
-        pending_hit_slots = n_hit;
-        if (routing_ring) {
+        if (routing_ring && lmode != 0u) {
             RoutingRingEntry rec{};
             rec.step = routing_step;
             rec.layer = static_cast<uint16_t>(il);
@@ -651,13 +679,18 @@ SplitDecodeStepResult MoESplitDecodeExecutor::run_token(
         }
         if (tp) { timers_.partition_us += now_us_se() - tp0; }
 
-        // 2c. Launch ONE fused GPU branch graph (shared_ffn[il] + hit_experts[n_hit]) with 1 coalesced H2D packet.
+        // 2c. Launch ONE fused GPU branch graph.
         const uint64_t tgl0 = tp ? now_us_se() : 0;
         ggml_cgraph * branch_gf = nullptr;
-        if (n_hit > 0) {
+        if (lmode == 0u || lmode == 2u) {
+            branch_gf = branch_[li][0].gf;
+            if (tp && lmode == 2u) { timers_.hit_launches++; }
+            if (tp && has_sh) { timers_.shared_ffn_launches++; }
+        } else if (lmode == 1u && n_hit > 0) {
             const size_t hs = static_cast<size_t>(n_hit);
             ggml_backend_tensor_set_async(gpu_backend_, io_hit_pkt_[hs], h_hit_pkt_, 0, hit_pkt_bytes_[hs]);
-            branch_gf = has_sh ? branch_[li][hs].gf : hit_experts_[hs].gf;
+            branch_gf = has_sh ? branch_[li][hs].gf
+                               : hit_experts_g_[static_cast<size_t>(gid)][hs].gf;
             if (tp) { timers_.hit_launches++; if (has_sh) { timers_.shared_ffn_launches++; } }
         } else if (has_sh) {
             branch_gf = branch_[li][0].gf;
@@ -707,20 +740,21 @@ SplitDecodeStepResult MoESplitDecodeExecutor::run_token(
         const uint64_t tcpu_dt = tp ? (now_us_se() - tcpu0) : 0;
         if (tp) { timers_.cpu_miss_us += tcpu_dt; }
 
-        // Record owned per-slot compute-stream use events and release refcounts right after branch_
-        // so promoter never overwrites an arena slot while GPU hit_experts reads it.
+        // Release refcounts using global slot IDs (not group-local arena indices!).
         if (pending_hit_slots > 0) {
-            cache_->release_acquired_slots(h_hit_slots_, pending_hit_slots, nullptr, step_id, /*gpu_work_submitted=*/true);
+            cache_->release_acquired_slots(global_hit_slots, pending_hit_slots, nullptr, step_id, /*gpu_work_submitted=*/true);
             pending_hit_slots = 0;
         }
-        cache_->observe_layer_decode(il, h_topk_, n_used_, n_hit, step_id);
+        if (lmode == 1u || lmode == 3u) {
+            cache_->observe_layer_decode(il, h_topk_, n_used_, n_hit, step_id);
+        }
 
         // 2e. Async H2D miss_sum + fused post_moe[il]+pre_moe[il+1] (or post_moe[last]+lm_head).
         const uint64_t tj0 = tp ? now_us_se() : 0;
         if (n_miss > 0) {
             ggml_backend_tensor_set_async(gpu_backend_, io_miss_sum_, h_miss_sum_, 0, embd_bytes);
         }
-        const size_t pmode = (n_hit == 0) ? 0u : ((n_miss == 0) ? 1u : 2u);
+        const size_t pmode = (lmode == 0u) ? 0u : ((n_hit == 0) ? 0u : ((n_miss == 0) ? 1u : 2u));
         if (il + 1 < n_layers_) {
             if (!ggml_gallocr_alloc_graph(pre_moe_galloc_, post_pre_[li][pmode].gf) ||
                 ggml_gallocr_get_buffer_size(pre_moe_galloc_, 0) != pre_moe_buf_size_ ||

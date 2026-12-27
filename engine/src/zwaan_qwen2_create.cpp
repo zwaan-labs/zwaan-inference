@@ -935,7 +935,7 @@ ExecResult Qwen2Runner::create(
                     r->enforce_expert_cache_vram_reserve();
                 } else {
                     std::fprintf(stderr, "[zwaan-native] hybrid split init declined: %s\n", se_err.c_str());
-                    r->expert_cache_->destroy();
+                    r->expert_cache_->release_arena_with_reason("hybrid_split_declined", se_err);
                 }
             } else if (!r->is_hybrid_) {
                 auto se = std::make_unique<MoESplitDecodeExecutor>();
@@ -947,13 +947,13 @@ ExecResult Qwen2Runner::create(
                     r->split_exec_ = std::move(se);
                     r->enforce_expert_cache_vram_reserve();
                 } else {
-                    // Unsupported arch for split executor -> cleanly release cache arena so zero VRAM is wasted.
-                    r->expert_cache_->destroy();
+                    r->expert_cache_->release_arena_with_reason("split_exec_declined", se_err);
                 }
             } else {
-                r->expert_cache_->destroy();
+                r->expert_cache_->release_arena_with_reason("hybrid_split_disabled_by_env", "ZWAAN_HYBRID_SPLIT=0");
             }
         }
+        log_expert_cache_summary(r->expert_cache_->stats());
     }
     r->samplers_.resize(static_cast<size_t>(cfg.n_seq_max));
     for (int32_t s = 0; s < cfg.n_seq_max; ++s) {

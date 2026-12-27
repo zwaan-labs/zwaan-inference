@@ -1,10 +1,15 @@
 #pragma once
-// Zwaan Native Dynamic/Static Expert Residency Cache & Runtime Budget Admission (Z6.2).
+// Zwaan Native Dynamic/Static Expert Residency Cache & Runtime Budget Admission (Z6.2 / Z10F).
 //
 // Zero llama.cpp dependencies (pure libggml backend + event APIs + C++17 stdlib).
-// Stores cached routed MoE experts in ONE contiguous device-side SoA arena:
+// Stores cached routed MoE experts in ONE contiguous device-side buffer holding one or more
+// shape/quant-grouped SoA arenas:
 //   - fused:    [arena_gate_up, arena_down, (optional arena_down_scale)]
 //   - separate: [arena_gate, arena_up, arena_down, (optional arena_down_scale)]
+//
+// Uniform models (K == 1 group) preserve bit-identical budget math, slot count, and arena layout.
+// Heterogeneous models (K > 1 groups: mixed quants, shapes, strides, fused/separate, down_scale,
+// or variable per-layer n_experts) share one byte-budgeted VRAM pool with disjoint per-group slots.
 //
 // Explicit per-slot ownership lifecycle:
 //   Free -> Promoting -> Ready -> InUse -> Evicting -> Free
@@ -49,6 +54,13 @@ enum class ExpertSlotState : uint8_t {
     Evicting  = 4,
 };
 
+enum class ExpertLayerDisposition : uint8_t {
+    Cached       = 0, // CPU-resident MoE layer assigned to an active ExpertCache group
+    DenseFfn     = 1, // Dense FFN layer (no router / routed experts)
+    AlreadyOnGpu = 2, // Routed experts already reside on GPU (direct GPU mul_mat_id)
+    FallbackCpu  = 3, // CPU-resident MoE layer bypassed to CPU fallback (reason recorded)
+};
+
 inline const char * expert_cache_mode_name(ExpertCacheMode m) {
     switch (m) {
         case ExpertCacheMode::Off:    return "off";
@@ -67,6 +79,16 @@ inline const char * expert_slot_state_name(ExpertSlotState s) {
         case ExpertSlotState::Evicting:  return "Evicting";
     }
     return "Unknown";
+}
+
+inline const char * expert_layer_disposition_name(ExpertLayerDisposition d) {
+    switch (d) {
+        case ExpertLayerDisposition::Cached:       return "cached";
+        case ExpertLayerDisposition::DenseFfn:     return "dense_ffn";
+        case ExpertLayerDisposition::AlreadyOnGpu: return "already_on_gpu";
+        case ExpertLayerDisposition::FallbackCpu:  return "fallback_cpu";
+    }
+    return "unknown";
 }
 
 inline constexpr double kDefaultExpertCacheAllocOverheadFrac = 0.02;
@@ -127,19 +149,18 @@ private:
     std::atomic<uint64_t>        violations_{0};
 };
 
-// Pure runtime VRAM admission calculation for the global expert cache.
-// Never uses hardcoded device VRAM sizes or fixed slot counts.
+// Pure runtime VRAM admission calculation for uniform (single-group) expert cache.
 struct ExpertCacheBudgetInput {
-    uint64_t           free_vram_bytes         = 0;    // Live free VRAM AFTER model, KV, and active sched workspace
-    uint64_t           total_vram_bytes        = 0;    // Total device VRAM (for telemetry / safety bounds)
-    uint64_t           extra_ws_reserved_bytes = 0;    // Additional worst-case workspace delta (e.g. oo=1 - oo=0)
-    uint64_t           kv_growth_reserve_bytes = 0;    // Reserved headroom for future KV/context growth
-    uint64_t           device_staging_bytes    = 0;    // Device-side staging buffer bytes (0 for pinned-host DMA)
+    uint64_t           free_vram_bytes         = 0;
+    uint64_t           total_vram_bytes        = 0;
+    uint64_t           extra_ws_reserved_bytes = 0;
+    uint64_t           kv_growth_reserve_bytes = 0;
+    uint64_t           device_staging_bytes    = 0;
     uint64_t           vram_reserve_bytes      = 256ULL << 20;
-    uint64_t           single_expert_bytes     = 0;    // Exact SoA bytes per slot (aligned)
-    uint32_t           total_model_experts     = 0;    // n_moe_layers * n_experts
-    uint32_t           max_slots_cap           = 0;    // Optional caller cap (0 = budget-limited)
-    double             alloc_overhead_frac     = kDefaultExpertCacheAllocOverheadFrac; // Allocator fragmentation allowance (aligned with ExpertCacheConfig)
+    uint64_t           single_expert_bytes     = 0;
+    uint32_t           total_model_experts     = 0;
+    uint32_t           max_slots_cap           = 0;
+    double             alloc_overhead_frac     = kDefaultExpertCacheAllocOverheadFrac;
     ZwaanPressureLevel host_pressure           = ZWAAN_PRESSURE_NORMAL;
 };
 
@@ -192,10 +213,7 @@ inline ExpertCacheBudget compute_expert_cache_budget(const ExpertCacheBudgetInpu
     return out;
 }
 
-// Pure calculation for reactive mid-run VRAM reserve protection.
-// When an external GPU client arrives after admission and drives live free VRAM below
-// reserve_bytes, computes a reduced slot target freeing deficit + hysteresis_bytes
-// (down to 0 for clean CPU-MoE fallback). Returns current_slots unchanged if healthy.
+// Pure calculation for reactive mid-run VRAM reserve protection (single-group).
 inline uint32_t compute_vram_pressure_target_slots(
         uint64_t free_vram_bytes,
         uint64_t reserve_bytes,
@@ -220,13 +238,88 @@ inline uint32_t compute_vram_pressure_target_slots(
                : static_cast<uint32_t>(static_cast<uint64_t>(current_slots) - drop_slots);
 }
 
+// Exact layout key defining one homogeneous SoA arena pool within ExpertCache.
+// Two MoE layers share a pool iff all 20 fields match identically (n_experts may vary per layer).
+struct ExpertGroupKey {
+    bool      fused     = false;
+    ggml_type t_gu      = GGML_TYPE_F32;
+    int64_t   ne_gu0    = 0;
+    int64_t   ne_gu1    = 0;
+    ggml_type t_g       = GGML_TYPE_F32;
+    int64_t   ne_g0     = 0;
+    int64_t   ne_g1     = 0;
+    ggml_type t_u       = GGML_TYPE_F32;
+    int64_t   ne_u0     = 0;
+    int64_t   ne_u1     = 0;
+    ggml_type t_d       = GGML_TYPE_F32;
+    int64_t   ne_d0     = 0;
+    int64_t   ne_d1     = 0;
+    bool      has_ds    = false;
+    ggml_type t_ds      = GGML_TYPE_F32;
+    uint64_t  gu_stride = 0;
+    uint64_t  g_stride  = 0;
+    uint64_t  u_stride  = 0;
+    uint64_t  d_stride  = 0;
+    uint64_t  ds_stride = 0;
+
+    bool operator==(const ExpertGroupKey & o) const;
+    uint64_t slot_bytes() const {
+        return (fused ? gu_stride : (g_stride + u_stride)) + d_stride + (has_ds ? ds_stride : 0u);
+    }
+    uint64_t piece_sum() const {
+        return slot_bytes() + 256u;
+    }
+};
+
+struct ExpertGroupBudgetSpec {
+    uint64_t slot_bytes    = 0;
+    uint32_t total_experts = 0;
+};
+
+struct ExpertGroupBudgetResult {
+    uint32_t admitted_slots  = 0;
+    uint64_t allocated_bytes = 0;
+};
+
+struct ExpertCacheGroupBudgetInput {
+    uint64_t                           free_vram_bytes         = 0;
+    uint64_t                           total_vram_bytes        = 0;
+    uint64_t                           extra_ws_reserved_bytes = 0;
+    uint64_t                           kv_growth_reserve_bytes = 0;
+    uint64_t                           device_staging_bytes    = 0;
+    uint64_t                           vram_reserve_bytes      = 256ULL << 20;
+    uint32_t                           max_slots_cap           = 0;
+    double                             alloc_overhead_frac     = kDefaultExpertCacheAllocOverheadFrac;
+    ZwaanPressureLevel                 host_pressure           = ZWAAN_PRESSURE_NORMAL;
+    std::vector<ExpertGroupBudgetSpec> groups;
+};
+
+struct ExpertCacheGroupBudgetOutput {
+    uint64_t                             gross_available_bytes = 0;
+    uint64_t                             net_available_bytes   = 0;
+    uint64_t                             reserved_total_bytes  = 0;
+    uint64_t                             used_bytes            = 0;
+    uint64_t                             unused_vram_bytes     = 0;
+    uint32_t                             total_admitted_slots  = 0;
+    uint32_t                             active_groups         = 0;
+    const char *                         reason                = "disabled";
+    std::string                          detail_reason;
+    std::vector<ExpertGroupBudgetResult> groups;
+};
+
+// Pure byte-budgeted grouped VRAM admission (bit-identical to compute_expert_cache_budget when K == 1).
+ExpertCacheGroupBudgetOutput compute_grouped_expert_cache_budget(const ExpertCacheGroupBudgetInput & in);
+
+// Pure byte-budgeted reactive VRAM pressure target computation across active groups.
+std::vector<uint32_t> compute_vram_pressure_group_targets(
+    uint64_t                                   free_vram_bytes,
+    uint64_t                                   reserve_bytes,
+    uint64_t                                   hysteresis_bytes,
+    const std::vector<ExpertGroupBudgetSpec> & active_groups,
+    const std::vector<uint32_t> &              cur_slots);
+
 // Separated host-pressure evaluation for ExpertCache (allocates GPU VRAM + small pinned host
 // staging buffer, NOT multi-GiB anonymous RAM like CPU_REPACK).
-// Fails closed (CRITICAL) on any genuine host memory crisis: active PSI stalling, low effective
-// available RAM / cgroup ceiling, high physical zram RAM consumption, Windows commit exhaustion,
-// macOS Darwin critical pressure, or swap exhaustion when RAM headroom is tight.
-// Does NOT falsely reject solely because a small fallback disk swapfile or virtual zram slots
-// hold cold desktop pages while available RAM is ample and PSI shows no memory stalling.
 inline ZwaanPressureLevel evaluate_expert_cache_host_pressure(
         const ZwaanHostMemorySnapshot & hsnap,
         uint64_t                        staging_bytes) {
@@ -278,80 +371,126 @@ struct ArgetrcProfile {
     uint32_t max_k = 0;
     uint64_t decode_records = 0;
     std::string model_fingerprint;
-    std::vector<uint64_t> counts; // [layer * n_experts + expert_id]
-    std::vector<std::pair<uint16_t, uint16_t>> ranked_global; // descending by count, deterministic tie-break
+    std::vector<uint64_t> counts;
+    std::vector<std::pair<uint16_t, uint16_t>> ranked_global;
 };
 
-// Pure ARGETRC v1 parser (validates magic, header, record size, dimensions, and optional fingerprint prefix).
 bool load_argetrc_v1_profile(
     const std::string & path,
     uint32_t            expected_layers,
     uint32_t            expected_experts,
-    const std::string & expected_fingerprint, // empty skips fingerprint check
+    const std::string & expected_fingerprint,
     ArgetrcProfile &    out,
     std::string *       err_out = nullptr);
 
 struct ExpertCacheConfig {
-    ExpertCacheMode mode                 = ExpertCacheMode::Off;
-    std::string     profile_path;            // ARGETRC v1 calibration trace
-    std::string     expected_fingerprint;    // Optional SHA-256 prefix or model fingerprint
-    uint32_t        max_slots_cap        = 0;
+    ExpertCacheMode mode                    = ExpertCacheMode::Off;
+    std::string     profile_path;
+    std::string     expected_fingerprint;
+    uint32_t        max_slots_cap           = 0;
     uint64_t        extra_ws_reserved_bytes = 0;
     uint64_t        kv_growth_reserve_bytes = 0;
-    uint64_t        vram_reserve_bytes   = 256ULL << 20;
-    double          alloc_overhead_frac  = kDefaultExpertCacheAllocOverheadFrac;
-    // Phase D low-churn decayed LFU parameters.
-    double          lfu_decay            = 0.995;
-    double          lfu_hysteresis       = 1.15;
-    double          lfu_min_admit_score  = 1.5;
-    uint32_t        lfu_cooldown_tokens  = 8;
-    uint32_t        lfu_max_promos_per_tok = 2;
-    bool            lfu_warm_start       = true; // Seed from static profile if provided
-    // Z10B-01 (P2): rotating fair-RR layer promotion window (eliminates L0-L5 starvation).
-    bool            lfu_fair_layer_rr    = true;
-    uint32_t        lfu_fair_window_mult = 3u;
-    // Z10B-01b (D-02): opt-in meta-adaptive policy controller (default OFF until live A/B passes).
+    uint64_t        vram_reserve_bytes      = 256ULL << 20;
+    double          alloc_overhead_frac     = kDefaultExpertCacheAllocOverheadFrac;
+    double          lfu_decay               = 0.995;
+    double          lfu_hysteresis          = 1.15;
+    double          lfu_min_admit_score     = 1.5;
+    uint32_t        lfu_cooldown_tokens     = 8;
+    uint32_t        lfu_max_promos_per_tok  = 2;
+    bool            lfu_warm_start          = true;
+    bool            lfu_fair_layer_rr       = true;
+    uint32_t        lfu_fair_window_mult    = 3u;
     bool            meta_controller_enabled = false;
     MetaCacheOverrides meta_overrides{};
-    // Z10B-32: opt-in zero-eviction shadow prefetch slots reserved at tail of arena (0 = OFF).
-    uint32_t        shadow_scratch_slots = 0u;
-    // Phase C overlap toggle (kept separate so static serial vs overlapped can be isolated).
-    bool            overlap_cpu_gpu      = false;
-    // Failure/fallback injection for unit/robustness tests only.
+    uint32_t        shadow_scratch_slots    = 0u;
+    bool            overlap_cpu_gpu         = false;
     bool            fail_next_promo_for_test = false;
     bool            force_null_events_for_test = false;
 };
 
+struct ExpertGroupStats {
+    uint32_t  group_id             = 0;
+    bool      active               = false;
+    bool      fused                = false;
+    ggml_type t_gate_up            = GGML_TYPE_F32;
+    ggml_type t_gate               = GGML_TYPE_F32;
+    ggml_type t_up                 = GGML_TYPE_F32;
+    ggml_type t_down               = GGML_TYPE_F32;
+    ggml_type t_down_scale         = GGML_TYPE_F32;
+    bool      has_down_scale       = false;
+    uint32_t  n_layers             = 0;
+    uint32_t  total_experts        = 0;
+    uint32_t  slot_base            = 0;
+    uint32_t  capacity_slots       = 0;
+    uint32_t  resident_slots       = 0;
+    uint32_t  shadow_slots         = 0;
+    uint64_t  slot_bytes           = 0;
+    uint64_t  arena_vram_bytes     = 0;
+    uint64_t  hits                 = 0;
+    uint64_t  misses               = 0;
+    uint64_t  evictions            = 0;
+    uint64_t  promotions_completed = 0;
+    uint64_t  promotions_failed    = 0;
+    uint64_t  promo_bytes          = 0;
+    uint64_t  promo_dma_us         = 0;
+};
+
+struct ExpertLayerStats {
+    int32_t                layer_idx       = 0;
+    int32_t                group_id        = -1;
+    uint32_t               n_experts       = 0;
+    ExpertLayerDisposition disposition     = ExpertLayerDisposition::DenseFfn;
+    std::string            fallback_reason;
+    uint64_t               hits            = 0;
+    uint64_t               misses          = 0;
+};
+
 struct ExpertCacheStats {
-    bool            active               = false;
-    ExpertCacheMode mode                 = ExpertCacheMode::Off;
-    const char *    status_reason        = "disabled";
-    uint32_t        capacity_slots       = 0;
-    uint32_t        resident_slots       = 0;
-    uint32_t        pinned_on_load       = 0;
-    uint64_t        arena_vram_bytes     = 0;
-    uint64_t        staging_host_bytes   = 0;
-    uint64_t        single_expert_bytes  = 0;
-    uint64_t        gross_budget_bytes   = 0;
-    uint64_t        net_budget_bytes     = 0;
-    double          load_pin_ms          = 0.0;
-    uint64_t        hits                 = 0;
-    uint64_t        misses               = 0;
-    uint64_t        all_k_hit_layers     = 0;
-    uint64_t        partial_hit_layers   = 0;
-    uint64_t        zero_hit_layers      = 0;
-    uint64_t        promotions_enqueued  = 0;
-    uint64_t        promotions_completed = 0;
-    uint64_t        promotions_failed    = 0;
-    uint64_t        promotions_skipped_busy = 0;
-    uint64_t        evictions            = 0;
-    uint64_t        promo_bytes          = 0;
-    uint64_t        promo_dma_us         = 0;
-    uint64_t        promo_wait_evict_us  = 0;
+    bool            active                   = false;
+    ExpertCacheMode mode                     = ExpertCacheMode::Off;
+    const char *    status_reason            = "disabled";
+    std::string     detail_reason;
+    uint32_t        capacity_slots           = 0;
+    uint32_t        resident_slots           = 0;
+    uint32_t        pinned_on_load           = 0;
+    uint64_t        arena_vram_bytes         = 0;
+    uint64_t        staging_host_bytes       = 0;
+    uint64_t        single_expert_bytes      = 0;
+    uint64_t        min_slot_bytes           = 0;
+    uint64_t        max_slot_bytes           = 0;
+    uint64_t        gross_budget_bytes       = 0;
+    uint64_t        net_budget_bytes         = 0;
+    uint64_t        unused_vram_bytes        = 0;
+    uint64_t        post_init_free_vram_bytes = 0;
+    uint32_t        num_groups               = 0;
+    uint32_t        active_groups            = 0;
+    uint32_t        total_moe_layers         = 0;
+    uint32_t        cached_layers            = 0;
+    uint32_t        fallback_cpu_layers      = 0;
+    uint32_t        already_gpu_layers       = 0;
+    uint32_t        dense_layers             = 0;
+    bool            heterogeneous            = false;
+    double          load_pin_ms              = 0.0;
+    uint64_t        hits                     = 0;
+    uint64_t        misses                   = 0;
+    uint64_t        all_k_hit_layers         = 0;
+    uint64_t        partial_hit_layers       = 0;
+    uint64_t        zero_hit_layers          = 0;
+    uint64_t        promotions_enqueued      = 0;
+    uint64_t        promotions_completed     = 0;
+    uint64_t        promotions_failed        = 0;
+    uint64_t        promotions_skipped_busy  = 0;
+    uint64_t        evictions                = 0;
+    uint64_t        promo_bytes              = 0;
+    uint64_t        promo_dma_us             = 0;
+    uint64_t        promo_wait_evict_us      = 0;
     uint64_t        null_event_sync_fallbacks = 0;
-    uint64_t        vram_pressure_shrinks = 0;
-    uint64_t        owner_violations     = 0;
-    uint64_t        tokens_observed      = 0;
+    uint64_t        vram_pressure_shrinks    = 0;
+    uint64_t        owner_violations         = 0;
+    uint64_t        tokens_observed          = 0;
+    std::vector<ExpertGroupStats> groups;
+    std::vector<ExpertLayerStats> layers;
+
     double hit_rate() const {
         const uint64_t tot = hits + misses;
         return tot > 0 ? static_cast<double>(hits) / static_cast<double>(tot) : 0.0;
@@ -361,38 +500,37 @@ struct ExpertCacheStats {
     }
 };
 
+std::string format_expert_cache_summary(const ExpertCacheStats & st);
+void        log_expert_cache_summary(const ExpertCacheStats & st);
+
 struct ExpertArenaTensors {
-    ggml_tensor * gate_up    = nullptr; // non-null if fused
-    ggml_tensor * gate       = nullptr; // non-null if split
-    ggml_tensor * up         = nullptr; // non-null if split
+    ggml_tensor * gate_up    = nullptr;
+    ggml_tensor * gate       = nullptr;
+    ggml_tensor * up         = nullptr;
     ggml_tensor * down       = nullptr;
-    ggml_tensor * down_scale = nullptr; // optional F32 [capacity]
+    ggml_tensor * down_scale = nullptr;
     bool          fused      = false;
     uint32_t      capacity   = 0;
 };
 
 struct LayerRawExpertDesc {
-    const TensorDesc * gate_up    = nullptr;
-    const TensorDesc * gate       = nullptr;
-    const TensorDesc * up         = nullptr;
-    const TensorDesc * down       = nullptr;
-    const TensorDesc * down_scale = nullptr;
-    uint64_t           gu_stride  = 0;
-    uint64_t           g_stride   = 0;
-    uint64_t           u_stride   = 0;
-    uint64_t           d_stride   = 0;
-    uint64_t           ds_stride  = 0;
-    bool               valid      = false;
+    const TensorDesc *     gate_up    = nullptr;
+    const TensorDesc *     gate       = nullptr;
+    const TensorDesc *     up         = nullptr;
+    const TensorDesc *     down       = nullptr;
+    const TensorDesc *     down_scale = nullptr;
+    uint64_t               gu_stride  = 0;
+    uint64_t               g_stride   = 0;
+    uint64_t               u_stride   = 0;
+    uint64_t               d_stride   = 0;
+    uint64_t               ds_stride  = 0;
+    uint32_t               n_experts  = 0;
+    int32_t                group_id   = -1;
+    ExpertLayerDisposition disposition = ExpertLayerDisposition::DenseFfn;
+    std::string            fallback_reason;
+    bool                   valid      = false;
 };
 
-// Thread-ownership contract:
-//   - At most ONE decode/mutation thread may execute decode or arena-lifecycle methods
-//     (init, resize_slots, enforce_vram_reserve, begin_decode_step, lookup_and_acquire,
-//     release_acquired_slots, observe_layer_decode) at a time.
-//   - Sequential thread migration (Thread A completes -> Thread B resumes) is supported.
-//   - Concurrent overlapping decode/mutation calls fail closed and increment owner_violations().
-//   - Cross-thread control/telemetry calls (cancel_promotions, reset_cancel, is_cancelled,
-//     active, capacity, arena_generation, stats, owner_violations) remain safe concurrently.
 class ExpertCache {
 public:
     using ScopedDecodeOwner = SingleThreadOwner::ScopedGuard;
@@ -403,13 +541,11 @@ public:
     ExpertCache(const ExpertCache &) = delete;
     ExpertCache & operator=(const ExpertCache &) = delete;
 
-    // Acquires re-entrant single-decode-thread ownership for a multi-call decode step.
     ScopedDecodeOwner acquire_decode_owner() { return ScopedDecodeOwner(decode_owner_); }
     uint64_t          owner_violations() const { return decode_owner_.violations(); }
 
-    // Initializes arena, validates uniform expert shapes across all MoE layers, optionally pins
-    // static global experts from profile_path, and starts background promoter thread in Lfu mode.
-    // Fails closed cleanly (active()==false, returns true if safe fallback) unless allocation crashes.
+    // Initializes grouped SoA arena(s) inside one contiguous device buffer, handles mixed quant/shape/
+    // stride/fused/down_scale/n_experts layers natively, and degrades incompatible layers per-layer.
     bool init(
         const NativeWeightModel & model,
         ggml_backend_dev_t        gpu_dev,
@@ -417,25 +553,19 @@ public:
         const ExpertCacheConfig & cfg,
         std::string *             err_out = nullptr);
 
+    // Frees 100% of GPU arena/staging VRAM (arena_vram_bytes == 0) while preserving status_reason,
+    // detail_reason, budgets, unused_vram_bytes, and layer/group dispositions for observability.
+    void release_arena_with_reason(const char * reason, const std::string & detail);
     void destroy();
     void reset_stats();
 
-    // Drains async promoter, syncs compute+transfer streams, and resizes GPU arena safely.
-    // Preserves hottest Ready experts when shrinking; passes new_slots == 0 to release arena.
+    // Drains async promoter, syncs compute+transfer streams, and resizes GPU arena(s) safely.
     bool resize_slots(uint32_t new_slots, std::string * err_out = nullptr);
-
-    // Runtime VRAM reserve guard: probes live GPU free memory and shrinks/releases the
-    // arena via resize_slots() if free VRAM falls below cfg_.vram_reserve_bytes mid-run
-    // (e.g., when an external GPU process launches after admission). Returns true if shrunk.
     bool enforce_vram_reserve(std::string * err_out = nullptr);
 
-    // O(1) lock-free lookup during decode. Returns slot index >= 0 if Ready/InUse, else -1.
-    // Also increments refcount and moves Ready -> InUse when `acquire` is true.
+    // O(1) lock-free lookup during decode. Returns global slot index >= 0 if Ready/InUse, else -1.
     int32_t lookup_and_acquire(int32_t layer, int32_t expert_id, bool acquire = true);
 
-    // Marks slots used in the current compute launch as InUse -> Ready after recording
-    // each slot's owned compute-stream use event (or setting needs_compute_sync fallback
-    // when event creation was unavailable). Pass gpu_work_submitted=false on pre-launch error.
     void release_acquired_slots(
         const int32_t *      slots,
         int32_t              n_slots,
@@ -443,8 +573,6 @@ public:
         uint64_t             step,
         bool                 gpu_work_submitted = true);
 
-    // Records routing hits/misses for telemetry and (in Lfu mode) updates decayed frequencies
-    // and schedules at most lfu_max_promos_per_tok background promotions with hysteresis.
     void observe_layer_decode(
         int32_t         layer,
         const int32_t * topk_ids,
@@ -452,13 +580,9 @@ public:
         int32_t         n_hits,
         uint64_t        step);
 
-    // Call once per decoded token (step) in Lfu mode to decay scores and reset per-token promo cap.
     void begin_decode_step(uint64_t step);
-
-    // Blocks until all queued promotions finish (used by tests, reset, resize, destroy).
     void flush_promotions();
 
-    // Cancel / resume pending promotions without stalling device compute.
     void cancel_promotions() { cancel_flag_.store(true, std::memory_order_release); }
     void reset_cancel() { cancel_flag_.store(false, std::memory_order_release); }
     bool is_cancelled() const { return cancel_flag_.load(std::memory_order_acquire); }
@@ -469,19 +593,29 @@ public:
     bool               fused_gate_up() const { return arena_.fused; }
     uint32_t           capacity() const { return capacity_slots_.load(std::memory_order_acquire); }
     uint32_t           resident_slots() const { return resident_slots_.load(std::memory_order_acquire); }
-    uint32_t           total_model_experts() const { return n_layers_ * n_experts_; }
+    uint32_t           total_model_experts() const {
+        return total_cacheable_experts_ > 0 ? total_cacheable_experts_ : (n_layers_ * n_experts_);
+    }
     uint64_t           arena_generation() const { return arena_generation_.load(std::memory_order_acquire); }
     uint32_t           n_layers() const { return n_layers_; }
     uint32_t           n_experts() const { return n_experts_; }
+    uint32_t           layer_n_experts(int32_t layer) const;
+    uint32_t           num_groups() const { return static_cast<uint32_t>(groups_.size()); }
+    int32_t            group_for_layer(int32_t layer) const;
+    ExpertLayerDisposition layer_disposition(int32_t layer) const;
+    ExpertArenaTensors arena() const { return arena_; }
+    ExpertArenaTensors arena_for_group(int32_t group_id) const;
+    ExpertArenaTensors arena_for_layer(int32_t layer) const;
+    uint32_t           arena_slot_index(int32_t global_slot) const;
+    bool               layer_holds_all_experts(int32_t layer) const;
+    bool               all_cached_groups_hold_all() const;
     uint64_t           vram_reserve_bytes() const { return cfg_.vram_reserve_bytes; }
-    // Synchronously fills Free VRAM slots (no eviction) when capacity >= total_model_experts().
-    // Flushes background promoter before using xfer_backend_. Returns number of slots newly populated.
+
     uint32_t try_fill_free_slots_for_prefill(
         int32_t         layer,
         const int32_t * expert_ids,
         int32_t         n_ids,
         uint64_t        step);
-    // Z10B-32: opt-in zero-eviction shadow prefetch into reserved tail slots (no eviction).
     int32_t  try_stage_shadow_expert(int32_t layer, int32_t expert_id, uint64_t step);
     uint32_t main_capacity() const {
         const uint32_t cap = capacity_slots_.load(std::memory_order_acquire);
@@ -489,10 +623,11 @@ public:
         return cap - sh;
     }
     uint32_t shadow_capacity() const { return std::min(shadow_slots_, capacity_slots_.load(std::memory_order_acquire)); }
+    uint32_t main_capacity_for_group(int32_t group_id) const;
+    uint32_t shadow_capacity_for_group(int32_t group_id) const;
     ExpertCachePolicy active_meta_policy() const { return meta_ctrl_.current_policy(); }
     ExpertCacheControlParams active_meta_params() const { return meta_ctrl_.current_params(); }
     MetaPolicyDecision update_meta_controller(const MetaCacheSignals & sig);
-    ExpertArenaTensors arena() const { return arena_; }
     ExpertCacheStats   stats() const;
     ExpertSlotState    slot_state(uint32_t slot) const;
     uint32_t           slot_refcount(uint32_t slot) const;
@@ -503,13 +638,37 @@ private:
         std::atomic<uint32_t> refcount{0};
         std::atomic<bool>     use_pending{false};
         std::atomic<bool>     needs_compute_sync{false};
-        int32_t               layer          = -1;
-        int32_t               expert_id      = -1;
-        uint64_t              last_use_step  = 0;
+        int32_t               group_id        = -1;
+        int32_t               layer           = -1;
+        int32_t               expert_id       = -1;
+        uint64_t              last_use_step   = 0;
         uint64_t              last_promo_step = 0;
-        ggml_backend_event_t  use_event      = nullptr; // owned per-slot compute-stream event
-        ggml_backend_event_t  last_use_event = nullptr; // optional caller fallback event
-        ggml_backend_event_t  ready_event    = nullptr; // owned transfer-stream event
+        ggml_backend_event_t  use_event       = nullptr;
+        ggml_backend_event_t  last_use_event  = nullptr;
+        ggml_backend_event_t  ready_event     = nullptr;
+    };
+
+    struct GroupState {
+        ExpertGroupKey        key{};
+        ExpertArenaTensors    arena{};
+        bool                  active             = false;
+        uint32_t              n_layers           = 0;
+        uint32_t              total_experts      = 0;
+        uint32_t              slot_base          = 0;
+        uint32_t              capacity           = 0;
+        uint32_t              main_cap           = 0;
+        uint32_t              shadow_slots       = 0;
+        uint32_t              victim_scan_cursor = 0;
+        uint32_t              shadow_cursor      = 0;
+        uint64_t              arena_vram_bytes   = 0;
+        std::atomic<uint32_t> resident_slots{0};
+        std::atomic<uint64_t> hits{0};
+        std::atomic<uint64_t> misses{0};
+        std::atomic<uint64_t> evictions{0};
+        std::atomic<uint64_t> promos_done{0};
+        std::atomic<uint64_t> promos_fail{0};
+        std::atomic<uint64_t> promo_bytes{0};
+        std::atomic<uint64_t> promo_dma_us{0};
     };
 
     struct PromoJob {
@@ -521,7 +680,11 @@ private:
         uint64_t step      = 0;
     };
 
-    bool allocate_arena(uint32_t slots, std::string * err_out);
+    size_t pair_index(int32_t layer, int32_t expert_id) const {
+        return layer_lookup_offset_[static_cast<size_t>(layer)] + static_cast<size_t>(expert_id);
+    }
+    bool allocate_grouped_arena(const std::vector<uint32_t> & group_caps, std::string * err_out);
+    bool resize_group_targets(const std::vector<uint32_t> & targets, std::string * err_out);
     void free_arena();
     bool copy_expert_sync_on_backend(
         ggml_backend_t  be,
@@ -543,6 +706,7 @@ private:
     void promoter_loop();
     float decayed_lfu_score_mut(size_t idx, uint64_t step);
     void maybe_schedule_lfu_promo(int32_t layer, int32_t expert_id, uint64_t step);
+    void sync_meta_and_shadow_after_resize();
 
     const NativeWeightModel * model_           = nullptr;
     ggml_backend_dev_t        gpu_dev_         = nullptr;
@@ -564,33 +728,40 @@ private:
     std::atomic<uint64_t>     arena_vram_bytes_{0};
     uint32_t                  n_layers_        = 0;
     uint32_t                  n_experts_       = 0;
-    uint64_t                  gu_bytes_        = 0;
-    uint64_t                  g_bytes_         = 0;
-    uint64_t                  u_bytes_         = 0;
-    uint64_t                  d_bytes_         = 0;
-    uint64_t                  ds_bytes_        = 0;
+    uint32_t                  total_cacheable_experts_ = 0;
+    uint32_t                  total_moe_layers_ = 0;
+    uint32_t                  dense_layers_    = 0;
+    uint32_t                  already_gpu_layers_ = 0;
+    uint32_t                  fallback_cpu_layers_ = 0;
     uint64_t                  slot_bytes_      = 0;
-    std::vector<LayerRawExpertDesc> raw_descs_;
-    std::unique_ptr<SlotEntry[]>    slots_;
-    size_t                          slots_count_ = 0;
-    std::unique_ptr<std::atomic<int32_t>[]> lookup_; // [n_layers * n_experts] -> slot or -1
+    uint64_t                  min_slot_bytes_  = 0;
+    uint64_t                  max_slot_bytes_  = 0;
+    std::vector<std::unique_ptr<GroupState>> groups_;
+    std::vector<LayerRawExpertDesc>          raw_descs_;
+    std::vector<uint32_t>                    layer_n_experts_;
+    std::vector<size_t>                      layer_lookup_offset_;
+    size_t                                   total_lookup_entries_ = 0;
+    std::vector<int32_t>                     layer_group_;     // raw admitted group id (-1 if ungrouped)
+    std::vector<ExpertLayerDisposition>      layer_disp_;
+    std::vector<std::string>                 layer_fallback_reason_;
+    std::unique_ptr<std::atomic<uint64_t>[]> layer_hits_;
+    std::unique_ptr<std::atomic<uint64_t>[]> layer_misses_;
+    std::unique_ptr<SlotEntry[]>             slots_;
+    size_t                                   slots_count_ = 0;
+    std::unique_ptr<std::atomic<int32_t>[]>  lookup_;
 
-    // Host-side decayed LFU tracking (accessed only on decode thread).
     std::vector<float>        lfu_scores_;
     std::vector<uint32_t>     lfu_last_decay_step_;
     uint64_t                  cur_step_        = 0;
     uint32_t                  promos_this_step_ = 0;
-    uint32_t                  victim_scan_cursor_ = 0;
     uint32_t                  shadow_slots_    = 0;
-    uint32_t                  shadow_cursor_   = 0;
     MetaAdaptiveExpertController meta_ctrl_{};
 
-    // Background promoter state.
     std::mutex                promo_mu_;
     std::condition_variable   promo_cv_;
     std::condition_variable   promo_done_cv_;
     std::deque<PromoJob>      promo_q_;
-    std::vector<uint8_t>      in_flight_promo_; // [n_layers * n_experts] guarded by promo_mu_
+    std::vector<uint8_t>      in_flight_promo_;
     uint32_t                  promo_inflight_  = 0;
     bool                      stop_promoter_   = false;
     std::thread               promoter_thread_;
@@ -599,12 +770,14 @@ private:
     bool                      force_null_events_for_test_ = false;
     std::atomic<uint64_t>     arena_generation_{0};
 
-    // Telemetry (atomic where touched by promoter or cross-thread observers).
     std::atomic<const char *> status_reason_{"disabled"};
-    uint32_t                  pinned_on_load_  = 0;
-    uint64_t                  gross_budget_    = 0;
-    uint64_t                  net_budget_      = 0;
-    double                    load_pin_ms_     = 0.0;
+    std::string               detail_reason_;
+    uint32_t                  pinned_on_load_           = 0;
+    uint64_t                  gross_budget_             = 0;
+    uint64_t                  net_budget_               = 0;
+    uint64_t                  unused_vram_bytes_        = 0;
+    uint64_t                  post_init_free_vram_bytes_ = 0;
+    double                    load_pin_ms_              = 0.0;
     std::atomic<uint64_t>     hits_{0};
     std::atomic<uint64_t>     misses_{0};
     std::atomic<uint64_t>     all_k_hits_{0};

@@ -199,3 +199,45 @@ def test_native_engine_load_model_and_create_context_use_imported_os():
     model._handle = ctypes.c_void_p()
     ctx._handle = ctypes.c_void_p()
     eng._handle = ctypes.c_void_p()
+
+
+def test_release_build_isolates_test_hooks():
+    """ZWAAN_ENABLE_TEST_HOOKS must stay OFF by default and absent from release shared libs."""
+    import os
+    import shutil
+
+    cmake = (REPO / "engine" / "CMakeLists.txt").read_text(encoding="utf-8")
+    assert "ZWAAN_ENABLE_TEST_HOOKS" not in cmake, (
+        "engine/CMakeLists.txt must not enable ZWAAN_ENABLE_TEST_HOOKS in release builds"
+    )
+
+    for rel in (
+        "engine/include_internal/zwaan_recurrent_state.h",
+        "engine/src/zwaan_recurrent_checkpoint.cpp",
+    ):
+        lines = (REPO / rel).read_text(encoding="utf-8").splitlines()
+        hits = [i for i, ln in enumerate(lines) if "corrupt_seq_byte_for_test" in ln]
+        assert hits, f"Expected corrupt_seq_byte_for_test declaration/definition in {rel}"
+        for idx in hits:
+            window = "\n".join(lines[max(0, idx - 3) : idx])
+            assert "#ifdef ZWAAN_ENABLE_TEST_HOOKS" in window, (
+                f"{rel}:{idx + 1} corrupt_seq_byte_for_test must be guarded by #ifdef ZWAAN_ENABLE_TEST_HOOKS"
+            )
+
+    lib_dir = os.environ.get("ZWAAN_VERIFY_LIB_DIR")
+    if lib_dir:
+        nm_bin = shutil.which("nm")
+        assert nm_bin, "nm is required when ZWAAN_VERIFY_LIB_DIR is set"
+        so_files = sorted(Path(lib_dir).glob("libzwaan_native_*.so"))
+        assert so_files, f"No libzwaan_native_*.so found in {lib_dir}"
+        pattern = re.compile(r"for_test|corrupt_seq_byte_for_test|ZWAAN_ENABLE_TEST_HOOKS")
+        for so in so_files:
+            for flag in ("-D", "-C"):
+                res = subprocess.run(
+                    [nm_bin, flag, "--defined-only", str(so)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                bad = [ln for ln in res.stdout.splitlines() if pattern.search(ln)]
+                assert not bad, f"Test hook symbol leaked in {so.name} ({flag}): {bad[:5]}"

@@ -153,6 +153,110 @@ def classify_candidate(
     }
 
 
+CANONICAL_BACKENDS: tuple[str, ...] = (
+    "cpu_x86_64",
+    "cuda_sm75",
+    "cuda_sm86",
+    "metal",
+    "rocm",
+    "vulkan",
+)
+
+
+def audit_registry_coverage(registry_path: Path) -> dict[str, Any]:
+    """Audit SafeTensors model_type, tokenizer, and backend matrix coverage (#60)."""
+    empty: dict[str, Any] = {
+        "total_architectures": 0,
+        "safetensors": {
+            "covered": 0,
+            "missing_ids": [],
+            "duplicate_model_types": {},
+        },
+        "tokenizer": {
+            "with_pre": 0,
+            "missing_pre_count": 0,
+            "by_status": {},
+        },
+        "backends": {
+            "expected_keys": list(CANONICAL_BACKENDS),
+            "missing_keys_by_arch": {},
+            "status_counts": {k: {} for k in CANONICAL_BACKENDS},
+        },
+    }
+    if not registry_path.is_file():
+        return empty
+    try:
+        reg = json.loads(registry_path.read_text(encoding="utf-8"))
+        if not isinstance(reg, dict):
+            return empty
+    except (OSError, json.JSONDecodeError):
+        return empty
+
+    archs = [a for a in reg.get("architectures", []) if isinstance(a, dict)]
+    st_missing: list[str] = []
+    st_owners: dict[str, list[str]] = {}
+    tok_with_pre = 0
+    tok_missing_pre = 0
+    tok_statuses: dict[str, int] = {}
+    be_missing: dict[str, list[str]] = {}
+    be_counts: dict[str, dict[str, int]] = {k: {} for k in CANONICAL_BACKENDS}
+
+    for a in archs:
+        aid = str(a.get("id", ""))
+        st_types = a.get("safetensors_model_types")
+        if isinstance(st_types, list) and any(isinstance(t, str) and t.strip() for t in st_types):
+            for raw_t in st_types:
+                if isinstance(raw_t, str) and raw_t.strip():
+                    st_owners.setdefault(raw_t.strip().lower(), []).append(aid)
+        else:
+            st_missing.append(aid)
+
+        tok = a.get("tokenizer")
+        if isinstance(tok, dict):
+            if isinstance(tok.get("pre"), str) and tok["pre"].strip():
+                tok_with_pre += 1
+            else:
+                tok_missing_pre += 1
+            tst = str(tok.get("status") or "UNKNOWN")
+            tok_statuses[tst] = tok_statuses.get(tst, 0) + 1
+        else:
+            tok_missing_pre += 1
+            tok_statuses["MISSING"] = tok_statuses.get("MISSING", 0) + 1
+
+        backends = a.get("backends") if isinstance(a.get("backends"), dict) else {}
+        missing_for_arch = [k for k in CANONICAL_BACKENDS if k not in backends]
+        if missing_for_arch:
+            be_missing[aid] = missing_for_arch
+        for k in CANONICAL_BACKENDS:
+            if k in backends:
+                bst = str(backends[k])
+                be_counts[k][bst] = be_counts[k].get(bst, 0) + 1
+
+    duplicates = {
+        mt: sorted(set(owners))
+        for mt, owners in sorted(st_owners.items())
+        if len(set(owners)) > 1
+    }
+    return {
+        "total_architectures": len(archs),
+        "safetensors": {
+            "covered": len(archs) - len(st_missing),
+            "missing_ids": sorted(st_missing),
+            "duplicate_model_types": duplicates,
+        },
+        "tokenizer": {
+            "with_pre": tok_with_pre,
+            "missing_pre_count": tok_missing_pre,
+            "by_status": dict(sorted(tok_statuses.items())),
+        },
+        "backends": {
+            "expected_keys": list(CANONICAL_BACKENDS),
+            "missing_keys_by_arch": dict(sorted(be_missing.items())),
+            "status_counts": {k: dict(sorted(v.items())) for k, v in be_counts.items()},
+        },
+    }
+
+
 def build_report(
     repo_root: Path,
     *,
@@ -196,12 +300,14 @@ def build_report(
 
     model_rows = [classify_candidate(m, local_tokens, arch_reg) for m in models]
     quant_rows = [classify_candidate(q, local_tokens, quant_reg) for q in gtypes]
+    coverage = audit_registry_coverage(registry_path) if registry_checked else None
     return {
         "schema_version": "zwaan.compatibility_discovery.v1",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "mode": "offline" if offline else "online_readonly",
         "matrices_checked": [str(p.relative_to(repo_root)) for p in matrices if p.is_file()],
         "registry_checked": registry_checked,
+        "registry_coverage": coverage,
         "upstream_models_count": len(models),
         "upstream_ggml_types_count": len(gtypes),
         "new_model_candidates": [r for r in model_rows if r["status"] == "NEW_CANDIDATE"],
@@ -241,6 +347,25 @@ def render_markdown(report: dict[str, Any]) -> str:
         for r in report["new_quant_candidates"]:
             lines.append(f"- `{r['name']}`")
         lines.append("")
+    cov = report.get("registry_coverage")
+    if isinstance(cov, dict):
+        st = cov["safetensors"]
+        tok = cov["tokenizer"]
+        be = cov["backends"]
+        lines.append("## Registry Coverage Audit (SafeTensors, Tokenizer, Backends)")
+        lines.append(
+            f"- SafeTensors `model_type` covered: `{st['covered']}/{cov['total_architectures']}` "
+            f"(missing: `{len(st['missing_ids'])}`, collisions: `{len(st['duplicate_model_types'])}`)"
+        )
+        lines.append(
+            f"- Tokenizer `pre` populated: `{tok['with_pre']}/{cov['total_architectures']}` "
+            f"(statuses: `{tok['by_status']}`)"
+        )
+        lines.append(
+            f"- Backend matrix missing keys: `{len(be['missing_keys_by_arch'])}` architectures "
+            f"(expected: `{', '.join(be['expected_keys'])}`)"
+        )
+        lines.append("")
     return "\n".join(lines) + "\n"
 
 
@@ -258,8 +383,10 @@ def _self_test() -> int:
     assert rep["upstream_models_count"] == 3
     assert any(r["name"] == "brandnewarch.cpp" for r in rep["new_model_candidates"])
     assert any(r["name"] == "GGML_TYPE_FOO99" for r in rep["new_quant_candidates"])
+    assert rep["registry_coverage"]["total_architectures"] > 0
     md = render_markdown(rep)
     assert "brandnewarch.cpp" in md and "GGML_TYPE_FOO99" in md
+    assert "Registry Coverage Audit" in md
     print("compatibility_discovery self-test PASS")
     return 0
 

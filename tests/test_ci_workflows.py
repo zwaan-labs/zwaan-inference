@@ -496,3 +496,41 @@ def test_workflow_container_images_are_digest_pinned():
                 assert re.search(r"@sha256:[0-9a-f]{64}\b", line), (
                     f"{wf.name}:{lineno} uses unpinned container image: {line.strip()}"
                 )
+
+
+def test_windows_macos_ci_apply_pr33386_consistently():
+    patch_path = "engine/patches/ggml-cpu-q40-repack-pr33386.patch"
+    wci = yaml.safe_load((WORKFLOWS_DIR / "windows-ci.yml").read_text(encoding="utf-8"))
+    for job_name in ("windows-cpu", "linux-cpu-golden", "windows-cuda-dryrun"):
+        assert patch_path in str(wci["jobs"][job_name]["steps"]), (
+            f"windows-ci.yml:{job_name} missing {patch_path}"
+        )
+
+    rwin = yaml.safe_load((WORKFLOWS_DIR / "release-windows.yml").read_text(encoding="utf-8"))
+    for job_name in ("build-windows-cpu", "build-windows-cuda"):
+        assert patch_path in str(rwin["jobs"][job_name]["steps"]), (
+            f"release-windows.yml:{job_name} missing {patch_path}"
+        )
+
+    mci = yaml.safe_load((WORKFLOWS_DIR / "macos-ci.yml").read_text(encoding="utf-8"))
+    for job_name in ("macos-native", "macos-parity-compare"):
+        assert patch_path in str(mci["jobs"][job_name]["steps"]), (
+            f"macos-ci.yml:{job_name} missing {patch_path}"
+        )
+
+
+def test_cuda_sharded_build_workflow_is_opt_in_and_isolated():
+    wf = WORKFLOWS_DIR / "cuda-sharded-build.yml"
+    assert wf.is_file(), "Missing opt-in .github/workflows/cuda-sharded-build.yml"
+    text = wf.read_text(encoding="utf-8")
+    data = yaml.safe_load(text)
+    triggers = data.get("on", data.get(True))
+    assert list(triggers.keys()) == ["workflow_dispatch"]
+    assert data.get("permissions") == {"contents": "read"}
+    assert "id-token" not in text
+    assert "gh-action-pypi-publish" not in text
+    assert "actions/cache/save" not in text
+    pub_data = yaml.safe_load((WORKFLOWS_DIR / "publish-pypi.yml").read_text(encoding="utf-8"))
+    assert data["env"]["LLAMA_CPP_REV"] == pub_data["env"]["LLAMA_CPP_REV"]
+    assert data["env"]["MANYLINUX_IMAGE"] == pub_data["env"]["MANYLINUX_IMAGE"]
+

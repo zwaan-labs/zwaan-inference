@@ -195,10 +195,48 @@ def test_sync_check_run_upserts_in_place_and_falls_back_on_cross_suite_403():
     assert any(c[0] == "PATCH" and c[1].endswith("/check-runs/77") and c[2]["conclusion"] == "success" for c in api2.calls)
     assert not any(c[0] == "POST" for c in api2.calls)
 
-    # 3. Cross-suite PATCH 403 -> falls back cleanly to POST so latest check-run flips to success
-    api3 = _CheckApi(existing=[{"id": 77, "name": "pr-policy-gate", "app": {"id": 15368}}], patch_403=True)
-    MOD.sync_check_run(api3, pr, dec_ok, dry_run=False)
-    assert any(c[0] == "POST" and c[2]["conclusion"] == "success" for c in api3.calls)
+    # 3. Multiple runs (unsorted + spoofed app_id) -> picks highest id matching app_id=15368
+    api_multi = _CheckApi(
+        existing=[
+            {"id": 50, "name": "pr-policy-gate", "app": {"id": 15368}},
+            {"id": 999, "name": "pr-policy-gate", "app": {"id": 42424}},
+            {"id": 88, "name": "pr-policy-gate", "app": {"id": 15368}},
+        ]
+    )
+    MOD.sync_check_run(api_multi, pr, dec_ok, dry_run=False)
+    assert any(c[0] == "PATCH" and c[1].endswith("/check-runs/88") for c in api_multi.calls)
+    assert not any(c[0] == "POST" for c in api_multi.calls)
+
+    # 4. Cross-suite PATCH 403/404/422 -> falls back cleanly to POST with supersession note
+    for code in (403, 404, 422):
+        class _CodeApi(_CheckApi):
+            def request(self, method, path, body=None, _code=code):
+                self.calls.append((method, path, body))
+                if method == "GET" and "/check-runs?" in path:
+                    return {"check_runs": self.existing}
+                if method == "PATCH":
+                    raise urllib.error.HTTPError("https://api.github.com/x", _code, "err", {}, None)
+                return {"id": 99}
+
+        api_fb = _CodeApi(existing=[{"id": 77, "name": "pr-policy-gate", "app": {"id": 15368}}])
+        MOD.sync_check_run(api_fb, pr, dec_ok, dry_run=False)
+        posts_fb = [c for c in api_fb.calls if c[0] == "POST"]
+        assert len(posts_fb) == 1
+        assert posts_fb[0][2]["conclusion"] == "success"
+        assert "supersedes prior check-run #77" in posts_fb[0][2]["output"]["summary"]
+        assert f"HTTP {code}" in posts_fb[0][2]["output"]["summary"]
+
+    # 5. Non-cross-suite PATCH 500 propagates (never swallowed)
+    class _Fail500Api(_CheckApi):
+        def request(self, method, path, body=None):
+            if method == "GET" and "/check-runs?" in path:
+                return {"check_runs": [{"id": 77, "name": "pr-policy-gate", "app": {"id": 15368}}]}
+            if method == "PATCH":
+                raise urllib.error.HTTPError("https://api.github.com/x", 500, "boom", {}, None)
+            return {"id": 99}
+
+    with pytest.raises(urllib.error.HTTPError):
+        MOD.sync_check_run(_Fail500Api(), pr, dec_ok, dry_run=False)
 
 
 def test_sync_error_check_run_fails_closed():

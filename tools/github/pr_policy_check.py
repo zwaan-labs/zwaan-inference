@@ -356,11 +356,15 @@ def _upsert_check_run(
             f"/repos/{api.repo}/commits/{head_sha}/check-runs?check_name={urllib.parse.quote(CHECK_RUN_NAME, safe='')}&filter=latest",
         )
         runs = (res or {}).get("check_runs") if isinstance(res, dict) else []
-        for run in runs or []:
-            app_id = (run.get("app") or {}).get("id")
-            if run.get("name") == CHECK_RUN_NAME and app_id == GITHUB_ACTIONS_APP_ID and run.get("id"):
-                existing_id = int(run["id"])
-                break
+        matching_ids = [
+            int(run["id"])
+            for run in runs or []
+            if run.get("name") == CHECK_RUN_NAME
+            and (run.get("app") or {}).get("id") == GITHUB_ACTIONS_APP_ID
+            and run.get("id")
+        ]
+        if matching_ids:
+            existing_id = max(matching_ids)
     except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError):
         existing_id = None
 
@@ -374,6 +378,17 @@ def _upsert_check_run(
                 # Cross-suite PATCH may be rejected with 403/404/422; fall back to POST so latest check reflects current state.
                 if exc.code not in {403, 404, 422}:
                     raise
+                payload = {
+                    **payload,
+                    "output": {
+                        "title": title,
+                        "summary": (
+                            f"{summary}\n\n"
+                            f"_Note: supersedes prior check-run #{existing_id} "
+                            f"(cross-suite PATCH returned HTTP {exc.code})._"
+                        ),
+                    },
+                }
     print(f"check-run {CHECK_RUN_NAME} on {head_sha[:12]}: create -> {conclusion}")
     if not dry_run:
         api.request("POST", f"/repos/{api.repo}/check-runs", payload)

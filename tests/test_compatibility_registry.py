@@ -175,6 +175,51 @@ def test_discovery_reports_corrupt_registry_and_shared_gguf_status(tmp_path: Pat
     assert arch_map["gemma4-moe"] == "PARTIAL"
 
 
+def test_discovery_reports_safetensors_tokenizer_and_backend_coverage(tmp_path: Path):
+    disc = _load_module("compatibility_discovery", DISC_PATH)
+    rep = disc.build_report(REPO, offline=True, upstream_models=["qwen2.cpp"], upstream_ggml_types=[])
+    cov = rep["registry_coverage"]
+    assert cov["total_architectures"] > 0
+    assert cov["safetensors"]["covered"] <= cov["total_architectures"]
+    assert cov["backends"]["missing_keys_by_arch"] == {}
+    assert set(cov["backends"]["expected_keys"]) == {
+        "cpu_x86_64", "cuda_sm75", "cuda_sm86", "metal", "rocm", "vulkan"
+    }
+    assert cov["tokenizer"]["with_pre"] + cov["tokenizer"]["missing_pre_count"] == cov["total_architectures"]
+    md = disc.render_markdown(rep)
+    assert "Registry Coverage Audit" in md
+
+    syn_reg = tmp_path / "reg.json"
+    syn_reg.write_text(
+        json.dumps(
+            {
+                "architectures": [
+                    {
+                        "id": "arch_a",
+                        "safetensors_model_types": ["shared_mt"],
+                        "tokenizer": {"gguf_model": "gpt2", "pre": "qwen2", "status": "VERIFIED_REAL_MODEL"},
+                        "backends": {k: "UNSUPPORTED" for k in disc.CANONICAL_BACKENDS},
+                    },
+                    {
+                        "id": "arch_b",
+                        "safetensors_model_types": ["shared_mt"],
+                        "tokenizer": {"gguf_model": "llama", "pre": "", "status": "IMPLEMENTED_UNVERIFIED"},
+                        "backends": {"cpu_x86_64": "UNSUPPORTED"},
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    syn = disc.audit_registry_coverage(syn_reg)
+    assert syn["safetensors"]["duplicate_model_types"] == {"shared_mt": ["arch_a", "arch_b"]}
+    assert syn["tokenizer"]["with_pre"] == 1
+    assert syn["tokenizer"]["missing_pre_count"] == 1
+    assert syn["backends"]["missing_keys_by_arch"] == {
+        "arch_b": ["cuda_sm75", "cuda_sm86", "metal", "rocm", "vulkan"]
+    }
+
+
 def test_registry_files_respect_line_ceiling():
     for p in (
         REGISTRY_PATH,

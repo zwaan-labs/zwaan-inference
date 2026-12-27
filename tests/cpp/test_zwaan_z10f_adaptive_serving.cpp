@@ -382,7 +382,8 @@ void test_native_q4k_repack_and_simd_parity() {
 
     OwnedQ4KTensor owned;
     check(owned.pack_from_raw(raw_q4k.data(), K, M, E), "Q4_K pack_from_raw succeeds");
-    check(owned.nbytes() == raw_q4k.size(), "ZwaanBlockQ4_Kx8 has exact 1.000x payload size");
+    check(sizeof(ZwaanBlockQ4_Kx8) == kQ4KTileBytes && owned.nbytes() == q4k_packed_bytes(K, M, E),
+          "ZwaanBlockQ4_Kx8 has exact pre-decoded 1184B tile size (1.028x raw)");
     check((reinterpret_cast<uintptr_t>(owned.tiles.data()) % 64u) == 0u,
           "ZwaanBlockQ4_Kx8 tile buffer is 64-byte aligned for GGML CPU wrapper");
 
@@ -419,22 +420,33 @@ void test_native_q4k_repack_and_simd_parity() {
     std::vector<float> y_sc(static_cast<size_t>(N * M), 0.0f);
     std::vector<float> y_a2(static_cast<size_t>(N * M), 0.0f);
     std::vector<float> y_a5(static_cast<size_t>(N * M), 0.0f);
+    std::vector<float> y_vn(static_cast<size_t>(N * M), 0.0f);
     std::vector<float> y_sel(static_cast<size_t>(N * M), 0.0f);
     const auto sel = select_q4k_simd_backend();
     matmul_q4_k_ref_f32(raw_q4k.data(), x_f32.data(), y_ref.data(), K, M, N);
     matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_sc.data(), K, M, N, 0, M / 8, Q4KSimdBackend::Scalar);
     matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_a2.data(), K, M, N, 0, M / 8, Q4KSimdBackend::Avx2);
     matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_a5.data(), K, M, N, 0, M / 8, Q4KSimdBackend::Avx512);
+    matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_vn.data(), K, M, N, 0, M / 8, Q4KSimdBackend::Avx512Vnni);
     matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_sel.data(), K, M, N, 0, M / 8, sel);
     const double cos_sc = cosine_sim_vec(y_ref.data(), y_sc.data(), y_ref.size());
     const double mad_a2 = max_abs_diff_vec(y_sc.data(), y_a2.data(), y_sc.size());
     const double mad_a5 = max_abs_diff_vec(y_sc.data(), y_a5.data(), y_sc.size());
+    const double mad_vn = max_abs_diff_vec(y_sc.data(), y_vn.data(), y_sc.size());
     const double mad_sl = max_abs_diff_vec(y_sc.data(), y_sel.data(), y_sc.size());
     check(cos_sc >= 0.9999, "Q4_Kx8 Scalar vs FP32 ref cosine >= 0.9999");
-    check(mad_a2 < 1e-4 && mad_a5 < 1e-4 && mad_sl < 1e-4,
+    check(mad_a2 < 1e-4 && mad_a5 < 1e-4 && mad_vn < 1e-4 && mad_sl < 1e-4,
           "Q4_Kx8 SIMD backends match Scalar (mad < 1e-4)");
-    std::printf("D04_Q4K_PARITY: cos_sc_vs_f32=%.8f mad_avx2=%.3e mad_avx512=%.3e mad_%s=%.3e\n",
-                cos_sc, mad_a2, mad_a5, q4k_simd_backend_name(sel), mad_sl);
+    // Exercise odd-tile AVX2 tail fallback (tile_end - tile_beg == 3).
+    std::vector<float> y_odd(static_cast<size_t>(N * M), 0.0f);
+    matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_odd.data(), K, M, N, 0, 3, Q4KSimdBackend::Avx512);
+    bool odd_ok = true;
+    for (int64_t t = 0; t < N; ++t) {
+        if (max_abs_diff_vec(y_sc.data() + t * M, y_odd.data() + t * M, 24) >= 1e-4) { odd_ok = false; }
+    }
+    check(odd_ok, "Q4_Kx8 2-tile AVX-512 odd-tile tail matches Scalar");
+    std::printf("D04_Q4K_PARITY: cos_sc_vs_f32=%.8f mad_avx2=%.3e mad_avx512=%.3e mad_vnni=%.3e mad_%s=%.3e\n",
+                cos_sc, mad_a2, mad_a5, mad_vn, q4k_simd_backend_name(sel), mad_sl);
 
     // Graph parity vs unmodified GGML CPU ggml_mul_mat + MoE scaled mul_mat_id.
     ensure_ggml_backends_loaded();

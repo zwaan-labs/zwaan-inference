@@ -32,7 +32,12 @@ void pack_q4_k_to_zwaan_8x8(
                 const RawBlockQ4_K & sb = row_base[r * nb + b];
                 dst.d[r]    = sb.d;
                 dst.dmin[r] = sb.dmin;
-                std::memcpy(dst.scales[r], sb.scales, kQ4KScaleBytes);
+                for (int s = 0; s < kQ4KSubBlocks; ++s) {
+                    uint8_t sc_s = 0, mn_s = 0;
+                    decode_scale_min_k4(s, sb.scales, sc_s, mn_s);
+                    dst.sc[s][r] = sc_s;
+                    dst.mn[s][r] = mn_s;
+                }
                 for (int pair = 0; pair < 4; ++pair) {
                     const uint8_t * sqs = sb.qs + pair * 32;
                     uint8_t * dqs = dst.qs + pair * 256;
@@ -67,7 +72,12 @@ void unpack_zwaan_8x8_to_q4_k(
                 RawBlockQ4_K & db = row_base[r * nb + b];
                 db.d    = src.d[r];
                 db.dmin = src.dmin[r];
-                std::memcpy(db.scales, src.scales[r], kQ4KScaleBytes);
+                uint8_t sc_r[kQ4KSubBlocks], mn_r[kQ4KSubBlocks];
+                for (int s = 0; s < kQ4KSubBlocks; ++s) {
+                    sc_r[s] = src.sc[s][r];
+                    mn_r[s] = src.mn[s][r];
+                }
+                encode_scale_min_k4(sc_r, mn_r, db.scales);
                 for (int pair = 0; pair < 4; ++pair) {
                     const uint8_t * sqs = src.qs + pair * 256;
                     uint8_t * dqs = db.qs + pair * 32;
@@ -323,6 +333,7 @@ void custom_q4k_mul_mat_id_fn(struct ggml_tensor * dst, int ith, int nth, void *
         if (beg >= end) { return; }
         const int64_t row_beg = beg * kQ4KTileRows;
         const int64_t row_end = end * kQ4KTileRows;
+        int64_t last_tok = -1;
         for (int64_t job = 0; job < total_jobs; ++job) {
             const int64_t tok  = job / n_used;
             const int64_t slot = job % n_used;
@@ -332,8 +343,11 @@ void custom_q4k_mul_mat_id_fn(struct ggml_tensor * dst, int ith, int nth, void *
                 std::memset(y_job + row_beg, 0, static_cast<size_t>(row_end - row_beg) * sizeof(float));
                 continue;
             }
-            const float * x_row = x_has_slot_dim ? (x_base + job * k) : (x_base + tok * k);
-            quantize_f32_to_zwaan_q8_k_isa(x_row, q8_ptr, k, 1, ctx->backend);
+            if (x_has_slot_dim || tok != last_tok) {
+                const float * x_row = x_has_slot_dim ? (x_base + job * k) : (x_base + tok * k);
+                quantize_f32_to_zwaan_q8_k_isa(x_row, q8_ptr, k, 1, ctx->backend);
+                last_tok = tok;
+            }
             matmul_zwaan_q4_kx8_q8_k_slice(
                 ctx->weight->expert_tiles(eid), q8_ptr, y_job,
                 k, m, 1, beg, end, ctx->backend);
@@ -342,6 +356,7 @@ void custom_q4k_mul_mat_id_fn(struct ggml_tensor * dst, int ith, int nth, void *
         return;
     }
 
+    int64_t last_tok = -1;
     for (int64_t job = ith; job < total_jobs; job += nth) {
         const int64_t tok  = job / n_used;
         const int64_t slot = job % n_used;
@@ -351,8 +366,11 @@ void custom_q4k_mul_mat_id_fn(struct ggml_tensor * dst, int ith, int nth, void *
             std::memset(y_job, 0, static_cast<size_t>(m) * sizeof(float));
             continue;
         }
-        const float * x_row = x_has_slot_dim ? (x_base + job * k) : (x_base + tok * k);
-        quantize_f32_to_zwaan_q8_k_isa(x_row, q8_ptr, k, 1, ctx->backend);
+        if (x_has_slot_dim || tok != last_tok) {
+            const float * x_row = x_has_slot_dim ? (x_base + job * k) : (x_base + tok * k);
+            quantize_f32_to_zwaan_q8_k_isa(x_row, q8_ptr, k, 1, ctx->backend);
+            last_tok = tok;
+        }
         matmul_zwaan_q4_kx8_q8_k_slice(
             ctx->weight->expert_tiles(eid), q8_ptr, y_job,
             k, m, 1, 0, n_tiles, ctx->backend);

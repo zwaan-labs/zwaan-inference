@@ -6,8 +6,9 @@
 // persistent thread pool via GGML_OP_CUSTOM `(ith, nth)` when invoked inside a graph).
 //
 // Layout advantage:
-//   - Exact 1152 B per 8x256 tile = 8 raw block_q4_K blocks (1.000x payload, zero bloat).
-//   - 4-byte row-interleaved unsigned [0..15] nibbles match 256-bit AVX2 / AVX-512 VNNI
+//   - Compact 1184 B per 8x256 tile vs 1152 B raw (1.028x payload; +32B/tile to store
+//     pre-decoded transposed 6-bit sc[8][8] and mn[8][8] for 1-op SIMD scale loads).
+//   - 4-byte row-interleaved unsigned [0..15] nibbles match 256-bit AVX2 / 512-bit AVX-512
 //     lanes 1:1 (zero shuffles, zero blends, zero XOR, zero per-step heap scratch).
 //   - Activation super-block ZwaanBlockQ8_K precomputes 8 sub-block int32 sums `bsums[8]`
 //     once per input row for direct `dmin * min * bsums[s]` bias subtraction.
@@ -25,7 +26,7 @@ inline constexpr int kQ4KBlockSize   = 256;  // QK_K
 inline constexpr int kQ4KScaleBytes  = 12;   // K_SCALE_SIZE
 inline constexpr int kQ4KRawBytes    = 144;  // 2B d + 2B dmin + 12B scales + 128B qs
 inline constexpr int kQ4KTileRows    = 8;
-inline constexpr int kQ4KTileBytes   = 1152; // 8 * 144B = 1.000x raw size
+inline constexpr int kQ4KTileBytes   = 1184; // 16B d + 16B dmin + 64B sc + 64B mn + 1024B qs (1.028x raw)
 inline constexpr int kQ4KSubBlocks   = 8;    // 8 sub-blocks of 32 weights each
 
 struct alignas(2) RawBlockQ4_K {
@@ -36,16 +37,27 @@ struct alignas(2) RawBlockQ4_K {
 };
 static_assert(sizeof(RawBlockQ4_K) == kQ4KRawBytes, "RawBlockQ4_K must be 144 bytes");
 
-// Zwaan-owned 8-row interleaved Q4_K tile (exact 1.000x byte size).
+// Zwaan-owned 8-row interleaved Q4_K tile (1184B = 1.028x raw; zero struct padding).
+// sc[s][r] and mn[s][r] store pre-decoded 6-bit [0..63] scale/min transposed by sub-block
+// so SIMD loops load 8 contiguous row scales in one instruction.
 // qs layout: qs[pair * 256 + g * 32 + r * 4 + j] = raw_row[r].qs[pair * 32 + g * 4 + j]
 // for pair in 0..3 (2 sub-blocks per pair: lo=2*pair, hi=2*pair+1), g in 0..7, r in 0..7, j in 0..3.
-struct alignas(16) ZwaanBlockQ4_Kx8 {
+struct alignas(32) ZwaanBlockQ4_Kx8 {
     uint16_t d[kQ4KTileRows];
     uint16_t dmin[kQ4KTileRows];
-    uint8_t  scales[kQ4KTileRows][kQ4KScaleBytes];
+    uint8_t  sc[kQ4KSubBlocks][kQ4KTileRows];
+    uint8_t  mn[kQ4KSubBlocks][kQ4KTileRows];
     uint8_t  qs[kQ4KTileRows * (kQ4KBlockSize / 2)];
 };
-static_assert(sizeof(ZwaanBlockQ4_Kx8) == kQ4KTileBytes, "ZwaanBlockQ4_Kx8 must be 1152 bytes");
+static_assert(sizeof(ZwaanBlockQ4_Kx8) == kQ4KTileBytes, "ZwaanBlockQ4_Kx8 must be 1184 bytes");
+
+inline size_t q4k_packed_bytes(int64_t k, int64_t m, int64_t experts = 1) {
+    if (k <= 0 || m <= 0 || experts <= 0 || (k % kQ4KBlockSize) != 0 || (m % kQ4KTileRows) != 0) {
+        return 0;
+    }
+    return static_cast<size_t>(experts) * static_cast<size_t>(m / kQ4KTileRows) *
+           static_cast<size_t>(k / kQ4KBlockSize) * sizeof(ZwaanBlockQ4_Kx8);
+}
 
 struct alignas(16) ZwaanBlockQ8_K {
     float   d;
@@ -66,6 +78,15 @@ inline void decode_scale_min_k4(int j, const uint8_t * scales, uint8_t & sc, uin
     } else {
         sc = static_cast<uint8_t>((scales[j + 4] & 0x0Fu) | ((scales[j - 4] >> 6) << 4));
         mn = static_cast<uint8_t>((scales[j + 4] >> 4) | ((scales[j] >> 6) << 4));
+    }
+}
+
+// Exact bijective inverse of decode_scale_min_k4 (re-encodes 8 6-bit scale/min pairs into 12B).
+inline void encode_scale_min_k4(const uint8_t sc[kQ4KSubBlocks], const uint8_t mn[kQ4KSubBlocks], uint8_t scales[kQ4KScaleBytes]) {
+    for (int j = 0; j < 4; ++j) {
+        scales[j]     = static_cast<uint8_t>((sc[j] & 63u) | ((sc[j + 4] >> 4) << 6));
+        scales[j + 4] = static_cast<uint8_t>((mn[j] & 63u) | ((mn[j + 4] >> 4) << 6));
+        scales[j + 8] = static_cast<uint8_t>((sc[j + 4] & 0x0Fu) | ((mn[j + 4] & 0x0Fu) << 4));
     }
 }
 

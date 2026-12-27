@@ -295,14 +295,16 @@ void materialize_cpu_repack_tensors(
         const bool can_q4k = (out_native_q4k_store != nullptr && out_native_q4k_map != nullptr);
         for (const auto & pt : cpu_list) {
             if (is_native_q40_candidate(pt) || (can_q4k && is_native_q4k_candidate(pt))) {
-                const uint64_t rsz = pt.desc->nbytes;
-                if (rsz > std::numeric_limits<uint64_t>::max() - total_repack_bytes) {
+                const uint64_t rsz = (pt.tensor->type == GGML_TYPE_Q4_K)
+                    ? static_cast<uint64_t>(q4k::q4k_packed_bytes(pt.tensor->ne[0], pt.tensor->ne[1], pt.tensor->ne[2]))
+                    : pt.desc->nbytes;
+                if (rsz == 0 || rsz > std::numeric_limits<uint64_t>::max() - total_repack_bytes) {
                     repack_overflow = true;
                     break;
                 }
                 repack_list.push_back(pt);
                 total_repack_bytes += rsz;
-                max_source_bytes = std::max<uint64_t>(max_source_bytes, rsz);
+                max_source_bytes = std::max<uint64_t>(max_source_bytes, pt.desc->nbytes);
             } else {
                 std_cpu_list.push_back(pt);
             }
@@ -342,8 +344,9 @@ void materialize_cpu_repack_tensors(
             }
             if (pt.tensor->type == GGML_TYPE_Q4_K) {
                 auto b = std::make_unique<NativeQ4KBinding>();
+                const size_t expected_bytes = q4k::q4k_packed_bytes(pt.tensor->ne[0], pt.tensor->ne[1], pt.tensor->ne[2]);
                 if (!b->tensor.pack_from_raw(raw_ptr, pt.tensor->ne[0], pt.tensor->ne[1], pt.tensor->ne[2]) ||
-                    b->tensor.nbytes() != pt.desc->nbytes) {
+                    expected_bytes == 0 || b->tensor.nbytes() != expected_bytes) {
                     return out;
                 }
                 b->op_ctx = q4k::CustomQ4KMatMulCtx{&b->tensor, simd};

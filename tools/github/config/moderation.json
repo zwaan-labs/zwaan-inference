@@ -1,0 +1,48 @@
+{
+  "schema_version": "zwaan.github.moderation.v1",
+  "status": "staged_for_owner_approval",
+  "auto_apply": false,
+  "repository": "zwaan-labs/zwaan-inference",
+  "telemetry_policy": "zero_mandatory_or_hidden_telemetry",
+  "approval_note": "Owner must review and apply any GitHub Web UI / org-level settings manually. Agents must never mutate live moderation, ruleset, or security settings without explicit owner approval.",
+  "interaction_limits": {
+    "default_state": "none",
+    "escalation_presets": [
+      {
+        "scenario": "drive_by_spam_spike",
+        "limit": "existing_users",
+        "duration": "24_hours"
+      },
+      {
+        "scenario": "sustained_brigading_or_harassment",
+        "limit": "contributors_only",
+        "duration": "7_days"
+      }
+    ],
+    "rule": "Re-evaluate and lift limits promptly when disruption subsides."
+  },
+  "actions_fork_security": {
+    "fork_pull_request_workflows_from_outside_collaborators": "require_approval_for_all_outside_collaborators",
+    "workflow_default_permissions": "read",
+    "mitigates_issue": "#18 (shared GitHub Actions integration_id 15368 check-name spoofing)"
+  },
+  "comment_and_thread_moderation": {
+    "allowed_hide_reasons": ["SPAM", "ABUSE", "OFF_TOPIC", "DUPLICATE", "OUTDATED", "RESOLVED"],
+    "lock_reasons": ["off-topic", "too heated", "resolved", "spam"],
+    "prefer_minimize_with_reason_over_delete": true,
+    "preserve_technical_critiques_and_negative_benchmarks": true
+  },
+  "pr_and_issue_policy": {
+    "auto_close_over_limit_prs": false,
+    "pr_limit_policy_workflow": ".github/workflows/pr-policy.yml",
+    "blank_issues_enabled": false,
+    "require_code_of_conduct_for_all_participants": true,
+    "code_of_conduct_contact": "memineminm120@gmail.com"
+  },
+  "discussions_moderation": {
+    "allow_community_hardware_reports": true,
+    "move_bug_reports_to_issues": true,
+    "move_usage_questions_to_q_and_a": true,
+    "remove_secrets_or_private_paths_promptly": true
+  }
+}

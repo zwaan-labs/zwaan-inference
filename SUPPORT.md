@@ -29,4 +29,24 @@ When requesting help, attach anonymized output from:
 zwaan doctor --json
 ```
 
-Strip personal paths, tokens, or proprietary prompts before posting.
+Strip personal paths, tokens, or proprietary prompts before posting. Zwaan sends **no mandatory or hidden telemetry**; all diagnostic commands run strictly locally.
+
+## Support Expectations
+
+Zwaan Inference is currently maintained by a single Lead Maintainer (see [GOVERNANCE.md](GOVERNANCE.md)) on a **best-effort community basis**:
+
+- **No SLA:** Open-source issues and discussions carry no guaranteed response or resolution timeline. Commercial support or SLAs apply only under a separate written agreement.
+- **Triage priority order:**
+  1. Security vulnerabilities (private disclosure via [SECURITY.md](SECURITY.md) only)
+  2. Correctness defects, data corruption, crashes, or resource-safety failures
+  3. Measured regressions on verified platforms
+  4. Hardware compatibility bugs and reproducible reports ([Community Hardware Validation Program](docs/community/hardware-validation-program.md))
+  5. Documentation, accessibility ([ACCESSIBILITY.md](ACCESSIBILITY.md)), and feature requests
+- **Actionable reports get faster triage:** Include exact commit/version, anonymized `zwaan doctor --json`, minimal reproduction command, and separated cold/warm measurements where applicable.
+
+## Maintenance-Mode & Release Lifecycle Policy
+
+- **Pre-release (`0.1.0-alpha.x` / `0.1.0-beta.x`):** Fixes target the latest pre-release branch; older pre-releases do not receive backports.
+- **Maintenance-first after stable release:** Once a major engineering cycle stabilizes and ships, Zwaan enters a **maintenance-first** period focused on bug fixes, security patches, correctness/safety issues, and OS/driver/dependency compatibility rather than speculative rewrites.
+- **New major cycles:** Major new engine sprints start only when justified by real user demand, verified hardware opportunities, or meaningful research findings.
+- **Deprecations & breaking changes:** Public C99 ABI changes require an explicit RFC and maintainer approval; existing safety floors and fail-closed defaults are preserved.

@@ -272,7 +272,7 @@ See [Building from Source](docs/installation/building-from-source.md) for:
 
 ## Contributing
 
-Contributions, hardware reports, and reproducible benchmarks are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md), [AI_POLICY.md](AI_POLICY.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [GOVERNANCE.md](GOVERNANCE.md). AI-assisted and AI-generated contributions are welcome under the same technical accountability and verification standards as human-written code (see [AI_POLICY.md](AI_POLICY.md)).
+Contributions, hardware reports, and reproducible benchmarks are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md), [SUPPORT.md](SUPPORT.md), [ACCESSIBILITY.md](ACCESSIBILITY.md), [AI_POLICY.md](AI_POLICY.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), [GOVERNANCE.md](GOVERNANCE.md), the [Community Hardware Validation Program](docs/community/hardware-validation-program.md), and the [Community Standards & Moderation Checklist](docs/community/moderation-and-community-checklist.md). AI-assisted and AI-generated contributions are welcome under the same technical accountability and verification standards as human-written code (see [AI_POLICY.md](AI_POLICY.md)).
 
 Community discussions live on [GitHub Discussions](https://github.com/zwaan-labs/zwaan-inference/discussions):
 [Hardware Reports](https://github.com/zwaan-labs/zwaan-inference/discussions/categories/hardware-reports) ·

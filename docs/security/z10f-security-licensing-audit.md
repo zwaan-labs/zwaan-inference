@@ -1,7 +1,7 @@
 # Z10-Final F8 Security, Licensing & Supply Chain Audit
 
 - **Branch / Worktree:** `sprint/z10f-consolidate` (`scratch/wt-zwaan-z10f-consolidate`)
-- **Base Commit:** `e5c3b3f97e4716f85dccf45314a1054b13dc6be1`
+- **Evaluated Integrated Commit:** `17ff7fc92a57c40aa08547e3890e8a198ce5fd3e` (initial pass at `e5c3b3f97e4716f85dccf45314a1054b13dc6be1`)
 - **Prior Baseline:** [`docs/security/b5-security-provenance-report.md`](b5-security-provenance-report.md) (`b9894d9c`) and [`docs/security/counsel-checklist.md`](counsel-checklist.md) (`Z10B-42`).
 - **Hard Guardrails Honored:** Zero license term or ownership changes; zero remote settings/ruleset/signing mutations; zero new runtime dependencies; `pyproject.toml`, `rust/Cargo.toml`, `LICENSE` untouched.
 
@@ -14,7 +14,7 @@
 
 | Metric | Value | Evidence / Status |
 |---|---|---|
-| Tracked files checked (`verify_provenance.py`) | `1,000` files, `0` errors (`7/7` checks PASS) | `[VERIFIED]` `verify_provenance.py` + `--self-test` (`6` negative cases) |
+| Tracked files checked (`verify_provenance.py`) | `1,094` files at `17ff7fc`, `0` errors (`7/7` checks PASS; `1,000` at `e5c3b3f` baseline) | `[VERIFIED]` `verify_provenance.py` + `--self-test` (`6` negative cases) |
 | Git commits / signature status (`%G?`) | `583` total: `335 E` (signed, key absent locally), `248 N` (unsigned) | `[VERIFIED]` `git rev-list --count HEAD`, `git log --format='%G?'` |
 | Git tags / signed tags | `32` total, **`0` signed** | `[VERIFIED]` `git for-each-ref refs/tags` + `git tag -v` |
 | `rust/Cargo.lock` packages | `149` total (`3` workspace: `zwaan-cli`, `zwaan-core`, `zwaand`; `146` `crates.io`) | `[VERIFIED]` `tomllib` parse |
@@ -23,7 +23,7 @@
 | Secret & credential regex scan | **`0` hits** (`AKIA`, `ghp_`, `github_pat_`, `sk-`, `pypi-`, `hf_`, `xox*`, private key blocks) | `[VERIFIED]` `verify_provenance.py` + extended `git grep` |
 | Telemetry/analytics SDK scan | **`0` hits** in `engine/`, `include/`, `rust/`, `zwaan/`, `tools/` | `[VERIFIED]` `verify_provenance.py` |
 | Root `LICENSES/` standard SPDX texts | Added `LICENSES/Apache-2.0.txt` (`sha256:028fc602...`) and `LICENSES/MIT.txt` (`sha256:ea28fbf9...`), verbatim copies of `.reuse/LICENSES/*` | `[VERIFIED]` `sha256sum`; upstream `reuse lint` binary **`NOT_TESTED`** locally |
-| SBOM generator (`generate_sbom.py`) | CycloneDX 1.5 + SPDX 2.3 deterministic for fixed `SOURCE_DATE_EPOCH`; full Rust lockfile digest added to `serialNumber` seed | `[VERIFIED]` `--self-test` (`cdx_sha256=ddd58a2b6c7c`, `spdx_sha256=e1575854f56b`) |
+| SBOM generator (`generate_sbom.py`) | CycloneDX 1.5 + SPDX 2.3 deterministic for fixed `SOURCE_DATE_EPOCH`; full Rust lockfile digest added to `serialNumber` seed | `[VERIFIED]` `--self-test` at `17ff7fc` (`cdx_sha256=144d6c093436`, `spdx_sha256=69c4db35493a`; prior `e5c3b3f` baseline `ddd58a2b6c7c`/`e1575854f56b`) |
 | Interim patch `ggml-cpu-q40-repack-pr33386.patch` | `SHA-256 9b1f8482839d0d8ec8a4fde5467b59a4d9e6818dd2c781d7bf3937d08be94fdb` | `[VERIFIED]` `verify_provenance.py` |
 | Reference patch `integrations/llama.cpp/argus.patch` | `SHA-256 8fbb1280b88efb3a9d1bf24b4f58478459992e6ba00d4d4be891866185a97acf` (excluded from sdist/wheel/ZIP/tarball/Docker runtime) | `[VERIFIED]` `MANIFEST.in` + `sdist` listing |
 | GitHub Actions SHA pinning | `100%` of `uses:` pinned to 40-char immutable SHAs across all 16 workflows | `[VERIFIED]` `test_workflows_sha_pinning_permissions_and_pr_target_safety` |

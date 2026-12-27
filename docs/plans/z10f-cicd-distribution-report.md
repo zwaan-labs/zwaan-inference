@@ -1,7 +1,7 @@
 # Z10-Final F9 CI/CD & Distribution Readiness Report
 
 - **Branch / Worktree:** `sprint/z10f-consolidate` (`scratch/wt-zwaan-z10f-consolidate`)
-- **Base Commit:** `e5c3b3f97e4716f85dccf45314a1054b13dc6be1`
+- **Evaluated Integrated Commit:** `17ff7fc92a57c40aa08547e3890e8a198ce5fd3e` (initial pass at `e5c3b3f97e4716f85dccf45314a1054b13dc6be1`)
 - **Hard Guardrails Honored:** Zero CI gates weakened; zero version bumps (`pyproject.toml`, `rust/Cargo.toml` read-only); zero PyPI/GitHub publishes, tags, or remote mutations; zero fabricated GPU/platform passes.
 
 ---
@@ -78,6 +78,20 @@ All **16** workflows under `.github/workflows/` pin `uses:` actions to immutable
 | `python3 tools/packaging/generate_sbom.py --self-test` | **`PASS`** (`rust_pkgs=149`, `py_runtime_deps=0`, `cdx_sha256=ddd58a2b6c7c`, `spdx_sha256=e1575854f56b`) | Includes `SOURCE_DATE_EPOCH` determinism + variation check. |
 | `bash -n scripts/*.sh` | **`PASS`** (7/7 scripts) | Matches hardened `ci.yml:141`. |
 | `python3 scripts/compare_kv_tiers.py --self-test` + `pytest -q tests/test_eval_kat_paired_risk.py` | **`PASS`** (`3 passed, 4 subtests passed`) | Existing evidence helpers intact. |
+
+### 2.6 Step 3 Final Integrated Gate (`17ff7fc`, Fresh CPU-Only `-j 2` Builds)
+
+| Check | Exact Output / Artifact | Result |
+|---|---|---|
+| `verify_provenance.py` + `--self-test` | `7/7 PASS`, `files_checked=1094`, `errors=0`, `negative_cases=6` | **`PASS`** |
+| `generate_sbom.py --self-test` | `rust_pkgs=149, py_runtime_deps=0, ggml_rev=1579b0254527, pr33386_sha256=9b1f8482839d, cdx_sha256=144d6c093436, spdx_sha256=69c4db35493a` | **`PASS`** |
+| Strict C99 ABI compile | `cc -std=c99 -Wall -Wextra -Werror -Iinclude tests/cpp/test_zwaan_c99_abi.c -ldl` | **`PASS`** |
+| `pytest -q` (5 files, loopback `NO_PROXY`) | `test_import_hygiene`, `test_python_client`, `test_ci_workflows`, `test_pr_policy`, `test_compatibility_registry` → **`91 passed in 3.18s`** | **`PASS`** |
+| Fresh integrated C++ native build (`-j 2`) | `libzwaan_native_{core,runtime,engine}.so` (`1m 31s`, GCC 16.2.1, reusing `z66-results/build-ggml-pr33386/bin`): **`47/47`** `zwaan_*` symbols, `RUNPATH [$ORIGIN]`, zero `libllama`/`libgomp`/`argus`/`cuda` | **`PASS`** |
+| Fresh integrated Rust release build (`--offline -j 2`) | `zwaan` (`6,231.7 KiB` stripped), `zwaand` (`8,025.5 KiB` stripped) (`2m 24s`) | **`PASS`** |
+| Clean `sdist` (`MANIFEST.in`) | `zwaan_inference-0.1.0b5.tar.gz` (**`745K`**, `sha256: eb398ec8ccee53a5ad1953feb6c764d09b23a1455e317a1f8c4d72090a5f6218`); includes `zwaan_arch_catalog_{dense,moe}.cpp`, `zwaan_ssm_ops.{h,cpp}`, `zwaan_rwkv_ops.cpp`, `zwaan_encoder_ops.cpp`, `LICENSES/*`; zero legacy/reference files | **`PASS`** |
+| Clean `linux_x86_64` wheel | `zwaan_inference-0.1.0b5-py3-none-linux_x86_64.whl` (**`14.37 MiB`**, `libs=19`, `bins=2`, `sha256: 6224c61c866121975e89be83a929b078b37747a4f2665711adc01ff7467b11bc`) | **`PASS`** |
+| Fresh venv install → smoke → uninstall | `runtime_reqs == []`, `zwaan 0.1.0-beta.5` / `zwaand 0.1.0-beta.5`, `from zwaan import PagedKvParams`, `NativeEngine` (`zwaan_native`, `cpu`, `capability_flags=316`, zero `libllama`/`libgomp` in `/proc/self/maps`), clean uninstall (`zwaan` unimportable, entry points removed) | **`PASS`** |
 
 ---
 

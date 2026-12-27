@@ -1,8 +1,8 @@
 {
   "schema_version": "zwaan.z10f_project2_reconciliation.v1",
-  "generated_at_utc": "2026-12-27T15:43:14Z",
-  "mode": "READ_ONLY_AUDIT_PLAN_ONLY",
-  "evaluated_commit": "f953b45ad4bf5604691e26c5f5ac10f6e90c2766",
+  "generated_at_utc": "2026-12-27T16:23:00Z",
+  "mode": "APPLIED_AND_VERIFIED",
+  "evaluated_commit": "1dd2329faad906e330368e60b2b33b63e10a56e4",
   "project": {
     "org": "zwaan-labs",
     "number": 2,
@@ -47,16 +47,7 @@
     "pr_cards_missing_area": 50,
     "pr_cards_missing_target_release": 61
   },
-  "missing_board_items": [
-    {
-      "type": "PullRequest",
-      "number": 2,
-      "state": "MERGED",
-      "title": "feat: introduce Zwaan Inference 0.1.0-alpha.1 and independent native GGUF execution",
-      "url": "https://github.com/zwaan-labs/zwaan-inference/pull/2",
-      "action": "Optionally add PR #2 (merged 2026-12-18 before Auto-add workflow) and set Status=Done"
-    }
-  ],
+  "missing_board_items": [],
   "new_field_options_recommended": {
     "field_name": "Target Release",
     "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls",
@@ -146,10 +137,22 @@
     "UNRESOLVED": 22
   },
   "owner_closure_candidates_at_head": [
-    32,
-    39,
-    60,
-    61
+    {
+      "number": 60,
+      "closure_readiness": "READY_TO_CLOSE_ON_MAIN_MERGE"
+    },
+    {
+      "number": 32,
+      "closure_readiness": "READY_TO_CLOSE_ON_MAIN_MERGE"
+    },
+    {
+      "number": 61,
+      "closure_readiness": "ALL_CORE_AC_MET_OWNER_CLOSE_CANDIDATE"
+    },
+    {
+      "number": 39,
+      "closure_readiness": "KEEP_OPEN_MANDATORY_AC_REMAINING"
+    }
   ],
   "registry_counts_at_head": {
     "total": 159,
@@ -180,6 +183,115 @@
       "UNSUPPORTED": 58
     }
   },
+  "remote_issues_closed": 0,
+  "pr2_item_added": {
+    "number": 2,
+    "item_id": "PVTI_lADOFhLmYs4BwSTbzhVkNeg",
+    "status_after": "Done",
+    "command": "gh project item-add 2 --owner zwaan-labs --url https://github.com/zwaan-labs/zwaan-inference/pull/2"
+  },
+  "inventory_summary_after": {
+    "total_items": 107,
+    "issue_cards": 44,
+    "pr_cards": 63,
+    "issues_missing_from_board": [],
+    "prs_missing_from_board": [],
+    "duplicate_cards": 0,
+    "draft_cards": 0,
+    "auto_close_issue_enabled": false,
+    "all_status_before": {
+      "Done": 71,
+      "Inbox": 5,
+      "Testing": 6,
+      "In Review": 3,
+      "Backlog": 19,
+      "Ready": 1,
+      "In Progress": 1
+    },
+    "all_status_after": {
+      "Done": 72,
+      "In Review": 8,
+      "Testing": 17,
+      "Backlog": 8,
+      "In Progress": 2
+    },
+    "open_issue_status_after": {
+      "Testing": 17,
+      "In Review": 8,
+      "Backlog": 8,
+      "In Progress": 2
+    },
+    "closed_issue_status_after": {
+      "Done": 9
+    },
+    "open_issues_marked_done": 0
+  },
+  "applied_change_count": 61,
+  "verified_mismatches": 0,
+  "unexpected_diffs": 0,
+  "applied_changes": [
+    {"index": 1, "issue_number": 18, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhSrjUY", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Inbox", "after": "In Review", "option_id": "4968ff47", "rc": 0, "elapsed_s": 1.03, "verified_after": true},
+    {"index": 2, "issue_number": 18, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhSrjUY", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 1.63, "verified_after": true},
+    {"index": 3, "issue_number": 26, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7Iw", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": "v0.1.0-beta.1", "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 0.86, "verified_after": true},
+    {"index": 4, "issue_number": 27, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7PQ", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": "v0.1.0-beta.1", "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 1.17, "verified_after": true},
+    {"index": 5, "issue_number": 28, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7VY", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": "v0.1.0-beta.1", "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 1.17, "verified_after": true},
+    {"index": 6, "issue_number": 29, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7a0", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "In Review", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 1.16, "verified_after": true},
+    {"index": 7, "issue_number": 30, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7iY", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 0.76, "verified_after": true},
+    {"index": 8, "issue_number": 32, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7r8", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Inbox", "after": "In Review", "option_id": "4968ff47", "rc": 0, "elapsed_s": 0.85, "verified_after": true},
+    {"index": 9, "issue_number": 32, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7r8", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 1.09, "verified_after": true},
+    {"index": 10, "issue_number": 33, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7w4", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 1.01, "verified_after": true},
+    {"index": 11, "issue_number": 34, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE71Y", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 0.97, "verified_after": true},
+    {"index": 12, "issue_number": 35, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE79A", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Testing", "after": "Backlog", "option_id": "f75ad846", "rc": 0, "elapsed_s": 0.86, "verified_after": true},
+    {"index": 13, "issue_number": 35, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE79A", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 2.89, "verified_after": true},
+    {"index": 14, "issue_number": 36, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8Ck", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Testing", "after": "Backlog", "option_id": "f75ad846", "rc": 0, "elapsed_s": 1.46, "verified_after": true},
+    {"index": 15, "issue_number": 36, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8Ck", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 0.91, "verified_after": true},
+    {"index": 16, "issue_number": 37, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8Hc", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Inbox", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 1.25, "verified_after": true},
+    {"index": 17, "issue_number": 37, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8Hc", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 2.05, "verified_after": true},
+    {"index": 18, "issue_number": 38, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8NQ", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Ready", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 2.19, "verified_after": true},
+    {"index": 19, "issue_number": 39, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8Rs", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 0.89, "verified_after": true},
+    {"index": 20, "issue_number": 41, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8b4", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "In Review", "option_id": "4968ff47", "rc": 0, "elapsed_s": 0.8, "verified_after": true},
+    {"index": 21, "issue_number": 44, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE9I0", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Inbox", "after": "Backlog", "option_id": "f75ad846", "rc": 0, "elapsed_s": 1.05, "verified_after": true},
+    {"index": 22, "issue_number": 44, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE9I0", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 3.02, "verified_after": true},
+    {"index": 23, "issue_number": 45, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE9PA", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 3.6, "verified_after": true},
+    {"index": 24, "issue_number": 49, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTNoLk", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "In Review", "option_id": "4968ff47", "rc": 0, "elapsed_s": 4.62, "verified_after": true},
+    {"index": 25, "issue_number": 49, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTNoLk", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "before": "P2", "after": "P3", "option_id": "13945dc4", "rc": 0, "elapsed_s": 3.14, "verified_after": true},
+    {"index": 26, "issue_number": 49, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTNoLk", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "None (CPU only)", "option_id": "585dff8f", "rc": 0, "elapsed_s": 1.99, "verified_after": true},
+    {"index": 27, "issue_number": 50, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTNoYM", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "before": "P2", "after": "P3", "option_id": "13945dc4", "rc": 0, "elapsed_s": 1.29, "verified_after": true},
+    {"index": 28, "issue_number": 50, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTNoYM", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "None (CPU only)", "option_id": "585dff8f", "rc": 0, "elapsed_s": 1.99, "verified_after": true},
+    {"index": 29, "issue_number": 51, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODJU", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 3.91, "verified_after": true},
+    {"index": 30, "issue_number": 51, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODJU", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "NVIDIA GPU", "option_id": "3fd14898", "rc": 0, "elapsed_s": 2.45, "verified_after": true},
+    {"index": 31, "issue_number": 52, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODV4", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": "v0.1.0-beta.1", "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 2.4, "verified_after": true},
+    {"index": 32, "issue_number": 52, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODV4", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "NVIDIA GPU", "option_id": "3fd14898", "rc": 0, "elapsed_s": 1.3, "verified_after": true},
+    {"index": 33, "issue_number": 53, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODZc", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 1.6, "verified_after": true},
+    {"index": 34, "issue_number": 53, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODZc", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "NVIDIA GPU", "option_id": "3fd14898", "rc": 0, "elapsed_s": 1.03, "verified_after": true},
+    {"index": 35, "issue_number": 54, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODdk", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 1.35, "verified_after": true},
+    {"index": 36, "issue_number": 54, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODdk", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "None (CPU only)", "option_id": "585dff8f", "rc": 0, "elapsed_s": 0.96, "verified_after": true},
+    {"index": 37, "issue_number": 55, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODiA", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "NVIDIA GPU", "option_id": "3fd14898", "rc": 0, "elapsed_s": 0.99, "verified_after": true},
+    {"index": 38, "issue_number": 59, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRups", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "In Progress", "option_id": "47fc9ee4", "rc": 0, "elapsed_s": 1.07, "verified_after": true},
+    {"index": 39, "issue_number": 59, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRups", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "None (CPU only)", "option_id": "585dff8f", "rc": 0, "elapsed_s": 0.96, "verified_after": true},
+    {"index": 40, "issue_number": 60, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRuwY", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "In Review", "option_id": "4968ff47", "rc": 0, "elapsed_s": 1.17, "verified_after": true},
+    {"index": 41, "issue_number": 60, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRuwY", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "None (CPU only)", "option_id": "585dff8f", "rc": 0, "elapsed_s": 1.09, "verified_after": true},
+    {"index": 42, "issue_number": 61, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRu1Q", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "In Review", "option_id": "4968ff47", "rc": 0, "elapsed_s": 1.53, "verified_after": true},
+    {"index": 43, "issue_number": 61, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRu1Q", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "NVIDIA GPU ≥ 8 GB", "option_id": "b2c95387", "rc": 0, "elapsed_s": 0.87, "verified_after": true},
+    {"index": 44, "issue_number": 67, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTwdHQ", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "before": "P1", "after": "P3", "option_id": "13945dc4", "rc": 0, "elapsed_s": 0.9, "verified_after": true},
+    {"index": 45, "issue_number": 69, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTwdec", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 0.74, "verified_after": true},
+    {"index": 46, "issue_number": 71, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y7g", "field_name": "Area", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlk", "before": null, "after": "Native Engine", "option_id": "ad94f842", "rc": 0, "elapsed_s": 0.92, "verified_after": true},
+    {"index": 47, "issue_number": 71, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y7g", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 0.91, "verified_after": true},
+    {"index": 48, "issue_number": 72, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y9s", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "before": "P2", "after": "P3", "option_id": "13945dc4", "rc": 0, "elapsed_s": 0.98, "verified_after": true},
+    {"index": 49, "issue_number": 72, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y9s", "field_name": "Area", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlk", "before": null, "after": "Native Engine", "option_id": "ad94f842", "rc": 0, "elapsed_s": 1.4, "verified_after": true},
+    {"index": 50, "issue_number": 72, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y9s", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 1.31, "verified_after": true},
+    {"index": 51, "issue_number": 81, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhUQiuU", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "before": null, "after": "P2", "option_id": "9e8faf85", "rc": 0, "elapsed_s": 1.14, "verified_after": true},
+    {"index": 52, "issue_number": 81, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhUQiuU", "field_name": "Area", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlk", "before": null, "after": "Rust Control Plane", "option_id": "aa2192b7", "rc": 0, "elapsed_s": 1.64, "verified_after": true},
+    {"index": 53, "issue_number": 81, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhUQiuU", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "Windows", "option_id": "b8688f73", "rc": 0, "elapsed_s": 1.61, "verified_after": true},
+    {"index": 54, "issue_number": 94, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVCFaU", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "before": null, "after": "P3", "option_id": "13945dc4", "rc": 0, "elapsed_s": 3.49, "verified_after": true},
+    {"index": 55, "issue_number": 94, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVCFaU", "field_name": "Area", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlk", "before": null, "after": "Rust Control Plane", "option_id": "aa2192b7", "rc": 0, "elapsed_s": 0.76, "verified_after": true},
+    {"index": 56, "issue_number": 94, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVCFaU", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "None (CPU only)", "option_id": "585dff8f", "rc": 0, "elapsed_s": 1.33, "verified_after": true},
+    {"index": 57, "issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Inbox", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 0.82, "verified_after": true},
+    {"index": 58, "issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "before": null, "after": "P2", "option_id": "9e8faf85", "rc": 0, "elapsed_s": 0.92, "verified_after": true},
+    {"index": 59, "issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Area", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlk", "before": null, "after": "Memory Planner", "option_id": "1268d85f", "rc": 0, "elapsed_s": 0.75, "verified_after": true},
+    {"index": 60, "issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 1.04, "verified_after": true},
+    {"index": 61, "issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "NVIDIA GPU", "option_id": "3fd14898", "rc": 0, "elapsed_s": 3.64, "verified_after": true}
+  ],
   "proposed_changes": [
     {"issue_number": 18, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhSrjUY", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Inbox", "proposed_value": "In Review", "proposed_option_id": "4968ff47", "reason": "ec940cf Risk 1 + 1f01bf4 Risk 2 fixed; Risk 3 (dedicated App / outside-collaborator approval) & protect-main remain APPROVAL_BLOCKED"},
     {"issue_number": 18, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhSrjUY", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": null, "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Post-v0.1.0 CI hardening unless maintainer chooses to configure dedicated App"},

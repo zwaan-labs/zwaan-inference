@@ -237,6 +237,33 @@ target_link_directories(zwaan_native_engine PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${Z
 target_link_libraries(zwaan_native_engine PRIVATE zwaan_native_runtime zwaan_native_core ggml ggml-base ${CMAKE_DL_LIBS} ${ZWAAN_PLATFORM_LIBS})
 zwaan_configure_shared_target(zwaan_native_engine FALSE)
 
+# [Z10F-W4-MM-BEGIN]
+add_library(zwaan_mm_objs OBJECT
+    src/zwaan_mm_loader.cpp
+    src/zwaan_mm_vision.cpp
+    src/zwaan_mm_fusion.cpp
+    src/zwaan_mm_abi.cpp
+)
+target_compile_definitions(zwaan_mm_objs PRIVATE ZWAAN_MM_BUILD=1)
+target_compile_options(zwaan_mm_objs PRIVATE ${ZWAAN_ABI_VIS_FLAGS})
+target_include_directories(zwaan_mm_objs
+    PUBLIC
+        "${ZWAAN_REPO_ROOT}/include"
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+)
+
+add_library(zwaan_mm_ext SHARED $<TARGET_OBJECTS:zwaan_mm_objs>)
+if(NOT MSVC AND NOT APPLE)
+    target_link_options(zwaan_mm_ext PRIVATE -Wl,--allow-shlib-undefined)
+endif()
+target_link_directories(zwaan_mm_ext PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+target_link_libraries(zwaan_mm_ext PRIVATE zwaan_native_runtime zwaan_native_core ggml ggml-base ${CMAKE_DL_LIBS} ${ZWAAN_PLATFORM_LIBS})
+zwaan_configure_shared_target(zwaan_mm_ext FALSE)
+# [Z10F-W4-MM-END]
+
 # ---------- Legacy ARGUS Compatibility Shared Libraries (transition) ----------
 
 if(ZWAAN_BUILD_LEGACY_ARGUS_LIBS)
@@ -386,4 +413,17 @@ if(ZWAAN_BUILD_TESTS)
         target_compile_options(test_zwaan_hybrid_e2e PRIVATE ${ZWAAN_WARN_FLAGS})
     endif()
 # [Z10F-HYBRID-END]
+# [Z10F-W4-MM-BEGIN]
+    add_executable(test_zwaan_mm_sidecar "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_mm_sidecar.cpp")
+    target_include_directories(test_zwaan_mm_sidecar PRIVATE
+        "${ZWAAN_REPO_ROOT}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_mm_sidecar PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_mm_sidecar PRIVATE zwaan_mm_ext zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_mm_sidecar PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+# [Z10F-W4-MM-END]
 endif()

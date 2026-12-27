@@ -133,6 +133,24 @@ enum class ArchKind : uint8_t {
     Nanbeige      = 107,
     GroveMoe      = 108,
 // [Z10F-C2-DENSE-END]
+// [Z10F-W4-MM-BEGIN]
+    MmLlava         = 190,
+    MmPixtral       = 191,
+    MmQwen2Vl       = 192,
+    MmQwen3Vl       = 193,
+    MmQwen3VlMoe    = 194,
+    MmMiniCpmV      = 195,
+    MmInternVl      = 196,
+    MmMoondream     = 197,
+    MmClipMmproj    = 198,
+    MmCogVlm        = 199,
+    MmHunyuanVl     = 200,
+    MmDeepSeek2Ocr  = 201,
+    MmPaddleOcr     = 202,
+    MmGemma3n       = 203,
+    MmMllama        = 204,
+    MmChameleon     = 205,
+// [Z10F-W4-MM-END]
 };
 
 const char * arch_kind_name(ArchKind kind);

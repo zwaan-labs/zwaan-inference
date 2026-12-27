@@ -377,7 +377,9 @@ def _remote_ref_parity(args: argparse.Namespace) -> int:
         subprocess.check_call(["g++", "-std=c++17", "-O2", f"-I{llama_src / 'include'}", f"-I{llama_src / 'ggml/include'}",
                                str(lprobe_src), f"-L{lbuild / 'bin'}", f"-Wl,-rpath,{lbuild / 'bin'}", "-lllama", "-lggml", "-lggml-base", "-o", str(lprobe_bin)], timeout=120)
         subprocess.check_call(["g++", "-std=c++17", "-O2", f"-I{work / 'src_cand/include'}",
-                               str(zprobe_src), f"-L{work / 'build_cand/out'}", f"-Wl,-rpath,{work / 'build_cand/out'}", "-lzwaan_native_engine", "-o", str(zprobe_bin)], timeout=120)
+                               str(zprobe_src), f"-L{work / 'build_cand/out'}", f"-L{work / 'ggml_backend'}",
+                               f"-Wl,-rpath,{work / 'build_cand/out'}", f"-Wl,-rpath,{work / 'ggml_backend'}",
+                               "-lzwaan_native_engine", "-lggml", "-lggml-base", "-o", str(zprobe_bin)], timeout=120)
 
         lenv = zw._run_env(lbuild, lbuild / "bin")
         lenv["LD_LIBRARY_PATH"] = f"{lbuild / 'bin'}:{lenv['LD_LIBRARY_PATH']}"

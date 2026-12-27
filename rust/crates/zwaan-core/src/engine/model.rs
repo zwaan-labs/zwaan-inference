@@ -44,6 +44,7 @@ impl NativeModel {
             model_size_bytes: 0,
             arch_name: [0; 64],
         };
+        // SAFETY: `self.inner.raw` is a live model handle and `raw` is an initialized versioned out-struct.
         let st = unsafe { (self.syms().model_get_info)(self.inner.raw.as_ptr(), &mut raw) };
         check_status(self.syms(), st)?;
         Ok(ModelInfo {
@@ -90,6 +91,7 @@ impl NativeModel {
             _ => None,
         };
 
+        // SAFETY: `context_default_params` takes no pointers and returns a POD default struct by value.
         let mut raw_params = unsafe { (self.syms().context_default_params)() };
         raw_params.n_ctx = params.n_ctx;
         raw_params.n_batch = params.n_batch;
@@ -145,6 +147,7 @@ impl NativeModel {
                 Some(s) if !s.trim().is_empty() => Some(to_cstring(s)?),
                 _ => None,
             };
+            // SAFETY: `paged_kv_default_params` takes no pointers and returns a POD default struct by value.
             let mut raw_pkv = unsafe { def_fn() };
             if pkv.block_size > 0 {
                 raw_pkv.block_size = pkv.block_size;
@@ -157,8 +160,10 @@ impl NativeModel {
             raw_pkv.max_cached_blocks = pkv.max_cached_blocks;
             raw_pkv.model_revision = c_rev.as_ref().map_or(ptr::null(), |s| s.as_ptr());
             raw_pkv.adapter_id = c_adp.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+            // SAFETY: `self.inner.raw`, `raw_params`, `raw_pkv` (and C strings it borrows), and `raw_ctx` remain valid for this synchronous call.
             unsafe { create_paged(self.inner.raw.as_ptr(), &raw_params, &raw_pkv, &mut raw_ctx) }
         } else {
+            // SAFETY: `self.inner.raw`, `raw_params` (and C strings it borrows), and `raw_ctx` remain valid for this synchronous call.
             unsafe {
                 (self.syms().context_create)(self.inner.raw.as_ptr(), &raw_params, &mut raw_ctx)
             }
@@ -188,6 +193,7 @@ impl NativeModel {
         parse_special: bool,
     ) -> EngineResult<Vec<i32>> {
         let mut needed: usize = 0;
+        // SAFETY: Null output buffer with cap 0 queries required token count into `needed` while `text` remains valid.
         let st = unsafe {
             (self.syms().tokenize)(
                 self.inner.raw.as_ptr(),
@@ -208,6 +214,7 @@ impl NativeModel {
         }
         let mut out = vec![0i32; needed];
         let mut written: usize = 0;
+        // SAFETY: `out` is allocated for `out.len()` elements and `text`/`written` remain valid for this synchronous call.
         let st = unsafe {
             (self.syms().tokenize)(
                 self.inner.raw.as_ptr(),
@@ -228,6 +235,7 @@ impl NativeModel {
     pub fn token_to_piece_bytes(&self, token: i32, special: bool) -> EngineResult<Vec<u8>> {
         let mut stack_buf = [0u8; 64];
         let mut len: usize = 0;
+        // SAFETY: `stack_buf` is writable for `stack_buf.len()` bytes and `len` is a valid stack local.
         let st = unsafe {
             (self.syms().token_to_piece)(
                 self.inner.raw.as_ptr(),
@@ -246,6 +254,7 @@ impl NativeModel {
         }
         let mut heap_buf = vec![0u8; len];
         let mut written: usize = 0;
+        // SAFETY: `heap_buf` is writable for `heap_buf.len()` bytes and `written` is a valid stack local.
         let st = unsafe {
             (self.syms().token_to_piece)(
                 self.inner.raw.as_ptr(),
@@ -268,6 +277,7 @@ impl NativeModel {
         unparse_special: bool,
     ) -> EngineResult<String> {
         let mut needed: usize = 0;
+        // SAFETY: Null output buffer with cap 0 queries required byte count into `needed` while `tokens` remains valid.
         let st = unsafe {
             (self.syms().detokenize)(
                 self.inner.raw.as_ptr(),
@@ -288,6 +298,7 @@ impl NativeModel {
         }
         let mut buf = vec![0u8; needed];
         let mut written: usize = 0;
+        // SAFETY: `buf` is writable for `buf.len()` bytes and `tokens`/`written` remain valid for this synchronous call.
         let st = unsafe {
             (self.syms().detokenize)(
                 self.inner.raw.as_ptr(),
@@ -306,6 +317,7 @@ impl NativeModel {
     }
 
     pub fn is_eog(&self, token: i32) -> bool {
+        // SAFETY: `self.inner.raw` is a live model handle under `&self`.
         unsafe { (self.syms().token_is_eog)(self.inner.raw.as_ptr(), token) }
     }
 
@@ -332,6 +344,7 @@ impl NativeModel {
             .collect();
 
         let mut needed: usize = 0;
+        // SAFETY: `c_tmpl`, `c_msgs`, and `raw_msgs` outlive this synchronous sizing query (null output, cap 0).
         let st = unsafe {
             (self.syms().apply_chat_template)(
                 self.inner.raw.as_ptr(),
@@ -351,6 +364,7 @@ impl NativeModel {
         }
         let mut buf = vec![0u8; needed + 1];
         let mut written: usize = 0;
+        // SAFETY: `buf` is writable for `buf.len()` bytes (`needed + 1`) and all borrowed C strings outlive this synchronous call.
         let st = unsafe {
             (self.syms().apply_chat_template)(
                 self.inner.raw.as_ptr(),

@@ -62,6 +62,8 @@ impl Drop for NativeContext {
             let mut guard = self.cancel.handle.lock().unwrap_or_else(|e| e.into_inner());
             *guard = None;
         }
+        // SAFETY: `self.raw` is a live context handle owned uniquely by `self`; `Drop` runs once
+        // and clears `self.cancel.handle` above so no concurrent cancel call can race `context_free`.
         unsafe { (self.model.engine.syms.context_free)(self.raw.as_ptr()) };
     }
 }
@@ -78,22 +80,26 @@ impl NativeContext {
     }
 
     pub fn is_invalid(&self) -> bool {
+        // SAFETY: `self.raw` is a valid non-null context handle borrowed for `&self` (`!Sync`).
         unsafe { (self.syms().context_is_invalid)(self.raw.as_ptr()) }
     }
 
     pub fn reset(&mut self) -> EngineResult<()> {
         self.cancel.cancelled.store(false, Ordering::Release);
+        // SAFETY: `self.raw` is uniquely borrowed via `&mut self` and remains valid for the call.
         let st = unsafe { (self.syms().context_reset)(self.raw.as_ptr()) };
         check_status(self.syms(), st)
     }
 
     pub fn kv_rollback(&mut self, seq_id: i32, pos_min: i32, pos_max: i32) -> EngineResult<()> {
+        // SAFETY: `self.raw` is uniquely borrowed via `&mut self` and remains valid for the call.
         let st = unsafe { (self.syms().kv_rollback)(self.raw.as_ptr(), seq_id, pos_min, pos_max) };
         check_status(self.syms(), st)
     }
 
     pub fn kv_seq_pos_max(&self, seq_id: i32) -> EngineResult<i32> {
         let mut out_pos: i32 = -1;
+        // SAFETY: `self.raw` is valid for `&self` (`!Sync`) and `out_pos` is a valid writable stack local.
         let st = unsafe { (self.syms().kv_seq_pos_max)(self.raw.as_ptr(), seq_id, &mut out_pos) };
         check_status(self.syms(), st)?;
         Ok(out_pos)
@@ -106,6 +112,7 @@ impl NativeContext {
         pos_start: i32,
         compute_last_logits: bool,
     ) -> EngineResult<()> {
+        // SAFETY: `self.raw` is uniquely borrowed via `&mut self`; `tokens` is valid for `tokens.len()` reads.
         let st = unsafe {
             (self.syms().eval_prefill)(
                 self.raw.as_ptr(),
@@ -126,6 +133,7 @@ impl NativeContext {
         pos: i32,
         compute_logits: bool,
     ) -> EngineResult<()> {
+        // SAFETY: `self.raw` is uniquely borrowed via `&mut self` and remains valid for the call.
         let st = unsafe {
             (self.syms().eval_decode)(self.raw.as_ptr(), seq_id, token, pos, compute_logits)
         };
@@ -157,6 +165,8 @@ impl NativeContext {
             logits_mask: logits_mask.map_or(ptr::null(), |m| m.as_ptr()),
             n_tokens: tokens.len(),
         };
+        // SAFETY: `self.raw` is uniquely borrowed via `&mut self`; `view` and all non-null slice pointers
+        // were length-checked above to hold at least `view.n_tokens` elements for the call duration.
         let st = unsafe { (self.syms().eval_batch)(self.raw.as_ptr(), &view) };
         check_status(self.syms(), st)
     }
@@ -171,6 +181,7 @@ impl NativeContext {
             _pad: 0,
             generation: 0,
         };
+        // SAFETY: `self.raw` is valid for `&self` (`!Sync`) and `view` is a valid initialized out-struct.
         let st = unsafe {
             (self.syms().context_get_logits_view)(self.raw.as_ptr(), output_index, &mut view)
         };
@@ -196,6 +207,7 @@ impl NativeContext {
             message: "loaded engine library does not export zwaan_seq_create".to_string(),
         })?;
         let mut out_seq_id: i32 = -1;
+        // SAFETY: `self.raw` is uniquely borrowed via `&mut self` and `out_seq_id` is a valid stack local.
         let st = unsafe {
             f(
                 self.raw.as_ptr(),
@@ -212,6 +224,7 @@ impl NativeContext {
             status: EngineStatus::Unsupported,
             message: "loaded engine library does not export zwaan_seq_destroy".to_string(),
         })?;
+        // SAFETY: `self.raw` is uniquely borrowed via `&mut self` and remains valid for the call.
         let st = unsafe { f(self.raw.as_ptr(), seq_id) };
         check_status(self.syms(), st)
     }
@@ -221,6 +234,7 @@ impl NativeContext {
             status: EngineStatus::Unsupported,
             message: "loaded engine library does not export zwaan_seq_reset".to_string(),
         })?;
+        // SAFETY: `self.raw` is uniquely borrowed via `&mut self` and remains valid for the call.
         let st = unsafe { f(self.raw.as_ptr(), seq_id) };
         check_status(self.syms(), st)
     }
@@ -233,6 +247,7 @@ impl NativeContext {
                 status: EngineStatus::Unsupported,
                 message: "loaded engine library does not export zwaan_seq_set_seed".to_string(),
             })?;
+        // SAFETY: `self.raw` is uniquely borrowed via `&mut self` and remains valid for the call.
         let st = unsafe { f(self.raw.as_ptr(), seq_id, seed) };
         check_status(self.syms(), st)
     }
@@ -245,6 +260,8 @@ impl NativeContext {
     ) -> EngineResult<i32> {
         let raw_params = to_raw_sampling(params);
         let mut out_tok: i32 = 0;
+        // SAFETY: `self.raw` is uniquely borrowed via `&mut self`; `raw_params`, `out_tok`, and any
+        // non-null `recent_tokens` pointer stay valid with matching length for the call duration.
         let st = unsafe {
             (self.syms().sample_next)(
                 self.raw.as_ptr(),
@@ -294,6 +311,8 @@ impl NativeContext {
             out_stopped: &mut stopped,
         };
         let mut out_tok: i32 = 0;
+        // SAFETY: `self.raw` is uniquely borrowed via `&mut self`; `raw_ex` (including `stop_tokens` and
+        // `out_stopped`), `recent_tokens` (when non-null), and `out_tok` remain valid for the call.
         let st = unsafe {
             f(
                 self.raw.as_ptr(),
@@ -334,6 +353,7 @@ impl NativeContext {
             vram_free_bytes: 0,
             vram_total_bytes: 0,
         };
+        // SAFETY: `self.raw` is valid for `&self` (`!Sync`) and `raw` is an initialized out-struct.
         let st = unsafe { (self.syms().context_get_telemetry)(self.raw.as_ptr(), &mut raw) };
         check_status(self.syms(), st)?;
         Ok(EngineTelemetry {
@@ -370,6 +390,7 @@ impl NativeContext {
                 message: "loaded engine library does not export zwaan_seq_fork_prefix".to_string(),
             })?;
         let mut reused: i32 = 0;
+        // SAFETY: `self.raw` is uniquely borrowed via `&mut self` and `reused` is a valid stack local.
         let st = unsafe {
             f(
                 self.raw.as_ptr(),
@@ -420,6 +441,7 @@ impl NativeContext {
             evictions: 0,
             reclaims: 0,
         };
+        // SAFETY: `self.raw` is valid for `&self` (`!Sync`) and `raw` is an initialized out-struct.
         let st = unsafe { f(self.raw.as_ptr(), &mut raw) };
         check_status(self.syms(), st)?;
         Ok(PagedKvStats {
@@ -457,6 +479,7 @@ impl NativeContext {
                 status: EngineStatus::Unsupported,
                 message: "loaded engine library does not export zwaan_kv_migrate_seq".to_string(),
             })?;
+        // SAFETY: `self.raw` is uniquely borrowed via `&mut self` and remains valid for the call.
         let st = unsafe { f(self.raw.as_ptr(), seq_id, target_tier) };
         check_status(self.syms(), st)
     }
@@ -485,6 +508,7 @@ impl NativeContext {
             paged_kv_active: false,
             _pad: [0; 4],
         };
+        // SAFETY: `self.raw` is valid for `&self` (`!Sync`) and `raw` is an initialized out-struct.
         let st = unsafe { f(self.raw.as_ptr(), &mut raw) };
         if EngineStatus::from_raw(st) != EngineStatus::Ok {
             return None;

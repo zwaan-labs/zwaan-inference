@@ -172,7 +172,9 @@ MoEStreamStatus NativeMoEStreamer::init(
                            (lw.ffn_gate_up_exps != nullptr || (lw.ffn_gate_exps != nullptr && lw.ffn_up_exps != nullptr));
         if (dst.is_moe) {
             const bool has_z40 = lw.ffn_gate_up_exps_z40 || lw.ffn_gate_exps_z40 ||
-                                 lw.ffn_up_exps_z40 || lw.ffn_down_exps_z40;
+                                 lw.ffn_up_exps_z40 || lw.ffn_down_exps_z40 ||
+                                 lw.ffn_gate_up_exps_z4k || lw.ffn_gate_exps_z4k ||
+                                 lw.ffn_up_exps_z4k || lw.ffn_down_exps_z4k;
             const bool has_cpu_repack =
                 (dst.gate_up_exps && is_cpu_repack_buffer(dst.gate_up_exps->buffer)) ||
                 (dst.gate_exps && is_cpu_repack_buffer(dst.gate_exps->buffer)) ||

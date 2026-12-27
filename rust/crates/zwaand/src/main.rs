@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;

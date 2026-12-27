@@ -220,6 +220,7 @@ struct Options {
     int32_t meta_ctrl = 0;
     std::string prompt_file;
     int32_t cancel_after_tokens = 0;
+    int32_t dump_logits_topk = 0;
 };
 
 } // namespace
@@ -276,6 +277,7 @@ int main(int argc, char ** argv) {
         else if (a == "--meta-ctrl")         opt.meta_ctrl = std::atoi(need().c_str());
         else if (a == "--prompt-file")       opt.prompt_file = need();
         else if (a == "--cancel-after-tokens") opt.cancel_after_tokens = std::atoi(need().c_str());
+        else if (a == "--dump-logits-topk") opt.dump_logits_topk = std::atoi(need().c_str());
         else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); return 2; }
     }
 
@@ -482,6 +484,32 @@ int main(int argc, char ** argv) {
             cancel_reclaim_ms = ms_since(tc0, Clock::now());
         }
 
+        auto capture_topk = [&](int32_t step_idx, std::vector<std::vector<std::pair<int32_t, float>>> & dst) {
+            if (is_warmup || opt.dump_logits_topk <= 0 || step_idx > 1) { return; }
+            const float * lp = runner->logits_data(-1);
+            const int32_t nv = runner->vocab_size();
+            if (!lp || nv <= 0) { return; }
+            const int32_t k = std::min<int32_t>(opt.dump_logits_topk, nv);
+            std::vector<std::pair<int32_t, float>> pairs;
+            pairs.reserve(static_cast<size_t>(k));
+            for (int32_t v = 0; v < nv; ++v) {
+                const float lv = lp[v];
+                if (static_cast<int32_t>(pairs.size()) < k) {
+                    pairs.emplace_back(v, lv);
+                    std::sort(pairs.begin(), pairs.end(), [](const auto & a, const auto & b) {
+                        return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
+                    });
+                } else if (lv > pairs.back().second || (lv == pairs.back().second && v < pairs.back().first)) {
+                    pairs.back() = {v, lv};
+                    std::sort(pairs.begin(), pairs.end(), [](const auto & a, const auto & b) {
+                        return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
+                    });
+                }
+            }
+            dst.push_back(std::move(pairs));
+        };
+        std::vector<std::vector<std::pair<int32_t, float>>> topk_steps;
+
         const auto tp0 = Clock::now();
         ExecResult er = runner->eval_tokens(prompt.data(), prompt.size(), 0, true);
         if (!er.ok()) {
@@ -494,6 +522,7 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "sample_greedy failed: %s\n", er.error.c_str());
             std::exit(1);
         }
+        capture_topk(0, topk_steps);
         const auto tp1 = Clock::now();
         const double ttft_ms = ms_since(tp0, tp1);
 
@@ -517,6 +546,7 @@ int main(int argc, char ** argv) {
                 std::fprintf(stderr, "sample failed at %d: %s\n", g, er.error.c_str());
                 std::exit(1);
             }
+            capture_topk(g, topk_steps);
             const auto ts1 = Clock::now();
             itl_ms.push_back(ms_since(ts0, ts1));
             gen.push_back(tok);
@@ -640,6 +670,7 @@ int main(int argc, char ** argv) {
            << ",\"repack_fadv_evicted_tensors\":" << wstats.repack_fadv_evicted_tensors
            << ",\"repack_fadv_skipped_tensors\":" << wstats.repack_fadv_skipped_tensors
            << ",\"repack_native_q40_tensors\":" << wstats.repack_native_q40_tensors
+           << ",\"repack_native_q4k_tensors\":" << wstats.repack_native_q4k_tensors
            << ",\"ec_fair_rr\":" << (opt.fair_rr != 0 ? 1 : 0)
            << ",\"ec_meta_ctrl\":" << (opt.meta_ctrl != 0 ? 1 : 0)
            << ",\"host_reclaimed_mib\":" << (static_cast<double>(wstats.host_reclaimed_bytes) / (1024.0 * 1024.0));
@@ -760,6 +791,21 @@ int main(int argc, char ** argv) {
                << ",\"hs_moe_hit_launches\":" << hdt.moe_hit_launches
                << ",\"hs_moe_miss_launches\":" << hdt.moe_miss_launches
                << ",\"hs_syncs\":" << hdt.sync_calls;
+        }
+        if (!topk_steps.empty()) {
+            js << ",\"logits_topk\":[";
+            for (size_t s = 0; s < topk_steps.size(); ++s) {
+                if (s) js << ",";
+                const auto & row = topk_steps[s];
+                const double margin = (row.size() >= 2) ? (static_cast<double>(row[0].second) - static_cast<double>(row[1].second)) : 0.0;
+                js << "{\"step\":" << s << ",\"margin\":" << margin << ",\"top\":[";
+                for (size_t j = 0; j < row.size(); ++j) {
+                    if (j) js << ",";
+                    js << "{\"id\":" << row[j].first << ",\"logit\":" << row[j].second << "}";
+                }
+                js << "]}";
+            }
+            js << "]";
         }
         js << ",\"gen_tokens\":[";
         for (size_t k = 0; k < gen.size(); ++k) {

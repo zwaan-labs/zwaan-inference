@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 mod bench;
 mod bench_client;
 mod bench_report;

@@ -518,23 +518,28 @@ ggml_tensor * build_moe_ffn(
     ggml_tensor * w_up   = override_up_exps   ? override_up_exps   : lw.ffn_up_exps;
     ggml_tensor * w_down = override_down_exps ? override_down_exps : lw.ffn_down_exps;
     ggml_tensor * w_ds   = override_down_s    ? override_down_s    : lw.ffn_down_exps_s;
+// [Z10F-C2-NATIVE-BEGIN]
     q40::CustomQ40MatMulCtx * z_gu   = override_gu_exps   ? nullptr : lw.ffn_gate_up_exps_z40;
     q40::CustomQ40MatMulCtx * z_gate = override_gate_exps ? nullptr : lw.ffn_gate_exps_z40;
     q40::CustomQ40MatMulCtx * z_up   = override_up_exps   ? nullptr : lw.ffn_up_exps_z40;
     q40::CustomQ40MatMulCtx * z_down = override_down_exps ? nullptr : lw.ffn_down_exps_z40;
+    q4k::CustomQ4KMatMulCtx * k_gu   = override_gu_exps   ? nullptr : lw.ffn_gate_up_exps_z4k;
+    q4k::CustomQ4KMatMulCtx * k_gate = override_gate_exps ? nullptr : lw.ffn_gate_exps_z4k;
+    q4k::CustomQ4KMatMulCtx * k_up   = override_up_exps   ? nullptr : lw.ffn_up_exps_z4k;
+    q4k::CustomQ4KMatMulCtx * k_down = override_down_exps ? nullptr : lw.ffn_down_exps_z4k;
 
     ggml_tensor * cur_3d = ggml_reshape_3d(ctx, cur, n_embd, 1, n_tokens);
     ggml_tensor * gate = nullptr;
     ggml_tensor * up   = nullptr;
     if (w_gu) {
-        ggml_tensor * gu = build_moe_proj_id(ctx, w_gu, z_gu, cur_3d, selected_experts);
+        ggml_tensor * gu = build_moe_proj_id(ctx, w_gu, z_gu, cur_3d, selected_experts, nullptr, k_gu);
         const int64_t n_ff_exp = gu->ne[0] / 2;
         gate = ggml_view_3d(ctx, gu, n_ff_exp, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], 0);
         up   = ggml_view_3d(ctx, gu, n_ff_exp, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2],
                             static_cast<size_t>(n_ff_exp) * gu->nb[0]);
     } else {
-        gate = build_moe_proj_id(ctx, w_gate, z_gate, cur_3d, selected_experts);
-        up   = build_moe_proj_id(ctx, w_up,   z_up,   cur_3d, selected_experts);
+        gate = build_moe_proj_id(ctx, w_gate, z_gate, cur_3d, selected_experts, nullptr, k_gate);
+        up   = build_moe_proj_id(ctx, w_up,   z_up,   cur_3d, selected_experts, nullptr, k_up);
         if (lw.ffn_gate_exps_b) { gate = ggml_add_id(ctx, gate, lw.ffn_gate_exps_b, selected_experts); }
         if (lw.ffn_up_exps_b)   { up   = ggml_add_id(ctx, up,   lw.ffn_up_exps_b,   selected_experts); }
     }
@@ -543,7 +548,8 @@ ggml_tensor * build_moe_ffn(
     ggml_tensor * h = (clamp_exp > 0.0f && act == FfnActivation::SwiGlu)
         ? ggml_swiglu_clamp(ctx, gate, up, clamp_exp)
         : build_gated_activation(ctx, gate, up, act);
-    ggml_tensor * experts = build_moe_proj_id(ctx, w_down, z_down, h, selected_experts, w_ds); // [n_embd, n_used, n_tokens]
+    ggml_tensor * experts = build_moe_proj_id(ctx, w_down, z_down, h, selected_experts, w_ds, k_down); // [n_embd, n_used, n_tokens]
+// [Z10F-C2-NATIVE-END]
     if (lw.ffn_down_exps_b) {
         experts = ggml_add_id(ctx, experts, lw.ffn_down_exps_b, selected_experts);
     }

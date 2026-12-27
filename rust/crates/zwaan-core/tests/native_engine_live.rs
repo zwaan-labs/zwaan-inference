@@ -554,6 +554,7 @@ fn loaded_images_contain_libllama() -> bool {
             fn _dyld_image_count() -> u32;
             fn _dyld_get_image_name(image_index: u32) -> *const std::os::raw::c_char;
         }
+        // SAFETY: dyld APIs return static NUL-terminated image names valid while images remain loaded; pointers are null-checked.
         unsafe {
             let count = _dyld_image_count();
             for i in 0..count {

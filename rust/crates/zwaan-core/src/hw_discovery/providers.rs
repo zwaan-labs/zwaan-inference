@@ -370,6 +370,7 @@ pub fn query_nvml_by_bus_ids(active_bus_ids: &[String]) -> BTreeMap<String, Nvml
     }
     let _nvml_guard = NVML_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(lib) = NVML_LIB
+        // SAFETY: Loading the system NVML shared library once and retaining it in a static `OnceLock` so resolved symbols stay valid for process lifetime.
         .get_or_init(|| unsafe {
             libloading::Library::new("libnvidia-ml.so.1")
                 .or_else(|_| libloading::Library::new("libnvidia-ml.so"))
@@ -380,6 +381,7 @@ pub fn query_nvml_by_bus_ids(active_bus_ids: &[String]) -> BTreeMap<String, Nvml
         return map;
     };
 
+    // SAFETY: NVML function signatures match the stable C ABI, `NVML_LOCK` serializes init/shutdown, and all output pointers are valid stack locals.
     unsafe {
         let Ok(init) = lib.get::<unsafe extern "C" fn() -> NvmlReturn>(b"nvmlInit_v2") else {
             return map;

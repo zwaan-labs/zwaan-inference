@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod adaptive_control;
 pub mod calibration;
 pub mod capabilities;

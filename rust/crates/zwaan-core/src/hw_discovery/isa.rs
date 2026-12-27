@@ -109,10 +109,12 @@ pub fn detect_cpu_isa_detailed() -> CpuIsaDetailed {
         #[cfg(target_arch = "x86_64")]
         use std::arch::x86_64::{__cpuid_count, _xgetbv};
 
+        // SAFETY: CPUID leaf (0, 0) is universally supported on x86/x86_64.
         #[allow(unused_unsafe)]
         let max_leaf = unsafe { __cpuid_count(0, 0) }.eax;
         #[allow(unused_unsafe)]
         let leaf1_ecx = if max_leaf >= 1 {
+            // SAFETY: Guarded by `max_leaf >= 1`.
             unsafe { __cpuid_count(1, 0) }.ecx
         } else {
             0
@@ -125,6 +127,7 @@ pub fn detect_cpu_isa_detailed() -> CpuIsaDetailed {
             0
         };
         let (l7_0_eax, l7_0_ebx, l7_0_ecx) = if max_leaf >= 7 {
+            // SAFETY: Guarded by `max_leaf >= 7`.
             #[allow(unused_unsafe)]
             let r = unsafe { __cpuid_count(7, 0) };
             (r.eax, r.ebx, r.ecx)
@@ -132,6 +135,7 @@ pub fn detect_cpu_isa_detailed() -> CpuIsaDetailed {
             (0, 0, 0)
         };
         let l7_1_eax = if max_leaf >= 7 && l7_0_eax >= 1 {
+            // SAFETY: Guarded by `max_leaf >= 7 && l7_0_eax >= 1`.
             #[allow(unused_unsafe)]
             unsafe { __cpuid_count(7, 1) }.eax
         } else {

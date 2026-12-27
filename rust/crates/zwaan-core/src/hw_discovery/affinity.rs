@@ -21,6 +21,7 @@ pub fn pin_current_thread_to_cpus(cpu_ids: &[usize]) -> bool {
             fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u64) -> i32;
         }
         let mut allowed = [0u64; CPU_SET_WORDS];
+        // SAFETY: `pid = 0` queries the calling thread; `allowed` is a valid writable 128-byte `cpu_set_t` buffer.
         if unsafe { sched_getaffinity(0, CPU_SET_BYTES, allowed.as_mut_ptr()) } != 0 {
             return false;
         }
@@ -37,6 +38,7 @@ pub fn pin_current_thread_to_cpus(cpu_ids: &[usize]) -> bool {
         if added == 0 {
             return false;
         }
+        // SAFETY: `pid = 0` targets the calling thread; `target` is a valid 128-byte initialized subset of `allowed`.
         unsafe { sched_setaffinity(0, CPU_SET_BYTES, target.as_ptr()) == 0 }
     }
     #[cfg(windows)]
@@ -55,6 +57,7 @@ pub fn pin_current_thread_to_cpus(cpu_ids: &[usize]) -> bool {
         if mask == 0 {
             return false;
         }
+        // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle and `mask` is non-zero.
         unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) != 0 }
     }
     #[cfg(not(any(target_os = "linux", windows)))]

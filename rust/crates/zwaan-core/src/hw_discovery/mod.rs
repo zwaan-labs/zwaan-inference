@@ -286,14 +286,17 @@ pub fn detect_cpu_isa() -> CpuIsaCapabilities {
             #[cfg(target_arch = "x86_64")]
             use std::arch::x86_64::{__cpuid_count, _xgetbv};
             // Older Rust toolchains mark __cpuid_count unsafe while newer ones make it safe.
+            // SAFETY: CPUID leaf (0, 0) is always supported on x86/x86_64.
             #[allow(unused_unsafe)]
             let max_leaf = unsafe { __cpuid_count(0, 0) }.eax;
+            // SAFETY: Guarded by `max_leaf >= 1`.
             #[allow(unused_unsafe)]
             let osxsave = max_leaf >= 1 && (unsafe { __cpuid_count(1, 0) }.ecx & (1 << 27)) != 0;
             // SAFETY: _xgetbv(0) is only invoked after confirming CPUID leaf 1 ECX.OSXSAVE (bit 27).
             let os_avx512 = osxsave && xcr0_supports_avx512_state(unsafe { _xgetbv(0) });
-            #[allow(unused_unsafe)]
             let leaf7_1_eax = if os_avx512 && max_leaf >= 7 {
+                // SAFETY: Guarded by `max_leaf >= 7` and `os_avx512`.
+                #[allow(unused_unsafe)]
                 unsafe { __cpuid_count(7, 1) }.eax
             } else {
                 0

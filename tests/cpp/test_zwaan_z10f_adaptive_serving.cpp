@@ -9,6 +9,7 @@
 #include "zwaan_kv_policy.h"
 #include "zwaan_mgpu_transfer.h"
 #include "zwaan_native_q40.h"
+#include "zwaan_native_q4k.h"
 #include "zwaan_repack_loader.h"
 #include "zwaan_sequence_boundary.h"
 #include "ggml.h"
@@ -335,6 +336,169 @@ void test_cpu_repack_helper_null_safe() {
     check(!is_host_or_cpu_repack_buffer(nullptr), "is_host_or_cpu_repack_buffer(nullptr) is false");
 }
 
+double cosine_sim_vec(const float * a, const float * b, size_t n) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+        na  += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+        nb  += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    return (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+}
+
+double max_abs_diff_vec(const float * a, const float * b, size_t n) {
+    double d = 0.0;
+    for (size_t i = 0; i < n; ++i) { d = std::max(d, std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]))); }
+    return d;
+}
+
+void test_native_q4k_repack_and_simd_parity() {
+    using namespace zwaan::native::q4k;
+    constexpr int64_t K = 512;
+    constexpr int64_t M = 32;
+    constexpr int64_t E = 2;
+    constexpr int64_t N = 13;
+
+    std::vector<float> w_f32(static_cast<size_t>(E * M * K));
+    std::vector<float> x_f32(static_cast<size_t>(N * K));
+    uint64_t seed = 0xCAFEBABE12345678ULL;
+    auto rnd = [&]() -> float {
+        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+        return (static_cast<float>(seed & 0xFFFFu) / 32768.0f - 1.0f) * 0.25f;
+    };
+    for (auto & v : w_f32) { v = rnd(); }
+    for (auto & v : x_f32) { v = rnd(); }
+
+    const size_t exp_raw_bytes = ggml_row_size(GGML_TYPE_Q4_K, K) * static_cast<size_t>(M);
+    std::vector<uint8_t> raw_q4k(static_cast<size_t>(E) * exp_raw_bytes);
+    for (int64_t e = 0; e < E; ++e) {
+        ggml_quantize_chunk(
+            GGML_TYPE_Q4_K,
+            w_f32.data() + static_cast<size_t>(e * M * K),
+            raw_q4k.data() + static_cast<size_t>(e) * exp_raw_bytes,
+            0, M, K, nullptr);
+    }
+
+    OwnedQ4KTensor owned;
+    check(owned.pack_from_raw(raw_q4k.data(), K, M, E), "Q4_K pack_from_raw succeeds");
+    check(owned.nbytes() == raw_q4k.size(), "ZwaanBlockQ4_Kx8 has exact 1.000x payload size");
+    check((reinterpret_cast<uintptr_t>(owned.tiles.data()) % 64u) == 0u,
+          "ZwaanBlockQ4_Kx8 tile buffer is 64-byte aligned for GGML CPU wrapper");
+
+    OwnedQ4KTensor bad;
+    check(!bad.pack_from_raw(raw_q4k.data(), K, M, std::numeric_limits<int64_t>::max() / 2),
+          "Q4_K pack_from_raw rejects overflowing expert count");
+    check(!bad.pack_from_raw(raw_q4k.data(), 128, M, 1),
+          "Q4_K pack_from_raw rejects non-256-aligned K");
+
+    std::vector<uint8_t> rt(exp_raw_bytes, 0);
+    unpack_zwaan_8x8_to_q4_k(owned.expert_tiles(1), rt.data(), K, M);
+    check(std::memcmp(rt.data(), raw_q4k.data() + exp_raw_bytes, exp_raw_bytes) == 0,
+          "ZwaanBlockQ4_Kx8 pack/unpack bit-exact round-trip");
+
+    // Q8_K quantizer parity across Scalar / AVX2 / AVX-512.
+    const size_t nq = static_cast<size_t>(N * (K / kQ4KBlockSize));
+    std::vector<ZwaanBlockQ8_K> qs(nq), qa2(nq), qa5(nq);
+    quantize_zwaan_q8_k_scalar(x_f32.data(), qs.data(), K, N);
+    quantize_f32_to_zwaan_q8_k_isa(x_f32.data(), qa2.data(), K, N, Q4KSimdBackend::Avx2);
+    quantize_f32_to_zwaan_q8_k_isa(x_f32.data(), qa5.data(), K, N, Q4KSimdBackend::Avx512);
+    bool q8_ok = true;
+    for (size_t i = 0; i < nq; ++i) {
+        if (std::memcmp(qs[i].bsums, qa2[i].bsums, sizeof(qs[i].bsums)) != 0 ||
+            std::memcmp(qs[i].qs, qa2[i].qs, sizeof(qs[i].qs)) != 0 ||
+            std::memcmp(qs[i].bsums, qa5[i].bsums, sizeof(qs[i].bsums)) != 0 ||
+            std::memcmp(qs[i].qs, qa5[i].qs, sizeof(qs[i].qs)) != 0) {
+            q8_ok = false;
+        }
+    }
+    check(q8_ok, "Q8_K quantizer SIMD matches Scalar bit-exact (qs + bsums)");
+
+    // Matmul parity across Scalar / AVX2 / AVX-512 / selected backend vs FP32 ref.
+    std::vector<float> y_ref(static_cast<size_t>(N * M), 0.0f);
+    std::vector<float> y_sc(static_cast<size_t>(N * M), 0.0f);
+    std::vector<float> y_a2(static_cast<size_t>(N * M), 0.0f);
+    std::vector<float> y_a5(static_cast<size_t>(N * M), 0.0f);
+    std::vector<float> y_sel(static_cast<size_t>(N * M), 0.0f);
+    const auto sel = select_q4k_simd_backend();
+    matmul_q4_k_ref_f32(raw_q4k.data(), x_f32.data(), y_ref.data(), K, M, N);
+    matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_sc.data(), K, M, N, 0, M / 8, Q4KSimdBackend::Scalar);
+    matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_a2.data(), K, M, N, 0, M / 8, Q4KSimdBackend::Avx2);
+    matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_a5.data(), K, M, N, 0, M / 8, Q4KSimdBackend::Avx512);
+    matmul_zwaan_q4_kx8_q8_k_slice(owned.expert_tiles(0), qs.data(), y_sel.data(), K, M, N, 0, M / 8, sel);
+    const double cos_sc = cosine_sim_vec(y_ref.data(), y_sc.data(), y_ref.size());
+    const double mad_a2 = max_abs_diff_vec(y_sc.data(), y_a2.data(), y_sc.size());
+    const double mad_a5 = max_abs_diff_vec(y_sc.data(), y_a5.data(), y_sc.size());
+    const double mad_sl = max_abs_diff_vec(y_sc.data(), y_sel.data(), y_sc.size());
+    check(cos_sc >= 0.9999, "Q4_Kx8 Scalar vs FP32 ref cosine >= 0.9999");
+    check(mad_a2 < 1e-4 && mad_a5 < 1e-4 && mad_sl < 1e-4,
+          "Q4_Kx8 SIMD backends match Scalar (mad < 1e-4)");
+    std::printf("D04_Q4K_PARITY: cos_sc_vs_f32=%.8f mad_avx2=%.3e mad_avx512=%.3e mad_%s=%.3e\n",
+                cos_sc, mad_a2, mad_a5, q4k_simd_backend_name(sel), mad_sl);
+
+    // Graph parity vs unmodified GGML CPU ggml_mul_mat + MoE scaled mul_mat_id.
+    ensure_ggml_backends_loaded();
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_t cpu_be = cpu_dev ? ggml_backend_dev_init(cpu_dev, nullptr) : nullptr;
+    check(cpu_be != nullptr, "init CPU backend for Q4_K graph test");
+    if (!cpu_be) { return; }
+
+    ggml_context * ctx = ggml_init({16u * 1024u * 1024u, nullptr, false});
+    check(ctx != nullptr, "ggml_init for Q4_K graph test");
+    if (ctx) {
+        OwnedQ4KTensor w0;
+        check(w0.pack_from_raw(raw_q4k.data(), K, M, 1), "Q4_K dense pack_from_raw");
+        CustomQ4KMatMulCtx op0{&w0, sel};
+        ggml_tensor * wg = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, K, M);
+        std::memcpy(wg->data, raw_q4k.data(), exp_raw_bytes);
+        ggml_tensor * xg = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 4);
+        std::memcpy(xg->data, x_f32.data(), static_cast<size_t>(4 * K) * sizeof(float));
+        ggml_tensor * y_gg = ggml_mul_mat(ctx, wg, xg);
+        ggml_tensor * y_zw = build_zwaan_q4k_custom_mul_mat(ctx, xg, &op0);
+        ggml_tensor * x3d  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, 1, 2);
+        check(build_zwaan_q4k_custom_mul_mat(ctx, x3d, &op0) == nullptr, "Q4_K dense rejects 3D x_f32");
+
+        // MoE mul_mat_id with non-contiguous [1, E] scale_as.
+        CustomQ4KMatMulCtx opm{&owned, sel};
+        ggml_tensor * xm  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
+        std::memcpy(xm->data, x_f32.data(), static_cast<size_t>(K) * sizeof(float));
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 1);
+        static_cast<int32_t *>(ids->data)[0] = 0;
+        static_cast<int32_t *>(ids->data)[1] = 1;
+        ggml_tensor * sb = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2, E);
+        static_cast<float *>(sb->data)[0] = 2.0f;  static_cast<float *>(sb->data)[1] = 999.0f;
+        static_cast<float *>(sb->data)[2] = -3.0f; static_cast<float *>(sb->data)[3] = 888.0f;
+        ggml_tensor * snc = ggml_view_2d(ctx, sb, 1, E, 2 * sizeof(float), 0);
+        ggml_tensor * ym = build_zwaan_q4k_custom_mul_mat_id(ctx, xm, ids, &opm, snc);
+        ggml_tensor * ym_unscaled = build_zwaan_q4k_custom_mul_mat_id(ctx, xm, ids, &opm, nullptr);
+
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, y_gg);
+        ggml_build_forward_expand(gf, y_zw);
+        ggml_build_forward_expand(gf, ym);
+        ggml_build_forward_expand(gf, ym_unscaled);
+        check(ggml_backend_graph_compute(cpu_be, gf) == GGML_STATUS_SUCCESS,
+              "Q4_K dense + MoE custom graph compute succeeds");
+        const double cos_gg = cosine_sim_vec(
+            static_cast<const float *>(y_gg->data),
+            static_cast<const float *>(y_zw->data),
+            static_cast<size_t>(4 * M));
+        check(cos_gg >= 0.9999, "Q4_K custom op matches unmodified GGML Q4_K mul_mat (cos >= 0.9999)");
+
+        const float * up = static_cast<const float *>(ym_unscaled->data);
+        const float * sp = static_cast<const float *>(ym->data);
+        bool sc_ok = true;
+        for (int64_t r = 0; r < M; ++r) {
+            if (std::fabs(sp[r] - up[r] * 2.0f) > 1e-4f ||
+                std::fabs(sp[M + r] - up[M + r] * (-3.0f)) > 1e-4f) {
+                sc_ok = false;
+            }
+        }
+        check(sc_ok, "Q4_K MoE mul_mat_id applies strided [1, n_exp] scale_as accurately");
+        ggml_free(ctx);
+    }
+    ggml_backend_free(cpu_be);
+}
+
 } // namespace
 
 int main() {
@@ -345,6 +509,7 @@ int main() {
     test_mgpu_offset_p2p_falls_back_cleanly();
     test_kv_policy_standard_no_silent_promote();
     test_cpu_repack_helper_null_safe();
+    test_native_q4k_repack_and_simd_parity();
     std::printf("test_zwaan_z10f_adaptive_serving: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

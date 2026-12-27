@@ -24,10 +24,13 @@ pub(crate) fn read_ram_metrics_macos() -> Option<RamMetrics> {
 
     let mut page_size: usize = 0;
     let mut avail_bytes: u64 = 0;
+    // SAFETY: `mach_host_self` takes no pointer args and returns the host send right.
     let host = unsafe { mach_host_self() };
+    // SAFETY: `page_size` is a valid writable stack local.
     if unsafe { host_page_size(host, &mut page_size) } == KERN_SUCCESS && page_size > 0 {
         let mut vm_buf = [0u32; 64];
         let mut count = HOST_VM_INFO64_COUNT;
+        // SAFETY: `vm_buf` (64 u32s) exceeds `HOST_VM_INFO64_COUNT` (38 u32s), and `count` is a valid stack local.
         if unsafe { host_statistics64(host, HOST_VM_INFO64, vm_buf.as_mut_ptr(), &mut count) }
             == KERN_SUCCESS
         {

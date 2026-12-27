@@ -40,6 +40,7 @@ pub(super) struct EngineInner {
 
 // SAFETY: `zwaan_engine_t` is documented thread-safe for concurrent discovery and model loads.
 unsafe impl Send for EngineInner {}
+// SAFETY: `zwaan_engine_t` is documented thread-safe for concurrent discovery and model loads.
 unsafe impl Sync for EngineInner {}
 
 impl Drop for EngineInner {
@@ -56,6 +57,7 @@ pub(super) struct ModelInner {
 
 // SAFETY: `zwaan_model_t` is immutable after load and safe for read-sharing across contexts.
 unsafe impl Send for ModelInner {}
+// SAFETY: `zwaan_model_t` is immutable after load and safe for read-sharing across contexts.
 unsafe impl Sync for ModelInner {}
 
 impl Drop for ModelInner {
@@ -74,6 +76,8 @@ pub(super) struct CancelState {
 // SAFETY: `zwaan_context_cancel` and `zwaan_context_reset_cancel` are lock-free atomic operations
 // safe from any thread while `handle` is still `Some` (cleared before `zwaan_context_free`).
 unsafe impl Send for CancelState {}
+// SAFETY: `zwaan_context_cancel` and `zwaan_context_reset_cancel` are lock-free atomic operations
+// safe from any thread while `handle` is still `Some` (cleared before `zwaan_context_free`).
 unsafe impl Sync for CancelState {}
 
 /// Thread-safe, UAF-proof cancellation handle for an active `NativeContext`.
@@ -87,6 +91,7 @@ impl CancelToken {
         self.state.cancelled.store(true, Ordering::Release);
         let guard = self.state.handle.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ptr) = *guard {
+            // SAFETY: `self.state.handle` holds a live context pointer while locked (`NativeContext::drop` clears it under this mutex before freeing).
             unsafe { (self.state.engine.syms.context_cancel)(ptr.as_ptr()) };
         }
     }
@@ -95,6 +100,7 @@ impl CancelToken {
         self.state.cancelled.store(false, Ordering::Release);
         let guard = self.state.handle.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ptr) = *guard {
+            // SAFETY: `self.state.handle` holds a live context pointer while locked (`NativeContext::drop` clears it under this mutex before freeing).
             unsafe { (self.state.engine.syms.context_reset_cancel)(ptr.as_ptr()) };
         }
     }
@@ -137,11 +143,13 @@ impl NativeEngine {
     ) -> EngineResult<Self> {
         let syms =
             ZwaanEngineSymbols::load_for(impl_kind, lib_path).map_err(EngineError::LibraryLoad)?;
+        // SAFETY: `engine_default_params` takes no pointers and returns a POD default struct by value.
         let mut raw_params = unsafe { (syms.engine_default_params)() };
         raw_params.quiet_logs = params.quiet_logs;
         raw_params.enable_timing = params.enable_timing;
 
         let mut raw: *mut ffi::zwaan_engine_t = ptr::null_mut();
+        // SAFETY: `raw_params` and `raw` are valid stack locals for the synchronous C99 ABI call.
         let st = unsafe { (syms.engine_create)(&raw_params, &mut raw) };
         check_status(&syms, st)?;
         let raw = NonNull::new(raw).ok_or_else(|| EngineError::Native {
@@ -158,6 +166,7 @@ impl NativeEngine {
     }
 
     pub fn abi_version(&self) -> u32 {
+        // SAFETY: Pure C99 ABI getter returning `u32`.
         unsafe { (self.inner.syms.engine_abi_version)() }
     }
 
@@ -170,6 +179,7 @@ impl NativeEngine {
             implementation_name: [0; 64],
             backend_name: [0; 32],
         };
+        // SAFETY: `self.inner.raw` is a live engine handle and `caps` is an initialized versioned out-struct.
         let st = unsafe {
             (self.inner.syms.engine_get_capabilities)(self.inner.raw.as_ptr(), &mut caps)
         };
@@ -183,6 +193,7 @@ impl NativeEngine {
 
     pub fn discover_devices(&self) -> EngineResult<Vec<DeviceInfo>> {
         let mut count: usize = 0;
+        // SAFETY: Null array with cap 0 queries required device count into `count` per C99 ABI.
         let st = unsafe {
             (self.inner.syms.engine_discover_devices)(
                 self.inner.raw.as_ptr(),
@@ -213,6 +224,7 @@ impl NativeEngine {
             count
         ];
         let mut written = count;
+        // SAFETY: `raw_devs` holds `raw_devs.len()` initialized elements and `written` is a valid stack local.
         let st = unsafe {
             (self.inner.syms.engine_discover_devices)(
                 self.inner.raw.as_ptr(),
@@ -264,6 +276,7 @@ impl NativeEngine {
             .collect::<EngineResult<_>>()?;
         let override_ptrs: Vec<*const c_char> = c_overrides.iter().map(|s| s.as_ptr()).collect();
 
+        // SAFETY: `model_default_params` takes no pointers and returns a POD default struct by value.
         let mut raw_params = unsafe { (self.inner.syms.model_default_params)() };
         raw_params.n_gpu_layers = params.n_gpu_layers;
         raw_params.n_cpu_moe = params.n_cpu_moe;
@@ -280,6 +293,7 @@ impl NativeEngine {
         raw_params.n_tensor_overrides = override_ptrs.len();
 
         let mut raw_model: *mut ffi::zwaan_model_t = ptr::null_mut();
+        // SAFETY: `c_path`, `c_pci`, `c_overrides`/`override_ptrs`, `raw_params`, and `raw_model` outlive this synchronous C99 ABI call.
         let st = unsafe {
             (self.inner.syms.model_load)(
                 self.inner.raw.as_ptr(),
@@ -310,8 +324,10 @@ pub(super) fn check_status(
     if status == EngineStatus::Ok {
         return Ok(());
     }
+    // SAFETY: `last_error_message` returns a thread-local NUL-terminated static/owned string pointer (or null).
     let msg_ptr = unsafe { (syms.last_error_message)() };
     let message = if !msg_ptr.is_null() {
+        // SAFETY: Verified non-null NUL-terminated thread-local C string from `last_error_message`.
         unsafe { CStr::from_ptr(msg_ptr) }
             .to_string_lossy()
             .into_owned()

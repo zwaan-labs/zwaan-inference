@@ -50,6 +50,7 @@ fn boot_tag() -> u64 {
                 ) -> i32;
             }
             const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+            // SAFETY: `bytes` is a valid stack buffer writable for `bytes.len()` bytes and `BCRYPT_USE_SYSTEM_PREFERRED_RNG` allows a null algorithm handle.
             let status = unsafe {
                 BCryptGenRandom(
                     std::ptr::null_mut(),

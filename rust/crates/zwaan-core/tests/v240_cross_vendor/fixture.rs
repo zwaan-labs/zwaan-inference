@@ -84,6 +84,7 @@ pub(super) fn write_gguf(
             }
             let mut returned: u32 = 0;
             // Mark synthetic multi-GiB GGUF fixture sparse on NTFS so set_len() consumes ~0 disk bytes.
+            // SAFETY: `f` is an open owned file handle and `returned` is a valid writable `u32`.
             unsafe {
                 let ok = DeviceIoControl(
                     f.as_raw_handle(),

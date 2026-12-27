@@ -72,6 +72,15 @@ fn reject_unsupported_inprocess_params(obj: &Map<String, Value>) -> Option<Respo
         "logit_bias",
         "top_logprobs",
         "reasoning_effort",
+        "suffix",
+        "voc",
+        "moe_top_k",
+        "moe_top_k_layers",
+        "think_k",
+        "lora_id",
+        "lora",
+        "zwaan_routing",
+        "argus_routing",
     ] {
         if obj.get(key).is_some_and(|v| !v.is_null()) {
             return Some(openai_error(
@@ -84,6 +93,28 @@ fn reject_unsupported_inprocess_params(obj: &Map<String, Value>) -> Option<Respo
                 ),
             ));
         }
+    }
+    if obj.get("echo").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return Some(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "unsupported_parameter",
+            Some("echo"),
+            "Parameter 'echo' is not supported by the in-process native engine yet (fail-closed; no silent drop).",
+        ));
+    }
+    if obj
+        .get("prompt")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| arr.len() != 1)
+    {
+        return Some(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "unsupported_parameter",
+            Some("prompt"),
+            "Batched 'prompt' arrays with len != 1 are not supported by the in-process native engine yet (fail-closed; no silent drop).",
+        ));
     }
     if obj
         .get("logprobs")
@@ -833,6 +864,12 @@ mod param_tests {
             json!({"top_logprobs": 5}),
             json!({"reasoning_effort": "high"}),
             json!({"response_format": {"type": "json_object"}}),
+            json!({"echo": true}),
+            json!({"suffix": "end"}),
+            json!({"lora_id": 0}),
+            json!({"moe_top_k": 2}),
+            json!({"zwaan_routing": "fast"}),
+            json!({"prompt": ["a", "b"]}),
         ] {
             let obj = payload.as_object().unwrap();
             let resp = reject_unsupported_inprocess_params(obj)
@@ -842,6 +879,8 @@ mod param_tests {
         let ok_obj = json!({
             "response_format": {"type": "text"},
             "logprobs": false,
+            "echo": false,
+            "prompt": ["only-one"],
             "frequency_penalty": 0.3,
             "presence_penalty": 0.2,
         });

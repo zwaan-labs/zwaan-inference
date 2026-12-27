@@ -92,7 +92,9 @@ void materialize_cpu_repack_tensors(
     std::unordered_set<std::string> &                             anon_host_names,
     WeightMaterializeStats &                                      stats,
     std::vector<PendingCpuTensor> &                               out_remaining_cpu,
-    std::vector<std::unique_ptr<NativeQ40Binding>> *              out_native_q40_store = nullptr,
-    std::unordered_map<const ggml_tensor *, q40::CustomQ40MatMulCtx *> * out_native_q40_map = nullptr);
+    std::vector<std::unique_ptr<NativeQ40Binding>> *                     out_native_q40_store = nullptr,
+    std::unordered_map<const ggml_tensor *, q40::CustomQ40MatMulCtx *> * out_native_q40_map = nullptr,
+    std::vector<std::unique_ptr<NativeQ4KBinding>> *                     out_native_q4k_store = nullptr,
+    std::unordered_map<const ggml_tensor *, q4k::CustomQ4KMatMulCtx *> * out_native_q4k_map = nullptr);
 
 } // namespace zwaan::native

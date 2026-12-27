@@ -15,6 +15,9 @@
 #include "zwaan_buffer_pool.h"
 #include "zwaan_gguf_loader.h"
 #include "zwaan_native_q40.h"
+// [Z10F-C2-NATIVE-BEGIN]
+#include "zwaan_native_q4k.h"
+// [Z10F-C2-NATIVE-END]
 #include "zwaan_residency.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -96,6 +99,12 @@ struct Qwen2LayerWeights {
     q40::CustomQ40MatMulCtx * ffn_gate_exps_z40    = nullptr;
     q40::CustomQ40MatMulCtx * ffn_up_exps_z40      = nullptr;
     q40::CustomQ40MatMulCtx * ffn_down_exps_z40    = nullptr;
+    // [Z10F-C2-NATIVE-BEGIN]
+    q4k::CustomQ4KMatMulCtx * ffn_gate_up_exps_z4k = nullptr; // D-04 native Q4_Kx8
+    q4k::CustomQ4KMatMulCtx * ffn_gate_exps_z4k    = nullptr;
+    q4k::CustomQ4KMatMulCtx * ffn_up_exps_z4k      = nullptr;
+    q4k::CustomQ4KMatMulCtx * ffn_down_exps_z4k    = nullptr;
+    // [Z10F-C2-NATIVE-END]
     ggml_tensor * ffn_pre_norm_2     = nullptr; // Gemma 4 MoE expert branch pre-norm
     ggml_tensor * ffn_post_norm_1    = nullptr; // Gemma 4 MoE shared dense post-norm
     ggml_tensor * ffn_post_norm_2    = nullptr; // Gemma 4 MoE expert branch post-norm
@@ -210,6 +219,9 @@ struct WeightMaterializeStats {
     uint32_t repack_fadv_evicted_tensors    = 0;
     uint32_t repack_fadv_skipped_tensors    = 0;
     uint32_t repack_native_q40_tensors      = 0;
+    // [Z10F-C2-NATIVE-BEGIN]
+    uint32_t repack_native_q4k_tensors      = 0;
+    // [Z10F-C2-NATIVE-END]
     uint32_t gpu_buffer_count       = 0;
     uint32_t offloaded_layers       = 0;
     bool     output_on_gpu          = false;
@@ -222,6 +234,13 @@ struct NativeQ40Binding {
     q40::OwnedQ40Tensor     tensor;
     q40::CustomQ40MatMulCtx op_ctx;
 };
+
+// [Z10F-C2-NATIVE-BEGIN]
+struct NativeQ4KBinding {
+    q4k::OwnedQ4KTensor     tensor;
+    q4k::CustomQ4KMatMulCtx op_ctx;
+};
+// [Z10F-C2-NATIVE-END]
 
 struct MaterializeResult {
     bool        ok = false;
@@ -287,6 +306,9 @@ private:
     // 5. gguf_ freed LAST (munmaps file backing only after all wrappers are gone)
     std::unique_ptr<NativeGgufModel>                gguf_;
     std::vector<std::unique_ptr<NativeQ40Binding>>  native_q40_store_;
+    // [Z10F-C2-NATIVE-BEGIN]
+    std::vector<std::unique_ptr<NativeQ4KBinding>>  native_q4k_store_;
+    // [Z10F-C2-NATIVE-END]
     ModelWeightStore                                weight_store_;
     std::unique_ptr<ResidencyController> residency_;
     ggml_context *                       ggml_ctx_   = nullptr;

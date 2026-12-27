@@ -378,14 +378,39 @@ int main() {
                       "D-04 native logits match mmap (cos>=0.9999, top-1 exact)");
             }
         }
-        for (const std::string & skip_path : {q4_k_path, q2_k_path}) {
+        {
+            WeightMaterializeOptions opt_q4k{};
+            opt_q4k.offload_routed_experts = false;
+            opt_q4k.repack_threads = 1;
+            std::unique_ptr<NativeWeightModel> mk_mmap;
+            std::unique_ptr<NativeWeightModel> mk_nat;
+            unsetenv("ZWAAN_CPU_REPACK");
+            auto rm = NativeWeightModel::load(q4_k_path, opt_q4k, mk_mmap);
+            setenv("ZWAAN_CPU_REPACK", "native", 1);
+            auto rn = NativeWeightModel::load(q4_k_path, opt_q4k, mk_nat);
+            check(rm.ok && mk_mmap && rn.ok && mk_nat, "D-04 native Q4_K fixture load ok");
+            if (rm.ok && mk_mmap && rn.ok && mk_nat) {
+                check(mk_nat->stats().repack_native_q40_tensors == 0 &&
+                      mk_nat->stats().repack_native_q4k_tensors == 12 &&
+                      mk_nat->stats().repack_skipped_reason == RepackSkipReason::None,
+                      "D-04 native packs all 12 Q4_K expert tensors");
+                std::vector<float> logits_k_mmap, logits_k_nat;
+                check(run_forward(*mk_mmap, logits_k_mmap), "D-04 mmap Q4_K forward ok");
+                check(run_forward(*mk_nat, logits_k_nat), "D-04 native Q4_K forward ok");
+                check(cos_vec(logits_k_mmap, logits_k_nat) >= 0.9999 &&
+                      argmax(logits_k_mmap) == argmax(logits_k_nat),
+                      "D-04 native Q4_K logits match mmap (cos>=0.9999, top-1 exact)");
+            }
+        }
+        {
             WeightMaterializeOptions opt{};
             opt.offload_routed_experts = false;
             std::unique_ptr<NativeWeightModel> ms;
-            auto rs = NativeWeightModel::load(skip_path, opt, ms);
+            auto rs = NativeWeightModel::load(q2_k_path, opt, ms);
             check(rs.ok && ms && ms->stats().repack_native_q40_tensors == 0 &&
+                  ms->stats().repack_native_q4k_tensors == 0 &&
                   ms->stats().repack_skipped_reason == RepackSkipReason::NoCandidates,
-                  "D-04 native skips non-Q4_0 fixture cleanly: " + skip_path);
+                  "D-04 native skips Q2_K fixture cleanly: " + q2_k_path);
         }
         unsetenv("ZWAAN_CPU_REPACK");
     }

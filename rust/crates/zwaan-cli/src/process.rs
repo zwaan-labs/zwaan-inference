@@ -33,6 +33,7 @@ mod win_proc {
     fn process_image_name(h: Handle) -> Option<String> {
         let mut buf = vec![0u16; 1024];
         let mut len = buf.len() as u32;
+        // SAFETY: `h` is a valid process handle from `OpenProcess`, `buf` is writable for `buf.len()` UTF-16 elements, and `len` points to its initialized capacity.
         let ok = unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) };
         if ok == 0 || len == 0 {
             return None;
@@ -51,6 +52,7 @@ mod win_proc {
     }
 
     pub fn is_pid_alive(pid: u32) -> bool {
+        // SAFETY: Handle from `OpenProcess` is null-checked before use, output pointers are valid stack locals, and `CloseHandle` runs before return.
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() {
@@ -69,6 +71,7 @@ mod win_proc {
     /// Terminate only if executable identity matches zwaan/zwaand/llama-server.
     /// Returns true strictly when termination succeeded and the process exited.
     pub fn terminate_verified_pid(pid: u32, wait_ms: u32) -> bool {
+        // SAFETY: Handle from `OpenProcess` is null-checked before use, output pointers are valid stack locals, and `CloseHandle` runs on every path.
         unsafe {
             let h = OpenProcess(
                 PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
@@ -107,6 +110,7 @@ pub(crate) fn read_live_pid(pid_file: &Path) -> Option<i32> {
     }
     #[cfg(unix)]
     {
+        // SAFETY: `pid > 1` was validated above; signal 0 probes existence without delivering a signal.
         if unsafe { libc::kill(pid, 0) == 0 } {
             Some(pid)
         } else {
@@ -131,16 +135,19 @@ pub(crate) fn stop_pid_file(pid_file: &Path) -> bool {
     };
     #[cfg(unix)]
     {
+        // SAFETY: `pid > 1` was verified live by `read_live_pid`; `SIGTERM` requests clean exit.
         unsafe {
             libc::kill(pid, libc::SIGTERM);
         }
         for _ in 0..60 {
             std::thread::sleep(Duration::from_millis(100));
+            // SAFETY: `pid > 1`; signal 0 probes process existence without side effects.
             if unsafe { libc::kill(pid, 0) != 0 } {
                 let _ = fs::remove_file(pid_file);
                 return true;
             }
         }
+        // SAFETY: `pid > 1` remained alive past the grace period; `SIGKILL` forces exit.
         unsafe {
             libc::kill(pid, libc::SIGKILL);
         }

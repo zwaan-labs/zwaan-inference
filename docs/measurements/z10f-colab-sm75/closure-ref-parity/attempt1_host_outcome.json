@@ -1,0 +1,13 @@
+{
+  "outcome": "INFRASTRUCTURE_ERROR",
+  "error": null,
+  "cand_sha": "7ebc17d339130a1b886c9bb9053c87d3af14de07",
+  "engine_tree_sha": "add0e524d2ccf22cb7242df357c6699f2d695d05",
+  "session": "zwaan-z10f-refparity-sm75",
+  "session_terminated": true,
+  "compute_units_before": 3818.1,
+  "compute_units_after": 3817.92,
+  "compute_units_delta": 0.18,
+  "environment": "COLAB_INDEPENDENT_HW",
+  "is_rtx_3050_ti": false
+}

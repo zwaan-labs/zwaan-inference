@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <vector>
 
 namespace zwaan::native::q40 {
@@ -138,12 +139,31 @@ void matmul_zwaan_q40_avx512_vnni(
     const ZwaanBlockQ4_0x8 * w_tiles, const ZwaanBlockQ8_0 * x_q8, float * y_f32,
     int64_t k, int64_t m, int64_t n_tokens, int64_t tile_beg, int64_t tile_end);
 
+// Standard C++17 64-byte aligned allocator so tile bases satisfy GGML TENSOR_ALIGNMENT (32B)
+// and AVX-512 cache-line alignment while keeping sizeof(ZwaanBlockQ4_0x8) == 144 (1.000x payload).
+template <typename T, size_t Align = 64>
+struct AlignedAllocator {
+    using value_type = T;
+    template <typename U> struct rebind { using other = AlignedAllocator<U, Align>; };
+    AlignedAllocator() noexcept = default;
+    template <typename U> AlignedAllocator(const AlignedAllocator<U, Align> &) noexcept {}
+    T * allocate(size_t n) {
+        if (n == 0) { return nullptr; }
+        return static_cast<T *>(::operator new(n * sizeof(T), std::align_val_t{Align}));
+    }
+    void deallocate(T * p, size_t) noexcept {
+        ::operator delete(p, std::align_val_t{Align});
+    }
+    template <typename U> bool operator==(const AlignedAllocator<U, Align> &) const noexcept { return true; }
+    template <typename U> bool operator!=(const AlignedAllocator<U, Align> &) const noexcept { return false; }
+};
+
 // Owned aligned weight tensor for a 2D [m, k] or 3D [n_experts, m, k] Q4_0 weight matrix.
 struct OwnedQ40Tensor {
-    int64_t                      k          = 0;
-    int64_t                      m          = 0;
-    int64_t                      n_experts  = 1;
-    std::vector<ZwaanBlockQ4_0x8> tiles; // 64B-aligned via operator new / posix_memalign wrapper or aligned alloc
+    int64_t                                          k          = 0;
+    int64_t                                          m          = 0;
+    int64_t                                          n_experts  = 1;
+    std::vector<ZwaanBlockQ4_0x8, AlignedAllocator<ZwaanBlockQ4_0x8, 64>> tiles;
 
     bool pack_from_raw(const void * raw_q4_0, int64_t k_dim, int64_t m_dim, int64_t experts = 1);
     size_t nbytes() const { return tiles.size() * sizeof(ZwaanBlockQ4_0x8); }
@@ -170,12 +190,14 @@ struct ggml_tensor * build_zwaan_q40_custom_mul_mat(
 
 // Builds a `GGML_OP_CUSTOM` node for routed MoE Q4_0 `mul_mat_id` on unmodified GGML CPU backend.
 // x_f32: [k, n_tokens] (or [k, n_used, n_tokens] broadcast); ids_i32: [n_used, n_tokens].
+// Optional scale_as: F32/F16 [1], [n_experts], or [m, n_experts] per-expert output scale.
 // Output: [m, n_used, n_tokens].
 struct ggml_tensor * build_zwaan_q40_custom_mul_mat_id(
     struct ggml_context * ctx,
     struct ggml_tensor *  x_f32,
     struct ggml_tensor *  ids_i32,
-    CustomQ40MatMulCtx *  op_ctx);
+    CustomQ40MatMulCtx *  op_ctx,
+    struct ggml_tensor *  scale_as = nullptr);
 
 // Direct portable FP16->FP32 helper (matching IEEE 754 binary16 exactly).
 float fp16_bits_to_f32(uint16_t h);

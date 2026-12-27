@@ -75,6 +75,39 @@ BufferHandle ModelWeightStore::register_file_mapped_view(
     return h;
 }
 
+BufferHandle ModelWeightStore::register_host_weight_wrapper(
+        void *                base,
+        size_t                length,
+        const std::string &   label,
+        ggml_backend_buffer_t ggml_wrapper) {
+    if (!base || length == 0 || !ggml_wrapper) {
+        if (ggml_wrapper) { ggml_backend_buffer_free(ggml_wrapper); }
+        return {};
+    }
+    ggml_backend_buffer_set_usage(ggml_wrapper, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    std::lock_guard<std::mutex> lk(mu_);
+    Entry e{};
+    e.id     = next_id_++;
+    e.cls    = BufferClass::ModelWeightHost;
+    e.buffer = ggml_wrapper;
+    e.base   = base;
+    e.size   = length;
+    e.label  = label;
+    host_bytes_ += length;
+    entries_.push_back(std::move(e));
+
+    BufferHandle h{};
+    h.id           = entries_.back().id;
+    h.cls          = BufferClass::ModelWeightHost;
+    h.buffer       = ggml_wrapper;
+    h.base         = base;
+    h.requested    = length;
+    h.capacity     = length;
+    h.is_host      = true;
+    h.is_immutable = true;
+    return h;
+}
+
 BufferHandle ModelWeightStore::allocate_weight_buffer(
         BufferClass                cls,
         ggml_backend_buffer_type_t buft,

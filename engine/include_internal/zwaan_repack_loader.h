@@ -14,6 +14,8 @@
 
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -74,16 +76,18 @@ RepackHeadroomPlan plan_cpu_repack_headroom(
     size_t                          n_candidates,
     bool                            repack_overflow);
 
-// Attempts selective parallel CPU_REPACK for eligible Q4_0/Q4_K MoE expert tensors.
-// Populates `anon_host_names`, updates `stats`, and returns the remaining non-repacked
-// CPU tensors in `out_remaining_cpu` (on any rollback/skip, returns all original `cpu_list`).
+// Attempts selective parallel CPU_REPACK (or Zwaan native D-04 Q4_0x8 when ZWAAN_CPU_REPACK=native)
+// for eligible MoE expert tensors. Populates `anon_host_names`, updates `stats`, and returns the
+// remaining non-repacked CPU tensors in `out_remaining_cpu` (on any rollback/skip, returns all `cpu_list`).
 void materialize_cpu_repack_tensors(
-    const NativeGgufModel &              gguf,
-    ModelWeightStore &                   weight_store,
-    const WeightMaterializeOptions &     options,
-    const std::vector<PendingCpuTensor> & cpu_list,
-    std::unordered_set<std::string> &    anon_host_names,
-    WeightMaterializeStats &             stats,
-    std::vector<PendingCpuTensor> &      out_remaining_cpu);
+    const NativeGgufModel &                                       gguf,
+    ModelWeightStore &                                            weight_store,
+    const WeightMaterializeOptions &                              options,
+    const std::vector<PendingCpuTensor> &                         cpu_list,
+    std::unordered_set<std::string> &                             anon_host_names,
+    WeightMaterializeStats &                                      stats,
+    std::vector<PendingCpuTensor> &                               out_remaining_cpu,
+    std::vector<std::unique_ptr<NativeQ40Binding>> *              out_native_q40_store = nullptr,
+    std::unordered_map<const ggml_tensor *, q40::CustomQ40MatMulCtx *> * out_native_q40_map = nullptr);
 
 } // namespace zwaan::native

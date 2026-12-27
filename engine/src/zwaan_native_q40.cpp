@@ -290,12 +290,48 @@ void custom_q40_mul_mat_fn(struct ggml_tensor * dst, int ith, int nth, void * us
     }
 }
 
+void apply_scale_slice(
+        const ggml_tensor * scale_as,
+        float *             y_job,
+        int32_t             eid,
+        int64_t             m,
+        int64_t             n_exp,
+        int64_t             row_beg,
+        int64_t             row_end) {
+    if (!scale_as || !scale_as->data || eid < 0 || eid >= n_exp || row_beg >= row_end) {
+        return;
+    }
+    auto read_scale = [&](int64_t idx) -> float {
+        if (scale_as->type == GGML_TYPE_F32) {
+            return static_cast<const float *>(scale_as->data)[idx];
+        }
+        if (scale_as->type == GGML_TYPE_F16) {
+            return fp16_bits_to_f32(static_cast<const uint16_t *>(scale_as->data)[idx]);
+        }
+        return 1.0f;
+    };
+    if (scale_as->ne[0] == 1 && scale_as->ne[1] == 1) {
+        const float s = read_scale(0);
+        for (int64_t r = row_beg; r < row_end; ++r) { y_job[r] *= s; }
+    } else if (scale_as->ne[0] == n_exp && scale_as->ne[1] == 1) {
+        const float s = read_scale(eid);
+        for (int64_t r = row_beg; r < row_end; ++r) { y_job[r] *= s; }
+    } else if (scale_as->ne[0] == m && scale_as->ne[1] == n_exp) {
+        const int64_t base = static_cast<int64_t>(eid) * m;
+        for (int64_t r = row_beg; r < row_end; ++r) { y_job[r] *= read_scale(base + r); }
+    }
+}
+
 void custom_q40_mul_mat_id_fn(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
     auto * ctx = static_cast<CustomQ40MatMulCtx *>(userdata);
-    const ggml_tensor * x   = dst ? dst->src[0] : nullptr;
-    const ggml_tensor * ids = dst ? dst->src[1] : nullptr;
+    const ggml_tensor * x        = dst ? dst->src[0] : nullptr;
+    const ggml_tensor * ids      = dst ? dst->src[1] : nullptr;
+    const ggml_tensor * scale_as = dst ? dst->src[2] : nullptr;
     if (!ctx || !ctx->weight || !x || !ids || !dst ||
         x->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || dst->type != GGML_TYPE_F32) {
+        return;
+    }
+    if (scale_as && scale_as->type != GGML_TYPE_F32 && scale_as->type != GGML_TYPE_F16) {
         return;
     }
     const int64_t k = ctx->weight->k;
@@ -322,19 +358,48 @@ void custom_q40_mul_mat_id_fn(struct ggml_tensor * dst, int ith, int nth, void *
     float * y_base = static_cast<float *>(dst->data);
     const bool x_has_slot_dim = (x->ne[1] == n_used && x->ne[2] == n_tokens);
 
+    if (total_jobs < nth) {
+        // Small-job decode fast path: split row tiles across threads (zero barrier, zero idle threads).
+        const int64_t per_t = (n_tiles + nth - 1) / nth;
+        const int64_t beg   = std::min<int64_t>(n_tiles, ith * per_t);
+        const int64_t end   = std::min<int64_t>(n_tiles, beg + per_t);
+        if (beg >= end) { return; }
+        const int64_t row_beg = beg * kQ40TileRows;
+        const int64_t row_end = end * kQ40TileRows;
+        for (int64_t job = 0; job < total_jobs; ++job) {
+            const int64_t tok  = job / n_used;
+            const int64_t slot = job % n_used;
+            const int32_t eid  = ids_p[tok * n_used + slot];
+            float * y_job = y_base + job * m;
+            if (eid < 0 || eid >= n_exp) {
+                std::memset(y_job + row_beg, 0, static_cast<size_t>(row_end - row_beg) * sizeof(float));
+                continue;
+            }
+            const float * x_row = x_has_slot_dim ? (x_base + job * k) : (x_base + tok * k);
+            quantize_f32_to_zwaan_q8_0_isa(x_row, q8_ptr, k, 1, ctx->backend);
+            matmul_zwaan_q4_0x8_q8_0_slice(
+                ctx->weight->expert_tiles(eid), q8_ptr, y_job,
+                k, m, 1, beg, end, ctx->backend);
+            apply_scale_slice(scale_as, y_job, eid, m, n_exp, row_beg, row_end);
+        }
+        return;
+    }
+
     for (int64_t job = ith; job < total_jobs; job += nth) {
         const int64_t tok  = job / n_used;
         const int64_t slot = job % n_used;
         const int32_t eid  = ids_p[tok * n_used + slot];
+        float * y_job = y_base + job * m;
         if (eid < 0 || eid >= n_exp) {
-            std::memset(y_base + job * m, 0, static_cast<size_t>(m) * sizeof(float));
+            std::memset(y_job, 0, static_cast<size_t>(m) * sizeof(float));
             continue;
         }
         const float * x_row = x_has_slot_dim ? (x_base + job * k) : (x_base + tok * k);
         quantize_f32_to_zwaan_q8_0_isa(x_row, q8_ptr, k, 1, ctx->backend);
         matmul_zwaan_q4_0x8_q8_0_slice(
-            ctx->weight->expert_tiles(eid), q8_ptr, y_base + job * m,
+            ctx->weight->expert_tiles(eid), q8_ptr, y_job,
             k, m, 1, 0, n_tiles, ctx->backend);
+        apply_scale_slice(scale_as, y_job, eid, m, n_exp, 0, m);
     }
 }
 
@@ -347,6 +412,9 @@ ggml_tensor * build_zwaan_q40_custom_mul_mat(
     if (!ctx || !x_f32 || !op_ctx || !op_ctx->weight || x_f32->type != GGML_TYPE_F32) {
         return nullptr;
     }
+    if (!ggml_is_contiguous(x_f32)) {
+        x_f32 = ggml_cont(ctx, x_f32);
+    }
     ggml_tensor * args[1] = { x_f32 };
     return ggml_custom_4d(
         ctx, GGML_TYPE_F32,
@@ -358,10 +426,27 @@ ggml_tensor * build_zwaan_q40_custom_mul_mat_id(
         ggml_context *       ctx,
         ggml_tensor *        x_f32,
         ggml_tensor *        ids_i32,
-        CustomQ40MatMulCtx * op_ctx) {
+        CustomQ40MatMulCtx * op_ctx,
+        ggml_tensor *        scale_as) {
     if (!ctx || !x_f32 || !ids_i32 || !op_ctx || !op_ctx->weight ||
         x_f32->type != GGML_TYPE_F32 || ids_i32->type != GGML_TYPE_I32) {
         return nullptr;
+    }
+    if (scale_as && scale_as->type != GGML_TYPE_F32 && scale_as->type != GGML_TYPE_F16) {
+        return nullptr;
+    }
+    if (!ggml_is_contiguous(x_f32)) {
+        x_f32 = ggml_cont(ctx, x_f32);
+    }
+    if (!ggml_is_contiguous(ids_i32)) {
+        ids_i32 = ggml_cont(ctx, ids_i32);
+    }
+    if (scale_as) {
+        ggml_tensor * args[3] = { x_f32, ids_i32, scale_as };
+        return ggml_custom_4d(
+            ctx, GGML_TYPE_F32,
+            op_ctx->weight->m, ids_i32->ne[0], ids_i32->ne[1], 1,
+            args, 3, &custom_q40_mul_mat_id_fn, GGML_N_TASKS_MAX, op_ctx);
     }
     ggml_tensor * args[2] = { x_f32, ids_i32 };
     return ggml_custom_4d(

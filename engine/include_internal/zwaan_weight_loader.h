@@ -14,6 +14,7 @@
 #include "zwaan_arch_desc.h"
 #include "zwaan_buffer_pool.h"
 #include "zwaan_gguf_loader.h"
+#include "zwaan_native_q40.h"
 #include "zwaan_residency.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -79,6 +80,10 @@ struct Qwen2LayerWeights {
     ggml_tensor * ffn_down_exps_b    = nullptr; // openai-moe [n_embd, n_expert]
     ggml_tensor * ffn_down_exps_s    = nullptr; // Gemma 4 per-expert down scale
     ggml_tensor * ffn_gate_up_exps   = nullptr;
+    q40::CustomQ40MatMulCtx * ffn_gate_up_exps_z40 = nullptr; // D-04 native Q4_0x8
+    q40::CustomQ40MatMulCtx * ffn_gate_exps_z40    = nullptr;
+    q40::CustomQ40MatMulCtx * ffn_up_exps_z40      = nullptr;
+    q40::CustomQ40MatMulCtx * ffn_down_exps_z40    = nullptr;
     ggml_tensor * ffn_pre_norm_2     = nullptr; // Gemma 4 MoE expert branch pre-norm
     ggml_tensor * ffn_post_norm_1    = nullptr; // Gemma 4 MoE shared dense post-norm
     ggml_tensor * ffn_post_norm_2    = nullptr; // Gemma 4 MoE expert branch post-norm
@@ -187,12 +192,18 @@ struct WeightMaterializeStats {
     uint64_t repack_fadv_evicted_bytes      = 0;
     uint32_t repack_fadv_evicted_tensors    = 0;
     uint32_t repack_fadv_skipped_tensors    = 0;
+    uint32_t repack_native_q40_tensors      = 0;
     uint32_t gpu_buffer_count       = 0;
     uint32_t offloaded_layers       = 0;
     bool     output_on_gpu          = false;
     bool     tok_embd_on_gpu        = false;
     bool     tied_output_weight     = false;
     double   materialize_ms         = 0.0;
+};
+
+struct NativeQ40Binding {
+    q40::OwnedQ40Tensor     tensor;
+    q40::CustomQ40MatMulCtx op_ctx;
 };
 
 struct MaterializeResult {
@@ -249,9 +260,11 @@ private:
     // 1. ggml_ctx_ freed first (tensor metadata)
     // 2. residency_ freed second
     // 3. weight_store_ freed third (frees GPU buffers + CPU buffer-from-ptr wrappers)
-    // 4. gguf_ freed LAST (munmaps file backing only after all wrappers are gone)
-    std::unique_ptr<NativeGgufModel>     gguf_;
-    ModelWeightStore                     weight_store_;
+    // 4. native_q40_store_ freed fourth (releases owned D-04 tile backing after wrappers)
+    // 5. gguf_ freed LAST (munmaps file backing only after all wrappers are gone)
+    std::unique_ptr<NativeGgufModel>                gguf_;
+    std::vector<std::unique_ptr<NativeQ40Binding>>  native_q40_store_;
+    ModelWeightStore                                weight_store_;
     std::unique_ptr<ResidencyController> residency_;
     ggml_context *                       ggml_ctx_   = nullptr;
     ggml_backend_dev_t                   gpu_device_ = nullptr;

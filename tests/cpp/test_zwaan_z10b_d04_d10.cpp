@@ -409,6 +409,51 @@ void test_and_bench_d04_native_q40() {
         check(cosine_sim(exp_out.data(), got.data(), got.size()) >= 0.9999, "MoE mul_mat_id custom op parity >= 0.9999");
         ggml_backend_buffer_free(xb); ggml_backend_buffer_free(ib); ggml_backend_buffer_free(yb);
         ggml_free(ctx);
+
+        // 5b. total_jobs == 1 (tile-split parallelism across nth=4) + F32 & F16 per-expert scale_as.
+        auto test_single_job_scaled = [&](bool use_f16_scale, const char * tag) {
+            ggml_init_params gp2{ggml_tensor_overhead() * 16 + ggml_graph_overhead() + 4096, nullptr, true};
+            ggml_context * c2 = ggml_init(gp2);
+            ggml_tensor * x2 = ggml_new_tensor_2d(c2, GGML_TYPE_F32, mK, 1);
+            ggml_tensor * i2 = ggml_new_tensor_2d(c2, GGML_TYPE_I32, 1, 1);
+            ggml_tensor * s2 = ggml_new_tensor_1d(c2, use_f16_scale ? GGML_TYPE_F16 : GGML_TYPE_F32, n_exp);
+            ggml_tensor * y2 = q40::build_zwaan_q40_custom_mul_mat_id(c2, x2, i2, &mctx, s2);
+            ggml_cgraph * gf2 = ggml_new_graph(c2);
+            ggml_build_forward_expand(gf2, y2);
+            auto xb2 = ggml_backend_buft_alloc_buffer(buft, ggml_backend_buft_get_alloc_size(buft, x2));
+            auto ib2 = ggml_backend_buft_alloc_buffer(buft, ggml_backend_buft_get_alloc_size(buft, i2));
+            auto sb2 = ggml_backend_buft_alloc_buffer(buft, ggml_backend_buft_get_alloc_size(buft, s2));
+            auto yb2 = ggml_backend_buft_alloc_buffer(buft, ggml_backend_buft_get_alloc_size(buft, y2));
+            ggml_backend_tensor_alloc(xb2, x2, ggml_backend_buffer_get_base(xb2));
+            ggml_backend_tensor_alloc(ib2, i2, ggml_backend_buffer_get_base(ib2));
+            ggml_backend_tensor_alloc(sb2, s2, ggml_backend_buffer_get_base(sb2));
+            ggml_backend_tensor_alloc(yb2, y2, ggml_backend_buffer_get_base(yb2));
+            const int32_t one_id = 2;
+            const float scales_f32[4] = {0.5f, 1.25f, 2.5f, 0.75f};
+            ggml_backend_tensor_set(x2, x_f32.data(), 0, static_cast<size_t>(mK) * sizeof(float));
+            ggml_backend_tensor_set(i2, &one_id, 0, sizeof(one_id));
+            if (use_f16_scale) {
+                ggml_fp16_t scales_f16[4];
+                for (int i = 0; i < 4; ++i) { scales_f16[i] = ggml_fp32_to_fp16(scales_f32[i]); }
+                ggml_backend_tensor_set(s2, scales_f16, 0, sizeof(scales_f16));
+            } else {
+                ggml_backend_tensor_set(s2, scales_f32, 0, sizeof(scales_f32));
+            }
+            check(ggml_backend_graph_compute(cpu_be, gf2) == GGML_STATUS_SUCCESS,
+                  std::string("MoE single-job tile-split ") + tag + " compute ok");
+            std::vector<float> got2(static_cast<size_t>(mM)), exp2(static_cast<size_t>(mM));
+            ggml_backend_tensor_get(y2, got2.data(), 0, got2.size() * sizeof(float));
+            q40::matmul_q4_0_ref_f32(raw_e.data() + static_cast<size_t>(one_id) * raw_e_bytes, x_f32.data(), exp2.data(), mK, mM, 1);
+            for (float & v : exp2) { v *= scales_f32[one_id]; }
+            check(cosine_sim(exp2.data(), got2.data(), got2.size()) >= 0.9999 &&
+                  max_abs_diff(exp2.data(), got2.data(), got2.size()) < 0.05,
+                  std::string("MoE single-job tile-split ") + tag + " scale_as parity");
+            ggml_backend_buffer_free(xb2); ggml_backend_buffer_free(ib2);
+            ggml_backend_buffer_free(sb2); ggml_backend_buffer_free(yb2);
+            ggml_free(c2);
+        };
+        test_single_job_scaled(false, "F32");
+        test_single_job_scaled(true, "F16");
     }
 
     ggml_backend_free(cpu_be);

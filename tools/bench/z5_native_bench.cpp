@@ -5,6 +5,7 @@
 #include "zwaan_moe_streamer.h"
 #include "zwaan_qwen2_runner.h"
 #include "zwaan_residency.h"
+#include "zwaan_tokenizer.h"
 #include "zwaan_weight_loader.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -215,6 +216,10 @@ struct Options {
     double expert_cache_hyst = 1.15;
     double expert_cache_decay = 0.995;
     bool expert_cache_cold = false;
+    int32_t fair_rr = 1;
+    int32_t meta_ctrl = 0;
+    std::string prompt_file;
+    int32_t cancel_after_tokens = 0;
 };
 
 } // namespace
@@ -267,6 +272,10 @@ int main(int argc, char ** argv) {
         else if (a == "--expert-cache-hyst") opt.expert_cache_hyst = std::atof(need().c_str());
         else if (a == "--expert-cache-decay") opt.expert_cache_decay = std::atof(need().c_str());
         else if (a == "--expert-cache-cold") opt.expert_cache_cold = true;
+        else if (a == "--fair-rr")           opt.fair_rr = std::atoi(need().c_str());
+        else if (a == "--meta-ctrl")         opt.meta_ctrl = std::atoi(need().c_str());
+        else if (a == "--prompt-file")       opt.prompt_file = need();
+        else if (a == "--cancel-after-tokens") opt.cancel_after_tokens = std::atoi(need().c_str());
         else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); return 2; }
     }
 
@@ -320,11 +329,41 @@ int main(int argc, char ** argv) {
     const auto & arch = model->arch();
     const auto & wstats = model->stats();
 
-    // Deterministic synthetic prompt token IDs strictly inside vocab (excluding BOS/EOS specials).
-    const int32_t vlim = std::max<int32_t>(128, std::min<int32_t>(static_cast<int32_t>(arch.n_vocab), 50000));
-    std::vector<int32_t> prompt(static_cast<size_t>(opt.n_pp));
-    for (int32_t i = 0; i < opt.n_pp; ++i) {
-        prompt[static_cast<size_t>(i)] = 100 + ((i * 97 + 17) % (vlim - 100));
+    // Deterministic synthetic prompt token IDs strictly inside vocab (excluding BOS/EOS specials),
+    // or tokenized real prompt corpus when --prompt-file is given (splits on "\n%%%\n").
+    std::vector<int32_t> prompt;
+    if (!opt.prompt_file.empty()) {
+        std::ifstream pf(opt.prompt_file);
+        if (!pf) { std::fprintf(stderr, "cannot open --prompt-file %s\n", opt.prompt_file.c_str()); return 2; }
+        std::ostringstream ss;
+        ss << pf.rdbuf();
+        const std::string body = ss.str();
+        std::unique_ptr<ZwaanTokenizer> tok;
+        auto tr = ZwaanTokenizer::load(model->gguf(), tok);
+        if (!tr.ok || !tok) { std::fprintf(stderr, "tokenizer init failed: %s\n", tr.error.c_str()); return 1; }
+        size_t pos_s = 0;
+        const std::string delim = "\n%%%\n";
+        while (pos_s <= body.size()) {
+            size_t next_s = body.find(delim, pos_s);
+            std::string seg = (next_s == std::string::npos) ? body.substr(pos_s) : body.substr(pos_s, next_s - pos_s);
+            while (!seg.empty() && (seg.back() == '\n' || seg.back() == '\r' || seg.back() == ' ')) { seg.pop_back(); }
+            if (!seg.empty()) {
+                std::vector<int32_t> ids = tok->encode(seg, prompt.empty(), false);
+                prompt.insert(prompt.end(), ids.begin(), ids.end());
+            }
+            if (next_s == std::string::npos) { break; }
+            pos_s = next_s + delim.size();
+        }
+        if (prompt.empty()) { std::fprintf(stderr, "--prompt-file produced 0 tokens\n"); return 2; }
+        if (opt.n_pp > 0 && static_cast<int32_t>(prompt.size()) > opt.n_pp) { prompt.resize(static_cast<size_t>(opt.n_pp)); }
+        if (static_cast<int32_t>(prompt.size()) >= opt.n_ctx) { prompt.resize(static_cast<size_t>(std::max<int32_t>(1, opt.n_ctx - opt.n_gen - 1))); }
+        opt.n_pp = static_cast<int32_t>(prompt.size());
+    } else {
+        const int32_t vlim = std::max<int32_t>(128, std::min<int32_t>(static_cast<int32_t>(arch.n_vocab), 50000));
+        prompt.resize(static_cast<size_t>(opt.n_pp));
+        for (int32_t i = 0; i < opt.n_pp; ++i) {
+            prompt[static_cast<size_t>(i)] = 100 + ((i * 97 + 17) % (vlim - 100));
+        }
     }
     if (opt.print_prompt_ids) {
         std::printf("prompt_ids=[");
@@ -370,6 +409,8 @@ int main(int argc, char ** argv) {
     ccfg.expert_cache.lfu_cooldown_tokens   = static_cast<uint32_t>(std::max<int32_t>(0, opt.expert_cache_cooldown));
     ccfg.expert_cache.lfu_max_promos_per_tok = static_cast<uint32_t>(std::max<int32_t>(0, opt.expert_cache_max_promos));
     ccfg.expert_cache.lfu_warm_start        = !opt.expert_cache_cold;
+    ccfg.expert_cache.lfu_fair_layer_rr     = (opt.fair_rr != 0);
+    ccfg.expert_cache.meta_controller_enabled = (opt.meta_ctrl != 0);
 
     std::unique_ptr<Qwen2Runner> runner;
     ExecResult cr = Qwen2Runner::create(*model, ccfg, runner);
@@ -422,6 +463,24 @@ int main(int argc, char ** argv) {
         const RunnerStats st0 = runner->stats();
         MoEStreamExtendedStats ms0{};
         if (runner->moe_streamer()) { ms0 = runner->moe_streamer()->extended_stats(); }
+
+        double cancel_reclaim_ms = -1.0;
+        if (!is_warmup && opt.cancel_after_tokens > 0) {
+            const auto tc0 = Clock::now();
+            ExecResult cer = runner->eval_tokens(prompt.data(), prompt.size(), 0, true);
+            if (!cer.ok()) { std::fprintf(stderr, "cancel prefill failed: %s\n", cer.error.c_str()); std::exit(1); }
+            int32_t ctok = 0;
+            cer = runner->sample_greedy(-1, ctok);
+            int32_t cpos = opt.n_pp;
+            for (int32_t g = 1; g < opt.cancel_after_tokens; ++g) {
+                if (!runner->eval_tokens(&ctok, 1, cpos++, true).ok() || !runner->sample_greedy(-1, ctok).ok()) { break; }
+            }
+            runner->cancel();
+            ExecResult aborted = runner->eval_tokens(&ctok, 1, cpos++, true);
+            if (aborted.ok()) { std::fprintf(stderr, "expected abort after cancel()\n"); std::exit(1); }
+            runner->reset();
+            cancel_reclaim_ms = ms_since(tc0, Clock::now());
+        }
 
         const auto tp0 = Clock::now();
         ExecResult er = runner->eval_tokens(prompt.data(), prompt.size(), 0, true);
@@ -580,7 +639,12 @@ int main(int argc, char ** argv) {
            << ",\"repack_fadv_mib\":" << (static_cast<double>(wstats.repack_fadv_evicted_bytes) / (1024.0 * 1024.0))
            << ",\"repack_fadv_evicted_tensors\":" << wstats.repack_fadv_evicted_tensors
            << ",\"repack_fadv_skipped_tensors\":" << wstats.repack_fadv_skipped_tensors
-           << ",\"host_reclaimed_mib\":" << (static_cast<double>(wstats.host_reclaimed_bytes) / (1024.0 * 1024.0))
+           << ",\"repack_native_q40_tensors\":" << wstats.repack_native_q40_tensors
+           << ",\"ec_fair_rr\":" << (opt.fair_rr != 0 ? 1 : 0)
+           << ",\"ec_meta_ctrl\":" << (opt.meta_ctrl != 0 ? 1 : 0)
+           << ",\"host_reclaimed_mib\":" << (static_cast<double>(wstats.host_reclaimed_bytes) / (1024.0 * 1024.0));
+        if (cancel_reclaim_ms >= 0.0) { js << ",\"cancel_reclaim_ms\":" << cancel_reclaim_ms; }
+        js
            << ",\"routing_ring_pushed\":" << st1.routing_ring_pushed
            << ",\"routing_ring_dropped\":" << st1.routing_ring_dropped
            << ",\"routing_ring_bytes\":" << st1.routing_ring_bytes

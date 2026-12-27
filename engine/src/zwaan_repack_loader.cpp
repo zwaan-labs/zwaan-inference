@@ -58,6 +58,36 @@ bool is_repack_candidate(const PendingCpuTensor & pt) {
     return false;
 }
 
+bool is_native_q40_candidate(const PendingCpuTensor & pt) {
+    if (!pt.tensor || !pt.desc || pt.tensor->ne[2] <= 1 || (pt.tensor->ne[1] % 8) != 0) {
+        return false;
+    }
+    if (pt.desc->name.find("_exps.weight") == std::string::npos) {
+        return false;
+    }
+    return pt.tensor->type == GGML_TYPE_Q4_0 && (pt.tensor->ne[0] % 32) == 0;
+}
+
+enum class RepackEnvMode : uint8_t {
+    Off    = 0,
+    Ggml   = 1,
+    Native = 2,
+};
+
+RepackEnvMode parse_repack_env() {
+    const char * v = std::getenv("ZWAAN_CPU_REPACK");
+    if (!v || !*v || std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0) {
+        return RepackEnvMode::Off;
+    }
+    if (std::strcmp(v, "native") == 0 || std::strcmp(v, "zwaan") == 0 || std::strcmp(v, "2") == 0) {
+        return RepackEnvMode::Native;
+    }
+    if (std::strcmp(v, "1") == 0 || std::strcmp(v, "ggml") == 0) {
+        return RepackEnvMode::Ggml;
+    }
+    return RepackEnvMode::Off;
+}
+
 struct ShardIntervalIndex {
     struct Span { uint64_t beg; uint64_t end; };
     std::vector<std::vector<Span>> by_shard;
@@ -220,23 +250,201 @@ RepackHeadroomPlan plan_cpu_repack_headroom(
 }
 
 void materialize_cpu_repack_tensors(
-        const NativeGgufModel &               gguf,
-        ModelWeightStore &                    weight_store,
-        const WeightMaterializeOptions &      options,
-        const std::vector<PendingCpuTensor> & cpu_list,
-        std::unordered_set<std::string> &     anon_host_names,
-        WeightMaterializeStats &              stats,
-        std::vector<PendingCpuTensor> &       out_remaining_cpu) {
+        const NativeGgufModel &                                              gguf,
+        ModelWeightStore &                                                   weight_store,
+        const WeightMaterializeOptions &                                     options,
+        const std::vector<PendingCpuTensor> &                                cpu_list,
+        std::unordered_set<std::string> &                                    anon_host_names,
+        WeightMaterializeStats &                                             stats,
+        std::vector<PendingCpuTensor> &                                      out_remaining_cpu,
+        std::vector<std::unique_ptr<NativeQ40Binding>> *                     out_native_q40_store,
+        std::unordered_map<const ggml_tensor *, q40::CustomQ40MatMulCtx *> * out_native_q40_map) {
     out_remaining_cpu = cpu_list;
 
-    const char * env_repack = std::getenv("ZWAAN_CPU_REPACK");
-    const bool repack_env_on = env_repack && std::strcmp(env_repack, "1") == 0;
-    if (!repack_env_on) {
+    const RepackEnvMode mode = parse_repack_env();
+    if (mode == RepackEnvMode::Off) {
         stats.repack_skipped_reason = RepackSkipReason::NotRequested;
         return;
     }
     if (options.offload_routed_experts) {
         stats.repack_skipped_reason = RepackSkipReason::ExpertsOffloadedGpu;
+        return;
+    }
+    if (mode == RepackEnvMode::Native) {
+        if (!out_native_q40_store || !out_native_q40_map) {
+            stats.repack_skipped_reason = RepackSkipReason::BuftUnavailable;
+            return;
+        }
+        std::vector<PendingCpuTensor> repack_list;
+        std::vector<PendingCpuTensor> std_cpu_list;
+        uint64_t total_repack_bytes = 0;
+        uint64_t max_source_bytes = 0;
+        bool repack_overflow = false;
+        for (const auto & pt : cpu_list) {
+            if (is_native_q40_candidate(pt)) {
+                const uint64_t rsz = pt.desc->nbytes;
+                if (rsz > std::numeric_limits<uint64_t>::max() - total_repack_bytes) {
+                    repack_overflow = true;
+                    break;
+                }
+                repack_list.push_back(pt);
+                total_repack_bytes += rsz;
+                max_source_bytes = std::max<uint64_t>(max_source_bytes, rsz);
+            } else {
+                std_cpu_list.push_back(pt);
+            }
+        }
+        const ZwaanHostMemorySnapshot hsnap = zwaan_probe_host_memory();
+        const RepackHeadroomPlan plan = plan_cpu_repack_headroom(
+            hsnap, total_repack_bytes, max_source_bytes,
+            default_repack_workers(options.repack_threads),
+            repack_list.size(), repack_overflow);
+        if (!plan.allowed) {
+            stats.repack_skipped_reason = plan.skip_reason;
+            return;
+        }
+
+        const size_t ps_rp = platform::page_size();
+        const q40::Q40SimdBackend simd = q40::select_q40_simd_backend();
+        ShardIntervalIndex non_repacked_idx;
+        non_repacked_idx.build(std_cpu_list);
+        std::vector<std::unique_ptr<NativeQ40Binding>> bindings(repack_list.size());
+        std::vector<BufferHandle> handles(repack_list.size());
+        std::vector<TensorRepackOutcome> outcomes(repack_list.size());
+        std::vector<ggml_tensor *> touched;
+        touched.reserve(repack_list.size());
+
+        auto pack_one = [&](size_t i, std::vector<uint8_t> & tmp_read) -> TensorRepackOutcome {
+            TensorRepackOutcome out{};
+            const PendingCpuTensor & pt = repack_list[i];
+            auto b = std::make_unique<NativeQ40Binding>();
+            const uint8_t * src = gguf.tensor_data(*pt.desc);
+            const uint8_t * raw_ptr = src;
+            if (!raw_ptr) {
+                tmp_read.resize(pt.desc->nbytes);
+                if (!gguf.read_tensor_bytes(*pt.desc, tmp_read.data(), tmp_read.size())) {
+                    return out;
+                }
+                raw_ptr = tmp_read.data();
+            }
+            if (!b->tensor.pack_from_raw(raw_ptr, pt.tensor->ne[0], pt.tensor->ne[1], pt.tensor->ne[2]) ||
+                b->tensor.nbytes() != pt.desc->nbytes) {
+                return out;
+            }
+            b->op_ctx = q40::CustomQ40MatMulCtx{&b->tensor, simd, nullptr, 0};
+            if (src && options.reclaim_repacked_sources && gguf.is_mapped() &&
+                !non_repacked_idx.overlaps_non_repacked(*pt.desc, ps_rp)) {
+                const ZwaanHostMemorySnapshot live_h = zwaan_probe_host_memory();
+                const bool evict_now = should_evict_repack_os_cache_during_repack(live_h, plan.reserve_bytes);
+                out.reclaim = reclaim_mapped_file_range_detailed(
+                    src, pt.desc->nbytes,
+                    gguf.shard_fd(pt.desc->shard_index),
+                    pt.desc->file_offset, evict_now);
+            }
+            bindings[i] = std::move(b);
+            out.ok = true;
+            return out;
+        };
+
+        // Pack tensor #0 serially first, then bind all host wrappers serially, matching GGML rollback semantics.
+        std::vector<uint8_t> tmp0;
+        outcomes[0] = pack_one(0, tmp0);
+        bool ok_nat = outcomes[0].ok;
+        if (ok_nat) {
+            std::atomic<bool> par_ok{true};
+            const size_t n_rest = repack_list.size() - 1;
+            const size_t n_threads = std::min<size_t>(static_cast<size_t>(std::max<int32_t>(1, plan.workers)), n_rest);
+            if (n_threads <= 1) {
+                std::vector<uint8_t> tmp;
+                for (size_t i = 1; i < repack_list.size(); ++i) {
+                    outcomes[i] = pack_one(i, tmp);
+                    if (!outcomes[i].ok) { par_ok.store(false, std::memory_order_relaxed); break; }
+                }
+            } else {
+                std::atomic<size_t> next_idx{1};
+                std::vector<std::thread> workers;
+                workers.reserve(n_threads);
+                for (size_t w = 0; w < n_threads; ++w) {
+                    workers.emplace_back([&]() {
+                        std::vector<uint8_t> tmp;
+                        for (;;) {
+                            if (!par_ok.load(std::memory_order_relaxed)) { return; }
+                            const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                            if (i >= repack_list.size()) { return; }
+                            outcomes[i] = pack_one(i, tmp);
+                            if (!outcomes[i].ok) { par_ok.store(false, std::memory_order_relaxed); return; }
+                        }
+                    });
+                }
+                for (auto & t : workers) { t.join(); }
+            }
+            ok_nat = par_ok.load(std::memory_order_relaxed);
+        }
+
+        if (ok_nat) {
+            for (size_t i = 0; i < repack_list.size(); ++i) {
+                const PendingCpuTensor & pt = repack_list[i];
+                auto * b = bindings[i].get();
+                ggml_backend_buffer_t wbuf = ggml_backend_cpu_buffer_from_ptr(
+                    b->tensor.tiles.data(), b->tensor.nbytes());
+                if (!wbuf) { ok_nat = false; break; }
+                BufferHandle h = weight_store.register_host_weight_wrapper(
+                    b->tensor.tiles.data(), b->tensor.nbytes(), pt.desc->name, wbuf);
+                if (!h.valid()) { ok_nat = false; break; }
+                handles[i] = h;
+                if (ggml_backend_tensor_alloc(h.buffer, pt.tensor, b->tensor.tiles.data()) != GGML_STATUS_SUCCESS) {
+                    ok_nat = false;
+                    break;
+                }
+                touched.push_back(pt.tensor);
+            }
+        }
+
+        uint64_t madv_repack_bytes = 0, fadv_evicted_bytes = 0;
+        uint32_t fadv_evicted_tensors = 0, fadv_skipped_tensors = 0;
+        for (size_t i = 0; i < outcomes.size(); ++i) {
+            if (!outcomes[i].ok) { continue; }
+            madv_repack_bytes += outcomes[i].reclaim.madv_requested_bytes;
+            fadv_evicted_bytes += outcomes[i].reclaim.fadv_evicted_bytes;
+            if (options.reclaim_repacked_sources && gguf.is_mapped() &&
+                !non_repacked_idx.overlaps_non_repacked(*repack_list[i].desc, ps_rp)) {
+                if (outcomes[i].reclaim.fadv_evicted) { fadv_evicted_tensors++; }
+                else { fadv_skipped_tensors++; }
+            }
+        }
+        stats.repack_madv_requested_bytes = madv_repack_bytes;
+        stats.repack_fadv_evicted_bytes = fadv_evicted_bytes;
+        stats.repack_fadv_evicted_tensors = fadv_evicted_tensors;
+        stats.repack_fadv_skipped_tensors = fadv_skipped_tensors;
+
+        if (ok_nat) {
+            for (size_t i = 0; i < repack_list.size(); ++i) {
+                const PendingCpuTensor & pt = repack_list[i];
+                const uint64_t rsz = static_cast<uint64_t>(bindings[i]->tensor.nbytes());
+                (*out_native_q40_map)[pt.tensor] = &bindings[i]->op_ctx;
+                out_native_q40_store->push_back(std::move(bindings[i]));
+                anon_host_names.insert(pt.desc->name);
+                stats.cpu_copied_tensors++;
+                stats.cpu_copied_bytes += rsz;
+                stats.repack_anon_bytes += rsz;
+                stats.repack_native_q40_tensors++;
+            }
+            stats.repack_skipped_reason = RepackSkipReason::None;
+            stats.repack_source_reclaimed_bytes = madv_repack_bytes;
+            stats.host_reclaimed_bytes += madv_repack_bytes;
+            out_remaining_cpu = std::move(std_cpu_list);
+            return;
+        }
+        for (ggml_tensor * t : touched) {
+            t->buffer = nullptr;
+            t->data   = nullptr;
+        }
+        for (const BufferHandle & h : handles) {
+            if (h.valid()) { weight_store.release(h); }
+        }
+        stats.repack_skipped_reason = RepackSkipReason::MidLoopRollback;
+        stats.host_reclaimed_bytes += madv_repack_bytes;
+        out_remaining_cpu = cpu_list;
         return;
     }
     if (!probe_cpu_isa_verified().supports_cpu_repack()) {

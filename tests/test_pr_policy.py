@@ -228,7 +228,9 @@ def test_pr_policy_workflow_security_and_concurrency_invariants():
     assert on["workflow_run"]["types"] == ["requested"]
     assert "push" in on and "workflow_dispatch" in on
     assert data["permissions"] == {}
-    assert data["concurrency"]["group"] == "pr-policy-eval"
+    grp = data["concurrency"]["group"]
+    assert grp.startswith("pr-policy-eval-") and grp != "pr-policy-eval"
+    assert "head_repository.owner.login" in grp
     assert data["concurrency"]["cancel-in-progress"] is False
     job = data["jobs"]["pr-policy-check"]
     assert job["permissions"] == {"contents": "read", "issues": "write", "pull-requests": "write", "checks": "write"}

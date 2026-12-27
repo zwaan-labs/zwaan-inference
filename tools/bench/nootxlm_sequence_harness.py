@@ -260,10 +260,12 @@ def _run_z5_step(
     extra_args: list[str] | None = None,
     abort_swap_delta_mib: float = 1536.0,
     ref_env: dict[str, Any] | None = None,
+    skip_cooldown: bool = False,
 ) -> dict[str, Any]:
-    cool = wait_for_cooldown(DEFAULT_PRE_GPU_MAX_C, 65.0, timeout_s=180.0)
-    if not cool["ok"]:
-        return {"tag": tag, "status": "ABORTED", "abort_reason": f"cooldown_timeout:{cool['reasons']}", "admitted": False}
+    if not skip_cooldown:
+        cool = wait_for_cooldown(DEFAULT_PRE_GPU_MAX_C, 65.0, timeout_s=180.0)
+        if not cool["ok"]:
+            return {"tag": tag, "status": "ABORTED", "abort_reason": f"cooldown_timeout:{cool['reasons']}", "admitted": False}
 
     with tempfile.NamedTemporaryFile(prefix=f"seq_{tag}_", suffix=".jsonl", delete=False) as tf:
         tmp_json = Path(tf.name)
@@ -405,6 +407,14 @@ def _save_experiment_record(
     return record
 
 
+EXP_C_ARMS: tuple[tuple[str, dict[str, str]], ...] = (
+    ("repack_off", {"ZWAAN_CPU_REPACK": "0"}),
+    ("repack_native_d04", {"ZWAAN_CPU_REPACK": "native"}),
+    ("repack_ggml", {"ZWAAN_CPU_REPACK": "1"}),
+    ("default", {}),
+)
+
+
 def _self_test() -> int:
     sched = build_session_schedule()
     assert len(sched) == 6
@@ -412,6 +422,7 @@ def _self_test() -> int:
     assert sum(1 for s in sched if s["first_engine"] == "Z" and s["first_start_kind"] == "cold") == 3
     assert sum(1 for s in sched if s["first_engine"] == "R" and s["first_start_kind"] == "cold") == 3
     assert len(MIXED_TRANSITIONS_8) == 8
+    assert tuple(k for k, _ in EXP_C_ARMS) == ("repack_off", "repack_native_d04", "repack_ggml", "default")
 
     cmp_eq = compare_token_sequences([1, 2, 3], [1, 2, 3])
     assert cmp_eq["exact_match"] and cmp_eq["first_diff_pos"] == -1
@@ -468,6 +479,9 @@ def main() -> int:
     parser.add_argument("--gen", type=int, default=64)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--recovery-timeout-s", type=float, default=60.0)
+    parser.add_argument("--skip-cooldown", action="store_true", help="Skip coretemp cooldown wait on cloud VMs without CPU temp sensors.")
+    parser.add_argument("--model-b", type=Path, help="Optional second architecture GGUF for Exp D #2/#5.")
+    parser.add_argument("--model-quant", type=Path, help="Optional alternate quantization GGUF for Exp D #3.")
     args = parser.parse_args()
 
     if args.self_test:
@@ -503,7 +517,7 @@ def main() -> int:
 
     if args.run_exp == "A":
         for i in range(max(3, args.runs)):
-            runs.append(_run_z5_step(args.binary, args.lib_dir, args.ggml_dir, args.model, args.mode, args.ngl, args.ctx, args.pp, args.gen, f"expA_r{i+1}", ref_env=ref_env))
+            runs.append(_run_z5_step(args.binary, args.lib_dir, args.ggml_dir, args.model, args.mode, args.ngl, args.ctx, args.pp, args.gen, f"expA_r{i+1}", ref_env=ref_env, skip_cooldown=args.skip_cooldown))
         _save_experiment_record(args.out_dir, "experiment_a_accumulated_pressure", runs, power_profile=pre_snap["platform_profile"])
     elif args.run_exp == "B":
         for i in range(max(3, args.runs)):
@@ -514,24 +528,48 @@ def main() -> int:
                     timed_out = True
                     runs.append({"tag": f"expB_recovery_r{i+1}", "status": "FAILED", "admitted": False, "abort_reason": rec["reason"]})
                     break
-            runs.append(_run_z5_step(args.binary, args.lib_dir, args.ggml_dir, args.model, args.mode, args.ngl, args.ctx, args.pp, args.gen, f"expB_r{i+1}", ref_env=ref_env))
+            runs.append(_run_z5_step(args.binary, args.lib_dir, args.ggml_dir, args.model, args.mode, args.ngl, args.ctx, args.pp, args.gen, f"expB_r{i+1}", ref_env=ref_env, skip_cooldown=args.skip_cooldown))
         _save_experiment_record(args.out_dir, "experiment_b_controlled_recovery", runs, recovery_timed_out=timed_out, recovery_times_ms=rec_times, power_profile=pre_snap["platform_profile"])
     elif args.run_exp == "C":
-        for label, extra_env in (("repack_off", {"ZWAAN_CPU_REPACK": "0"}), ("repack_on", {"ZWAAN_CPU_REPACK": "1"}), ("default", {})):
+        for label, extra_env in EXP_C_ARMS:
             runs.append(_run_z5_step(
-                args.binary, args.lib_dir, args.ggml_dir, args.model, "moe-cpu", 99, 512, 64, 128,
+                args.binary, args.lib_dir, args.ggml_dir, args.model, "moe-cpu", args.ngl, args.ctx, args.pp, args.gen,
                 f"expC_{label}", extra_env=extra_env,
                 extra_args=["--expert-cache", "lfu", "--expert-cache-slots", str(args.matched_ec_slots), "--expert-cache-cold"],
-                ref_env=ref_env,
+                ref_env=ref_env, skip_cooldown=args.skip_cooldown,
             ))
         _save_experiment_record(args.out_dir, "experiment_c_matched_capacity_repack", runs, matched_slots=args.matched_ec_slots, power_profile=pre_snap["platform_profile"])
     elif args.run_exp == "D":
-        _save_experiment_record(
-            args.out_dir, "experiment_d_mixed_transitions", [],
-            transition_kind="multi_gpu_placement_change", status_override="NOT_RUN",
-            not_run_reason="Experiment D full 8-transition matrix requires multi-model/serving runner invocation per transition; physical multi-GPU is HARDWARE_BLOCKED on single-GPU host.",
-            power_profile=pre_snap["platform_profile"],
-        )
+        d_transitions: dict[str, Any] = {}
+        def _step(tag: str, model: Path, mode: str = "gpu", ctx: int = 512, pp: int = 64, gen: int = 32, extra_args: list[str] | None = None) -> dict[str, Any]:
+            r = _run_z5_step(args.binary, args.lib_dir, args.ggml_dir, model, mode, args.ngl, ctx, pp, gen, tag, extra_args=extra_args, ref_env=ref_env, skip_cooldown=args.skip_cooldown)
+            runs.append(r)
+            return r
+        d_transitions["1_repeated_same_model"] = [_step("expD1_a", args.model), _step("expD1_b", args.model)]
+        if args.model_b and args.model_b.exists():
+            d_transitions["2_architecture_switch"] = [_step("expD2_a", args.model), _step("expD2_b", args.model_b)]
+        else:
+            d_transitions["2_architecture_switch"] = {"status": "NOT_TESTED", "reason": "--model-b not supplied"}
+        if args.model_quant and args.model_quant.exists():
+            d_transitions["3_quantization_switch"] = [_step("expD3_a", args.model), _step("expD3_q", args.model_quant)]
+        else:
+            d_transitions["3_quantization_switch"] = {"status": "NOT_TESTED", "reason": "--model-quant not supplied"}
+        d_transitions["4_short_to_long_context"] = [_step("expD4_c512", args.model, ctx=512, pp=64, gen=32), _step("expD4_c8192", args.model, ctx=8192, pp=512, gen=32)]
+        if args.model_b and args.model_b.exists():
+            d_transitions["5_serving_then_model_switch"] = [_step("expD5_serve_a", args.model, ctx=1024, pp=128, gen=32), _step("expD5_switch_b", args.model_b, ctx=1024, pp=128, gen=32)]
+        else:
+            d_transitions["5_serving_then_model_switch"] = {"status": "NOT_TESTED", "reason": "--model-b not supplied"}
+        fail_r = _step("expD6_tiny_vram_fail", args.model, extra_args=["--vram-budget-mib", "1"])
+        ok_r = _step("expD6_valid_recovery", args.model)
+        d_transitions["6_failed_alloc_then_valid_workload"] = {"expected_fail_rejected": fail_r["status"] != "OK", "fail_trial": fail_r, "recovery_trial": ok_r}
+        d_transitions["7_cancel_then_recovery"] = _step("expD7_cancel_recover", args.model, ctx=512, pp=64, gen=32, extra_args=["--cancel-after-tokens", "4"])
+        d_transitions["8_multi_gpu_placement_change"] = {"status": "HARDWARE_BLOCKED", "reason": "Single discrete GPU on host."}
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        (args.out_dir / "experiment_d_transitions.json").write_text(json.dumps(d_transitions, indent=2) + "\n", encoding="utf-8")
+        # Note: expD6_tiny_vram_fail is an intentional fail-closed rejection; treat expected rejection as non-fatal.
+        non_expected_fails = [r for r in runs if r["status"] != "OK" and r["tag"] != "expD6_tiny_vram_fail"]
+        expd_status = "PASS" if (not non_expected_fails and fail_r["status"] != "OK") else "FAIL"
+        _save_experiment_record(args.out_dir, "experiment_d_mixed_transitions", runs, transition_kind="mixed_transitions_8", status_override=expd_status, power_profile=pre_snap["platform_profile"])
     return 0
 
 

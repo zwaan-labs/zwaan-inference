@@ -131,6 +131,7 @@ NativeWeightModel::~NativeWeightModel() {
     }
     residency_.reset();
     weight_store_.release_all();
+    native_q40_store_.clear();
     gguf_.reset();
 }
 
@@ -636,9 +637,23 @@ MaterializeResult NativeWeightModel::materialize(
             repack_input.push_back(PendingCpuTensor{pt->desc, pt->tensor});
         }
         std::vector<PendingCpuTensor> rem_cpu;
+        std::unordered_map<const ggml_tensor *, q40::CustomQ40MatMulCtx *> native_q40_map;
         materialize_cpu_repack_tensors(
             *model->gguf_, model->weight_store_, options,
-            repack_input, anon_host_names, model->stats_, rem_cpu);
+            repack_input, anon_host_names, model->stats_, rem_cpu,
+            &model->native_q40_store_, &native_q40_map);
+        if (!native_q40_map.empty()) {
+            auto lookup_z40 = [&](const ggml_tensor * t) -> q40::CustomQ40MatMulCtx * {
+                auto it = native_q40_map.find(t);
+                return (it != native_q40_map.end()) ? it->second : nullptr;
+            };
+            for (auto & lw : model->layers_) {
+                lw.ffn_gate_up_exps_z40 = lookup_z40(lw.ffn_gate_up_exps);
+                lw.ffn_gate_exps_z40    = lookup_z40(lw.ffn_gate_exps);
+                lw.ffn_up_exps_z40      = lookup_z40(lw.ffn_up_exps);
+                lw.ffn_down_exps_z40    = lookup_z40(lw.ffn_down_exps);
+            }
+        }
         if (!rem_cpu.empty() && model->gguf_->is_mapped()) {
             // Create one zero-copy ggml_backend_cpu_buffer_from_ptr wrapper per shard that holds CPU tensors.
             const size_t n_shards = model->gguf_->shards().size();

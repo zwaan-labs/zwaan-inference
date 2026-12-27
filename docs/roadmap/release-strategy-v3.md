@@ -77,6 +77,7 @@ Every release workflow will emit:
 - Measure **numerical parity against pinned reference implementations**, throughput, TTFT, ITL, memory usage, and resource safety floors.
 - Validate **serving concurrency, prefix reuse, cancellation, model switching, and failure recovery** where supported by the runtime/architecture.
 - Reuse the existing [`docs/benchmarks/nootxlm-matched-comparison-protocol.md`](../benchmarks/nootxlm-matched-comparison-protocol.md) methodology (no incompatible second benchmark framework).
+- Follow [`docs/architecture/compatibility-expansion-policy.md`](../architecture/compatibility-expansion-policy.md) (`#60`) and weekly read-only discovery workflow [`.github/workflows/compatibility-discovery.yml`](../../.github/workflows/compatibility-discovery.yml) for recurring wave taxonomy, matrix diffs ([`z8-capability-matrix.md`](../architecture/z8-capability-matrix.md)), and fail-closed promotion.
 - Export machine-readable results, hardware fingerprints (scrubbed of PII), package SHA-256 hashes, verified model identities, and reproducible configuration manifests.
 
 ### 5.2 Release Gate Policy

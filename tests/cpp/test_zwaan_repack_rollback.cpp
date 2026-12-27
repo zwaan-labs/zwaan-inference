@@ -29,6 +29,7 @@ namespace {
 int  g_pass = 0;
 int  g_fail = 0;
 bool g_inject_repack_fail = false;
+bool g_inject_native_fail = false;
 int  g_fail_on_repack_call = 0;
 int  g_repack_alloc_calls = 0;
 int  g_repack_injected_fails = 0;
@@ -212,10 +213,15 @@ extern "C" enum ggml_status __wrap_ggml_backend_tensor_alloc(
         void *                addr) {
     if (g_inject_repack_fail && buffer) {
         const char * bname = ggml_backend_buft_name(ggml_backend_buffer_get_type(buffer));
-        if (bname && std::strcmp(bname, "CPU_REPACK") == 0) {
+        const bool is_repack = (g_inject_repack_fail && bname && std::strcmp(bname, "CPU_REPACK") == 0);
+        const bool is_native_exps = (g_inject_native_fail && tensor && tensor->name[0] != '\0' &&
+                                     std::strstr(tensor->name, "_exps.weight") != nullptr &&
+                                     bname && std::strcmp(bname, "CPU_Mapped") == 0);
+        if (is_repack || is_native_exps) {
             ++g_repack_alloc_calls;
             if (g_repack_alloc_calls == g_fail_on_repack_call) {
                 ++g_repack_injected_fails;
+                if (is_native_exps) { g_inject_native_fail = false; }
                 return GGML_STATUS_ALLOC_FAILED;
             }
         }
@@ -361,6 +367,38 @@ int main() {
         auto lr_ok = NativeWeightModel::load(fpath, opt, m_ok);
         check(lr_ok.ok && m_ok && m_ok->stats().repack_anon_bytes > 0,
               "lifecycle retry cycle " + std::to_string(cyc));
+    }
+
+    // 4b. D-04 native ZwaanBlockQ4_0x8 mid-loop tensor_alloc failure rollback.
+    {
+        setenv("ZWAAN_CPU_REPACK", "native", 1);
+        g_inject_repack_fail = true;
+        g_inject_native_fail = true;
+        g_fail_on_repack_call = 2;
+        g_repack_alloc_calls = 0;
+        g_repack_injected_fails = 0;
+        WeightMaterializeOptions opt{};
+        opt.use_mmap = true;
+        opt.n_gpu_layers = 0;
+        opt.offload_routed_experts = false;
+        opt.reclaim_repacked_sources = true;
+        std::unique_ptr<NativeWeightModel> m_nrb;
+        auto lr_nrb = NativeWeightModel::load(fpath, opt, m_nrb);
+        g_inject_repack_fail = false;
+        g_inject_native_fail = false;
+        check(lr_nrb.ok && m_nrb && g_repack_injected_fails == 1 &&
+              m_nrb->stats().repack_native_q40_tensors == 0 &&
+              m_nrb->stats().repack_anon_bytes == 0 &&
+              m_nrb->stats().repack_skipped_reason == RepackSkipReason::MidLoopRollback,
+              "D-04 native mid-loop rollback restores zero-copy mmap cleanly");
+        if (lr_nrb.ok && m_nrb) {
+            verify_model_exps_mmap(*m_nrb, ref_csums, "native_rollback");
+            std::vector<float> nrb_logits;
+            int32_t nrb_tok = -1;
+            check(run_forward(*m_nrb, nrb_logits, nrb_tok) && nrb_tok == ref_tok && nrb_logits == ref_logits,
+                  "D-04 native rolled-back inference matches baseline bit-exact");
+        }
+        unsetenv("ZWAAN_CPU_REPACK");
     }
 
     unsetenv("ZWAAN_CPU_REPACK");

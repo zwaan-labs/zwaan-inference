@@ -14,7 +14,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import struct
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -222,13 +226,165 @@ def _self_test() -> int:
     assert len(plan) == 5 and all(r["n_ctx"] in CONTEXT_TIERS for r in plan)
     bplan = build_benny_4way_plan(400)
     assert len(bplan["arms"]) == 4 and bplan["attribution"] == "Benny Labs"
+    # Verify exact ARGETRC v1 128B header / 140B record round-trip in _write_uniform_argetrc.
+    with tempfile.TemporaryDirectory() as td:
+        hdr_fmt = "<8sIIIIIIIIQ64s16s"
+        rec_fmt = "<IHBBHBB32i"
+        assert struct.calcsize(hdr_fmt) == 128 and struct.calcsize(rec_fmt) == 140
+        ref_p = Path(td) / "ref.argetrc"
+        uni_p = Path(td) / "uni.argetrc"
+        ref_p.write_bytes(struct.pack(hdr_fmt, b"ARGETRC\x00", 1, 0x01020304, 128, 140, 2, 4, 2, 0, 1700000000, b"fp" + b"\x00" * 62, b"\x00" * 16))
+        _write_uniform_argetrc(uni_p, ref_p)
+        data = uni_p.read_bytes()
+        assert len(data) == 128 + 4 * 140
+        _, _, _, _, _, nl, ne, mk, _, _, _, _ = struct.unpack(hdr_fmt, data[:128])
+        assert (nl, ne, mk) == (2, 4, 2)
     print("state_reuse_and_benny_suite self-test PASS")
     return 0
+
+
+def _write_uniform_argetrc(dst: Path, ref_profile: Path) -> None:
+    """Create a deterministic uniform-count ARGETRC v1 profile matching ref_profile's model dims.
+
+    Exact layout from engine/include_internal/zwaan_routing_trace.h:
+    - RoutingTraceFileHeader (128B): <8sIIIIIIIIQ64s16s
+    - RoutingRingEntry       (140B): <IHBBHBB32i (phase=2 for kRoutingPhaseDecode)
+    """
+    hdr_fmt = "<8sIIIIIIIIQ64s16s"
+    rec_fmt = "<IHBBHBB32i"
+    hdr_sz = struct.calcsize(hdr_fmt)
+    rec_sz = struct.calcsize(rec_fmt)
+    assert hdr_sz == 128 and rec_sz == 140
+    raw = ref_profile.read_bytes()
+    if len(raw) < hdr_sz:
+        raise ValueError(f"ARGETRC v1 header truncated: {len(raw)} < {hdr_sz}")
+    magic, ver, endian, hbytes, rbytes, n_layers, n_experts, max_k, flags, created_s, fp, reserved = struct.unpack(hdr_fmt, raw[:hdr_sz])
+    if magic != b"ARGETRC\x00" or ver != 1 or endian != 0x01020304 or hbytes != 128 or rbytes != 140 or n_layers == 0 or n_experts == 0:
+        raise ValueError(f"invalid reference ARGETRC v1 file: {ref_profile}")
+    # One synthetic decode record per (layer, expert-group) with equal count -> deterministic layer-order pin.
+    k_eff = max(1, min(max_k, 32))
+    recs = bytearray()
+    step = 0
+    for il in range(n_layers):
+        for eid in range(0, n_experts, k_eff):
+            ids = [min(eid + j, n_experts - 1) for j in range(k_eff)]
+            ids += [-1] * (32 - len(ids))
+            recs.extend(struct.pack(rec_fmt, step, il, k_eff, 2, 1, 0, 0, *ids))
+            step += 1
+    out_hdr = struct.pack(hdr_fmt, magic, ver, endian, 128, 140, n_layers, n_experts, max_k, flags, created_s, fp, reserved)
+    dst.write_bytes(out_hdr + bytes(recs))
+
+
+def run_benny_sweep(args: argparse.Namespace) -> dict[str, Any]:
+    """Execute live BENNY-9.3 4-way sweep + optional B.2 Fair-RR/Meta-Ctrl ablations."""
+    digests = verify_disjoint_prompt_sets(
+        DEFAULT_PROFILE_PROMPTS, DEFAULT_EVAL_IN_DOMAIN_PROMPTS, DEFAULT_EVAL_OUT_OF_DOMAIN_PROMPTS
+    )
+    out_dir: Path = args.out_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = f"{args.lib_dir}:{args.ggml_dir}"
+    env["ZWAAN_BACKEND_DIR"] = str(args.ggml_dir)
+    if args.repack_env:
+        env["ZWAAN_CPU_REPACK"] = args.repack_env
+
+    def _run(tag: str, prompt_file: Path, extra_args: list[str]) -> dict[str, Any]:
+        with tempfile.NamedTemporaryFile(prefix=f"benny_{tag}_", suffix=".jsonl", delete=False) as tf:
+            jout = Path(tf.name)
+        cmd = [
+            str(args.binary), "--model", str(args.model), "--mode", "moe-cpu",
+            "--tag", tag, "--ngl", str(args.ngl), "--ctx", str(args.ctx),
+            "--pp", str(args.ctx), "--gen", str(args.gen), "--kv", "f16",
+            "--threads", str(args.threads), "--threads-batch", str(args.threads_batch),
+            "--trials", "1", "--prompt-file", str(prompt_file), "--json-out", str(jout),
+            *extra_args,
+        ]
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600, check=False)
+        raw: dict[str, Any] = {}
+        if jout.is_file():
+            lines = [ln.strip() for ln in jout.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if lines:
+                raw = json.loads(lines[-1])
+            jout.unlink(missing_ok=True)
+        toks = raw.get("gen_tokens")
+        tok_sha = hashlib.sha256(json.dumps(toks).encode("utf-8")).hexdigest()[:16] if toks is not None else None
+        return {
+            "tag": tag, "exit_code": p.returncode, "status": "OK" if (p.returncode == 0 and raw) else "FAILED",
+            "decode_tok_s": raw.get("decode_tok_s"), "prefill_tok_s": raw.get("prefill_tok_s"),
+            "ttft_ms": raw.get("ttft_ms"), "load_ms": raw.get("load_ms"),
+            "ec_mode": raw.get("ec_mode"), "ec_cap": raw.get("ec_cap"), "ec_res": raw.get("ec_res"),
+            "ec_hit_rate": raw.get("ec_hit_rate"), "ec_hits": raw.get("ec_hits"), "ec_misses": raw.get("ec_misses"),
+            "ec_promos_done": raw.get("ec_promos_done"), "ec_evictions": raw.get("ec_evictions"),
+            "ec_promo_dma_ms": raw.get("ec_promo_dma_ms"), "ec_fair_rr": raw.get("ec_fair_rr"),
+            "ec_meta_ctrl": raw.get("ec_meta_ctrl"), "rss_mib": raw.get("rss_mib"),
+            "swap_delta_mib": raw.get("swap_delta_mib"), "gen_tokens_sha256_16": tok_sha,
+            "gen_tokens_count": len(toks) if toks else 0, "stderr_tail": (p.stderr or "").strip()[-240:],
+        }
+
+    with tempfile.TemporaryDirectory(prefix="zwaan_benny_") as td:
+        td_p = Path(td)
+        p_prof = td_p / "profile.txt"
+        p_in = td_p / "eval_in.txt"
+        p_out = td_p / "eval_out.txt"
+        p_prof.write_text("\n%%%\n".join(DEFAULT_PROFILE_PROMPTS) + "\n", encoding="utf-8")
+        p_in.write_text("\n%%%\n".join(DEFAULT_EVAL_IN_DOMAIN_PROMPTS) + "\n", encoding="utf-8")
+        p_out.write_text("\n%%%\n".join(DEFAULT_EVAL_OUT_OF_DOMAIN_PROMPTS) + "\n", encoding="utf-8")
+        prof_bin = out_dir / "benny_profile.argetrc"
+        unif_bin = out_dir / "benny_uniform.argetrc"
+        prof_rec = _run("profile_trace", p_prof, ["--routing-ring", "--ring-cap", "8192", "--export-trace", str(prof_bin)])
+        if prof_rec["status"] != "OK" or not prof_bin.is_file():
+            return {"schema_version": "zwaan.benny93.4way.v1", "status": "FAILED", "profile_run": prof_rec}
+        _write_uniform_argetrc(unif_bin, prof_bin)
+
+        slots = str(args.matched_ec_slots)
+        arm_specs: list[tuple[str, list[str]]] = [
+            ("static_pinning", ["--expert-cache", "static", "--expert-profile", str(unif_bin), "--expert-cache-slots", slots]),
+            ("adaptive_caching", ["--expert-cache", "lfu", "--expert-cache-slots", slots, "--expert-cache-cold"]),
+            ("frozen_domain_profile", ["--expert-cache", "static", "--expert-profile", str(prof_bin), "--expert-cache-slots", slots]),
+            ("domain_profile_plus_adaptive", ["--expert-cache", "lfu", "--expert-profile", str(prof_bin), "--expert-cache-slots", slots]),
+        ]
+        if args.include_b2_ablations:
+            arm_specs.extend([
+                ("adaptive_fair_rr_off", ["--expert-cache", "lfu", "--expert-cache-slots", slots, "--expert-cache-cold", "--fair-rr", "0"]),
+                ("adaptive_fair_rr_on", ["--expert-cache", "lfu", "--expert-cache-slots", slots, "--expert-cache-cold", "--fair-rr", "1"]),
+                ("adaptive_meta_ctrl_on", ["--expert-cache", "lfu", "--expert-cache-slots", slots, "--expert-cache-cold", "--fair-rr", "1", "--meta-ctrl", "1"]),
+            ])
+
+        results = []
+        for arm_name, aflags in arm_specs:
+            r_in = _run(f"{arm_name}_in", p_in, aflags)
+            r_out = _run(f"{arm_name}_out", p_out, aflags)
+            results.append({"strategy": arm_name, "eval_in_domain": r_in, "eval_out_of_domain": r_out})
+
+    payload = {
+        "schema_version": "zwaan.benny93.4way.v1",
+        "attribution": "Benny Labs",
+        "matched_capacity_slots": args.matched_ec_slots,
+        "repack_env": args.repack_env or "default",
+        "prompt_set_digests": digests,
+        "profile_run": prof_rec,
+        "arms": results,
+    }
+    (out_dir / "benny93_live_results.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return payload
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--run-benny", action="store_true", help="Execute live BENNY-9.3 4-way sweep.")
+    parser.add_argument("--include-b2-ablations", action="store_true")
+    parser.add_argument("--binary", type=Path)
+    parser.add_argument("--lib-dir", type=Path)
+    parser.add_argument("--ggml-dir", type=Path)
+    parser.add_argument("--model", type=Path)
+    parser.add_argument("--out-dir", type=Path, default=Path("benny93-out"))
+    parser.add_argument("--ngl", type=int, default=99)
+    parser.add_argument("--ctx", type=int, default=512)
+    parser.add_argument("--gen", type=int, default=64)
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--threads-batch", type=int, default=8)
+    parser.add_argument("--repack-env", default="")
     parser.add_argument("--emit-plan", type=Path, help="Write JSON #39 + BENNY-9.3 plan.")
     parser.add_argument("--matched-ec-slots", type=int, default=400)
     parser.add_argument("--available-vram-mib", type=float, default=3784.0)
@@ -239,6 +395,13 @@ def main() -> int:
 
     if args.self_test:
         return _self_test()
+    if args.run_benny:
+        res = run_benny_sweep(args)
+        print(json.dumps(res, indent=2))
+        return 0 if all(
+            a["eval_in_domain"]["status"] == "OK" and a["eval_out_of_domain"]["status"] == "OK"
+            for a in res.get("arms", [])
+        ) and bool(res.get("arms")) else 1
 
     payload = {
         "schema_version": "zwaan.z10b.issue39_benny93_plan.v1",

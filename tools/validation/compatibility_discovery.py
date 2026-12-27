@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Read-only upstream compatibility discovery report generator (#60 Phase B).
+
+Pure Python 3 stdlib only. Compares Zwaan's documented architecture/capability
+matrices against upstream llama.cpp model files and ggml_type enums (metadata
+only — zero weight downloads, zero automatic PRs or commits).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+UPSTREAM_MODELS_API = "https://api.github.com/repos/ggml-org/llama.cpp/contents/src/models"
+UPSTREAM_GGML_H_URL = "https://raw.githubusercontent.com/ggml-org/llama.cpp/master/ggml/include/ggml.h"
+
+TRACKED_PRIMITIVE_ISSUES: dict[str, str] = {
+    "mla": "#51 (MLA compressed latent KV cache)",
+    "deepseek": "#51 / #54 (MLA + DeepSeek tokenizer)",
+    "kimi": "#51 (MLA compressed latent KV)",
+    "glm": "#51 / #54 (GLM tokenizer/MLA)",
+    "gemma4": "#26 / #52 / #54 (Gemma 4 MoE, shared-KV, tokenizer)",
+    "qwen3": "#26 / #55 (Qwen3/3.5/4 hybrid & hyper-conn)",
+    "mxfp4": "#53 (MXFP4/attention sinks/SwiGLU-OAI)",
+    "bitnet": "#37 (Ternary/BitNet research)",
+    "tq": "#37 (TQ1_0/TQ2_0 ternary)",
+    "nvfp4": "#53 (NVFP4 fail-closed tracking)",
+    "mamba": "#27 (Hybrid/recurrent state compatibility)",
+    "rwkv": "#27 (Recurrent state compatibility)",
+}
+
+
+def extract_local_matrix_tokens(matrix_paths: list[Path]) -> set[str]:
+    """Extract normalized architecture/quant identifiers referenced in local matrix docs."""
+    tokens: set[str] = set()
+    for p in matrix_paths:
+        if not p.is_file():
+            continue
+        text = p.read_text(encoding="utf-8", errors="replace").lower()
+        for tok in re.findall(r"\b[a-z][a-z0-9_]{2,}\b", text):
+            tokens.add(tok)
+    return tokens
+
+
+def parse_ggml_type_enum(header_text: str) -> list[str]:
+    """Parse GGML_TYPE_* enum names from ggml.h text."""
+    m = re.search(r"enum\s+ggml_type\s*\{([^}]+)\}", header_text, re.DOTALL)
+    if not m:
+        return []
+    out: list[str] = []
+    for raw in re.findall(r"\b(GGML_TYPE_[A-Z0-9_]+)\b", m.group(1)):
+        if raw != "GGML_TYPE_COUNT" and raw not in out:
+            out.append(raw)
+    return out
+
+
+def _http_get_text(url: str, timeout: int = 20) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "zwaan-compatibility-discovery/1",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
+def classify_candidate(name: str, local_tokens: set[str]) -> dict[str, Any]:
+    key = name.lower().removesuffix(".cpp").removeprefix("ggml_type_")
+    present = key in local_tokens
+    dedup_refs = [ref for pat, ref in TRACKED_PRIMITIVE_ISSUES.items() if pat in key]
+    return {
+        "name": name,
+        "key": key,
+        "present_in_local_matrices": present,
+        "dedup_refs": dedup_refs,
+        "status": "TRACKED_LOCAL" if present else ("DEDUP_OPEN_ISSUE" if dedup_refs else "NEW_CANDIDATE"),
+    }
+
+
+def build_report(
+    repo_root: Path,
+    *,
+    offline: bool = False,
+    upstream_models: list[str] | None = None,
+    upstream_ggml_types: list[str] | None = None,
+) -> dict[str, Any]:
+    matrices = [
+        repo_root / "docs/architecture/z4-architecture-matrix.md",
+        repo_root / "docs/architecture/z8-capability-matrix.md",
+    ]
+    local_tokens = extract_local_matrix_tokens(matrices)
+    errors: list[str] = []
+    models = list(upstream_models) if upstream_models is not None else []
+    gtypes = list(upstream_ggml_types) if upstream_ggml_types is not None else []
+
+    if not offline and upstream_models is None:
+        try:
+            payload = json.loads(_http_get_text(UPSTREAM_MODELS_API))
+            if isinstance(payload, list):
+                models = sorted(
+                    str(item["name"])
+                    for item in payload
+                    if isinstance(item, dict) and str(item.get("name", "")).endswith(".cpp")
+                )
+        except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+            errors.append(f"models_fetch_failed: {exc}")
+
+    if not offline and upstream_ggml_types is None:
+        try:
+            gtypes = parse_ggml_type_enum(_http_get_text(UPSTREAM_GGML_H_URL))
+        except (urllib.error.URLError, OSError) as exc:
+            errors.append(f"ggml_h_fetch_failed: {exc}")
+
+    model_rows = [classify_candidate(m, local_tokens) for m in models]
+    quant_rows = [classify_candidate(q, local_tokens) for q in gtypes]
+    return {
+        "schema_version": "zwaan.compatibility_discovery.v1",
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "mode": "offline" if offline else "online_readonly",
+        "matrices_checked": [str(p.relative_to(repo_root)) for p in matrices if p.is_file()],
+        "upstream_models_count": len(models),
+        "upstream_ggml_types_count": len(gtypes),
+        "new_model_candidates": [r for r in model_rows if r["status"] == "NEW_CANDIDATE"],
+        "new_quant_candidates": [r for r in quant_rows if r["status"] == "NEW_CANDIDATE"],
+        "dedup_model_items": [r for r in model_rows if r["status"] == "DEDUP_OPEN_ISSUE"],
+        "dedup_quant_items": [r for r in quant_rows if r["status"] == "DEDUP_OPEN_ISSUE"],
+        "errors": errors,
+    }
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    lines = [
+        "# Weekly Compatibility Discovery Report (`#60`)",
+        "",
+        f"- Generated: `{report['generated_at_utc']}`",
+        f"- Mode: `{report['mode']}` (read-only metadata only; zero model weights downloaded)",
+        f"- Matrices checked: {', '.join(f'`{m}`' for m in report['matrices_checked'])}",
+        f"- Upstream models scanned: `{report['upstream_models_count']}`",
+        f"- Upstream `ggml_type` enums scanned: `{report['upstream_ggml_types_count']}`",
+        f"- New model candidates: `{len(report['new_model_candidates'])}`",
+        f"- New quant candidates: `{len(report['new_quant_candidates'])}`",
+        "",
+    ]
+    if report["errors"]:
+        lines.append("## Fetch Warnings")
+        for err in report["errors"]:
+            lines.append(f"- `{err}`")
+        lines.append("")
+    if report["new_model_candidates"]:
+        lines.append("## New Model Architecture Candidates")
+        for r in report["new_model_candidates"]:
+            lines.append(f"- `{r['name']}`")
+        lines.append("")
+    if report["new_quant_candidates"]:
+        lines.append("## New Quantization Type Candidates")
+        for r in report["new_quant_candidates"]:
+            lines.append(f"- `{r['name']}`")
+        lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def _self_test() -> int:
+    hdr = "enum ggml_type { GGML_TYPE_F32 = 0, GGML_TYPE_Q4_0 = 2, GGML_TYPE_NVFP4 = 40, GGML_TYPE_FOO99 = 99, GGML_TYPE_COUNT };"
+    parsed = parse_ggml_type_enum(hdr)
+    assert parsed == ["GGML_TYPE_F32", "GGML_TYPE_Q4_0", "GGML_TYPE_NVFP4", "GGML_TYPE_FOO99"]
+    repo_root = Path(__file__).resolve().parents[2]
+    rep = build_report(
+        repo_root,
+        offline=True,
+        upstream_models=["qwen2.cpp", "gemma4.cpp", "brandnewarch.cpp"],
+        upstream_ggml_types=parsed,
+    )
+    assert rep["upstream_models_count"] == 3
+    assert any(r["name"] == "brandnewarch.cpp" for r in rep["new_model_candidates"])
+    assert any(r["name"] == "GGML_TYPE_FOO99" for r in rep["new_quant_candidates"])
+    md = render_markdown(rep)
+    assert "brandnewarch.cpp" in md and "GGML_TYPE_FOO99" in md
+    print("compatibility_discovery self-test PASS")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[2])
+    parser.add_argument("--out-dir", type=Path, default=Path("compatibility-discovery-out"))
+    args = parser.parse_args()
+    if args.self_test:
+        return _self_test()
+    rep = build_report(args.repo_root, offline=args.offline)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    (args.out_dir / "compatibility_discovery_report.json").write_text(
+        json.dumps(rep, indent=2) + "\n", encoding="utf-8"
+    )
+    (args.out_dir / "compatibility_discovery_report.md").write_text(render_markdown(rep), encoding="utf-8")
+    print(json.dumps({"new_models": len(rep["new_model_candidates"]), "new_quants": len(rep["new_quant_candidates"]), "errors": rep["errors"]}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

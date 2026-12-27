@@ -357,18 +357,16 @@ bool MoESplitDecodeExecutor::build_static_subgraphs() {
                 ggml_tensor * ids  = c_miss_ids_[static_cast<size_t>(m)];
                 ggml_tensor * gate = nullptr, * up = nullptr;
                 if (lw.ffn_gate_up_exps) {
-                    ggml_tensor * gu = ggml_mul_mat_id(ctx, lw.ffn_gate_up_exps, cur3, ids);
+                    ggml_tensor * gu = ops::build_moe_proj_id(ctx, lw.ffn_gate_up_exps, lw.ffn_gate_up_exps_z40, cur3, ids);
                     const int64_t n_ff = gu->ne[0] / 2;
                     gate = ggml_view_3d(ctx, gu, n_ff, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], 0);
                     up   = ggml_view_3d(ctx, gu, n_ff, gu->ne[1], gu->ne[2], gu->nb[1], gu->nb[2], static_cast<size_t>(n_ff) * gu->nb[0]);
                 } else {
-                    gate = ggml_mul_mat_id(ctx, lw.ffn_gate_exps, cur3, ids);
-                    up   = ggml_mul_mat_id(ctx, lw.ffn_up_exps,   cur3, ids);
+                    gate = ops::build_moe_proj_id(ctx, lw.ffn_gate_exps, lw.ffn_gate_exps_z40, cur3, ids);
+                    up   = ops::build_moe_proj_id(ctx, lw.ffn_up_exps,   lw.ffn_up_exps_z40,   cur3, ids);
                 }
                 ggml_tensor * act = ops::build_gated_activation(ctx, gate, up, arch.ffn_act);
-                ggml_tensor * down = lw.ffn_down_exps_s
-                    ? ggml_mul_mat_id_ext(ctx, lw.ffn_down_exps, act, ids, lw.ffn_down_exps_s, nullptr)
-                    : ggml_mul_mat_id(ctx, lw.ffn_down_exps, act, ids);
+                ggml_tensor * down = ops::build_moe_proj_id(ctx, lw.ffn_down_exps, lw.ffn_down_exps_z40, act, ids, lw.ffn_down_exps_s);
                 down = ggml_mul(ctx, down, c_miss_weights_[static_cast<size_t>(m)]);
                 ggml_tensor * out = ggml_view_2d(ctx, down, n_embd_, 1, down->nb[2], 0);
                 for (int32_t j = 1; j < m; ++j) {

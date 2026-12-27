@@ -74,6 +74,7 @@ powershell -ExecutionPolicy Bypass -File tools\validation\validate-windows-gpu.p
 ## 6. Verification & Performance Reporting Rules
 
 - **Never report unverified results as passing.** Distinguish empirically verified outputs (`VERIFIED`) from unexecuted paths (`NOT TESTED`).
+- Follow [`docs/architecture/compatibility-expansion-policy.md`](docs/architecture/compatibility-expansion-policy.md) (`#60`) for architecture/quantization/tokenizer wave taxonomy and fail-closed support promotion.
 - Separate cold (dropped page cache) and warm (RAM-resident) benchmarks. Always disclose model, quantization, context, KV dtype, backend, hardware, comparison revision, and outliers.
 - Never weaken, skip, or delete existing tests solely to pass CI.
 

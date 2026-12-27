@@ -78,6 +78,26 @@ ggml_tensor * build_dense_ffn(
     FfnActivation  act,
     int32_t        layer_idx);
 
+// Routed MoE projection helper: dispatches D-04 Zwaan-native Q4_0x8 GGML_OP_CUSTOM when active
+// on a host-accessible scale tensor, else standard ggml_mul_mat_id / ggml_mul_mat_id_ext.
+inline ggml_tensor * build_moe_proj_id(
+        ggml_context *            ctx,
+        ggml_tensor *             weight,
+        q40::CustomQ40MatMulCtx * native_q40,
+        ggml_tensor *             x,
+        ggml_tensor *             ids,
+        ggml_tensor *             scale_as = nullptr) {
+    const bool scale_host_ok = !scale_as || !scale_as->buffer || ggml_backend_buffer_is_host(scale_as->buffer);
+    if (native_q40 && scale_host_ok) {
+        if (ggml_tensor * y = q40::build_zwaan_q40_custom_mul_mat_id(ctx, x, ids, native_q40, scale_as)) {
+            return y;
+        }
+    }
+    return scale_as
+        ? ggml_mul_mat_id_ext(ctx, weight, x, ids, scale_as, nullptr)
+        : ggml_mul_mat_id(ctx, weight, x, ids);
+}
+
 // Routed MoE FFN (+ optional shared expert) via ggml_mul_mat_id / ggml_mul_mat_id_ext.
 // Supports optional pre-computed router logits (Gemma 4 MoE) and per-layer expert overrides (Z4.3 streaming).
 ggml_tensor * build_moe_ffn(

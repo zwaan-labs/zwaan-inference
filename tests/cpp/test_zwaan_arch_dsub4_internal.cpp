@@ -5,6 +5,7 @@
 
 #include "../../engine/src/zwaan_bitnet_i2s.h"
 #include "zwaan_engine.h"
+#include "zwaan_gguf_loader.h"
 #include "zwaan_qwen2_runner.h"
 #include "../../engine/src/zwaan_rel_pos_ops.h"
 
@@ -18,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -111,7 +113,7 @@ struct GgufBuilder {
     void write(const std::string & path) { gguf_write_to_file(g, path.c_str(), false); }
 };
 
-void run_c_abi_e2e(const std::string & path, const std::string & label, int32_t n_vocab_out) {
+void run_c_abi_e2e(const std::string & path, const std::string & label, int32_t n_vocab_out, bool is_kv_only = false) {
     zwaan_engine_params_t ep = zwaan_engine_default_params();
     zwaan_engine_t * eng = nullptr;
     check(zwaan_engine_create(&ep, &eng) == ZWAAN_STATUS_OK && eng != nullptr, label + " engine_create");
@@ -169,7 +171,8 @@ void run_c_abi_e2e(const std::string & path, const std::string & label, int32_t 
             for (int32_t i = 0; i < n_vocab_out; ++i) { max_diff = std::max(max_diff, std::fabs(lv.data[i] - pre1[static_cast<size_t>(i)])); }
         }
         check(max_diff < 1e-4f, label + " seq_reset deterministic max_diff=" + std::to_string(max_diff));
-        check(zwaan_kv_rollback(ctx, 0, 2, -1) == ZWAAN_STATUS_UNSUPPORTED, label + " uncheckpointed rollback fails closed");
+        check(zwaan_kv_rollback(ctx, 0, 2, -1) == (is_kv_only ? ZWAAN_STATUS_OK : ZWAAN_STATUS_UNSUPPORTED),
+              label + (is_kv_only ? " kv-only rollback ok" : " uncheckpointed rollback fails closed"));
         zwaan_context_free(ctx);
     }
 
@@ -633,6 +636,162 @@ void test_bitnet_i2s() {
     check(!convert_ternary_to_q8_0(99, i2s.data(), i2s.size(), N, q8_i2s), "bitnet reject unknown dtype");
 }
 
+void write_raw_bitnet_i2s_gguf(
+        const std::string & path,
+        int64_t             ne,
+        int64_t             nf,
+        bool                pad_32_tail,
+        bool                truncate_last) {
+    struct RawT {
+        std::string name;
+        std::vector<uint64_t> dims;
+        uint32_t type;
+        std::vector<uint8_t> data;
+    };
+    DetRng rng;
+    auto push_f32_1d = [&](std::vector<RawT> & ts, const std::string & nm, int64_t n0, float val) {
+        std::vector<float> v(static_cast<size_t>(n0), val);
+        std::vector<uint8_t> b(v.size() * sizeof(float));
+        std::memcpy(b.data(), v.data(), b.size());
+        ts.push_back({nm, {static_cast<uint64_t>(n0)}, 0u /*F32*/, std::move(b)});
+    };
+    auto push_f32_2d = [&](std::vector<RawT> & ts, const std::string & nm, int64_t n0, int64_t n1) {
+        std::vector<float> v(static_cast<size_t>(n0 * n1));
+        for (auto & x : v) { x = rng.next(0.15f); }
+        std::vector<uint8_t> b(v.size() * sizeof(float));
+        std::memcpy(b.data(), v.data(), b.size());
+        ts.push_back({nm, {static_cast<uint64_t>(n0), static_cast<uint64_t>(n1)}, 0u /*F32*/, std::move(b)});
+    };
+    auto push_i2s_2d = [&](std::vector<RawT> & ts, const std::string & nm, int64_t n0, int64_t n1) {
+        const int64_t n = n0 * n1;
+        const float scale = 0.125f;
+        std::vector<float> v(static_cast<size_t>(n));
+        for (int64_t i = 0; i < n; ++i) {
+            const float tv = ((i % 3) == 0) ? -1.0f : (((i % 3) == 1) ? 0.0f : 1.0f);
+            v[static_cast<size_t>(i)] = tv * scale;
+        }
+        std::vector<uint8_t> b;
+        zwaan::native::bitnet::encode_i2s_from_f32(v.data(), n, scale, b);
+        if (pad_32_tail) {
+            // Match microsoft/bitnet-b1.58-2B-4T-gguf trailing 32-byte scale region.
+            b.resize(static_cast<size_t>(n / 4 + 32), 0u);
+        }
+        ts.push_back({nm, {static_cast<uint64_t>(n0), static_cast<uint64_t>(n1)},
+                      static_cast<uint32_t>(zwaan::native::bitnet::kGgufTypeI2S), std::move(b)});
+    };
+
+    const int64_t nh = 4, hkv = 2, hd = ne / nh, nv = 32;
+    std::vector<RawT> ts;
+    push_f32_2d(ts, "token_embd.weight", ne, nv);
+    push_f32_1d(ts, "output_norm.weight", ne, 1.0f);
+    push_f32_1d(ts, "blk.0.attn_norm.weight", ne, 1.0f);
+    push_f32_1d(ts, "blk.0.attn_sub_norm.weight", ne, 1.0f);
+    push_i2s_2d(ts, "blk.0.attn_q.weight", ne, nh * hd);
+    push_i2s_2d(ts, "blk.0.attn_k.weight", ne, hkv * hd);
+    push_i2s_2d(ts, "blk.0.attn_v.weight", ne, hkv * hd);
+    push_i2s_2d(ts, "blk.0.attn_output.weight", nh * hd, ne);
+    push_f32_1d(ts, "blk.0.ffn_norm.weight", ne, 1.0f);
+    push_f32_1d(ts, "blk.0.ffn_sub_norm.weight", nf, 1.0f);
+    push_i2s_2d(ts, "blk.0.ffn_gate.weight", ne, nf);
+    push_i2s_2d(ts, "blk.0.ffn_up.weight", ne, nf);
+    push_i2s_2d(ts, "blk.0.ffn_down.weight", nf, ne);
+
+    std::vector<uint8_t> buf;
+    auto put = [&](const void * p, size_t n) {
+        const auto * b = static_cast<const uint8_t *>(p);
+        buf.insert(buf.end(), b, b + n);
+    };
+    auto put_u32 = [&](uint32_t v) { put(&v, 4); };
+    auto put_u64 = [&](uint64_t v) { put(&v, 8); };
+    auto put_str = [&](const std::string & s) { put_u64(s.size()); put(s.data(), s.size()); };
+    auto kv_str = [&](const std::string & k, const std::string & v) { put_str(k); put_u32(8u); put_str(v); };
+    auto kv_u32 = [&](const std::string & k, uint32_t v) { put_str(k); put_u32(4u); put_u32(v); };
+    auto kv_f32 = [&](const std::string & k, float v) { put_str(k); put_u32(6u); put(&v, 4); };
+    auto kv_str_arr = [&](const std::string & k, const std::vector<std::string> & vs) {
+        put_str(k); put_u32(9u); put_u32(8u); put_u64(vs.size());
+        for (const auto & s : vs) { put_str(s); }
+    };
+
+    put("GGUF", 4);
+    put_u32(3u);
+    put_u64(ts.size());
+    put_u64(14u);
+    kv_str("general.architecture", "bitnet");
+    kv_u32("bitnet.block_count", 1u);
+    kv_u32("bitnet.embedding_length", static_cast<uint32_t>(ne));
+    kv_u32("bitnet.feed_forward_length", static_cast<uint32_t>(nf));
+    kv_u32("bitnet.context_length", 64u);
+    kv_u32("bitnet.vocab_size", static_cast<uint32_t>(nv));
+    kv_u32("bitnet.attention.head_count", static_cast<uint32_t>(nh));
+    kv_u32("bitnet.attention.head_count_kv", static_cast<uint32_t>(hkv));
+    kv_u32("bitnet.attention.key_length", static_cast<uint32_t>(hd));
+    kv_f32("bitnet.attention.layer_norm_rms_epsilon", 1e-5f);
+    kv_u32("bitnet.use_relu_sqr", 1u);
+    kv_str("tokenizer.ggml.model", "gpt2");
+    std::vector<std::string> toks(static_cast<size_t>(nv));
+    for (int64_t i = 0; i < nv; ++i) { toks[static_cast<size_t>(i)] = "t" + std::to_string(i); }
+    kv_str_arr("tokenizer.ggml.tokens", toks);
+    kv_str_arr("tokenizer.ggml.merges", {});
+
+    uint64_t off = 0;
+    for (const auto & t : ts) {
+        put_str(t.name);
+        put_u32(static_cast<uint32_t>(t.dims.size()));
+        for (uint64_t d : t.dims) { put_u64(d); }
+        put_u32(t.type);
+        put_u64(off);
+        off += (t.data.size() + 31u) & ~uint64_t(31u);
+    }
+    while ((buf.size() % 32u) != 0u) { buf.push_back(0u); }
+    for (size_t i = 0; i < ts.size(); ++i) {
+        size_t ncopy = ts[i].data.size();
+        if (truncate_last && i + 1 == ts.size()) { ncopy = 16u; }
+        put(ts[i].data.data(), ncopy);
+        if (!truncate_last) {
+            while ((buf.size() % 32u) != 0u) { buf.push_back(0u); }
+        }
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char *>(buf.data()), static_cast<std::streamsize>(buf.size()));
+}
+
+void test_bitnet_i2s_raw_gguf_e2e(const std::string & dir) {
+    const std::string p = dir + "/bitnet_i2s_raw.gguf";
+    write_raw_bitnet_i2s_gguf(p, 256, 256, true, false);
+
+    // 1. NativeGgufModel::open transcodes type 36 -> GGML_TYPE_TQ2_0 while keeping F32 tensors mmap'd.
+    std::unique_ptr<zwaan::native::NativeGgufModel> gm;
+    auto gr = zwaan::native::NativeGgufModel::open(p, {}, gm);
+    check(gr.ok() && gm != nullptr, "bitnet raw I2_S GGUF open: " + gr.message);
+    if (!gm) { return; }
+    const auto * qd = gm->find_tensor("blk.0.attn_q.weight");
+    const auto * td = gm->find_tensor("token_embd.weight");
+    check(qd && qd->quant.type_id == static_cast<int32_t>(GGML_TYPE_TQ2_0) && gm->is_tensor_transcoded(*qd),
+          "bitnet raw I2_S transcoded to TQ2_0");
+    check(td && td->quant.type_id == static_cast<int32_t>(GGML_TYPE_F32) && !gm->is_tensor_transcoded(*td),
+          "bitnet F32 token_embd stays zero-copy mmap");
+    uint64_t qhash = 0;
+    check(qd && gm->tensor_content_hash64(*qd, qhash).ok() && qhash != 0, "bitnet transcoded hash64");
+    gm.reset();
+
+    // 2. Full C99 ABI E2E load + prefill + decode + replay on CPU.
+    run_c_abi_e2e(p, "bitnet_i2s_raw", 32, true);
+
+    // 3. Also verify 4-byte unpadded trailing scale I2_S layout opens cleanly.
+    const std::string p4 = dir + "/bitnet_i2s_tail4.gguf";
+    write_raw_bitnet_i2s_gguf(p4, 256, 256, false, false);
+    check(zwaan::native::NativeGgufModel::open(p4, {}, gm).ok() && gm != nullptr, "bitnet I2_S 4-byte tail open");
+    gm.reset();
+
+    // 4. Negative controls: ne[0]=128 (not %256) and truncated I2_S payload fail closed.
+    const std::string p128 = dir + "/bitnet_i2s_128.gguf";
+    write_raw_bitnet_i2s_gguf(p128, 128, 256, true, false);
+    check(!zwaan::native::NativeGgufModel::open(p128, {}, gm).ok(), "bitnet I2_S rejects ne[0]=128");
+    const std::string ptrunc = dir + "/bitnet_i2s_trunc.gguf";
+    write_raw_bitnet_i2s_gguf(ptrunc, 256, 256, true, true);
+    check(!zwaan::native::NativeGgufModel::open(ptrunc, {}, gm).ok(), "bitnet I2_S rejects truncated payload");
+}
+
 void run_negative_controls(const std::string & dir) {
     zwaan_engine_params_t ep = zwaan_engine_default_params();
     zwaan_engine_t * eng = nullptr;
@@ -697,6 +856,7 @@ int main() {
     { const std::string p = dir + "/kimi_linear.gguf"; write_kimi_gguf(p, "kimi-linear"); run_c_abi_e2e(p, "kimi-linear", 24); }
     { const std::string p = dir + "/kimi_k3.gguf"; write_kimi_gguf(p, "kimi-k3"); run_c_abi_e2e(p, "kimi-k3", 24); }
     { const std::string p = dir + "/kimi_k31.gguf"; write_kimi_gguf(p, "kimi-k31"); run_c_abi_e2e(p, "kimi-k31", 24); }
+    test_bitnet_i2s_raw_gguf_e2e(dir);
 
     run_negative_controls(dir);
 

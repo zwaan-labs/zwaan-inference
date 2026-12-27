@@ -804,6 +804,28 @@ MaterializeResult NativeWeightModel::materialize(
                     model->weight_store_.release_all();
                     return {false, "invalid shard index for tensor '" + pt.desc->name + "'"};
                 }
+                if (model->gguf_->is_tensor_transcoded(*pt.desc)) {
+                    const uint8_t * tptr = model->gguf_->tensor_data(*pt.desc);
+                    const size_t tsz = static_cast<size_t>(pt.desc->nbytes);
+                    if (!tptr || tsz == 0) {
+                        model->weight_store_.release_all();
+                        return {false, "null transcoded tensor_data for '" + pt.desc->name + "'"};
+                    }
+                    ggml_backend_buffer_t tbuf = ggml_backend_cpu_buffer_from_ptr(const_cast<uint8_t *>(tptr), tsz);
+                    if (!tbuf) {
+                        model->weight_store_.release_all();
+                        return {false, "ggml_backend_cpu_buffer_from_ptr failed for transcoded '" + pt.desc->name + "'"};
+                    }
+                    model->weight_store_.register_file_mapped_view(tptr, tsz, pt.desc->name + ".tq2_0", tbuf);
+                    const enum ggml_status st = ggml_backend_tensor_alloc(tbuf, pt.tensor, const_cast<uint8_t *>(tptr));
+                    if (st != GGML_STATUS_SUCCESS) {
+                        model->weight_store_.release_all();
+                        return {false, "ggml_backend_tensor_alloc failed (transcoded) for '" + pt.desc->name + "'"};
+                    }
+                    model->stats_.cpu_zero_copy_tensors++;
+                    model->stats_.cpu_zero_copy_bytes += pt.desc->nbytes;
+                    continue;
+                }
                 if (!shard_bufs[sidx]) {
                     const uint8_t * sbase = model->gguf_->shard_base(sidx);
                     const uint64_t  ssize = model->gguf_->shards()[sidx].file_size;

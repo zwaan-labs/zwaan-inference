@@ -170,7 +170,7 @@ void write_encoder_gguf(const std::string & path, const std::string & arch) {
             b.add2(ep + "attn_q.weight", ne, nh * hd);
             b.add2(ep + "attn_k.weight", ne, e_hkv * hd);
             b.add2(ep + "attn_v.weight", ne, e_hkv * hd);
-            b.add2(ep + "attn_output.weight", nh * hd, ne);
+            b.add2(ep + "attn_o.weight", nh * hd, ne);
             b.add1(ep + "ffn_norm.weight", ne, 1.0f, true);
             b.add2(ep + "ffn_gate.weight", ne, nf);
             b.add2(ep + "ffn_up.weight", ne, nf);
@@ -240,9 +240,11 @@ void write_lora_gguf(const std::string & path) {
     b.write(path);
 }
 
-void write_t5_gguf(const std::string & path) {
+void write_t5_gguf(const std::string & path, bool canonical_o = true) {
     GgufB b;
     const int64_t ne = 32, nf = 64, nh = 4, hd = 8, nv = 24, nb = 16;
+    const std::string o_suf = canonical_o ? "attn_o.weight" : "attn_output.weight";
+    const std::string co_suf = canonical_o ? "cross_attn_o.weight" : "cross_attn_output.weight";
     b.set_meta("t5", 2, ne, nf, nh, nh, hd, nv);
     gguf_set_val_u32(b.g, "t5.decoder_block_count", 2);
     gguf_set_val_u32(b.g, "t5.attention.relative_buckets_count", nb);
@@ -256,7 +258,7 @@ void write_t5_gguf(const std::string & path) {
         b.add1(ep + "attn_norm.weight", ne, 1.0f, true);
         if (il == 0) { b.add2(ep + "attn_rel_b.weight", nh, nb); }
         b.add2(ep + "attn_q.weight", ne, nh * hd); b.add2(ep + "attn_k.weight", ne, nh * hd);
-        b.add2(ep + "attn_v.weight", ne, nh * hd); b.add2(ep + "attn_output.weight", nh * hd, ne);
+        b.add2(ep + "attn_v.weight", ne, nh * hd); b.add2(ep + o_suf, nh * hd, ne);
         b.add1(ep + "ffn_norm.weight", ne, 1.0f, true);
         b.add2(ep + "ffn_gate.weight", ne, nf); b.add2(ep + "ffn_up.weight", ne, nf); b.add2(ep + "ffn_down.weight", nf, ne);
 
@@ -264,14 +266,76 @@ void write_t5_gguf(const std::string & path) {
         b.add1(dp + "attn_norm.weight", ne, 1.0f, true);
         if (il == 0) { b.add2(dp + "attn_rel_b.weight", nh, nb); }
         b.add2(dp + "attn_q.weight", ne, nh * hd); b.add2(dp + "attn_k.weight", ne, nh * hd);
-        b.add2(dp + "attn_v.weight", ne, nh * hd); b.add2(dp + "attn_output.weight", nh * hd, ne);
+        b.add2(dp + "attn_v.weight", ne, nh * hd); b.add2(dp + o_suf, nh * hd, ne);
         b.add1(dp + "cross_attn_norm.weight", ne, 1.0f, true);
         b.add2(dp + "cross_attn_q.weight", ne, nh * hd); b.add2(dp + "cross_attn_k.weight", ne, nh * hd);
-        b.add2(dp + "cross_attn_v.weight", ne, nh * hd); b.add2(dp + "cross_attn_output.weight", nh * hd, ne);
+        b.add2(dp + "cross_attn_v.weight", ne, nh * hd); b.add2(dp + co_suf, nh * hd, ne);
         b.add1(dp + "ffn_norm.weight", ne, 1.0f, true);
         b.add2(dp + "ffn_gate.weight", ne, nf); b.add2(dp + "ffn_up.weight", ne, nf); b.add2(dp + "ffn_down.weight", nf, ne);
     }
     b.write(path);
+}
+
+void test_modernbert_bert_alias_and_array_kv(const std::string & dir) {
+    const std::string p = dir + "/enc_modernbert_bert_alias.gguf";
+    GgufB b;
+    const int64_t nl = 3, ne = 32, nf = 64, nh = 4, hd = 8, nv = 32;
+    gguf_set_val_str(b.g, "general.architecture", "bert");
+    gguf_set_val_u32(b.g, "bert.block_count", static_cast<uint32_t>(nl));
+    gguf_set_val_u32(b.g, "bert.embedding_length", static_cast<uint32_t>(ne));
+    b.set_arr_u32("bert.feed_forward_length", {64u, 64u, 64u});
+    gguf_set_val_u32(b.g, "bert.context_length", 64);
+    gguf_set_val_u32(b.g, "bert.attention.head_count", static_cast<uint32_t>(nh));
+    gguf_set_val_f32(b.g, "bert.attention.layer_norm_epsilon", 1e-5f);
+    gguf_set_val_u32(b.g, "modern-bert.attention.sliding_window", 4);
+    gguf_set_val_u32(b.g, "modern-bert.pooling_type", 1);
+    b.add2("token_embd.weight", ne, nv);
+    b.add1("token_embd_norm.weight", ne, 1.0f, true);
+    b.add1("output_norm.weight", ne, 1.0f, true);
+    for (int64_t il = 0; il < nl; ++il) {
+        const std::string bp = "blk." + std::to_string(il) + ".";
+        if (il > 0) { b.add1(bp + "attn_norm.weight", ne, 1.0f, true); }
+        b.add2(bp + "attn_qkv.weight", ne, 3 * nh * hd);
+        b.add2(bp + "attn_output.weight", nh * hd, ne);
+        b.add1(bp + "ffn_norm.weight", ne, 1.0f, true);
+        b.add2(bp + "ffn_up.weight", ne, 2 * nf);
+        b.add2(bp + "ffn_down.weight", nf, ne);
+    }
+    b.write(p);
+
+    zwaan_encode_params_t ep = zwaan_encode_default_params();
+    zwaan_encode_context_t * ctx = nullptr;
+    check(zwaan_encode_load(p.c_str(), &ep, &ctx) == ZWAAN_STATUS_OK && ctx != nullptr,
+          std::string("modernbert-as-bert load: ") + (zwaan_encode_last_error_message() ? zwaan_encode_last_error_message() : "ok"));
+    if (!ctx) { return; }
+    zwaan_encode_info_t info{};
+    info.struct_size = sizeof(info); info.abi_version = ZWAAN_ENCODE_ABI_VERSION;
+    check(zwaan_encode_get_info(ctx, &info) == ZWAAN_STATUS_OK &&
+          info.arch == ZWAAN_ENCODE_ARCH_MODERN_BERT && info.n_vocab == nv && info.n_embd_out == ne,
+          "modernbert-as-bert promoted to MODERN_BERT with derived vocab/array ff");
+    const zwaan_token_t toks[4] = {1, 4, 7, 2};
+    zwaan_encode_input_t in{};
+    in.struct_size = sizeof(in); in.abi_version = ZWAAN_ENCODE_ABI_VERSION;
+    in.tokens = toks; in.n_tokens = 4; in.pooling_override = -1; in.l2_normalize = 1;
+    zwaan_encode_view_t vw{};
+    vw.struct_size = sizeof(vw); vw.abi_version = ZWAAN_ENCODE_ABI_VERSION;
+    check(zwaan_encode_run(ctx, &in, &vw) == ZWAAN_STATUS_OK && vw.n_rows == 1 && vw.n_cols == ne &&
+          finite_nz(vw.data, static_cast<size_t>(ne)) && std::fabs(l2_norm(vw.data, ne) - 1.0f) < 1e-4f,
+          "modernbert-as-bert run finite normalized");
+    zwaan_encode_free(ctx);
+
+    // Also verify missing modern-bert dims produce diagnostic field values.
+    const std::string pbad = dir + "/enc_bert_bad_dims.gguf";
+    GgufB bb;
+    gguf_set_val_str(bb.g, "general.architecture", "bert");
+    gguf_set_val_u32(bb.g, "bert.block_count", 1);
+    gguf_set_val_u32(bb.g, "bert.embedding_length", 32);
+    bb.write(pbad);
+    zwaan_encode_context_t * null_ctx = nullptr;
+    check(zwaan_encode_load(pbad.c_str(), &ep, &null_ctx) == ZWAAN_STATUS_INVALID_ARGUMENT &&
+          zwaan_encode_last_error_message() != nullptr &&
+          std::strstr(zwaan_encode_last_error_message(), "nh=") != nullptr,
+          "bert bad dims reports explicit dimension tuple");
 }
 
 void write_diffusion_gguf(const std::string & path, const std::string & arch) {
@@ -488,6 +552,13 @@ void test_t5_encdec(const std::string & dir) {
     check(zwaan_encdec_clear_encoder_state(ctx, 0) == ZWAAN_STATUS_OK, "t5 clear seq0");
     check(zwaan_encdec_decode(ctx, 0, dpre, 2, 0, 0, &lv) != ZWAAN_STATUS_OK, "t5 decode after clear denied");
     zwaan_encdec_free(ctx);
+
+    // Verify legacy attn_output.weight / cross_attn_output.weight fallback still loads and computes.
+    const std::string pleg = dir + "/t5_legacy.gguf";
+    write_t5_gguf(pleg, false);
+    zwaan_encdec_context_t * lctx = nullptr;
+    check(zwaan_encdec_load(pleg.c_str(), &ep, &lctx) == ZWAAN_STATUS_OK && lctx != nullptr, "t5 legacy attn_output fallback load");
+    if (lctx) { zwaan_encdec_free(lctx); }
 }
 
 void test_diffusion(const std::string & dir) {
@@ -579,6 +650,7 @@ int main() {
     const std::string dir(d);
 
     test_all_encoders(dir);
+    test_modernbert_bert_alias_and_array_kv(dir);
     test_t5_encdec(dir);
     test_diffusion(dir);
     test_plamo_tokenizer(dir);

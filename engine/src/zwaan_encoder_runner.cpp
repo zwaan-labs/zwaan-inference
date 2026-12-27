@@ -89,34 +89,90 @@ zwaan_status_t EncoderRunner::create(
         return ZWAAN_STATUS_UNSUPPORTED;
     }
 
-    r->n_layers_    = m.block_count;
-    r->n_embd_      = m.embedding_length;
-    r->n_ff_        = m.feed_forward_length;
-    r->n_head_      = m.head_count;
-    r->n_head_kv_   = m.head_count_kv > 0 ? m.head_count_kv : m.head_count;
-    r->head_dim_    = m.key_length > 0 ? m.key_length : (r->n_head_ > 0 ? r->n_embd_ / r->n_head_ : 0);
-    r->n_vocab_     = m.vocab_size;
-    r->n_ctx_train_ = m.context_length > 0 ? m.context_length : 512;
+    // Some HF ModernBERT GGUFs label general.architecture="bert" while shipping ModernBERT tensors
+    // (no position_embd, fused attn_qkv, pre-norm ffn_norm, no post-norm attn_output_norm).
+    std::string alt_p;
+    if (r->arch_ == ZWAAN_ENCODE_ARCH_BERT &&
+        !gguf->find_tensor("position_embd.weight") &&
+        gguf->find_tensor("blk.0.attn_qkv.weight") &&
+        gguf->find_tensor("blk.0.ffn_norm.weight") &&
+        !gguf->find_tensor("blk.0.attn_output_norm.weight")) {
+        r->arch_ = ZWAAN_ENCODE_ARCH_MODERN_BERT;
+        r->kind_ = ArchKind::ModernBert;
+        alt_p = "modern-bert";
+    }
+
+    auto kv_i64_or_arr = [&](const std::string & key) -> std::optional<int64_t> {
+        if (auto v = gguf->kv_i64(key)) { return v; }
+        if (auto a = gguf->kv_i64_array(key); a && !a->empty()) { return a->front(); }
+        return std::nullopt;
+    };
+    auto kv_i64_meta = [&](const char * suffix) -> std::optional<int64_t> {
+        if (auto v = kv_i64_or_arr(p + "." + suffix)) { return v; }
+        if (!alt_p.empty()) { return kv_i64_or_arr(alt_p + "." + suffix); }
+        return std::nullopt;
+    };
+    auto kv_f64_meta = [&](const char * suffix) -> std::optional<double> {
+        if (auto v = gguf->kv_f64(p + "." + suffix)) { return v; }
+        if (!alt_p.empty()) { return gguf->kv_f64(alt_p + "." + suffix); }
+        return std::nullopt;
+    };
+
+    r->n_layers_    = m.block_count > 0 ? m.block_count : kv_i64_meta("block_count").value_or(0);
+    if (r->n_layers_ <= 0) {
+        const std::string lp_pfx = r->arch_ == ZWAAN_ENCODE_ARCH_T5_ENCODER ? "enc.blk." : "blk.";
+        int64_t cnt = 0;
+        while (gguf->find_tensor(lp_pfx + std::to_string(cnt) + ".attn_output.weight") ||
+               gguf->find_tensor(lp_pfx + std::to_string(cnt) + ".attn_o.weight")) {
+            ++cnt;
+        }
+        r->n_layers_ = cnt;
+    }
+    const TensorDesc * tok_td = gguf->find_tensor("token_embd.weight");
+    const TensorDesc * ffn_d0 = gguf->find_tensor((r->arch_ == ZWAAN_ENCODE_ARCH_T5_ENCODER ? "enc." : "") + std::string("blk.0.ffn_down.weight"));
+    r->n_embd_      = m.embedding_length > 0 ? m.embedding_length
+                    : kv_i64_meta("embedding_length").value_or(tok_td ? tok_td->ne[0] : 0);
+    r->n_ff_        = m.feed_forward_length > 0 ? m.feed_forward_length
+                    : kv_i64_meta("feed_forward_length").value_or(ffn_d0 ? ffn_d0->ne[0] : 0);
+    r->n_head_      = m.head_count > 0 ? m.head_count : kv_i64_meta("attention.head_count").value_or(0);
+    const int64_t kv_hkv = kv_i64_meta("attention.head_count_kv").value_or(0);
+    r->n_head_kv_   = m.head_count_kv > 0 ? m.head_count_kv : (kv_hkv > 0 ? kv_hkv : r->n_head_);
+    const int64_t kv_hd = kv_i64_meta("attention.key_length").value_or(0);
+    r->head_dim_    = kv_hd > 0 ? kv_hd
+                    : (m.key_length > 0 ? m.key_length
+                    : (r->n_head_ > 0 ? r->n_embd_ / r->n_head_ : 0));
+    if (r->n_head_ <= 0 && r->head_dim_ > 0 && r->n_embd_ > 0 && (r->n_embd_ % r->head_dim_) == 0) {
+        r->n_head_ = r->n_embd_ / r->head_dim_;
+        if (r->n_head_kv_ <= 0) { r->n_head_kv_ = r->n_head_; }
+    }
+    r->n_vocab_     = m.vocab_size > 0 ? m.vocab_size
+                    : kv_i64_meta("vocab_size").value_or(tok_td ? tok_td->ne[1] : 0);
+    r->n_ctx_train_ = m.context_length > 0 ? m.context_length : kv_i64_meta("context_length").value_or(512);
     r->n_ctx_max_   = params.n_ctx_max > 0 ? params.n_ctx_max : std::min<int64_t>(r->n_ctx_train_, 4096);
-    r->n_embd_out_  = gguf->kv_i64(p + ".embedding_length_out").value_or(r->n_embd_);
+    r->n_embd_out_  = kv_i64_meta("embedding_length_out").value_or(r->n_embd_);
     r->n_embd_ple_  = m.embd_length_per_layer;
-    r->swa_window_  = m.sliding_window;
-    r->n_rel_bkts_  = gguf->kv_i64(p + ".attention.relative_buckets_count").value_or(32);
+    r->swa_window_  = m.sliding_window > 0 ? m.sliding_window : kv_i64_meta("attention.sliding_window").value_or(0);
+    r->n_rel_bkts_  = kv_i64_meta("attention.relative_buckets_count").value_or(32);
     r->n_expert_    = m.expert_count;
     r->n_exp_used_  = m.expert_used_count;
-    r->moe_every_   = gguf->kv_i64(p + ".moe_every_n_layers").value_or(0);
+    r->moe_every_   = kv_i64_meta("moe_every_n_layers").value_or(0);
     r->n_threads_   = params.n_threads > 0 ? params.n_threads : 2;
-    r->rope_base_   = m.rope_freq_base > 0.0f ? m.rope_freq_base : 10000.0f;
-    r->rope_base_swa_ = m.rope_freq_base_swa > 0.0f ? m.rope_freq_base_swa : r->rope_base_;
-    r->norm_eps_    = m.layer_norm_eps > 0.0f ? m.layer_norm_eps : (m.rms_norm_eps > 0.0f ? m.rms_norm_eps : 1e-6f);
+    r->rope_base_   = m.rope_freq_base > 0.0f ? m.rope_freq_base : static_cast<float>(kv_f64_meta("rope.freq_base").value_or(10000.0));
+    r->rope_base_swa_ = m.rope_freq_base_swa > 0.0f ? m.rope_freq_base_swa : static_cast<float>(kv_f64_meta("rope.freq_base_swa").value_or(r->rope_base_));
+    const float ln_eps  = m.layer_norm_eps > 0.0f ? m.layer_norm_eps : static_cast<float>(kv_f64_meta("attention.layer_norm_epsilon").value_or(0.0));
+    const float rms_eps = m.rms_norm_eps > 0.0f ? m.rms_norm_eps : static_cast<float>(kv_f64_meta("attention.layer_norm_rms_epsilon").value_or(0.0));
+    r->norm_eps_    = ln_eps > 0.0f ? ln_eps : (rms_eps > 0.0f ? rms_eps : 1e-6f);
 
     if (r->n_layers_ <= 0 || r->n_embd_ <= 0 || r->n_ff_ <= 0 || r->n_head_ <= 0 ||
         r->head_dim_ <= 0 || r->n_vocab_ <= 0 || r->n_head_kv_ <= 0 || (r->n_head_ % r->n_head_kv_) != 0) {
-        err = p + ": invalid encoder metadata dimensions";
+        err = p + ": invalid encoder metadata dimensions (nl=" + std::to_string(r->n_layers_) +
+              ", ne=" + std::to_string(r->n_embd_) + ", nf=" + std::to_string(r->n_ff_) +
+              ", nh=" + std::to_string(r->n_head_) + ", hkv=" + std::to_string(r->n_head_kv_) +
+              ", hd=" + std::to_string(r->head_dim_) + ", nv=" + std::to_string(r->n_vocab_) + ")";
         return ZWAAN_STATUS_INVALID_ARGUMENT;
     }
 
-    const int64_t pool_id = gguf->kv_i64(p + ".pooling_type").value_or(1);
+    const int64_t pool_id = kv_i64_meta("pooling_type").value_or(1);
     r->default_pool_ = (pool_id >= 0 && pool_id <= 4) ? static_cast<int32_t>(pool_id) : ZWAAN_POOLING_MEAN;
     r->attn_scale_ = 1.0f / std::sqrt(static_cast<float>(r->head_dim_));
     r->is_swa_.assign(static_cast<size_t>(r->n_layers_), 0u);
@@ -163,9 +219,19 @@ zwaan_status_t EncoderRunner::create(
     }
 
     if (r->swa_window_ > 0) {
+        auto swa_pat = m.sliding_window_pattern;
+        if (swa_pat.empty() && !alt_p.empty()) {
+            if (auto ap = gguf->kv_i64_array(alt_p + ".attention.sliding_window_pattern")) {
+                swa_pat = std::move(*ap);
+            }
+        }
         for (int64_t il = 0; il < r->n_layers_; ++il) {
             const size_t i = static_cast<size_t>(il);
-            r->is_swa_[i] = (i < m.sliding_window_pattern.size()) ? (m.sliding_window_pattern[i] != 0 ? 1u : 0u) : 0u;
+            if (!swa_pat.empty()) {
+                r->is_swa_[i] = (i < swa_pat.size()) ? (swa_pat[i] != 0 ? 1u : 0u) : 0u;
+            } else if (r->arch_ == ZWAAN_ENCODE_ARCH_MODERN_BERT) {
+                r->is_swa_[i] = (il % 3) != 0 ? 1u : 0u; // modern-bert.cpp:11
+            }
         }
     }
 
@@ -225,7 +291,14 @@ zwaan_status_t EncoderRunner::create(
             lw.wk = req(ep + "attn_k.weight"); lw.bk = opt(ep + "attn_k.bias");
             lw.wv = req(ep + "attn_v.weight"); lw.bv = opt(ep + "attn_v.bias");
         }
-        lw.wo = req(ep + "attn_output.weight"); lw.bo = opt(ep + "attn_output.bias");
+        if (r->is_t5_enc_) {
+            lw.wo = opt(ep + "attn_o.weight");
+            if (!lw.wo && err.empty()) { lw.wo = req(ep + "attn_output.weight"); }
+            lw.bo = opt(ep + "attn_o.bias");
+            if (!lw.bo && err.empty()) { lw.bo = opt(ep + "attn_output.bias"); }
+        } else {
+            lw.wo = req(ep + "attn_output.weight"); lw.bo = opt(ep + "attn_output.bias");
+        }
         lw.attn_q_norm = opt(ep + "attn_q_norm.weight"); lw.attn_q_norm_b = opt(ep + "attn_q_norm.bias");
         lw.attn_k_norm = opt(ep + "attn_k_norm.weight"); lw.attn_k_norm_b = opt(ep + "attn_k_norm.bias");
         lw.attn_rel_b  = opt(ep + "attn_rel_b.weight");

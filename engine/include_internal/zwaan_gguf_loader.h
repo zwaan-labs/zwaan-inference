@@ -217,8 +217,9 @@ public:
 
     const TensorDesc * find_tensor(const std::string & name) const;
 
-    // Zero-copy pointer into the lazily mmap'd shard for `desc` (nullptr when opened with map_tensors=false).
+    // Zero-copy pointer into the lazily mmap'd shard (or transcoded RAM buffer) for `desc`.
     const uint8_t * tensor_data(const TensorDesc & desc) const;
+    bool            is_tensor_transcoded(const TensorDesc & desc) const;
     const uint8_t * shard_base(uint32_t shard_index) const;
     int             shard_fd(uint32_t shard_index) const;
 
@@ -296,12 +297,14 @@ public:
 
 private:
     struct KvStore;
+    struct TranscodedStore;
     ModelMetadata                          meta_;
     std::vector<ShardInfo>                 shards_;
     std::vector<TensorDesc>                tensors_;
     std::unordered_map<std::string, size_t> tensor_index_;
     std::vector<std::unique_ptr<MappedShard>> mappings_;
     std::unique_ptr<KvStore>               kv_store_;
+    std::unique_ptr<TranscodedStore>       transcoded_store_;
     uint64_t                               total_tensor_bytes_ = 0;
     uint64_t                               total_mapped_bytes_ = 0;
     bool                                   mapped_ = false;

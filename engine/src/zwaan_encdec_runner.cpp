@@ -99,6 +99,11 @@ zwaan_status_t EncDecRunner::create(
     std::vector<PendingTensor> pending;
     auto req = [&](const std::string & nm) { return create_weight_tensor(r->w_ctx_, *gguf, nm, true, pending, r->weight_bytes_, err); };
     auto opt = [&](const std::string & nm) { return create_weight_tensor(r->w_ctx_, *gguf, nm, false, pending, r->weight_bytes_, err); };
+    auto req_either = [&](const std::string & primary, const std::string & fallback) {
+        ggml_tensor * t = opt(primary);
+        if (!t && err.empty()) { t = req(fallback); }
+        return t;
+    };
 
     r->tok_embd_     = req("token_embd.weight");
     r->out_norm_enc_ = req("enc.output_norm.weight");
@@ -114,7 +119,7 @@ zwaan_status_t EncDecRunner::create(
         lw.attn_norm  = req(p + "attn_norm.weight");
         lw.attn_rel_b = opt(p + "attn_rel_b.weight");
         lw.wq = req(p + "attn_q.weight"); lw.wk = req(p + "attn_k.weight");
-        lw.wv = req(p + "attn_v.weight"); lw.wo = req(p + "attn_output.weight");
+        lw.wv = req(p + "attn_v.weight"); lw.wo = req_either(p + "attn_o.weight", p + "attn_output.weight");
         lw.ffn_norm = req(p + "ffn_norm.weight");
         lw.ffn_gate = opt(p + "ffn_gate.weight");
         lw.ffn_up   = req(p + "ffn_up.weight");
@@ -129,10 +134,10 @@ zwaan_status_t EncDecRunner::create(
         lw.attn_norm       = req(p + "attn_norm.weight");
         lw.attn_rel_b      = opt(p + "attn_rel_b.weight");
         lw.wq = req(p + "attn_q.weight"); lw.wk = req(p + "attn_k.weight");
-        lw.wv = req(p + "attn_v.weight"); lw.wo = req(p + "attn_output.weight");
+        lw.wv = req(p + "attn_v.weight"); lw.wo = req_either(p + "attn_o.weight", p + "attn_output.weight");
         lw.attn_norm_cross = req(p + "cross_attn_norm.weight");
         lw.wq_cross = req(p + "cross_attn_q.weight"); lw.wk_cross = req(p + "cross_attn_k.weight");
-        lw.wv_cross = req(p + "cross_attn_v.weight"); lw.wo_cross = req(p + "cross_attn_output.weight");
+        lw.wv_cross = req(p + "cross_attn_v.weight"); lw.wo_cross = req_either(p + "cross_attn_o.weight", p + "cross_attn_output.weight");
         lw.ffn_norm = req(p + "ffn_norm.weight");
         lw.ffn_gate = opt(p + "ffn_gate.weight");
         lw.ffn_up   = req(p + "ffn_up.weight");

@@ -76,6 +76,7 @@ NativeGgufModel::~NativeGgufModel() { unmap(); }
 NativeGgufModel::NativeGgufModel(NativeGgufModel && other) noexcept {
     std::lock_guard<std::mutex> lock(other.digest_cache_.mu);
     kv_store_ = std::move(other.kv_store_);
+    transcoded_store_ = std::move(other.transcoded_store_);
     move_model_fields_locked(*this, other, shards_, other.shards_, tensors_, other.tensors_,
         tensor_index_, other.tensor_index_, mappings_, other.mappings_, meta_, other.meta_,
         total_tensor_bytes_, other.total_tensor_bytes_, total_mapped_bytes_, other.total_mapped_bytes_,
@@ -87,6 +88,7 @@ NativeGgufModel & NativeGgufModel::operator=(NativeGgufModel && other) noexcept 
     std::scoped_lock lock(digest_cache_.mu, other.digest_cache_.mu);
     unmap();
     kv_store_ = std::move(other.kv_store_);
+    transcoded_store_ = std::move(other.transcoded_store_);
     move_model_fields_locked(*this, other, shards_, other.shards_, tensors_, other.tensors_,
         tensor_index_, other.tensor_index_, mappings_, other.mappings_, meta_, other.meta_,
         total_tensor_bytes_, other.total_tensor_bytes_, total_mapped_bytes_, other.total_mapped_bytes_,
@@ -114,7 +116,17 @@ const TensorDesc * NativeGgufModel::find_tensor(const std::string & name) const 
     return &tensors_[it->second];
 }
 
+bool NativeGgufModel::is_tensor_transcoded(const TensorDesc & desc) const {
+    return transcoded_store_ && transcoded_store_->payloads.find(desc.name) != transcoded_store_->payloads.end();
+}
+
 const uint8_t * NativeGgufModel::tensor_data(const TensorDesc & desc) const {
+    if (transcoded_store_) {
+        auto it = transcoded_store_->payloads.find(desc.name);
+        if (it != transcoded_store_->payloads.end() && desc.nbytes <= it->second.size) {
+            return it->second.data();
+        }
+    }
     if (desc.shard_index >= mappings_.size()) { return nullptr; }
     const MappedShard * ms = mappings_[desc.shard_index].get();
     if (!ms || !ms->base) { return nullptr; }
@@ -213,6 +225,16 @@ LoaderError NativeGgufModel::read_tensor_slice_no_rss(
     }
     if (nbytes == 0) {
         return {};
+    }
+    if (transcoded_store_) {
+        auto it = transcoded_store_->payloads.find(desc.name);
+        if (it != transcoded_store_->payloads.end()) {
+            if (offset > it->second.size || nbytes > it->second.size - offset) {
+                return make_err(LoaderErrorCode::OutOfBoundsLayout, "transcoded tensor slice out of bounds for '" + desc.name + "'");
+            }
+            std::memcpy(dst, it->second.data() + offset, static_cast<size_t>(nbytes));
+            return {};
+        }
     }
     if (desc.file_offset > std::numeric_limits<uint64_t>::max() - offset) {
         return make_err(LoaderErrorCode::IntegerOverflow, "tensor slice file offset overflow for '" + desc.name + "'");

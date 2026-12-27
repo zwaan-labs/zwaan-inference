@@ -71,6 +71,8 @@ endif()
 add_library(zwaan_native_core_objs OBJECT
     src/zwaan_gguf_loader.cpp
     src/zwaan_gguf_shards.cpp
+    src/zwaan_gguf_i2s.cpp
+    src/zwaan_bitnet_i2s.cpp
     src/zwaan_gguf_kv.cpp
     src/zwaan_gguf_digest.cpp
     src/zwaan_quant_caps.cpp
@@ -122,7 +124,6 @@ add_library(zwaan_native_runtime_objs OBJECT
 # [Z10F-HYBRID-END]
 # [Z10F-W4-HYBRID-BEGIN]
     src/zwaan_rel_pos_ops.cpp
-    src/zwaan_bitnet_i2s.cpp
     src/zwaan_arch_lfm3.cpp
     src/zwaan_arch_lightning.cpp
     src/zwaan_arch_inkling.cpp
@@ -452,6 +453,8 @@ if(ZWAAN_BUILD_TESTS)
         "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z8_format_quant.cpp"
         src/zwaan_gguf_loader.cpp
         src/zwaan_gguf_shards.cpp
+        src/zwaan_gguf_i2s.cpp
+        src/zwaan_bitnet_i2s.cpp
         src/zwaan_gguf_kv.cpp
         src/zwaan_quant_caps.cpp
     )

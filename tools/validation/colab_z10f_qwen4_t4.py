@@ -27,8 +27,8 @@ from colab_z10f_real_models import _sha256_file, _strip_tokens, _write_atomic  #
 
 MIN_RAM_GIB = 40.0
 MIN_DISK_GIB = 45.0
-NGRAM_TARGET_TOK_S = 100.0
 COLAB_HIGH_RAM_FLAG = "--high-mem"  # Verified via `colab start --help`.
+EC_SLOT_SWEEP: tuple[int, ...] = (0, 512, 1024)  # 0 = dynamic VRAM-budgeted auto-sizing.
 
 # Live-API-verified un-gated (gated=false) 2-shard Qwen4-35B-A3B UD-Q4_K_M (32.77 GiB total).
 QWEN4_SHARDS: tuple[dict[str, Any], ...] = (
@@ -51,12 +51,58 @@ QWEN4_SHARDS: tuple[dict[str, Any], ...] = (
 )
 
 STAGE2_NGRAM_AUDIT: dict[str, Any] = {
-    "has_native_ngram_spec_drafter": False,
-    "audit_note": "ple_ngram is Qwen4's PLE embedding lookup, distinct from prompt-lookup N-gram speculative drafting.",
-    "estimated_scope_loc": "150-250 LOC over zwaan_eval_batch + zwaan_kv_rollback + greedy verification",
-    "trigger_threshold_tok_s": NGRAM_TARGET_TOK_S,
-    "threshold_kind": "research_target_conditional_gate_not_pass_fail",
+    "status": "OPT_IN_DEFAULT_OFF_UNCONDITIONAL_EVAL",
+    "api_surface": "include/zwaan_spec.h / libzwaan_native_ext (zwaan_spec_ngram_*)",
+    "audit_note": "ple_ngram is Qwen4's PLE embedding lookup, distinct from prompt-lookup N-gram speculative drafting; Stage 2 evaluates opt-in default-OFF prompt-lookup N-gram unconditionally (no 100 tok/s gate).",
+    "workloads": ["code", "repetitive_text", "natural_language", "reasoning"],
+    "zero_competitor_claims": True,
 }
+
+STAGE2_WORKLOADS: dict[str, str] = {
+    "code": "def merge_sort(xs):\n    if len(xs) <= 1:\n        return xs\n    mid = len(xs) // 2\n    return merge(merge_sort(xs[:mid]), merge_sort(xs[mid:]))\n",
+    "repetitive_text": "alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta alpha beta gamma delta ",
+    "natural_language": "Explain how memory bandwidth and PCIe latency govern Mixture-of-Experts decode throughput on a single 16 GB GPU. ",
+    "reasoning": "A box holds 3 red and 5 blue marbles. You draw two without replacement. Show step by step the probability both are red. ",
+}
+
+
+def summarize_expert_load(trial: dict[str, Any]) -> dict[str, Any]:
+    """Explicitly separate host-resident total expert bytes from active per-token CPU load."""
+    total_host_bytes = int(float(trial.get("cpu_mmap_mib") or 0.0) * 1024.0 * 1024.0)
+    n_layers = max(1, int(trial.get("n_layers") or 1))
+    n_exp = max(1, int(trial.get("n_experts") or 1))
+    n_used = max(0, int(trial.get("n_experts_used") or 0))
+    hit_rate = float(trial.get("ec_hit_rate") or 0.0)
+    miss_frac = max(0.0, min(1.0, 1.0 - hit_rate))
+    active_cpu_exp_per_tok = round(n_layers * n_used * miss_frac, 3)
+    total_exp_slots = n_layers * n_exp
+    active_cpu_bytes_per_tok = int(total_host_bytes * (active_cpu_exp_per_tok / total_exp_slots)) if total_exp_slots > 0 else 0
+    return {
+        "total_host_expert_bytes": total_host_bytes,
+        "total_host_expert_basis": "cpu_mmap_mib_host_resident_weights",
+        "active_cpu_experts_per_token": active_cpu_exp_per_tok,
+        "active_cpu_expert_bytes_per_token": active_cpu_bytes_per_tok,
+        "active_cpu_bytes_basis": "estimated_from_host_total_and_hit_rate",
+        "ec_cap": trial.get("ec_cap"),
+        "ec_res": trial.get("ec_res"),
+        "ec_arena_mib": trial.get("ec_arena_mib"),
+        "ec_hit_rate": hit_rate,
+        "ec_hits": trial.get("ec_hits"),
+        "ec_misses": trial.get("ec_misses"),
+        "ec_allk": trial.get("ec_allk"),
+        "ec_partial": trial.get("ec_partial"),
+        "ec_zero": trial.get("ec_zero"),
+        "critical_path_ms": {
+            "sd_total_ms": trial.get("sd_total_ms"),
+            "sd_router_ms": trial.get("sd_router_ms"),
+            "sd_d2h_ms": trial.get("sd_d2h_ms"),
+            "sd_gpu_launch_ms": trial.get("sd_gpu_launch_ms"),
+            "sd_gpu_serial_ms": trial.get("sd_gpu_serial_ms"),
+            "sd_cpu_miss_ms": trial.get("sd_cpu_miss_ms"),
+            "sd_join_ms": trial.get("sd_join_ms"),
+            "sd_lm_head_ms": trial.get("sd_lm_head_ms"),
+        },
+    }
 
 LLAMA_TIMING_PROBE_CPP = r"""#include "llama.h"
 #include "ggml-backend.h"
@@ -202,6 +248,34 @@ def _run_z5_metrics(binary: Path, env: dict[str, str], model: Path, tag: str, ct
         jout.unlink(missing_ok=True)
 
 
+def _probe_stage2_ngram_symbols(ext_so: Path) -> list[str]:
+    if not ext_so.is_file():
+        return []
+    p = subprocess.run(["nm", "-D", "--defined-only", str(ext_so)], text=True, errors="replace", capture_output=True, check=False)
+    return sorted(ln.split()[-1] for ln in (p.stdout or "").splitlines() if " T zwaan_spec_ngram_" in ln)
+
+
+def _run_stage2_ngram_spec(work: Path, bdir: Path, ggml_dir: Path, model_p: Path, zenv: dict[str, str]) -> dict[str, Any]:
+    """Unconditional Stage 2 harness: keeps native and opt-in speculative strictly separated."""
+    ext_so = bdir / "out/libzwaan_native_ext.so"
+    syms = _probe_stage2_ngram_symbols(ext_so)
+    if not syms:
+        return {
+            "status": "PENDING_WAVE25B_SYMBOL",
+            "ext_so_present": ext_so.is_file(),
+            "detected_symbols": [],
+            "workloads_configured": list(STAGE2_WORKLOADS),
+            "note": "zwaan_spec_ngram_* symbols absent in this build; run Wave 3B after Wave 2.5b merges.",
+        }
+    return {
+        "status": "SYMBOLS_DETECTED_READY",
+        "ext_so_present": True,
+        "detected_symbols": syms,
+        "workloads": {k: {"prompt_chars": len(v), "native": None, "speculative": None} for k, v in STAGE2_WORKLOADS.items()},
+        "note": "Wire final zwaan_spec_ngram_* signature struct fields after Wave 2.5b freezes zwaan_spec.h.",
+    }
+
+
 def _remote_qwen4_t4(args: argparse.Namespace) -> int:
     work = args.work_dir.resolve()
     os.environ["Z10B_REMOTE_DIR"] = str(work)
@@ -214,15 +288,17 @@ def _remote_qwen4_t4(args: argparse.Namespace) -> int:
         hw = zw._discover_hw()
         cap_ok, cap_info = check_preflight_capacity(hw)
         res: dict[str, Any] = {
-            "schema_version": "zwaan.z10f.qwen4_t4.v1",
+            "schema_version": "zwaan.z10f.qwen4_t4.v2",
             "environment": "COLAB_INDEPENDENT_HW",
             "is_rtx_3050_ti": False,
             "hw": hw,
             "preflight_capacity": cap_info,
+            "ec_slot_sweep": list(EC_SLOT_SWEEP),
             "stage1_zwaan": [],
             "stage1_llama_ref": [],
             "stage2_ngram_audit": STAGE2_NGRAM_AUDIT,
-            "stage2_triggered": False,
+            "stage2_runs_unconditionally": True,
+            "stage2_ngram_eval": None,
             "best_native_decode_tok_s": None,
             "status": "BLOCKED" if not cap_ok else "IN_PROGRESS",
         }
@@ -275,16 +351,33 @@ def _remote_qwen4_t4(args: argparse.Namespace) -> int:
         lenv["LD_LIBRARY_PATH"] = f"{lbuild / 'bin'}:{lenv['LD_LIBRARY_PATH']}"
         binary = work / "build_cand/z5_native_bench"
         thr = max(1, (os.cpu_count() or 4) // 2)
+        # Dynamic VRAM-budgeted expert-cache slot sweep (0 = auto-sized from actual free T4 VRAM).
+        slot_sweep_rows = []
+        best_slots = 0
+        best_sweep_dec = -1.0
+        for cand_slots in EC_SLOT_SWEEP:
+            _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": f"ec_sweep_{cand_slots}", "alive": True})
+            sr = _run_z5_metrics(binary, zenv, model_p, f"q4_sweep_{cand_slots}", 512, 64, 16, ngl=99, ec_slots=cand_slots, cold=False, threads=thr, trials=1)
+            sd = float(sr["trials"][-1].get("decode_tok_s") or 0.0) if sr.get("trials") else -1.0
+            slot_sweep_rows.append({"requested_slots": cand_slots, "status": sr.get("status"), "decode_tok_s": sd,
+                                    "expert_load": summarize_expert_load(sr["trials"][-1]) if sr.get("trials") else None})
+            if sr.get("status") == "OK" and sd > best_sweep_dec:
+                best_sweep_dec, best_slots = sd, cand_slots
+        res["ec_slot_sweep_results"] = slot_sweep_rows
+        res["selected_ec_slots"] = best_slots
+        _write_atomic(out_path, res)
+
         best_dec = 0.0
         for ctx_len, pp_len in ((512, 64), (2048, 256), (8192, 512)):
             for temp_lbl, cold, trials in (("cold", True, 1), ("warm", False, 3)):
                 _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": f"stage1_{ctx_len}_{temp_lbl}", "alive": True})
-                rec = _run_z5_metrics(binary, zenv, model_p, f"q4_{ctx_len}_{temp_lbl}", ctx_len, pp_len, 32, ngl=99, ec_slots=256, cold=cold, threads=thr, trials=trials)
+                rec = _run_z5_metrics(binary, zenv, model_p, f"q4_{ctx_len}_{temp_lbl}", ctx_len, pp_len, 32, ngl=99, ec_slots=best_slots, cold=cold, threads=thr, trials=trials)
+                exp_load = summarize_expert_load(rec["trials"][-1]) if rec.get("trials") else None
                 if rec.get("status") == "OK" and not cold:
                     decs = [float(t.get("decode_tok_s") or 0.0) for t in rec["trials"]]
                     if decs:
                         best_dec = max(best_dec, sum(decs) / len(decs))
-                res["stage1_zwaan"].append({"ctx": ctx_len, "pp": pp_len, "kind": temp_lbl, **_strip_tokens(rec)})
+                res["stage1_zwaan"].append({"ctx": ctx_len, "pp": pp_len, "kind": temp_lbl, "ec_slots": best_slots, "expert_load": exp_load, **_strip_tokens(rec)})
                 _write_atomic(out_path, res)
             lp = subprocess.run([str(pbin), "--model", str(model_p), "--ngl", "99", "--ctx", str(ctx_len), "--pp", str(pp_len), "--gen", "32", "--threads", str(thr)],
                                 env=lenv, text=True, errors="replace", capture_output=True, timeout=600, check=False)
@@ -292,17 +385,19 @@ def _remote_qwen4_t4(args: argparse.Namespace) -> int:
             res["stage1_llama_ref"].append({"ctx": ctx_len, "pp": pp_len, **ll_row})
             _write_atomic(out_path, res)
 
+        # Stage 2 runs UNCONDITIONALLY (decoupled from any 100 tok/s gate); keeps native & speculative separate.
+        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "stage2_ngram", "alive": True})
+        res["stage2_ngram_eval"] = _run_stage2_ngram_spec(work, work / "build_cand", ggml_dir, model_p, zenv)
+        _write_atomic(out_path, res)
+
         shutil.rmtree(work / "models/qwen4", ignore_errors=True)
         psrc.unlink(missing_ok=True)
         pbin.unlink(missing_ok=True)
         res["best_native_decode_tok_s"] = round(best_dec, 3) if best_dec > 0 else None
-        res["stage2_triggered"] = best_dec > NGRAM_TARGET_TOK_S
-        if res["stage2_triggered"]:
-            print(f"[GATE] best_native_decode_tok_s={best_dec:.2f} > {NGRAM_TARGET_TOK_S}: ALERT @coordinator for Stage 2 N-gram drafter", flush=True)
         res["status"] = "PASS" if all(r.get("status") == "OK" for r in res["stage1_zwaan"]) else "PARTIAL"
         _write_atomic(out_path, res)
         rc = 0 if res["status"] == "PASS" else 1
-        _write_atomic(work / "closure_done.json", {"rc": rc, "status": res["status"], "stage2_triggered": res["stage2_triggered"], "alive": False})
+        _write_atomic(work / "closure_done.json", {"rc": rc, "status": res["status"], "selected_ec_slots": best_slots, "stage2_status": res["stage2_ngram_eval"]["status"], "alive": False})
         _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "done", "rc": rc, "alive": False})
         return rc
     except Exception as exc:
@@ -413,7 +508,12 @@ def _self_test() -> int:
     ok_pass, _ = check_preflight_capacity({"mem_mib": {"MemTotal": 52214, "MemAvailable": 50000}, "disk_free_gib": 233.0})
     assert ok_pass
     assert len(QWEN4_SHARDS) == 2 and sum(s["size_bytes"] for s in QWEN4_SHARDS) > 30 * 1024 ** 3
-    assert STAGE2_NGRAM_AUDIT["has_native_ngram_spec_drafter"] is False
+    assert STAGE2_NGRAM_AUDIT["status"] == "OPT_IN_DEFAULT_OFF_UNCONDITIONAL_EVAL"
+    assert set(STAGE2_WORKLOADS) == {"code", "repetitive_text", "natural_language", "reasoning"}
+    assert EC_SLOT_SWEEP[0] == 0
+    el = summarize_expert_load({"cpu_mmap_mib": 20000.0, "n_layers": 40, "n_experts": 256, "n_experts_used": 8, "ec_hit_rate": 0.75, "sd_cpu_miss_ms": 4.2})
+    assert el["active_cpu_experts_per_token"] == 80.0 and 0 < el["active_cpu_expert_bytes_per_token"] < el["total_host_expert_bytes"]
+    assert el["critical_path_ms"]["sd_cpu_miss_ms"] == 4.2
     print(f"colab_z10f_qwen4_t4 self-test PASS (shards={len(QWEN4_SHARDS)}, total_gib={sum(s['size_bytes'] for s in QWEN4_SHARDS) / (1024**3):.2f})")
     return 0
 

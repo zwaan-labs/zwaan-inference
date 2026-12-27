@@ -411,6 +411,51 @@ void test_mobilellm(zwaan_engine_t * eng) {
     run_c99_abi_lifecycle(eng, "mobilellm", path, 32);
 }
 
+void test_llama4_dense_mobilellm(zwaan_engine_t * eng) {
+    // 1. MobileLLM-R1 GGUF layout: general.architecture="llama4", expert_count=0, sliding_window=0, tied embeddings.
+    {
+        GgufBuilder b;
+        set_base_kv(b, "llama4", 2, 16, 32, 2, 1, 8, 8);
+        b.set_u32("llama4.expert_count", 0);
+        b.set_u32("llama4.expert_used_count", 0);
+        b.set_u32("llama4.interleave_moe_layer_step", 1);
+        b.set_u32("llama4.attention.sliding_window", 0);
+        b.add_f32("token_embd.weight", {16, 32});
+        b.add_f32("output_norm.weight", {16}, 1.0f, true);
+        for (int il = 0; il < 2; ++il) {
+            std::string p = "blk." + std::to_string(il) + ".";
+            b.add_f32(p + "attn_norm.weight", {16}, 1.0f, true);
+            b.add_f32(p + "attn_q.weight", {16, 16});
+            b.add_f32(p + "attn_k.weight", {16, 8});
+            b.add_f32(p + "attn_v.weight", {16, 8});
+            b.add_f32(p + "attn_output.weight", {16, 16});
+            b.add_f32(p + "ffn_norm.weight", {16}, 1.0f, true);
+            b.add_dense_ffn(p, 16, 32);
+        }
+        auto path = tmp_dir().file("llama4_dense_mobilellm.gguf"); b.write(path);
+        run_c99_abi_lifecycle(eng, "llama4_dense_mobilellm", path, 32);
+    }
+    // 2. Dense llama4 without sliding_window KV (4 layers -> iRoPE + chunked SWA + temp scale on layer 3).
+    {
+        GgufBuilder b;
+        set_base_kv(b, "llama4", 4, 16, 32, 2, 1, 8, 8);
+        b.add_f32("token_embd.weight", {16, 32});
+        b.add_f32("output_norm.weight", {16}, 1.0f, true);
+        for (int il = 0; il < 4; ++il) {
+            std::string p = "blk." + std::to_string(il) + ".";
+            b.add_f32(p + "attn_norm.weight", {16}, 1.0f, true);
+            b.add_f32(p + "attn_q.weight", {16, 16});
+            b.add_f32(p + "attn_k.weight", {16, 8});
+            b.add_f32(p + "attn_v.weight", {16, 8});
+            b.add_f32(p + "attn_output.weight", {16, 16});
+            b.add_f32(p + "ffn_norm.weight", {16}, 1.0f, true);
+            b.add_dense_ffn(p, 16, 32);
+        }
+        auto path = tmp_dir().file("llama4_dense_mobilellm_chunked.gguf"); b.write(path);
+        run_c99_abi_lifecycle(eng, "llama4_dense_mobilellm_chunked", path, 32);
+    }
+}
+
 void test_gptj(zwaan_engine_t * eng) {
     GgufBuilder b;
     set_base_kv(b, "gptj", 2, 16, 32, 2, 2, 8, 8);
@@ -774,6 +819,39 @@ void test_negative_controls(zwaan_engine_t * eng) {
         auto p = tmp_dir().file("neg_ds41_ple.gguf"); b.write(p);
         expect_reject(eng, "neg_deepseek41_missing_ple", p);
     }
+    // 6. llama4 half-configured MoE (expert_count=0, expert_used_count=2)
+    {
+        GgufBuilder b;
+        set_base_kv(b, "llama4", 1, 16, 32, 2, 1, 8, 8);
+        b.set_u32("llama4.expert_count", 0);
+        b.set_u32("llama4.expert_used_count", 2);
+        b.set_u32("llama4.attention.sliding_window", 0);
+        b.add_f32("token_embd.weight", {16, 32}); b.add_f32("output_norm.weight", {16}, 1.0f, true);
+        b.add_f32("blk.0.attn_norm.weight", {16}, 1.0f, true);
+        b.add_f32("blk.0.attn_q.weight", {16, 16}); b.add_f32("blk.0.attn_k.weight", {16, 8});
+        b.add_f32("blk.0.attn_v.weight", {16, 8}); b.add_f32("blk.0.attn_output.weight", {16, 16});
+        b.add_f32("blk.0.ffn_norm.weight", {16}, 1.0f, true);
+        b.add_dense_ffn("blk.0.", 16, 32);
+        auto p = tmp_dir().file("neg_llama4_half_moe.gguf"); b.write(p);
+        expect_reject(eng, "neg_llama4_half_moe", p);
+    }
+    // 7. dense llama4 with unexpected router tensor
+    {
+        GgufBuilder b;
+        set_base_kv(b, "llama4", 1, 16, 32, 2, 1, 8, 8);
+        b.set_u32("llama4.expert_count", 0);
+        b.set_u32("llama4.expert_used_count", 0);
+        b.set_u32("llama4.attention.sliding_window", 0);
+        b.add_f32("token_embd.weight", {16, 32}); b.add_f32("output_norm.weight", {16}, 1.0f, true);
+        b.add_f32("blk.0.attn_norm.weight", {16}, 1.0f, true);
+        b.add_f32("blk.0.attn_q.weight", {16, 16}); b.add_f32("blk.0.attn_k.weight", {16, 8});
+        b.add_f32("blk.0.attn_v.weight", {16, 8}); b.add_f32("blk.0.attn_output.weight", {16, 16});
+        b.add_f32("blk.0.ffn_norm.weight", {16}, 1.0f, true);
+        b.add_f32("blk.0.ffn_gate_inp.weight", {16, 4});
+        b.add_dense_ffn("blk.0.", 16, 32);
+        auto p = tmp_dir().file("neg_llama4_dense_router.gguf"); b.write(p);
+        expect_reject(eng, "neg_llama4_dense_router", p);
+    }
 }
 
 } // namespace
@@ -789,6 +867,7 @@ int main() {
 
     test_mistral4(eng);
     test_mobilellm(eng);
+    test_llama4_dense_mobilellm(eng);
     test_gptj(eng);
     test_graniteswitch(eng);
     test_absorbed_mla_dsa(eng, "deepseek32",     false, false, false, false, false, false, false, false, false);
@@ -804,6 +883,6 @@ int main() {
     test_negative_controls(eng);
 
     zwaan_engine_free(eng);
-    std::printf("[ZERO-ABI] archs=%d/14 pass=%d fail=%d\n", g_arch_ok, g_pass, g_fail);
-    return (g_fail == 0 && g_arch_ok == 14) ? 0 : 1;
+    std::printf("[ZERO-ABI] archs=%d/16 pass=%d fail=%d\n", g_arch_ok, g_pass, g_fail);
+    return (g_fail == 0 && g_arch_ok == 16) ? 0 : 1;
 }

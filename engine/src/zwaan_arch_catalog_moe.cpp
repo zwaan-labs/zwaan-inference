@@ -40,19 +40,24 @@ bool try_map_catalog_moe_profile(
     };
 
     if (a == "llama4") {
-        if (!require_moe()) { return false; }
-        d.kind                       = ArchKind::Llama4;
-        d.rope_mode                  = RopeMode::Normal;
-        d.ffn_act                    = FfnActivation::SwiGlu;
-        d.use_qk_norm                = (meta.expert_count != 128); // llama4.cpp:45
-        d.qk_norm_no_weight          = true;
-        d.qk_norm_after_rope         = true; // llama4.cpp:170-173 L2Norm after RoPE
-        d.moe.enabled                = true;
-        d.moe.gating                 = MoeGatingFunc::Sigmoid;
-        d.moe.norm_weights           = false;
-        d.moe.has_shared_expert      = true;
-        d.moe.has_shared_expert_gate = false;
-        d.moe_layer_step             = model.kv_i64(a + ".interleave_moe_layer_step").value_or(1);
+        // MobileLLM-R1 GGUFs use general.architecture="llama4" with expert_count=0 (dense FFN).
+        d.kind               = ArchKind::Llama4;
+        d.rope_mode          = RopeMode::Normal;
+        d.ffn_act            = FfnActivation::SwiGlu;
+        d.use_qk_norm        = (meta.expert_count != 128); // llama4.cpp:45
+        d.qk_norm_no_weight  = true;
+        d.qk_norm_after_rope = true; // llama4.cpp:170-173 L2Norm after RoPE
+        if (is_moe) {
+            d.moe.enabled                = true;
+            d.moe.gating                 = MoeGatingFunc::Sigmoid;
+            d.moe.norm_weights           = false;
+            d.moe.has_shared_expert      = true;
+            d.moe.has_shared_expert_gate = false;
+            d.moe_layer_step             = model.kv_i64(a + ".interleave_moe_layer_step").value_or(1);
+        } else {
+            d.moe.enabled    = false;
+            d.moe_layer_step = 0;
+        }
         handled = true;
         return true;
     }
@@ -264,8 +269,10 @@ ArchValidationResult finalize_catalog_moe_hparams(const NativeGgufModel & model,
             }
             d.rope_freq_base_swa = (meta.rope_freq_base_swa > 0.0f) ? meta.rope_freq_base_swa : d.rope_freq_base;
         }
-        d.moe.n_ff_shexp = d.moe.n_ff_exp;
-        d.moe.has_shared_expert = true;
+        if (d.moe.enabled) {
+            d.moe.n_ff_shexp = d.moe.n_ff_exp;
+            d.moe.has_shared_expert = true;
+        }
         return {true, {}};
     }
 

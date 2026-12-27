@@ -7,7 +7,7 @@ Zwaan supports two distinct C++ build modes:
 
 ## 1. Native-Only Engine Build (Zero `libllama`)
 
-Build the isolated `libggml` compute substrate using `engine/cmake/ggml_substrate` (pass `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89"` to include NVIDIA CUDA support; omit for portable CPU-only):
+Build the isolated `libggml` compute substrate using `engine/cmake/ggml_substrate` (pass `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89"` to include NVIDIA CUDA support; omit for portable CPU-only). *(GGML patch honesty `D-04`: Z8/Z9/Z10-B added zero new GGML patches; pre-existing CPU-only `engine/patches/ggml-cpu-q40-repack-pr33386.patch`, SHA-256 `9b1f8482...`, remains `INTERIM_RETAINED` across CI/release CPU builds and `scripts/build_backend.sh:162` until Zwaan-owned native `ZwaanBlockQ4_0x8` clears real-model graph wiring, `Q4_K`/`Q2_K`, and `D-11` Exp C gates.)*
 
 ```bash
 cmake -S engine/cmake/ggml_substrate -B build-ggml \
@@ -58,7 +58,7 @@ Optional legacy `argus` / `argusd` symlinks can be created via `./scripts/instal
 ## 3. Building Local Native Python Wheels (CPU Base + Disjoint CUDA Plugin)
 
 ```bash
-# 1. Base Linux x86_64 CPU wheel (`zwaan_inference-0.1.0a5-py3-none-linux_x86_64.whl`)
+# 1. Base Linux x86_64 CPU wheel (`zwaan_inference-0.1.0b5-py3-none-linux_x86_64.whl`)
 python3 tools/packaging/build_native_wheel.py \
   --zwaan-lib-dir "$PWD/build-native/out" \
   --ggml-lib-dir "$PWD/build-ggml/bin" \
@@ -67,7 +67,7 @@ python3 tools/packaging/build_native_wheel.py \
   --plat-name linux_x86_64 \
   --out-dir "$PWD/dist"
 
-# 2. Separate CUDA backend plugin wheel (`zwaan_inference_cuda-0.1.0a5-py3-none-linux_x86_64.whl`)
+# 2. Separate CUDA backend plugin wheel (`zwaan_inference_cuda-0.1.0b5-py3-none-linux_x86_64.whl`)
 #    Owns ONLY `zwaan_cuda/_lib/libggml-cuda.so` — zero filename collision, zero overlap:
 python3 tools/packaging/build_native_wheel.py \
   --ggml-lib-dir "$PWD/build-ggml-cuda/bin" \
@@ -76,8 +76,8 @@ python3 tools/packaging/build_native_wheel.py \
   --out-dir "$PWD/dist"
 
 # Install CPU-only OR CPU + CUDA via the local wheel directory:
-pip install --no-index --find-links "$PWD/dist" zwaan-inference==0.1.0a5
-pip install --no-index --find-links "$PWD/dist" "zwaan-inference[cuda]==0.1.0a5"
+pip install --no-index --find-links "$PWD/dist" zwaan-inference==0.1.0b5
+pip install --no-index --find-links "$PWD/dist" "zwaan-inference[cuda]==0.1.0b5"
 ```
 
 Proprietary NVIDIA CUDA runtime libraries (`libcudart`, `libcublas`, `libcublasLt`) are never redistributed inside either wheel; at runtime `zwaan.NativeEngine` and the bundled `zwaan`/`zwaand` entry points discover your installed system CUDA runtime or official NVIDIA PyPI runtime wheels (`nvidia-cuda-runtime-cu12`, `nvidia-cublas-cu12`). Uninstalling `zwaan-inference-cuda` cleanly returns `zwaan-inference` to CPU execution.

@@ -97,8 +97,9 @@ for ev in client.chat_stream([{"role": "user", "content": "Explain KV cache pagi
 
 ## Supported Architectures
 
-Full 15-dimension / 20-family matrix: [`docs/architecture/z8-capability-matrix.md`](docs/architecture/z8-capability-matrix.md) & [`docs/guides/matrices-and-limitations.md`](docs/guides/matrices-and-limitations.md).
+Full 15-dimension / 20-family matrix: [`docs/architecture/z8-capability-matrix.md`](docs/architecture/z8-capability-matrix.md) & [`docs/guides/matrices-and-limitations.md`](docs/guides/matrices-and-limitations.md). *(Auto-refresh markers below are reserved for `tools/validation/generate_compat_docs.py` after Z10-F integration.)*
 
+<!-- GENERATED:COMPAT_TABLE_START -->
 | Architecture / Family | Status Label (`61c1824`, `ZERO_LIBLLAMA`) | Notes |
 | --- | --- | --- |
 | **Qwen2 / Qwen3 Dense** (`qwen2`, `qwen3`) | **`VERIFIED_REAL_MODEL`** | CPU + SM86 (`KL=0.0`); `52/52` tokenizer exact; `F16` KV default (`Q4_0` KV `EXPERIMENTAL` off-default: `PPL 774.173`) |
@@ -110,6 +111,7 @@ Full 15-dimension / 20-family matrix: [`docs/architecture/z8-capability-matrix.m
 | **Qwen4 Hybrid MoE** (`qwen4exp`, `35B-A3B`) | **`PARTIAL`** | Z8 3-shard header/tokenizer verified; Z4/Z6 `pp=64` real; `pp>2048` **`HARDWARE_BLOCKED`** (`>=48 GB` RAM) |
 | **12 Expanded Families** (`phi3/phimoe`, `mistral3`, `deepseek2` MLA, `openai-moe` non-MXFP4, `qwen2/3moe`, `gemma2`, `olmo2`, `qwen35moe`, `qwen3next`, `llama_moe`) | **`VERIFIED_SYNTHETIC`** | Real released checkpoints **`NOT_TESTED`** |
 | **Unsupported Families** (`llama4`, `mistral4`, `mamba*`, `rwkv*`, `bitnet`, `kimi*`, `glm*`, `mmproj`, `mtp`) | **`UNSUPPORTED`** (fail-closed) | Explicit `ZWAAN_STATUS_UNSUPPORTED`; zero silent fallback |
+<!-- GENERATED:COMPAT_TABLE_END -->
 
 > Native execution never silently falls back to the legacy reference backend. Original model files are always opened read-only (`D-10`). Multi-GPU (`zwaan_mgpu_*`) and distributed (`zwaan_core::distributed`) modules are **`VERIFIED_SYNTHETIC` only** — physical multi-GPU remains **`HARDWARE_BLOCKED` / `NOT_TESTED`**.
 
@@ -118,11 +120,11 @@ Full 15-dimension / 20-family matrix: [`docs/architecture/z8-capability-matrix.m
 | Hardware / Backend | Status | Verification Scope |
 | --- | --- | --- |
 | **NVIDIA CUDA (RTX 3050 Ti 4 GB, SM 8.6)** | **Supported (`VERIFIED`)** | Primary dev/test GPU; native Qwen2 (Z0.2 + Z1.0/Z1.1 + PyPI wheels) + reference Gemma-4 / Qwen4 |
-| **NVIDIA CUDA (Tesla T4 SM 7.5)** | **Supported (`VERIFIED`)** | Colab `zwaan-t4`: PyPI CUDA wheel, Z0.2 27-cell native matrix, Z1.0/Z1.1 C++/Python/bench, reference runs |
-| **NVIDIA CUDA (L4 SM 8.9 / A100 SM 8.0)** | **Compiled multi-arch (`NOT TESTED` on `alpha.3`)** | Included in CUDA 12.8 PTX/SASS targets; physical `alpha.3` native matrix deferred (`NOT TESTED`) |
+| **NVIDIA CUDA (Tesla T4 SM 7.5)** | **`NOT_TESTED` post-Z8** (`beta.1` verified) | Prior Colab `zwaan-t4` validated PyPI CUDA wheel, Z0.2 27-cell native matrix, and Z1.0/Z1.1 (`v0.1.0-beta.1`); post-Z8/Z10-B/Z10-F Colab C2–C5 re-run pending (`#42`) |
+| **NVIDIA CUDA (L4 SM 8.9 / A100 SM 8.0)** | **Compiled multi-arch (`NOT_TESTED` physically)** | Included in CUDA 12.8 PTX/SASS targets; physical native matrix **`HARDWARE_BLOCKED` / `NOT_TESTED`** (`#42`) |
 | **CPU x86_64 (Linux, AVX2)** | **Supported (`VERIFIED`)** | Native GGUF loader, tokenizer, Qwen2 CPU execution, Rust CI |
-| **Windows x86_64 CPU (MSVC, AVX2)** | **Supported (`VERIFIED` portable ZIP)** | `zwaan-inference-0.1.0-beta.2-windows-x86_64-cpu.zip` (GitHub Releases; no Windows PyPI wheel). Qwen2.5-0.5B `Q4_0` teacher-forced vs Linux CPU: `15/16` (`fa=true`, peak diff `0.675467`, step-12 margin `0.022440`), `16/16` (`fa=false`) |
-| **Windows x86_64 CUDA 12.8 (RTX 3050 Ti SM 8.6)** | **Supported (`VERIFIED` SM 8.6 only)** | `zwaan-inference-0.1.0-beta.2-windows-x86_64-cuda.zip` (external driver + VC++ redist + CUDA 12.8 runtime DLLs; CUDA 13.5 coexistence verified). `Qwen2.5-0.5B Q4_0`: `16/16` teacher-forced parity vs Linux CPU. Embedded `SM 7.5`/`8.0`/`8.9` and non-Qwen2 Windows runs remain `NOT_TESTED` |
+| **Windows x86_64 CPU (MSVC, AVX2)** | **`NOT_TESTED` post-`beta.2`** (hosted CI verified) | `windows-x86_64-cpu.zip` (GitHub Releases; no Windows PyPI wheel). Prior `v0.1.0-beta.2` Qwen2.5-0.5B `Q4_0` teacher-forced vs Linux CPU: `15/16` (`fa=true`, peak diff `0.675467`, step-12 margin `0.022440`), `16/16` (`fa=false`) |
+| **Windows x86_64 CUDA 12.8 (RTX 3050 Ti SM 8.6)** | **`NOT_TESTED` post-`beta.2`** (compile-only CI) | `windows-x86_64-cuda.zip` (external driver + VC++ redist + CUDA 12.8 runtime DLLs; CUDA 13.5 coexistence verified in `beta.2` on `Qwen2.5-0.5B Q4_0` `16/16` teacher-forced vs Linux CPU). `SM 7.5`/`8.0`/`8.9` and non-Qwen2 Windows runs remain `NOT_TESTED` |
 | **Intel Integrated GPU (Vulkan UMA)** | **Experimental (`VERIFIED` discovery)** | UMA classification & PCI dedup verified; P3/S1 RAM->RAM copies disabled |
 | **AMD ROCm / HIP** | **Compile-only (`NOT TESTED` on hardware)** | Compiles via HIP shim; physical MI300X/RDNA validation pending |
 | **NVIDIA Blackwell (SM 10.0/12.0)** | **`NOT TESTED`** | No physical hardware access yet |
@@ -165,7 +167,7 @@ Matched comparison on **RTX 3050 Ti Laptop GPU (4 GB VRAM, SM 8.6), Intel i5-113
 
 ### 2. Low-VRAM Heterogeneous MoE Prefill (Legacy Patched Reference Engine — NOT Native Engine, `VERIFIED`)
 
-> **Strict Separation Notice:** The MoE results below run on the **temporary patched `llama.cpp` reference backend**, NOT on Zwaan's zero-`libllama` native engine (MoE native support is planned for G4+). They compare **P3 OFF (batch-major) vs. P3 ON (layer-major)** on the **same patched reference binary**, and are **not** a comparison against vanilla upstream `llama.cpp`. Raw ledger: [`g0-paired-verification.md`](docs/measurements/g0-correctness-and-safety/g0-paired-verification.md).
+> **Strict Separation Notice:** The historical MoE results below ran on the **temporary patched `llama.cpp` reference backend**, NOT on Zwaan's zero-`libllama` native engine (native `olmoe`/`gemma4` MoE execution now ships via Z4–Z8; `qwen4exp` remains `PARTIAL` pending `>=48 GB` RAM). They compare **P3 OFF (batch-major) vs. P3 ON (layer-major)** on the **same patched reference binary**, and are **not** a comparison against vanilla upstream `llama.cpp`. Raw ledger: [`g0-paired-verification.md`](docs/measurements/g0-correctness-and-safety/g0-paired-verification.md).
 
 | Model & Config (4 GB VRAM) | Cache State | P3 OFF (Batch-Major) | P3 ON (Layer-Major Auto) | Warm Decode | Peak VRAM | Parity |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
@@ -227,9 +229,9 @@ Execution **transport** (`--engine subprocess|inprocess`) and engine **implement
 
 | Mode | Flags | `libllama` Used? | Intended Role |
 | --- | --- | --- | --- |
-| **Native In-Process** | `--engine inprocess --engine-backend native` | **No** (verified by `readelf`/`ldd`/`nm`) | Independent Zwaan runtime (currently Qwen2 dense; expanding in G4+) |
-| **Reference In-Process** | `--engine inprocess --engine-backend reference` | Yes (`libzwaan_engine.so`) | Direct C ABI transition path & differential oracle |
-| **Reference Subprocess** *(current default)* | `--engine subprocess --engine-backend reference` | Yes (`llama-server`) | Broad architecture coverage while native parity matures |
+| **Native In-Process** *(current default)* | `--engine inprocess --engine-backend native` | **No** (verified by `readelf`/`ldd`/`nm`) | Independent Zwaan runtime (9 real-model families verified, `qwen4exp` partial, 12 synthetic families; see [Supported Architectures](#supported-architectures)) |
+| **Reference In-Process** *(opt-in)* | `--engine inprocess --engine-backend reference` | Yes (`libzwaan_engine.so`) | Direct C ABI transition path & differential oracle |
+| **Reference Subprocess** *(opt-in legacy)* | `--engine subprocess --engine-backend reference` | Yes (`llama-server`) | Legacy subprocess adapter (`event: token` emits `{"text": ...}` vs `{"content": ...}` on in-process native) |
 
 ## Benchmark Methodology
 
@@ -251,7 +253,7 @@ See [Building from Source](docs/installation/building-from-source.md) for:
 - **Z10-B Guides:** [Architecture & Adaptive Control (`D-02/D-10/D-11`)](docs/guides/architecture-and-adaptive-control.md) · [CLI, Python, C99 ABI & HTTP](docs/guides/cli-python-http-reference.md) · [Config & Troubleshooting](docs/guides/config-and-troubleshooting.md) · [Matrices & `NOT_TESTED`](docs/guides/matrices-and-limitations.md) · [Benchmarks, Security & Provenance](docs/guides/benchmarks-security-and-contributing.md)
 - **Getting Started & Install:** [Quickstart Guide](docs/getting-started/quickstart.md) · [Troubleshooting](docs/getting-started/troubleshooting.md) · [Building from Source](docs/installation/building-from-source.md) · [Windows](docs/installation/windows.md) · [macOS](docs/installation/macos.md)
 - **Deep Specs & Governance:** [Z8 Capability Matrix](docs/architecture/z8-capability-matrix.md) · [Z8 Format/Quant Contract](docs/architecture/z8-format-quant-contract.md) · [Public C99 ABI](docs/api/c-abi.md) · [`nootxlm` Protocol](docs/benchmarks/nootxlm-matched-comparison-protocol.md) · [Z10-B Security & Provenance](docs/security/b5-security-provenance-report.md) · [Z10-B Roadmap](docs/plans/z10a-z10b-implementation-roadmap.md) · [B.8 RC Readiness](docs/plans/z10b-release-readiness.md)
-- **Policies & History:** [Migration from ARGUS](docs/development/migration-from-argus.md) · [v0.1.0-beta.5 Notes](docs/releases/v0.1.0-beta.5.md) · [AI Policy](AI_POLICY.md) · [Coding Agent Guide](AGENTS.md) · [Security](SECURITY.md)
+- **Policies, Drafts & History:** [Migration from ARGUS](docs/development/migration-from-argus.md) · [v0.1.0-beta.5 Notes](docs/releases/v0.1.0-beta.5.md) · [v0.1.0 Release Draft *(not published)*](docs/releases/v0.1.0-draft.md) · [Z10-F Documentation Audit](docs/plans/z10f-documentation-audit.md) · [AI Policy](AI_POLICY.md) · [Coding Agent Guide](AGENTS.md) · [Security](SECURITY.md)
 
 *Observed-vs-enforced safety caveat (`D-11`):* "A sampled measurement is not proof that a resource floor was continuously maintained."
 

@@ -24,7 +24,7 @@
 - **`Qwen4-35B-A3B Q4_K_M`:** Z5 `0.53 tok/s` -> **`15.13 tok/s`** (`Z6.6`, `1,934 MiB` / `1.89 GiB` lower RSS than `llama.cpp`, `4.89 MiB` warm SSD read at `c4096_p512`), **`16.10 tok/s`** warm (`Z6.7`). Honest CUDA OOM at `32K`.
 - **`OLMoE-1B-7B Q2_K`:** GPU `205.515–208.19 tok/s`, `p512` `2,265.7–2,305.2 pp`; `moe-cpu` `49.67 -> 63.79/64.57` (`+28.4%` vs `T0`, `+6.7%` vs `libgomp`), `184.80` with `ec=1024`.
 - **Dense regressions:** `Gemma-4-E4B` `44.38 -> 49.98` (`+12.6%`), `Qwen3.5-0.8B` `168.5`, `Qwen2.5-0.5B` `334.6` GPU / `57.6` CPU; zero regressions.
-- **Safety & ABI:** `47` `T zwaan_*` ABI symbols set-identical (`LC_ALL=C` sorted), `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, zero GGML patches, `6/6` bit-exact `0.0` Z6.7 logit parity (`n_pos=1`; separate `n_pos=32` suites in `quality_results.jsonl`/`issue96_q8_kl_ppl.jsonl`), `5/5` post-merge `main` CI green (Linux, Windows MSVC+CUDA 12.8, macOS ARM64/x86_64 + cross-platform parity).
+- **Safety & ABI:** `47` `T zwaan_*` ABI symbols set-identical (`LC_ALL=C` sorted), `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, zero new GGML patches *(reconciled in Z10-B/Z10-F: local Z6 benchmarks ran against unpatched `ggml-base`, while pre-existing CPU-only `engine/patches/ggml-cpu-q40-repack-pr33386.patch` remains `INTERIM_RETAINED` in CI/release CPU builds and `scripts/build_backend.sh:162` under `D-04`/`Z10B-40`)*, `6/6` bit-exact `0.0` Z6.7 logit parity (`n_pos=1`; separate `n_pos=32` suites in `quality_results.jsonl`/`issue96_q8_kl_ppl.jsonl`), `5/5` post-merge `main` CI green (Linux, Windows MSVC+CUDA 12.8, macOS ARM64/x86_64 + cross-platform parity).
 
 ## 3. Physical Bottlenecks & Remaining Tech Debt
 

@@ -23,7 +23,7 @@ Release tag rulesets follow least-privilege separation so published versions rem
 
 - **`protect-release-tags-immutable` (`refs/tags/v*`):** Enforces `deletion`, `update`, and `non_fast_forward` with **zero bypass actors** (`bypass_actors: []`). No human or workflow may rewrite or delete a published release tag.
 - **`protect-release-tags-creation` (`refs/tags/v*`):** Enforces `creation` with narrowly scoped bypass restricted strictly to explicit release authorization (currently Lead Maintainer role during single-maintainer operation). Automated agents and CI workflows must never create `v*` tags, publish releases, or widen bypass rules without explicit human approval per [`AGENTS.md`](AGENTS.md).
-- **Config drift note (`v0.1.0-beta.3` audit):** Live GitHub ruleset `29885886` (`protect-release-tags`) currently combines `creation`, `update`, `deletion`, and `non_fast_forward` under one `always` admin bypass. The proposed split is staged in [`tools/github/config/rulesets.json`](tools/github/config/rulesets.json) for explicit maintainer approval; live rulesets are not modified automatically.
+- **Config drift note (`v0.1.0-beta.3` audit):** Live GitHub ruleset `29885886` (`protect-release-tags`) currently combines `creation`, `update`, `deletion`, and `non_fast_forward` under one `always` admin bypass. The proposed split is staged in [`tools/github/config/rulesets.json`](tools/github/config/rulesets.json) (and moderation defaults in [`tools/github/config/moderation.json`](tools/github/config/moderation.json)) for explicit maintainer approval; live rulesets and moderation settings are not modified automatically.
 
 ## Growing the Maintainer Team
 

@@ -28,7 +28,9 @@ Completed on `refactor/zwaan-namespace-migration` in `rust/crates/zwaan-cli/src/
 
 ---
 
-### Task 2: Add Native Engine & CUDA Plugin Diagnostics to `zwaan doctor`
+### Task 2: Add Native Engine & CUDA Plugin Diagnostics to `zwaan doctor` (`COMPLETED`)
+
+Completed post-`alpha.2` in `rust/crates/zwaan-cli/src/doctor.rs` (`discover_native_engine_backends`, structured `native_engine` check, CUDA `12/13` DLL diagnostics in Z10-B.1). Historical task details retained below for provenance.
 
 - **Problem:** `rust/crates/zwaan-cli/src/doctor.rs` (lines `175–196`) only checks for a legacy `llama-server` subprocess binary (`backend_binary`) and sets `all_ok = false` when `llama-server` is absent. On Linux `x86_64` native wheel installs (`pip install zwaan-inference`, which intentionally ship **zero `llama-server`** and **zero `libllama`**), `zwaan doctor` reports failure even when `libzwaan_native_engine.so.1` is healthy and ready to run.
 - **Motivation:** `zwaan doctor --json` is the primary first-line diagnostic command in our quickstart and troubleshooting guides. It should inspect the native engine (`libzwaan_native_engine.so`, discovered devices, backend name `cpu` vs `cuda`) independently from the optional legacy `llama-server` adapter.
@@ -53,7 +55,9 @@ Completed on `refactor/zwaan-namespace-migration` in `rust/crates/zwaan-cli/src/
 
 ---
 
-### Task 3: Support Native In-Process Model Benchmarks in `zwaan bench --share`
+### Task 3: Support Native In-Process Model Benchmarks in `zwaan bench --share` (`COMPLETED`)
+
+Completed in `rust/crates/zwaan-cli/src/bench_report/native.rs` (`native_inprocess` mode unified with `plan_native_placement`; Issue `#40` closed verified in Z7.7). Historical task details retained below for provenance.
 
 - **Problem:** `rust/crates/zwaan-cli/src/bench_report/mod.rs` (lines `187–260`) supports `--hardware-only` offline probes and HTTP benchmarks against a running daemon or ephemeral `llama-server` subprocess (`TempServerGuard`). Users who install the Linux `x86_64` native wheel (zero `llama-server`) cannot run `zwaan bench --share --model <qwen2.gguf> --markdown` directly through `libzwaan_native_engine.so`.
 - **Motivation:** Enables zero-friction, strictly local, zero-telemetry community benchmark submissions on diverse CPUs and NVIDIA GPUs directly from `pip install zwaan-inference` installations.

@@ -25,7 +25,7 @@ We just completed the Z10-B engineering pass on top of Z7.7, Z8, and Z9 (remaini
 - **Algorithms & caching (`B.2`):** Linear-time `O(B·bs)` chained prefix attach (`attach_1024 = 0.009 ms`, ABA-guarded), fair-RR LFU promotion window, lazy `O(k)` decay, opt-in zero-alloc 9-policy `MetaAdaptiveExpertController` (default OFF; legacy naive dynamic LRU remains `NO-GO`), and persistent `MoESplitPrefillScratch`.
 - **Format independence & patch exit track (`B.3`):** Unified `zwaan.hw_probe.v1` probe (`pinned H2D/D2H`, `4 KiB` latency, MT DDR sweep), standalone SafeTensors loader (`VERIFIED_SYNTHETIC`), and `ZwaanBlockQ4_0x8` native `Q4_0` AVX2/AVX-512/VNNI kernel (`36/0`, `mad=3.576e-07`, beats `base` `1.20–1.34×` and `pr33386` `1.04–1.22×` on synthetic microbench). `ggml-cpu-q40-repack-pr33386.patch` remains honestly **`INTERIM_RETAINED`** until graph wiring, `Q4_K`/`Q2_K`, and real-model `D-11` Exp C pass.
 - **Sequence-aware safety (`B.4`, credit: `nootxlm`):** Shared `zwaan.d11_boundary.v1` across Rust and C++ modeling 8 sequence factors, 6 OS-safe actions, and 8 observed-vs-enforced safety distinctions (*"A sampled measurement is not proof that a resource floor was continuously maintained."*).
-- **Supply chain (`B.5`):** `NOTICE`, `REUSE.toml` (`929/929` files), `deny.toml`, stdlib CycloneDX/SPDX SBOM generator, digest-pinned Dockerfiles, and `verify_provenance.py` in CI.
+- **Supply chain (`B.5`):** `NOTICE`, `REUSE.toml` (`929/929` files at B.5 `e61f554f`; `977` at B.6 `61c1824`; `1000` at Z10-F base `e5c3b3f`), `deny.toml`, stdlib CycloneDX/SPDX SBOM generator, digest-pinned Dockerfiles, and `verify_provenance.py` in CI.
 - **Integrated validation (`B.6`, `61c1824` vs `b9894d9c`):** `132/132` CMake, `20/20` C++ suites (`79/0` threadpool, `530/0` paged KV `attach_1024=0.009 ms`, `36/0` native `Q4_0`, `142/0` synthetic mGPU), `216/0` Rust tests, `4/4` Stage 4 GPU A/B/A **parity-neutral / non-regressing** (`tok_eq=True`, `sw_d=0.0 MiB`, `ΔVRAM=0.0 MiB`; hardware S1→S4 deltas isolated separately, `>60W` bursts `0.543–0.771s` in B.0, continuous `>=1.0s` `NOT_TESTED`), `D-11` Exp A/B `3/3 PASS`, Exp C `1/3 FAIL` (thermal `96°C`, `sw_d=0.0`), Exp D `#1/#2/#3/#4/#6 PASS` / `#5/#7 NOT_TESTED` / `#8 HARDWARE_BLOCKED`. Note: physical multi-GPU, `>=48 GB` RAM `Qwen4 pp>2048`, Windows post-`beta.2`, physical macOS/Metal, and ROCm/Vulkan remain **`NOT_TESTED` / `HARDWARE_BLOCKED`** — community hardware reports welcome in `#42`, `#69`, `#71`, `#96`!
 
 ---
@@ -47,3 +47,20 @@ We just completed the Z10-B engineering pass on top of Z7.7, Z8, and Z9 (remaini
 
 ### LinkedIn Post
 - **Angle:** *Free Engine, Paid Expertise* Apache-2.0 open-source engineering update — disciplined supply-chain hygiene (`NOTICE`, `REUSE.toml`, deterministic CycloneDX/SPDX SBOM, `deny.toml`), reproducible hardware-isolated benchmarking, and honest status reporting over vanity numbers (`b6-integrated-final-report.md`).
+
+---
+
+## 4. Proposed `v0.1.0` Stable Release Announcement Draft *(DO NOT POST — NOT APPROVED OR PUBLISHED)*
+
+> **Gate:** `v0.1.0` is **NOT** tagged, approved, or published. Replace `[PENDING: ...]` placeholders only after final Z10-F integration, independent `verifier` GO verdict, Colab SM75 C2–C5 completion, and explicit maintainer sign-off.
+
+**Title:** `Zwaan Inference v0.1.0 (Draft) — Hardware-Adaptive Native GGUF Engine, Zero libllama, Maintenance-First`
+
+**Core message (all channels — GitHub Release / Discussions / HF / HN / Reddit / DEV / LinkedIn):**
+- **What ships:** Independent zero-`libllama` native GGUF engine (`47/47` frozen C99 ABI v1, `ZERO_LIBGOMP`, zero Python runtime deps, `Apache-2.0` core), Rust control plane (`zwaan`/`zwaand`), `D-11` sequence-aware admission & resource safety (`zwaan.d11_boundary.v1`), `52/52` exact tokenizers across verified local families, and reproducible supply-chain provenance (`NOTICE`, `REUSE.toml`, deterministic CycloneDX 1.5 / SPDX 2.3 SBOM, `verify_provenance.py`).
+- **Pending verified numbers (replace post-integration):**
+  - Canonical compatibility registry counts: `[PENDING: arch-inventory / arch-dense / arch-hybrid refresh]`
+  - Independent Colab Tesla T4 (`SM75`) C2–C5 status: `[PENDING: colab-val report]`
+  - `D-04` `ggml-cpu-q40-repack-pr33386.patch` status: `[PENDING: INTERIM_RETAINED vs removed after C3]`
+- **Honest scope disclosure:** State verified stable envelope (`Linux x86_64 CPU + tested NVIDIA SM86 [and SM75 if C2–C5 passes]`, `F16` KV default) strictly separately from `VERIFIED_SYNTHETIC`, `PARTIAL` (`qwen4exp` `pp>2048`), `EXPERIMENTAL` (`Q4_0` KV, `ZWAAN_CPU_REPACK`, `ZWAAN_PLE_CONT`, `meta_controller_enabled`), and `HARDWARE_BLOCKED`/`NOT_TESTED` (physical multi-GPU, physical Apple Silicon Metal, AMD ROCm, Vulkan discrete, Windows post-`beta.2`, `>=48 GB` RAM hosts).
+- **Z-Reset note:** After `v0.1.0` stabilizes and ships, Zwaan enters a **maintenance-first** lifecycle (bug fixes, security patches, correctness/safety, OS/driver/dependency compatibility) — see `SUPPORT.md` and `docs/releases/v0.1.0-draft.md`.

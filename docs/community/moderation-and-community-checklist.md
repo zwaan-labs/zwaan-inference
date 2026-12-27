@@ -12,7 +12,7 @@ This document consolidates the GitHub Community Standards audit (avoiding duplic
 | Code of Conduct | [`CODE_OF_CONDUCT.md`](../../CODE_OF_CONDUCT.md) | `PRESENT` | Contributor Covenant v2.1 with private reporting email. |
 | Contributing guidelines | [`CONTRIBUTING.md`](../../CONTRIBUTING.md) | `PRESENT` | Engineering rules, PR limits, hardware reporting, AI disclosure policy. |
 | Security policy | [`SECURITY.md`](../../SECURITY.md) | `PRESENT` | Private vulnerability reporting instructions. |
-| Support & maintenance policy | [`SUPPORT.md`](../../SUPPORT.md) | `PRESENT` | Channel map, best-effort expectations, maintenance-mode lifecycle. |
+| Support & maintenance policy | [`SUPPORT.md`](../../SUPPORT.md) | `PRESENT` | Channel map, best-effort expectations, Z-Reset maintenance-mode lifecycle. |
 | Governance | [`GOVERNANCE.md`](../../GOVERNANCE.md) | `PRESENT` | Lead maintainer structure, RFC policy, release tag authorization. |
 | Accessibility statement | [`ACCESSIBILITY.md`](../../ACCESSIBILITY.md) | `PRESENT` | Accurate CLI/API/doc scope; zero unsupported WCAG/508 compliance claims. |
 | AI contribution policy | [`AI_POLICY.md`](../../AI_POLICY.md) | `PRESENT` | Equal verification and accountability standards. |
@@ -21,7 +21,7 @@ This document consolidates the GitHub Community Standards audit (avoiding duplic
 | Pull Request template | [`.github/PULL_REQUEST_TEMPLATE.md`](../../.github/PULL_REQUEST_TEMPLATE.md) | `PRESENT` | Verification, ABI/linkage, and disclosure checklist. |
 | Code owners | [`.github/CODEOWNERS`](../../.github/CODEOWNERS) | `PRESENT` | Decoupled from automated `pr-policy` maintainer exemptions. |
 | Community Hardware Validation Program | [`docs/community/hardware-validation-program.md`](hardware-validation-program.md) | `PRESENT` | Voluntary, opt-in, zero-telemetry reporting guide. |
-| Telemetry check | `tools/packaging/verify_provenance.py` | `VERIFIED` | `secrets_and_telemetry` check enforces zero hidden/mandatory telemetry SDKs. |
+| Telemetry check | `tools/packaging/verify_provenance.py` | `VERIFIED` | `7/7` checks pass (`1000` files checked at `e5c3b3f`); `secrets_and_telemetry` enforces zero hidden/mandatory telemetry SDKs. |
 
 *Zero-duplication audit:* Existing `CODE_OF_CONDUCT.md`, `CONTRIBUTING.md`, `GOVERNANCE.md`, `SECURITY.md`, `SUPPORT.md`, `AI_POLICY.md`, and `docs/benchmarks/nootxlm-matched-comparison-protocol.md` were extended in-place or linked directly rather than duplicated. `MAINTAINERS.md` was intentionally omitted because [`GOVERNANCE.md`](../../GOVERNANCE.md) already lists the single Lead Maintainer.
 

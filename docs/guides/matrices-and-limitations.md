@@ -7,6 +7,9 @@
 
 ## 1. Model Architecture Matrix Summary (#8)
 
+*(Auto-refresh markers below are reserved for `tools/validation/generate_compat_docs.py` after Z10-F integration.)*
+
+<!-- GENERATED:COMPAT_TABLE_START -->
 | Family / `arch` | Native Status Label | Notes (`61c1824`, `ZERO_LIBLLAMA`) |
 | --- | --- | --- |
 | `qwen2`, `qwen3` (dense), `llama` (`SmolLM2-135M`), `gemma3` (`270M`), `olmoe` (`1B-7B`) | **`VERIFIED_REAL_MODEL`** | CPU + SM86 verified (`52/52` tokenizer exact across 9 local models incl. `gemma3` SPM; `olmoe` C ABI `n_cpu_moe`/`P3` wired). |
@@ -15,6 +18,7 @@
 | `qwen4exp` (`Qwen4-35B-A3B` 3-shard) | **`PARTIAL`** | Z8 3-shard header/tokenizer verified; Z4/Z6 `pp=64` real; **`pp>2048` `HARDWARE_BLOCKED`** (`>=48 GB` RAM needed, `#28`). |
 | `llama_moe`, `qwen2moe`, `qwen3moe`, `gemma2`, `olmo2`, `qwen35moe`, `qwen3next`, `phi3`, `phimoe`, `mistral3`, `openai-moe` (non-MXFP4), `deepseek2` (MLA) | **`VERIFIED_SYNTHETIC`** | Forward parity verified on synthetic fixtures (`memcheck` 0 err on Z8 suite). Real released checkpoints **`NOT_TESTED`**. |
 | `llama4`, `mistral4`/`large4`, `qwen3.8`, `gemma`/`3n`, `inkling2*`, `kimi*`, `glm*`, `minimax*`, `falcon*`, `granite*`, `cohere2*`, `nemotron*`, `bitnet`, `mamba*`, `rwkv*`, `clip` (`mmproj`), `gemma4-assistant` (`mtp`) | **`UNSUPPORTED`** (fail-closed) | Return explicit `ZWAAN_STATUS_UNSUPPORTED`; zero silent fallback. |
+<!-- GENERATED:COMPAT_TABLE_END -->
 
 ---
 
@@ -22,7 +26,7 @@
 
 | Axis | Supported / Verified | Experimental / Synthetic-Only | Fail-Closed / Rejected |
 | --- | --- | --- | --- |
-| **Containers** | GGUF v2, v3, `split.*` shards, `quantize.imatrix.*` read-only (**`VERIFIED_REAL_MODEL`** `18/18` local files) | Standalone `zwaan_safetensors_loader.cpp` (**`VERIFIED_SYNTHETIC`**, Z10-B.3) | GGUF v1; AWQ/GPTQ direct load (no silent F16 dequant) |
+| **Containers** | GGUF v2, v3, `split.*` shards, `quantize.imatrix.*` read-only (**`VERIFIED_REAL_MODEL`** `18/18` local files) | `zwaan_safetensors_loader.cpp` (wired in `engine/CMakeLists.txt`, **`VERIFIED_SYNTHETIC`**, Z10-B.3) | GGUF v1; AWQ/GPTQ direct load (no silent F16 dequant) |
 | **Weight Quants** | `F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL` (**`VERIFIED_REAL_MODEL`** on disk) | `MXFP4` (`39`, `mul_mat`/`get_rows` CPU+SM86 **`VERIFIED_SYNTHETIC`**); `TQ1_0`/`TQ2_0` (CPU-only); `Q5_1`, `IQ3_*`, `IQ2_S`, `IQ4_XS` | `NVFP4` (`40`), `F8_E4M3` (`43`) non-scaled graphs; removed legacy types (`Q4_2/3`, `*_4_4/8`); implicit lossy LM-head requant (**`REJECTED`**) |
 | **KV Cache Quants** | **`F16`** default (`#68`); **`Q8_0`** policy-gated (`hd<=256`, `FA!=off`, `qwen2.5-q4_k_m` SM86 `+8.114` PPL, `KL=0.0867`, `9/9`) | **`Q4_0` KV** (**`EXPERIMENTAL`**, OFF default; measured **`PPL 774.173`**, `KL=3.7120`, `Top-1=1/9` on `qwen2.5-q4_k_m` SM86!) | `BF16`, `Q4_1`, `Q5_0`, `Q5_1`, `IQ*`, `MXFP4`, `NVFP4`, `FP8` KV; `F32` KV with FA ON |
 | **Internal Layout** | GGML runtime layouts (read-only source); `ZwaanBlockQ4_0x8` native `Q4_0` (**`VERIFIED_SYNTHETIC`**, `36/0`, `mad=3.576e-07`, standalone) | `ZWAAN_CPU_REPACK=1` (`Q4_0`/`Q4_K` opt-in, default OFF); interim `pr33386` CPU patch (`D-04`) | `CPU_REPACK` on `Q2_K` (**`REJECTED`**) |

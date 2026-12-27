@@ -56,8 +56,9 @@ docs/
 │   └── Reproducibility & Verification Guide (docs/guides/benchmarks-security-and-contributing.md)
 ├── Security, Governance & Releases
 │   ├── Security Policy & B.5 Provenance (SECURITY.md, docs/security/*)
+│   ├── Accessibility, Support & Community (ACCESSIBILITY.md, SUPPORT.md, docs/community/*)
 │   ├── Migration & Changelog (docs/development/migration-from-argus.md, CHANGELOG.md)
-│   └── Z10-B Roadmap & Release Readiness (docs/plans/z10a-z10b-implementation-roadmap.md, z10b-release-readiness.md)
+│   └── Roadmaps & Release Drafts (docs/plans/z10a-z10b-implementation-roadmap.md, z10b-release-readiness.md, z10f-documentation-audit.md, docs/releases/v0.1.0-draft.md)
 ```
 
 **SEO / search hygiene rules:** canonical `<title>` / H1 containing exact technical terms (`GGUF`, `Rust`, `C++`, `CUDA`, `zero libllama`, `low VRAM`, `MoE`), alt text on diagrams/SVG charts, internal links pointing to `main` (never `scratch/` paths), and explicit verification labels (`VERIFIED_REAL_MODEL` / `VERIFIED_SYNTHETIC` / `EXPERIMENTAL` / `NOT_TESTED`) visible above the fold.

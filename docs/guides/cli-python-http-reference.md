@@ -1,6 +1,6 @@
 # Installation, CLI, Python, C99 ABI & HTTP Serving Reference (Z10-B.7 Items #3–#7)
 
-> **Source baseline:** `sprint/z10b-integrated` @ `61c1824` (`0.1.0-beta.5` / PyPI `0.1.0b5`; `47/47` frozen C ABI symbols).  
+> **Source baseline:** `e5c3b3f` (post-Z10-B `61c1824`; `0.1.0-beta.5` / PyPI `0.1.0b5`; `47/47` frozen C ABI symbols). Defaults: `--engine inprocess --engine-backend native`.  
 > Existing deep references: [Quickstart](../getting-started/quickstart.md) · [Building from Source](../installation/building-from-source.md) · [Windows](../installation/windows.md) · [macOS](../installation/macos.md) · [C99 ABI Details](../api/c-abi.md) · [OpenAI Compatibility](../openai-compatibility.md).
 
 ---
@@ -23,13 +23,13 @@ All `16` subcommands from `rust/crates/zwaan-cli/src/cli.rs`:
 
 | Subcommand | Purpose & Key Flags |
 | --- | --- |
-| `zwaan start` | Launch `zwaand` (`--model`, `--host`, `--port`, `--backend-port`, `--num-ctx`, `--kv-cache-type`, `--vram-profile`, `--vram-reserve-mib`, `--p3-buffers`, `--load-mode`, `--lazy-mode`, `--no-host`, `--ubatch-size`, `--device`, `--gpu-device`, `--ngl`, `--no-vision`, `--tuning-mode`, `--quality-mode`, `--allow-remote`, `--api-token`, `--wait`, `--wait-timeout`, `--foreground`, `--engine inprocess\|subprocess`, `--engine-backend native\|reference`). |
+| `zwaan start` | Launch `zwaand` (defaults: `--engine inprocess --engine-backend native`; key flags: `--model`, `--host`, `--port`, `--backend-port`, `--num-ctx`, `--kv-cache-type`, `--vram-profile`, `--vram-reserve-mib`, `--p3-buffers`, `--load-mode`, `--lazy-mode`, `--no-host`, `--ubatch-size`, `--voc-dir`, `--cuda-graph-ext`, `--adaptive-mtp`, `--decode-profile`, `--p3-unrepack-threads`, `--p3-coalesce`, `--dynamic-k-policy`, `--device`, `--gpu-device`, `--ngl`, `--no-vision`, `--tuning-mode`, `--quality-mode`, `--allow-remote`, `--api-token`, `--poll-secs`, `--wait`, `--wait-timeout`, `--foreground`, `--engine`, `--engine-backend`). |
 | `zwaan stop` / `restart` | Stop or restart running daemon cleanly (SIGTERM drain handler hardened in Z10-B.1). |
 | `zwaan status [--json]` | Live daemon, backend, and hardware telemetry status. |
 | `zwaan plan` | Explainable VRAM/RAM/PSI/cgroup placement & budget simulation (`--model`, `--adaptive`, `--probe-ddr`, `--pcie-h2d-gbs`, `--target-decode-tok-s`, `--num-ctx`, `--kv-cache-type`, `--vram-reserve-mib`, `--ngl`, `--device`, `--json`). |
-| `zwaan tune` | Hardware DDR/PCIe calibration (`--model`, `--mode safe\|fast\|comprehensive`, `--quality-mode exact\|balanced_kv\|fast_k`, `--store-path`, `--out`, `--json`). |
+| `zwaan tune` | Hardware DDR/PCIe calibration (`--model`, `--mode safe\|fast\|comprehensive`, `--quality-mode exact\|balanced_kv\|fast_k`, `--num-ctx`, `--kv-cache-type`, `--vram-profile`, `--device`, `--no-vision`, `--store-path`, `--out`, `--json`). |
 | `zwaan profile` | Fetch/reset Level-1/Level-2 decode profiler & expert stats (`--url`, `--api-token`, `--reset`, `--reset-expert-stats`, `--json`). |
-| `zwaan bench` | Reproducible latency/throughput/parity bench (`--share`, `--hardware-only`, `--markdown`, `--model`, `--mode auto\|chat\|embeddings`, `--num-ctx`, `--kv-cache-type`, `--check-parity`, `--ks`, `--repeats`, `--warmups`, `--prompt-tokens`, `--gen-tokens`, `--p3-sweep`, `--save-p3-profile`, `--out`, `--json`). Local-only — never uploads. |
+| `zwaan bench` | Reproducible latency/throughput/parity bench (`--url`, `--api-token`, `--share`, `--hardware-only`, `--markdown`, `--model`, `--mode auto\|chat\|embeddings`, `--num-ctx`, `--kv-cache-type`, `--check-parity`, `--ks`, `--repeats`, `--warmups`, `--prompt-tokens`, `--gen-tokens`, `--thinking`, `--cache-prompt`, `--p3-sweep`, `--save-p3-profile`, `--load-mode`, `--out`, `--json`). Local-only — never uploads. |
 | `zwaan replay` | Replay binary `ARGETRC v1` expert routing traces (`--train`, `--eval`, `--expert-mib`, `--profile-json`, `--budgets`, `--compute-overhead-mib`, `--out`). |
 | `zwaan chat` | One-shot or interactive chat (`--engine inprocess\|subprocess`, `--engine-backend native\|reference`, `--model`, `--system`, `--temp`, `--max-tokens`, `--think`, `--routing`, `-k`/`--moe-top-k`, `--lora`, `--url`, `--api-token`). |
 | `zwaan list` *(alias `ls`)* | List discovered local GGUF models (`--json`). |
@@ -47,8 +47,9 @@ Package `zwaan` (`__version__ = "0.1.0b5"`, zero runtime dependencies — stdlib
 
 - **In-process native runtime (`zwaan/native.py`, `_native_abi.py`, `_native_loader.py`):**
   - `NativeEngine` (context manager), `NativeModel`, `NativeContext`, `NativeEngineError`
-  - `DeviceInfo`, `EngineCapabilities`, `ModelInfo` *(Z10-B.1 restored all 5 dropped `_ModelInfo` fields)*, `SamplingParams`, `native_library_path()`
+  - `DeviceInfo`, `EngineCapabilities`, `ModelInfo` *(Z10-B.1 restored all 5 dropped `_ModelInfo` fields)*, `SamplingParams`, `native_library_path()`, plus `PagedKvParams` in `zwaan.native` *(not re-exported from top-level `zwaan/__init__.py`)*
   - **C ABI ctypes parity:** `47/47` `T zwaan_*` exports mapped in Z10-B.1 (upgraded from `39/47`).
+  - **Known defect at `e5c3b3f` (reported on swarm board `#14`):** `zwaan/native.py:240,415` calls `os.fsencode()` / `os.cpu_count()` without `import os`; fix tracked on `sprint/z10f-consolidate`.
 - **HTTP/SSE client SDK (`zwaan/client.py`):**
   - `ZwaanClient`, `SseEvent`, `ZwaanClientError` (connects to `zwaand` OpenAI-compatible endpoints).
 
@@ -90,8 +91,11 @@ Routes registered in `rust/crates/zwaand/src/api.rs`:
 | `/v1/models`, `/v1/models/{model_id}` | `GET` | Loaded/available model metadata |
 | `/v1/chat/completions` | `POST` | JSON + SSE streaming; in-process mode **fails closed HTTP `400`** on unsupported OpenAI params (`Z10B-31`) and forwards penalties |
 | `/v1/completions`, `/v1/embeddings` | `POST` | Text completions / embeddings (model capability gated) |
-| `/api/status`, `/api/profile`, `/api/profile/reset` | `GET` / `POST` | Live telemetry, safety-floor snapshot, profiler controls |
-| `/api/models*` | `GET` / `POST` | List/load/unload/switch (`num_ctx < 4096` returns HTTP **`400`**, `Z10B-13`) |
+| `/api/status`, `/api/capabilities`, `/api/metrics`, `/metrics` | `GET` | Live telemetry, capabilities, JSON metrics, and Prometheus metrics |
+| `/api/profile`, `/api/profile/reset` | `GET` / `POST` | Profiler controls |
+| `/api/models`, `/api/models/switch`, `/api/models/unload` | `GET` / `POST` | List/load/switch/unload (`num_ctx < 4096` returns HTTP **`400`**, `Z10B-13`) |
+| `/api/loras` | `GET` / `POST` | Adapter inspection/selection (where supported by backend) |
+| `/api/chat`, `/api/chat/stop` | `POST` | Native/proxy SSE chat stream & abort (`event: token` emits `{"content": ...}` on `inprocess_http.rs:722-723` vs `{"text": ...}` on legacy `chat_proxy.rs:591`) |
 | `/health`, `/ready`, `/` | `GET` | Liveness, readiness, and lightweight index |
 
 **Hardening notes (Z10-B.1):** `SIGTERM` graceful drain fixed (`zwaand/src/main.rs`), Windows CSPRNG `BCryptGenRandom` request IDs (`request_id.rs`, Windows compile `NOT_TESTED` on Linux), `auth.rs` documentation aligned with code (optional bearer SHA-256 auth; bind loopback unless `--allow-remote` + token). Full API contract: [`docs/openai-compatibility.md`](../openai-compatibility.md).

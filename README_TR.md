@@ -97,8 +97,9 @@ for ev in client.chat_stream([{"role": "user", "content": "KV önbellek sayfalam
 
 ## Desteklenen Mimariler
 
-Tam 15 boyutlu / 20 ailelik matris: [`docs/architecture/z8-capability-matrix.md`](docs/architecture/z8-capability-matrix.md) ve [`docs/guides/matrices-and-limitations.md`](docs/guides/matrices-and-limitations.md).
+Tam 15 boyutlu / 20 ailelik matris: [`docs/architecture/z8-capability-matrix.md`](docs/architecture/z8-capability-matrix.md) ve [`docs/guides/matrices-and-limitations.md`](docs/guides/matrices-and-limitations.md). *(Aşağıdaki işaretleyiciler Z10-F entegrasyonu sonrasında `tools/validation/generate_compat_docs.py` tarafından güncellenmek üzere ayrılmıştır.)*
 
+<!-- GENERATED:COMPAT_TABLE_START -->
 | Mimari / Aile | Durum Etiketi (`61c1824`, `ZERO_LIBLLAMA`) | Notlar |
 | --- | --- | --- |
 | **Qwen2 / Qwen3 Dense** (`qwen2`, `qwen3`) | **`VERIFIED_REAL_MODEL`** | CPU + SM86 (`KL=0.0`); `52/52` birebir tokenizer; `F16` KV varsayılan (`Q4_0` KV `EXPERIMENTAL` kapalı: `PPL 774.173`) |
@@ -108,8 +109,9 @@ Tam 15 boyutlu / 20 ailelik matris: [`docs/architecture/z8-capability-matrix.md`
 | **Gemma 4 Dense / MoE** (`E4B`, `26B-A4B`) | **`VERIFIED_REAL_MODEL`** (`E4B` CPU+SM86 `prune_shared`; `26B` CPU smoke/Z6) | `26B` Aşama 4 taban `CPU=95°C` `THERMAL_ABORTED`; SM75 Z8 sonrası `NOT_TESTED` |
 | **Qwen3.5 Dense Hibrit** (`0.8B Q4_0`) | **`VERIFIED_REAL_MODEL`** | 18 DeltaNet + 6 Gated Attn; SM86 decode farkı (`Z10B-53`) açık |
 | **Qwen4 Hibrit MoE** (`qwen4exp`, `35B-A3B`) | **`PARTIAL`** | Z8 3-parça başlık/tokenizer doğrulandı; Z4/Z6 `pp=64` gerçek; `pp>2048` **`HARDWARE_BLOCKED`** (`>=48 GB` RAM) |
-| **12 Genişletilen Aile** (`phi3/phimoe`, `mistral3`, `deepseek2` MLA, `openai-moe` non-MXFP4 vb.) | **`VERIFIED_SYNTHETIC`** | Gerçek checkpoint koşuları **`NOT_TESTED`** |
+| **12 Genişletilen Aile** (`phi3/phimoe`, `mistral3`, `deepseek2` MLA, `openai-moe` non-MXFP4, `qwen2/3moe`, `gemma2`, `olmo2`, `qwen35moe`, `qwen3next`, `llama_moe`) | **`VERIFIED_SYNTHETIC`** | Gerçek checkpoint koşuları **`NOT_TESTED`** |
 | **Desteklenmeyen Aileler** (`llama4`, `mistral4`, `mamba*`, `rwkv*`, `bitnet`, `kimi*`, `glm*`, `mmproj`, `mtp`) | **`UNSUPPORTED`** (fail-closed) | Açık `ZWAAN_STATUS_UNSUPPORTED`; sessiz geri düşüş yok |
+<!-- GENERATED:COMPAT_TABLE_END -->
 
 > Yerel yürütme asla sessizce referans backend'e düşmez; kaynak model dosyaları her zaman salt okunurdur (`D-10`). Çoklu GPU (`zwaan_mgpu_*`) ve dağıtık (`zwaan_core::distributed`) modülleri **yalnızca `VERIFIED_SYNTHETIC`**'tir — fiziksel çoklu GPU **`HARDWARE_BLOCKED` / `NOT_TESTED`** durumundadır.
 
@@ -118,11 +120,11 @@ Tam 15 boyutlu / 20 ailelik matris: [`docs/architecture/z8-capability-matrix.md`
 | Donanım / Backend | Durum | Doğrulama Kapsamı |
 | --- | --- | --- |
 | **NVIDIA CUDA (RTX 3050 Ti 4 GB, SM 8.6)** | **Destekleniyor (`VERIFIED`)** | Ana test GPU'su; yerel Qwen2 (Z0.2 + Z1.0/Z1.1 + PyPI wheel) + referans Gemma-4 / Qwen4 |
-| **NVIDIA CUDA (Tesla T4 SM 7.5)** | **Destekleniyor (`VERIFIED`)** | Colab `zwaan-t4`: PyPI CUDA wheel, Z0.2 27-hücre yerel matris, Z1.0/Z1.1 C++/Python/bench, referans koşular |
-| **NVIDIA CUDA (L4 SM 8.9 / A100 SM 8.0)** | **Çoklu mimari derlendi (`alpha.3` için `NOT TESTED`)** | CUDA 12.8 PTX/SASS hedeflerine dahil; fiziksel `alpha.3` yerel doğrulaması beklemede (`NOT TESTED`) |
+| **NVIDIA CUDA (Tesla T4 SM 7.5)** | **Z8 sonrası `NOT_TESTED`** (`beta.1` doğrulandı) | Önceki Colab `zwaan-t4`: PyPI CUDA wheel, Z0.2 27-hücre yerel matris ve Z1.0/Z1.1 (`v0.1.0-beta.1`); Z8/Z10-B/Z10-F sonrası Colab C2–C5 yeniden koşumu bekleniyor (`#42`) |
+| **NVIDIA CUDA (L4 SM 8.9 / A100 SM 8.0)** | **Çoklu mimari derlendi (fiziksel `NOT_TESTED`)** | CUDA 12.8 PTX/SASS hedeflerine dahil; fiziksel yerel matris **`HARDWARE_BLOCKED` / `NOT_TESTED`** (`#42`) |
 | **CPU x86_64 (Linux, AVX2)** | **Destekleniyor (`VERIFIED`)** | Yerel GGUF yükleyici, tokenizer, Qwen2 CPU yürütme, Rust CI |
-| **Windows x86_64 CPU (MSVC, AVX2)** | **Destekleniyor (`VERIFIED` taşınabilir ZIP)** | `zwaan-inference-0.1.0-beta.2-windows-x86_64-cpu.zip` (GitHub Releases; PyPI Windows wheel yok). Qwen2.5-0.5B `Q4_0` teacher-forced Linux CPU karşılaştırması: `15/16` (`fa=true`, tepe fark `0.675467`, adım-12 farkı `0.022440`), `16/16` (`fa=false`) |
-| **Windows x86_64 CUDA 12.8 (RTX 3050 Ti SM 8.6)** | **Destekleniyor (`VERIFIED` yalnızca SM 8.6)** | `zwaan-inference-0.1.0-beta.2-windows-x86_64-cuda.zip` (harici sürücü + VC++ redist + CUDA 12.8 runtime DLL'leri; CUDA 13.5 birlikte kurulum doğrulandı). `Qwen2.5-0.5B Q4_0`: Linux CPU'ya karşı `16/16` teacher-forced eşitlik. Gömülü `SM 7.5`/`8.0`/`8.9` ve Qwen2 dışı Windows koşuları `NOT_TESTED` |
+| **Windows x86_64 CPU (MSVC, AVX2)** | **`beta.2` sonrası `NOT_TESTED`** (barındırılan CI doğrulandı) | `windows-x86_64-cpu.zip` (GitHub Releases; PyPI Windows wheel yok). Önceki `v0.1.0-beta.2` Qwen2.5-0.5B `Q4_0` teacher-forced Linux CPU karşılaştırması: `15/16` (`fa=true`, tepe fark `0.675467`, adım-12 farkı `0.022440`), `16/16` (`fa=false`) |
+| **Windows x86_64 CUDA 12.8 (RTX 3050 Ti SM 8.6)** | **`beta.2` sonrası `NOT_TESTED`** (derleme CI) | `windows-x86_64-cuda.zip` (harici sürücü + VC++ redist + CUDA 12.8 runtime DLL'leri; `beta.2`'de CUDA 13.5 birlikte kurulum ve `Qwen2.5-0.5B Q4_0` `16/16` teacher-forced doğrulandı). Gömülü `SM 7.5`/`8.0`/`8.9` ve Qwen2 dışı Windows koşuları `NOT_TESTED` |
 | **Intel Dahili GPU (Vulkan UMA)** | **Deneysel (keşif `VERIFIED`)** | UMA sınıflandırma ve PCI tekilleştirme doğrulandı; P3/S1 RAM->RAM kopyaları kapalı |
 | **AMD ROCm / HIP** | **Yalnızca derleme (donanımda `NOT TESTED`)** | HIP uyumluluk katmanı derleniyor; fiziksel donanım doğrulaması bekleniyor |
 | **NVIDIA Blackwell (SM 10.0/12.0)** | **`NOT TESTED`** | Henüz fiziksel donanım erişimi yok |
@@ -165,7 +167,7 @@ Eşleştirilmiş karşılaştırma: **RTX 3050 Ti Laptop GPU (4 GB VRAM, SM 8.6)
 
 ### 2. Düşük VRAM Heterojen MoE Prefill (Eski Yamalı Referans Motor — Yerel Motor DEĞİLDİR, `VERIFIED`)
 
-> **Ayrım Notu:** Aşağıdaki MoE sonuçları **geçici yamalı `llama.cpp` referans backend'i** üzerinde alınmıştır; `libllama`'sız yerel Zwaan motoru sonuçları **değildir** (yerel MoE desteği G4+ için planlanmıştır). Ölçümler **aynı yamalı referans ikilisinde P3 KAPALI vs. P3 AÇIK** karşılaştırmasıdır; ham upstream `llama.cpp` karşılaştırması değildir. Ham rapor: [`g0-paired-verification.md`](docs/measurements/g0-correctness-and-safety/g0-paired-verification.md).
+> **Ayrım Notu:** Aşağıdaki tarihsel MoE sonuçları **geçici yamalı `llama.cpp` referans backend'i** üzerinde alınmıştır; `libllama`'sız yerel Zwaan motoru sonuçları **değildir** (yerel `olmoe`/`gemma4` MoE yürütmesi artık Z4–Z8 ile sunulmaktadır; `qwen4exp` `>=48 GB` RAM gerektirdiğinden `PARTIAL` durumundadır). Ölçümler **aynı yamalı referans ikilisinde P3 KAPALI vs. P3 AÇIK** karşılaştırmasıdır; ham upstream `llama.cpp` karşılaştırması değildir. Ham rapor: [`g0-paired-verification.md`](docs/measurements/g0-correctness-and-safety/g0-paired-verification.md).
 
 | Model ve Yapılandırma (4 GB VRAM) | Önbellek | P3 KAPALI (Batch-Major) | P3 AÇIK (Layer-Major Oto) | Sıcak Decode | Tepe VRAM | Doğruluk |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
@@ -227,9 +229,9 @@ Yürütme **taşıma biçimi** (`--engine subprocess|inprocess`) ile motor **imp
 
 | Mod | Bayraklar | `libllama` Kullanır mı? | Rol |
 | --- | --- | --- | --- |
-| **Yerel In-Process** | `--engine inprocess --engine-backend native` | **Hayır** (`readelf`/`ldd`/`nm` ile doğrulandı) | Bağımsız Zwaan motoru (şu an Qwen2 dense; G4+ ile genişleyecek) |
-| **Referans In-Process** | `--engine inprocess --engine-backend reference` | Evet (`libzwaan_engine.so`) | Doğrudan C ABI geçiş yolu ve diferansiyel doğrulama |
-| **Referans Subprocess** *(mevcut varsayılan)* | `--engine subprocess --engine-backend reference` | Evet (`llama-server`) | Yerel kapsam genişlerken tüm GGUF mimarileri için kararlı yol |
+| **Yerel In-Process** *(mevcut varsayılan)* | `--engine inprocess --engine-backend native` | **Hayır** (`readelf`/`ldd`/`nm` ile doğrulandı) | Bağımsız Zwaan motoru (9 doğrulanmış gerçek aile, `qwen4exp` kısmi, 12 sentetik aile; bkz. [Desteklenen Mimariler](#desteklenen-mimariler)) |
+| **Referans In-Process** *(isteğe bağlı)* | `--engine inprocess --engine-backend reference` | Evet (`libzwaan_engine.so`) | Doğrudan C ABI geçiş yolu ve diferansiyel doğrulama |
+| **Referans Subprocess** *(isteğe bağlı eski mod)* | `--engine subprocess --engine-backend reference` | Evet (`llama-server`) | Eski subprocess adaptörü (`event: token` burada `{"text": ...}`, yerel in-process'te `{"content": ...}` döndürür) |
 
 ## Benchmark Metodolojisi
 
@@ -251,7 +253,7 @@ Yürütme **taşıma biçimi** (`--engine subprocess|inprocess`) ile motor **imp
 - **Z10-B Rehberleri:** [Mimari & Uyarlanabilir Kontrol (`D-02/D-10/D-11`)](docs/guides/architecture-and-adaptive-control.md) · [CLI, Python, C99 ABI & HTTP](docs/guides/cli-python-http-reference.md) · [Yapılandırma & Sorun Giderme](docs/guides/config-and-troubleshooting.md) · [Matrisler & `NOT_TESTED`](docs/guides/matrices-and-limitations.md) · [Benchmark, Güvenlik & Köken](docs/guides/benchmarks-security-and-contributing.md)
 - **Kurulum ve Başlangıç:** [Hızlı Başlangıç](docs/getting-started/quickstart.md) · [Sorun Giderme](docs/getting-started/troubleshooting.md) · [Kaynaktan Derleme](docs/installation/building-from-source.md) · [Windows](docs/installation/windows.md) · [macOS](docs/installation/macos.md)
 - **Teknik Şartnameler & Yönetim:** [Z8 Yetenek Matrisi](docs/architecture/z8-capability-matrix.md) · [Z8 Format/Quant Sözleşmesi](docs/architecture/z8-format-quant-contract.md) · [C99 ABI](docs/api/c-abi.md) · [`nootxlm` Protokolü](docs/benchmarks/nootxlm-matched-comparison-protocol.md) · [Z10-B Güvenlik & Köken](docs/security/b5-security-provenance-report.md) · [Z10-B Yol Haritası](docs/plans/z10a-z10b-implementation-roadmap.md) · [B.8 RC Hazırlığı](docs/plans/z10b-release-readiness.md)
-- **Politikalar ve Tarihçe:** [ARGUS'tan Geçiş](docs/development/migration-from-argus.md) · [v0.1.0-beta.5 Notları](docs/releases/v0.1.0-beta.5.md) · [AI Politikası](AI_POLICY.md) · [Ajan Rehberi](AGENTS.md) · [Güvenlik](SECURITY.md)
+- **Politikalar, Taslaklar ve Tarihçe:** [ARGUS'tan Geçiş](docs/development/migration-from-argus.md) · [v0.1.0-beta.5 Notları](docs/releases/v0.1.0-beta.5.md) · [v0.1.0 Sürüm Taslağı *(yayımlanmadı)*](docs/releases/v0.1.0-draft.md) · [Z10-F Dokümantasyon Denetimi](docs/plans/z10f-documentation-audit.md) · [AI Politikası](AI_POLICY.md) · [Ajan Rehberi](AGENTS.md) · [Güvenlik](SECURITY.md)
 
 *Gözlemlenen vs. uygulanan güvenlik uyarısı (`D-11`):* "A sampled measurement is not proof that a resource floor was continuously maintained." *(Örneklenmiş bir ölçüm, bir kaynak tabanının sürekli korunduğunun kanıtı değildir.)*
 
@@ -272,7 +274,7 @@ Yürütme **taşıma biçimi** (`--engine subprocess|inprocess`) ile motor **imp
 
 ## Katkıda Bulunma
 
-Katkılar, donanım raporları ve tekrarlanabilir benchmark'lar memnuniyetle karşılanır. Başlamadan önce [CONTRIBUTING.md](CONTRIBUTING.md), [AI_POLICY.md](AI_POLICY.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) ve [GOVERNANCE.md](GOVERNANCE.md) belgelerini inceleyin. AI destekli ve AI ile üretilmiş katkılar, insan yazımı kodla aynı teknik sorumluluk ve doğrulama standartları çerçevesinde açıkça kabul edilir (bkz. [AI_POLICY.md](AI_POLICY.md)).
+Katkılar, donanım raporları ve tekrarlanabilir benchmark'lar memnuniyetle karşılanır. Başlamadan önce [CONTRIBUTING.md](CONTRIBUTING.md), [SUPPORT.md](SUPPORT.md), [ACCESSIBILITY.md](ACCESSIBILITY.md), [AI_POLICY.md](AI_POLICY.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), [GOVERNANCE.md](GOVERNANCE.md), [Topluluk Donanım Doğrulama Programı](docs/community/hardware-validation-program.md) ve [Topluluk Standartları ve Moderasyon Kontrol Listesi](docs/community/moderation-and-community-checklist.md) belgelerini inceleyin. AI destekli ve AI ile üretilmiş katkılar, insan yazımı kodla aynı teknik sorumluluk ve doğrulama standartları çerçevesinde açıkça kabul edilir (bkz. [AI_POLICY.md](AI_POLICY.md)).
 
 Topluluk tartışmaları [GitHub Discussions](https://github.com/zwaan-labs/zwaan-inference/discussions) üzerinde yürütülür:
 [Hardware Reports](https://github.com/zwaan-labs/zwaan-inference/discussions/categories/hardware-reports) ·

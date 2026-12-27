@@ -26,8 +26,8 @@ Include:
 ## Security Boundaries & Scope
 
 Areas considered security-relevant:
-- Memory safety, integer overflows, or out-of-bounds reads when parsing untrusted GGUF files (`engine/src/zwaan_gguf_loader.cpp`, `rust/crates/zwaan-core/src/gguf_reader.rs`)
-- Remote bind authentication bypass, SSRF, or path traversal in `zwaand`
+- Memory safety, integer overflows, or out-of-bounds reads when parsing untrusted model files (`engine/src/zwaan_gguf_{loader,shards,kv,digest}.cpp`, `engine/src/zwaan_safetensors_loader.cpp`, `rust/crates/zwaan-core/src/gguf_reader.rs`)
+- Remote bind authentication bypass, SSRF, body-limit bypass, or path traversal in `zwaand` (`rust/crates/zwaand/src/{auth,body_limit}.rs`)
 - Command injection or privilege escalation in scripts and GitHub Actions workflows
 
 ## Disclosure Expectations

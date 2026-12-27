@@ -2,7 +2,7 @@
 
 - **Baseline commit:** `293fc970dea704ac914d0bfaf90a1c95f647404c` (`sprint/z7-arch-contracts`)
 - **Status:** Design contract & read-only reconciliation (`v0.1.0-beta.5` release active in parallel; Z7 Main Merge Barrier **ACTIVE**; no version bumps, tags, merges, or community handoffs).
-- **C ABI Baseline:** Frozen `47` `T zwaan_*` symbols ([`abi_symbols_47.txt`](../measurements/z6-final-report/provenance/abi_symbols_47.txt)); `diff -u` against `^ZWAAN_API ` declarations in [`include/zwaan_engine.h`](../../include/zwaan_engine.h) is **`EXACT_47_MATCH`**. Zero `libllama`, zero `libgomp`, zero GGML patches.
+- **C ABI Baseline:** Frozen `47` `T zwaan_*` symbols ([`abi_symbols_47.txt`](../measurements/z6-final-report/provenance/abi_symbols_47.txt)); `diff -u` against `^ZWAAN_API ` declarations in [`include/zwaan_engine.h`](../../include/zwaan_engine.h) is **`EXACT_47_MATCH`**. Zero `libllama`, zero `libgomp`, zero new GGML patches *(local Z6/Z7 benchmarks used unpatched `ggml-base`; pre-existing CPU-only `engine/patches/ggml-cpu-q40-repack-pr33386.patch` remains `INTERIM_RETAINED` across CI/release CPU builds and `scripts/build_backend.sh:162` under `D-04`/`Z10B-40`)*.
 - **Related issues:** `Refs #96` (remains **OPEN** — never auto-close), `#94`, `#45`, `#30`, `#31` (**deferred/backlog**), `#40`, `#46`.
 
 ---
@@ -354,7 +354,7 @@ Integrates cleanly into Z7.6 validation using the existing telemetry, routing-ri
 ## 10. Z7.0 Dependency Maintenance & Dependabot Triage (COMPLETED — Phase A `origin/main @ 856dccc`)
 
 > **Status (`2026-12-26`):** Phase A **COMPLETED** post-`v0.1.0-beta.5` barrier: `#86` (`7f8e7aa`), `#88` (`06d453c`), `#87` (`b6ec6f7`, `xcode-27` fallback `51932470496`), and `#85` (`856dccc`, normal `macos-15` `19/19` green) all merged via normal `--rebase`; `0` stale remote `dependabot/*` branches remain on `origin`. Historical triage inventory preserved below.
-> **Invariants preserved:** `47` `T zwaan_*` public C ABI symbols, `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, zero GGML patches, zero weakened CI gates.
+> **Invariants preserved:** `47` `T zwaan_*` public C ABI symbols, `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, zero new GGML patches *(pre-existing CPU-only `engine/patches/ggml-cpu-q40-repack-pr33386.patch` remains `INTERIM_RETAINED` in CI/release CPU builds and `scripts/build_backend.sh:162` under `D-04`/`Z10B-40`)*, zero weakened CI gates.
 
 ### 10.1 Open Dependabot PR Inventory (`4` PRs, all `MERGEABLE` / `BEHIND` `main`)
 
@@ -376,7 +376,7 @@ Corresponding PRs were closed unmerged (`#3`, `#5`, `#6`, `#7`, `#8`, `#10`, `#1
 - **Cargo (`rust/Cargo.lock`):** `148` packages, `148` unique, `0` multi-version duplicates; `0` open GitHub Dependabot alerts. Most recent `nightly.yml` (`51764170541`, `2026-12-25`, `4ba69c22`) passed `rust-security-audit` (`cargo-audit` + `cargo-deny`), `rocm-compile-only`, and `native-loader-sanitizers`. `rust/deny.toml` enforces SPDX license allowlist, `wildcards = "deny"`, and crates.io-only sources.
 - **Python (`pyproject.toml`):** Runtime `dependencies = []` (stdlib-only, `requires-python >= 3.10`), `dev = ["pytest", "ruff"]`, `cuda` extra (`0.1.0b4`) is release-owned. `0` open pip Dependabot PRs.
 - **GitHub Actions:** All `14` unique actions are SHA-pinned across workflows. Zero open PRs modify release workflows (`publish-pypi.yml`, `release-*.yml`).
-- **Native C++ / GGML / Docker:** `LLAMA_CPP_REV = 1579b02545274244eb159d204218d8dfab37baf0` remains frozen (`47` ABI, `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, zero GGML patches). `docker/Dockerfile.cuda` pins `12.6.3` while release CI builds `12.8.0`.
+- **Native C++ / GGML / Docker:** `LLAMA_CPP_REV = 1579b02545274244eb159d204218d8dfab37baf0` remains frozen (`47` ABI, `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, zero new GGML patches; pre-existing CPU-only `engine/patches/ggml-cpu-q40-repack-pr33386.patch` remains `INTERIM_RETAINED` in CI/release CPU builds and `scripts/build_backend.sh:162` under `D-04`/`Z10B-40`). `docker/Dockerfile.cuda` pins `12.6.3` while release CI builds `12.8.0`.
 
 ### 10.4 Recommended Post-Barrier Merge Order & Deferred Updates
 

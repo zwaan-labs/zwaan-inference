@@ -1,6 +1,6 @@
 # Configuration Reference, Diagnostics & Troubleshooting (Z10-B.7 Items #13, #14)
 
-> **Source baseline:** `sprint/z10b-integrated` @ `61c1824` (`0.1.0-beta.5` line).  
+> **Source baseline:** `e5c3b3f` (`0.1.0-beta.5` line).  
 > Default safety rule: experimental/risky flags (`Q4_0` KV, `ZWAAN_CPU_REPACK`, `ZWAAN_PLE_CONT`, `meta_controller_enabled`, `shadow_scratch_slots`) stay **OFF by default**.
 
 ---
@@ -9,8 +9,12 @@
 
 | Variable | Default | Purpose / Safety Contract |
 | --- | --- | --- |
+| `ZWAAN_ENGINE_MODE` | `inprocess` | `inprocess` (direct C ABI, default) or `subprocess` (explicit legacy `llama-server`). |
 | `ZWAAN_ENGINE_BACKEND` | `native` | `native` (`libzwaan_native_engine`, zero `libllama`) or `reference` (explicit legacy adapter; no silent fallback). |
-| `ZWAAN_DEVICE_BACKEND` | `auto` | `auto`, `cpu`, `any_gpu`, or explicit backend (`cuda`, `vulkan`, `rocm`, `metal`). |
+| `ZWAAN_DEVICE_MODE` | `auto` | Rust control-plane target mode (`auto`, `gpu`, `cpu`, `cuda`, `rocm`, `vulkan`). |
+| `ZWAAN_DEVICE_BACKEND` | `auto` | C++ native engine backend filter (`auto`, `cpu`, `any_gpu`, `cuda`, `vulkan`, `rocm`, `metal`). |
+| `ZWAAN_DEVICE_PCI_BUS_ID` / `ZWAAN_BACKEND_DIR` / `ZWAAN_NATIVE_ENGINE_LIB` | unset | Pin canonical PCI bus ID, override backend plugin dir, or override native shared library path. |
+| `ZWAAN_RUNTIME_DIR` | XDG / `~/.config/zwaan` | Runtime/config dir override (reuses legacy `~/.argus_runtime` automatically if new dir does not exist). |
 | `ZWAAN_KV_CACHE_TYPE` | `f16` | `f16` default (`#68`); `q8_0` policy-gated (`balanced_kv`/`fast_k`, `hd<=256`); **`q4_0` `EXPERIMENTAL` off-default** (`PPL 774.173` on `qwen2.5-0.5b` SM86!). |
 | `ZWAAN_NUM_CTX` | `auto` | Explicit token count (`>=4096` on `zwaand` switch API, else HTTP `400`) or memory-budgeted auto sizing. |
 | `ZWAAN_N_GPU_LAYERS` | `auto` | Layer offload count (`0` = CPU-only). |
@@ -19,7 +23,7 @@
 | `ZWAAN_ALLOW_REMOTE` | `0` | Loopback-only unless explicitly enabled with auth token. |
 | `ZWAAN_CPU_TP_POLL` | `5` (adaptive `10u` flat non-SMT) | Persistent CPU thread-pool spin poll count (`0..100`, `Z10B-04`). |
 | `ZWAAN_PIN_P_CORES` | on where hybrid detected | Persist `workers[0]` P-core affinity on hybrid CPUs (`Z10B-04`). |
-| `ZWAAN_CPU_REPACK` | **OFF** | Opt-in GGML extra-buffer repack (`Q4_0`/`Q4_K` only; `Q2_K` disabled). High cold/swap risk on 31 GiB hosts; see `D-04`/`Z10B-40`. |
+| `ZWAAN_CPU_REPACK` | **OFF** | Opt-in repack: `1`/`ggml` (GGML extra-buffer repack; `Q4_0`/`Q4_K` only, `Q2_K` disabled) or `native`/`zwaan`/`2` (Zwaan `ZwaanBlockQ4_0x8`, experimental D-04). High cold/swap risk on 31 GiB hosts; see `D-04`/`Z10B-40`. |
 | `ZWAAN_PLE_STORAGE` | **OFF** | Storage-backed PLE table (`Gemma-4`/`Qwen4`). |
 | `ZWAAN_PLE_CONT` | **OFF** (`0`/unset) | `1` = force, `auto` = consumer-aware gate (`Z10B-22`, kept OFF until thermal-safe live A/B passes). |
 | `ZWAAN_PLE_O_DIRECT` / `ZWAAN_PLE_CACHE_MIB` | platform default | Direct I/O & cache cap for storage-backed PLE. |
@@ -29,7 +33,9 @@
 | `ZWAAN_NATIVE_GPU_ARGMAX` | `1` | GPU-side greedy argmax + lazy logits transfer. |
 | `ZWAAN_RECR_D2D_BACKUP` | auto | GPU D2D recurrent shadow backups for hybrid models (`qwen35`/`qwen4exp`). |
 | `ZWAAN_P3_CHUNK_MIB` / `ZWAAN_P3_COALESCE` / `ZWAAN_P3_UNREPACK_THREADS` | auto | Layer-major P3 MoE prefill controls. |
-| `ZWAAN_INPROCESS_PAGED_KV` / `PAGED_BLOCK_SIZE` / `MAX_ACTIVE_SEQS` / `MAX_BATCH_TOKENS` / `PREFILL_CHUNK_SIZE` / `MIXED_BATCH` | contiguous / safe defaults | Opt-in in-process scheduler & paged KV tuning. |
+| `ZWAAN_INPROCESS_PAGED_KV` / `ZWAAN_INPROCESS_PAGED_BLOCK_SIZE` / `ZWAAN_INPROCESS_MAX_ACTIVE_SEQS` / `ZWAAN_INPROCESS_MAX_BATCH_TOKENS` / `ZWAAN_INPROCESS_PREFILL_CHUNK_SIZE` / `ZWAAN_INPROCESS_MIXED_BATCH` | contiguous / safe defaults | Opt-in in-process scheduler & paged KV tuning (`rust/crates/zwaan-core/src/config/env.rs`). |
+| `ZWAAN_QUALITY_MODE` / `ZWAAN_TUNING_MODE` / `ZWAAN_LAZY_MODE` / `ZWAAN_CPU_AFFINITY` / `ZWAAN_NUMA_POLICY` | `exact` / `safe` / auto | Control-plane quality boundary, tuning depth, lazy PLE loading, and affinity/NUMA hints (`env.rs`). |
+| `ZWAAN_HYBRID_SPLIT` / `ZWAAN_ROUTING_TRACE` / `ZWAAN_ROUTING_RING_CAP` / `ZWAAN_PHASE_TIMERS` | auto / OFF | Native C++ hybrid-split override, expert routing ring trace, and phase timers (`zwaan_qwen2_create.cpp`). |
 | `ZWAAN_DISABLE_METAL` | `0` | Force CPU-only on macOS even when Metal compiles. |
 | `ZWAAN_ENABLE_TEST_HOOKS` | **OFF** (build flag) | Keeps test corruption symbols (e.g. `corrupt_seq_byte_for_test`) absent from production `.so`s (`Z10B-08`). |
 

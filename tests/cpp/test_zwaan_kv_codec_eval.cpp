@@ -3,6 +3,9 @@
 // against GGML's opt-in lossy Q8_0 and Q4_0 block quantizers on synthetic 16 MiB KV slabs.
 // Zero new dependencies, zero thermal loops, zero llama.cpp references.
 
+#include "zwaan_backend_loader.h"
+#include "zwaan_qwen2_runner.h"
+#include "zwaan_weight_loader.h"
 #include "ggml.h"
 
 #include <chrono>
@@ -10,7 +13,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -256,9 +261,132 @@ void run_slab_eval(const char * label, const std::vector<float> & src_f32, size_
     }
 }
 
+int run_real_kv_eval(const char * model_path, int n_prompt, int n_threads) {
+    using namespace zwaan::native;
+    ensure_ggml_backends_loaded();
+    WeightMaterializeOptions wopt{};
+    wopt.use_mmap = true;
+    wopt.n_gpu_layers = 0;
+    std::unique_ptr<NativeWeightModel> wm;
+    auto wr = NativeWeightModel::load(model_path, wopt, wm);
+    if (!wr.ok || !wm) {
+        std::fprintf(stderr, "REAL_KV load failed: %s\n", wr.error.c_str());
+        return 2;
+    }
+    Qwen2ContextConfig cfg{};
+    cfg.n_ctx = 64;
+    cfg.n_threads = n_threads;
+    cfg.n_threads_batch = n_threads;
+    cfg.kv_type_k = GGML_TYPE_F16;
+    cfg.kv_type_v = GGML_TYPE_F16;
+    cfg.kv_offload = false;
+    cfg.paged_kv = false;
+    std::unique_ptr<Qwen2Runner> runner;
+    auto cr = Qwen2Runner::create(*wm, cfg, runner);
+    if (!cr.ok() || !runner) {
+        std::fprintf(stderr, "REAL_KV create failed: %s\n", cr.error.c_str());
+        return 3;
+    }
+    std::vector<int32_t> toks(static_cast<size_t>(n_prompt));
+    for (int i = 0; i < n_prompt; ++i) {
+        toks[static_cast<size_t>(i)] = static_cast<int32_t>(10 + (i * 17) % 1000);
+    }
+    auto er = runner->eval_tokens(toks.data(), toks.size(), 0, true);
+    if (!er.ok()) {
+        std::fprintf(stderr, "REAL_KV eval failed: %s\n", er.error.c_str());
+        return 4;
+    }
+    const auto & kv = runner->kv_cache();
+    const int64_t n_layers = wm->arch().n_layers;
+    std::vector<uint8_t> raw_all, tmp;
+    size_t zero_elems = 0;
+    size_t total_elems = 0;
+    double max_write_amp = 0.0;
+    std::vector<uint8_t> packed, scratch;
+    for (int32_t il = 0; il < static_cast<int32_t>(n_layers); ++il) {
+        if (kv.copy_layer_k_to_host(il, n_prompt, tmp) && !tmp.empty()) {
+            rle_encode(tmp.data(), tmp.size(), packed);
+            max_write_amp = std::max(max_write_amp, static_cast<double>(packed.size()) / static_cast<double>(tmp.size()));
+            raw_all.insert(raw_all.end(), tmp.begin(), tmp.end());
+        }
+        if (kv.copy_layer_v_to_host(il, n_prompt, tmp) && !tmp.empty()) {
+            rle_encode(tmp.data(), tmp.size(), packed);
+            max_write_amp = std::max(max_write_amp, static_cast<double>(packed.size()) / static_cast<double>(tmp.size()));
+            raw_all.insert(raw_all.end(), tmp.begin(), tmp.end());
+        }
+    }
+    total_elems = raw_all.size() / sizeof(ggml_fp16_t);
+    if (total_elems == 0 || (total_elems % 32u) != 0u) {
+        std::fprintf(stderr, "REAL_KV invalid dumped element count: %zu\n", total_elems);
+        return 5;
+    }
+    const auto * f16p = reinterpret_cast<const ggml_fp16_t *>(raw_all.data());
+    std::vector<float> src_f32(total_elems);
+    ggml_fp16_to_fp32_row(f16p, src_f32.data(), static_cast<int64_t>(total_elems));
+    for (float v : src_f32) {
+        if (v == 0.0f) { ++zero_elems; }
+    }
+    std::printf("REAL_KV_META layers=%lld prompt_toks=%d bytes=%zu elems=%zu exact_zero_pct=%.3f rle_max_write_amp=%.4f\n",
+                static_cast<long long>(n_layers), n_prompt, raw_all.size(), total_elems,
+                100.0 * static_cast<double>(zero_elems) / static_cast<double>(total_elems),
+                max_write_amp);
+    std::vector<uint8_t> decoded(raw_all.size());
+    const double raw_gb = static_cast<double>(raw_all.size()) / 1e9;
+    auto report_ll = [&](const char * name, bool bp, bool xor_d) {
+        auto t0 = Clock::now();
+        if (bp) { byteplane_encode(raw_all.data(), raw_all.size(), xor_d, packed, scratch); }
+        else { rle_encode(raw_all.data(), raw_all.size(), packed); }
+        auto t1 = Clock::now();
+        bool ok = bp ? byteplane_decode(packed, raw_all.size(), xor_d, decoded.data(), scratch)
+                     : rle_decode(packed.data(), packed.size(), decoded.data(), raw_all.size());
+        auto t2 = Clock::now();
+        const bool exact = ok && (std::memcmp(decoded.data(), raw_all.data(), raw_all.size()) == 0);
+        check(exact, "real KV lossless round-trip is bit-exact");
+        std::printf("REAL_EVAL %-18s ratio=%.3fx write_amp=%.4f enc_gbs=%.2f dec_gbs=%.2f exact=%d\n",
+                    name,
+                    static_cast<double>(raw_all.size()) / static_cast<double>(packed.size()),
+                    static_cast<double>(packed.size()) / static_cast<double>(raw_all.size()),
+                    raw_gb / std::max(1e-9, elapsed_ms(t0, t1) * 1e-3),
+                    raw_gb / std::max(1e-9, elapsed_ms(t1, t2) * 1e-3),
+                    exact ? 1 : 0);
+    };
+    report_ll("lossless_rle", false, false);
+    report_ll("lossless_bp_rle", true, false);
+    report_ll("lossless_bpxor_rle", true, true);
+    std::vector<float> recon(total_elems);
+    for (ggml_type qt : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        const ggml_type_traits * tr = ggml_get_type_traits(qt);
+        const size_t q_bytes = ggml_row_size(qt, static_cast<int64_t>(total_elems));
+        std::vector<uint8_t> qbuf(q_bytes);
+        auto t0 = Clock::now();
+        const size_t wrote = ggml_quantize_chunk(
+            qt, src_f32.data(), qbuf.data(), 0, 1, static_cast<int64_t>(total_elems), nullptr);
+        auto t1 = Clock::now();
+        tr->to_float(qbuf.data(), recon.data(), static_cast<int64_t>(total_elems));
+        auto t2 = Clock::now();
+        check(wrote == q_bytes, "real KV lossy quant wrote exact bytes");
+        std::printf("REAL_EVAL %-18s ratio=%.3fx write_amp=%.4f enc_gbs=%.2f dec_gbs=%.2f cos=%.6f max_err=%.3e\n",
+                    qt == GGML_TYPE_Q8_0 ? "lossy_q8_0" : "lossy_q4_0",
+                    static_cast<double>(raw_all.size()) / static_cast<double>(q_bytes),
+                    static_cast<double>(q_bytes) / static_cast<double>(raw_all.size()),
+                    raw_gb / std::max(1e-9, elapsed_ms(t0, t1) * 1e-3),
+                    raw_gb / std::max(1e-9, elapsed_ms(t1, t2) * 1e-3),
+                    cosine_sim(src_f32.data(), recon.data(), total_elems),
+                    max_abs_err(src_f32.data(), recon.data(), total_elems));
+    }
+    return g_fail == 0 ? 0 : 1;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char ** argv) {
+    if (argc >= 3 && std::strcmp(argv[1], "--real-kv") == 0) {
+        const int n_prompt = (argc >= 4) ? std::max(16, std::atoi(argv[3])) : 16;
+        const int n_threads = (argc >= 5) ? std::max(1, std::atoi(argv[4])) : 2;
+        const int rc = run_real_kv_eval(argv[2], n_prompt, n_threads);
+        std::printf("test_zwaan_kv_codec_eval --real-kv: pass=%d fail=%d\n", g_pass, g_fail);
+        return rc;
+    }
     // 16 MiB F16 slab = 8,388,608 elements; 16-token KV page (4 heads * 128 dim * 16 tok = 8192 elems).
     constexpr size_t kElems = 8u * 1024u * 1024u;
     constexpr size_t kPageElems = 16u * 4u * 128u;

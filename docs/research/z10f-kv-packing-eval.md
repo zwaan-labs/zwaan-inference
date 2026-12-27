@@ -25,6 +25,21 @@
 | `f16_gauss_16m` | `lossy_q8_0` | `1.882x` | `0.52` | `5.06` | no | `0.999986` | `2.166e-02` | `2.32` | `8704` |
 | `f16_gauss_16m` | `lossy_q4_0` | `3.556x` | `0.78` | `3.34` | no | `0.996313` | `4.868e-01` | `1.28` | `4608` |
 
+## Real-Model CPU KV Dump (`SmolLM2-135M-Instruct-Q4_0.gguf`, Wave A2)
+
+Executed via `test_zwaan_kv_codec_eval --real-kv SmolLM2-135M-Instruct-Q4_0.gguf 16 2` (`pass=5 fail=0`, CPU-only, 2 threads, `kv=f16`, unmodified `ggml-base` `1579b02`):
+- `REAL_KV_META`: `layers=30`, `prompt_toks=16`, `bytes=368640`, `elems=184320`, **`exact_zero_pct=0.000%`**, `rle_max_write_amp=1.0078`.
+
+| Real KV Codec | Ratio (`orig/packed`) | Write Amp (`packed/orig`) | Enc (GB/s) | Dec (GB/s) | Exact / Cosine | Max Abs Err |
+|---|---:|---:|---:|---:|---:|---:|
+| `lossless_rle` | `0.992x` | `1.0078` | `0.64` | `5.81` | bit-exact (`1`) | `0.000e+00` |
+| `lossless_bp_rle` | `0.992x` | `1.0076` | `0.73` | `8.80` | bit-exact (`1`) | `0.000e+00` |
+| `lossless_bpxor_rle` | `0.992x` | `1.0076` | `0.86` | `2.76` | bit-exact (`1`) | `0.000e+00` |
+| `lossy_q8_0` | `1.882x` | `0.5312` | `0.44` | `8.35` | `cos=0.999970` | `6.738e-02` |
+| `lossy_q4_0` | `3.556x` | `0.2812` | `1.07` | `12.71` | `cos=0.992400` | `1.071e+00` |
+
+Real transformer `F16` KV slabs contain `0.000%` exact zeros, confirming lossless RLE/byte-plane/XOR slightly **expands** real KV data (`+0.76%` to `+0.78%` write amplification) while `Q4_0` reaches `max_err=1.071`. (Note: Zstd/LZ4 entropy coding on larger multi-model real KV dumps remains optional if cold host-spill ever becomes justified.)
+
 ## Decision (`GO / NO-GO`)
 
 1. **Custom lossless byte-plane / XOR-delta RLE on the KV hot path — `NO-GO`.**

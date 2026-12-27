@@ -198,7 +198,8 @@ def _run_z5_once(
         "gen_tokens_head_8": toks[:8] if isinstance(toks, list) else None,
         "gen_tokens_sha256_16": tok_sha, "gen_tokens": toks,
         "logits_topk": topk_data,
-        "stderr_tail": (parse_err or err_txt).strip()[-320:],
+        "stderr_head": (parse_err or err_txt).strip()[:600] if status != "OK" else "",
+        "stderr_tail": (parse_err or err_txt).strip()[-400:],
     }
 
 
@@ -250,8 +251,19 @@ def _run_remote(args: argparse.Namespace) -> int:
     }
     _write_atomic(out_path, result)
 
-    # Part A: Real-model matrix (CPU + CUDA SM75 parity + optional llama-cli ref)
+    # Optionally run Part B & Part C first (after ensuring D-04 anchors downloaded) so closure evidence lands early.
     d04_paths: dict[str, Path] = {}
+    d04_keys = ("qwen2_q40", "qwen2_q4km", "olmoe_q40", "olmoe_q4km")
+    entry_by_key = {e["key"]: e for e in REAL_MODELS_MANIFEST}
+    if args.bc_first:
+        for dk in d04_keys:
+            _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "d04_dl", "last": dk, "alive": True})
+            mp, _ = _download_model(entry_by_key[dk], models_dir)
+            if mp is not None:
+                d04_paths[dk] = mp
+        _run_parts_b_and_c(args, binary, env, work, out_path, result, d04_paths, has_topk, pr_ggml)
+
+    # Part A: Real-model matrix (CPU + CUDA SM75 parity + optional llama-cli ref)
     for entry in REAL_MODELS_MANIFEST:
         key = entry["key"]
         if only and key not in only:
@@ -268,7 +280,7 @@ def _run_remote(args: argparse.Namespace) -> int:
             result["part_a_matrix"].append(row)
             _write_atomic(out_path, result)
             continue
-        if key in ("qwen2_q40", "qwen2_q4km", "olmoe_q40", "olmoe_q4km"):
+        if key in d04_keys:
             d04_paths[key] = mp
 
         _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "part_a_run", "done": len(result["part_a_matrix"]), "last": key, "alive": True})
@@ -289,6 +301,21 @@ def _run_remote(args: argparse.Namespace) -> int:
         if args.cleanup_after and not entry.get("d04_anchor"):
             mp.unlink(missing_ok=True)
 
+    if not args.bc_first:
+        _run_parts_b_and_c(args, binary, env, work, out_path, result, d04_paths, has_topk, pr_ggml)
+
+    result["status"] = _summarize_closure_status(result)
+    _write_atomic(out_path, result)
+    return 0 if result["status"] == "PASS" else 1
+
+
+def _run_parts_b_and_c(
+    args: argparse.Namespace, binary: Path, env: dict[str, str], work: Path, out_path: Path,
+    result: dict[str, Any], d04_paths: dict[str, Path], has_topk: bool, pr_ggml: Path | None,
+) -> None:
+    from colab_z10b_worker import _run_env  # noqa: E402
+
+    bdir = work / "build_cand"
     # Part B: OLMoE Q4_0 logits top-k tie diagnosis
     olmoe_q40 = d04_paths.get("olmoe_q40")
     if olmoe_q40 and has_topk:
@@ -338,10 +365,6 @@ def _run_remote(args: argparse.Namespace) -> int:
                 "arms": {k: _strip_tokens(v) for k, v in arms.items()},
             })
             _write_atomic(out_path, result)
-
-    result["status"] = _summarize_closure_status(result)
-    _write_atomic(out_path, result)
-    return 0 if result["status"] == "PASS" else 1
 
 
 def _summarize_closure_status(result: dict[str, Any]) -> str:
@@ -487,6 +510,8 @@ def _host_launch(args: argparse.Namespace) -> int:
             cmd_args = [
                 "/content/z10b/colab_z10f_real_models.py", "--remote-bootstrap",
                 "--work-dir", "/content/z10b", "--expected-cand-sha", cand_sha, "--cleanup-after",
+                *(["--bc-first"] if args.bc_first else []),
+                *(["--only", *args.only] if args.only else []),
             ]
             launch = Path(td) / "launch.py"
             launch.write_text(
@@ -498,6 +523,7 @@ def _host_launch(args: argparse.Namespace) -> int:
             print(invoke_retry(40, 3, 2.0, "exec", "--timeout", "30", "-s", args.session, "-f", str(launch)).strip(), flush=True)
         t0, consec_fail = time.monotonic(), 0
         last_marker, last_prog = None, t0
+        synced_build = False
         while (time.monotonic() - t0) < args.max_wait_s:
             time.sleep(args.poll_s)
             elapsed = int(time.monotonic() - t0)
@@ -509,6 +535,10 @@ def _host_launch(args: argparse.Namespace) -> int:
                 if marker != last_marker:
                     last_marker, last_prog = marker, time.monotonic()
                 print(f"[poll {elapsed}s] phase={hb.get('phase')} done={hb.get('done')} last={hb.get('last')} alive={hb.get('alive')}", flush=True)
+                if not synced_build and hb.get("phase") not in ("c0_build", "build_pr33386"):
+                    for bname in ("c0_result.json", "hw_fingerprint.json", "build_fingerprints.json", "pr33386_meta.json", "worker.log"):
+                        _download_opt(args.session, f"/content/z10b/{bname}", out_dir / bname, 60, invoke)
+                    synced_build = True
                 _download_opt(args.session, "/content/z10b/real_models_result.json", out_dir / "real_models_result.json", 60, invoke)
                 if hb.get("alive") is False:
                     break
@@ -597,6 +627,7 @@ def main() -> int:
     parser.add_argument("--poll-s", type=int, default=20)
     parser.add_argument("--max-wait-s", type=int, default=3600)
     parser.add_argument("--only", nargs="*", default=None)
+    parser.add_argument("--bc-first", action="store_true")
     parser.add_argument("--llama-cli", default=None)
     parser.add_argument("--pr33386-ggml-dir", default=None)
     parser.add_argument("--cleanup-after", action="store_true")

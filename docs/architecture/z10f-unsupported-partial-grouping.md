@@ -1,6 +1,6 @@
 # Z10-Final `PARTIAL` & `UNSUPPORTED` Architecture Grouping (`61/61`)
 
-> **Source of truth:** `docs/architecture/compatibility-registry.json` (`baseline_commit: 7003a005dec597c531a32854f2733b87a761e4e6`, `159` total architectures: `34 VERIFIED_REAL_MODEL`, `64 VERIFIED_SYNTHETIC`, **`10 PARTIAL`**, **`51 UNSUPPORTED`**).
+> **Source of truth:** `docs/architecture/compatibility-registry.json` (`baseline_commit: 44bf69d672ff2f61a59ad7531be4d0e1068e4d77`, `159` total architectures: `34 VERIFIED_REAL_MODEL`, `64 VERIFIED_SYNTHETIC`, **`10 PARTIAL`**, **`51 UNSUPPORTED`**).
 > **Enforced by:** `tests/test_compatibility_registry.py::test_unsupported_partial_grouping_matches_registry` (`61/61` exact set, status, and partition parity).
 > **Canonical ABI packet:** `docs/architecture/z10f-subsystem-abi-escalations.md` (`include/zwaan_engine.h` frozen at `47/47` symbols, `ZWAAN_ENGINE_ABI_VERSION = 1u`).
 
@@ -12,7 +12,7 @@
 - **`UNSUPPORTED`:** `51`
 - **Total non-complete entries accounted for:** **`61 / 61`** (zero omissions, zero duplicates across all three partitions)
 
-> **Cross-doc note (non-blocking):** `docs/architecture/z10f-subsystem-abi-escalations.md:111` still lists `pangu-embedded` under `D-ABI-1` (already `VERIFIED_SYNTHETIC` in `compatibility-registry.json` via `98d13c5`, excluded here) and lists `eagle3` under `D-SUB-4` (reference sidecar not present as a separate registry entry).
+> **Cross-doc note:** Aligned with `docs/architecture/z10f-subsystem-abi-escalations.md` (since `17301f1`, `pangu-embedded` is removed from `D-ABI-1` — already `VERIFIED_SYNTHETIC` via `98d13c5` — and `eagle3` is explicitly labeled as a sidecar reference rather than a registry entry).
 
 ---
 
@@ -78,7 +78,7 @@
 | `kimi-linear` | `PARTIAL` | `P4` | `D-SUB-4` | `Latent-PagedKV` | KDA + asymmetric NoPE MLA KV widths; `ssm_conv1d_{q,k,v}` & `ssm_a` |
 | `modern-bert` | `PARTIAL` | `P1` | `D-ABI-1` | `EncoderRunner` | SWA+RoPE encoder primitives verified; C ABI v1 embedding gap |
 | `nomic-bert` | `PARTIAL` | `P1` | `D-ABI-1` | `EncoderRunner` | Primitives verified; C ABI v1 embedding gap |
-| `plamo2` | `PARTIAL` | `P11` | `ZERO-ABI` | `Qwen2Runner-HW` | Colab CPU real OK (`90b44c0fdcab6576`); SM75 GPU fail-closed non-finite logits |
+| `plamo2` | `PARTIAL` | `P11` | `ZERO-ABI` | `Qwen2Runner-HW` | Wave B: SM75 GPU fail-closed non-finite logits; CPU emits `[0]*16` (`90b44c0fdcab6576`); `RopeMode::Neox` fix (`44bf69d`) pending real-checkpoint check |
 | `qwen4exp` | `PARTIAL` | `P11` | `ZERO-ABI` | `Qwen2Runner-HW` | 3-shard `pp=64` verified; `pp>2048` HW-blocked (`>=48 GiB` RAM); MTP sidecar unsupported |
 | `bailingmoe3` | `UNSUPPORTED` | `P4` | `ZERO-ABI` | `Latent-PagedKV` | MLA + DeltaNet + MoE latent KV & routing integration |
 | `chameleon` | `UNSUPPORTED` | `P2` | `D-ABI-2` | `MM-Sidecar` | VQ-VAE discrete image tokenization + multimodal I/O |

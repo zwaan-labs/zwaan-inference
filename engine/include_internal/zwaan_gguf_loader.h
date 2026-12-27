@@ -113,6 +113,7 @@ struct ModelMetadata {
     uint32_t             quant_version      = 0;
     uint32_t             split_count        = 1;
     int64_t              block_count        = 0;
+    int64_t              nextn_predict_layers = 0;
     int64_t              embedding_length   = 0;
     int64_t              feed_forward_length = 0;
     int64_t              context_length     = 0;

@@ -219,10 +219,11 @@ ArchValidationResult finalize_catalog_moe_hparams(const NativeGgufModel & model,
 
     // Optional per-layer expert FFN length array (Llama 4, Mellum, etc.).
     if (auto arr = model.kv_i64_array(a + ".expert_feed_forward_length")) {
-        if (static_cast<int64_t>(arr->size()) != d.n_layers) {
+        if (static_cast<int64_t>(arr->size()) != d.n_layers &&
+            static_cast<int64_t>(arr->size()) != meta.block_count) {
             return fail_arch(a + ".expert_feed_forward_length array length mismatch vs block_count");
         }
-        d.n_ff_exp_per_layer = *arr;
+        d.n_ff_exp_per_layer.assign(arr->begin(), arr->begin() + d.n_layers);
     }
 
     // Grouped routing metadata validation for non-MLA MoE families (glm4moe, minimax-m2, bailingmoe2).

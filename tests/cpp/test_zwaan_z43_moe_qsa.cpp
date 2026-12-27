@@ -491,6 +491,7 @@ void test_qsa_long_context(bool use_gpu, ggml_backend_dev_t gpu_dev) {
 }
 
 #include "test_zwaan_z43_moe_qsa_gpu.inl"
+#include "test_zwaan_qwen4_parity.inl"
 
 } // namespace
 
@@ -523,6 +524,7 @@ int main(int argc, char ** argv) {
 
     if (do_qsa) {
         test_qsa_long_context(false, nullptr);
+        test_qwen4_parity_suite();
         if (gpu_dev) {
             test_qsa_long_context(true, gpu_dev);
             test_qsa_gpu_flash_attn_and_unsupported(gpu_dev);

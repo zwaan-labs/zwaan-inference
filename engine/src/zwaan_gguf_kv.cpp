@@ -214,6 +214,7 @@ void populate_model_metadata(const gguf_context * gctx, uint32_t split_count, Mo
     }
 
     if (auto v = safe_kv_i64(gctx, arch_key("block_count").c_str()))          { m.block_count = *v; }
+    if (auto v = safe_kv_i64(gctx, arch_key("nextn_predict_layers").c_str())) { m.nextn_predict_layers = *v; }
     if (auto v = safe_kv_i64(gctx, arch_key("embedding_length").c_str()))     { m.embedding_length = *v; }
     if (auto v = safe_kv_i64(gctx, arch_key("feed_forward_length").c_str()))  { m.feed_forward_length = *v; }
     if (auto v = safe_kv_i64(gctx, arch_key("context_length").c_str()))       { m.context_length = *v; }

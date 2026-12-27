@@ -444,6 +444,11 @@ ArchValidationResult extract_and_validate_arch(
     if (meta.block_count <= 0 || meta.block_count > 512) {
         return fail_arch("invalid or missing " + meta.architecture + ".block_count: " + std::to_string(meta.block_count));
     }
+    if (meta.nextn_predict_layers < 0 || meta.nextn_predict_layers >= meta.block_count) {
+        return fail_arch("invalid " + meta.architecture + ".nextn_predict_layers: " +
+                         std::to_string(meta.nextn_predict_layers) + " for block_count=" +
+                         std::to_string(meta.block_count));
+    }
     if (meta.embedding_length <= 0) {
         return fail_arch("invalid or missing " + meta.architecture + ".embedding_length: " + std::to_string(meta.embedding_length));
     }
@@ -646,7 +651,7 @@ ArchValidationResult extract_and_validate_arch(
         }
     }
 
-    out_desc.n_layers           = meta.block_count;
+    out_desc.n_layers           = meta.block_count - meta.nextn_predict_layers;
     out_desc.n_embd             = meta.embedding_length;
     out_desc.n_ff               = eff_ff_len;
     out_desc.n_head             = eff_head_count;
@@ -695,7 +700,8 @@ ArchValidationResult extract_and_validate_arch(
     if (out_desc.sliding_window > 0 &&
         !(out_desc.kind == ArchKind::Phi3 && meta.sliding_window_pattern.empty())) {
         if (!meta.sliding_window_pattern.empty()) {
-            if (static_cast<int64_t>(meta.sliding_window_pattern.size()) != out_desc.n_layers) {
+            if (static_cast<int64_t>(meta.sliding_window_pattern.size()) != out_desc.n_layers &&
+                static_cast<int64_t>(meta.sliding_window_pattern.size()) != meta.block_count) {
                 return fail_arch("sliding_window_pattern length mismatch vs block_count");
             }
             for (int64_t il = 0; il < out_desc.n_layers; ++il) {
@@ -741,7 +747,8 @@ ArchValidationResult extract_and_validate_arch(
     out_desc.ple_dim = is_gemma4_any ? meta.embd_length_per_layer : 0;
     if (is_gemma4_any) {
         if (!meta.head_count_kv_per_layer.empty()) {
-            if (static_cast<int64_t>(meta.head_count_kv_per_layer.size()) != out_desc.n_layers) {
+            if (static_cast<int64_t>(meta.head_count_kv_per_layer.size()) != out_desc.n_layers &&
+                static_cast<int64_t>(meta.head_count_kv_per_layer.size()) != meta.block_count) {
                 return fail_arch("gemma4 attention.head_count_kv length mismatch vs block_count");
             }
             for (int64_t il = 0; il < out_desc.n_layers; ++il) {

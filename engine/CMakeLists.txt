@@ -96,6 +96,9 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_arch_catalog_dense.cpp
     src/zwaan_arch_catalog_moe.cpp
 # [Z10F-DENSE-END]
+# [Z10F-C2-DENSE-BEGIN]
+    src/zwaan_arch_catalog_extra.cpp
+# [Z10F-C2-DENSE-END]
     src/zwaan_arch_hybrid_desc.cpp
     src/zwaan_arch_mla.cpp
     src/zwaan_arch_ops.cpp

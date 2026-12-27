@@ -89,6 +89,7 @@ enum class PreKind : uint8_t {
     Gemma4,
     Bloom,
     Gpt4o,
+    KimiK2,
 };
 
 enum class MetaspacePrepend : uint8_t {

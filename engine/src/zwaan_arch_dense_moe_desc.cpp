@@ -187,8 +187,9 @@ ArchValidationResult validate_dense_moe_arch_and_tensors(
     }
 
     bool has_output_w = false;
-    r = check_tensor_2d(model, "output.weight", out_desc.n_embd, out_desc.n_vocab,
-                        false, has_output_w, out_desc.output_dtype, out_desc.tensor_dtype_counts);
+    const int64_t out_vocab = (out_desc.n_vocab_out > 0) ? out_desc.n_vocab_out : out_desc.n_vocab;
+    r = check_tensor_2d(model, "output.weight", out_desc.n_embd, out_vocab,
+                        out_desc.n_vocab_out > 0, has_output_w, out_desc.output_dtype, out_desc.tensor_dtype_counts);
     if (!r) { return r; }
     if (!has_output_w) {
         out_desc.tie_word_embeddings = true;
@@ -243,23 +244,31 @@ ArchValidationResult validate_dense_moe_arch_and_tensors(
     const bool req_post_norm = (out_desc.residual_style != ResidualStyle::PreNorm);
     const bool is_oai_moe    = (out_desc.kind == ArchKind::OpenAiMoe);
     const bool is_non_gated  = (out_desc.ffn_act == FfnActivation::Gelu ||
-                                out_desc.ffn_act == FfnActivation::ReluSqr);
-    const bool req_exp_probs_b = (out_desc.kind == ArchKind::Glm4Moe || out_desc.kind == ArchKind::MiniMaxM2);
+                                out_desc.ffn_act == FfnActivation::ReluSqr ||
+                                out_desc.ffn_act == FfnActivation::XIelu);
+    const bool req_exp_probs_b = (out_desc.kind == ArchKind::Glm4Moe ||
+                                  out_desc.kind == ArchKind::MiniMaxM2 ||
+                                  out_desc.exp_probs_b_required);
+    const int64_t n_val_layers = (out_desc.n_loops > 1 && out_desc.n_phys_layers > 0)
+        ? out_desc.n_phys_layers : out_desc.n_layers;
 
     out_desc.layer_biases.resize(static_cast<size_t>(out_desc.n_layers));
-    for (int64_t il = 0; il < out_desc.n_layers; ++il) {
+    for (int64_t il = 0; il < n_val_layers; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
         auto & bf = out_desc.layer_biases[static_cast<size_t>(il)];
         const int64_t hd_k = out_desc.head_dim_k_at(il);
         const int64_t hd_v = out_desc.head_dim_v_at(il);
         const int64_t n_head_l = out_desc.head_at(il);
         const int64_t hkv_l = out_desc.head_kv_at(il);
-        const int64_t n_ff_l = out_desc.ff_at(il);
+        const int64_t raw_ff_l = out_desc.ff_at(il);
+        const int64_t n_ff_l = out_desc.qwen1_half_ff ? (raw_ff_l / 2) : raw_ff_l;
         const int64_t n_ff_exp_l = out_desc.ff_exp_at(il);
         const int64_t q_dim_l = n_head_l * hd_k;
         const int64_t kv_k_l  = hkv_l * hd_k;
         const int64_t kv_v_l  = hkv_l * hd_v;
-        const bool has_kv_l   = (out_desc.kv_source_at(il) < 0);
+        const bool skip_attn_l = (out_desc.allow_zero_attn_or_ffn && n_head_l == 0);
+        const bool linear_attn_l = (out_desc.allow_zero_attn_or_ffn && n_head_l > 0 && hkv_l == 0);
+        const bool has_kv_l   = !skip_attn_l && !linear_attn_l && (out_desc.kv_source_at(il) < 0);
         bf.has_kv = has_kv_l;
         const int64_t q_norm_dim = out_desc.qk_norm_full_width ? q_dim_l : hd_k;
         const int64_t k_norm_dim = (out_desc.kind == ArchKind::Olmoe)
@@ -272,8 +281,9 @@ ArchValidationResult validate_dense_moe_arch_and_tensors(
                              "ffn_norm_ada_down.weight') is unsupported");
         }
 
-        if (!out_desc.norm_no_weight) {
-            r = check_tensor_1d(model, p + "attn_norm.weight", out_desc.n_embd, req_pre_norm, true,
+        if (!out_desc.norm_no_weight && !skip_attn_l) {
+            r = check_tensor_1d(model, p + "attn_norm.weight", out_desc.n_embd,
+                                req_pre_norm || linear_attn_l, true,
                                 bf.has_attn_norm, out_desc.tensor_dtype_counts);
             if (!r) { return r; }
             r = check_tensor_1d(model, p + "attn_norm.bias", out_desc.n_embd, false, true,
@@ -289,54 +299,75 @@ ArchValidationResult validate_dense_moe_arch_and_tensors(
             if (!r) { return r; }
         }
 
-        // Support fused attn_qkv.weight (phi3/phimoe/mistral3/openai-moe) OR separate attn_q/k/v.weight.
-        if (has_kv_l) {
-            r = check_tensor_2d(model, p + "attn_qkv.weight", out_desc.n_embd, q_dim_l + kv_k_l + kv_v_l,
-                                false, bf.has_fused_qkv, dtype_tmp, out_desc.tensor_dtype_counts);
-            if (!r) { return r; }
-        }
-        if (bf.has_fused_qkv) {
-            r = check_tensor_1d(model, p + "attn_qkv.bias", q_dim_l + kv_k_l + kv_v_l, false, true,
-                                bf.has_q_bias, out_desc.tensor_dtype_counts);
-            if (!r) { return r; }
+        // Support fused attn_qkv.weight (phi3/phimoe/mistral3/openai-moe/qwen/plamo3) OR separate attn_q/k/v.weight.
+        if (skip_attn_l) {
             bf.has_v_weight = false;
-        } else {
-            r = check_tensor_2d(model, p + "attn_q.weight", out_desc.n_embd, q_dim_l,
+        } else if (linear_attn_l) {
+            bf.has_v_weight = false;
+            r = check_tensor_2d(model, p + "attn_output.weight", out_desc.n_embd, out_desc.n_embd,
                                 true, present, dtype_tmp, out_desc.tensor_dtype_counts);
             if (!r) { return r; }
-            r = check_tensor_1d(model, p + "attn_q.bias", q_dim_l, false, true,
-                                bf.has_q_bias, out_desc.tensor_dtype_counts);
+            r = check_tensor_1d(model, p + "attn_output.bias", out_desc.n_embd, false, true,
+                                bf.has_o_bias, out_desc.tensor_dtype_counts);
             if (!r) { return r; }
-
+        } else {
             if (has_kv_l) {
-                r = check_tensor_2d(model, p + "attn_k.weight", out_desc.n_embd, kv_k_l,
+                r = check_tensor_2d(model, p + "attn_qkv.weight", out_desc.n_embd, q_dim_l + kv_k_l + kv_v_l,
+                                    false, bf.has_fused_qkv, dtype_tmp, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+            }
+            if (bf.has_fused_qkv) {
+                r = check_tensor_1d(model, p + "attn_qkv.bias", q_dim_l + kv_k_l + kv_v_l, false, true,
+                                    bf.has_q_bias, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                bf.has_v_weight = false;
+            } else {
+                r = check_tensor_2d(model, p + "attn_q.weight", out_desc.n_embd, q_dim_l,
                                     true, present, dtype_tmp, out_desc.tensor_dtype_counts);
                 if (!r) { return r; }
-                r = check_tensor_1d(model, p + "attn_k.bias", kv_k_l, false, true,
-                                    bf.has_k_bias, out_desc.tensor_dtype_counts);
+                r = check_tensor_1d(model, p + "attn_q.bias", q_dim_l, false, true,
+                                    bf.has_q_bias, out_desc.tensor_dtype_counts);
                 if (!r) { return r; }
 
-                r = check_tensor_2d(model, p + "attn_v.weight", out_desc.n_embd, kv_v_l,
-                                    !is_gemma4_any, bf.has_v_weight, dtype_tmp, out_desc.tensor_dtype_counts);
+                if (has_kv_l) {
+                    r = check_tensor_2d(model, p + "attn_k.weight", out_desc.n_embd, kv_k_l,
+                                        true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+                    if (!r) { return r; }
+                    r = check_tensor_1d(model, p + "attn_k.bias", kv_k_l, false, true,
+                                        bf.has_k_bias, out_desc.tensor_dtype_counts);
+                    if (!r) { return r; }
+
+                    r = check_tensor_2d(model, p + "attn_v.weight", out_desc.n_embd, kv_v_l,
+                                        !is_gemma4_any, bf.has_v_weight, dtype_tmp, out_desc.tensor_dtype_counts);
+                    if (!r) { return r; }
+                    r = check_tensor_1d(model, p + "attn_v.bias", kv_v_l, false, true,
+                                        bf.has_v_bias, out_desc.tensor_dtype_counts);
+                    if (!r) { return r; }
+                } else {
+                    bf.has_v_weight = false;
+                }
+            }
+
+            r = check_tensor_2d(model, p + "attn_output.weight", q_dim_l, out_desc.n_embd,
+                                true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+            r = check_tensor_1d(model, p + "attn_output.bias", out_desc.n_embd,
+                                is_oai_moe || out_desc.use_wo_bias_req, true,
+                                bf.has_o_bias, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+
+            r = check_tensor_1d(model, p + "attn_sinks.weight", n_head_l,
+                                is_oai_moe || out_desc.kind == ArchKind::GraniteSwa, true,
+                                bf.has_attn_sinks, out_desc.tensor_dtype_counts);
+            if (!r) { return r; }
+            if (out_desc.attn_gate_kind != 0) {
+                const int64_t g_dim = (out_desc.attn_gate_kind == 1) ? n_head_l : q_dim_l;
+                r = check_tensor_2d(model, p + "attn_gate.weight", out_desc.n_embd, g_dim,
+                                    !out_desc.attn_gate_optional, bf.has_attn_gate,
+                                    dtype_tmp, out_desc.tensor_dtype_counts);
                 if (!r) { return r; }
-                r = check_tensor_1d(model, p + "attn_v.bias", kv_v_l, false, true,
-                                    bf.has_v_bias, out_desc.tensor_dtype_counts);
-                if (!r) { return r; }
-            } else {
-                bf.has_v_weight = false;
             }
         }
-
-        r = check_tensor_2d(model, p + "attn_output.weight", q_dim_l, out_desc.n_embd,
-                            true, present, dtype_tmp, out_desc.tensor_dtype_counts);
-        if (!r) { return r; }
-        r = check_tensor_1d(model, p + "attn_output.bias", out_desc.n_embd, is_oai_moe, true,
-                            bf.has_o_bias, out_desc.tensor_dtype_counts);
-        if (!r) { return r; }
-
-        r = check_tensor_1d(model, p + "attn_sinks.weight", n_head_l, is_oai_moe, true,
-                            bf.has_attn_sinks, out_desc.tensor_dtype_counts);
-        if (!r) { return r; }
 
         if (out_desc.use_qk_norm && !out_desc.qk_norm_no_weight) {
             const bool req_qk = !out_desc.qk_norm_optional;
@@ -394,6 +425,12 @@ ArchValidationResult validate_dense_moe_arch_and_tensors(
             if (!r) { return r; }
         }
 
+        if (out_desc.allow_zero_attn_or_ffn && n_ff_l == 0 && !out_desc.moe.enabled) {
+            if (bf.has_q_bias || bf.has_k_bias || bf.has_v_bias) { out_desc.any_qkv_bias = true; }
+            if (bf.has_o_bias) { out_desc.any_wo_bias = true; }
+            continue;
+        }
+
         if (!is_oai_moe && !out_desc.norm_no_weight) {
             if (out_desc.ffn_use_attn_out_norm) {
                 bf.has_attn_out_norm_as_ffn = true;
@@ -417,9 +454,11 @@ ArchValidationResult validate_dense_moe_arch_and_tensors(
 
         // Check MoE vs dense FFN per layer (allows mixed leading dense + interleaved MoE layers).
         bool has_router = false;
-        const bool expect_router = out_desc.moe_layer_step > 0
-            ? (((il + 1) % out_desc.moe_layer_step) == 0)
-            : (il >= meta.leading_dense_block_count);
+        const bool expect_router = out_desc.moe_detect_by_tensor
+            ? false
+            : (out_desc.moe_layer_step > 0
+                ? (il >= meta.leading_dense_block_count && ((il + 1) % out_desc.moe_layer_step) == 0)
+                : (il >= meta.leading_dense_block_count));
         if (out_desc.moe.enabled) {
             r = check_tensor_2d(model, p + "ffn_gate_inp.weight", out_desc.n_embd, out_desc.moe.n_expert,
                                 expect_router,
@@ -514,21 +553,49 @@ ArchValidationResult validate_dense_moe_arch_and_tensors(
 
             const int64_t sh_ff_l = (out_desc.kind == ArchKind::Llama4) ? n_ff_exp_l : out_desc.moe.n_ff_shexp;
             if (out_desc.moe.has_shared_expert && sh_ff_l > 0) {
-                r = check_tensor_2d(model, p + "ffn_gate_shexp.weight", out_desc.n_embd, sh_ff_l,
-                                    true, present, dtype_tmp, out_desc.tensor_dtype_counts);
-                if (!r) { return r; }
-                r = check_tensor_2d(model, p + "ffn_up_shexp.weight", out_desc.n_embd, sh_ff_l,
-                                    true, present, dtype_tmp, out_desc.tensor_dtype_counts);
-                if (!r) { return r; }
-                r = check_tensor_2d(model, p + "ffn_down_shexp.weight", sh_ff_l, out_desc.n_embd,
-                                    true, present, dtype_tmp, out_desc.tensor_dtype_counts);
-                if (!r) { return r; }
-                bf.has_shared_expert = true;
-                if (out_desc.moe.has_shared_expert_gate) {
-                    r = check_tensor_1d(model, p + "ffn_gate_inp_shexp.weight", out_desc.n_embd,
-                                        true, true, bf.has_shared_expert_gate, out_desc.tensor_dtype_counts);
+                const bool req_sh = !out_desc.shexp_optional;
+                if (out_desc.moe.has_fused_shexp_up) {
+                    r = check_tensor_2d(model, p + "ffn_up_shexp.weight", out_desc.n_embd, sh_ff_l * 2,
+                                        req_sh, bf.has_fused_shexp_up, dtype_tmp, out_desc.tensor_dtype_counts);
                     if (!r) { return r; }
+                    if (bf.has_fused_shexp_up) {
+                        r = check_tensor_2d(model, p + "ffn_down_shexp.weight", sh_ff_l, out_desc.n_embd,
+                                            true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+                        if (!r) { return r; }
+                        bf.has_shared_expert = true;
+                    }
+                } else {
+                    r = check_tensor_2d(model, p + "ffn_gate_shexp.weight", out_desc.n_embd, sh_ff_l,
+                                        req_sh, bf.has_shared_expert, dtype_tmp, out_desc.tensor_dtype_counts);
+                    if (!r) { return r; }
+                    if (bf.has_shared_expert) {
+                        r = check_tensor_2d(model, p + "ffn_up_shexp.weight", out_desc.n_embd, sh_ff_l,
+                                            true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+                        if (!r) { return r; }
+                        r = check_tensor_2d(model, p + "ffn_down_shexp.weight", sh_ff_l, out_desc.n_embd,
+                                            true, present, dtype_tmp, out_desc.tensor_dtype_counts);
+                        if (!r) { return r; }
+                        if (out_desc.moe.has_shared_expert_gate) {
+                            r = check_tensor_1d(model, p + "ffn_gate_inp_shexp.weight", out_desc.n_embd,
+                                                true, true, bf.has_shared_expert_gate, out_desc.tensor_dtype_counts);
+                            if (!r) { return r; }
+                        }
+                    }
                 }
+            }
+            if (out_desc.kind == ArchKind::GroveMoe && out_desc.moe.n_group_experts > 0) {
+                const int64_t n_ch = out_desc.moe.n_expert / out_desc.moe.n_group_experts;
+                const int64_t ff_ch = out_desc.moe.n_ff_chexp;
+                r = check_tensor_3d(model, p + "ffn_gate_chexps.weight", out_desc.n_embd, ff_ch, n_ch,
+                                    true, present, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = check_tensor_3d(model, p + "ffn_up_chexps.weight", out_desc.n_embd, ff_ch, n_ch,
+                                    true, present, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                r = check_tensor_3d(model, p + "ffn_down_chexps.weight", ff_ch, out_desc.n_embd, n_ch,
+                                    true, present, out_desc.tensor_dtype_counts);
+                if (!r) { return r; }
+                bf.has_chexps = true;
             }
         } else {
             // Support fused ffn_up.weight [n_embd, 2 * n_ff] (phi3/chatglm/glm4), non-gated (Gelu/ReluSqr), OR separate gate+up.
@@ -603,6 +670,14 @@ ArchValidationResult validate_dense_moe_arch_and_tensors(
         }
         if (bf.has_o_bias) {
             out_desc.any_wo_bias = true;
+        }
+    }
+    if (out_desc.n_loops > 1 && out_desc.n_phys_layers > 0) {
+        for (int64_t j = 1; j < out_desc.n_loops; ++j) {
+            for (int64_t i = 0; i < out_desc.n_phys_layers; ++i) {
+                out_desc.layer_biases[static_cast<size_t>(i + j * out_desc.n_phys_layers)] =
+                    out_desc.layer_biases[static_cast<size_t>(i)];
+            }
         }
     }
 

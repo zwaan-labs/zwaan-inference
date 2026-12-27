@@ -113,7 +113,8 @@ ggml_tensor * build_dense_ffn(
     ggml_tensor *  w_down,
     ggml_tensor *  b_down,
     FfnActivation  act,
-    int32_t        layer_idx);
+    int32_t        layer_idx,
+    const float *  xielu_params = nullptr);
 
 // Routed MoE projection helper: dispatches D-04 Zwaan-native Q4_0x8 GGML_OP_CUSTOM when active
 // on a host-accessible scale tensor, else standard ggml_mul_mat_id / ggml_mul_mat_id_ext.
@@ -152,6 +153,18 @@ ggml_tensor * build_moe_ffn(
     ggml_tensor *        override_gu_exps   = nullptr,
     ggml_tensor *        override_down_s    = nullptr,
     float                router_logit_softcap = 0.0f);
+
+// [Z10F-C2-DENSE-BEGIN]
+// GroveMoE adjacent chunk-expert MoE branch (grovemoe.cpp:151-166).
+ggml_tensor * build_grovemoe_chexps(
+    ggml_context *       ctx,
+    ggml_cgraph *        gf,
+    ggml_tensor *        cur,
+    ggml_tensor *        logits,
+    const LayerWeights & lw,
+    const MoeSpec &      moe,
+    int32_t              layer_idx);
+// [Z10F-C2-DENSE-END]
 
 } // namespace zwaan::native::ops
 

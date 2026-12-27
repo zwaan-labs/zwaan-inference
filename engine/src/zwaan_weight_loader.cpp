@@ -322,6 +322,15 @@ MaterializeResult NativeWeightModel::materialize(
         auto & lw = model->layers_[static_cast<size_t>(il)];
         const auto & bf = arch.layer_biases[static_cast<size_t>(il)];
         lw.on_gpu = lgpu;
+// [Z10F-C2-DENSE-BEGIN]
+        if (arch.n_loops > 1 && arch.n_phys_layers > 0 && il >= arch.n_phys_layers) {
+            lw = model->layers_[static_cast<size_t>(il % arch.n_phys_layers)];
+            lw.on_gpu = lgpu;
+            continue;
+        }
+        const bool skip_attn_l = arch.allow_zero_attn_or_ffn && arch.head_at(il) == 0;
+        const bool lin_attn_l  = arch.allow_zero_attn_or_ffn && arch.head_at(il) > 0 && arch.head_kv_at(il) == 0;
+// [Z10F-C2-DENSE-END]
 
         if (arch.hc.enabled) {
             if (auto r = register_tensor(p + "hc_attn_norm.weight", lgpu, lw.hc_attn_norm); !r) { return r; }
@@ -363,7 +372,14 @@ MaterializeResult NativeWeightModel::materialize(
             }
         }
 // [Z10F-DENSE-END]
-        if (bf.is_recurrent) {
+        if (skip_attn_l) {
+            // deci attention-free layer: no attn_norm or projections
+        } else if (lin_attn_l) {
+            if (auto r = register_tensor(p + "attn_output.weight", lgpu, lw.wo); !r) { return r; }
+            if (bf.has_o_bias) {
+                if (auto r = register_tensor(p + "attn_output.bias", lgpu, lw.bo); !r) { return r; }
+            }
+        } else if (bf.is_recurrent) {
             if (bf.has_fused_qkv_gate) {
                 if (auto r = register_tensor(p + "attn_qkv_gate.weight", lgpu, lw.wqkv_z); !r) { return r; }
             } else if (bf.has_ssm_in) {
@@ -395,8 +411,12 @@ MaterializeResult NativeWeightModel::materialize(
             }
             if (auto r = register_tensor(p + "attn_kv_a_mqa.weight", lgpu, lw.wkv_a_mqa); !r) { return r; }
             if (auto r = register_tensor(p + "attn_kv_a_norm.weight", lgpu, lw.wkv_a_norm); !r) { return r; }
-            if (auto r = register_tensor(p + "attn_k_b.weight", lgpu, lw.wk_b); !r) { return r; }
-            if (auto r = register_tensor(p + "attn_v_b.weight", lgpu, lw.wv_b); !r) { return r; }
+            if (bf.has_mla_unsplit_kv_b) {
+                if (auto r = register_tensor(p + "attn_kv_b.weight", lgpu, lw.wkv_b); !r) { return r; }
+            } else {
+                if (auto r = register_tensor(p + "attn_k_b.weight", lgpu, lw.wk_b); !r) { return r; }
+                if (auto r = register_tensor(p + "attn_v_b.weight", lgpu, lw.wv_b); !r) { return r; }
+            }
             if (auto r = register_tensor(p + "attn_output.weight", lgpu, lw.wo); !r) { return r; }
         } else if (bf.has_fused_qkv) {
             if (auto r = register_tensor(p + "attn_qkv.weight", lgpu, lw.wqkv_dense); !r) { return r; }
@@ -438,6 +458,11 @@ MaterializeResult NativeWeightModel::materialize(
         if (bf.has_attn_sinks) {
             if (auto r = register_tensor(p + "attn_sinks.weight", lgpu, lw.attn_sinks); !r) { return r; }
         }
+// [Z10F-C2-DENSE-BEGIN]
+        if (bf.has_attn_gate) {
+            if (auto r = register_tensor(p + "attn_gate.weight", lgpu, lw.wqkv_gate); !r) { return r; }
+        }
+// [Z10F-C2-DENSE-END]
         if (bf.has_q_norm) {
             if (auto r = register_tensor(p + "attn_q_norm.weight", lgpu, lw.attn_q_norm); !r) { return r; }
 // [Z10F-DENSE-BEGIN]
@@ -522,13 +547,22 @@ MaterializeResult NativeWeightModel::materialize(
                 if (auto r = register_tensor(p + "ffn_down.weight", lgpu, lw.ffn_down); !r) { return r; }
             }
             if (bf.has_shared_expert) {
-                if (auto r = register_tensor(p + "ffn_gate_shexp.weight", lgpu, lw.ffn_gate_shexp); !r) { return r; }
+                if (!bf.has_fused_shexp_up) {
+                    if (auto r = register_tensor(p + "ffn_gate_shexp.weight", lgpu, lw.ffn_gate_shexp); !r) { return r; }
+                }
                 if (auto r = register_tensor(p + "ffn_up_shexp.weight", lgpu, lw.ffn_up_shexp); !r) { return r; }
                 if (auto r = register_tensor(p + "ffn_down_shexp.weight", lgpu, lw.ffn_down_shexp); !r) { return r; }
                 if (bf.has_shared_expert_gate) {
                     if (auto r = register_tensor(p + "ffn_gate_inp_shexp.weight", lgpu, lw.ffn_gate_inp_shexp); !r) { return r; }
                 }
             }
+// [Z10F-C2-DENSE-BEGIN]
+            if (bf.has_chexps) {
+                if (auto r = register_tensor(p + "ffn_gate_chexps.weight", exp_gpu, lw.ffn_gate_chexps); !r) { return r; }
+                if (auto r = register_tensor(p + "ffn_up_chexps.weight", exp_gpu, lw.ffn_up_chexps); !r) { return r; }
+                if (auto r = register_tensor(p + "ffn_down_chexps.weight", exp_gpu, lw.ffn_down_chexps); !r) { return r; }
+            }
+// [Z10F-C2-DENSE-END]
 // [Z10F-DENSE-BEGIN]
             if (bf.has_dense_ffn_with_moe) {
                 if (auto r = register_tensor(p + "ffn_gate.weight", lgpu, lw.ffn_gate); !r) { return r; }
@@ -536,6 +570,8 @@ MaterializeResult NativeWeightModel::materialize(
                 if (auto r = register_tensor(p + "ffn_down.weight", lgpu, lw.ffn_down); !r) { return r; }
             }
 // [Z10F-DENSE-END]
+        } else if (arch.allow_zero_attn_or_ffn && arch.ff_at(il) == 0) {
+            // deci FFN-free layer
         } else {
             if (!bf.has_fused_ffn_up && model->gguf_->find_tensor(p + "ffn_gate.weight")) {
                 if (auto r = register_tensor(p + "ffn_gate.weight", lgpu, lw.ffn_gate); !r) { return r; }

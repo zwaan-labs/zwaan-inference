@@ -60,6 +60,9 @@ struct Qwen2LayerWeights {
     ggml_tensor * wkv_a_norm         = nullptr;
     ggml_tensor * wk_b               = nullptr;
     ggml_tensor * wv_b               = nullptr;
+// [Z10F-C2-DENSE-BEGIN]
+    ggml_tensor * wkv_b              = nullptr; // minicpm3 non-absorbed attn_kv_b.weight
+// [Z10F-C2-DENSE-END]
     ggml_tensor * ffn_norm           = nullptr;
     ggml_tensor * ffn_norm_b         = nullptr;
     ggml_tensor * ffn_post_norm      = nullptr;
@@ -100,6 +103,11 @@ struct Qwen2LayerWeights {
     ggml_tensor * ffn_up_shexp       = nullptr;
     ggml_tensor * ffn_down_shexp     = nullptr;
     ggml_tensor * ffn_gate_inp_shexp = nullptr;
+// [Z10F-C2-DENSE-BEGIN]
+    ggml_tensor * ffn_gate_chexps    = nullptr; // grovemoe chunk experts
+    ggml_tensor * ffn_up_chexps      = nullptr;
+    ggml_tensor * ffn_down_chexps    = nullptr;
+// [Z10F-C2-DENSE-END]
     // Hybrid Gated DeltaNet / HyperConn / QSA / PLE-ngram tensors (Z4.2)
     ggml_tensor * wqkv_z             = nullptr; // attn_qkv_gate (flat [qkv | z])
     ggml_tensor * ssm_in             = nullptr; // legacy interleaved [qkvz]

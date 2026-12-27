@@ -120,8 +120,16 @@ ggml_tensor * build_dense_layer_attn(
     const int64_t n_head_l   = arch.head_at(il);
     const int64_t hkv_l      = arch.head_kv_at(il);
     const bool    use_rope_l = arch.use_rope_at(il);
-    const int64_t rope_dim   = (is_swa && arch.rope_dim_swa > 0) ? arch.rope_dim_swa : arch.rope_dim;
+    const int64_t rope_dim   = arch.rope_dim_at(il, is_swa);
     const float   rope_base  = is_swa ? arch.rope_freq_base_swa : arch.rope_freq_base;
+    ggml_tensor * attn_inp   = cur;
+    if (arch.ignore_rope_freqs) { eff_rope_factors = nullptr; }
+    if (arch.allow_zero_attn_or_ffn && n_head_l > 0 && hkv_l == 0) {
+        ggml_tensor * out = ggml_mul_mat(ctx, lw.wo, cur);
+        if (lw.bo) { out = ggml_add(ctx, out, lw.bo); }
+        set_indexed_name(out, "attn_out", layer_idx);
+        return out;
+    }
     const float   attn_scale = (arch.attn_scale > 0.0f)
         ? arch.attn_scale
         : (1.0f / std::sqrt(static_cast<float>(hd_k)));
@@ -261,8 +269,22 @@ ggml_tensor * build_dense_layer_attn(
         out = ggml_cont_2d(ctx, out, hd_v * n_head_l, cur_n_rows);
     }
 
+    if (lw.wqkv_gate && arch.attn_gate_kind != 0) {
+        ggml_tensor * gate = ggml_sigmoid(ctx, ggml_mul_mat(ctx, lw.wqkv_gate, attn_inp));
+        if (arch.attn_gate_kind == 1) {
+            ggml_tensor * a3 = ggml_reshape_3d(ctx, out, hd_v, n_head_l, cur_n_rows);
+            ggml_tensor * g3 = ggml_reshape_3d(ctx, gate, 1, n_head_l, cur_n_rows);
+            out = ggml_reshape_2d(ctx, ggml_mul(ctx, a3, g3), hd_v * n_head_l, cur_n_rows);
+        } else {
+            out = ggml_mul(ctx, out, gate);
+        }
+        set_indexed_name(out, "attn_gated", layer_idx);
+    }
     out = ggml_mul_mat(ctx, lw.wo, out);
     if (lw.bo) { out = ggml_add(ctx, out, lw.bo); }
+    if (arch.attn_value_scale != 1.0f) {
+        out = ggml_scale(ctx, out, arch.attn_value_scale);
+    }
     set_indexed_name(out, "attn_out", layer_idx);
     return out;
 }
@@ -341,7 +363,8 @@ ggml_tensor * build_gated_activation(
         case FfnActivation::ReGlu:      return ggml_reglu_split(ctx, gate, up);
         case FfnActivation::SwiGluOai:  return ggml_swiglu_oai(ctx, gate, up, 1.702f, 7.0f);
         case FfnActivation::Gelu:
-        case FfnActivation::ReluSqr:    break;
+        case FfnActivation::ReluSqr:
+        case FfnActivation::XIelu:      break;
     }
     return ggml_swiglu_split(ctx, gate, up);
 }
@@ -356,7 +379,17 @@ ggml_tensor * build_dense_ffn(
         ggml_tensor *  w_down,
         ggml_tensor *  b_down,
         FfnActivation  act,
-        int32_t        layer_idx) {
+        int32_t        layer_idx,
+        const float *  xielu_params) {
+    if (!w_gate && w_up && act == FfnActivation::XIelu && xielu_params) {
+        ggml_tensor * up = ggml_mul_mat(ctx, w_up, cur);
+        if (b_up) { up = ggml_add(ctx, up, b_up); }
+        cur = ggml_xielu(ctx, up, xielu_params[0], xielu_params[1], xielu_params[2], xielu_params[3]);
+        set_indexed_name(cur, "ffn_xielu", layer_idx);
+        cur = ggml_mul_mat(ctx, w_down, cur);
+        if (b_down) { cur = ggml_add(ctx, cur, b_down); }
+        return cur;
+    }
     if (!w_gate && w_up && (act == FfnActivation::Gelu || act == FfnActivation::ReluSqr)) {
         ggml_tensor * up = ggml_mul_mat(ctx, w_up, cur);
         if (b_up) { up = ggml_add(ctx, up, b_up); }
@@ -505,7 +538,11 @@ ggml_tensor * build_moe_ffn(
         if (lw.ffn_gate_exps_b) { gate = ggml_add_id(ctx, gate, lw.ffn_gate_exps_b, selected_experts); }
         if (lw.ffn_up_exps_b)   { up   = ggml_add_id(ctx, up,   lw.ffn_up_exps_b,   selected_experts); }
     }
-    ggml_tensor * h = build_gated_activation(ctx, gate, up, act);
+    const float clamp_exp = (layer_idx >= 0 && layer_idx < static_cast<int32_t>(moe.swiglu_clamp_exp.size()))
+        ? moe.swiglu_clamp_exp[static_cast<size_t>(layer_idx)] : 0.0f;
+    ggml_tensor * h = (clamp_exp > 0.0f && act == FfnActivation::SwiGlu)
+        ? ggml_swiglu_clamp(ctx, gate, up, clamp_exp)
+        : build_gated_activation(ctx, gate, up, act);
     ggml_tensor * experts = build_moe_proj_id(ctx, w_down, z_down, h, selected_experts, w_ds); // [n_embd, n_used, n_tokens]
     if (lw.ffn_down_exps_b) {
         experts = ggml_add_id(ctx, experts, lw.ffn_down_exps_b, selected_experts);
@@ -523,14 +560,23 @@ ggml_tensor * build_moe_ffn(
     }
     set_indexed_name(out, "ffn_moe_out", layer_idx);
 
-    // 5. Optional shared expert (e.g. Qwen2MoE with sigmoid gate, Granite MoE without gate)
-    if (lw.ffn_gate_shexp && lw.ffn_up_shexp && lw.ffn_down_shexp) {
-        ggml_tensor * sh = build_dense_ffn(
-            ctx, cur,
-            lw.ffn_gate_shexp, nullptr,
-            lw.ffn_up_shexp,   nullptr,
-            lw.ffn_down_shexp, nullptr,
-            act, layer_idx);
+    // 5. Optional shared expert (split or fused ffn_up_shexp, optional sigmoid gate, optional swiglu clamp)
+    if (lw.ffn_up_shexp && lw.ffn_down_shexp && (lw.ffn_gate_shexp || moe.has_fused_shexp_up)) {
+        const float clamp_sh = (layer_idx >= 0 && layer_idx < static_cast<int32_t>(moe.swiglu_clamp_shexp.size()))
+            ? moe.swiglu_clamp_shexp[static_cast<size_t>(layer_idx)] : 0.0f;
+        ggml_tensor * sh = nullptr;
+        if (clamp_sh > 0.0f && lw.ffn_gate_shexp && act == FfnActivation::SwiGlu) {
+            ggml_tensor * sg = ggml_mul_mat(ctx, lw.ffn_gate_shexp, cur);
+            ggml_tensor * su = ggml_mul_mat(ctx, lw.ffn_up_shexp, cur);
+            sh = ggml_mul_mat(ctx, lw.ffn_down_shexp, ggml_swiglu_clamp(ctx, sg, su, clamp_sh));
+        } else {
+            sh = build_dense_ffn(
+                ctx, cur,
+                lw.ffn_gate_shexp, nullptr,
+                lw.ffn_up_shexp,   nullptr,
+                lw.ffn_down_shexp, nullptr,
+                act, layer_idx);
+        }
         if (lw.ffn_gate_inp_shexp) {
             ggml_tensor * sh_gate_inp = ggml_mul_mat(ctx, lw.ffn_gate_inp_shexp, cur);
             ggml_tensor * sh_gate = ggml_sigmoid(ctx, sh_gate_inp);
@@ -538,9 +584,54 @@ ggml_tensor * build_moe_ffn(
         }
         set_indexed_name(sh, "ffn_shexp_out", layer_idx);
         out = ggml_add(ctx, out, sh);
+        if (moe.n_expert_shared == 0 && !lw.ffn_gate_inp_shexp && moe.expert_group_scale == 0.5f) {
+            out = ggml_scale(ctx, out, 0.5f); // cohere2moe.cpp:240-241
+        }
     }
 
     return out;
 }
+
+// [Z10F-C2-DENSE-BEGIN]
+ggml_tensor * build_grovemoe_chexps(
+        ggml_context *       ctx,
+        ggml_cgraph *        gf,
+        ggml_tensor *        cur,
+        ggml_tensor *        logits,
+        const LayerWeights & lw,
+        const MoeSpec &      moe,
+        int32_t              layer_idx) {
+    const int64_t n_embd   = cur->ne[0];
+    const int64_t n_tokens = cur->ne[1];
+    const int64_t n_ch     = moe.n_expert / moe.n_group_experts;
+    const int64_t n_used   = std::min<int64_t>(moe.n_expert_used, n_ch);
+    ggml_tensor * probs = ggml_soft_max(ctx, logits);
+    ggml_tensor * sel_full = ggml_argsort_top_k(ctx, probs, static_cast<int>(n_used));
+    // Match llama-graph.cpp:2574-2583: map selected expert indices into chunk-expert groups [0, n_ch).
+    ggml_tensor * sel = ggml_cast(
+        ctx, ggml_scale(ctx, ggml_cast(ctx, sel_full, GGML_TYPE_F32),
+                        1.0f / static_cast<float>(moe.n_group_experts)), GGML_TYPE_I32);
+    ggml_tensor * w = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, probs->ne[0], n_tokens), sel);
+    w = ggml_reshape_2d(ctx, w, n_used, n_tokens);
+    ggml_tensor * wsum = ggml_clamp(ctx, ggml_sum_rows(ctx, w), 6.103515625e-5f, INFINITY);
+    w = ggml_reshape_3d(ctx, ggml_div(ctx, w, wsum), 1, n_used, n_tokens);
+    if (moe.weights_scale != 0.0f && moe.weights_scale != 1.0f) {
+        w = ggml_scale(ctx, w, moe.weights_scale);
+    }
+    ggml_build_forward_expand(gf, sel);
+    ggml_build_forward_expand(gf, w);
+    ggml_tensor * cur3 = ggml_reshape_3d(ctx, cur, n_embd, 1, n_tokens);
+    ggml_tensor * g = ggml_mul_mat_id(ctx, lw.ffn_gate_chexps, cur3, sel);
+    ggml_tensor * u = ggml_mul_mat_id(ctx, lw.ffn_up_chexps, cur3, sel);
+    ggml_tensor * h = ggml_swiglu_split(ctx, g, u);
+    ggml_tensor * y = ggml_mul(ctx, ggml_mul_mat_id(ctx, lw.ffn_down_chexps, h, sel), w);
+    ggml_tensor * out = ggml_view_2d(ctx, y, n_embd, n_tokens, y->nb[2], 0);
+    for (int64_t k = 1; k < n_used; ++k) {
+        out = ggml_add(ctx, out, ggml_view_2d(ctx, y, n_embd, n_tokens, y->nb[2], static_cast<size_t>(k) * y->nb[1]));
+    }
+    set_indexed_name(out, "ffn_adj_moe_out", layer_idx);
+    return ggml_add(ctx, cur, ggml_scale(ctx, out, moe.expert_group_scale));
+}
+// [Z10F-C2-DENSE-END]
 
 } // namespace zwaan::native::ops

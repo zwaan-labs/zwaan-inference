@@ -274,15 +274,19 @@ TokenizerResult ZwaanTokenizer::load(
 
     if (tok->vocab_kind_ == detail::VocabKind::Bpe || tok->vocab_kind_ == detail::VocabKind::RawSpmBpe) {
         auto mit = raw.key_type.find("tokenizer.ggml.merges");
+        const bool is_kimi_k2 = (tok->pre_kind_ == detail::PreKind::KimiK2);
         if (mit == raw.key_type.end() || mit->second != detail::kGgufArr ||
             raw.arr_type.at("tokenizer.ggml.merges") != detail::kGgufStr) {
-            return {false, "GGUF missing or invalid 'tokenizer.ggml.merges' string array for BPE"};
-        }
-        auto merges_opt = model.kv_string_array("tokenizer.ggml.merges");
-        if (!merges_opt) { return {false, "failed reading 'tokenizer.ggml.merges'"}; }
-        tok->merge_ranks_.reserve(merges_opt->size() * 2 + 16);
-        for (size_t r = 0; r < merges_opt->size(); ++r) {
-            tok->merge_ranks_.emplace((*merges_opt)[r], static_cast<uint32_t>(r));
+            if (!is_kimi_k2) {
+                return {false, "GGUF missing or invalid 'tokenizer.ggml.merges' string array for BPE"};
+            }
+        } else {
+            auto merges_opt = model.kv_string_array("tokenizer.ggml.merges");
+            if (!merges_opt) { return {false, "failed reading 'tokenizer.ggml.merges'"}; }
+            tok->merge_ranks_.reserve(merges_opt->size() * 2 + 16);
+            for (size_t r = 0; r < merges_opt->size(); ++r) {
+                tok->merge_ranks_.emplace((*merges_opt)[r], static_cast<uint32_t>(r));
+            }
         }
     }
 

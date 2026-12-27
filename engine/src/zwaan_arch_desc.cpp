@@ -39,8 +39,11 @@ const char * arch_kind_name(ArchKind kind) {
             if (const char * hn = hybrid_arch_kind_name(kind)) { return hn; }
 // [Z10F-HYBRID-END]
 // [Z10F-DENSE-BEGIN]
-            return detail::catalog_arch_kind_name(kind);
+            if (const char * cn = detail::catalog_arch_kind_name(kind); cn && cn[0] != 'u') { return cn; }
 // [Z10F-DENSE-END]
+// [Z10F-C2-DENSE-BEGIN]
+            return detail::catalog_extra_arch_kind_name(kind);
+// [Z10F-C2-DENSE-END]
     }
     return "unsupported";
 }
@@ -322,9 +325,17 @@ static bool map_arch_profile(const NativeGgufModel & model, ModelArchDesc & d, s
         }
     }
 // [Z10F-DENSE-END]
+// [Z10F-C2-DENSE-BEGIN]
+    {
+        bool handled = false;
+        if (detail::try_map_catalog_extra_profile(model, d, err, handled) || handled) {
+            return !err.empty() ? false : true;
+        }
+    }
+// [Z10F-C2-DENSE-END]
 
     err = "unsupported native architecture '" + a +
-          "' (supports qwen2/3/35/3next/4exp, llama/llama4, gemma/2/3/4, olmo/2, phi2/3/moe, mistral3, gpt2/gptneox/gpt-oss, deepseek/2, granite/moe, chatglm/glm4/moe, command-r/cohere2, smollm3, falcon, starcoder/2, internlm2, baichuan, mpt, bloom, stablelm, exaone/4, openelm, jais, orion, xverse, plamo, codeshell, refact, nemotron, mellum, minimax-m2, hunyuan-dense/moe, dbrx, grok, arctic, bailingmoe/2)";
+          "' (supports qwen/2/3/35/3next/4exp, llama/llama4, gemma/2/3/4, olmo/2, phi2/3/moe, mistral3, gpt2/gptneox/gpt-oss, deepseek/2, granite/moe/swa, chatglm/glm4/moe, command-r/cohere2/moe, smollm3, falcon, starcoder/2, internlm2, baichuan, mpt, bloom, stablelm, exaone/4/moe, openelm, jais/2, orion, xverse, plamo/3, codeshell, refact, nemotron, mellum, minimax-m2, hunyuan-dense/moe, hy_v3, dbrx, grok, arctic, bailingmoe/2, ernie4_5/moe, seed_oss, arcee, minicpm/3, smallthinker, dots1, mimo2, apertus, maincoder, pangu-embedded, deci, step35, afmoe, nanbeige, grovemoe)";
     return false;
 }
 
@@ -367,9 +378,10 @@ ArchValidationResult extract_and_validate_arch(
         out_desc.recurrent.kind = RecurrentStateKind::Other;
         return fail_arch(meta.architecture + " model declares recurrent/SSM layers; unsupported outside Qwen DeltaNet hybrids");
     }
-    if (out_desc.mla.present && meta.architecture != "deepseek2") {
+    if (out_desc.mla.present && meta.architecture != "deepseek2" &&
+        !detail::allow_extra_mla_arch(meta.architecture)) {
         return fail_arch(meta.architecture + " model declares MLA latent attention (kv_lora_rank=" +
-                         std::to_string(meta.kv_lora_rank) + "); only deepseek2 MLA supported");
+                         std::to_string(meta.kv_lora_rank) + "); only deepseek2/minicpm3 MLA supported");
     }
     if (meta.has_sparse_indexer && meta.architecture != "qwen4exp") {
         return fail_arch(meta.architecture + " model declares sparse attention indexer; only qwen4exp QSA supported");
@@ -393,7 +405,8 @@ ArchValidationResult extract_and_validate_arch(
 
     const bool is_gemma4_any = (out_desc.kind == ArchKind::Gemma4Dense || out_desc.kind == ArchKind::Gemma4Moe);
 // [Z10F-DENSE-BEGIN]
-    const bool is_openelm = (out_desc.kind == ArchKind::OpenElm);
+    const bool is_openelm = (out_desc.kind == ArchKind::OpenElm) ||
+                            detail::allow_extra_per_layer_heads(out_desc.kind);
 // [Z10F-DENSE-END]
     if (!meta.head_count_kv_per_layer.empty() && !is_gemma4_any && !is_openelm) {
         for (size_t i = 1; i < meta.head_count_kv_per_layer.size(); ++i) {
@@ -419,13 +432,13 @@ ArchValidationResult extract_and_validate_arch(
     int64_t eff_ff_len = meta.feed_forward_length;
     if (is_openelm) {
         if (auto ha = model.kv_i64_array(meta.architecture + ".attention.head_count"); ha && !ha->empty()) {
-            eff_head_count = ha->front();
+            for (int64_t v : *ha) { if (v > 0) { eff_head_count = v; break; } }
         }
         if (auto fa = model.kv_i64_array(meta.architecture + ".feed_forward_length"); fa && !fa->empty()) {
-            eff_ff_len = fa->front();
+            for (int64_t v : *fa) { if (v > 0) { eff_ff_len = v; break; } }
         }
         if (!meta.head_count_kv_per_layer.empty()) {
-            eff_head_count_kv = meta.head_count_kv_per_layer.front();
+            for (int64_t v : meta.head_count_kv_per_layer) { if (v > 0) { eff_head_count_kv = v; break; } }
         }
     }
     if (eff_head_count <= 0) {
@@ -471,7 +484,9 @@ ArchValidationResult extract_and_validate_arch(
         const bool use_n_ff_directly =
             (out_desc.kind == ArchKind::LlamaMoe || out_desc.kind == ArchKind::Olmoe ||
              out_desc.kind == ArchKind::Phi3     || out_desc.kind == ArchKind::PhiMoe ||
-             out_desc.kind == ArchKind::Mistral3 || detail::catalog_moe_uses_n_ff_directly(out_desc.kind));
+             out_desc.kind == ArchKind::Mistral3 ||
+             detail::catalog_moe_uses_n_ff_directly(out_desc.kind) ||
+             detail::extra_moe_uses_n_ff_directly(out_desc.kind));
         int64_t kv_n_ff_exp = meta.expert_ffn_length;
         if (kv_n_ff_exp <= 0) {
             if (auto arr = model.kv_i64_array(meta.architecture + ".expert_feed_forward_length")) {
@@ -509,9 +524,10 @@ ArchValidationResult extract_and_validate_arch(
     const float freq_base = meta.rope_freq_base > 0.0f ? meta.rope_freq_base : 10000.0f;
     const int64_t rope_dim = meta.rope_dim_count > 0 ? meta.rope_dim_count : meta.key_length;
     const bool allow_partial_rope =
-        is_hybrid_arch(out_desc.kind) || out_desc.kind == ArchKind::DeepSeek2 ||
+        is_hybrid_arch(out_desc.kind) || is_mla_arch(out_desc.kind) ||
         out_desc.kind == ArchKind::Phi3 || out_desc.kind == ArchKind::PhiMoe ||
-        out_desc.kind == ArchKind::OpenAiMoe || detail::allow_catalog_partial_rope(out_desc.kind);
+        out_desc.kind == ArchKind::OpenAiMoe || detail::allow_catalog_partial_rope(out_desc.kind) ||
+        detail::allow_extra_partial_rope(out_desc.kind);
     if (out_desc.rope_mode != RopeMode::None) {
         if (allow_partial_rope) {
             if (rope_dim <= 0 || rope_dim > meta.key_length || (rope_dim % 2) != 0) {
@@ -690,6 +706,11 @@ ArchValidationResult extract_and_validate_arch(
         return cat_r;
     }
 // [Z10F-DENSE-END]
+// [Z10F-C2-DENSE-BEGIN]
+    if (auto cat_r2 = detail::finalize_catalog_extra_hparams(model, out_desc); !cat_r2) {
+        return cat_r2;
+    }
+// [Z10F-C2-DENSE-END]
     out_desc.ple_dim = is_gemma4_any ? meta.embd_length_per_layer : 0;
     if (is_gemma4_any) {
         if (!meta.head_count_kv_per_layer.empty()) {

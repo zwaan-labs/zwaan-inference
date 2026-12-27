@@ -687,6 +687,9 @@ bool resolve_bpe_pre_kind(
         out_escape_ws = true;
         out_raw_utf8 = true;
         out_prepend = MetaspacePrepend::Always;
+    } else if (pre_name == "kimi-k2") {
+        out_pre = PreKind::KimiK2;
+        out_clean_spaces = false;
     } else {
         return false;
     }
@@ -753,6 +756,83 @@ void pretokenize_family(
         case PreKind::Gpt4o:
             split_tekken_range(cpts, 0, cpts.size(), false, ranges, true);
             break;
+        case PreKind::KimiK2: {
+            // Exact match to llama.cpp unicode_regex_split_custom_kimi_k2 (unicode.cpp:933-1101).
+            auto is_han = [](uint32_t cp) -> bool {
+                return (cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0x3400u && cp <= 0x4DBFu) ||
+                       (cp >= 0x20000u && cp <= 0x2A6DFu) || (cp >= 0x2A700u && cp <= 0x2B73Fu) ||
+                       (cp >= 0x2B740u && cp <= 0x2B81Fu) || (cp >= 0x2B820u && cp <= 0x2CEAFu) ||
+                       (cp >= 0x2CEB0u && cp <= 0x2EBEFu) || (cp >= 0xF900u && cp <= 0xFAFFu) ||
+                       (cp >= 0x2F800u && cp <= 0x2FA1Fu);
+            };
+            const size_t n = cpts.size();
+            auto get_cp = [&](size_t p) -> uint32_t { return p < n ? cpts[p] : 0xFFFFFFFFu; };
+            size_t pos = 0;
+            while (pos < n) {
+                const uint32_t cp = cpts[pos];
+                if (is_han(cp)) {
+                    const size_t ini = pos;
+                    while (pos < n && is_han(cpts[pos])) { ++pos; }
+                    ranges.push_back({ini, pos});
+                    continue;
+                }
+                const bool cur_non_han_l = unicode::is_letter(cp) && !is_han(cp);
+                const bool cur_lead_ok = !is_crlf(cp) && !unicode::is_letter(cp) && !unicode::is_number(cp);
+                if (cur_non_han_l || (cur_lead_ok && pos + 1 < n && unicode::is_letter(cpts[pos + 1]) && !is_han(cpts[pos + 1]))) {
+                    const size_t ini = pos;
+                    if (cur_lead_ok) { ++pos; }
+                    while (pos < n && unicode::is_letter(cpts[pos]) && !is_han(cpts[pos])) { ++pos; }
+                    pos += match_en_contraction(cpts, pos, n, true);
+                    ranges.push_back({ini, pos});
+                    continue;
+                }
+                if (unicode::is_number(cp)) {
+                    size_t ini = pos;
+                    while (pos < n && unicode::is_number(cpts[pos])) {
+                        if (++pos - ini >= 3) {
+                            ranges.push_back({ini, pos});
+                            ini = pos;
+                        }
+                    }
+                    if (pos > ini) { ranges.push_back({ini, pos}); }
+                    continue;
+                }
+                const size_t p2_idx = (cp == ' ') ? (pos + 1) : pos;
+                if (p2_idx < n && !unicode::is_whitespace(cpts[p2_idx]) &&
+                    !unicode::is_letter(cpts[p2_idx]) && !unicode::is_number(cpts[p2_idx])) {
+                    const size_t ini = pos;
+                    pos = p2_idx;
+                    while (pos < n && !unicode::is_whitespace(cpts[pos]) &&
+                           !unicode::is_letter(cpts[pos]) && !unicode::is_number(cpts[pos])) { ++pos; }
+                    while (pos < n && is_crlf(cpts[pos])) { ++pos; }
+                    ranges.push_back({ini, pos});
+                    continue;
+                }
+                size_t ws = 0, last_nl = 0;
+                while (pos + ws < n && unicode::is_whitespace(cpts[pos + ws])) {
+                    if (is_crlf(cpts[pos + ws])) { last_nl = pos + ws + 1; }
+                    ++ws;
+                }
+                if (last_nl > 0) {
+                    ranges.push_back({pos, last_nl});
+                    pos = last_nl;
+                    continue;
+                }
+                if (ws > 1 && get_cp(pos + ws) != 0xFFFFFFFFu) {
+                    ranges.push_back({pos, pos + ws - 1});
+                    pos += ws - 1;
+                    continue;
+                }
+                if (ws > 0) {
+                    ranges.push_back({pos, pos + ws});
+                    pos += ws;
+                    continue;
+                }
+                ranges.push_back({pos, pos + 1});
+                ++pos;
+            }
+            break;
+        }
         case PreKind::DeepseekV3: {
             RangeVec r = {{0, cpts.size()}};
             split_ranges_if(cpts, r, unicode::is_number, 3);

@@ -406,6 +406,7 @@ def main() -> int:
     parser.add_argument("--max-wait-s", type=int, default=5400)
     parser.add_argument("--heartbeat-timeout-s", type=int, default=240)
     parser.add_argument("--max-transport-failures", type=int, default=12)
+    parser.add_argument("--stages", nargs="+", choices=ALL_STAGES, default=None, help="Explicit stage subset (default: pending).")
     args = parser.parse_args()
 
     if args.self_test:
@@ -419,9 +420,9 @@ def main() -> int:
     state: dict[str, Any] = _load_json(state_path) or {"completed_stages": []}
     state.setdefault("completed_stages", [])
     state.setdefault("runs", [])
-    pending = [s for s in ALL_STAGES if s not in state["completed_stages"]]
+    pending = [s for s in (args.stages or ALL_STAGES) if s not in state["completed_stages"]]
     if not pending:
-        print("All stages C0-C5 already completed.")
+        print("All requested stages already completed.")
         return 0
     stages_to_run = list(pending) if "C0" in pending else ["C0", *pending]
     expected_hw = _load_json(args.expected_hw) if args.expected_hw else None

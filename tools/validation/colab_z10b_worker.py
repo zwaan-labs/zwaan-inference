@@ -75,14 +75,7 @@ def _set_substage(substage: str) -> None:
     _log(f"SUBSTAGE: {substage}")
 
 
-def _sh(
-    cmd: list[str] | str,
-    *,
-    cwd: Path | None = None,
-    env: dict[str, str] | None = None,
-    timeout: int = 1800,
-    check: bool = True,
-) -> subprocess.CompletedProcess[str]:
+def _sh(cmd: list[str] | str, *, cwd: Path | None = None, env: dict[str, str] | None = None, timeout: int = 1800, check: bool = True) -> subprocess.CompletedProcess[str]:
     shell = isinstance(cmd, str)
     _log(f"RUN: {cmd if shell else ' '.join(str(x) for x in cmd)}")
     p = subprocess.run(cmd, shell=shell, cwd=cwd, env=env, text=True, capture_output=True, timeout=timeout, check=False)
@@ -141,27 +134,10 @@ def check_hw_compatibility(expected: dict[str, Any], actual: dict[str, Any]) -> 
     return errors, warnings
 
 
-def make_build_fingerprint(
-    *,
-    source_sha: str,
-    ggml_rev: str,
-    compiler: str,
-    cuda_version: str,
-    sm_arch: str,
-    cmake_flags: list[str],
-    artifact_path: Path,
-) -> dict[str, Any]:
-    return {
-        "schema_version": 1,
-        "source_sha": source_sha,
-        "ggml_rev": ggml_rev,
-        "compiler": compiler,
-        "cuda_version": cuda_version,
-        "sm_arch": sm_arch,
-        "cmake_flags": sorted(cmake_flags),
-        "artifact_path": str(artifact_path),
-        "artifact_sha256": _sha256_file(artifact_path),
-    }
+def make_build_fingerprint(*, source_sha: str, ggml_rev: str, compiler: str, cuda_version: str, sm_arch: str, cmake_flags: list[str], artifact_path: Path) -> dict[str, Any]:
+    return {"schema_version": 1, "source_sha": source_sha, "ggml_rev": ggml_rev, "compiler": compiler,
+            "cuda_version": cuda_version, "sm_arch": sm_arch, "cmake_flags": sorted(cmake_flags),
+            "artifact_path": str(artifact_path), "artifact_sha256": _sha256_file(artifact_path)}
 
 
 def validate_build_fingerprint(fp_path: Path, artifact_path: Path, expected: dict[str, Any]) -> bool:
@@ -216,14 +192,9 @@ def _c3_status(d04_off: dict[str, Any], d04_nat: dict[str, Any], d04_ec_off: dic
 
 def _c4_status(benny_rc: int | None, benny_res: dict[str, Any] | None, ctx_rows: list[dict[str, Any]]) -> str:
     arms = (benny_res or {}).get("arms") or []
-    benny_ok = (
-        benny_rc == 0
-        and bool(arms)
-        and all(
-            (a.get("eval_in_domain") or {}).get("status") == "OK"
-            and (a.get("eval_out_of_domain") or {}).get("status") == "OK"
-            for a in arms
-        )
+    benny_ok = benny_rc == 0 and bool(arms) and all(
+        (a.get("eval_in_domain") or {}).get("status") == "OK" and (a.get("eval_out_of_domain") or {}).get("status") == "OK"
+        for a in arms
     )
     ctx_ok = bool(ctx_rows) and all(r.get("status") == "OK" for r in ctx_rows)
     if benny_ok and ctx_ok:
@@ -552,14 +523,8 @@ def _stage_c0(expected_hw: dict[str, Any] | None = None, expected_cand_sha: str 
             if bdir.exists():
                 shutil.rmtree(bdir)
             _sh(["cmake", "-S", str(sdir / "engine"), "-B", str(bdir), *eng_flags], timeout=180)
-            targets = ["zwaan_native_engine", "z5_native_bench"]
-            if label == "cand":
-                targets += [
-                    "test_zwaan_z10b_d04_d10", "test_zwaan_repack_loader", "test_zwaan_repack_rollback",
-                    "test_zwaan_z10b_kernels", "test_zwaan_z72_paged_kv", "test_zwaan_z9_mgpu",
-                    "test_zwaan_expert_cache", "test_zwaan_c99_abi", "test_zwaan_z8_format_quant",
-                ]
-            _sh(["cmake", "--build", str(bdir), f"-j{os.cpu_count() or 2}", "--target", *targets], timeout=600)
+            targets = ["zwaan_native_engine", "z5_native_bench", *(C1_TESTS if label == "cand" else ())]
+            _sh(["cmake", "--build", str(bdir), f"-j{os.cpu_count() or 2}", "--target", *targets], timeout=900)
             eng_fp = make_build_fingerprint(
                 source_sha=s_sha, ggml_rev=GGML_REV, compiler=compiler,
                 cuda_version=cuda_ver, sm_arch=f"sm_{sm_digits}", cmake_flags=eng_flags, artifact_path=bench_bin,
@@ -594,19 +559,30 @@ def _stage_c0(expected_hw: dict[str, Any] | None = None, expected_cand_sha: str 
     return res
 
 
+C1_TESTS: tuple[str, ...] = (
+    "test_zwaan_z10b_d04_d10", "test_zwaan_repack_loader", "test_zwaan_repack_rollback",
+    "test_zwaan_z10b_kernels", "test_zwaan_z72_paged_kv", "test_zwaan_z9_mgpu",
+    "test_zwaan_expert_cache", "test_zwaan_c99_abi", "test_zwaan_z8_format_quant",
+    "test_zwaan_arch_dense_moe_expanded", "test_zwaan_arch_hybrid_ssm", "test_zwaan_hybrid_e2e",
+    "test_zwaan_arch_encoder_embed", "test_zwaan_z10f_adaptive_serving",
+    "test_zwaan_z4_architectures", "test_zwaan_z4_hybrid",
+)
+
+def _first_diff(a: list[Any], b: list[Any]) -> int:
+    lim = min(len(a), len(b))
+    for i in range(lim):
+        if a[i] != b[i]:
+            return i
+    return -1 if len(a) == len(b) else lim
+
 def _stage_c1() -> dict[str, Any]:
     bdir = WORK / "build_cand"
     ggml_dir = WORK / "ggml_backend"
     env = _run_env(bdir, ggml_dir)
-    tests = [
-        "test_zwaan_z10b_d04_d10", "test_zwaan_repack_loader", "test_zwaan_repack_rollback",
-        "test_zwaan_z10b_kernels", "test_zwaan_z72_paged_kv", "test_zwaan_z9_mgpu",
-        "test_zwaan_expert_cache", "test_zwaan_c99_abi", "test_zwaan_z8_format_quant",
-    ]
     rows = []
-    for t in tests:
+    for t in C1_TESTS:
         _set_substage(f"test:{t}")
-        p = _sh([str(bdir / t)], env=env, timeout=180, check=False)
+        p = _sh([str(bdir / t)], env=env, timeout=300, check=False)
         rows.append({"test": t, "rc": p.returncode, "status": "PASS" if p.returncode == 0 else "FAIL",
                      "tail": "\n".join((p.stdout + "\n" + p.stderr).strip().splitlines()[-10:])})
     bw = _sh([str(bdir / "z5_native_bench"), "--probe-bw"], env=env, timeout=120, check=False)
@@ -727,10 +703,16 @@ def _stage_c3() -> dict[str, Any]:
         "native_repack_tensors": d04_nat.get("repack_native_q40_tensors"),
         "native_repack_skipped_reason": d04_nat.get("repack_skipped_reason"),
         "exact_token_match_no_ec": d04_off.get("gen_tokens") == d04_nat.get("gen_tokens") and bool(d04_off.get("gen_tokens")),
+        "no_ec_first_diff_pos": _first_diff(d04_off.get("gen_tokens") or [], d04_nat.get("gen_tokens") or []),
+        "off_head_8": (d04_off.get("gen_tokens") or [])[:8],
+        "native_head_8": (d04_nat.get("gen_tokens") or [])[:8],
         "ec256_off": d04_ec_off, "ec256_native": d04_ec_nat,
+        "ec256_off_head_8": (d04_ec_off.get("gen_tokens") or [])[:8],
+        "ec256_native_head_8": (d04_ec_nat.get("gen_tokens") or [])[:8],
         "ec256_native_repack_tensors": d04_ec_nat.get("repack_native_q40_tensors"),
         "ec256_native_repack_skipped_reason": d04_ec_nat.get("repack_skipped_reason"),
         "exact_token_match_ec256": d04_ec_off.get("gen_tokens") == d04_ec_nat.get("gen_tokens") and bool(d04_ec_off.get("gen_tokens")),
+        "native_matches_ec256_off": (d04_nat.get("gen_tokens") == d04_ec_off.get("gen_tokens")) and bool(d04_nat.get("gen_tokens")),
     }
     _write_atomic(WORK / "c3_result.json", {"stage": "C3", "status": "IN_PROGRESS", "d04_real_olmoe_q40": d04_block, "d11": {}})
 
@@ -866,11 +848,7 @@ def _stage_c5() -> dict[str, Any]:
         _set_substage(f"{cid}:A2")
         a2 = _run_z5(b_base, ggml_dir, mp, f"{cid}_A2", mode, ngl, ctx, pp, gen, extra_args=eargs, extra_env=env_a)
         gate = _evaluate_c5_cell_gate(evaluate_ab_gate, a1, b1, a2)
-        out_cells.append({
-            "cell_id": cid,
-            "gate": gate,
-            "trials": [{k: v for k, v in r.items() if k != "gen_tokens"} for r in (a1, b1, a2)],
-        })
+        out_cells.append({"cell_id": cid, "gate": gate, "trials": [{k: v for k, v in r.items() if k != "gen_tokens"} for r in (a1, b1, a2)]})
         _write_atomic(WORK / "c5_result.json", {"stage": "C5", "status": "IN_PROGRESS", "cells": out_cells})
 
     res = {"stage": "C5", "status": _c5_status_from_cells(out_cells), "cells": out_cells}
@@ -884,11 +862,8 @@ STAGES = {"C0": _stage_c0, "C1": _stage_c1, "C2": _stage_c2, "C3": _stage_c3, "C
 def _self_test() -> int:
     base_hw = {
         "gpu": {"name": "Tesla T4", "driver": "580.82.07", "compute_cap": "7.5", "vram_total_mib": 15360.0},
-        "logical_cpus": 8,
-        "cpu_isa": {"avx2": True, "fma": True, "f16c": True, "avx512f": True, "avx512bw": True, "avx512vl": True},
-        "nvcc_version": "Cuda compilation tools, release 13.0, V13.0.88",
-        "gxx_version": "g++ 13.3.0",
-        "mem_mib": {"MemTotal": 52214.0},
+        "logical_cpus": 8, "cpu_isa": {"avx2": True, "fma": True, "f16c": True, "avx512f": True, "avx512bw": True, "avx512vl": True},
+        "nvcc_version": "Cuda compilation tools, release 13.0, V13.0.88", "gxx_version": "g++ 13.3.0", "mem_mib": {"MemTotal": 52214.0},
     }
     e, w = check_hw_compatibility(base_hw, {**base_hw, "gpu": {**base_hw["gpu"], "driver": "580.99.00"}})
     assert e == [] and len(w) == 1
@@ -947,12 +922,7 @@ def main() -> int:
                 lb = LOG_PATH.stat().st_size if LOG_PATH.is_file() else 0
             except OSError:
                 lb = 0
-            _write_atomic(
-                HB_PATH,
-                {"ts": time.time(), "elapsed_s": round(time.monotonic() - t0, 1),
-                 "stage": _CUR_STAGE["name"], "substage": _CUR_STAGE["substage"],
-                 "log_bytes": lb, "alive": True},
-            )
+            _write_atomic(HB_PATH, {"ts": time.time(), "elapsed_s": round(time.monotonic() - t0, 1), "stage": _CUR_STAGE["name"], "substage": _CUR_STAGE["substage"], "log_bytes": lb, "alive": True})
             stop_evt.wait(10.0)
 
     th = threading.Thread(target=_hb, daemon=True)
@@ -982,12 +952,7 @@ def main() -> int:
     finally:
         stop_evt.set()
         th.join(timeout=2.0)
-        _write_atomic(
-            HB_PATH,
-            {"ts": time.time(), "elapsed_s": round(time.monotonic() - t0, 1),
-             "stage": _CUR_STAGE["name"], "substage": _CUR_STAGE["substage"],
-             "alive": False, "rc": rc},
-        )
+        _write_atomic(HB_PATH, {"ts": time.time(), "elapsed_s": round(time.monotonic() - t0, 1), "stage": _CUR_STAGE["name"], "substage": _CUR_STAGE["substage"], "alive": False, "rc": rc})
         _write_atomic(WORK / "all_done.json", {"rc": rc, "elapsed_s": round(time.monotonic() - t0, 1)})
     return rc
 

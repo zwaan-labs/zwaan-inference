@@ -2,7 +2,7 @@
 
 > **Branch:** `sprint/z10f-docs` (base commit: `e5c3b3f97e4716f85dccf45314a1054b13dc6be1`).  
 > **Scope discipline:** Zero edits to `pyproject.toml`, `rust/Cargo.toml`, `CHANGELOG.md`, `docs/measurements/**`, or `integrations/llama.cpp/argus.patch`. Zero version bumps, tags, releases, or external posts.  
-> **Status:** Step 3C final doc-sync complete on `sprint/z10f-docs` (synced to `c26e9fa`; generated compatibility tables regenerated for `34/64/10/51` and verified `--check` `3/3`). Ready for Phase 3 F10 final audit.
+> **Status:** Wave C3 final doc-sync complete on `sprint/z10f-docs` (synced to `a8ac61c`; generated compatibility tables refreshed for `44bf69d` registry `cpu_x86_64=35/64/9/51`, `--check` `3/3 OK`, F10 v2 `D-ABI-1..3`/`D-SUB-4` labels fixed). Ready for Phase 3 F10 final audit.
 
 ---
 
@@ -99,13 +99,13 @@ No heavy benchmarks were executed; all checks ran locally and cleanly against `e
 
 ---
 
-## 4. Step 3C Sync Status (`c26e9fa`) & Remaining Release-Time Placeholders
+## 4. Wave C3 Sync Status (`a8ac61c`) & Remaining Release-Time Placeholders
 
-Resolved and injected in Step 3C (base `c26e9fa`):
-1. **`<!-- GENERATED:COMPAT_TABLE_START --> ... <!-- GENERATED:COMPAT_TABLE_END -->`** regenerated via `tools/validation/generate_compat_docs.py` (`--mode readme` in `README.md` / `README_TR.md`, `--mode full` in `docs/guides/matrices-and-limitations.md`); `--check` passes `3/3` (`159` archs: `34` `VERIFIED_REAL_MODEL`, `64` `VERIFIED_SYNTHETIC`, `10` `PARTIAL` incl. `plamo2`/`bitnet` CPU-only, `51` `UNSUPPORTED`; `cuda_sm75=33`, `cpu_x86_64=36`, `cuda_sm86=7` unchanged).
-2. **Colab Tesla T4 (`SM75`) 34-checkpoint matrix & closure recheck** synced (`33/34 OK`, `31/32` archs GPU+CPU, `18` exact, `15` diff, `1/34 CPU_ONLY_OK` `plamo2`, `0/34` crashes, `olmoe_q40` step-1 near-tie `+0.0301`, `gpt2` `f16==f32` KV / `GGML_GELU_FP16` vs `tanhf` F32, `3.18 CU` cumulative F1, `session_terminated: true`, `is_rtx_3050_ti: false`).
-3. **`D-04` `Q4_0x8` + optimized `Q4_Kx8`** synced (`olmoe_q40` `48.64`/`55.04 dec`, `olmoe_q4km` `104.89/42.14` `no_ec` & `108.18/42.43` `ec256`, bit-exact `77e4d280e5e8412f`; `pr33386` stays `INTERIM_RETAINED`, `REMOVAL_CANDIDATE` for all MoE pending owner approval).
-4. **Hardening, tooling & reconciliation synced:** `nightly.yml` ASan/UBSan `302/0` paged KV, `test_zwaan_z8_arch_expansion` `55/0`, Rust `// SAFETY:` (`114`+`9`) + `#![deny(clippy::undocumented_unsafe_blocks)]`, Docker CPU smoke, `reuse 1091/1091`, `cargo-audit EXIT=0`, `twine`/`auditwheel` PASS, `cargo-deny 0.19.0` path-only workspace dep quirk, `35` open issues (`0` `VERIFIED_RESOLVED`, `9` `APPROVAL_BLOCKED`, `4` `HARDWARE_BLOCKED`, `22` `UNRESOLVED`), and Project #2 (`61` deterministic edits, `0` open->`Done`, `0` remote mutations).
+Resolved and injected in Step 3C (`c26e9fa`) + Wave C3 (`a8ac61c`):
+1. **`<!-- GENERATED:COMPAT_TABLE_START --> ... <!-- GENERATED:COMPAT_TABLE_END -->`** regenerated via `tools/validation/generate_compat_docs.py` (`--mode readme` in `README.md` / `README_TR.md`, `--mode full` in `docs/guides/matrices-and-limitations.md`); `--check` passes **`3/3 OK`** (`159` archs: `34` `VERIFIED_REAL_MODEL`, `64` `VERIFIED_SYNTHETIC`, `10` `PARTIAL` incl. `plamo2` downgraded to `cpu_x86_64: PARTIAL` + `bitnet` CPU-only, `51` `UNSUPPORTED`; `cpu_x86_64=35/64/9/51`, `cuda_sm75=33`, `cuda_sm86=7` unchanged).
+2. **F10 v2 `D-ABI-1..3` / `D-SUB-4` correction:** replaced inaccurate summaries in `docs/guides/matrices-and-limitations.md:314` and `docs/releases/v0.1.0-draft.md:66` with canonical labels from `docs/architecture/z10f-subsystem-abi-escalations.md`, cross-linked `docs/architecture/z10f-unsupported-partial-grouping.md` (`10 PARTIAL + 51 UNSUPPORTED = 61`), and framed owner-selectable timing tracks (`Pre-v0.1.0` / `v0.2.0 additive minor` / `Deferred`, not auto-deferred).
+3. **Colab Tesla T4 (`SM75`) Wave B & closure recheck** synced (`3.70 CU` cumulative F1, `session_terminated: true`, `0` active, `is_rtx_3050_ti: false`; `33/34 OK`, `1/34 CPU_ONLY_OK` `plamo2` GPU non-finite + CPU `[0]*16` `90b44c0fdcab6576`; `gpt2` pure-GGML GELU probe `max_abs_cpu_vs_cuda=9.665489e-04`, `cpu_vs_tanh=9.666445e-04`, `cuda_vs_tanh=5.045401e-06`; dense `Q4_0` `493.87` vs `323.28 GF` `1.53×` / `unmod` `328.37` vs `196.81 GF` `1.67×`, real dense CPU bit-exact; unmod `1579b02` MoE `olmoe_q40` `134.59/49.62` & `132.46/57.41`, `olmoe_q4km` `107.40/42.18` & `107.37/41.79`, `77e4d280e5e8412f`; `pr33386` `INTERIM_RETAINED` / `REMOVAL_CANDIDATE` across both MoE & dense CPU `Q4_0`/`Q4_K` per `docs/plans/z10f-pr33386-removal-plan.md`).
+4. **Wave A/B/C hygiene & reconciliation synced:** `RopeMode::Neox` fix (`44bf69d`, synthetic `429/0`; real re-check recommended for `falcon-h1`/`lfm2`), `zwaan_qwen2_layer_major.cpp` `head_at(il)` resolved (`9b03439`), `#32` `SmolLM2-135M` KV sparsity (`0.000%` zero, RLE/BP/BPXOR `0.992×` NO-GO, `Q8_0` `1.882×` `cos=0.999970`, `Q4_0` `3.556×` `cos=0.992400`), clean unmodified GGML `1579b02` ASan/LSan/UBSan `3/3` (`native_loader fds=6`, `paged_kv 302/0`, `expert_cache enq=267 done=267 fail=0 parity=0.00e+00 max_eval_ns=999`), `pytest` `262 passed, 24 skipped` (`0` leaked files), `reuse 1129/1129` (`c27d79f`), `0` code/doc files `>=1000L` (`40` raw measurement `*.json >=1000L`, `2` archive files `argus.patch` + `Cargo.lock`), `35` open issues (`0/9/4/22`, all `22 UNRESOLVED` individually reconciled, `#32/#60/#61/#39` AC-by-AC closure candidates), and Project #2 (`61` deterministic edits, `0` open->`Done`, `0` remote mutations).
 
 Remaining genuine release-time placeholders (do NOT fabricate):
 - Final release wheel/ZIP/tarball SHA-256 manifests and remote PyPI `0.1.0b5 -> 0.1.0` upgrade verification.

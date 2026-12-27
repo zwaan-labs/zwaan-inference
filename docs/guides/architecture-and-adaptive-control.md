@@ -1,7 +1,7 @@
 # Architecture, Adaptive Control & Execution Guide (Z10-B.7 Items #2, #11, #12)
 
 > **Source baseline:** `e5c3b3f` (post-Z10-B.6 `61c1824` measurements preserved below; `0.1.0-beta.5` line; `47/47` frozen `T zwaan_*` C ABI v1 exports, `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`).  
-> **GGML patch honesty (`D-04`):** Z8/Z9/Z10-B added **0** new GGML patches. Pre-existing `engine/patches/ggml-cpu-q40-repack-pr33386.patch` (`SHA-256 9b1f8482...`) remains **`INTERIM_RETAINED`** across 6 CPU CI/release workflows + `scripts/build_backend.sh:162` until Zwaan-owned native replacement passes matched real-model correctness, `D-11` Experiment C, and performance gates.
+> **GGML patch honesty (`D-04`):** Z8/Z9/Z10-B/Z10-F added **0** new GGML patches. Pre-existing `engine/patches/ggml-cpu-q40-repack-pr33386.patch` (`SHA-256 9b1f8482...`) remains **`INTERIM_RETAINED`** across 6 CPU CI/release workflows + `scripts/build_backend.sh:162`, now marked **`REMOVAL_CANDIDATE` across BOTH MoE and dense CPU (`Q4_0`/`Q4_K`)** pending owner approval of [`../plans/z10f-pr33386-removal-plan.md`](../plans/z10f-pr33386-removal-plan.md).
 
 ---
 
@@ -27,7 +27,7 @@ flowchart LR
 | --- | --- | --- |
 | **1. Serialization** | `zwaan_gguf_{loader,shards,kv,digest}.cpp` (GGUF v2/v3, `split.*`, `quantize.imatrix.*`, `pread_exact` no-RSS digest); `zwaan_safetensors_loader.cpp` (wired in `engine/CMakeLists.txt`, Z10-B.3) | GGUF: `VERIFIED_REAL_MODEL` (`18/18` local files); SafeTensors: `VERIFIED_SYNTHETIC` (runner wiring pending) |
 | **2. Quant Representation** | `zwaan_quant_caps.{h,cpp}`, `zwaan_kv_policy.h` (anti-amplification fail-closed; zero silent dequant-to-F16/F32) | 13 on-disk dtypes: `VERIFIED_REAL_MODEL`; `MXFP4` (`39`): `VERIFIED_SYNTHETIC` (`mul_mat_id` unprobed); `NVFP4`/`F8_E4M3`: fail-closed |
-| **3. Internal Tensor Layout** | `zwaan_weight_loader.cpp`, `zwaan_repack_loader.cpp` (`ZWAAN_CPU_REPACK` default OFF; `native`/`zwaan`/`2` opts into `ZwaanBlockQ4_0x8` / `ZwaanBlockQ4_Kx8`), `zwaan_native_q40*.cpp`, `zwaan_native_q4k*.cpp` | Both `Q4_0x8` (`olmoe_q40` `48.64`/`55.04 dec`, `+17.4–21.8% dec` vs `pr33386`) and optimized `Q4_Kx8` (`olmoe_q4km` `104.89/42.14` `no_ec`, `108.18/42.43` `ec256`, bit-exact `77e4d280e5e8412f`) beat `off`/`ggml_repack`/`pr33386` on Colab SM75/AVX-512; `pr33386` stays `INTERIM_RETAINED` (`REMOVAL_CANDIDATE` for all MoE pending owner approval) |
+| **3. Internal Tensor Layout** | `zwaan_weight_loader.cpp`, `zwaan_repack_loader.cpp` (`ZWAAN_CPU_REPACK` default OFF; `native`/`zwaan`/`2` opts into `ZwaanBlockQ4_0x8` / `ZwaanBlockQ4_Kx8`), `zwaan_native_q40*.cpp`, `zwaan_native_q4k*.cpp` | `Q4_0x8` (`olmoe_q40` `48.64`/`55.04 dec`, dense `4096×4864 N=32` `493.87` vs `323.28 GF` `1.53×`, `unmod` `328.37` vs `196.81 GF` `1.67×`, real dense CPU bit-exact) & `Q4_Kx8` (`olmoe_q4km` `104.89/42.14` `no_ec`, `108.18/42.43` `ec256`, unmod `107.40/42.18` & `107.37/41.79`, `77e4d280e5e8412f`) beat `off`/`ggml_repack`/`pr33386` on Colab SM75/AVX-512; `pr33386` stays `INTERIM_RETAINED` (`REMOVAL_CANDIDATE` for both MoE & dense CPU `Q4_0`/`Q4_K`) |
 | **4. Execution Strategy** | `zwaan_arch_*.cpp`, `zwaan_qwen2_{graph,layer_major}.cpp`, `zwaan_moe_split_*.cpp`, `zwaan_moe_streamer.cpp`, `zwaan_kernel_dispatch.cpp`, `zwaan_autotune.cpp`, `zwaan_cpu_threadpool.h` | Core graphs: `VERIFIED_REAL_MODEL` (9 families); dispatch/autotune/thread-pool: `VERIFIED_SYNTHETIC` (`cpu_threadpool 79/0`, `z10b_kernels 69/0`, `z10b_d04_d10 36/0`) |
 
 ---
@@ -83,7 +83,7 @@ flowchart TD
 
 | Mode | Current Scope (`61c1824`) | Status |
 | --- | --- | --- |
-| **Single-GPU Native (`CUDA`)** | `libzwaan_native_engine` over `libggml-cuda` (`SM86` RTX 3050 Ti 4 GB verified; `SM75` T4 verified on `beta.1` / `NOT_TESTED` post-Z8) | `VERIFIED_REAL_MODEL` (`SM86` subset) |
+| **Single-GPU Native (`CUDA`)** | `libzwaan_native_engine` over `libggml-cuda` (`SM86` RTX 3050 Ti 4 GB verified, `cuda_sm86=7`, cooling-suspended; `SM75` T4 `COLAB_INDEPENDENT_HW` `3.70 CU`, `33/34 OK`, `1/34 CPU_ONLY_OK` `plamo2`, `cuda_sm75=33`) | `VERIFIED_REAL_MODEL` (`SM86` subset + independent `SM75`) |
 | **Hybrid CPU+GPU / MoE Split-Tier** | `n_cpu_moe >= 0` + `ZWAAN_PREFILL_MODE_LAYER_MAJOR_P3` wired over C ABI (`206e52d`); `n_tensor_overrides` & `adaptive_mtp` fail closed | `VERIFIED_REAL_MODEL` (`olmoe` P3); `Qwen4 pp>2048` `HARDWARE_BLOCKED` (`>=48 GB` RAM) |
 | **Multi-GPU (`zwaan_mgpu_*`)** | Topology, staging transfer, transactional allocator (`engine/src/zwaan_mgpu_*.cpp`, `142/0` unit tests) | **`VERIFIED_SYNTHETIC` only** — physical multi-GPU **`HARDWARE_BLOCKED` / `NOT_TESTED`** |
 | **Distributed (`zwaan_core::distributed`)** | Protocol, mock transport, worker, coordinator, placement planner, simulator (`15/15` synthetic topologies) | **`VERIFIED_SYNTHETIC` only** — physical multi-node **`NOT_TESTED`** |

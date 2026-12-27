@@ -138,9 +138,9 @@ ggml_tensor * build_causal_attn_sublayer(
     }
     if (cfg.use_rope && inp_pos) {
         const int64_t rdim = cfg.rope_dim > 0 ? cfg.rope_dim : hd_k;
-        q = ops::build_rope(ctx, q, inp_pos, lw.rope_freqs, RopeMode::Normal, rdim, n_kv,
+        q = ops::build_rope(ctx, q, inp_pos, lw.rope_freqs, cfg.rope_mode, rdim, n_kv,
                             cfg.rope_freq_base, cfg.rope_freq_scale, nullptr, nullptr);
-        k = ops::build_rope(ctx, k, inp_pos, lw.rope_freqs, RopeMode::Normal, rdim, n_kv,
+        k = ops::build_rope(ctx, k, inp_pos, lw.rope_freqs, cfg.rope_mode, rdim, n_kv,
                             cfg.rope_freq_base, cfg.rope_freq_scale, nullptr, nullptr);
     }
 
@@ -447,6 +447,9 @@ ArchValidationResult extract_ssm_hybrid_config(
     c.use_rope         = (kind == ArchKind::FalconH1 || kind == ArchKind::Lfm2 || kind == ArchKind::Lfm2Moe ||
                           kind == ArchKind::Plamo2 ||
                           (kind == ArchKind::GraniteHybrid && model.kv_bool(p + ".rope.scaling.finetuned").value_or(true)));
+    // Matches llama.cpp-v240/src/llama-model.cpp:3844,3882,3910,3938-3939.
+    c.rope_mode        = !c.use_rope ? RopeMode::None
+                       : (kind == ArchKind::GraniteHybrid ? RopeMode::Normal : RopeMode::Neox);
     c.use_qk_norm      = (kind == ArchKind::Lfm2 || kind == ArchKind::Lfm2Moe || kind == ArchKind::Plamo2);
     c.use_relu_sqr_ffn = (kind == ArchKind::NemotronH || kind == ArchKind::NemotronHMoe);
 

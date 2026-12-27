@@ -701,7 +701,7 @@ ArchValidationResult validate_ssm_rwkv_bitnet_encoder_arch(
         d.n_head_kv_per_layer.assign(static_cast<size_t>(d.n_layers), d.n_head_kv);
         d.is_swa_layer.assign(static_cast<size_t>(d.n_layers), 0u);
         d.kv_source_layer.assign(static_cast<size_t>(d.n_layers), -1);
-        d.rope_mode = RopeMode::Normal;
+        d.rope_mode = RopeMode::Neox; // llama.cpp-v240/src/llama-model.cpp:3892
         d.rope_dim = m.rope_dim_count > 0 ? m.rope_dim_count : m.key_length;
         d.rope_freq_base = m.rope_freq_base > 0.0f ? m.rope_freq_base : 10000.0f;
         d.rope_freq_scale = 1.0f;
@@ -742,7 +742,7 @@ ArchValidationResult validate_ssm_rwkv_bitnet_encoder_arch(
     d.head_dim_k_per_layer.assign(static_cast<size_t>(d.n_layers), d.head_dim_k);
     d.head_dim_v_per_layer.assign(static_cast<size_t>(d.n_layers), d.head_dim_v);
     d.is_swa_layer.assign(static_cast<size_t>(d.n_layers), 0u);
-    d.rope_mode       = sc.use_rope ? RopeMode::Normal : RopeMode::None;
+    d.rope_mode       = sc.rope_mode;
     d.rope_dim        = sc.use_rope ? sc.rope_dim : 0;
     d.rope_freq_base  = sc.rope_freq_base;
     d.rope_freq_scale = sc.rope_freq_scale;

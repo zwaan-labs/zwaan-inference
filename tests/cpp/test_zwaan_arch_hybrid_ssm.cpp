@@ -724,7 +724,7 @@ int main() {
     {
         ssm::SsmHybridConfig c;
         c.kind = ArchKind::FalconH1; c.n_layers = 2; c.n_embd = 32; c.n_vocab = 24; c.n_ff = 64;
-        c.n_head = 4; c.n_head_kv = 2; c.head_dim_k = 8; c.head_dim_v = 8; c.rope_dim = 8; c.use_rope = true;
+        c.n_head = 4; c.n_head_kv = 2; c.head_dim_k = 8; c.head_dim_v = 8; c.rope_dim = 8; c.use_rope = true; c.rope_mode = RopeMode::Neox;
         c.ssm_conv_kernel = 4; c.ssm_inner_size = 64; c.ssm_state_size = 8; c.ssm_time_step_rank = 4; c.ssm_group_count = 2;
         c.layer_kinds = {ssm::HybridLayerKind::ParallelAttnMamba2, ssm::HybridLayerKind::ParallelAttnMamba2};
         c.n_head_per_layer = {4, 4}; c.n_head_kv_per_layer = {2, 2}; c.n_ff_per_layer = {64, 64}; c.is_moe_layer = {0, 0};
@@ -756,7 +756,7 @@ int main() {
     {
         ssm::SsmHybridConfig c;
         c.kind = ArchKind::GraniteHybrid; c.n_layers = 2; c.n_embd = 32; c.n_vocab = 24; c.n_ff = 64;
-        c.n_head = 4; c.n_head_kv = 2; c.head_dim_k = 8; c.head_dim_v = 8; c.rope_dim = 8; c.use_rope = true;
+        c.n_head = 4; c.n_head_kv = 2; c.head_dim_k = 8; c.head_dim_v = 8; c.rope_dim = 8; c.use_rope = true; c.rope_mode = RopeMode::Normal;
         c.embd_scale = 2.0f; c.residual_scale = 0.22f; c.logit_scale = 4.0f;
         c.ssm_conv_kernel = 4; c.ssm_inner_size = 64; c.ssm_state_size = 8; c.ssm_time_step_rank = 4; c.ssm_group_count = 2;
         c.moe.enabled = true; c.moe.norm_weights = true; c.moe.n_expert = 4; c.moe.n_expert_used = 2; c.moe.n_ff_exp = 32;
@@ -770,7 +770,7 @@ int main() {
         ssm::SsmHybridConfig c;
         c.kind = ArchKind::Lfm2; c.n_layers = 2; c.n_embd = 32; c.n_vocab = 24; c.n_ff = 64;
         c.n_head = 4; c.n_head_kv = 2; c.head_dim_k = 8; c.head_dim_v = 8; c.rope_dim = 8;
-        c.use_rope = true; c.use_qk_norm = true; c.shortconv_l_cache = 3;
+        c.use_rope = true; c.rope_mode = RopeMode::Neox; c.use_qk_norm = true; c.shortconv_l_cache = 3;
         c.layer_kinds = {ssm::HybridLayerKind::ShortConv, ssm::HybridLayerKind::Attention};
         c.n_head_per_layer = {4, 4}; c.n_head_kv_per_layer = {0, 2}; c.n_ff_per_layer = {64, 64}; c.is_moe_layer = {0, 0};
         test_ssm_family("lfm2", c, true);
@@ -780,7 +780,7 @@ int main() {
         ssm::SsmHybridConfig c;
         c.kind = ArchKind::Lfm2Moe; c.n_layers = 2; c.n_embd = 32; c.n_vocab = 24; c.n_ff = 64;
         c.n_head = 4; c.n_head_kv = 2; c.head_dim_k = 8; c.head_dim_v = 8; c.rope_dim = 8;
-        c.use_rope = true; c.use_qk_norm = true; c.shortconv_l_cache = 3; c.leading_dense_blocks = 1;
+        c.use_rope = true; c.rope_mode = RopeMode::Neox; c.use_qk_norm = true; c.shortconv_l_cache = 3; c.leading_dense_blocks = 1;
         c.moe.enabled = true; c.moe.norm_weights = true; c.moe.n_expert = 4; c.moe.n_expert_used = 2; c.moe.n_ff_exp = 32;
         c.layer_kinds = {ssm::HybridLayerKind::ShortConv, ssm::HybridLayerKind::Attention};
         c.n_head_per_layer = {4, 4}; c.n_head_kv_per_layer = {0, 2}; c.n_ff_per_layer = {64, 64}; c.is_moe_layer = {0, 1};

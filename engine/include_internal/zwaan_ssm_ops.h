@@ -45,6 +45,7 @@ struct SsmHybridConfig {
     float    rope_freq_base    = 10000.0f;
     float    rope_freq_scale   = 1.0f;
     bool     use_rope          = false;
+    RopeMode rope_mode         = RopeMode::None;
     bool     use_qk_norm       = false;
     float    norm_eps          = 1e-5f;
     float    ssm_norm_eps      = 0.0f; // 0 => use norm_eps
@@ -519,7 +520,7 @@ struct BitNetConfig {
     float    rope_freq_base = 10000.0f;
     float    norm_eps       = 1e-5f;
     bool     use_relu_sqr   = false; // false: llama.cpp-v240 bitnet.cpp SiLU; true: HF BitNet-b1.58-2B4T ReLU^2
-    RopeMode rope_mode      = RopeMode::Normal;
+    RopeMode rope_mode      = RopeMode::Neox;
 };
 
 struct BitNetLayerWeights {

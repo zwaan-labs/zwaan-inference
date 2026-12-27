@@ -480,6 +480,21 @@ void run_c_abi_e2e(const std::string & dir, const Spec & s) {
         zwaan_context_free(ctx);
     }
 
+    // Verify upstream llama-model.cpp:3844,3882,3892,3910,3938-3939 RoPE mode (NeoX vs Normal vs None).
+    {
+        std::unique_ptr<zwaan::native::NativeGgufModel> gm;
+        const auto gr = zwaan::native::NativeGgufModel::open(path, zwaan::native::LoaderOptions{}, gm);
+        zwaan::native::ModelArchDesc ad{};
+        const auto vr = (gr.ok() && gm) ? zwaan::native::validate_ssm_rwkv_bitnet_encoder_arch(*gm, ad)
+                                        : zwaan::native::ArchValidationResult{false, gr.message};
+        const zwaan::native::RopeMode exp_rope =
+            (s.arch == "falcon-h1" || s.arch == "lfm2" || s.arch == "lfm2moe" ||
+             s.arch == "plamo2" || s.arch == "bitnet") ? zwaan::native::RopeMode::Neox
+          : (s.arch == "granitehybrid") ? zwaan::native::RopeMode::Normal
+          : zwaan::native::RopeMode::None;
+        check(vr.ok && ad.rope_mode == exp_rope, label + " rope_mode matches upstream");
+    }
+
     // Paged checkpoint seal/rollback/fork via Qwen2Runner on mamba2, lfm2, rwkv7, and plamo2.
     if (s.arch == "mamba2" || s.arch == "lfm2" || s.arch == "rwkv7" || s.arch == "plamo2") {
         zwaan::native::WeightMaterializeOptions wo{};
@@ -516,8 +531,8 @@ void run_c_abi_e2e(const std::string & dir, const Spec & s) {
                 zwaan::native::Z10fHybridGraphInputs hi{};
                 const std::vector<int32_t> oids = {0};
                 check(zwaan::native::build_z10f_hybrid_graph(gctx, gf, *wm, rstore, kl, vl, 1, 1, 1, 8, oids, hi), label + " graph build(F16 KV, dec=1)");
-                int n_rms = 0, n_sr = 0, n_kq = 0;
-                bool rms_cont_ok = true, sr_cont_ok = true, kq_f32_ok = true;
+                int n_rms = 0, n_sr = 0, n_kq = 0, n_rope = 0;
+                bool rms_cont_ok = true, sr_cont_ok = true, kq_f32_ok = true, rope_neox_ok = true;
                 const int n_nodes = ggml_graph_n_nodes(gf);
                 for (int ni = 0; ni < n_nodes; ++ni) {
                     ggml_tensor * nd = ggml_graph_node(gf, ni);
@@ -527,10 +542,15 @@ void run_c_abi_e2e(const std::string & dir, const Spec & s) {
                         ++n_kq;
                         if (ggml_prec_get_acc(nd->src[0]) != GGML_PREC_F32) { kq_f32_ok = false; }
                     }
+                    if (nd->op == GGML_OP_ROPE) {
+                        ++n_rope;
+                        if (nd->op_params[2] != static_cast<int32_t>(zwaan::native::RopeMode::Neox)) { rope_neox_ok = false; }
+                    }
                 }
                 check(n_rms > 0 && rms_cont_ok, label + " all GGML_OP_RMS_NORM inputs contiguous");
                 check(n_sr > 0 && sr_cont_ok, label + " all GGML_OP_SET_ROWS src1 contiguous");
                 check(n_kq > 0 && kq_f32_ok, label + " attention kq mul_mat uses GGML_PREC_F32");
+                check(n_rope > 0 && rope_neox_ok, label + " GGML_OP_ROPE uses RopeMode::Neox");
                 ggml_free(gctx);
                 rstore.destroy();
             }

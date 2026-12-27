@@ -106,8 +106,8 @@ bool build_bitnet_kv_graph(
         ggml_tensor * q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, bw.wq, cur), hd, arch.n_head, n_tokens);
         ggml_tensor * k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, bw.wk, cur), hd, arch.n_head_kv, n_tokens);
         ggml_tensor * v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, bw.wv, cur), hd, arch.n_head_kv, n_tokens);
-        q = ops::build_rope(ctx, q, out.inp_pos, nullptr, RopeMode::Normal, arch.rope_dim, arch.n_ctx_train, arch.rope_freq_base, 1.0f);
-        k = ops::build_rope(ctx, k, out.inp_pos, nullptr, RopeMode::Normal, arch.rope_dim, arch.n_ctx_train, arch.rope_freq_base, 1.0f);
+        q = ops::build_rope(ctx, q, out.inp_pos, nullptr, arch.rope_mode, arch.rope_dim, arch.n_ctx_train, arch.rope_freq_base, 1.0f);
+        k = ops::build_rope(ctx, k, out.inp_pos, nullptr, arch.rope_mode, arch.rope_dim, arch.n_ctx_train, arch.rope_freq_base, 1.0f);
 
         ggml_tensor * kc = k_layers[i], * vc = v_layers[i];
         const int64_t kv_cap = kc->ne[1];
@@ -250,8 +250,8 @@ bool build_plamo2_graph(
             ggml_tensor * k = ggml_cont(ctx, ggml_view_3d(ctx, qkv, hd_k, hkv, n_tokens, hd_k * es, qkv->nb[1], static_cast<size_t>(hd_k * nh) * es));
             ggml_tensor * v = ggml_view_3d(ctx, qkv, hd_v, hkv, n_tokens, hd_v * es, qkv->nb[1], static_cast<size_t>(hd_k * (nh + hkv)) * es);
             const int64_t rope_ctx = arch.n_ctx_train > 0 ? arch.n_ctx_train : n_kv;
-            q = ops::build_rope(ctx, ops::build_norm(ctx, q, bw.attn_q_norm, nullptr, NormKind::RmsNorm, cfg.norm_eps), out.inp_pos, nullptr, RopeMode::Normal, cfg.rope_dim, rope_ctx, cfg.rope_freq_base, cfg.rope_freq_scale);
-            k = ops::build_rope(ctx, ops::build_norm(ctx, k, bw.attn_k_norm, nullptr, NormKind::RmsNorm, cfg.norm_eps), out.inp_pos, nullptr, RopeMode::Normal, cfg.rope_dim, rope_ctx, cfg.rope_freq_base, cfg.rope_freq_scale);
+            q = ops::build_rope(ctx, ops::build_norm(ctx, q, bw.attn_q_norm, nullptr, NormKind::RmsNorm, cfg.norm_eps), out.inp_pos, nullptr, cfg.rope_mode, cfg.rope_dim, rope_ctx, cfg.rope_freq_base, cfg.rope_freq_scale);
+            k = ops::build_rope(ctx, ops::build_norm(ctx, k, bw.attn_k_norm, nullptr, NormKind::RmsNorm, cfg.norm_eps), out.inp_pos, nullptr, cfg.rope_mode, cfg.rope_dim, rope_ctx, cfg.rope_freq_base, cfg.rope_freq_scale);
             ggml_tensor * kc = k_layers[i], * vc = v_layers[i];
             if (kc->ne[1] < n_kv || vc->ne[1] < n_kv || kc->ne[0] != hd_k * hkv || vc->ne[0] != hd_v * hkv) {
                 return false;

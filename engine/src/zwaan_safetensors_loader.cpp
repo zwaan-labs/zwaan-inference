@@ -71,7 +71,11 @@ const StDtypeSpec * map_safetensors_dtype(const std::string & dt) {
         {"BF16",    30, "bf16",    2, true},
         {"F8_E4M3", 43, "f8_e4m3", 1, true},
         {"F8_E5M2", -1, "f8_e5m2", 1, false},
+        {"F8_E8M0", -1, "f8_e8m0", 1, false},
         {"U8",      -1, "u8",      1, false},
+        {"U16",     -1, "u16",     2, false},
+        {"U32",     -1, "u32",     4, false},
+        {"U64",     -1, "u64",     8, false},
         {"BOOL",    -1, "bool",    1, false},
     };
     for (const auto & s : kTable) {

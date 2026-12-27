@@ -38,6 +38,9 @@ Qwen2Runner::~Qwen2Runner() {
     pinned_rs_write_.release();
     pinned_ple_rows_.release();
     pinned_ple_raw_.release();
+// [Z10F-DENSE-BEGIN]
+    pinned_attn_scale_.release();
+// [Z10F-DENSE-END]
     pinned_qsa_pool_cells_.release();
     pinned_qsa_pool_idxs_.release();
     pinned_qsa_pool_mask_.release();

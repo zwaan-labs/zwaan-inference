@@ -245,7 +245,8 @@ ggml_tensor * build_mla_attention(
         bool                  use_flash_attn,
         int32_t               n_tokens,
         int32_t               layer_idx,
-        ggml_tensor *         rope_factors) {
+        ggml_tensor *         rope_factors,
+        ggml_tensor *         inp_attn_scale) {
     const int64_t kv_lr    = arch.mla.kv_lora_rank;
     const int64_t n_rot    = arch.mla.qk_rope_head_dim;
     const int64_t n_nope   = arch.mla.qk_nope_head_dim;
@@ -254,9 +255,13 @@ ggml_tensor * build_mla_attention(
     const int64_t n_head   = arch.n_head;
 
     // DeepSeek2 YaRN mscale adjustment matching deepseek2.cpp:434-439.
+    // Only cancel ggml_rope_ext's internal (1 + 0.1*log(factor)) when zwaan_arch_desc applied it (ext_factor != 0).
     const auto & rs = arch.rope_scaling;
-    const float attn_factor_org = rs.attn_factor * (1.0f + 0.1f * std::log(1.0f / rs.freq_scale));
-    const float mscale = attn_factor_org * (1.0f + 0.1f * rs.yarn_log_mul * std::log(1.0f / rs.freq_scale));
+    const float inv_fs_log = (rs.freq_scale > 0.0f) ? std::log(1.0f / rs.freq_scale) : 0.0f;
+    const float attn_factor_org = (rs.ext_factor != 0.0f)
+        ? (rs.attn_factor * (1.0f + 0.1f * inv_fs_log))
+        : rs.attn_factor;
+    const float mscale = attn_factor_org * (1.0f + 0.1f * rs.yarn_log_mul * inv_fs_log);
     const float kq_scale = (mscale * mscale) / std::sqrt(static_cast<float>(hd_k_mla));
 
     // 1. Query projection (LoRA or Lite direct).
@@ -299,6 +304,10 @@ ggml_tensor * build_mla_attention(
     q_nope_abs = ggml_permute(ctx, q_nope_abs, 0, 2, 1, 3);
 
     ggml_tensor * Qcur = ggml_concat(ctx, q_nope_abs, q_pe, 0);
+    if (inp_attn_scale) {
+        Qcur = ggml_mul(ctx, Qcur, inp_attn_scale);
+        ops::set_indexed_name(Qcur, "Qcur_attn_temp_scaled", layer_idx);
+    }
     ops::set_indexed_name(Qcur, "Qcur", layer_idx);
 
     kv_cmpr = ggml_reshape_3d(ctx, kv_cmpr, kv_lr, 1, n_tokens);

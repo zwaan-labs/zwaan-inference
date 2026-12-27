@@ -56,19 +56,215 @@ ggml_tensor * build_qk_norm(
         float          eps,
         int64_t        head_dim,
         int64_t        n_heads,
-        int64_t        n_tokens) {
+        int64_t        n_tokens,
+        ggml_tensor *  bias,
+        bool           no_weight) {
+    if (no_weight) {
+        return build_norm(ctx, x_3d, nullptr, nullptr, kind, eps);
+    }
     if (!weight) {
         return x_3d;
     }
     if (weight->ne[0] == head_dim) {
-        return build_norm(ctx, x_3d, weight, nullptr, kind, eps);
+        return build_norm(ctx, x_3d, weight, bias, kind, eps);
     }
-    // Full-width Q/K norm (e.g. OLMo2 / OLMoE): normalize across [n_heads * head_dim] then reshape back.
+    // Full-width Q/K norm (e.g. OLMo2 / OLMoE / MPT / MiniMax-M2): normalize across [n_heads * head_dim] then reshape back.
     ggml_tensor * flat = ggml_is_contiguous(x_3d)
         ? ggml_reshape_2d(ctx, x_3d, head_dim * n_heads, n_tokens)
         : ggml_cont_2d(ctx, x_3d, head_dim * n_heads, n_tokens);
-    flat = build_norm(ctx, flat, weight, nullptr, kind, eps);
+    flat = build_norm(ctx, flat, weight, bias, kind, eps);
     return ggml_reshape_3d(ctx, flat, head_dim, n_heads, n_tokens);
+}
+
+void fill_attn_temp_scale(
+        const int32_t * pos,
+        int32_t         n_tokens,
+        float           temp_scale,
+        float           temp_offset,
+        int64_t         floor_scale,
+        float *         dst) {
+    const double fs = (floor_scale > 0) ? static_cast<double>(floor_scale) : 1.0;
+    for (int32_t i = 0; i < n_tokens; ++i) {
+        const double p = static_cast<double>(pos[i]) + static_cast<double>(temp_offset);
+        const double fl = std::floor(p / fs);
+        const double val = std::log(std::max(0.0, fl) + 1.0) * static_cast<double>(temp_scale) + 1.0;
+        dst[i] = static_cast<float>(val);
+    }
+}
+
+ggml_tensor * build_dense_layer_attn(
+        ggml_context *        ctx,
+        ggml_cgraph *         gf,
+        ggml_tensor *         cur,
+        const LayerWeights &  lw,
+        const ModelArchDesc & arch,
+        int64_t               il,
+        bool                  is_swa,
+        int32_t               cur_n_rows,
+        int32_t               layer_n_kv,
+        ggml_tensor *         cur_pos,
+        ggml_tensor *         layer_kv_idxs,
+        ggml_tensor *         layer_mask,
+        ggml_tensor *         kv_k_dst,
+        ggml_tensor *         kv_v_dst,
+        ggml_tensor *         kv_k_read,
+        ggml_tensor *         kv_v_read,
+        ggml_tensor *         k_rot,
+        ggml_tensor *         v_rot,
+        ggml_tensor *         eff_rope_factors,
+        ggml_tensor *         inp_attn_scale,
+        bool                  use_flash_attn) {
+    const int32_t layer_idx  = static_cast<int32_t>(il);
+    const int64_t hd_k       = arch.head_dim_k_at(il);
+    const int64_t hd_v       = arch.head_dim_v_at(il);
+    const int64_t n_head_l   = arch.head_at(il);
+    const int64_t hkv_l      = arch.head_kv_at(il);
+    const bool    use_rope_l = arch.use_rope_at(il);
+    const int64_t rope_dim   = (is_swa && arch.rope_dim_swa > 0) ? arch.rope_dim_swa : arch.rope_dim;
+    const float   rope_base  = is_swa ? arch.rope_freq_base_swa : arch.rope_freq_base;
+    const float   attn_scale = (arch.attn_scale > 0.0f)
+        ? arch.attn_scale
+        : (1.0f / std::sqrt(static_cast<float>(hd_k)));
+    const float   kq_scale   = arch.prescale_q ? 1.0f : attn_scale;
+    const bool    has_kv_l   = (lw.wk != nullptr || lw.wqkv_dense != nullptr || lw.wkv_a_mqa != nullptr);
+    const NormKind qk_norm_kind = arch.qk_norm_layer_norm ? NormKind::LayerNorm : arch.norm_kind;
+
+    ggml_tensor * Qcur = nullptr;
+    ggml_tensor * Kcur = nullptr;
+    ggml_tensor * Vcur = nullptr;
+    if (lw.wqkv_dense) {
+        ggml_tensor * qkv = ggml_mul_mat(ctx, lw.wqkv_dense, cur);
+        if (lw.bqkv_dense) { qkv = ggml_add(ctx, qkv, lw.bqkv_dense); }
+        const int64_t q_dim = n_head_l * hd_k;
+        const int64_t k_dim = hkv_l * hd_k;
+        const int64_t v_dim = hkv_l * hd_v;
+        const size_t  esize = ggml_element_size(qkv);
+        Qcur = ggml_cont(ctx, ggml_view_2d(ctx, qkv, q_dim, cur_n_rows, qkv->nb[1], 0));
+        Kcur = ggml_cont(ctx, ggml_view_2d(ctx, qkv, k_dim, cur_n_rows, qkv->nb[1], static_cast<size_t>(q_dim) * esize));
+        Vcur = ggml_cont(ctx, ggml_view_2d(ctx, qkv, v_dim, cur_n_rows, qkv->nb[1], static_cast<size_t>(q_dim + k_dim) * esize));
+        Qcur = ggml_reshape_3d(ctx, Qcur, hd_k, n_head_l, cur_n_rows);
+        Kcur = ggml_reshape_3d(ctx, Kcur, hd_k, hkv_l, cur_n_rows);
+    } else {
+        Qcur = ggml_mul_mat(ctx, lw.wq, cur);
+        if (lw.bq) { Qcur = ggml_add(ctx, Qcur, lw.bq); }
+        set_indexed_name(Qcur, "Qcur_proj", layer_idx);
+        Qcur = ggml_reshape_3d(ctx, Qcur, hd_k, n_head_l, cur_n_rows);
+        if (has_kv_l) {
+            Kcur = ggml_mul_mat(ctx, lw.wk, cur);
+            if (lw.bk) { Kcur = ggml_add(ctx, Kcur, lw.bk); }
+            set_indexed_name(Kcur, "Kcur_proj", layer_idx);
+            Vcur = lw.wv ? ggml_mul_mat(ctx, lw.wv, cur) : Kcur;
+            if (lw.bv) { Vcur = ggml_add(ctx, Vcur, lw.bv); }
+            Kcur = ggml_reshape_3d(ctx, Kcur, hd_k, hkv_l, cur_n_rows);
+        }
+    }
+
+    const bool apply_qk_norm = arch.use_qk_norm && (!arch.qk_norm_no_weight || use_rope_l);
+    if (apply_qk_norm && !arch.qk_norm_after_rope) {
+        Qcur = build_qk_norm(ctx, Qcur, lw.attn_q_norm, qk_norm_kind, arch.norm_eps,
+                             hd_k, n_head_l, cur_n_rows, lw.attn_q_norm_b, arch.qk_norm_no_weight);
+        set_indexed_name(Qcur, "Qcur_normed", layer_idx);
+        if (has_kv_l) {
+            Kcur = build_qk_norm(ctx, Kcur, lw.attn_k_norm, qk_norm_kind, arch.norm_eps,
+                                 hd_k, hkv_l, cur_n_rows, lw.attn_k_norm_b, arch.qk_norm_no_weight);
+            set_indexed_name(Kcur, "Kcur_normed", layer_idx);
+        }
+    }
+    if (has_kv_l && arch.v_unscaled_rms_norm) {
+        Vcur = ggml_reshape_3d(ctx, Vcur, hd_v, hkv_l, cur_n_rows);
+        Vcur = ggml_rms_norm(ctx, Vcur, arch.norm_eps);
+        set_indexed_name(Vcur, "Vcur_normed", layer_idx);
+    }
+
+    if (use_rope_l) {
+        Qcur = build_rope(ctx, Qcur, cur_pos, eff_rope_factors, arch.rope_mode,
+                          rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale,
+                          nullptr, &arch.rope_scaling);
+        if (has_kv_l) {
+            Kcur = build_rope(ctx, Kcur, cur_pos, eff_rope_factors, arch.rope_mode,
+                              rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale,
+                              nullptr, &arch.rope_scaling);
+        }
+    }
+    if (inp_attn_scale && (!arch.swa_chunked || !use_rope_l)) {
+        Qcur = ggml_mul(ctx, Qcur, inp_attn_scale);
+        set_indexed_name(Qcur, "Qcur_attn_temp_scaled", layer_idx);
+    }
+    set_indexed_name(Qcur, "Qcur", layer_idx);
+    if (has_kv_l) {
+        set_indexed_name(Kcur, "Kcur", layer_idx);
+        set_indexed_name(Vcur, "Vcur", layer_idx);
+    }
+
+    if (apply_qk_norm && arch.qk_norm_after_rope) {
+        Qcur = build_qk_norm(ctx, Qcur, lw.attn_q_norm, qk_norm_kind, arch.norm_eps,
+                             hd_k, n_head_l, cur_n_rows, lw.attn_q_norm_b, arch.qk_norm_no_weight);
+        set_indexed_name(Qcur, "Qcur_normed", layer_idx);
+        if (has_kv_l) {
+            Kcur = build_qk_norm(ctx, Kcur, lw.attn_k_norm, qk_norm_kind, arch.norm_eps,
+                                 hd_k, hkv_l, cur_n_rows, lw.attn_k_norm_b, arch.qk_norm_no_weight);
+            set_indexed_name(Kcur, "Kcur_normed", layer_idx);
+        }
+    }
+
+    if (arch.prescale_q) {
+        Qcur = ggml_scale(ctx, Qcur, attn_scale);
+    }
+    if (k_rot) {
+        Qcur = apply_hadamard_rot(ctx, Qcur, k_rot);
+        if (has_kv_l) { Kcur = apply_hadamard_rot(ctx, Kcur, k_rot); }
+    }
+    if (has_kv_l && v_rot) {
+        Vcur = apply_hadamard_rot(ctx, Vcur, v_rot);
+    }
+    if (has_kv_l) {
+        ggml_tensor * k_flat = ggml_view_2d(ctx, Kcur, hd_k * hkv_l, cur_n_rows, Kcur->nb[2], 0);
+        ggml_tensor * v_flat = ggml_reshape_2d(ctx, Vcur, hd_v * hkv_l, cur_n_rows);
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_k_dst, k_flat, layer_kv_idxs));
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_v_dst, v_flat, layer_kv_idxs));
+    }
+
+    ggml_tensor * q4 = ggml_view_4d(
+        ctx, Qcur, Qcur->ne[0], Qcur->ne[1], cur_n_rows, 1,
+        Qcur->nb[1], Qcur->nb[2], Qcur->nb[2] * cur_n_rows, 0);
+    ggml_tensor * q_perm = ggml_permute(ctx, q4, 0, 2, 1, 3);
+    ggml_tensor * k_perm = ggml_permute(ctx, kv_k_read, 0, 2, 1, 3);
+    ggml_tensor * v_perm = ggml_permute(ctx, kv_v_read, 0, 2, 1, 3);
+
+    ggml_tensor * out = nullptr;
+    if (use_flash_attn) {
+        out = ggml_flash_attn_ext(ctx, q_perm, k_perm, v_perm, layer_mask,
+                                  kq_scale, arch.max_alibi_bias, arch.attn_logit_softcap);
+        if (lw.attn_sinks) { ggml_flash_attn_ext_set_sinks(out, lw.attn_sinks); }
+        const int32_t fa_n_kv_max = (is_swa && !arch.swa_chunked && arch.sliding_window > 0)
+            ? static_cast<int32_t>(std::min<int64_t>(arch.sliding_window, layer_n_kv))
+            : 0;
+        ggml_flash_attn_ext_set_n_kv_max(out, fa_n_kv_max);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        set_indexed_name(out, "__fattn__", layer_idx);
+        if (v_rot) { out = apply_hadamard_rot(ctx, out, v_rot); }
+        out = ggml_reshape_2d(ctx, out, hd_v * n_head_l, cur_n_rows);
+    } else {
+        ggml_tensor * kq = ggml_mul_mat(ctx, k_perm, q_perm);
+        ggml_prec_set_acc(kq, GGML_PREC_F32);
+        if (arch.attn_logit_softcap > 0.0f) {
+            kq = ggml_scale(ctx, kq, kq_scale);
+            kq = build_softcap(ctx, kq, arch.attn_logit_softcap);
+            kq = ggml_soft_max_ext(ctx, kq, layer_mask, 1.0f, arch.max_alibi_bias);
+        } else {
+            kq = ggml_soft_max_ext(ctx, kq, layer_mask, kq_scale, arch.max_alibi_bias);
+        }
+        if (lw.attn_sinks) { ggml_soft_max_add_sinks(kq, lw.attn_sinks); }
+        ggml_tensor * v_t = ggml_cont(ctx, ggml_transpose(ctx, v_perm));
+        ggml_tensor * kqv = ggml_mul_mat(ctx, v_t, kq);
+        out = ggml_permute(ctx, kqv, 0, 2, 1, 3);
+        out = ggml_cont_2d(ctx, out, hd_v * n_head_l, cur_n_rows);
+    }
+
+    out = ggml_mul_mat(ctx, lw.wo, out);
+    if (lw.bo) { out = ggml_add(ctx, out, lw.bo); }
+    set_indexed_name(out, "attn_out", layer_idx);
+    return out;
 }
 
 ggml_tensor * build_rope(
@@ -144,6 +340,8 @@ ggml_tensor * build_gated_activation(
         case FfnActivation::GeGluQuick: return ggml_geglu_quick_split(ctx, gate, up);
         case FfnActivation::ReGlu:      return ggml_reglu_split(ctx, gate, up);
         case FfnActivation::SwiGluOai:  return ggml_swiglu_oai(ctx, gate, up, 1.702f, 7.0f);
+        case FfnActivation::Gelu:
+        case FfnActivation::ReluSqr:    break;
     }
     return ggml_swiglu_split(ctx, gate, up);
 }
@@ -159,6 +357,17 @@ ggml_tensor * build_dense_ffn(
         ggml_tensor *  b_down,
         FfnActivation  act,
         int32_t        layer_idx) {
+    if (!w_gate && w_up && (act == FfnActivation::Gelu || act == FfnActivation::ReluSqr)) {
+        ggml_tensor * up = ggml_mul_mat(ctx, w_up, cur);
+        if (b_up) { up = ggml_add(ctx, up, b_up); }
+        cur = (act == FfnActivation::ReluSqr)
+            ? ggml_sqr(ctx, ggml_relu(ctx, up))
+            : ggml_gelu(ctx, up);
+        set_indexed_name(cur, "ffn_act", layer_idx);
+        cur = ggml_mul_mat(ctx, w_down, cur);
+        if (b_down) { cur = ggml_add(ctx, cur, b_down); }
+        return cur;
+    }
     if (!w_gate && w_up && act == FfnActivation::SwiGlu) {
         // Fused [gate | up] projection (phi3.cpp:52,133-138).
         ggml_tensor * up = ggml_mul_mat(ctx, w_up, cur);
@@ -193,7 +402,8 @@ ggml_tensor * build_moe_ffn(
         ggml_tensor *        override_up_exps,
         ggml_tensor *        override_down_exps,
         ggml_tensor *        override_gu_exps,
-        ggml_tensor *        override_down_s) {
+        ggml_tensor *        override_down_s,
+        float                router_logit_softcap) {
     const int64_t n_embd   = cur->ne[0];
     const int64_t n_tokens = cur->ne[1];
     const int64_t n_exp    = moe.n_expert;
@@ -204,6 +414,9 @@ ggml_tensor * build_moe_ffn(
     set_indexed_name(logits, "ffn_moe_logits", layer_idx);
     if (lw.ffn_gate_inp_b) {
         logits = ggml_add(ctx, logits, lw.ffn_gate_inp_b);
+    }
+    if (router_logit_softcap > 0.0f) {
+        logits = build_softcap(ctx, logits, router_logit_softcap);
     }
 
     ggml_tensor * probs = nullptr;

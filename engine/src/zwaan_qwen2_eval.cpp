@@ -1,6 +1,7 @@
 // Zwaan Native Qwen2 / Hybrid Runner — Microbatch Execution (Z1 / Z2 / Z4.2).
 // Zero llama.cpp dependencies (uses libggml compute substrate).
 
+#include "zwaan_arch_ops.h"
 #include "zwaan_hybrid_ops.h"
 #include "zwaan_qwen2_runner.h"
 #include "zwaan_repack_loader.h"
@@ -471,7 +472,9 @@ ExecResult Qwen2Runner::eval_ubatch(
 
     // Helper: non-blocking async H2D from pinned host memory when tensor is on GPU (zero extra syncs!).
     auto set_input_pinned = [&](ggml_tensor * t, const void * pinned_src, size_t offset, size_t nbytes) {
-        if (!t || nbytes == 0) { return; }
+// [Z10F-DENSE-BEGIN]
+        if (!t || !t->buffer || nbytes == 0) { return; }
+// [Z10F-DENSE-END]
         ggml_backend_t be = ggml_backend_sched_get_tensor_backend(sched_, t);
         if (be && be == gpu_backend_ && pinned_logits_.is_pinned()) {
             ggml_backend_tensor_set_async(be, t, pinned_src, offset, nbytes);
@@ -516,6 +519,16 @@ ExecResult Qwen2Runner::eval_ubatch(
     }
     std::memcpy(pinned_kv_idxs_.data(), plan_kv_idxs.data(), idx_bytes);
     set_input_pinned(gh.inp_pos, pinned_pos_.data(), 0, pos_bytes);
+// [Z10F-DENSE-BEGIN]
+    if (gh.inp_attn_scale) {
+        const size_t sc_bytes = static_cast<size_t>(n_tokens) * sizeof(float);
+        pinned_attn_scale_.ensure_bytes(sc_bytes);
+        ops::fill_attn_temp_scale(plan_positions.data(), n_tokens,
+                                  arch.attn_temp_scale, arch.attn_temp_offset,
+                                  arch.attn_temp_floor_scale, pinned_attn_scale_.as<float>());
+        set_input_pinned(gh.inp_attn_scale, pinned_attn_scale_.data(), 0, sc_bytes);
+    }
+// [Z10F-DENSE-END]
     set_input_pinned(gh.inp_kv_idxs, pinned_kv_idxs_.data(), 0, idx_bytes);
     if (gh.inp_kv_idxs_swa) {
         pinned_kv_idxs_swa_.ensure_bytes(idx_bytes);
@@ -581,7 +594,13 @@ ExecResult Qwen2Runner::eval_ubatch(
             const int32_t s_i = plan_seq_ids[static_cast<size_t>(i)];
             const int32_t p_i = plan_positions[static_cast<size_t>(i)];
             if (s_i < 0 || static_cast<size_t>(s_i) >= n_seq_cap || p_i < 0) { continue; }
-            const int32_t p_min = (swa_window > 0) ? std::max<int32_t>(0, p_i - static_cast<int32_t>(swa_window) + 1) : 0;
+// [Z10F-DENSE-BEGIN]
+            const int32_t p_min = (swa_window > 0)
+                ? (arch.swa_chunked
+                    ? (p_i / static_cast<int32_t>(swa_window)) * static_cast<int32_t>(swa_window)
+                    : std::max<int32_t>(0, p_i - static_cast<int32_t>(swa_window) + 1))
+                : 0;
+// [Z10F-DENSE-END]
             auto & slots = pkv_slot_cache_[static_cast<size_t>(s_i)];
             if (!pkv_slot_cached_[static_cast<size_t>(s_i)]) {
                 pkv_.seq_block_slots(s_i, slots);
@@ -616,7 +635,13 @@ ExecResult Qwen2Runner::eval_ubatch(
         for (int32_t i = 0; i < n_tokens; ++i) {
             ElemT * row = mptr + static_cast<size_t>(i) * static_cast<size_t>(eff_n_kv);
             const int32_t p_i = plan_positions[static_cast<size_t>(i)];
-            const int32_t p_min = (swa_window > 0) ? std::max<int32_t>(0, p_i - static_cast<int32_t>(swa_window) + 1) : 0;
+// [Z10F-DENSE-BEGIN]
+            const int32_t p_min = (swa_window > 0)
+                ? (arch.swa_chunked
+                    ? (p_i / static_cast<int32_t>(swa_window)) * static_cast<int32_t>(swa_window)
+                    : std::max<int32_t>(0, p_i - static_cast<int32_t>(swa_window) + 1))
+                : 0;
+// [Z10F-DENSE-END]
             if (use_ring) {
                 for (int32_t c = 0; c < eff_n_kv; ++c) {
                     const int32_t cp = kv_.swa_cell_pos(c);

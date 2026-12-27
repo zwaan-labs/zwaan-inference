@@ -32,6 +32,13 @@ struct Qwen2LayerWeights {
     ggml_tensor * attn_q_norm        = nullptr;
     ggml_tensor * attn_k_norm        = nullptr;
     ggml_tensor * attn_post_norm     = nullptr;
+// [Z10F-DENSE-BEGIN]
+    ggml_tensor * attn_norm_2        = nullptr;
+    ggml_tensor * attn_norm_2_b      = nullptr;
+    ggml_tensor * attn_q_norm_b      = nullptr;
+    ggml_tensor * attn_k_norm_b      = nullptr;
+    ggml_tensor * ffn_norm_exps      = nullptr;
+// [Z10F-DENSE-END]
     ggml_tensor * wqkv_dense         = nullptr; // fused attn_qkv.weight (phi3/phimoe/mistral3/openai-moe)
     ggml_tensor * bqkv_dense         = nullptr;
     ggml_tensor * wq                 = nullptr;
@@ -242,6 +249,11 @@ public:
     ggml_backend_dev_t             gpu_device() const { return gpu_device_; }
 
     ggml_tensor * tok_embd() const { return tok_embd_; }
+// [Z10F-DENSE-BEGIN]
+    ggml_tensor * pos_embd() const { return pos_embd_; }
+    ggml_tensor * tok_norm() const { return tok_norm_; }
+    ggml_tensor * tok_norm_b() const { return tok_norm_b_; }
+// [Z10F-DENSE-END]
     ggml_tensor * output_norm() const { return output_norm_; }
     ggml_tensor * output_norm_b() const { return output_norm_b_; }
     ggml_tensor * output() const { return output_; }
@@ -273,6 +285,11 @@ private:
     WeightMaterializeStats               stats_{};
 
     ggml_tensor *                        tok_embd_             = nullptr;
+// [Z10F-DENSE-BEGIN]
+    ggml_tensor *                        pos_embd_             = nullptr;
+    ggml_tensor *                        tok_norm_             = nullptr;
+    ggml_tensor *                        tok_norm_b_           = nullptr;
+// [Z10F-DENSE-END]
     ggml_tensor *                        output_norm_          = nullptr;
     ggml_tensor *                        output_norm_b_        = nullptr;
     ggml_tensor *                        output_               = nullptr;

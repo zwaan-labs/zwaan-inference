@@ -92,6 +92,10 @@ target_include_directories(zwaan_native_core_objs
 add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_arch_desc.cpp
     src/zwaan_arch_dense_moe_desc.cpp
+# [Z10F-DENSE-BEGIN]
+    src/zwaan_arch_catalog_dense.cpp
+    src/zwaan_arch_catalog_moe.cpp
+# [Z10F-DENSE-END]
     src/zwaan_arch_hybrid_desc.cpp
     src/zwaan_arch_mla.cpp
     src/zwaan_arch_ops.cpp

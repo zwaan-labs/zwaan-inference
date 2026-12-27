@@ -293,7 +293,9 @@ ExecResult Qwen2Runner::create(
         pcfg.type_v_per_layer    = eff_kv_v;
         pcfg.sliding_window      = arch.sliding_window;
         pcfg.is_swa_layer        = arch.is_swa_layer;
-        pcfg.enable_swa_reclaim  = pkv_cap.swa_reclaim_supported;
+// [Z10F-DENSE-BEGIN]
+        pcfg.enable_swa_reclaim  = pkv_cap.swa_reclaim_supported && !arch.swa_chunked;
+// [Z10F-DENSE-END]
         pcfg.kv_offload          = use_gpu_kv;
         pcfg.flash_attn          = r->use_flash_attn_;
         pcfg.use_pinned_host     = cfg.paged_pinned_host;
@@ -343,7 +345,9 @@ ExecResult Qwen2Runner::create(
         kv_cfg.sliding_window = arch.sliding_window;
         kv_cfg.n_ubatch = r->cfg_.n_ubatch;
         kv_cfg.is_swa_layer = arch.is_swa_layer;
-        kv_cfg.enable_swa_ring = arch.any_swa_layer && (cfg.n_seq_max == 1);
+// [Z10F-DENSE-BEGIN]
+        kv_cfg.enable_swa_ring = arch.any_swa_layer && !arch.swa_chunked && (cfg.n_seq_max == 1);
+// [Z10F-DENSE-END]
         {
             const char * env_rd = std::getenv("ZWAAN_KV_ROT_DISABLE");
             kv_cfg.enable_kv_rotation = !(env_rd && std::strcmp(env_rd, "1") == 0);

@@ -308,7 +308,8 @@ void split_tekken_range(
         size_t                        lo,
         size_t                        hi,
         bool                          num3_right,
-        RangeVec &                    out) {
+        RangeVec &                    out,
+        bool                          gpt4o_mode = false) {
     auto is_lm = [](uint32_t cp) { return unicode::is_letter(cp) || is_unicode_mark(cp); };
     auto is_not_az_lower = [is_lm](uint32_t cp) { return is_lm(cp) && !(cp >= 'a' && cp <= 'z'); };
     auto is_not_az_upper = [is_lm](uint32_t cp) { return is_lm(cp) && !(cp >= 'A' && cp <= 'Z'); };
@@ -354,11 +355,19 @@ void split_tekken_range(
         size_t end = i;
         if (const size_t wlen = match_word(i); wlen > 0) {
             end = i + wlen;
+            if (gpt4o_mode) { end += match_en_contraction(cpts, end, hi, true); }
             out.emplace_back(i, end);
             i = end;
             continue;
         }
         if (unicode::is_number(cpts[i])) {
+            if (gpt4o_mode) {
+                end = i + 1;
+                while (end < hi && (end - i) < 3 && unicode::is_number(cpts[end])) { ++end; }
+                out.emplace_back(i, end);
+                i = end;
+                continue;
+            }
             if (!num3_right) {
                 end = i + 1;
                 out.emplace_back(i, end);
@@ -516,6 +525,35 @@ void pretokenize_default_bpe(const std::string & text, std::vector<std::string> 
     emit_ranges(text, offs, pass2, out);
 }
 
+void pretokenize_bloom(const std::string & text, std::vector<std::string> & out) {
+    std::vector<uint32_t> cpts;
+    std::vector<size_t> offs;
+    decode_utf8_with_offsets(text, cpts, offs);
+    auto is_stop = [](uint32_t cp) {
+        if (unicode::is_whitespace(cp)) { return true; }
+        switch (cp) {
+            case '.': case ',': case '!': case '?':
+            case 0x2026u: case 0x3002u: case 0xFF0Cu: case 0x3001u:
+            case 0x0964u: case 0x06D4u: case 0x060Cu: case ')':
+                return true;
+            default:
+                return false;
+        }
+    };
+    RangeVec ranges;
+    size_t i = 0;
+    while (i < cpts.size()) {
+        size_t j = i;
+        if (cpts[j] == ' ' && j + 1 < cpts.size() && !is_stop(cpts[j + 1])) { ++j; }
+        if (!is_stop(cpts[j])) {
+            while (j < cpts.size() && !is_stop(cpts[j])) { ++j; }
+            ranges.emplace_back(i, j);
+        }
+        i = (j > i) ? j : (i + 1);
+    }
+    emit_ranges(text, offs, ranges, out);
+}
+
 void pretokenize_newlines_only(const std::string & text, std::vector<std::string> & out) {
     size_t i = 0;
     const size_t n = text.size();
@@ -560,10 +598,11 @@ bool resolve_bpe_pre_kind(
     out_bos_null      = false;
     out_prepend       = MetaspacePrepend::Never;
 
-    if (pre_name.empty() || pre_name == "default") {
+    if (pre_name.empty() || pre_name == "default" || pre_name == "falcon") {
         out_pre = PreKind::Default;
     } else if (pre_name == "qwen2" || pre_name == "deepseek-r1-qwen" || pre_name == "kormo" ||
-               pre_name == "f2llmv2" || pre_name == "domyn-edge") {
+               pre_name == "f2llmv2" || pre_name == "domyn-edge" ||
+               pre_name == "bailingmoe" || pre_name == "bailingmoe2") {
         out_pre = PreKind::Qwen2;
         out_clean_spaces = false;
     } else if (pre_name == "stablelm2" || pre_name == "hunyuan" || pre_name == "solar-open") {
@@ -638,6 +677,11 @@ bool resolve_bpe_pre_kind(
         out_escape_ws = true;
         out_raw_utf8 = true;
         out_clean_spaces = (pre_name == "domyn-small");
+    } else if (pre_name == "bloom") {
+        out_pre = PreKind::Bloom;
+    } else if (pre_name == "gpt-4o" || pre_name == "llama4" || pre_name == "minimax-m2") {
+        out_pre = PreKind::Gpt4o;
+        out_clean_spaces = (pre_name != "minimax-m2");
     } else if (pre_name == "mmbert") {
         out_pre = PreKind::Gemma4;
         out_escape_ws = true;
@@ -670,6 +714,7 @@ void pretokenize_family(
         return;
     }
     if (pre == PreKind::Default)       { pretokenize_default_bpe(text, out_words); return; }
+    if (pre == PreKind::Bloom)         { pretokenize_bloom(text, out_words); return; }
     if (pre == PreKind::DeepseekLlm)   { pretokenize_deepseek_llm(text, out_words); return; }
     if (pre == PreKind::DeepseekCoder) { pretokenize_deepseek_coder(text, out_words); return; }
 
@@ -704,6 +749,9 @@ void pretokenize_family(
             break;
         case PreKind::TekkenNum3:
             split_tekken_range(cpts, 0, cpts.size(), true, ranges);
+            break;
+        case PreKind::Gpt4o:
+            split_tekken_range(cpts, 0, cpts.size(), false, ranges, true);
             break;
         case PreKind::DeepseekV3: {
             RangeVec r = {{0, cpts.size()}};

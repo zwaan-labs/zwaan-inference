@@ -415,6 +415,9 @@ private:
         ggml_tensor *  inp_rs_write  = nullptr; // [n_seqs] I64 for recurrent set_rows
         ggml_tensor *  inp_ple_rows  = nullptr; // [ple_n_heads * n_tokens] I32
         ggml_tensor *  inp_ple_raw   = nullptr; // raw quantized PLE rows when ple_storage_active_
+// [Z10F-DENSE-BEGIN]
+        ggml_tensor *  inp_attn_scale = nullptr; // [1, 1, n_tokens] F32 attn temp tuning
+// [Z10F-DENSE-END]
         qsa::QsaGraphInputs qsa{};
         ggml_tensor *  logits        = nullptr;
         ggml_tensor *  argmax        = nullptr; // GPU greedy argmax [1] I32
@@ -643,6 +646,9 @@ private:
     PinnedHostBuf             pinned_rs_write_;
     PinnedHostBuf             pinned_ple_rows_;
     PinnedHostBuf             pinned_ple_raw_;
+// [Z10F-DENSE-BEGIN]
+    PinnedHostBuf             pinned_attn_scale_;
+// [Z10F-DENSE-END]
     PinnedHostBuf             pinned_qsa_pool_cells_;
     PinnedHostBuf             pinned_qsa_pool_idxs_;
     PinnedHostBuf             pinned_qsa_pool_mask_;

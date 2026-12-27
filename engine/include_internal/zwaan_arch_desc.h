@@ -39,6 +39,49 @@ enum class ArchKind : uint8_t {
     Mistral3    = 19,
     OpenAiMoe   = 20,
     DeepSeek2   = 21,
+// [Z10F-DENSE-BEGIN]
+    Llama4       = 22,
+    GemmaDense   = 23,
+    Phi2         = 24,
+    Gpt2         = 25,
+    GptNeoX      = 26,
+    OlmoDense    = 27,
+    Granite      = 28,
+    ChatGlm      = 29,
+    Glm4         = 30,
+    Glm4Moe      = 31,
+    CommandR     = 32,
+    Cohere2      = 33,
+    SmolLm3      = 34,
+    Falcon       = 35,
+    StarCoder    = 36,
+    StarCoder2   = 37,
+    InternLm2    = 38,
+    Baichuan     = 39,
+    Mpt          = 40,
+    Bloom        = 41,
+    StableLm     = 42,
+    Exaone       = 43,
+    Exaone4      = 44,
+    OpenElm      = 45,
+    Jais         = 46,
+    Orion        = 47,
+    Xverse       = 48,
+    Plamo        = 49,
+    CodeShell    = 50,
+    Refact       = 51,
+    Mellum       = 52,
+    DeepSeek1    = 53,
+    MiniMaxM2    = 54,
+    HunyuanDense = 55,
+    HunyuanMoe   = 56,
+    Dbrx         = 57,
+    Grok         = 58,
+    Arctic       = 59,
+    BailingMoe   = 60,
+    BailingMoe2  = 61,
+    Nemotron     = 62,
+// [Z10F-DENSE-END]
 // [Z10F-HYBRID-BEGIN]
     Mamba         = 64,
     Mamba2        = 65,
@@ -85,6 +128,10 @@ enum class FfnActivation : uint8_t {
     GeGluQuick = 3,
     ReGlu      = 4,
     SwiGluOai  = 5,
+// [Z10F-DENSE-BEGIN]
+    Gelu       = 6, // non-gated: down(gelu(up(x)))
+    ReluSqr    = 7, // non-gated: down(relu(up(x))^2)
+// [Z10F-DENSE-END]
 };
 
 enum class RopeScalingType : uint8_t {
@@ -243,6 +290,17 @@ struct LayerTensorFlags {
     bool has_moe_down_exp_bias  = false;
     bool has_mla_q_a            = false;
     bool has_mla_split_kv_b     = false;
+// [Z10F-DENSE-BEGIN]
+    bool has_attn_norm_2        = false;
+    bool has_attn_norm_2_bias   = false;
+    bool has_q_norm_bias        = false;
+    bool has_k_norm_bias        = false;
+    bool has_ffn_norm_exps      = false;
+    bool has_dense_ffn_with_moe = false;
+    bool has_attn_out_norm_as_ffn  = false;
+    bool has_attn_out_norm_as_post = false;
+    bool has_layer_out_norm_as_post = false;
+// [Z10F-DENSE-END]
 };
 
 using LayerBiasFlags = LayerTensorFlags;
@@ -298,6 +356,44 @@ struct ModelArchDesc {
     bool          has_attn_post_norm_only = false; // openai-moe: attn_post_norm before MoE, no ffn_norm/post_ffw_norm
     float         attn_temp_scale       = 0.0f;
     int64_t       attn_temp_floor_scale = 0;
+// [Z10F-DENSE-BEGIN]
+    float         attn_temp_offset      = 0.0f;
+    float         residual_scale        = 1.0f;
+    float         logit_scale           = 1.0f;
+    float         router_logit_softcap  = 0.0f;
+    float         max_alibi_bias        = 0.0f;
+    int64_t       moe_layer_step        = 0;
+    bool          swa_chunked           = false;
+    bool          use_pos_embd          = false;
+    bool          pos_embd_optional     = false;
+    bool          has_pos_embd          = false;
+    bool          has_tok_norm          = false;
+    bool          tok_embd_fallback_out = false;
+    bool          norm_no_weight        = false;
+    bool          has_output_norm       = true;
+    bool          output_norm_optional  = false;
+    bool          attn_norm_optional    = false;
+    bool          ffn_norm_optional     = false;
+    bool          parallel_residual     = false;
+    bool          parallel_uses_attn_norm = false;
+    bool          parallel_moe_from_inp = false;
+    bool          grok_moe_dense_blend  = false;
+    bool          qk_norm_no_weight     = false;
+    bool          qk_norm_after_rope    = false;
+    bool          qk_norm_optional      = false;
+    bool          qk_norm_per_head_2d   = false;
+    bool          qk_norm_layer_norm    = false;
+    bool          use_fused_ffn_up_always = false;
+    bool          attn_post_norm_after_res = false;
+    bool          ffn_use_attn_out_norm = false;
+    bool          attn_post_use_attn_out_norm = false;
+    bool          ffn_post_use_layer_out_norm = false;
+    bool          use_attn_qkv_2d_heads = false;
+    std::vector<uint8_t> use_rope_layer;
+    std::vector<int64_t> n_head_per_layer;
+    std::vector<int64_t> n_ff_per_layer;
+    std::vector<int64_t> n_ff_exp_per_layer;
+// [Z10F-DENSE-END]
     RopeScalingSpec rope_scaling;
     bool          any_qkv_bias          = false;
     bool          any_wo_bias           = false;
@@ -312,6 +408,28 @@ struct ModelArchDesc {
         return (il >= 0 && il < static_cast<int64_t>(n_head_kv_per_layer.size()))
             ? n_head_kv_per_layer[static_cast<size_t>(il)] : n_head_kv;
     }
+// [Z10F-DENSE-BEGIN]
+    int64_t head_at(int64_t il) const {
+        return (il >= 0 && il < static_cast<int64_t>(n_head_per_layer.size()))
+            ? n_head_per_layer[static_cast<size_t>(il)] : n_head;
+    }
+    int64_t ff_at(int64_t il) const {
+        return (il >= 0 && il < static_cast<int64_t>(n_ff_per_layer.size()))
+            ? n_ff_per_layer[static_cast<size_t>(il)] : n_ff;
+    }
+    int64_t ff_exp_at(int64_t il) const {
+        return (il >= 0 && il < static_cast<int64_t>(n_ff_exp_per_layer.size()) &&
+                n_ff_exp_per_layer[static_cast<size_t>(il)] > 0)
+            ? n_ff_exp_per_layer[static_cast<size_t>(il)] : moe.n_ff_exp;
+    }
+    bool use_rope_at(int64_t il) const {
+        if (rope_mode == RopeMode::None) { return false; }
+        if (!use_rope_layer.empty() && il >= 0 && il < static_cast<int64_t>(use_rope_layer.size())) {
+            return use_rope_layer[static_cast<size_t>(il)] != 0;
+        }
+        return true;
+    }
+// [Z10F-DENSE-END]
 
     int64_t head_dim_k_at(int64_t il) const {
         return (il >= 0 && il < static_cast<int64_t>(head_dim_k_per_layer.size()))
@@ -414,6 +532,16 @@ ArchValidationResult validate_mla_arch_and_tensors(
 ArchValidationResult validate_hybrid_arch_and_tensors(
     const NativeGgufModel & model,
     ModelArchDesc &         out_desc);
+// [Z10F-DENSE-BEGIN]
+const char * catalog_arch_kind_name(ArchKind kind);
+bool try_map_catalog_dense_profile(const NativeGgufModel & model, ModelArchDesc & d, std::string & err, bool & handled);
+bool try_map_catalog_moe_profile(const NativeGgufModel & model, ModelArchDesc & d, std::string & err, bool & handled);
+bool allow_catalog_partial_rope(ArchKind kind);
+bool allow_catalog_grouped_moe(const std::string & arch);
+bool catalog_moe_uses_n_ff_directly(ArchKind kind);
+ArchValidationResult finalize_catalog_arch_hparams(const NativeGgufModel & model, ModelArchDesc & d);
+ArchValidationResult finalize_catalog_moe_hparams(const NativeGgufModel & model, ModelArchDesc & d);
+// [Z10F-DENSE-END]
 } // namespace detail
 
 inline bool is_mla_arch(ArchKind kind) {

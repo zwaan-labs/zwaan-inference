@@ -724,7 +724,7 @@ void test_fail_closed_contracts() {
     const std::vector<std::string> unsupported = {
         "qwen3.8", "gemma3n", "mamba", "mamba2", "rwkv6", "rwkv7", "jamba",
         "falcon-h1", "nemotron-h", "inkling2", "inkling2-moe", "kimi-linear",
-        "kimi-k3", "glm4", "glm4moe", "glm-dsa", "bitnet", "llama4",
+        "kimi-k3", "glm-dsa", "bitnet",
         "deepseek32", "deepseek4"
     };
     for (const auto & a : unsupported) {
@@ -780,18 +780,22 @@ void test_fail_closed_contracts() {
         check(!r.ok && r.error.find("attn_kv_b") != std::string::npos, "fail-closed ds2 legacy kv_b");
     }
 
-    // mistral3 attention.temperature_scale rejected fail-closed
+    // mistral3 attention.temperature_scale now supported via inp_attn_scale (llama-graph.cpp:339-341)
     {
         GgufBuilder gb;
         init_common_meta(gb, "mistral3", 1, 64, 64, 4, 2, 16, 64, 64);
         gb.set_f32("mistral3.attention.temperature_scale", 0.1f);
+        gb.set_u32("mistral3.rope.scaling.original_context_length", 64);
         const std::string p = tmp_dir().file("m3_temp.gguf");
         check(gb.write(p), "write m3 temp");
         std::unique_ptr<NativeGgufModel> g;
         check(NativeGgufModel::open(p, {}, g).ok(), "open m3 temp");
         ModelArchDesc d;
         auto r = extract_and_validate_arch(*g, d);
-        check(!r.ok && r.error.find("temperature_scale") != std::string::npos, "fail-closed mistral3 temp_scale");
+        check(!r.ok && r.error.find("missing required tensor") != std::string::npos,
+              "mistral3 temp_scale accepted metadata and validates tensors: " + r.error);
+        check(std::fabs(d.attn_temp_scale - 0.1f) < 1e-6f && d.attn_temp_floor_scale == 64 && d.attn_temp_offset == 0.0f,
+              "mistral3 temp_scale parsed correctly");
     }
 }
 

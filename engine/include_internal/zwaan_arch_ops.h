@@ -28,8 +28,9 @@ ggml_tensor * build_norm(
     float          eps);
 
 // Apply optional Q or K normalization:
-// - per-head norm when weight->ne[0] == head_dim
-// - full-width norm (OLMo2/OLMoE style) when weight->ne[0] == n_head * head_dim
+// - weightless L2/RMS norm when no_weight == true (Llama 4)
+// - per-head 1D [head_dim] or 2D [head_dim, n_heads] norm
+// - full-width norm (OLMo2/OLMoE/MPT/MiniMax-M2) when weight->ne[0] == n_head * head_dim
 ggml_tensor * build_qk_norm(
     ggml_context * ctx,
     ggml_tensor *  x_3d,
@@ -38,7 +39,43 @@ ggml_tensor * build_qk_norm(
     float          eps,
     int64_t        head_dim,
     int64_t        n_heads,
-    int64_t        n_tokens);
+    int64_t        n_tokens,
+    ggml_tensor *  bias = nullptr,
+    bool           no_weight = false);
+
+// Fill Llama 4 / Mistral3 / DeepSeek2 attention temperature tuning scale factors:
+// log(floor((pos + offset) / floor_scale) + 1.0) * temp_scale + 1.0 (llama-graph.cpp:339-341).
+void fill_attn_temp_scale(
+    const int32_t * pos,
+    int32_t         n_tokens,
+    float           temp_scale,
+    float           temp_offset,
+    int64_t         floor_scale,
+    float *         dst);
+
+// Reusable dense/GQA/MQA/MHA attention block (extracted from zwaan_qwen2_graph.cpp).
+ggml_tensor * build_dense_layer_attn(
+    ggml_context *        ctx,
+    ggml_cgraph *         gf,
+    ggml_tensor *         cur,
+    const LayerWeights &  lw,
+    const ModelArchDesc & arch,
+    int64_t               il,
+    bool                  is_swa,
+    int32_t               cur_n_rows,
+    int32_t               layer_n_kv,
+    ggml_tensor *         cur_pos,
+    ggml_tensor *         layer_kv_idxs,
+    ggml_tensor *         layer_mask,
+    ggml_tensor *         kv_k_dst,
+    ggml_tensor *         kv_v_dst,
+    ggml_tensor *         kv_k_read,
+    ggml_tensor *         kv_v_read,
+    ggml_tensor *         k_rot,
+    ggml_tensor *         v_rot,
+    ggml_tensor *         eff_rope_factors,
+    ggml_tensor *         inp_attn_scale,
+    bool                  use_flash_attn);
 
 // RoPE supporting Normal, NeoX, IMRoPE (multi-section interleaved), optional frequency factors,
 // linear/YaRN/LongRoPE scaling parameters, and None (no-op).
@@ -113,7 +150,8 @@ ggml_tensor * build_moe_ffn(
     ggml_tensor *        override_up_exps   = nullptr,
     ggml_tensor *        override_down_exps = nullptr,
     ggml_tensor *        override_gu_exps   = nullptr,
-    ggml_tensor *        override_down_s    = nullptr);
+    ggml_tensor *        override_down_s    = nullptr,
+    float                router_logit_softcap = 0.0f);
 
 } // namespace zwaan::native::ops
 
@@ -138,6 +176,7 @@ ggml_tensor * build_mla_attention(
     bool                 use_flash_attn,
     int32_t              n_tokens,
     int32_t              layer_idx,
-    ggml_tensor *        rope_factors = nullptr);
+    ggml_tensor *        rope_factors = nullptr,
+    ggml_tensor *        inp_attn_scale = nullptr);
 
 } // namespace zwaan::native::mla

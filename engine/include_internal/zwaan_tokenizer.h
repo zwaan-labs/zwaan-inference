@@ -87,6 +87,8 @@ enum class PreKind : uint8_t {
     TekkenNum3,
     ChatGlm4,
     Gemma4,
+    Bloom,
+    Gpt4o,
 };
 
 enum class MetaspacePrepend : uint8_t {

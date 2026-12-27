@@ -27,6 +27,12 @@ enum class ChatFamily {
     Zephyr,
     DeepSeek2,
     DeepSeek3,
+    Llama4,
+    CommandR,
+    ChatGlm4,
+    Granite,
+    Exaone3,
+    Exaone4,
 };
 
 inline bool contains(const std::string & hay, const char * needle) {
@@ -52,6 +58,12 @@ ChatFamily detect_family_override(const std::string & ov) {
     if (ov == "zephyr")            { return ChatFamily::Zephyr; }
     if (ov == "deepseek2")         { return ChatFamily::DeepSeek2; }
     if (ov == "deepseek3")         { return ChatFamily::DeepSeek3; }
+    if (ov == "llama4")            { return ChatFamily::Llama4; }
+    if (ov == "command-r" || ov == "cohere2") { return ChatFamily::CommandR; }
+    if (ov == "glm4" || ov == "chatglm4") { return ChatFamily::ChatGlm4; }
+    if (ov == "granite")           { return ChatFamily::Granite; }
+    if (ov == "exaone" || ov == "exaone3") { return ChatFamily::Exaone3; }
+    if (ov == "exaone4")           { return ChatFamily::Exaone4; }
     return ChatFamily::Unknown;
 }
 
@@ -71,6 +83,21 @@ ChatFamily detect_family_from_jinja(const std::string & tmpl) {
     if (contains(tmpl, "<start_of_turn>")) { return ChatFamily::Gemma3; }
     if (contains(tmpl, "<|start_header_id|>") && contains(tmpl, "<|end_header_id|>")) {
         return ChatFamily::Llama3;
+    }
+    if (contains(tmpl, "<|header_start|>") && contains(tmpl, "<|header_end|>")) {
+        return ChatFamily::Llama4;
+    }
+    if (contains(tmpl, "<|START_OF_TURN_TOKEN|>") && contains(tmpl, "<|USER_TOKEN|>")) {
+        return ChatFamily::CommandR;
+    }
+    if (contains(tmpl, "[gMASK]<sop>")) {
+        return ChatFamily::ChatGlm4;
+    }
+    if (contains(tmpl, "<|start_of_role|>")) {
+        return ChatFamily::Granite;
+    }
+    if (contains(tmpl, "[|system|]") && contains(tmpl, "[|assistant|]") && contains(tmpl, "[|endofturn|]")) {
+        return contains(tmpl, "[|tool|]") ? ChatFamily::Exaone4 : ChatFamily::Exaone3;
     }
     if (tmpl.rfind("mistral", 0) == 0 || contains(tmpl, "[INST]")) {
         if (contains(tmpl, "[SYSTEM_PROMPT]")) {
@@ -365,6 +392,53 @@ TokenizerResult render_chat_template(
                 }
             }
             if (add_assistant) { out_prompt += "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>"; }
+            break;
+        case ChatFamily::Llama4:
+            for (const auto & m : messages) {
+                out_prompt += "<|header_start|>" + m.role + "<|header_end|>\n\n" +
+                              trim_ascii_ws(m.content) + "<|eot|>";
+            }
+            if (add_assistant) { out_prompt += "<|header_start|>assistant<|header_end|>\n\n"; }
+            break;
+        case ChatFamily::CommandR:
+            for (const auto & m : messages) {
+                const char * tok = (m.role == "system") ? "<|SYSTEM_TOKEN|>"
+                                 : (m.role == "user")   ? "<|USER_TOKEN|>"
+                                 : (m.role == "assistant") ? "<|CHATBOT_TOKEN|>" : nullptr;
+                if (tok) {
+                    out_prompt += "<|START_OF_TURN_TOKEN|>";
+                    out_prompt += tok;
+                    out_prompt += trim_ascii_ws(m.content) + "<|END_OF_TURN_TOKEN|>";
+                }
+            }
+            if (add_assistant) { out_prompt += "<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>"; }
+            break;
+        case ChatFamily::ChatGlm4:
+            out_prompt += "[gMASK]<sop>";
+            for (const auto & m : messages) {
+                out_prompt += "<|" + m.role + "|>\n" + m.content;
+            }
+            if (add_assistant) { out_prompt += "<|assistant|>\n"; }
+            break;
+        case ChatFamily::Granite:
+            for (const auto & m : messages) {
+                out_prompt += "<|start_of_role|>" + m.role + "<|end_of_role|>";
+                if (m.role == "assistant_tool_call") { out_prompt += "<|tool_call|>"; }
+                out_prompt += m.content + "<|end_of_text|>\n";
+            }
+            if (add_assistant) { out_prompt += "<|start_of_role|>assistant<|end_of_role|>"; }
+            break;
+        case ChatFamily::Exaone3:
+        case ChatFamily::Exaone4:
+            for (const auto & m : messages) {
+                if (m.role == "system")         { out_prompt += "[|system|]" + trim_ascii_ws(m.content) + "[|endofturn|]\n"; }
+                else if (m.role == "user")      { out_prompt += "[|user|]" + trim_ascii_ws(m.content) + "\n"; }
+                else if (m.role == "assistant") { out_prompt += "[|assistant|]" + trim_ascii_ws(m.content) + "[|endofturn|]\n"; }
+                else if (m.role == "tool" && fam == ChatFamily::Exaone4) {
+                    out_prompt += "[|tool|]" + trim_ascii_ws(m.content) + "[|endofturn|]\n";
+                }
+            }
+            if (add_assistant) { out_prompt += "[|assistant|]"; }
             break;
         default:
             return {false, "unsupported chat template family"};

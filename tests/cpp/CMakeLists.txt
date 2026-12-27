@@ -40,6 +40,10 @@ if(NOT WIN32)
     zwaan_add_native_cpp_test(test_zwaan_z8_tokenizer "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z8_tokenizer.cpp")
     zwaan_add_native_cpp_test(test_zwaan_z8_arch_expansion "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z8_arch_expansion.cpp")
     target_link_libraries(test_zwaan_z8_arch_expansion PRIVATE zwaan_native_engine)
+# [Z10F-DENSE-BEGIN]
+    zwaan_add_native_cpp_test(test_zwaan_arch_dense_moe_expanded "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_arch_dense_moe_expanded.cpp")
+    target_link_libraries(test_zwaan_arch_dense_moe_expanded PRIVATE zwaan_native_engine)
+# [Z10F-DENSE-END]
     zwaan_add_native_cpp_test(z8_eval_metrics "${ZWAAN_REPO_ROOT}/tools/validation/z8_eval_metrics.cpp")
     target_link_libraries(z8_eval_metrics PRIVATE zwaan_native_engine)
 endif()

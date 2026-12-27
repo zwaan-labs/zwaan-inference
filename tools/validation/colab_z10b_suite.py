@@ -429,7 +429,7 @@ def main() -> int:
     cand_tar = out_dir / "src_cand.tar.gz"
     base_tar = out_dir / "src_base.tar.gz"
     src_meta_path = out_dir / "src_meta.json"
-    archive_paths = ("engine", "include", "tests/cpp", "tools/bench")
+    archive_paths = ("engine", "include", "tests/cpp", "tools")
     subprocess.check_call(["git", "-C", str(args.repo), "archive", "--format=tar.gz", "-o", str(cand_tar), "HEAD", *archive_paths])
     subprocess.check_call(["git", "-C", str(args.repo), "archive", "--format=tar.gz", "-o", str(base_tar), BASE_SHA, *archive_paths])
     src_meta = {

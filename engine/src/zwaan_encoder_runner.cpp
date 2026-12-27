@@ -90,16 +90,19 @@ zwaan_status_t EncoderRunner::create(
     }
 
     // Some HF ModernBERT GGUFs label general.architecture="bert" while shipping ModernBERT tensors
-    // (no position_embd, fused attn_qkv, pre-norm ffn_norm, no post-norm attn_output_norm).
-    std::string alt_p;
-    if (r->arch_ == ZWAAN_ENCODE_ARCH_BERT &&
-        !gguf->find_tensor("position_embd.weight") &&
-        gguf->find_tensor("blk.0.attn_qkv.weight") &&
-        gguf->find_tensor("blk.0.ffn_norm.weight") &&
-        !gguf->find_tensor("blk.0.attn_output_norm.weight")) {
-        r->arch_ = ZWAAN_ENCODE_ARCH_MODERN_BERT;
-        r->kind_ = ArchKind::ModernBert;
-        alt_p = "modern-bert";
+    // and/or modern-bert.* / modernbert.* metadata keys.
+    std::vector<std::string> alt_ps;
+    if (r->arch_ == ZWAAN_ENCODE_ARCH_BERT) {
+        alt_ps = {"modern-bert", "modernbert"};
+        const bool mb_tensors = !gguf->find_tensor("position_embd.weight") &&
+                                (gguf->find_tensor("blk.0.attn_qkv.weight") ||
+                                 (gguf->find_tensor("blk.0.ffn_norm.weight") && !gguf->find_tensor("blk.0.attn_output_norm.weight")));
+        const bool mb_keys = gguf->has_kv("modern-bert.block_count") || gguf->has_kv("modernbert.block_count") ||
+                             gguf->has_kv("modern-bert.attention.head_count") || gguf->has_kv("modernbert.attention.head_count");
+        if (mb_tensors || mb_keys) {
+            r->arch_ = ZWAAN_ENCODE_ARCH_MODERN_BERT;
+            r->kind_ = ArchKind::ModernBert;
+        }
     }
 
     auto kv_i64_or_arr = [&](const std::string & key) -> std::optional<int64_t> {
@@ -109,12 +112,16 @@ zwaan_status_t EncoderRunner::create(
     };
     auto kv_i64_meta = [&](const char * suffix) -> std::optional<int64_t> {
         if (auto v = kv_i64_or_arr(p + "." + suffix)) { return v; }
-        if (!alt_p.empty()) { return kv_i64_or_arr(alt_p + "." + suffix); }
+        for (const auto & ap : alt_ps) {
+            if (auto v = kv_i64_or_arr(ap + "." + suffix)) { return v; }
+        }
         return std::nullopt;
     };
     auto kv_f64_meta = [&](const char * suffix) -> std::optional<double> {
         if (auto v = gguf->kv_f64(p + "." + suffix)) { return v; }
-        if (!alt_p.empty()) { return gguf->kv_f64(alt_p + "." + suffix); }
+        for (const auto & ap : alt_ps) {
+            if (auto v = gguf->kv_f64(ap + "." + suffix)) { return v; }
+        }
         return std::nullopt;
     };
 
@@ -123,7 +130,8 @@ zwaan_status_t EncoderRunner::create(
         const std::string lp_pfx = r->arch_ == ZWAAN_ENCODE_ARCH_T5_ENCODER ? "enc.blk." : "blk.";
         int64_t cnt = 0;
         while (gguf->find_tensor(lp_pfx + std::to_string(cnt) + ".attn_output.weight") ||
-               gguf->find_tensor(lp_pfx + std::to_string(cnt) + ".attn_o.weight")) {
+               gguf->find_tensor(lp_pfx + std::to_string(cnt) + ".attn_o.weight") ||
+               gguf->find_tensor(lp_pfx + std::to_string(cnt) + ".attn_qkv.weight")) {
             ++cnt;
         }
         r->n_layers_ = cnt;
@@ -165,10 +173,18 @@ zwaan_status_t EncoderRunner::create(
 
     if (r->n_layers_ <= 0 || r->n_embd_ <= 0 || r->n_ff_ <= 0 || r->n_head_ <= 0 ||
         r->head_dim_ <= 0 || r->n_vocab_ <= 0 || r->n_head_kv_ <= 0 || (r->n_head_ % r->n_head_kv_) != 0) {
+        std::string tsamp;
+        const auto & all_t = gguf->tensors();
+        const size_t n_show = std::min<size_t>(all_t.size(), 8u);
+        for (size_t i = 0; i < n_show; ++i) {
+            if (i > 0) { tsamp += ","; }
+            tsamp += all_t[i].name;
+        }
         err = p + ": invalid encoder metadata dimensions (nl=" + std::to_string(r->n_layers_) +
               ", ne=" + std::to_string(r->n_embd_) + ", nf=" + std::to_string(r->n_ff_) +
               ", nh=" + std::to_string(r->n_head_) + ", hkv=" + std::to_string(r->n_head_kv_) +
-              ", hd=" + std::to_string(r->head_dim_) + ", nv=" + std::to_string(r->n_vocab_) + ")";
+              ", hd=" + std::to_string(r->head_dim_) + ", nv=" + std::to_string(r->n_vocab_) +
+              ", nt=" + std::to_string(all_t.size()) + ", t=[" + tsamp + "])";
         return ZWAAN_STATUS_INVALID_ARGUMENT;
     }
 
@@ -220,9 +236,12 @@ zwaan_status_t EncoderRunner::create(
 
     if (r->swa_window_ > 0) {
         auto swa_pat = m.sliding_window_pattern;
-        if (swa_pat.empty() && !alt_p.empty()) {
-            if (auto ap = gguf->kv_i64_array(alt_p + ".attention.sliding_window_pattern")) {
-                swa_pat = std::move(*ap);
+        if (swa_pat.empty()) {
+            for (const auto & ap : alt_ps) {
+                if (auto a = gguf->kv_i64_array(ap + ".attention.sliding_window_pattern")) {
+                    swa_pat = std::move(*a);
+                    break;
+                }
             }
         }
         for (int64_t il = 0; il < r->n_layers_; ++il) {

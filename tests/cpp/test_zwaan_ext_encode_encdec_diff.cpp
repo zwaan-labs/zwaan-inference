@@ -324,7 +324,40 @@ void test_modernbert_bert_alias_and_array_kv(const std::string & dir) {
           "modernbert-as-bert run finite normalized");
     zwaan_encode_free(ctx);
 
-    // Also verify missing modern-bert dims produce diagnostic field values.
+    // Verify general.architecture="bert" with no-hyphen modernbert.* metadata keys promotes cleanly.
+    const std::string pmb = dir + "/enc_modernbert_nohyphen.gguf";
+    GgufB bm;
+    gguf_set_val_str(bm.g, "general.architecture", "bert");
+    gguf_set_val_u32(bm.g, "modernbert.block_count", static_cast<uint32_t>(nl));
+    gguf_set_val_u32(bm.g, "modernbert.embedding_length", static_cast<uint32_t>(ne));
+    gguf_set_val_u32(bm.g, "modernbert.feed_forward_length", static_cast<uint32_t>(nf));
+    gguf_set_val_u32(bm.g, "modernbert.context_length", 64);
+    gguf_set_val_u32(bm.g, "modernbert.attention.head_count", static_cast<uint32_t>(nh));
+    gguf_set_val_f32(bm.g, "modernbert.attention.layer_norm_epsilon", 1e-5f);
+    bm.add2("token_embd.weight", ne, nv);
+    bm.add1("token_embd_norm.weight", ne, 1.0f, true);
+    bm.add1("output_norm.weight", ne, 1.0f, true);
+    for (int64_t il = 0; il < nl; ++il) {
+        const std::string bp = "blk." + std::to_string(il) + ".";
+        if (il > 0) { bm.add1(bp + "attn_norm.weight", ne, 1.0f, true); }
+        bm.add2(bp + "attn_qkv.weight", ne, 3 * nh * hd);
+        bm.add2(bp + "attn_output.weight", nh * hd, ne);
+        bm.add1(bp + "ffn_norm.weight", ne, 1.0f, true);
+        bm.add2(bp + "ffn_up.weight", ne, 2 * nf);
+        bm.add2(bp + "ffn_down.weight", nf, ne);
+    }
+    bm.write(pmb);
+    zwaan_encode_context_t * mctx = nullptr;
+    check(zwaan_encode_load(pmb.c_str(), &ep, &mctx) == ZWAAN_STATUS_OK && mctx != nullptr, "modernbert.* no-hyphen load");
+    if (mctx) {
+        zwaan_encode_info_t minfo{};
+        minfo.struct_size = sizeof(minfo); minfo.abi_version = ZWAAN_ENCODE_ABI_VERSION;
+        check(zwaan_encode_get_info(mctx, &minfo) == ZWAAN_STATUS_OK && minfo.arch == ZWAAN_ENCODE_ARCH_MODERN_BERT,
+              "modernbert.* promoted to MODERN_BERT");
+        zwaan_encode_free(mctx);
+    }
+
+    // Also verify missing modern-bert dims produce diagnostic field values and tensor sample.
     const std::string pbad = dir + "/enc_bert_bad_dims.gguf";
     GgufB bb;
     gguf_set_val_str(bb.g, "general.architecture", "bert");
@@ -334,8 +367,10 @@ void test_modernbert_bert_alias_and_array_kv(const std::string & dir) {
     zwaan_encode_context_t * null_ctx = nullptr;
     check(zwaan_encode_load(pbad.c_str(), &ep, &null_ctx) == ZWAAN_STATUS_INVALID_ARGUMENT &&
           zwaan_encode_last_error_message() != nullptr &&
-          std::strstr(zwaan_encode_last_error_message(), "nh=") != nullptr,
-          "bert bad dims reports explicit dimension tuple");
+          std::strstr(zwaan_encode_last_error_message(), "nh=") != nullptr &&
+          std::strstr(zwaan_encode_last_error_message(), "nt=") != nullptr &&
+          std::strstr(zwaan_encode_last_error_message(), "t=[") != nullptr,
+          "bert bad dims reports explicit dimension tuple and tensor sample");
 }
 
 void write_diffusion_gguf(const std::string & path, const std::string & arch) {

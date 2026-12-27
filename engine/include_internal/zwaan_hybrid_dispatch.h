@@ -43,7 +43,7 @@ inline bool is_z10f_wired_hybrid_name(const std::string & a) {
            a == "falcon-h1"     || a == "nemotron_h"    || a == "nemotron_h_moe"||
            a == "granitehybrid" || a == "lfm2"          || a == "lfm2moe"       ||
            a == "rwkv6"         || a == "rwkv6qwen2"    || a == "rwkv7"         ||
-           a == "arwkv7"        || a == "plamo2"        || a == "bitnet"        ||
+           a == "arwkv7"        || a == "plamo2"        || a == "bitnet"        || a == "bitnet-b1.58" ||
            a == "inkling2"      || a == "inkling2_loop" || a == "lfm3"          ||
            a == "kimi-linear"   || a == "kimi-k3"       || a == "kimi-k31"      ||
            a == "minimax-01"    || a == "minimax-m1";

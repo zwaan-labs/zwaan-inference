@@ -641,7 +641,9 @@ void write_raw_bitnet_i2s_gguf(
         int64_t             ne,
         int64_t             nf,
         bool                pad_32_tail,
-        bool                truncate_last) {
+        bool                truncate_last,
+        const std::string & arch = "bitnet",
+        bool                emit_relu_sqr = true) {
     struct RawT {
         std::string name;
         std::vector<uint64_t> dims;
@@ -715,18 +717,18 @@ void write_raw_bitnet_i2s_gguf(
     put("GGUF", 4);
     put_u32(3u);
     put_u64(ts.size());
-    put_u64(14u);
-    kv_str("general.architecture", "bitnet");
-    kv_u32("bitnet.block_count", 1u);
-    kv_u32("bitnet.embedding_length", static_cast<uint32_t>(ne));
-    kv_u32("bitnet.feed_forward_length", static_cast<uint32_t>(nf));
-    kv_u32("bitnet.context_length", 64u);
-    kv_u32("bitnet.vocab_size", static_cast<uint32_t>(nv));
-    kv_u32("bitnet.attention.head_count", static_cast<uint32_t>(nh));
-    kv_u32("bitnet.attention.head_count_kv", static_cast<uint32_t>(hkv));
-    kv_u32("bitnet.attention.key_length", static_cast<uint32_t>(hd));
-    kv_f32("bitnet.attention.layer_norm_rms_epsilon", 1e-5f);
-    kv_u32("bitnet.use_relu_sqr", 1u);
+    put_u64(emit_relu_sqr ? 14u : 13u);
+    kv_str("general.architecture", arch);
+    kv_u32(arch + ".block_count", 1u);
+    kv_u32(arch + ".embedding_length", static_cast<uint32_t>(ne));
+    kv_u32(arch + ".feed_forward_length", static_cast<uint32_t>(nf));
+    kv_u32(arch + ".context_length", 64u);
+    kv_u32(arch + ".vocab_size", static_cast<uint32_t>(nv));
+    kv_u32(arch + ".attention.head_count", static_cast<uint32_t>(nh));
+    kv_u32(arch + ".attention.head_count_kv", static_cast<uint32_t>(hkv));
+    kv_u32(arch + ".attention.key_length", static_cast<uint32_t>(hd));
+    kv_f32(arch + ".attention.layer_norm_rms_epsilon", 1e-5f);
+    if (emit_relu_sqr) { kv_u32(arch + ".use_relu_sqr", 1u); }
     kv_str("tokenizer.ggml.model", "gpt2");
     std::vector<std::string> toks(static_cast<size_t>(nv));
     for (int64_t i = 0; i < nv; ++i) { toks[static_cast<size_t>(i)] = "t" + std::to_string(i); }
@@ -774,8 +776,11 @@ void test_bitnet_i2s_raw_gguf_e2e(const std::string & dir) {
     check(qd && gm->tensor_content_hash64(*qd, qhash).ok() && qhash != 0, "bitnet transcoded hash64");
     gm.reset();
 
-    // 2. Full C99 ABI E2E load + prefill + decode + replay on CPU.
+    // 2. Full C99 ABI E2E load + prefill + decode + replay on CPU (both "bitnet" and "bitnet-b1.58").
     run_c_abi_e2e(p, "bitnet_i2s_raw", 32, true);
+    const std::string pb158 = dir + "/bitnet_b158_i2s.gguf";
+    write_raw_bitnet_i2s_gguf(pb158, 256, 256, true, false, "bitnet-b1.58", false);
+    run_c_abi_e2e(pb158, "bitnet_b158_i2s", 32, true);
 
     // 3. Also verify 4-byte unpadded trailing scale I2_S layout opens cleanly.
     const std::string p4 = dir + "/bitnet_i2s_tail4.gguf";

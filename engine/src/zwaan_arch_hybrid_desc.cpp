@@ -588,7 +588,7 @@ ArchValidationResult validate_ssm_rwkv_bitnet_encoder_arch(
     else if (a == "rwkv7")         { d.kind = ArchKind::Rwkv7; }
     else if (a == "arwkv7")        { d.kind = ArchKind::Arwkv7; }
     else if (a == "plamo2")        { d.kind = ArchKind::Plamo2; }
-    else if (a == "bitnet")        { d.kind = ArchKind::BitNet; }
+    else if (a == "bitnet" || a == "bitnet-b1.58") { d.kind = ArchKind::BitNet; }
     else if (a == "bert")          { d.kind = ArchKind::Bert; }
     else if (a == "nomic-bert")    { d.kind = ArchKind::NomicBert; }
     else if (a == "jina-bert-v2")  { d.kind = ArchKind::JinaBertV2; }

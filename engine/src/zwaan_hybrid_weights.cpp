@@ -224,7 +224,10 @@ MaterializeResult register_z10f_hybrid_weights(
         if (gpu_layers > 0 || offload_output || offload_tok) {
             return {false, "bitnet TQ1_0/TQ2_0 requires CPU execution (n_gpu_layers=0); pinned ggml-cuda 1579b02 lacks ternary matmul kernels"};
         }
-        extra.bitnet_relu_sqr = gguf.kv_bool("bitnet.use_relu_sqr").value_or(false);
+        const std::string & ba = gguf.metadata().architecture;
+        const bool default_relu_sqr = (ba == "bitnet-b1.58");
+        extra.bitnet_relu_sqr = gguf.kv_bool(ba + ".use_relu_sqr")
+            .value_or(gguf.kv_bool("bitnet.use_relu_sqr").value_or(default_relu_sqr));
         if (auto r = reg_req(gguf, reg, "token_embd.weight", false, tok_embd); !r) { return r; }
         if (auto r = reg_req(gguf, reg, "output_norm.weight", false, output_norm); !r) { return r; }
         if (arch.tie_word_embeddings || !gguf.find_tensor("output.weight")) {

@@ -38,7 +38,9 @@ bool add_u64(uint64_t a, uint64_t b, uint64_t & out) {
 uint64_t pad_up(uint64_t v, uint64_t align) {
     if (align <= 1) { return v; }
     const uint64_t rem = v % align;
-    return rem == 0 ? v : v + (align - rem);
+    if (rem == 0) { return v; }
+    const uint64_t add = align - rem;
+    return v > std::numeric_limits<uint64_t>::max() - add ? v : v + add;
 }
 
 uint32_t le32(const uint8_t * p) {
@@ -135,7 +137,10 @@ struct BufReader {
     bool read_u64(uint64_t & v) { uint8_t b[8]; if (!read_bytes(b, 8)) { return false; } v = le64(b); return true; }
     bool read_str(std::string & s, uint64_t cap = 64ULL << 20) {
         uint64_t len = 0;
-        if (!read_u64(len) || len > cap) { return false; }
+        if (!read_u64(len) || len > cap || pos > max_bytes || len > max_bytes - pos ||
+            pos > file_size || len > file_size - pos) {
+            return false;
+        }
         s.resize(static_cast<size_t>(len));
         return len == 0 || read_bytes(s.data(), static_cast<size_t>(len));
     }

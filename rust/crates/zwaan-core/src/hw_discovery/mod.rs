@@ -723,7 +723,8 @@ pub fn compute_hardware_fingerprint(
 ) -> String {
     let ram_bucket_gib = ((system.ram_total_mib / 1024.0) / 4.0).round() as u64 * 4;
     let gpu_sig = gpus
-        .first()
+        .iter()
+        .min_by(|a, b| gpu::cmp_gpu_profile_priority(a, b))
         .map(|g| {
             let vram_bucket = (g.total_vram_mib / 512.0).round() as u64 * 512;
             format!(

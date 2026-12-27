@@ -533,18 +533,21 @@ pub fn discover_gpus_with_nvml_paths(
         out.push(profile);
     }
 
-    out.sort_by(|a, b| {
-        (!a.usable)
-            .cmp(&(!b.usable))
-            .then_with(|| a.is_unified_memory.cmp(&b.is_unified_memory))
-            .then_with(|| a.backend.priority_rank().cmp(&b.backend.priority_rank()))
-            .then_with(|| b.total_vram_mib.total_cmp(&a.total_vram_mib))
-            .then_with(|| a.bus_id.cmp(&b.bus_id))
-    });
+    out.sort_by(cmp_gpu_profile_priority);
     for (idx, g) in out.iter_mut().enumerate() {
         g.index = idx;
     }
     (out, nvml_map)
+}
+
+/// Deterministic primary-GPU selection order: usable > discrete (non-UMA) > backend priority > VRAM > PCI bus ID.
+pub(crate) fn cmp_gpu_profile_priority(a: &GpuProfile, b: &GpuProfile) -> std::cmp::Ordering {
+    (!a.usable)
+        .cmp(&(!b.usable))
+        .then_with(|| a.is_unified_memory.cmp(&b.is_unified_memory))
+        .then_with(|| a.backend.priority_rank().cmp(&b.backend.priority_rank()))
+        .then_with(|| b.total_vram_mib.total_cmp(&a.total_vram_mib))
+        .then_with(|| a.bus_id.cmp(&b.bus_id))
 }
 
 /// Discover all display/3D/compute PCIe GPUs across NVIDIA, AMD, and Intel with explicit

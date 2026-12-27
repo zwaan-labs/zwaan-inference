@@ -75,6 +75,9 @@ if(UNIX AND NOT APPLE)
     )
 endif()
 zwaan_add_native_cpp_test(z5_native_bench "${ZWAAN_REPO_ROOT}/tools/bench/z5_native_bench.cpp")
+# [Z10F-C3-NATIVE-BEGIN]
+zwaan_add_native_cpp_test(test_zwaan_kv_codec_eval "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_kv_codec_eval.cpp")
+# [Z10F-C3-NATIVE-END]
 
 add_executable(test_zwaan_c99_abi "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_c99_abi.c")
 set_target_properties(test_zwaan_c99_abi PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)

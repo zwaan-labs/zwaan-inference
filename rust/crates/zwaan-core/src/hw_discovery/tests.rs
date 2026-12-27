@@ -328,3 +328,92 @@ fn partial_smt_4p_8l_and_flat_non_smt_topologies() {
     assert_eq!(flat.recommended_batch_threads, 4);
     assert_eq!(flat.p_core_cpu_mask, None);
 }
+
+#[test]
+fn fingerprint_selects_primary_discrete_gpu_regardless_of_slice_order() {
+    let cpu = CpuTopology {
+        model_name: "Test CPU".into(),
+        arch: "x86_64".into(),
+        logical_cores: 8,
+        physical_cores: 4,
+        smt_enabled: true,
+        is_hybrid_pe: false,
+        p_core_logical_ids: vec![0, 1, 2, 3],
+        e_core_logical_ids: Vec::new(),
+        numa_nodes: 1,
+        caches: CpuCacheHierarchy::default(),
+        isa: CpuIsaCapabilities::default(),
+        recommended_decode_threads: 4,
+        recommended_batch_threads: 8,
+        p_core_cpu_mask: None,
+    };
+    let sys = SystemHealth {
+        ram_total_mib: 16_384.0,
+        ..Default::default()
+    };
+    let igpu = GpuProfile {
+        index: 0,
+        bus_id: "0000:00:02.0".into(),
+        uuid: None,
+        vendor_id: "0x8086".into(),
+        device_id: "0x46a6".into(),
+        vendor_name: "Intel".into(),
+        name: "Test iGPU".into(),
+        backend: GpuBackendKind::Vulkan,
+        usable: true,
+        cuda_usable: false,
+        supported_backends: vec![GpuBackendKind::Vulkan],
+        is_unified_memory: true,
+        runtime_status: "active".into(),
+        total_vram_mib: 4096.0,
+        free_vram_mib: 4096.0,
+        used_vram_mib: 0.0,
+        driver_version: None,
+        temperature_c: None,
+        power_draw_w: None,
+        power_limit_w: None,
+        pcie_max_speed_gts: 0.0,
+        pcie_max_width: 0,
+        pcie_current_speed_gts: 0.0,
+        pcie_current_width: 0,
+        pcie_max_bw_gbs: 0.0,
+    };
+    let dgpu = GpuProfile {
+        index: 1,
+        bus_id: "0000:01:00.0".into(),
+        uuid: None,
+        vendor_id: "0x10de".into(),
+        device_id: "0x25a0".into(),
+        vendor_name: "NVIDIA".into(),
+        name: "Test dGPU".into(),
+        backend: GpuBackendKind::Cuda,
+        usable: true,
+        cuda_usable: true,
+        supported_backends: vec![GpuBackendKind::Cuda],
+        is_unified_memory: false,
+        runtime_status: "active".into(),
+        total_vram_mib: 4096.0,
+        free_vram_mib: 4096.0,
+        used_vram_mib: 0.0,
+        driver_version: None,
+        temperature_c: None,
+        power_draw_w: None,
+        power_limit_w: None,
+        pcie_max_speed_gts: 16.0,
+        pcie_max_width: 8,
+        pcie_current_speed_gts: 16.0,
+        pcie_current_width: 8,
+        pcie_max_bw_gbs: 15.0,
+    };
+    let mut bad_dgpu = dgpu.clone();
+    bad_dgpu.usable = false;
+
+    let fp_ordered = compute_hardware_fingerprint(&cpu, &[dgpu.clone(), igpu.clone()], &sys);
+    let fp_optimus = compute_hardware_fingerprint(&cpu, &[igpu.clone(), dgpu.clone()], &sys);
+    let fp_igpu_only = compute_hardware_fingerprint(&cpu, std::slice::from_ref(&igpu), &sys);
+    let fp_unusable_dgpu = compute_hardware_fingerprint(&cpu, &[bad_dgpu, igpu], &sys);
+
+    assert_eq!(fp_optimus, fp_ordered);
+    assert_ne!(fp_optimus, fp_igpu_only);
+    assert_eq!(fp_unusable_dgpu, fp_igpu_only);
+}

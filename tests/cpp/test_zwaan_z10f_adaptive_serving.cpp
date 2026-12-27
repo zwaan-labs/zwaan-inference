@@ -10,6 +10,7 @@
 #include "zwaan_mgpu_transfer.h"
 #include "zwaan_native_q40.h"
 #include "zwaan_native_q4k.h"
+#include "zwaan_paged_kv.h"
 #include "zwaan_repack_loader.h"
 #include "zwaan_sequence_boundary.h"
 #include "ggml.h"
@@ -499,6 +500,124 @@ void test_native_q4k_repack_and_simd_parity() {
     ggml_backend_free(cpu_be);
 }
 
+void test_moe_hetero_mixed_kv_paged_cache() {
+    ensure_ggml_backends_loaded();
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_t cpu_be = cpu_dev ? ggml_backend_dev_init(cpu_dev, nullptr) : nullptr;
+    check(cpu_be != nullptr, "init CPU backend for hetero MoE mixed-KV PagedKvCache test");
+    if (!cpu_be) { return; }
+
+    ZwaanBufferPool pool;
+    PagedKvCache kv;
+    PagedKvConfig c{};
+    c.n_layers = 6;
+    c.n_head_kv = 4;
+    c.head_dim_k = 32;
+    c.head_dim_v = 32;
+    // Heterogeneous MoE + hybrid + shared-KV + mixed F16/Q8_0 layout:
+    // L0/L1 own F16 KV, L2 aliases L1, L3 is recurrent (-2), L4 owns Q8_0 (2h x 64d), L5 owns F16 (2h x 32d).
+    c.n_head_kv_per_layer  = {4, 4, 4, 0, 2, 2};
+    c.head_dim_k_per_layer = {32, 32, 32, 0, 64, 32};
+    c.head_dim_v_per_layer = {32, 32, 32, 0, 64, 32};
+    c.kv_source_layer      = {-1, -1, 1, -2, -1, -1};
+    c.type_k_per_layer     = {GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_F16};
+    c.type_v_per_layer     = {GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_F16};
+    c.n_ctx = 128;
+    c.n_seq_max = 4;
+    c.block_size = 8;
+    c.gpu_blocks = 0;
+    c.host_blocks = 12;
+    c.kv_offload = false;
+    c.flash_attn = true;
+    c.enable_prefix_cache = true;
+    c.enable_checksums = true;
+    c.model_sha256 = "moe-hetero-mixed-kv";
+
+    std::string err;
+    check(kv.allocate(pool, nullptr, nullptr, cpu_be, c, &err) == PagedKvStatus::Ok,
+          "hetero MoE mixed-KV PagedKvCache allocate succeeds");
+    check(kv.owns_kv_at(0) && kv.owns_kv_at(1) && !kv.owns_kv_at(2) && !kv.owns_kv_at(3) &&
+          kv.owns_kv_at(4) && kv.owns_kv_at(5),
+          "hetero MoE ownership map matches (-1 own, 1 alias, -2 recurrent)");
+    check(kv.type_k_at(0) == GGML_TYPE_F16 && kv.type_k_at(4) == GGML_TYPE_Q8_0 &&
+          kv.type_k_at(5) == GGML_TYPE_F16,
+          "hetero MoE preserves per-layer F16/Q8_0 dtypes without silent promotion");
+    check(kv.k_layer(2, KvTier::Host) == kv.k_layer(1, KvTier::Host) &&
+          kv.k_layer(3, KvTier::Host) == nullptr,
+          "aliased layer 2 shares layer 1 slab and recurrent layer 3 allocates zero slab");
+    check(kv.k_layer(4, KvTier::Host) != nullptr && kv.k_layer(4, KvTier::Host)->type == GGML_TYPE_Q8_0,
+          "layer 4 Q8_0 slab preserves GGML_TYPE_Q8_0");
+
+    // Negative control: alias layer 2 cannot point to incompatible Q8_0 layer 4.
+    PagedKvConfig bad = c;
+    bad.kv_source_layer[2] = 4;
+    PagedKvCache kv_bad;
+    ZwaanBufferPool pool_bad;
+    check(kv_bad.allocate(pool_bad, nullptr, nullptr, cpu_be, bad, &err) != PagedKvStatus::Ok,
+          "hetero MoE rejects alias layer pointing to mismatched dtype/shape");
+
+    // Multi-sequence prefix seal, isolation domain refusal, fork, COW write, rollback, reclaim.
+    int32_t s0 = -1, s1 = -1, s2 = -1;
+    const auto cs0 = kv.create_seq(-1, s0, &err);
+    const auto cs1 = kv.create_seq(-1, s1, &err);
+    const auto cs2 = kv.create_seq(-1, s2, &err);
+    check(cs0 == PagedKvStatus::Ok && cs1 == PagedKvStatus::Ok && cs2 == PagedKvStatus::Ok,
+          "create 3 sequences on hetero MoE paged KV");
+    check(kv.set_seq_isolation_domain(s0, "tenant-a", &err) == PagedKvStatus::Ok &&
+          kv.set_seq_isolation_domain(s1, "tenant-a", &err) == PagedKvStatus::Ok &&
+          kv.set_seq_isolation_domain(s2, "tenant-b", &err) == PagedKvStatus::Ok,
+          "assign tenant isolation domains");
+
+    const std::vector<int32_t> toks = {11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+    std::vector<int32_t> sids(toks.size(), s0), poss(toks.size());
+    for (size_t i = 0; i < toks.size(); ++i) { poss[i] = static_cast<int32_t>(i); }
+    PagedBatchPlan bp;
+    check(kv.prepare_batch_write(toks.data(), sids.data(), poss.data(), toks.size(), KvTier::Host, bp) == PagedKvStatus::Ok,
+          "prepare batch write on hetero MoE paged KV");
+    kv.commit_batch_write(bp);
+    kv.release_exec_pins(bp);
+
+    // Stamp distinct bytes into layer 0 (F16) and layer 4 (Q8_0) block 0 to verify COW preserves both.
+    const auto h0_list = kv.seq_block_handles(s0);
+    check(h0_list.size() == 2u, "10 tokens at block_size=8 occupy 2 logical blocks");
+    if (h0_list.size() == 2u) {
+        std::vector<uint8_t> pat0(kv.k_row_bytes_at(0) * c.block_size, 0x3C);
+        std::vector<uint8_t> pat4(kv.k_row_bytes_at(4) * c.block_size, 0x5A);
+        check(kv.write_block_k_from_host(h0_list[0], 0, pat0) &&
+              kv.write_block_k_from_host(h0_list[0], 4, pat4),
+              "write layer 0 (F16) and layer 4 (Q8_0) block payloads");
+        check(kv.seal_seq_prefix(s0, 8, &err) == PagedKvStatus::Ok,
+              "seal full 8-token prefix block on hetero MoE paged KV");
+        int32_t reused = 0;
+        check(kv.fork_seq_prefix(s0, s2, 8, reused, &err) != PagedKvStatus::Ok && reused == 0,
+              "cross-tenant fork rejected cleanly");
+        check(kv.fork_seq_prefix(s0, s1, 8, reused, &err) == PagedKvStatus::Ok && reused == 8,
+              "same-tenant fork reuses 8 tokens");
+        BlockHandle cow_h{};
+        check(kv.ensure_writable_block(s1, 0, cow_h, &err) == PagedKvStatus::Ok && cow_h != h0_list[0],
+              "COW allocates distinct writable block for forked child");
+        std::vector<uint8_t> got0, got4;
+        check(kv.copy_block_k_to_host(cow_h, 0, got0) && got0 == pat0 &&
+              kv.copy_block_k_to_host(cow_h, 4, got4) && got4 == pat4,
+              "COW preserves both F16 (L0) and Q8_0 (L4) bytes bit-exact");
+    }
+
+    check(kv.rollback_seq_range(s0, 8, -1, &err) == PagedKvStatus::Ok && kv.seq_n_used(s0) == 8,
+          "rollback_seq_range trims tail past sealed prefix");
+    check(kv.destroy_seq(s0, &err) == PagedKvStatus::Ok &&
+          kv.destroy_seq(s1, &err) == PagedKvStatus::Ok &&
+          kv.destroy_seq(s2, &err) == PagedKvStatus::Ok,
+          "destroy all hetero MoE sequences");
+    if (kv.is_seq_active(0)) { check(kv.destroy_seq(0, &err) == PagedKvStatus::Ok, "destroy default seq 0"); }
+    kv.reclaim_unused_blocks(KvTier::Host);
+    const PagedKvStats st = kv.stats();
+    check(st.host_blocks_used == 0 && st.active_sequences == 0 && kv.check_invariants(&err),
+          "zero leaked blocks and invariants hold after hetero MoE reclaim");
+
+    kv.destroy();
+    ggml_backend_free(cpu_be);
+}
+
 } // namespace
 
 int main() {
@@ -510,6 +629,7 @@ int main() {
     test_kv_policy_standard_no_silent_promote();
     test_cpu_repack_helper_null_safe();
     test_native_q4k_repack_and_simd_parity();
+    test_moe_hetero_mixed_kv_paged_cache();
     std::printf("test_zwaan_z10f_adaptive_serving: pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

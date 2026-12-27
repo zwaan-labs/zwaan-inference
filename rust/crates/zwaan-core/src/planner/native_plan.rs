@@ -166,8 +166,12 @@ fn build_native_hw_snapshot(
     is_uma: bool,
     eff_free_ram_mib: Option<f64>,
     live_ram: Option<&RamMetrics>,
-) -> AdaptiveHwSnapshot {
+) -> (AdaptiveHwSnapshot, (usize, usize)) {
     let topo = discover_cpu_topology();
+    let def_threads = (
+        topo.recommended_decode_threads.max(1),
+        topo.recommended_batch_threads.max(1),
+    );
     let gpu = (active_backend != GpuBackendKind::CpuOnly && free_vram_mib > 0.0).then(|| {
         let pcie_pin = selected_gpu
             .map(|g| g.pcie_max_bw_gbs)
@@ -210,7 +214,7 @@ fn build_native_hw_snapshot(
     });
     let avail_mib = eff_free_ram_mib.unwrap_or(0.0).max(0.0);
     let total_mib = live_ram.map(|r| r.total_mib).unwrap_or(avail_mib).max(0.0);
-    AdaptiveHwSnapshot {
+    let snap = AdaptiveHwSnapshot {
         os: std::env::consts::OS.to_string(),
         logical_cores: topo.logical_cores.max(1),
         physical_cores: topo.physical_cores.max(1),
@@ -222,14 +226,15 @@ fn build_native_hw_snapshot(
         psi_some_avg10: live_ram.and_then(|r| r.psi_some_avg10),
         psi_full_avg10: live_ram.and_then(|r| r.psi_full_avg10),
         ddr_peak_gbs: FALLBACK_DDR_GBS,
-        ddr_optimal_threads: topo.recommended_decode_threads.max(1),
+        ddr_optimal_threads: def_threads.0,
         ddr_bw_measured: false,
         moe_ddr_efficiency: None,
         storage_seq_read_gbs: FALLBACK_SSD_SEQ_GBS,
         storage_is_rotational: None,
         storage_bw_measured: false,
         gpu,
-    }
+    };
+    (snap, def_threads)
 }
 
 fn native_strategy(mode: PlacementMode) -> ExecutionStrategy {
@@ -354,7 +359,7 @@ pub fn plan_native_placement_with_caps(
         },
     )?;
 
-    let hw_snap = build_native_hw_snapshot(
+    let (hw_snap, def_threads) = build_native_hw_snapshot(
         selected_gpu,
         active_backend,
         free_vram_mib,
@@ -377,7 +382,6 @@ pub fn plan_native_placement_with_caps(
     let mut last_budget_err: Option<String> = None;
     let mut last_unsupported_err: Option<ZwaanError> = None;
 
-    let def_threads = default_cpu_threads();
     for &ctx in &grid.selectable_contexts {
         attempted_contexts.push(ctx);
         for kv in &grid.selectable_kvs {

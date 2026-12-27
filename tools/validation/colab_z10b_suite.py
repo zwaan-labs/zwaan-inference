@@ -12,6 +12,7 @@ import argparse
 import json
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -104,18 +105,23 @@ def main() -> int:
             state["high_mem"] = False
         _save_state(state_path, state)
 
-        invoke_retry(30, 3, 2.0, "exec", "-s", args.session, "--timeout", "30", f"import os; os.makedirs({REMOTE_DIR!r}, exist_ok=True); print('DIR_OK')")
-        invoke_retry(180, 3, 3.0, "upload", "-s", args.session, str(bundle_path), f"{REMOTE_DIR}/z10b.bundle")
-        worker_local = SCRIPT_DIR / "colab_z10b_worker.py"
-        invoke_retry(60, 3, 2.0, "upload", "-s", args.session, str(worker_local), f"{REMOTE_DIR}/colab_z10b_worker.py")
+        with tempfile.TemporaryDirectory(prefix="z10b_launch_") as ltd:
+            mkdir_py = Path(ltd) / "mkdir_remote.py"
+            mkdir_py.write_text(f"import os\nos.makedirs({REMOTE_DIR!r}, exist_ok=True)\nprint('DIR_OK')\n", encoding="utf-8")
+            invoke_retry(40, 3, 2.0, "exec", "--timeout", "30", "-s", args.session, "-f", str(mkdir_py))
+            invoke_retry(180, 3, 3.0, "upload", "-s", args.session, str(bundle_path), f"{REMOTE_DIR}/z10b.bundle")
+            worker_local = SCRIPT_DIR / "colab_z10b_worker.py"
+            invoke_retry(60, 3, 2.0, "upload", "-s", args.session, str(worker_local), f"{REMOTE_DIR}/colab_z10b_worker.py")
 
-        launch_code = (
-            f"import subprocess, sys; "
-            f"p = subprocess.Popen([sys.executable, '-u', '{REMOTE_DIR}/colab_z10b_worker.py', *{stages_to_run!r}], "
-            f"stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True); "
-            f"print(f'PID={{p.pid}}')"
-        )
-        print(invoke_retry(30, 3, 2.0, "exec", "-s", args.session, "--timeout", "30", launch_code).strip(), flush=True)
+            launch_py = Path(ltd) / "launch_worker.py"
+            launch_py.write_text(
+                f"import subprocess, sys\n"
+                f"p = subprocess.Popen([sys.executable, '-u', '{REMOTE_DIR}/colab_z10b_worker.py', *{stages_to_run!r}], "
+                f"stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\n"
+                f"print(f'PID={{p.pid}}')\n",
+                encoding="utf-8",
+            )
+            print(invoke_retry(40, 3, 2.0, "exec", "--timeout", "30", "-s", args.session, "-f", str(launch_py)).strip(), flush=True)
 
         t0 = time.monotonic()
         downloaded: set[str] = set()

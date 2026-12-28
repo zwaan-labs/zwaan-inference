@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "environment": "COLAB_INDEPENDENT_HW",
+  "is_rtx_3050_ti": false,
+  "zero_competitor_claims": true,
+  "run_id": "task-1129",
+  "session": "zwaan-z10f-qwen4-r3-sm75",
+  "runner_commit": "f80523410b9d23af828f21ece512b5f1e0d501af",
+  "engine_tree_sha": "0e9e73e7669edd8a636a08e48ca6858b13652c39",
+  "base_integrated_commit": "80454085e64d343e62c26d675696aabead95a290",
+  "prior_r2_tail_end_balance": 997.75,
+  "delayed_billing_settle_cu": 0.0,
+  "cu_before": 997.75,
+  "cu_after": 997.13,
+  "cu_delta": 0.62,
+  "prior_cumulative_f1_delta": 6.9,
+  "cumulative_f1_delta": 7.52,
+  "session_terminated": true,
+  "active_assignments": 0,
+  "usage_rate_hr": 0.0
+}

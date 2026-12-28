@@ -1,0 +1,8 @@
+{
+  "rc": 0,
+  "status": "PASS",
+  "selected_ec_slots": 2048,
+  "trunk_layers_ok": true,
+  "stage2_status": "PARTIAL",
+  "alive": false
+}

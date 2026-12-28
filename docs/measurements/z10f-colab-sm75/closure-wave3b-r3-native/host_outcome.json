@@ -1,0 +1,13 @@
+{
+  "outcome": "PASS",
+  "error": null,
+  "cand_sha": "f80523410b9d23af828f21ece512b5f1e0d501af",
+  "engine_tree_sha": "0e9e73e7669edd8a636a08e48ca6858b13652c39",
+  "session": "zwaan-z10f-qwen4-r3-sm75",
+  "session_terminated": true,
+  "compute_units_before": 997.75,
+  "compute_units_after": 997.13,
+  "compute_units_delta": 0.62,
+  "environment": "COLAB_INDEPENDENT_HW",
+  "is_rtx_3050_ti": false
+}

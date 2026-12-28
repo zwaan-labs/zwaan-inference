@@ -164,6 +164,24 @@ ExecResult Qwen2Runner::eval_ubatch(
             }
             invalidate_cached_graph();
         }
+        if (qsa_active_ && has_kv_ && cfg_.paged_kv && !pplan.cow_slot_copies.empty()) {
+            const uint32_t bs = pkv_.block_size();
+            for (const auto & cp : pplan.cow_slot_copies) {
+                const uint64_t src_r = static_cast<uint64_t>(cp.src_slot) * bs;
+                const uint64_t dst_r = static_cast<uint64_t>(cp.dst_slot) * bs;
+                std::string qerr;
+                if (src_r > std::numeric_limits<uint32_t>::max() ||
+                    dst_r > std::numeric_limits<uint32_t>::max() ||
+                    recr_.copy_qsa_kpool_rows(static_cast<uint32_t>(src_r),
+                                              static_cast<uint32_t>(dst_r),
+                                              cp.n_rows, &qerr) != RecurrentStatus::Ok) {
+                    pkv_.abort_batch_write(pplan);
+                    return {ExecStatus::InternalError,
+                            qerr.empty() ? "QSA k-pool COW copy failed" : qerr};
+                }
+            }
+            qsa_dirty_ = true;
+        }
         const RecurrentStatus rst = recr_.prepare_batch_write(
             tokens, eff_seq_ids, positions, static_cast<size_t>(n_tokens), rplan, skip_tx_backups);
         if (rst != RecurrentStatus::Ok) {

@@ -523,6 +523,7 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
             }
             blocks_[nh.id].valid_tokens = n_valid;
             blocks_[nh.id].last_access_tick = ++tick_;
+            plan.cow_slot_copies.push_back({src_slot, blocks_[nh.id].slot_index, n_valid});
             plan.new_allocs.push_back(nh);
             plan.deferred_releases.push_back(old_h);
             sq.blocks[lb] = nh;
@@ -568,6 +569,7 @@ void PagedKvCache::commit_batch_write(PagedBatchPlan & plan) {
     }
     plan.deferred_releases.clear();
     plan.new_allocs.clear();
+    plan.cow_slot_copies.clear();
     plan.saved_seq_n_used.clear();
     plan.saved_seq_swa_evicted.clear();
     plan.saved_seq_blocks.clear();
@@ -616,6 +618,7 @@ void PagedKvCache::abort_batch_write(PagedBatchPlan & plan) {
         release_block_locked(nh, nullptr);
     }
     plan.new_allocs.clear();
+    plan.cow_slot_copies.clear();
     plan.deferred_releases.clear();
     plan.saved_seq_n_used.clear();
     plan.saved_seq_swa_evicted.clear();

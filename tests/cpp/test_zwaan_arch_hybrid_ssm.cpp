@@ -449,11 +449,14 @@ void test_ssm_family(const std::string & label, const ssm::SsmHybridConfig & c, 
         check(diff < 2e-3f, label + " chunked-vs-stepwise parity max_diff=" + std::to_string(diff));
     }
 
-    // 4. Cross-domain fork denial + same-domain fork + corruption detection + destroy zero-fill cleanup.
+    // 4. Default empty-domain fork allowed + explicit cross-domain fork denied + destroy zero-fill cleanup.
     int32_t s2 = -1;
     check(store.create_seq(-1, s2, &err) == RecurrentStatus::Ok && s2 == 2, label + " create_seq(2)");
     check(store.set_seq_isolation_domain(0, "domA") == RecurrentStatus::Ok || store.seq_n_used(0) > 0, label + " domain check");
-    check(store.fork_seq_state(0, s2, 4) == RecurrentStatus::IncompatibleState, label + " cross-gen/domain fork denied");
+    check(store.fork_seq_state(0, s2, 4) == RecurrentStatus::Ok, label + " default empty-domain fork ok");
+    check(store.reset_seq(s2) == RecurrentStatus::Ok, label + " reset s2 before domain check");
+    check(store.set_seq_isolation_domain(s2, "domB") == RecurrentStatus::Ok, label + " set domB on empty s2");
+    check(store.fork_seq_state(0, s2, 4) == RecurrentStatus::IncompatibleState, label + " explicit-vs-empty domain fork denied");
     check(store.destroy_seq(s2) == RecurrentStatus::Ok, label + " destroy_seq zero-fill cleanup");
     check(!store.is_seq_active(s2), label + " destroyed seq inactive");
 
@@ -805,6 +808,29 @@ int main() {
     test_rwkv_family(ArchKind::Rwkv7, "rwkv7");
     // 13. Synthetic GGUF validation + negative fail-closed controls
     test_synthetic_gguf_validation_and_fail_closed();
+
+    // 14. Fix 4: unified resolve_trunk_layers() NextN boundary coverage
+    {
+        ModelMetadata m{};
+        m.architecture = "mamba";
+        m.block_count = 4;
+        m.nextn_predict_layers = 0;
+        int64_t n = 0;
+        std::string err;
+        check(resolve_trunk_layers(m, n, err) && n == 4, "nextn=0 -> trunk 4");
+        m.nextn_predict_layers = 1;
+        check(resolve_trunk_layers(m, n, err) && n == 3, "nextn=1 -> trunk 3");
+        m.nextn_predict_layers = -1;
+        check(!resolve_trunk_layers(m, n, err) && err.find("nextn_predict_layers") != std::string::npos,
+              "nextn=-1 rejected");
+        m.nextn_predict_layers = 4;
+        check(!resolve_trunk_layers(m, n, err), "nextn==block_count rejected");
+        m.nextn_predict_layers = 0;
+        m.block_count = 0;
+        check(!resolve_trunk_layers(m, n, err), "block_count=0 rejected");
+        m.block_count = 513;
+        check(!resolve_trunk_layers(m, n, err), "block_count>512 rejected");
+    }
 
     std::printf("[z10f_hybrid_ssm] pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

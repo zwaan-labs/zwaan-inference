@@ -78,13 +78,16 @@ ggml_tensor * build_la_moe(
 
 ArchValidationResult validate_lightning_arch(const NativeGgufModel & model, ModelArchDesc & d) {
     const auto & m = model.metadata();
-    if (m.block_count <= 0 || m.embedding_length <= 0 || m.vocab_size <= 0 ||
+    int64_t trunk_layers = 0;
+    std::string lerr;
+    if (!resolve_trunk_layers(m, trunk_layers, lerr)) { return fail_la(lerr); }
+    if (m.embedding_length <= 0 || m.vocab_size <= 0 ||
         m.head_count <= 0 || m.key_length <= 0) {
-        return fail_la(m.architecture + " requires positive block_count, embedding_length, vocab_size, head_count, key_length");
+        return fail_la(m.architecture + " requires positive embedding_length, vocab_size, head_count, key_length");
     }
     d.kind            = (m.architecture == "minimax-m1") ? ArchKind::MiniMaxM1 : ArchKind::MiniMax01;
     d.arch_name       = m.architecture;
-    d.n_layers        = m.block_count;
+    d.n_layers        = trunk_layers;
     d.n_embd          = m.embedding_length;
     d.n_ff            = m.feed_forward_length > 0 ? m.feed_forward_length : m.expert_ffn_length;
     d.n_vocab         = m.vocab_size;

@@ -441,13 +441,10 @@ ArchValidationResult extract_and_validate_arch(
     }
 
     // Validate required scalar hyperparameters from GGUF metadata (no hardcoded fallback sizes).
-    if (meta.block_count <= 0 || meta.block_count > 512) {
-        return fail_arch("invalid or missing " + meta.architecture + ".block_count: " + std::to_string(meta.block_count));
-    }
-    if (meta.nextn_predict_layers < 0 || meta.nextn_predict_layers >= meta.block_count) {
-        return fail_arch("invalid " + meta.architecture + ".nextn_predict_layers: " +
-                         std::to_string(meta.nextn_predict_layers) + " for block_count=" +
-                         std::to_string(meta.block_count));
+    {
+        int64_t trunk_layers = 0;
+        std::string lerr;
+        if (!resolve_trunk_layers(meta, trunk_layers, lerr)) { return fail_arch(lerr); }
     }
     if (meta.embedding_length <= 0) {
         return fail_arch("invalid or missing " + meta.architecture + ".embedding_length: " + std::to_string(meta.embedding_length));
@@ -779,7 +776,7 @@ ArchValidationResult extract_and_validate_arch(
         out_desc.shared_kv_layers = meta.shared_kv_layers;
         out_desc.n_layer_kv_from_start = out_desc.n_layers - meta.shared_kv_layers;
         if (out_desc.n_layer_kv_from_start < 2) {
-            return fail_arch("gemma4 requires block_count - shared_kv_layers >= 2");
+            return fail_arch("gemma4 requires n_layers - shared_kv_layers >= 2");
         }
         for (int64_t il = out_desc.n_layer_kv_from_start; il < out_desc.n_layers; ++il) {
             const int32_t src =

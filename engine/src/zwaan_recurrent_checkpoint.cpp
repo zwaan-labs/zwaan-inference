@@ -261,10 +261,13 @@ RecurrentStatus RecurrentStateStore::fork_seq_state(
         set_err(err_out, "destination sequence must be empty before recurrent fork");
         return RecurrentStatus::InvalidArgument;
     }
-    const std::string sd = src.isolation_domain.empty() ? default_domain_locked(src_seq_id, src.gen) : src.isolation_domain;
-    const std::string dd = dst.isolation_domain.empty() ? default_domain_locked(dst_seq_id, dst.gen) : dst.isolation_domain;
-    if (sd != dd) {
+    if (!src.isolation_domain.empty() && !dst.isolation_domain.empty() &&
+        src.isolation_domain != dst.isolation_domain) {
         set_err(err_out, "cross-domain recurrent state fork denied");
+        return RecurrentStatus::IncompatibleState;
+    }
+    if (src.isolation_domain.empty() != dst.isolation_domain.empty()) {
+        set_err(err_out, "cross-domain recurrent state fork denied (one sequence lacks explicit isolation_domain)");
         return RecurrentStatus::IncompatibleState;
     }
     if (expected_prefix_len != src.n_used) {

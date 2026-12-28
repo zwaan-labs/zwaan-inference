@@ -707,6 +707,21 @@ inline bool is_hybrid_arch(ArchKind kind) {
            kind == ArchKind::Qwen3Next   || kind == ArchKind::Qwen4Exp;
 }
 
+inline bool resolve_trunk_layers(const ModelMetadata & m, int64_t & out_n_layers, std::string & err_out) {
+    if (m.block_count <= 0 || m.block_count > 512) {
+        err_out = "invalid or missing " + m.architecture + ".block_count: " + std::to_string(m.block_count);
+        return false;
+    }
+    if (m.nextn_predict_layers < 0 || m.nextn_predict_layers >= m.block_count) {
+        err_out = "invalid " + m.architecture + ".nextn_predict_layers: " +
+                  std::to_string(m.nextn_predict_layers) + " for block_count=" +
+                  std::to_string(m.block_count);
+        return false;
+    }
+    out_n_layers = m.block_count - m.nextn_predict_layers;
+    return true;
+}
+
 // [Z10F-HYBRID-BEGIN]
 const char * hybrid_arch_kind_name(ArchKind kind);
 

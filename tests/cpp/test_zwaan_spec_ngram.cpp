@@ -684,36 +684,33 @@ void run_recurrent_spec_suite(
           n_k1 == 10 && out_k1 == ref_k1,
           tag + " k=2 repeating parity");
 
-    // 6. Confirm zero leaked sequence slots (n_seq_max=1 -> slot 0 occupied, no extra slots).
-    // Note: pure-recurrent (!has_kv_) seq_create returns InvalidArgument instead of OutOfMemory (pre-existing).
+    // 6. Confirm zero leaked sequence slots (n_seq_max=1 -> OutOfMemory on BOTH KV and pure-recurrent !has_kv_).
     zwaan_seq_id_t extra_sid = -1;
     const zwaan_status_t slot_st = zwaan_seq_create(ctx, -1, &extra_sid);
     const std::string slot_err = zwaan_last_error_message();
-    check((slot_st == ZWAAN_STATUS_OUT_OF_MEMORY || slot_st == ZWAAN_STATUS_INVALID_ARGUMENT) &&
+    check(slot_st == ZWAAN_STATUS_OUT_OF_MEMORY &&
           extra_sid == -1 && slot_err.find("no free sequence slots") != std::string::npos,
-          tag + " zero leaked seq slots (n_seq_max=1)");
+          tag + " zero leaked seq slots (n_seq_max=1, OutOfMemory)");
 
-    // 7. Fail-closed check for QSA paged_kv with SharedImmutable partial tail block.
+    // 7. Healthy SharedImmutable QSA partial tail is now COW-safe (qsa_kpool copied atomically).
     if (expect_qsa && paged_kv) {
         zwaan_context_reset(ctx);
         const std::vector<zwaan_token_t> p5 = {3, 4, 5, 6, 7};
         check(zwaan_eval_prefill(ctx, 0, p5.data(), p5.size(), 0, true) == ZWAAN_STATUS_OK,
               tag + " qsa partial prefill ok");
         check(ctx->runner->seq_seal_prefix(0, 5).ok(), tag + " qsa seal partial tail ok");
-        check(ctx->runner->has_shared_qsa_partial_tail(0), tag + " qsa detects shared partial tail");
-        zwaan_spec_ngram_stats_t s_fail{};
-        size_t n_fail = 99;
-        const zwaan_status_t fst = zwaan_spec_ngram_generate(
-            ctx, 0, prompt.data(), 4, 4, nullptr, 0, &p_on, out_st.data(), out_st.size(), &n_fail, &s_fail);
-        zwaan_pos_t pmax_after = -1;
-        check(fst == ZWAAN_STATUS_UNSUPPORTED && n_fail == 0 &&
-              s_fail.struct_size == sizeof(zwaan_spec_ngram_stats_t) &&
-              s_fail.abi_version == ZWAAN_SPEC_ABI_VERSION &&
-              s_fail.verify_steps == 0 && s_fail.draft_proposals == 0 &&
-              s_fail.rollback_calls == 0 && s_fail.output_tokens == 0 &&
-              zwaan_kv_seq_pos_max(ctx, 0, &pmax_after) == ZWAAN_STATUS_OK && pmax_after == 4 &&
-              !zwaan_context_is_invalid(ctx),
-              tag + " shared QSA partial tail fails closed unmutated with stats flushed");
+        check(!ctx->runner->has_shared_qsa_partial_tail(0), tag + " healthy sealed QSA partial tail allowed");
+        const std::vector<zwaan_token_t> p_ext = {3, 4, 5, 6, 3, 4};
+        std::vector<zwaan_token_t> out_sh(6);
+        size_t n_sh = 0;
+        zwaan_spec_ngram_stats_t s_sh{};
+        const zwaan_status_t sst = zwaan_spec_ngram_generate(
+            ctx, 0, p_ext.data(), p_ext.size(), 6, nullptr, 0, &p_on, out_sh.data(), out_sh.size(), &n_sh, &s_sh);
+        std::vector<zwaan_token_t> full_p = p5;
+        full_p.insert(full_p.end(), p_ext.begin(), p_ext.end());
+        const auto ref_sh = ref_greedy_generate(ctx, 0, full_p, 6);
+        check(sst == ZWAAN_STATUS_OK && n_sh == 6 && out_sh == ref_sh && !zwaan_context_is_invalid(ctx),
+              tag + " sealed QSA partial tail COW spec decode exact greedy parity");
     }
 
     std::printf("[SPEC-HYB] %-18s props=%llu acc=%llu verify=%llu rb=%llu tot_rb=%llu total_us=%llu\n",
@@ -741,6 +738,76 @@ void test_recurrent_hybrid_e2e(zwaan_engine_t * eng) {
 
     const std::string m1 = write_tiny_mamba_gguf();
     run_recurrent_spec_suite(eng, m1, "mamba", false, false);
+
+    // Fix 1 + Fix 2 E2E: default empty-domain hybrid fork + partial-block QSA COW bit-exact logits!
+    {
+        zwaan_model_params_t mp = zwaan_model_default_params();
+        mp.n_gpu_layers = 0;
+        zwaan_model_t * model = nullptr;
+        if (zwaan_model_load(eng, q4e.c_str(), &mp, &model) != ZWAAN_STATUS_OK || !model) {
+            check(false, "q4e cow load failed");
+            return;
+        }
+        zwaan::native::Qwen2ContextConfig rc{};
+        rc.n_ctx = 64; rc.n_ubatch = 32; rc.n_seq_max = 2;
+        rc.n_threads = 1; rc.n_threads_batch = 1;
+        rc.kv_type_k = GGML_TYPE_F32; rc.kv_type_v = GGML_TYPE_F32;
+        rc.kv_offload = false; rc.attn_dispatch = zwaan::native::AttentionDispatch::Standard;
+        rc.paged_kv = true; rc.g3_abi_boundary = false;
+        rc.paged_block_size = 16; rc.paged_host_blocks = 12;
+        std::unique_ptr<zwaan::native::Qwen2Runner> runner;
+        const auto cr = zwaan::native::Qwen2Runner::create(*model->weights, rc, runner);
+        check(cr.ok() && runner && runner->qsa_active(), "q4e cow runner created with qsa_active");
+        if (cr.ok() && runner) {
+            const std::vector<int32_t> p9 = {3, 4, 5, 6, 7, 8, 9, 10, 11};
+            const std::vector<int32_t> ext = {12, 13, 14, 15, 16};
+            std::vector<int32_t> full_p = p9;
+            full_p.insert(full_p.end(), ext.begin(), ext.end());
+            // Baseline (no fork, no COW) logits.
+            check(runner->eval_seq_tokens(0, full_p.data(), full_p.size(), 0, true).ok(), "q4e base eval ok");
+            const float * bl_ptr = runner->logits_data(-1);
+            const std::vector<float> bl(bl_ptr, bl_ptr + runner->vocab_size());
+            // Fork partial tail block (9 % 16 != 0) with DEFAULT EMPTY isolation_domain!
+            check(runner->reset().ok(), "q4e cow reset ok");
+            check(runner->eval_seq_tokens(0, p9.data(), p9.size(), 0, false).ok(), "q4e cow p9 ok");
+            int32_t s1 = -1, reused = 0;
+            check(runner->seq_create(-1, s1).ok() && s1 == 1, "q4e cow seq1 create ok");
+            check(runner->seq_fork_prefix(0, s1, 9, reused).ok() && reused == 9,
+                  "default empty-domain hybrid fork_seq_prefix succeeds");
+            // Both seq 0 and seq 1 trigger COW on the partial tail block (kpool=2 raw keys must be copied!).
+            const uint64_t cow_before = runner->paged_kv_cache().stats().cow_copies;
+            check(runner->eval_seq_tokens(0, ext.data(), ext.size(), 9, true).ok(), "q4e cow seq0 ext ok");
+            const float * s0_ptr = runner->logits_data(-1);
+            float mad0 = 0.0f;
+            for (int32_t v = 0; v < runner->vocab_size(); ++v) {
+                mad0 = std::max(mad0, std::fabs(s0_ptr[v] - bl[static_cast<size_t>(v)]));
+            }
+            check(runner->eval_seq_tokens(s1, ext.data(), ext.size(), 9, true).ok(), "q4e cow seq1 ext ok");
+            const float * s1_ptr = runner->logits_data(-1);
+            float mad1 = 0.0f;
+            for (int32_t v = 0; v < runner->vocab_size(); ++v) {
+                mad1 = std::max(mad1, std::fabs(s1_ptr[v] - bl[static_cast<size_t>(v)]));
+            }
+            const uint64_t cow_after = runner->paged_kv_cache().stats().cow_copies;
+            check(cow_after > cow_before && mad0 == 0.0f && mad1 == 0.0f,
+                  "q4e partial-block COW copies qsa_kpool bit-exactly (mad=" +
+                  std::to_string(mad0) + "/" + std::to_string(mad1) + ")");
+            // Cross-tenant isolation MUST still deny mismatched explicit domains.
+            check(runner->reset().ok(), "q4e iso reset ok");
+            check(runner->seq_set_isolation_domain(0, "tenant_a").ok(), "q4e set tenant_a");
+            check(runner->seq_set_isolation_domain(s1, "tenant_b").ok(), "q4e set tenant_b");
+            check(runner->eval_seq_tokens(0, p9.data(), p9.size(), 0, false).ok(), "q4e iso p9 ok");
+            check(!runner->seq_fork_prefix(0, s1, 9, reused).ok(), "q4e cross-tenant fork denied");
+            check(runner->seq_destroy(s1).ok(), "q4e destroy s1 ok");
+            // Explicit domain vs empty default domain MUST also be denied.
+            int32_t s2 = -1;
+            check(runner->seq_create(-1, s2).ok() && s2 == 1, "q4e create s2 ok");
+            check(!runner->seq_fork_prefix(0, s2, 9, reused).ok(), "q4e explicit-vs-empty domain fork denied");
+            check(runner->seq_destroy(s2).ok(), "q4e destroy s2 ok");
+        }
+        runner.reset();
+        zwaan_model_free(model);
+    }
 }
 
 void test_real_smollm2_workloads(zwaan_engine_t * eng) {

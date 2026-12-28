@@ -220,6 +220,14 @@ public:
         int32_t       expected_prefix_len,
         std::string * err_out = nullptr);
 
+    // Keep physical QSA k-pool slabs synchronized when PagedKvCache COW-copies a block.
+    bool            has_qsa_kpool_capacity(uint64_t required_rows) const;
+    RecurrentStatus copy_qsa_kpool_rows(
+        uint32_t      src_row_start,
+        uint32_t      dst_row_start,
+        uint32_t      n_rows,
+        std::string * err_out = nullptr);
+
     // Checksum verification & lossless GPU<->Host state relocation.
     RecurrentStatus compute_seq_checksum(int32_t seq_id, uint64_t & out_checksum, std::string * err_out = nullptr) const;
     RecurrentStatus verify_seq_integrity(int32_t seq_id, uint64_t expected_checksum, std::string * err_out = nullptr) const;

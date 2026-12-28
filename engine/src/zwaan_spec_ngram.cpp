@@ -179,9 +179,9 @@ zwaan_status_t ngram_generate(
         err_out = std::string("zwaan_kv_seq_pos_max failed: ") + zwaan_last_error_message();
         return st;
     }
-    // Fail closed before mutating seq_id when a QSA paged_kv tail block is shared (COW skips qsa_kpool).
+    // Fail closed before mutating seq_id when a QSA paged_kv tail block is migrating, corrupt, or out of k-pool capacity.
     if (p.enabled && is_recurrent && runner->has_shared_qsa_partial_tail(seq_id)) {
-        err_out = "speculative n-gram decode unsupported on QSA paged_kv sequence with shared partial tail block";
+        err_out = "speculative n-gram decode unsupported on QSA paged_kv sequence with uncopied or invalid partial tail block";
         return ZWAAN_STATUS_UNSUPPORTED;
     }
     zwaan_pos_t cur_pos = (pos_max >= 0) ? (pos_max + 1) : 0;

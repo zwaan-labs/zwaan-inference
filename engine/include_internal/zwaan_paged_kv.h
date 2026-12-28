@@ -205,6 +205,12 @@ struct PagedBatchPlan {
     std::vector<BlockHandle> pinned_blocks;   // exec_pins held until release_exec_pins()
     std::vector<BlockHandle> deferred_releases; // old COW blocks kept alive until commit
     std::vector<BlockHandle> new_allocs;        // newly allocated blocks released on abort
+    struct CowBlockCopy {
+        uint32_t src_slot = 0;
+        uint32_t dst_slot = 0;
+        uint32_t n_rows   = 0;
+    };
+    std::vector<CowBlockCopy> cow_slot_copies;  // physical slot copies for auxiliary slabs (e.g. QSA k-pool)
     bool                     committed     = false;
     bool                     aborted       = false;
     bool                     pins_released = false;

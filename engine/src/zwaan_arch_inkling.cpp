@@ -164,12 +164,15 @@ ArchValidationResult validate_inkling_arch(const NativeGgufModel & model, ModelA
     const float   situ_b = static_cast<float>(model.kv_f64(p + ".activation.situ_beta").value_or(0.0));
     const float   situ_lb = static_cast<float>(model.kv_f64(p + ".activation.situ_linear_beta").value_or(0.0));
     const int64_t vocab_unpad = model.kv_i64(p + ".vocab_size_unpadded").value_or(m.vocab_size);
-    const int64_t n_phys = m.block_count;
-    if (n_phys <= 0 || m.embedding_length <= 0 || m.vocab_size <= 0 || n_rel <= 0 || n_ext <= 0 ||
+    int64_t n_phys = 0;
+    std::string lerr;
+    if (!resolve_trunk_layers(m, n_phys, lerr)) { return fail_ink(lerr); }
+    if (m.embedding_length <= 0 || m.vocab_size <= 0 || n_rel <= 0 || n_ext <= 0 ||
         m.sliding_window <= 0 || res_bs <= 0 || log_floor <= 0 || m.shortconv_l_cache < 2 ||
         qk_clip <= 0.0f || rel_clip <= 0.0f || situ_b <= 0.0f || situ_lb <= 0.0f ||
         vocab_unpad <= 0 || vocab_unpad > m.vocab_size ||
-        m.sliding_window_pattern.size() != static_cast<size_t>(n_phys)) {
+        (m.sliding_window_pattern.size() != static_cast<size_t>(n_phys) &&
+         m.sliding_window_pattern.size() != static_cast<size_t>(m.block_count))) {
         return fail_ink(p + ": invalid inkling2 dimensions or metadata");
     }
     int64_t loop_s = 0, loop_e = 0, n_passes = 1, gate_r = 0;
@@ -261,7 +264,7 @@ MaterializeResult register_inkling_weights(
     const std::string & pk = m.architecture;
     auto & ic = extra.inkling_cfg;
     ic.is_loop          = (arch.kind == ArchKind::Inkling2Loop);
-    ic.n_phys           = m.block_count;
+    ic.n_phys           = m.block_count - m.nextn_predict_layers;
     ic.n_slots          = arch.n_layers;
     ic.n_rel            = gguf.kv_i64(pk + ".attention.relative_length").value_or(0);
     ic.n_rel_extent     = gguf.kv_i64(pk + ".attention.relative_extent").value_or(0);

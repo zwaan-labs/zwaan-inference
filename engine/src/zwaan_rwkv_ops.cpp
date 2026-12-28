@@ -27,7 +27,10 @@ ArchValidationResult extract_rwkv_config(
     const auto & m = model.metadata();
     const std::string & p = m.architecture;
     c.kind              = kind;
-    c.n_layers          = m.block_count;
+    {
+        std::string lerr;
+        if (!resolve_trunk_layers(m, c.n_layers, lerr)) { return fail_rwkv(lerr); }
+    }
     c.n_embd            = m.embedding_length;
     c.n_vocab           = m.vocab_size;
     c.n_ff              = m.feed_forward_length;

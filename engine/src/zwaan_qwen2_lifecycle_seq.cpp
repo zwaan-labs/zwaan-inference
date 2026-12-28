@@ -329,10 +329,12 @@ bool Qwen2Runner::has_shared_qsa_partial_tail(int32_t seq_id) const {
     const uint32_t bs = pkv_.block_size();
     if (used <= 0 || bs == 0u || (static_cast<uint32_t>(used) % bs) == 0u) { return false; }
     const auto handles = pkv_.seq_block_handles(seq_id);
-    if (handles.empty() || !handles.back().valid()) { return false; }
+    if (handles.empty() || !handles.back().valid()) { return true; }
     PagedBlockInfo info{};
     if (pkv_.inspect_block(handles.back(), info) != PagedKvStatus::Ok) { return true; }
-    return info.state == BlockState::SharedImmutable || info.ref_count > 1u;
+    if (info.migration_active) { return true; }
+    const uint64_t end_row = static_cast<uint64_t>(info.slot_index) * bs + info.valid_tokens;
+    return !recr_.has_qsa_kpool_capacity(end_row);
 }
 
 ExecResult Qwen2Runner::rollback_seq_with_recurrent_snapshot(
@@ -405,8 +407,9 @@ ExecResult Qwen2Runner::seq_create(int32_t requested_seq_id, int32_t & out_seq_i
     }
 // [Z10F-W4-DENSE-END]
     if (!has_kv_) {
-        if (recr_.create_seq(requested_seq_id, out_seq_id, &err) != RecurrentStatus::Ok) {
-            return {ExecStatus::InvalidArgument, err};
+        const RecurrentStatus rst = recr_.create_seq(requested_seq_id, out_seq_id, &err);
+        if (rst != RecurrentStatus::Ok) {
+            return {rst == RecurrentStatus::OutOfMemory ? ExecStatus::OutOfMemory : ExecStatus::InvalidArgument, err};
         }
         samplers_[static_cast<size_t>(out_seq_id)].reset(42u, static_cast<uint64_t>(out_seq_id) + 1u);
         return {ExecStatus::Ok, {}};

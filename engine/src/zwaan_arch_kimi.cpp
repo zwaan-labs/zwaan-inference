@@ -144,13 +144,16 @@ ArchValidationResult validate_kimi_arch(const NativeGgufModel & model, ModelArch
     const int64_t k_mla  = model.kv_i64(p + ".attention.key_length_mla").value_or(0);
     const int64_t v_mla  = model.kv_i64(p + ".attention.value_length_mla").value_or(0);
     const int64_t r_dim  = m.rope_dim_count > 0 ? m.rope_dim_count : (k_mla > kv_lr ? (k_mla - kv_lr) : 0);
-    if (m.block_count <= 0 || m.embedding_length <= 0 || m.vocab_size <= 0 || m.head_count <= 0 ||
+    int64_t trunk_layers = 0;
+    std::string lerr;
+    if (!resolve_trunk_layers(m, trunk_layers, lerr)) { return fail_kimi(lerr); }
+    if (m.embedding_length <= 0 || m.vocab_size <= 0 || m.head_count <= 0 ||
         d_conv < 2 || kda_hd <= 0 || kv_lr <= 0 || k_mla <= 0 || v_mla <= 0 || r_dim <= 0 || r_dim >= k_mla) {
         return fail_kimi(p + ": invalid KDA/MLA metadata dimensions");
     }
     d.kind = is_k31 ? ArchKind::KimiK31 : (is_k3 ? ArchKind::KimiK3 : ArchKind::KimiLinear);
     d.arch_name = p;
-    d.n_layers = m.block_count;
+    d.n_layers = trunk_layers;
     d.n_embd = m.embedding_length;
     d.n_ff = m.feed_forward_length > 0 ? m.feed_forward_length : m.expert_ffn_length;
     d.n_vocab = m.vocab_size;

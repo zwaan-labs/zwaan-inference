@@ -161,7 +161,7 @@ ArchValidationResult validate_hybrid_arch_and_tensors(
     d.hybrid.is_recurrent_layer.assign(static_cast<size_t>(d.n_layers), 0u);
     if (!meta.recurrent_layers.empty()) {
         if (static_cast<int64_t>(meta.recurrent_layers.size()) < d.n_layers) {
-            return fail(meta.architecture + " attention.recurrent_layers shorter than block_count");
+            return fail(meta.architecture + " attention.recurrent_layers shorter than n_layers");
         }
         for (int64_t il = 0; il < d.n_layers; ++il) {
             d.hybrid.is_recurrent_layer[static_cast<size_t>(il)] = meta.recurrent_layers[static_cast<size_t>(il)] != 0 ? 1u : 0u;
@@ -710,11 +710,13 @@ ArchValidationResult validate_ssm_rwkv_bitnet_encoder_arch(
 
     // 3. BitNet (CPU TQ1_0/TQ2_0 + attn_sub_norm / ffn_sub_norm)
     if (d.kind == ArchKind::BitNet) {
-        if (m.block_count <= 0 || m.embedding_length <= 0 || m.feed_forward_length <= 0 ||
+        std::string lerr;
+        if (!resolve_trunk_layers(m, d.n_layers, lerr)) { return fail(lerr); }
+        if (m.embedding_length <= 0 || m.feed_forward_length <= 0 ||
             m.head_count <= 0 || m.vocab_size <= 0 || m.key_length <= 0) {
-            return fail("bitnet requires positive block_count, embedding_length, feed_forward_length, head_count, key_length, vocab_size");
+            return fail("bitnet requires positive embedding_length, feed_forward_length, head_count, key_length, vocab_size");
         }
-        d.n_layers = m.block_count; d.n_embd = m.embedding_length; d.n_ff = m.feed_forward_length;
+        d.n_embd = m.embedding_length; d.n_ff = m.feed_forward_length;
         d.n_ctx_train = m.context_length > 0 ? m.context_length : 0;
         d.n_head = m.head_count; d.n_head_kv = m.head_count_kv > 0 ? m.head_count_kv : m.head_count;
         d.head_dim_k = m.key_length; d.head_dim_v = m.key_length; d.n_vocab = m.vocab_size;

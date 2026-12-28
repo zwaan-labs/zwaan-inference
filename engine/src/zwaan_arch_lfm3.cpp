@@ -41,13 +41,18 @@ uint64_t fnv1a_u64(uint64_t h, uint64_t v) {
 
 ArchValidationResult validate_lfm3_arch(const NativeGgufModel & model, ModelArchDesc & d) {
     const auto & m = model.metadata();
-    if (m.block_count <= 0 || m.embedding_length <= 0 || m.vocab_size <= 0 || m.feed_forward_length <= 0) {
-        return fail_lfm3("lfm3 requires positive block_count, embedding_length, feed_forward_length, vocab_size");
+    int64_t trunk_layers = 0;
+    std::string lerr;
+    if (!resolve_trunk_layers(m, trunk_layers, lerr)) { return fail_lfm3(lerr); }
+    if (m.embedding_length <= 0 || m.vocab_size <= 0 || m.feed_forward_length <= 0) {
+        return fail_lfm3("lfm3 requires positive embedding_length, feed_forward_length, vocab_size");
     }
     if (m.shortconv_l_cache < 2) {
         return fail_lfm3("lfm3 requires shortconv.l_cache >= 2");
     }
-    if (m.sliding_window <= 0 || m.sliding_window_pattern.size() != static_cast<size_t>(m.block_count)) {
+    if (m.sliding_window <= 0 ||
+        (m.sliding_window_pattern.size() != static_cast<size_t>(trunk_layers) &&
+         m.sliding_window_pattern.size() != static_cast<size_t>(m.block_count))) {
         return fail_lfm3("lfm3 requires sliding_window > 0 and per-layer sliding_window_pattern");
     }
     if (m.key_length <= 0 || m.head_count <= 0) {
@@ -55,7 +60,7 @@ ArchValidationResult validate_lfm3_arch(const NativeGgufModel & model, ModelArch
     }
     d.kind            = ArchKind::Lfm3;
     d.arch_name       = "lfm3";
-    d.n_layers        = m.block_count;
+    d.n_layers        = trunk_layers;
     d.n_embd          = m.embedding_length;
     d.n_ff            = m.feed_forward_length;
     d.n_vocab         = m.vocab_size;

@@ -19,6 +19,38 @@ inline bool set_err(std::string * err_out, const std::string & msg) {
 
 } // namespace
 
+void PagedKvCache::set_aux_mirror(const PagedAuxMirrorCallbacks & cb) {
+    std::lock_guard<std::mutex> lk(mu_);
+    aux_mirror_ = cb;
+}
+
+bool PagedKvCache::set_coordinated_aux_cross_tier(bool enabled) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const bool prev = coordinated_aux_cross_tier_;
+    coordinated_aux_cross_tier_ = enabled;
+    return prev;
+}
+
+bool PagedKvCache::has_tier_coupled_aux_locked() const {
+    return aux_mirror_.has_tier_coupled_aux && aux_mirror_.has_tier_coupled_aux(aux_mirror_.user_data);
+}
+
+bool PagedKvCache::mirror_aux_slots_locked(
+        KvTier        tier,
+        uint32_t      src_slot,
+        uint32_t      dst_slot,
+        uint32_t      n_rows,
+        std::string * err_out) {
+    if (!aux_mirror_.copy_slots || n_rows == 0 || src_slot == dst_slot) {
+        return true;
+    }
+    if (!aux_mirror_.copy_slots(aux_mirror_.user_data, tier, src_slot, dst_slot, cfg_.block_size, n_rows, err_out)) {
+        return false;
+    }
+    if (aux_mirror_.dirty_flag_out) { *aux_mirror_.dirty_flag_out = true; }
+    return true;
+}
+
 PagedKvStatus PagedKvCache::migrate_block_locked(
         BlockHandle   h,
         KvTier        dst_tier,
@@ -36,6 +68,10 @@ PagedKvStatus PagedKvCache::migrate_block_locked(
     }
     if (b->tier == dst_tier) {
         return PagedKvStatus::Ok;
+    }
+    if (!coordinated_aux_cross_tier_ && has_tier_coupled_aux_locked()) {
+        set_err(err_out, "uncoordinated cross-tier migration denied for tier-coupled auxiliary slab (QSA k-pool); use kv_migrate_seq");
+        return PagedKvStatus::Unsupported;
     }
     if (dst_tier == KvTier::Gpu && !has_gpu_) {
         set_err(err_out, "GPU tier unavailable");
@@ -135,6 +171,18 @@ PagedKvStatus PagedKvCache::complete_migration_locked(BlockHandle h, std::string
             return PagedKvStatus::IntegrityMismatch;
         }
     }
+    if (old_tier == new_tier && old_slot != new_slot && aux_mirror_.copy_slots && b->valid_tokens > 0) {
+        std::string merr;
+        const uint32_t n_rows = std::min(b->valid_tokens, cfg_.block_size);
+        if (!mirror_aux_slots_locked(old_tier, old_slot, new_slot, n_rows, &merr)) {
+            free_tier_slot_locked(new_tier, new_slot);
+            b->state = b->mig_prev_state;
+            b->mig_pending = false;
+            counters_.mig_failures += 1;
+            set_err(err_out, merr.empty() ? "auxiliary slab mirror failed during migration commit" : merr);
+            return PagedKvStatus::InternalError;
+        }
+    }
 
     b->tier        = new_tier;
     b->slot_index  = new_slot;
@@ -168,6 +216,17 @@ PagedKvStatus PagedKvCache::migrate_seq(int32_t seq_id, KvTier dst_tier, bool as
     }
     SeqState & sq = seqs_[static_cast<size_t>(seq_id)];
     std::vector<BlockHandle> handles = sq.blocks;
+    if (!coordinated_aux_cross_tier_ && has_tier_coupled_aux_locked()) {
+        for (const auto & h : handles) {
+            if (!h.valid()) { continue; }
+            PagedKvStatus lk_st = PagedKvStatus::Ok;
+            const BlockEntry * b = lookup_block_locked(h, lk_st);
+            if (b && b->tier != dst_tier) {
+                set_err(err_out, "uncoordinated cross-tier seq migration denied for tier-coupled auxiliary slab (QSA k-pool); use kv_migrate_seq");
+                return PagedKvStatus::Unsupported;
+            }
+        }
+    }
     // Pin already-migrated blocks so evict/demote during later blocks cannot undo earlier ones,
     // and roll back moved/pending blocks on partial failure (including async fallback to sync).
     std::vector<BlockHandle> local_pins;

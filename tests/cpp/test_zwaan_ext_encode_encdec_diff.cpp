@@ -373,6 +373,113 @@ void test_modernbert_bert_alias_and_array_kv(const std::string & dir) {
           "bert bad dims reports explicit dimension tuple and tensor sample");
 }
 
+void test_modernbert_enc_dot_layout(const std::string & dir) {
+    // Matches real HF GGUF enc.<il>.* layout (e.g. cstr/gte-modernbert-base-GGUF) with inferred block_count & ffn dim.
+    const int64_t nl = 3, ne = 32, nf = 64, nh = 4, hd = 8, nv = 32;
+    const zwaan_token_t toks[4] = {1, 4, 7, 2};
+    const zwaan_token_t toks_pad[5] = {1, 4, 7, 2, 19};
+    const uint8_t mask_pad[5] = {1, 1, 1, 1, 0};
+    zwaan_encode_params_t ep = zwaan_encode_default_params();
+
+    auto write_enc_dot = [&](const std::string & path, const std::string & arch, const std::string & meta_pfx,
+                             bool use_ffn_norm, bool split_qkv) {
+        GgufB b;
+        gguf_set_val_str(b.g, "general.architecture", arch.c_str());
+        gguf_set_val_u32(b.g, (meta_pfx + ".context_length").c_str(), 64);
+        gguf_set_val_u32(b.g, (meta_pfx + ".attention.head_count").c_str(), static_cast<uint32_t>(nh));
+        gguf_set_val_f32(b.g, (meta_pfx + ".attention.layer_norm_epsilon").c_str(), 1e-5f);
+        gguf_set_val_u32(b.g, (meta_pfx + ".attention.sliding_window").c_str(), 4);
+        b.add2("token_embd.weight", ne, nv);
+        b.add1("embd_ln.weight", ne, 1.0f, true);
+        b.add1("final_norm.weight", ne, 1.0f, true);
+        for (int64_t il = 0; il < nl; ++il) {
+            const std::string mp = "enc." + std::to_string(il) + ".";
+            if (il > 0) { b.add1(mp + "ln1.weight", ne, 1.0f, true); }
+            if (split_qkv) {
+                b.add2(mp + "attn.q.weight", ne, nh * hd);
+                b.add1(mp + "attn.q.bias", nh * hd, 0.01f, true);
+                b.add2(mp + "attn.k.weight", ne, nh * hd);
+                b.add1(mp + "attn.k.bias", nh * hd, -0.01f, true);
+                b.add2(mp + "attn.v.weight", ne, nh * hd);
+                b.add1(mp + "attn.v.bias", nh * hd, 0.02f, true);
+            } else {
+                b.add2(mp + "attn.qkv.weight", ne, 3 * nh * hd);
+            }
+            b.add2(mp + "attn.out.weight", nh * hd, ne);
+            b.add1(mp + "attn.out.bias", ne, 0.0f, true);
+            b.add1(mp + (use_ffn_norm ? "ffn_norm.weight" : "ln2.weight"), ne, 1.0f, true);
+            b.add2(mp + "ffn_gate.weight", ne, nf);
+            b.add2(mp + "ffn_up.weight", ne, nf);
+            b.add2(mp + "ffn_down.weight", nf, ne);
+        }
+        b.write(path);
+    };
+
+    const std::string p1 = dir + "/enc_modernbert_dot_bert.gguf";
+    write_enc_dot(p1, "bert", "bert", false, true);
+    zwaan_encode_context_t * ctx = nullptr;
+    check(zwaan_encode_load(p1.c_str(), &ep, &ctx) == ZWAAN_STATUS_OK && ctx != nullptr,
+          std::string("enc.0.* modernbert-as-bert load: ") + (zwaan_encode_last_error_message() ? zwaan_encode_last_error_message() : "ok"));
+    if (ctx) {
+        zwaan_encode_info_t info{};
+        info.struct_size = sizeof(info); info.abi_version = ZWAAN_ENCODE_ABI_VERSION;
+        check(zwaan_encode_get_info(ctx, &info) == ZWAAN_STATUS_OK &&
+              info.arch == ZWAAN_ENCODE_ARCH_MODERN_BERT && info.n_layers == nl &&
+              info.n_embd == ne && info.n_vocab == nv,
+              "enc.0.* promoted to MODERN_BERT with inferred nl/ne/nf/nv");
+        zwaan_encode_input_t in{};
+        in.struct_size = sizeof(in); in.abi_version = ZWAAN_ENCODE_ABI_VERSION;
+        in.tokens = toks; in.n_tokens = 4; in.pooling_override = ZWAAN_POOLING_MEAN; in.l2_normalize = 1;
+        zwaan_encode_view_t vw{};
+        vw.struct_size = sizeof(vw); vw.abi_version = ZWAAN_ENCODE_ABI_VERSION;
+        check(zwaan_encode_run(ctx, &in, &vw) == ZWAAN_STATUS_OK && vw.n_rows == 1 && vw.n_cols == ne &&
+              finite_nz(vw.data, static_cast<size_t>(ne)) && std::fabs(l2_norm(vw.data, ne) - 1.0f) < 1e-4f,
+              "enc.0.* modernbert run finite normalized");
+        std::vector<float> base_v(vw.data, vw.data + ne);
+        in.tokens = toks_pad; in.n_tokens = 5; in.attn_mask = mask_pad;
+        check(zwaan_encode_run(ctx, &in, &vw) == ZWAAN_STATUS_OK, "enc.0.* padded run");
+        float pad_d = 0.0f;
+        for (int32_t d = 0; d < ne; ++d) { pad_d = std::max(pad_d, std::fabs(vw.data[d] - base_v[static_cast<size_t>(d)])); }
+        check(pad_d < 1e-4f, "enc.0.* pad invariance diff=" + std::to_string(pad_d));
+        zwaan_encode_free(ctx);
+    }
+
+    const std::string p2 = dir + "/enc_modernbert_dot_ffnnorm.gguf";
+    write_enc_dot(p2, "modern-bert", "modernbert", true, false);
+    zwaan_encode_context_t * ctx2 = nullptr;
+    check(zwaan_encode_load(p2.c_str(), &ep, &ctx2) == ZWAAN_STATUS_OK && ctx2 != nullptr,
+          std::string("enc.0.* modern-bert ffn_norm+qkv load: ") + (zwaan_encode_last_error_message() ? zwaan_encode_last_error_message() : "ok"));
+    if (ctx2) {
+        zwaan_encode_input_t in{};
+        in.struct_size = sizeof(in); in.abi_version = ZWAAN_ENCODE_ABI_VERSION;
+        in.tokens = toks; in.n_tokens = 4; in.pooling_override = ZWAAN_POOLING_MEAN; in.l2_normalize = 1;
+        zwaan_encode_view_t vw{};
+        vw.struct_size = sizeof(vw); vw.abi_version = ZWAAN_ENCODE_ABI_VERSION;
+        check(zwaan_encode_run(ctx2, &in, &vw) == ZWAAN_STATUS_OK && finite_nz(vw.data, static_cast<size_t>(ne)),
+              "enc.0.* modern-bert ffn_norm+qkv run finite");
+        zwaan_encode_free(ctx2);
+    }
+
+    // Fail-closed negative control: enc.0.* without head_count must reject with INVALID_ARGUMENT.
+    const std::string pbad = dir + "/enc_modernbert_dot_noheads.gguf";
+    GgufB bb;
+    gguf_set_val_str(bb.g, "general.architecture", "bert");
+    bb.add2("token_embd.weight", ne, nv);
+    bb.add1("embd_ln.weight", ne, 1.0f, true);
+    bb.add1("final_norm.weight", ne, 1.0f, true);
+    bb.add2("enc.0.attn.q.weight", ne, nh * hd);
+    bb.add2("enc.0.attn.k.weight", ne, nh * hd);
+    bb.add2("enc.0.attn.v.weight", ne, nh * hd);
+    bb.add2("enc.0.attn.out.weight", nh * hd, ne);
+    bb.add1("enc.0.ln2.weight", ne, 1.0f, true);
+    bb.add2("enc.0.ffn_up.weight", ne, nf);
+    bb.add2("enc.0.ffn_down.weight", nf, ne);
+    bb.write(pbad);
+    zwaan_encode_context_t * null_ctx = nullptr;
+    check(zwaan_encode_load(pbad.c_str(), &ep, &null_ctx) == ZWAAN_STATUS_INVALID_ARGUMENT,
+          "enc.0.* missing head_count fails closed");
+}
+
 void write_diffusion_gguf(const std::string & path, const std::string & arch) {
     GgufB b;
     const bool is_moe = (arch == "llada-moe" || arch == "rnd1");
@@ -686,6 +793,7 @@ int main() {
 
     test_all_encoders(dir);
     test_modernbert_bert_alias_and_array_kv(dir);
+    test_modernbert_enc_dot_layout(dir);
     test_t5_encdec(dir);
     test_diffusion(dir);
     test_plamo_tokenizer(dir);

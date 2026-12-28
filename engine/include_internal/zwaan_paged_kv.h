@@ -237,6 +237,20 @@ struct PagedBlockInfo {
     uint64_t    last_access_tick = 0;
 };
 
+struct PagedAuxMirrorCallbacks {
+    void * user_data      = nullptr;
+    bool * dirty_flag_out = nullptr;
+    bool (*copy_slots)(
+        void *        user_data,
+        KvTier        tier,
+        uint32_t      src_slot,
+        uint32_t      dst_slot,
+        uint32_t      block_size,
+        uint32_t      n_rows,
+        std::string * err_out) = nullptr;
+    bool (*has_tier_coupled_aux)(void * user_data) = nullptr;
+};
+
 class PagedKvCache {
 public:
     PagedKvCache() = default;
@@ -352,6 +366,10 @@ public:
     PagedKvStatus attach_cached_prefix(int32_t seq_id, const std::vector<int32_t> & tokens, int32_t & out_reused_tokens, std::string * err_out = nullptr);
     PagedKvStatus ensure_writable_block(int32_t seq_id, uint32_t logical_block_idx, BlockHandle & out_h, std::string * err_out = nullptr);
 
+    // Auxiliary slot-indexed slab mirror hook (e.g. QSA k-pool synced on COW, compaction, and tier moves).
+    void set_aux_mirror(const PagedAuxMirrorCallbacks & cb);
+    bool set_coordinated_aux_cross_tier(bool enabled);
+
     // Heterogeneous residency & explicit migration (Z2.3).
     PagedKvStatus migrate_block(BlockHandle h, KvTier dst_tier, bool async_transfer, std::string * err_out = nullptr);
     PagedKvStatus complete_migration(BlockHandle h, std::string * err_out = nullptr);
@@ -464,6 +482,8 @@ private:
     PagedKvStatus ensure_writable_locked(int32_t seq_id, uint32_t logical_blk, BlockHandle & out_h, std::string * err_out);
     PagedKvStatus migrate_block_locked(BlockHandle h, KvTier dst_tier, bool async_transfer, std::string * err_out);
     PagedKvStatus complete_migration_locked(BlockHandle h, std::string * err_out);
+    bool          has_tier_coupled_aux_locked() const;
+    bool          mirror_aux_slots_locked(KvTier tier, uint32_t src_slot, uint32_t dst_slot, uint32_t n_rows, std::string * err_out);
     TierSlab &       slab(KvTier t) { return t == KvTier::Gpu ? gpu_slab_ : host_slab_; }
     const TierSlab & slab(KvTier t) const { return t == KvTier::Gpu ? gpu_slab_ : host_slab_; }
     std::string      default_private_domain(int32_t seq_id, uint32_t seq_gen) const;
@@ -508,6 +528,18 @@ private:
     std::vector<SeqState>   seqs_;
     std::unordered_map<uint64_t, std::vector<uint32_t>> prefix_index_;
     PagedKvStats            counters_{};
+    PagedAuxMirrorCallbacks aux_mirror_{};
+    bool                    coordinated_aux_cross_tier_ = false;
+};
+
+struct ScopedCoordinatedAuxCrossTier {
+    PagedKvCache & cache;
+    bool           prev = false;
+    explicit ScopedCoordinatedAuxCrossTier(PagedKvCache & c)
+        : cache(c), prev(c.set_coordinated_aux_cross_tier(true)) {}
+    ~ScopedCoordinatedAuxCrossTier() { cache.set_coordinated_aux_cross_tier(prev); }
+    ScopedCoordinatedAuxCrossTier(const ScopedCoordinatedAuxCrossTier &) = delete;
+    ScopedCoordinatedAuxCrossTier & operator=(const ScopedCoordinatedAuxCrossTier &) = delete;
 };
 
 // Overflow-safe validation & latent/asymmetric geometry helpers shared by runner & tests.

@@ -813,12 +813,11 @@ bool RecurrentStateStore::has_qsa_kpool_capacity(uint64_t required_rows) const {
     return any_qsa || required_rows == 0;
 }
 
-RecurrentStatus RecurrentStateStore::copy_qsa_kpool_rows(
+RecurrentStatus RecurrentStateStore::copy_qsa_kpool_rows_locked(
         uint32_t      src_row_start,
         uint32_t      dst_row_start,
         uint32_t      n_rows,
         std::string * err_out) {
-    std::lock_guard<std::mutex> lk(mu_);
     if (n_rows == 0 || src_row_start == dst_row_start) { return RecurrentStatus::Ok; }
     if (!allocated_) {
         set_err(err_out, "recurrent store not allocated for QSA k-pool copy");
@@ -857,7 +856,8 @@ RecurrentStatus RecurrentStateStore::copy_qsa_kpool_rows(
         if (active_tier_ == KvTier::Host && lb.qsa_kpool->data) {
             auto * base = static_cast<uint8_t *>(lb.qsa_kpool->data);
             std::memmove(base + dst_off, base + src_off, nbytes);
-        } else if (vctx && gpu_backend_) {
+        } else if (vctx && gpu_backend_ && lb.qsa_kpool->buffer &&
+                   !ggml_backend_buffer_is_host(lb.qsa_kpool->buffer)) {
             ggml_tensor * sv = ggml_view_2d(vctx, lb.qsa_kpool, lb.qsa_kpool->ne[0], n_rows, row_bytes, src_off);
             ggml_tensor * dv = ggml_view_2d(vctx, lb.qsa_kpool, lb.qsa_kpool->ne[0], n_rows, row_bytes, dst_off);
             sv->buffer = lb.qsa_kpool->buffer;
@@ -874,6 +874,15 @@ RecurrentStatus RecurrentStateStore::copy_qsa_kpool_rows(
         ggml_free(vctx);
     }
     return RecurrentStatus::Ok;
+}
+
+RecurrentStatus RecurrentStateStore::copy_qsa_kpool_rows(
+        uint32_t      src_row_start,
+        uint32_t      dst_row_start,
+        uint32_t      n_rows,
+        std::string * err_out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return copy_qsa_kpool_rows_locked(src_row_start, dst_row_start, n_rows, err_out);
 }
 
 

@@ -776,6 +776,13 @@ PagedKvStatus PagedKvCache::ensure_writable_locked(
         set_err(err_out, "COW copy failed: " + cerr);
         return st;
     }
+    if (aux_mirror_.copy_slots && n_valid > 0 &&
+        !mirror_aux_slots_locked(tier, src_slot, new_b.slot_index, n_valid, &cerr)) {
+        counters_.cow_failures += 1;
+        release_block_locked(new_h, nullptr);
+        set_err(err_out, "auxiliary COW slot copy failed: " + cerr);
+        return PagedKvStatus::InternalError;
+    }
     new_b.valid_tokens = n_valid;
     new_b.last_access_tick = ++tick_;
     if (cfg_.enable_checksums) {

@@ -735,19 +735,44 @@ ExecResult Qwen2Runner::kv_migrate_seq(int32_t seq_id, KvTier dst_tier, bool asy
     if (!pkv_.is_seq_active(seq_id)) {
         return {ExecStatus::InvalidArgument, "invalid or inactive seq_id"};
     }
+    if (qsa_active_ && has_kv_ && cfg_.paged_kv && recr_.is_allocated()) {
+        bind_qsa_paged_aux_mirror(pkv_, recr_, qsa_dirty_);
+    }
     const bool migrate_recr = is_hybrid_ && recr_.is_allocated() && recr_.active_tier() != dst_tier;
     if (migrate_recr && pkv_.has_other_seq_tier_mismatch(seq_id, dst_tier)) {
         return {ExecStatus::Unsupported,
                 "hybrid recurrent state is slab-scoped across sequences; cannot migrate single seq_id while another active sequence holds KV on a different tier"};
     }
     std::vector<std::pair<BlockHandle, KvTier>> saved_tiers;
+    struct OrigBlockSlot {
+        BlockHandle handle;
+        uint32_t    slot_index   = 0;
+        uint32_t    valid_tokens = 0;
+    };
+    std::vector<OrigBlockSlot> orig_slots;
     if (migrate_recr && !pkv_.seq_block_tiers(seq_id, saved_tiers)) {
         return {ExecStatus::InternalError, "failed to snapshot sequence KV tiers prior to migration"};
+    }
+    if (migrate_recr && qsa_active_) {
+        for (const auto & [h, orig_tier] : saved_tiers) {
+            (void)orig_tier;
+            PagedBlockInfo info{};
+            if (pkv_.inspect_block(h, info) != PagedKvStatus::Ok) {
+                return {ExecStatus::InternalError, "failed to snapshot QSA block slots prior to migration"};
+            }
+            orig_slots.push_back({h, info.slot_index, info.valid_tokens});
+        }
     }
     std::string err;
     // Hybrid rollback via restore_block_tiers requires completed (non-Migrating) KV blocks.
     const bool eff_kv_async = async_transfer && !migrate_recr;
-    const PagedKvStatus st = pkv_.migrate_seq(seq_id, dst_tier, eff_kv_async, &err);
+    PagedKvStatus st = PagedKvStatus::Ok;
+    if (migrate_recr) {
+        ScopedCoordinatedAuxCrossTier guard(pkv_);
+        st = pkv_.migrate_seq(seq_id, dst_tier, eff_kv_async, &err);
+    } else {
+        st = pkv_.migrate_seq(seq_id, dst_tier, eff_kv_async, &err);
+    }
     if (st != PagedKvStatus::Ok) {
         if (st == PagedKvStatus::OutOfMemory) { return {ExecStatus::OutOfMemory, err}; }
         if (st == PagedKvStatus::Unsupported) { return {ExecStatus::Unsupported, err}; }
@@ -758,16 +783,62 @@ ExecResult Qwen2Runner::kv_migrate_seq(int32_t seq_id, KvTier dst_tier, bool asy
         return {ExecStatus::InvalidArgument, err};
     }
     if (migrate_recr) {
+        const uint32_t bs = pkv_.block_size();
+        std::vector<RecurrentStateStore::QsaSlotRemap> qsa_remap;
+        if (qsa_active_) {
+            qsa_remap.reserve(orig_slots.size());
+            for (const auto & ob : orig_slots) {
+                PagedBlockInfo post{};
+                if (pkv_.inspect_block(ob.handle, post) != PagedKvStatus::Ok) {
+                    ScopedCoordinatedAuxCrossTier guard(pkv_);
+                    (void)pkv_.restore_block_tiers(saved_tiers, nullptr);
+                    invalidated_.store(true, std::memory_order_release);
+                    stats_.context_invalid = true;
+                    return {ExecStatus::ContextInvalid, "failed to inspect migrated QSA block slot; context invalidated"};
+                }
+                const uint32_t n_rows = std::min(ob.valid_tokens, bs);
+                if (post.slot_index != ob.slot_index && n_rows > 0) {
+                    qsa_remap.push_back({ob.slot_index, post.slot_index, n_rows});
+                }
+            }
+        }
         std::string rerr;
-        const RecurrentStatus rst = recr_.migrate_all_tier(dst_tier, /*verify_checksum=*/true, &rerr);
+        const RecurrentStatus rst = recr_.migrate_all_tier(
+            dst_tier, /*verify_checksum=*/true, &rerr, qsa_active_ ? &qsa_remap : nullptr, bs);
         if (rst != RecurrentStatus::Ok) {
             std::string rb_err;
-            const PagedKvStatus rb_st = pkv_.restore_block_tiers(saved_tiers, &rb_err);
+            PagedKvStatus rb_st = PagedKvStatus::Ok;
+            {
+                ScopedCoordinatedAuxCrossTier guard(pkv_);
+                rb_st = pkv_.restore_block_tiers(saved_tiers, &rb_err);
+            }
             if (rb_st != PagedKvStatus::Ok) {
                 invalidated_.store(true, std::memory_order_release);
                 stats_.context_invalid = true;
                 return {ExecStatus::ContextInvalid,
                         "recurrent migration failed and KV rollback failed; context invalidated"};
+            }
+            if (qsa_active_) {
+                std::vector<RecurrentStateStore::QsaSlotRemap> rb_remap;
+                for (const auto & ob : orig_slots) {
+                    PagedBlockInfo rest{};
+                    if (pkv_.inspect_block(ob.handle, rest) != PagedKvStatus::Ok) {
+                        invalidated_.store(true, std::memory_order_release);
+                        stats_.context_invalid = true;
+                        return {ExecStatus::ContextInvalid, "failed to inspect restored QSA block slot; context invalidated"};
+                    }
+                    const uint32_t n_rows = std::min(ob.valid_tokens, bs);
+                    if (rest.slot_index != ob.slot_index && n_rows > 0) {
+                        rb_remap.push_back({ob.slot_index, rest.slot_index, n_rows});
+                    }
+                }
+                std::string rm_err;
+                if (!rb_remap.empty() && recr_.remap_qsa_kpool_slots(rb_remap, bs, &rm_err) != RecurrentStatus::Ok) {
+                    invalidated_.store(true, std::memory_order_release);
+                    stats_.context_invalid = true;
+                    return {ExecStatus::ContextInvalid,
+                            "QSA k-pool rollback slot remap failed; context invalidated: " + rm_err};
+                }
             }
             return {rst == RecurrentStatus::Unsupported ? ExecStatus::Unsupported :
                     rst == RecurrentStatus::OutOfMemory ? ExecStatus::OutOfMemory : ExecStatus::InternalError,

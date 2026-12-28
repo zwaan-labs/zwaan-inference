@@ -153,6 +153,9 @@ ExecResult Qwen2Runner::eval_ubatch(
     }
 
     if (is_hybrid_) {
+        if (qsa_active_ && has_kv_ && cfg_.paged_kv && recr_.is_allocated()) {
+            bind_qsa_paged_aux_mirror(pkv_, recr_, qsa_dirty_);
+        }
         if (has_kv_ && cfg_.paged_kv && recr_.is_allocated() && recr_.active_tier() != pplan.exec_tier) {
             std::string merr;
             const RecurrentStatus mst = recr_.migrate_all_tier(pplan.exec_tier, /*verify_checksum=*/true, &merr);

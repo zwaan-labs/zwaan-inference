@@ -493,6 +493,236 @@ void test_qsa_long_context(bool use_gpu, ggml_backend_dev_t gpu_dev) {
 #include "test_zwaan_z43_moe_qsa_gpu.inl"
 #include "test_zwaan_qwen4_parity.inl"
 
+void test_qsa_paged_kv_mirroring() {
+    std::printf("\n--- QSA PagedKV Mirroring Suite (COW / Compact / Guard / Cycle Remap) ---\n");
+    std::string dtmpl = (std::filesystem::temp_directory_path() / "zwaan_z43_qsamir_XXXXXX").string();
+    std::vector<char> dbuf(dtmpl.begin(), dtmpl.end()); dbuf.push_back('\0');
+    char * dptr = mkdtemp(dbuf.data());
+    check(dptr != nullptr, "mkdtemp for QSA mirroring fixture");
+    if (!dptr) { return; }
+    const std::string dir(dptr);
+
+    const std::string fpath = write_qwen4_qsa_fixture(dir, /*top_k=*/16, /*kpool=*/4, /*n_ctx_train=*/4096);
+    WeightMaterializeOptions mo{};
+    mo.n_gpu_layers = 0;
+    std::unique_ptr<NativeWeightModel> model;
+    auto lr = NativeWeightModel::load(fpath, mo, model);
+    check(lr.ok && model, "load QSA mirroring fixture: " + lr.error);
+    if (!lr.ok || !model) { std::filesystem::remove_all(dir); return; }
+
+    auto find_qsa_tensor = [](const RecurrentStateStore & recr) -> ggml_tensor * {
+        for (int32_t il = 0; il < 16; ++il) {
+            if (ggml_tensor * t = recr.qsa_kpool_layer(il)) { return t; }
+        }
+        return nullptr;
+    };
+    auto read_slot_bytes = [](ggml_tensor * t, uint32_t slot, uint32_t bs, uint32_t n_rows) -> std::vector<uint8_t> {
+        const size_t rb = t->nb[1];
+        std::vector<uint8_t> out(static_cast<size_t>(n_rows) * rb, 0u);
+        ggml_backend_tensor_get(t, out.data(), static_cast<size_t>(slot) * bs * rb, out.size());
+        return out;
+    };
+
+    // 1. Direct ensure_writable_block COW mirrors qsa_kpool byte-for-byte and yields bit-exact logits.
+    {
+        Qwen2ContextConfig cc{};
+        cc.n_ctx = 64; cc.n_ubatch = 32; cc.n_seq_max = 2;
+        cc.paged_kv = true; cc.paged_block_size = 16; cc.paged_host_blocks = 8;
+        cc.kv_offload = false; cc.attn_dispatch = AttentionDispatch::Standard;
+        std::unique_ptr<Qwen2Runner> runner;
+        auto cr = Qwen2Runner::create(*model, cc, runner);
+        check(cr.ok() && runner && runner->qsa_active(), "QSA mirror COW runner create");
+        if (cr.ok() && runner) {
+            const std::vector<int32_t> p9 = {3, 4, 5, 6, 7, 8, 9, 10, 11};
+            const std::vector<int32_t> ext = {12, 13, 14, 15, 16};
+            std::vector<int32_t> full_p = p9;
+            full_p.insert(full_p.end(), ext.begin(), ext.end());
+            check(runner->eval_seq_tokens(0, full_p.data(), full_p.size(), 0, true).ok(), "QSA mirror COW base eval");
+            const std::vector<float> bl(runner->logits_data(-1), runner->logits_data(-1) + runner->vocab_size());
+
+            check(runner->reset().ok(), "QSA mirror COW reset");
+            check(runner->eval_seq_tokens(0, p9.data(), p9.size(), 0, false).ok(), "QSA mirror COW p9 eval");
+            int32_t s1 = -1, reused = 0;
+            check(runner->seq_create(-1, s1).ok() && s1 == 1, "QSA mirror COW create s1");
+            check(runner->seq_fork_prefix(0, s1, 9, reused).ok() && reused == 9, "QSA mirror COW fork");
+            auto & pkv = runner->paged_kv_cache();
+            const BlockHandle h0 = pkv.seq_block_handles(0)[0];
+            PagedBlockInfo i0{}, i1{};
+            check(pkv.inspect_block(h0, i0) == PagedKvStatus::Ok, "QSA mirror COW inspect h0");
+            const uint64_t cow_pre = pkv.stats().cow_copies;
+            BlockHandle h1_cow{};
+            std::string err;
+            check(pkv.ensure_writable_block(s1, 0, h1_cow, &err) == PagedKvStatus::Ok && h1_cow != h0,
+                  "QSA mirror ensure_writable_block COW ok: " + err);
+            check(pkv.stats().cow_copies == cow_pre + 1u, "QSA mirror cow_copies incremented");
+            check(pkv.inspect_block(h1_cow, i1) == PagedKvStatus::Ok && i1.slot_index != i0.slot_index,
+                  "QSA mirror COW allocated distinct slot");
+            ggml_tensor * qp = find_qsa_tensor(runner->recurrent_state());
+            check(qp != nullptr, "QSA mirror kpool tensor located");
+            if (qp) {
+                const auto src_b = read_slot_bytes(qp, i0.slot_index, 16u, 9u);
+                const auto dst_b = read_slot_bytes(qp, i1.slot_index, 16u, 9u);
+                check(src_b == dst_b, "QSA mirror ensure_writable_block copied qsa_kpool byte-exactly");
+            }
+            check(runner->eval_seq_tokens(s1, ext.data(), ext.size(), 9, true).ok(), "QSA mirror COW ext eval");
+            const float mad = max_abs_diff(bl.data(), runner->logits_data(-1), static_cast<size_t>(runner->vocab_size()));
+            check(mad == 0.0f, "QSA mirror ensure_writable_block bit-exact logits mad=" + std::to_string(mad));
+        }
+    }
+
+    // 2. compact_tier mirrors qsa_kpool, preserves continuation logits, and fails closed on mirror error.
+    {
+        Qwen2ContextConfig cc{};
+        cc.n_ctx = 64; cc.n_ubatch = 32; cc.n_seq_max = 4;
+        cc.paged_kv = true; cc.paged_block_size = 16; cc.paged_host_blocks = 8;
+        cc.kv_offload = false; cc.attn_dispatch = AttentionDispatch::Standard;
+        std::unique_ptr<Qwen2Runner> runner;
+        auto cr = Qwen2Runner::create(*model, cc, runner);
+        check(cr.ok() && runner && runner->qsa_active(), "QSA mirror compact runner create");
+        if (cr.ok() && runner) {
+            const std::vector<int32_t> seq_toks = {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+            const int32_t cont_tok = 15;
+            int32_t sid = -1;
+            for (int i = 1; i < 4; ++i) {
+                check(runner->seq_create(i, sid).ok(), "QSA compact create seq " + std::to_string(i));
+            }
+            for (int i = 0; i < 4; ++i) {
+                std::vector<int32_t> p = seq_toks;
+                p[0] = 3 + i;
+                check(runner->eval_seq_tokens(i, p.data(), p.size(), 0, i == 2).ok(),
+                      "QSA compact prefill seq " + std::to_string(i));
+            }
+            // Reference continuation on seq 2 without compaction.
+            std::vector<int32_t> full2 = seq_toks;
+            full2[0] = 5;
+            full2.push_back(cont_tok);
+            Qwen2Runner * r_ref_ptr = nullptr;
+            std::unique_ptr<Qwen2Runner> r_ref;
+            check(Qwen2Runner::create(*model, cc, r_ref).ok() && r_ref, "QSA compact ref runner create");
+            r_ref_ptr = r_ref.get();
+            check(r_ref_ptr->eval_seq_tokens(0, full2.data(), full2.size(), 0, true).ok(), "QSA compact ref eval");
+            const std::vector<float> ref_lg(r_ref_ptr->logits_data(-1), r_ref_ptr->logits_data(-1) + r_ref_ptr->vocab_size());
+
+            auto & pkv = runner->paged_kv_cache();
+            const BlockHandle h2 = pkv.seq_block_handles(2)[0];
+            PagedBlockInfo pre2{};
+            check(pkv.inspect_block(h2, pre2) == PagedKvStatus::Ok, "QSA compact inspect h2 pre");
+            ggml_tensor * qp = find_qsa_tensor(runner->recurrent_state());
+            const auto pre2_qsa = qp ? read_slot_bytes(qp, pre2.slot_index, 16u, 12u) : std::vector<uint8_t>{};
+
+            // Destroy seq 0 and seq 1 -> holes at slots 0, 1.
+            check(runner->seq_destroy(0).ok() && runner->seq_destroy(1).ok(), "QSA compact create holes");
+            uint32_t moved = 0;
+            std::string err;
+            check(pkv.compact_tier(KvTier::Host, 100u, &moved, &err) == PagedKvStatus::Ok && moved == 2u,
+                  "QSA compact moved 2 blocks: " + err);
+            PagedBlockInfo post2{};
+            check(pkv.inspect_block(h2, post2) == PagedKvStatus::Ok && post2.slot_index < pre2.slot_index,
+                  "QSA compact relocated h2 to lower slot");
+            if (qp) {
+                const auto post2_qsa = read_slot_bytes(qp, post2.slot_index, 16u, 12u);
+                check(post2_qsa == pre2_qsa, "QSA compact mirrored qsa_kpool byte-exactly");
+            }
+            check(runner->eval_seq_tokens(2, &cont_tok, 1, 12, true).ok(), "QSA compact cont eval seq2");
+            const float mad = max_abs_diff(ref_lg.data(), runner->logits_data(-1), static_cast<size_t>(runner->vocab_size()));
+            check(mad == 0.0f, "QSA compact continuation bit-exact logits mad=" + std::to_string(mad));
+            check(pkv.check_invariants(&err), "QSA compact invariants ok");
+
+            // 3. Uncoordinated cross-tier single-block and seq moves fail closed BEFORE GPU availability check.
+            check(pkv.migrate_block(h2, KvTier::Gpu, false, &err) == PagedKvStatus::Unsupported &&
+                  err.find("tier-coupled auxiliary slab") != std::string::npos,
+                  "QSA uncoordinated migrate_block cross-tier denied: " + err);
+            err.clear();
+            check(pkv.migrate_seq(2, KvTier::Gpu, false, &err) == PagedKvStatus::Unsupported &&
+                  err.find("tier-coupled auxiliary slab") != std::string::npos,
+                  "QSA uncoordinated migrate_seq cross-tier denied: " + err);
+            PagedBlockInfo chk2{};
+            check(pkv.inspect_block(h2, chk2) == PagedKvStatus::Ok &&
+                  chk2.tier == KvTier::Host && chk2.slot_index == post2.slot_index,
+                  "QSA failed cross-tier guard preserved block state");
+            check(runner->kv_migrate_seq(2, KvTier::Host, false).ok(), "QSA kv_migrate_seq Host->Host ok");
+            check(runner->kv_migrate_seq(2, KvTier::Gpu, false).status == ExecStatus::Unsupported,
+                  "QSA kv_migrate_seq Host->Gpu unsupported on CPU-only");
+
+            // Failure-injection control: compact_tier fails closed on aux mirror error and preserves source slot.
+            struct FailMirrorCtx { int calls = 0; int fail_on = 1; RecurrentStateStore * recr = nullptr; };
+            FailMirrorCtx fctx{0, 1, &runner->recurrent_state()};
+            int32_t s4 = -1, s5 = -1;
+            check(runner->seq_create(0, s4).ok() && runner->seq_create(1, s5).ok(), "QSA compact fail recreate 0,1");
+            check(runner->eval_seq_tokens(0, seq_toks.data(), 12, 0, false).ok() &&
+                  runner->eval_seq_tokens(1, seq_toks.data(), 12, 0, false).ok(), "QSA compact fail fill 0,1");
+            check(runner->seq_destroy(2).ok() && runner->seq_destroy(3).ok(), "QSA compact fail destroy 2,3");
+            const BlockHandle hf0 = pkv.seq_block_handles(0)[0];
+            const BlockHandle hf1 = pkv.seq_block_handles(1)[0];
+            PagedBlockInfo bif0{}, bif1{};
+            check(pkv.inspect_block(hf0, bif0) == PagedKvStatus::Ok && pkv.inspect_block(hf1, bif1) == PagedKvStatus::Ok,
+                  "QSA compact fail inspect pre");
+            PagedAuxMirrorCallbacks fcb{};
+            fcb.user_data = &fctx;
+            fcb.copy_slots = [](void * ud, KvTier tier, uint32_t src_slot, uint32_t dst_slot,
+                                uint32_t bs, uint32_t nr, std::string * e) -> bool {
+                auto * f = static_cast<FailMirrorCtx *>(ud);
+                if (f->calls++ == f->fail_on) {
+                    if (e) { *e = "injected aux mirror failure"; }
+                    return false;
+                }
+                return f->recr->copy_qsa_kpool_slots(tier, src_slot, dst_slot, bs, nr, e) == RecurrentStatus::Ok;
+            };
+            fcb.has_tier_coupled_aux = [](void * ud) -> bool {
+                return static_cast<FailMirrorCtx *>(ud)->recr->stats().qsa_kpool_bytes > 0u;
+            };
+            pkv.set_aux_mirror(fcb);
+            moved = 99u;
+            const PagedKvStatus cst = pkv.compact_tier(KvTier::Host, 100u, &moved, &err);
+            check(cst == PagedKvStatus::InternalError && moved == 1u,
+                  "QSA compact aux mirror failure returned InternalError with flushed moved=1");
+            PagedBlockInfo aif0{}, aif1{};
+            check(pkv.inspect_block(hf0, aif0) == PagedKvStatus::Ok && pkv.inspect_block(hf1, aif1) == PagedKvStatus::Ok,
+                  "QSA compact fail inspect post");
+            check(aif0.slot_index == bif0.slot_index, "QSA compact fail preserved unmoved block slot");
+            check(pkv.check_invariants(&err), "QSA compact fail invariants intact");
+            bool dummy_dirty = false;
+            bind_qsa_paged_aux_mirror(pkv, runner->recurrent_state(), dummy_dirty);
+
+            // 4. Cycle-safe remap_qsa_kpool_slots, migrate_all_tier remap, and negative controls.
+            auto & recr = runner->recurrent_state();
+            if (qp) {
+                const size_t rb = qp->nb[1];
+                const size_t blk_b = 4u * rb;
+                std::vector<uint8_t> p0(blk_b, 0x11u), p1(blk_b, 0x22u), p2(blk_b, 0x33u);
+                ggml_backend_tensor_set(qp, p0.data(), 0u * 16u * rb, blk_b);
+                ggml_backend_tensor_set(qp, p1.data(), 1u * 16u * rb, blk_b);
+                ggml_backend_tensor_set(qp, p2.data(), 2u * 16u * rb, blk_b);
+                const std::vector<RecurrentStateStore::QsaSlotRemap> cyc = {{0u, 2u, 4u}, {1u, 0u, 4u}, {2u, 1u, 4u}};
+                check(recr.remap_qsa_kpool_slots(cyc, 16u, &err) == RecurrentStatus::Ok, "QSA cycle remap ok: " + err);
+                check(read_slot_bytes(qp, 2u, 16u, 4u) == p0 &&
+                      read_slot_bytes(qp, 0u, 16u, 4u) == p1 &&
+                      read_slot_bytes(qp, 1u, 16u, 4u) == p2,
+                      "QSA cycle remap 0->2, 1->0, 2->1 byte-exact");
+                const std::vector<RecurrentStateStore::QsaSlotRemap> inv = {{2u, 0u, 4u}, {0u, 1u, 4u}, {1u, 2u, 4u}};
+                check(recr.migrate_all_tier(KvTier::Host, true, &err, &inv, 16u) == RecurrentStatus::Ok,
+                      "QSA migrate_all_tier same-tier inverse cycle ok: " + err);
+                check(read_slot_bytes(qp, 0u, 16u, 4u) == p0 &&
+                      read_slot_bytes(qp, 1u, 16u, 4u) == p1 &&
+                      read_slot_bytes(qp, 2u, 16u, 4u) == p2,
+                      "QSA migrate_all_tier inverse cycle restored byte-exactly");
+                const std::vector<RecurrentStateStore::QsaSlotRemap> dup = {{0u, 1u, 4u}, {2u, 1u, 4u}};
+                check(recr.remap_qsa_kpool_slots(dup, 16u, &err) == RecurrentStatus::InvalidArgument,
+                      "QSA remap duplicate dst_slot rejected");
+                check(recr.remap_qsa_kpool_slots(cyc, 0u, &err) == RecurrentStatus::InvalidArgument,
+                      "QSA remap block_size=0 rejected");
+                const std::vector<RecurrentStateStore::QsaSlotRemap> oob = {{0u, 999u, 4u}};
+                check(recr.remap_qsa_kpool_slots(oob, 16u, &err) == RecurrentStatus::InvalidArgument,
+                      "QSA remap OOB slot rejected");
+                check(recr.copy_qsa_kpool_slots(KvTier::Gpu, 0u, 1u, 16u, 4u, &err) == RecurrentStatus::IncompatibleState,
+                      "QSA copy_qsa_kpool_slots tier mismatch rejected");
+            }
+        }
+    }
+
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -524,6 +754,7 @@ int main(int argc, char ** argv) {
 
     if (do_qsa) {
         test_qsa_long_context(false, nullptr);
+        test_qsa_paged_kv_mirroring();
         test_qwen4_parity_suite();
         if (gpu_dev) {
             test_qsa_long_context(true, gpu_dev);

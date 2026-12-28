@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <unordered_set>
 
 namespace zwaan::native {
 
@@ -319,12 +320,146 @@ RecurrentStatus RecurrentStateStore::verify_seq_integrity(
     return RecurrentStatus::Ok;
 }
 
-RecurrentStatus RecurrentStateStore::migrate_all_tier(
-        KvTier        dst_tier,
-        bool          verify_checksum,
+RecurrentStatus RecurrentStateStore::validate_qsa_remaps_locked(
+        const std::vector<QsaSlotRemap> & remaps,
+        uint32_t                          block_size,
+        std::string *                     err_out) const {
+    if (!allocated_) {
+        set_err(err_out, "recurrent store not allocated for QSA k-pool remap");
+        return RecurrentStatus::InternalError;
+    }
+    if (remaps.empty()) { return RecurrentStatus::Ok; }
+    if (block_size == 0) {
+        set_err(err_out, "QSA k-pool remap requires block_size > 0");
+        return RecurrentStatus::InvalidArgument;
+    }
+    std::unordered_set<uint32_t> dst_seen;
+    for (const auto & rm : remaps) {
+        if (rm.n_rows == 0) { continue; }
+        if (rm.n_rows > block_size) {
+            set_err(err_out, "QSA k-pool remap n_rows exceeds block_size");
+            return RecurrentStatus::InvalidArgument;
+        }
+        if (!dst_seen.insert(rm.dst_slot).second) {
+            set_err(err_out, "QSA k-pool remap contains duplicate dst_slot");
+            return RecurrentStatus::InvalidArgument;
+        }
+        const uint64_t src_r = static_cast<uint64_t>(rm.src_slot) * block_size;
+        const uint64_t dst_r = static_cast<uint64_t>(rm.dst_slot) * block_size;
+        if (src_r > std::numeric_limits<uint32_t>::max() || dst_r > std::numeric_limits<uint32_t>::max()) {
+            set_err(err_out, "QSA k-pool remap row index overflow");
+            return RecurrentStatus::IntegerOverflow;
+        }
+        const uint64_t src_end = src_r + rm.n_rows;
+        const uint64_t dst_end = dst_r + rm.n_rows;
+        for (const auto & lb : layers_) {
+            if (!lb.qsa_kpool) { continue; }
+            const uint64_t cap = lb.qsa_kpool->ne[1] > 0 ? static_cast<uint64_t>(lb.qsa_kpool->ne[1]) : 0u;
+            if (src_end > cap || dst_end > cap) {
+                set_err(err_out, "QSA k-pool remap slot range out of bounds");
+                return RecurrentStatus::InvalidArgument;
+            }
+        }
+    }
+    return RecurrentStatus::Ok;
+}
+
+RecurrentStatus RecurrentStateStore::copy_qsa_kpool_slots(
+        KvTier        expected_tier,
+        uint32_t      src_slot,
+        uint32_t      dst_slot,
+        uint32_t      block_size,
+        uint32_t      n_rows,
         std::string * err_out) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!allocated_) { set_err(err_out, "recurrent store not allocated"); return RecurrentStatus::InternalError; }
+    if (!allocated_) {
+        set_err(err_out, "recurrent store not allocated for QSA k-pool slot copy");
+        return RecurrentStatus::InternalError;
+    }
+    if (expected_tier != active_tier_) {
+        set_err(err_out, "QSA k-pool tier mismatch during slot copy");
+        return RecurrentStatus::IncompatibleState;
+    }
+    if (n_rows == 0 || src_slot == dst_slot) { return RecurrentStatus::Ok; }
+    if (block_size == 0 || n_rows > block_size) {
+        set_err(err_out, "invalid block_size or n_rows in QSA k-pool slot copy");
+        return RecurrentStatus::InvalidArgument;
+    }
+    const uint64_t src_r = static_cast<uint64_t>(src_slot) * block_size;
+    const uint64_t dst_r = static_cast<uint64_t>(dst_slot) * block_size;
+    if (src_r > std::numeric_limits<uint32_t>::max() || dst_r > std::numeric_limits<uint32_t>::max()) {
+        set_err(err_out, "QSA k-pool slot copy row index overflow");
+        return RecurrentStatus::IntegerOverflow;
+    }
+    return copy_qsa_kpool_rows_locked(
+        static_cast<uint32_t>(src_r), static_cast<uint32_t>(dst_r), n_rows, err_out);
+}
+
+RecurrentStatus RecurrentStateStore::remap_qsa_kpool_slots(
+        const std::vector<QsaSlotRemap> & remaps,
+        uint32_t                          block_size,
+        std::string *                     err_out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const RecurrentStatus vst = validate_qsa_remaps_locked(remaps, block_size, err_out);
+    if (vst != RecurrentStatus::Ok || remaps.empty()) { return vst; }
+    sync_gpu_locked();
+    for (const auto & lb : layers_) {
+        if (!lb.qsa_kpool) { continue; }
+        const size_t row_bytes = lb.qsa_kpool->nb[1];
+        std::vector<std::vector<uint8_t>> staged;
+        staged.reserve(remaps.size());
+        for (const auto & rm : remaps) {
+            if (rm.n_rows == 0 || rm.src_slot == rm.dst_slot) {
+                staged.emplace_back();
+                continue;
+            }
+            const size_t src_off = static_cast<size_t>(rm.src_slot) * static_cast<size_t>(block_size) * row_bytes;
+            const size_t nbytes  = static_cast<size_t>(rm.n_rows) * row_bytes;
+            std::vector<uint8_t> buf(nbytes);
+            if (active_tier_ == KvTier::Host && lb.qsa_kpool->data) {
+                std::memcpy(buf.data(), static_cast<const uint8_t *>(lb.qsa_kpool->data) + src_off, nbytes);
+            } else {
+                ggml_backend_tensor_get(lb.qsa_kpool, buf.data(), src_off, nbytes);
+            }
+            staged.push_back(std::move(buf));
+        }
+        for (size_t k = 0; k < remaps.size(); ++k) {
+            if (staged[k].empty()) { continue; }
+            const auto & rm = remaps[k];
+            const size_t dst_off = static_cast<size_t>(rm.dst_slot) * static_cast<size_t>(block_size) * row_bytes;
+            if (active_tier_ == KvTier::Host && lb.qsa_kpool->data) {
+                std::memcpy(static_cast<uint8_t *>(lb.qsa_kpool->data) + dst_off, staged[k].data(), staged[k].size());
+            } else {
+                ggml_backend_tensor_set(lb.qsa_kpool, staged[k].data(), dst_off, staged[k].size());
+            }
+        }
+    }
+    return RecurrentStatus::Ok;
+}
+
+RecurrentStatus RecurrentStateStore::migrate_all_tier(
+        KvTier                            dst_tier,
+        bool                              verify_checksum,
+        std::string *                     err_out,
+        const std::vector<QsaSlotRemap> * qsa_remap,
+        uint32_t                          qsa_block_size) {
+    const bool has_remap = (qsa_remap != nullptr && !qsa_remap->empty());
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!allocated_) { set_err(err_out, "recurrent store not allocated"); return RecurrentStatus::InternalError; }
+        if (has_remap) {
+            const RecurrentStatus vst = validate_qsa_remaps_locked(*qsa_remap, qsa_block_size, err_out);
+            if (vst != RecurrentStatus::Ok) {
+                counters_.mig_failures += 1;
+                return vst;
+            }
+        }
+        if (dst_tier == active_tier_ && !has_remap) { return RecurrentStatus::Ok; }
+    }
+    if (dst_tier == active_tier_ && has_remap) {
+        return remap_qsa_kpool_slots(*qsa_remap, qsa_block_size, err_out);
+    }
+    std::lock_guard<std::mutex> lk(mu_);
     if (dst_tier == active_tier_) { return RecurrentStatus::Ok; }
     if (dst_tier == KvTier::Gpu && !gpu_dev_) {
         set_err(err_out, "GPU tier unavailable for recurrent state migration");
@@ -356,6 +491,18 @@ RecurrentStatus RecurrentStateStore::migrate_all_tier(
             const size_t nb = ggml_nbytes(layers_[i].qsa_kpool);
             std::vector<uint8_t> buf(nb);
             ggml_backend_tensor_get(layers_[i].qsa_kpool, buf.data(), 0, nb);
+            if (has_remap) {
+                const size_t row_bytes = layers_[i].qsa_kpool->nb[1];
+                std::vector<uint8_t> dst_buf = buf;
+                for (const auto & rm : *qsa_remap) {
+                    if (rm.n_rows == 0 || rm.src_slot == rm.dst_slot) { continue; }
+                    const size_t src_off = static_cast<size_t>(rm.src_slot) * static_cast<size_t>(qsa_block_size) * row_bytes;
+                    const size_t dst_off = static_cast<size_t>(rm.dst_slot) * static_cast<size_t>(qsa_block_size) * row_bytes;
+                    const size_t nbytes  = static_cast<size_t>(rm.n_rows) * row_bytes;
+                    std::memcpy(dst_buf.data() + dst_off, buf.data() + src_off, nbytes);
+                }
+                buf = std::move(dst_buf);
+            }
             const uint64_t csum = hash_seq_payload_locked(buf, {}, {});
             moved_bytes += nb;
             saved_qsa.push_back({i, std::move(buf), csum});

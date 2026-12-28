@@ -138,6 +138,16 @@ PagedKvStatus PagedKvCache::compact_tier(
 
     uint32_t moved = 0u;
     size_t free_idx = 0u;
+    auto flush_moved_state = [&]() {
+        if (moved > 0u) {
+            s.free_slots.clear();
+            for (uint32_t slot = 0u; slot < s.total_blocks; ++slot) {
+                if (!s.slot_used[slot]) { s.free_slots.push_back(slot); }
+            }
+            ++layout_epoch_;
+        }
+        if (out_moved) { *out_moved = moved; }
+    };
     for (uint32_t id : movable) {
         if (moved >= max_moves || free_idx >= free_slots.size()) { break; }
         BlockEntry & b = blocks_[id];
@@ -154,7 +164,7 @@ PagedKvStatus PagedKvCache::compact_tier(
                 tier, src_slot, tier, dst_slot, n_rows, /*async_transfer=*/false, nullptr, &cerr);
             if (cst != PagedKvStatus::Ok) {
                 set_err_c(err_out, "compaction copy failed: " + cerr);
-                if (out_moved) { *out_moved = moved; }
+                flush_moved_state();
                 return cst;
             }
             if (cfg_.enable_checksums && b.has_checksum) {
@@ -163,9 +173,15 @@ PagedKvStatus PagedKvCache::compact_tier(
                 const uint64_t actual = compute_checksum_locked(probe);
                 if (actual != b.checksum) {
                     set_err_c(err_out, "compaction checksum mismatch; source slot preserved");
-                    if (out_moved) { *out_moved = moved; }
+                    flush_moved_state();
                     return PagedKvStatus::IntegrityMismatch;
                 }
+            }
+            if (aux_mirror_.copy_slots &&
+                !mirror_aux_slots_locked(tier, src_slot, dst_slot, n_rows, &cerr)) {
+                set_err_c(err_out, "compaction auxiliary slot copy failed: " + cerr);
+                flush_moved_state();
+                return PagedKvStatus::InternalError;
             }
         }
         // Atomic logical-to-physical relink: BlockHandle (id, generation), refs, and prefix seals stay valid.
@@ -179,14 +195,7 @@ PagedKvStatus PagedKvCache::compact_tier(
         ++moved;
     }
 
-    if (moved > 0u) {
-        s.free_slots.clear();
-        for (uint32_t slot = 0u; slot < s.total_blocks; ++slot) {
-            if (!s.slot_used[slot]) { s.free_slots.push_back(slot); }
-        }
-        ++layout_epoch_;
-    }
-    if (out_moved) { *out_moved = moved; }
+    flush_moved_state();
     return PagedKvStatus::Ok;
 }
 

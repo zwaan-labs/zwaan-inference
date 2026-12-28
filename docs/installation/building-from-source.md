@@ -7,7 +7,7 @@ Zwaan supports two distinct C++ build modes:
 
 ## 1. Native-Only Engine Build (Zero `libllama`)
 
-Build the isolated `libggml` compute substrate using `engine/cmake/ggml_substrate` (pass `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89"` to include NVIDIA CUDA support; omit for portable CPU-only). *(GGML patch honesty `D-04`: Z8/Z9/Z10-B added zero new GGML patches; pre-existing CPU-only `engine/patches/ggml-cpu-q40-repack-pr33386.patch`, SHA-256 `9b1f8482...`, remains `INTERIM_RETAINED` across CI/release CPU builds and `scripts/build_backend.sh:162` until Zwaan-owned native `ZwaanBlockQ4_0x8` clears real-model graph wiring, `Q4_K`/`Q2_K`, and `D-11` Exp C gates.)*
+Build the isolated `libggml` compute substrate using `engine/cmake/ggml_substrate` (pass `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89"` to include NVIDIA CUDA support; omit for portable CPU-only). *(GGML patch honesty `D-04`: **`0` GGML patches** on unmodified upstream GGML `1579b02` — the interim CPU-only `pr33386` patch was removed in `f43162f` after Wave B/3A zero-regression verification. Historical `v0.1.0-beta.5` releases shipped `pr33386`.)*
 
 ```bash
 cmake -S engine/cmake/ggml_substrate -B build-ggml \

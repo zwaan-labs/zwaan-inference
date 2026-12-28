@@ -1,6 +1,6 @@
 # Installation, CLI, Python, C99 ABI & HTTP Serving Reference (Z10-B.7 Items #3–#7)
 
-> **Source baseline:** `e5c3b3f` (post-Z10-B `61c1824`; `0.1.0-beta.5` / PyPI `0.1.0b5`; `47/47` frozen C ABI symbols). Defaults: `--engine inprocess --engine-backend native`.  
+> **Source baseline:** `0f5fc9d` (`0.1.0-beta.5` / PyPI `0.1.0b5` frozen; **`47/47` frozen core C99 ABI + `57/57` optional `libzwaan_native_ext` ABI**, `0` GGML patches post-`f43162f`). Defaults: `--engine inprocess --engine-backend native`.  
 > Existing deep references: [Quickstart](../getting-started/quickstart.md) · [Building from Source](../installation/building-from-source.md) · [Windows](../installation/windows.md) · [macOS](../installation/macos.md) · [C99 ABI Details](../api/c-abi.md) · [OpenAI Compatibility](../openai-compatibility.md).
 
 ---
@@ -9,7 +9,7 @@
 
 | Platform / Channel | Install Command | Verification Label |
 | --- | --- | --- |
-| **Linux `x86_64` CPU wheel** | `pip install --pre "zwaan-inference==0.1.0b5"` (zero Python deps, `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`; interim `pr33386` CPU patch active in CI wheels — `D-04`) | `VERIFIED_REAL_MODEL` (`i5-11300H`) |
+| **Linux `x86_64` CPU wheel** | `pip install --pre "zwaan-inference==0.1.0b5"` (zero Python deps, `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`, `0` GGML patches post-`f43162f`; historical `beta.5` shipped `pr33386`) | `VERIFIED_REAL_MODEL` (`i5-11300H`) |
 | **Linux `x86_64` CUDA 12.8 plugin** | `pip install --pre "zwaan-inference[cuda]==0.1.0b5"` (owns only `libggml-cuda.so`, external NVIDIA driver) | `VERIFIED_REAL_MODEL` (`SM86` local CUDA `13.5.79`); release CUDA `12.8` wheel `NOT_TESTED` locally |
 | **Windows `x86_64` portable ZIPs** | GitHub Releases CPU / CUDA 12.8 ZIPs (`vc_redist.x64.exe` + external driver + CUDA 12.8 DLLs) | `beta.2` `SM86` Qwen2.5 `VERIFIED_REAL_MODEL`; Z6–Z10-B Windows changes `NOT_TESTED` physically |
 | **macOS `arm64`/`x86_64` `.tar.gz`** | Unsigned, un-notarized GitHub Releases archives (hosted CI CPU; Metal compile-only) | Hosted CI CPU only; physical Mac / Metal `NOT_TESTED` |

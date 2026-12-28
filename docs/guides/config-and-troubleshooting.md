@@ -1,7 +1,7 @@
 # Configuration Reference, Diagnostics & Troubleshooting (Z10-B.7 Items #13, #14)
 
-> **Source baseline:** `e5c3b3f` (`0.1.0-beta.5` line).  
-> Default safety rule: experimental/risky flags (`Q4_0` KV, `ZWAAN_CPU_REPACK`, `ZWAAN_PLE_CONT`, `meta_controller_enabled`, `shadow_scratch_slots`) stay **OFF by default**.
+> **Source baseline:** `0f5fc9d` (`0.1.0-beta.5` line; `0` GGML patches post-`f43162f`).  
+> Default safety rule: experimental/opt-in flags (`Q4_0` KV, `ZWAAN_CPU_REPACK`, `ZWAAN_PLE_CONT`, `ZWAAN_ENABLE_IO_URING`, `ZWAAN_SPEC_MODE_AUTO`, `meta_controller_enabled`, `shadow_scratch_slots`) stay **OFF by default**.
 
 ---
 
@@ -37,6 +37,8 @@
 | `ZWAAN_QUALITY_MODE` / `ZWAAN_TUNING_MODE` / `ZWAAN_LAZY_MODE` / `ZWAAN_CPU_AFFINITY` / `ZWAAN_NUMA_POLICY` | `exact` / `safe` / auto | Control-plane quality boundary, tuning depth, lazy PLE loading, and affinity/NUMA hints (`env.rs`). |
 | `ZWAAN_HYBRID_SPLIT` / `ZWAAN_ROUTING_TRACE` / `ZWAAN_ROUTING_RING_CAP` / `ZWAAN_PHASE_TIMERS` | auto / OFF | Native C++ hybrid-split override, expert routing ring trace, and phase timers (`zwaan_qwen2_create.cpp`). |
 | `ZWAAN_DISABLE_METAL` | `0` | Force CPU-only on macOS even when Metal compiles. |
+| `ZWAAN_ENABLE_IO_URING` | **OFF** | Optional runtime probe for Engram/PLE async IO ring (`6b9ba72`, zero `liburing` link dep; falls back cleanly to `pread`). |
+| `ZWAAN_SPEC_MODE_OFF` *(C API default)* | `OFF` (`0`) | Adaptive Speculative decoding (`include/zwaan_spec.h`) defaults OFF (zero overhead); `AUTO` (`1`) / `FORCE` are opt-in only (see SM75 Phase 2 caveats in `docs/guides/matrices-and-limitations.md`). |
 | `ZWAAN_ENABLE_TEST_HOOKS` | **OFF** (build flag) | Keeps test corruption symbols (e.g. `corrupt_seq_byte_for_test`) absent from production `.so`s (`Z10B-08`). |
 
 *Control-plane default-OFF levers (`Z10-B.2`):* `lfu_fair_layer_rr=true` (fair-RR promotion window; rollback `false`), `meta_controller_enabled=false` (`D-02` Meta-Adaptive Controller), `shadow_scratch_slots=0` (`Z10B-32`). Legacy naive dynamic LRU remains **`NO-GO`**.

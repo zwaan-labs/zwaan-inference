@@ -1,6 +1,6 @@
 # Benchmarks, Security, Contributing, Provenance & Migration (Z10-B.7 Items #15–#17, #19–#21)
 
-> **Source baseline:** `e5c3b3f` (preserving verified Z10-B.6 `61c1824` measurements below).  
+> **Source baseline:** `0f5fc9d` (`0` GGML patches post-`f43162f`; historical Z10-B.6 `61c1824` snapshots preserved below).  
 > **Key companion docs:** [`docs/benchmarks/nootxlm-matched-comparison-protocol.md`](../benchmarks/nootxlm-matched-comparison-protocol.md) · [`docs/measurements/z10b-baseline/power-profile-isolation.md`](../measurements/z10b-baseline/power-profile-isolation.md) · [`docs/measurements/z10b-validation/b6-live-results-summary.md`](../measurements/z10b-validation/b6-live-results-summary.md) · [`docs/security/b5-security-provenance-report.md`](../security/b5-security-provenance-report.md) · [`docs/security/counsel-checklist.md`](../security/counsel-checklist.md).
 
 ---
@@ -40,7 +40,7 @@
 - **`ZwaanBlockQ4_0x8` (`832d678`, `VERIFIED_SYNTHETIC`, `36/0`, `mad=3.576e-07`):**
   - vs unmodified `ggml-base`: `N=1` `0.0575` vs `0.0733 ms` (**`1.27×`**), `N=4` `0.0754` vs `0.0902` (**`1.20×`**), `N=8` `0.1014` vs `0.1359` (**`1.34×`**).
   - vs patched `pr33386`: `N=1` `0.0572` vs `0.0595 ms` (**`1.04×`**), `N=4` `0.0755` vs `0.0922` (**`1.22×`**), `N=8` `0.1045` vs `0.1148` (**`1.10×`**).
-  - **Overall `D-04` verdict:** Synthetic kernel gate **`PASS`**; `pr33386` removal remains **`INTERIM_RETAINED`** pending graph wiring, `Q4_K`/`Q2_K`, and real-model `D-11` Exp C.
+  - **Overall `D-04` verdict (historical Z10-B.6 note):** Synthetic kernel gate **`PASS`**; `pr33386` was subsequently **removed in `f43162f`** after Wave B & Wave 3A confirmed zero regression on unmodified GGML `1579b02` (`0` GGML patches).
 - **`cpp-engine` B.2 matched A/B/A (`65849de0` vs `b9894d9c`, `swap_delta=0.0 MiB`):**
   - `qwen25_05b_gpu_z7` (`VERIFIED_REAL_MODEL`): **`PASS`** (`Δ dec=-0.003%`, `Δ pp=+0.440%`, `RSS +0.15 MiB`, `VRAM 0.0`, `tok_eq=True`).
   - `olmoe_gpu_z7` (`VERIFIED_REAL_MODEL`): **`PASS`** (`Δ dec=+0.006%`, `Δ pp=-0.535%`, `RSS -0.03 MiB`, `VRAM 0.0`, `tok_eq=True`).
@@ -57,7 +57,7 @@ Full report: [`docs/measurements/z10b-validation/b6-integrated-final-report.md`]
   - `qwen25_05b_gpu_z7`: **parity-neutral** (`Δ dec=+0.02%`, `Δ pp=+0.51%`, `RSS +0.36 MiB`, `VRAM 0.0`, `tok_eq=True`).
   - `qwen35_08b_gpu_z7`: **parity-neutral / non-regressing** (`A1/B1/A2`: `175.67 / 175.01 / 172.41` dec, `8490.5 / 8436.2 / 7025.2` pp; `A2` warmed `82°C/pkg_d=7`; vs `A1` alone: **`-0.38% / -0.64%`**, `RSS +0.18 MiB`, `VRAM 0.0`, `tok_eq=True`).
   - `olmoe_gpu_z7`: **parity-neutral** (`Δ dec=+0.06%`, `Δ pp=+0.37%`, `RSS +0.29 MiB`, `VRAM 0.0`, `tok_eq=True`).
-- **`D-11` sequence validation (`nootxlm` credit, Stage 4):** Exp A `3/3 PASS` (`sw_pk=0.0`, `hdrm=25714.13 MiB`, `viol=0/0`, `dec=[337.35, 342.03, 341.64]`); Exp B `3/3 PASS` (`rec=0.06 ms`, `sw_pk=0.0`, `hdrm=25723.28 MiB`, `dec=[338.42, 341.80, 340.32]`); Exp C `1/3 FAIL` *(thermal: `default` `OK` `111.32/174.98` `94°C`; `repack_off`/`repack_on` aborted `96.0°C`, `sw_d=0.0`, `0` mem/swap failure — `pr33386` stays `INTERIM_RETAINED`)*; Exp D: `#1/#2/#3/#4/#6 PASS`, `#5/#7 NOT_TESTED`, `#8 HARDWARE_BLOCKED`.
+- **`D-11` sequence validation (`nootxlm` credit, Stage 4 historical `61c1824`):** Exp A `3/3 PASS` (`sw_pk=0.0`, `hdrm=25714.13 MiB`, `viol=0/0`, `dec=[337.35, 342.03, 341.64]`); Exp B `3/3 PASS` (`rec=0.06 ms`, `sw_pk=0.0`, `hdrm=25723.28 MiB`, `dec=[338.42, 341.80, 340.32]`); Exp C `1/3 FAIL` *(thermal: `default` `OK` `111.32/174.98` `94°C`; `repack_off`/`repack_on` aborted `96.0°C`, `sw_d=0.0`, `0` mem/swap failure; `pr33386` later removed in `f43162f` after Colab SM75 Wave B/3A)*; Exp D: `#1/#2/#3/#4/#6 PASS`, `#5/#7 NOT_TESTED`, `#8 HARDWARE_BLOCKED`.
 - **`#39` `2K–32K` state reuse & `BENNY-9.3`:** Cold `qwen2.5-0.5b` GPU (`VERIFIED_REAL_MODEL`, `sw_d=0.0`): `2K` `335.68/15307.8` (`ttft 33.45 ms`, `kv 24 MiB`), `8K` `321.44/13955.6` (`146.75 ms`, `96`), `16K` `320.82/13910.8` (`147.22 ms`, `192`), `32K` `320.69/13459.6` (`152.16 ms`, `384`). `ANALYTICAL` amortized economics: `8%` `1.08×`, `100%` `9.41–42.65×`. `64K`: **`NOT_TESTED`**. `BENNY-9.3`: disjoint SHA-256 sets verified (`profile feea918b`, `in_domain 0da59a11`, `out_of_domain b8f78f73`); live MoE-CPU sweep **`NOT_TESTED`** under `95°C` gate.
 
 ---
@@ -65,7 +65,7 @@ Full report: [`docs/measurements/z10b-validation/b6-integrated-final-report.md`]
 ## 3. Security, Resource Safety, License & Provenance (#17, #20)
 
 - **Core License:** `Apache-2.0` (`LICENSE` untouched; *Free Engine, Paid Expertise* — zero paywalls, zero license keys, zero telemetry/phone-home SDKs, `0` secret regex hits).
-- **Supply Chain (`Z10-B.5`):** `NOTICE` (GGML/llama.cpp `1579b02` MIT, interim `pr33386` `MrDiyaRoy` MIT + `SHA-256 9b1f8482...`, 146 crates.io Rust deps, 0 Python runtime deps), `REUSE.toml` + `.reuse/LICENSES/{Apache-2.0,MIT}.txt` (`977` tracked files verified on integrated `61c1824`; `1000` files at `e5c3b3f`; `929/929` at B.5 `e61f554f`), root `deny.toml` (synced w/ `rust/deny.toml`), `SECURITY.md` synced to `0.1.0-beta.5`/`0.1.0b5`, `MANIFEST.in` complete, 4 digest-pinned `docker/Dockerfile.*` (builds `NOT_TESTED`), stdlib `tools/packaging/{verify_provenance.py,generate_sbom.py}` (deterministic CycloneDX 1.5 + SPDX 2.3; pin `SOURCE_DATE_EPOCH`).
+- **Supply Chain (`Z10-B.5` -> `0f5fc9d`):** `NOTICE` (GGML/llama.cpp `1579b02` MIT, `0` GGML patches after `f43162f` removed `pr33386`, 146 crates.io Rust deps, 0 Python runtime deps), `REUSE.toml` + `.reuse/LICENSES/{Apache-2.0,MIT}.txt` (`977` files at `61c1824`; `1129/1129` at `c27d79f`), root `deny.toml` (synced w/ `rust/deny.toml`), `SECURITY.md` synced to `0.1.0-beta.5`/`0.1.0b5`, `MANIFEST.in` complete, digest-pinned `docker/Dockerfile.*` (CPU smoke `PASS`), stdlib `tools/packaging/{verify_provenance.py,generate_sbom.py}` (deterministic CycloneDX 1.5 + SPDX 2.3; pin `SOURCE_DATE_EPOCH`).
 - **CUDA linkage audit:** Local CUDA `13.5.79` `libggml-cuda.so` verified dynamic-only (`62` UND `@libcudart.so.13`, `0` static `cudart`, `GGML_STATIC=OFF`); release CUDA `12.8` wheel & Windows DLL `NOT_TESTED` locally.
 - **Tag signing / attestations:** `0/32` existing tags signed; Sigstore/`actions/attest-build-provenance` + split ruleset `29885886` staged for maintainer-approved RC/GA (`docs/security/b5-security-provenance-report.md`).
 - **Resource safety (`D-11`):** Zero OS cache drops, swap disabling, `sysctl`/power/turbo tampering, or foreign PID kills. Verbatim caveat: *"A sampled measurement is not proof that a resource floor was continuously maintained."*

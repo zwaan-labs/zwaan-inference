@@ -1,6 +1,6 @@
 # Installing & Building Zwaan Inference on Windows x86_64
 
-> **Status:** `v0.1.0-beta.5` — Native Windows x86_64 CPU and CUDA 12.8 portable ZIP archives are produced by `.github/workflows/release-windows.yml` on GitHub Releases (no Windows PyPI wheels). Z6 Windows CUDA CI is **compile-only**; prior `v0.1.0-beta.2` physical CUDA runtime validation covered **RTX 3050 Ti 4 GB (SM 8.6)** + `Qwen2.5-0.5B-Instruct Q4_0` only (`SM 7.5`/`8.0`/`8.9` and Z6–Z10-B changes are `NOT_TESTED` physically on Windows). *GGML patch honesty (`D-04`):* CI/release Windows builds apply pre-existing CPU-only `engine/patches/ggml-cpu-q40-repack-pr33386.patch` (`INTERIM_RETAINED` until native `ZwaanBlockQ4_0x8` gates pass).
+> **Status:** `v0.1.0-beta.5` — Native Windows x86_64 CPU and CUDA 12.8 portable ZIP archives are produced by `.github/workflows/release-windows.yml` on GitHub Releases (no Windows PyPI wheels). Z6 Windows CUDA CI is **compile-only**; prior `v0.1.0-beta.2` physical CUDA runtime validation covered **RTX 3050 Ti 4 GB (SM 8.6)** + `Qwen2.5-0.5B-Instruct Q4_0` only (`SM 7.5`/`8.0`/`8.9` and Z6–Z10-F changes are `NOT_TESTED` physically on Windows). *GGML patch honesty (`D-04`):* **`0` GGML patches** on unmodified `1579b02` post-`f43162f` (historical `v0.1.0-beta.5` ZIPs shipped `pr33386`).
 
 ## Prerequisites (Building from Source)
 

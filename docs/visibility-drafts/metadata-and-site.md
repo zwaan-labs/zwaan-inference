@@ -13,7 +13,7 @@
 - **Social preview / discoverability checklist:**
   - Verify `assets/branding/benchmark-overview.svg` reflects Stage 4 canonical numbers (`docs/measurements/z10b-validation/b6-integrated-final-report.md` — keep hardware S1→S4 deltas separate from Z10-B software deltas!).
   - Pin Discussion `#62` (Architecture & Compatibility Expansion) and a fresh Hardware Reports callout (`#42`, `#69`, `#71`, `#96`).
-  - Keep honest badge/copy wording: say *"Zero `libllama`"* and *"Interim `pr33386` CPU patch (`D-04`)"* — **never** *"zero GGML patches"* while active.
+  - Keep honest badge/copy wording: *"Zero `libllama`"* and *"0 GGML patches (unmodified `1579b02`; interim `pr33386` removed in `f43162f`)"*.
   - Do **not** advertise synthetic multi-GPU (`zwaan_mgpu_*`) or distributed simulations as physical multi-GPU support.
 
 ---
@@ -26,7 +26,7 @@ Read-only review of `pyproject.toml` (`version = "0.1.0b5"`, `dependencies = []`
 - **Suggested edits for next maintainer-approved release PR (`pyproject.toml` untouched now):**
   1. Add `"NOTICE"` to `license-files` (`["LICENSE", "THIRD_PARTY_LICENSES.txt", "NOTICE"]`) to match `MANIFEST.in` from `Z10-B.5`.
   2. Add `[project.urls]` (`Homepage`, `Documentation`, `Repository`, `Issues`, `Changelog`, `Security`) so PyPI sidebar links resolve cleanly.
-  3. Update `docs/packaging/pypi-readme.md` (not owned here — flag for B.8 release cut) to mention Z8 9 real-model families, `ZWAAN_KV_CACHE_TYPE=f16` default (`Q4_0` KV experimental), interim `pr33386` CPU patch (`D-04`), and `D-11` sequence-aware safety caveat.
+  3. Update `docs/packaging/pypi-readme.md` for release cut to reflect `0` GGML patches (`f43162f`), `47/47` core + `57/57` ext ABI, `ZWAAN_KV_CACHE_TYPE=f16` default (`Q4_0` KV experimental), and `D-11` sequence-aware safety caveat.
   4. Keep `version` untouched until explicit maintainer release approval (`D-08`, `D-09`).
 
 ---

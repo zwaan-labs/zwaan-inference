@@ -1,0 +1,79 @@
+{
+  "schema_version": "zwaan.z10f.phase_d_spec_v2.v2",
+  "environment": "COLAB_INDEPENDENT_HW",
+  "is_rtx_3050_ti": false,
+  "zero_competitor_claims": true,
+  "hw": {
+    "environment": "COLAB_INDEPENDENT_HW",
+    "is_rtx_3050_ti": false,
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "gpu": {
+      "name": "Tesla T4",
+      "driver": "580.82.07",
+      "compute_cap": "7.5",
+      "vram_total_mib": 15360.0,
+      "vram_free_mib": 14913.0,
+      "power_limit_w": 70.0
+    },
+    "logical_cpus": 8,
+    "cpu_isa": {
+      "avx2": true,
+      "fma": true,
+      "f16c": true,
+      "avx512f": true,
+      "avx512bw": true,
+      "avx512vl": true,
+      "avx512vnni": false
+    },
+    "lscpu_head": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  8\nOn-line CPU(s) list:                     0-7\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Xeon(R) CPU @ 2.00GHz\nCPU family:                              6\nModel:                                   85\nThread(s) per core:                      2\nCore(s) per socket:                      4\nSocket(s):                               1\nStepping:                                3\nBogoMIPS:                                4000.30\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch ssbd ibrs ibpb stibp fsgsbase tsc_adjust bmi1 hle avx2 smep bmi2 erms invpcid rtm mpx avx512f avx512dq rdseed adx smap clflushopt clwb avx512cd avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves arat md_clear arch_capabilities\nHypervisor vendor:                       KVM\nVirtualization type:                     full",
+    "mem_mib": {
+      "MemTotal": 52214.0,
+      "MemAvailable": 50723.9,
+      "SwapTotal": 0.0,
+      "SwapFree": 0.0
+    },
+    "disk_free_gib": 235.57,
+    "nvcc_version": "Cuda compilation tools, release 13.0, V13.0.88 | Build cuda_13.0.r13.0/compiler.36424714_0",
+    "gxx_version": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0"
+  },
+  "preflight_capacity": {
+    "mem_total_gib": 50.99,
+    "mem_avail_gib": 49.54,
+    "disk_free_gib": 235.57,
+    "min_ram_gib": 40.0,
+    "min_disk_gib": 45.0,
+    "passed": true,
+    "reasons": []
+  },
+  "shards_meta": [
+    {
+      "filename": "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+      "size_bytes": 23664328800,
+      "expected_sha256": "d37d19099ff3c2eebc58c0bea9e0919fb4a1a4697d61e6081660762489b5f433",
+      "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+    },
+    {
+      "filename": "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+      "size_bytes": 11520258240,
+      "expected_sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+      "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"
+    }
+  ],
+  "dflash_companion_dl": {
+    "pin": {
+      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "rev": "b068eeccbecff93347583944ec4d42bca763b8ce",
+      "filename": "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf",
+      "local_name": "dflash-Qwen4-35B-A3B-Q4_K_M.gguf",
+      "max_bytes": 6442450944
+    },
+    "status": "OK",
+    "size_bytes": 240357440,
+    "sha256": "6105d5449d575c797247cd624b72fe8c36f5507d371285ce1036a902edb8b4ca",
+    "url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/b068eeccbecff93347583944ec4d42bca763b8ce/MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf"
+  },
+  "matrix_rc": null,
+  "ablation_rc": {},
+  "parsed": null,
+  "status": "IN_PROGRESS"
+}

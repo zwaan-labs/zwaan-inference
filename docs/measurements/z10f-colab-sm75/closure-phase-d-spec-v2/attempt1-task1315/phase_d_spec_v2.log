@@ -1,0 +1,51 @@
+[  1%] Building CXX object CMakeFiles/zwaan_mm_objs.dir/src/zwaan_mm_loader.cpp.o
+[  1%] Building CXX object CMakeFiles/zwaan_mm_objs.dir/src/zwaan_mm_vision.cpp.o
+[  3%] Building CXX object CMakeFiles/zwaan_spec_objs.dir/src/zwaan_spec_runner.cpp.o
+[  3%] Building CXX object CMakeFiles/zwaan_mm_objs.dir/src/zwaan_mm_fusion.cpp.o
+[  5%] Building CXX object CMakeFiles/zwaan_ext_hybrid_objs.dir/src/zwaan_encoder_runner.cpp.o
+[  7%] Built target zwaan_native_abi_objs
+[  7%] Building CXX object CMakeFiles/zwaan_ext_hybrid_objs.dir/src/zwaan_ext_abi_encode.cpp.o
+[ 19%] Built target zwaan_native_core_objs
+[ 21%] Building CXX object CMakeFiles/zwaan_mm_objs.dir/src/zwaan_mm_abi.cpp.o
+[ 88%] Built target zwaan_native_runtime_objs
+[ 88%] Building CXX object CMakeFiles/zwaan_spec_objs.dir/src/zwaan_spec_steps.cpp.o
+[ 90%] Building CXX object CMakeFiles/zwaan_ext_hybrid_objs.dir/src/zwaan_encdec_runner.cpp.o
+[ 90%] Built target zwaan_native_core
+[ 92%] Building CXX object CMakeFiles/zwaan_spec_objs.dir/src/zwaan_spec_ngram.cpp.o
+[ 92%] Building CXX object CMakeFiles/zwaan_spec_objs.dir/src/zwaan_ext_abi_spec.cpp.o
+[ 92%] Building CXX object CMakeFiles/zwaan_ext_hybrid_objs.dir/src/zwaan_ext_abi_encdec.cpp.o
+[ 92%] Built target zwaan_native_runtime
+[ 92%] Built target zwaan_native_engine
+[ 94%] Building CXX object CMakeFiles/zwaan_spec_objs.dir/src/zwaan_spec_controller.cpp.o
+[ 94%] Building CXX object CMakeFiles/zwaan_spec_objs.dir/src/zwaan_spec_registry.cpp.o
+[ 94%] Built target zwaan_mm_objs
+[ 96%] Building CXX object CMakeFiles/zwaan_spec_objs.dir/src/zwaan_spec_dflash2.cpp.o
+[ 98%] Building CXX object CMakeFiles/zwaan_ext_hybrid_objs.dir/src/zwaan_diffusion_runner.cpp.o
+[ 98%] Building CXX object CMakeFiles/zwaan_ext_hybrid_objs.dir/src/zwaan_ext_abi_diffusion.cpp.o
+[ 98%] Built target zwaan_ext_hybrid_objs
+[ 98%] Built target zwaan_spec_objs
+[100%] Linking CXX shared library out/libzwaan_native_ext.so
+[100%] Built target zwaan_native_ext
+Traceback (most recent call last):
+  File "/content/z10b/colab_z10f_phase_d_spec_v2.py", line 575, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "/content/z10b/colab_z10f_phase_d_spec_v2.py", line 569, in main
+    if args.remote_v2: return _remote_v2(args)
+                              ~~~~~~~~~~^^^^^^
+  File "/content/z10b/colab_z10f_phase_d_spec_v2.py", line 430, in _remote_v2
+    rp = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace", timeout=150, check=False)
+  File "/usr/lib/python3.13/subprocess.py", line 557, in run
+    stdout, stderr = process.communicate(input, timeout=timeout)
+                     ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/subprocess.py", line 1223, in communicate
+    stdout, stderr = self._communicate(input, endtime, timeout)
+                     ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/subprocess.py", line 2156, in _communicate
+    self._check_timeout(endtime, orig_timeout, stdout, stderr)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/subprocess.py", line 1270, in _check_timeout
+    raise TimeoutExpired(
+    ...<2 lines>...
+            stderr=b''.join(stderr_seq) if stderr_seq else None)
+subprocess.TimeoutExpired: Command '['/tmp/pd2_v2', '--mode', 'ablation', '--model', '/content/z10b/models/qwen4/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf', '--arm', 'gpu_base', '--wl-nl', 'Explain how memory bandwidth and PCIe latency govern Mixture-of-Experts decode throughput on a single 16 GB GPU. ', '--lens', '1,2,3,4,5,6', '--ngl', '99', '--fa', '1', '--threads', '4', '--tb', '8', '--jsonl-out', '/content/z10b/phase_d_spec_v2_rows.jsonl', '--save-l1', '/tmp/pd2_v2_gpu_l1.bin', '--ngram-snap']' timed out after 150 seconds

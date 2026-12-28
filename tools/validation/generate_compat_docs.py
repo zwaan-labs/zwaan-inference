@@ -385,7 +385,9 @@ def _self_test() -> int:
     md_full_2 = render_markdown(reg, mode="full")
     assert md_full_1 == md_full_2, "full markdown render is non-deterministic"
     md_readme = render_markdown(reg, mode="readme")
-    assert "VERIFIED_REAL_MODEL" in md_readme and "UNSUPPORTED" in md_readme
+    assert "VERIFIED_REAL_MODEL" in md_readme and "VERIFIED_SYNTHETIC" in md_readme
+    for st in {a["status"] for a in reg["architectures"]}:
+        assert st in md_readme, f"non-zero status {st} missing from readme render"
     # Verify marker injection & drift check
     with tempfile.TemporaryDirectory() as td:
         p = Path(td) / "sample.md"

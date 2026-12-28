@@ -80,8 +80,8 @@ def test_registry_rejects_fake_status_and_dishonest_promotion():
     assert any("invalid status" in e for e in gen.validate_registry(bad_status, sch))
 
     bad_real = copy.deepcopy(reg)
-    unsup = next(a for a in bad_real["architectures"] if a["status"] == "UNSUPPORTED")
-    unsup["status"] = "VERIFIED_REAL_MODEL"
+    non_real = next(a for a in bad_real["architectures"] if a["status"] == "VERIFIED_SYNTHETIC")
+    non_real["status"] = "VERIFIED_REAL_MODEL"
     errs = gen.validate_registry(bad_real, sch)
     assert any("tested_checkpoints" in e for e in errs)
     assert any("VERIFIED_REAL_MODEL backend" in e for e in errs)
@@ -170,8 +170,8 @@ def test_discovery_reports_corrupt_registry_and_shared_gguf_status(tmp_path: Pat
     arch_map, _, errs = disc.extract_canonical_registry(REGISTRY_PATH)
     assert errs == []
     assert arch_map["gemma4"] == "VERIFIED_REAL_MODEL|PARTIAL"
-    assert arch_map["llama"] == "VERIFIED_REAL_MODEL|VERIFIED_SYNTHETIC|UNSUPPORTED"
-    assert arch_map["mobilellm"] == "UNSUPPORTED"
+    assert arch_map["llama"] == "VERIFIED_REAL_MODEL|VERIFIED_SYNTHETIC"
+    assert arch_map["mobilellm"] == "VERIFIED_REAL_MODEL"
     assert arch_map["gemma4-dense"] == "VERIFIED_REAL_MODEL"
     assert arch_map["gemma4-moe"] == "PARTIAL"
 
@@ -246,7 +246,7 @@ def test_matrix_harness_registry_diff_clean_drift_and_errors(tmp_path: Path):
             {"id": "qwen2_t4", "category": "real_model", "arch": "qwen2", "backend": "cuda_ngl_99", "label": "VERIFIED_REAL_MODEL"},
             {"id": "phi3_cpu_promo", "category": "real_model", "arch": "phi3", "backend": "cpu_ngl_0", "label": "VERIFIED_REAL_MODEL"},
             {"id": "qwen3_cpu_reg", "category": "real_model", "arch": "qwen3", "backend": "cpu_ngl_0", "label": "PARTIAL"},
-            {"id": "bitnet_cpu_synth", "category": "real_model", "arch": "bitnet", "backend": "cpu_ngl_0", "label": "PARTIAL"},
+            {"id": "plamo2_cpu_synth", "category": "real_model", "arch": "plamo2", "backend": "cpu_ngl_0", "label": "PARTIAL"},
             {"id": "future_arch_run", "category": "real_model", "arch": "zz_future_arch", "backend": "cpu_ngl_0", "label": "VERIFIED_SYNTHETIC"},
             {"id": "kv_q4_skip", "category": "kv_drift", "arch": "qwen2", "backend": "cuda_ngl_99", "label": "EXPERIMENTAL"},
             {"id": "notrun_metal", "category": "not_run_gate", "arch": None, "backend": "unavailable", "label": "NOT_RUN"},
@@ -262,7 +262,7 @@ def test_matrix_harness_registry_diff_clean_drift_and_errors(tmp_path: Path):
     assert drift_cli.returncode == 1
     dj = json.loads(diff_out.read_text(encoding="utf-8"))
     assert dj["has_findings"] is True
-    assert [r["id"] for r in dj["matched"]] == ["bitnet_cpu_synth", "qwen2_t4"]
+    assert [r["id"] for r in dj["matched"]] == ["plamo2_cpu_synth", "qwen2_t4"]
     assert dj["matched"][1]["backend_checked"] == "cuda_sm75"
     assert [r["id"] for r in dj["promoted"]] == ["phi3_cpu_promo"]
     assert [r["id"] for r in dj["drifted"]] == ["qwen3_cpu_reg"]
@@ -302,12 +302,12 @@ def test_unsupported_partial_grouping_matches_registry():
         for a in reg["architectures"]
         if a["status"] in ("PARTIAL", "UNSUPPORTED")
     }
-    assert sum(1 for s in expected.values() if s == "PARTIAL") == 10
-    assert sum(1 for s in expected.values() if s == "UNSUPPORTED") == 51
-    assert len(expected) == 61
+    assert sum(1 for s in expected.values() if s == "PARTIAL") == 2
+    assert sum(1 for s in expected.values() if s == "UNSUPPORTED") == 0
+    assert len(expected) == 2
 
     lines = grouping_path.read_text(encoding="utf-8").splitlines()
-    start = lines.index("## Canonical 61-Architecture Mapping (`10 PARTIAL` + `51 UNSUPPORTED`)")
+    start = lines.index("## Canonical 2-Architecture Mapping (`2 PARTIAL` + `0 UNSUPPORTED`)")
     rows: list[tuple[str, str, str, str, str]] = []
     for line in lines[start + 1 :]:
         if line.startswith("## "):

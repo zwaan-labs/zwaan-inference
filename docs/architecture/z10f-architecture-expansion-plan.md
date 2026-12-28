@@ -1,12 +1,14 @@
 # Zwaan Inference Z10-Final — Architecture Discovery & Expansion Plan
 
-> **Canonical Source of Truth:** [`compatibility-registry.json`](compatibility-registry.json) (`zwaan.compat_registry.v1`, rev `2026-12-27`)
+> **Canonical Source of Truth:** [`compatibility-registry.json`](compatibility-registry.json) (`zwaan.compat_registry.v1`, rev `2026-12-28`)
 > **JSON Schema:** [`compatibility-registry.schema.json`](compatibility-registry.schema.json)
-> **Baseline Commit:** `e5c3b3f97e4716f85dccf45314a1054b13dc6be1` · **Pinned Upstream Ref:** `ggml-org/llama.cpp` / GGML `1579b02545274244eb159d204218d8dfab37baf0`
-> **C ABI Freeze:** `ZWAAN_ENGINE_ABI_VERSION = 1u` (`47/47` `T zwaan_*` exports, `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`)
+> **Baseline Commit:** `0f5fc9d81063004ca28bd060529245e03fd58dbb` (historical initial snapshot `e5c3b3f97e4716f85dccf45314a1054b13dc6be1`) · **Pinned Upstream Ref:** `ggml-org/llama.cpp` / GGML `1579b02545274244eb159d204218d8dfab37baf0` (**unmodified, `0` patches**; `pr33386` removed in `f43162f`)
+> **C ABI Contract:** Core `ZWAAN_ENGINE_ABI_VERSION = 1u` (`47/47` frozen `T zwaan_*` exports in `include/zwaan_engine.h`, `ZERO_LIBLLAMA`, `ZERO_LIBGOMP`) + **`57/57` additive ext ABI** (`zwaan_encode.h:8`, `zwaan_encdec.h:10`, `zwaan_diffusion.h:8`, `zwaan_mm.h:11`, `zwaan_spec.h:20`).
 > **Honesty Rule:** Every status uses strictly the 7 canonical labels (`VERIFIED_REAL_MODEL`, `VERIFIED_SYNTHETIC`, `IMPLEMENTED_UNVERIFIED`, `PARTIAL`, `HARDWARE_BLOCKED`, `ACCESS_BLOCKED`, `UNSUPPORTED`). Zero name-only registrations or stub runners.
 
-## 1. Registry Summary (Baseline `e5c3b3f` -> Post-Wave-2 `600500b`)
+## 1. Registry Summary (`e5c3b3f` -> `600500b` -> Wave 4C `0f5fc9d`)
+
+> **Wave 4C Reconciliation (`0f5fc9d`, rev `2026-12-28`):** **`VERIFIED_REAL_MODEL: 45`** (`+11`: `bert`, `nomic-bert`, `jina-bert-v2`, `modern-bert` [`cosine_sim=0.99276699`], `gemma-embedding`, `t5`, `qwen2vl`, `bitnet` [CPU `I2_S->TQ2_0`, GPU fail-closed], `mobilellm`, `lfm3`, `qwen4exp` [SM75 `Qwen4-35B-A3B` + real `blk.40` `NativeMtpDrafter` `15/15 rc=0`, default-OFF opt-in]), **`VERIFIED_SYNTHETIC: 112`** (`+48`: ZERO-ABI `13`, D-SUB-4 `7`, ext `12`, MM sidecar `15`, `gemma4-assistant` `1`; `dflash2` & `eagle3` drafters also `VERIFIED_SYNTHETIC`), **`PARTIAL: 2`** (`gemma4-moe`, `plamo2` — see [`z10f-unsupported-partial-grouping.md`](z10f-unsupported-partial-grouping.md)), **`UNSUPPORTED: 0`**. Total: **`159`** (`33` primitives: `29` real, `4` synth; `44` `ggml_type` enums). Substrate adds Engram/async-IO joint 3-tier budgeter (`6b9ba72`) and heterogeneous `ExpertCache` (`06ec6c2`, `8045408`, `63e1fc6`). Unmodified GGML `1579b02` (`0` patches). All Colab Tesla T4 SM75 evidence is `COLAB_INDEPENDENT_HW` (`is_rtx_3050_ti: false`).
 
 > **Post-Wave-2 Refresh (`600500b`, rev `2026-12-27`):** `VERIFIED_REAL_MODEL: 7` (`qwen35` SM75 promoted via Colab T4 C2), `VERIFIED_SYNTHETIC: 65` (`12` existing + `30` `arch-dense` dense + `12` `arch-dense` MoE incl. `llama4` + `11` `arch-hybrid` E2E SSM/ShortConv/hybrid/RWKV — all CPU synthetic fixtures, GPU SM86/SM75 kernels remain `IMPLEMENTED_UNVERIFIED`), `PARTIAL: 10` (`gemma4-moe`, `qwen4exp`, plus `8` primitive-only fail-closed entries: `kimi-linear`, `rwkv6qwen2`, `bitnet`, `bert`, `nomic-bert`, `jina-bert-v2`, `modern-bert`, `gritlm`), `UNSUPPORTED: 77`. Total: **`159`** (`0` `gguf_arch` mismatches vs `1579b02`). See [`compatibility-registry.json`](compatibility-registry.json) for authoritative per-cell statuses and Colab T4 SM75 (`is_rtx_3050_ti: false`) evidence refs.
 

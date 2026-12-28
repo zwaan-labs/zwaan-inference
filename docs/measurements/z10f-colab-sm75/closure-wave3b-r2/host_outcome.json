@@ -1,0 +1,13 @@
+{
+  "outcome": "SESSION_DEAD",
+  "error": "session vanished",
+  "cand_sha": "ca3abb8fbc76e074e47fea736e8ed427d5983876",
+  "engine_tree_sha": "410d7e45308e121ab7ed2023c2aa61338ae548b1",
+  "session": "zwaan-z10f-qwen4-r2-sm75",
+  "session_terminated": false,
+  "compute_units_before": 999.27,
+  "compute_units_after": 998.43,
+  "compute_units_delta": 0.84,
+  "environment": "COLAB_INDEPENDENT_HW",
+  "is_rtx_3050_ti": false
+}

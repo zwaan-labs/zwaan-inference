@@ -181,6 +181,7 @@ void ExpertCache::free_arena() {
         slots_.reset();
     }
     slots_count_ = 0;
+    events_allocated_.store(0u, std::memory_order_relaxed);
     if (arena_ctx_) {
         ggml_free(arena_ctx_);
         arena_ctx_ = nullptr;
@@ -794,8 +795,9 @@ void ExpertCache::release_acquired_slots(
         SlotEntry & s = slots_[static_cast<size_t>(si)];
         s.last_use_step = step;
         if (gpu_work_submitted) {
-            if (s.use_event && compute_backend_) {
-                ggml_backend_event_record(s.use_event, compute_backend_);
+            ggml_backend_event_t slot_ev = ensure_slot_event(s.use_event);
+            if (slot_ev && compute_backend_) {
+                ggml_backend_event_record(slot_ev, compute_backend_);
                 s.last_use_event = nullptr;
                 s.needs_compute_sync.store(false, std::memory_order_relaxed);
                 s.use_pending.store(true, std::memory_order_release);

@@ -5,6 +5,7 @@
 #include "zwaan_expert_cache.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -575,19 +576,28 @@ bool ExpertCache::allocate_grouped_arena(const std::vector<uint32_t> & group_cap
 
     slots_.reset(new SlotEntry[total_slots]);
     slots_count_ = static_cast<size_t>(total_slots);
+    events_allocated_.store(0u, std::memory_order_relaxed);
     for (size_t g = 0; g < groups_.size(); ++g) {
         const auto & gs = *groups_[g];
         for (uint32_t j = 0; j < gs.capacity; ++j) {
-            const size_t si = static_cast<size_t>(gs.slot_base + j);
-            slots_[si].group_id = static_cast<int32_t>(g);
-            if (!force_null_events_for_test_) {
-                slots_[si].ready_event = ggml_backend_event_new(gpu_dev_);
-                slots_[si].use_event   = ggml_backend_event_new(gpu_dev_);
-            }
+            slots_[static_cast<size_t>(gs.slot_base + j)].group_id = static_cast<int32_t>(g);
         }
     }
     arena_generation_.fetch_add(1, std::memory_order_acq_rel);
     return true;
+}
+
+ggml_backend_event_t ExpertCache::ensure_slot_event(ggml_backend_event_t & ev) {
+    if (ev) { return ev; }
+    if (force_null_events_for_test_ || !gpu_dev_) { return nullptr; }
+    const auto t0 = std::chrono::steady_clock::now();
+    ev = ggml_backend_event_new(gpu_dev_);
+    const uint64_t dt = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+    init_events_us_.fetch_add(dt, std::memory_order_relaxed);
+    if (ev) { events_allocated_.fetch_add(1u, std::memory_order_relaxed); }
+    return ev;
 }
 
 void ExpertCache::release_arena_with_reason(const char * reason, const std::string & detail) {
@@ -757,6 +767,8 @@ ExpertCacheStats ExpertCache::stats() const {
     st.promo_dma_us              = promo_dma_us_.load(std::memory_order_relaxed);
     st.promo_wait_evict_us       = promo_wait_evict_us_.load(std::memory_order_relaxed);
     st.null_event_sync_fallbacks = null_event_sync_fallbacks_.load(std::memory_order_relaxed);
+    st.events_allocated          = events_allocated_.load(std::memory_order_relaxed);
+    st.init_events_ms            = static_cast<double>(init_events_us_.load(std::memory_order_relaxed)) / 1000.0;
     st.vram_pressure_shrinks     = vram_pressure_shrinks_.load(std::memory_order_relaxed);
     st.owner_violations          = decode_owner_.violations();
     st.tokens_observed           = tokens_obs_.load(std::memory_order_relaxed);

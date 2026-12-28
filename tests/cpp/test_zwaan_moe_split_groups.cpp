@@ -818,6 +818,33 @@ void test_adaptive_promo_policy_and_freelist_metrics(const ScopedTempDir & tmp) 
         ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 1u);
     }
 
+    // 1b. Smooth device-scaled VRAM headroom floor (zero <=4.5 GiB regression, safe 8..24+ GiB headroom).
+    {
+        constexpr uint64_t MiB = 1ULL << 20;
+        const uint64_t m0  = compute_expert_cache_runtime_margin(0u);
+        const uint64_t m4  = compute_expert_cache_runtime_margin(4096ULL * MiB);
+        const uint64_t m45 = compute_expert_cache_runtime_margin(4608ULL * MiB);
+        const uint64_t m8  = compute_expert_cache_runtime_margin(8192ULL * MiB);
+        const uint64_t m12 = compute_expert_cache_runtime_margin(12288ULL * MiB);
+        const uint64_t m15 = compute_expert_cache_runtime_margin(14913ULL * MiB);
+        const uint64_t m16 = compute_expert_cache_runtime_margin(16384ULL * MiB);
+        const uint64_t m24 = compute_expert_cache_runtime_margin(24576ULL * MiB);
+        const uint64_t m80 = compute_expert_cache_runtime_margin(81920ULL * MiB);
+        ZWAAN_CHECK(m0 == 32ULL * MiB);
+        ZWAAN_CHECK(m4 == (4096ULL * MiB) / 40ULL);   // 102.4 MiB (legacy 4 GiB exact)
+        ZWAAN_CHECK(m45 == (4608ULL * MiB) / 40ULL);  // 115.2 MiB (continuous boundary)
+        ZWAAN_CHECK(m8 >= 512ULL * MiB && m8 < m12 && m12 < m15 && m15 < m16 && m16 < m24);
+        ZWAAN_CHECK(m15 >= 1500ULL * MiB && m15 <= 1700ULL * MiB); // ~1.56 GiB + 256 MiB reserve
+        ZWAAN_CHECK(m24 == 2048ULL * MiB && m80 == 2048ULL * MiB); // 2.0 GiB cap
+        std::printf("  [vram-margin] 4G=%lluM 8G=%lluM 12G=%lluM 15G=%lluM 16G=%lluM 24G=%lluM\n",
+                    static_cast<unsigned long long>(m4 >> 20),
+                    static_cast<unsigned long long>(m8 >> 20),
+                    static_cast<unsigned long long>(m12 >> 20),
+                    static_cast<unsigned long long>(m15 >> 20),
+                    static_cast<unsigned long long>(m16 >> 20),
+                    static_cast<unsigned long long>(m24 >> 20));
+    }
+
     // 2. Runtime adaptive mode vs explicit override + O(1) freelist & byte-weighted metrics.
     ggml_backend_dev_t cpu_dev = find_cpu_dev();
     ZWAAN_CHECK(cpu_dev != nullptr);
@@ -862,7 +889,7 @@ void test_adaptive_promo_policy_and_freelist_metrics(const ScopedTempDir & tmp) 
         cfg.force_null_events_for_test = true;
         ZWAAN_CHECK(ec.init(*model, cpu_dev, be, cfg));
         const auto st0 = ec.stats();
-        ZWAAN_CHECK(st0.adaptive_promo_enabled);
+        ZWAAN_CHECK(st0.adaptive_promo_enabled && st0.events_allocated == 0u);
         uint32_t free_sum0 = 0u;
         for (uint32_t g = 0; g < st0.num_groups; ++g) {
             const uint32_t fc = ec.group_free_slots_count(static_cast<int32_t>(g));

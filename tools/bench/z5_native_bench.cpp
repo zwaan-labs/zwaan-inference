@@ -768,6 +768,9 @@ int main(int argc, char ** argv) {
                << ",\"ec_evict_wait_ms\":" << (static_cast<double>(ecs.promo_wait_evict_us) / 1000.0)
                << ",\"ec_promo_wait_evict_ms\":" << (static_cast<double>(ecs.promo_wait_evict_us) / 1000.0)
                << ",\"ec_null_sync_fallbacks\":" << ecs.null_event_sync_fallbacks
+               << ",\"ec_event_count_allocated\":" << ecs.events_allocated
+               << ",\"ec_init_events_ms\":" << ecs.init_events_ms
+               << ",\"ec_free_vram_post_init_mib\":" << (static_cast<double>(ecs.post_init_free_vram_bytes) / (1024.0 * 1024.0))
                << ",\"ec_vram_shrinks\":" << ecs.vram_pressure_shrinks
                << ",\"ec_vram_pressure_shrinks\":" << ecs.vram_pressure_shrinks
                << ",\"ec_owner_violations\":" << ecs.owner_violations

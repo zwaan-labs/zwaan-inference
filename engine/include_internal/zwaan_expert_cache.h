@@ -213,6 +213,22 @@ inline ExpertCacheBudget compute_expert_cache_budget(const ExpertCacheBudgetInpu
     return out;
 }
 
+// Smooth device-scaled runtime safety margin (CUDA Graphs, cuBLAS, driver allocator headroom).
+// Preserves the exact legacy formula up to 4.5 GiB (zero regression on 4 GiB GPUs) and scales
+// excess capacity smoothly above 4.5 GiB up to a 2 GiB cap so large GPUs never sit near OOM.
+inline uint64_t compute_expert_cache_runtime_margin(uint64_t total_vram_bytes) {
+    constexpr uint64_t kMiB = 1ULL << 20;
+    constexpr uint64_t kSmallFloor = 32ULL * kMiB;
+    constexpr uint64_t kSmallCeil  = 128ULL * kMiB;
+    constexpr uint64_t kSmallVram  = 4608ULL * kMiB; // 4.5 GiB
+    constexpr uint64_t kMaxMargin  = 2048ULL * kMiB; // 2.0 GiB
+    if (total_vram_bytes == 0u) { return kSmallFloor; }
+    const uint64_t base = std::clamp<uint64_t>(total_vram_bytes / 40ULL, kSmallFloor, kSmallCeil);
+    if (total_vram_bytes <= kSmallVram) { return base; }
+    const uint64_t extra = (total_vram_bytes - kSmallVram) / 7ULL;
+    return std::min<uint64_t>(base + extra, kMaxMargin);
+}
+
 // Pure calculation for reactive mid-run VRAM reserve protection (single-group).
 inline uint32_t compute_vram_pressure_target_slots(
         uint64_t free_vram_bytes,
@@ -504,6 +520,8 @@ struct ExpertCacheStats {
     uint64_t        promo_dma_us             = 0;
     uint64_t        promo_wait_evict_us      = 0;
     uint64_t        null_event_sync_fallbacks = 0;
+    uint64_t        events_allocated         = 0;
+    double          init_events_ms           = 0.0;
     uint64_t        vram_pressure_shrinks    = 0;
     uint64_t        owner_violations         = 0;
     uint64_t        tokens_observed          = 0;
@@ -747,6 +765,7 @@ private:
     void sync_meta_and_shadow_after_resize();
     void rebuild_free_slots_locked();
     void update_adaptive_promo_budget();
+    ggml_backend_event_t ensure_slot_event(ggml_backend_event_t & ev);
     bool adaptive_promo_active() const {
         return cfg_.mode == ExpertCacheMode::Lfu && !cfg_.meta_controller_enabled &&
                !cfg_.lfu_explicit_max_promos && cfg_.lfu_max_promos_per_tok == 0u;
@@ -842,6 +861,8 @@ private:
     std::atomic<uint64_t>     promo_dma_us_{0};
     std::atomic<uint64_t>     promo_wait_evict_us_{0};
     std::atomic<uint64_t>     null_event_sync_fallbacks_{0};
+    std::atomic<uint64_t>     events_allocated_{0};
+    std::atomic<uint64_t>     init_events_us_{0};
     std::atomic<uint64_t>     vram_pressure_shrinks_{0};
     std::atomic<uint64_t>     tokens_obs_{0};
     std::atomic<uint32_t>     resident_slots_{0};

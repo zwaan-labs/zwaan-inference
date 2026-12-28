@@ -873,9 +873,7 @@ ExecResult Qwen2Runner::create(
         const uint64_t split_est_ws = r->is_hybrid_
             ? MoESplitHybridExecutor::estimate_vram_bytes(model, max_kv_rows, r->use_flash_attn_)
             : MoESplitDecodeExecutor::estimate_vram_bytes(model, max_kv_rows, max_swa_kv_rows, r->use_flash_attn_);
-        const uint64_t runtime_margin = (ec_total_vram > 0)
-            ? std::clamp<uint64_t>(static_cast<uint64_t>(ec_total_vram) / 40ULL, 32ULL << 20, 128ULL << 20)
-            : (32ULL << 20);
+        const uint64_t runtime_margin = compute_expert_cache_runtime_margin(static_cast<uint64_t>(ec_total_vram));
         uint64_t extra_ws = split_est_ws + runtime_margin;
         if (r->cfg_.op_offload_mode == OpOffloadMode::Auto && !r->cur_op_offload_ && r->cpu_exp_bytes_ > 0 && !r->qsa_active_) {
             const uint64_t ws_oo0 = r->stats_.compute_workspace_gpu;

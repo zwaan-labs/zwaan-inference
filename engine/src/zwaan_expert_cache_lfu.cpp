@@ -683,13 +683,14 @@ void ExpertCache::promoter_loop() {
             const uint64_t td0 = now_us_eclfu();
             uint64_t bytes = 0;
             std::string cerr;
+            ggml_backend_event_t rev = ensure_slot_event(s.ready_event);
             const bool ok = copy_expert_sync_on_backend(
                 xfer_backend_, job.slot, job.layer, job.expert_id, stage_ptr_, stage_cap_, bytes, &cerr,
-                /*sync_after=*/(s.ready_event == nullptr));
+                /*sync_after=*/(rev == nullptr));
             if (ok) {
-                if (s.ready_event) {
-                    ggml_backend_event_record(s.ready_event, xfer_backend_);
-                    ggml_backend_event_synchronize(s.ready_event);
+                if (rev) {
+                    ggml_backend_event_record(rev, xfer_backend_);
+                    ggml_backend_event_synchronize(rev);
                 }
                 const uint64_t dt = now_us_eclfu() - td0;
                 dma_dt_us = dt;

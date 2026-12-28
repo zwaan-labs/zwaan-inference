@@ -1,8 +1,8 @@
 {
   "schema_version": "zwaan.z10f_project2_reconciliation.v1",
-  "generated_at_utc": "2026-12-27T16:23:00Z",
-  "mode": "APPLIED_AND_VERIFIED",
-  "evaluated_commit": "1dd2329faad906e330368e60b2b33b63e10a56e4",
+  "generated_at_utc": "2026-12-28T20:08:55Z",
+  "mode": "APPLIED_AND_VERIFIED_WAVE_4C",
+  "evaluated_commit": "0f5fc9d81063004ca28bd060529245e03fd58dbb",
   "project": {
     "org": "zwaan-labs",
     "number": 2,
@@ -109,21 +109,56 @@
   "views": [
     {
       "id": "PVTV_lADOFhLmYs4BwSTbzgNDhro",
+      "number": 1,
+      "url": "https://github.com/orgs/zwaan-labs/projects/2/views/1",
       "name": "Development Board",
       "layout": "BOARD_LAYOUT",
-      "filter": "-label:dependencies -status:Done"
+      "filter": "-label:dependencies -status:Done",
+      "fields": [
+        "Title",
+        "Assignees",
+        "Status",
+        "Linked pull requests",
+        "Sub-issues progress"
+      ],
+      "matching_cards_after": 35
     },
     {
       "id": "PVTV_lADOFhLmYs4BwSTbzgNDicA",
+      "number": 2,
+      "url": "https://github.com/orgs/zwaan-labs/projects/2/views/2",
       "name": "Dependencies",
       "layout": "TABLE_LAYOUT",
-      "filter": "label:dependencies"
+      "filter": "label:dependencies",
+      "fields": [
+        "Title",
+        "Assignees",
+        "Status",
+        "Linked pull requests",
+        "Sub-issues progress"
+      ],
+      "matching_cards_after": 14
     },
     {
       "id": "PVTV_lADOFhLmYs4BwSTbzgNExRA",
+      "number": 3,
+      "url": "https://github.com/orgs/zwaan-labs/projects/2/views/3",
       "name": "New Features / Roadmap",
       "layout": "TABLE_LAYOUT",
-      "filter": "-label:dependencies -status:Done"
+      "filter": "-label:dependencies -status:Done",
+      "fields": [
+        "Title",
+        "Assignees",
+        "Status",
+        "Labels",
+        "Milestone",
+        "Priority",
+        "Area",
+        "Difficulty",
+        "Target Release",
+        "Hardware Required"
+      ],
+      "matching_cards_after": 35
     }
   ],
   "proposed_change_count": 61,
@@ -155,31 +190,33 @@
     }
   ],
   "registry_counts_at_head": {
+    "baseline_commit_on_disk": "44bf69d672ff2f61a59ad7531be4d0e1068e4d77",
+    "note": "Parallel @arch-inventory Wave 4C commit updates docs/architecture/compatibility-registry.json",
     "total": 159,
     "top_level": {
       "VERIFIED_REAL_MODEL": 34,
-      "VERIFIED_SYNTHETIC": 64,
       "PARTIAL": 10,
+      "VERIFIED_SYNTHETIC": 64,
       "UNSUPPORTED": 51
     },
     "cpu_x86_64": {
       "VERIFIED_REAL_MODEL": 35,
-      "VERIFIED_SYNTHETIC": 64,
       "PARTIAL": 9,
+      "VERIFIED_SYNTHETIC": 64,
       "UNSUPPORTED": 51
     },
     "cuda_sm75": {
       "VERIFIED_REAL_MODEL": 33,
-      "VERIFIED_SYNTHETIC": 1,
       "IMPLEMENTED_UNVERIFIED": 66,
-      "PARTIAL": 1,
-      "UNSUPPORTED": 58
+      "VERIFIED_SYNTHETIC": 1,
+      "UNSUPPORTED": 58,
+      "PARTIAL": 1
     },
     "cuda_sm86": {
       "VERIFIED_REAL_MODEL": 7,
+      "PARTIAL": 2,
       "VERIFIED_SYNTHETIC": 12,
       "IMPLEMENTED_UNVERIFIED": 80,
-      "PARTIAL": 2,
       "UNSUPPORTED": 58
     }
   },
@@ -199,36 +236,55 @@
     "duplicate_cards": 0,
     "draft_cards": 0,
     "auto_close_issue_enabled": false,
-    "all_status_before": {
-      "Done": 71,
-      "Inbox": 5,
-      "Testing": 6,
-      "In Review": 3,
-      "Backlog": 19,
-      "Ready": 1,
-      "In Progress": 1
-    },
     "all_status_after": {
       "Done": 72,
       "In Review": 8,
-      "Testing": 17,
-      "Backlog": 8,
+      "Testing": 19,
+      "Backlog": 6,
       "In Progress": 2
     },
     "open_issue_status_after": {
-      "Testing": 17,
+      "Testing": 19,
       "In Review": 8,
-      "Backlog": 8,
+      "Backlog": 6,
       "In Progress": 2
     },
     "closed_issue_status_after": {
       "Done": 9
     },
+    "open_issue_hw_after": {
+      "NVIDIA GPU": 15,
+      "Windows": 2,
+      "Apple Silicon": 1,
+      "None (CPU only)": 14,
+      "NVIDIA GPU ≥ 8 GB": 3
+    },
+    "open_issues_missing_difficulty": [
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      59,
+      60,
+      61,
+      96
+    ],
     "open_issues_marked_done": 0
   },
   "applied_change_count": 61,
   "verified_mismatches": 0,
   "unexpected_diffs": 0,
+  "wave4c_applied_change_count": 5,
+  "wave4c_applied_changes": [
+    {"index": 1, "issue_number": 28, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7VY", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": "NVIDIA GPU", "after_target": "NVIDIA GPU ≥ 8 GB", "option_id": "b2c95387", "reason": "Real Qwen4-35B-A3B ran on SM75 T4 15 GiB + 51 GiB RAM (pp=2080 still gated)", "rc": 0, "elapsed_s": 1.24, "stderr": "", "after": "NVIDIA GPU ≥ 8 GB", "verified_after": true},
+    {"index": 2, "issue_number": 44, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE9I0", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after_target": "Testing", "option_id": "298f693e", "reason": "Phase C/D Adaptive Speculative (zwaan_spec.h, NativeMtpDrafter, N-gram, DFlash2, 15/15 rc=0 real Qwen4 SM75, default-OFF)", "rc": 0, "elapsed_s": 1.24, "stderr": "", "after": "Testing", "verified_after": true},
+    {"index": 3, "issue_number": 44, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE9I0", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": "None (CPU only)", "after_target": "NVIDIA GPU", "option_id": "3fd14898", "reason": "Real Qwen4-35B-A3B speculative + future multi-GPU serving requires NVIDIA GPU", "rc": 0, "elapsed_s": 1.35, "stderr": "", "after": "NVIDIA GPU", "verified_after": true},
+    {"index": 4, "issue_number": 55, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODiA", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after_target": "Testing", "option_id": "298f693e", "reason": "Wave 1.5/1.6 implemented HC ops, inkling2*, kimi-k3/k31, deepseek4/41, glm5-next, minimax-m3, nextn fix, real qwen4exp blk.40 MTP", "rc": 0, "elapsed_s": 0.88, "stderr": "", "after": "Testing", "verified_after": true},
+    {"index": 5, "issue_number": 72, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y9s", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": "NVIDIA GPU", "after_target": "Windows", "option_id": "b8688f73", "reason": "FerrousLLM src/tiered.rs is Windows-only Win32 (CreateFileW/VirtualAlloc/FILE_FLAG_NO_BUFFERING)", "rc": 0, "elapsed_s": 0.89, "stderr": "", "after": "Windows", "verified_after": true}
+  ],
   "applied_changes": [
     {"index": 1, "issue_number": 18, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhSrjUY", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Inbox", "after": "In Review", "option_id": "4968ff47", "rc": 0, "elapsed_s": 1.03, "verified_after": true},
     {"index": 2, "issue_number": 18, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhSrjUY", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 1.63, "verified_after": true},

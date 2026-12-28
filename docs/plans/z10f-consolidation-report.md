@@ -116,3 +116,17 @@ After `sprint/z10f-integrated` is verified and merged by the owner:
 | `#49` | `PARTIAL` | Added opt-in `workflow_dispatch`-only `.github/workflows/cuda-sharded-build.yml` (`permissions: { contents: read }`, SHA-pinned, deterministic `.cu` shard planner + pre-installed `sccache` probe; zero `ci-gate`/`publish-pypi.yml` churn). Live `nvcc` sharded object compilation waits on pre-baked CUDA RPM image (`#50`). |
 | `#50` | `APPROVAL_BLOCKED` | `publish-pypi.yml` still runs `dnf install` for CUDA `12.8` RPMs; `docker/Dockerfile.cuda` remains on `12.6.3`. Pre-baked GHCR `manylinux_2_28+cuda-12.8` image publishing & `@sha256` pin require maintainer approval. |
 | `#60` | `RESOLVED` (local scope) | Extended `tools/validation/compatibility_discovery.py` with `audit_registry_coverage()`: SafeTensors `model_type` (`157/159`, missing `clip-mmproj`/`gemma4-assistant`, shared `gemma4`/`gemma4_text` mapped across dense+moe), tokenizer `pre` (`44/159`; `VERIFIED_REAL_MODEL: 9`, `VERIFIED_SYNTHETIC: 31`, `IMPLEMENTED_UNVERIFIED: 7`, `UNSUPPORTED: 112`), and 6-backend matrix completeness (`0` missing keys). |
+
+---
+
+## 5. Wave 4C Final Reconciliation (`0f5fc9d81063004ca28bd060529245e03fd58dbb`)
+
+Historical sections 1–4 reflect earlier checkpoints (`e5c3b3f`..`c6f5e8c`). Live state verified at **`0f5fc9d`** (CPU-only, `CUDA_VISIBLE_DEVICES=""`, unmodified GGML `1579b02`, zero `pr33386`):
+
+- **`scratch/` hygiene:** `git ls-files scratch/` is empty; `.gitignore:23` retains `scratch/` (`!scratch/README.md` removed).
+- **Removed `pr33386` patch check:** `0` references left in `REUSE.toml`, `NOTICE`, `THIRD_PARTY_LICENSES.txt`, `MANIFEST.in`, or `tools/packaging/` (only the negative-guard regression assertion in `tools/packaging/verify_provenance.py:22,214,427`).
+- **Frozen version parity:** `0.1.0b5` / `0.1.0-beta.5` consistent across `pyproject.toml:7,58`, `zwaan/__init__.py:39`, `rust/Cargo.toml:10`, `engine/CMakeLists.txt:4`, and `SECURITY.md:5,9`.
+- **Line-count gate (`git ls-files`, excluding `docs/measurements/**`, `.json`/`.lock`/`.txt`/`.patch`/`.toml`/assets):** **`0` files `>=1000L`**; **`20` files in `950–999L`** (closest: `tests/cpp/test_zwaan_spec_ngram.cpp` `987L`, `rust/crates/zwaan-cli/src/bench_report/serving_ext.rs` `984L`, `engine/src/zwaan_moe_split_hybrid.cpp` `984L`, `engine/src/zwaan_expert_cache_lfu.cpp` `982L`, `tools/validation/z8_model_matrix_harness.py` `982L`, `engine/src/zwaan_qwen2_create.cpp` `979L`, `rust/crates/zwaan-core/src/adaptive_control/controller.rs` `979L`).
+- **`liburing` dependency check:** Zero link dependency; `ZWAAN_ENABLE_IO_URING` defaults `OFF` (`engine/CMakeLists.txt:16`) using raw `syscall(SYS_io_uring_setup, 8u, &params)` runtime probe with clean `pread` fallback (`engine/src/zwaan_ple_io_platform.cpp:134-139`).
+- **Escalated P0 CI drift (not edited under Wave 4C `OWNS ONLY`):** `.github/workflows/{ci.yml:274, macos-ci.yml:257, release-macos.yml:213, windows-ci.yml:132, release-windows.yml:133}` still assert `51` exports for `libzwaan_native_ext`, while `0f5fc9d` exports **`57/57`** (`tests/cpp/test_zwaan_ext_c99_abi.c:45`). Update those 5 lines from `51` to `57` before running CI/release workflows.
+- **No remote mutations executed:** Remote branch, label, milestone, ruleset, and PR cleanups in §3 remain owner-gated.

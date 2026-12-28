@@ -167,3 +167,33 @@ All three sanitizer binaries built with `-std=c++17 -g -O1 -fsanitize=address,un
 5. **Physical GPU runtime verification:** CUDA (Colab SM75 / RTX 3050 Ti SM86), Metal, ROCm, and Vulkan remain **`NOT_TESTED` / compile-only** on hosted CI runners; do not claim physical GA support for unverified backends.
 6. **Release signing & tag protection:** GPG/SSH sign `v0.1.0` tag (`git tag -s`) and apply split tag rulesets in `tools/github/config/rulesets.json`.
 7. **Live `cargo-deny 0.19.0` `bans` bug:** Track upstream `bug[unresolved-workspace-dependency]` on local path-only `zwaan-core.workspace = true` without weakening `wildcards = "deny"`.
+
+---
+
+### 2.12 Wave 4C Final CPU-Only Verification (`0f5fc9d81063004ca28bd060529245e03fd58dbb`)
+
+Fresh CPU-only builds (`CUDA_VISIBLE_DEVICES=""`, `-j 2`, unmodified GGML `scratch/z66-results/backend-base` `1579b02`, zero `pr33386`). All `/tmp/z10f-4c-*` temp directories cleaned afterwards.
+
+| Check | Exact Output / Artifact | Status |
+| --- | --- | --- |
+| `verify_provenance.py --self-test` | `PASS: verify_provenance.py self-test (live files_checked=1355, negative_cases=7)` | **`PASS`** |
+| `generate_sbom.py --self-test` | `rust_pkgs=149, py_runtime_deps=0, ggml_rev=1579b0254527, ggml_patches=0, cdx_sha256=aa1e63bd1e90, spdx_sha256=663e8bae139b` | **`PASS`** |
+| `generate_pep503_index.py --self-test` | `generate_pep503_index self-test PASS` | **`PASS`** |
+| `uvx reuse --root . lint` | **`1346 / 1346`** compliant with REUSE 3.3 (`Apache-2.0, MIT`, `0` errors) | **`PASS`** |
+| Full CPU-only `pytest -q` (`NO_PROXY=127.0.0.1,localhost`) | **`265 passed, 25 skipped, 4 subtests passed in 18.81s`** (`0` leaked files) | **`PASS`** |
+| Native C++ build (`task-978`, `2m 13s`) + Rust (`task-979`, `--offline -j 2`, `2m 31s`) | `libzwaan_native_engine.so`: **`47`** `T zwaan_`; `libzwaan_native_ext.so`: **`57`** `T zwaan_` (`+6` additive: `zwaan_spec_probe_capabilities`, `zwaan_spec_session_{default_params,create,free,generate,get_stats}`); `DT_NEEDED`: **`ZERO_FORBIDDEN_DEPS`** (`libllama`/`libmtmd`/`libgomp`/`libpython`/`liburing`/`argus`/`cuda`); test hooks: **`NONE`** | **`PASS`** |
+| Strict C99 ABI tests | `test_zwaan_c99_abi.c` (`-Wall -Wextra -Werror`) **`PASS`** (`impl=zwaan_native backend=cpu devices=0`); `test_zwaan_ext_c99_abi.c` (`-Wall -Wextra -Werror -pedantic`) **`PASS`** (`57/57 symbols, 5/5+ngram ABI_MISMATCH, zero forbidden deps`) | **`PASS`** |
+| `nightly.yml` symbol closure (`nm` BFS) | `NIGHTLY_PAGED_KV_MISSING=0`, `NIGHTLY_LOADER_MISSING=0` | **`PASS`** |
+| Clean `sdist` (`MANIFEST.in`) | `zwaan_inference-0.1.0b5.tar.gz` (`1024147` B, `sha256:3cd2219c53efc32ab6dadfae070f78701689f7349917e2281c5d75dffd96775b`); includes all 6 `include/zwaan_*.h` + `zwaan/_ext_ffi.py`, zero `scratch/` | **`PASS`** |
+| Clean `linux_x86_64` wheel | `zwaan_inference-0.1.0b5-py3-none-linux_x86_64.whl` (**`15.00 MiB`**, `15728751` B, `libs=20, bins=2`, `sha256:a81ed4eaccb118b516a7607ff8b46c67d5e8b84bed30f7bb2c79952d61d5fe28`); contains `_lib/libzwaan_native_ext.so.1` (`704960` B / `688.4 KiB`) + 5 `_include/zwaan_*.h` + `_ext_ffi.py` (`1980-01-01 00:00:00`) | **`PASS`** |
+| `uvx twine check --strict` + `uvx auditwheel show` | `twine`: `PASSED` on both wheel & sdist; `auditwheel show`: `"linux_x86_64"` (`GLIBC_2.39`/`2.43`/`GLIBCXX_3.4.30` host constraint; `manylinux_2_28` builds in CI) | **`PASS`** |
+| Clean `/tmp` venv lifecycle | `zwaan 0.1.0-beta.5` / `zwaand 0.1.0-beta.5`, `RUNTIME_REQS=[]` (`EXTRAS=3`), `EXT_LIB=libzwaan_native_ext.so.1`, `EXT_HDRS=5`, `NativeEngine().capabilities()` (`implementation_name='zwaan_native', backend_name='cpu', capability_flags=316`), `ctypes.CDLL` ext load OK, `PROC_MAPS=CLEAN`, `PYTHON_IMPORTS=CLEAN`, `UNINSTALL_IMPORT=GONE`, `UNINSTALL_BINS=GONE` | **`PASS`** |
+
+**P0 CI-blocking drift found (NOT edited — outside Wave 4C `OWNS ONLY` list, escalated to coordinator):**
+- `.github/workflows/ci.yml:274` (`test "$EXT_SYM_COUNT" -eq 51` -> `57`)
+- `.github/workflows/macos-ci.yml:257` (`test "$EXT_SYM_COUNT" -eq 51` -> `57`)
+- `.github/workflows/release-macos.yml:213` (`test "$EXT_SYM_COUNT" -eq 51` -> `57`)
+- `.github/workflows/windows-ci.yml:132` (`assert len(syms)==51` -> `57`)
+- `.github/workflows/release-windows.yml:133` (`assert len(syms)==51` -> `57`)
+
+*(Note: `cargo-audit`/`cargo-deny` absent from `PATH`/`~/.cargo/bin`; `0` lockfile diff since `c6f5e8c`. Prior item §3.3 on `pr33386` is resolved — `pr33386` removed.)*

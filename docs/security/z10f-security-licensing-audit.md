@@ -110,3 +110,20 @@
   - `IP-07`: Optional clean-room/AST similarity scan against `shifulegend/project-zero` pre-`ebb87b1` GPL/LGPL `lut_mm` history.
   - `IP-08`: Timestamped archival snapshot of `nootxlm` HF forum post `#14` permission.
   - `IP-09`: Authenticode / Apple Developer ID notarization & GPG/SSH tag signing prior to GA.
+
+---
+
+## 6. Wave 4C Final Reconciliation (`0f5fc9d81063004ca28bd060529245e03fd58dbb`)
+
+Historical sections 1–5 reflect earlier checkpoints (`e5c3b3f`..`0353a0b`, incl. since-removed `pr33386`). Live security, SPDX, SBOM, and ABI state verified at **`0f5fc9d`** (CPU-only, `CUDA_VISIBLE_DEVICES=""`, unmodified GGML `1579b02`, `ggml_patches=0`):
+
+| Check | Exact Output / Status |
+| --- | --- |
+| `verify_provenance.py --self-test` | **`PASS`** (`live files_checked=1355, negative_cases=7`) |
+| `generate_sbom.py --self-test` | **`PASS`** (`rust_pkgs=149, py_runtime_deps=0, ggml_rev=1579b0254527, ggml_patches=0, cdx_sha256=aa1e63bd1e90, spdx_sha256=663e8bae139b`) |
+| `uvx reuse --root . lint` | **`1346 / 1346`** REUSE 3.3 compliant (`Apache-2.0, MIT`, `0` bad/obsolete/missing/unused/errors) |
+| `cargo-audit` / `cargo-deny` | Binaries **not installed** in `PATH` or `~/.cargo/bin` (advisory DB cached at `~/.cargo/advisory-db/advisory-db-3157b0e258782691`). `git diff c6f5e8c..HEAD -- rust/Cargo.{toml,lock} deny.toml rust/deny.toml` is empty -> carrying prior `cargo-audit 0.22.1` (`EXIT=0`, `149` deps / `1691` advisories, `0` vulns) and known `cargo-deny 0.19.0` `bans` tool bug (`bug[unresolved-workspace-dependency]` on path-only `zwaan-core.workspace = true`). |
+| Native ABI & linkage | `libzwaan_native_engine.so`: **`47/47`** `T zwaan_`; `libzwaan_native_ext.so`: **`57/57`** `T zwaan_` (`+6` additive `zwaan_spec_{probe_capabilities,session_*}` symbols). `DT_NEEDED`: **`ZERO_FORBIDDEN_DEPS`** (`libllama`/`libmtmd`/`libgomp`/`libpython`/`liburing`/`argus`/`cuda` absent). Test hooks (`nm -D/-C`): **`NONE`**. |
+| Strict C99 ABI tests | `test_zwaan_c99_abi.c` (`-Wall -Wextra -Werror`) **`PASS`** (`impl=zwaan_native backend=cpu devices=0`); `test_zwaan_ext_c99_abi.c` (`-Wall -Wextra -Werror -pedantic`) **`PASS`** (`57/57 symbols, 5/5+ngram ABI_MISMATCH, zero forbidden deps`). |
+| `pr33386` / `liburing` supply chain | Zero `pr33386` leftovers in `REUSE.toml`, `NOTICE`, `THIRD_PARTY_LICENSES.txt`, `MANIFEST.in`, `tools/packaging/` (negative guard only in `verify_provenance.py:22,214,427`). `ZWAAN_ENABLE_IO_URING=OFF` default (`engine/CMakeLists.txt:16`); raw `SYS_io_uring_setup` runtime probe, zero `liburing` link dep. |
+| Owner-gated items unchanged | `actions/attest-build-provenance` SHA pin, release SBOM attachment, signed tags (`git tag -s`), Authenticode/Apple notarization, and `[COUNSEL-NEEDED]` `IP-01..IP-09` (`IP-02` moot after `pr33386` removal) remain owner/counsel-gated. |

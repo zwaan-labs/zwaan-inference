@@ -648,6 +648,8 @@ void ExpertCache::promoter_loop() {
         SlotEntry & s = slots_[job.slot];
         GroupState * gs = (s.group_id >= 0 && static_cast<size_t>(s.group_id) < groups_.size())
             ? groups_[static_cast<size_t>(s.group_id)].get() : nullptr;
+        const uint64_t twall0 = now_us_eclfu();
+        uint64_t promo_done_bytes = 0u;
 
         if (s.use_pending.load(std::memory_order_acquire)) {
             const uint64_t tw0 = now_us_eclfu();
@@ -693,7 +695,8 @@ void ExpertCache::promoter_loop() {
                     ggml_backend_event_synchronize(rev);
                 }
                 const uint64_t dt = now_us_eclfu() - td0;
-                dma_dt_us = dt;
+                dma_dt_us = now_us_eclfu() - twall0; // full promo wall cost (evict wait + staging memcpy + DMA + sync)
+                promo_done_bytes = bytes;
                 promo_dma_us_.fetch_add(dt, std::memory_order_relaxed);
                 promo_bytes_.fetch_add(bytes, std::memory_order_relaxed);
                 if (gs) {
@@ -729,6 +732,11 @@ void ExpertCache::promoter_loop() {
                 dma_per_promo_ema_us_ = (dma_per_promo_ema_us_ <= 0.0)
                     ? static_cast<double>(dma_dt_us)
                     : (0.8 * dma_per_promo_ema_us_ + 0.2 * static_cast<double>(dma_dt_us));
+            }
+            if (promo_done_bytes > 0u) {
+                promo_bytes_ema_ = (promo_bytes_ema_ <= 0.0)
+                    ? static_cast<double>(promo_done_bytes)
+                    : (0.8 * promo_bytes_ema_ + 0.2 * static_cast<double>(promo_done_bytes));
             }
             const size_t idx = pair_index(job.layer, job.expert_id);
             if (idx < in_flight_promo_.size()) {

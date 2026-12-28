@@ -67,20 +67,24 @@ uint32_t compute_adaptive_promo_budget(const AdaptivePromoInput & in) {
         return 0u;
     }
     constexpr uint32_t kSteadyMax = 2u;
-    const uint32_t hard_max = std::clamp<uint32_t>(in.num_cached_layers / 2u, 4u, 32u);
+    // General cold-fill burst ceiling: avoids runaway bursts on large empty arenas starving CPU miss threads.
+    const uint32_t cold_max = std::clamp<uint32_t>(in.num_cached_layers / 8u, 2u, 6u);
     const double free_ratio = static_cast<double>(in.total_free_slots) /
                               static_cast<double>(in.total_main_cap);
-    uint32_t dma_cap = 0u;
+    uint32_t byte_cap = cold_max;
+    if (in.promo_bytes_ema > 0.0 && in.max_bytes_per_tok > 0u) {
+        const double by_bytes = std::floor(static_cast<double>(in.max_bytes_per_tok) / in.promo_bytes_ema);
+        byte_cap = static_cast<uint32_t>(std::clamp(by_bytes, 1.0, static_cast<double>(cold_max)));
+    }
+    const uint32_t eff_max = std::min<uint32_t>(cold_max, byte_cap);
+    uint32_t dma_cap = eff_max;
     if (in.dma_per_promo_ema_us > 0.0 && in.step_ema_us > 0.0) {
-        const double frac = std::clamp(in.target_dma_frac, 0.05, 0.50);
+        const double frac = std::clamp(in.target_dma_frac, 0.05, 0.35);
         const double est = std::floor((in.step_ema_us * frac) / in.dma_per_promo_ema_us);
-        const double bounded = std::clamp(est, 1.0, static_cast<double>(hard_max));
-        dma_cap = static_cast<uint32_t>(bounded);
-    } else {
-        dma_cap = std::min<uint32_t>(hard_max, std::max<uint32_t>(kSteadyMax, in.num_cached_layers / 8u));
+        dma_cap = static_cast<uint32_t>(std::clamp(est, 1.0, static_cast<double>(eff_max)));
     }
     const uint32_t ref_prev = (in.prev_budget > 0u) ? in.prev_budget : dma_cap;
-    if (in.promo_queue_depth > ref_prev * 2u) {
+    if (in.promo_queue_depth > ref_prev) {
         dma_cap = (ref_prev > 1u) ? (ref_prev - 1u) : 1u;
     }
     if (free_ratio > 0.15) {
@@ -88,16 +92,15 @@ uint32_t compute_adaptive_promo_budget(const AdaptivePromoInput & in) {
     }
     if (free_ratio > 0.05) {
         const double alpha = (free_ratio - 0.05) / 0.10;
-        const uint32_t hi = std::max<uint32_t>(kSteadyMax, dma_cap);
-        const double target = static_cast<double>(kSteadyMax) +
-                              alpha * static_cast<double>(hi - kSteadyMax);
+        const uint32_t lo = std::min(kSteadyMax, dma_cap);
+        const double target = static_cast<double>(lo) + alpha * static_cast<double>(dma_cap - lo);
         return std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(target)), 1u, dma_cap);
     }
     if (in.dma_per_promo_ema_us > 0.0 && in.step_ema_us > 0.0 &&
         in.dma_per_promo_ema_us > in.step_ema_us * 0.5) {
         return 1u;
     }
-    return kSteadyMax;
+    return std::min(kSteadyMax, eff_max);
 }
 
 void ExpertCache::rebuild_free_slots_locked() {
@@ -133,6 +136,7 @@ void ExpertCache::update_adaptive_promo_budget() {
         if (group_for_layer(static_cast<int32_t>(il)) >= 0) { cached_layers++; }
     }
     double dma_ema = 0.0;
+    double bytes_ema = 0.0;
     uint32_t qdepth = 0u;
     {
         std::lock_guard<std::mutex> lk(promo_mu_);
@@ -143,11 +147,13 @@ void ExpertCache::update_adaptive_promo_budget() {
             }
         }
         dma_ema = dma_per_promo_ema_us_;
+        bytes_ema = promo_bytes_ema_;
         qdepth = static_cast<uint32_t>(promo_q_.size()) + promo_inflight_;
     }
     AdaptivePromoInput ain{};
     ain.step_ema_us = step_ema_us_;
     ain.dma_per_promo_ema_us = dma_ema;
+    ain.promo_bytes_ema = bytes_ema;
     ain.total_free_slots = total_free;
     ain.total_main_cap = total_main;
     ain.num_cached_layers = cached_layers;

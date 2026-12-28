@@ -401,13 +401,15 @@ bool load_argetrc_v1_profile(
 
 struct AdaptivePromoInput {
     double   step_ema_us          = 0.0;  // Measured decode step wall EMA (0 = not yet measured)
-    double   dma_per_promo_ema_us = 0.0;  // Measured DMA time per promotion EMA (0 = not yet measured)
+    double   dma_per_promo_ema_us = 0.0;  // Measured full per-promotion wall cost (evict wait + staging memcpy + DMA + sync)
+    double   promo_bytes_ema      = 0.0;  // Measured bytes per promotion EMA (0 = not yet measured)
     uint32_t total_free_slots     = 0;    // Current free main slots across active groups
     uint32_t total_main_cap       = 0;    // Total main slot capacity across active groups
     uint32_t num_cached_layers    = 0;    // Active cached MoE layers (model-proportional cap)
     uint32_t prev_budget          = 0;    // Previous step budget (for smooth backoff/ramp)
     uint32_t promo_queue_depth    = 0;    // Queued + inflight promoter jobs
-    double   target_dma_frac      = 0.25; // Max fraction of decode step spent on cold-fill DMA
+    double   target_dma_frac      = 0.15; // Max fraction of decode step spent on cold-fill promo wall cost
+    uint64_t max_bytes_per_tok    = 16ULL << 20; // General cold-fill staging+H2D byte-rate cap per token
 };
 
 // Pure measurement-driven per-token promotion budget (general across all MoE models).
@@ -820,7 +822,8 @@ private:
     uint32_t                  shadow_slots_    = 0;
     double                    step_ema_us_     = 0.0;
     uint64_t                  last_step_t_us_  = 0;
-    double                    dma_per_promo_ema_us_ = 0.0; // guarded by promo_mu_
+    double                    dma_per_promo_ema_us_ = 0.0; // guarded by promo_mu_ (full promo wall cost)
+    double                    promo_bytes_ema_      = 0.0; // guarded by promo_mu_
     std::atomic<uint32_t>     last_adaptive_budget_{0};
     MetaAdaptiveExpertController meta_ctrl_{};
 

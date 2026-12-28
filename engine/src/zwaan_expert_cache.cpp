@@ -93,10 +93,12 @@ void ExpertCache::destroy() {
         std::lock_guard<std::mutex> lk(promo_mu_);
         in_flight_promo_.clear();
         dma_per_promo_ema_us_ = 0.0;
+        promo_bytes_ema_ = 0.0;
     }
     step_ema_us_ = 0.0;
     last_step_t_us_ = 0;
     last_adaptive_budget_.store(0u, std::memory_order_relaxed);
+    init_events_us_.store(0u, std::memory_order_relaxed);
     active_.store(false, std::memory_order_release);
     n_layers_ = 0;
     n_experts_ = 0;
@@ -133,6 +135,7 @@ void ExpertCache::reset_stats() {
     promo_dma_us_.store(0, std::memory_order_relaxed);
     promo_wait_evict_us_.store(0, std::memory_order_relaxed);
     null_event_sync_fallbacks_.store(0, std::memory_order_relaxed);
+    init_events_us_.store(0, std::memory_order_relaxed);
     vram_pressure_shrinks_.store(0, std::memory_order_relaxed);
     tokens_obs_.store(0, std::memory_order_relaxed);
     for (auto & gp : groups_) {
@@ -182,6 +185,7 @@ void ExpertCache::free_arena() {
     }
     slots_count_ = 0;
     events_allocated_.store(0u, std::memory_order_relaxed);
+    init_events_us_.store(0u, std::memory_order_relaxed);
     if (arena_ctx_) {
         ggml_free(arena_ctx_);
         arena_ctx_ = nullptr;

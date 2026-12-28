@@ -776,45 +776,42 @@ void test_adaptive_promo_policy_and_freelist_metrics(const ScopedTempDir & tmp) 
         in.num_cached_layers = 2u;
         ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 2u);
 
-        // Measured DMA-bounded cold burst (60ms * 0.25 / 2ms = 7, capped at hard_max=20).
+        // Bounded cold-fill burst across small (256), medium (2048), and large (5238) empty arenas.
         in.num_cached_layers = 40u;
-        in.step_ema_us = 60000.0;
-        in.dma_per_promo_ema_us = 2000.0;
-        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 7u);
-
-        // Ultra-fast DMA capped at hard_max = clamp(layers/2, 4, 32).
-        in.dma_per_promo_ema_us = 100.0;
-        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 20u);
-        in.num_cached_layers = 4u;
-        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 4u);
-        in.num_cached_layers = 128u;
-        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 32u);
-
-        // Queue depth backoff when promoter falls behind.
-        in.num_cached_layers = 40u;
-        in.dma_per_promo_ema_us = 2000.0;
-        in.prev_budget = 6u;
-        in.promo_queue_depth = 13u; // > 6*2
+        in.total_main_cap = 5238u; in.total_free_slots = 5116u;
+        in.step_ema_us = 100000.0; in.dma_per_promo_ema_us = 1100.0; // inflated step vs fast async DMA
+        in.promo_bytes_ema = 1.9 * 1024.0 * 1024.0;
+        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 5u); // cold_max=clamp(40/8,2,6)=5, never 20!
+        in.total_main_cap = 2048u; in.total_free_slots = 1926u;
         ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 5u);
-        in.prev_budget = 1u;
-        in.promo_queue_depth = 10u;
+        in.total_main_cap = 256u; in.total_free_slots = 240u;
+        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 5u);
+        // Byte-rate cap trims huge experts (16 MiB cap / 10 MiB exp -> 1).
+        in.promo_bytes_ema = 10.0 * 1024.0 * 1024.0;
         ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 1u);
-
+        // Tiny experts still respect cold_max across large/small layer counts.
+        in.promo_bytes_ema = 256.0 * 1024.0;
+        in.num_cached_layers = 4u;
+        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 2u);
+        in.num_cached_layers = 128u;
+        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 6u);
+        // Queue depth backoff when promoter falls behind (> prev_budget).
+        in.num_cached_layers = 40u; in.dma_per_promo_ema_us = 2000.0;
+        in.prev_budget = 5u; in.promo_queue_depth = 6u;
+        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 4u);
+        in.prev_budget = 1u; in.promo_queue_depth = 10u;
+        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 1u);
         // Hysteresis transition (free_ratio 0.15 -> 0.10 -> 0.05) and steady-state low churn.
-        in.prev_budget = 0u;
-        in.promo_queue_depth = 0u;
-        in.step_ema_us = 60000.0;
-        in.dma_per_promo_ema_us = 1000.0; // dma_cap = 15
-        in.total_free_slots = 150u;       // 0.15 -> ramp hi
-        const uint32_t b15 = compute_adaptive_promo_budget(in);
-        in.total_free_slots = 100u;       // 0.10 -> mid
-        const uint32_t b10 = compute_adaptive_promo_budget(in);
-        in.total_free_slots = 50u;        // 0.05 -> steady_max (2)
-        const uint32_t b05 = compute_adaptive_promo_budget(in);
+        in.prev_budget = 0u; in.promo_queue_depth = 0u;
+        in.step_ema_us = 60000.0; in.dma_per_promo_ema_us = 1000.0;
+        in.total_main_cap = 1000u;
+        in.total_free_slots = 150u; const uint32_t b15 = compute_adaptive_promo_budget(in);
+        in.total_free_slots = 100u; const uint32_t b10 = compute_adaptive_promo_budget(in);
+        in.total_free_slots = 50u;  const uint32_t b05 = compute_adaptive_promo_budget(in);
         ZWAAN_CHECK(b15 > b10 && b10 > b05 && b05 == 2u);
         in.total_free_slots = 0u;
         ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 2u);
-        in.dma_per_promo_ema_us = 40000.0; // > 50% of 60ms step -> 1
+        in.dma_per_promo_ema_us = 40000.0;
         ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 1u);
     }
 
@@ -953,6 +950,8 @@ void test_adaptive_promo_policy_and_freelist_metrics(const ScopedTempDir & tmp) 
                         ec.main_capacity_for_group(static_cast<int32_t>(g)));
         }
         ZWAAN_CHECK(ec.resize_slots(0u, &rerr));
+        ec.reset_stats();
+        ZWAAN_CHECK(ec.stats().init_events_ms == 0.0);
         for (uint32_t g = 0; g < st1.num_groups; ++g) {
             ZWAAN_CHECK(ec.group_free_slots_count(static_cast<int32_t>(g)) == 0u);
         }

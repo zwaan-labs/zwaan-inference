@@ -356,15 +356,24 @@ def summarize_expert_load(trial: dict[str, Any]) -> dict[str, Any]:
     total_exp_slots = n_layers * n_exp
     active_cpu_bytes_per_tok = int(total_host_bytes * (active_cpu_exp_per_tok / total_exp_slots)) if total_exp_slots > 0 else 0
     ec_keys = (
+        "trial_phase",
         "ec_active", "ec_mode", "ec_reason", "ec_detail_reason", "ec_cap", "ec_res", "ec_arena_mib",
         "ec_groups", "ec_active_groups", "ec_cached_layers", "ec_fallback_cpu_layers",
         "ec_already_gpu_layers", "ec_dense_layers", "ec_unused_vram_mib", "ec_hit_rate",
-        "ec_hits", "ec_misses", "ec_allk", "ec_partial", "ec_zero",
-        "ec_promo_bytes", "ec_promo_dma_ms", "ec_group_stats", "ec_layer_hit_rates",
+        "ec_fill_ratio", "ec_byte_weighted_hit_rate", "ec_promo_amortization",
+        "ec_hits", "ec_misses", "ec_hit_bytes", "ec_miss_bytes", "ec_allk", "ec_partial", "ec_zero",
+        "ec_effective_promos_per_tok", "ec_promo_budget", "ec_promo_budget_mode",
+        "ec_promo_bytes", "ec_promo_dma_ms", "ec_evict_wait_ms", "ec_promo_wait_evict_ms",
+        "ec_null_sync_fallbacks", "ec_event_count_allocated", "ec_init_events_ms",
+        "ec_free_vram_post_init_mib", "ec_vram_pressure_shrinks", "ec_owner_violations",
+        "ec_group_stats", "ec_layer_hit_rates",
     )
     sd_keys = (
-        "sd_total_ms", "sd_router_ms", "sd_d2h_ms", "sd_gpu_launch_ms",
-        "sd_gpu_serial_ms", "sd_cpu_miss_ms", "sd_join_ms", "sd_lm_head_ms",
+        "sd_total_ms", "sd_embd_ms", "sd_router_ms", "sd_d2h_ms", "sd_part_ms",
+        "sd_gpu_launch_ms", "sd_gpu_serial_ms", "sd_cpu_miss_ms", "sd_join_ms",
+        "sd_lm_head_ms", "sd_ov_eff_num_ms", "sd_ov_eff_den_ms", "sd_syncs",
+        "hs_total_ms", "hs_ple_prefetch_ms", "hs_ple_wait_stall_ms",
+        "hs_moe_hit_launches", "hs_moe_miss_launches", "hs_syncs",
     )
     out: dict[str, Any] = {
         "total_host_expert_bytes": total_host_bytes,
@@ -461,13 +470,14 @@ def query_nvidia_smi_mem() -> dict[str, int] | None:
 
 
 def run_ec_diag_probes(binary: Path, zenv: dict[str, str], model_p: Path, *, threads: int,
-                       run_z5: Callable[..., dict[str, Any]], on_step: Callable[[list[dict[str, Any]]], None] | None = None) -> list[dict[str, Any]]:
-    """Controlled single-trial probes at ec_slots={off,0,1024,2048,4096} with nvidia-smi VRAM sampling."""
+                       run_z5: Callable[..., dict[str, Any]],
+                       probes: tuple[tuple[str, str, int], ...] = (("off", "off", 0), ("0", "lfu", 0), ("1024", "lfu", 1024), ("2048", "lfu", 2048), ("4096", "lfu", 4096)),
+                       on_step: Callable[[list[dict[str, Any]]], None] | None = None) -> list[dict[str, Any]]:
+    """Controlled single-trial EC VRAM probes with nvidia-smi sampling and full telemetry."""
     import threading
-    import time
 
     rows: list[dict[str, Any]] = []
-    for lbl, ec_mode, slots in (("off", "off", 0), ("0", "lfu", 0), ("1024", "lfu", 1024), ("2048", "lfu", 2048), ("4096", "lfu", 4096)):
+    for lbl, ec_mode, slots in probes:
         vram_before = query_nvidia_smi_mem()
         samples: list[dict[str, int]] = []
         stop_ev = threading.Event()

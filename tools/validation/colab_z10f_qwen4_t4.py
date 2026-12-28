@@ -208,8 +208,9 @@ def _run_stage2_ngram_spec(work: Path, bdir: Path, ggml_dir: Path, model_p: Path
 
 
 def _run_wave3a_fixes_retest(work: Path, bdir: Path, ggml_dir: Path, zenv: dict[str, str], binary: Path,
-                             models_dir: Path, hb_path: Path, on_progress: Any, *, retest_olmoe_ec: bool = False) -> dict[str, Any]:
-    """Re-verify the 3 remaining Wave 3A gaps + optional olmoe_q40 uniform EC regression check."""
+                             models_dir: Path, hb_path: Path, on_progress: Any, *,
+                             retest_olmoe_ec: bool = False, fix_keys: tuple[str, ...] = WAVE3A_FIX_KEYS) -> dict[str, Any]:
+    """Re-verify selected Wave 3A gaps + optional olmoe_q40 uniform EC regression check."""
     from colab_z10f_ref_parity import _run_probe  # noqa: E402
     from colab_z10f_wave3 import EXT_PROBE_CPP, WAVE3_EXTRA_MANIFEST  # noqa: E402
 
@@ -222,7 +223,7 @@ def _run_wave3a_fixes_retest(work: Path, bdir: Path, ggml_dir: Path, zenv: dict[
             f"-L{bdir / 'out'}", f"-L{ggml_dir}", f"-Wl,-rpath,{bdir / 'out'}", f"-Wl,-rpath,{ggml_dir}",
             "-lzwaan_native_ext", "-lzwaan_native_engine", "-lggml", "-lggml-base", "-o", str(ebin),
         ], timeout=120)
-        for key in WAVE3A_FIX_KEYS:
+        for key in fix_keys:
             entry = WAVE3_EXTRA_MANIFEST[key]
             _write_atomic(hb_path, {"ts": time.time(), "phase": f"retest_{key}", "alive": True})
             mp, dl = _download_model(entry, models_dir)
@@ -263,11 +264,43 @@ def _run_wave3a_fixes_retest(work: Path, bdir: Path, ggml_dir: Path, zenv: dict[
             fp.unlink(missing_ok=True)
 
 
+def _pick_r3_slots(probes: list[dict[str, Any]]) -> tuple[int, str]:
+    by_lbl = {r["label"]: r for r in probes}
+    r0 = by_lbl.get("0") or {}
+    pos = [r for lbl, r in by_lbl.items() if lbl in ("1024", "2048") and r.get("status") == "OK"]
+    best_pos = max(pos, key=lambda x: float(x.get("decode_tok_s") or 0.0), default=None)
+    if r0.get("status") == "OK":
+        d0 = float(r0.get("decode_tok_s") or 0.0)
+        dp = float(best_pos.get("decode_tok_s") or 0.0) if best_pos else 0.0
+        if not best_pos or d0 >= 0.85 * dp:
+            return 0, f"auto_ok (d0={d0:.2f} vs best_pos={dp:.2f})"
+        return int(best_pos["requested_slots"]), f"fallback_auto_regressed (d0={d0:.2f} < 0.85*{dp:.2f})"
+    if best_pos:
+        return int(best_pos["requested_slots"]), f"fallback_auto_failed (status={r0.get('status')})"
+    return 0, "default_auto"
+
+
+def _run_llama_ref_row(pbin: Path, lenv: dict[str, str], model_p: Path, ctx_len: int, pp_len: int, thr: int,
+                       oo: int | None, warm_tokens: list[int] | None, warm_psha: str | None) -> dict[str, Any]:
+    cmd = [str(pbin), "--model", str(model_p), "--ngl", "99", "--cpu-moe",
+           *(["--op-offload", str(oo)] if oo is not None else []),
+           "--ctx", str(ctx_len), "--pp", str(pp_len), "--gen", "32", "--threads", str(thr)]
+    lp = subprocess.run(cmd, env=lenv, text=True, errors="replace", capture_output=True, timeout=600, check=False)
+    lines = [ln for ln in (lp.stdout or "").splitlines() if ln.strip().startswith("{")]
+    ll_row = json.loads(lines[-1]) if (lp.returncode == 0 and lines) else {"status": "FAIL", "rc": lp.returncode, "stderr_tail": (lp.stderr or "")[-300:]}
+    ll_psha = prompt_sha256(ll_row.pop("prompt_ids", None))
+    ll_row.pop("logits_topk", None)
+    ll_row.update({"prompt_ids_sha256_llama": ll_psha, "prompt_ids_sha256_zwaan": warm_psha,
+                   "prompts_match": (ll_psha == warm_psha) if (ll_psha and warm_psha) else None,
+                   **compare_greedy_tokens(warm_tokens, ll_row.get("gen_tokens"))})
+    return ll_row
+
+
 def _remote_qwen4_t4(args: argparse.Namespace) -> int:
     work = args.work_dir.resolve()
     os.environ["Z10B_REMOTE_DIR"] = str(work)
     sys.path.insert(0, str(work))
-    res_name = "qwen4_t4_r2_tail_result.json" if args.tail_only else RESULT_FILENAME
+    res_name = "qwen4_t4_r3_native_result.json" if args.r3_native else ("qwen4_t4_r2_tail_result.json" if args.tail_only else RESULT_FILENAME)
     out_path = work / res_name
     try:
         import colab_z10b_worker as zw  # type: ignore
@@ -276,12 +309,13 @@ def _remote_qwen4_t4(args: argparse.Namespace) -> int:
         hw = zw._discover_hw()
         cap_ok, cap_info = check_preflight_capacity(hw)
         res: dict[str, Any] = {
-            "schema_version": "zwaan.z10f.qwen4_t4.r2_tail.v1" if args.tail_only else "zwaan.z10f.qwen4_t4.r2.v1",
-            "mode": "tail_only" if args.tail_only else "full_r2",
-            "environment": "COLAB_INDEPENDENT_HW", "is_rtx_3050_ti": False,
+            "schema_version": "zwaan.z10f.qwen4_t4.r3_native.v1" if args.r3_native else ("zwaan.z10f.qwen4_t4.r2_tail.v1" if args.tail_only else "zwaan.z10f.qwen4_t4.r2.v1"),
+            "mode": "r3_native" if args.r3_native else ("tail_only" if args.tail_only else "full_r2"),
+            "environment": "COLAB_INDEPENDENT_HW", "is_rtx_3050_ti": False, "zero_competitor_claims": True,
             "hw": hw, "preflight_capacity": cap_info, "ec_slot_sweep": list(EC_SLOT_SWEEP),
-            "trunk_layers_check": None, "stage1_zwaan": [], "stage1_llama_ref": [],
-            "ec_0_diag_probes": [], "parity_ablations": {}, "parity_ablation": None,
+            "trunk_layers_check": None, "selected_ec_slots": None, "selected_ec_reason": None,
+            "stage1_zwaan": [], "stage1_llama_ref": [], "ec_0_diag_probes": [],
+            "parity_ablations": {}, "parity_ablation": None,
             "stage2_ngram_audit": STAGE2_NGRAM_AUDIT, "stage2_runs_unconditionally": True,
             "stage2_ngram_eval": None, "best_native_decode_tok_s": None,
             "status": "BLOCKED" if not cap_ok else "IN_PROGRESS",
@@ -305,13 +339,14 @@ def _remote_qwen4_t4(args: argparse.Namespace) -> int:
         subprocess.check_call(["cmake", "--build", str(bdir), f"-j{os.cpu_count() or 2}", "--target", "zwaan_native_ext"], timeout=600)
         zenv, binary = zw._run_env(bdir, ggml_dir), bdir / "z5_native_bench"
         thr = max(1, (os.cpu_count() or 4) // 2)
-        if args.retest_wave3a_fixes and not args.tail_only:
+        if (args.retest_wave3a_fixes or args.r3_native) and not args.tail_only:
             def _save_retest(val: dict[str, Any]) -> None:
                 res["wave3a_fixes_retest"] = val
                 _write_atomic(out_path, res)
+            fkeys = ("modernbert",) if args.r3_native else WAVE3A_FIX_KEYS
             res["wave3a_fixes_retest"] = _run_wave3a_fixes_retest(
                 work, bdir, ggml_dir, zenv, binary, work / "models_retest", work / "closure_hb.json",
-                _save_retest, retest_olmoe_ec=args.retest_olmoe_ec,
+                _save_retest, retest_olmoe_ec=(args.retest_olmoe_ec or args.r3_native), fix_keys=fkeys,
             )
             _write_atomic(out_path, res)
 
@@ -373,17 +408,28 @@ def _remote_qwen4_t4(args: argparse.Namespace) -> int:
             _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "done", "rc": rc, "alive": False})
             return rc
 
-        slot_sweep_rows, best_slots, best_sweep_dec = [], 0, -1.0
-        for cand_slots in EC_SLOT_SWEEP:
-            _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": f"ec_sweep_{cand_slots}", "alive": True})
-            sr = _run_z5_metrics(binary, zenv, model_p, f"q4_sweep_{cand_slots}", 512, 64, 16, ngl=99, ec_slots=cand_slots, cold=False, threads=thr, trials=1, print_ids=False)
-            sd = float(sr["trials"][-1].get("decode_tok_s") or 0.0) if sr.get("trials") else -1.0
-            slot_sweep_rows.append({"requested_slots": cand_slots, "status": sr.get("status"), "decode_tok_s": sd,
-                                    "expert_load": summarize_expert_load(sr["trials"][-1]) if sr.get("trials") else None})
-            if sr.get("status") == "OK" and sd > best_sweep_dec:
-                best_sweep_dec, best_slots = sd, cand_slots
-        res["ec_slot_sweep_results"], res["selected_ec_slots"] = slot_sweep_rows, best_slots
-        _write_atomic(out_path, res)
+        if args.r3_native:
+            _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "r3b_ec_sweep", "alive": True})
+            def _save_r3ec(rows: list[dict[str, Any]]) -> None:
+                res["ec_0_diag_probes"] = rows
+                _write_atomic(out_path, res)
+            r3_probes = (("off", "off", 0), ("0", "lfu", 0), ("1024", "lfu", 1024), ("2048", "lfu", 2048))
+            res["ec_0_diag_probes"] = run_ec_diag_probes(binary, zenv, model_p, threads=thr, run_z5=_run_z5_metrics, probes=r3_probes, on_step=_save_r3ec)
+            best_slots, sel_reason = _pick_r3_slots(res["ec_0_diag_probes"])
+            res["selected_ec_slots"], res["selected_ec_reason"] = best_slots, sel_reason
+            _write_atomic(out_path, res)
+        else:
+            slot_sweep_rows, best_slots, best_sweep_dec = [], 0, -1.0
+            for cand_slots in EC_SLOT_SWEEP:
+                _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": f"ec_sweep_{cand_slots}", "alive": True})
+                sr = _run_z5_metrics(binary, zenv, model_p, f"q4_sweep_{cand_slots}", 512, 64, 16, ngl=99, ec_slots=cand_slots, cold=False, threads=thr, trials=1, print_ids=False)
+                sd = float(sr["trials"][-1].get("decode_tok_s") or 0.0) if sr.get("trials") else -1.0
+                slot_sweep_rows.append({"requested_slots": cand_slots, "status": sr.get("status"), "decode_tok_s": sd,
+                                        "expert_load": summarize_expert_load(sr["trials"][-1]) if sr.get("trials") else None})
+                if sr.get("status") == "OK" and sd > best_sweep_dec:
+                    best_sweep_dec, best_slots = sd, cand_slots
+            res["ec_slot_sweep_results"], res["selected_ec_slots"], res["selected_ec_reason"] = slot_sweep_rows, best_slots, "r2_sweep_max"
+            _write_atomic(out_path, res)
 
         best_dec, first_div = 0.0, None
         for ctx_len, pp_len in ((512, 64), (2048, 256), (8192, 512)):
@@ -401,21 +447,17 @@ def _remote_qwen4_t4(args: argparse.Namespace) -> int:
                         best_dec = max(best_dec, sum(decs) / len(decs))
                 res["stage1_zwaan"].append({"ctx": ctx_len, "pp": pp_len, "kind": temp_lbl, "ec_slots": best_slots, "expert_load": exp_load, **_strip_tokens(rec)})
                 _write_atomic(out_path, res)
-            lp = subprocess.run([str(pbin), "--model", str(model_p), "--ngl", "99", "--cpu-moe", "--ctx", str(ctx_len), "--pp", str(pp_len), "--gen", "32", "--threads", str(thr)],
-                                env=lenv, text=True, errors="replace", capture_output=True, timeout=600, check=False)
-            lines = [ln for ln in (lp.stdout or "").splitlines() if ln.strip().startswith("{")]
-            ll_row = json.loads(lines[-1]) if (lp.returncode == 0 and lines) else {"status": "FAIL", "rc": lp.returncode, "stderr_tail": (lp.stderr or "")[-300:]}
-            ll_psha = prompt_sha256(ll_row.pop("prompt_ids", None))
-            ll_row.pop("logits_topk", None)
-            cmp_res = compare_greedy_tokens(warm_tokens, ll_row.get("gen_tokens"))
-            ll_row.update({"prompt_ids_sha256_llama": ll_psha, "prompt_ids_sha256_zwaan": warm_psha,
-                           "prompts_match": (ll_psha == warm_psha) if (ll_psha and warm_psha) else None, **cmp_res})
-            if cmp_res.get("greedy_exact_vs_llama") is False and first_div is None:
-                first_div = (ctx_len, pp_len)
-            res["stage1_llama_ref"].append({"ctx": ctx_len, "pp": pp_len, **ll_row})
+            if args.r3_native:
+                arms = {f"op_offload_{oo}": _run_llama_ref_row(pbin, lenv, model_p, ctx_len, pp_len, thr, oo, warm_tokens, warm_psha) for oo in (0, 1)}
+                res["stage1_llama_ref"].append({"ctx": ctx_len, "pp": pp_len, "arms": arms, **arms["op_offload_0"]})
+            else:
+                ll_row = _run_llama_ref_row(pbin, lenv, model_p, ctx_len, pp_len, thr, None, warm_tokens, warm_psha)
+                if ll_row.get("greedy_exact_vs_llama") is False and first_div is None:
+                    first_div = (ctx_len, pp_len)
+                res["stage1_llama_ref"].append({"ctx": ctx_len, "pp": pp_len, **ll_row})
             _write_atomic(out_path, res)
 
-        if first_div is not None:
+        if first_div is not None and not args.r3_native:
             _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": f"parity_ablation_{first_div[0]}", "alive": True})
             res["parity_ablation"] = run_parity_ablation(
                 binary, pbin, zenv, lenv, model_p, ctx_len=first_div[0], pp_len=first_div[1],
@@ -462,8 +504,8 @@ def _host_launch(args: argparse.Namespace) -> int:
                                "cand_tar_sha256": _sha256_file(cand_tar), "base_tar_sha256": _sha256_file(base_tar), "paths": list(apaths)})
 
     cu_before = parse_compute_units(invoke_retry(30, 3, 2.0, "usage"))
-    res_name = "qwen4_t4_r2_tail_result.json" if args.tail_only else RESULT_FILENAME
-    log_name = "qwen4_t4_r2_tail.log" if args.tail_only else "qwen4_t4_r2.log"
+    res_name = "qwen4_t4_r3_native_result.json" if args.r3_native else ("qwen4_t4_r2_tail_result.json" if args.tail_only else RESULT_FILENAME)
+    log_name = "qwen4_t4_r3_native.log" if args.r3_native else ("qwen4_t4_r2_tail.log" if args.tail_only else "qwen4_t4_r2.log")
     started, outcome, err_msg = False, "INFRASTRUCTURE_ERROR", None
     try:
         for attempt in range(2):
@@ -489,6 +531,8 @@ def _host_launch(args: argparse.Namespace) -> int:
             cmd_args = ["/content/z10b/colab_z10f_qwen4_t4.py", "--remote-qwen4-t4", "--work-dir", "/content/z10b", "--expected-cand-sha", cand_sha]
             if args.tail_only:
                 cmd_args.append("--tail-only")
+            if args.r3_native:
+                cmd_args.append("--r3-native")
             if args.retest_wave3a_fixes:
                 cmd_args.append("--retest-wave3a-fixes")
             if args.retest_olmoe_ec:
@@ -580,7 +624,9 @@ def _self_test() -> int:
         assert sym in Q4_NGRAM_PROBE_CPP, f"missing {sym}"
     assert "zwaan_spec_last_error_message" in Q4_NGRAM_PROBE_CPP and "n_seq_max = 1" in Q4_NGRAM_PROBE_CPP
     assert "--op-offload" in LLAMA_TIMING_PROBE_CPP and "--dump-logits-topk" in LLAMA_TIMING_PROBE_CPP and "--cpu-moe" in LLAMA_TIMING_PROBE_CPP
-    print(f"colab_z10f_qwen4_t4 R2 self-test PASS (shards={len(QWEN4_SHARDS)}, total_gib={sum(s['size_bytes'] for s in QWEN4_SHARDS) / (1024**3):.2f}, trunk={EXPECTED_TRUNK_LAYERS}, retest_keys={len(WAVE3A_FIX_KEYS)})")
+    assert _pick_r3_slots([{"label": "0", "status": "OK", "decode_tok_s": 16.0, "requested_slots": 0}, {"label": "1024", "status": "OK", "decode_tok_s": 16.5, "requested_slots": 1024}])[0] == 0
+    assert _pick_r3_slots([{"label": "0", "status": "OK", "decode_tok_s": 10.0, "requested_slots": 0}, {"label": "1024", "status": "OK", "decode_tok_s": 16.5, "requested_slots": 1024}])[0] == 1024
+    print(f"colab_z10f_qwen4_t4 R2/R3 self-test PASS (shards={len(QWEN4_SHARDS)}, total_gib={sum(s['size_bytes'] for s in QWEN4_SHARDS) / (1024**3):.2f}, trunk={EXPECTED_TRUNK_LAYERS}, retest_keys={len(WAVE3A_FIX_KEYS)})")
     return 0
 
 
@@ -592,6 +638,7 @@ def main() -> int:
     p.add_argument("--retest-wave3a-fixes", action="store_true")
     p.add_argument("--retest-olmoe-ec", action="store_true")
     p.add_argument("--tail-only", action="store_true")
+    p.add_argument("--r3-native", action="store_true")
     p.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
     p.add_argument("--expected-cand-sha", default=None)
     p.add_argument("--work-dir", type=Path, default=Path("/content/z10b"))

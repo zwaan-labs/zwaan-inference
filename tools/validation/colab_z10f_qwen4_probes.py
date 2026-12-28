@@ -396,7 +396,7 @@ def run_parity_ablation(
     ctx_len: int, pp_len: int, ec_slots: int, threads: int,
     run_z5: Callable[..., dict[str, Any]], gen: int = 16,
 ) -> dict[str, Any]:
-    """Compact single-shot diagnostic ablation when any Stage 1 ctx diverges from llama.cpp."""
+    """Compact single-shot diagnostic ablation separating EC off/on, repack, attn, paging, op_offload."""
     llama_arms: dict[str, dict[str, Any]] = {}
     for oo in (0, 1):
         lp = subprocess.run(
@@ -409,15 +409,16 @@ def run_parity_ablation(
         llama_arms[f"llama_op_offload_{oo}"] = json.loads(lines[-1]) if (lp.returncode == 0 and lines) else {"status": "FAIL", "rc": lp.returncode, "stderr_tail": (lp.stderr or "")[-240:]}
 
     configs = (
-        ("repack_0_fa_paged", "0", "fa", True),
-        ("repack_native_fa_paged", "native", "fa", True),
-        ("repack_native_std_paged", "native", "std", True),
-        ("repack_native_fa_contig", "native", "fa", False),
+        ("ec_off_repack_native_fa_paged", "off", 0, "native", "fa", True),
+        ("ec_on_repack_native_fa_paged", "lfu", ec_slots, "native", "fa", True),
+        ("ec_on_repack_0_fa_paged", "lfu", ec_slots, "0", "fa", True),
+        ("ec_on_repack_native_std_paged", "lfu", ec_slots, "native", "std", True),
+        ("ec_on_repack_native_fa_contig", "lfu", ec_slots, "native", "fa", False),
     )
     zw_arms: list[dict[str, Any]] = []
-    for lbl, repack, attn, paged in configs:
-        rec = run_z5(binary, zenv, model_p, f"abl_{lbl}", ctx_len, pp_len, gen,
-                     ngl=99, ec_slots=ec_slots, cold=False, threads=threads, trials=1,
+    for lbl, ec_mode, slots, repack, attn, paged in configs:
+        rec = run_z5(binary, zenv, model_p, f"abl_{ctx_len}_{lbl}", ctx_len, pp_len, gen,
+                     ngl=99, ec_mode=ec_mode, ec_slots=slots, cold=False, threads=threads, trials=1,
                      repack=repack, attn=attn, paged_kv=paged, print_ids=True, dump_logits_topk=5)
         ztoks = rec.get("gen_tokens")
         tr = rec["trials"][-1] if rec.get("trials") else {}
@@ -433,9 +434,10 @@ def run_parity_ablation(
                 "llama_topk_at_mm": _topk_at_step(lv.get("logits_topk"), mm),
             }
         zw_arms.append({
-            "arm": lbl, "repack": repack, "attn": attn, "paged_kv": paged,
+            "arm": lbl, "ec_mode": ec_mode, "ec_slots": slots, "repack": repack, "attn": attn, "paged_kv": paged,
             "status": rec.get("status"), "prompt_ids_sha256": z_sha,
             "decode_tok_s": tr.get("decode_tok_s"), "prefill_tok_s": tr.get("prefill_tok_s"),
+            "ec_active": tr.get("ec_active"), "ec_cap": tr.get("ec_cap"), "ec_hit_rate": tr.get("ec_hit_rate"),
             "gen_tokens_head_8": (ztoks or [])[:8] if ztoks else None, "vs_llama": cmp_map,
         })
     return {
@@ -443,3 +445,63 @@ def run_parity_ablation(
         "llama_arms": {k: {fk: fv for fk, fv in v.items() if fk not in ("prompt_ids", "logits_topk")} | {"prompt_ids_sha256": prompt_sha256(v.get("prompt_ids"))} for k, v in llama_arms.items()},
         "zwaan_arms": zw_arms,
     }
+
+
+def query_nvidia_smi_mem() -> dict[str, int] | None:
+    p = subprocess.run(
+        ["nvidia-smi", "--query-gpu=memory.free,memory.used,memory.total", "--format=csv,noheader,nounits"],
+        text=True, errors="replace", capture_output=True, timeout=10, check=False,
+    )
+    if p.returncode != 0 or not (p.stdout or "").strip():
+        return None
+    parts = [x.strip() for x in p.stdout.strip().splitlines()[0].split(",")]
+    if len(parts) < 3:
+        return None
+    return {"free_mib": int(parts[0]), "used_mib": int(parts[1]), "total_mib": int(parts[2])}
+
+
+def run_ec_diag_probes(binary: Path, zenv: dict[str, str], model_p: Path, *, threads: int,
+                       run_z5: Callable[..., dict[str, Any]], on_step: Callable[[list[dict[str, Any]]], None] | None = None) -> list[dict[str, Any]]:
+    """Controlled single-trial probes at ec_slots={off,0,1024,2048,4096} with nvidia-smi VRAM sampling."""
+    import threading
+    import time
+
+    rows: list[dict[str, Any]] = []
+    for lbl, ec_mode, slots in (("off", "off", 0), ("0", "lfu", 0), ("1024", "lfu", 1024), ("2048", "lfu", 2048), ("4096", "lfu", 4096)):
+        vram_before = query_nvidia_smi_mem()
+        samples: list[dict[str, int]] = []
+        stop_ev = threading.Event()
+
+        def _sampler() -> None:
+            while not stop_ev.wait(2.0):
+                s = query_nvidia_smi_mem()
+                if s is not None:
+                    samples.append(s)
+
+        th = threading.Thread(target=_sampler, daemon=True)
+        th.start()
+        try:
+            rec = run_z5(binary, zenv, model_p, f"ecdiag_{lbl}", 512, 64, 32,
+                         ngl=99, ec_mode=ec_mode, ec_slots=slots, cold=False, threads=threads, trials=1, print_ids=False)
+        finally:
+            stop_ev.set()
+            th.join(timeout=5.0)
+        vram_after = query_nvidia_smi_mem()
+        tr = rec["trials"][-1] if rec.get("trials") else {}
+        phase_timers = {k: v for k, v in tr.items() if k.startswith("phase_")}
+        min_free = min((s["free_mib"] for s in samples), default=None)
+        max_used = max((s["used_mib"] for s in samples), default=None)
+        rows.append({
+            "label": lbl, "ec_mode": ec_mode, "requested_slots": slots, "status": rec.get("status"),
+            "exit_code": rec.get("exit_code"), "decode_tok_s": tr.get("decode_tok_s"),
+            "prefill_tok_s": tr.get("prefill_tok_s"), "ttft_ms": tr.get("ttft_ms"),
+            "itl_p50_ms": tr.get("itl_p50_ms"), "itl_p95_ms": tr.get("itl_p95_ms"), "itl_p99_ms": tr.get("itl_p99_ms"),
+            "rss_mib": tr.get("rss_mib"), "vram_delta_mib": tr.get("vram_delta_mib"), "swap_delta_mib": tr.get("swap_delta_mib"),
+            "load_ms": tr.get("load_ms"), "phase_timers": phase_timers,
+            "expert_load": summarize_expert_load(tr) if tr else None,
+            "nvidia_smi": {"before": vram_before, "during_samples": len(samples), "during_min_free_mib": min_free,
+                           "during_max_used_mib": max_used, "after": vram_after},
+        })
+        if on_step is not None:
+            on_step(rows)
+    return rows

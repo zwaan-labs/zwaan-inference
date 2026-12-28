@@ -35,6 +35,7 @@ from colab_z10f_qwen4_probes import (  # noqa: E402
     compare_greedy_tokens,
     parse_prompt_ids,
     prompt_sha256,
+    run_ec_diag_probes,
     run_parity_ablation,
     summarize_expert_load,
 )
@@ -114,20 +115,21 @@ def _download_shards(models_dir: Path, hb_path: Path | None = None) -> tuple[Pat
 def _run_z5_metrics(
     binary: Path, env: dict[str, str], model: Path, tag: str, ctx: int, pp: int, gen: int, *,
     ngl: int, ec_slots: int, cold: bool, threads: int, trials: int = 3,
-    repack: str = "native", attn: str = "auto", paged_kv: bool = True,
+    ec_mode: str = "lfu", repack: str = "native", attn: str = "auto", paged_kv: bool = True,
     print_ids: bool = True, dump_logits_topk: int = 0,
 ) -> dict[str, Any]:
     with tempfile.NamedTemporaryFile(prefix=f"q4_{tag}_", suffix=".jsonl", delete=False) as tf:
         jout = Path(tf.name)
     run_env = dict(env)
     run_env["ZWAAN_CPU_REPACK"] = repack
+    ec_args = ["--expert-cache", "off"] if ec_mode == "off" else ["--expert-cache", ec_mode, "--expert-cache-slots", str(ec_slots)]
     cmd = [
         str(binary), "--model", str(model), "--mode", "moe-cpu", "--tag", tag,
         "--ngl", str(ngl), "--ctx", str(ctx), "--pp", str(pp), "--gen", str(gen),
         "--kv", "f16", "--attn", attn, *(["--paged-kv"] if paged_kv else []),
         "--threads", str(threads), "--threads-batch", str(max(threads, os.cpu_count() or 4)),
-        "--trials", str(trials), "--expert-cache", "lfu", "--expert-cache-slots", str(ec_slots),
-        *(["--no-warmup", "--expert-cache-cold"] if cold else []),
+        "--trials", str(trials), *ec_args,
+        *(["--no-warmup", "--expert-cache-cold"] if (cold and ec_mode != "off") else (["--no-warmup"] if cold else [])),
         *(["--print-ids"] if print_ids else []),
         *(["--dump-logits-topk", str(dump_logits_topk)] if dump_logits_topk > 0 else []),
         "--phase-timers", "--json-out", str(jout),
@@ -265,7 +267,8 @@ def _remote_qwen4_t4(args: argparse.Namespace) -> int:
     work = args.work_dir.resolve()
     os.environ["Z10B_REMOTE_DIR"] = str(work)
     sys.path.insert(0, str(work))
-    out_path = work / RESULT_FILENAME
+    res_name = "qwen4_t4_r2_tail_result.json" if args.tail_only else RESULT_FILENAME
+    out_path = work / res_name
     try:
         import colab_z10b_worker as zw  # type: ignore
 
@@ -273,13 +276,15 @@ def _remote_qwen4_t4(args: argparse.Namespace) -> int:
         hw = zw._discover_hw()
         cap_ok, cap_info = check_preflight_capacity(hw)
         res: dict[str, Any] = {
-            "schema_version": "zwaan.z10f.qwen4_t4.r2.v1",
+            "schema_version": "zwaan.z10f.qwen4_t4.r2_tail.v1" if args.tail_only else "zwaan.z10f.qwen4_t4.r2.v1",
+            "mode": "tail_only" if args.tail_only else "full_r2",
             "environment": "COLAB_INDEPENDENT_HW", "is_rtx_3050_ti": False,
             "hw": hw, "preflight_capacity": cap_info, "ec_slot_sweep": list(EC_SLOT_SWEEP),
             "trunk_layers_check": None, "stage1_zwaan": [], "stage1_llama_ref": [],
-            "parity_ablation": None, "stage2_ngram_audit": STAGE2_NGRAM_AUDIT,
-            "stage2_runs_unconditionally": True, "stage2_ngram_eval": None,
-            "best_native_decode_tok_s": None, "status": "BLOCKED" if not cap_ok else "IN_PROGRESS",
+            "ec_0_diag_probes": [], "parity_ablations": {}, "parity_ablation": None,
+            "stage2_ngram_audit": STAGE2_NGRAM_AUDIT, "stage2_runs_unconditionally": True,
+            "stage2_ngram_eval": None, "best_native_decode_tok_s": None,
+            "status": "BLOCKED" if not cap_ok else "IN_PROGRESS",
         }
         _write_atomic(out_path, res)
         if not cap_ok:
@@ -300,7 +305,7 @@ def _remote_qwen4_t4(args: argparse.Namespace) -> int:
         subprocess.check_call(["cmake", "--build", str(bdir), f"-j{os.cpu_count() or 2}", "--target", "zwaan_native_ext"], timeout=600)
         zenv, binary = zw._run_env(bdir, ggml_dir), bdir / "z5_native_bench"
         thr = max(1, (os.cpu_count() or 4) // 2)
-        if args.retest_wave3a_fixes:
+        if args.retest_wave3a_fixes and not args.tail_only:
             def _save_retest(val: dict[str, Any]) -> None:
                 res["wave3a_fixes_retest"] = val
                 _write_atomic(out_path, res)
@@ -340,6 +345,34 @@ def _remote_qwen4_t4(args: argparse.Namespace) -> int:
 
         lenv = zw._run_env(lbuild, lbuild / "bin")
         lenv["LD_LIBRARY_PATH"] = f"{lbuild / 'bin'}:{lenv['LD_LIBRARY_PATH']}"
+        if args.tail_only:
+            _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "ec_0_diag_probes", "alive": True})
+            def _save_ecdiag(rows: list[dict[str, Any]]) -> None:
+                res["ec_0_diag_probes"] = rows
+                _write_atomic(out_path, res)
+            res["ec_0_diag_probes"] = run_ec_diag_probes(binary, zenv, model_p, threads=thr, run_z5=_run_z5_metrics, on_step=_save_ecdiag)
+            for ctx_len, pp_len in ((2048, 256), (8192, 512)):
+                _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": f"parity_ablation_{ctx_len}", "alive": True})
+                res["parity_ablations"][str(ctx_len)] = run_parity_ablation(
+                    binary, pbin, zenv, lenv, model_p, ctx_len=ctx_len, pp_len=pp_len,
+                    ec_slots=1024, threads=thr, run_z5=_run_z5_metrics, gen=16,
+                )
+                _write_atomic(out_path, res)
+            _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "stage2_ngram", "alive": True})
+            res["stage2_ngram_eval"] = _run_stage2_ngram_spec(work, bdir, ggml_dir, model_p, zenv, threads=thr)
+            _write_atomic(out_path, res)
+            shutil.rmtree(work / "models/qwen4", ignore_errors=True)
+            psrc.unlink(missing_ok=True); pbin.unlink(missing_ok=True)
+            ec_ok = all(r.get("status") == "OK" for r in res["ec_0_diag_probes"])
+            ab_ok = all(len(v.get("zwaan_arms") or []) == 5 for v in res["parity_ablations"].values())
+            res["status"] = "PASS" if (ec_ok and ab_ok and (res["stage2_ngram_eval"] or {}).get("status") in ("PASS", "PARTIAL")) else "PARTIAL"
+            _write_atomic(out_path, res)
+            rc = 0 if res["status"] == "PASS" else 1
+            _write_atomic(work / "closure_done.json", {"rc": rc, "status": res["status"], "mode": "tail_only",
+                                                       "stage2_status": res["stage2_ngram_eval"]["status"], "alive": False})
+            _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "done", "rc": rc, "alive": False})
+            return rc
+
         slot_sweep_rows, best_slots, best_sweep_dec = [], 0, -1.0
         for cand_slots in EC_SLOT_SWEEP:
             _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": f"ec_sweep_{cand_slots}", "alive": True})
@@ -429,6 +462,8 @@ def _host_launch(args: argparse.Namespace) -> int:
                                "cand_tar_sha256": _sha256_file(cand_tar), "base_tar_sha256": _sha256_file(base_tar), "paths": list(apaths)})
 
     cu_before = parse_compute_units(invoke_retry(30, 3, 2.0, "usage"))
+    res_name = "qwen4_t4_r2_tail_result.json" if args.tail_only else RESULT_FILENAME
+    log_name = "qwen4_t4_r2_tail.log" if args.tail_only else "qwen4_t4_r2.log"
     started, outcome, err_msg = False, "INFRASTRUCTURE_ERROR", None
     try:
         for attempt in range(2):
@@ -452,12 +487,14 @@ def _host_launch(args: argparse.Namespace) -> int:
             for lp, rp in ((cand_tar, "/content/z10b/src_cand.tar.gz"), (base_tar, "/content/z10b/src_base.tar.gz"), (src_meta_p, "/content/z10b/src_meta.json")):
                 invoke_retry(90, 4, 3.0, "upload", "-s", args.session, str(lp), rp)
             cmd_args = ["/content/z10b/colab_z10f_qwen4_t4.py", "--remote-qwen4-t4", "--work-dir", "/content/z10b", "--expected-cand-sha", cand_sha]
+            if args.tail_only:
+                cmd_args.append("--tail-only")
             if args.retest_wave3a_fixes:
                 cmd_args.append("--retest-wave3a-fixes")
             if args.retest_olmoe_ec:
                 cmd_args.append("--retest-olmoe-ec")
             launch = Path(td) / "launch.py"
-            launch.write_text(f"import subprocess, sys\np = subprocess.Popen([sys.executable, '-u', *{cmd_args!r}], stdin=subprocess.DEVNULL, stdout=open('/content/z10b/qwen4_t4_r2.log','w'), stderr=subprocess.STDOUT, start_new_session=True)\nprint('PID=' + str(p.pid))\n", encoding="utf-8")
+            launch.write_text(f"import subprocess, sys\np = subprocess.Popen([sys.executable, '-u', *{cmd_args!r}], stdin=subprocess.DEVNULL, stdout=open('/content/z10b/{log_name}','w'), stderr=subprocess.STDOUT, start_new_session=True)\nprint('PID=' + str(p.pid))\n", encoding="utf-8")
             print(invoke_retry(40, 3, 2.0, "exec", "--timeout", "30", "-s", args.session, "-f", str(launch)).strip(), flush=True)
         t0, consec_fail, last_marker, last_prog = time.monotonic(), 0, None, time.monotonic()
         while (time.monotonic() - t0) < args.max_wait_s:
@@ -471,7 +508,7 @@ def _host_launch(args: argparse.Namespace) -> int:
                 if marker != last_marker:
                     last_marker, last_prog = marker, time.monotonic()
                 print(f"[poll {elapsed}s] phase={hb.get('phase')} alive={hb.get('alive')}", flush=True)
-                _download_opt(args.session, f"/content/z10b/{RESULT_FILENAME}", out_dir / RESULT_FILENAME, 60, invoke)
+                _download_opt(args.session, f"/content/z10b/{res_name}", out_dir / res_name, 60, invoke)
                 if hb.get("alive") is False:
                     break
             else:
@@ -491,14 +528,14 @@ def _host_launch(args: argparse.Namespace) -> int:
         outcome, err_msg = "INFRASTRUCTURE_ERROR", str(exc)
     finally:
         if started:
-            for rname in ("closure_done.json", RESULT_FILENAME, "c0_result.json", "hw_fingerprint.json", "build_fingerprints.json", "worker.log", "qwen4_t4_r2.log"):
+            for rname in ("closure_done.json", res_name, "c0_result.json", "hw_fingerprint.json", "build_fingerprints.json", "worker.log", log_name):
                 _download_opt(args.session, f"/content/z10b/{rname}", out_dir / rname, 60, invoke)
             terminated = _stop_with_retries(args.session, invoke, retries=3, timeout=45)
         else:
             terminated = None
         cu_after = parse_compute_units(invoke_retry(30, 3, 2.0, "usage")) if started else cu_before
-        if (out_dir / RESULT_FILENAME).is_file() and err_msg is None:
-            outcome = str(json.loads((out_dir / RESULT_FILENAME).read_text(encoding="utf-8")).get("status", outcome))
+        if (out_dir / res_name).is_file() and err_msg is None:
+            outcome = str(json.loads((out_dir / res_name).read_text(encoding="utf-8")).get("status", outcome))
         _write_atomic(out_dir / "host_outcome.json", {
             "outcome": outcome, "error": err_msg, "cand_sha": cand_sha, "engine_tree_sha": engine_tree_sha,
             "session": args.session, "session_terminated": terminated,
@@ -554,6 +591,7 @@ def main() -> int:
     p.add_argument("--host-launch", action="store_true")
     p.add_argument("--retest-wave3a-fixes", action="store_true")
     p.add_argument("--retest-olmoe-ec", action="store_true")
+    p.add_argument("--tail-only", action="store_true")
     p.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
     p.add_argument("--expected-cand-sha", default=None)
     p.add_argument("--work-dir", type=Path, default=Path("/content/z10b"))

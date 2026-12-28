@@ -210,7 +210,7 @@ jobs:
           test "$SYM_COUNT" -eq 47
           EXT_SYM_COUNT="$(nm -gU build-native/out/libzwaan_native_ext.dylib | awk '$3 ~ /^_zwaan_/ {print $3}' | sort -u | wc -l | tr -d ' ')"
           echo "Exported ext zwaan_* symbols: $EXT_SYM_COUNT"
-          test "$EXT_SYM_COUNT" -eq 51
+          test "$EXT_SYM_COUNT" -eq 57
           cc -std=c99 -Wall -Wextra -Werror -Iinclude tests/cpp/test_zwaan_c99_abi.c -ldl -o /tmp/test_zwaan_c99_abi
           ZWAAN_BACKEND_DIR="$PWD/build-ggml-cpu/bin" \
           DYLD_LIBRARY_PATH="$PWD/build-native/out:$PWD/build-ggml-cpu/bin" \

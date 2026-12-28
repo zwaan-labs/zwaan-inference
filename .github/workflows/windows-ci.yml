@@ -129,7 +129,7 @@ jobs:
           dumpbin /exports build-native\out\zwaan_native_engine.dll > build-native\exports.txt || exit /b 1
           python -c "import re, pathlib; txt=pathlib.Path('build-native/exports.txt').read_text(); syms=sorted(set(re.findall(r'^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(zwaan_[a-z0-9_]+)\s*$', txt, re.M))); print('Exported zwaan_* symbols:', len(syms)); assert len(syms)==47, syms" || exit /b 1
           dumpbin /exports build-native\out\zwaan_native_ext.dll > build-native\ext_exports.txt || exit /b 1
-          python -c "import re, pathlib; txt=pathlib.Path('build-native/ext_exports.txt').read_text(); syms=sorted(set(re.findall(r'^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(zwaan_[a-z0-9_]+)\s*$', txt, re.M))); print('Exported ext zwaan_* symbols:', len(syms)); assert len(syms)==51, syms" || exit /b 1
+          python -c "import re, pathlib; txt=pathlib.Path('build-native/ext_exports.txt').read_text(); syms=sorted(set(re.findall(r'^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(zwaan_[a-z0-9_]+)\s*$', txt, re.M))); print('Exported ext zwaan_* symbols:', len(syms)); assert len(syms)==57, syms" || exit /b 1
           dumpbin /dependents build-native\out\zwaan_native_engine.dll || exit /b 1
           cl /nologo /W4 /WX /TC /Iinclude tests\cpp\test_zwaan_c99_abi.c /Fe:build-native\test_zwaan_c99_abi.exe /Fo:build-native\test_zwaan_c99_abi.obj || exit /b 1
           cl /nologo /W4 /WX /TC /Iinclude tests\cpp\test_zwaan_ext_c99_abi.c /Fe:build-native\test_zwaan_ext_c99_abi.exe /Fo:build-native\test_zwaan_ext_c99_abi.obj || exit /b 1

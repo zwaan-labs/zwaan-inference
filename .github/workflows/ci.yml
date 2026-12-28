@@ -271,7 +271,7 @@ jobs:
           test "$SYM_COUNT" -eq 47
           EXT_SYM_COUNT="$(nm -D --defined-only build-native/out/libzwaan_native_ext.so | grep -c ' T zwaan_')"
           echo "Exported ext zwaan_* symbols: $EXT_SYM_COUNT"
-          test "$EXT_SYM_COUNT" -eq 51
+          test "$EXT_SYM_COUNT" -eq 57
           cc -std=c99 -Wall -Wextra -Werror -Iinclude tests/cpp/test_zwaan_c99_abi.c -ldl -o /tmp/test_zwaan_c99_abi
           ZWAAN_BACKEND_DIR="$PWD/$GGML_LIB_DIR" LD_LIBRARY_PATH="$PWD/build-native/out:$PWD/$GGML_LIB_DIR" \
             /tmp/test_zwaan_c99_abi "$PWD/build-native/out/libzwaan_native_engine.so"

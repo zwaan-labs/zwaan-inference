@@ -591,6 +591,239 @@ void test_qwen4_hc_mtp_and_trunk_isolation(const std::string & dir) {
           "trunk logits bit-identical despite 3.5x scaled blk.4 MTP weights");
 }
 
+std::string write_qwen4_ple_nonqsa_fixture(const std::string & path) {
+    TensorBuilder b;
+    const int64_t n_embd = 64, n_head = 4, n_kv = 2, hd = 16, n_vocab = 64, n_ff = 128;
+    const int64_t n_layers = 4, hc = 4, hc_lr = 16, n_exp = 4, n_used = 2, n_ff_exp = 32;
+    const int64_t idx_nh = 4, idx_dim = 16, top_k = 256, kpool = 4;
+    const int64_t ssm_k = 4, ssm_d = 16, ssm_nv = 2, ssm_nk = 2;
+    const int64_t key_dim = ssm_d * ssm_nk, val_dim = ssm_d * ssm_nv, conv_dim = 2 * key_dim + val_dim;
+    const int64_t ple_dim = 8, ple_ngram = 3, ple_hpn = 2, ple_k = 4;
+    const int64_t ple_nh = (ple_ngram - 1) * ple_hpn, ple_rows = 256;
+
+    gguf_set_val_str(b.gc, "general.architecture", "qwen4exp");
+    gguf_set_val_str(b.gc, "general.name", "tiny-qwen4-ple-bug2");
+    gguf_set_val_u32(b.gc, "qwen4exp.block_count", n_layers);
+    gguf_set_val_u32(b.gc, "qwen4exp.context_length", 128);
+    gguf_set_val_u32(b.gc, "qwen4exp.embedding_length", n_embd);
+    gguf_set_val_u32(b.gc, "qwen4exp.feed_forward_length", n_ff);
+    gguf_set_val_u32(b.gc, "qwen4exp.attention.head_count", n_head);
+    gguf_set_val_u32(b.gc, "qwen4exp.attention.head_count_kv", n_kv);
+    gguf_set_val_u32(b.gc, "qwen4exp.attention.key_length", hd);
+    gguf_set_val_u32(b.gc, "qwen4exp.attention.value_length", hd);
+    gguf_set_val_f32(b.gc, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    gguf_set_val_f32(b.gc, "qwen4exp.rope.freq_base", 10000.0f);
+    gguf_set_val_u32(b.gc, "qwen4exp.rope.dimension_count", hd);
+    const uint32_t rsec[4] = {4, 4, 0, 0};
+    gguf_set_arr_data(b.gc, "qwen4exp.rope.dimension_sections", GGUF_TYPE_UINT32, rsec, 4);
+    gguf_set_val_u32(b.gc, "qwen4exp.vocab_size", n_vocab);
+    gguf_set_val_u32(b.gc, "qwen4exp.expert_count", n_exp);
+    gguf_set_val_u32(b.gc, "qwen4exp.expert_used_count", n_used);
+    gguf_set_val_u32(b.gc, "qwen4exp.expert_feed_forward_length", n_ff_exp);
+    gguf_set_val_u32(b.gc, "qwen4exp.expert_shared_feed_forward_length", n_ff_exp);
+    gguf_set_val_u32(b.gc, "qwen4exp.ssm.conv_kernel", ssm_k);
+    gguf_set_val_u32(b.gc, "qwen4exp.ssm.inner_size", val_dim);
+    gguf_set_val_u32(b.gc, "qwen4exp.ssm.state_size", ssm_d);
+    gguf_set_val_u32(b.gc, "qwen4exp.ssm.time_step_rank", ssm_nv);
+    gguf_set_val_u32(b.gc, "qwen4exp.ssm.group_count", ssm_nk);
+    gguf_set_val_u32(b.gc, "qwen4exp.full_attention_interval", 4);
+    const int8_t rflags[4] = {1, 1, 1, 0};
+    gguf_set_arr_data(b.gc, "qwen4exp.attention.recurrent_layers", GGUF_TYPE_BOOL, rflags, 4);
+    gguf_set_val_u32(b.gc, "qwen4exp.hyper_connection.count", hc);
+    gguf_set_val_u32(b.gc, "qwen4exp.hyper_connection.low_rank", hc_lr);
+    gguf_set_val_u32(b.gc, "qwen4exp.attention.indexer.head_count", idx_nh);
+    gguf_set_val_u32(b.gc, "qwen4exp.attention.indexer.key_length", idx_dim);
+    gguf_set_val_u32(b.gc, "qwen4exp.attention.indexer.top_k", top_k);
+    const int32_t cr[4] = {0, 0, 0, kpool};
+    gguf_set_arr_data(b.gc, "qwen4exp.attention.compress_ratios", GGUF_TYPE_INT32, cr, 4);
+
+    const int32_t ple_layers[1] = {1};
+    const uint64_t ple_mult[3] = {1000003ULL, 1000033ULL, 1000037ULL};
+    const uint64_t ple_off[4] = {0ULL, 64ULL, 128ULL, 192ULL};
+    const uint64_t ple_vs[4] = {64ULL, 64ULL, 64ULL, 64ULL};
+    gguf_set_arr_data(b.gc, "qwen4exp.ple.layers", GGUF_TYPE_INT32, ple_layers, 1);
+    gguf_set_val_u32(b.gc, "qwen4exp.ple.ngram_size", ple_ngram);
+    gguf_set_val_u32(b.gc, "qwen4exp.ple.heads_per_ngram", ple_hpn);
+    gguf_set_val_u32(b.gc, "qwen4exp.ple.conv_kernel", ple_k);
+    gguf_set_val_u32(b.gc, "qwen4exp.embedding_length_per_layer", ple_dim);
+    gguf_set_val_u32(b.gc, "qwen4exp.ple.eos_token_id", 2);
+    gguf_set_val_u32(b.gc, "qwen4exp.ple.image_token_id", 3);
+    gguf_set_arr_data(b.gc, "qwen4exp.ple.layer_multipliers", GGUF_TYPE_UINT64, ple_mult, 3);
+    gguf_set_arr_data(b.gc, "qwen4exp.ple.head_offsets", GGUF_TYPE_UINT64, ple_off, 4);
+    gguf_set_arr_data(b.gc, "qwen4exp.ple.head_vocab_sizes", GGUF_TYPE_UINT64, ple_vs, 4);
+    add_tok_meta(b.gc, n_vocab);
+
+    b.add("token_embd.weight", {n_embd, n_vocab}, 0.25f);
+    b.add("output.weight", {n_embd, n_vocab}, 0.15f);
+    b.add("output_hc_norm.weight", {n_embd * hc}, 0.0f, 1.0f, true);
+    b.add("output_hc_down.weight", {n_embd * hc, hc_lr}, 0.08f);
+    b.add("output_hc_up.weight", {hc_lr, n_embd * hc}, 0.08f);
+    b.add("per_layer_token_embd.weight", {ple_dim, ple_rows}, 0.15f);
+    b.add("per_layer_token_embd.scale", {1}, 0.0f, 0.5f, true);
+
+    for (int64_t il = 0; il < n_layers; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        b.add(p + "hc_attn_norm.weight", {n_embd * hc}, 0.0f, 1.0f, true);
+        b.add(p + "hc_attn_down_inject.weight", {n_embd * hc, hc_lr + hc}, 0.08f);
+        b.add(p + "hc_attn_up.weight", {hc_lr, n_embd * hc}, 0.08f);
+        b.add(p + "hc_ffn_norm.weight", {n_embd * hc}, 0.0f, 1.0f, true);
+        b.add(p + "hc_ffn_down_inject.weight", {n_embd * hc, hc_lr + hc}, 0.08f);
+        b.add(p + "hc_ffn_up.weight", {hc_lr, n_embd * hc}, 0.08f);
+        if (il == 1) {
+            b.add(p + "ple_key.weight", {ple_dim * ple_nh, n_embd * hc}, 0.08f);
+            b.add(p + "ple_value.weight", {ple_dim * ple_nh, n_embd}, 0.08f);
+            b.add(p + "ple_norm_key.weight", {n_embd * hc}, 0.0f, 1.0f, true);
+            b.add(p + "ple_norm_query.weight", {n_embd * hc}, 0.0f, 1.0f, true);
+            b.add(p + "ple_norm_conv.weight", {n_embd * hc}, 0.0f, 1.0f, true);
+            b.add(p + "ple_conv1d.weight", {ple_k, n_embd * hc}, 0.08f);
+        }
+        if (il < 3) {
+            b.add(p + "attn_qkv_gate.weight", {n_embd, conv_dim + val_dim}, 0.08f);
+            b.add(p + "ssm_conv1d.weight", {ssm_k, conv_dim}, 0.1f);
+            b.add(p + "ssm_dt.bias", {ssm_nv}, 0.1f);
+            b.add(p + "ssm_a", {ssm_nv}, 0.0f, -0.5f, true);
+            b.add(p + "ssm_beta_alpha.weight", {n_embd, 2 * ssm_nv}, 0.08f);
+            b.add(p + "ssm_norm.weight", {ssm_d}, 0.0f, 1.0f, true);
+            b.add(p + "ssm_out.weight", {val_dim, n_embd}, 0.08f);
+        } else {
+            b.add(p + "attn_q.weight", {n_embd, n_head * hd * 2}, 0.08f);
+            b.add(p + "attn_k.weight", {n_embd, n_kv * hd}, 0.08f);
+            b.add(p + "attn_v.weight", {n_embd, n_kv * hd}, 0.08f);
+            b.add(p + "attn_output.weight", {n_head * hd, n_embd}, 0.08f);
+            b.add(p + "attn_q_norm.weight", {hd}, 0.0f, 1.0f, true);
+            b.add(p + "attn_k_norm.weight", {hd}, 0.0f, 1.0f, true);
+            b.add(p + "indexer.q_proj.weight", {n_embd, idx_nh * idx_dim}, 0.12f);
+            b.add(p + "indexer.k_proj.weight", {n_embd, idx_dim}, 0.12f);
+            b.add(p + "indexer.q_norm.weight", {idx_dim}, 0.0f, 1.0f, true);
+            b.add(p + "indexer.k_norm.weight", {idx_dim}, 0.0f, 1.0f, true);
+        }
+        b.add(p + "ffn_gate_inp.weight", {n_embd, n_exp}, 0.12f);
+        b.add(p + "ffn_gate_exps.weight", {n_embd, n_ff_exp, n_exp}, 0.08f);
+        b.add(p + "ffn_up_exps.weight", {n_embd, n_ff_exp, n_exp}, 0.08f);
+        b.add(p + "ffn_down_exps.weight", {n_ff_exp, n_embd, n_exp}, 0.08f);
+        b.add(p + "ffn_gate_shexp.weight", {n_embd, n_ff_exp}, 0.08f);
+        b.add(p + "ffn_up_shexp.weight", {n_embd, n_ff_exp}, 0.08f);
+        b.add(p + "ffn_down_shexp.weight", {n_ff_exp, n_embd}, 0.08f);
+        b.add(p + "ffn_gate_inp_shexp.weight", {n_embd}, 0.08f);
+    }
+    b.write(path);
+    return path;
+}
+
+void test_bug2_qwen4_ple_batch_lengths(const std::string & model_path, bool flash_attn) {
+    const std::string tag = flash_attn ? "ple_fa" : "ple_std";
+    std::unique_ptr<NativeWeightModel> wm;
+    WeightMaterializeOptions wopt{};
+    wopt.n_gpu_layers = 0;
+    auto mr = NativeWeightModel::load(model_path, wopt, wm);
+    check(mr.ok && wm != nullptr, "bug2 load " + tag + ": " + mr.error);
+    if (!wm) { return; }
+
+    Qwen2ContextConfig rc{};
+    rc.n_ctx = 128;
+    rc.n_ubatch = 32;
+    rc.n_seq_max = 1;
+    rc.n_threads = 2;
+    rc.n_threads_batch = 2;
+    rc.paged_kv = false;
+    rc.attn_dispatch = flash_attn ? AttentionDispatch::FlashAttn : AttentionDispatch::Standard;
+    std::unique_ptr<Qwen2Runner> runner;
+    auto cr = Qwen2Runner::create(*wm, rc, runner);
+    check(cr.ok() && runner != nullptr, "bug2 create " + tag + ": " + cr.error);
+    if (!runner) { return; }
+    check(!runner->qsa_active(), "bug2 qsa_active==false matches real n_ctx=512");
+
+    const int32_t nv = runner->vocab_size();
+    float mx_fresh = 0.0f, mx_rb = 0.0f, mx_multi = 0.0f;
+    for (int32_t np : {26, 32}) {
+        std::vector<int32_t> prompt(static_cast<size_t>(np));
+        for (int32_t i = 0; i < np; ++i) { prompt[static_cast<size_t>(i)] = (i * 5 + 3) % nv; }
+        check(runner->reset().ok(), "bug2 reset ref");
+        check(runner->eval_seq_tokens(0, prompt.data(), prompt.size(), 0, true).ok(), "bug2 prefill ref");
+        const int32_t tok0 = argmax_f32(runner->logits_data(0), nv);
+        check(runner->eval_seq_tokens(0, &tok0, 1, np, true).ok(), "bug2 n=1 ref");
+        std::vector<float> ref(runner->logits_data(0), runner->logits_data(0) + nv);
+
+        for (int32_t L : {2, 3, 4, 5, 6}) {
+            std::vector<int32_t> bt(static_cast<size_t>(L)), bp(static_cast<size_t>(L)), bs(static_cast<size_t>(L), 0);
+            std::vector<uint8_t> bm(static_cast<size_t>(L), 1u);
+            bt[0] = tok0; bp[0] = np;
+            for (int32_t j = 1; j < L; ++j) { bt[static_cast<size_t>(j)] = (j * 11 + np) % nv; bp[static_cast<size_t>(j)] = np + j; }
+            check(runner->reset().ok(), "bug2 reset fresh L=" + std::to_string(L));
+            check(runner->eval_seq_tokens(0, prompt.data(), prompt.size(), 0, true).ok(), "bug2 prefill fresh");
+            check(runner->eval_batch(bt.data(), bp.data(), bs.data(), bm.data(), static_cast<size_t>(L)).ok(),
+                  "bug2 eval_batch fresh L=" + std::to_string(L));
+            const float df = max_abs_diff(ref.data(), runner->logits_data(0), static_cast<size_t>(nv));
+            mx_fresh = std::max(mx_fresh, df);
+            check(df <= 1e-5f && argmax_f32(ref.data(), nv) == argmax_f32(runner->logits_data(0), nv),
+                  "bug2 fresh " + tag + " np=" + std::to_string(np) + " L=" + std::to_string(L) + " diff=" + std::to_string(df));
+        }
+
+        // Multi-step verify + rollback + replay (logits_mask=0 for replay_len > 1) vs pure sequential decode.
+        check(runner->reset().ok(), "bug2 reset seq");
+        check(runner->eval_seq_tokens(0, prompt.data(), prompt.size(), 0, true).ok(), "bug2 prefill seq");
+        std::vector<int32_t> gold(18, 0);
+        std::vector<std::vector<float>> gold_logits(18);
+        gold[0] = argmax_f32(runner->logits_data(0), nv);
+        gold_logits[0].assign(runner->logits_data(0), runner->logits_data(0) + nv);
+        for (int32_t s = 1; s < 18; ++s) {
+            check(runner->eval_seq_tokens(0, &gold[static_cast<size_t>(s - 1)], 1, np + s - 1, true).ok(), "bug2 gold step");
+            gold[static_cast<size_t>(s)] = argmax_f32(runner->logits_data(0), nv);
+            gold_logits[static_cast<size_t>(s)].assign(runner->logits_data(0), runner->logits_data(0) + nv);
+        }
+        check(runner->reset().ok(), "bug2 reset replay");
+        check(runner->eval_seq_tokens(0, prompt.data(), prompt.size(), 0, true).ok(), "bug2 prefill replay");
+        int32_t cur_tok = argmax_f32(runner->logits_data(0), nv), cur_pos = np;
+        int32_t step = 0;
+        while (step < 17) {
+            const int32_t L = (step % 3 == 0) ? 5 : 2;
+            const int32_t acc = (step % 2 == 0) ? 0 : (L - 2);
+            RecurrentStateSnapshot snap{};
+            check(runner->save_recurrent_snapshot(0, snap) == RecurrentStatus::Ok, "bug2 save snap");
+            std::vector<int32_t> bt(static_cast<size_t>(L)), bp(static_cast<size_t>(L)), bs(static_cast<size_t>(L), 0);
+            std::vector<uint8_t> bm(static_cast<size_t>(L), 1u);
+            bt[0] = cur_tok; bp[0] = cur_pos;
+            for (int32_t j = 1; j < L; ++j) {
+                bt[static_cast<size_t>(j)] = (j <= acc && step + j < 18) ? gold[static_cast<size_t>(step + j)] : ((step + j * 13) % nv);
+                bp[static_cast<size_t>(j)] = cur_pos + j;
+            }
+            check(runner->eval_batch(bt.data(), bp.data(), bs.data(), bm.data(), static_cast<size_t>(L)).ok(), "bug2 verify");
+            for (int32_t j = 0; j <= acc && step + j + 1 < 18; ++j) {
+                const float dv = max_abs_diff(runner->logits_data(j), gold_logits[static_cast<size_t>(step + j + 1)].data(), static_cast<size_t>(nv));
+                mx_multi = std::max(mx_multi, dv);
+                const int32_t pred = argmax_f32(runner->logits_data(j), nv);
+                check(dv <= 1e-5f && pred == gold[static_cast<size_t>(step + j + 1)],
+                      "bug2 multi " + tag + " np=" + std::to_string(np) + " s=" + std::to_string(step + j + 1) + " diff=" + std::to_string(dv));
+            }
+            check(runner->rollback_seq_with_recurrent_snapshot(0, cur_pos, snap).ok(), "bug2 rb");
+            const size_t rlen = static_cast<size_t>(1 + acc);
+            if (rlen == 1u) {
+                check(runner->eval_seq_tokens(0, bt.data(), 1, cur_pos, false).ok(), "bug2 replay1");
+            } else {
+                std::vector<uint8_t> zm(rlen, 0u);
+                check(runner->eval_batch(bt.data(), bp.data(), bs.data(), zm.data(), rlen).ok(), "bug2 replayN mask=0");
+            }
+            const int32_t next_pos = cur_pos + static_cast<int32_t>(rlen);
+            const int32_t next_t = (step + static_cast<int32_t>(rlen) < 18) ? gold[static_cast<size_t>(step + static_cast<int32_t>(rlen))] : gold.back();
+            step += static_cast<int32_t>(rlen);
+            cur_pos = next_pos;
+            cur_tok = next_t;
+            if (step < 17) {
+                check(runner->eval_seq_tokens(0, &cur_tok, 1, cur_pos, true).ok(), "bug2 post-rb decode");
+                const float dr = max_abs_diff(runner->logits_data(0), gold_logits[static_cast<size_t>(step + 1)].data(), static_cast<size_t>(nv));
+                mx_rb = std::max(mx_rb, dr);
+                check(dr <= 1e-5f && argmax_f32(runner->logits_data(0), nv) == gold[static_cast<size_t>(step + 1)],
+                      "bug2 post-rb argmax " + tag + " np=" + std::to_string(np) + " s=" + std::to_string(step + 1) + " diff=" + std::to_string(dr));
+                cur_tok = gold[static_cast<size_t>(step + 1)];
+                cur_pos += 1;
+                step += 1;
+            }
+        }
+    }
+    std::printf("[bug2_%s] max_abs_fresh_L2..6=%.9g max_abs_multi=%.9g max_abs_post_rb=%.9g\n",
+                tag.c_str(), mx_fresh, mx_multi, mx_rb);
+}
+
 } // namespace
 
 int main() {
@@ -606,6 +839,9 @@ int main() {
     test_c3a_qwen4_verify_parity(p_q4, true, false);
     test_c3a_qwen4_verify_parity(p_q4, false, true);
     test_c3a_qwen4_verify_parity(p_q4, true, true);
+    const std::string p_q4_ple = write_qwen4_ple_nonqsa_fixture(dir + "/qwen4_ple_bug2.gguf");
+    test_bug2_qwen4_ple_batch_lengths(p_q4_ple, false);
+    test_bug2_qwen4_ple_batch_lengths(p_q4_ple, true);
     test_shared_head_mtp_and_hidden_taps(dir);
     test_qwen4_hc_mtp_and_trunk_isolation(dir);
 

@@ -1,0 +1,7 @@
+{
+  "rc": 0,
+  "status": "PASS",
+  "mode": "tail_only",
+  "stage2_status": "PARTIAL",
+  "alive": false
+}

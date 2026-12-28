@@ -101,14 +101,13 @@ for ev in client.chat_stream([{"role": "user", "content": "Explain KV cache pagi
 Full 15-dimension / 20-family matrix: [`docs/architecture/z8-capability-matrix.md`](docs/architecture/z8-capability-matrix.md) & [`docs/guides/matrices-and-limitations.md`](docs/guides/matrices-and-limitations.md). *(Auto-refresh markers below are reserved for `tools/validation/generate_compat_docs.py` after Z10-F integration.)*
 
 <!-- GENERATED:COMPAT_TABLE_START -->
-<!-- Generated from docs/architecture/compatibility-registry.json (rev 2026-12-27, baseline 44bf69d) -->
+<!-- Generated from docs/architecture/compatibility-registry.json (rev 2026-12-28, baseline 0f5fc9d) -->
 
 | Status | Count | Representative Architectures (`general.architecture`) |
 | --- | ---: | --- |
-| `VERIFIED_REAL_MODEL` | 34 | `olmo`, `olmo2`, `olmoe`, `openelm`, `ernie4_5`, `starcoder2`, `bloom`, `gptneox`, `gemma`, `gemma2`, *(+24 more)* |
-| `VERIFIED_SYNTHETIC` | 64 | `jamba`, `afmoe`, `arcee`, `nanbeige`, `baichuan`, `ernie4_5-moe`, `starcoder`, `seed_oss`, `codeshell`, `cohere2`, *(+54 more)* |
-| `PARTIAL` | 10 | `bert`, `gritlm`, `jina-bert-v2`, `modern-bert`, `nomic-bert`, `gemma4-moe`, `bitnet`, `kimi-linear`, `plamo2`, `qwen4exp` |
-| `UNSUPPORTED` | 51 | `deepseek32`, `deepseek4`, `deepseek41`, `dream`, `llada`, `llada-moe`, `rnd1`, `gptj`, `eurobert`, `jina-bert-v3`, *(+41 more)* |
+| `VERIFIED_REAL_MODEL` | 45 | `olmo`, `olmo2`, `olmoe`, `openelm`, `ernie4_5`, `starcoder2`, `bloom`, `gptneox`, `bert`, `jina-bert-v2`, *(+35 more)* |
+| `VERIFIED_SYNTHETIC` | 112 | `jamba`, `afmoe`, `arcee`, `nanbeige`, `baichuan`, `ernie4_5-moe`, `starcoder`, `seed_oss`, `codeshell`, `cohere2`, *(+102 more)* |
+| `PARTIAL` | 2 | `gemma4-moe`, `plamo2` |
 
 *Total tracked canonical entries: **159** (33 reusable primitives, 44 `ggml_type` enums from pinned GGML `1579b02`). Full matrix: [`docs/architecture/compatibility-registry.json`](docs/architecture/compatibility-registry.json).*
 <!-- GENERATED:COMPAT_TABLE_END -->

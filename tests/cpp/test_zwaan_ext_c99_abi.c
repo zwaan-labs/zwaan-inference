@@ -2,7 +2,7 @@
  * Strict C99 -pedantic ABI & dlopen verification for unified libzwaan_native_ext.
  *
  * Includes all 5 extension public headers together to catch macro/typedef collisions,
- * resolves all 51 exported zwaan_* symbols, checks ABI_MISMATCH handling on every API,
+ * resolves all 57 exported zwaan_* symbols, checks ABI_MISMATCH handling on every API,
  * and confirms zero libllama / libmtmd / libgomp / libpython linkage in-process.
  */
 
@@ -189,7 +189,7 @@ int main(int argc, char ** argv) {
 
     int rc = 0;
     size_t i;
-    for (i = 0; i < 51u; ++i) {
+    for (i = 0; i < 57u; ++i) {
         if (!ext_sym(h, k_ext_symbols[i])) {
             fprintf(stderr, "FAIL: missing exported symbol [%lu]: %s\n",
                     (unsigned long) i, k_ext_symbols[i]);

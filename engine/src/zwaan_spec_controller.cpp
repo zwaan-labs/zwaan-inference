@@ -185,6 +185,10 @@ AdaptiveDecision AdaptiveSpecController::choose(int32_t remaining_tokens, int32_
     if (cooldown_remaining_ > 0) {
         return {SpecMethodId::None, 0, false};
     }
+    // Always collect a live native baseline before entering AUTO speculation.
+    if (native_steps_ < cfg_.warmup_steps) {
+        return {SpecMethodId::None, 0, false};
+    }
 
     if (!is_allowed(active_method_)) {
         for (SpecMethodId m : admitted_) {

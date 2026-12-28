@@ -163,6 +163,11 @@ SpecStatus inspect_dflash2_header(
         err_out = "dflash GGUF lacks selector_hidden.weight (not DFlash2)";
         return SpecStatus::Unsupported;
     }
+    if (g.find_tensor("blk.0.ctx_mix.weight") &&
+        (!g.find_tensor("fc.weight") || !g.find_tensor("enc_output_norm.weight"))) {
+        err_out = "dflash2_ctx_mix_unsupported: per-layer ctx_mix draft lacks shared fc/enc_output_norm";
+        return SpecStatus::Unsupported;
+    }
     uint32_t n_embd = 0, n_layer = 0, n_head = 0, n_head_kv = 0, n_ff = 0, head_dim = 0;
     uint32_t bsz = 0, cks = 0, cgs = 0, rank = 0, top_k = 0;
     if (!df_u32(g, df_key("embedding_length"), n_embd) || n_embd == 0 ||
@@ -191,6 +196,33 @@ SpecStatus inspect_dflash2_header(
         return SpecStatus::InvalidArgument;
     }
     if (!df_u32(g, df_key("feed_forward_length"), n_ff) || n_ff == 0) { n_ff = n_embd * 4u; }
+
+    auto req_t = [&](const std::string & name) -> bool {
+        if (!g.find_tensor(name)) {
+            err_out = "missing DFlash2 tensor: " + name;
+            return false;
+        }
+        return true;
+    };
+    static const char * kGlobalReq[] = {
+        "fc.weight", "enc_output_norm.weight", "output_norm.weight",
+        "selector_predecessor.weight", "selector_successor.weight", "selector_hidden.weight",
+    };
+    for (const char * nm : kGlobalReq) {
+        if (!req_t(nm)) { return SpecStatus::InvalidArgument; }
+    }
+    static const char * kLayerReq[] = {
+        "attn_norm.weight", "attn_q_norm.weight", "attn_k_norm.weight",
+        "attn_q.weight", "attn_k.weight", "attn_output.weight",
+        "ffn_norm.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+        "attn_conv_base", "attn_conv_proj.weight", "ffn_conv_base", "ffn_conv_proj.weight",
+    };
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        for (const char * suf : kLayerReq) {
+            if (!req_t(p + suf)) { return SpecStatus::InvalidArgument; }
+        }
+    }
 
     const auto tl = g.kv_i64_array(df_key("target_layers"));
     if (!tl || tl->empty()) {

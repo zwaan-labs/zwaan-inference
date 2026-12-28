@@ -432,7 +432,11 @@ SpecStatus SpecCapabilityRegistry::probe(
     return SpecStatus::Ok;
 }
 
-SpecSession::~SpecSession() = default;
+SpecSession::~SpecSession() {
+    if (ctx_ && ctx_->runner) {
+        ctx_->runner->set_hidden_capture_layers({});
+    }
+}
 
 ISpecDrafter * SpecSession::find_drafter(SpecMethodId id) const {
     for (const auto & d : drafters_) {
@@ -535,32 +539,54 @@ SpecStatus SpecSession::create(
             return SpecStatus::InvalidArgument;
         }
         const std::string arch = hdr->kv_string("general.architecture").value_or("");
+        auto skip_opt = [&](SpecStatus st, const std::string & msg) -> bool {
+            return params.mode == ZWAAN_SPEC_MODE_AUTO &&
+                (st == SpecStatus::Unsupported || st == SpecStatus::AdmissionRejected ||
+                 (st == SpecStatus::InvalidArgument && msg.find("missing") != std::string::npos));
+        };
         if (arch == "dflash" && hdr->find_tensor("selector_hidden.weight")) {
-            DFlash2Config dc{};
-            dc.n_ctx                = params.n_ctx > 0 ? params.n_ctx : 512;
-            dc.n_seq_max            = params.n_seq_max > 0 ? params.n_seq_max : 1;
-            dc.n_threads            = params.n_threads > 0 ? params.n_threads : 2;
-            dc.max_draft_vram_bytes = params.max_extra_vram_bytes;
-            dc.max_draft_ram_bytes  = params.max_extra_ram_bytes;
-            std::unique_ptr<ISpecDrafter> dd;
-            SpecStatus dst = make_dflash2_drafter(draft_gguf_path, dc, tgt_e, tgt_o, dd, err_out);
-            if (dst != SpecStatus::Ok) { return dst; }
-            admitted_ids.push_back(SpecMethodId::DFlash2);
-            sess->drafters_.push_back(std::move(dd));
+            if ((params.disabled_mask & (1u << ZWAAN_SPEC_METHOD_DFLASH2)) == 0u) {
+                DFlash2Config dc{};
+                dc.n_ctx                = params.n_ctx > 0 ? params.n_ctx : 512;
+                dc.n_seq_max            = params.n_seq_max > 0 ? params.n_seq_max : 1;
+                dc.n_threads            = params.n_threads > 0 ? params.n_threads : 2;
+                dc.max_draft_vram_bytes = params.max_extra_vram_bytes;
+                dc.max_draft_ram_bytes  = params.max_extra_ram_bytes;
+                std::unique_ptr<ISpecDrafter> dd;
+                std::string derr;
+                SpecStatus dst = make_dflash2_drafter(draft_gguf_path, dc, tgt_e, tgt_o, dd, derr);
+                if (dst == SpecStatus::Ok && dd) {
+                    admitted_ids.push_back(SpecMethodId::DFlash2);
+                    sess->drafters_.push_back(std::move(dd));
+                } else if (!skip_opt(dst, derr)) {
+                    err_out = derr;
+                    return dst;
+                }
+            }
         } else {
-            SpecConfig sc{};
-            sc.n_ctx                = params.n_ctx > 0 ? params.n_ctx : 512;
-            sc.n_seq_max            = params.n_seq_max > 0 ? params.n_seq_max : 1;
-            sc.n_threads            = params.n_threads > 0 ? params.n_threads : 2;
-            sc.max_draft_vram_bytes = params.max_extra_vram_bytes > 0
-                ? params.max_extra_vram_bytes : params.max_extra_ram_bytes;
-            std::unique_ptr<SpecDraftRunner> sr;
-            SpecStatus sst = SpecDraftRunner::load(draft_gguf_path, sc, tgt_e, tgt_o, sr, err_out);
-            if (sst != SpecStatus::Ok) { return sst; }
-            const auto mid = (sr->info().arch == ZWAAN_SPEC_ARCH_EAGLE3)
-                ? SpecMethodId::Eagle3 : SpecMethodId::Gemma4Assistant;
-            admitted_ids.push_back(mid);
-            sess->drafters_.push_back(make_sidecar_drafter(std::move(sr)));
+            const bool is_e3 = (arch == "eagle3");
+            const uint32_t mb = is_e3 ? ZWAAN_SPEC_METHOD_EAGLE3 : ZWAAN_SPEC_METHOD_GEMMA4_ASSISTANT;
+            const bool known_sidecar = is_e3 || arch == "gemma4-assistant" || arch == "gemma4_assistant";
+            if (!known_sidecar || (params.disabled_mask & (1u << mb)) == 0u) {
+                SpecConfig sc{};
+                sc.n_ctx                = params.n_ctx > 0 ? params.n_ctx : 512;
+                sc.n_seq_max            = params.n_seq_max > 0 ? params.n_seq_max : 1;
+                sc.n_threads            = params.n_threads > 0 ? params.n_threads : 2;
+                sc.max_draft_vram_bytes = params.max_extra_vram_bytes > 0
+                    ? params.max_extra_vram_bytes : params.max_extra_ram_bytes;
+                std::unique_ptr<SpecDraftRunner> sr;
+                std::string serr;
+                SpecStatus sst = SpecDraftRunner::load(draft_gguf_path, sc, tgt_e, tgt_o, sr, serr);
+                if (sst == SpecStatus::Ok && sr) {
+                    const auto mid = (sr->info().arch == ZWAAN_SPEC_ARCH_EAGLE3)
+                        ? SpecMethodId::Eagle3 : SpecMethodId::Gemma4Assistant;
+                    admitted_ids.push_back(mid);
+                    sess->drafters_.push_back(make_sidecar_drafter(std::move(sr)));
+                } else if (!skip_opt(sst, serr)) {
+                    err_out = serr;
+                    return sst;
+                }
+            }
         }
     }
 
@@ -792,8 +818,12 @@ zwaan_status_t SpecSession::generate(
 
         RecurrentStateSnapshot pre_snap{};
         if (is_recurrent) {
+            const auto ts0 = std::chrono::steady_clock::now();
             std::string serr;
             const auto rst = runner->save_recurrent_snapshot(seq_id, pre_snap, &serr);
+            const uint64_t snap_us = s_elapsed_us(ts0, std::chrono::steady_clock::now());
+            cost.xfer_us += snap_us;
+            stats_.xfer_us += snap_us;
             if (rst != RecurrentStatus::Ok) {
                 err_out = std::string("save_recurrent_snapshot failed: ") + serr;
                 return (rst == RecurrentStatus::Unsupported) ? ZWAAN_STATUS_UNSUPPORTED : ZWAAN_STATUS_INTERNAL_ERROR;

@@ -3,6 +3,7 @@
 
 #include "zwaan_spec.h"
 #include "zwaan_spec_framework.h"
+#include "zwaan_native_abi_internal.h"
 #include "zwaan_backend_loader.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -197,6 +198,56 @@ void test_controller_policies() {
         ctrl.set_admitted_methods({SpecMethodId::Ngram});
         check(ctrl.choose(16, 4).method == SpecMethodId::None, "disabled mask suppresses method");
     }
+    // 7. AUTO collects native warmup baseline before speculating, enabling xfer_us regression fallback.
+    {
+        AdaptiveSpecConfig cfg{};
+        cfg.mode = ZWAAN_SPEC_MODE_AUTO;
+        cfg.max_draft_tokens = 2;
+        cfg.regression_pct = 3;
+        cfg.window_tokens = 8;
+        cfg.window_confirm = 2;
+        cfg.fallback_cooldown = 32;
+        cfg.warmup_steps = 2;
+        AdaptiveSpecController ctrl(cfg);
+        ctrl.set_admitted_methods({SpecMethodId::NativeMtp});
+        check(ctrl.choose(16, 2).method == SpecMethodId::None, "AUTO warms up natively before step 1");
+        ctrl.on_native_step(1, 10000); // 100 tok/s
+        check(ctrl.choose(16, 2).method == SpecMethodId::None, "AUTO warms up natively before step 2");
+        ctrl.on_native_step(1, 10000); // warmup complete
+        check(ctrl.choose(16, 2).method == SpecMethodId::NativeMtp, "AUTO enables speculation after warmup");
+        // Snapshot xfer_us dominates cost -> 2 tokens / 30000 us = 66.7 tok/s (<97 tok/s floor).
+        StepCostTelemetry xfer_heavy{2000, 12000, 0, 16000, 0};
+        for (int i = 0; i < 16; ++i) {
+            ctrl.on_spec_step(SpecMethodId::NativeMtp, 2, 1, 2, xfer_heavy);
+        }
+        check(ctrl.fallback_events() >= 1 && ctrl.in_fallback_cooldown(),
+              "xfer_us recurrent snapshot overhead triggers AUTO native regression fallback");
+    }
+}
+
+std::string write_ctxmix_dflash2_gguf(const std::string & dir) {
+    const std::string p = dir + "/ctxmix_dflash2.gguf";
+    gguf_context * gc = gguf_init_empty();
+    gguf_set_val_str(gc, "general.architecture", "dflash");
+    gguf_set_val_u32(gc, "dflash.embedding_length", 32);
+    gguf_set_val_u32(gc, "dflash.block_count", 1);
+    gguf_set_val_u32(gc, "dflash.attention.head_count", 4);
+    gguf_set_val_u32(gc, "dflash.block_size", 4);
+    gguf_set_val_u32(gc, "dflash.conv_kernel_size", 2);
+    gguf_set_val_u32(gc, "dflash.conv_group_size", 8);
+    gguf_set_val_u32(gc, "dflash.selector_rank", 8);
+    gguf_set_val_u32(gc, "dflash.selector_top_k", 4);
+    ggml_context * tc = ggml_init({1ULL << 20, nullptr, false});
+    ggml_tensor * sh = ggml_new_tensor_2d(tc, GGML_TYPE_F32, 32, 8);
+    ggml_set_name(sh, "selector_hidden.weight");
+    ggml_tensor * cm = ggml_new_tensor_2d(tc, GGML_TYPE_F32, 32, 32);
+    ggml_set_name(cm, "blk.0.ctx_mix.weight");
+    gguf_add_tensor(gc, sh);
+    gguf_add_tensor(gc, cm);
+    gguf_write_to_file(gc, p.c_str(), false);
+    ggml_free(tc);
+    gguf_free(gc);
+    return p;
 }
 
 void test_session_c99_v2_abi() {
@@ -271,6 +322,42 @@ void test_session_c99_v2_abi() {
     check(zwaan_spec_session_create(ctx, nullptr, &fp, &s_bad) == ZWAAN_STATUS_ADMISSION_REJECTED,
           "FORCE unavailable DFlash2 rejected");
 
+    // ctx_mix DFlash2 rejected by probe() and skipped cleanly by AUTO while failing closed under FORCE.
+    {
+        const std::string p_cm = write_ctxmix_dflash2_gguf(dir);
+        zwaan_spec_method_caps_t cc[6]{};
+        size_t ncc = 0;
+        check(zwaan_spec_probe_capabilities(ctx, p_cm.c_str(), 0, 0, cc, 6, &ncc) == ZWAAN_STATUS_OK && ncc >= 3,
+              "probe with ctx_mix DFlash2 succeeds");
+        bool cm_rejected = false;
+        for (size_t i = 0; i < std::min<size_t>(ncc, 6); ++i) {
+            if (cc[i].method == ZWAAN_SPEC_METHOD_DFLASH2 && !cc[i].admitted &&
+                std::strncmp(cc[i].reject_reason, "dflash2_ctx_mix_unsupported:", 28) == 0) {
+                cm_rejected = true;
+            }
+        }
+        check(cm_rejected, "probe marks ctx_mix DFlash2 unadmitted with exact reason");
+
+        auto p_force_cm = zwaan_spec_session_default_params();
+        p_force_cm.mode = ZWAAN_SPEC_MODE_FORCE;
+        p_force_cm.forced_method = ZWAAN_SPEC_METHOD_DFLASH2;
+        check(zwaan_spec_session_create(ctx, p_cm.c_str(), &p_force_cm, &s_bad) == ZWAAN_STATUS_UNSUPPORTED,
+              "FORCE ctx_mix DFlash2 fails closed with UNSUPPORTED");
+
+        auto p_auto_cm = zwaan_spec_session_default_params();
+        p_auto_cm.mode = ZWAAN_SPEC_MODE_AUTO;
+        p_auto_cm.max_draft_tokens = 2;
+        p_auto_cm.n_ctx = 128;
+        zwaan_spec_session_t * s_cm = nullptr;
+        check(zwaan_spec_session_create(ctx, p_cm.c_str(), &p_auto_cm, &s_cm) == ZWAAN_STATUS_OK && s_cm,
+              "AUTO skips unsupported ctx_mix DFlash2 companion and admits Ngram+NativeMtp");
+        if (s_cm) {
+            check(ctx->runner->hidden_capture_enabled(), "hidden capture active during MTP-capable AUTO session");
+            zwaan_spec_session_free(s_cm);
+            check(!ctx->runner->hidden_capture_enabled(), "~SpecSession clears hidden_capture_enabled()");
+        }
+    }
+
     // OFF vs FORCE NativeMtp vs AUTO greedy parity (including EOS stop & ctx limit).
     const zwaan_token_t prompt[8] = {1, 4, 5, 6, 4, 5, 6, 4};
     std::vector<zwaan_token_t> out_off(16, -1), out_mtp(16, -1), out_auto(16, -1);
@@ -299,7 +386,9 @@ void test_session_c99_v2_abi() {
               "generate FORCE NativeMtp ok");
         check(n_mtp == n_off && out_mtp == out_off && st_mtp.verify_steps > 0 && st_mtp.draft_proposals > 0,
               "FORCE NativeMtp matches OFF verbatim and executed verify steps");
+        check(ctx->runner->hidden_capture_enabled(), "hidden capture active during FORCE NativeMtp");
         zwaan_spec_session_free(s);
+        check(!ctx->runner->hidden_capture_enabled(), "~SpecSession clears hidden capture after FORCE NativeMtp");
     }
     check(zwaan_seq_reset(ctx, 0) == ZWAAN_STATUS_OK, "reset seq 0");
     {

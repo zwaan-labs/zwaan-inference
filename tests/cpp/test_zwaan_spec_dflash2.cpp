@@ -168,11 +168,57 @@ void test_dflash2_load_and_run() {
     cfg.n_ctx = 64; cfg.n_seq_max = 1; cfg.n_threads = 2;
     std::unique_ptr<ISpecDrafter> d;
     std::string err;
-
     check(make_dflash2_drafter(p_nosel, cfg, nullptr, nullptr, d, err) == SpecStatus::Unsupported,
           "reject dflash missing selector_hidden.weight");
+    // ctx_mix DFlash2 (real unsloth Qwen4 layout): rejected identically by inspect_dflash2_header and load.
+    {
+        const std::string p_ctxmix = dir + "/dflash2_ctxmix.gguf";
+        gguf_context * gc = gguf_init_empty();
+        gguf_set_val_str(gc, "general.architecture", "dflash");
+        gguf_set_val_u32(gc, "dflash.embedding_length", 32);
+        gguf_set_val_u32(gc, "dflash.block_count", 1);
+        gguf_set_val_u32(gc, "dflash.attention.head_count", 4);
+        gguf_set_val_u32(gc, "dflash.block_size", 4);
+        gguf_set_val_u32(gc, "dflash.conv_kernel_size", 2);
+        gguf_set_val_u32(gc, "dflash.conv_group_size", 8);
+        gguf_set_val_u32(gc, "dflash.selector_rank", 8);
+        gguf_set_val_u32(gc, "dflash.selector_top_k", 4);
+        ggml_context * tc = ggml_init({1ULL << 20, nullptr, false});
+        ggml_tensor * sh = ggml_new_tensor_2d(tc, GGML_TYPE_F32, 32, 8);
+        ggml_set_name(sh, "selector_hidden.weight");
+        ggml_tensor * cm = ggml_new_tensor_2d(tc, GGML_TYPE_F32, 32, 32);
+        ggml_set_name(cm, "blk.0.ctx_mix.weight");
+        gguf_add_tensor(gc, sh);
+        gguf_add_tensor(gc, cm);
+        gguf_write_to_file(gc, p_ctxmix.c_str(), false);
+        ggml_free(tc);
+        gguf_free(gc);
+
+        std::unique_ptr<NativeGgufModel> gm;
+        LoaderOptions lo{}; lo.map_tensors = false;
+        check(NativeGgufModel::open(p_ctxmix, lo, gm).ok() && gm, "open ctx_mix fixture");
+        DFlash2Info di{};
+        std::string herr, lerr;
+        const SpecStatus hst = inspect_dflash2_header(*gm, di, herr);
+        const SpecStatus lst = make_dflash2_drafter(p_ctxmix, cfg, nullptr, nullptr, d, lerr);
+        const std::string want_pref = "dflash2_ctx_mix_unsupported:";
+        check(hst == SpecStatus::Unsupported && lst == SpecStatus::Unsupported &&
+              herr == lerr && herr.rfind(want_pref, 0) == 0,
+              "ctx_mix DFlash2 rejected identically by probe header and load");
+    }
     check(make_dflash2_drafter(p_noconv, cfg, nullptr, nullptr, d, err) == SpecStatus::InvalidArgument,
           "reject DFlash2 missing conv tensors");
+    // Probe header must also fail closed on missing required tensors (no false admission).
+    {
+        std::unique_ptr<NativeGgufModel> gm;
+        LoaderOptions lo{}; lo.map_tensors = false;
+        check(NativeGgufModel::open(p_noconv, lo, gm).ok() && gm, "open noconv fixture");
+        DFlash2Info di{};
+        std::string herr;
+        check(inspect_dflash2_header(*gm, di, herr) == SpecStatus::InvalidArgument &&
+              herr.find("missing DFlash2 tensor:") == 0,
+              "inspect_dflash2_header rejects missing conv tensors identically to load");
+    }
     check(make_dflash2_drafter(p_badgrp, cfg, nullptr, nullptr, d, err) == SpecStatus::InvalidArgument,
           "reject DFlash2 indivisible conv_group_size");
     check(make_dflash2_drafter(p_badlat, cfg, nullptr, nullptr, d, err) == SpecStatus::InvalidArgument,

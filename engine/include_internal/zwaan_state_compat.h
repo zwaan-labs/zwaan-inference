@@ -175,7 +175,8 @@ inline StateCompatResult evaluate_state_compatibility(
         const StateCompatDescriptor & saved,
         const StateCompatDescriptor & current,
         StateTransitionKind           transition,
-        bool                          physical_move_checksum_verified = false) {
+        bool                          physical_move_checksum_verified = false,
+        bool                          allow_unverified_same_seq_live = false) {
     if (transition == StateTransitionKind::ByteChangingMove) {
         return {StateCompatVerdict::IncompatibleByteChange,
                 "byte-changing transition (precision/layout/quantization) invalidates saved state"};
@@ -184,8 +185,12 @@ inline StateCompatResult evaluate_state_compatibility(
         return {StateCompatVerdict::UnverifiedPhysicalMove,
                 "lossless physical migration requires verified checksum integrity"};
     }
+    const bool id_verified_ok =
+        (saved.model_identity_verified && current.model_identity_verified) ||
+        (allow_unverified_same_seq_live &&
+         !saved.model_identity_verified && !current.model_identity_verified);
     if (saved.isolation_domain != current.isolation_domain ||
-        !saved.model_identity_verified || !current.model_identity_verified ||
+        !id_verified_ok ||
         saved.model_sha256 != current.model_sha256 ||
         saved.model_sampled_fingerprint != current.model_sampled_fingerprint ||
         saved.tokenizer_sha256 != current.tokenizer_sha256 ||

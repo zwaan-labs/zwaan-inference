@@ -358,7 +358,8 @@ ExecResult Qwen2Runner::rollback_seq_with_recurrent_snapshot(
     if (qsa_active_) { qsa_dirty_ = true; }
     std::string rerr;
     const RecurrentStatus rst = recr_.restore_seq_snapshot(
-        seq_id, snap, compat_desc_, StateTransitionKind::ReuseInPlace, false, &rerr);
+        seq_id, snap, compat_desc_, StateTransitionKind::ReuseInPlace, false, &rerr,
+        /*allow_unverified_same_seq_live=*/true);
     if (rst != RecurrentStatus::Ok) {
         if (rst == RecurrentStatus::IntegrityMismatch) {
             invalidated_.store(true, std::memory_order_release);

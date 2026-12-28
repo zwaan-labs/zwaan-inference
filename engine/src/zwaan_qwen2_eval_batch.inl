@@ -157,7 +157,8 @@ ExecResult Qwen2Runner::eval_batch(
                 }
                 std::string rerr;
                 if (recr_.restore_seq_snapshot(s, pre_snaps[gi], compat_desc_,
-                        StateTransitionKind::ReuseInPlace, false, &rerr) != RecurrentStatus::Ok) {
+                        StateTransitionKind::ReuseInPlace, false, &rerr,
+                        /*allow_unverified_same_seq_live=*/true) != RecurrentStatus::Ok) {
                     ok_rb = false;
                 }
             }

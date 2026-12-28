@@ -77,6 +77,8 @@ struct RecurrentStoreConfig {
 struct RecurrentStateSnapshot {
     int32_t               prefix_len        = 0;
     uint32_t              seq_gen           = 0;
+    int32_t               owner_seq_id      = -1;
+    const void *          origin_store      = nullptr;
     std::string           isolation_domain;
     std::vector<int32_t>  token_ids;
     StateCompatDescriptor compat;
@@ -197,7 +199,8 @@ public:
         const StateCompatDescriptor &  current_compat,
         StateTransitionKind            transition,
         bool                           physical_move_checksum_verified,
-        std::string *                  err_out = nullptr);
+        std::string *                  err_out = nullptr,
+        bool                           allow_unverified_same_seq_live = false);
 
     RecurrentStatus seal_prefix_checkpoint(int32_t seq_id, int32_t prefix_len, std::string * err_out = nullptr);
     RecurrentStatus find_and_restore_prefix_checkpoint(

@@ -900,6 +900,70 @@ void test_real_smollm2_workloads(zwaan_engine_t * eng) {
     zwaan_model_free(model);
 }
 
+void test_unverified_identity_live_rollback() {
+    using namespace zwaan::native;
+    ZwaanBufferPool pool;
+    RecurrentStoreConfig rc{};
+    rc.schema.kind = RecurrentStateKind::DeltaNet;
+    rc.schema.recurrent_layers = 1;
+    rc.n_seq_max = 2;
+    rc.offload_to_gpu = false;
+    rc.compat.model_identity_verified = false;
+    rc.compat.model_sha256.clear();
+    rc.compat.model_sampled_fingerprint = "sampled-fp-v1:deadbeef";
+    rc.compat.arch_name = "qwen4exp";
+    rc.compat.arch_kind = "Qwen4Exp";
+    RecurrentLayerSpec ls{};
+    ls.layer_idx = 0; ls.is_recurrent = true; ls.conv_cols = 3; ls.conv_channels = 8; ls.ssm_elems = 16;
+    rc.layers = {ls};
+
+    RecurrentStateStore s1, s2;
+    std::string err;
+    check(s1.allocate(pool, nullptr, nullptr, nullptr, rc, &err) == RecurrentStatus::Ok, "unv alloc s1");
+    check(s2.allocate(pool, nullptr, nullptr, nullptr, rc, &err) == RecurrentStatus::Ok, "unv alloc s2");
+    int32_t seq1 = -1;
+    check(s1.is_seq_active(0) && s1.create_seq(1, seq1, &err) == RecurrentStatus::Ok && s2.is_seq_active(0),
+          "unv create seqs");
+    check(s1.set_seq_isolation_domain(0, "domA") == RecurrentStatus::Ok &&
+          s1.set_seq_isolation_domain(1, "domA") == RecurrentStatus::Ok &&
+          s2.set_seq_isolation_domain(0, "domA") == RecurrentStatus::Ok, "unv set domA");
+
+    RecurrentStateSnapshot snap{};
+    check(s1.save_seq_snapshot(0, snap, &err) == RecurrentStatus::Ok && snap.valid, "unv save snap");
+    StateCompatDescriptor cur = rc.compat;
+    cur.isolation_domain = "domA";
+    // Default (cross-context / checkpoint) MUST still fail closed!
+    check(s1.restore_seq_snapshot(0, snap, cur, StateTransitionKind::ReuseInPlace, false, &err)
+              == RecurrentStatus::IncompatibleState, "unv default allow=false rejected");
+    check(!evaluate_state_compatibility(snap.compat, cur, StateTransitionKind::ReuseInPlace).compatible(),
+          "unv eval_compat default rejected");
+    // Exact same live store/seq/gen/domain/fingerprint/checksum MUST succeed with opt-in flag!
+    check(s1.restore_seq_snapshot(0, snap, cur, StateTransitionKind::ReuseInPlace, false, &err, true)
+              == RecurrentStatus::Ok, "unv live same-seq rollback ok: " + err);
+    // Negative controls even with allow_unverified_same_seq_live=true:
+    check(s2.restore_seq_snapshot(0, snap, cur, StateTransitionKind::ReuseInPlace, false, &err, true)
+              == RecurrentStatus::IncompatibleState, "unv cross-store rejected");
+    check(s1.restore_seq_snapshot(1, snap, cur, StateTransitionKind::ReuseInPlace, false, &err, true)
+              == RecurrentStatus::IncompatibleState, "unv cross-seq same-domain rejected");
+    check(s1.restore_seq_snapshot(0, snap, cur, StateTransitionKind::LosslessPhysicalMove, true, &err, true)
+              == RecurrentStatus::IncompatibleState, "unv physical-move transition rejected");
+    StateCompatDescriptor bad_fp = cur; bad_fp.model_sampled_fingerprint = "sampled-fp-v1:other";
+    check(s1.restore_seq_snapshot(0, snap, bad_fp, StateTransitionKind::ReuseInPlace, false, &err, true)
+              == RecurrentStatus::IncompatibleState, "unv fingerprint mismatch rejected");
+    StateCompatDescriptor bad_dom = cur; bad_dom.isolation_domain = "domB";
+    check(s1.restore_seq_snapshot(0, snap, bad_dom, StateTransitionKind::ReuseInPlace, false, &err, true)
+              == RecurrentStatus::IncompatibleState, "unv domain mismatch rejected");
+    StateCompatDescriptor mixed_v = cur; mixed_v.model_identity_verified = true;
+    check(s1.restore_seq_snapshot(0, snap, mixed_v, StateTransitionKind::ReuseInPlace, false, &err, true)
+              == RecurrentStatus::IncompatibleState, "unv mixed verified rejected");
+    RecurrentStateSnapshot corrupt = snap; corrupt.checksum ^= 1ULL;
+    check(s1.restore_seq_snapshot(0, corrupt, cur, StateTransitionKind::ReuseInPlace, false, &err, true)
+              == RecurrentStatus::IntegrityMismatch, "unv corrupt checksum rejected");
+    check(s1.reset_seq(0, &err) == RecurrentStatus::Ok, "unv reset seq0 bumps gen");
+    check(s1.restore_seq_snapshot(0, snap, cur, StateTransitionKind::ReuseInPlace, false, &err, true)
+              == RecurrentStatus::IncompatibleState, "unv stale seq_gen rejected");
+}
+
 } // namespace
 
 int main() {
@@ -914,6 +978,7 @@ int main() {
     }
     test_synthetic_e2e(eng);
     test_recurrent_hybrid_e2e(eng);
+    test_unverified_identity_live_rollback();
     test_real_smollm2_workloads(eng);
     zwaan_engine_free(eng);
 

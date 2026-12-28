@@ -42,6 +42,8 @@ RecurrentStatus RecurrentStateStore::save_seq_snapshot(
     }
     out_snap.prefix_len = sq.n_used;
     out_snap.seq_gen = sq.gen;
+    out_snap.owner_seq_id = seq_id;
+    out_snap.origin_store = this;
     out_snap.isolation_domain = sq.isolation_domain.empty() ? default_domain_locked(seq_id, sq.gen) : sq.isolation_domain;
     out_snap.token_ids = sq.token_ids;
     out_snap.compat = cfg_.compat;
@@ -57,7 +59,8 @@ RecurrentStatus RecurrentStateStore::restore_seq_snapshot(
         const StateCompatDescriptor &  current_compat,
         StateTransitionKind            transition,
         bool                           physical_move_checksum_verified,
-        std::string *                  err_out) {
+        std::string *                  err_out,
+        bool                           allow_unverified_same_seq_live) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!allocated_ || seq_id < 0 || seq_id >= cfg_.n_seq_max || !seqs_[static_cast<size_t>(seq_id)].active) {
         set_err(err_out, "inactive or invalid seq_id"); return RecurrentStatus::InactiveSequence;
@@ -66,13 +69,22 @@ RecurrentStatus RecurrentStateStore::restore_seq_snapshot(
         set_err(err_out, "cannot restore invalid recurrent snapshot");
         return RecurrentStatus::InvalidArgument;
     }
+    const auto & cur_sq = seqs_[static_cast<size_t>(seq_id)];
+    if (allow_unverified_same_seq_live &&
+        (transition != StateTransitionKind::ReuseInPlace ||
+         snap.origin_store != this ||
+         snap.owner_seq_id != seq_id ||
+         snap.seq_gen != cur_sq.gen ||
+         snap.compat.isolation_domain != snap.isolation_domain)) {
+        set_err(err_out, "unverified live snapshot rollback denied (store, seq_id, generation, domain, or transition mismatch)");
+        return RecurrentStatus::IncompatibleState;
+    }
     StateCompatDescriptor cur = current_compat;
     if (cur.isolation_domain.empty()) {
-        const auto & sq = seqs_[static_cast<size_t>(seq_id)];
-        cur.isolation_domain = sq.isolation_domain.empty() ? default_domain_locked(seq_id, sq.gen) : sq.isolation_domain;
+        cur.isolation_domain = cur_sq.isolation_domain.empty() ? default_domain_locked(seq_id, cur_sq.gen) : cur_sq.isolation_domain;
     }
     const StateCompatResult cr = evaluate_state_compatibility(
-        snap.compat, cur, transition, physical_move_checksum_verified);
+        snap.compat, cur, transition, physical_move_checksum_verified, allow_unverified_same_seq_live);
     if (!cr.compatible()) {
         set_err(err_out, cr.reason);
         return RecurrentStatus::IncompatibleState;

@@ -256,9 +256,21 @@ MtpStatus NativeMtpExecutor::load(
         return MtpStatus::InvalidArgument;
     }
 
-    const uint64_t kv_per_layer =
-        static_cast<uint64_t>(n_embd_k_gqa + n_embd_v_gqa) * static_cast<uint64_t>(total_kv_rows) * sizeof(float);
-    const uint64_t kv_total = kv_per_layer * static_cast<uint64_t>(n_nextn);
+    auto checked_mul_u64 = [](uint64_t a, uint64_t b, uint64_t & out) -> bool {
+        if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) { return false; }
+        out = a * b;
+        return true;
+    };
+    const uint64_t kv_dims = static_cast<uint64_t>(n_embd_k_gqa) + static_cast<uint64_t>(n_embd_v_gqa);
+    uint64_t kv_per_layer = 0;
+    uint64_t kv_total = 0;
+    if (n_embd_k_gqa <= 0 || n_embd_v_gqa <= 0 ||
+        !checked_mul_u64(kv_dims, static_cast<uint64_t>(total_kv_rows), kv_per_layer) ||
+        !checked_mul_u64(kv_per_layer, sizeof(float), kv_per_layer) ||
+        !checked_mul_u64(kv_per_layer, static_cast<uint64_t>(n_nextn), kv_total)) {
+        err_out = "MTP KV byte size overflow";
+        return MtpStatus::InvalidArgument;
+    }
 
     MtpModelInfo info{};
     info.layout_kind    = layout;
@@ -835,6 +847,14 @@ MtpStatus NativeMtpExecutor::draft_chain(
     err_out.clear();
     if (seq_id < 0 || seq_id >= cfg_.n_seq_max || !inp_h || max_k <= 0) {
         err_out = "invalid draft_chain arguments";
+        return MtpStatus::InvalidArgument;
+    }
+    const int32_t expected_h_dim = (info_.layout_kind == MtpLayoutKind::Qwen4HyperConn)
+        ? (info_.n_embd * info_.hc_count)
+        : info_.n_embd;
+    if (expected_h_dim <= 0 || h_dim != expected_h_dim) {
+        err_out = "draft_chain h_dim mismatch: got " + std::to_string(h_dim) +
+                  ", expected " + std::to_string(expected_h_dim);
         return MtpStatus::InvalidArgument;
     }
     const int32_t k = std::min(max_k, info_.n_nextn_layers);

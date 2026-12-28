@@ -465,6 +465,12 @@ void test_shared_head_mtp_and_hidden_taps(const std::string & dir) {
         // Rollback + replay parity + draft_chain(k=2) agreement.
         check(mtp->rollback_seq(0, 3) == spec::MtpStatus::Ok && mtp->seq_pos_max(0) == 2, "shared rollback_seq(3)");
         std::vector<int32_t> chain;
+        check(mtp->draft_chain(0, tok0, pos0, h_vec.data(), 0, 2, chain, err) == spec::MtpStatus::InvalidArgument &&
+              chain.empty(), "shared draft_chain rejects h_dim=0");
+        check(mtp->draft_chain(0, tok0, pos0, h_vec.data(), -4, 2, chain, err) == spec::MtpStatus::InvalidArgument &&
+              chain.empty(), "shared draft_chain rejects negative h_dim");
+        check(mtp->draft_chain(0, tok0, pos0, h_vec.data(), ne3 + 1, 2, chain, err) == spec::MtpStatus::InvalidArgument &&
+              chain.empty(), "shared draft_chain rejects mismatched h_dim");
         check(mtp->draft_chain(0, tok0, pos0, h_vec.data(), ne3, 2, chain, err) == spec::MtpStatus::Ok &&
               chain.size() == 2 && chain[0] == tok1 && chain[1] == argmax_f32(lg1.data(), mi.n_vocab),
               "shared draft_chain(2) matches chained draft_step replay");

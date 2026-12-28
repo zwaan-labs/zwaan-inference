@@ -288,6 +288,11 @@ add_library(zwaan_spec_objs OBJECT
     src/zwaan_spec_steps.cpp
     src/zwaan_spec_ngram.cpp
     src/zwaan_ext_abi_spec.cpp
+# [Z10F-SPEC-C2-BEGIN]
+    src/zwaan_spec_controller.cpp
+    src/zwaan_spec_registry.cpp
+    src/zwaan_spec_dflash2.cpp
+# [Z10F-SPEC-C2-END]
 )
 target_compile_definitions(zwaan_spec_objs PRIVATE ZWAAN_EXT_BUILD=1)
 target_compile_options(zwaan_spec_objs PRIVATE ${ZWAAN_ABI_VIS_FLAGS})
@@ -558,5 +563,37 @@ if(ZWAAN_BUILD_TESTS)
     if(NOT MSVC)
         target_compile_options(test_zwaan_ext_c99_abi PRIVATE -Wall -Wextra -Werror -pedantic)
     endif()
+# [Z10F-SPEC-C2-BEGIN]
+    add_executable(test_zwaan_spec_controller
+        "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_spec_controller.cpp"
+        $<TARGET_OBJECTS:zwaan_spec_objs>
+    )
+    target_include_directories(test_zwaan_spec_controller PRIVATE
+        "${ZWAAN_REPO_ROOT}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_spec_controller PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_spec_controller PRIVATE zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_spec_controller PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+    add_executable(test_zwaan_spec_dflash2
+        "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_spec_dflash2.cpp"
+        $<TARGET_OBJECTS:zwaan_spec_objs>
+    )
+    target_include_directories(test_zwaan_spec_dflash2 PRIVATE
+        "${ZWAAN_REPO_ROOT}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_spec_dflash2 PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_spec_dflash2 PRIVATE zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_spec_dflash2 PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+# [Z10F-SPEC-C2-END]
 # [Z10F-W4-NATIVE-EXT-END]
 endif()

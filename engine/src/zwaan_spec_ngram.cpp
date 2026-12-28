@@ -2,6 +2,7 @@
 // Zero libllama dependency; reuses frozen C99 zwaan_eval_batch / zwaan_kv_rollback.
 
 #include "zwaan_spec_ngram.h"
+#include "zwaan_spec_framework.h"
 #include "zwaan_native_abi_internal.h"
 
 #include <algorithm>
@@ -370,6 +371,79 @@ zwaan_status_t ngram_generate(
 
     *out_n_generated = generated;
     return ZWAAN_STATUS_OK;
+}
+
+namespace {
+
+class NgramDrafter final : public ISpecDrafter {
+public:
+    explicit NgramDrafter(int32_t max_draft_tokens) {
+        params_.struct_size       = sizeof(zwaan_spec_ngram_params_t);
+        params_.abi_version       = ZWAAN_SPEC_ABI_VERSION;
+        params_.enabled           = true;
+        params_.n_gram_min        = 2;
+        params_.n_gram_max        = 4;
+        params_.max_draft_tokens  = std::clamp(max_draft_tokens, 1, kMaxDraft);
+        params_.max_lookup_window = kDefWindow;
+
+        caps_.method                    = SpecMethodId::Ngram;
+        caps_.tap_kind                  = SpecTapKind::None;
+        caps_.device_affinity           = SpecDeviceAffinity::Cpu;
+        caps_.requires_hidden_capture   = false;
+        caps_.supports_recurrent_target = true;
+        caps_.requires_own_kv           = false;
+        caps_.parallel_block_size       = 1;
+        caps_.admitted                  = true;
+    }
+
+    const SpecCapabilities & capabilities() const override { return caps_; }
+
+    SpecAdmissionResult admit(
+            const ZwaanResourceBudget &, const ZwaanHostMemorySnapshot &, size_t, size_t) const override {
+        return {true, {}};
+    }
+
+    SpecStatus on_target_commit(
+            int32_t, const int32_t *, const int32_t *, size_t, const float *, size_t, std::string &) override {
+        return SpecStatus::Ok;
+    }
+
+    SpecStatus propose(
+            int32_t                      seq_id,
+            const std::vector<int32_t> & history,
+            int32_t                      next_tok,
+            int32_t,
+            size_t                       max_k,
+            std::vector<int32_t> &       out_draft,
+            std::string &) override {
+        (void)seq_id; (void)next_tok;
+        const auto t0 = std::chrono::steady_clock::now();
+        out_draft.assign(std::min<size_t>(max_k, static_cast<size_t>(params_.max_draft_tokens)), 0);
+        if (out_draft.empty()) {
+            last_draft_us_ = 0;
+            return SpecStatus::Ok;
+        }
+        const size_t n = ngram_draft_tokens(
+            history.data(), history.size(), params_, out_draft.data(), out_draft.size());
+        out_draft.resize(n);
+        last_draft_us_ = elapsed_us(t0, std::chrono::steady_clock::now());
+        return SpecStatus::Ok;
+    }
+
+    SpecStatus rollback(int32_t, int32_t, std::string &) override { return SpecStatus::Ok; }
+    void       reset_seq(int32_t) override {}
+    uint64_t   last_draft_us() const override { return last_draft_us_; }
+
+private:
+    zwaan_spec_ngram_params_t params_{};
+    SpecCapabilities          caps_{};
+    uint64_t                  last_draft_us_ = 0;
+};
+
+} // namespace
+
+std::unique_ptr<ISpecDrafter> make_ngram_drafter(int32_t max_draft_tokens) {
+    return std::make_unique<NgramDrafter>(max_draft_tokens);
 }
 
 } // namespace zwaan::native::spec

@@ -124,7 +124,7 @@ SpecStatus SpecDraftRunner::run_eagle3_step(
         cpu_be_, c2, lg,
         {{qt, std::move(q_out)}, {kt, std::move(k_all)}, {vt, std::move(v_all)}, {mt, std::move(mask_host)}, {st, std::move(sa_out)}},
         {{lg, draft_lg.data()}, {h_next, h_buf.data()}},
-        err_out);
+        err_out, &pool_);
     ggml_free(c2);
     if (!ok) { return SpecStatus::InternalError; }
     if (!detail::check_finite(draft_lg.data(), draft_lg.size()) || !detail::check_finite(h_buf.data(), h_buf.size())) {
@@ -195,7 +195,7 @@ SpecStatus SpecDraftRunner::run_gemma4_step(
         ggml_tensor * hh = ggml_new_tensor_2d(c0, GGML_TYPE_F32, nb, static_cast<int64_t>(n_tokens));
         ggml_tensor * pr = ggml_mul_mat(c0, nextn_proj_pre_, ggml_concat(c0, xe, hh, 0));
         std::vector<float> hv(inp_h, inp_h + n_tokens * static_cast<size_t>(nb));
-        const bool ok = detail::compute_and_extract(cpu_be_, c0, pr, {{xe, std::move(embd_host)}, {hh, std::move(hv)}}, {{pr, cur_h.data()}}, err_out);
+        const bool ok = detail::compute_and_extract(cpu_be_, c0, pr, {{xe, std::move(embd_host)}, {hh, std::move(hv)}}, {{pr, cur_h.data()}}, err_out, &pool_);
         ggml_free(c0);
         if (!ok) { return SpecStatus::InternalError; }
     }
@@ -272,7 +272,7 @@ SpecStatus SpecDraftRunner::run_gemma4_step(
             cpu_be_, c2, out_l,
             {{xl, cur_h}, {qt, std::move(q_out)}, {kt, std::move(k_all)}, {vt, std::move(v_all)}, {mt, std::move(mask_host)}},
             {{out_l, next_h.data()}},
-            err_out);
+            err_out, &pool_);
         ggml_free(c2);
         if (!ok) { return SpecStatus::InternalError; }
         cur_h.swap(next_h);
@@ -286,7 +286,7 @@ SpecStatus SpecDraftRunner::run_gemma4_step(
     ggml_tensor * hn = ggml_mul_mat(cf, nextn_proj_post_, rn);
     std::vector<float> lg_buf(static_cast<size_t>(info_.n_draft_vocab) * n_tokens);
     std::vector<float> hn_buf(static_cast<size_t>(nb) * n_tokens);
-    const bool ok = detail::compute_and_extract(cpu_be_, cf, lg, {{xl, std::move(cur_h)}}, {{lg, lg_buf.data()}, {hn, hn_buf.data()}}, err_out);
+    const bool ok = detail::compute_and_extract(cpu_be_, cf, lg, {{xl, std::move(cur_h)}}, {{lg, lg_buf.data()}, {hn, hn_buf.data()}}, err_out, &pool_);
     ggml_free(cf);
     if (!ok) { return SpecStatus::InternalError; }
     if (!detail::check_finite(lg_buf.data(), lg_buf.size()) || !detail::check_finite(hn_buf.data(), hn_buf.size())) {

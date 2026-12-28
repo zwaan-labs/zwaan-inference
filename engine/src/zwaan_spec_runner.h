@@ -2,6 +2,7 @@
 // Zwaan Native Speculative Draft Sidecar Runner (EAGLE-3 & Gemma-4 Assistant) — D-SUB-4(e).
 // Zero llama.cpp dependencies (pure libggml + NativeGgufModel).
 
+#include "zwaan_buffer_pool.h"
 #include "zwaan_gguf_loader.h"
 #include "zwaan_spec.h"
 #include "ggml.h"
@@ -62,6 +63,7 @@ struct SpecModelInfo {
     int32_t           n_ff                 = 0;
     int32_t           n_extract_layers     = 0;
     int32_t           extract_layers[3]    = {0, 0, 0};
+    std::string       extract_layers_source;
     int32_t           sliding_window       = 0;
     float             rms_eps              = 1e-5f;
     float             rope_freq_base       = 10000.0f;
@@ -120,6 +122,7 @@ public:
     SpecStatus rollback_seq(int32_t seq_id, int32_t n_past, int32_t * out_pos_max, std::string & err_out);
     SpecStatus reset_seq(int32_t seq_id, std::string & err_out);
     int32_t    seq_pos_max(int32_t seq_id) const;
+    BufferPoolStats pool_stats() const { return pool_.stats(); }
 
 private:
     struct SeqKv {
@@ -161,6 +164,7 @@ private:
     ggml_backend_t                   cpu_be_  = nullptr;
     ggml_context *                   wctx_    = nullptr;
     ggml_backend_buffer_t            wbuf_    = nullptr;
+    ZwaanBufferPool                  pool_{0};
 
     ggml_tensor * tok_embd_        = nullptr;
     ggml_tensor * output_          = nullptr;
@@ -193,7 +197,8 @@ bool compute_and_extract(
     ggml_tensor *                                                     root,
     const std::vector<std::pair<ggml_tensor *, std::vector<float>>> & inputs,
     const std::vector<std::pair<ggml_tensor *, float *>> &            outputs,
-    std::string &                                                     err_out);
+    std::string &                                                     err_out,
+    ZwaanBufferPool *                                                 pool = nullptr);
 bool build_causal_mask_f32(
     size_t               n_tokens,
     const int32_t *      positions,

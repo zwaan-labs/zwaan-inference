@@ -208,6 +208,130 @@ ZWAAN_EXT_API zwaan_status_t zwaan_spec_ngram_generate(
     size_t *                          out_n_generated,
     zwaan_spec_ngram_stats_t *        out_stats);
 
+/* ---------- Additive v2 Adaptive Speculative Session C99 ABI ----------
+ * Preserves ZWAAN_SPEC_ABI_VERSION == 1u and all 14 v1 symbols unchanged.
+ * Default mode is ZWAAN_SPEC_MODE_OFF (zero overhead); adaptive-auto is opt-in.
+ */
+
+#define ZWAAN_SPEC_SESSION_ABI_VERSION 2u
+
+typedef struct zwaan_spec_session zwaan_spec_session_t;
+
+typedef enum zwaan_spec_method {
+    ZWAAN_SPEC_METHOD_NONE             = 0,
+    ZWAAN_SPEC_METHOD_NGRAM            = 1,
+    ZWAAN_SPEC_METHOD_NATIVE_MTP       = 2,
+    ZWAAN_SPEC_METHOD_EAGLE3           = 3,
+    ZWAAN_SPEC_METHOD_GEMMA4_ASSISTANT = 4,
+    ZWAAN_SPEC_METHOD_DFLASH2          = 5
+} zwaan_spec_method_t;
+
+typedef enum zwaan_spec_mode {
+    ZWAAN_SPEC_MODE_OFF   = 0,
+    ZWAAN_SPEC_MODE_AUTO  = 1,
+    ZWAAN_SPEC_MODE_FORCE = 2
+} zwaan_spec_mode_t;
+
+typedef struct zwaan_spec_method_caps {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t method;                   /* zwaan_spec_method_t */
+    bool     admitted;
+    bool     requires_hidden_capture;
+    bool     supports_recurrent_target;
+    bool     requires_own_kv;
+    bool     has_d2t;
+    bool     has_pairwise_selector;
+    uint8_t  _pad[2];
+    int32_t  parallel_block_size;
+    int32_t  tap_layer_count;
+    int32_t  tap_layers[8];
+    uint64_t estimated_weight_bytes;
+    uint64_t estimated_kv_bytes;
+    uint64_t estimated_scratch_bytes;
+    char     name[32];
+    char     reject_reason[96];
+} zwaan_spec_method_caps_t;
+
+typedef struct zwaan_spec_session_params {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t mode;                     /* zwaan_spec_mode_t (default OFF=0) */
+    uint32_t forced_method;            /* zwaan_spec_method_t when mode==FORCE */
+    uint32_t disabled_mask;            /* bit (1u << method) disables method */
+    int32_t  max_draft_tokens;         /* default 4 (1..32) */
+    int32_t  hysteresis_pct;           /* default 5 (>=1) */
+    bool     allow_composition;        /* default false */
+    uint8_t  _pad[3];
+    size_t   max_extra_vram_bytes;     /* 0 => auto / budget cap */
+    size_t   max_extra_ram_bytes;      /* 0 => auto / budget cap */
+    int32_t  n_ctx;                    /* <= 0 defaults to 512 */
+    int32_t  n_seq_max;                /* <= 0 defaults to 1 */
+    int32_t  n_threads;                /* <= 0 defaults to 2 */
+    uint32_t _pad2;
+} zwaan_spec_session_params_t;
+
+typedef struct zwaan_spec_session_stats {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint32_t active_method;            /* zwaan_spec_method_t */
+    int32_t  active_k;
+    uint64_t output_tokens;
+    uint64_t draft_proposals;
+    uint64_t draft_accepted;
+    uint64_t verify_steps;
+    uint64_t rollback_calls;
+    uint64_t fallback_events;
+    uint64_t method_switches;
+    uint64_t composition_hits;
+    uint64_t draft_us;
+    uint64_t verify_us;
+    uint64_t rollback_us;
+    uint64_t xfer_us;
+    uint64_t total_us;
+    double   acceptance_rate;
+    double   committed_tok_s;
+    double   native_baseline_tok_s;
+    uint64_t pool_hits;
+    uint64_t pool_allocs;
+} zwaan_spec_session_stats_t;
+
+ZWAAN_EXT_API zwaan_status_t zwaan_spec_probe_capabilities(
+    zwaan_context_t *          ctx,
+    const char *               draft_gguf_path,
+    size_t                     max_extra_vram_bytes,
+    size_t                     max_extra_ram_bytes,
+    zwaan_spec_method_caps_t * out_caps,
+    size_t                     caps_cap,
+    size_t *                   out_count);
+
+ZWAAN_EXT_API zwaan_spec_session_params_t zwaan_spec_session_default_params(void);
+
+ZWAAN_EXT_API zwaan_status_t zwaan_spec_session_create(
+    zwaan_context_t *                   ctx,
+    const char *                        draft_gguf_path,
+    const zwaan_spec_session_params_t * params,
+    zwaan_spec_session_t **             out_session);
+
+ZWAAN_EXT_API void zwaan_spec_session_free(zwaan_spec_session_t * session);
+
+ZWAAN_EXT_API zwaan_status_t zwaan_spec_session_generate(
+    zwaan_spec_session_t *       session,
+    zwaan_seq_id_t               seq_id,
+    const zwaan_token_t *        prompt_tokens,
+    size_t                       n_prompt,
+    size_t                       max_new_tokens,
+    const zwaan_token_t *        stop_tokens,
+    size_t                       n_stop_tokens,
+    zwaan_token_t *              out_tokens,
+    size_t                       out_tokens_cap,
+    size_t *                     out_n_generated,
+    zwaan_spec_session_stats_t * out_stats);
+
+ZWAAN_EXT_API zwaan_status_t zwaan_spec_session_get_stats(
+    const zwaan_spec_session_t * session,
+    zwaan_spec_session_stats_t * out_stats);
+
 #ifdef __cplusplus
 }
 #endif

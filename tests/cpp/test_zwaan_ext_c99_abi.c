@@ -42,7 +42,7 @@ static void ext_close(ext_dl_t h) { if (h) dlclose(h); }
 static const char * ext_err(void) { const char * e = dlerror(); return e ? e : "dlopen failed"; }
 #endif
 
-static const char * const k_ext_symbols[51] = {
+static const char * const k_ext_symbols[57] = {
     /* encode (8) */
     "zwaan_encode_abi_version",
     "zwaan_encode_default_params",
@@ -99,7 +99,14 @@ static const char * const k_ext_symbols[51] = {
     /* spec ngram (3) */
     "zwaan_spec_ngram_default_params",
     "zwaan_spec_ngram_draft",
-    "zwaan_spec_ngram_generate"
+    "zwaan_spec_ngram_generate",
+    /* spec session v2 additive (6) */
+    "zwaan_spec_probe_capabilities",
+    "zwaan_spec_session_default_params",
+    "zwaan_spec_session_create",
+    "zwaan_spec_session_free",
+    "zwaan_spec_session_generate",
+    "zwaan_spec_session_get_stats"
 };
 
 #if defined(__linux__)
@@ -119,7 +126,8 @@ static int check_no_forbidden_phdr(struct dl_phdr_info * info, size_t size, void
 static int check_static_headers(void) {
     if (ZWAAN_ENGINE_ABI_VERSION != 1u || ZWAAN_ENCODE_ABI_VERSION != 1u ||
         ZWAAN_ENCDEC_ABI_VERSION != 1u || ZWAAN_MM_ABI_VERSION != 1u ||
-        ZWAAN_SPEC_ABI_VERSION != 1u || ZWAAN_DIFFUSION_ABI_VERSION != 1u) {
+        ZWAAN_SPEC_ABI_VERSION != 1u || ZWAAN_SPEC_SESSION_ABI_VERSION != 2u ||
+        ZWAAN_DIFFUSION_ABI_VERSION != 1u) {
         fprintf(stderr, "FAIL: unexpected ABI version constant\n");
         return 1;
     }
@@ -285,7 +293,7 @@ int main(int argc, char ** argv) {
 
     ext_close(h);
     if (rc == 0) {
-        printf("PASS: zwaan_native_ext C99 -pedantic ABI ok (51/51 symbols, 5/5+ngram ABI_MISMATCH, zero forbidden deps)\n");
+        printf("PASS: zwaan_native_ext C99 -pedantic ABI ok (57/57 symbols, 5/5+ngram ABI_MISMATCH, zero forbidden deps)\n");
     }
     return rc;
 }

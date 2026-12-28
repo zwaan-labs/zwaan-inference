@@ -3,6 +3,7 @@
 
 #include "zwaan_spec_runner.h"
 #include "zwaan_backend_loader.h"
+#include "ggml-alloc.h"
 
 #include <algorithm>
 #include <cmath>
@@ -113,9 +114,63 @@ bool compute_and_extract(
         ggml_tensor *                        root,
         const std::vector<std::pair<ggml_tensor *, std::vector<float>>> & inputs,
         const std::vector<std::pair<ggml_tensor *, float *>> &            outputs,
-        std::string &                        err_out) {
-    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        std::string &                        err_out,
+        ZwaanBufferPool *                    pool) {
+    ggml_backend_buffer_t fallback_buf = nullptr;
+    BufferHandle pooled{};
+    ggml_backend_buffer_t buf = nullptr;
+    if (pool) {
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(be);
+        const size_t align = std::max<size_t>(64u, ggml_backend_buft_get_alignment(buft));
+        size_t req = align;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (!t->view_src) {
+                req += ggml_backend_buft_get_alloc_size(buft, t) + align;
+            }
+        }
+        pooled = pool->acquire(BufferClass::TempExecHost, buft, req, be, true, &err_out);
+        if (pooled.valid() && pooled.buffer) {
+            ggml_tallocr ta = ggml_tallocr_new(pooled.buffer);
+            bool alloc_ok = true;
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+                if (!t->view_src && !t->data) {
+                    if (ggml_tallocr_alloc(&ta, t) != GGML_STATUS_SUCCESS) {
+                        alloc_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (alloc_ok) {
+                // Resolve view tensors after base allocations (views can chain).
+                bool progress = true;
+                while (progress) {
+                    progress = false;
+                    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+                        if (t->view_src && !t->data && t->view_src->data) {
+                            if (ggml_backend_view_init(t) != GGML_STATUS_SUCCESS) {
+                                alloc_ok = false;
+                                break;
+                            }
+                            progress = true;
+                        }
+                    }
+                    if (!alloc_ok) { break; }
+                }
+            }
+            if (alloc_ok) {
+                buf = pooled.buffer;
+            } else {
+                pool->release(pooled, be);
+                pooled = {};
+            }
+        }
+    }
     if (!buf) {
+        fallback_buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        buf = fallback_buf;
+    }
+    if (!buf) {
+        if (pooled.valid()) { pool->release(pooled, be); }
         err_out = "ggml_backend_alloc_ctx_tensors failed for draft graph";
         return false;
     }
@@ -126,7 +181,8 @@ bool compute_and_extract(
     }
     ggml_context * gctx = ggml_init({ggml_tensor_overhead() * 16u + ggml_graph_overhead() + 4096u, nullptr, true});
     if (!gctx) {
-        ggml_backend_buffer_free(buf);
+        if (fallback_buf) { ggml_backend_buffer_free(fallback_buf); }
+        if (pooled.valid()) { pool->release(pooled, be); }
         err_out = "ggml_init failed for draft cgraph";
         return false;
     }
@@ -147,7 +203,8 @@ bool compute_and_extract(
         err_out = "ggml_backend_graph_compute failed for draft graph";
     }
     ggml_free(gctx);
-    ggml_backend_buffer_free(buf);
+    if (fallback_buf) { ggml_backend_buffer_free(fallback_buf); }
+    if (pooled.valid()) { pool->release(pooled, be); }
     return st == GGML_STATUS_SUCCESS;
 }
 
@@ -176,6 +233,7 @@ SpecDraftRunner::~SpecDraftRunner() {
 }
 
 void SpecDraftRunner::free_resources() {
+    pool_.destroy_all();
     if (wbuf_) { ggml_backend_buffer_free(wbuf_); wbuf_ = nullptr; }
     if (wctx_) { ggml_free(wctx_); wctx_ = nullptr; }
     if (cpu_be_) { ggml_backend_free(cpu_be_); cpu_be_ = nullptr; }
@@ -296,9 +354,16 @@ SpecStatus SpecDraftRunner::load(
             err_out = "EAGLE3 requires block_count == 1";
             return SpecStatus::InvalidArgument;
         }
-        const auto ext_l = g.kv_i64_array(kv_key(arch_s, "extract_layers"));
+        // Match upstream llama.cpp 1579b02 (%s.target_layers) first, fallback to legacy extract_layers.
+        auto ext_l = g.kv_i64_array(kv_key(arch_s, "target_layers"));
+        if (ext_l) {
+            info.extract_layers_source = "target_layers";
+        } else {
+            ext_l = g.kv_i64_array(kv_key(arch_s, "extract_layers"));
+            if (ext_l) { info.extract_layers_source = "extract_layers"; }
+        }
         if (!ext_l || ext_l->size() != 3u) {
-            err_out = "EAGLE3 requires exactly 3 entries in extract_layers";
+            err_out = "EAGLE3 requires exactly 3 entries in target_layers (or legacy extract_layers)";
             return SpecStatus::InvalidArgument;
         }
         info.n_extract_layers = 3;
@@ -545,7 +610,7 @@ SpecStatus SpecDraftRunner::encode_features(
     ggml_tensor * cur = info_.norm_before_fc ? detail::rms_norm_op(ctx, inp, enc_output_norm_, info_.rms_eps) : inp;
     cur = ggml_mul_mat(ctx, fc_, cur);
     std::vector<float> in_vec(target_hidden, target_hidden + n_tokens * exp_in);
-    const bool ok = detail::compute_and_extract(cpu_be_, ctx, cur, {{inp, std::move(in_vec)}}, {{cur, out_g_embd}}, err_out);
+    const bool ok = detail::compute_and_extract(cpu_be_, ctx, cur, {{inp, std::move(in_vec)}}, {{cur, out_g_embd}}, err_out, &pool_);
     ggml_free(ctx);
     if (!ok) { return SpecStatus::InternalError; }
     if (!detail::check_finite(out_g_embd, n_tokens * exp_out)) {

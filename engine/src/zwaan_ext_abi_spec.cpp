@@ -2,6 +2,7 @@
 // Zero libllama dependency; exception firewall + versioned POD validation.
 
 #include "zwaan_spec.h"
+#include "zwaan_spec_framework.h"
 #include "zwaan_spec_ngram.h"
 #include "zwaan_spec_runner.h"
 #include "zwaan_native_abi_internal.h"
@@ -17,6 +18,10 @@ using namespace zwaan::native::spec;
 
 struct zwaan_spec_context {
     std::unique_ptr<SpecDraftRunner> runner;
+};
+
+struct zwaan_spec_session {
+    std::unique_ptr<SpecSession> session;
 };
 
 namespace {
@@ -447,6 +452,200 @@ ZWAAN_EXT_API zwaan_status_t zwaan_spec_ngram_generate(
         set_spec_err("unknown exception in zwaan_spec_ngram_generate");
         return ZWAAN_STATUS_INTERNAL_ERROR;
     }
+}
+
+} // extern "C"
+
+/* ---------- Additive v2 Adaptive Speculative Session C99 ABI ---------- */
+
+namespace {
+
+template <typename T>
+bool check_v2_pod(const T * p, const char * name) {
+    if (!p) { return true; }
+    if (p->abi_version != ZWAAN_SPEC_SESSION_ABI_VERSION || p->struct_size < sizeof(T)) {
+        set_spec_err(std::string("ABI v2 mismatch in ") + name + " (abi=" +
+                     std::to_string(p->abi_version) + ", size=" + std::to_string(p->struct_size) + ")");
+        return false;
+    }
+    return true;
+}
+
+template <typename T>
+bool check_v2_pod_out(T * p, const char * name) {
+    if (!p) { set_spec_err(std::string("null output pointer: ") + name); return false; }
+    if (p->abi_version != 0 && p->abi_version != ZWAAN_SPEC_SESSION_ABI_VERSION) {
+        set_spec_err(std::string("ABI v2 mismatch in output ") + name);
+        return false;
+    }
+    if (p->struct_size != 0 && p->struct_size < sizeof(T)) {
+        set_spec_err(std::string("struct_size too small in output ") + name);
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+extern "C" {
+
+ZWAAN_EXT_API zwaan_status_t zwaan_spec_probe_capabilities(
+        zwaan_context_t *          ctx,
+        const char *               draft_gguf_path,
+        size_t                     max_extra_vram_bytes,
+        size_t                     max_extra_ram_bytes,
+        zwaan_spec_method_caps_t * out_caps,
+        size_t                     caps_cap,
+        size_t *                   out_count) {
+    clear_spec_err();
+    if (!ctx || !out_count) {
+        set_spec_err("null ctx or out_count in zwaan_spec_probe_capabilities");
+        return ZWAAN_STATUS_INVALID_ARGUMENT;
+    }
+    *out_count = 0;
+    try {
+        std::vector<SpecCapabilities> caps;
+        std::string err;
+        const SpecStatus st = SpecCapabilityRegistry::probe(
+            ctx, draft_gguf_path, max_extra_vram_bytes, max_extra_ram_bytes, caps, err);
+        if (st != SpecStatus::Ok) { set_spec_err(err); return map_spec_status(st); }
+        *out_count = caps.size();
+        if (out_caps && caps_cap > 0) {
+            const size_t n = std::min(caps_cap, caps.size());
+            for (size_t i = 0; i < n; ++i) {
+                auto & dst = out_caps[i];
+                if (!check_v2_pod_out(&dst, "zwaan_spec_method_caps_t")) {
+                    return ZWAAN_STATUS_ABI_MISMATCH;
+                }
+                const auto & src = caps[i];
+                std::memset(&dst, 0, sizeof(dst));
+                dst.struct_size               = sizeof(zwaan_spec_method_caps_t);
+                dst.abi_version               = ZWAAN_SPEC_SESSION_ABI_VERSION;
+                dst.method                    = static_cast<uint32_t>(src.method);
+                dst.admitted                  = src.admitted;
+                dst.requires_hidden_capture   = src.requires_hidden_capture;
+                dst.supports_recurrent_target = src.supports_recurrent_target;
+                dst.requires_own_kv           = src.requires_own_kv;
+                dst.has_d2t                   = src.has_d2t;
+                dst.has_pairwise_selector     = src.has_pairwise_selector;
+                dst.parallel_block_size       = src.parallel_block_size;
+                dst.tap_layer_count           = static_cast<int32_t>(std::min<size_t>(8u, src.tap_layer_ids.size()));
+                for (int32_t t = 0; t < dst.tap_layer_count; ++t) {
+                    dst.tap_layers[t] = src.tap_layer_ids[static_cast<size_t>(t)];
+                }
+                dst.estimated_weight_bytes  = src.estimated_weight_bytes;
+                dst.estimated_kv_bytes      = src.estimated_kv_bytes;
+                dst.estimated_scratch_bytes = src.estimated_scratch_bytes;
+                const char * mname = spec_method_name(src.method);
+                std::strncpy(dst.name, mname, sizeof(dst.name) - 1);
+                std::strncpy(dst.reject_reason, src.reject_reason.c_str(), sizeof(dst.reject_reason) - 1);
+            }
+        }
+        return ZWAAN_STATUS_OK;
+    } catch (const std::exception & e) {
+        set_spec_err(std::string("exception in zwaan_spec_probe_capabilities: ") + e.what());
+        return ZWAAN_STATUS_INTERNAL_ERROR;
+    } catch (...) {
+        set_spec_err("unknown exception in zwaan_spec_probe_capabilities");
+        return ZWAAN_STATUS_INTERNAL_ERROR;
+    }
+}
+
+ZWAAN_EXT_API zwaan_spec_session_params_t zwaan_spec_session_default_params(void) {
+    zwaan_spec_session_params_t p{};
+    p.struct_size       = sizeof(zwaan_spec_session_params_t);
+    p.abi_version       = ZWAAN_SPEC_SESSION_ABI_VERSION;
+    p.mode              = ZWAAN_SPEC_MODE_OFF;
+    p.forced_method     = ZWAAN_SPEC_METHOD_NONE;
+    p.disabled_mask     = 0;
+    p.max_draft_tokens  = 4;
+    p.hysteresis_pct    = 5;
+    p.allow_composition = false;
+    p.n_ctx             = 512;
+    p.n_seq_max         = 1;
+    p.n_threads         = 2;
+    return p;
+}
+
+ZWAAN_EXT_API zwaan_status_t zwaan_spec_session_create(
+        zwaan_context_t *                   ctx,
+        const char *                        draft_gguf_path,
+        const zwaan_spec_session_params_t * params,
+        zwaan_spec_session_t **             out_session) {
+    clear_spec_err();
+    if (!out_session) { set_spec_err("out_session must not be null"); return ZWAAN_STATUS_INVALID_ARGUMENT; }
+    *out_session = nullptr;
+    if (!check_v2_pod(params, "zwaan_spec_session_params_t")) { return ZWAAN_STATUS_ABI_MISMATCH; }
+    try {
+        const auto eff = params ? *params : zwaan_spec_session_default_params();
+        std::unique_ptr<SpecSession> sess;
+        std::string err;
+        const SpecStatus st = SpecSession::create(ctx, draft_gguf_path, eff, sess, err);
+        if (st != SpecStatus::Ok) { set_spec_err(err); return map_spec_status(st); }
+        *out_session = new zwaan_spec_session{std::move(sess)};
+        return ZWAAN_STATUS_OK;
+    } catch (const std::exception & e) {
+        set_spec_err(std::string("exception in zwaan_spec_session_create: ") + e.what());
+        return ZWAAN_STATUS_INTERNAL_ERROR;
+    } catch (...) {
+        set_spec_err("unknown exception in zwaan_spec_session_create");
+        return ZWAAN_STATUS_INTERNAL_ERROR;
+    }
+}
+
+ZWAAN_EXT_API void zwaan_spec_session_free(zwaan_spec_session_t * session) {
+    delete session;
+}
+
+ZWAAN_EXT_API zwaan_status_t zwaan_spec_session_generate(
+        zwaan_spec_session_t *       session,
+        zwaan_seq_id_t               seq_id,
+        const zwaan_token_t *        prompt_tokens,
+        size_t                       n_prompt,
+        size_t                       max_new_tokens,
+        const zwaan_token_t *        stop_tokens,
+        size_t                       n_stop_tokens,
+        zwaan_token_t *              out_tokens,
+        size_t                       out_tokens_cap,
+        size_t *                     out_n_generated,
+        zwaan_spec_session_stats_t * out_stats) {
+    clear_spec_err();
+    if (!session || !session->session) {
+        set_spec_err("null spec session");
+        return ZWAAN_STATUS_INVALID_ARGUMENT;
+    }
+    if (out_stats && !check_v2_pod_out(out_stats, "zwaan_spec_session_stats_t")) {
+        return ZWAAN_STATUS_ABI_MISMATCH;
+    }
+    try {
+        std::string err;
+        const zwaan_status_t st = session->session->generate(
+            seq_id, prompt_tokens, n_prompt, max_new_tokens, stop_tokens, n_stop_tokens,
+            out_tokens, out_tokens_cap, out_n_generated, out_stats, err);
+        if (st != ZWAAN_STATUS_OK) { set_spec_err(err); }
+        return st;
+    } catch (const std::exception & e) {
+        set_spec_err(std::string("exception in zwaan_spec_session_generate: ") + e.what());
+        return ZWAAN_STATUS_INTERNAL_ERROR;
+    } catch (...) {
+        set_spec_err("unknown exception in zwaan_spec_session_generate");
+        return ZWAAN_STATUS_INTERNAL_ERROR;
+    }
+}
+
+ZWAAN_EXT_API zwaan_status_t zwaan_spec_session_get_stats(
+        const zwaan_spec_session_t * session,
+        zwaan_spec_session_stats_t * out_stats) {
+    clear_spec_err();
+    if (!session || !session->session) {
+        set_spec_err("null spec session");
+        return ZWAAN_STATUS_INVALID_ARGUMENT;
+    }
+    if (!check_v2_pod_out(out_stats, "zwaan_spec_session_stats_t")) {
+        return ZWAAN_STATUS_ABI_MISMATCH;
+    }
+    session->session->get_stats(*out_stats);
+    return ZWAAN_STATUS_OK;
 }
 
 } // extern "C"

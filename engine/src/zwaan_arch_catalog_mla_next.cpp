@@ -469,8 +469,9 @@ ArchValidationResult validate_w4_dense_arch(const NativeGgufModel & model, Model
             w4.engram_pad_id >= static_cast<int32_t>(w4.engram_token_map.size())) {
             return fail_arch(a + " engram layers require valid engram.token_map and pad_token_id");
         }
-        if (!model.find_tensor("per_layer_token_embd.weight")) {
-            return fail_arch(a + " missing required per_layer_token_embd.weight for Engram PLE");
+        if (!model.find_tensor("per_layer_token_embd.weight") &&
+            !model.find_tensor("engram_embd.weight")) {
+            return fail_arch(a + " missing required per_layer_token_embd.weight / engram_embd.weight for Engram PLE");
         }
     }
 
@@ -679,7 +680,9 @@ MaterializeResult register_w4_dense_weights(
     if (auto r = opt("output_hc_base.weight",  offload_output, w4.hc_head_base);  !r) { return r; }
     if (auto r = opt("output_hc_scale.weight", offload_output, w4.hc_head_scale); !r) { return r; }
     if (auto r = opt("rope_freqs.weight",      gpu_layers > 0, w4.rope_freqs);    !r) { return r; }
-    if (auto r = opt("per_layer_token_embd.weight", false, ple_tok_embd);         !r) { return r; }
+    // G1/G8 fix: leave per_layer_token_embd.weight / engram_embd.weight unbound here so
+    // zwaan_weight_loader.cpp applies should_defer_ple_binding() uniformly to W4 Engram models.
+    ple_tok_embd = nullptr;
 
     base_layers.resize(static_cast<size_t>(arch.n_layers));
     w4.layers.resize(static_cast<size_t>(arch.n_layers));

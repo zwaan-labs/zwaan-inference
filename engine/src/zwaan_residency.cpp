@@ -39,7 +39,8 @@ int32_t parse_layer_index(const std::string & name) {
 
 bool is_ple_table_tensor(const std::string & name) {
     return name.find("per_layer_token_embd") != std::string::npos
-        || name.find("per_layer_embd") != std::string::npos;
+        || name.find("per_layer_embd") != std::string::npos
+        || name.find("engram_embd") != std::string::npos;
 }
 
 bool is_moe_expert_tensor(const std::string & name) {

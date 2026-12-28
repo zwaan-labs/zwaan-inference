@@ -13,6 +13,7 @@ get_filename_component(ZWAAN_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE
 option(ZWAAN_BUILD_REFERENCE "Build optional legacy llama.cpp reference adapter libraries (oracle/transition only)" OFF)
 option(ZWAAN_BUILD_LEGACY_ARGUS_LIBS "Build legacy libargus_* compatibility shared libraries" OFF)
 option(ZWAAN_BUILD_TESTS "Build standalone C++ verification tests and benches with header dep tracking" OFF)
+option(ZWAAN_ENABLE_IO_URING "Enable optional Linux io_uring runtime probe for Engram/PLE I/O (zero liburing link dep)" OFF)
 
 set(ZWAAN_GGML_INCLUDE_DIR "" CACHE PATH "Path to isolated GGML headers (zero llama.h required)")
 set(ZWAAN_GGML_LIB_DIR "" CACHE PATH "Path to built libggml shared libraries")
@@ -139,7 +140,10 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_memory_estimate.cpp
     src/zwaan_ple_io_platform.cpp
     src/zwaan_ple_io.cpp
+    src/zwaan_ple_cache.cpp
     src/zwaan_ple_storage.cpp
+    src/zwaan_engram_budget.cpp
+    src/zwaan_engram_io_ring.cpp
     src/zwaan_moe_streamer.cpp
     src/zwaan_expert_cache.cpp
     src/zwaan_expert_cache_groups.cpp
@@ -189,6 +193,9 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_mgpu_exec.cpp
 )
 target_compile_options(zwaan_native_runtime_objs PRIVATE ${ZWAAN_WARN_FLAGS})
+if(ZWAAN_ENABLE_IO_URING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(zwaan_native_runtime_objs PRIVATE ZWAAN_ENABLE_IO_URING=1)
+endif()
 target_include_directories(zwaan_native_runtime_objs
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
@@ -458,6 +465,7 @@ zwaan_configure_shared_target(zwaan_native_ext FALSE)
 if(ZWAAN_BUILD_TESTS)
     include("${ZWAAN_REPO_ROOT}/tests/cpp/CMakeLists.txt")
     zwaan_add_native_cpp_test(test_zwaan_z72_paged_kv "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zwaan_z72_paged_kv.cpp")
+    zwaan_add_native_cpp_test(test_zwaan_engram_async_io "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_engram_async_io.cpp")
     zwaan_add_native_cpp_test(test_zwaan_z9_mgpu "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zwaan_z9_mgpu.cpp")
     add_executable(test_zwaan_z8_format_quant
         "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z8_format_quant.cpp"

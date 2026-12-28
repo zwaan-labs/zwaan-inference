@@ -20,6 +20,10 @@
 #  include <fcntl.h>
 #  include <unistd.h>
 #endif
+#if defined(__linux__) && defined(ZWAAN_ENABLE_IO_URING)
+#  include <sys/syscall.h>
+#  include <linux/io_uring.h>
+#endif
 
 #if defined(_WIN32)
 #  include <malloc.h>
@@ -127,6 +131,25 @@ bool open_shards_uniform(
 
 #if defined(__linux__)
     (void) drop_page_cache;
+    // Optional compile-flagged Linux io_uring runtime probe: never requires liburing at link time;
+    // if io_uring_setup is blocked (seccomp/container) or unsupported, falls back cleanly to pread.
+#  if defined(ZWAAN_ENABLE_IO_URING)
+    if (chosen == PleIoBackendKind::PosixIoUring) {
+        struct io_uring_params params{};
+        const long ufd = ::syscall(SYS_io_uring_setup, 8u, &params);
+        if (ufd >= 0) {
+            (void) ::close(static_cast<int>(ufd));
+            // Runtime verified available; positional reads stay safely on uniform pread worker pool here.
+            chosen = PleIoBackendKind::PosixIoUring;
+        } else {
+            chosen = PleIoBackendKind::PosixPreadMtSortedDontNeed;
+        }
+    }
+#  else
+    if (chosen == PleIoBackendKind::PosixIoUring) {
+        chosen = PleIoBackendKind::PosixPreadMtSortedDontNeed;
+    }
+#  endif
     bool retry_buffered = false;
     bool retry_portable = false;
     for (int pass = 0; pass < 3; ++pass) {
@@ -249,11 +272,12 @@ bool open_shards_uniform(
         if (!restart) { break; }
     }
 #elif defined(_WIN32)
-    (void) use_o_direct;
     (void) drop_page_cache;
     (void) page_align;
+    bool try_unbuffered = (chosen == PleIoBackendKind::Win32OverlappedNoBuffering ||
+                           (chosen == PleIoBackendKind::Auto && use_o_direct));
     bool need_portable = (chosen == PleIoBackendKind::PortableFallback);
-    for (int pass = 0; pass < 2; ++pass) {
+    for (int pass = 0; pass < 3; ++pass) {
         close_all();
         if (need_portable) { chosen = PleIoBackendKind::PortableFallback; }
         bool restart = false;
@@ -279,15 +303,18 @@ bool open_shards_uniform(
                 if (err_out) { *err_out = "invalid UTF-8 shard path for PLE reader"; }
                 return false;
             }
+            const DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED |
+                                (try_unbuffered ? FILE_FLAG_NO_BUFFERING : 0u);
             HANDLE h = CreateFileW(
-                wpath.c_str(),
-                GENERIC_READ,
+                wpath.c_str(), GENERIC_READ,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                nullptr,
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS | FILE_FLAG_OVERLAPPED,
-                nullptr);
+                nullptr, OPEN_EXISTING, flags, nullptr);
             if (h == INVALID_HANDLE_VALUE) {
+                if (try_unbuffered && requested_backend == PleIoBackendKind::Auto) {
+                    try_unbuffered = false;
+                    restart = true;
+                    break;
+                }
                 close_all();
                 if (err_out) {
                     *err_out = "CreateFileW failed for PLE shard '" + spec.path + "': " +
@@ -296,7 +323,9 @@ bool open_shards_uniform(
                 return false;
             }
             sh.win_handle = h;
-            chosen = PleIoBackendKind::Win32Overlapped;
+            chosen = try_unbuffered
+                ? PleIoBackendKind::Win32OverlappedNoBuffering
+                : PleIoBackendKind::Win32Overlapped;
         }
         if (!restart) { break; }
     }

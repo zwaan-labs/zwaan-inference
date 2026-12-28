@@ -82,7 +82,7 @@ bool should_defer_ple_binding(
     uint64_t non_ple_host = 0;
     uint64_t moe_host = 0;
     for (const auto & td : gguf.tensors()) {
-        if (td.name == "per_layer_token_embd.weight") { continue; }
+        if (is_engram_table_tensor_name(td.name)) { continue; }
         const int64_t il = parse_blk_layer_idx(td.name);
         const bool is_exp = (il >= 0 && td.name.find("_exps") != std::string::npos);
         bool on_gpu = false;
@@ -226,6 +226,29 @@ MaterializeResult NativeWeightModel::materialize(
         return {true, {}};
     };
 
+    auto bind_ple_table_tensor = [&]() -> MaterializeResult {
+        const TensorDesc * ple_td = nullptr;
+        for (const char * nm : {"per_layer_token_embd.weight", "engram_embd.weight", "gemma3n.per_layer_token_embd.weight"}) {
+            if ((ple_td = model->gguf_->find_tensor(nm)) != nullptr) { break; }
+        }
+        if (!ple_td) {
+            return {false, "internal error: validated tensor missing: per_layer_token_embd.weight / engram_embd.weight"};
+        }
+        const bool defer_ple = should_defer_ple_binding(
+            *model->gguf_, *ple_td, options, has_gpu, gpu_layers, offload_output, offload_tok);
+        if (defer_ple) {
+            model->per_layer_tok_embd_ = create_ggml_tensor_from_desc(model->ggml_ctx_, *ple_td);
+            if (!model->per_layer_tok_embd_) {
+                return {false, "failed to create ggml_tensor header for '" + ple_td->name + "'"};
+            }
+            if (ggml_nbytes(model->per_layer_tok_embd_) != ple_td->nbytes) {
+                return {false, "ggml_nbytes mismatch for deferred '" + ple_td->name + "'"};
+            }
+            return {true, {}};
+        }
+        return register_tensor(ple_td->name, false, model->per_layer_tok_embd_);
+    };
+
     // Global tensors
 // [Z10F-W4-DENSE-BEGIN]
     if (is_z10f_w4_custom_arch(arch.kind)) {
@@ -236,6 +259,12 @@ MaterializeResult NativeWeightModel::materialize(
             register_tensor, model->tok_embd_, model->output_norm_, model->output_,
             model->per_layer_tok_embd_, model->layers_, *model->w4_weights_, tied);
         if (!wr) { return wr; }
+        if (!model->per_layer_tok_embd_ &&
+            (model->gguf_->find_tensor("per_layer_token_embd.weight") ||
+             model->gguf_->find_tensor("engram_embd.weight") ||
+             model->gguf_->find_tensor("gemma3n.per_layer_token_embd.weight"))) {
+            if (auto r = bind_ple_table_tensor(); !r) { return r; }
+        }
         model->stats_.tied_output_weight = tied;
         if (tied) { model->arch_.tie_word_embeddings = true; }
     } else
@@ -291,24 +320,8 @@ MaterializeResult NativeWeightModel::materialize(
         if (auto r = register_tensor("output.bias", offload_output, model->output_b_); !r) { return r; }
     }
     if (arch.ple_dim > 0 || arch.ple_ngram.enabled) {
-        const TensorDesc * ple_td = model->gguf_->find_tensor("per_layer_token_embd.weight");
-        if (!ple_td) {
-            return {false, "internal error: validated tensor missing: per_layer_token_embd.weight"};
-        }
-        const bool defer_ple = should_defer_ple_binding(
-            *model->gguf_, *ple_td, options, has_gpu, gpu_layers, offload_output, offload_tok);
-        if (defer_ple) {
-            // Leave per_layer_tok_embd_ unbound (header metadata only; data=nullptr, buffer=nullptr)
-            // so PleStorageTable serves rows directly via bounded sorted pread without mmap bloat.
-            model->per_layer_tok_embd_ = create_ggml_tensor_from_desc(model->ggml_ctx_, *ple_td);
-            if (!model->per_layer_tok_embd_) {
-                return {false, "failed to create ggml_tensor header for 'per_layer_token_embd.weight'"};
-            }
-            if (ggml_nbytes(model->per_layer_tok_embd_) != ple_td->nbytes) {
-                return {false, "ggml_nbytes mismatch for deferred 'per_layer_token_embd.weight'"};
-            }
-        } else if (auto r = register_tensor("per_layer_token_embd.weight", false, model->per_layer_tok_embd_); !r) {
-            return r;
+        if (!model->per_layer_tok_embd_) {
+            if (auto r = bind_ple_table_tensor(); !r) { return r; }
         }
         if (arch.ple_dim > 0) {
             if (auto r = register_tensor("per_layer_model_proj.weight", offload_output, model->per_layer_model_proj_); !r) { return r; }

@@ -753,7 +753,186 @@ void test_hybrid_plan_accepts_dense_plus_moe() {
     const auto plan = validate_hybrid_split_plan_caps(arch, lw, true, true, true, false, nullptr, &err);
     ZWAAN_CHECK(plan.supported);
     ggml_free(ctx);
+
+    MoESplitHybridExecutor hse;
+    hse.set_time_phases(true);
+    ZWAAN_CHECK(hse.timers().eval_tokens == 0 && hse.split_timers().eval_tokens == 0);
+    hse.reset_timers();
+    ZWAAN_CHECK(hse.timers().sync_calls == 0 && hse.split_timers().sync_calls == 0);
     std::puts("  [hybrid-plan-dense-plus-moe] OK");
+}
+
+void test_adaptive_promo_policy_and_freelist_metrics(const ScopedTempDir & tmp) {
+    // 1. Pure compute_adaptive_promo_budget() contract across small/large/slow/fast models.
+    {
+        AdaptivePromoInput in{};
+        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 0u);
+        in.total_main_cap = 1000u;
+        in.total_free_slots = 900u;
+        in.num_cached_layers = 40u;
+        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 5u); // unmeasured cold bootstrap (40/8)
+        in.num_cached_layers = 16u;
+        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 2u);
+        in.num_cached_layers = 2u;
+        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 2u);
+
+        // Measured DMA-bounded cold burst (60ms * 0.25 / 2ms = 7, capped at hard_max=20).
+        in.num_cached_layers = 40u;
+        in.step_ema_us = 60000.0;
+        in.dma_per_promo_ema_us = 2000.0;
+        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 7u);
+
+        // Ultra-fast DMA capped at hard_max = clamp(layers/2, 4, 32).
+        in.dma_per_promo_ema_us = 100.0;
+        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 20u);
+        in.num_cached_layers = 4u;
+        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 4u);
+        in.num_cached_layers = 128u;
+        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 32u);
+
+        // Queue depth backoff when promoter falls behind.
+        in.num_cached_layers = 40u;
+        in.dma_per_promo_ema_us = 2000.0;
+        in.prev_budget = 6u;
+        in.promo_queue_depth = 13u; // > 6*2
+        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 5u);
+        in.prev_budget = 1u;
+        in.promo_queue_depth = 10u;
+        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 1u);
+
+        // Hysteresis transition (free_ratio 0.15 -> 0.10 -> 0.05) and steady-state low churn.
+        in.prev_budget = 0u;
+        in.promo_queue_depth = 0u;
+        in.step_ema_us = 60000.0;
+        in.dma_per_promo_ema_us = 1000.0; // dma_cap = 15
+        in.total_free_slots = 150u;       // 0.15 -> ramp hi
+        const uint32_t b15 = compute_adaptive_promo_budget(in);
+        in.total_free_slots = 100u;       // 0.10 -> mid
+        const uint32_t b10 = compute_adaptive_promo_budget(in);
+        in.total_free_slots = 50u;        // 0.05 -> steady_max (2)
+        const uint32_t b05 = compute_adaptive_promo_budget(in);
+        ZWAAN_CHECK(b15 > b10 && b10 > b05 && b05 == 2u);
+        in.total_free_slots = 0u;
+        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 2u);
+        in.dma_per_promo_ema_us = 40000.0; // > 50% of 60ms step -> 1
+        ZWAAN_CHECK(compute_adaptive_promo_budget(in) == 1u);
+    }
+
+    // 2. Runtime adaptive mode vs explicit override + O(1) freelist & byte-weighted metrics.
+    ggml_backend_dev_t cpu_dev = find_cpu_dev();
+    ZWAAN_CHECK(cpu_dev != nullptr);
+    ggml_backend_t be = ggml_backend_dev_init(cpu_dev, nullptr);
+    const std::string path = tmp.file("mixed_quants.gguf");
+    std::unique_ptr<NativeWeightModel> model;
+    WeightMaterializeOptions wcfg{};
+    wcfg.use_mmap = false; wcfg.n_gpu_layers = 0;
+    ZWAAN_CHECK(NativeWeightModel::load(path, wcfg, model).ok);
+
+    // 2a. Explicit max_promos=0 pins to zero promotions (never enters adaptive mode).
+    {
+        ExpertCache ec;
+        ExpertCacheConfig cfg{};
+        cfg.mode = ExpertCacheMode::Lfu;
+        cfg.vram_reserve_bytes = 64ULL << 20;
+        cfg.lfu_explicit_max_promos = true;
+        cfg.lfu_max_promos_per_tok = 0u;
+        cfg.force_null_events_for_test = true;
+        ZWAAN_CHECK(ec.init(*model, cpu_dev, be, cfg));
+        ec.begin_decode_step(1);
+        int32_t ids[2] = {0, 1};
+        ec.observe_layer_decode(0, ids, 2, 0, 1);
+        ec.flush_promotions();
+        const auto st = ec.stats();
+        ZWAAN_CHECK(!st.adaptive_promo_enabled && st.adaptive_promo_budget == 0u);
+        ZWAAN_CHECK(st.promotions_enqueued == 0u && st.promotions_completed == 0u);
+        ZWAAN_CHECK(st.miss_bytes == 2u * st.groups[0].slot_bytes && st.hit_bytes == 0u);
+        ZWAAN_CHECK(st.byte_weighted_hit_rate() == 0.0 && st.promo_amortization() == 0.0);
+        ec.destroy();
+    }
+
+    // 2b. Default adaptive mode admits first-sight misses into free slots & preserves freelist invariant.
+    {
+        ExpertCache ec;
+        ExpertCacheConfig cfg{};
+        cfg.mode = ExpertCacheMode::Lfu;
+        cfg.vram_reserve_bytes = 64ULL << 20;
+        cfg.lfu_cooldown_tokens = 0u;
+        cfg.lfu_hysteresis = 1.0;
+        cfg.lfu_fair_layer_rr = false;
+        cfg.force_null_events_for_test = true;
+        ZWAAN_CHECK(ec.init(*model, cpu_dev, be, cfg));
+        const auto st0 = ec.stats();
+        ZWAAN_CHECK(st0.adaptive_promo_enabled);
+        uint32_t free_sum0 = 0u;
+        for (uint32_t g = 0; g < st0.num_groups; ++g) {
+            const uint32_t fc = ec.group_free_slots_count(static_cast<int32_t>(g));
+            ZWAAN_CHECK(fc == ec.main_capacity_for_group(static_cast<int32_t>(g)));
+            free_sum0 += fc;
+        }
+        ZWAAN_CHECK(free_sum0 == st0.capacity_slots);
+
+        // Inject promo failure -> slot must return to O(1) freelist.
+        ec.set_fail_next_promo_for_test(true);
+        ec.begin_decode_step(1);
+        int32_t ids[2] = {0, 1};
+        ec.observe_layer_decode(0, ids, 2, 0, 1);
+        ec.flush_promotions();
+        ZWAAN_CHECK(ec.stats().promotions_failed == 1u);
+        ZWAAN_CHECK(ec.group_free_slots_count(0) == ec.main_capacity_for_group(0));
+
+        // Drive enough steps to populate hits & promotions across heterogeneous groups.
+        for (uint64_t step = 2; step <= 18; ++step) {
+            ec.begin_decode_step(step);
+            for (int32_t l = 0; l < 9; ++l) {
+                int32_t pick[2] = {static_cast<int32_t>(step % 4), static_cast<int32_t>((step + 1) % 4)};
+                int32_t hits[2] = {-1, -1};
+                int32_t nh = 0;
+                for (int j = 0; j < 2; ++j) {
+                    const int32_t sl = ec.lookup_and_acquire(l, pick[j], true);
+                    if (sl >= 0) { hits[nh++] = sl; }
+                }
+                if (nh > 0) { ec.release_acquired_slots(hits, nh, nullptr, step, true); }
+                ec.observe_layer_decode(l, pick, 2, nh, step);
+            }
+            if (step % 2 == 0) { ec.flush_promotions(); }
+        }
+        ec.flush_promotions();
+        verify_group_slot_invariants(ec, true);
+        const auto st1 = ec.stats();
+        ZWAAN_CHECK(st1.adaptive_promo_budget >= 1u);
+        ZWAAN_CHECK(st1.promotions_completed > 0u && st1.hit_bytes > 0u && st1.miss_bytes > 0u);
+        uint64_t g_hb = 0, g_mb = 0;
+        for (uint32_t g = 0; g < st1.num_groups; ++g) {
+            const auto & gs = st1.groups[g];
+            g_hb += gs.hit_bytes;
+            g_mb += gs.miss_bytes;
+            ZWAAN_CHECK(ec.group_free_slots_count(static_cast<int32_t>(g)) + gs.resident_slots ==
+                        ec.main_capacity_for_group(static_cast<int32_t>(g)));
+        }
+        ZWAAN_CHECK(g_hb == st1.hit_bytes && g_mb == st1.miss_bytes);
+        const double expect_bhr = static_cast<double>(g_hb) / static_cast<double>(g_hb + g_mb);
+        const double expect_amort = static_cast<double>(g_hb) / static_cast<double>(st1.promo_bytes);
+        const double expect_fill = static_cast<double>(st1.resident_slots) / static_cast<double>(st1.capacity_slots);
+        ZWAAN_CHECK(std::fabs(st1.byte_weighted_hit_rate() - expect_bhr) < 1e-12);
+        ZWAAN_CHECK(std::fabs(st1.promo_amortization() - expect_amort) < 1e-12);
+        ZWAAN_CHECK(std::fabs(st1.fill_ratio() - expect_fill) < 1e-12);
+        ZWAAN_CHECK(std::fabs(st1.effective_promos_per_tok() - st1.promos_per_tok()) < 1e-12);
+
+        std::string rerr;
+        ZWAAN_CHECK(ec.resize_slots(16u, &rerr));
+        ec.flush_promotions();
+        for (uint32_t g = 0; g < st1.num_groups; ++g) {
+            ZWAAN_CHECK(ec.group_free_slots_count(static_cast<int32_t>(g)) + ec.stats().groups[g].resident_slots ==
+                        ec.main_capacity_for_group(static_cast<int32_t>(g)));
+        }
+        ZWAAN_CHECK(ec.resize_slots(0u, &rerr));
+        for (uint32_t g = 0; g < st1.num_groups; ++g) {
+            ZWAAN_CHECK(ec.group_free_slots_count(static_cast<int32_t>(g)) == 0u);
+        }
+        ec.destroy();
+    }
+    ggml_backend_free(be);
+    std::puts("  [adaptive-promo-freelist-metrics] OK");
 }
 
 } // namespace
@@ -764,6 +943,7 @@ int main() {
     test_mixed_quants_fused_shapes_and_release(tmp);
     test_dense_moe_interleaved_and_parity(tmp);
     test_hybrid_plan_accepts_dense_plus_moe();
+    test_adaptive_promo_policy_and_freelist_metrics(tmp);
     std::puts("ALL Z10F HETEROGENEOUS EXPERT CACHE & SPLIT GROUP TESTS PASSED");
     return 0;
 }

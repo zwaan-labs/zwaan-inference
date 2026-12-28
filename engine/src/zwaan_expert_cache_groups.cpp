@@ -61,6 +61,100 @@ bool ExpertGroupKey::operator==(const ExpertGroupKey & o) const {
            ds_stride == o.ds_stride;
 }
 
+uint32_t compute_adaptive_promo_budget(const AdaptivePromoInput & in) {
+    if (in.total_main_cap == 0u || in.num_cached_layers == 0u) {
+        return 0u;
+    }
+    constexpr uint32_t kSteadyMax = 2u;
+    const uint32_t hard_max = std::clamp<uint32_t>(in.num_cached_layers / 2u, 4u, 32u);
+    const double free_ratio = static_cast<double>(in.total_free_slots) /
+                              static_cast<double>(in.total_main_cap);
+    uint32_t dma_cap = 0u;
+    if (in.dma_per_promo_ema_us > 0.0 && in.step_ema_us > 0.0) {
+        const double frac = std::clamp(in.target_dma_frac, 0.05, 0.50);
+        const double est = std::floor((in.step_ema_us * frac) / in.dma_per_promo_ema_us);
+        const double bounded = std::clamp(est, 1.0, static_cast<double>(hard_max));
+        dma_cap = static_cast<uint32_t>(bounded);
+    } else {
+        dma_cap = std::min<uint32_t>(hard_max, std::max<uint32_t>(kSteadyMax, in.num_cached_layers / 8u));
+    }
+    const uint32_t ref_prev = (in.prev_budget > 0u) ? in.prev_budget : dma_cap;
+    if (in.promo_queue_depth > ref_prev * 2u) {
+        dma_cap = (ref_prev > 1u) ? (ref_prev - 1u) : 1u;
+    }
+    if (free_ratio > 0.15) {
+        return dma_cap;
+    }
+    if (free_ratio > 0.05) {
+        const double alpha = (free_ratio - 0.05) / 0.10;
+        const uint32_t hi = std::max<uint32_t>(kSteadyMax, dma_cap);
+        const double target = static_cast<double>(kSteadyMax) +
+                              alpha * static_cast<double>(hi - kSteadyMax);
+        return std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(target)), 1u, dma_cap);
+    }
+    if (in.dma_per_promo_ema_us > 0.0 && in.step_ema_us > 0.0 &&
+        in.dma_per_promo_ema_us > in.step_ema_us * 0.5) {
+        return 1u;
+    }
+    return kSteadyMax;
+}
+
+void ExpertCache::rebuild_free_slots_locked() {
+    for (auto & gp : groups_) {
+        if (!gp) { continue; }
+        gp->free_slots.clear();
+        if (!gp->active || !slots_ || gp->main_cap == 0u) { continue; }
+        gp->free_slots.reserve(gp->main_cap);
+        // Push in reverse order so pop_back() hands out lowest main slot indices first.
+        for (uint32_t j = gp->main_cap; j > 0u; --j) {
+            const uint32_t si = gp->slot_base + (j - 1u);
+            if (si < slots_count_ &&
+                static_cast<ExpertSlotState>(slots_[si].state.load(std::memory_order_acquire)) == ExpertSlotState::Free) {
+                gp->free_slots.push_back(si);
+            }
+        }
+    }
+}
+
+uint32_t ExpertCache::group_free_slots_count(int32_t group_id) const {
+    if (group_id < 0 || static_cast<size_t>(group_id) >= groups_.size() || !groups_[static_cast<size_t>(group_id)]) {
+        return 0u;
+    }
+    std::lock_guard<std::mutex> lk(promo_mu_);
+    return static_cast<uint32_t>(groups_[static_cast<size_t>(group_id)]->free_slots.size());
+}
+
+void ExpertCache::update_adaptive_promo_budget() {
+    uint32_t total_free = 0u;
+    uint32_t total_main = 0u;
+    uint32_t cached_layers = 0u;
+    for (uint32_t il = 0; il < n_layers_; ++il) {
+        if (group_for_layer(static_cast<int32_t>(il)) >= 0) { cached_layers++; }
+    }
+    double dma_ema = 0.0;
+    uint32_t qdepth = 0u;
+    {
+        std::lock_guard<std::mutex> lk(promo_mu_);
+        for (const auto & gp : groups_) {
+            if (gp && gp->active) {
+                total_free += static_cast<uint32_t>(gp->free_slots.size());
+                total_main += gp->main_cap;
+            }
+        }
+        dma_ema = dma_per_promo_ema_us_;
+        qdepth = static_cast<uint32_t>(promo_q_.size()) + promo_inflight_;
+    }
+    AdaptivePromoInput ain{};
+    ain.step_ema_us = step_ema_us_;
+    ain.dma_per_promo_ema_us = dma_ema;
+    ain.total_free_slots = total_free;
+    ain.total_main_cap = total_main;
+    ain.num_cached_layers = cached_layers;
+    ain.prev_budget = last_adaptive_budget_.load(std::memory_order_relaxed);
+    ain.promo_queue_depth = qdepth;
+    last_adaptive_budget_.store(compute_adaptive_promo_budget(ain), std::memory_order_relaxed);
+}
+
 ExpertCacheGroupBudgetOutput compute_grouped_expert_cache_budget(const ExpertCacheGroupBudgetInput & in) {
     ExpertCacheGroupBudgetOutput out{};
     const size_t K = in.groups.size();
@@ -531,6 +625,12 @@ void ExpertCache::release_arena_with_reason(const char * reason, const std::stri
         gp->arena_vram_bytes = 0;
         gp->resident_slots.store(0, std::memory_order_release);
     }
+    {
+        std::lock_guard<std::mutex> lk(promo_mu_);
+        for (auto & gp : groups_) {
+            if (gp) { gp->free_slots.clear(); }
+        }
+    }
     active_.store(false, std::memory_order_release);
     capacity_slots_.store(0, std::memory_order_release);
     arena_vram_bytes_.store(0, std::memory_order_release);
@@ -643,6 +743,8 @@ ExpertCacheStats ExpertCache::stats() const {
     st.load_pin_ms               = load_pin_ms_;
     st.hits                      = hits_.load(std::memory_order_relaxed);
     st.misses                    = misses_.load(std::memory_order_relaxed);
+    st.hit_bytes                 = hit_bytes_.load(std::memory_order_relaxed);
+    st.miss_bytes                = miss_bytes_.load(std::memory_order_relaxed);
     st.all_k_hit_layers          = all_k_hits_.load(std::memory_order_relaxed);
     st.partial_hit_layers        = partial_hits_.load(std::memory_order_relaxed);
     st.zero_hit_layers           = zero_hits_.load(std::memory_order_relaxed);
@@ -658,6 +760,11 @@ ExpertCacheStats ExpertCache::stats() const {
     st.vram_pressure_shrinks     = vram_pressure_shrinks_.load(std::memory_order_relaxed);
     st.owner_violations          = decode_owner_.violations();
     st.tokens_observed           = tokens_obs_.load(std::memory_order_relaxed);
+    st.adaptive_promo_enabled    = adaptive_promo_active();
+    st.adaptive_promo_budget     = st.adaptive_promo_enabled
+        ? last_adaptive_budget_.load(std::memory_order_relaxed)
+        : (cfg_.meta_controller_enabled ? meta_ctrl_.current_params().promotion_budget_per_tok
+                                        : cfg_.lfu_max_promos_per_tok);
 
     st.groups.reserve(groups_.size());
     for (size_t g = 0; g < groups_.size(); ++g) {
@@ -682,6 +789,8 @@ ExpertCacheStats ExpertCache::stats() const {
         out_g.arena_vram_bytes     = gs.arena_vram_bytes;
         out_g.hits                 = gs.hits.load(std::memory_order_relaxed);
         out_g.misses               = gs.misses.load(std::memory_order_relaxed);
+        out_g.hit_bytes            = gs.hit_bytes.load(std::memory_order_relaxed);
+        out_g.miss_bytes           = gs.miss_bytes.load(std::memory_order_relaxed);
         out_g.evictions            = gs.evictions.load(std::memory_order_relaxed);
         out_g.promotions_completed = gs.promos_done.load(std::memory_order_relaxed);
         out_g.promotions_failed    = gs.promos_fail.load(std::memory_order_relaxed);
@@ -724,6 +833,9 @@ std::string format_expert_cache_summary(const ExpertCacheStats & st) {
        << ",cpu_fb=" << st.fallback_cpu_layers
        << ",dense=" << st.dense_layers << ")"
        << " slots=" << st.resident_slots << "/" << st.capacity_slots
+       << " fill=" << st.fill_ratio()
+       << " byte_hr=" << st.byte_weighted_hit_rate()
+       << " amort=" << st.promo_amortization()
        << " arena_mib=" << (static_cast<double>(st.arena_vram_bytes) / (1024.0 * 1024.0))
        << " unused_mib=" << (static_cast<double>(st.unused_vram_bytes) / (1024.0 * 1024.0));
     return os.str();

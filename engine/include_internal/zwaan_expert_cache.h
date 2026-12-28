@@ -383,6 +383,20 @@ bool load_argetrc_v1_profile(
     ArgetrcProfile &    out,
     std::string *       err_out = nullptr);
 
+struct AdaptivePromoInput {
+    double   step_ema_us          = 0.0;  // Measured decode step wall EMA (0 = not yet measured)
+    double   dma_per_promo_ema_us = 0.0;  // Measured DMA time per promotion EMA (0 = not yet measured)
+    uint32_t total_free_slots     = 0;    // Current free main slots across active groups
+    uint32_t total_main_cap       = 0;    // Total main slot capacity across active groups
+    uint32_t num_cached_layers    = 0;    // Active cached MoE layers (model-proportional cap)
+    uint32_t prev_budget          = 0;    // Previous step budget (for smooth backoff/ramp)
+    uint32_t promo_queue_depth    = 0;    // Queued + inflight promoter jobs
+    double   target_dma_frac      = 0.25; // Max fraction of decode step spent on cold-fill DMA
+};
+
+// Pure measurement-driven per-token promotion budget (general across all MoE models).
+uint32_t compute_adaptive_promo_budget(const AdaptivePromoInput & in);
+
 struct ExpertCacheConfig {
     ExpertCacheMode mode                    = ExpertCacheMode::Off;
     std::string     profile_path;
@@ -396,7 +410,8 @@ struct ExpertCacheConfig {
     double          lfu_hysteresis          = 1.15;
     double          lfu_min_admit_score     = 1.5;
     uint32_t        lfu_cooldown_tokens     = 8;
-    uint32_t        lfu_max_promos_per_tok  = 2;
+    uint32_t        lfu_max_promos_per_tok  = 0;     // 0 + !lfu_explicit_max_promos => adaptive auto mode
+    bool            lfu_explicit_max_promos = false; // true honors lfu_max_promos_per_tok verbatim (incl. 0)
     bool            lfu_warm_start          = true;
     bool            lfu_fair_layer_rr       = true;
     uint32_t        lfu_fair_window_mult    = 3u;
@@ -428,6 +443,8 @@ struct ExpertGroupStats {
     uint64_t  arena_vram_bytes     = 0;
     uint64_t  hits                 = 0;
     uint64_t  misses               = 0;
+    uint64_t  hit_bytes            = 0;
+    uint64_t  miss_bytes           = 0;
     uint64_t  evictions            = 0;
     uint64_t  promotions_completed = 0;
     uint64_t  promotions_failed    = 0;
@@ -473,6 +490,8 @@ struct ExpertCacheStats {
     double          load_pin_ms              = 0.0;
     uint64_t        hits                     = 0;
     uint64_t        misses                   = 0;
+    uint64_t        hit_bytes                = 0;
+    uint64_t        miss_bytes               = 0;
     uint64_t        all_k_hit_layers         = 0;
     uint64_t        partial_hit_layers       = 0;
     uint64_t        zero_hit_layers          = 0;
@@ -488,6 +507,8 @@ struct ExpertCacheStats {
     uint64_t        vram_pressure_shrinks    = 0;
     uint64_t        owner_violations         = 0;
     uint64_t        tokens_observed          = 0;
+    uint32_t        adaptive_promo_budget    = 0;
+    bool            adaptive_promo_enabled   = false;
     std::vector<ExpertGroupStats> groups;
     std::vector<ExpertLayerStats> layers;
 
@@ -495,8 +516,21 @@ struct ExpertCacheStats {
         const uint64_t tot = hits + misses;
         return tot > 0 ? static_cast<double>(hits) / static_cast<double>(tot) : 0.0;
     }
+    double byte_weighted_hit_rate() const {
+        const uint64_t tot = hit_bytes + miss_bytes;
+        return tot > 0 ? static_cast<double>(hit_bytes) / static_cast<double>(tot) : 0.0;
+    }
+    double promo_amortization() const {
+        return promo_bytes > 0 ? static_cast<double>(hit_bytes) / static_cast<double>(promo_bytes) : 0.0;
+    }
+    double fill_ratio() const {
+        return capacity_slots > 0 ? static_cast<double>(resident_slots) / static_cast<double>(capacity_slots) : 0.0;
+    }
     double promos_per_tok() const {
         return tokens_observed > 0 ? static_cast<double>(promotions_completed) / static_cast<double>(tokens_observed) : 0.0;
+    }
+    double effective_promos_per_tok() const {
+        return promos_per_tok();
     }
 };
 
@@ -625,6 +659,7 @@ public:
     uint32_t shadow_capacity() const { return std::min(shadow_slots_, capacity_slots_.load(std::memory_order_acquire)); }
     uint32_t main_capacity_for_group(int32_t group_id) const;
     uint32_t shadow_capacity_for_group(int32_t group_id) const;
+    uint32_t group_free_slots_count(int32_t group_id) const;
     ExpertCachePolicy active_meta_policy() const { return meta_ctrl_.current_policy(); }
     ExpertCacheControlParams active_meta_params() const { return meta_ctrl_.current_params(); }
     MetaPolicyDecision update_meta_controller(const MetaCacheSignals & sig);
@@ -661,9 +696,12 @@ private:
         uint32_t              victim_scan_cursor = 0;
         uint32_t              shadow_cursor      = 0;
         uint64_t              arena_vram_bytes   = 0;
+        std::vector<uint32_t> free_slots; // O(1) main-slot freelist [slot_base, slot_base + main_cap), guarded by promo_mu_
         std::atomic<uint32_t> resident_slots{0};
         std::atomic<uint64_t> hits{0};
         std::atomic<uint64_t> misses{0};
+        std::atomic<uint64_t> hit_bytes{0};
+        std::atomic<uint64_t> miss_bytes{0};
         std::atomic<uint64_t> evictions{0};
         std::atomic<uint64_t> promos_done{0};
         std::atomic<uint64_t> promos_fail{0};
@@ -707,6 +745,12 @@ private:
     float decayed_lfu_score_mut(size_t idx, uint64_t step);
     void maybe_schedule_lfu_promo(int32_t layer, int32_t expert_id, uint64_t step);
     void sync_meta_and_shadow_after_resize();
+    void rebuild_free_slots_locked();
+    void update_adaptive_promo_budget();
+    bool adaptive_promo_active() const {
+        return cfg_.mode == ExpertCacheMode::Lfu && !cfg_.meta_controller_enabled &&
+               !cfg_.lfu_explicit_max_promos && cfg_.lfu_max_promos_per_tok == 0u;
+    }
 
     const NativeWeightModel * model_           = nullptr;
     ggml_backend_dev_t        gpu_dev_         = nullptr;
@@ -755,9 +799,13 @@ private:
     uint64_t                  cur_step_        = 0;
     uint32_t                  promos_this_step_ = 0;
     uint32_t                  shadow_slots_    = 0;
+    double                    step_ema_us_     = 0.0;
+    uint64_t                  last_step_t_us_  = 0;
+    double                    dma_per_promo_ema_us_ = 0.0; // guarded by promo_mu_
+    std::atomic<uint32_t>     last_adaptive_budget_{0};
     MetaAdaptiveExpertController meta_ctrl_{};
 
-    std::mutex                promo_mu_;
+    mutable std::mutex        promo_mu_;
     std::condition_variable   promo_cv_;
     std::condition_variable   promo_done_cv_;
     std::deque<PromoJob>      promo_q_;
@@ -780,6 +828,8 @@ private:
     double                    load_pin_ms_              = 0.0;
     std::atomic<uint64_t>     hits_{0};
     std::atomic<uint64_t>     misses_{0};
+    std::atomic<uint64_t>     hit_bytes_{0};
+    std::atomic<uint64_t>     miss_bytes_{0};
     std::atomic<uint64_t>     all_k_hits_{0};
     std::atomic<uint64_t>     partial_hits_{0};
     std::atomic<uint64_t>     zero_hits_{0};

@@ -924,6 +924,7 @@ ExecResult Qwen2Runner::create(
             const bool allow_hs = !(env_hs && std::strcmp(env_hs, "0") == 0);
             if (r->is_hybrid_ && allow_hs) {
                 auto hse = std::make_unique<MoESplitHybridExecutor>();
+                hse->set_time_phases(r->phase_timers_enabled_);
                 std::string se_err;
                 if (hse->init(model, r->expert_cache_.get(), r->ple_storage_active_ ? &r->ple_table_ : nullptr,
                               gpu_dev, r->gpu_backend_, r->cpu_backend_,

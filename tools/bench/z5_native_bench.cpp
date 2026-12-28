@@ -212,7 +212,7 @@ struct Options {
     int32_t expert_cache_slots = 0;
     int32_t expert_cache_overlap = 0;
     int32_t expert_cache_cooldown = 8;
-    int32_t expert_cache_max_promos = 2;
+    int32_t expert_cache_max_promos = -1; // -1 = measurement-driven adaptive auto mode; >=0 = explicit override
     double expert_cache_hyst = 1.15;
     double expert_cache_decay = 0.995;
     bool expert_cache_cold = false;
@@ -409,7 +409,13 @@ int main(int argc, char ** argv) {
     ccfg.expert_cache.lfu_hysteresis        = opt.expert_cache_hyst;
     ccfg.expert_cache.lfu_decay             = opt.expert_cache_decay;
     ccfg.expert_cache.lfu_cooldown_tokens   = static_cast<uint32_t>(std::max<int32_t>(0, opt.expert_cache_cooldown));
-    ccfg.expert_cache.lfu_max_promos_per_tok = static_cast<uint32_t>(std::max<int32_t>(0, opt.expert_cache_max_promos));
+    if (opt.expert_cache_max_promos >= 0) {
+        ccfg.expert_cache.lfu_explicit_max_promos = true;
+        ccfg.expert_cache.lfu_max_promos_per_tok  = static_cast<uint32_t>(opt.expert_cache_max_promos);
+    } else {
+        ccfg.expert_cache.lfu_explicit_max_promos = false;
+        ccfg.expert_cache.lfu_max_promos_per_tok  = 0u;
+    }
     ccfg.expert_cache.lfu_warm_start        = !opt.expert_cache_cold;
     ccfg.expert_cache.lfu_fair_layer_rr     = (opt.fair_rr != 0);
     ccfg.expert_cache.meta_controller_enabled = (opt.meta_ctrl != 0);
@@ -458,6 +464,7 @@ int main(int argc, char ** argv) {
         if (opt.phase_timers) { runner->reset_phase_timers(); }
         if (runner->expert_cache()) { runner->expert_cache()->reset_stats(); }
         if (runner->split_executor()) { runner->split_executor()->reset_timers(); }
+        if (runner->hybrid_split_executor()) { runner->hybrid_split_executor()->reset_timers(); }
         route_events = route_unique_sum = route_sel_sum = 0;
         const double swap0 = read_swap_used_mib();
         struct rusage ru0{}, ru1{};
@@ -581,11 +588,15 @@ int main(int argc, char ** argv) {
         const uint64_t d_hits = ms1.base.stage_hits >= ms0.base.stage_hits ? (ms1.base.stage_hits - ms0.base.stage_hits) : ms1.base.stage_hits;
         const uint64_t d_miss = ms1.base.stage_misses >= ms0.base.stage_misses ? (ms1.base.stage_misses - ms0.base.stage_misses) : ms1.base.stage_misses;
 
+        const char * trial_phase = (!opt.warmup && trial_idx == 0)
+            ? "cold_start"
+            : ((opt.warmup && trial_idx == 0) ? "warm_up" : "steady_state");
         std::ostringstream js;
         js << "{"
            << "\"engine\":\"zwaan_native\""
            << ",\"tag\":\"" << json_escape(opt.tag) << "\""
            << ",\"trial\":" << trial_idx
+           << ",\"trial_phase\":\"" << trial_phase << "\""
            << ",\"gpu\":\"" << json_escape(gpu_name) << "\""
            << ",\"sha256\":\"" << json_escape(opt.model_sha256) << "\""
            << ",\"arch\":\"" << json_escape(arch.arch_name) << "\""
@@ -734,8 +745,13 @@ int main(int argc, char ** argv) {
                << ",\"ec_stg_host_mib\":" << (static_cast<double>(ecs.staging_host_bytes) / (1024.0 * 1024.0))
                << ",\"ec_load_pin_ms\":" << ecs.load_pin_ms
                << ",\"ec_hit_rate\":" << ecs.hit_rate()
+               << ",\"ec_fill_ratio\":" << ecs.fill_ratio()
+               << ",\"ec_byte_weighted_hit_rate\":" << ecs.byte_weighted_hit_rate()
+               << ",\"ec_promo_amortization\":" << ecs.promo_amortization()
                << ",\"ec_hits\":" << ecs.hits
                << ",\"ec_misses\":" << ecs.misses
+               << ",\"ec_hit_bytes\":" << ecs.hit_bytes
+               << ",\"ec_miss_bytes\":" << ecs.miss_bytes
                << ",\"ec_allk\":" << ecs.all_k_hit_layers
                << ",\"ec_partial\":" << ecs.partial_hit_layers
                << ",\"ec_zero\":" << ecs.zero_hit_layers
@@ -744,11 +760,16 @@ int main(int argc, char ** argv) {
                << ",\"ec_promos_fail\":" << ecs.promotions_failed
                << ",\"ec_evictions\":" << ecs.evictions
                << ",\"ec_promo_tok\":" << ecs.promos_per_tok()
+               << ",\"ec_effective_promos_per_tok\":" << ecs.effective_promos_per_tok()
+               << ",\"ec_promo_budget\":" << ecs.adaptive_promo_budget
+               << ",\"ec_promo_budget_mode\":\"" << (ecs.adaptive_promo_enabled ? "adaptive" : (opt.meta_ctrl ? "meta" : "explicit")) << "\""
                << ",\"ec_promo_bytes\":" << ecs.promo_bytes
                << ",\"ec_promo_dma_ms\":" << (static_cast<double>(ecs.promo_dma_us) / 1000.0)
                << ",\"ec_evict_wait_ms\":" << (static_cast<double>(ecs.promo_wait_evict_us) / 1000.0)
+               << ",\"ec_promo_wait_evict_ms\":" << (static_cast<double>(ecs.promo_wait_evict_us) / 1000.0)
                << ",\"ec_null_sync_fallbacks\":" << ecs.null_event_sync_fallbacks
                << ",\"ec_vram_shrinks\":" << ecs.vram_pressure_shrinks
+               << ",\"ec_vram_pressure_shrinks\":" << ecs.vram_pressure_shrinks
                << ",\"ec_owner_violations\":" << ecs.owner_violations
                << ",\"ec_group_stats\":[";
             for (size_t g = 0; g < ecs.groups.size(); ++g) {
@@ -777,10 +798,16 @@ int main(int argc, char ** argv) {
             }
             js << "]";
         }
-        if (runner->split_executor()) {
-            const auto sdt = runner->split_executor()->timers();
-            js << ",\"sd_overlap\":" << (runner->split_executor()->overlap() ? 1 : 0)
-               << ",\"sd_io_vram_mib\":" << (static_cast<double>(runner->split_executor()->io_vram_bytes()) / (1024.0 * 1024.0))
+        if (runner->split_executor() || runner->hybrid_split_executor()) {
+            const bool is_hs = (runner->split_executor() == nullptr);
+            const auto sdt = is_hs ? runner->hybrid_split_executor()->split_timers()
+                                   : runner->split_executor()->timers();
+            const bool sd_ov = is_hs ? runner->hybrid_split_executor()->overlap()
+                                     : runner->split_executor()->overlap();
+            const uint64_t sd_io = is_hs ? runner->hybrid_split_executor()->io_vram_bytes()
+                                         : runner->split_executor()->io_vram_bytes();
+            js << ",\"sd_overlap\":" << (sd_ov ? 1 : 0)
+               << ",\"sd_io_vram_mib\":" << (static_cast<double>(sd_io) / (1024.0 * 1024.0))
                << ",\"sd_tokens\":" << sdt.eval_tokens
                << ",\"sd_total_ms\":" << (static_cast<double>(sdt.total_decode_us) / 1000.0)
                << ",\"sd_embd_ms\":" << (static_cast<double>(sdt.embd_h2d_us) / 1000.0)

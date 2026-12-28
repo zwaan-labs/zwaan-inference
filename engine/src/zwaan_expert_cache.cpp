@@ -92,7 +92,11 @@ void ExpertCache::destroy() {
     {
         std::lock_guard<std::mutex> lk(promo_mu_);
         in_flight_promo_.clear();
+        dma_per_promo_ema_us_ = 0.0;
     }
+    step_ema_us_ = 0.0;
+    last_step_t_us_ = 0;
+    last_adaptive_budget_.store(0u, std::memory_order_relaxed);
     active_.store(false, std::memory_order_release);
     n_layers_ = 0;
     n_experts_ = 0;
@@ -115,6 +119,8 @@ void ExpertCache::destroy() {
 void ExpertCache::reset_stats() {
     hits_.store(0, std::memory_order_relaxed);
     misses_.store(0, std::memory_order_relaxed);
+    hit_bytes_.store(0, std::memory_order_relaxed);
+    miss_bytes_.store(0, std::memory_order_relaxed);
     all_k_hits_.store(0, std::memory_order_relaxed);
     partial_hits_.store(0, std::memory_order_relaxed);
     zero_hits_.store(0, std::memory_order_relaxed);
@@ -133,6 +139,8 @@ void ExpertCache::reset_stats() {
         if (!gp) { continue; }
         gp->hits.store(0, std::memory_order_relaxed);
         gp->misses.store(0, std::memory_order_relaxed);
+        gp->hit_bytes.store(0, std::memory_order_relaxed);
+        gp->miss_bytes.store(0, std::memory_order_relaxed);
         gp->evictions.store(0, std::memory_order_relaxed);
         gp->promos_done.store(0, std::memory_order_relaxed);
         gp->promos_fail.store(0, std::memory_order_relaxed);
@@ -190,6 +198,12 @@ void ExpertCache::free_arena() {
         gp->shadow_slots = 0;
         gp->arena_vram_bytes = 0;
         gp->resident_slots.store(0, std::memory_order_release);
+    }
+    {
+        std::lock_guard<std::mutex> lk(promo_mu_);
+        for (auto & gp : groups_) {
+            if (gp) { gp->free_slots.clear(); }
+        }
     }
     capacity_slots_.store(0, std::memory_order_release);
     arena_vram_bytes_.store(0, std::memory_order_release);
@@ -705,6 +719,10 @@ bool ExpertCache::init(
     }
     pinned_on_load_ = pinned;
     resident_slots_.store(pinned, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(promo_mu_);
+        rebuild_free_slots_locked();
+    }
     load_pin_ms_ = static_cast<double>(now_us_ec() - t_pin0) / 1000.0;
     fail_next_promo_.store(cfg.fail_next_promo_for_test, std::memory_order_release);
     {

@@ -11,6 +11,7 @@
 #include "zwaan_arch_desc.h"
 #include "zwaan_expert_cache.h"
 #include "zwaan_kv_cache.h"
+#include "zwaan_moe_split_exec.h"
 #include "zwaan_paged_kv.h"
 #include "zwaan_ple_storage.h"
 #include "zwaan_qsa_ops.h"
@@ -152,9 +153,11 @@ public:
     bool                          ready() const { return ready_; }
     bool                          overlap() const { return overlap_cpu_gpu_; }
     void                          set_overlap(bool v) { overlap_cpu_gpu_ = v; }
+    void                          set_time_phases(bool v) { time_phases_ = v; }
     const HybridSplitPlan &       plan() const { return plan_; }
     const HybridSplitDecodeTimers & timers() const { return timers_; }
-    void                          reset_timers() { timers_ = HybridSplitDecodeTimers{}; }
+    const SplitDecodeTimers &     split_timers() const { return split_timers_; }
+    void                          reset_timers() { timers_ = HybridSplitDecodeTimers{}; split_timers_ = SplitDecodeTimers{}; }
     ggml_tensor *                 last_logits_tensor() const { return io_logits_; }
     int32_t                       max_mask_nkv() const { return max_mask_nkv_; }
     uint64_t                      io_vram_bytes() const;
@@ -245,6 +248,7 @@ private:
     ggml_backend_t            cpu_backend_         = nullptr;
     bool                      use_flash_attn_      = true;
     bool                      overlap_cpu_gpu_     = false;
+    bool                      time_phases_         = false;
     bool                      qsa_active_          = false;
     bool                      qsa_use_li_op_       = false;
     bool                      qsa_use_topk_mask_op_ = false;
@@ -268,6 +272,9 @@ private:
     HybridSplitPlan           plan_{};
     SingleThreadOwner         decode_owner_;
     HybridSplitDecodeTimers   timers_{};
+    SplitDecodeTimers         split_timers_{};
+    double                    pre_only_ema_us_     = 0.0;
+    double                    branch_no_cpu_ema_us_ = 0.0;
 
     // Persistent GPU IO staging.
     ggml_context *            io_ctx_              = nullptr;

@@ -227,7 +227,7 @@ void test_session_c99_v2_abi() {
     zwaan_spec_session_t * s_bad = nullptr;
     check(zwaan_spec_session_create(ctx, nullptr, &bad, &s_bad) == ZWAAN_STATUS_ABI_MISMATCH, "v2 ABI mismatch rejected");
 
-    // Probe detects Ngram (admitted) + NativeMtp (detected, unadmitted until C3 factory registers).
+    // Probe detects Ngram (admitted) + NativeMtp (auto-wired, admitted with PreNormFinal=-3 tap, 0 B weight).
     zwaan_spec_method_caps_t caps[4]{};
     size_t n_caps = 0;
     check(zwaan_spec_probe_capabilities(ctx, nullptr, 0, 0, caps, 4, &n_caps) == ZWAAN_STATUS_OK && n_caps >= 2,
@@ -235,9 +235,34 @@ void test_session_c99_v2_abi() {
     bool saw_ngram = false, saw_mtp = false;
     for (size_t i = 0; i < std::min<size_t>(n_caps, 4); ++i) {
         if (caps[i].method == ZWAAN_SPEC_METHOD_NGRAM && caps[i].admitted) { saw_ngram = true; }
-        if (caps[i].method == ZWAAN_SPEC_METHOD_NATIVE_MTP && !caps[i].admitted) { saw_mtp = true; }
+        if (caps[i].method == ZWAAN_SPEC_METHOD_NATIVE_MTP &&
+            caps[i].admitted &&
+            caps[i].tap_layer_count == 1 &&
+            caps[i].tap_layers[0] == -3 &&
+            caps[i].estimated_weight_bytes == 0) { saw_mtp = true; }
     }
-    check(saw_ngram && saw_mtp, "Ngram admitted and NativeMtp honestly flagged unregistered");
+    check(saw_ngram && saw_mtp, "Ngram and NativeMtp admitted (PreNormFinal=-3, mmap 0 B weights)");
+
+    // Tight max_extra_ram_bytes rejects NativeMtp in both probe and FORCE create.
+    zwaan_spec_method_caps_t caps_tight[4]{};
+    size_t n_caps_tight = 0;
+    check(zwaan_spec_probe_capabilities(ctx, nullptr, 0, 64, caps_tight, 4, &n_caps_tight) == ZWAAN_STATUS_OK && n_caps_tight >= 2,
+          "probe under tight RAM budget succeeds");
+    bool mtp_rejected = false;
+    for (size_t i = 0; i < std::min<size_t>(n_caps_tight, 4); ++i) {
+        if (caps_tight[i].method == ZWAAN_SPEC_METHOD_NATIVE_MTP && !caps_tight[i].admitted) {
+            mtp_rejected = true;
+        }
+    }
+    check(mtp_rejected, "probe rejects NativeMtp under tight max_extra_ram_bytes");
+
+    zwaan_spec_session_params_t fp_tight = zwaan_spec_session_default_params();
+    fp_tight.mode = ZWAAN_SPEC_MODE_FORCE;
+    fp_tight.forced_method = ZWAAN_SPEC_METHOD_NATIVE_MTP;
+    fp_tight.max_extra_ram_bytes = 64;
+    fp_tight.n_ctx = 128;
+    check(zwaan_spec_session_create(ctx, nullptr, &fp_tight, &s_bad) == ZWAAN_STATUS_ADMISSION_REJECTED,
+          "FORCE NativeMtp rejected under tight max_extra_ram_bytes");
 
     // Forced unavailable method rejected.
     zwaan_spec_session_params_t fp = zwaan_spec_session_default_params();
@@ -246,11 +271,11 @@ void test_session_c99_v2_abi() {
     check(zwaan_spec_session_create(ctx, nullptr, &fp, &s_bad) == ZWAAN_STATUS_ADMISSION_REJECTED,
           "FORCE unavailable DFlash2 rejected");
 
-    // OFF vs AUTO greedy parity (including EOS stop & ctx limit).
+    // OFF vs FORCE NativeMtp vs AUTO greedy parity (including EOS stop & ctx limit).
     const zwaan_token_t prompt[8] = {1, 4, 5, 6, 4, 5, 6, 4};
-    std::vector<zwaan_token_t> out_off(16, -1), out_auto(16, -1);
-    size_t n_off = 0, n_auto = 0;
-    zwaan_spec_session_stats_t st_off{}, st_auto{};
+    std::vector<zwaan_token_t> out_off(16, -1), out_mtp(16, -1), out_auto(16, -1);
+    size_t n_off = 0, n_mtp = 0, n_auto = 0;
+    zwaan_spec_session_stats_t st_off{}, st_mtp{}, st_auto{};
     {
         auto p = zwaan_spec_session_default_params();
         p.mode = ZWAAN_SPEC_MODE_OFF;
@@ -259,6 +284,21 @@ void test_session_c99_v2_abi() {
         check(zwaan_spec_session_generate(s, 0, prompt, 8, 16, nullptr, 0, out_off.data(), 16, &n_off, &st_off) == ZWAAN_STATUS_OK,
               "generate OFF ok");
         check(n_off == 16 && st_off.verify_steps == 0 && st_off.rollback_calls == 0, "OFF has zero spec overhead");
+        zwaan_spec_session_free(s);
+    }
+    check(zwaan_seq_reset(ctx, 0) == ZWAAN_STATUS_OK, "reset seq 0 for FORCE NativeMtp");
+    {
+        auto p = zwaan_spec_session_default_params();
+        p.mode = ZWAAN_SPEC_MODE_FORCE;
+        p.forced_method = ZWAAN_SPEC_METHOD_NATIVE_MTP;
+        p.max_draft_tokens = 2;
+        p.n_ctx = 128;
+        zwaan_spec_session_t * s = nullptr;
+        check(zwaan_spec_session_create(ctx, nullptr, &p, &s) == ZWAAN_STATUS_OK && s, "create FORCE NativeMtp session");
+        check(zwaan_spec_session_generate(s, 0, prompt, 8, 16, nullptr, 0, out_mtp.data(), 16, &n_mtp, &st_mtp) == ZWAAN_STATUS_OK,
+              "generate FORCE NativeMtp ok");
+        check(n_mtp == n_off && out_mtp == out_off && st_mtp.verify_steps > 0 && st_mtp.draft_proposals > 0,
+              "FORCE NativeMtp matches OFF verbatim and executed verify steps");
         zwaan_spec_session_free(s);
     }
     check(zwaan_seq_reset(ctx, 0) == ZWAAN_STATUS_OK, "reset seq 0");

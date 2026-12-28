@@ -93,13 +93,15 @@ AdaptiveSpecController::AdaptiveSpecController(AdaptiveSpecConfig cfg) : cfg_(cf
 }
 
 void AdaptiveSpecController::set_admitted_methods(const std::vector<SpecMethodId> & methods) {
-    admitted_.clear();
+    std::vector<SpecMethodId> uniq;
+    uniq.reserve(methods.size());
     for (SpecMethodId m : methods) {
         if (m == SpecMethodId::None) { continue; }
-        if (std::find(admitted_.begin(), admitted_.end(), m) == admitted_.end()) {
-            admitted_.push_back(m);
+        if (std::find(uniq.begin(), uniq.end(), m) == uniq.end()) {
+            uniq.push_back(m);
         }
     }
+    admitted_ = std::move(uniq);
     if (cfg_.mode == ZWAAN_SPEC_MODE_FORCE) {
         const auto fm = static_cast<SpecMethodId>(cfg_.forced_method);
         if (is_allowed(fm)) {

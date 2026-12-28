@@ -1,0 +1,14 @@
+{
+  "outcome": "SESSION_DEAD",
+  "error": "session vanished",
+  "cand_sha": "34f088e908b9b7f8089ed2c49fe148f4e063fbb5",
+  "engine_tree_sha": "5d0105349cc758b67bcfa8357b3fd681c6c2249f",
+  "session": "zwaan-z10f-phase-d-sm75",
+  "session_terminated": false,
+  "compute_units_before": 996.95,
+  "compute_units_after": 996.23,
+  "compute_units_delta": 0.72,
+  "environment": "COLAB_INDEPENDENT_HW",
+  "is_rtx_3050_ti": false,
+  "zero_competitor_claims": true
+}

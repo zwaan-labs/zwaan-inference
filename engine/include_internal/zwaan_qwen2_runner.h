@@ -397,6 +397,11 @@ public:
     void set_routing_trace_enabled(bool enabled);
     bool routing_trace_enabled() const { return routing_trace_enabled_; }
 // [Z10F-W4-NATIVE-EXT-BEGIN]
+    enum class HiddenTapId : int32_t {
+        ResultNorm        = -1,
+        HyperConnResidual = -2,
+        PreNormFinal      = -3,
+    };
     void set_hidden_capture_layers(const std::vector<int32_t> & layer_ids);
     bool hidden_capture_enabled() const { return hidden_capture_enabled_; }
     const float * captured_hidden(int32_t layer_idx, int32_t & out_n_embd, int32_t & out_n_tokens) const;
@@ -599,6 +604,14 @@ private:
         ggml_backend_t               gpu_be);
     void capture_routing_trace(const GraphHandles & gh, int32_t n_tokens, bool time_phases);
     void capture_hidden_states(const GraphHandles & gh);
+    void tag_hidden_capture_nodes(
+        ggml_context * ctx,
+        ggml_cgraph *  gf,
+        ggml_tensor *  inpL,
+        ggml_tensor *  res_hc,
+        int64_t        n_embd,
+        int64_t        hc_count,
+        GraphHandles & out_h);
     void set_cpu_threads(int32_t n_threads, bool is_batch = false);
     bool recreate_sched(bool op_offload);
     bool check_aborted() const;

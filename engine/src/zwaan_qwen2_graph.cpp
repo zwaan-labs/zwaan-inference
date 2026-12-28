@@ -895,28 +895,7 @@ bool Qwen2Runner::build_graph(
         }
     }
 // [Z10F-W4-NATIVE-EXT-BEGIN]
-    out_h.hidden_nodes.clear();
-    if (hidden_capture_enabled_ && !hidden_capture_layers_.empty()) {
-        const int n_nodes = ggml_graph_n_nodes(gf);
-        for (int ni = 0; ni < n_nodes; ++ni) {
-            ggml_tensor * node = ggml_graph_node(gf, ni);
-            if (!node) { continue; }
-            int32_t cap_id = -999;
-            if (std::strcmp(node->name, "result_norm") == 0) {
-                cap_id = -1;
-            } else if (std::strncmp(node->name, "l_out-", 6) == 0) {
-                cap_id = std::atoi(node->name + 6);
-            } else {
-                continue;
-            }
-            if (std::find(hidden_capture_layers_.begin(), hidden_capture_layers_.end(), cap_id) ==
-                hidden_capture_layers_.end()) {
-                continue;
-            }
-            ggml_set_output(node);
-            out_h.hidden_nodes.push_back({cap_id, node});
-        }
-    }
+    tag_hidden_capture_nodes(ctx, gf, inpL, res_hc, arch.n_embd, arch.hc.count, out_h);
 // [Z10F-W4-NATIVE-EXT-END]
 
     out_h.gctx         = ctx;

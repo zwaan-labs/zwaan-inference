@@ -244,7 +244,8 @@ void Qwen2Runner::set_hidden_capture_layers(const std::vector<int32_t> & layer_i
     std::vector<int32_t> uniq;
     uniq.reserve(layer_ids.size());
     for (int32_t id : layer_ids) {
-        if (id >= -1 && std::find(uniq.begin(), uniq.end(), id) == uniq.end()) {
+        if (id >= static_cast<int32_t>(HiddenTapId::PreNormFinal) &&
+            std::find(uniq.begin(), uniq.end(), id) == uniq.end()) {
             uniq.push_back(id);
         }
     }
@@ -299,8 +300,13 @@ void Qwen2Runner::capture_hidden_states(const GraphHandles & gh) {
             dst.data.clear();
             continue;
         }
-        dst.n_embd = static_cast<int32_t>(t->ne[0]);
-        dst.n_tokens = static_cast<int32_t>(t->ne[1]);
+        if (t->ne[2] > 1 && t->ne[3] == 1) {
+            dst.n_embd = static_cast<int32_t>(t->ne[0] * t->ne[1]);
+            dst.n_tokens = static_cast<int32_t>(t->ne[2]);
+        } else {
+            dst.n_embd = static_cast<int32_t>(t->ne[0]);
+            dst.n_tokens = static_cast<int32_t>(t->ne[1]);
+        }
         const size_t n_elem = static_cast<size_t>(dst.n_embd) * static_cast<size_t>(dst.n_tokens);
         dst.data.resize(n_elem);
         if (t->buffer) {

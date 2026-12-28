@@ -109,7 +109,7 @@ zwaan_status_t EncoderRunner::create(
             r->kind_ = ArchKind::ModernBert;
         }
     } else if (r->arch_ == ZWAAN_ENCODE_ARCH_MODERN_BERT) {
-        alt_ps = {"modernbert", "modern-bert", "bert"};
+        alt_ps = {"modernbert", "modern-bert", "bert", "gte-modernbert", "encoder", "enc"};
     }
 
     auto kv_i64_or_arr = [&](const std::string & key) -> std::optional<int64_t> {
@@ -153,18 +153,40 @@ zwaan_status_t EncoderRunner::create(
     }
     const TensorDesc * tok_td = gguf->find_tensor("token_embd.weight");
     const TensorDesc * embd_ln_td = gguf->find_tensor("embd_ln.weight");
+    auto find_first_tensor = [&](std::initializer_list<const char *> names) -> const TensorDesc * {
+        for (const char * nm : names) {
+            if (const TensorDesc * td = gguf->find_tensor(nm)) { return td; }
+        }
+        return nullptr;
+    };
     const TensorDesc * ffn_d0 = gguf->find_tensor((r->arch_ == ZWAAN_ENCODE_ARCH_T5_ENCODER ? "enc." : "") + std::string("blk.0.ffn_down.weight"));
-    if (!ffn_d0 && enc_dot_layout) { ffn_d0 = gguf->find_tensor("enc.0.ffn_down.weight"); }
-    const TensorDesc * ffn_g0 = enc_dot_layout ? gguf->find_tensor("enc.0.ffn_gate.weight") : nullptr;
+    if (!ffn_d0 && enc_dot_layout) {
+        ffn_d0 = find_first_tensor({
+            "enc.0.ffn_down.weight", "enc.0.ffn.down.weight",
+            "enc.0.mlp.down.weight", "enc.0.mlp.Wo.weight", "enc.0.mlp.w2.weight"
+        });
+    }
+    const TensorDesc * ffn_g0 = enc_dot_layout ? find_first_tensor({
+        "enc.0.ffn_gate.weight", "enc.0.ffn.gate.weight", "enc.0.mlp.gate.weight",
+        "enc.0.ffn_up.weight", "enc.0.ffn.up.weight", "enc.0.mlp.up.weight",
+        "enc.0.mlp.Wi.weight", "enc.0.mlp.w1.weight"
+    }) : nullptr;
+    const bool ffn_g0_is_fused_wi = ffn_g0 && (ffn_g0->name.find("Wi") != std::string::npos);
     r->n_embd_      = m.embedding_length > 0 ? m.embedding_length
                     : kv_i64_meta("embedding_length").value_or(tok_td ? tok_td->ne[0] : (embd_ln_td ? embd_ln_td->ne[0] : 0));
     r->n_ff_        = m.feed_forward_length > 0 ? m.feed_forward_length
-                    : kv_i64_meta("feed_forward_length").value_or(ffn_d0 ? ffn_d0->ne[0] : (ffn_g0 ? ffn_g0->ne[1] : 0));
+                    : kv_i64_meta("feed_forward_length").value_or(
+                        ffn_d0 ? ffn_d0->ne[0]
+                               : (ffn_g0 ? (ffn_g0_is_fused_wi ? ffn_g0->ne[1] / 2 : ffn_g0->ne[1]) : 0));
     r->n_head_      = m.head_count > 0 ? m.head_count
-                    : kv_i64_meta("attention.head_count").value_or(kv_i64_meta("head_count").value_or(0));
-    const int64_t kv_hkv = kv_i64_meta("attention.head_count_kv").value_or(0);
+                    : kv_i64_meta("attention.head_count").value_or(
+                        kv_i64_meta("head_count").value_or(kv_i64_meta("num_attention_heads").value_or(
+                            kv_i64_meta("n_head").value_or(0))));
+    const int64_t kv_hkv = kv_i64_meta("attention.head_count_kv").value_or(
+        kv_i64_meta("num_key_value_heads").value_or(0));
     r->n_head_kv_   = m.head_count_kv > 0 ? m.head_count_kv : (kv_hkv > 0 ? kv_hkv : r->n_head_);
-    const int64_t kv_hd = kv_i64_meta("attention.key_length").value_or(kv_i64_meta("key_length").value_or(0));
+    const int64_t kv_hd = kv_i64_meta("attention.key_length").value_or(
+        kv_i64_meta("key_length").value_or(kv_i64_meta("head_dim").value_or(0)));
     r->head_dim_    = kv_hd > 0 ? kv_hd
                     : (m.key_length > 0 ? m.key_length
                     : (r->n_head_ > 0 ? r->n_embd_ / r->n_head_ : 0));
@@ -194,15 +216,29 @@ zwaan_status_t EncoderRunner::create(
         r->head_dim_ <= 0 || r->n_vocab_ <= 0 || r->n_head_kv_ <= 0 || (r->n_head_ % r->n_head_kv_) != 0) {
         std::string tsamp;
         const auto & all_t = gguf->tensors();
-        const size_t n_show = std::min<size_t>(all_t.size(), 8u);
-        for (size_t i = 0; i < n_show; ++i) {
-            if (i > 0) { tsamp += ","; }
-            tsamp += all_t[i].name;
+        size_t shown = 0;
+        for (const auto & td : all_t) {
+            if (td.name.rfind("tokenizer.", 0) == 0) { continue; }
+            if (enc_dot_layout && td.name.rfind("enc.", 0) == 0 && td.name.rfind("enc.0.", 0) != 0) { continue; }
+            if (shown > 0) { tsamp += ","; }
+            tsamp += td.name;
+            if (++shown >= 12u) { break; }
         }
+        std::string missing;
+        auto mark_missing = [&](bool bad, const char * k) {
+            if (bad) { if (!missing.empty()) { missing += ","; } missing += k; }
+        };
+        mark_missing(r->n_layers_ <= 0, "block_count");
+        mark_missing(r->n_embd_ <= 0, "embedding_length");
+        mark_missing(r->n_ff_ <= 0, "feed_forward_length");
+        mark_missing(r->n_head_ <= 0, "attention.head_count");
+        mark_missing(r->head_dim_ <= 0, "attention.key_length");
+        mark_missing(r->n_vocab_ <= 0, "vocab_size");
         err = p + ": invalid encoder metadata dimensions (nl=" + std::to_string(r->n_layers_) +
               ", ne=" + std::to_string(r->n_embd_) + ", nf=" + std::to_string(r->n_ff_) +
               ", nh=" + std::to_string(r->n_head_) + ", hkv=" + std::to_string(r->n_head_kv_) +
               ", hd=" + std::to_string(r->head_dim_) + ", nv=" + std::to_string(r->n_vocab_) +
+              ", missing=[" + missing + "]" +
               ", nt=" + std::to_string(all_t.size()) + ", t=[" + tsamp + "])";
         return ZWAAN_STATUS_INVALID_ARGUMENT;
     }
@@ -339,8 +375,26 @@ zwaan_status_t EncoderRunner::create(
             lw.ffn_norm_b = opt(mp + "ffn_norm.bias");
             if (!lw.ffn_norm_b) { lw.ffn_norm_b = opt(mp + "ln2.bias"); }
             lw.ffn_gate   = opt(mp + "ffn_gate.weight");
-            lw.ffn_up     = req(mp + "ffn_up.weight");   lw.ffn_up_b   = opt(mp + "ffn_up.bias");
-            lw.ffn_down   = req(mp + "ffn_down.weight"); lw.ffn_down_b = opt(mp + "ffn_down.bias");
+            if (!lw.ffn_gate) { lw.ffn_gate = opt(mp + "ffn.gate.weight"); }
+            if (!lw.ffn_gate) { lw.ffn_gate = opt(mp + "mlp.gate.weight"); }
+            lw.ffn_up     = opt(mp + "ffn_up.weight");
+            if (!lw.ffn_up) { lw.ffn_up = opt(mp + "ffn.up.weight"); }
+            if (!lw.ffn_up) { lw.ffn_up = opt(mp + "mlp.up.weight"); }
+            if (!lw.ffn_up) { lw.ffn_up = opt(mp + "mlp.Wi.weight"); }
+            if (!lw.ffn_up) { lw.ffn_up = opt(mp + "mlp.w1.weight"); }
+            if (!lw.ffn_up && err.empty()) { lw.ffn_up = req(mp + "ffn_up.weight"); }
+            lw.ffn_up_b   = opt(mp + "ffn_up.bias");
+            if (!lw.ffn_up_b) { lw.ffn_up_b = opt(mp + "mlp.up.bias"); }
+            if (!lw.ffn_up_b) { lw.ffn_up_b = opt(mp + "mlp.Wi.bias"); }
+            lw.ffn_down   = opt(mp + "ffn_down.weight");
+            if (!lw.ffn_down) { lw.ffn_down = opt(mp + "ffn.down.weight"); }
+            if (!lw.ffn_down) { lw.ffn_down = opt(mp + "mlp.down.weight"); }
+            if (!lw.ffn_down) { lw.ffn_down = opt(mp + "mlp.Wo.weight"); }
+            if (!lw.ffn_down) { lw.ffn_down = opt(mp + "mlp.w2.weight"); }
+            if (!lw.ffn_down && err.empty()) { lw.ffn_down = req(mp + "ffn_down.weight"); }
+            lw.ffn_down_b = opt(mp + "ffn_down.bias");
+            if (!lw.ffn_down_b) { lw.ffn_down_b = opt(mp + "mlp.down.bias"); }
+            if (!lw.ffn_down_b) { lw.ffn_down_b = opt(mp + "mlp.Wo.bias"); }
             if (!err.empty()) { return ZWAAN_STATUS_INVALID_ARGUMENT; }
             continue;
         }
@@ -559,7 +613,7 @@ zwaan_status_t EncoderRunner::run(
             fout = build_ext_softmax_moe(ctx, gf, fin, lw.ffn_gate_inp, nullptr, lw.ffn_up_exps, lw.ffn_down_exps, n_expert_, n_exp_used_, true);
         } else if (lw.ffn_gate) {
             fout = ops::build_dense_ffn(ctx, fin, lw.ffn_gate, nullptr, lw.ffn_up, lw.ffn_up_b, lw.ffn_down, lw.ffn_down_b, ffn_act_, static_cast<int32_t>(il));
-        } else if (ffn_gated_ || (lw.ffn_up && lw.ffn_up->ne[1] == 2 * n_ff_)) {
+        } else if (lw.ffn_up && lw.ffn_down && lw.ffn_up->ne[1] == 2 * lw.ffn_down->ne[0]) {
             ggml_tensor * ug = apply_lora(ctx, ggml_mul_mat(ctx, lw.ffn_up, fin), fin, lora_, bp + "ffn_up.weight", lora_scale_);
             if (lw.ffn_up_b) { ug = ggml_add(ctx, ug, lw.ffn_up_b); }
             const int64_t half = ug->ne[0] / 2;

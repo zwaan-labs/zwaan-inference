@@ -478,6 +478,91 @@ void test_modernbert_enc_dot_layout(const std::string & dir) {
     zwaan_encode_context_t * null_ctx = nullptr;
     check(zwaan_encode_load(pbad.c_str(), &ep, &null_ctx) == ZWAAN_STATUS_INVALID_ARGUMENT,
           "enc.0.* missing head_count fails closed");
+
+    // C3b: dot-named enc.0.ffn.* and fused enc.0.mlp.{Wi,Wo}.weight execute cleanly.
+    auto run_dot_ffn = [&](const std::string & tag, const std::string & up_nm, const std::string & dn_nm,
+                           int64_t up_ne1, const std::string & meta_pfx) {
+        const std::string pf = dir + "/enc_modernbert_" + tag + ".gguf";
+        GgufB bf;
+        gguf_set_val_str(bf.g, "general.architecture", "bert");
+        gguf_set_val_u32(bf.g, (meta_pfx + ".context_length").c_str(), 64);
+        gguf_set_val_u32(bf.g, (meta_pfx + ".attention.head_count").c_str(), static_cast<uint32_t>(nh));
+        gguf_set_val_f32(bf.g, (meta_pfx + ".attention.layer_norm_epsilon").c_str(), 1e-5f);
+        bf.add2("token_embd.weight", ne, nv);
+        bf.add1("embd_ln.weight", ne, 1.0f, true);
+        bf.add1("final_norm.weight", ne, 1.0f, true);
+        for (int64_t il = 0; il < nl; ++il) {
+            const std::string mp = "enc." + std::to_string(il) + ".";
+            if (il > 0) { bf.add1(mp + "ln1.weight", ne, 1.0f, true); }
+            bf.add2(mp + "attn.q.weight", ne, nh * hd);
+            bf.add2(mp + "attn.k.weight", ne, nh * hd);
+            bf.add2(mp + "attn.v.weight", ne, nh * hd);
+            bf.add2(mp + "attn.out.weight", nh * hd, ne);
+            bf.add1(mp + "ln2.weight", ne, 1.0f, true);
+            bf.add2(mp + up_nm, ne, up_ne1);
+            bf.add2(mp + dn_nm, nf, ne);
+        }
+        bf.write(pf);
+        zwaan_encode_context_t * fctx = nullptr;
+        check(zwaan_encode_load(pf.c_str(), &ep, &fctx) == ZWAAN_STATUS_OK && fctx != nullptr,
+              tag + " load: " + (zwaan_encode_last_error_message() ? zwaan_encode_last_error_message() : "ok"));
+        if (!fctx) { return; }
+        zwaan_encode_info_t info{};
+        info.struct_size = sizeof(info); info.abi_version = ZWAAN_ENCODE_ABI_VERSION;
+        check(zwaan_encode_get_info(fctx, &info) == ZWAAN_STATUS_OK &&
+              info.arch == ZWAAN_ENCODE_ARCH_MODERN_BERT && info.n_layers == nl && info.n_embd == ne,
+              tag + " info matches nl/ne");
+        zwaan_encode_input_t in{};
+        in.struct_size = sizeof(in); in.abi_version = ZWAAN_ENCODE_ABI_VERSION;
+        in.tokens = toks; in.n_tokens = 4; in.pooling_override = ZWAAN_POOLING_MEAN; in.l2_normalize = 1;
+        zwaan_encode_view_t vw{};
+        vw.struct_size = sizeof(vw); vw.abi_version = ZWAAN_ENCODE_ABI_VERSION;
+        check(zwaan_encode_run(fctx, &in, &vw) == ZWAAN_STATUS_OK &&
+              finite_nz(vw.data, static_cast<size_t>(ne)) && std::fabs(l2_norm(vw.data, ne) - 1.0f) < 1e-4f,
+              tag + " run finite normalized");
+        zwaan_encode_free(fctx);
+    };
+    run_dot_ffn("dot_ffn", "ffn.up.weight", "ffn.down.weight", nf, "modernbert");
+    run_dot_ffn("mlp_wi_wo", "mlp.Wi.weight", "mlp.Wo.weight", 2 * nf, "bert");
+
+    // C3b: nl=22, ne=768 missing-KV enc.0.* diagnostics (skip tokenizer.*, show enc.0.*, list missing keys).
+    const std::string p22 = dir + "/enc_modernbert_22_768_missing.gguf";
+    {
+        GgufB b22;
+        gguf_set_val_str(b22.g, "general.architecture", "bert");
+        const char * merges[1] = {"a b"};
+        gguf_set_arr_str(b22.g, "tokenizer.ggml.merges", merges, 1);
+        auto add_q4 = [&](const std::string & nm, int64_t n0, int64_t n1) {
+            ggml_tensor * t = ggml_new_tensor_2d(b22.c, GGML_TYPE_Q4_0, n0, n1);
+            ggml_set_name(t, nm.c_str());
+            std::memset(t->data, 0, ggml_nbytes(t));
+            gguf_add_tensor(b22.g, t);
+        };
+        b22.add2("tokenizer.merges", 1, 1, 0.0f, true);
+        b22.add2("token_embd.weight", 768, 32, 0.0f, true);
+        b22.add1("embd_ln.weight", 768, 1.0f, true);
+        b22.add1("final_norm.weight", 768, 1.0f, true);
+        b22.add1("enc.0.ln2.weight", 768, 1.0f, true);
+        add_q4("enc.0.attn.q.weight", 768, 768);
+        add_q4("enc.0.attn.k.weight", 768, 768);
+        add_q4("enc.0.attn.v.weight", 768, 768);
+        for (int64_t il = 0; il < 22; ++il) {
+            add_q4("enc." + std::to_string(il) + ".attn.out.weight", 768, 768);
+        }
+        b22.write(p22);
+    }
+    null_ctx = nullptr;
+    const zwaan_status_t st22 = zwaan_encode_load(p22.c_str(), &ep, &null_ctx);
+    const std::string em22 = zwaan_encode_last_error_message() ? zwaan_encode_last_error_message() : "";
+    check(st22 == ZWAAN_STATUS_INVALID_ARGUMENT &&
+          em22.find("nl=22") != std::string::npos &&
+          em22.find("ne=768") != std::string::npos &&
+          em22.find("nf=0") != std::string::npos &&
+          em22.find("nh=0") != std::string::npos &&
+          em22.find("missing=[feed_forward_length,attention.head_count,attention.key_length]") != std::string::npos &&
+          em22.find("enc.0.") != std::string::npos &&
+          em22.find("tokenizer.merges") == std::string::npos,
+          "nl=22 ne=768 missing-KV fails closed cleanly: " + em22);
 }
 
 void write_diffusion_gguf(const std::string & path, const std::string & arch) {

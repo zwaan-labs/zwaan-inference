@@ -1,8 +1,29 @@
 # Zwaan Inference Z10-Final — Swarm Kapanışı ve Manuel Devir Raporu
 
-- **Durum:** `SWARM_TERMINATED_MANUAL_HANDOFF` (`2026-12-29T12:12+03:00`)
-- **Amaç:** Z10-Final swarm tabanlı geliştirme/doğrulama sürecinin güvenli kapatılması ve bağımsız sohbetler üzerinden manuel koordinasyonla S1 Batch 2 -> S2 -> S3 -> owner onaylı `v0.1.0` akışına kesintisiz devam edilmesi.
-- **Kesin durum:** S1 Batch 2 başlatılmadı. Yeni worker/verifier/swarm görevi açılmadı. Onaysız commit entegrasyonu yapılmadı. `sprint/z10f-integrated @ 547cedc` ve `docs/plans/z10f-final-audit.md` dokunulmadan korundu. Canlı Colab oturumu: **`0` aktif (`0.00/hr`, `993.40 CU` bakiye)**.
+- **Durum:** `S2_REMEDIATION_READY_FOR_DELTA_REVIEW` (`2026-12-29`)
+- **Amaç:** Z10-Final swarm tabanlı geliştirme/doğrulama sürecinin güvenli kapatılması ve bağımsız sohbetler üzerinden manuel koordinasyonla S2 bağımsız delta incelemesi -> fiziksel SM75 doğrulama dalgası -> S3 -> owner onaylı `v0.1.0` akışına kesintisiz devam edilmesi.
+- **Kesin durum:** S2 bağımsız inceleme remediasyonu tamamlandı (`1b4f74d..a7584d4` kod/test + bu doküman commiti). Yeni Colab oturumu başlatılmadı (`0` aktif, `0.00/hr`, bütçe `1.39 / 20.00 CU`). `sprint/z10f-integrated @ 547cedc`, `docs/plans/z10f-final-audit.md` ve ZAEF worktree'lerine dokunulmadı.
+
+---
+
+## 0. S2 Bağımsız İnceleme Remediasyonu (`1b4f74d..HEAD`, `2026-12-29`)
+
+- **Branch / Worktree:** `sprint/z10f-spec-closure` (`wt-zwaan-z10f-spec`)
+- **İncelenen taban (NO-GO HEAD):** `1b4f74d8433ea7bfc475ff4968683f80a6de24d8`
+- **Kod/test HEAD:** `a7584d4e5fed2dd68e0041a886a4be374231feef` (`engine` tree SHA: `b4fc4f70940689da385703325d8243570f91fd84`)
+- **Atomik doğrusal commitler (0 merge, 0 `Co-authored-by`):**
+  1. `ac5ca55dcf20c223b3db7f8d50759ee3a7f0fe18` — P0-1, P0-2, P2-2, P2-3 (`recreate_sched` transactional + sync-before-free + callback koruma + null `sched_` guard + EC/Auto/trace ölçüm grafı etiketleme + tap-switch buffer temizliği + strict EC env parsing + failure injection)
+  2. `ea115fec23593dbe85abb0ddc2c86e1580077e98` — P0-4, P1-1, P1-6 (`res_hc` expand on `n_outputs=0` + full-row `ResultNorm` without `lm_head`, layer-major scoped fallback, monolithic `topw` `[1, n_used, n_tokens]`, `-2`/`-3` full `nt` hizalama, `Inkling2` loop visit_idx, `w4`/`eval_mixed_embeddings` fail-closed capture)
+  3. `4f25ceaa10437d6cc66bbaa9ec90adcafa95dfd5` — P0-3, P2-1 (chunked prefill, DFlash2 non-contiguous/gap fail-closed + tail zeroing, stop-token/max_new_tokens commit hizalaması, multi-turn & interleaved `seq_id`, `sync_hidden_capture` ertelemesi `s_greedy_argmax` sonrasına alındı)
+  4. `ff5a290c1e9bb98e393cd13d940d057ca8e746ff` — P1-3 (döngülü mimarilerde fiziksel/mantıksal `n_ff_per_layer` heap overread giderimi, `eff_ff_len` maksimum hesabı, negatif FFN ve negatif/aşırı Gemma 4 `shared_kv_layers` + `head_count_kv` sınır doğrulaması)
+  5. `a7584d4e5fed2dd68e0041a886a4be374231feef` — P1-2, P1-4, P1-5, P2-4 ve §6 hazırlık (`z5_native_bench` `trial_phase`, `ensure_extracted_source` `.src_provenance.json` A->B->A cache, `/tmp/s1_llama_ref.fp.json`, fail-closed `--load-tokens`/`--ref-l1`, `cpu_oracle_rp0` yoksa erken abort, `paths_by_nt` her zaman + son `(nt, il)` kaydı, `effective_ec` ve `verify_hybrid_split_proof`, `LLAMA_TIMING_PROBE_CPP` `--warmup`/`--trials`/`llama_memory_clear`, `HOST_HB_STALL_S=660 > SUBPROC_TIMEOUT_S=600`, `cold_vs_warm_parity`, `sched_lifecycle` modu ve `check_active_sessions_for_conflict`)
+- **Yerel CPU/offline doğrulama (tümü exit 0, termal yasak nedeniyle `-j2`):** `test_zwaan_recurrent_tx` `284/0`, `test_zwaan_hybrid_split_batch` `ALL PASSED`, `test_zwaan_spec_sidecar` `175/0`, `test_zwaan_spec_dflash2` `129/0`, `test_zwaan_spec_controller` `81/0`, `test_zwaan_z4_architectures` `150/0`, `test_zwaan_z8_arch_expansion` `70/0`, `test_zwaan_arch_dense_moe_expanded` `841/0`, `test_zwaan_arch_dsub4_internal` `401/0`, `test_zwaan_arch_zero_abi` `184/0`, `test_zwaan_ext_c99_abi` `PASS`, `z5_native_bench` derlendi, `pytest tests/test_colab_s1_harness.py` `18 passed`, 3 Python `--self-test` `PASS`, `S1_PROBE_CPP` `-Wall -Wextra -Werror` temiz.
+- **Değişmezler:** Core ABI `47`, ext ABI `57`, `ldd` temiz (0 `libllama`/`libgomp`), `git diff 1b4f74d..HEAD -- include/` `0` byte, `engine/cmake/ggml_substrate` diff `0` byte, `engine/patches/` yok (`1579b02`), dokunulan en uzun dosya `991L` (`zwaan_qwen2_create.cpp`).
+- **Çalıştırılmayanlar / kalan fiziksel kapılar:** Yerel termal yasak nedeniyle tam Release+ASan/UBSan/TSan suite ve yerel GPU koşusu yapılmadı. Fiziksel Colab SM75 dalgası (1: Qwen4 L=1..6 ablation & first-diverging-layer, 2: gerçek EC-aktif hybrid split, 3: LFM3 DFlash2, 4: Qwen3 EAGLE-3, 5: Qwen4 DFlash2 recurrent rollback, 6: Gemma 4 E2B+Assistant ve 26B regresyon, 7: UD3.5 IQ3_XXS/Q4_K_M/Q4_K_XL eşlenmiş 64-tok, 8: `--mode sched_lifecycle`, 9: adaptive 128–256 tok >=3 trial) bağımsız delta incelemesi GO sonrasında çalıştırılmalıdır.
+- **Gemma 4 26B pin notu:** `gemma-4-26B_q4_0-it.gguf` şu an yalnızca yerel `scratch/models/` altında envanterlenmiştir (Colab indirmesi için sabit HF repo/rev/SHA pin'i henüz manifeste eklenmemiştir).
+- **Hazır yeni lifecycle komutu (çalıştırılmadı):**
+  `python3 -u tools/validation/colab_z10f_s1_spec_ud35.py --host-launch --mode sched_lifecycle --companions lfm3_dflash2 --max-new 32 --repeats 3 --prior-cu-spent 1.39 --max-cu-session 0.85 --total-cu-ceiling 20.0 --max-wait-s 1200 --session zwaan-z10f-sched-sm75 --gpu T4`
+  *(Tüm `--host-launch` çağrıları `check_active_sessions_for_conflict` ile ZAEF/aktif Colab oturumlarını kontrol eder.)*
 
 ---
 

@@ -281,10 +281,11 @@ def _pick_r3_slots(probes: list[dict[str, Any]]) -> tuple[int, str]:
 
 
 def _run_llama_ref_row(pbin: Path, lenv: dict[str, str], model_p: Path, ctx_len: int, pp_len: int, thr: int,
-                       oo: int | None, warm_tokens: list[int] | None, warm_psha: str | None) -> dict[str, Any]:
+                       oo: int | None, warm_tokens: list[int] | None, warm_psha: str | None,
+                       *, gen_len: int = 32) -> dict[str, Any]:
     cmd = [str(pbin), "--model", str(model_p), "--ngl", "99", "--cpu-moe",
            *(["--op-offload", str(oo)] if oo is not None else []),
-           "--ctx", str(ctx_len), "--pp", str(pp_len), "--gen", "32", "--threads", str(thr)]
+           "--ctx", str(ctx_len), "--pp", str(pp_len), "--gen", str(gen_len), "--threads", str(thr)]
     lp = subprocess.run(cmd, env=lenv, text=True, errors="replace", capture_output=True, timeout=600, check=False)
     lines = [ln for ln in (lp.stdout or "").splitlines() if ln.strip().startswith("{")]
     ll_row = json.loads(lines[-1]) if (lp.returncode == 0 and lines) else {"status": "FAIL", "rc": lp.returncode, "stderr_tail": (lp.stderr or "")[-300:]}

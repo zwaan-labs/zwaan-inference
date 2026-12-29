@@ -312,11 +312,27 @@ def parse_prompt_ids(stdout: str) -> list[int] | None:
 
 def compare_greedy_tokens(zw_toks: list[int] | None, ll_toks: list[int] | None) -> dict[str, Any]:
     if not isinstance(zw_toks, list) or not isinstance(ll_toks, list) or not zw_toks or not ll_toks:
-        return {"greedy_exact_vs_llama": None, "matched_prefix_len": None, "first_mismatch_idx": None}
-    mp_len = next((i for i, (a, b) in enumerate(zip(zw_toks, ll_toks)) if a != b), min(len(zw_toks), len(ll_toks)))
+        return {
+            "greedy_exact_vs_llama": None,
+            "prefix_exact_vs_llama": None,
+            "full_sequence_exact_vs_llama": None,
+            "zwaan_gen_len": len(zw_toks) if isinstance(zw_toks, list) else None,
+            "llama_gen_len": len(ll_toks) if isinstance(ll_toks, list) else None,
+            "compared_prefix_len": None,
+            "matched_prefix_len": None,
+            "first_mismatch_idx": None,
+        }
+    cmp_len = min(len(zw_toks), len(ll_toks))
+    mp_len = next((i for i, (a, b) in enumerate(zip(zw_toks, ll_toks)) if a != b), cmp_len)
+    prefix_exact = (mp_len == cmp_len)
     exact = zw_toks == ll_toks
     return {
         "greedy_exact_vs_llama": exact,
+        "prefix_exact_vs_llama": prefix_exact,
+        "full_sequence_exact_vs_llama": exact,
+        "zwaan_gen_len": len(zw_toks),
+        "llama_gen_len": len(ll_toks),
+        "compared_prefix_len": cmp_len,
         "matched_prefix_len": mp_len,
         "first_mismatch_idx": None if exact else mp_len,
         "zwaan_warm_tokens_head_8": zw_toks[:8],

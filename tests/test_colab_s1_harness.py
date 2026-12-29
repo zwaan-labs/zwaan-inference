@@ -268,3 +268,37 @@ def test_ablation_frozen_tokens_ec_groups_and_target_nt() -> None:
     assert diff["compared_nt"] == 5
     fd = diff["first_diverging_layer"]
     assert fd is not None and fd["nt_b"] == 5 and fd["tok_idx_a"] == 0 and fd["tok_idx_b"] == 0
+
+
+def test_ud35_equalized_gen_and_prefix_vs_full_metrics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import colab_z10f_qwen4_probes as q4p
+
+    c_pref = q4p.compare_greedy_tokens([1, 2, 3, 4], [1, 2, 3])
+    assert c_pref["prefix_exact_vs_llama"] is True and c_pref["full_sequence_exact_vs_llama"] is False
+    assert c_pref["greedy_exact_vs_llama"] is False and c_pref["zwaan_gen_len"] == 4 and c_pref["llama_gen_len"] == 3
+    assert c_pref["compared_prefix_len"] == 3 and c_pref["matched_prefix_len"] == 3 and c_pref["first_mismatch_idx"] == 3
+
+    c_full = q4p.compare_greedy_tokens([1, 2, 3], [1, 2, 3])
+    assert c_full["prefix_exact_vs_llama"] is True and c_full["full_sequence_exact_vs_llama"] is True and c_full["first_mismatch_idx"] is None
+
+    c_mis = q4p.compare_greedy_tokens([1, 9, 3], [1, 2, 3])
+    assert c_mis["prefix_exact_vs_llama"] is False and c_mis["full_sequence_exact_vs_llama"] is False
+    assert c_mis["matched_prefix_len"] == 1 and c_mis["first_mismatch_idx"] == 1
+
+    z_gens: list[int] = []
+    l_gens: list[int] = []
+    monkeypatch.setattr(drv, "build_llama_ref_once", lambda *a, **kw: (tmp_path / "lref", tmp_path))
+    monkeypatch.setattr(drv, "_download_variant", lambda *a, **kw: (tmp_path / "m.gguf", [{"status": "OK"}]))
+    monkeypatch.setattr(drv, "_run_z5_metrics", lambda _b, _e, _m, _t, _c, _p, gen, **kw: (z_gens.append(gen), {"status": "OK", "trials": [], "gen_tokens": [1] * gen, "prompt_ids_sha256": "a" * 64})[1])
+    monkeypatch.setattr(drv, "_run_llama_ref_row", lambda *a, gen_len=32, **kw: (l_gens.append(gen_len), {"status": "OK"})[1])
+    monkeypatch.setattr(drv, "run_subproc_with_file_hb", lambda *a, **kw: 0)
+    res: dict = {"downloads": {}}
+    drv._run_mode_ud35(tmp_path, tmp_path, tmp_path, tmp_path / "p", {}, {}, 2, ["ud_q4_k_m_3260a77d"], tmp_path / "out.json", res, ud35_gen=64)
+    assert z_gens == [64] * 6 and l_gens == [64] * 6
+    assert all(c["matched_gen_len"] == 64 for c in res["native_metrics"]["variants"]["ud_q4_k_m_3260a77d"]["contexts"])
+
+    script = str(VAL_DIR / "colab_z10f_s1_spec_ud35.py")
+    ok_dr = subprocess.run([sys.executable, script, "--mode", "ud35_matched", "--ud35-gen", "64", "--dry-run"], text=True, capture_output=True, check=False)
+    assert ok_dr.returncode == 0 and json.loads(ok_dr.stdout)["selected"]["ud35_gen"] == 64
+    bad_dr = subprocess.run([sys.executable, script, "--mode", "ud35_matched", "--ud35-gen", "0", "--dry-run"], text=True, capture_output=True, check=False)
+    assert bad_dr.returncode != 0

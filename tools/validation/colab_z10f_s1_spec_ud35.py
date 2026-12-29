@@ -236,7 +236,9 @@ def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, r
 
 
 def _run_mode_ud35(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv: dict[str, str], hw: dict[str, Any],
-                   thr: int, variant_keys: list[str], out_p: Path, res: dict[str, Any]) -> None:
+                   thr: int, variant_keys: list[str], out_p: Path, res: dict[str, Any], *, ud35_gen: int = 64) -> None:
+    if ud35_gen < 1:
+        raise ValueError(f"ud35_gen must be >= 1 (got {ud35_gen})")
     hb_p = work / "closure_hb.json"
     shared_dir = work / "models/_shared_shards"
     lbin, ldir = build_llama_ref_once(work, ggml_dir, hw, hb_path=hb_p)
@@ -254,17 +256,17 @@ def _run_mode_ud35(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv: dic
             vrec: dict[str, Any] = {"quant_label": v["quant_label"], "rev": v["rev"], "is_immutable_baseline": v["is_immutable_baseline"], "contexts": [], "task_evals": []}
             for ctx_len, pp_len in ((512, 64), (2048, 256), (8192, 512)):
                 warm_toks, warm_psha = None, None
-                c_rec: dict[str, Any] = {"allocated_n_ctx": ctx_len, "real_filled_ctx_tokens": pp_len, "zwaan": {}, "llama_ref": {}}
+                c_rec: dict[str, Any] = {"allocated_n_ctx": ctx_len, "real_filled_ctx_tokens": pp_len, "matched_gen_len": ud35_gen, "zwaan": {}, "llama_ref": {}}
                 for kind, cold, trials in (("cold", True, 1), ("warm", False, 3)):
                     _emit_hb(hb_p, f"ud35_{vk}_{ctx_len}_{kind}")
-                    zr = _run_z5_metrics(binary, zenv, model_p, f"s1_{vk}_{ctx_len}_{kind}", ctx_len, pp_len, 64, ngl=99, ec_slots=2048, cold=cold, threads=thr, trials=trials)
+                    zr = _run_z5_metrics(binary, zenv, model_p, f"s1_{vk}_{ctx_len}_{kind}", ctx_len, pp_len, ud35_gen, ngl=99, ec_slots=2048, cold=cold, threads=thr, trials=trials)
                     if zr.get("status") == "OK" and not cold:
                         warm_toks, warm_psha = zr.get("gen_tokens"), zr.get("prompt_ids_sha256")
                     last_t = zr["trials"][-1] if zr.get("trials") else {}
                     c_rec["zwaan"][kind] = {"batch_metrics": extract_batch_metrics(last_t), "majflt": last_t.get("majflt"), "swap_delta_mib": last_t.get("swap_delta_mib"), **_strip_tokens(zr)}
                 for oo in (0, 1):
                     _emit_hb(hb_p, f"ud35_{vk}_{ctx_len}_llama_oo{oo}")
-                    c_rec["llama_ref"][f"op_offload_{oo}"] = _run_llama_ref_row(lbin, lenv, model_p, ctx_len, pp_len, thr, oo, warm_toks, warm_psha)
+                    c_rec["llama_ref"][f"op_offload_{oo}"] = _run_llama_ref_row(lbin, lenv, model_p, ctx_len, pp_len, thr, oo, warm_toks, warm_psha, gen_len=ud35_gen)
                 vrec["contexts"].append(c_rec)
                 res["native_metrics"]["variants"][vk] = vrec; _write_atomic(out_p, res)
             eval_j = work / f"s1_eval_{vk}.jsonl"; eval_j.unlink(missing_ok=True)
@@ -449,7 +451,7 @@ def _remote_s1(args: argparse.Namespace) -> int:
         pbin = _link_ext_bin(work, bdir, ggml_dir, S1_PROBE_CPP, "s1_probe")
         try:
             if args.mode == "ablation_parity": _run_mode_ablation(work, pbin, zenv, thr, rows_p, out_p, res)
-            elif args.mode == "ud35_matched": _run_mode_ud35(work, bdir, ggml_dir, pbin, zenv, hw, thr, args.ud35_variants.split(","), out_p, res)
+            elif args.mode == "ud35_matched": _run_mode_ud35(work, bdir, ggml_dir, pbin, zenv, hw, thr, args.ud35_variants.split(","), out_p, res, ud35_gen=args.ud35_gen)
             elif args.mode == "companions_real": _run_mode_companions(work, pbin, zenv, thr, args.companions.split(","), args.max_new, args.repeats, rows_p, out_p, res)
             elif args.mode == "adaptive_matrix": _run_mode_adaptive(work, bdir, ggml_dir, pbin, zenv, hw, thr, args.max_new, args.repeats, rows_p, out_p, res)
             elif args.mode == "muse_glimmer": _run_mode_muse(work, bdir, ggml_dir, pbin, zenv, hw, thr, rows_p, out_p, res)
@@ -472,8 +474,11 @@ def _build_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
     if args.mode == "ablation_parity":
         selected["ablation_groups"] = [g["grp"] for g in ABLATION_S1_GROUPS]
     elif args.mode == "ud35_matched":
+        if args.ud35_gen < 1:
+            raise ValueError(f"ud35_gen must be >= 1 (got {args.ud35_gen})")
         keys = [k.strip() for k in args.ud35_variants.split(",") if k.strip()]
         selected["variants"] = [QWEN4_UD35_VARIANTS[k] for k in keys]
+        selected["ud35_gen"] = args.ud35_gen
     elif args.mode == "companions_real":
         keys = [k.strip() for k in args.companions.split(",") if k.strip()]
         selected["pairs"] = [S1_COMPANION_PAIRS[k] for k in keys]
@@ -522,7 +527,7 @@ def _host_launch(args: argparse.Namespace) -> int:
                 invoke_retry(90, 4, 3.0, "upload", "-s", args.session, str(lp), rp)
             cmd_args = ["/content/z10b/colab_z10f_s1_spec_ud35.py", "--remote-s1", "--mode", args.mode, "--work-dir", "/content/z10b",
                         "--expected-cand-sha", cand_sha, "--ud35-variants", args.ud35_variants, "--companions", args.companions,
-                        "--max-new", str(args.max_new), "--repeats", str(args.repeats)]
+                        "--ud35-gen", str(args.ud35_gen), "--max-new", str(args.max_new), "--repeats", str(args.repeats)]
             launch = Path(td) / "launch.py"
             launch.write_text(f"import subprocess, sys\np = subprocess.Popen([sys.executable, '-u', *{cmd_args!r}], stdin=subprocess.DEVNULL, stdout=open('/content/z10b/{LOG_FILENAME}','w'), stderr=subprocess.STDOUT, start_new_session=True)\nprint('PID=' + str(p.pid))\n", encoding="utf-8")
             print(invoke_retry(40, 3, 2.0, "exec", "--timeout", "30", "-s", args.session, "-f", str(launch)).strip(), flush=True)
@@ -578,7 +583,7 @@ def _self_test() -> int:
         ns = argparse.Namespace(mode=mode, session=f"s1-{mode}", prior_cu_spent=DEFAULT_PRIOR_CU_SPENT,
                                 max_cu_session=DEFAULT_MAX_CU_SESSION, total_cu_ceiling=TOTAL_CLOSURE_CU_CEILING,
                                 max_wait_s=DEFAULT_MAX_WAIT_S, ud35_variants=",".join(DEFAULT_UD35_KEYS),
-                                companions=",".join(S1_COMPANION_PAIRS.keys()), max_new=128, repeats=3)
+                                companions=",".join(S1_COMPANION_PAIRS.keys()), ud35_gen=64, max_new=128, repeats=3)
         plan = _build_dry_run_plan(ns)
         assert plan["network_calls"] == 0 and plan["environment"] == "COLAB_INDEPENDENT_HW"
     sample = {**COLAB_ENV_META, "mode": "adaptive_matrix", "cand_sha": "a" * 40, "engine_tree_sha": "b" * 40,
@@ -607,14 +612,19 @@ def main() -> int:
     p.add_argument("--max-cu-session", type=float, default=DEFAULT_MAX_CU_SESSION)
     p.add_argument("--total-cu-ceiling", type=float, default=TOTAL_CLOSURE_CU_CEILING)
     p.add_argument("--ud35-variants", default=",".join(DEFAULT_UD35_KEYS))
+    p.add_argument("--ud35-gen", type=int, default=64)
     p.add_argument("--companions", default=",".join(S1_COMPANION_PAIRS.keys()))
     p.add_argument("--max-new", type=int, default=128)
     p.add_argument("--repeats", type=int, default=3)
     args = p.parse_args()
     if args.self_test: return _self_test()
     if args.dry_run: print(json.dumps(_build_dry_run_plan(args), indent=2)); return 0
-    if args.remote_s1: return _remote_s1(args)
-    if args.host_launch: return _host_launch(args)
+    if args.remote_s1:
+        if args.ud35_gen < 1: p.error("--ud35-gen must be >= 1")
+        return _remote_s1(args)
+    if args.host_launch:
+        if args.ud35_gen < 1: p.error("--ud35-gen must be >= 1")
+        return _host_launch(args)
     p.error("specify --self-test, --dry-run, --remote-s1, or --host-launch"); return 2
 
 

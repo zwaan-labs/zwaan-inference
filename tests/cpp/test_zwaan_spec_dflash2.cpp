@@ -305,14 +305,23 @@ void test_safe_tensor_and_backend_helpers() {
     check(cpu_be != nullptr, "init cpu backend for helper tests");
     if (!cpu_be) { return; }
 
-    // CPU-only environment selects CPU cleanly (zero VRAM impact).
+    // CPU-only environment selects CPU cleanly (zero VRAM impact); GPU env picks GPU when unset.
+    const bool has_gpu = (ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU) != nullptr);
     ggml_backend_dev_t sel_dev = nullptr;
     ggml_backend_t sel_be = nullptr;
     bool on_gpu = true, owns_be = true;
     const bool picked_gpu = select_draft_backend(
         1024, 1024, 1024, 0, 2, cpu_dev, cpu_be, sel_dev, sel_be, on_gpu, owns_be);
-    check(!picked_gpu && !on_gpu && !owns_be && sel_be == cpu_be,
-          "select_draft_backend falls back cleanly to CPU when no GPU available");
+    if (!has_gpu) {
+        check(!picked_gpu && !on_gpu && !owns_be && sel_be == cpu_be,
+              "select_draft_backend falls back cleanly to CPU when no GPU available");
+    } else {
+        check(picked_gpu && on_gpu && sel_be != nullptr,
+              "select_draft_backend picks GPU when available and ZWAAN_DRAFT_NGL unset");
+        if (owns_be && sel_be && sel_be != cpu_be) {
+            ggml_backend_free(sel_be);
+        }
+    }
 
     // ZWAAN_DRAFT_NGL=0 forces CPU selection deterministically even when a GPU is present.
     {

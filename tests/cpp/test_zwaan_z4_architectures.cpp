@@ -592,6 +592,98 @@ void run_arch_case(const TinySpec & s, const std::string & tag, bool use_gpu) {
     std::filesystem::remove(p);
 }
 
+void test_p1_3_per_layer_ffn_and_gemma4_bounds() {
+    auto write_hdr = [](const std::string & name, const std::string & arch, uint32_t nl,
+                        const std::vector<int32_t> & ff_arr, bool set_shared, int32_t shared_kv,
+                        uint32_t num_loops = 1) -> std::string {
+        const std::string p = test_tmp_dir().file(name);
+        gguf_context * gc = gguf_init_empty();
+        gguf_set_val_str(gc, "general.architecture", arch.c_str());
+        gguf_set_val_u32(gc, (arch + ".block_count").c_str(), nl);
+        gguf_set_val_u32(gc, (arch + ".context_length").c_str(), 32);
+        gguf_set_val_u32(gc, (arch + ".embedding_length").c_str(), 16);
+        gguf_set_val_u32(gc, (arch + ".attention.head_count").c_str(), 4);
+        gguf_set_val_u32(gc, (arch + ".attention.head_count_kv").c_str(), 2);
+        gguf_set_val_u32(gc, (arch + ".attention.key_length").c_str(), 4);
+        gguf_set_val_u32(gc, (arch + ".attention.value_length").c_str(), 4);
+        gguf_set_val_f32(gc, (arch + ".attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
+        gguf_set_val_f32(gc, (arch + ".rope.freq_base").c_str(), 10000.0f);
+        gguf_set_val_u32(gc, (arch + ".vocab_size").c_str(), 16);
+        if (!ff_arr.empty()) {
+            gguf_set_arr_data(gc, (arch + ".feed_forward_length").c_str(), GGUF_TYPE_INT32, ff_arr.data(), ff_arr.size());
+        }
+        if (set_shared) {
+            gguf_set_val_i32(gc, (arch + ".attention.shared_kv_layers").c_str(), shared_kv);
+        }
+        if (num_loops > 1) {
+            gguf_set_val_u32(gc, (arch + ".num_loops").c_str(), num_loops);
+        }
+        std::vector<std::string> toks(16);
+        std::vector<const char *> ptrs(16);
+        for (int i = 0; i < 16; ++i) { toks[i] = "t" + std::to_string(i); ptrs[i] = toks[i].c_str(); }
+        gguf_set_arr_str(gc, "tokenizer.ggml.tokens", ptrs.data(), 16);
+        std::vector<float> scores(16, 0.0f);
+        std::vector<int32_t> tt(16, 1);
+        gguf_set_arr_data(gc, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), 16);
+        gguf_set_arr_data(gc, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, tt.data(), 16);
+        gguf_set_val_str(gc, "tokenizer.ggml.model", "gpt2");
+        gguf_write_to_file(gc, p.c_str(), false);
+        gguf_free(gc);
+        return p;
+    };
+    auto eval_hdr = [](const std::string & p, ModelArchDesc & d) -> ArchValidationResult {
+        std::unique_ptr<NativeGgufModel> gm;
+        auto ok = NativeGgufModel::open(p, {}, gm);
+        if (!ok.ok() || !gm) { return {false, "open failed: " + ok.message}; }
+        return extract_and_validate_arch(*gm, d);
+    };
+    {
+        ModelArchDesc d;
+        auto r = eval_hdr(write_hdr("p13_g4_dw.gguf", "gemma4", 4, {32, 32, 64, 64}, true, 0), d);
+        check(!r.ok && r.error.find("missing required tensor") != std::string::npos &&
+              d.n_ff == 64 && d.n_ff_per_layer == std::vector<int64_t>({32, 32, 64, 64}),
+              "p1_3 gemma4 double-wide sets n_ff=64 max");
+    }
+    {
+        ModelArchDesc d;
+        auto r = eval_hdr(write_hdr("p13_g4_neg_skv.gguf", "gemma4", 4, {32, 32, 64, 64}, true, -1), d);
+        check(!r.ok && r.error.find("shared_kv_layers") != std::string::npos,
+              "p1_3 gemma4 negative shared_kv_layers rejected");
+    }
+    {
+        ModelArchDesc d;
+        auto r = eval_hdr(write_hdr("p13_g4_hi_skv.gguf", "gemma4", 4, {32, 32, 64, 64}, true, 3), d);
+        check(!r.ok && r.error.find("shared_kv_layers") != std::string::npos,
+              "p1_3 gemma4 excessive shared_kv_layers rejected");
+    }
+    {
+        ModelArchDesc d;
+        auto r = eval_hdr(write_hdr("p13_g4_neg_ff.gguf", "gemma4", 4, {32, -4, 64, 64}, true, 0), d);
+        check(!r.ok && r.error.find("negative") != std::string::npos,
+              "p1_3 negative per-layer feed_forward_length element rejected");
+    }
+    {
+        ModelArchDesc d;
+        auto r = eval_hdr(write_hdr("p13_g4_bad_len.gguf", "gemma4", 4, {32, 64}, true, 0), d);
+        check(!r.ok && r.error.find("feed_forward_length") != std::string::npos,
+              "p1_3 mismatched non-looped feed_forward_length length rejected");
+    }
+    {
+        ModelArchDesc d;
+        auto r = eval_hdr(write_hdr("p13_nb_loop_ok.gguf", "nanbeige", 2, {32, 64}, false, 0, 2), d);
+        check(!r.ok && r.error.find("missing required tensor") != std::string::npos &&
+              d.n_layers == 4 && d.n_phys_layers == 2 && d.n_ff == 64 &&
+              d.n_ff_per_layer == std::vector<int64_t>({32, 64, 32, 64}),
+              "p1_3 looped nanbeige replicates physical per-layer FFN without OOB");
+    }
+    {
+        ModelArchDesc d;
+        auto r = eval_hdr(write_hdr("p13_nb_loop_bad.gguf", "nanbeige", 2, {32, 64, 32}, false, 0, 2), d);
+        check(!r.ok && r.error.find("feed_forward_length") != std::string::npos,
+              "p1_3 looped nanbeige invalid per-layer FFN length rejected");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -655,6 +747,7 @@ int main() {
         cases.push_back({"olmoe", s});
     }
 
+    test_p1_3_per_layer_ffn_and_gemma4_bounds();
     for (const auto & [name, spec] : cases) {
         run_arch_case(spec, name, false);
     }

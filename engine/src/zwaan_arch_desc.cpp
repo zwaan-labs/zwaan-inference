@@ -453,9 +453,17 @@ ArchValidationResult extract_and_validate_arch(
     int64_t eff_head_count = meta.head_count;
     int64_t eff_head_count_kv = meta.head_count_kv;
     int64_t eff_ff_len = meta.feed_forward_length;
-    if (eff_ff_len <= 0) {
+    if (eff_ff_len < 0) {
+        return fail_arch("invalid negative " + meta.architecture + ".feed_forward_length: " + std::to_string(eff_ff_len));
+    }
+    if (eff_ff_len == 0) {
         if (auto fa = model.kv_i64_array(meta.architecture + ".feed_forward_length"); fa && !fa->empty()) {
-            for (int64_t v : *fa) { if (v > 0) { eff_ff_len = v; break; } }
+            for (int64_t v : *fa) {
+                if (v < 0) {
+                    return fail_arch("invalid negative element in " + meta.architecture + ".feed_forward_length: " + std::to_string(v));
+                }
+                if (v > eff_ff_len) { eff_ff_len = v; }
+            }
         }
     }
     if (is_openelm) {
@@ -745,11 +753,25 @@ ArchValidationResult extract_and_validate_arch(
 // [Z10F-W4-DENSE-END]
     if (out_desc.n_ff_per_layer.empty()) {
         if (auto fa = model.kv_i64_array(meta.architecture + ".feed_forward_length")) {
-            if (static_cast<int64_t>(fa->size()) != out_desc.n_layers &&
-                static_cast<int64_t>(fa->size()) != meta.block_count) {
+            for (size_t i = 0; i < fa->size(); ++i) {
+                if ((*fa)[i] < 0) {
+                    return fail_arch(meta.architecture + " invalid negative feed_forward_length at index " + std::to_string(i));
+                }
+            }
+            const int64_t fa_n = static_cast<int64_t>(fa->size());
+            if (fa_n == out_desc.n_layers ||
+                (out_desc.n_loops == 1 && meta.block_count >= out_desc.n_layers && fa_n == meta.block_count)) {
+                out_desc.n_ff_per_layer.assign(fa->begin(), fa->begin() + out_desc.n_layers);
+            } else if (out_desc.n_loops > 1 && out_desc.n_phys_layers > 0 &&
+                       (fa_n == out_desc.n_phys_layers ||
+                        (meta.block_count >= out_desc.n_phys_layers && fa_n == meta.block_count))) {
+                out_desc.n_ff_per_layer.resize(static_cast<size_t>(out_desc.n_layers));
+                for (int64_t il = 0; il < out_desc.n_layers; ++il) {
+                    out_desc.n_ff_per_layer[static_cast<size_t>(il)] = (*fa)[static_cast<size_t>(il % out_desc.n_phys_layers)];
+                }
+            } else {
                 return fail_arch(meta.architecture + ".feed_forward_length array length mismatch vs block_count");
             }
-            out_desc.n_ff_per_layer.assign(fa->begin(), fa->begin() + out_desc.n_layers);
             for (int64_t il = 0; il < out_desc.n_layers; ++il) {
                 const int64_t nff = out_desc.n_ff_per_layer[static_cast<size_t>(il)];
                 if (nff < 0 || (!out_desc.allow_zero_attn_or_ffn && nff == 0 && !out_desc.moe.enabled)) {
@@ -761,8 +783,9 @@ ArchValidationResult extract_and_validate_arch(
     out_desc.ple_dim = is_gemma4_any ? meta.embd_length_per_layer : 0;
     if (is_gemma4_any) {
         if (!meta.head_count_kv_per_layer.empty()) {
-            if (static_cast<int64_t>(meta.head_count_kv_per_layer.size()) != out_desc.n_layers &&
-                static_cast<int64_t>(meta.head_count_kv_per_layer.size()) != meta.block_count) {
+            const int64_t hkv_n = static_cast<int64_t>(meta.head_count_kv_per_layer.size());
+            if (hkv_n != out_desc.n_layers &&
+                !(meta.block_count >= out_desc.n_layers && hkv_n == meta.block_count)) {
                 return fail_arch("gemma4 attention.head_count_kv length mismatch vs block_count");
             }
             for (int64_t il = 0; il < out_desc.n_layers; ++il) {
@@ -789,6 +812,10 @@ ArchValidationResult extract_and_validate_arch(
                     out_desc.has_hetero_kv = true;
                 }
             }
+        }
+        if (meta.shared_kv_layers < 0 || meta.shared_kv_layers > out_desc.n_layers - 2) {
+            return fail_arch("gemma4 invalid shared_kv_layers=" + std::to_string(meta.shared_kv_layers) +
+                             " for n_layers=" + std::to_string(out_desc.n_layers));
         }
         out_desc.shared_kv_layers = meta.shared_kv_layers;
         out_desc.n_layer_kv_from_start = out_desc.n_layers - meta.shared_kv_layers;

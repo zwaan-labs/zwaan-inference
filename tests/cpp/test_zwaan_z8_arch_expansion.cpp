@@ -872,8 +872,8 @@ void test_gemma4_e2b_and_26b() {
     check(lr.ok && wm, "gemma4 e2b load: " + lr.error);
     if (!lr.ok || !wm) { return; }
     const auto & ad = wm->arch();
-    check(ad.n_ff_per_layer.size() == 4u && ad.ff_at(0) == 32 && ad.ff_at(2) == 64 && ad.ff_at(3) == 64,
-          "gemma4 e2b per-layer double-wide ff parsed");
+    check(ad.n_ff == 64 && ad.n_ff_per_layer.size() == 4u && ad.ff_at(0) == 32 && ad.ff_at(2) == 64 && ad.ff_at(3) == 64,
+          "gemma4 e2b per-layer double-wide ff parsed and n_ff is max");
     check(ad.kv_source_at(0) == -1 && ad.kv_source_at(1) == -1 && ad.kv_source_at(2) == 0 && ad.kv_source_at(3) == 1,
           "gemma4 e2b shared_kv mapping exact");
     const auto est = estimate_native_memory(*wm, 16, 1, GGML_TYPE_F16, GGML_TYPE_F16, 0, 0, 0, false, 0);

@@ -590,6 +590,48 @@ int main() {
             zwaan_context_free(tref);
         }
     }
+    // 5c. Full SpecSession C-ABI E2E: FORCE(EAGLE3) & AUTO(EAGLE3) greedy parity + reset determinism.
+    {
+        const zwaan_token_t pr1[1] = {2};
+        const zwaan_token_t pr4[4] = {1, 2, 3, 4};
+        for (int pcase = 0; pcase < 2; ++pcase) {
+            const zwaan_token_t * pr = (pcase == 0) ? pr1 : pr4;
+            const size_t npr = (pcase == 0) ? 1u : 4u;
+            const std::string tag = (pcase == 0) ? "e3_p1" : "e3_p4";
+            zwaan_context_reset(ctx);
+            zwaan_spec_session_params_t spo = zwaan_spec_session_default_params();
+            spo.mode = ZWAAN_SPEC_MODE_OFF; spo.max_draft_tokens = 3; spo.n_ctx = 64; spo.n_seq_max = 1; spo.n_threads = 2;
+            zwaan_spec_session_t * soff = nullptr;
+            std::vector<zwaan_token_t> oref(8), orun(8), orep(8);
+            size_t gref = 0, grun = 0, grep = 0;
+            check(zwaan_spec_session_create(ctx, nullptr, &spo, &soff) == ZWAAN_STATUS_OK && soff, tag + " OFF session");
+            check(soff && zwaan_spec_session_generate(soff, 0, pr, npr, 8, nullptr, 0, oref.data(), oref.size(), &gref, nullptr) == ZWAAN_STATUS_OK && gref == 8,
+                  tag + " OFF generate");
+            if (soff) { zwaan_spec_session_free(soff); }
+
+            for (uint32_t mode : {ZWAAN_SPEC_MODE_FORCE, ZWAAN_SPEC_MODE_AUTO}) {
+                const std::string mtag = tag + ((mode == ZWAAN_SPEC_MODE_FORCE) ? "_force" : "_auto");
+                zwaan_context_reset(ctx);
+                zwaan_spec_session_params_t spe = spo;
+                spe.mode = mode;
+                spe.forced_method = (mode == ZWAAN_SPEC_MODE_FORCE) ? ZWAAN_SPEC_METHOD_EAGLE3 : ZWAAN_SPEC_METHOD_NONE;
+                spe.disabled_mask = (1u << ZWAAN_SPEC_METHOD_NGRAM);
+                zwaan_spec_session_t * se = nullptr;
+                zwaan_spec_session_stats_t st1{}, st2{};
+                check(zwaan_spec_session_create(ctx, p_e3_own.c_str(), &spe, &se) == ZWAAN_STATUS_OK && se, mtag + " session");
+                if (se) {
+                    check(zwaan_spec_session_generate(se, 0, pr, npr, 8, nullptr, 0, orun.data(), orun.size(), &grun, &st1) == ZWAAN_STATUS_OK, mtag + " gen1");
+                    check(st1.draft_proposals > 0 && st1.fallback_events == 0, mtag + " drafted with 0 fallbacks");
+                    check(grun == gref && orun == oref, mtag + " greedy parity == MODE_OFF");
+                    zwaan_context_reset(ctx);
+                    check(zwaan_spec_session_generate(se, 0, pr, npr, 8, nullptr, 0, orep.data(), orep.size(), &grep, &st2) == ZWAAN_STATUS_OK, mtag + " gen2");
+                    check(st2.draft_proposals > 0 && grep == gref && orep == oref, mtag + " repeat deterministic");
+                    zwaan_spec_session_free(se);
+                }
+            }
+        }
+        ctx->runner->set_hidden_capture_layers({});
+    }
     check(zwaan_spec_load(eng, p_tgt.c_str(), ctx, &sp, &bad_spec) == ZWAAN_STATUS_UNSUPPORTED, "unsupported draft arch rejected");
 
     zwaan_context_free(ctx);

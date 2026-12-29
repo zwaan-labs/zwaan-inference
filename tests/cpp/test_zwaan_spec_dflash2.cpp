@@ -822,6 +822,124 @@ void test_dflash2_layer_inp_and_fail_closed() {
     std::filesystem::remove_all(dir);
 }
 
+void test_eagle3_shifted_pairing_and_lifecycle() {
+    ensure_ggml_backends_loaded();
+    std::string dtmpl = (std::filesystem::temp_directory_path() / "zwaan_e3pair_XXXXXX").string();
+    std::vector<char> dbuf(dtmpl.begin(), dtmpl.end()); dbuf.push_back('\0');
+    char * dptr = mkdtemp(dbuf.data());
+    check(dptr != nullptr, "mkdtemp for eagle3 shifted pairing");
+    if (!dptr) { return; }
+    const std::string dir(dptr);
+    const std::string p = dir + "/e3.gguf";
+    const int64_t ne = 16, nv = 16;
+    gguf_context * gc = gguf_init_empty();
+    gguf_set_val_str(gc, "general.architecture", "eagle3");
+    gguf_set_val_u32(gc, "eagle3.block_count", 1);
+    gguf_set_val_u32(gc, "eagle3.embedding_length", ne);
+    gguf_set_val_u32(gc, "eagle3.target_hidden_size", ne);
+    gguf_set_val_u32(gc, "eagle3.feed_forward_length", ne * 2);
+    gguf_set_val_u32(gc, "eagle3.context_length", 64);
+    gguf_set_val_u32(gc, "eagle3.vocab_size", nv);
+    gguf_set_val_u32(gc, "eagle3.attention.head_count", 2);
+    gguf_set_val_u32(gc, "eagle3.attention.head_count_kv", 2);
+    gguf_set_val_f32(gc, "eagle3.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_f32(gc, "eagle3.rope.freq_base", 10000.0f);
+    const int32_t el[3] = {0, 1, 2};
+    gguf_set_arr_data(gc, "eagle3.target_layers", GGUF_TYPE_INT32, el, 3);
+    ggml_context * tc = ggml_init({4ULL << 20, nullptr, false});
+    DetRng rng;
+    auto af = [&](const char * nm, std::vector<int64_t> sh, bool ones = false) {
+        ggml_tensor * t = (sh.size() == 1) ? ggml_new_tensor_1d(tc, GGML_TYPE_F32, sh[0])
+                                           : ggml_new_tensor_2d(tc, GGML_TYPE_F32, sh[0], sh[1]);
+        ggml_set_name(t, nm);
+        auto * d = static_cast<float *>(t->data);
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) { d[i] = ones ? 1.0f : rng.f32(0.15f); }
+        gguf_add_tensor(gc, t);
+    };
+    af("fc.weight", {ne * 3, ne}); af("output_norm.weight", {ne}, true);
+    af("token_embd.weight", {ne, nv}); af("output.weight", {ne, nv});
+    af("blk.0.attn_norm.weight", {ne}, true); af("blk.0.attn_norm_2.weight", {ne}, true);
+    af("blk.0.attn_q.weight", {ne * 2, ne}); af("blk.0.attn_k.weight", {ne * 2, ne});
+    af("blk.0.attn_v.weight", {ne * 2, ne}); af("blk.0.attn_output.weight", {ne, ne});
+    af("blk.0.ffn_norm.weight", {ne}, true); af("blk.0.ffn_gate.weight", {ne, ne * 2});
+    af("blk.0.ffn_up.weight", {ne, ne * 2}); af("blk.0.ffn_down.weight", {ne * 2, ne});
+    gguf_write_to_file(gc, p.c_str(), false);
+    ggml_free(tc); gguf_free(gc);
+
+    SpecConfig scfg{}; scfg.n_ctx = 64; scfg.n_seq_max = 2; scfg.n_threads = 2;
+    std::unique_ptr<SpecDraftRunner> ra, rb; std::string serr;
+    check(SpecDraftRunner::load(p, scfg, nullptr, nullptr, ra, serr) == SpecStatus::Ok && ra &&
+          SpecDraftRunner::load(p, scfg, nullptr, nullptr, rb, serr) == SpecStatus::Ok && rb, "e3 dual runners");
+    if (ra && rb) {
+        auto drafter = make_sidecar_drafter(std::move(ra));
+        const size_t w = ne * 3, gw = ne;
+        std::vector<float> H(3 * w), H_step(2 * w), H1(w), g(3 * gw), gs(2 * gw), g1(gw), lg(nv), hn(gw);
+        for (float & v : H) { v = rng.f32(0.2f); }
+        for (float & v : H_step) { v = rng.f32(0.2f); }
+        for (float & v : H1) { v = rng.f32(0.2f); }
+        auto am = [](const std::vector<float> & v) {
+            int32_t b = -1; float bv = -INFINITY;
+            for (size_t i = 0; i < v.size(); ++i) { if (std::isfinite(v[i]) && (b < 0 || v[i] > bv)) { b = static_cast<int32_t>(i); bv = v[i]; } }
+            return b;
+        };
+        const int32_t pt[3] = {1, 2, 3}, pp[3] = {0, 1, 2};
+        check(drafter->on_target_commit(0, pt, pp, 3, H.data(), w, serr) == SpecStatus::Ok, "e3 commit 3");
+        std::vector<int32_t> da, da2, db;
+        check(drafter->propose(0, {}, 4, 3, 3, da, serr) == SpecStatus::Ok && da.size() == 3, "e3 propose A");
+        check(rb->encode_features(0, H.data(), 3, w, g.data(), g.size(), serr) == SpecStatus::Ok, "e3 ref encode");
+        const int32_t st_t[2] = {2, 3}, st_p[2] = {0, 1};
+        check(rb->draft_step(0, st_t, st_p, 2, g.data(), 2 * gw, nullptr, 0, nullptr, 0, serr, nullptr) == SpecStatus::Ok, "e3 ref prefill");
+        int32_t ct = 4; std::vector<float> hc(g.data() + 2 * gw, g.data() + 3 * gw);
+        for (int32_t s = 0; s < 3; ++s) {
+            const int32_t pos = 2 + s;
+            check(rb->draft_step(0, &ct, &pos, 1, hc.data(), gw, lg.data(), nv, hn.data(), gw, serr, nullptr) == SpecStatus::Ok, "e3 ref step");
+            ct = am(lg); db.push_back(ct); hc.swap(hn);
+        }
+        check(da == db, "eagle3 shifted-pairing matches direct runner exactly");
+        check(drafter->propose(0, {}, 4, 3, 3, da2, serr) == SpecStatus::Ok && da2 == da, "eagle3 repeated propose idempotent");
+        check(drafter->rollback(0, 5, serr) == SpecStatus::Ok, "eagle3 rollback > pending_pos preserves boundary");
+        const int32_t bt[2] = {4, da[0]}, bp[2] = {3, 4}, bpos[2] = {2, 3};
+        check(drafter->on_target_commit(0, bt, bp, 2, H_step.data(), w, serr) == SpecStatus::Ok, "eagle3 bridge commit");
+        std::vector<int32_t> bda, bdb;
+        check(drafter->propose(0, {}, 5, 5, 2, bda, serr) == SpecStatus::Ok && bda.size() == 2, "eagle3 bridge propose");
+        check(rb->rollback_seq(0, 2, nullptr, serr) == SpecStatus::Ok &&
+              rb->encode_features(0, H_step.data(), 2, w, gs.data(), gs.size(), serr) == SpecStatus::Ok, "eagle3 ref bridge prep");
+        std::vector<float> bg(2 * gw);
+        std::memcpy(bg.data(), g.data() + 2 * gw, gw * sizeof(float));
+        std::memcpy(bg.data() + gw, gs.data(), gw * sizeof(float));
+        check(rb->draft_step(0, bt, bpos, 2, bg.data(), bg.size(), nullptr, 0, nullptr, 0, serr, nullptr) == SpecStatus::Ok, "eagle3 ref bridge");
+        ct = 5; hc.assign(gs.data() + gw, gs.data() + 2 * gw);
+        for (int32_t s = 0; s < 2; ++s) {
+            const int32_t pos = 4 + s;
+            check(rb->draft_step(0, &ct, &pos, 1, hc.data(), gw, lg.data(), nv, hn.data(), gw, serr, nullptr) == SpecStatus::Ok, "eagle3 ref bridge step");
+            ct = am(lg); bdb.push_back(ct); hc.swap(hn);
+        }
+        check(bda == bdb, "eagle3 cross-batch bridge matches direct runner exactly");
+        const int32_t pt1 = 2, pp1 = 0;
+        check(drafter->on_target_commit(0, &pt1, &pp1, 1, H1.data(), w, serr) == SpecStatus::Ok, "eagle3 1-tok commit");
+        std::vector<int32_t> d1a, d1b;
+        check(drafter->propose(0, {}, 6, 1, 2, d1a, serr) == SpecStatus::Ok && d1a.size() == 2, "eagle3 1-tok propose");
+        check(rb->reset_seq(0, serr) == SpecStatus::Ok &&
+              rb->encode_features(0, H1.data(), 1, w, g1.data(), gw, serr) == SpecStatus::Ok, "eagle3 ref 1-tok prep");
+        ct = 6; hc = g1;
+        for (int32_t s = 0; s < 2; ++s) {
+            const int32_t pos = s;
+            check(rb->draft_step(0, &ct, &pos, 1, hc.data(), gw, lg.data(), nv, hn.data(), gw, serr, nullptr) == SpecStatus::Ok, "eagle3 ref 1-tok step");
+            ct = am(lg); d1b.push_back(ct); hc.swap(hn);
+        }
+        check(d1a == d1b, "eagle3 1-tok prompt matches direct runner exactly");
+        check(drafter->on_target_commit(1, pt, pp, 3, H.data(), w, serr) == SpecStatus::Ok, "eagle3 seq1 commit");
+        std::vector<int32_t> s1b, s1a, s0a;
+        check(drafter->propose(1, {}, 4, 3, 2, s1b, serr) == SpecStatus::Ok && s1b.size() == 2, "eagle3 seq1 propose");
+        drafter->reset_seq(0);
+        check(drafter->propose(0, {}, 4, 3, 2, s0a, serr) == SpecStatus::Ok && s0a.empty(), "eagle3 seq0 empty after reset(0)");
+        check(drafter->propose(1, {}, 4, 3, 2, s1a, serr) == SpecStatus::Ok && s1a == s1b, "eagle3 seq1 preserved after reset(0)");
+        check(drafter->rollback(1, 2, serr) == SpecStatus::Ok &&
+              drafter->propose(1, {}, 4, 3, 2, s1a, serr) == SpecStatus::Ok && s1a.empty(), "eagle3 rollback <= pending invalidates boundary");
+    }
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
@@ -831,6 +949,7 @@ int main() {
     test_yarn_attn_factor_parity_and_mask_bounds();
     test_dflash2_load_and_run();
     test_dflash2_layer_inp_and_fail_closed();
+    test_eagle3_shifted_pairing_and_lifecycle();
     std::printf("RESULT test_zwaan_spec_dflash2 (VERIFIED_SYNTHETIC): %d PASS, %d FAIL\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -311,6 +312,9 @@ public:
             kv_provider_.fn   = &SidecarDrafter::shared_kv_cb;
             kv_provider_.user = this;
         }
+        const size_t n_seq = static_cast<size_t>(std::max<int32_t>(1, runner_->config().n_seq_max));
+        eagle3_seqs_.resize(n_seq);
+        g4_last_h_.resize(n_seq);
     }
 
     const SpecCapabilities & capabilities() const override { return caps_; }
@@ -328,6 +332,10 @@ public:
         if (!tokens || !positions || !target_hidden || n_tokens == 0) {
             return SpecStatus::Ok;
         }
+        if (seq_id < 0 || static_cast<size_t>(seq_id) >= eagle3_seqs_.size()) {
+            err_out = "invalid seq_id in SidecarDrafter::on_target_commit";
+            return SpecStatus::InvalidArgument;
+        }
         active_seq_id_ = seq_id;
         const auto & info = runner_->info();
         const size_t gw = (info.arch == ZWAAN_SPEC_ARCH_EAGLE3)
@@ -335,9 +343,76 @@ public:
         g_last_.resize(n_tokens * gw);
         SpecStatus st = runner_->encode_features(seq_id, target_hidden, n_tokens, width, g_last_.data(), g_last_.size(), err_out);
         if (st != SpecStatus::Ok) { return st; }
+
+        if (info.arch == ZWAAN_SPEC_ARCH_EAGLE3) {
+            if (positions[0] < 0) {
+                err_out = "EAGLE-3 negative position in on_target_commit";
+                return SpecStatus::InvalidArgument;
+            }
+            for (size_t k = 1; k < n_tokens; ++k) {
+                if (positions[k] != positions[k - 1] + 1) {
+                    err_out = "EAGLE-3 non-contiguous positions in on_target_commit";
+                    return SpecStatus::InvalidArgument;
+                }
+            }
+            auto & est = eagle3_seqs_[static_cast<size_t>(seq_id)];
+            // Match upstream llama.cpp (common/speculative.cpp:738-937) shifted pairing (token[P+1], g[P]).
+            if (positions[0] == 0) {
+                st = runner_->reset_seq(seq_id, err_out);
+                if (st != SpecStatus::Ok) { return st; }
+                est = {};
+                if (n_tokens > 1) {
+                    const size_t np = n_tokens - 1u;
+                    std::vector<int32_t> pair_toks(np);
+                    std::vector<int32_t> pair_pos(np);
+                    std::vector<float>   pair_g(np * gw);
+                    for (size_t k = 0; k < np; ++k) {
+                        pair_toks[k] = tokens[k + 1u];
+                        pair_pos[k]  = positions[k];
+                        std::memcpy(pair_g.data() + k * gw, g_last_.data() + k * gw, gw * sizeof(float));
+                    }
+                    st = runner_->draft_step(seq_id, pair_toks.data(), pair_pos.data(), np,
+                                             pair_g.data(), pair_g.size(), nullptr, 0, nullptr, 0, err_out, nullptr);
+                    if (st != SpecStatus::Ok) { return st; }
+                    est.kv_committed = pair_pos.back() + 1;
+                }
+            } else {
+                if (!est.has_pending || est.pending_pos + 1 != positions[0] || est.pending_g.size() != gw) {
+                    est.has_pending = false;
+                    est.pending_pos = -1;
+                    est.pending_g.clear();
+                    err_out = "EAGLE-3 pending hidden boundary missing or misaligned";
+                    return SpecStatus::Unsupported;
+                }
+                st = runner_->rollback_seq(seq_id, est.pending_pos, nullptr, err_out);
+                if (st != SpecStatus::Ok) { return st; }
+                std::vector<int32_t> pair_toks(n_tokens);
+                std::vector<int32_t> pair_pos(n_tokens);
+                std::vector<float>   pair_g(n_tokens * gw);
+                // Bridge pair 0: (tokens[0], pending_pos, pending_g).
+                pair_toks[0] = tokens[0];
+                pair_pos[0]  = est.pending_pos;
+                std::memcpy(pair_g.data(), est.pending_g.data(), gw * sizeof(float));
+                for (size_t k = 1; k < n_tokens; ++k) {
+                    pair_toks[k] = tokens[k];
+                    pair_pos[k]  = positions[k - 1u];
+                    std::memcpy(pair_g.data() + k * gw, g_last_.data() + (k - 1u) * gw, gw * sizeof(float));
+                }
+                st = runner_->draft_step(seq_id, pair_toks.data(), pair_pos.data(), n_tokens,
+                                         pair_g.data(), pair_g.size(), nullptr, 0, nullptr, 0, err_out, nullptr);
+                if (st != SpecStatus::Ok) { return st; }
+                est.kv_committed = pair_pos.back() + 1;
+            }
+            est.has_pending = true;
+            est.pending_pos = positions[n_tokens - 1u];
+            est.pending_g.assign(g_last_.end() - static_cast<std::ptrdiff_t>(gw), g_last_.end());
+            return SpecStatus::Ok;
+        }
+
+        auto & last_h = g4_last_h_[static_cast<size_t>(seq_id)];
         // Upstream llama.cpp (common/speculative.cpp:2129-2130): shared-KV assistants skip catch-up decode.
         if (is_mem_shared_) {
-            last_h_.assign(g_last_.end() - static_cast<std::ptrdiff_t>(gw), g_last_.end());
+            last_h.assign(g_last_.end() - static_cast<std::ptrdiff_t>(gw), g_last_.end());
             return SpecStatus::Ok;
         }
         const size_t out_v = info.has_d2t ? static_cast<size_t>(info.n_vocab) : static_cast<size_t>(info.n_draft_vocab);
@@ -346,7 +421,7 @@ public:
         st = runner_->draft_step(seq_id, tokens, positions, n_tokens, g_last_.data(), g_last_.size(),
                                  lg.data(), lg.size(), hnext.data(), hnext.size(), err_out, nullptr);
         if (st == SpecStatus::Ok) {
-            last_h_.assign(hnext.end() - static_cast<std::ptrdiff_t>(hnext.size() / n_tokens), hnext.end());
+            last_h.assign(hnext.end() - static_cast<std::ptrdiff_t>(hnext.size() / n_tokens), hnext.end());
         }
         return st;
     }
@@ -356,17 +431,76 @@ public:
             size_t max_k, std::vector<int32_t> & out_draft, std::string & err_out) override {
         const auto t0 = std::chrono::steady_clock::now();
         out_draft.clear();
-        if (last_h_.empty() || max_k == 0 || (is_mem_shared_ && cur_pos <= 0)) {
+        if (seq_id < 0 || static_cast<size_t>(seq_id) >= eagle3_seqs_.size()) {
+            err_out = "invalid seq_id in SidecarDrafter::propose";
+            return SpecStatus::InvalidArgument;
+        }
+        if (max_k == 0) {
             last_draft_us_ = a_elapsed_us(t0, std::chrono::steady_clock::now());
             return SpecStatus::Ok;
         }
         active_seq_id_ = seq_id;
-        const SharedKvProvider * kvp = (is_mem_shared_ && kv_provider_.fn) ? &kv_provider_ : nullptr;
         const auto & info = runner_->info();
         const size_t out_v = info.has_d2t ? static_cast<size_t>(info.n_vocab) : static_cast<size_t>(info.n_draft_vocab);
+        auto pick_best = [&](const std::vector<float> & lg) -> int32_t {
+            int32_t best = -1;
+            float best_v = -INFINITY;
+            for (size_t v = 0; v < out_v; ++v) {
+                if (std::isfinite(lg[v]) && (best < 0 || lg[v] > best_v)) {
+                    best = static_cast<int32_t>(v);
+                    best_v = lg[v];
+                }
+            }
+            return best;
+        };
+
+        if (info.arch == ZWAAN_SPEC_ARCH_EAGLE3) {
+            const auto & est = eagle3_seqs_[static_cast<size_t>(seq_id)];
+            if (!est.has_pending || est.pending_g.size() != static_cast<size_t>(info.n_embd) || est.pending_pos < 0) {
+                last_draft_us_ = a_elapsed_us(t0, std::chrono::steady_clock::now());
+                return SpecStatus::Ok;
+            }
+            if (est.pending_pos + 1 != cur_pos) {
+                err_out = "EAGLE-3 cur_pos desynced from pending hidden boundary";
+                return SpecStatus::Unsupported;
+            }
+            SpecStatus rbst = runner_->rollback_seq(seq_id, est.pending_pos, nullptr, err_out);
+            if (rbst != SpecStatus::Ok) { return rbst; }
+            std::vector<float> lg(out_v);
+            std::vector<float> hcur = est.pending_g;
+            std::vector<float> hnext(est.pending_g.size());
+            int32_t tok = next_tok;
+            for (size_t i = 0; i < max_k; ++i) {
+                const int32_t pos = est.pending_pos + static_cast<int32_t>(i);
+                if (pos < 0 || pos >= runner_->config().n_ctx) { break; }
+                SpecStatus st = runner_->draft_step(
+                    seq_id, &tok, &pos, 1u, hcur.data(), hcur.size(),
+                    lg.data(), lg.size(), hnext.data(), hnext.size(), err_out, nullptr);
+                if (st != SpecStatus::Ok) {
+                    out_draft.clear();
+                    std::string ignored;
+                    (void)runner_->rollback_seq(seq_id, est.pending_pos, nullptr, ignored);
+                    return st;
+                }
+                const int32_t best = pick_best(lg);
+                if (best < 0) { break; }
+                out_draft.push_back(best);
+                tok = best;
+                hcur.swap(hnext);
+            }
+            last_draft_us_ = a_elapsed_us(t0, std::chrono::steady_clock::now());
+            return SpecStatus::Ok;
+        }
+
+        const auto & last_h = g4_last_h_[static_cast<size_t>(seq_id)];
+        if (last_h.empty() || (is_mem_shared_ && cur_pos <= 0)) {
+            last_draft_us_ = a_elapsed_us(t0, std::chrono::steady_clock::now());
+            return SpecStatus::Ok;
+        }
+        const SharedKvProvider * kvp = (is_mem_shared_ && kv_provider_.fn) ? &kv_provider_ : nullptr;
         std::vector<float> lg(out_v);
-        std::vector<float> hcur = last_h_;
-        std::vector<float> hnext(last_h_.size());
+        std::vector<float> hcur = last_h;
+        std::vector<float> hnext(last_h.size());
         int32_t tok = next_tok;
         for (size_t i = 0; i < max_k; ++i) {
             // Shared-KV Gemma 4 assistant reuses the last cached target position (common/speculative.cpp:2278,2378).
@@ -376,10 +510,8 @@ public:
                 seq_id, &tok, &pos, 1u, hcur.data(), hcur.size(),
                 lg.data(), lg.size(), hnext.data(), hnext.size(), err_out, kvp);
             if (st != SpecStatus::Ok) { return st; }
-            int32_t best = 0;
-            for (size_t v = 1; v < out_v; ++v) {
-                if (lg[v] > lg[static_cast<size_t>(best)]) { best = static_cast<int32_t>(v); }
-            }
+            const int32_t best = pick_best(lg);
+            if (best < 0) { break; }
             out_draft.push_back(best);
             tok = best;
             hcur.swap(hnext);
@@ -389,13 +521,37 @@ public:
     }
 
     SpecStatus rollback(int32_t seq_id, int32_t n_past, std::string & err_out) override {
+        if (seq_id < 0 || static_cast<size_t>(seq_id) >= eagle3_seqs_.size() || n_past < 0) {
+            err_out = "invalid args in SidecarDrafter::rollback";
+            return SpecStatus::InvalidArgument;
+        }
+        if (runner_->info().arch == ZWAAN_SPEC_ARCH_EAGLE3) {
+            auto & est = eagle3_seqs_[static_cast<size_t>(seq_id)];
+            const int32_t kv_cut = (est.has_pending && est.pending_pos >= 0)
+                ? std::min(n_past, est.pending_pos) : n_past;
+            SpecStatus st = runner_->rollback_seq(seq_id, kv_cut, nullptr, err_out);
+            if (st != SpecStatus::Ok) { return st; }
+            if (est.has_pending && n_past <= est.pending_pos) {
+                est.has_pending = false;
+                est.pending_pos = -1;
+                est.pending_g.clear();
+            }
+            est.kv_committed = std::min(est.kv_committed, kv_cut);
+            return SpecStatus::Ok;
+        }
         return runner_->rollback_seq(seq_id, n_past, nullptr, err_out);
     }
 
     void reset_seq(int32_t seq_id) override {
         std::string ignored;
         runner_->reset_seq(seq_id, ignored);
-        last_h_.clear();
+        if (seq_id == -1) {
+            for (auto & s : eagle3_seqs_) { s = {}; }
+            for (auto & h : g4_last_h_) { h.clear(); }
+        } else if (seq_id >= 0 && static_cast<size_t>(seq_id) < eagle3_seqs_.size()) {
+            eagle3_seqs_[static_cast<size_t>(seq_id)] = {};
+            g4_last_h_[static_cast<size_t>(seq_id)].clear();
+        }
     }
 
     uint64_t last_draft_us() const override { return last_draft_us_; }
@@ -428,6 +584,13 @@ private:
             self->shared_k_buf_, self->shared_v_buf_, self->kv_scratch_, out);
     }
 
+    struct Eagle3SeqState {
+        bool               has_pending  = false;
+        int32_t            pending_pos  = -1;
+        std::vector<float> pending_g;
+        int32_t            kv_committed = 0;
+    };
+
     std::unique_ptr<SpecDraftRunner> runner_;
     const Qwen2Runner *              target_runner_ = nullptr;
     SpecCapabilities                 caps_{};
@@ -438,7 +601,8 @@ private:
     std::vector<float>               shared_v_buf_;
     std::vector<uint8_t>             kv_scratch_;
     std::vector<float>               g_last_;
-    std::vector<float>               last_h_;
+    std::vector<Eagle3SeqState>      eagle3_seqs_;
+    std::vector<std::vector<float>>  g4_last_h_;
     uint64_t                         last_draft_us_ = 0;
 };
 

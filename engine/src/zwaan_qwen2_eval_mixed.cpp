@@ -173,6 +173,9 @@ ExecResult Qwen2Runner::eval_mixed_embeddings(const MixedEmbeddingsInput & input
     if (invalidated_.load(std::memory_order_acquire)) {
         return {ExecStatus::ContextInvalid, "context is invalidated; destroy and recreate"};
     }
+    if (!sched_) {
+        return {ExecStatus::OutOfMemory, "compute scheduler not initialized"};
+    }
     if (!has_kv_) {
         return {ExecStatus::Unsupported, "eval_mixed_embeddings requires a KV-backed decoder context"};
     }

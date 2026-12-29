@@ -94,6 +94,9 @@ ExecResult Qwen2Runner::eval_ubatch(
     if (invalidated_.load(std::memory_order_acquire)) {
         return {ExecStatus::ContextInvalid, "context is invalidated; destroy and recreate"};
     }
+    if (!sched_) {
+        return {ExecStatus::OutOfMemory, "compute scheduler not initialized"};
+    }
     const bool time_phases = phase_timers_enabled_;
     const auto t_phase_start = time_phases ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     uint64_t step_build_us = 0;
@@ -306,6 +309,13 @@ ExecResult Qwen2Runner::eval_ubatch(
                 stats_.op_offload_switches++;
                 if (gpu_backend_) { stats_.compute_workspace_gpu = ggml_backend_sched_get_buffer_size(sched_, gpu_backend_); }
                 stats_.compute_workspace_cpu = ggml_backend_sched_get_buffer_size(sched_, cpu_backend_);
+            } else if (!cur_op_offload_) {
+                // Transactional recreate_sched kept the valid oo=0 scheduler intact.
+                stats_.last_op_offload_reason = "recreate_failed_fallback_cpu";
+                if (n_tokens > 1) {
+                    stats_.last_prefill_op_offload_enabled = false;
+                    stats_.last_prefill_op_offload_reason  = "recreate_failed_fallback_cpu";
+                }
             } else if (!recreate_sched(false)) {
                 abort_active_plan();
                 return {ExecStatus::OutOfMemory, "failed to recreate scheduler for adaptive op_offload"};
@@ -424,8 +434,11 @@ ExecResult Qwen2Runner::eval_ubatch(
     }
     const bool trace_layers = parity_trace_layers_enabled();
     if (trace_layers != last_trace_layers_) {
+        if (sched_ && !recreate_sched(cur_op_offload_)) {
+            abort_active_plan();
+            return {ExecStatus::OutOfMemory, "failed to recreate scheduler for parity trace transition"};
+        }
         last_trace_layers_ = trace_layers;
-        if (sched_) { (void)recreate_sched(cur_op_offload_); }
     }
     const bool can_cache_decode = (n_tokens == 1 && out_ids.size() == 1 && !need_eval_cb && !trace_layers);
     const bool qsa_shape_match = !qsa_active_ || (

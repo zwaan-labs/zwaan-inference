@@ -556,6 +556,7 @@ struct ExpertCacheStats {
 
 std::string format_expert_cache_summary(const ExpertCacheStats & st);
 void        log_expert_cache_summary(const ExpertCacheStats & st);
+void        emit_expert_cache_runtime_json_if_env(const ExpertCacheStats & st, bool hybrid_split_active);
 
 struct ExpertArenaTensors {
     ggml_tensor * gate_up    = nullptr;

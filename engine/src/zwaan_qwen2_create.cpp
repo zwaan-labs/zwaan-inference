@@ -884,6 +884,7 @@ ExecResult Qwen2Runner::create(
             if (r->recreate_sched(true)) {
                 GraphHandles m1{};
                 if (r->build_graph(r->cfg_.n_ubatch, max_kv_rows, measure_out, r->host_embd_cap_, r->gpu_argmax_cap_, m1, 1, measure_qsa_ptr)) {
+                    if (r->last_trace_layers_) { r->tag_parity_trace_nodes(m1); }
                     r->pin_graph_inputs_to_gpu(m1);
                     if (ggml_backend_sched_reserve(r->sched_, m1.gf)) {
                         const uint64_t ws_oo1 = ggml_backend_sched_get_buffer_size(r->sched_, r->gpu_backend_);
@@ -901,6 +902,7 @@ ExecResult Qwen2Runner::create(
                 if (!r->build_graph(r->cfg_.n_ubatch, max_kv_rows, measure_out, r->host_embd_cap_, r->gpu_argmax_cap_, m0, 1, measure_qsa_ptr)) {
                     return {ExecStatus::InternalError, "failed building measure graph while restoring oo=0 sched"};
                 }
+                if (r->last_trace_layers_) { r->tag_parity_trace_nodes(m0); }
                 r->pin_graph_inputs_to_gpu(m0);
                 const bool m0_ok = ggml_backend_sched_reserve(r->sched_, m0.gf);
                 ggml_free(m0.gctx);
@@ -957,6 +959,12 @@ ExecResult Qwen2Runner::create(
             }
         }
         log_expert_cache_summary(r->expert_cache_->stats());
+        emit_expert_cache_runtime_json_if_env(r->expert_cache_->stats(), r->hybrid_split_exec_ != nullptr);
+    } else {
+        ExpertCacheStats off_st{};
+        off_st.mode = cfg.expert_cache.mode;
+        off_st.status_reason = !r->gpu_backend_ ? "no_gpu_backend" : (!arch.moe.enabled ? "dense_model" : (r->is_z10f_hybrid_ ? "z10f_hybrid" : "disabled"));
+        emit_expert_cache_runtime_json_if_env(off_st, false);
     }
     r->samplers_.resize(static_cast<size_t>(cfg.n_seq_max));
     for (int32_t s = 0; s < cfg.n_seq_max; ++s) {

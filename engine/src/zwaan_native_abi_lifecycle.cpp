@@ -5,6 +5,7 @@
 #include "zwaan_backend.h"
 #include "ggml-backend.h"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -582,13 +583,27 @@ static zwaan_status_t create_context_impl(
         if (std::strcmp(ec_env, "lfu") == 0) { cfg.expert_cache.mode = ExpertCacheMode::Lfu; }
         else if (std::strcmp(ec_env, "static") == 0) { cfg.expert_cache.mode = ExpertCacheMode::Static; }
         else if (std::strcmp(ec_env, "off") == 0) { cfg.expert_cache.mode = ExpertCacheMode::Off; }
+        else {
+            set_last_error(std::string("invalid ZWAAN_EXPERT_CACHE_MODE: ") + ec_env);
+            return ZWAAN_STATUS_INVALID_ARGUMENT;
+        }
     }
     if (const char * slots_env = std::getenv("ZWAAN_EXPERT_CACHE_SLOTS"); slots_env && slots_env[0] != '\0') {
+        const bool all_digits = [&]() {
+            for (const unsigned char * p = reinterpret_cast<const unsigned char *>(slots_env); *p; ++p) {
+                if (*p < '0' || *p > '9') { return false; }
+            }
+            return true;
+        }();
+        errno = 0;
         char * end = nullptr;
-        const unsigned long parsed = std::strtoul(slots_env, &end, 10);
-        if (end && end != slots_env && *end == '\0') {
-            cfg.expert_cache.max_slots_cap = static_cast<uint32_t>(parsed);
+        const unsigned long parsed = all_digits ? std::strtoul(slots_env, &end, 10) : 0ul;
+        if (!all_digits || errno != 0 || !end || end == slots_env || *end != '\0' ||
+            parsed > static_cast<unsigned long>(std::numeric_limits<uint32_t>::max())) {
+            set_last_error(std::string("invalid ZWAAN_EXPERT_CACHE_SLOTS: ") + slots_env);
+            return ZWAAN_STATUS_INVALID_ARGUMENT;
         }
+        cfg.expert_cache.max_slots_cap = static_cast<uint32_t>(parsed);
     }
 
     if (paged_params) {

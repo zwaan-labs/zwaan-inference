@@ -49,6 +49,9 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
     if (!moe_streamer_ || !moe_streamer_->enabled()) {
         return {ExecStatus::Unsupported, "layer-major execution requires enabled NativeMoEStreamer"};
     }
+    if (!sched_) {
+        return {ExecStatus::OutOfMemory, "compute scheduler not initialized"};
+    }
     const auto & arch = model_->arch();
     const int32_t eff_n_seqs = is_hybrid_ ? std::max<int32_t>(1, n_seqs) : 1;
     const int32_t n_seq_tokens = is_hybrid_ ? (n_tokens / eff_n_seqs) : n_tokens;

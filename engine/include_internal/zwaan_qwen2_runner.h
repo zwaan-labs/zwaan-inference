@@ -400,7 +400,7 @@ public:
     void reset_cancel();
     void set_abort_callback(NativeAbortCallbackFn cb, void * user_data);
     void set_node_observer(NodeObserverFn observer, NodeFilterFn filter = {});
-    void set_routing_trace_enabled(bool enabled);
+    bool set_routing_trace_enabled(bool enabled);
     bool routing_trace_enabled() const { return routing_trace_enabled_; }
 // [Z10F-W4-NATIVE-EXT-BEGIN]
     enum class HiddenTapId : int32_t {
@@ -409,8 +409,11 @@ public:
         PreNormFinal      = -3,
         InputEmbd         = -4,
     };
-    void set_hidden_capture_layers(const std::vector<int32_t> & layer_ids);
+    bool set_hidden_capture_layers(const std::vector<int32_t> & layer_ids);
     bool hidden_capture_enabled() const { return hidden_capture_enabled_; }
+    bool supports_hidden_capture() const { return !is_z10f_w4_; }
+    bool has_valid_scheduler() const { return sched_ != nullptr; }
+    void set_sched_create_fail_next_for_test(bool fail) { sched_create_fail_next_for_test_ = fail; }
     const float * captured_hidden(int32_t layer_idx, int32_t & out_n_embd, int32_t & out_n_tokens) const;
     size_t hidden_capture_buffer_bytes() const;
 // [Z10F-W4-NATIVE-EXT-END]
@@ -789,6 +792,7 @@ private:
     bool                      last_eval_cb_      = false;
     bool                      last_trace_layers_ = false;
     bool                      cur_op_offload_    = true;
+    bool                      sched_create_fail_next_for_test_ = false;
     size_t                    graph_nodes_cap_   = 0;
     uint64_t                  cpu_exp_bytes_     = 0;
     uint64_t                  max_cpu_exp_tensor_bytes_ = 0;

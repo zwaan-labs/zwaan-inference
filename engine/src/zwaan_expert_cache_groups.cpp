@@ -867,4 +867,20 @@ void log_expert_cache_summary(const ExpertCacheStats & st) {
     std::fprintf(stderr, "%s\n", line.c_str());
 }
 
+void emit_expert_cache_runtime_json_if_env(const ExpertCacheStats & st, bool hybrid_split_active) {
+    const char * e = std::getenv("ZWAAN_SPLIT_TIMERS");
+    if (!e || std::strcmp(e, "1") != 0) { return; }
+    std::fprintf(stderr,
+        "{\"type\":\"expert_cache_runtime\",\"active\":%d,\"mode\":\"%s\","
+        "\"capacity_slots\":%u,\"cached_layers\":%u,\"hybrid_split_active\":%d,"
+        "\"reason\":\"%s\"}\n",
+        st.active ? 1 : 0,
+        expert_cache_mode_name(st.mode),
+        st.capacity_slots,
+        st.cached_layers,
+        hybrid_split_active ? 1 : 0,
+        st.status_reason ? st.status_reason : "unknown");
+    std::fflush(stderr);
+}
+
 } // namespace zwaan::native

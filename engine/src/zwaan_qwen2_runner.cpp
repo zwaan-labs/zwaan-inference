@@ -25,6 +25,7 @@ Qwen2Runner::~Qwen2Runner() {
     release_last_temp_graph();
     invalidate_cached_graph();
     if (sched_) {
+        ggml_backend_sched_synchronize(sched_);
         ggml_backend_sched_free(sched_);
         sched_ = nullptr;
     }
@@ -182,13 +183,6 @@ void Qwen2Runner::set_cpu_threads(int32_t n_threads, bool is_batch) {
 }
 
 bool Qwen2Runner::recreate_sched(bool op_offload) {
-    release_last_temp_graph();
-    invalidate_cached_graph();
-    if (sched_) {
-        ggml_backend_sched_free(sched_);
-        sched_ = nullptr;
-    }
-    last_eval_cb_ = false;
     std::vector<ggml_backend_t> backends;
     std::vector<ggml_backend_buffer_type_t> bufts;
     if (gpu_backend_) {
@@ -197,12 +191,33 @@ bool Qwen2Runner::recreate_sched(bool op_offload) {
     }
     backends.push_back(cpu_backend_);
     bufts.push_back(ggml_backend_get_default_buffer_type(cpu_backend_));
-    sched_ = ggml_backend_sched_new(
-        backends.data(), bufts.data(), static_cast<int>(backends.size()),
-        graph_nodes_cap_, /*parallel=*/false, /*op_offload=*/op_offload);
-    if (!sched_) { return false; }
+    ggml_backend_sched_t next = nullptr;
+    if (sched_create_fail_next_for_test_) {
+        sched_create_fail_next_for_test_ = false;
+    } else {
+        next = ggml_backend_sched_new(
+            backends.data(), bufts.data(), static_cast<int>(backends.size()),
+            graph_nodes_cap_, /*parallel=*/false, /*op_offload=*/op_offload);
+    }
+    if (!next) { return false; }
+    if (sched_) {
+        ggml_backend_sched_synchronize(sched_);
+    }
+    release_last_temp_graph();
+    invalidate_cached_graph();
+    if (sched_) {
+        ggml_backend_sched_free(sched_);
+    }
+    sched_ = next;
+    last_eval_cb_ = false;
     cur_op_offload_ = op_offload;
     stats_.last_op_offload_enabled = op_offload;
+    const bool need_cb = static_cast<bool>(node_observer_) || (abort_cb_ != nullptr);
+    if (need_cb) {
+        ggml_backend_sched_set_eval_callback(
+            sched_, &Qwen2Runner::ggml_eval_observe_trampoline, this);
+        last_eval_cb_ = true;
+    }
     return true;
 }
 

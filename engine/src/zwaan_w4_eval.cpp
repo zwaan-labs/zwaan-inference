@@ -22,6 +22,9 @@ ExecResult Qwen2Runner::eval_w4_dense_ubatch(
     if (!w4_state_ || !model_->w4_weights()) {
         return {ExecStatus::InternalError, "W4 runner state not initialized"};
     }
+    if (!sched_) {
+        return {ExecStatus::OutOfMemory, "compute scheduler not initialized"};
+    }
     const auto & arch = model_->arch();
     const auto & w4   = *model_->w4_weights();
     const int32_t eff_n_seqs = w4_state_->has_kda() ? std::max<int32_t>(1, n_seqs) : 1;

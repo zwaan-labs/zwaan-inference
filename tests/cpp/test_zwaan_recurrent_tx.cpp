@@ -681,7 +681,71 @@ void test_hidden_capture_freshness(zwaan_engine_t * eng, const std::string & mod
     check(hy && ne == 64 && nt == 1 && finite_nz(hy, static_cast<size_t>(ne)), "hc decode Y fresh");
     check(max_abs_diff(vx.data(), hy, vx.size()) > 1e-4f, "hc decode Y differs from X (not stale)");
 
+    // P2-2: switching between two non-empty tap sets clears stale capture buffers immediately.
+    check(r->set_hidden_capture_layers({-1}), "hc switch { -1, 0 } -> { -1 }");
+    int32_t sne = -1, snt = -1;
+    check(r->captured_hidden(0, sne, snt) == nullptr && sne == 0 && snt == 0,
+          "hc stale l_out-0 buffer cleared on tap-set switch");
+
+    // P0-2: transactional scheduler replacement under injected allocation failure.
+    check(r->set_hidden_capture_layers({}), "hc reset to empty");
+    r->set_sched_create_fail_next_for_test(true);
+    check(!r->set_hidden_capture_layers({0}), "hc enable fails closed on sched alloc failure");
+    check(!r->hidden_capture_enabled() && r->has_valid_scheduler(),
+          "hc failure preserves old config and valid scheduler");
+    check(zwaan_context_reset(ctx) == ZWAAN_STATUS_OK && zwaan_eval_prefill(ctx, 0, pa, 4, 0, true) == ZWAAN_STATUS_OK,
+          "eval succeeds on preserved scheduler after hc failure");
+
+    r->set_sched_create_fail_next_for_test(true);
+    check(!r->set_routing_trace_enabled(true), "routing trace enable fails closed on sched alloc failure");
+    check(!r->routing_trace_enabled() && r->has_valid_scheduler(),
+          "routing trace failure preserves old config and valid scheduler");
+
+    // P0-2: trace flip under injected failure returns OOM and preserves scheduler;
+    // trace flip on success preserves both node_observer_ and abort_cb_.
+    setenv("ZWAAN_PARITY_TRACE_LAYERS", "1", 1);
+    r->set_sched_create_fail_next_for_test(true);
+    check(zwaan_context_reset(ctx) == ZWAAN_STATUS_OK, "reset before trace-flip fail");
+    check(zwaan_eval_prefill(ctx, 0, pa, 4, 0, true) == ZWAAN_STATUS_OUT_OF_MEMORY,
+          "trace flip alloc failure returns OOM");
+    check(r->has_valid_scheduler(), "trace flip failure preserves valid scheduler");
+
+    int obs_hits = 0;
+    int abort_hits = 0;
+    r->set_node_observer([&](const std::string &, const ggml_tensor *) { obs_hits++; });
+    auto abort_fn = [](void * ud) -> bool {
+        (*static_cast<int *>(ud))++;
+        return false;
+    };
+    r->set_abort_callback(abort_fn, &abort_hits);
+    check(zwaan_context_reset(ctx) == ZWAAN_STATUS_OK && zwaan_eval_prefill(ctx, 0, pa, 4, 0, true) == ZWAAN_STATUS_OK,
+          "trace flip succeeds after clearing failure injection");
+    check(obs_hits > 0 && abort_hits > 0,
+          "trace flip preserves node_observer_ and abort_cb_ on first eval");
+    r->set_abort_callback(nullptr, nullptr);
+    r->set_node_observer({});
+    unsetenv("ZWAAN_PARITY_TRACE_LAYERS");
+
     zwaan_context_free(ctx);
+
+    // P2-3: ZWAAN_EXPERT_CACHE_MODE / SLOTS validation rejects bad values.
+    struct EnvCase { const char * k; const char * v; };
+    const EnvCase bad_envs[] = {
+        {"ZWAAN_EXPERT_CACHE_MODE", "bogus"},
+        {"ZWAAN_EXPERT_CACHE_SLOTS", "-1"},
+        {"ZWAAN_EXPERT_CACHE_SLOTS", "4294967296"},
+        {"ZWAAN_EXPERT_CACHE_SLOTS", "12x"},
+    };
+    for (const auto & ec : bad_envs) {
+        setenv(ec.k, ec.v, 1);
+        zwaan_context_t * bctx = nullptr;
+        const auto bst = zwaan_context_create(model, &cp, &bctx);
+        check(bst == ZWAAN_STATUS_INVALID_ARGUMENT && bctx == nullptr,
+              std::string("bad env rejected: ") + ec.k + "=" + ec.v);
+        if (bctx) { zwaan_context_free(bctx); }
+        unsetenv(ec.k);
+    }
+
     zwaan_model_free(model);
 }
 

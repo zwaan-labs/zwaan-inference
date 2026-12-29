@@ -403,7 +403,10 @@ SpecStatus SpecSession::create(
         }
     }
     if (!tap_layers.empty()) {
-        ctx->runner->set_hidden_capture_layers(tap_layers);
+        if (!ctx->runner->set_hidden_capture_layers(tap_layers)) {
+            err_out = "failed to configure target hidden capture scheduler";
+            return SpecStatus::OutOfMemory;
+        }
     }
     out_session = std::move(sess);
     return SpecStatus::Ok;

@@ -242,7 +242,7 @@ void Qwen2Runner::capture_routing_trace(const GraphHandles & gh, int32_t n_token
     }
 }
 
-void Qwen2Runner::set_hidden_capture_layers(const std::vector<int32_t> & layer_ids) {
+bool Qwen2Runner::set_hidden_capture_layers(const std::vector<int32_t> & layer_ids) {
     std::vector<int32_t> uniq;
     uniq.reserve(layer_ids.size());
     for (int32_t id : layer_ids) {
@@ -252,16 +252,21 @@ void Qwen2Runner::set_hidden_capture_layers(const std::vector<int32_t> & layer_i
         }
     }
     if (uniq == hidden_capture_layers_ && hidden_capture_enabled_ == !uniq.empty()) {
-        return;
+        return true;
+    }
+    if (sched_) {
+        if (!recreate_sched(cur_op_offload_)) { return false; }
+    } else {
+        release_last_temp_graph();
+        invalidate_cached_graph();
     }
     hidden_capture_layers_ = std::move(uniq);
     hidden_capture_enabled_ = !hidden_capture_layers_.empty();
+    hidden_capture_bufs_.clear();
     if (!hidden_capture_enabled_) {
-        hidden_capture_bufs_.clear();
         hidden_capture_bufs_.shrink_to_fit();
     }
-    if (sched_) { (void)recreate_sched(cur_op_offload_); }
-    else { invalidate_cached_graph(); }
+    return true;
 }
 
 const float * Qwen2Runner::captured_hidden(

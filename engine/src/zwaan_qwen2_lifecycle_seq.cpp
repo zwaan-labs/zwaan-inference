@@ -903,14 +903,17 @@ void Qwen2Runner::set_node_observer(NodeObserverFn observer, NodeFilterFn filter
     node_filter_   = std::move(filter);
 }
 
-void Qwen2Runner::set_routing_trace_enabled(bool enabled) {
-    if (routing_trace_enabled_ == enabled) { return; }
-    routing_trace_enabled_ = enabled;
-    if (enabled) {
-        routing_ring_.reserve(cfg_.routing_ring_capacity);
+bool Qwen2Runner::set_routing_trace_enabled(bool enabled) {
+    if (routing_trace_enabled_ == enabled) { return true; }
+    if (sched_) {
+        if (!recreate_sched(cur_op_offload_)) { return false; }
+    } else {
+        release_last_temp_graph();
+        invalidate_cached_graph();
     }
-    if (sched_) { (void)recreate_sched(cur_op_offload_); }
-    else { release_last_temp_graph(); invalidate_cached_graph(); }
+    routing_trace_enabled_ = enabled;
+    if (enabled) { routing_ring_.reserve(cfg_.routing_ring_capacity); }
+    return true;
 }
 
 size_t Qwen2Runner::drain_routing_ring(std::vector<RoutingRingEntry> & out) {

@@ -328,7 +328,7 @@ static void run_companion_edge_checks(zwaan_model_t * mod, const char * dp, cons
     unsigned long long ttft_us = 0;
     std::vector<zwaan_token_t> ref1, got1, got2, rb_ref, rb_got;
     zwaan_pos_t rpos1 = -1, gpos1 = -1, gpos2 = -1, rb_rpos = -1, rb_gpos = -1;
-    zwaan_spec_session_stats_t st1{}, st2{}, st_rb{};
+    zwaan_spec_session_stats_t st1{}, st_s1{}, st_s2{}, st_rb{};
     zwaan_context_reset(cctx);
     if (zwaan_spec_session_create(cctx, nullptr, &spo, &so) == ZWAAN_STATUS_OK && so) {
         std::vector<zwaan_token_t> one; zwaan_pos_t op = -1; zwaan_spec_session_stats_t ost{};
@@ -344,14 +344,17 @@ static void run_companion_edge_checks(zwaan_model_t * mod, const char * dp, cons
         (void)run_turn(so, t1, t1_len, 12, nullptr, 0, rb_ref, rb_rpos, nullptr);
         zwaan_spec_session_free(so);
         bool chunk_ok = false, stop_mt_ok = false, rb_ok = false;
+        bool t1_eq = false, pos1_eq = false, t2_eq = false, pos2_eq = false;
         zwaan_context_reset(cctx);
         if (zwaan_spec_session_create(cctx, dp, &spf, &sf) == ZWAAN_STATUS_OK && sf) {
             auto rc_c = run_turn(sf, t1, t1_len, 8, nullptr, 0, got1, gpos1, &st1);
             chunk_ok = (rc_c == ZWAAN_STATUS_OK && got1 == ref1 && gpos1 == rpos1);
             zwaan_context_reset(cctx);
-            auto rc_s1 = run_turn(sf, t1, t1_len, 8, (stp >= 0 ? &stp : nullptr), (stp >= 0 ? 1u : 0u), got1, gpos1, &st2);
-            auto rc_s2 = run_turn(sf, t2, 4, 6, nullptr, 0, got2, gpos2, &st2);
-            stop_mt_ok = (rc_s1 == ZWAAN_STATUS_OK && rc_s2 == ZWAAN_STATUS_OK && got1 == sref1 && gpos1 == srp1 && got2 == sref2 && gpos2 == srp2);
+            auto rc_s1 = run_turn(sf, t1, t1_len, 8, (stp >= 0 ? &stp : nullptr), (stp >= 0 ? 1u : 0u), got1, gpos1, &st_s1);
+            auto rc_s2 = run_turn(sf, t2, 4, 6, nullptr, 0, got2, gpos2, &st_s2);
+            t1_eq = (got1 == sref1); pos1_eq = (gpos1 == srp1);
+            t2_eq = (got2 == sref2); pos2_eq = (gpos2 == srp2);
+            stop_mt_ok = (rc_s1 == ZWAAN_STATUS_OK && rc_s2 == ZWAAN_STATUS_OK && t1_eq && pos1_eq && t2_eq && pos2_eq);
             zwaan_context_reset(cctx);
             auto rc_r = run_turn(sf, t1, t1_len, 12, nullptr, 0, rb_got, rb_gpos, &st_rb);
             zwaan_spec_session_free(sf);
@@ -374,16 +377,35 @@ static void run_companion_edge_checks(zwaan_model_t * mod, const char * dp, cons
                 rb_ok = (nt_got >= 0 && nt_got == nt_ref);
             }
         }
-        char buf[512];
+        auto fmt_vec = [](const std::vector<zwaan_token_t> & v) -> std::string {
+            std::string o = "[";
+            for (size_t i = 0; i < v.size(); ++i) o += (i ? "," : "") + std::to_string(v[i]);
+            return o + "]";
+        };
+        char buf[1024];
         std::snprintf(buf, sizeof(buf),
             "{\"type\":\"companion_checks\",\"method\":%s,\"ubatch\":8,\"prompt_len\":%zu,\"native_ttft_us\":%llu,"
             "\"chunked_prefill_exact\":%s,\"stop_multiturn_exact\":%s,\"post_rollback_native_exact\":%s,"
-            "\"fallback_events_chunk\":%llu,\"fallback_events_mt\":%llu,\"draft_ngl\":%d}",
+            "\"fallback_events_chunk\":%llu,\"fallback_events_mt\":%llu,\"draft_ngl\":%d,"
+            "\"t1_eq\":%s,\"pos1_eq\":%s,\"t2_eq\":%s,\"pos2_eq\":%s,"
+            "\"srp1\":%d,\"gpos1\":%d,\"srp2\":%d,\"gpos2\":%d,"
+            "\"acc_s1\":%llu,\"prop_s1\":%llu,\"rb_s1\":%llu,\"acc_s2\":%llu,\"prop_s2\":%llu,\"rb_s2\":%llu",
             jesc(comp_nm).c_str(), t1_len, ttft_us,
             chunk_ok ? "true" : "false", stop_mt_ok ? "true" : "false", rb_ok ? "true" : "false",
-            (unsigned long long)st1.fallback_events, (unsigned long long)st2.fallback_events,
-            std::getenv("ZWAAN_DRAFT_NGL") ? std::atoi(std::getenv("ZWAAN_DRAFT_NGL")) : -1);
-        emit(buf);
+            (unsigned long long)st1.fallback_events,
+            (unsigned long long)(st_s1.fallback_events + st_s2.fallback_events),
+            std::getenv("ZWAAN_DRAFT_NGL") ? std::atoi(std::getenv("ZWAAN_DRAFT_NGL")) : -1,
+            t1_eq ? "true" : "false", pos1_eq ? "true" : "false",
+            t2_eq ? "true" : "false", pos2_eq ? "true" : "false",
+            (int)srp1, (int)gpos1, (int)srp2, (int)gpos2,
+            (unsigned long long)st_s1.draft_accepted, (unsigned long long)st_s1.draft_proposals, (unsigned long long)st_s1.rollback_calls,
+            (unsigned long long)st_s2.draft_accepted, (unsigned long long)st_s2.draft_proposals, (unsigned long long)st_s2.rollback_calls);
+        std::string row = buf;
+        if (!stop_mt_ok) {
+            row += ",\"sref1\":" + fmt_vec(sref1) + ",\"got1\":" + fmt_vec(got1) +
+                   ",\"sref2\":" + fmt_vec(sref2) + ",\"got2\":" + fmt_vec(got2);
+        }
+        emit(row + "}");
     }
     zwaan_context_free(cctx);
 }

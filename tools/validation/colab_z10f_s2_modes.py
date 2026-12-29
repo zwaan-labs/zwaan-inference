@@ -26,7 +26,8 @@ ASAN_TARGETS: tuple[str, ...] = (
 )
 TSAN_TARGETS: tuple[str, ...] = (
     "test_zwaan_recurrent_tx", "test_zwaan_spec_controller",
-    "test_zwaan_spec_sidecar", "test_zwaan_ext_c99_abi", "test_zwaan_c99_abi",
+    "test_zwaan_spec_sidecar", "test_zwaan_spec_dflash2",
+    "test_zwaan_hybrid_split_batch", "test_zwaan_ext_c99_abi", "test_zwaan_c99_abi",
 )
 
 
@@ -115,27 +116,55 @@ def _prepare_cpu_ggml_dir(ggml_dir: Path, work: Path) -> Path:
     return cpu_dir
 
 
-def _san_target_cmd(bdir: Path, tgt: str) -> list[str]:
+def _san_target_cmd(bdir: Path, tgt: str, *, disable_aslr: bool = False) -> list[str]:
     if tgt == "test_zwaan_c99_abi":
-        return [str(bdir / tgt), str(bdir / "out/libzwaan_native_engine.so")]
-    if tgt == "test_zwaan_ext_c99_abi":
-        return [str(bdir / tgt), str(bdir / "out/libzwaan_native_ext.so")]
-    return [str(bdir / tgt)]
+        cmd = [str(bdir / tgt), str(bdir / "out/libzwaan_native_engine.so")]
+    elif tgt == "test_zwaan_ext_c99_abi":
+        cmd = [str(bdir / tgt), str(bdir / "out/libzwaan_native_ext.so")]
+    else:
+        cmd = [str(bdir / tgt)]
+    if disable_aslr and shutil.which("setarch"):
+        return ["setarch", "x86_64", "-R", *cmd]
+    return cmd
+
+
+def _build_tsan_cpu_ggml(
+    work: Path, src_dir: Path, san_flags: str, run_env: dict[str, str], hb_p: Path, ncpu: int,
+) -> Path:
+    gbuild = work / "build_ggml_tsan"
+    if gbuild.exists():
+        shutil.rmtree(gbuild, ignore_errors=True)
+    cfg_cmd = [
+        "cmake", "-S", str(src_dir / "engine/cmake/ggml_substrate"), "-B", str(gbuild),
+        f"-DZWAAN_GGML_SRC_DIR={work / 'llama_ggml/ggml'}",
+        "-DCMAKE_BUILD_TYPE=RelWithDebInfo", "-DBUILD_SHARED_LIBS=ON",
+        "-DGGML_OPENMP=OFF", "-DGGML_BACKEND_DL=ON", "-DGGML_CPU_ALL_VARIANTS=OFF",
+        "-DGGML_NATIVE=OFF", "-DGGML_CUDA=OFF",
+        f"-DCMAKE_C_FLAGS={san_flags}", f"-DCMAKE_CXX_FLAGS={san_flags}",
+        "-DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=thread",
+    ]
+    run_cmd_with_output_hb(cfg_cmd, hb_path=hb_p, phase="tsan_ggml_cmake", env=run_env, timeout=300)
+    run_cmd_with_output_hb(
+        ["cmake", "--build", str(gbuild), f"-j{ncpu}"],
+        hb_path=hb_p, phase="tsan_ggml_build", env=run_env, timeout=600,
+    )
+    return gbuild / "bin"
 
 
 def _run_san_suite(
     kind: str, bdir: Path, src_dir: Path, inc_dir: Path, ggml_dir: Path,
     targets: tuple[str, ...], san_flags: str, run_env: dict[str, str],
-    hb_p: Path, work: Path, ncpu: int,
+    hb_p: Path, work: Path, ncpu: int, *, disable_aslr: bool = False,
 ) -> dict[str, Any]:
     suite_res: dict[str, Any] = {"kind": kind, "targets": [], "status": "IN_PROGRESS"}
     if bdir.exists():
         shutil.rmtree(bdir, ignore_errors=True)
+    link_flags = ["-DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=thread", "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread"] if kind == "tsan" else []
     cfg_cmd = [
         "cmake", "-S", str(src_dir / "engine"), "-B", str(bdir),
         "-DCMAKE_BUILD_TYPE=RelWithDebInfo", "-DZWAAN_BUILD_TESTS=ON",
         f"-DZWAAN_GGML_INCLUDE_DIR={inc_dir}", f"-DZWAAN_GGML_LIB_DIR={ggml_dir}",
-        f"-DCMAKE_C_FLAGS={san_flags}", f"-DCMAKE_CXX_FLAGS={san_flags}",
+        f"-DCMAKE_C_FLAGS={san_flags}", f"-DCMAKE_CXX_FLAGS={san_flags}", *link_flags,
     ]
     try:
         run_cmd_with_output_hb(cfg_cmd, hb_path=hb_p, phase=f"{kind}_cmake", env=run_env, timeout=300)
@@ -154,7 +183,7 @@ def _run_san_suite(
         for tgt in targets:
             log_p = work / f"s2_{kind}_{tgt}.log"
             rc = run_subproc_with_file_hb(
-                _san_target_cmd(bdir, tgt), hb_path=hb_p, phase=f"{kind}_{tgt}",
+                _san_target_cmd(bdir, tgt, disable_aslr=disable_aslr), hb_path=hb_p, phase=f"{kind}_{tgt}",
                 env=env, stderr_path=log_p, watch_paths=(log_p,), timeout_s=300, merge_stdout=True,
             )
             tail = log_p.read_text(encoding="utf-8", errors="replace")[-600:] if log_p.is_file() else ""
@@ -188,11 +217,15 @@ def run_mode_sanitizer_gate(
     )
     res["native_metrics"] = {"asan_ubsan": asan_res, "tsan": None}
     _write_atomic(out_p, res)
-    tsan_res = _run_san_suite(
-        "tsan", work / "build_tsan", src_dir, inc_dir, ggml_dir,
-        TSAN_TARGETS, "-fsanitize=thread -fno-omit-frame-pointer -O1",
-        tsan_env, hb_p, work, ncpu,
-    )
+    tsan_flags = "-fsanitize=thread -fno-omit-frame-pointer -O1"
+    try:
+        tsan_ggml_bin = _build_tsan_cpu_ggml(work, src_dir, tsan_flags, base_env, hb_p, ncpu)
+        tsan_res = _run_san_suite(
+            "tsan", work / "build_tsan", src_dir, inc_dir, tsan_ggml_bin,
+            TSAN_TARGETS, tsan_flags, tsan_env, hb_p, work, ncpu, disable_aslr=True,
+        )
+    finally:
+        shutil.rmtree(work / "build_ggml_tsan", ignore_errors=True)
     res["native_metrics"]["tsan"] = tsan_res
     res["status"] = "PASS" if (asan_res["status"] == "PASS" and tsan_res["status"] == "PASS") else "FAIL"
     _write_atomic(out_p, res)

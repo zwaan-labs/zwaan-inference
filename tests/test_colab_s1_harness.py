@@ -629,3 +629,9 @@ def test_s2_companion_checks_and_cpu_only_sanitizer(tmp_path: Path, monkeypatch:
     dr = subprocess.run([sys.executable, str(Path(drv.__file__).resolve()), "--mode", "companions_real", "--draft-ngls", "99", "--dry-run"], text=True, capture_output=True, check=False)
     assert dr.returncode == 0
     assert not (work / "build_asan").exists()
+    assert len(s2m.TSAN_TARGETS) == 7
+    assert "test_zwaan_spec_dflash2" in s2m.TSAN_TARGETS
+    assert "test_zwaan_hybrid_split_batch" in s2m.TSAN_TARGETS
+    monkeypatch.setattr(s2m.shutil, "which", lambda nm: "/usr/bin/setarch" if nm == "setarch" else None)
+    assert s2m._san_target_cmd(work / "b", "test_zwaan_recurrent_tx", disable_aslr=True) == ["setarch", "x86_64", "-R", str(work / "b/test_zwaan_recurrent_tx")]
+    assert "t1_eq" in S1_PROBE_CPP and "sref2" in S1_PROBE_CPP

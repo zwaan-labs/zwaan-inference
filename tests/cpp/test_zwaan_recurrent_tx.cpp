@@ -718,13 +718,90 @@ void test_hidden_capture_freshness(zwaan_engine_t * eng, const std::string & mod
         return false;
     };
     r->set_abort_callback(abort_fn, &abort_hits);
+    const std::string tr_log = (std::filesystem::path(model_path).parent_path() / "rec_trace.log").string();
+    std::fflush(stderr);
+    const int saved_err = dup(STDERR_FILENO);
+    FILE * trf = std::fopen(tr_log.c_str(), "w");
+    if (trf) { dup2(fileno(trf), STDERR_FILENO); }
     check(zwaan_context_reset(ctx) == ZWAAN_STATUS_OK && zwaan_eval_prefill(ctx, 0, pa, 4, 0, true) == ZWAAN_STATUS_OK,
           "trace flip succeeds after clearing failure injection");
+    std::fflush(stderr);
+    if (saved_err >= 0) { dup2(saved_err, STDERR_FILENO); close(saved_err); }
+    if (trf) { std::fclose(trf); }
     check(obs_hits > 0 && abort_hits > 0,
           "trace flip preserves node_observer_ and abort_cb_ on first eval");
+    // P1-1: verify monolithic layer_trace emits full n_used topk & topw weights for [1, n_used, n_tokens].
+    {
+        auto parse_cnt = [](const std::string & line, const char * key) -> size_t {
+            const size_t p = line.find(key);
+            if (p == std::string::npos) { return 0u; }
+            const size_t b = p + std::strlen(key);
+            const size_t e = line.find(']', b);
+            if (e == std::string::npos || e == b) { return 0u; }
+            return static_cast<size_t>(std::count(line.begin() + static_cast<std::ptrdiff_t>(b),
+                                                  line.begin() + static_cast<std::ptrdiff_t>(e), ',')) + 1u;
+        };
+        size_t n_tk = 0, n_tw = 0;
+        if (FILE * f = std::fopen(tr_log.c_str(), "r")) {
+            char line[1024];
+            while (std::fgets(line, sizeof(line), f)) {
+                std::string s(line);
+                if (s.find("\"layer_trace\"") != std::string::npos &&
+                    s.find("\"path\":\"monolithic\"") != std::string::npos &&
+                    s.find("\"il\":0,") != std::string::npos) {
+                    n_tk = parse_cnt(s, "\"topk\":[");
+                    n_tw = parse_cnt(s, "\"topw\":[");
+                    break;
+                }
+            }
+            std::fclose(f);
+        }
+        check(n_tk == 2u && n_tw == 2u,
+              "P1-1 monolithic layer_trace emits full topw (count=" + std::to_string(n_tw) + " vs topk=" + std::to_string(n_tk) + ")");
+    }
     r->set_abort_callback(nullptr, nullptr);
     r->set_node_observer({});
     unsetenv("ZWAAN_PARITY_TRACE_LAYERS");
+
+    // P0-4 & P1-6: Qwen4 HC n_outputs==0 replay expands res_hc & computes full-row ResultNorm without lm_head;
+    // eval_mixed_embeddings rejects hidden capture fail-closed.
+    const int32_t last_il = static_cast<int32_t>(ctx->model->weights->arch().n_layers - 1);
+    check(r->set_hidden_capture_layers({-4, 0, last_il, -1, -2, -3}), "hc enable full tap set for P0-4");
+    const uint8_t m_all[4] = {1u, 1u, 1u, 1u};
+    const uint8_t m_zero[4] = {0u, 0u, 0u, 0u};
+    check(zwaan_context_reset(ctx) == ZWAAN_STATUS_OK && r->eval_tokens_masked(pa, 4, 0, m_all).ok(),
+          "P0-4 ref eval n_outputs=4");
+    std::vector<float> ref_m1, ref_m2, ref_m3, ref_last;
+    int32_t rne = 0, rnt = 0;
+    auto snap = [&](int32_t id, std::vector<float> & dst) {
+        const float * p = r->captured_hidden(id, rne, rnt);
+        if (p && rne > 0 && rnt == 4) { dst.assign(p, p + static_cast<size_t>(rne * rnt)); }
+    };
+    snap(-1, ref_m1); snap(-2, ref_m2); snap(-3, ref_m3); snap(last_il, ref_last);
+    check(!ref_m1.empty() && !ref_m2.empty() && !ref_m3.empty() && !ref_last.empty(),
+          "P0-4 ref full-row captures populated");
+
+    check(zwaan_context_reset(ctx) == ZWAAN_STATUS_OK && r->eval_tokens_masked(pa, 4, 0, m_zero).ok(),
+          "P0-4 replay eval n_outputs=0");
+    auto chk_match = [&](int32_t id, const std::vector<float> & ref, const char * label) {
+        int32_t cne = 0, cnt = 0;
+        const float * p = r->captured_hidden(id, cne, cnt);
+        check(p && cnt == 4 && static_cast<size_t>(cne * cnt) == ref.size() &&
+              finite_nz(p, ref.size()) && max_abs_diff(p, ref.data(), ref.size()) < 1e-4f, label);
+    };
+    chk_match(last_il, ref_last, "P0-4 n_outputs=0 preserves l_out-(n_layers-1)");
+    chk_match(-1, ref_m1, "P0-4 n_outputs=0 computes full-row ResultNorm without lm_head");
+    chk_match(-2, ref_m2, "P0-4 n_outputs=0 preserves HyperConnResidual (-2)");
+    chk_match(-3, ref_m3, "P0-4 n_outputs=0 computes collapsed PreNormFinal (-3)");
+
+    // P1-6: eval_mixed_embeddings rejects hidden capture explicitly.
+    std::vector<float> fake_emb(static_cast<size_t>(4 * 64), 0.1f);
+    const int32_t fake_pos[4] = {0, 1, 2, 3};
+    Qwen2Runner::MixedEmbeddingsInput mi{};
+    mi.seq_id = 0; mi.tokens = pa; mi.embeddings = fake_emb.data();
+    mi.kv_positions = fake_pos; mi.n_tokens = 4; mi.compute_last_logits = true;
+    const auto mres = r->eval_mixed_embeddings(mi);
+    check(mres.status == ExecStatus::Unsupported, "P1-6 eval_mixed_embeddings rejects hidden capture");
 
     zwaan_context_free(ctx);
 

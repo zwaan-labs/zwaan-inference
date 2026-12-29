@@ -335,7 +335,6 @@ bool Qwen2Runner::prepare_hybrid_hidden_capture(std::vector<HybridHiddenCaptureS
         const int32_t id = hidden_capture_layers_[i];
         if (id < static_cast<int32_t>(HiddenTapId::InputEmbd) || id >= arch.n_layers) { return false; }
         if (id == static_cast<int32_t>(HiddenTapId::HyperConnResidual) && (!arch.hc.enabled || arch.hc.count <= 0)) { return false; }
-        if (id == static_cast<int32_t>(HiddenTapId::PreNormFinal) && arch.hc.enabled) { return false; }
         auto & buf = hidden_capture_bufs_[i];
         buf.layer = id;
         buf.n_embd = 0;
@@ -447,7 +446,10 @@ void Qwen2Runner::emit_parity_trace_layers(const GraphHandles & gh, int32_t n_to
         std::fprintf(stderr, "],\"topw\":[");
         if (tn.topw && tn.topw->type == GGML_TYPE_F32 && ggml_nelements(tn.topw) > 0) {
             const size_t ne = static_cast<size_t>(ggml_nelements(tn.topw));
-            const size_t k = std::min(ne, std::max<size_t>(1, static_cast<size_t>(tn.topw->ne[0])));
+            const size_t raw_k = (tn.topw->ne[0] == 1 && ggml_n_dims(tn.topw) >= 2)
+                ? static_cast<size_t>(tn.topw->ne[1])
+                : static_cast<size_t>(tn.topw->ne[0]);
+            const size_t k = std::min(ne, std::max<size_t>(1, raw_k));
             wbuf.resize(k);
             if (read_t(tn.topw, wbuf.data(), k * sizeof(float))) {
                 for (size_t j = 0; j < k; ++j) {

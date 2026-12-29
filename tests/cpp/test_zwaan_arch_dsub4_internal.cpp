@@ -880,7 +880,27 @@ void test_parity_trace_tok0_and_ec_env(const std::string & dir) {
         if (saved_fd >= 0) { dup2(saved_fd, STDERR_FILENO); close(saved_fd); }
         if (tf) { std::fclose(tf); }
 
-        auto extract_l2 = [](const std::string & path, int want_nt, int want_il, double & out_l2, double & out_max, bool & has_tok0) -> bool {
+        auto parse_arr = [](const std::string & line, const std::string & key, std::vector<double> & out) -> bool {
+            out.clear();
+            const size_t p = line.find(key);
+            if (p == std::string::npos) { return false; }
+            const size_t e = line.find(']', p + key.size());
+            if (e == std::string::npos) { return false; }
+            const char * cur = line.c_str() + p + key.size();
+            const char * end = line.c_str() + e;
+            while (cur < end) {
+                if (*cur == ',' || *cur == ' ') { ++cur; continue; }
+                char * next = nullptr;
+                const double v = std::strtod(cur, &next);
+                if (next == cur) { break; }
+                out.push_back(v);
+                cur = next;
+            }
+            return true;
+        };
+        auto extract_trace = [&](const std::string & path, int want_nt, int want_il,
+                                 double & out_l2, double & out_max, bool & has_tok0,
+                                 std::vector<double> & topk, std::vector<double> & topw) -> bool {
             FILE * f = std::fopen(path.c_str(), "r"); if (!f) { return false; }
             char line[1024];
             const std::string needle = "\"nt\":" + std::to_string(want_nt) + ",\"tok_idx\":0,\"il\":" + std::to_string(want_il) + ",";
@@ -894,7 +914,7 @@ void test_parity_trace_tok0_and_ec_env(const std::string & dir) {
                     if (p1 != std::string::npos && p2 != std::string::npos) {
                         out_l2 = std::atof(s.c_str() + p1 + 9);
                         out_max = std::atof(s.c_str() + p2 + 14);
-                        found = true;
+                        found = parse_arr(s, "\"topk\":[", topk) && parse_arr(s, "\"topw\":[", topw);
                     }
                 }
             }
@@ -903,11 +923,20 @@ void test_parity_trace_tok0_and_ec_env(const std::string & dir) {
         };
         double l2_1_0 = 0, mx_1_0 = 0, l2_3_0 = 0, mx_3_0 = 0, l2_1_1 = 0, mx_1_1 = 0;
         bool t1 = false, t3 = false, t11 = false;
-        check(extract_l2(logp, 1, 0, l2_1_0, mx_1_0, t1) && extract_l2(logp, 3, 0, l2_3_0, mx_3_0, t3) && t1 && t3,
+        std::vector<double> tk1, tw1, tk3, tw3, tk11, tw11;
+        check(extract_trace(logp, 1, 0, l2_1_0, mx_1_0, t1, tk1, tw1) &&
+              extract_trace(logp, 3, 0, l2_3_0, mx_3_0, t3, tk3, tw3) && t1 && t3,
               "trace_tok0 emits tok_idx:0 for nt=1 and nt=3");
+        check(tw1.size() == tk1.size() && tk3 == tk1 && tw3.size() == tk3.size(),
+              "trace_tok0 topk and topw lengths match");
+        bool tw_match = (tw1.size() == tw3.size());
+        for (size_t j = 0; tw_match && j < tw1.size(); ++j) {
+            tw_match = (std::fabs(tw1[j] - tw3[j]) < 1e-4);
+        }
+        check(tw_match, "trace_tok0 il=0 topw weights match between L=1 and L=3");
         check(std::fabs(l2_1_0 - l2_3_0) < 1e-4 && std::fabs(mx_1_0 - mx_3_0) < 1e-4,
               "trace_tok0 il=0 out_l2/out_max_abs match between L=1 and L=3");
-        check(extract_l2(logp, 1, 1, l2_1_1, mx_1_1, t11) && std::fabs(l2_1_0 - l2_1_1) > 1e-4,
+        check(extract_trace(logp, 1, 1, l2_1_1, mx_1_1, t11, tk11, tw11) && std::fabs(l2_1_0 - l2_1_1) > 1e-4,
               "trace_tok0 il=0 and il=1 are distinct (non-aliased)");
         zwaan_context_free(ctx);
     }

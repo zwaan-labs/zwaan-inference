@@ -114,6 +114,9 @@ ExecResult Qwen2Runner::eval_ubatch(
     }
 // [Z10F-W4-DENSE-BEGIN]
     if (is_z10f_w4_) {
+        if (hidden_capture_enabled_ || parity_trace_layers_enabled()) {
+            return {ExecStatus::Unsupported, "hidden capture and parity trace are unsupported on W4 custom architectures"};
+        }
         return eval_w4_dense_ubatch(tokens, positions, seq_ids, n_tokens, out_ids, n_seqs);
     }
 // [Z10F-W4-DENSE-END]
@@ -384,6 +387,7 @@ ExecResult Qwen2Runner::eval_ubatch(
 
     // Route MoE layer-major GPU streaming path when enabled and not observing internal monolithic nodes.
     if (moe_streamer_ && moe_streamer_->enabled() && !need_eval_cb &&
+        !hidden_capture_enabled_ && !parity_trace_layers_enabled() &&
         (cfg_.moe_policy == MoEPlacementPolicy::GpuStreamLayerMajor ||
          (cfg_.moe_policy == MoEPlacementPolicy::Mixed && n_tokens > 1))) {
         auto lm_res = eval_ubatch_layer_major(

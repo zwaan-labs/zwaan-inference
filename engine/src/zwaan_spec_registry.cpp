@@ -192,8 +192,13 @@ SpecStatus SpecCapabilityRegistry::probe(
                 sc.estimated_scratch_bytes = di.scratch_bytes;
                 const auto adm = check_draft_budget_admission(
                     sc, max_extra_vram_bytes, max_extra_ram_bytes, host_mem, 0, 0);
-                sc.admitted = adm.admitted;
-                sc.reject_reason = adm.reason;
+                if (ctx && ctx->runner && !ctx->runner->supports_hidden_capture()) {
+                    sc.admitted = false;
+                    sc.reject_reason = "target architecture does not support hidden capture";
+                } else {
+                    sc.admitted = adm.admitted;
+                    sc.reject_reason = adm.reason;
+                }
             }
             out_caps.push_back(sc);
         } else if (arch == "eagle3" || arch == "gemma4-assistant" || arch == "gemma4_assistant") {
@@ -215,8 +220,13 @@ SpecStatus SpecCapabilityRegistry::probe(
             }
             const auto adm = check_draft_budget_admission(
                 sc, max_extra_vram_bytes, max_extra_ram_bytes, host_mem, 0, 0);
-            sc.admitted = adm.admitted;
-            sc.reject_reason = adm.reason;
+            if (ctx && ctx->runner && !ctx->runner->supports_hidden_capture()) {
+                sc.admitted = false;
+                sc.reject_reason = "target architecture does not support hidden capture";
+            } else {
+                sc.admitted = adm.admitted;
+                sc.reject_reason = adm.reason;
+            }
             out_caps.push_back(sc);
         } else {
             err_out = "unsupported companion draft architecture: " + arch;
@@ -340,21 +350,28 @@ SpecStatus SpecSession::create(
         };
         if (arch == "dflash" && hdr->find_tensor("selector_hidden.weight")) {
             if ((params.disabled_mask & (1u << ZWAAN_SPEC_METHOD_DFLASH2)) == 0u) {
-                DFlash2Config dc{};
-                dc.n_ctx                = params.n_ctx > 0 ? params.n_ctx : 512;
-                dc.n_seq_max            = params.n_seq_max > 0 ? params.n_seq_max : 1;
-                dc.n_threads            = params.n_threads > 0 ? params.n_threads : 2;
-                dc.max_draft_vram_bytes = params.max_extra_vram_bytes;
-                dc.max_draft_ram_bytes  = params.max_extra_ram_bytes;
-                std::unique_ptr<ISpecDrafter> dd;
-                std::string derr;
-                SpecStatus dst = make_dflash2_drafter(draft_gguf_path, dc, tgt_e, tgt_o, dd, derr);
-                if (dst == SpecStatus::Ok && dd) {
-                    admitted_ids.push_back(SpecMethodId::DFlash2);
-                    sess->drafters_.push_back(std::move(dd));
-                } else if (!skip_opt(dst, derr)) {
-                    err_out = derr;
-                    return dst;
+                if (!ctx->runner->supports_hidden_capture()) {
+                    if (!skip_opt(SpecStatus::Unsupported, "hidden capture unsupported")) {
+                        err_out = "target architecture does not support hidden capture";
+                        return SpecStatus::Unsupported;
+                    }
+                } else {
+                    DFlash2Config dc{};
+                    dc.n_ctx                = params.n_ctx > 0 ? params.n_ctx : 512;
+                    dc.n_seq_max            = params.n_seq_max > 0 ? params.n_seq_max : 1;
+                    dc.n_threads            = params.n_threads > 0 ? params.n_threads : 2;
+                    dc.max_draft_vram_bytes = params.max_extra_vram_bytes;
+                    dc.max_draft_ram_bytes  = params.max_extra_ram_bytes;
+                    std::unique_ptr<ISpecDrafter> dd;
+                    std::string derr;
+                    SpecStatus dst = make_dflash2_drafter(draft_gguf_path, dc, tgt_e, tgt_o, dd, derr);
+                    if (dst == SpecStatus::Ok && dd) {
+                        admitted_ids.push_back(SpecMethodId::DFlash2);
+                        sess->drafters_.push_back(std::move(dd));
+                    } else if (!skip_opt(dst, derr)) {
+                        err_out = derr;
+                        return dst;
+                    }
                 }
             }
         } else {
@@ -362,23 +379,30 @@ SpecStatus SpecSession::create(
             const uint32_t mb = is_e3 ? ZWAAN_SPEC_METHOD_EAGLE3 : ZWAAN_SPEC_METHOD_GEMMA4_ASSISTANT;
             const bool known_sidecar = is_e3 || arch == "gemma4-assistant" || arch == "gemma4_assistant";
             if (!known_sidecar || (params.disabled_mask & (1u << mb)) == 0u) {
-                SpecConfig sc{};
-                sc.n_ctx                = params.n_ctx > 0 ? params.n_ctx : 512;
-                sc.n_seq_max            = params.n_seq_max > 0 ? params.n_seq_max : 1;
-                sc.n_threads            = params.n_threads > 0 ? params.n_threads : 2;
-                sc.max_draft_vram_bytes = params.max_extra_vram_bytes > 0
-                    ? params.max_extra_vram_bytes : params.max_extra_ram_bytes;
-                std::unique_ptr<SpecDraftRunner> sr;
-                std::string serr;
-                SpecStatus sst = SpecDraftRunner::load(draft_gguf_path, sc, tgt_e, tgt_o, sr, serr);
-                if (sst == SpecStatus::Ok && sr) {
-                    const auto mid = (sr->info().arch == ZWAAN_SPEC_ARCH_EAGLE3)
-                        ? SpecMethodId::Eagle3 : SpecMethodId::Gemma4Assistant;
-                    admitted_ids.push_back(mid);
-                    sess->drafters_.push_back(make_sidecar_drafter_with_target(std::move(sr), ctx->runner.get()));
-                } else if (!skip_opt(sst, serr)) {
-                    err_out = serr;
-                    return sst;
+                if (!ctx->runner->supports_hidden_capture()) {
+                    if (!skip_opt(SpecStatus::Unsupported, "hidden capture unsupported")) {
+                        err_out = "target architecture does not support hidden capture";
+                        return SpecStatus::Unsupported;
+                    }
+                } else {
+                    SpecConfig sc{};
+                    sc.n_ctx                = params.n_ctx > 0 ? params.n_ctx : 512;
+                    sc.n_seq_max            = params.n_seq_max > 0 ? params.n_seq_max : 1;
+                    sc.n_threads            = params.n_threads > 0 ? params.n_threads : 2;
+                    sc.max_draft_vram_bytes = params.max_extra_vram_bytes > 0
+                        ? params.max_extra_vram_bytes : params.max_extra_ram_bytes;
+                    std::unique_ptr<SpecDraftRunner> sr;
+                    std::string serr;
+                    SpecStatus sst = SpecDraftRunner::load(draft_gguf_path, sc, tgt_e, tgt_o, sr, serr);
+                    if (sst == SpecStatus::Ok && sr) {
+                        const auto mid = (sr->info().arch == ZWAAN_SPEC_ARCH_EAGLE3)
+                            ? SpecMethodId::Eagle3 : SpecMethodId::Gemma4Assistant;
+                        admitted_ids.push_back(mid);
+                        sess->drafters_.push_back(make_sidecar_drafter_with_target(std::move(sr), ctx->runner.get()));
+                    } else if (!skip_opt(sst, serr)) {
+                        err_out = serr;
+                        return sst;
+                    }
                 }
             }
         }

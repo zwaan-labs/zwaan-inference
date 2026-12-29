@@ -179,6 +179,9 @@ ExecResult Qwen2Runner::eval_mixed_embeddings(const MixedEmbeddingsInput & input
     if (!has_kv_) {
         return {ExecStatus::Unsupported, "eval_mixed_embeddings requires a KV-backed decoder context"};
     }
+    if (hidden_capture_enabled_) {
+        return {ExecStatus::Unsupported, "hidden capture is unsupported in eval_mixed_embeddings"};
+    }
     if (input.n_tokens <= 0 || !input.embeddings || !input.kv_positions || !input.tokens) {
         return {ExecStatus::InvalidArgument, "eval_mixed_embeddings requires n_tokens>0 and non-null tokens/embeddings/kv_positions"};
     }

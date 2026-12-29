@@ -351,13 +351,15 @@ bool Qwen2Runner::build_graph(
     // so prune non-output rows before the first shared layer (matching llama.cpp gemma4.cpp:241-255).
     // Safely disabled when full-prompt logits are requested (n_outputs == n_tokens) or n_outputs == 0.
     bool cap_needs_last_rows = false;
+    bool cap_want_resnorm = false;
     if (hidden_capture_enabled_) {
         for (int32_t lid : hidden_capture_layers_) {
-            if (lid == static_cast<int32_t>(HiddenTapId::PreNormFinal) ||
-                lid == static_cast<int32_t>(HiddenTapId::HyperConnResidual) ||
-                lid == static_cast<int32_t>(arch.n_layers - 1)) {
+            if (lid == static_cast<int32_t>(HiddenTapId::ResultNorm)) {
+                cap_want_resnorm = true;
+            } else if (lid == static_cast<int32_t>(HiddenTapId::PreNormFinal) ||
+                       lid == static_cast<int32_t>(HiddenTapId::HyperConnResidual) ||
+                       lid == static_cast<int32_t>(arch.n_layers - 1)) {
                 cap_needs_last_rows = true;
-                break;
             }
         }
     }
@@ -912,8 +914,18 @@ bool Qwen2Runner::build_graph(
             ggml_set_output(logits_sum);
             ggml_build_forward_expand(gf, logits_sum);
         }
+    } else if (cap_want_resnorm) {
+        ggml_tensor * cur = (is_hybrid_ && arch.hc.enabled)
+            ? hybrid::build_hc_mix(
+                ctx, res_hc, model_->hc_head_norm(), model_->hc_head_down(), model_->hc_head_up(),
+                nullptr, nullptr, arch.n_embd, arch.hc.count, arch.norm_eps, -1).mixed
+            : ((model_->output_norm() != nullptr || arch.norm_no_weight)
+                ? ops::build_norm(ctx, inpL, model_->output_norm(), model_->output_norm_b(), arch.norm_kind, arch.norm_eps)
+                : inpL);
+        ggml_set_name(cur, "result_norm");
+        ggml_build_forward_expand(gf, cur);
     } else {
-        ggml_build_forward_expand(gf, inpL);
+        ggml_build_forward_expand(gf, (is_hybrid_ && arch.hc.enabled && res_hc) ? res_hc : inpL);
     }
 
     // Opt-in Z6.1 A.1: mark ffn_moe_topk-* as graph outputs without eval_callback

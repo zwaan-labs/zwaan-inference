@@ -409,7 +409,7 @@ bool build_inkling_graph(
     tau = ggml_reshape_3d(ctx, ggml_scale_bias(ctx, tau, ic.log_scale_alpha, 1.0f), 1, 1, n_tokens);
     const float kq_scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
-    auto run_layer = [&](int64_t il, int64_t ip, ggml_tensor * x_in, std::vector<ggml_tensor *> & blocks, ggml_tensor * messages, const Z10fInklingLoopWeights * loop) -> ggml_tensor * {
+    auto run_layer = [&](int64_t il, int64_t ip, int32_t visit_idx, ggml_tensor * x_in, std::vector<ggml_tensor *> & blocks, ggml_tensor * messages, const Z10fInklingLoopWeights * loop) -> ggml_tensor * {
         const size_t i = static_cast<size_t>(il);
         const auto & bw = model.layers()[i];
         const auto & ew = extra.layers[i];
@@ -488,19 +488,21 @@ bool build_inkling_graph(
         ggml_tensor * row_cat = ggml_concat(ctx, ggml_concat(ctx, tk, tv, 0), ggml_concat(ctx, ta, tf, 0), 0);
         ggml_build_forward_expand(gf, ggml_set_rows(ctx, cs, row_cat, out.inp_rs_write));
         ggml_tensor * lo = ggml_add(ctx, ffn_inp, fout);
-        ops::set_indexed_name(lo, "l_out", static_cast<int32_t>(il));
+        // Match upstream inkling2-loop.cpp:89-125: index l_out by layer visit, not cache slot.
+        ops::set_indexed_name(lo, "l_out", visit_idx);
         return lo;
     };
 
     std::vector<ggml_tensor *> blocks;
+    int32_t visit = 0;
     if (!ic.is_loop) {
         for (int64_t il = 0; il < ic.n_phys; ++il) {
-            cur = run_layer(il, il, cur, blocks, nullptr, nullptr);
+            cur = run_layer(il, il, visit++, cur, blocks, nullptr, nullptr);
             if (!cur) { return false; }
         }
     } else {
         for (int64_t il = 0; il < ic.loop_start; ++il) {
-            cur = run_layer(il, il, cur, blocks, nullptr, nullptr);
+            cur = run_layer(il, il, visit++, cur, blocks, nullptr, nullptr);
             if (!cur) { return false; }
         }
         ggml_tensor * prelude = cur;
@@ -519,23 +521,24 @@ bool build_inkling_graph(
             for (int64_t ip = ic.loop_start; ip < ic.loop_end; ++ip) {
                 const int64_t il = (pass == 0) ? ip : (ic.n_phys + (pass - 1) * (ic.loop_end - ic.loop_start) + (ip - ic.loop_start));
                 if (pass == 0) {
-                    cur = run_layer(il, ip, cur, blocks, nullptr, nullptr);
+                    cur = run_layer(il, ip, visit++, cur, blocks, nullptr, nullptr);
                 } else {
                     const auto & lw = extra.loop_layers[static_cast<size_t>(ip - ic.loop_start)];
                     ggml_tensor * msgs = mix_blocks(ctx, bank, bank_out, lw.msg_query, arch.n_embd, n_tokens);
-                    cur = run_layer(il, ip, cur, blocks, msgs, &lw);
+                    cur = run_layer(il, ip, visit++, cur, blocks, msgs, &lw);
                 }
                 if (!cur) { return false; }
             }
         }
         for (int64_t il = ic.loop_end; il < ic.n_phys; ++il) {
-            cur = run_layer(il, il, cur, blocks, nullptr, nullptr);
+            cur = run_layer(il, il, visit++, cur, blocks, nullptr, nullptr);
             if (!cur) { return false; }
         }
     }
 
     cur = ggml_reshape_2d(ctx, mix_blocks(ctx, blocks, cur, extra.output_res_query, arch.n_embd, n_tokens), arch.n_embd, n_tokens);
     out.pre_norm_final = cur;
+    // Upstream inkling2.cpp:445 sets t_layer_inp[n_layer] to full-sequence output_norm (HiddenTapId::ResultNorm).
     cur = ops::build_norm(ctx, cur, model.output_norm(), nullptr, NormKind::RmsNorm, arch.norm_eps);
     ggml_set_name(cur, "result_norm");
     ggml_tensor * logits = ggml_mul_mat(ctx, model.output(), cur);

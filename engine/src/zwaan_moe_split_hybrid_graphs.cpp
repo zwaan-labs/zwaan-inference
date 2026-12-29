@@ -786,7 +786,7 @@ void MoESplitHybridExecutor::capture_tok_layer_out(
     if (caps) {
         for (const auto & sp : *caps) {
             if (!sp.dst) { continue; }
-            if (sp.layer == il || (is_last && ((sp.layer == -2 && hc_en) || (sp.layer == -3 && !hc_en)))) {
+            if (sp.layer == il || (is_last && ((sp.layer == -2 && hc_en) || sp.layer == -3))) {
                 need_lout = true;
             }
             if (is_last && sp.layer == -1) { need_norm = true; }
@@ -799,9 +799,9 @@ void MoESplitHybridExecutor::capture_tok_layer_out(
             for (auto & sp : *caps) {
                 if (!sp.dst) { continue; }
                 const bool match_hc = (is_last && sp.layer == -2 && hc_en);
-                const bool match_pn = (is_last && sp.layer == -3 && !hc_en);
+                const bool match_pn = (is_last && sp.layer == -3);
                 if (sp.layer == il || match_hc || match_pn) {
-                    const bool collapse = (sp.layer == il && hc_en && hc_ > 1);
+                    const bool collapse = ((sp.layer == il || match_pn) && hc_en && hc_ > 1);
                     sp.n_embd = (collapse || match_pn) ? n_embd_ : static_cast<int32_t>(lout_elems);
                     sp.n_tokens = 1;
                     if (collapse) {

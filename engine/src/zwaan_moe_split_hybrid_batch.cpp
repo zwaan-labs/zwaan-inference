@@ -833,7 +833,7 @@ HybridSplitBatchResult MoESplitHybridExecutor::run_batch(const HybridSplitBatchI
             bool cap_il_lout = do_trace;
             if (inp.hidden_capture) {
                 for (const auto & sp : *inp.hidden_capture) {
-                    if (sp.dst && (sp.layer == il || (is_last && ((sp.layer == -2 && arch.hc.enabled) || (sp.layer == -3 && !arch.hc.enabled))))) {
+                    if (sp.dst && (sp.layer == il || (is_last && ((sp.layer == -2 && arch.hc.enabled) || sp.layer == -3)))) {
                         cap_il_lout = true;
                     }
                 }
@@ -903,9 +903,9 @@ HybridSplitBatchResult MoESplitHybridExecutor::run_batch(const HybridSplitBatchI
                     for (auto & sp : *inp.hidden_capture) {
                         if (!sp.dst) { continue; }
                         const bool m_hc = (is_last && sp.layer == -2 && arch.hc.enabled);
-                        const bool m_pn = (is_last && sp.layer == -3 && !arch.hc.enabled);
+                        const bool m_pn = (is_last && sp.layer == -3);
                         if (sp.layer == il || m_hc || m_pn) {
-                            const bool collapse = (sp.layer == il && arch.hc.enabled && hc_ > 1);
+                            const bool collapse = ((sp.layer == il || m_pn) && arch.hc.enabled && hc_ > 1);
                             const int32_t w = (collapse || m_pn) ? n_embd_ : (n_embd_ * static_cast<int32_t>(hc_));
                             sp.n_embd = w;
                             if (collapse) {
@@ -918,14 +918,6 @@ HybridSplitBatchResult MoESplitHybridExecutor::run_batch(const HybridSplitBatchI
                                         const float * src = bs.h_cap_lout.data() + (static_cast<size_t>(t) * static_cast<size_t>(hc_) + static_cast<size_t>(c)) * ne;
                                         for (size_t d = 0; d < ne; ++d) { dst[d] += inv * src[d]; }
                                     }
-                                }
-                            } else if ((m_hc || m_pn) && use_sub_out) {
-                                sp.n_tokens = eff_n_out;
-                                sp.dst->resize(static_cast<size_t>(eff_n_out) * static_cast<size_t>(w));
-                                for (int32_t oi = 0; oi < eff_n_out; ++oi) {
-                                    std::memcpy(sp.dst->data() + static_cast<size_t>(oi) * static_cast<size_t>(w),
-                                                bs.h_cap_lout.data() + static_cast<size_t>(inp.out_ids[oi]) * static_cast<size_t>(w),
-                                                static_cast<size_t>(w) * sizeof(float));
                                 }
                             } else {
                                 sp.n_tokens = nt;

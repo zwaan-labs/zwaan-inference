@@ -756,9 +756,8 @@ void test_hybrid_batch_parity_suite(const ScopedTempDir & tmp, bool qwen4_mode) 
                         ZB_CHECK(bcaps[ti].n_embd == me && bcaps[ti].n_tokens == 2);
                         ZB_CHECK(max_abs_diff_finite(b_taps[ti].data(), sub_hid.data(), static_cast<size_t>(2 * me)) < 1e-5);
                     } else if (tap_ids[ti] == -2 || tap_ids[ti] == -3) {
-                        ZB_CHECK(bcaps[ti].n_embd == me && bcaps[ti].n_tokens == 2 && mt == nt);
-                        ZB_CHECK(max_abs_diff_finite(b_taps[ti].data(), mp + static_cast<size_t>(1 * me), static_cast<size_t>(me)) < 1e-4);
-                        ZB_CHECK(max_abs_diff_finite(b_taps[ti].data() + static_cast<size_t>(me), mp + static_cast<size_t>(3 * me), static_cast<size_t>(me)) < 1e-4);
+                        ZB_CHECK(bcaps[ti].n_embd == me && bcaps[ti].n_tokens == nt && mt == nt);
+                        ZB_CHECK(max_abs_diff_finite(b_taps[ti].data(), mp, static_cast<size_t>(nt * me)) < 1e-4);
                     } else {
                         ZB_CHECK(bcaps[ti].n_tokens == mt && mt == nt && bcaps[ti].n_embd == n_embd);
                         if (qwen4_mode && me > n_embd) {

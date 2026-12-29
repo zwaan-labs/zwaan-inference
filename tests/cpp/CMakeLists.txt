@@ -38,6 +38,8 @@ zwaan_add_native_cpp_test(test_zwaan_z10b_d04_d10 "${ZWAAN_REPO_ROOT}/tests/cpp/
 zwaan_add_native_cpp_test(test_zwaan_z10f_adaptive_serving "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z10f_adaptive_serving.cpp")
 # [Z10F-NATIVE-END]
 zwaan_add_native_cpp_test(test_zwaan_repack_loader "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_repack_loader.cpp")
+target_include_directories(test_zwaan_repack_loader PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(test_zwaan_repack_loader PRIVATE zwaan_native_engine)
 zwaan_add_native_cpp_test(test_zwaan_mixed_kv_dtype "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_mixed_kv_dtype.cpp")
 zwaan_add_native_cpp_test(test_zwaan_ple_storage "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_ple_storage.cpp")
 if(NOT WIN32)
@@ -80,6 +82,9 @@ if(UNIX AND NOT APPLE)
     )
 endif()
 zwaan_add_native_cpp_test(z5_native_bench "${ZWAAN_REPO_ROOT}/tools/bench/z5_native_bench.cpp")
+zwaan_add_native_cpp_test(z10f_s2_diag "${ZWAAN_REPO_ROOT}/tools/validation/z10f_s2_diag.cpp")
+target_include_directories(z10f_s2_diag PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(z10f_s2_diag PRIVATE zwaan_native_ext zwaan_native_engine)
 # [Z10F-C3-NATIVE-BEGIN]
 zwaan_add_native_cpp_test(test_zwaan_kv_codec_eval "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_kv_codec_eval.cpp")
 # [Z10F-C3-NATIVE-END]

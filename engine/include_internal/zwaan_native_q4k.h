@@ -193,4 +193,8 @@ ggml_tensor * build_zwaan_q4k_custom_mul_mat_id(
     CustomQ4KMatMulCtx * op_ctx,
     ggml_tensor *        scale_as = nullptr);
 
+uint64_t z4k_mul_mat_calls();
+uint64_t z4k_mul_mat_id_calls();
+void reset_z4k_kernel_counters();
+
 } // namespace zwaan::native::q4k

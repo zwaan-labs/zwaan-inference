@@ -1,7 +1,9 @@
 // Unit tests for Z6.4 parallel selective CPU_REPACK loader, dynamic headroom planner,
 // Q2_K rejection, ExpertCache raw-slice coexistence, and Z6.5 PLE defer hook.
 
+#include "zwaan_engine.h"
 #include "zwaan_expert_cache.h"
+#include "zwaan_native_abi_internal.h"
 #include "zwaan_qwen2_runner.h"
 #include "zwaan_repack_loader.h"
 #include "zwaan_residency.h"
@@ -400,7 +402,86 @@ int main() {
                 check(cos_vec(logits_k_mmap, logits_k_nat) >= 0.9999 &&
                       argmax(logits_k_mmap) == argmax(logits_k_nat),
                       "D-04 native Q4_K logits match mmap (cos>=0.9999, top-1 exact)");
+                // Verify unpacked Z4K tile bytes match raw GGUF bytes bit-for-bit (FNV-1a).
+                const auto * z4k_ctx = mk_nat->layers()[0].ffn_gate_exps_z4k;
+                const TensorDesc * td_k = mk_nat->gguf().find_tensor("blk.0.ffn_gate_exps.weight");
+                if (z4k_ctx && z4k_ctx->weight && td_k) {
+                    const auto & wt = *z4k_ctx->weight;
+                    std::vector<uint8_t> raw_orig(static_cast<size_t>(td_k->nbytes));
+                    std::vector<uint8_t> raw_rt(static_cast<size_t>(td_k->nbytes));
+                    const auto rerr = mk_nat->gguf().read_tensor_slice(*td_k, 0, td_k->nbytes, raw_orig.data());
+                    const size_t exp_raw_bytes = static_cast<size_t>(td_k->nbytes) / static_cast<size_t>(wt.n_experts);
+                    const size_t exp_tiles = static_cast<size_t>(wt.m / q4k::kQ4KTileRows) * static_cast<size_t>(wt.k / q4k::kQ4KBlockSize);
+                    for (int64_t e = 0; e < wt.n_experts; ++e) {
+                        q4k::unpack_zwaan_8x8_to_q4_k(
+                            wt.tiles.data() + static_cast<size_t>(e) * exp_tiles,
+                            raw_rt.data() + static_cast<size_t>(e) * exp_raw_bytes,
+                            wt.k, wt.m);
+                    }
+                    check(rerr.ok() && fnv1a(raw_orig.data(), raw_orig.size()) == fnv1a(raw_rt.data(), raw_rt.size()),
+                          "D-04 native Q4_K unpack round-trip matches raw GGUF bytes");
+                } else {
+                    check(false, "D-04 native Q4_K z4k_ctx or tensor desc missing");
+                }
+                // Verify fixed-config reset determinism (3 identical forward passes).
+                {
+                    Qwen2ContextConfig cc{};
+                    cc.n_ctx = 64; cc.n_ubatch = 32; cc.n_threads = 2; cc.n_threads_batch = 2;
+                    cc.kv_offload = false; cc.paged_kv = true; cc.paged_block_size = 16;
+                    cc.attn_dispatch = AttentionDispatch::Standard;
+                    std::unique_ptr<Qwen2Runner> dr;
+                    const bool cok = Qwen2Runner::create(*mk_nat, cc, dr).ok() && dr;
+                    check(cok, "Q4_K determinism runner create");
+                    if (cok) {
+                        const std::vector<int32_t> pr = {1, 5, 9, 13, 17, 21};
+                        std::vector<float> lg0, lg1, lg2;
+                        auto run_det = [&](std::vector<float> & out) -> bool {
+                            dr->reset();
+                            if (!dr->eval_tokens(pr.data(), pr.size(), 0, true).ok()) { return false; }
+                            const float * p = dr->logits_data(-1);
+                            if (!p) { return false; }
+                            out.assign(p, p + dr->vocab_size());
+                            return true;
+                        };
+                        check(run_det(lg0) && run_det(lg1) && run_det(lg2) && lg0 == lg1 && lg1 == lg2,
+                              "Q4_K fixed-config reset determinism bit-exact");
+                    }
+                }
             }
+        }
+        // S2 regression: C ABI ngl=0, n_cpu_moe=-1 MUST keep repack active AND execute Z4K kernels.
+        {
+            setenv("ZWAAN_CPU_REPACK", "native", 1);
+            zwaan_engine_t * eng = nullptr;
+            zwaan_model_t * mdl = nullptr;
+            zwaan_context_t * ctx = nullptr;
+            auto ep = zwaan_engine_default_params(); ep.quiet_logs = true;
+            auto mp = zwaan_model_default_params(); mp.n_gpu_layers = 0; mp.n_cpu_moe = -1; mp.load_mode = ZWAAN_LOAD_MODE_MMAP;
+            const bool lok = zwaan_engine_create(&ep, &eng) == ZWAAN_STATUS_OK &&
+                             zwaan_model_load(eng, q4_k_path.c_str(), &mp, &mdl) == ZWAAN_STATUS_OK && mdl && mdl->weights;
+            check(lok, "C ABI ngl=0 n_cpu_moe=-1 Q4_K load ok");
+            if (lok) {
+                const auto & ws = mdl->weights->stats();
+                check(ws.repack_native_q4k_tensors == 12 &&
+                      ws.repack_anon_bytes > 0 &&
+                      ws.repack_skipped_reason == RepackSkipReason::None,
+                      "C ABI CPU-only Q4_K keeps repack active (not skipped as ExpertsOffloadedGpu)");
+                auto cp = zwaan_context_default_params();
+                cp.n_ctx = 64; cp.n_batch = 32; cp.n_ubatch = 32; cp.n_seq_max = 1;
+                cp.n_threads = 2; cp.n_threads_batch = 2; cp.kv_offload = false; cp.flash_attn = false;
+                if (zwaan_context_create(mdl, &cp, &ctx) == ZWAAN_STATUS_OK && ctx) {
+                    q4k::reset_z4k_kernel_counters();
+                    const zwaan_token_t pr[6] = {1, 5, 9, 13, 17, 21};
+                    const auto est = zwaan_eval_prefill(ctx, 0, pr, 6, 0, true);
+                    check(est == ZWAAN_STATUS_OK && q4k::z4k_mul_mat_id_calls() > 0,
+                          "C ABI CPU-only Q4_K oracle executes Z4K mul_mat_id kernels");
+                    zwaan_context_free(ctx);
+                } else {
+                    check(false, "C ABI CPU-only Q4_K context create");
+                }
+            }
+            if (mdl) { zwaan_model_free(mdl); }
+            if (eng) { zwaan_engine_free(eng); }
         }
         {
             WeightMaterializeOptions opt{};

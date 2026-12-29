@@ -397,7 +397,7 @@ ZWAAN_API zwaan_status_t zwaan_model_load(
         // Native WeightMaterializeOptions uses a model-wide expert residency toggle:
         // n_cpu_moe == 0 keeps all routed experts on GPU; n_cpu_moe > 0 keeps routed experts
         // zero-copy on CPU mmap (conservative, never exceeds caller's GPU expert request).
-        wopt.offload_routed_experts = (eff.n_cpu_moe <= 0);
+        wopt.offload_routed_experts = (gpu_dev != nullptr) && (eff.n_cpu_moe <= 0);
 
         std::unique_ptr<NativeWeightModel> weights;
         const uint64_t t_load0_ms = zwaan_sequence_monotonic_ms();

@@ -743,6 +743,176 @@ int main() {
             zwaan_context_free(cctx);
         }
     }
+    // S2 regression 1: Gemma 4 shared-KV target with ResultNorm (-1) capture keeps all prefill rows
+    // in result_norm while lm_head still computes only n_outputs=1 row.
+    {
+        const std::string p_g4_tgt = make_tmp_path("g4_shared_tgt");
+        cleanup.push_back(p_g4_tgt);
+        GgufBuilder gb;
+        const int64_t ne = 16, nv = 24, nl = 4, nh = 2, hkv = 2, hd = 8, nff = 32;
+        gguf_set_val_str(gb.g, "general.architecture", "gemma4");
+        gguf_set_val_u32(gb.g, "gemma4.block_count", nl);
+        gguf_set_val_u32(gb.g, "gemma4.embedding_length", ne);
+        gguf_set_val_u32(gb.g, "gemma4.feed_forward_length", nff);
+        gguf_set_val_u32(gb.g, "gemma4.context_length", 64);
+        gguf_set_val_u32(gb.g, "gemma4.attention.head_count", nh);
+        gguf_set_val_u32(gb.g, "gemma4.attention.head_count_kv", hkv);
+        gguf_set_val_u32(gb.g, "gemma4.attention.key_length", hd);
+        gguf_set_val_u32(gb.g, "gemma4.attention.value_length", hd);
+        gguf_set_val_u32(gb.g, "gemma4.attention.key_length_swa", hd);
+        gguf_set_val_u32(gb.g, "gemma4.attention.value_length_swa", hd);
+        gguf_set_val_u32(gb.g, "gemma4.attention.sliding_window", 8);
+        const uint32_t swa_pat[4] = {1u, 0u, 1u, 0u};
+        gguf_set_arr_data(gb.g, "gemma4.attention.sliding_window_pattern", GGUF_TYPE_UINT32, swa_pat, 4);
+        gguf_set_val_u32(gb.g, "gemma4.attention.shared_kv_layers", 2);
+        gguf_set_val_f32(gb.g, "gemma4.attention.layer_norm_rms_epsilon", 1e-5f);
+        gguf_set_val_f32(gb.g, "gemma4.rope.freq_base", 10000.0f);
+        gguf_set_val_f32(gb.g, "gemma4.rope.freq_base_swa", 1000.0f);
+        std::vector<std::string> ts; std::vector<const char *> tp;
+        std::vector<float> sc(nv, 0.0f); std::vector<int32_t> tt(nv, 1);
+        for (int64_t i = 0; i < nv; ++i) { ts.push_back("t" + std::to_string(i)); tp.push_back(ts.back().c_str()); }
+        gguf_set_val_str(gb.g, "tokenizer.ggml.model", "gpt2");
+        gguf_set_arr_str(gb.g, "tokenizer.ggml.tokens", tp.data(), tp.size());
+        const char * mg[1] = {"t0 t1"}; gguf_set_arr_str(gb.g, "tokenizer.ggml.merges", mg, 1);
+        gguf_set_arr_data(gb.g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, sc.data(), sc.size());
+        gguf_set_arr_data(gb.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, tt.data(), tt.size());
+        gb.add_f32_2d("token_embd.weight", ne, nv, 0.2f);
+        gb.add_f32_1d("output_norm.weight", ne, 1.0f);
+        gb.add_f32_2d("output.weight", ne, nv, 0.2f);
+        for (int64_t il = 0; il < nl; ++il) {
+            auto p = [&](const char * s) { return "blk." + std::to_string(il) + "." + s; };
+            gb.add_f32_1d(p("attn_norm.weight").c_str(), ne, 1.0f);
+            gb.add_f32_1d(p("post_attention_norm.weight").c_str(), ne, 1.0f);
+            gb.add_f32_2d(p("attn_q.weight").c_str(), ne, nh * hd);
+            gb.add_f32_1d(p("attn_q_norm.weight").c_str(), hd, 1.0f);
+            if (il < 2) {
+                gb.add_f32_2d(p("attn_k.weight").c_str(), ne, hkv * hd);
+                gb.add_f32_2d(p("attn_v.weight").c_str(), ne, hkv * hd);
+                gb.add_f32_1d(p("attn_k_norm.weight").c_str(), hd, 1.0f);
+            }
+            gb.add_f32_2d(p("attn_output.weight").c_str(), nh * hd, ne);
+            gb.add_f32_1d(p("ffn_norm.weight").c_str(), ne, 1.0f);
+            gb.add_f32_1d(p("post_ffw_norm.weight").c_str(), ne, 1.0f);
+            gb.add_f32_2d(p("ffn_gate.weight").c_str(), ne, nff);
+            gb.add_f32_2d(p("ffn_up.weight").c_str(), ne, nff);
+            gb.add_f32_2d(p("ffn_down.weight").c_str(), nff, ne);
+            gb.add_f32_1d(p("layer_output_scale.weight").c_str(), 1, 1.0f);
+        }
+        check(gb.save(p_g4_tgt), "save synthetic gemma4 shared-KV GGUF");
+        zwaan_model_t * gmod = nullptr;
+        zwaan_context_t * gctx = nullptr;
+        auto mp = zwaan_model_default_params(); mp.n_gpu_layers = 0; mp.load_mode = ZWAAN_LOAD_MODE_MMAP;
+        if (zwaan_model_load(eng, p_g4_tgt.c_str(), &mp, &gmod) == ZWAAN_STATUS_OK && gmod) {
+            auto cp = zwaan_context_default_params();
+            cp.n_ctx = 64; cp.n_batch = 32; cp.n_ubatch = 32; cp.n_seq_max = 1;
+            cp.n_threads = 2; cp.n_threads_batch = 2; cp.kv_offload = false; cp.flash_attn = false;
+            if (zwaan_context_create(gmod, &cp, &gctx) == ZWAAN_STATUS_OK && gctx && gctx->runner) {
+                check(gctx->runner->set_hidden_capture_layers({-1}), "gemma4 enable ResultNorm capture");
+                const zwaan_token_t pr[6] = {1, 2, 3, 4, 5, 6};
+                check(zwaan_eval_prefill(gctx, 0, pr, 6, 0, true) == ZWAAN_STATUS_OK, "gemma4 ResultNorm prefill");
+                int32_t c_ne = 0, c_nt = 0;
+                const float * h = gctx->runner->captured_hidden(-1, c_ne, c_nt);
+                check(h != nullptr && c_ne == ne && c_nt == 6 && finite_nondeg(h, static_cast<size_t>(c_ne * c_nt)),
+                      "gemma4 ResultNorm captures all 6 prefill rows");
+                check(gctx->runner->n_outputs() == 1, "gemma4 lm_head still outputs 1 row");
+                zwaan_logits_view_t lv{};
+                check(zwaan_context_get_logits_view(gctx, 0, &lv) == ZWAAN_STATUS_OK && lv.data &&
+                      finite_nondeg(lv.data, static_cast<size_t>(lv.vocab_size)), "gemma4 logits finite");
+                zwaan_context_free(gctx);
+            } else {
+                check(false, "gemma4 shared-KV context create");
+            }
+            zwaan_model_free(gmod);
+        } else {
+            check(false, "gemma4 shared-KV model load");
+        }
+    }
+
+    // S2 regression 2: Z10F hybrid (LFM3) F32 attention mask hardening when flash_attn=true requested.
+    {
+        const std::string p_lfm = make_tmp_path("lfm3_f32_mask");
+        cleanup.push_back(p_lfm);
+        GgufBuilder lb;
+        const int64_t nl = 3, ne = 32, nff = 64, nv = 24, nh = 4, hkv = 2, hd = 8, lc = 3;
+        gguf_set_val_str(lb.g, "general.architecture", "lfm3");
+        gguf_set_val_u32(lb.g, "lfm3.block_count", nl);
+        gguf_set_val_u32(lb.g, "lfm3.context_length", 64);
+        gguf_set_val_u32(lb.g, "lfm3.embedding_length", ne);
+        gguf_set_val_u32(lb.g, "lfm3.feed_forward_length", nff);
+        gguf_set_val_u32(lb.g, "lfm3.vocab_size", nv);
+        gguf_set_val_u32(lb.g, "lfm3.attention.head_count", nh);
+        const uint32_t hkvs[3] = {0u, static_cast<uint32_t>(hkv), static_cast<uint32_t>(hkv)};
+        gguf_set_arr_data(lb.g, "lfm3.attention.head_count_kv", GGUF_TYPE_UINT32, hkvs, 3);
+        gguf_set_val_u32(lb.g, "lfm3.attention.key_length", hd);
+        gguf_set_val_u32(lb.g, "lfm3.attention.value_length", hd);
+        gguf_set_val_u32(lb.g, "lfm3.rope.dimension_count", hd);
+        gguf_set_val_f32(lb.g, "lfm3.rope.freq_base", 10000.0f);
+        gguf_set_val_f32(lb.g, "lfm3.rope.freq_base_swa", 1000.0f);
+        gguf_set_val_u32(lb.g, "lfm3.shortconv.l_cache", lc);
+        gguf_set_val_u32(lb.g, "lfm3.attention.sliding_window", 4);
+        const uint32_t lpat[3] = {0u, 1u, 0u};
+        gguf_set_arr_data(lb.g, "lfm3.attention.sliding_window_pattern", GGUF_TYPE_UINT32, lpat, 3);
+        std::vector<std::string> ts; std::vector<const char *> tp;
+        std::vector<float> sc(nv, 0.0f); std::vector<int32_t> tt(nv, 1);
+        for (int64_t i = 0; i < nv; ++i) { ts.push_back("t" + std::to_string(i)); tp.push_back(ts.back().c_str()); }
+        gguf_set_val_str(lb.g, "tokenizer.ggml.model", "gpt2");
+        gguf_set_arr_str(lb.g, "tokenizer.ggml.tokens", tp.data(), tp.size());
+        const char * mg[1] = {"t0 t1"}; gguf_set_arr_str(lb.g, "tokenizer.ggml.merges", mg, 1);
+        gguf_set_arr_data(lb.g, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, sc.data(), sc.size());
+        gguf_set_arr_data(lb.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, tt.data(), tt.size());
+        lb.add_f32_2d("token_embd.weight", ne, nv, 0.2f);
+        lb.add_f32_1d("output_norm.weight", ne, 1.0f);
+        for (int64_t il = 0; il < nl; ++il) {
+            auto p = [&](const char * s) { return "blk." + std::to_string(il) + "." + s; };
+            lb.add_f32_1d(p("attn_norm.weight").c_str(), ne, 1.0f);
+            lb.add_f32_1d(p("ffn_norm.weight").c_str(), ne, 1.0f);
+            lb.add_f32_1d(p("post_attention_norm.weight").c_str(), ne, 1.0f);
+            lb.add_f32_1d(p("post_ffw_norm.weight").c_str(), ne, 1.0f);
+            lb.add_f32_2d(p("ffn_gate.weight").c_str(), ne, nff);
+            lb.add_f32_2d(p("ffn_up.weight").c_str(), ne, nff);
+            lb.add_f32_2d(p("ffn_down.weight").c_str(), nff, ne);
+            if (il == 0) {
+                lb.add_f32_2d(p("shortconv.conv.weight").c_str(), lc, ne);
+                lb.add_f32_2d(p("shortconv.in_proj.weight").c_str(), ne, 3 * ne);
+                lb.add_f32_2d(p("shortconv.out_proj.weight").c_str(), ne, ne);
+            } else {
+                lb.add_f32_2d(p("attn_q.weight").c_str(), ne, nh * hd);
+                lb.add_f32_2d(p("attn_k.weight").c_str(), ne, hkv * hd);
+                lb.add_f32_2d(p("attn_v.weight").c_str(), ne, hkv * hd);
+                lb.add_f32_2d(p("attn_output.weight").c_str(), nh * hd, ne);
+                lb.add_f32_1d(p("attn_q_norm.weight").c_str(), hd, 1.0f);
+                lb.add_f32_1d(p("attn_k_norm.weight").c_str(), hd, 1.0f);
+                lb.add_f32_2d(p("attn_gate.weight").c_str(), ne, nh);
+                if (il == 2) { lb.add_f32_1d(p("rope_freqs.weight").c_str(), hd / 2, 1.0f); }
+            }
+        }
+        check(lb.save(p_lfm), "save synthetic lfm3 F32 mask GGUF");
+        zwaan_model_t * lmod = nullptr;
+        zwaan_context_t * lctx = nullptr;
+        auto mp = zwaan_model_default_params(); mp.n_gpu_layers = 0; mp.load_mode = ZWAAN_LOAD_MODE_MMAP;
+        if (zwaan_model_load(eng, p_lfm.c_str(), &mp, &lmod) == ZWAAN_STATUS_OK && lmod) {
+            auto cp = zwaan_context_default_params();
+            cp.n_ctx = 64; cp.n_batch = 32; cp.n_ubatch = 32; cp.n_seq_max = 1;
+            cp.n_threads = 2; cp.n_threads_batch = 2; cp.kv_offload = false; cp.flash_attn = true;
+            if (zwaan_context_create(lmod, &cp, &lctx) == ZWAAN_STATUS_OK && lctx) {
+                const zwaan_token_t pr[5] = {1, 2, 3, 4, 5};
+                check(zwaan_eval_prefill(lctx, 0, pr, 5, 0, true) == ZWAAN_STATUS_OK, "lfm3 fa=true multi-token prefill");
+                zwaan_logits_view_t lv{};
+                check(zwaan_context_get_logits_view(lctx, -1, &lv) == ZWAAN_STATUS_OK && lv.data &&
+                      finite_nondeg(lv.data, static_cast<size_t>(lv.vocab_size)), "lfm3 prefill logits finite");
+                check(zwaan_eval_decode(lctx, 0, 7, 5, true) == ZWAAN_STATUS_OK, "lfm3 fa=true decode");
+                check(zwaan_context_get_logits_view(lctx, -1, &lv) == ZWAAN_STATUS_OK && lv.data &&
+                      finite_nondeg(lv.data, static_cast<size_t>(lv.vocab_size)), "lfm3 decode logits finite");
+                zwaan_context_free(lctx);
+            } else {
+                check(false, "lfm3 F32 mask context create");
+            }
+            zwaan_model_free(lmod);
+        } else {
+            check(false, "lfm3 F32 mask model load");
+        }
+    }
+
     check(zwaan_spec_load(eng, p_tgt.c_str(), ctx, &sp, &bad_spec) == ZWAAN_STATUS_UNSUPPORTED, "unsupported draft arch rejected");
 
     zwaan_context_free(ctx);

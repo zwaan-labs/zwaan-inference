@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -274,11 +275,35 @@ void materialize_cpu_repack_tensors(
     out_remaining_cpu = cpu_list;
 
     const RepackEnvMode mode = parse_repack_env();
+    const char * raw_rp_env = std::getenv("ZWAAN_CPU_REPACK");
+    const char * req_rp_str = (raw_rp_env && raw_rp_env[0] != '\0') ? raw_rp_env : "off";
+    const auto trace_rp = []() {
+        const char * e1 = std::getenv("ZWAAN_SPLIT_TIMERS");
+        const char * e2 = std::getenv("ZWAAN_REPACK_TRACE");
+        return (e1 && std::strcmp(e1, "1") == 0) || (e2 && std::strcmp(e2, "1") == 0);
+    };
+    struct RepackTraceGuard {
+        const WeightMaterializeStats & st;
+        const char * req;
+        bool emit;
+        ~RepackTraceGuard() {
+            if (!emit) { return; }
+            std::fprintf(stderr,
+                "{\"type\":\"repack_runtime\",\"requested_mode\":\"%s\",\"active\":%d,"
+                "\"q4k_tensors\":%u,\"q40_tensors\":%u,\"anon_bytes\":%llu,"
+                "\"skipped_reason\":\"%s\",\"isa\":\"%s\"}\n",
+                req, (st.repack_anon_bytes > 0 ? 1 : 0),
+                st.repack_native_q4k_tensors, st.repack_native_q40_tensors,
+                static_cast<unsigned long long>(st.repack_anon_bytes),
+                repack_skip_reason_name(st.repack_skipped_reason),
+                q4k::q4k_simd_backend_name(q4k::select_q4k_simd_backend()));
+        }
+    } rp_trace_guard{stats, req_rp_str, trace_rp()};
     if (mode == RepackEnvMode::Off) {
         stats.repack_skipped_reason = RepackSkipReason::NotRequested;
         return;
     }
-    if (options.offload_routed_experts) {
+    if (options.offload_routed_experts && options.gpu_device != nullptr) {
         stats.repack_skipped_reason = RepackSkipReason::ExpertsOffloadedGpu;
         return;
     }

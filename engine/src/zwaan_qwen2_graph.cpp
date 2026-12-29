@@ -356,6 +356,7 @@ bool Qwen2Runner::build_graph(
         for (int32_t lid : hidden_capture_layers_) {
             if (lid == static_cast<int32_t>(HiddenTapId::ResultNorm)) {
                 cap_want_resnorm = true;
+                cap_needs_last_rows = true;
             } else if (lid == static_cast<int32_t>(HiddenTapId::PreNormFinal) ||
                        lid == static_cast<int32_t>(HiddenTapId::HyperConnResidual) ||
                        lid == static_cast<int32_t>(arch.n_layers - 1)) {
@@ -863,7 +864,8 @@ bool Qwen2Runner::build_graph(
     if (n_outputs > 0) {
         ggml_tensor * cur = nullptr;
         if (is_hybrid_ && arch.hc.enabled) {
-            ggml_tensor * hc_out = (slice_last_layer && !slice_before_last && res_hc->ne[2] > n_outputs)
+            const bool full_rn = cap_want_resnorm && slice_last_layer && !slice_before_last && res_hc->ne[2] > n_outputs;
+            ggml_tensor * hc_out = (!full_rn && slice_last_layer && !slice_before_last && res_hc->ne[2] > n_outputs)
                 ? ggml_reshape_3d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, res_hc, arch.n_embd * arch.hc.count, res_hc->ne[2]), inp_out_id),
                                   arch.n_embd, arch.hc.count, n_outputs)
                 : res_hc;
@@ -871,7 +873,8 @@ bool Qwen2Runner::build_graph(
                 ctx, hc_out, model_->hc_head_norm(), model_->hc_head_down(), model_->hc_head_up(),
                 nullptr, nullptr, arch.n_embd, arch.hc.count, arch.norm_eps, -1).mixed;
         } else {
-            ggml_tensor * head_in = (!prune_shared && slice_last_layer && !slice_before_last && inpL->ne[1] > n_outputs)
+            const bool full_rn = cap_want_resnorm && !prune_shared && slice_last_layer && !slice_before_last && inpL->ne[1] > n_outputs;
+            ggml_tensor * head_in = (!full_rn && !prune_shared && slice_last_layer && !slice_before_last && inpL->ne[1] > n_outputs)
                 ? ggml_get_rows(ctx, inpL, inp_out_id)
                 : inpL;
             if (model_->output_norm() != nullptr || arch.norm_no_weight) {
@@ -882,7 +885,9 @@ bool Qwen2Runner::build_graph(
         }
         ggml_set_name(cur, "result_norm");
 
-        logits = ggml_mul_mat(ctx, model_->output(), cur);
+        ggml_tensor * lm_in = (cap_want_resnorm && slice_last_layer && cur->ne[1] > n_outputs)
+            ? ggml_get_rows(ctx, cur, inp_out_id) : cur;
+        logits = ggml_mul_mat(ctx, model_->output(), lm_in);
         if (model_->output_b()) {
             logits = ggml_add(ctx, logits, model_->output_b());
         }

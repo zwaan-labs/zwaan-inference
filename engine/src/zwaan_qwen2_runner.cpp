@@ -54,6 +54,14 @@ Qwen2Runner::~Qwen2Runner() {
     pinned_qsa_new_pos_.release();
     pinned_scalars_.release();
     // Flush/stop background expert promoter before tearing down split-exec events and backends.
+    if (const char * st_env = std::getenv("ZWAAN_SPLIT_TIMERS"), * rp_env = std::getenv("ZWAAN_REPACK_TRACE");
+        (st_env && std::strcmp(st_env, "1") == 0) || (rp_env && std::strcmp(rp_env, "1") == 0)) {
+        std::fprintf(stderr,
+            "{\"type\":\"z4k_kernel_runtime\",\"z4k_mul_mat_calls\":%llu,\"z4k_mul_mat_id_calls\":%llu,\"isa\":\"%s\"}\n",
+            static_cast<unsigned long long>(q4k::z4k_mul_mat_calls()),
+            static_cast<unsigned long long>(q4k::z4k_mul_mat_id_calls()),
+            q4k::q4k_simd_backend_name(q4k::select_q4k_simd_backend()));
+    }
     if (expert_cache_) { expert_cache_->flush_promotions(); }
     if (hybrid_split_exec_) { hybrid_split_exec_->destroy(); hybrid_split_exec_.reset(); }
     if (split_exec_) { split_exec_->destroy(); split_exec_.reset(); }

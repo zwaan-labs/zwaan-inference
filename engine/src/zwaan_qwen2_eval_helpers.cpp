@@ -138,16 +138,21 @@ void Qwen2Runner::upload_attention_mask(
         }
     };
 
+    if ((target->type != GGML_TYPE_F16 && target->type != GGML_TYPE_F32) ||
+        eff_n_kv <= 0 || n_tokens <= 0 || eff_n_kv > target->ne[0] || n_tokens > target->ne[1]) {
+        return;
+    }
+    const bool mask_is_f16 = (target->type == GGML_TYPE_F16);
     const size_t mask_elems = static_cast<size_t>(eff_n_kv) * static_cast<size_t>(n_tokens);
-    if (use_flash_attn_) {
+    if (mask_is_f16) {
         buf.ensure_bytes(mask_elems * sizeof(uint16_t));
         uint16_t * mptr = buf.as<uint16_t>();
-        const bool contig_delta = allow_delta && !cfg_.paged_kv && !use_ring && single_seq_fast &&
+        const bool contig_delta = allow_delta && use_flash_attn_ && !cfg_.paged_kv && !use_ring && single_seq_fast &&
             reusing_cached && n_tokens == 1 && cached_mask_nkv_ == eff_n_kv &&
             plan_positions[0] == cached_mask_pos_ + 1 &&
             plan_positions[0] >= 0 && plan_positions[0] < eff_n_kv;
         const uint64_t cur_pkv_epoch = cfg_.paged_kv ? pkv_.layout_epoch() : 0u;
-        const bool paged_delta = allow_delta && cfg_.paged_kv && !use_ring && swa_window == 0 &&
+        const bool paged_delta = allow_delta && use_flash_attn_ && cfg_.paged_kv && !use_ring && swa_window == 0 &&
             !plan_is_overwrite && reusing_cached && n_tokens == 1 &&
             cached_mask_nkv_ == eff_n_kv &&
             cached_mask_seq_id_ == plan_seq_ids[0] &&
@@ -164,7 +169,7 @@ void Qwen2Runner::upload_attention_mask(
             if (cfg_.paged_kv) { fill_paged_mask_rows(mptr, kMaskF16NegInf); }
             else { fill_contig_mask_rows(mptr, kMaskF16Zero, kMaskF16NegInf); }
             if (allow_delta) {
-                if (!use_ring && can_cache_decode && n_tokens == 1 &&
+                if (use_flash_attn_ && !use_ring && can_cache_decode && n_tokens == 1 &&
                     ((!cfg_.paged_kv && single_seq_fast) || (cfg_.paged_kv && swa_window == 0))) {
                     cached_mask_pos_ = plan_positions[0];
                     cached_mask_nkv_ = eff_n_kv;

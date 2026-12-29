@@ -4,11 +4,24 @@
 #include "zwaan_native_q4k.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
 
 namespace zwaan::native::q4k {
+
+namespace {
+std::atomic<uint64_t> g_z4k_mul_mat_calls{0};
+std::atomic<uint64_t> g_z4k_mul_mat_id_calls{0};
+} // namespace
+
+uint64_t z4k_mul_mat_calls() { return g_z4k_mul_mat_calls.load(std::memory_order_relaxed); }
+uint64_t z4k_mul_mat_id_calls() { return g_z4k_mul_mat_id_calls.load(std::memory_order_relaxed); }
+void reset_z4k_kernel_counters() {
+    g_z4k_mul_mat_calls.store(0, std::memory_order_relaxed);
+    g_z4k_mul_mat_id_calls.store(0, std::memory_order_relaxed);
+}
 
 void pack_q4_k_to_zwaan_8x8(
         const void *       src_raw_q4_k,
@@ -236,6 +249,7 @@ void custom_q4k_mul_mat_fn(struct ggml_tensor * dst, int ith, int nth, void * us
     if (nth <= 0 || ith < 0 || ith >= nth || n_tokens <= 0) {
         return;
     }
+    if (ith == 0) { g_z4k_mul_mat_calls.fetch_add(1, std::memory_order_relaxed); }
     constexpr int64_t kStackBlocks = 64;
     ZwaanBlockQ8_K stack_q8[kStackBlocks];
     std::vector<ZwaanBlockQ8_K> heap_q8;
@@ -311,6 +325,7 @@ void custom_q4k_mul_mat_id_fn(struct ggml_tensor * dst, int ith, int nth, void *
     const int64_t n_tokens = ids->ne[1];
     const int64_t total_jobs = n_tokens * n_used;
     if (nth <= 0 || ith < 0 || ith >= nth || total_jobs <= 0) { return; }
+    if (ith == 0) { g_z4k_mul_mat_id_calls.fetch_add(1, std::memory_order_relaxed); }
 
     constexpr int64_t kStackBlocks = 64;
     ZwaanBlockQ8_K stack_q8[kStackBlocks];

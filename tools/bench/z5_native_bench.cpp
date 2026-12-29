@@ -470,6 +470,8 @@ int main(int argc, char ** argv) {
         struct rusage ru0{}, ru1{};
         getrusage(RUSAGE_SELF, &ru0);
         const RunnerStats st0 = runner->stats();
+        const uint64_t z4k_mm0 = q4k::z4k_mul_mat_calls();
+        const uint64_t z4k_mmid0 = q4k::z4k_mul_mat_id_calls();
         MoEStreamExtendedStats ms0{};
         if (runner->moe_streamer()) { ms0 = runner->moe_streamer()->extended_stats(); }
 
@@ -682,6 +684,11 @@ int main(int argc, char ** argv) {
            << ",\"repack_fadv_skipped_tensors\":" << wstats.repack_fadv_skipped_tensors
            << ",\"repack_native_q40_tensors\":" << wstats.repack_native_q40_tensors
            << ",\"repack_native_q4k_tensors\":" << wstats.repack_native_q4k_tensors
+           << ",\"repack_active\":" << (wstats.repack_anon_bytes > 0 ? 1 : 0)
+           << ",\"repack_q4k_tensors\":" << wstats.repack_native_q4k_tensors
+           << ",\"repack_q40_tensors\":" << wstats.repack_native_q40_tensors
+           << ",\"z4k_mul_mat_calls\":" << (q4k::z4k_mul_mat_calls() - z4k_mm0)
+           << ",\"z4k_mul_mat_id_calls\":" << (q4k::z4k_mul_mat_id_calls() - z4k_mmid0)
            << ",\"ec_fair_rr\":" << (opt.fair_rr != 0 ? 1 : 0)
            << ",\"ec_meta_ctrl\":" << (opt.meta_ctrl != 0 ? 1 : 0)
            << ",\"host_reclaimed_mib\":" << (static_cast<double>(wstats.host_reclaimed_bytes) / (1024.0 * 1024.0));

@@ -801,9 +801,19 @@ void MoESplitHybridExecutor::capture_tok_layer_out(
                 const bool match_hc = (is_last && sp.layer == -2 && hc_en);
                 const bool match_pn = (is_last && sp.layer == -3 && !hc_en);
                 if (sp.layer == il || match_hc || match_pn) {
-                    sp.n_embd = match_pn ? n_embd_ : static_cast<int32_t>(lout_elems);
+                    const bool collapse = (sp.layer == il && hc_en && hc_ > 1);
+                    sp.n_embd = (collapse || match_pn) ? n_embd_ : static_cast<int32_t>(lout_elems);
                     sp.n_tokens = 1;
-                    sp.dst->assign(h_cap_lout_.begin(), h_cap_lout_.begin() + static_cast<size_t>(sp.n_embd));
+                    if (collapse) {
+                        sp.dst->assign(static_cast<size_t>(n_embd_), 0.0f);
+                        const float inv = 1.0f / static_cast<float>(hc_);
+                        for (int64_t c = 0; c < hc_; ++c) {
+                            const float * s = h_cap_lout_.data() + static_cast<size_t>(c) * static_cast<size_t>(n_embd_);
+                            for (int32_t d = 0; d < n_embd_; ++d) { (*sp.dst)[static_cast<size_t>(d)] += inv * s[d]; }
+                        }
+                    } else {
+                        sp.dst->assign(h_cap_lout_.begin(), h_cap_lout_.begin() + static_cast<size_t>(sp.n_embd));
+                    }
                 }
             }
         }

@@ -751,17 +751,27 @@ void test_hybrid_batch_parity_suite(const ScopedTempDir & tmp, bool qwen4_mode) 
                 for (size_t ti = 0; ti < tap_ids.size(); ++ti) {
                     int32_t me = 0, mt = 0;
                     const float * mp = mono->captured_hidden(tap_ids[ti], me, mt);
-                    ZB_CHECK(mp != nullptr && bcaps[ti].n_embd == me);
+                    ZB_CHECK(mp != nullptr);
                     if (tap_ids[ti] == -1) {
-                        ZB_CHECK(bcaps[ti].n_tokens == 2);
+                        ZB_CHECK(bcaps[ti].n_embd == me && bcaps[ti].n_tokens == 2);
                         ZB_CHECK(max_abs_diff_finite(b_taps[ti].data(), sub_hid.data(), static_cast<size_t>(2 * me)) < 1e-5);
                     } else if (tap_ids[ti] == -2 || tap_ids[ti] == -3) {
-                        ZB_CHECK(bcaps[ti].n_tokens == 2 && mt == nt);
+                        ZB_CHECK(bcaps[ti].n_embd == me && bcaps[ti].n_tokens == 2 && mt == nt);
                         ZB_CHECK(max_abs_diff_finite(b_taps[ti].data(), mp + static_cast<size_t>(1 * me), static_cast<size_t>(me)) < 1e-4);
                         ZB_CHECK(max_abs_diff_finite(b_taps[ti].data() + static_cast<size_t>(me), mp + static_cast<size_t>(3 * me), static_cast<size_t>(me)) < 1e-4);
                     } else {
-                        ZB_CHECK(bcaps[ti].n_tokens == mt && mt == nt);
-                        ZB_CHECK(max_abs_diff_finite(b_taps[ti].data(), mp, static_cast<size_t>(me * mt)) < 1e-4);
+                        ZB_CHECK(bcaps[ti].n_tokens == mt && mt == nt && bcaps[ti].n_embd == n_embd);
+                        if (qwen4_mode && me > n_embd) {
+                            const int64_t hc = model->arch().hc.count;
+                            std::vector<float> rm(static_cast<size_t>(n_embd * nt), 0.0f);
+                            for (int32_t t = 0; t < nt; ++t)
+                                for (int64_t c = 0; c < hc; ++c)
+                                    for (int32_t d = 0; d < n_embd; ++d)
+                                        rm[static_cast<size_t>(t * n_embd + d)] += mp[(static_cast<size_t>(t) * static_cast<size_t>(hc) + static_cast<size_t>(c)) * static_cast<size_t>(n_embd) + static_cast<size_t>(d)] / static_cast<float>(hc);
+                            ZB_CHECK(max_abs_diff_finite(b_taps[ti].data(), rm.data(), rm.size()) < 1e-5);
+                        } else {
+                            ZB_CHECK(max_abs_diff_finite(b_taps[ti].data(), mp, static_cast<size_t>(n_embd * nt)) < 1e-4);
+                        }
                     }
                 }
                 // Single-token run_token() hidden_capture + hybrid_split_tok parity trace check.

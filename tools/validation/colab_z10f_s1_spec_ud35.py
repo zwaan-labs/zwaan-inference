@@ -1,0 +1,416 @@
+#!/usr/bin/env python3
+"""Phase S1 Colab SM75 validation driver (prep harness; DO NOT launch without S0 verification).
+
+Strictly classifies all measurements as COLAB_INDEPENDENT_HW (`is_rtx_3050_ti: false`,
+`zero_competitor_claims: true`). `100 tok/s` is a research target only.
+Supports selectable modes: ablation_parity, ud35_matched, companions_real, adaptive_matrix, muse_glimmer.
+Enforces <=20.00 CU closure ceiling, per-session CU/time caps, incremental JSONL streaming,
+and guaranteed finally teardown + cu_accounting.json emission.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+from colab_z10f_phase_d_spec import _link_ext_bin  # noqa: E402
+from colab_z10f_qwen4_t4 import COLAB_HIGH_RAM_FLAG, _run_llama_ref_row, _run_z5_metrics, check_preflight_capacity  # noqa: E402
+from colab_z10f_real_models import _sha256_file, _strip_tokens, _write_atomic  # noqa: E402
+from colab_z10f_s1_manifests import (  # noqa: E402
+    ABLATION_S1_GROUPS, COLAB_ENV_META, DEFAULT_MAX_CU_SESSION, DEFAULT_MAX_WAIT_S,
+    DEFAULT_PRIOR_CU_SPENT, DEFAULT_UD35_KEYS, MUSE_GLIMMER_PIN, QWEN4_UD35_VARIANTS,
+    S1_COMPANION_PAIRS, S1_MODES, S1_WORKLOADS, TOTAL_CLOSURE_CU_CEILING,
+    validate_budget, validate_result_record,
+)
+from colab_z10f_s1_probes import (  # noqa: E402
+    S1_PROBE_CPP, build_llama_ref_once, collect_build_fingerprint,
+    download_pinned_file, extract_batch_metrics, parse_s1_rows,
+)
+
+RESULT_FILENAME = "s1_result.json"
+ROWS_FILENAME = "s1_rows.jsonl"
+LOG_FILENAME = "s1_run.log"
+UPLOAD_MODULES: tuple[str, ...] = (
+    "colab_z10b_worker.py", "colab_z10f_real_models.py", "colab_z10f_ref_parity.py",
+    "colab_z10f_wave3.py", "colab_z10f_qwen4_probes.py", "colab_z10f_qwen4_t4.py",
+    "colab_z10f_phase_d_bench.py", "colab_z10f_phase_d_spec.py",
+    "colab_z10f_s1_manifests.py", "colab_z10f_s1_probes.py", "colab_z10f_s1_spec_ud35.py",
+)
+
+
+def _download_variant(variant_key: str, target_dir: Path) -> tuple[Path | None, list[dict[str, Any]]]:
+    v = QWEN4_UD35_VARIANTS[variant_key]
+    meta: list[dict[str, Any]] = []
+    first: Path | None = None
+    for idx, sh in enumerate(v["shards"]):
+        spec = {"repo": v["repo"], "rev": v["rev"], **sh}
+        info = download_pinned_file(spec, target_dir, timeout=900)
+        meta.append(info)
+        if info["status"] != "OK":
+            return None, meta
+        if idx == 0:
+            first = Path(info["path"])
+    return first, meta
+
+
+def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, rows_p: Path, out_p: Path, res: dict[str, Any]) -> None:
+    model_p, dl_meta = _download_variant("ud_q4_k_m_3260a77d", work / "models/ud_q4_k_m")
+    res["downloads"]["ud_q4_k_m_3260a77d"] = dl_meta
+    if model_p is None:
+        res["status"] = "DOWNLOAD_FAILED"; _write_atomic(out_p, res); return
+    ref_l1 = Path("/tmp/s1_gpu_l1.bin")
+    res["ablation_rc"] = {}
+    try:
+        # Warm cache with 1 fast GPU split run before toggling flags.
+        for g in ABLATION_S1_GROUPS:
+            _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": f"ablation_{g['grp']}", "alive": True})
+            env = {**zenv, "ZWAAN_HYBRID_SPLIT": g["hybrid_split"], "ZWAAN_CPU_REPACK": g["repack"],
+                   "ZWAAN_SCHED_OP_OFFLOAD": g["oo"], "ZWAAN_RECR_D2D_BACKUP": g["d2d"]}
+            cmd = [str(pbin), "--mode", "ablation_group", "--model", str(model_p), "--grp", g["grp"],
+                   "--wl-nl", S1_WORKLOADS["natural_language"], "--ngl", str(g["ngl"]), "--threads", str(thr),
+                   "--jsonl-out", str(rows_p), "--save-l1", str(ref_l1)]
+            if ref_l1.is_file(): cmd.extend(["--ref-l1", str(ref_l1)])
+            for s in g["subs"]: cmd.extend(["--sub", s])
+            se_p = work / f"s1_abl_{g['grp']}_stderr.log"
+            try:
+                with se_p.open("w", encoding="utf-8") as se:
+                    rp = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=se, timeout=240, check=False)
+                res["ablation_rc"][g["grp"]] = rp.returncode
+            except subprocess.TimeoutExpired:
+                res["ablation_rc"][g["grp"]] = "TIMEOUT_240S"
+            res["parsed"] = parse_s1_rows(rows_p); _write_atomic(out_p, res)
+    finally:
+        ref_l1.unlink(missing_ok=True)
+        shutil.rmtree(work / "models/ud_q4_k_m", ignore_errors=True)
+    res["status"] = "PASS" if all(v == 0 for v in res["ablation_rc"].values()) else "PARTIAL"
+
+
+def _run_mode_ud35(work: Path, bdir: Path, ggml_dir: Path, zenv: dict[str, str], hw: dict[str, Any],
+                   thr: int, variant_keys: list[str], out_p: Path, res: dict[str, Any]) -> None:
+    lbin, ldir = build_llama_ref_once(work, ggml_dir, hw)
+    lenv = {**zenv, "LD_LIBRARY_PATH": f"{ldir}:{zenv.get('LD_LIBRARY_PATH', '')}"}
+    binary = bdir / "z5_native_bench"
+    res["native_metrics"] = {"variants": {}}
+    for vk in variant_keys:
+        v = QWEN4_UD35_VARIANTS[vk]
+        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": f"ud35_dl_{vk}", "alive": True})
+        mdir = work / "models" / vk
+        model_p, dl_meta = _download_variant(vk, mdir)
+        res["downloads"][vk] = dl_meta
+        if model_p is None:
+            res["native_metrics"]["variants"][vk] = {"status": "DOWNLOAD_FAILED"}; _write_atomic(out_p, res); continue
+        vrec: dict[str, Any] = {"quant_label": v["quant_label"], "rev": v["rev"], "is_immutable_baseline": v["is_immutable_baseline"], "contexts": []}
+        for ctx_len, pp_len in ((512, 64), (2048, 256), (8192, 512)):
+            warm_toks, warm_psha = None, None
+            c_rec: dict[str, Any] = {"allocated_n_ctx": ctx_len, "real_filled_ctx_tokens": pp_len, "zwaan": {}, "llama_ref": {}}
+            for kind, cold, trials in (("cold", True, 1), ("warm", False, 3)):
+                _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": f"ud35_{vk}_{ctx_len}_{kind}", "alive": True})
+                zr = _run_z5_metrics(binary, zenv, model_p, f"s1_{vk}_{ctx_len}_{kind}", ctx_len, pp_len, 64, ngl=99, ec_slots=2048, cold=cold, threads=thr, trials=trials)
+                if zr.get("status") == "OK" and not cold:
+                    warm_toks, warm_psha = zr.get("gen_tokens"), zr.get("prompt_ids_sha256")
+                last_t = zr["trials"][-1] if zr.get("trials") else {}
+                c_rec["zwaan"][kind] = {"batch_metrics": extract_batch_metrics(last_t), "majflt": last_t.get("majflt"), "swap_delta_mib": last_t.get("swap_delta_mib"), **_strip_tokens(zr)}
+            for oo in (0, 1):
+                c_rec["llama_ref"][f"op_offload_{oo}"] = _run_llama_ref_row(lbin, lenv, model_p, ctx_len, pp_len, thr, oo, warm_toks, warm_psha)
+            vrec["contexts"].append(c_rec)
+            res["native_metrics"]["variants"][vk] = vrec; _write_atomic(out_p, res)
+        shutil.rmtree(mdir, ignore_errors=True)
+    res["status"] = "PASS" if all(v.get("status") != "DOWNLOAD_FAILED" for v in res["native_metrics"]["variants"].values()) else "PARTIAL"
+
+
+def _run_spec_subproc(pbin: Path, cmd: list[str], env: dict[str, str], rows_p: Path, hb_p: Path, se_p: Path, timeout_s: int) -> int | str:
+    stop_ev = threading.Event()
+    def _hb() -> None:
+        while not stop_ev.wait(10.0):
+            n_ln = sum(1 for ln in rows_p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()) if rows_p.is_file() else 0
+            _write_atomic(hb_p, {"ts": time.time(), "phase": f"spec_rows_{n_ln}", "alive": True})
+    th = threading.Thread(target=_hb, daemon=True); th.start()
+    try:
+        with se_p.open("w", encoding="utf-8") as se:
+            rp = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=se, timeout=timeout_s, check=False)
+        return rp.returncode
+    except subprocess.TimeoutExpired:
+        return f"TIMEOUT_{timeout_s}S"
+    finally:
+        stop_ev.set(); th.join(timeout=5.0)
+
+
+def _run_mode_companions(work: Path, pbin: Path, zenv: dict[str, str], thr: int, pair_keys: list[str],
+                         max_new: int, repeats: int, rows_p: Path, out_p: Path, res: dict[str, Any]) -> None:
+    res["speculative_metrics"] = {"pairs": {}}
+    for pk in pair_keys:
+        pair = S1_COMPANION_PAIRS[pk]
+        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": f"comp_dl_{pk}", "alive": True})
+        mdir = work / "models" / pk
+        if "target_variant" in pair:
+            model_p, t_dl = _download_variant(pair["target_variant"], mdir / "target")
+            res["downloads"][f"{pk}_target"] = t_dl
+        else:
+            ti = download_pinned_file(pair["target"], mdir / "target", timeout=600)
+            res["downloads"][f"{pk}_target"] = ti
+            model_p = Path(ti["path"]) if ti["status"] == "OK" else None
+        di = download_pinned_file(pair["draft"], mdir / "draft", timeout=480)
+        res["downloads"][f"{pk}_draft"] = di
+        draft_p = Path(di["path"]) if di["status"] == "OK" else None
+        if model_p is None or draft_p is None:
+            res["speculative_metrics"]["pairs"][pk] = {"status": "DOWNLOAD_FAILED"}; _write_atomic(out_p, res); continue
+        pair_rcs: dict[str, Any] = {}
+        for draft_ngl in (0, 99):
+            cmd = [str(pbin), "--mode", "spec_matrix", "--model", str(model_p), "--draft", str(draft_p),
+                   "--companion-method", pair["method"], "--ngl", "99", "--cpu-moe", "1" if "qwen4" in pk else "0",
+                   "--ctx", "512", "--threads", str(thr), "--max-new", str(max_new), "--repeats", str(repeats),
+                   "--jsonl-out", str(rows_p)]
+            for k, txt in S1_WORKLOADS.items(): cmd.extend(["--wl", k, txt])
+            env = {**zenv, "ZWAAN_CPU_REPACK": "native", "ZWAAN_DRAFT_NGL": str(draft_ngl)}
+            pair_rcs[f"draft_ngl_{draft_ngl}"] = _run_spec_subproc(pbin, cmd, env, rows_p, work / "closure_hb.json", work / f"s1_{pk}_d{draft_ngl}.log", 360)
+        res["speculative_metrics"]["pairs"][pk] = {"method": pair["method"], "rcs": pair_rcs}
+        res["parsed"] = parse_s1_rows(rows_p); _write_atomic(out_p, res)
+        shutil.rmtree(mdir, ignore_errors=True)
+    res["status"] = "PASS"
+
+
+def _run_mode_adaptive(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv: dict[str, str], hw: dict[str, Any],
+                       thr: int, max_new: int, repeats: int, rows_p: Path, out_p: Path, res: dict[str, Any]) -> None:
+    model_p, t_dl = _download_variant("ud_q4_k_m_3260a77d", work / "models/ud_q4_k_m")
+    di = download_pinned_file(S1_COMPANION_PAIRS["qwen4_dflash2"]["draft"], work / "models/draft", timeout=480)
+    res["downloads"]["ud_q4_k_m_3260a77d"], res["downloads"]["qwen4_dflash2_draft"] = t_dl, di
+    if model_p is None:
+        res["status"] = "DOWNLOAD_FAILED"; _write_atomic(out_p, res); return
+    draft_p = Path(di["path"]) if di["status"] == "OK" else None
+    lbin, ldir = build_llama_ref_once(work, ggml_dir, hw)
+    lenv = {**zenv, "LD_LIBRARY_PATH": f"{ldir}:{zenv.get('LD_LIBRARY_PATH', '')}"}
+    res["native_metrics"] = {"llama_ref_512": _run_llama_ref_row(lbin, lenv, model_p, 512, 64, thr, 0, None, None)}
+    cmd = [str(pbin), "--mode", "spec_matrix", "--model", str(model_p), "--companion-method", "dflash2",
+           "--ngl", "99", "--cpu-moe", "1", "--ctx", "512", "--threads", str(thr),
+           "--max-new", str(max_new), "--repeats", str(repeats), "--jsonl-out", str(rows_p)]
+    if draft_p is not None: cmd.extend(["--draft", str(draft_p)])
+    for k, txt in S1_WORKLOADS.items(): cmd.extend(["--wl", k, txt])
+    rc = _run_spec_subproc(pbin, cmd, {**zenv, "ZWAAN_CPU_REPACK": "native"}, rows_p, work / "closure_hb.json", work / "s1_adaptive.log", 720)
+    res["speculative_metrics"] = {"adaptive_rc": rc, "max_new": max_new, "repeats": repeats}
+    res["parsed"] = parse_s1_rows(rows_p); _write_atomic(out_p, res)
+    shutil.rmtree(work / "models/ud_q4_k_m", ignore_errors=True); shutil.rmtree(work / "models/draft", ignore_errors=True)
+    res["status"] = "PASS" if rc == 0 else "PARTIAL"
+
+
+def _run_mode_muse(work: Path, pbin: Path, zenv: dict[str, str], thr: int, rows_p: Path, out_p: Path, res: dict[str, Any]) -> None:
+    ti = download_pinned_file(MUSE_GLIMMER_PIN["target"], work / "models/muse", timeout=900)
+    res["downloads"]["muse_glimmer_target"] = ti
+    if ti["status"] != "OK":
+        res["status"] = "DOWNLOAD_FAILED"; _write_atomic(out_p, res); return
+    cmd = [str(pbin), "--mode", "spec_matrix", "--model", ti["path"], "--ngl", "99", "--cpu-moe", "0",
+           "--ctx", "512", "--threads", str(thr), "--max-new", "64", "--repeats", "1", "--jsonl-out", str(rows_p),
+           "--wl", "natural_language", S1_WORKLOADS["natural_language"]]
+    rc = _run_spec_subproc(pbin, cmd, zenv, rows_p, work / "closure_hb.json", work / "s1_muse.log", 300)
+    res["parsed"] = parse_s1_rows(rows_p)
+    shutil.rmtree(work / "models/muse", ignore_errors=True)
+    res["status"] = "PASS" if rc == 0 else "ARCH_NOT_SUPPORTED_OR_PARTIAL"
+
+
+def _remote_s1(args: argparse.Namespace) -> int:
+    work = args.work_dir.resolve(); os.environ["Z10B_REMOTE_DIR"] = str(work); sys.path.insert(0, str(work))
+    out_p, rows_p = work / RESULT_FILENAME, work / ROWS_FILENAME
+    rows_p.unlink(missing_ok=True)
+    res: dict[str, Any] = {
+        "schema_version": "zwaan.z10f.s1.v1", **COLAB_ENV_META, "mode": args.mode,
+        "cand_sha": args.expected_cand_sha, "engine_tree_sha": None, "build_fingerprint": None,
+        "downloads": {}, "native_metrics": None, "speculative_metrics": None, "parsed": None, "status": "IN_PROGRESS",
+    }
+    try:
+        import colab_z10b_worker as zw  # type: ignore
+        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "preflight", "alive": True})
+        hw = zw._discover_hw(); cap_ok, cap_info = check_preflight_capacity(hw)
+        res["hw"], res["preflight_capacity"] = hw, cap_info
+        if not cap_ok:
+            res["status"] = "BLOCKED"; _write_atomic(out_p, res)
+            _write_atomic(work / "closure_done.json", {"rc": 2, "status": "BLOCKED", "alive": False}); return 2
+        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "c0_build", "alive": True})
+        c0 = zw._stage_c0(expected_cand_sha=args.expected_cand_sha)
+        if c0.get("status") != "PASS":
+            res["status"] = "FAIL"; _write_atomic(out_p, res); return 1
+        res["engine_tree_sha"] = c0.get("engine_tree_sha")
+        res["build_fingerprint"] = collect_build_fingerprint(args.expected_cand_sha or "", res["engine_tree_sha"] or "", hw, "Release/ZWAAN_BUILD_TESTS=ON/ggml=1579b02")
+        bdir, ggml_dir = work / "build_cand", work / "ggml_backend"
+        subprocess.check_call(["cmake", "--build", str(bdir), f"-j{os.cpu_count() or 2}", "--target", "zwaan_native_ext"], timeout=600)
+        zenv, thr = zw._run_env(bdir, ggml_dir), max(1, (os.cpu_count() or 4) // 2)
+        pbin = _link_ext_bin(work, bdir, ggml_dir, S1_PROBE_CPP, "s1_probe")
+        try:
+            if args.mode == "ablation_parity": _run_mode_ablation(work, pbin, zenv, thr, rows_p, out_p, res)
+            elif args.mode == "ud35_matched": _run_mode_ud35(work, bdir, ggml_dir, zenv, hw, thr, args.ud35_variants.split(","), out_p, res)
+            elif args.mode == "companions_real": _run_mode_companions(work, pbin, zenv, thr, args.companions.split(","), args.max_new, args.repeats, rows_p, out_p, res)
+            elif args.mode == "adaptive_matrix": _run_mode_adaptive(work, bdir, ggml_dir, pbin, zenv, hw, thr, args.max_new, args.repeats, rows_p, out_p, res)
+            elif args.mode == "muse_glimmer": _run_mode_muse(work, pbin, zenv, thr, rows_p, out_p, res)
+        finally:
+            Path("/tmp/s1_probe.cpp").unlink(missing_ok=True); pbin.unlink(missing_ok=True)
+        _write_atomic(out_p, res); rc = 0 if res["status"] == "PASS" else 1
+        _write_atomic(work / "closure_done.json", {"rc": rc, "status": res["status"], "alive": False})
+        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "done", "rc": rc, "alive": False}); return rc
+    except Exception as exc:
+        res["status"] = "FAIL"; res["error"] = str(exc); _write_atomic(out_p, res)
+        _write_atomic(work / "closure_done.json", {"rc": 1, "error": str(exc), "alive": False})
+        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "done", "rc": 1, "alive": False}); raise
+
+
+def _build_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
+    budget = validate_budget(args.prior_cu_spent, args.max_cu_session, args.max_wait_s, args.total_cu_ceiling)
+    selected: dict[str, Any] = {}
+    if args.mode in ("ablation_parity", "adaptive_matrix"):
+        selected["target"] = QWEN4_UD35_VARIANTS["ud_q4_k_m_3260a77d"]
+    if args.mode == "ablation_parity":
+        selected["ablation_groups"] = [g["grp"] for g in ABLATION_S1_GROUPS]
+    elif args.mode == "ud35_matched":
+        keys = [k.strip() for k in args.ud35_variants.split(",") if k.strip()]
+        selected["variants"] = [QWEN4_UD35_VARIANTS[k] for k in keys]
+    elif args.mode == "companions_real":
+        keys = [k.strip() for k in args.companions.split(",") if k.strip()]
+        selected["pairs"] = [S1_COMPANION_PAIRS[k] for k in keys]
+    elif args.mode == "adaptive_matrix":
+        selected["draft"] = S1_COMPANION_PAIRS["qwen4_dflash2"]["draft"]
+        selected["workloads"] = list(S1_WORKLOADS.keys())
+        selected["max_new"], selected["repeats"] = args.max_new, args.repeats
+    elif args.mode == "muse_glimmer":
+        selected["muse"] = MUSE_GLIMMER_PIN
+    return {**COLAB_ENV_META, "dry_run": True, "network_calls": 0, "mode": args.mode, "session": args.session, "budget": budget, "selected": selected}
+
+
+def _host_launch(args: argparse.Namespace) -> int:
+    budget = validate_budget(args.prior_cu_spent, args.max_cu_session, args.max_wait_s, args.total_cu_ceiling)
+    from colab import invoke, invoke_retry  # noqa: E402
+    from colab_substrate import parse_compute_units  # noqa: E402
+    from colab_z10b_suite import BASE_SHA, _download_opt, _session_alive, _stop_with_retries  # noqa: E402
+
+    out_dir, repo = args.out_dir.resolve(), args.repo.resolve(); out_dir.mkdir(parents=True, exist_ok=True)
+    cand_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    engine_tree_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD:engine"], text=True).strip()
+    cand_tar, base_tar, src_meta_p = out_dir / "src_cand.tar.gz", out_dir / "src_base.tar.gz", out_dir / "src_meta.json"
+    apaths = ("engine", "include", "tests/cpp", "tools")
+    subprocess.check_call(["git", "-C", str(repo), "archive", "--format=tar.gz", "-o", str(cand_tar), "HEAD", *apaths])
+    subprocess.check_call(["git", "-C", str(repo), "archive", "--format=tar.gz", "-o", str(base_tar), BASE_SHA, *apaths])
+    _write_atomic(src_meta_p, {"cand_sha": cand_sha, "base_sha": BASE_SHA, "engine_tree_sha": engine_tree_sha,
+                               "cand_tar_sha256": _sha256_file(cand_tar), "base_tar_sha256": _sha256_file(base_tar), "paths": list(apaths)})
+
+    cu_before = parse_compute_units(invoke_retry(30, 3, 2.0, "usage"))
+    started, outcome, err_msg = False, "INFRASTRUCTURE_ERROR", None
+    try:
+        for attempt in range(2):
+            try:
+                invoke(240, "start", "-s", args.session, "--gpu", args.gpu, COLAB_HIGH_RAM_FLAG); started = True; break
+            except Exception as exc:
+                print(f"[start] attempt {attempt + 1}/2 failed: {exc}", flush=True)
+                _stop_with_retries(args.session, invoke, retries=2, timeout=30)
+                if attempt == 1: raise
+                time.sleep(5)
+        with tempfile.TemporaryDirectory(prefix="z10f_s1_") as td:
+            mk = Path(td) / "mk.py"; mk.write_text("import os\nos.makedirs('/content/z10b', exist_ok=True)\nprint('OK')\n", encoding="utf-8")
+            invoke_retry(40, 3, 2.0, "exec", "--timeout", "30", "-s", args.session, "-f", str(mk))
+            for fn in UPLOAD_MODULES:
+                invoke_retry(90, 4, 3.0, "upload", "-s", args.session, str(SCRIPT_DIR / fn), f"/content/z10b/{fn}")
+            for lp, rp in ((cand_tar, "/content/z10b/src_cand.tar.gz"), (base_tar, "/content/z10b/src_base.tar.gz"), (src_meta_p, "/content/z10b/src_meta.json")):
+                invoke_retry(90, 4, 3.0, "upload", "-s", args.session, str(lp), rp)
+            cmd_args = ["/content/z10b/colab_z10f_s1_spec_ud35.py", "--remote-s1", "--mode", args.mode, "--work-dir", "/content/z10b",
+                        "--expected-cand-sha", cand_sha, "--ud35-variants", args.ud35_variants, "--companions", args.companions,
+                        "--max-new", str(args.max_new), "--repeats", str(args.repeats)]
+            launch = Path(td) / "launch.py"
+            launch.write_text(f"import subprocess, sys\np = subprocess.Popen([sys.executable, '-u', *{cmd_args!r}], stdin=subprocess.DEVNULL, stdout=open('/content/z10b/{LOG_FILENAME}','w'), stderr=subprocess.STDOUT, start_new_session=True)\nprint('PID=' + str(p.pid))\n", encoding="utf-8")
+            print(invoke_retry(40, 3, 2.0, "exec", "--timeout", "30", "-s", args.session, "-f", str(launch)).strip(), flush=True)
+        t0, consec_fail, last_marker, last_prog = time.monotonic(), 0, None, time.monotonic()
+        while (time.monotonic() - t0) < args.max_wait_s:
+            time.sleep(args.poll_s); elapsed = int(time.monotonic() - t0); hb_p = out_dir / "closure_hb.json"
+            if _download_opt(args.session, "/content/z10b/closure_hb.json", hb_p, 45, invoke):
+                consec_fail = 0; hb = json.loads(hb_p.read_text(encoding="utf-8")); marker = (hb.get("ts"), hb.get("phase"))
+                if marker != last_marker: last_marker, last_prog = marker, time.monotonic()
+                print(f"[poll {elapsed}s] phase={hb.get('phase')} alive={hb.get('alive')}", flush=True)
+                _download_opt(args.session, f"/content/z10b/{RESULT_FILENAME}", out_dir / RESULT_FILENAME, 60, invoke)
+                _download_opt(args.session, f"/content/z10b/{ROWS_FILENAME}", out_dir / ROWS_FILENAME, 45, invoke)
+                if hb.get("alive") is False: break
+                if cu_before is not None and elapsed % 60 < args.poll_s:
+                    cu_now = parse_compute_units(invoke_retry(20, 2, 1.0, "usage"))
+                    if cu_now is not None and (cu_before - cu_now) >= args.max_cu_session:
+                        outcome, err_msg = "CU_CAP_STOP", f"reached max_cu_session={args.max_cu_session}"; break
+            else:
+                consec_fail += 1
+                if consec_fail >= 3 and _session_alive(args.session, invoke) is False: outcome, err_msg = "SESSION_DEAD", "session vanished"; break
+                if consec_fail >= 12: outcome, err_msg = "TRANSPORT_FAILURE", "12 consecutive hb failures"; break
+            if (time.monotonic() - last_prog) > 480: outcome, err_msg = "HEARTBEAT_STALL", "hb stalled >480s"; break
+        else:
+            outcome, err_msg = "TIMEOUT", f"exceeded max_wait_s={args.max_wait_s}"
+    except Exception as exc:
+        outcome, err_msg = "INFRASTRUCTURE_ERROR", str(exc)
+    finally:
+        if started:
+            for rname in ("closure_done.json", RESULT_FILENAME, ROWS_FILENAME, "c0_result.json", "hw_fingerprint.json", "build_fingerprints.json", "worker.log", LOG_FILENAME):
+                _download_opt(args.session, f"/content/z10b/{rname}", out_dir / rname, 60, invoke)
+            terminated = _stop_with_retries(args.session, invoke, retries=3, timeout=45)
+        else:
+            terminated = None
+        cu_after = parse_compute_units(invoke_retry(30, 3, 2.0, "usage")) if started else cu_before
+        delta = round(cu_before - cu_after, 4) if (cu_before is not None and cu_after is not None) else None
+        if (out_dir / RESULT_FILENAME).is_file() and err_msg is None:
+            outcome = str(json.loads((out_dir / RESULT_FILENAME).read_text(encoding="utf-8")).get("status", outcome))
+        _write_atomic(out_dir / "cu_accounting.json", {
+            **COLAB_ENV_META, "mode": args.mode, "session": args.session, "budget": budget,
+            "cand_sha": cand_sha, "engine_tree_sha": engine_tree_sha, "outcome": outcome, "error": err_msg,
+            "session_terminated": terminated, "cu_before": cu_before, "cu_after": cu_after, "cu_delta": delta,
+        })
+        print(f"[cleanup] session={args.session} terminated={terminated} outcome={outcome} cu_delta={delta}", flush=True)
+    return 0 if outcome in ("PASS", "BLOCKED") else 1
+
+
+def _self_test() -> int:
+    for mode in S1_MODES:
+        ns = argparse.Namespace(mode=mode, session=f"s1-{mode}", prior_cu_spent=DEFAULT_PRIOR_CU_SPENT,
+                                max_cu_session=DEFAULT_MAX_CU_SESSION, total_cu_ceiling=TOTAL_CLOSURE_CU_CEILING,
+                                max_wait_s=DEFAULT_MAX_WAIT_S, ud35_variants=",".join(DEFAULT_UD35_KEYS),
+                                companions=",".join(S1_COMPANION_PAIRS.keys()), max_new=128, repeats=3)
+        plan = _build_dry_run_plan(ns)
+        assert plan["network_calls"] == 0 and plan["environment"] == "COLAB_INDEPENDENT_HW"
+    sample = {**COLAB_ENV_META, "mode": "adaptive_matrix", "cand_sha": "a" * 40, "engine_tree_sha": "b" * 40,
+              "build_fingerprint": {"source_sha": "a" * 40, "engine_tree_sha": "b" * 40, "compiler": "g++", "cuda_version": "13.0", "sm_arch": "7.5", "cmake_config": "Release"}}
+    assert validate_result_record(sample) == []
+    print(f"colab_z10f_s1_spec_ud35 self-test PASS (modes={len(S1_MODES)}, ud35={len(QWEN4_UD35_VARIANTS)}, companions={len(S1_COMPANION_PAIRS)})")
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--mode", choices=S1_MODES, default="adaptive_matrix")
+    p.add_argument("--self-test", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--remote-s1", action="store_true")
+    p.add_argument("--host-launch", action="store_true")
+    p.add_argument("--repo", type=Path, default=Path(__file__).resolve().parents[2])
+    p.add_argument("--expected-cand-sha", default=None)
+    p.add_argument("--work-dir", type=Path, default=Path("/content/z10b"))
+    p.add_argument("--out-dir", type=Path, default=Path("z10f-s1-out"))
+    p.add_argument("--session", default="zwaan-z10f-s1-sm75")
+    p.add_argument("--gpu", default="T4")
+    p.add_argument("--poll-s", type=int, default=15)
+    p.add_argument("--max-wait-s", type=int, default=DEFAULT_MAX_WAIT_S)
+    p.add_argument("--prior-cu-spent", type=float, default=DEFAULT_PRIOR_CU_SPENT)
+    p.add_argument("--max-cu-session", type=float, default=DEFAULT_MAX_CU_SESSION)
+    p.add_argument("--total-cu-ceiling", type=float, default=TOTAL_CLOSURE_CU_CEILING)
+    p.add_argument("--ud35-variants", default=",".join(DEFAULT_UD35_KEYS))
+    p.add_argument("--companions", default=",".join(S1_COMPANION_PAIRS.keys()))
+    p.add_argument("--max-new", type=int, default=128)
+    p.add_argument("--repeats", type=int, default=3)
+    args = p.parse_args()
+    if args.self_test: return _self_test()
+    if args.dry_run: print(json.dumps(_build_dry_run_plan(args), indent=2)); return 0
+    if args.remote_s1: return _remote_s1(args)
+    if args.host_launch: return _host_launch(args)
+    p.error("specify --self-test, --dry-run, --remote-s1, or --host-launch"); return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -177,6 +177,76 @@ def _run_proc_with_progress_hb(
         t_out.join(timeout=5); t_err.join(timeout=5)
 
 
+def _summarize_numeric_trials(vals: list[Any]) -> dict[str, Any]:
+    import statistics
+
+    nums = [float(v) for v in vals if isinstance(v, (int, float))]
+    if not nums:
+        return {"values": [], "median": None, "mean": None, "min": None, "max": None, "first": None, "last": None}
+    return {
+        "values": [round(x, 3) for x in nums],
+        "median": round(float(statistics.median(nums)), 3),
+        "mean": round(float(statistics.fmean(nums)), 3),
+        "min": round(min(nums), 3),
+        "max": round(max(nums), 3),
+        "first": round(nums[0], 3),
+        "last": round(nums[-1], 3),
+    }
+
+
+def _tokens_fnv1a(toks: list[int] | None) -> str | None:
+    if toks is None:
+        return None
+    h = 14695981039346656037
+    for t in toks:
+        v = int(t) & 0xFFFFFFFF
+        for sh in (0, 8, 16, 24):
+            h = ((h ^ ((v >> sh) & 0xFF)) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return f"{h:016x}"
+
+
+def _extract_exec_fingerprint(row: dict[str, Any]) -> dict[str, Any]:
+    keys = (
+        "repack_active", "repack_skipped_reason", "repack_q4k_tensors", "repack_native_q4k_tensors",
+        "ple_storage_backed", "prefill_op_offload_enabled", "prefill_op_offload_reason",
+        "op_offload_enabled", "ec_active", "ec_mode", "ec_res", "ec_hits", "ec_misses",
+        "ec_evictions", "ec_hit_rate", "hs_active", "hs_tokens", "sd_tokens",
+        "z4k_mul_mat_calls", "z4k_mul_mat_id_calls",
+    )
+    return {k: row.get(k) for k in keys if k in row}
+
+
+def _compare_trial_tokens_and_routing(
+    trial_toks: list[list[int] | None], fps: list[dict[str, Any]],
+) -> tuple[dict[str, Any], str]:
+    struct_keys = (
+        "repack_active", "repack_skipped_reason", "ple_storage_backed",
+        "prefill_op_offload_enabled", "op_offload_enabled", "ec_active", "hs_active",
+    )
+    pairs: list[dict[str, Any]] = []
+    all_exact = len(trial_toks) > 0 and all(t is not None for t in trial_toks)
+    for i in range(len(trial_toks)):
+        for j in range(i + 1, len(trial_toks)):
+            cmp = compare_greedy_tokens(trial_toks[i], trial_toks[j])
+            ex = cmp.get("full_sequence_exact_vs_llama")
+            if ex is not True:
+                all_exact = False
+            pairs.append({"i": i, "j": j, "exact": ex, "first_mismatch_idx": cmp.get("first_mismatch_idx")})
+    config_shift = False
+    hr_shift = False
+    if len(fps) >= 2:
+        ref_s = {k: fps[0].get(k) for k in struct_keys}
+        config_shift = any({k: fp.get(k) for k in struct_keys} != ref_s for fp in fps[1:])
+        hrs = [fp.get("ec_hit_rate") for fp in fps if isinstance(fp.get("ec_hit_rate"), (int, float))]
+        if len(hrs) >= 2 and (max(hrs) - min(hrs)) > 1e-4:
+            hr_shift = True
+    if all_exact:
+        cls = "IDENTICAL_TOKENS_EC_HITRATE_SHIFT_ONLY" if hr_shift else "IDENTICAL_TOKENS_SAME_ROUTING"
+    else:
+        cls = "TOKEN_DIVERGENCE_CONFIG_SHIFT" if config_shift else "TOKEN_DIVERGENCE_SAME_CONFIG"
+    return {"all_trials_exact": all_exact, "pairs": pairs, "config_shift": config_shift, "ec_hit_rate_shift": hr_shift}, cls
+
+
 def _run_z5_metrics(
     binary: Path, env: dict[str, str], model: Path, tag: str, ctx: int, pp: int, gen: int, *,
     ngl: int, ec_slots: int, cold: bool, threads: int, trials: int = 3,
@@ -215,9 +285,20 @@ def _run_z5_metrics(
                 if ln.strip().startswith("{"):
                     rows.append(json.loads(ln))
         pids = parse_prompt_ids(stdout_s) if print_ids else None
+        trial_toks = [r.get("gen_tokens") for r in rows]
+        trial_fps = [_extract_exec_fingerprint(r) for r in rows]
+        t_parity, rvt_cls = _compare_trial_tokens_and_routing(trial_toks, trial_fps)
+        dec_stats = _summarize_numeric_trials([r.get("decode_tok_s") for r in rows])
+        pp_stats = _summarize_numeric_trials([r.get("prefill_tok_s") for r in rows])
         return {
             "tag": tag, "exit_code": rc, "status": "OK" if (rc == 0 and rows) else "FAIL",
             "cmd": " ".join(cmd), "trials": [_strip_tokens(r) for r in rows],
+            "trial_gen_tokens": trial_toks,
+            "trial_tokens_fnv1a": [_tokens_fnv1a(t) for t in trial_toks],
+            "trial_exec_fingerprints": trial_fps,
+            "trial_stats": {"decode_tok_s": dec_stats, "prefill_tok_s": pp_stats},
+            "within_run_token_parity": t_parity,
+            "routing_vs_token_classification": rvt_cls,
             "prompt_ids_sha256": prompt_sha256(pids),
             "gen_tokens_head_8": (rows[-1].get("gen_tokens") or [])[:8] if rows else None,
             "gen_tokens": rows[-1].get("gen_tokens") if rows else None,
@@ -379,9 +460,19 @@ def _run_llama_ref_row(pbin: Path, lenv: dict[str, str], model_p: Path, ctx_len:
     ll_psha = prompt_sha256(ll_row.pop("prompt_ids", None))
     ll_row.pop("logits_topk", None)
     ll_cold_toks = ll_row.pop("cold_gen_tokens", None)
+    ll_trial_toks = ll_row.get("trial_gen_tokens") or ([ll_row.get("gen_tokens")] if ll_row.get("gen_tokens") is not None else [])
+    ll_dec_stats = _summarize_numeric_trials(ll_row.get("trial_decode_tok_s") or ([ll_row.get("decode_tok_s")] if ll_row.get("decode_tok_s") is not None else []))
+    ll_pp_stats = _summarize_numeric_trials(ll_row.get("trial_prefill_tok_s") or ([ll_row.get("prefill_tok_s")] if ll_row.get("prefill_tok_s") is not None else []))
+    ll_wparity, _ = _compare_trial_tokens_and_routing(ll_trial_toks, [])
     extra: dict[str, Any] = {
         "prompt_ids_sha256_llama": ll_psha, "prompt_ids_sha256_zwaan": warm_psha,
         "prompts_match": (ll_psha == warm_psha) if (ll_psha and warm_psha) else None,
+        "trial_stats": {"decode_tok_s": ll_dec_stats, "prefill_tok_s": ll_pp_stats},
+        "decode_tok_s_median": ll_dec_stats["median"],
+        "decode_tok_s_mean": ll_dec_stats["mean"],
+        "prefill_tok_s_median": ll_pp_stats["median"],
+        "prefill_tok_s_mean": ll_pp_stats["mean"],
+        "within_run_token_parity": ll_wparity,
         **compare_greedy_tokens(warm_tokens, ll_row.get("gen_tokens")),
     }
     if ll_cold_toks is not None:

@@ -37,11 +37,14 @@ from colab_z10f_s1_manifests import (  # noqa: E402
 from colab_z10f_s1_probes import (  # noqa: E402
     S1_PROBE_CPP, _emit_hb, build_llama_ref_once, collect_build_fingerprint,
     download_pinned_file, extract_batch_metrics, parse_expert_cache_runtime_stderr,
-    parse_layer_trace_diff, parse_s1_rows, parse_split_timers_stderr,
-    run_cmd_with_output_hb, run_subproc_with_file_hb, verify_hybrid_split_proof,
+    parse_layer_trace_diff, parse_repack_runtime_stderr, parse_s1_rows,
+    parse_split_timers_stderr, parse_z4k_kernel_runtime_stderr,
+    run_cmd_with_output_hb, run_subproc_with_file_hb, summarize_matched_context,
+    verify_cpu_repack_oracle_proof, verify_hybrid_split_proof,
 )
 from colab_z10f_s2_modes import (  # noqa: E402
-    ASAN_TARGETS, TSAN_TARGETS, run_mode_gemma4_26b, run_mode_sanitizer_gate,
+    ASAN_TARGETS, RELEASE_GPU_TARGETS, TSAN_TARGETS,
+    run_mode_gemma4_26b, run_mode_release_gpu_tests, run_mode_s2_diag, run_mode_sanitizer_gate,
 )
 from colab_z10f_s1_manifests import GEMMA4_26B_PIN  # noqa: E402
 
@@ -95,20 +98,23 @@ def classify_ablation_status(
     ablation_rc: dict[str, Any],
     hybrid_split_proof: dict[str, Any] | None = None,
     layer_trace_rc: dict[str, Any] | None = None,
+    repack_proof: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     passed = [k for k, v in ablation_rc.items() if v == 0]
     failed = [k for k, v in ablation_rc.items() if v != 0]
     unproved = [k for k, v in (hybrid_split_proof or {}).items() if not (v or {}).get("proved")]
+    unproved_rp = [k for k, v in (repack_proof or {}).items() if not (v or {}).get("proved")]
     failed_traces = [k for k, v in (layer_trace_rc or {}).items() if v != 0]
     if not ablation_rc or not passed:
         overall = "FAIL"
-    elif not failed and not unproved and not failed_traces:
+    elif not failed and not unproved and not unproved_rp and not failed_traces:
         overall = "PASS"
     else:
         overall = "PARTIAL"
     return overall, {
         "passed_groups": passed, "failed_groups": failed,
-        "unproved_hybrid_splits": unproved, "failed_traces": failed_traces,
+        "unproved_hybrid_splits": unproved, "unproved_repack_oracles": unproved_rp,
+        "failed_traces": failed_traces,
     }
 
 
@@ -232,13 +238,13 @@ def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, r
     tok_p.unlink(missing_ok=True)
     res["ablation_rc"], res["hybrid_split_timers"], res["effective_ec"] = {}, {}, {}
     res["layer_trace_diffs"], res["layer_trace_rc"], res["layer_trace_timers"] = {}, {}, {}
-    res["layer_trace_effective_ec"], res["hybrid_split_proof"] = {}, {}
+    res["layer_trace_effective_ec"], res["hybrid_split_proof"], res["repack_proof"] = {}, {}, {}
     try:
         for idx, g in enumerate(ABLATION_S1_GROUPS):
             env = {**zenv, "ZWAAN_HYBRID_SPLIT": g["hybrid_split"], "ZWAAN_CPU_REPACK": g["repack"],
                    "ZWAAN_SCHED_OP_OFFLOAD": g["oo"], "ZWAAN_RECR_D2D_BACKUP": g["d2d"],
                    "ZWAAN_EXPERT_CACHE_MODE": g["ec_mode"], "ZWAAN_EXPERT_CACHE_SLOTS": g["ec_slots"],
-                   "ZWAAN_SPLIT_TIMERS": "1"}
+                   "ZWAAN_SPLIT_TIMERS": "1", "ZWAAN_REPACK_TRACE": "1"}
             cmd = [str(pbin), "--mode", "ablation_group", "--model", str(model_p), "--grp", g["grp"],
                    "--wl-nl", S1_WORKLOADS["natural_language"], "--ngl", str(g["ngl"]), "--threads", str(thr),
                    "--jsonl-out", str(rows_p), "--save-l1", str(ref_l1)]
@@ -258,6 +264,10 @@ def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, r
             se_txt = se_p.read_text(encoding="utf-8", errors="replace") if se_p.is_file() else ""
             res["hybrid_split_timers"][g["grp"]] = parse_split_timers_stderr(se_txt)
             res["effective_ec"][g["grp"]] = parse_expert_cache_runtime_stderr(se_txt)
+            if g["grp"] == "cpu_oracle_rp1" or (g["ngl"] == 0 and g["repack"] == "native"):
+                res["repack_proof"][g["grp"]] = verify_cpu_repack_oracle_proof(
+                    g["repack"], parse_repack_runtime_stderr(se_txt), parse_z4k_kernel_runtime_stderr(se_txt),
+                )
             if g["ec_mode"] != "off" and g["hybrid_split"] == "1":
                 res["hybrid_split_proof"][g["grp"]] = verify_hybrid_split_proof(
                     res["hybrid_split_timers"][g["grp"]], res["effective_ec"][g["grp"]],
@@ -299,7 +309,7 @@ def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, r
         if not keep_models:
             shutil.rmtree(work / "models/ud_q4_k_m", ignore_errors=True)
     res["status"], res["ablation_status_breakdown"] = classify_ablation_status(
-        res["ablation_rc"], res["hybrid_split_proof"], res["layer_trace_rc"],
+        res["ablation_rc"], res["hybrid_split_proof"], res["layer_trace_rc"], res["repack_proof"],
     )
 
 
@@ -347,6 +357,7 @@ def _run_mode_ud35(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv: dic
                         gen_len=ud35_gen, warmup=True, trials=3, cold_tokens=cold_toks,
                         hb_path=hb_p, hb_phase=f"ud35_{vk}_{ctx_len}_llama_oo{oo}", timeout_s=SUBPROC_TIMEOUT_S,
                     )
+                c_rec.update(summarize_matched_context(c_rec))
                 vrec["contexts"].append(c_rec)
                 res["native_metrics"]["variants"][vk] = vrec; _write_atomic(out_p, res)
             eval_j = work / f"s1_eval_{vk}.jsonl"; eval_j.unlink(missing_ok=True)
@@ -648,6 +659,8 @@ def _remote_s1(args: argparse.Namespace) -> int:
             elif args.mode == "sched_lifecycle": _run_mode_sched_lifecycle(work, pbin, zenv, thr, [k.strip() for k in args.companions.split(",") if k.strip()], args.max_new, args.repeats, rows_p, out_p, res, keep_models=args.keep_models)
             elif args.mode == "gemma4_26b": run_mode_gemma4_26b(work, bdir, ggml_dir, zenv, hw, thr, out_p, res, keep_models=args.keep_models, subproc_timeout_s=SUBPROC_TIMEOUT_S)
             elif args.mode == "sanitizer_gate": run_mode_sanitizer_gate(work, ggml_dir, zenv, out_p, res, suites=tuple(s.strip() for s in args.san_suites.split(",") if s.strip()))
+            elif args.mode == "s2_diag": run_mode_s2_diag(work, bdir, zenv, thr, rows_p, out_p, res, _download_variant, keep_models=args.keep_models)
+            elif args.mode == "release_gpu_tests": run_mode_release_gpu_tests(work, bdir, zenv, thr, out_p, res, keep_models=args.keep_models)
         finally:
             Path("/tmp/s1_probe.cpp").unlink(missing_ok=True); pbin.unlink(missing_ok=True)
         _write_atomic(out_p, res); rc = 0 if res["status"] == "PASS" else 1
@@ -689,6 +702,11 @@ def _build_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
         selected["gemma4_26b"] = GEMMA4_26B_PIN
     elif args.mode == "sanitizer_gate":
         selected["asan_targets"], selected["tsan_targets"] = list(ASAN_TARGETS), list(TSAN_TARGETS)
+    elif args.mode == "s2_diag":
+        selected["target"] = QWEN4_UD35_VARIANTS["ud_q4_k_m_3260a77d"]
+        selected["sub_modes"] = ["z4k-parity", "expert-bytes", "determinism", "spec-div-diag"]
+    elif args.mode == "release_gpu_tests":
+        selected["targets"] = list(RELEASE_GPU_TARGETS)
     return {**COLAB_ENV_META, "dry_run": True, "network_calls": 0, "mode": args.mode, "session": args.session, "budget": budget, "selected": selected}
 
 
@@ -802,6 +820,20 @@ def _host_launch(args: argparse.Namespace) -> int:
             elif args.mode == "sanitizer_gate":
                 extra_dl.extend(f"s2_asan_{t}.log" for t in ASAN_TARGETS)
                 extra_dl.extend(f"s2_tsan_{t}.log" for t in TSAN_TARGETS)
+            elif args.mode == "release_gpu_tests":
+                extra_dl.extend(f"s2_rel_{t}.log" for t in RELEASE_GPU_TARGETS)
+            elif args.mode == "s2_diag":
+                extra_dl.extend([
+                    "s2_diag_q4_z4k_parity.log", "s2_diag_q4_expert_bytes.log",
+                    "s2_diag_q4_det_ec_off_rp0.log", "s2_diag_q4_det_ec_off_rp1.log",
+                    "s2_diag_q4_det_ec_lfu_rp1.log", "s2_diag_q4_det_ec_lfu_rp1_oo1.log",
+                    "s2_diag_q4_spec_ngram_force_editing_off.log", "s2_diag_q4_spec_ngram_force_editing_lfu.log",
+                    "s2_diag_q4_spec_ngram_force_natural_language_lfu.log", "s2_diag_q4_spec_native_mtp_force_editing_lfu.log",
+                    "s2_diag_q4_spec_companion_force_editing_off.log", "s2_diag_q4_spec_companion_force_editing_lfu.log",
+                    "s2_diag_lfm3_mt_d2d1.log", "s2_diag_lfm3_mt_d2d0.log", "s2_diag_lfm3_mt_cpu.log",
+                    "s2_diag_g4e_ngram_force_natural_language_fa1.log", "s2_diag_g4e_ngram_force_natural_language_fa0.log",
+                    "s2_diag_g4e_companion_force_reasoning_fa1.log", "s2_diag_g4e_companion_force_reasoning_fa0.log",
+                ])
             for rname in ("closure_done.json", RESULT_FILENAME, ROWS_FILENAME, "c0_result.json", "hw_fingerprint.json", "build_fingerprints.json", "worker.log", LOG_FILENAME, *extra_dl):
                 _download_opt(args.session, f"/content/z10b/{rname}", out_dir / rname, 60, invoke)
             if (out_dir / RESULT_FILENAME).is_file() and err_msg is None:

@@ -50,18 +50,18 @@ def test_sha_pins_and_s0c_sizes() -> None:
 
 
 def test_budget_validation_enforces_ceilings() -> None:
-    ok = man.validate_budget(9.86, 0.85, 1200, 20.0)
-    assert ok["remaining_after_cap"] == pytest.approx(9.29)
+    ok = man.validate_budget(9.86, 15.0, 1800, 1000.0)
+    assert ok["remaining_after_cap"] == pytest.approx(975.14)
     with pytest.raises(ValueError, match="budget exceeded"):
-        man.validate_budget(19.50, 0.85, 1200, 20.0)
+        man.validate_budget(990.50, 15.0, 1800, 1000.0)
     with pytest.raises(ValueError, match="ceiling"):
-        man.validate_budget(0.0, 0.5, 600, 25.0)
+        man.validate_budget(0.0, 1.0, 600, 1001.0)
     with pytest.raises(ValueError, match="max_cu_session"):
-        man.validate_budget(0.0, 3.5, 600, 20.0)
+        man.validate_budget(0.0, 55.0, 600, 1000.0)
     with pytest.raises(ValueError, match="max_wait_s"):
-        man.validate_budget(0.0, 0.5, 1800, 20.0)
+        man.validate_budget(0.0, 1.0, 8000, 1000.0)
     with pytest.raises(ValueError, match="prior_cu"):
-        man.validate_budget(-0.1, 0.5, 600, 20.0)
+        man.validate_budget(-0.1, 1.0, 600, 1000.0)
 
 
 def test_result_schema_validator() -> None:
@@ -629,8 +629,9 @@ def test_s2_companion_checks_and_cpu_only_sanitizer(tmp_path: Path, monkeypatch:
     dr = subprocess.run([sys.executable, str(Path(drv.__file__).resolve()), "--mode", "companions_real", "--draft-ngls", "99", "--dry-run"], text=True, capture_output=True, check=False)
     assert dr.returncode == 0
     assert not (work / "build_asan").exists()
-    assert len(s2m.TSAN_TARGETS) == 7
+    assert len(s2m.TSAN_TARGETS) == 8
     assert "test_zwaan_spec_dflash2" in s2m.TSAN_TARGETS
+    assert "test_zwaan_repack_loader" in s2m.TSAN_TARGETS
     assert "test_zwaan_hybrid_split_batch" in s2m.TSAN_TARGETS
     assert "t1_eq" in S1_PROBE_CPP and "sref2" in S1_PROBE_CPP
 
@@ -668,3 +669,78 @@ def test_s2_companion_checks_and_cpu_only_sanitizer(tmp_path: Path, monkeypatch:
     assert r_race["status"] == "FAIL" and race_calls["n"] == 1 and r_race["targets"][0]["aslr_retries"] == 0
     dr2 = subprocess.run([sys.executable, str(Path(drv.__file__).resolve()), "--mode", "sanitizer_gate", "--san-suites", "tsan", "--dry-run"], text=True, capture_output=True, check=False)
     assert dr2.returncode == 0
+
+
+def test_s2_phase2_cpu_oracle_and_benchmark_integrity() -> None:
+    import colab_z10f_qwen4_t4 as q4t
+
+    # 1. CPU oracle proof fails closed when repack skipped or Z4K calls == 0.
+    bad_skip = prb.verify_cpu_repack_oracle_proof(
+        "native",
+        [{"type": "repack_runtime", "active": 0, "q4k_tensors": 0, "skipped_reason": "experts_offloaded_gpu"}],
+        [{"type": "z4k_kernel_runtime", "z4k_mul_mat_calls": 0, "z4k_mul_mat_id_calls": 0}],
+    )
+    assert bad_skip["proved"] is False and any("inactive" in r for r in bad_skip["reasons"])
+
+    bad_no_calls = prb.verify_cpu_repack_oracle_proof(
+        "native",
+        [{"type": "repack_runtime", "active": 1, "q4k_tensors": 48, "skipped_reason": "none"}],
+        [{"type": "z4k_kernel_runtime", "z4k_mul_mat_calls": 0, "z4k_mul_mat_id_calls": 0}],
+    )
+    assert bad_no_calls["proved"] is False and any("zero Z4K" in r for r in bad_no_calls["reasons"])
+
+    good_oracle = prb.verify_cpu_repack_oracle_proof(
+        "native",
+        [{"type": "repack_runtime", "active": 1, "q4k_tensors": 48, "skipped_reason": "none"}],
+        [{"type": "z4k_kernel_runtime", "z4k_mul_mat_calls": 0, "z4k_mul_mat_id_calls": 320}],
+    )
+    assert good_oracle["proved"] is True and good_oracle["z4k_calls"] == 320
+
+    # classify_ablation_status rejects unproved repack oracle.
+    st_rp, bd_rp = drv.classify_ablation_status({"cpu_oracle_rp1": 0}, None, None, {"cpu_oracle_rp1": bad_no_calls})
+    assert st_rp == "PARTIAL" and bd_rp["unproved_repack_oracles"] == ["cpu_oracle_rp1"]
+
+    # 2. EC hit-rate shift alone with IDENTICAL tokens is NOT classified as token divergence.
+    tp_same, cls_same = q4t._compare_trial_tokens_and_routing(
+        [[1, 2, 3], [1, 2, 3], [1, 2, 3]],
+        [
+            {"repack_active": 1, "repack_skipped_reason": "none", "ple_storage_backed": 0, "prefill_op_offload_enabled": 0, "op_offload_enabled": 0, "ec_active": 1, "hs_active": 1, "ec_hit_rate": 0.25},
+            {"repack_active": 1, "repack_skipped_reason": "none", "ple_storage_backed": 0, "prefill_op_offload_enabled": 0, "op_offload_enabled": 0, "ec_active": 1, "hs_active": 1, "ec_hit_rate": 0.65},
+            {"repack_active": 1, "repack_skipped_reason": "none", "ple_storage_backed": 0, "prefill_op_offload_enabled": 0, "op_offload_enabled": 0, "ec_active": 1, "hs_active": 1, "ec_hit_rate": 0.80},
+        ],
+    )
+    assert tp_same["all_trials_exact"] is True and cls_same == "IDENTICAL_TOKENS_EC_HITRATE_SHIFT_ONLY"
+
+    tp_div, cls_div = q4t._compare_trial_tokens_and_routing(
+        [[1, 2, 3], [1, 9, 3]],
+        [
+            {"repack_active": 1, "repack_skipped_reason": "none", "ple_storage_backed": 0, "prefill_op_offload_enabled": 0, "op_offload_enabled": 0, "ec_active": 1, "hs_active": 1, "ec_hit_rate": 0.25},
+            {"repack_active": 1, "repack_skipped_reason": "none", "ple_storage_backed": 0, "prefill_op_offload_enabled": 0, "op_offload_enabled": 0, "ec_active": 1, "hs_active": 1, "ec_hit_rate": 0.55},
+        ],
+    )
+    assert tp_div["all_trials_exact"] is False and cls_div == "TOKEN_DIVERGENCE_SAME_CONFIG"
+
+    # 3. Matched context summary reports median-to-median, mean-to-mean, and config flips cleanly.
+    c_rec = {
+        "zwaan": {
+            "cold": {"gen_tokens": [10, 20], "trial_exec_fingerprints": [{"repack_active": 1, "repack_skipped_reason": "none", "ple_storage_backed": 0, "prefill_op_offload_enabled": 0, "op_offload_enabled": 0, "ec_active": 1, "hs_active": 1}]},
+            "warm": {
+                "trial_gen_tokens": [[10, 20], [10, 99], [10, 20]],
+                "trial_exec_fingerprints": [{"repack_active": 0, "repack_skipped_reason": "memory_pressure", "ple_storage_backed": 1, "prefill_op_offload_enabled": 1, "op_offload_enabled": 0, "ec_active": 1, "hs_active": 1}],
+                "trial_stats": {"decode_tok_s": q4t._summarize_numeric_trials([21.16, 20.33, 27.21])},
+                "within_run_token_parity": {"all_trials_exact": False},
+            },
+        },
+        "llama_ref": {
+            "op_offload_0": {"trial_stats": {"decode_tok_s": q4t._summarize_numeric_trials([14.52, 13.51, 14.52])}},
+            "op_offload_1": {"trial_stats": {"decode_tok_s": q4t._summarize_numeric_trials([16.41, 16.00, 16.41])}},
+        },
+    }
+    ms = prb.summarize_matched_context(c_rec)
+    assert ms["cold_vs_warm_config_diff"]["category"] == "CONFIG_FLIP"
+    assert set(ms["cold_vs_warm_config_diff"]["flipped_keys"]) >= {"repack_active", "ple_storage_backed", "prefill_op_offload_enabled"}
+    s = ms["matched_summary"]
+    assert s["zwaan_warm_decode_median"] == pytest.approx(21.16)
+    assert s["zwaan_warm_decode_last"] == pytest.approx(27.21)
+    assert s["cold_vs_warm_exact_per_trial"] == [True, False, True]
+    assert s["speedup_median_vs_oo0"] == pytest.approx(round(21.16 / 14.52, 4))

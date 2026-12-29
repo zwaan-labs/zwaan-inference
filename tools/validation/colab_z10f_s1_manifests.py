@@ -28,14 +28,16 @@ S1_MODES: tuple[str, ...] = (
     "sched_lifecycle",
     "gemma4_26b",
     "sanitizer_gate",
+    "s2_diag",
+    "release_gpu_tests",
 )
 
-TOTAL_CLOSURE_CU_CEILING = 20.00
+TOTAL_CLOSURE_CU_CEILING = 1000.00
 DEFAULT_PRIOR_CU_SPENT = 2.61
-DEFAULT_MAX_CU_SESSION = 0.85
-HARD_MAX_CU_SESSION = 3.00
-DEFAULT_MAX_WAIT_S = 1200
-HARD_MAX_WAIT_S = 1500
+DEFAULT_MAX_CU_SESSION = 15.00
+HARD_MAX_CU_SESSION = 50.00
+DEFAULT_MAX_WAIT_S = 1800
+HARD_MAX_WAIT_S = 7200
 
 COLAB_ENV_META: dict[str, Any] = {
     "environment": "COLAB_INDEPENDENT_HW",

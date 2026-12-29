@@ -160,7 +160,8 @@ int main(int argc, char ** argv) {
         if (!cold_r.ok) { llama_free(ctx); llama_model_free(mod); llama_backend_free(); return 1; }
     }
     PassRes last_r;
-    std::vector<double> trial_dec_tps;
+    std::vector<double> trial_dec_tps, trial_pp_tps;
+    std::vector<std::vector<int32_t>> trial_gens;
     double sum_ttft = 0.0, sum_pp = 0.0, sum_dec = 0.0;
     for (int t = 0; t < n_trials; ++t) {
         char plbl[32];
@@ -169,6 +170,8 @@ int main(int argc, char ** argv) {
         if (!r.ok) { llama_free(ctx); llama_model_free(mod); llama_backend_free(); return 1; }
         sum_ttft += r.ttft_ms; sum_pp += r.pp_tps; sum_dec += r.dec_tps;
         trial_dec_tps.push_back(r.dec_tps);
+        trial_pp_tps.push_back(r.pp_tps);
+        trial_gens.push_back(r.gen);
         last_r = std::move(r);
     }
     double ttft_ms = sum_ttft / (double)n_trials;
@@ -177,6 +180,14 @@ int main(int argc, char ** argv) {
     std::printf("{\"status\":\"OK\",\"ctx\":%d,\"pp\":%d,\"gen\":%zu,\"op_offload\":%d,\"measurement_mode\":\"%s\",\"warmup\":%d,\"trials\":%d,\"ttft_ms\":%.3f,\"prefill_tok_s\":%.3f,\"decode_tok_s\":%.3f,\"trial_decode_tok_s\":[",
                 n_ctx, n_pp, last_r.gen.size(), cpar.op_offload ? 1 : 0, do_warmup ? "warm" : "cold", do_warmup ? 1 : 0, n_trials, ttft_ms, pp_tps, dec_tps);
     for (size_t i = 0; i < trial_dec_tps.size(); ++i) std::printf("%s%.3f", i ? "," : "", trial_dec_tps[i]);
+    std::printf("],\"trial_prefill_tok_s\":[");
+    for (size_t i = 0; i < trial_pp_tps.size(); ++i) std::printf("%s%.3f", i ? "," : "", trial_pp_tps[i]);
+    std::printf("],\"trial_gen_tokens\":[");
+    for (size_t t = 0; t < trial_gens.size(); ++t) {
+        std::printf("%s[", t ? "," : "");
+        for (size_t i = 0; i < trial_gens[t].size(); ++i) std::printf("%s%d", i ? "," : "", trial_gens[t][i]);
+        std::printf("]");
+    }
     std::printf("]");
     if (do_warmup) {
         const bool cwe = (cold_r.gen == last_r.gen);

@@ -30,6 +30,8 @@ __all__ = [
     "validate_llama_ref_cache", "verify_llama_ref_runtime_libs",
     "build_llama_ref_once", "parse_expert_cache_runtime_stderr",
     "parse_split_timers_stderr", "parse_layer_trace_diff",
+    "parse_repack_runtime_stderr", "parse_z4k_kernel_runtime_stderr",
+    "verify_cpu_repack_oracle_proof", "summarize_matched_context",
     "verify_hybrid_split_proof", "parse_s1_rows",
 ]
 
@@ -503,6 +505,120 @@ def verify_hybrid_split_proof(
         if "monolithic" in p1 or "monolithic" in pn:
             reasons.append("monolithic fallback observed on hybrid_split run")
     return {"proved": not reasons, "ec_active_split": ec_ok, "timers_active": tm_ok, "reasons": reasons}
+
+
+def parse_repack_runtime_stderr(stderr_text: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for ln in (stderr_text or "").splitlines():
+        s = ln.strip()
+        if s.startswith("{") and '"repack_runtime"' in s:
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("type") == "repack_runtime":
+                out.append(obj)
+    return out
+
+
+def parse_z4k_kernel_runtime_stderr(stderr_text: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for ln in (stderr_text or "").splitlines():
+        s = ln.strip()
+        if s.startswith("{") and '"z4k_kernel_runtime"' in s:
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("type") == "z4k_kernel_runtime":
+                out.append(obj)
+    return out
+
+
+def verify_cpu_repack_oracle_proof(
+    requested_repack: str, repack_rt: list[dict[str, Any]], z4k_rt: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Fail-closed proof that requested native CPU repack actually packed Q4_K AND executed Z4K kernels."""
+    reasons: list[str] = []
+    active = any(int(r.get("active") or 0) == 1 and str(r.get("skipped_reason") or "") == "none" for r in repack_rt)
+    q4k_max = max((int(r.get("q4k_tensors") or 0) for r in repack_rt), default=0)
+    z4k_calls = sum(int(r.get("z4k_mul_mat_calls") or 0) + int(r.get("z4k_mul_mat_id_calls") or 0) for r in z4k_rt)
+    if requested_repack == "native":
+        if not repack_rt:
+            reasons.append("missing repack_runtime stderr record")
+        elif not active:
+            skips = sorted({str(r.get("skipped_reason") or "unknown") for r in repack_rt})
+            reasons.append(f"repack requested=native but inactive (skipped_reason={skips})")
+        if q4k_max <= 0:
+            reasons.append("repack_runtime reports zero Q4_K tensors repacked")
+        if z4k_calls <= 0:
+            reasons.append("z4k_kernel_runtime reports zero Z4K kernel calls")
+    return {
+        "proved": not reasons,
+        "requested_repack": requested_repack,
+        "repack_active": active,
+        "q4k_tensors": q4k_max,
+        "z4k_calls": z4k_calls,
+        "reasons": reasons,
+    }
+
+
+def summarize_matched_context(c_rec: dict[str, Any]) -> dict[str, Any]:
+    """Compute strict median-to-median, mean-to-mean, and cold-vs-warm config drift summaries."""
+    zw = c_rec.get("zwaan") or {}
+    ll = c_rec.get("llama_ref") or {}
+    cold_fps = (zw.get("cold") or {}).get("trial_exec_fingerprints") or []
+    warm_fps = (zw.get("warm") or {}).get("trial_exec_fingerprints") or []
+    struct_keys = (
+        "repack_active", "repack_skipped_reason", "ple_storage_backed",
+        "prefill_op_offload_enabled", "op_offload_enabled", "ec_active", "hs_active",
+    )
+    flipped: list[str] = []
+    if cold_fps and warm_fps:
+        for k in struct_keys:
+            c_v = cold_fps[-1].get(k)
+            w_vals = [fp.get(k) for fp in warm_fps]
+            if any(wv != c_v for wv in w_vals):
+                flipped.append(k)
+    cfg_cat = "CONFIG_FLIP" if flipped else "SAME_EXEC_CONFIG"
+    zw_ds = (((zw.get("warm") or {}).get("trial_stats") or {}).get("decode_tok_s")) or {}
+    ll0_ds = (((ll.get("op_offload_0") or {}).get("trial_stats") or {}).get("decode_tok_s")) or {}
+    ll1_ds = (((ll.get("op_offload_1") or {}).get("trial_stats") or {}).get("decode_tok_s")) or {}
+
+    def _ratio(num: Any, den: Any) -> float | None:
+        if isinstance(num, (int, float)) and isinstance(den, (int, float)) and float(den) > 0.0:
+            return round(float(num) / float(den), 4)
+        return None
+
+    from colab_z10f_qwen4_probes import compare_greedy_tokens
+
+    cold_toks = (zw.get("cold") or {}).get("gen_tokens")
+    warm_trials_toks = (zw.get("warm") or {}).get("trial_gen_tokens") or []
+    cold_vs_warm_per_trial = [
+        compare_greedy_tokens(cold_toks, wt).get("full_sequence_exact_vs_llama")
+        for wt in warm_trials_toks
+    ]
+    return {
+        "cold_vs_warm_config_diff": {"category": cfg_cat, "flipped_keys": flipped},
+        "matched_summary": {
+            "config_category": cfg_cat,
+            "zwaan_warm_decode_median": zw_ds.get("median"),
+            "zwaan_warm_decode_mean": zw_ds.get("mean"),
+            "zwaan_warm_decode_min": zw_ds.get("min"),
+            "zwaan_warm_decode_max": zw_ds.get("max"),
+            "zwaan_warm_decode_last": zw_ds.get("last"),
+            "llama_oo0_warm_decode_median": ll0_ds.get("median"),
+            "llama_oo0_warm_decode_mean": ll0_ds.get("mean"),
+            "llama_oo1_warm_decode_median": ll1_ds.get("median"),
+            "llama_oo1_warm_decode_mean": ll1_ds.get("mean"),
+            "speedup_median_vs_oo0": _ratio(zw_ds.get("median"), ll0_ds.get("median")),
+            "speedup_mean_vs_oo0": _ratio(zw_ds.get("mean"), ll0_ds.get("mean")),
+            "speedup_median_vs_oo1": _ratio(zw_ds.get("median"), ll1_ds.get("median")),
+            "speedup_mean_vs_oo1": _ratio(zw_ds.get("mean"), ll1_ds.get("mean")),
+            "cold_vs_warm_exact_per_trial": cold_vs_warm_per_trial,
+            "warm_all_trials_exact": ((zw.get("warm") or {}).get("within_run_token_parity") or {}).get("all_trials_exact"),
+        },
+    }
 
 
 def parse_s1_rows(rows_path: Path) -> dict[str, Any]:

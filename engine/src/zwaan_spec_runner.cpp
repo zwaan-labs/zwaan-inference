@@ -433,7 +433,7 @@ void SpecDraftRunner::free_resources() {
     cpu_dev_ = nullptr;
     gguf_.reset();
     tok_embd_ = output_ = output_norm_ = enc_output_norm_ = fc_ = d2t_ = nullptr;
-    nextn_proj_pre_ = nextn_proj_post_ = nullptr;
+    top_rope_freqs_ = nextn_proj_pre_ = nextn_proj_post_ = nullptr;
     ext_tok_embd_ = ext_output_ = nullptr;
     d2t_host_.clear();
     layers_.clear();
@@ -541,6 +541,31 @@ SpecStatus SpecDraftRunner::load(
     if (!get_f32_any(g, kv_key(arch_s, "rope.freq_base_swa"), info.rope_freq_base_swa)) {
         info.rope_freq_base_swa = info.rope_freq_base;
     }
+    uint32_t rdim = 0;
+    get_u32_any(g, kv_key(arch_s, "rope.dimension_count"), rdim);
+    info.rope_dim = (rdim > 0) ? static_cast<int32_t>(std::min<uint32_t>(rdim, head_dim)) : info.head_dim;
+    const std::string rsp = kv_key(arch_s, "rope.scaling.");
+    const std::string rtype = g.kv_string(rsp + "type").value_or("");
+    if (rtype == "yarn") {
+        const float factor = static_cast<float>(g.kv_f64(rsp + "factor").value_or(0.0));
+        if (!(factor > 0.0f)) { err_out = "draft yarn rope scaling requires factor > 0"; return SpecStatus::InvalidArgument; }
+        info.rope_freq_scale = 1.0f / factor;
+        uint32_t orig_ctx = 0;
+        get_u32_any(g, rsp + "original_context_length", orig_ctx);
+        info.rope_n_ctx_orig = static_cast<int32_t>(orig_ctx);
+        const float raw_ext = static_cast<float>(g.kv_f64(rsp + "yarn_ext_factor").value_or(-1.0));
+        info.rope_ext_factor = (raw_ext >= 0.0f) ? raw_ext : 1.0f;
+        const float log_mul = static_cast<float>(g.kv_f64(rsp + "yarn_log_multiplier").value_or(0.0));
+        const float raw_yaf = static_cast<float>(g.kv_f64(rsp + "yarn_attn_factor").value_or(-1.0));
+        const float base_af = static_cast<float>(g.kv_f64(rsp + "attn_factor").value_or(1.0));
+        const float mscale = (factor <= 1.0f) ? 1.0f : (0.1f * log_mul * std::log(factor) + 1.0f);
+        info.rope_attn_factor = (raw_yaf > 0.0f) ? raw_yaf : (base_af * mscale);
+        info.rope_beta_fast = static_cast<float>(g.kv_f64(rsp + "yarn_beta_fast").value_or(32.0));
+        info.rope_beta_slow = static_cast<float>(g.kv_f64(rsp + "yarn_beta_slow").value_or(1.0));
+    } else if (!rtype.empty() && rtype != "none") {
+        err_out = "unsupported draft rope.scaling.type: " + rtype;
+        return SpecStatus::Unsupported;
+    }
 
     if (info.arch == ZWAAN_SPEC_ARCH_EAGLE3) {
         if (info.n_layers != 1) {
@@ -574,6 +599,8 @@ SpecStatus SpecDraftRunner::load(
         info.n_embd_target = static_cast<int32_t>(n_tgt);
         get_bool_any(g, kv_key(arch_s, "norm_before_residual"), info.norm_before_residual);
         get_bool_any(g, kv_key(arch_s, "norm_before_fc"), info.norm_before_fc);
+        info.is_swa_layer.assign(n_layer, 0u);
+        info.layer_head_dims.assign(n_layer, info.head_dim);
     } else {
         uint32_t n_out = 0;
         if (!get_u32_any(g, kv_key(arch_s, "embedding_length_out"), n_out) || n_out == 0 || n_out == n_embd) {
@@ -581,9 +608,13 @@ SpecStatus SpecDraftRunner::load(
             return SpecStatus::InvalidArgument;
         }
         info.n_embd_target = static_cast<int32_t>(n_out);
-        uint32_t swa = 0;
+        uint32_t swa = 0, hd_swa = 0;
         get_u32_any(g, kv_key(arch_s, "attention.sliding_window"), swa);
         info.sliding_window = static_cast<int32_t>(swa);
+        if (!get_u32_any(g, kv_key(arch_s, "attention.key_length_swa"), hd_swa) || hd_swa == 0) {
+            hd_swa = head_dim;
+        }
+        info.head_dim_swa = static_cast<int32_t>(hd_swa);
         const auto swa_pat = g.kv_i64_array(kv_key(arch_s, "attention.sliding_window_pattern"));
         if (swa_pat && swa_pat->size() == n_layer) {
             info.is_swa_layer.resize(n_layer, 0u);
@@ -592,6 +623,10 @@ SpecStatus SpecDraftRunner::load(
             }
         } else {
             info.is_swa_layer.assign(n_layer, 0u);
+        }
+        info.layer_head_dims.resize(n_layer);
+        for (size_t i = 0; i < n_layer; ++i) {
+            info.layer_head_dims[i] = info.is_swa_layer[i] ? info.head_dim_swa : info.head_dim;
         }
     }
 
@@ -604,9 +639,16 @@ SpecStatus SpecDraftRunner::load(
         }
         wbytes += tm.nbytes;
     }
-    const uint64_t kv_per_seq = static_cast<uint64_t>(info.n_layers) * 2u *
-        static_cast<uint64_t>(runner->cfg_.n_ctx) * static_cast<uint64_t>(info.n_head_kv) *
-        static_cast<uint64_t>(info.head_dim) * sizeof(float);
+    uint64_t kv_per_seq = 0;
+    for (int32_t il = 0; il < info.n_layers; ++il) {
+        const uint64_t lhd = static_cast<uint64_t>(info.layer_head_dims[static_cast<size_t>(il)]);
+        const uint64_t lkv = 2u * static_cast<uint64_t>(runner->cfg_.n_ctx) * static_cast<uint64_t>(info.n_head_kv) * lhd * sizeof(float);
+        if (kv_per_seq > std::numeric_limits<uint64_t>::max() - lkv) {
+            err_out = "draft KV byte calculation overflow";
+            return SpecStatus::AdmissionRejected;
+        }
+        kv_per_seq += lkv;
+    }
     if (kv_per_seq > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(runner->cfg_.n_seq_max)) {
         err_out = "draft KV byte calculation overflow";
         return SpecStatus::AdmissionRejected;
@@ -654,7 +696,7 @@ SpecStatus SpecDraftRunner::load(
     }
     if (info.arch == ZWAAN_SPEC_ARCH_EAGLE3) {
         if (!need("fc.weight", true, runner->fc_) ||
-            !need("enc_output_norm.weight", info.norm_before_fc, runner->enc_output_norm_) ||
+            !need("enc.output_norm.weight", info.norm_before_fc, runner->enc_output_norm_) ||
             !need("d2t", false, runner->d2t_)) {
             return SpecStatus::InvalidArgument;
         }
@@ -664,13 +706,14 @@ SpecStatus SpecDraftRunner::load(
             return SpecStatus::InvalidArgument;
         }
     } else {
-        if (!need("nextn.proj_pre.weight", false, runner->nextn_proj_pre_)) {
+        if (!need("nextn.pre_projection.weight", false, runner->nextn_proj_pre_)) {
             return SpecStatus::InvalidArgument;
         }
-        if (!runner->nextn_proj_pre_ && !need("blk.0.nextn.proj_pre.weight", true, runner->nextn_proj_pre_)) {
+        if (!runner->nextn_proj_pre_ && !need("blk.0.nextn.pre_projection.weight", true, runner->nextn_proj_pre_)) {
             return SpecStatus::InvalidArgument;
         }
-        if (!need("nextn.proj_post.weight", true, runner->nextn_proj_post_)) {
+        if (!need("nextn.post_projection.weight", true, runner->nextn_proj_post_) ||
+            !need("rope_freqs.weight", false, runner->top_rope_freqs_)) {
             return SpecStatus::InvalidArgument;
         }
         if (!runner->output_) { runner->output_ = runner->tok_embd_; }
@@ -681,6 +724,7 @@ SpecStatus SpecDraftRunner::load(
     info.has_d2t = (runner->d2t_ != nullptr);
 
     runner->layers_.resize(static_cast<size_t>(info.n_layers));
+    info.layer_has_own_kv.assign(static_cast<size_t>(info.n_layers), 0u);
     char nb[96];
     for (int i = 0; i < info.n_layers; ++i) {
         auto & lw = runner->layers_[static_cast<size_t>(i)];
@@ -692,7 +736,7 @@ SpecStatus SpecDraftRunner::load(
         if (!need(tn("attn_norm.weight"), true, lw.attn_norm) ||
             !need(tn("attn_norm_2.weight"), is_e3, lw.attn_norm_2) ||
             !need(tn("attn_q_norm.weight"), !is_e3, lw.attn_q_norm) ||
-            !need(tn("attn_post_norm.weight"), !is_e3, lw.attn_post_norm) ||
+            !need(tn("post_attention_norm.weight"), !is_e3, lw.attn_post_norm) ||
             !need(tn("attn_q.weight"), true, lw.wq) ||
             !need(tn("attn_k.weight"), is_e3, lw.wk) ||
             !need(tn("attn_v.weight"), is_e3, lw.wv) ||
@@ -702,13 +746,22 @@ SpecStatus SpecDraftRunner::load(
             !need(tn("ffn_gate.weight"), true, lw.ffn_gate) ||
             !need(tn("ffn_up.weight"), true, lw.ffn_up) ||
             !need(tn("ffn_down.weight"), true, lw.ffn_down) ||
-            !need(tn("ffn_post_norm.weight"), !is_e3, lw.ffn_post_norm) ||
+            !need(tn("post_ffw_norm.weight"), !is_e3, lw.ffn_post_norm) ||
             !need(tn("layer_output_scale.weight"), !is_e3, lw.out_scale)) {
             return SpecStatus::InvalidArgument;
         }
+        if (!lw.rope_freqs && !is_e3) { lw.rope_freqs = runner->top_rope_freqs_; }
+        info.layer_has_own_kv[static_cast<size_t>(i)] = (lw.wk && lw.wv) ? 1u : 0u;
         if (is_e3 && lw.wq->ne[0] != static_cast<int64_t>(info.n_embd) * 2) {
             err_out = "EAGLE3 blk.0.attn_q.weight input width must equal 2 * n_embd";
             return SpecStatus::InvalidArgument;
+        }
+        if (!is_e3) {
+            const int64_t exp_q = static_cast<int64_t>(info.layer_head_dims[static_cast<size_t>(i)]) * info.n_head;
+            if (lw.wq->ne[1] != exp_q) {
+                err_out = "gemma4-assistant attn_q.weight shape mismatch vs layer head_dim";
+                return SpecStatus::InvalidArgument;
+            }
         }
     }
 
@@ -763,11 +816,16 @@ SpecStatus SpecDraftRunner::load(
     }
 
     runner->seqs_.resize(static_cast<size_t>(runner->cfg_.n_seq_max));
-    const size_t kv_elems = static_cast<size_t>(runner->cfg_.n_ctx) *
-        static_cast<size_t>(info.n_head_kv) * static_cast<size_t>(info.head_dim);
     for (auto & s : runner->seqs_) {
-        s.k.assign(static_cast<size_t>(info.n_layers), std::vector<float>(kv_elems, 0.0f));
-        s.v.assign(static_cast<size_t>(info.n_layers), std::vector<float>(kv_elems, 0.0f));
+        s.k.resize(static_cast<size_t>(info.n_layers));
+        s.v.resize(static_cast<size_t>(info.n_layers));
+        for (int32_t il = 0; il < info.n_layers; ++il) {
+            if (!info.layer_has_own_kv[static_cast<size_t>(il)]) { continue; }
+            const size_t kv_elems = static_cast<size_t>(runner->cfg_.n_ctx) *
+                static_cast<size_t>(info.n_head_kv) * static_cast<size_t>(info.layer_head_dims[static_cast<size_t>(il)]);
+            s.k[static_cast<size_t>(il)].assign(kv_elems, 0.0f);
+            s.v[static_cast<size_t>(il)].assign(kv_elems, 0.0f);
+        }
     }
     out = std::move(runner);
     return SpecStatus::Ok;
@@ -825,17 +883,18 @@ SpecStatus SpecDraftRunner::encode_features(
 }
 
 SpecStatus SpecDraftRunner::draft_step(
-        int32_t         seq_id,
-        const int32_t * tokens,
-        const int32_t * positions,
-        size_t          n_tokens,
-        const float *   g_embd,
-        size_t          g_embd_len,
-        float *         out_logits,
-        size_t          out_logits_len,
-        float *         out_h_next,
-        size_t          out_h_next_len,
-        std::string &   err_out) {
+        int32_t                  seq_id,
+        const int32_t *          tokens,
+        const int32_t *          positions,
+        size_t                   n_tokens,
+        const float *            g_embd,
+        size_t                   g_embd_len,
+        float *                  out_logits,
+        size_t                   out_logits_len,
+        float *                  out_h_next,
+        size_t                   out_h_next_len,
+        std::string &            err_out,
+        const SharedKvProvider * shared_kv) {
     if (seq_id < 0 || seq_id >= cfg_.n_seq_max || !tokens || !positions || !g_embd || n_tokens == 0) {
         err_out = "invalid arguments to SpecDraftRunner::draft_step";
         return SpecStatus::InvalidArgument;
@@ -850,7 +909,7 @@ SpecStatus SpecDraftRunner::draft_step(
     SeqKv & skv = seqs_[static_cast<size_t>(seq_id)];
     return (info_.arch == ZWAAN_SPEC_ARCH_EAGLE3)
         ? run_eagle3_step(skv, tokens, positions, n_tokens, g_embd, out_logits, out_logits_len, out_h_next, out_h_next_len, err_out)
-        : run_gemma4_step(skv, tokens, positions, n_tokens, g_embd, out_logits, out_logits_len, out_h_next, out_h_next_len, err_out);
+        : run_gemma4_step(skv, tokens, positions, n_tokens, g_embd, out_logits, out_logits_len, out_h_next, out_h_next_len, err_out, shared_kv);
 }
 
 SpecStatus SpecDraftRunner::rollback_seq(int32_t seq_id, int32_t n_past, int32_t * out_pos_max, std::string & err_out) {
@@ -860,10 +919,12 @@ SpecStatus SpecDraftRunner::rollback_seq(int32_t seq_id, int32_t n_past, int32_t
     }
     SeqKv & skv = seqs_[static_cast<size_t>(seq_id)];
     if (n_past < skv.n_used) {
-        const size_t kv_stride = static_cast<size_t>(info_.n_head_kv) * static_cast<size_t>(info_.head_dim);
-        const size_t beg = static_cast<size_t>(n_past) * kv_stride;
-        const size_t end = static_cast<size_t>(skv.n_used) * kv_stride;
         for (int il = 0; il < info_.n_layers; ++il) {
+            if (skv.k[static_cast<size_t>(il)].empty()) { continue; }
+            const int32_t lhd = info_.layer_head_dims[static_cast<size_t>(il)];
+            const size_t kv_stride = static_cast<size_t>(info_.n_head_kv) * static_cast<size_t>(lhd);
+            const size_t beg = static_cast<size_t>(n_past) * kv_stride;
+            const size_t end = static_cast<size_t>(skv.n_used) * kv_stride;
             std::fill(skv.k[static_cast<size_t>(il)].begin() + static_cast<std::ptrdiff_t>(beg),
                       skv.k[static_cast<size_t>(il)].begin() + static_cast<std::ptrdiff_t>(end), 0.0f);
             std::fill(skv.v[static_cast<size_t>(il)].begin() + static_cast<std::ptrdiff_t>(beg),

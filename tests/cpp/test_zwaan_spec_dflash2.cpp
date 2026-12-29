@@ -47,7 +47,13 @@ std::string write_dflash2_fixture(
         bool include_selector = true,
         bool include_conv = true,
         bool with_d2t = false,
-        bool softcap_post = false) {
+        bool softcap_post = false,
+        bool use_underscore_enc_norm = false,
+        int32_t mask_token_id = 3,
+        bool include_mask_token = true,
+        bool causal = true,
+        int32_t sliding_window = 0,
+        bool with_mrope_sections = false) {
     const std::string p = dir + "/dflash2_" + tag + ".gguf";
     gguf_context * gc = gguf_init_empty();
     const int64_t n_layer = 2, n_head = 4, n_kv = 2, hd = n_embd / n_head, n_ff = n_embd * 2;
@@ -73,6 +79,17 @@ std::string write_dflash2_fixture(
     gguf_set_val_f32(gc, "dflash.rope.freq_base", 10000.0f);
     gguf_set_val_f32(gc, "dflash.final_logit_softcapping", 30.0f);
     gguf_set_val_bool(gc, "dflash.selector_softcap_after_correction", softcap_post);
+    gguf_set_val_bool(gc, "dflash.attention.causal", causal);
+    if (sliding_window > 0) {
+        gguf_set_val_u32(gc, "dflash.attention.sliding_window", static_cast<uint32_t>(sliding_window));
+    }
+    if (with_mrope_sections) {
+        const int32_t rsec[4] = {static_cast<int32_t>(hd / 2), 0, 0, 0};
+        gguf_set_arr_data(gc, "dflash.rope.dimension_sections", GGUF_TYPE_INT32, rsec, 4);
+    }
+    if (include_mask_token) {
+        gguf_set_val_i32(gc, "tokenizer.ggml.mask_token_id", mask_token_id);
+    }
     gguf_set_arr_data(gc, "dflash.target_layers", GGUF_TYPE_INT32, tl, 2);
 
     ggml_context * tc = ggml_init({32ULL << 20, nullptr, false});
@@ -91,7 +108,7 @@ std::string write_dflash2_fixture(
     add_f("token_embd.weight", {n_embd, n_vocab});
     add_f("token_embd_norm.weight", {n_embd}, 1.0f, true);
     add_f("fc.weight", {n_embd * 2, n_embd});
-    add_f("enc_output_norm.weight", {n_embd}, 1.0f, true);
+    add_f(use_underscore_enc_norm ? "enc_output_norm.weight" : "enc.output_norm.weight", {n_embd}, 1.0f, true);
     add_f("output_norm.weight", {n_embd}, 1.0f, true);
     add_f("output.weight", {n_embd, n_draft_vocab});
     if (with_d2t) {
@@ -155,14 +172,18 @@ void test_dflash2_load_and_run() {
     if (!dptr) { return; }
     const std::string dir(dptr);
 
-    // Positive: standard DFlash2 + d2t + post-softcap.
+    // Positive: standard DFlash2 + d2t + post-softcap + non-causal/SWA/mrope.
     const std::string p_ok = write_dflash2_fixture(dir, "ok", 32, 4, 2, 8, 8, 4, true, true, false, false);
     const std::string p_d2t = write_dflash2_fixture(dir, "d2t", 32, 4, 2, 8, 8, 4, true, true, true, true);
+    const std::string p_nc = write_dflash2_fixture(dir, "nc_swa", 32, 4, 2, 8, 8, 4, true, true, false, false, false, 7, true, false, 2, true);
     // Negative controls.
     const std::string p_nosel = write_dflash2_fixture(dir, "nosel", 32, 4, 2, 8, 8, 4, false, true);
     const std::string p_noconv = write_dflash2_fixture(dir, "noconv", 32, 4, 2, 8, 8, 4, true, false);
     const std::string p_badgrp = write_dflash2_fixture(dir, "badgrp", 32, 4, 2, 7, 8, 4, true, true);
     const std::string p_badlat = write_dflash2_fixture(dir, "badlat", 32, 4, 2, 8, 8, 6, true, true); // 6*7=42 > 32
+    const std::string p_badnorm = write_dflash2_fixture(dir, "badnorm", 32, 4, 2, 8, 8, 4, true, true, false, false, true);
+    const std::string p_nomask = write_dflash2_fixture(dir, "nomask", 32, 4, 2, 8, 8, 4, true, true, false, false, false, 0, false);
+    const std::string p_oobmask = write_dflash2_fixture(dir, "oobmask", 32, 4, 2, 8, 8, 4, true, true, false, false, false, 99, true);
 
     DFlash2Config cfg{};
     cfg.n_ctx = 64; cfg.n_seq_max = 1; cfg.n_threads = 2;
@@ -223,11 +244,20 @@ void test_dflash2_load_and_run() {
           "reject DFlash2 indivisible conv_group_size");
     check(make_dflash2_drafter(p_badlat, cfg, nullptr, nullptr, d, err) == SpecStatus::InvalidArgument,
           "reject DFlash2 lattice overflow top_k*(top_k+1) > n_embd");
+    check(make_dflash2_drafter(p_badnorm, cfg, nullptr, nullptr, d, err) == SpecStatus::InvalidArgument &&
+          err.find("enc.output_norm.weight") != std::string::npos,
+          "reject legacy underscore enc_output_norm.weight typo");
+    check(make_dflash2_drafter(p_nomask, cfg, nullptr, nullptr, d, err) == SpecStatus::InvalidArgument &&
+          err.find("mask_token_id") != std::string::npos,
+          "reject DFlash2 missing tokenizer.ggml.mask_token_id");
+    check(make_dflash2_drafter(p_oobmask, cfg, nullptr, nullptr, d, err) == SpecStatus::InvalidArgument &&
+          err.find("mask_token_id") != std::string::npos,
+          "reject DFlash2 OOB tokenizer.ggml.mask_token_id");
     DFlash2Config tiny_cap = cfg; tiny_cap.max_draft_vram_bytes = 128;
     check(make_dflash2_drafter(p_ok, tiny_cap, nullptr, nullptr, d, err) == SpecStatus::AdmissionRejected,
           "reject DFlash2 exceeding admission cap");
 
-    for (const auto & fp : {p_ok, p_d2t}) {
+    for (const auto & fp : {p_ok, p_d2t, p_nc}) {
         check(make_dflash2_drafter(fp, cfg, nullptr, nullptr, d, err) == SpecStatus::Ok && d,
               "load DFlash2 fixture: " + err);
         if (!d) { continue; }
@@ -348,11 +378,110 @@ void test_safe_tensor_and_backend_helpers() {
     ggml_backend_free(cpu_be);
 }
 
+void test_gemma4_shared_kv_provider() {
+    std::string dtmpl = (std::filesystem::temp_directory_path() / "zwaan_g4_skv_XXXXXX").string();
+    std::vector<char> dbuf(dtmpl.begin(), dtmpl.end()); dbuf.push_back('\0');
+    char * dptr = mkdtemp(dbuf.data());
+    check(dptr != nullptr, "mkdtemp for gemma4 shared kv test");
+    if (!dptr) { return; }
+    const std::string dir(dptr);
+    const std::string p = dir + "/g4_shared_kv.gguf";
+    const int64_t ne = 16, ntgt = 32, nv = 24;
+    gguf_context * gc = gguf_init_empty();
+    gguf_set_val_str(gc, "general.architecture", "gemma4-assistant");
+    gguf_set_val_u32(gc, "gemma4-assistant.block_count", 2);
+    gguf_set_val_u32(gc, "gemma4-assistant.embedding_length", ne);
+    gguf_set_val_u32(gc, "gemma4-assistant.embedding_length_out", ntgt);
+    gguf_set_val_u32(gc, "gemma4-assistant.feed_forward_length", ne * 2);
+    gguf_set_val_u32(gc, "gemma4-assistant.vocab_size", nv);
+    gguf_set_val_u32(gc, "gemma4-assistant.attention.head_count", 2);
+    gguf_set_val_u32(gc, "gemma4-assistant.attention.head_count_kv", 1);
+    gguf_set_val_u32(gc, "gemma4-assistant.attention.key_length", 16);
+    gguf_set_val_u32(gc, "gemma4-assistant.attention.key_length_swa", 8);
+    gguf_set_val_u32(gc, "gemma4-assistant.attention.sliding_window", 4);
+    const int32_t swa[2] = {1, 0};
+    gguf_set_arr_data(gc, "gemma4-assistant.attention.sliding_window_pattern", GGUF_TYPE_INT32, swa, 2);
+    gguf_set_val_f32(gc, "gemma4-assistant.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_f32(gc, "gemma4-assistant.rope.freq_base", 10000.0f);
+    gguf_set_val_f32(gc, "gemma4-assistant.rope.freq_base_swa", 1000.0f);
+    ggml_context * tc = ggml_init({8ULL << 20, nullptr, false});
+    DetRng rng;
+    auto add_f = [&](const std::string & nm, std::vector<int64_t> sh, float fill = 0.0f, bool is_fill = false) {
+        ggml_tensor * t = (sh.size() == 1) ? ggml_new_tensor_1d(tc, GGML_TYPE_F32, sh[0])
+                                           : ggml_new_tensor_2d(tc, GGML_TYPE_F32, sh[0], sh[1]);
+        ggml_set_name(t, nm.c_str());
+        float * d = static_cast<float *>(t->data);
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) { d[i] = is_fill ? fill : rng.f32(); }
+        gguf_add_tensor(gc, t);
+    };
+    add_f("token_embd.weight", {ne, nv});
+    add_f("output_norm.weight", {ne}, 1.0f, true);
+    add_f("rope_freqs.weight", {8}, 1.0f, true);
+    add_f("nextn.pre_projection.weight", {ntgt * 2, ne});
+    add_f("nextn.post_projection.weight", {ne, ntgt});
+    for (int i = 0; i < 2; ++i) {
+        const int64_t lhd = (i == 0) ? 8 : 16;
+        const std::string pf = "blk." + std::to_string(i) + ".";
+        add_f(pf + "attn_norm.weight", {ne}, 1.0f, true);
+        add_f(pf + "attn_q.weight", {ne, lhd * 2});
+        add_f(pf + "attn_q_norm.weight", {lhd}, 1.0f, true);
+        add_f(pf + "post_attention_norm.weight", {ne}, 1.0f, true);
+        add_f(pf + "attn_output.weight", {lhd * 2, ne});
+        add_f(pf + "ffn_norm.weight", {ne}, 1.0f, true);
+        add_f(pf + "ffn_gate.weight", {ne, ne * 2});
+        add_f(pf + "ffn_up.weight", {ne, ne * 2});
+        add_f(pf + "ffn_down.weight", {ne * 2, ne});
+        add_f(pf + "post_ffw_norm.weight", {ne}, 1.0f, true);
+        add_f(pf + "layer_output_scale.weight", {1}, 1.0f, true);
+    }
+    gguf_write_to_file(gc, p.c_str(), false);
+    ggml_free(tc);
+    gguf_free(gc);
+
+    ggml_context * ect = ggml_init({ggml_tensor_overhead() * 4u + 4096u, nullptr, false});
+    ggml_tensor * tgt_emb = ggml_new_tensor_2d(ect, GGML_TYPE_F32, ntgt, nv);
+    {
+        float * d = static_cast<float *>(tgt_emb->data);
+        for (int64_t i = 0; i < ggml_nelements(tgt_emb); ++i) { d[i] = rng.f32(); }
+    }
+    SpecConfig cfg{}; cfg.n_ctx = 32; cfg.n_seq_max = 1; cfg.n_threads = 2;
+    std::unique_ptr<SpecDraftRunner> sr;
+    std::string err;
+    check(SpecDraftRunner::load(p, cfg, tgt_emb, nullptr, sr, err) == SpecStatus::Ok && sr,
+          "load hetero head_dim shared-KV gemma4-assistant: " + err);
+    if (sr) {
+        check(sr->info().layer_head_dims.size() == 2 && sr->info().layer_head_dims[0] == 8 && sr->info().layer_head_dims[1] == 16,
+              "gemma4-assistant reports hetero per-layer head_dims [8, 16]");
+        const int32_t tok = 1, pos = 0;
+        std::vector<float> inp_h(ntgt, 0.1f), lg(nv, 0.0f), hn(ntgt, 0.0f);
+        check(sr->draft_step(0, &tok, &pos, 1, inp_h.data(), inp_h.size(), lg.data(), lg.size(), hn.data(), hn.size(), err, nullptr) == SpecStatus::Unsupported,
+              "gemma4-assistant fails closed without SharedKvProvider when wk/wv absent");
+        struct MockKv { std::vector<float> k0, v0, k1, v1; } mk;
+        mk.k0.assign(8, 0.1f); mk.v0.assign(8, 0.2f);
+        mk.k1.assign(16, 0.1f); mk.v1.assign(16, 0.2f);
+        SharedKvProvider prov{};
+        prov.user = &mk;
+        prov.fn = [](void * u, int32_t il, SharedKvLayerView & out) -> bool {
+            auto * m = static_cast<MockKv *>(u);
+            out.n_kv_total = 1; out.n_head_kv = 1;
+            if (il == 0) { out.k = m->k0.data(); out.v = m->v0.data(); out.head_dim = 8; return true; }
+            if (il == 1) { out.k = m->k1.data(); out.v = m->v1.data(); out.head_dim = 16; return true; }
+            return false;
+        };
+        check(sr->draft_step(0, &tok, &pos, 1, inp_h.data(), inp_h.size(), lg.data(), lg.size(), hn.data(), hn.size(), err, &prov) == SpecStatus::Ok &&
+              detail::check_finite(lg.data(), lg.size()) && detail::check_finite(hn.data(), hn.size()),
+              "gemma4-assistant succeeds with mock SharedKvProvider: " + err);
+    }
+    ggml_free(ect);
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
     test_dp_path_walk();
     test_safe_tensor_and_backend_helpers();
+    test_gemma4_shared_kv_provider();
     test_dflash2_load_and_run();
     std::printf("RESULT test_zwaan_spec_dflash2 (VERIFIED_SYNTHETIC): %d PASS, %d FAIL\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

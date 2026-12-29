@@ -303,6 +303,7 @@ add_library(zwaan_spec_objs OBJECT
 # [Z10F-SPEC-C2-BEGIN]
     src/zwaan_spec_controller.cpp
     src/zwaan_spec_registry.cpp
+    src/zwaan_spec_dflash2_header.cpp
     src/zwaan_spec_dflash2.cpp
 # [Z10F-SPEC-C2-END]
 )

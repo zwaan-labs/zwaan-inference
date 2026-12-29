@@ -21,29 +21,63 @@ namespace zwaan::native::spec {
 
 namespace {
 
-inline std::string df_key(const char * suf) { return std::string("dflash.") + suf; }
-
-bool df_u32(const NativeGgufModel & g, const std::string & k, uint32_t & out) {
-    if (auto u = g.kv_u64(k)) {
-        if (*u <= std::numeric_limits<uint32_t>::max()) { out = static_cast<uint32_t>(*u); return true; }
-        return false;
-    }
-    if (auto v = g.kv_i64(k)) {
-        if (*v >= 0 && *v <= std::numeric_limits<uint32_t>::max()) { out = static_cast<uint32_t>(*v); return true; }
-    }
-    return false;
-}
-
-bool df_f32(const NativeGgufModel & g, const std::string & k, float & out) {
-    if (auto v = g.kv_f64(k)) { out = static_cast<float>(*v); return true; }
-    return false;
-}
-
 inline uint64_t df_elapsed_us(
         std::chrono::steady_clock::time_point t0,
         std::chrono::steady_clock::time_point t1) {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+}
+
+inline bool df_uses_mrope(const DFlash2Info & info) {
+    return info.rope_sections[0] > 0 || info.rope_sections[1] > 0 ||
+           info.rope_sections[2] > 0 || info.rope_sections[3] > 0;
+}
+
+inline ggml_tensor * df_apply_rope(
+        ggml_context *      ctx,
+        ggml_tensor *       x,
+        ggml_tensor *       pos,
+        const DFlash2Info & info) {
+    if (df_uses_mrope(info)) {
+        int32_t secs[4] = {info.rope_sections[0], info.rope_sections[1], info.rope_sections[2], info.rope_sections[3]};
+        return ggml_rope_multi(ctx, x, pos, nullptr, info.head_dim, secs, GGML_ROPE_TYPE_MROPE, 0,
+                               info.rope_freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    }
+    return ggml_rope_ext(ctx, x, pos, nullptr, info.head_dim, GGML_ROPE_TYPE_NEOX, 0,
+                         info.rope_freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+}
+
+inline void df_fill_pos(const DFlash2Info & info, const int32_t * pos, size_t n_tok, std::vector<int32_t> & out) {
+    if (df_uses_mrope(info)) {
+        out.assign(n_tok * 4u, 0);
+        for (int p = 0; p < 3; ++p) { std::memcpy(out.data() + p * n_tok, pos, n_tok * sizeof(int32_t)); }
+    } else {
+        out.assign(pos, pos + n_tok);
+    }
+}
+
+inline void df_build_mask(
+        const DFlash2Info &  info,
+        int32_t              il,
+        int32_t              cur_pos,
+        int32_t              bsz,
+        int32_t              n_kv_tot,
+        const int32_t *      bpos,
+        std::vector<float> & mask_out) {
+    const bool is_swa = (il >= 0 && static_cast<size_t>(il) < info.is_swa_layer.size() && info.is_swa_layer[il] != 0);
+    const int32_t swa_w = is_swa ? info.sliding_window : 0;
+    if (info.causal) {
+        detail::build_causal_mask_f32(static_cast<size_t>(bsz), bpos, n_kv_tot, swa_w, mask_out);
+        return;
+    }
+    mask_out.assign(static_cast<size_t>(n_kv_tot) * static_cast<size_t>(bsz), -INFINITY);
+    for (int32_t r = 0; r < bsz; ++r) {
+        const int32_t p_q = cur_pos + r;
+        const int32_t c_min = (swa_w > 0) ? std::max<int32_t>(0, p_q - swa_w + 1) : 0;
+        for (int32_t c = c_min; c < n_kv_tot; ++c) {
+            mask_out[static_cast<size_t>(r) * static_cast<size_t>(n_kv_tot) + static_cast<size_t>(c)] = 0.0f;
+        }
+    }
 }
 
 // Exact block-local dynamic depthwise conv (dflash2.cpp:53-116).
@@ -99,192 +133,6 @@ ggml_tensor * build_dflash2_conv_op(
 
 } // namespace
 
-std::vector<int32_t> dflash2_dp_path_walk(
-        int32_t       block_size,
-        int32_t       top_k,
-        const float * cand_ids_f32,
-        const float * pair_scores) {
-    if (block_size <= 1 || top_k <= 0 || !cand_ids_f32 || !pair_scores) {
-        return {};
-    }
-    const size_t tk = static_cast<size_t>(top_k);
-    const size_t kk = tk * tk;
-    std::vector<double> dp_prev(tk, 0.0), dp_cur(tk, 0.0);
-    std::vector<int32_t> back(static_cast<size_t>(block_size) * tk, 0);
-
-    // Position 1: predecessor is anchor (identical rows per dflash2.cpp:175-177).
-    for (size_t j = 0; j < tk; ++j) {
-        dp_prev[j] = static_cast<double>(pair_scores[kk + j]);
-    }
-    for (int32_t p = 2; p < block_size; ++p) {
-        const float * mat = pair_scores + static_cast<size_t>(p) * kk;
-        for (size_t j = 0; j < tk; ++j) {
-            double best_s = -std::numeric_limits<double>::infinity();
-            int32_t best_i = 0;
-            for (size_t i = 0; i < tk; ++i) {
-                const double s = dp_prev[i] + static_cast<double>(mat[i * tk + j]);
-                if (s > best_s) { best_s = s; best_i = static_cast<int32_t>(i); }
-            }
-            dp_cur[j] = best_s;
-            back[static_cast<size_t>(p) * tk + j] = best_i;
-        }
-        dp_prev.swap(dp_cur);
-    }
-
-    int32_t best_last = 0;
-    for (size_t j = 1; j < tk; ++j) {
-        if (dp_prev[j] > dp_prev[static_cast<size_t>(best_last)]) {
-            best_last = static_cast<int32_t>(j);
-        }
-    }
-    std::vector<int32_t> path(static_cast<size_t>(block_size - 1), 0);
-    int32_t cur = best_last;
-    for (int32_t p = block_size - 1; p >= 1; --p) {
-        const float cid = cand_ids_f32[static_cast<size_t>(p) * tk + static_cast<size_t>(cur)];
-        path[static_cast<size_t>(p - 1)] = static_cast<int32_t>(std::llround(cid));
-        if (p > 1) {
-            cur = back[static_cast<size_t>(p) * tk + static_cast<size_t>(cur)];
-        }
-    }
-    return path;
-}
-
-SpecStatus inspect_dflash2_header(
-        const NativeGgufModel & g,
-        DFlash2Info &           out_info,
-        std::string &           err_out) {
-    out_info = {};
-    const auto arch_opt = g.kv_string("general.architecture");
-    if (!arch_opt || *arch_opt != "dflash") {
-        err_out = "not a dflash architecture GGUF";
-        return SpecStatus::Unsupported;
-    }
-    if (!g.find_tensor("selector_hidden.weight")) {
-        err_out = "dflash GGUF lacks selector_hidden.weight (not DFlash2)";
-        return SpecStatus::Unsupported;
-    }
-    if (g.find_tensor("blk.0.ctx_mix.weight") &&
-        (!g.find_tensor("fc.weight") || !g.find_tensor("enc_output_norm.weight"))) {
-        err_out = "dflash2_ctx_mix_unsupported: per-layer ctx_mix draft lacks shared fc/enc_output_norm";
-        return SpecStatus::Unsupported;
-    }
-    uint32_t n_embd = 0, n_layer = 0, n_head = 0, n_head_kv = 0, n_ff = 0, head_dim = 0;
-    uint32_t bsz = 0, cks = 0, cgs = 0, rank = 0, top_k = 0;
-    if (!df_u32(g, df_key("embedding_length"), n_embd) || n_embd == 0 ||
-        !df_u32(g, df_key("block_count"), n_layer) || n_layer == 0 ||
-        !df_u32(g, df_key("attention.head_count"), n_head) || n_head == 0 ||
-        !df_u32(g, df_key("block_size"), bsz) || bsz < 2 ||
-        !df_u32(g, df_key("conv_kernel_size"), cks) || cks == 0 ||
-        !df_u32(g, df_key("conv_group_size"), cgs) || cgs == 0 ||
-        !df_u32(g, df_key("selector_rank"), rank) || rank == 0 ||
-        !df_u32(g, df_key("selector_top_k"), top_k) || top_k == 0) {
-        err_out = "DFlash2 GGUF missing required geometry/conv/selector metadata";
-        return SpecStatus::InvalidArgument;
-    }
-    if ((n_embd % cgs) != 0) {
-        err_out = "DFlash2 embedding_length must be divisible by conv_group_size";
-        return SpecStatus::InvalidArgument;
-    }
-    if (static_cast<uint64_t>(n_embd) < static_cast<uint64_t>(top_k) * (static_cast<uint64_t>(top_k) + 1u)) {
-        err_out = "DFlash2 embedding_length too small for selector lattice top_k*(top_k+1)";
-        return SpecStatus::InvalidArgument;
-    }
-    if (!df_u32(g, df_key("attention.head_count_kv"), n_head_kv) || n_head_kv == 0) { n_head_kv = n_head; }
-    if (!df_u32(g, df_key("attention.key_length"), head_dim) || head_dim == 0) { head_dim = n_embd / n_head; }
-    if (head_dim == 0 || (head_dim % 2) != 0 || (n_head % n_head_kv) != 0) {
-        err_out = "DFlash2 invalid attention head geometry";
-        return SpecStatus::InvalidArgument;
-    }
-    if (!df_u32(g, df_key("feed_forward_length"), n_ff) || n_ff == 0) { n_ff = n_embd * 4u; }
-
-    auto req_t = [&](const std::string & name) -> bool {
-        if (!g.find_tensor(name)) {
-            err_out = "missing DFlash2 tensor: " + name;
-            return false;
-        }
-        return true;
-    };
-    static const char * kGlobalReq[] = {
-        "fc.weight", "enc_output_norm.weight", "output_norm.weight",
-        "selector_predecessor.weight", "selector_successor.weight", "selector_hidden.weight",
-    };
-    for (const char * nm : kGlobalReq) {
-        if (!req_t(nm)) { return SpecStatus::InvalidArgument; }
-    }
-    static const char * kLayerReq[] = {
-        "attn_norm.weight", "attn_q_norm.weight", "attn_k_norm.weight",
-        "attn_q.weight", "attn_k.weight", "attn_output.weight",
-        "ffn_norm.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
-        "attn_conv_base", "attn_conv_proj.weight", "ffn_conv_base", "ffn_conv_proj.weight",
-    };
-    for (uint32_t il = 0; il < n_layer; ++il) {
-        const std::string p = "blk." + std::to_string(il) + ".";
-        for (const char * suf : kLayerReq) {
-            if (!req_t(p + suf)) { return SpecStatus::InvalidArgument; }
-        }
-    }
-
-    const auto tl = g.kv_i64_array(df_key("target_layers"));
-    if (!tl || tl->empty()) {
-        err_out = "DFlash2 requires non-empty dflash.target_layers";
-        return SpecStatus::InvalidArgument;
-    }
-    for (int64_t id : *tl) {
-        if (id < 0) { err_out = "DFlash2 target_layers entry must be non-negative"; return SpecStatus::InvalidArgument; }
-        out_info.target_layers.push_back(static_cast<int32_t>(id));
-    }
-
-    out_info.n_embd           = static_cast<int32_t>(n_embd);
-    out_info.n_layers         = static_cast<int32_t>(n_layer);
-    out_info.n_head           = static_cast<int32_t>(n_head);
-    out_info.n_head_kv        = static_cast<int32_t>(n_head_kv);
-    out_info.head_dim         = static_cast<int32_t>(head_dim);
-    out_info.n_ff             = static_cast<int32_t>(n_ff);
-    out_info.block_size       = static_cast<int32_t>(bsz);
-    out_info.conv_kernel_size = static_cast<int32_t>(cks);
-    out_info.conv_group_size  = static_cast<int32_t>(cgs);
-    out_info.selector_rank    = static_cast<int32_t>(rank);
-    out_info.selector_top_k   = static_cast<int32_t>(top_k);
-    df_f32(g, df_key("attention.layer_norm_rms_epsilon"), out_info.rms_eps);
-    df_f32(g, df_key("rope.freq_base"), out_info.rope_freq_base);
-    df_f32(g, df_key("embedding_scale"), out_info.embd_scale);
-    df_f32(g, df_key("attention.scale"), out_info.attn_scale);
-    df_f32(g, df_key("logit_scale"), out_info.logit_scale);
-    df_f32(g, df_key("final_logit_softcapping"), out_info.logit_softcap);
-    if (auto sp = g.kv_bool(df_key("selector_softcap_after_correction"))) { out_info.softcap_post = *sp; }
-    if (auto act = g.kv_string(df_key("hidden_act"))) {
-        if (*act == "gelu" || *act == "gelu_pytorch_tanh") { out_info.hidden_act = 1; }
-        else if (*act != "silu") { err_out = "unsupported DFlash2 hidden_act: " + *act; return SpecStatus::Unsupported; }
-    }
-    uint32_t nv = 0;
-    df_u32(g, df_key("vocab_size"), nv);
-    out_info.n_vocab = static_cast<int32_t>(nv);
-    if (const auto * d2t_t = g.find_tensor("d2t")) {
-        out_info.has_d2t = true;
-        out_info.n_draft_vocab = static_cast<int32_t>(d2t_t->ne[0]);
-    } else if (const auto * out_t = g.find_tensor("output.weight")) {
-        out_info.n_draft_vocab = static_cast<int32_t>(out_t->ne[1]);
-        if (out_info.n_vocab == 0) { out_info.n_vocab = out_info.n_draft_vocab; }
-    } else if (const auto * emb_t = g.find_tensor("token_embd.weight")) {
-        out_info.n_draft_vocab = static_cast<int32_t>(emb_t->ne[1]);
-        if (out_info.n_vocab == 0) { out_info.n_vocab = out_info.n_draft_vocab; }
-    }
-    out_info.has_own_tok_embd = (g.find_tensor("token_embd.weight") != nullptr);
-    out_info.has_own_output   = (g.find_tensor("output.weight") != nullptr);
-
-    uint64_t wbytes = 0;
-    for (const auto & tm : g.tensors()) {
-        if (wbytes > std::numeric_limits<uint64_t>::max() - tm.nbytes) {
-            err_out = "DFlash2 weight byte calculation overflow";
-            return SpecStatus::AdmissionRejected;
-        }
-        wbytes += tm.nbytes;
-    }
-    out_info.weight_bytes = wbytes;
-    out_info.scratch_bytes = static_cast<uint64_t>(bsz) * static_cast<uint64_t>(n_embd) * 32u * sizeof(float);
-    return SpecStatus::Ok;
-}
-
 namespace {
 
 class DFlash2Drafter final : public ISpecDrafter {
@@ -326,6 +174,10 @@ public:
         info_.kv_bytes = kv_per_seq * static_cast<uint64_t>(cfg_.n_seq_max);
         if (info_.n_vocab <= 0 && ext_output_) { info_.n_vocab = static_cast<int32_t>(ext_output_->ne[1]); }
         if (info_.n_draft_vocab <= 0) { info_.n_draft_vocab = info_.n_vocab; }
+        if (info_.mask_token_id < 0 || (info_.n_vocab > 0 && info_.mask_token_id >= info_.n_vocab)) {
+            err_out = "DFlash2 tokenizer.ggml.mask_token_id out of vocab bounds";
+            return SpecStatus::InvalidArgument;
+        }
 
         caps_.method                    = SpecMethodId::DFlash2;
         caps_.tap_kind                  = SpecTapKind::LayerOut;
@@ -384,7 +236,7 @@ public:
         };
 
         if (!need("fc.weight", true, fc_) ||
-            !need("enc_output_norm.weight", true, enc_norm_) ||
+            !need("enc.output_norm.weight", true, enc_norm_) ||
             !need("output_norm.weight", true, out_norm_) ||
             !need("selector_predecessor.weight", true, sel_prev_) ||
             !need("selector_successor.weight", true, sel_next_) ||
@@ -523,19 +375,21 @@ public:
             std::vector<float> vn(n_tokens * static_cast<size_t>(kv_stride));
             ggml_context * cl = ggml_init({ggml_tensor_overhead() * 48u + 4096u, nullptr, true});
             ggml_tensor * xg = ggml_new_tensor_2d(cl, GGML_TYPE_F32, ne, static_cast<int64_t>(n_tokens));
-            ggml_tensor * pp = ggml_new_tensor_1d(cl, GGML_TYPE_I32, static_cast<int64_t>(n_tokens));
+            std::vector<int32_t> pos_buf;
+            df_fill_pos(info_, positions, n_tokens, pos_buf);
+            ggml_tensor * pp = ggml_new_tensor_1d(cl, GGML_TYPE_I32, static_cast<int64_t>(pos_buf.size()));
             ggml_tensor * kc = ggml_reshape_3d(cl, ggml_mul_mat(cl, lw.wk, xg), hd, nhkv, static_cast<int64_t>(n_tokens));
             ggml_tensor * vc = lw.wv ? ggml_reshape_3d(cl, ggml_mul_mat(cl, lw.wv, xg), hd, nhkv, static_cast<int64_t>(n_tokens)) : kc;
             kc = detail::rms_norm_op(cl, kc, lw.k_norm, info_.rms_eps);
             if (!lw.wv) { vc = ggml_rms_norm(cl, vc, info_.rms_eps); }
-            kc = ggml_rope_ext(cl, kc, pp, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, info_.rope_freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            kc = df_apply_rope(cl, kc, pp, info_);
             ggml_backend_buffer_t b = nullptr;
             ggml_context * gctx = ggml_init({ggml_tensor_overhead() * 32u + ggml_graph_overhead() + 4096u, nullptr, true});
             b = ggml_backend_alloc_ctx_tensors(cl, exec_be_);
             bool ok = (b != nullptr && gctx != nullptr);
             if (ok) {
                 ggml_backend_tensor_set(xg, inp_g.data(), 0, inp_g.size() * sizeof(float));
-                ggml_backend_tensor_set(pp, positions, 0, n_tokens * sizeof(int32_t));
+                ggml_backend_tensor_set(pp, pos_buf.data(), 0, pos_buf.size() * sizeof(int32_t));
                 ggml_cgraph * gf = ggml_new_graph(gctx);
                 ggml_build_forward_expand(gf, kc);
                 ggml_build_forward_expand(gf, vc);
@@ -579,11 +433,13 @@ public:
             err_out = "DFlash2 requires own or target-borrowed token_embd and output tensors";
             return SpecStatus::InvalidArgument;
         }
-        // Build block input [anchor, 0, ..., 0] at positions [cur_pos..cur_pos+bsz-1].
-        std::vector<int32_t> btoks(static_cast<size_t>(bsz), 0);
+        // Build block input [anchor, mask_token_id, ..., mask_token_id] at [cur_pos..cur_pos+bsz-1].
+        std::vector<int32_t> btoks(static_cast<size_t>(bsz), info_.mask_token_id);
         btoks[0] = next_tok;
         std::vector<int32_t> bpos(static_cast<size_t>(bsz));
         for (int32_t i = 0; i < bsz; ++i) { bpos[static_cast<size_t>(i)] = cur_pos + i; }
+        std::vector<int32_t> bpos_buf;
+        df_fill_pos(info_, bpos.data(), bpos.size(), bpos_buf);
 
         std::vector<float> cur_h;
         if (!detail::read_tok_embd_rows(emb_src, btoks.data(), btoks.size(), info_.n_embd, cur_h, err_out)) {
@@ -606,10 +462,10 @@ public:
         const int32_t kv_stride = nhkv * hd;
         const int32_t n_kv_tot = cur_pos + bsz;
         const float kq_scale = info_.attn_scale != 0.0f ? info_.attn_scale : (1.0f / std::sqrt(static_cast<float>(hd)));
-        // Non-causal inside current block [cur_pos..cur_pos+bsz-1], sees all injected [0..cur_pos-1].
-        std::vector<float> mask(static_cast<size_t>(n_kv_tot) * static_cast<size_t>(bsz), 0.0f);
+        std::vector<float> mask;
 
         for (int32_t il = 0; il < info_.n_layers; ++il) {
+            df_build_mask(info_, il, cur_pos, bsz, n_kv_tot, bpos.data(), mask);
             const auto & lw = layers_[static_cast<size_t>(il)];
             std::vector<float> q_buf(static_cast<size_t>(nh * hd * bsz));
             std::vector<float> k_blk(static_cast<size_t>(kv_stride * bsz));
@@ -618,22 +474,20 @@ public:
             {
                 ggml_context * c1 = ggml_init({ggml_tensor_overhead() * 128u + 8192u, nullptr, true});
                 ggml_tensor * xl = ggml_new_tensor_2d(c1, GGML_TYPE_F32, ne, bsz);
-                ggml_tensor * pp = ggml_new_tensor_1d(c1, GGML_TYPE_I32, bsz);
+                ggml_tensor * pp = ggml_new_tensor_1d(c1, GGML_TYPE_I32, static_cast<int64_t>(bpos_buf.size()));
                 ggml_tensor * nn = detail::rms_norm_op(c1, xl, lw.attn_norm, info_.rms_eps);
                 ggml_tensor * da = ggml_mul_mat(c1, lw.attn_conv_proj, nn);
                 nn = build_dflash2_conv_op(c1, nn, da, lw.attn_conv_base, 0, bsz, info_.conv_kernel_size, info_.conv_group_size);
-                ggml_tensor * qc = ggml_rope_ext(c1, detail::rms_norm_op(c1, ggml_reshape_3d(c1, ggml_mul_mat(c1, lw.wq, nn), hd, nh, bsz), lw.q_norm, info_.rms_eps),
-                                                 pp, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, info_.rope_freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                ggml_tensor * qc = df_apply_rope(c1, detail::rms_norm_op(c1, ggml_reshape_3d(c1, ggml_mul_mat(c1, lw.wq, nn), hd, nh, bsz), lw.q_norm, info_.rms_eps), pp, info_);
                 ggml_tensor * kc_raw = ggml_reshape_3d(c1, ggml_mul_mat(c1, lw.wk, nn), hd, nhkv, bsz);
                 ggml_tensor * vc = lw.wv ? ggml_reshape_3d(c1, ggml_mul_mat(c1, lw.wv, nn), hd, nhkv, bsz) : ggml_rms_norm(c1, kc_raw, info_.rms_eps);
-                ggml_tensor * kc = ggml_rope_ext(c1, detail::rms_norm_op(c1, kc_raw, lw.k_norm, info_.rms_eps),
-                                                 pp, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, info_.rope_freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                ggml_tensor * kc = df_apply_rope(c1, detail::rms_norm_op(c1, kc_raw, lw.k_norm, info_.rms_eps), pp, info_);
                 ggml_backend_buffer_t b = ggml_backend_alloc_ctx_tensors(c1, exec_be_);
                 ggml_context * g1 = ggml_init({ggml_tensor_overhead() * 96u + ggml_graph_overhead() + 4096u, nullptr, true});
                 bool ok = (b != nullptr && g1 != nullptr);
                 if (ok) {
                     ggml_backend_tensor_set(xl, cur_h.data(), 0, cur_h.size() * sizeof(float));
-                    ggml_backend_tensor_set(pp, bpos.data(), 0, bpos.size() * sizeof(int32_t));
+                    ggml_backend_tensor_set(pp, bpos_buf.data(), 0, bpos_buf.size() * sizeof(int32_t));
                     ggml_cgraph * gf = ggml_new_graph(g1);
                     ggml_build_forward_expand(gf, qc);
                     ggml_build_forward_expand(gf, kc);

@@ -49,6 +49,21 @@ struct SpecLayerWeights {
     ggml_tensor * out_scale      = nullptr;
 };
 
+struct SharedKvLayerView {
+    const float * k          = nullptr; // [n_kv_total, n_head_kv * head_dim] row-major
+    const float * v          = nullptr; // [n_kv_total, n_head_kv * head_dim] row-major
+    int32_t       n_kv_total = 0;
+    int32_t       n_head_kv  = 0;
+    int32_t       head_dim   = 0;
+};
+
+using SharedKvProviderFn = bool (*)(void * user, int32_t layer_idx, SharedKvLayerView & out);
+
+struct SharedKvProvider {
+    SharedKvProviderFn fn   = nullptr;
+    void *             user = nullptr;
+};
+
 struct SpecModelInfo {
     zwaan_spec_arch_t arch                 = ZWAAN_SPEC_ARCH_UNKNOWN;
     std::string       arch_name;
@@ -60,14 +75,22 @@ struct SpecModelInfo {
     int32_t           n_head               = 0;
     int32_t           n_head_kv            = 0;
     int32_t           head_dim             = 0;
+    int32_t           head_dim_swa         = 0;
     int32_t           n_ff                 = 0;
     int32_t           n_extract_layers     = 0;
     int32_t           extract_layers[3]    = {0, 0, 0};
     std::string       extract_layers_source;
     int32_t           sliding_window       = 0;
+    int32_t           rope_dim             = 0;
+    int32_t           rope_n_ctx_orig      = 0;
     float             rms_eps              = 1e-5f;
     float             rope_freq_base       = 10000.0f;
     float             rope_freq_base_swa   = 10000.0f;
+    float             rope_freq_scale      = 1.0f;
+    float             rope_ext_factor      = 0.0f;
+    float             rope_attn_factor     = 1.0f;
+    float             rope_beta_fast       = 32.0f;
+    float             rope_beta_slow       = 1.0f;
     bool              norm_before_residual = false;
     bool              norm_before_fc       = false;
     bool              has_own_tok_embd     = false;
@@ -76,6 +99,8 @@ struct SpecModelInfo {
     uint64_t          weight_bytes         = 0;
     uint64_t          kv_bytes             = 0;
     std::vector<uint8_t> is_swa_layer;
+    std::vector<int32_t> layer_head_dims;
+    std::vector<uint8_t> layer_has_own_kv;
 };
 
 class SpecDraftRunner {
@@ -107,17 +132,18 @@ public:
         std::string & err_out);
 
     SpecStatus draft_step(
-        int32_t         seq_id,
-        const int32_t * tokens,
-        const int32_t * positions,
-        size_t          n_tokens,
-        const float *   g_embd,
-        size_t          g_embd_len,
-        float *         out_logits,
-        size_t          out_logits_len,
-        float *         out_h_next,
-        size_t          out_h_next_len,
-        std::string &   err_out);
+        int32_t                  seq_id,
+        const int32_t *          tokens,
+        const int32_t *          positions,
+        size_t                   n_tokens,
+        const float *            g_embd,
+        size_t                   g_embd_len,
+        float *                  out_logits,
+        size_t                   out_logits_len,
+        float *                  out_h_next,
+        size_t                   out_h_next_len,
+        std::string &            err_out,
+        const SharedKvProvider * shared_kv = nullptr);
 
     SpecStatus rollback_seq(int32_t seq_id, int32_t n_past, int32_t * out_pos_max, std::string & err_out);
     SpecStatus reset_seq(int32_t seq_id, std::string & err_out);
@@ -146,16 +172,17 @@ private:
         size_t          out_h_next_len,
         std::string &   err_out);
     SpecStatus run_gemma4_step(
-        SeqKv &         skv,
-        const int32_t * tokens,
-        const int32_t * positions,
-        size_t          n_tokens,
-        const float *   inp_h,
-        float *         out_logits,
-        size_t          out_logits_len,
-        float *         out_h_next,
-        size_t          out_h_next_len,
-        std::string &   err_out);
+        SeqKv &                  skv,
+        const int32_t *          tokens,
+        const int32_t *          positions,
+        size_t                   n_tokens,
+        const float *            inp_h,
+        float *                  out_logits,
+        size_t                   out_logits_len,
+        float *                  out_h_next,
+        size_t                   out_h_next_len,
+        std::string &            err_out,
+        const SharedKvProvider * shared_kv);
     void free_resources();
 
     SpecConfig                       cfg_{};
@@ -178,6 +205,7 @@ private:
     ggml_tensor * enc_output_norm_ = nullptr;
     ggml_tensor * fc_              = nullptr;
     ggml_tensor * d2t_             = nullptr;
+    ggml_tensor * top_rope_freqs_  = nullptr;
     ggml_tensor * nextn_proj_pre_  = nullptr;
     ggml_tensor * nextn_proj_post_ = nullptr;
     const ggml_tensor * ext_tok_embd_ = nullptr;

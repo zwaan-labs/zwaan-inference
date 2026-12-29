@@ -174,7 +174,9 @@ void write_eagle3_gguf(
         bool bad_extract,
         bool drop_fc,
         bool norm_before_fc = true,
-        bool norm_before_res = true) {
+        bool norm_before_res = true,
+        bool underscore_enc_norm = false,
+        const char * rope_scaling_type = nullptr) {
     GgufBuilder b;
     gguf_set_val_str(b.g, "general.architecture", "eagle3");
     gguf_set_val_u32(b.g, "eagle3.block_count", 1);
@@ -188,12 +190,19 @@ void write_eagle3_gguf(
     gguf_set_val_f32(b.g, "eagle3.rope.freq_base", 10000.0f);
     gguf_set_val_bool(b.g, "eagle3.norm_before_fc", norm_before_fc);
     gguf_set_val_bool(b.g, "eagle3.norm_before_residual", norm_before_res);
+    if (rope_scaling_type) {
+        gguf_set_val_str(b.g, "eagle3.rope.scaling.type", rope_scaling_type);
+        gguf_set_val_f32(b.g, "eagle3.rope.scaling.factor", 2.0f);
+        gguf_set_val_u32(b.g, "eagle3.rope.scaling.original_context_length", 64);
+    }
     const std::vector<int32_t> ext = bad_extract ? std::vector<int32_t>{0, 1} : std::vector<int32_t>{0, 1, 2};
     gguf_set_arr_data(b.g, "eagle3.extract_layers", GGUF_TYPE_INT32, ext.data(), ext.size());
     if (!drop_fc) {
         b.add_f32_2d("fc.weight", n_embd_tgt * 3, n_embd);
     }
-    if (norm_before_fc) { b.add_f32_1d("enc_output_norm.weight", n_embd_tgt * 3, 1.0f); }
+    if (norm_before_fc) {
+        b.add_f32_1d(underscore_enc_norm ? "enc_output_norm.weight" : "enc.output_norm.weight", n_embd_tgt * 3, 1.0f);
+    }
     b.add_f32_1d("output_norm.weight", n_embd, 1.0f);
     if (include_own_embd) {
         b.add_f32_2d("token_embd.weight", n_embd, n_vocab, 0.2f);
@@ -219,7 +228,7 @@ void write_eagle3_gguf(
     check(b.save(path), "save synthetic eagle3 GGUF");
 }
 
-void write_gemma4_assistant_gguf(const std::string & path, int64_t n_embd, int64_t n_tgt, int64_t n_vocab) {
+void write_gemma4_assistant_gguf(const std::string & path, int64_t n_embd, int64_t n_tgt, int64_t n_vocab, bool include_kv = true) {
     GgufBuilder b;
     gguf_set_val_str(b.g, "general.architecture", "gemma4-assistant");
     gguf_set_val_u32(b.g, "gemma4-assistant.block_count", 2);
@@ -229,6 +238,8 @@ void write_gemma4_assistant_gguf(const std::string & path, int64_t n_embd, int64
     gguf_set_val_u32(b.g, "gemma4-assistant.vocab_size", static_cast<uint32_t>(n_vocab));
     gguf_set_val_u32(b.g, "gemma4-assistant.attention.head_count", 2);
     gguf_set_val_u32(b.g, "gemma4-assistant.attention.head_count_kv", 2);
+    gguf_set_val_u32(b.g, "gemma4-assistant.attention.key_length", static_cast<uint32_t>(n_embd));       // global hd = 16
+    gguf_set_val_u32(b.g, "gemma4-assistant.attention.key_length_swa", static_cast<uint32_t>(n_embd / 2)); // SWA hd = 8
     gguf_set_val_u32(b.g, "gemma4-assistant.attention.sliding_window", 4);
     const std::vector<int32_t> swa = {1, 0};
     gguf_set_arr_data(b.g, "gemma4-assistant.attention.sliding_window_pattern", GGUF_TYPE_INT32, swa.data(), swa.size());
@@ -237,21 +248,27 @@ void write_gemma4_assistant_gguf(const std::string & path, int64_t n_embd, int64
     gguf_set_val_f32(b.g, "gemma4-assistant.rope.freq_base_swa", 1000.0f);
     b.add_f32_2d("token_embd.weight", n_embd, n_vocab, 0.2f);
     b.add_f32_1d("output_norm.weight", n_embd, 1.0f);
-    b.add_f32_2d("nextn.proj_pre.weight", n_tgt * 2, n_embd);
-    b.add_f32_2d("nextn.proj_post.weight", n_embd, n_tgt);
+    b.add_f32_1d("rope_freqs.weight", n_embd / 2, 1.0f);
+    b.add_f32_2d("nextn.pre_projection.weight", n_tgt * 2, n_embd);
+    b.add_f32_2d("nextn.post_projection.weight", n_embd, n_tgt);
     for (int i = 0; i < 2; ++i) {
+        const int64_t lhd = (i == 0) ? (n_embd / 2) : n_embd;
+        const int64_t qdim = lhd * 2;
         auto p = [&](const char * s) { return "blk." + std::to_string(i) + "." + s; };
         b.add_f32_1d(p("attn_norm.weight").c_str(), n_embd, 1.0f);
-        b.add_f32_2d(p("attn_q.weight").c_str(), n_embd, n_embd);
-        b.add_f32_1d(p("attn_q_norm.weight").c_str(), n_embd / 2, 1.0f);
-        b.add_f32_1d(p("attn_post_norm.weight").c_str(), n_embd, 1.0f);
-        b.add_f32_2d(p("attn_output.weight").c_str(), n_embd, n_embd);
-        if (i == 1) { b.add_f32_1d(p("rope_freqs.weight").c_str(), n_embd / 4, 1.0f); }
+        b.add_f32_2d(p("attn_q.weight").c_str(), n_embd, qdim);
+        if (include_kv) {
+            b.add_f32_2d(p("attn_k.weight").c_str(), n_embd, qdim);
+            b.add_f32_2d(p("attn_v.weight").c_str(), n_embd, qdim);
+        }
+        b.add_f32_1d(p("attn_q_norm.weight").c_str(), lhd, 1.0f);
+        b.add_f32_1d(p("post_attention_norm.weight").c_str(), n_embd, 1.0f);
+        b.add_f32_2d(p("attn_output.weight").c_str(), qdim, n_embd);
         b.add_f32_1d(p("ffn_norm.weight").c_str(), n_embd, 1.0f);
         b.add_f32_2d(p("ffn_gate.weight").c_str(), n_embd, n_embd * 2);
         b.add_f32_2d(p("ffn_up.weight").c_str(), n_embd, n_embd * 2);
         b.add_f32_2d(p("ffn_down.weight").c_str(), n_embd * 2, n_embd);
-        b.add_f32_1d(p("ffn_post_norm.weight").c_str(), n_embd, 1.0f);
+        b.add_f32_1d(p("post_ffw_norm.weight").c_str(), n_embd, 1.0f);
         b.add_f32_1d(p("layer_output_scale.weight").c_str(), 1, 1.0f);
     }
     check(b.save(path), "save synthetic gemma4-assistant GGUF");
@@ -278,14 +295,22 @@ int main() {
     const std::string p_bad_ext = reg_tmp("bad_ext");
     const std::string p_bad_d2t = reg_tmp("bad_d2t");
     const std::string p_bad_fc = reg_tmp("bad_fc");
+    const std::string p_e3_yarn = reg_tmp("e3_yarn");
+    const std::string p_e3_badr = reg_tmp("e3_badr");
+    const std::string p_e3_badn = reg_tmp("e3_badn");
+    const std::string p_g4a_nokv = reg_tmp("g4a_nokv");
 
     write_target_llama_gguf(p_tgt, 32, 24, 4);
     write_eagle3_gguf(p_e3_own, 32, 32, 24, 16, true, true, false, false, false);
     write_eagle3_gguf(p_e3_bor, 32, 32, 24, 24, false, false, false, false, false);
-    write_gemma4_assistant_gguf(p_g4a, 16, 32, 24);
+    write_gemma4_assistant_gguf(p_g4a, 16, 32, 24, true);
+    write_gemma4_assistant_gguf(p_g4a_nokv, 16, 32, 24, false);
     write_eagle3_gguf(p_bad_ext, 32, 32, 24, 16, true, false, false, true, false);
     write_eagle3_gguf(p_bad_d2t, 32, 32, 24, 16, true, true, true, false, false);
     write_eagle3_gguf(p_bad_fc, 32, 32, 24, 16, true, false, false, false, true);
+    write_eagle3_gguf(p_e3_yarn, 32, 32, 24, 16, true, true, false, false, false, true, true, false, "yarn");
+    write_eagle3_gguf(p_e3_badr, 32, 32, 24, 16, true, true, false, false, false, true, true, false, "bogus");
+    write_eagle3_gguf(p_e3_badn, 32, 32, 24, 16, true, true, false, false, false, true, true, true, nullptr);
 
     // 1. Live target engine + zero-overhead hidden-capture off-path.
     zwaan_engine_t * eng = nullptr;
@@ -421,6 +446,22 @@ int main() {
     check(zwaan_spec_load(eng, p_bad_ext.c_str(), ctx, &sp, &bad_spec) == ZWAAN_STATUS_INVALID_ARGUMENT, "bad extract_layers rejected");
     check(zwaan_spec_load(eng, p_bad_d2t.c_str(), ctx, &sp, &bad_spec) == ZWAAN_STATUS_INVALID_ARGUMENT, "out-of-range d2t rejected");
     check(zwaan_spec_load(eng, p_bad_fc.c_str(), ctx, &sp, &bad_spec) == ZWAAN_STATUS_INVALID_ARGUMENT, "missing fc.weight rejected");
+    check(zwaan_spec_load(eng, p_e3_badn.c_str(), ctx, &sp, &bad_spec) == ZWAAN_STATUS_INVALID_ARGUMENT, "underscore enc_output_norm typo rejected");
+    check(zwaan_spec_load(eng, p_e3_badr.c_str(), ctx, &sp, &bad_spec) == ZWAAN_STATUS_UNSUPPORTED, "unsupported rope.scaling.type rejected");
+    zwaan_spec_context_t * e3y = nullptr;
+    check(zwaan_spec_load(eng, p_e3_yarn.c_str(), ctx, &sp, &e3y) == ZWAAN_STATUS_OK && e3y != nullptr, "eagle3 yarn rope scaling load");
+    if (e3y) {
+        check(zwaan_spec_draft_from_target(e3y, ctx, 0, ptoks, pos3, 3, lg.data(), lg.size(), hn.data(), hn.size()) == ZWAAN_STATUS_OK &&
+              finite_nondeg(lg.data(), 24 * 3, true), "eagle3 yarn draft_from_target E2E");
+        zwaan_spec_free(e3y);
+    }
+    zwaan_spec_context_t * g4nk = nullptr;
+    check(zwaan_spec_load(eng, p_g4a_nokv.c_str(), ctx, &sp, &g4nk) == ZWAAN_STATUS_OK && g4nk != nullptr, "gemma4 shared-kv-only load");
+    if (g4nk) {
+        check(zwaan_spec_draft_from_target(g4nk, ctx, 0, &t_last, &p_last, 1, g4_lg.data(), 24, g4_hn.data(), 32) == ZWAAN_STATUS_UNSUPPORTED,
+              "gemma4 shared-kv-only fails closed without target KV view");
+        zwaan_spec_free(g4nk);
+    }
     check(zwaan_spec_load(eng, p_tgt.c_str(), ctx, &sp, &bad_spec) == ZWAAN_STATUS_UNSUPPORTED, "unsupported draft arch rejected");
 
     zwaan_context_free(ctx);

@@ -60,8 +60,14 @@ SpecStatus SpecDraftRunner::run_eagle3_step(
     ggml_tensor * q_cur = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.wq, cat), hd, nh, static_cast<int64_t>(n_tokens));
     ggml_tensor * k_cur = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.wk, cat), hd, nhkv, static_cast<int64_t>(n_tokens));
     ggml_tensor * v_cur = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.wv, cat), hd, nhkv, static_cast<int64_t>(n_tokens));
-    q_cur = ggml_rope_ext(ctx, q_cur, inp_p, lw.rope_freqs, hd, GGML_ROPE_TYPE_NEOX, 0, info_.rope_freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-    k_cur = ggml_rope_ext(ctx, k_cur, inp_p, lw.rope_freqs, hd, GGML_ROPE_TYPE_NEOX, 0, info_.rope_freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+    // EAGLE-3 uses LLAMA_ROPE_TYPE_NORM (llama-model.cpp:3855) + optional YaRN scaling.
+    const int32_t rdim = (info_.rope_dim > 0) ? info_.rope_dim : hd;
+    q_cur = ggml_rope_ext(ctx, q_cur, inp_p, lw.rope_freqs, rdim, GGML_ROPE_TYPE_NORMAL,
+                          info_.rope_n_ctx_orig, info_.rope_freq_base, info_.rope_freq_scale,
+                          info_.rope_ext_factor, info_.rope_attn_factor, info_.rope_beta_fast, info_.rope_beta_slow);
+    k_cur = ggml_rope_ext(ctx, k_cur, inp_p, lw.rope_freqs, rdim, GGML_ROPE_TYPE_NORMAL,
+                          info_.rope_n_ctx_orig, info_.rope_freq_base, info_.rope_freq_scale,
+                          info_.rope_ext_factor, info_.rope_attn_factor, info_.rope_beta_fast, info_.rope_beta_slow);
     ggml_tensor * inp_sa_c = ggml_cont(ctx, info_.norm_before_residual ? g_n : inp_g);
     std::vector<float> q_out(static_cast<size_t>(nh * hd) * n_tokens);
     std::vector<float> k_new(static_cast<size_t>(kv_stride) * n_tokens);
@@ -170,23 +176,22 @@ SpecStatus SpecDraftRunner::run_eagle3_step(
 }
 
 SpecStatus SpecDraftRunner::run_gemma4_step(
-        SeqKv &         skv,
-        const int32_t * tokens,
-        const int32_t * positions,
-        size_t          n_tokens,
-        const float *   inp_h,
-        float *         out_logits,
-        size_t          out_logits_len,
-        float *         out_h_next,
-        size_t          out_h_next_len,
-        std::string &   err_out) {
+        SeqKv &                  skv,
+        const int32_t *          tokens,
+        const int32_t *          positions,
+        size_t                   n_tokens,
+        const float *            inp_h,
+        float *                  out_logits,
+        size_t                   out_logits_len,
+        float *                  out_h_next,
+        size_t                   out_h_next_len,
+        std::string &            err_out,
+        const SharedKvProvider * shared_kv) {
     const ggml_tensor * embd_src = ext_tok_embd_ ? ext_tok_embd_ : tok_embd_;
     const int32_t ne = info_.n_embd;
     const int32_t nb = info_.n_embd_target;
-    const int32_t hd = info_.head_dim;
     const int32_t nh = info_.n_head;
     const int32_t nhkv = info_.n_head_kv;
-    const int32_t kv_stride = nhkv * hd;
     int32_t max_pos = skv.n_used - 1;
     for (size_t i = 0; i < n_tokens; ++i) {
         if (positions[i] < 0 || positions[i] >= cfg_.n_ctx) {
@@ -218,12 +223,25 @@ SpecStatus SpecDraftRunner::run_gemma4_step(
     for (int il = 0; il < info_.n_layers; ++il) {
         const auto & lw = layers_[static_cast<size_t>(il)];
         const bool is_swa = (info_.is_swa_layer[static_cast<size_t>(il)] != 0);
+        const int32_t hd = info_.layer_head_dims[static_cast<size_t>(il)];
+        const int32_t kv_stride = nhkv * hd;
+        const bool has_own_kv = (lw.wk != nullptr && lw.wv != nullptr);
+        SharedKvLayerView skv_ext{};
+        if (!has_own_kv) {
+            if (!shared_kv || !shared_kv->fn || !shared_kv->fn(shared_kv->user, il, skv_ext) ||
+                !skv_ext.k || !skv_ext.v || skv_ext.n_kv_total < n_kv_total ||
+                skv_ext.n_head_kv != nhkv || skv_ext.head_dim != hd) {
+                err_out = "gemma4-assistant layer " + std::to_string(il) +
+                          " requires shared target KV (wk/wv absent)";
+                return SpecStatus::Unsupported;
+            }
+        }
         const float rbase = is_swa ? info_.rope_freq_base_swa : info_.rope_freq_base;
         std::vector<float> mask_host;
         detail::build_causal_mask_f32(n_tokens, positions, n_kv_total, is_swa ? info_.sliding_window : 0, mask_host);
         std::vector<float> q_out(static_cast<size_t>(nh * hd) * n_tokens);
-        std::vector<float> k_new(static_cast<size_t>(kv_stride) * n_tokens);
-        std::vector<float> v_new(static_cast<size_t>(kv_stride) * n_tokens);
+        std::vector<float> k_new(has_own_kv ? (static_cast<size_t>(kv_stride) * n_tokens) : 0u);
+        std::vector<float> v_new(has_own_kv ? (static_cast<size_t>(kv_stride) * n_tokens) : 0u);
         {
             ggml_context * c1 = ggml_init({ggml_tensor_overhead() * 64u + 4096u, nullptr, true});
             ggml_tensor * xl = ggml_new_tensor_2d(c1, GGML_TYPE_F32, ne, static_cast<int64_t>(n_tokens));
@@ -233,12 +251,13 @@ SpecStatus SpecDraftRunner::run_gemma4_step(
             q = detail::rms_norm_op(c1, q, lw.attn_q_norm, info_.rms_eps);
             ggml_tensor * rf = is_swa ? nullptr : lw.rope_freqs;
             q = ggml_rope_ext(c1, q, pp, rf, hd, GGML_ROPE_TYPE_NEOX, 0, rbase, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-            ggml_tensor * k = lw.wk
-                ? ggml_rope_ext(c1, ggml_reshape_3d(c1, ggml_mul_mat(c1, lw.wk, xn), hd, nhkv, static_cast<int64_t>(n_tokens)), pp, rf, hd, GGML_ROPE_TYPE_NEOX, 0, rbase, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f)
-                : ggml_view_3d(c1, q, hd, nhkv, static_cast<int64_t>(n_tokens), q->nb[1], q->nb[2], 0);
-            ggml_tensor * v = lw.wv
-                ? ggml_reshape_3d(c1, ggml_mul_mat(c1, lw.wv, xn), hd, nhkv, static_cast<int64_t>(n_tokens))
-                : k;
+            ggml_tensor * k = nullptr;
+            ggml_tensor * v = nullptr;
+            if (has_own_kv) {
+                k = ggml_rope_ext(c1, ggml_reshape_3d(c1, ggml_mul_mat(c1, lw.wk, xn), hd, nhkv, static_cast<int64_t>(n_tokens)),
+                                  pp, rf, hd, GGML_ROPE_TYPE_NEOX, 0, rbase, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                v = ggml_reshape_3d(c1, ggml_mul_mat(c1, lw.wv, xn), hd, nhkv, static_cast<int64_t>(n_tokens));
+            }
             ggml_backend_buffer_t b1 = ggml_backend_alloc_ctx_tensors(c1, exec_be_);
             if (!b1) { ggml_free(c1); err_out = "alloc failed for gemma4-assistant stage 1"; return SpecStatus::OutOfMemory; }
             ggml_backend_tensor_set(xl, cur_h.data(), 0, cur_h.size() * sizeof(float));
@@ -246,27 +265,37 @@ SpecStatus SpecDraftRunner::run_gemma4_step(
             ggml_context * g1 = ggml_init({ggml_tensor_overhead() * 48u + ggml_graph_overhead() + 4096u, nullptr, true});
             ggml_cgraph * gf1 = ggml_new_graph(g1);
             ggml_build_forward_expand(gf1, q);
-            ggml_build_forward_expand(gf1, k);
-            ggml_build_forward_expand(gf1, v);
+            if (has_own_kv) {
+                ggml_build_forward_expand(gf1, k);
+                ggml_build_forward_expand(gf1, v);
+            }
             const ggml_status s1 = ggml_backend_graph_compute(exec_be_, gf1);
             if (s1 == GGML_STATUS_SUCCESS) {
                 ggml_backend_tensor_get(q, q_out.data(), 0, q_out.size() * sizeof(float));
-                ggml_backend_tensor_get(k, k_new.data(), 0, k_new.size() * sizeof(float));
-                ggml_backend_tensor_get(v, v_new.data(), 0, v_new.size() * sizeof(float));
+                if (has_own_kv) {
+                    ggml_backend_tensor_get(k, k_new.data(), 0, k_new.size() * sizeof(float));
+                    ggml_backend_tensor_get(v, v_new.data(), 0, v_new.size() * sizeof(float));
+                }
             }
             ggml_free(g1);
             ggml_backend_buffer_free(b1);
             ggml_free(c1);
             if (s1 != GGML_STATUS_SUCCESS) { err_out = "gemma4-assistant stage 1 compute failed"; return SpecStatus::InternalError; }
         }
-        for (size_t i = 0; i < n_tokens; ++i) {
-            const size_t dst = static_cast<size_t>(positions[i]) * static_cast<size_t>(kv_stride);
-            std::memcpy(skv.k[static_cast<size_t>(il)].data() + dst, k_new.data() + i * static_cast<size_t>(kv_stride), static_cast<size_t>(kv_stride) * sizeof(float));
-            std::memcpy(skv.v[static_cast<size_t>(il)].data() + dst, v_new.data() + i * static_cast<size_t>(kv_stride), static_cast<size_t>(kv_stride) * sizeof(float));
-        }
         const size_t kv_elems = static_cast<size_t>(n_kv_total) * static_cast<size_t>(kv_stride);
-        std::vector<float> k_all(skv.k[static_cast<size_t>(il)].begin(), skv.k[static_cast<size_t>(il)].begin() + static_cast<std::ptrdiff_t>(kv_elems));
-        std::vector<float> v_all(skv.v[static_cast<size_t>(il)].begin(), skv.v[static_cast<size_t>(il)].begin() + static_cast<std::ptrdiff_t>(kv_elems));
+        std::vector<float> k_all, v_all;
+        if (has_own_kv) {
+            for (size_t i = 0; i < n_tokens; ++i) {
+                const size_t dst = static_cast<size_t>(positions[i]) * static_cast<size_t>(kv_stride);
+                std::memcpy(skv.k[static_cast<size_t>(il)].data() + dst, k_new.data() + i * static_cast<size_t>(kv_stride), static_cast<size_t>(kv_stride) * sizeof(float));
+                std::memcpy(skv.v[static_cast<size_t>(il)].data() + dst, v_new.data() + i * static_cast<size_t>(kv_stride), static_cast<size_t>(kv_stride) * sizeof(float));
+            }
+            k_all.assign(skv.k[static_cast<size_t>(il)].begin(), skv.k[static_cast<size_t>(il)].begin() + static_cast<std::ptrdiff_t>(kv_elems));
+            v_all.assign(skv.v[static_cast<size_t>(il)].begin(), skv.v[static_cast<size_t>(il)].begin() + static_cast<std::ptrdiff_t>(kv_elems));
+        } else {
+            k_all.assign(skv_ext.k, skv_ext.k + kv_elems);
+            v_all.assign(skv_ext.v, skv_ext.v + kv_elems);
+        }
         std::vector<float> next_h(cur_h.size());
         ggml_context * c2 = ggml_init({ggml_tensor_overhead() * 96u + 8192u, nullptr, true});
         ggml_tensor * xl = ggml_new_tensor_2d(c2, GGML_TYPE_F32, ne, static_cast<int64_t>(n_tokens));

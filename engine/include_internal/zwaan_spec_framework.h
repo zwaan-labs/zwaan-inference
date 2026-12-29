@@ -266,6 +266,10 @@ struct DFlash2Info {
     int32_t              conv_group_size   = 0;
     int32_t              selector_rank     = 0;
     int32_t              selector_top_k    = 0;
+    int32_t              mask_token_id     = -1;
+    bool                 causal            = true;
+    int32_t              sliding_window    = 0;
+    int32_t              rope_sections[4]  = {0, 0, 0, 0};
     bool                 softcap_post      = false;
     bool                 has_own_tok_embd  = false;
     bool                 has_own_output    = false;
@@ -281,6 +285,7 @@ struct DFlash2Info {
     uint64_t             kv_bytes          = 0;
     uint64_t             scratch_bytes     = 0;
     std::vector<int32_t> target_layers;
+    std::vector<uint8_t> is_swa_layer;
 };
 
 // Inspect DFlash2 GGUF header without loading tensor payloads.

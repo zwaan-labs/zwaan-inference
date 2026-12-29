@@ -815,4 +815,55 @@ ExecResult Qwen2Runner::eval_ubatch(
     return {ExecStatus::Ok, {}};
 }
 
+ExecResult Qwen2Runner::rollback_recurrent_tx(RecurrentTxHandle & tx, int32_t pos_min) {
+    if (invalidated_.load(std::memory_order_acquire)) {
+        recr_.commit_seq_tx(tx);
+        return {ExecStatus::ContextInvalid, "invalidated context cannot roll back recurrent tx"};
+    }
+    if (!is_hybrid_) {
+        return {ExecStatus::Unsupported, "rollback_recurrent_tx requires hybrid/recurrent context"};
+    }
+    if (!tx.valid || pos_min < 0 || pos_min != tx.prefix_len) {
+        return {ExecStatus::InvalidArgument, "recurrent tx invalid or prefix_len mismatch"};
+    }
+    const int32_t seq_id = tx.seq_id;
+    // Keep cached_decode_ alive across same-shape/same-tier rollbacks; clear only delta-mask cursors.
+    release_last_temp_graph();
+    cached_mask_pos_ = -2;
+    cached_mask_nkv_ = 0;
+    cached_mask_seq_id_ = -1;
+    cached_mask_paged_epoch_ = 0;
+    logits_generation_++;
+    n_outputs_ = 0;
+    output_seq_ids_.clear();
+    if (qsa_active_) { qsa_dirty_ = true; }
+    std::string rerr;
+    const RecurrentStatus rst = recr_.rollback_seq_tx(tx, &rerr);
+    if (rst != RecurrentStatus::Ok) {
+        if (rst == RecurrentStatus::IntegrityMismatch) {
+            invalidated_.store(true, std::memory_order_release);
+            stats_.context_invalid = true;
+            return {ExecStatus::ContextInvalid, rerr};
+        }
+        return {rst == RecurrentStatus::IncompatibleState ? ExecStatus::Unsupported : ExecStatus::InvalidArgument,
+                rerr.empty() ? recurrent_status_name(rst) : rerr};
+    }
+    if (!has_kv_) { return {ExecStatus::Ok, {}}; }
+    if (cfg_.paged_kv) {
+        std::string err;
+        if (pkv_.rollback_seq_range(seq_id, pos_min, -1, &err) != PagedKvStatus::Ok) {
+            invalidated_.store(true, std::memory_order_release);
+            stats_.context_invalid = true;
+            return {ExecStatus::ContextInvalid, "KV rollback failed after recurrent tx restore; context invalidated: " + err};
+        }
+        return {ExecStatus::Ok, {}};
+    }
+    if (kv_.rollback_seq_range(seq_id, pos_min, -1) != KvRollbackStatus::Ok) {
+        invalidated_.store(true, std::memory_order_release);
+        stats_.context_invalid = true;
+        return {ExecStatus::ContextInvalid, "KV rollback failed after recurrent tx restore; context invalidated"};
+    }
+    return {ExecStatus::Ok, {}};
+}
+
 } // namespace zwaan::native

@@ -374,6 +374,12 @@ public:
         int32_t                        seq_id,
         int32_t                        pos_min,
         const RecurrentStateSnapshot & snap);
+    RecurrentStatus begin_recurrent_tx(
+        int32_t             seq_id,
+        RecurrentTxHandle & tx,
+        std::string *       err_out = nullptr);
+    void       commit_recurrent_tx(RecurrentTxHandle & tx);
+    ExecResult rollback_recurrent_tx(RecurrentTxHandle & tx, int32_t pos_min);
     bool       has_shared_qsa_partial_tail(int32_t seq_id) const;
     int32_t    kv_pos_max(int32_t seq_id = 0) const;
     int32_t    kv_n_used() const;

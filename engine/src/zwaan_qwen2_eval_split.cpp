@@ -41,7 +41,8 @@ bool Qwen2Runner::try_eval_split_decode(
         int32_t                      rs_slot,
         const qsa::QsaKpoolPlan *    qsa_plan,
         RecurrentBatchPlan *         rplan) {
-    if (out_ids.size() != 1 || need_eval_cb || !expert_cache_ || !expert_cache_->active() ||
+    // Fail closed when hidden_capture is enabled so monolithic capture_hidden_states() always runs (S2 may add a split-decode capture hook).
+    if (hidden_capture_enabled_ || out_ids.size() != 1 || need_eval_cb || !expert_cache_ || !expert_cache_->active() ||
         (cfg_.paged_kv && pplan.exec_tier != KvTier::Gpu) ||
         (!cfg_.paged_kv && !kv_.on_gpu())) {
         return false;
@@ -375,7 +376,8 @@ bool Qwen2Runner::try_eval_split_prefill(
         const std::function<void()> & release_pins_only,
         bool &                       plan_settled,
         ExecResult &                 out_res) {
-    if (n_tokens <= 1 || n_tokens > cfg_.n_ubatch || need_eval_cb || is_hybrid_ || qsa_active_ ||
+    // Fail closed when hidden_capture is enabled so monolithic capture_hidden_states() always runs (S2 may add a split-prefill capture hook).
+    if (hidden_capture_enabled_ || n_tokens <= 1 || n_tokens > cfg_.n_ubatch || need_eval_cb || is_hybrid_ || qsa_active_ ||
         !split_exec_ || !expert_cache_ || !expert_cache_->active() ||
         n_kv > split_exec_->max_mask_nkv() || (cfg_.paged_kv && pplan.exec_tier != KvTier::Gpu) ||
         (!cfg_.paged_kv && !kv_.on_gpu())) {

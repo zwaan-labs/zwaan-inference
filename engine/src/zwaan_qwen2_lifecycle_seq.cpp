@@ -323,6 +323,22 @@ RecurrentStatus Qwen2Runner::save_recurrent_snapshot(
     return recr_.save_seq_snapshot(seq_id, out_snap, err_out);
 }
 
+RecurrentStatus Qwen2Runner::begin_recurrent_tx(int32_t seq_id, RecurrentTxHandle & tx, std::string * err_out) {
+    if (invalidated_.load(std::memory_order_acquire)) {
+        if (err_out) { *err_out = "invalidated context cannot open recurrent tx"; }
+        return RecurrentStatus::InternalError;
+    }
+    if (!is_hybrid_) {
+        if (err_out) { *err_out = "context has no recurrent state"; }
+        return RecurrentStatus::Unsupported;
+    }
+    return recr_.begin_seq_tx(seq_id, tx, err_out);
+}
+
+void Qwen2Runner::commit_recurrent_tx(RecurrentTxHandle & tx) {
+    recr_.commit_seq_tx(tx);
+}
+
 bool Qwen2Runner::has_shared_qsa_partial_tail(int32_t seq_id) const {
     if (!qsa_active_ || !cfg_.paged_kv || !pkv_.is_seq_active(seq_id)) { return false; }
     const int32_t used = pkv_.seq_n_used(seq_id);

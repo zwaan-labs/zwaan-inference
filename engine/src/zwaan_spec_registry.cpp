@@ -738,6 +738,7 @@ zwaan_status_t SpecSession::generate(
     std::vector<zwaan_pos_t> v_pos;
     std::vector<zwaan_seq_id_t> v_sids;
     std::vector<uint8_t> v_mask;
+    RecurrentTxHandle recr_tx{};
 
     zwaan_token_t next_tok = 0;
     if (!s_greedy_argmax(ctx_, -1, next_tok, st, err_out)) { return st; }
@@ -816,19 +817,22 @@ zwaan_status_t SpecSession::generate(
             v_pos[j + 1u]  = cur_pos + static_cast<zwaan_pos_t>(j + 1u);
         }
 
-        RecurrentStateSnapshot pre_snap{};
         if (is_recurrent) {
             const auto ts0 = std::chrono::steady_clock::now();
             std::string serr;
-            const auto rst = runner->save_recurrent_snapshot(seq_id, pre_snap, &serr);
-            const uint64_t snap_us = s_elapsed_us(ts0, std::chrono::steady_clock::now());
-            cost.xfer_us += snap_us;
-            stats_.xfer_us += snap_us;
+            const auto rst = runner->begin_recurrent_tx(seq_id, recr_tx, &serr);
+            const uint64_t tx_us = s_elapsed_us(ts0, std::chrono::steady_clock::now());
+            cost.xfer_us += tx_us;
+            stats_.xfer_us += tx_us;
             if (rst != RecurrentStatus::Ok) {
-                err_out = std::string("save_recurrent_snapshot failed: ") + serr;
+                err_out = std::string("begin_recurrent_tx failed: ") + serr;
                 return (rst == RecurrentStatus::Unsupported) ? ZWAAN_STATUS_UNSUPPORTED : ZWAAN_STATUS_INTERNAL_ERROR;
             }
         }
+        struct TxGuard {
+            Qwen2Runner * r; RecurrentTxHandle & t; zwaan_pos_t pos; bool active;
+            ~TxGuard() { if (active) { (void)r->rollback_recurrent_tx(t, pos); } }
+        } tx_guard{runner, recr_tx, cur_pos, is_recurrent};
 
         zwaan_batch_view_t bv{};
         bv.struct_size = sizeof(zwaan_batch_view_t);
@@ -878,7 +882,8 @@ zwaan_status_t SpecSession::generate(
             if (!is_recurrent) {
                 rbs = zwaan_kv_rollback(ctx_, seq_id, rb_pos, -1);
             } else {
-                const auto rr = runner->rollback_seq_with_recurrent_snapshot(seq_id, cur_pos, pre_snap);
+                tx_guard.active = false;
+                const auto rr = runner->rollback_recurrent_tx(recr_tx, cur_pos);
                 if (!rr.ok()) {
                     err_out = rr.error;
                     rbs = zwaan_native_abi_detail::map_exec_status(rr.status);
@@ -912,6 +917,9 @@ zwaan_status_t SpecSession::generate(
             if (n_acc < k) {
                 st = do_rb(n_acc);
                 if (st != ZWAAN_STATUS_OK) { return st; }
+            } else if (is_recurrent) {
+                runner->commit_recurrent_tx(recr_tx);
+                tx_guard.active = false;
             }
             controller_.on_spec_step(dec.method, static_cast<int32_t>(k), n_acc, k, cost, used_comp);
             break;
@@ -919,6 +927,10 @@ zwaan_status_t SpecSession::generate(
         if (n_acc == k) {
             feed_hidden_drafters(v_toks.data(), v_pos.data(), k + 1u);
             if (!s_greedy_argmax(ctx_, static_cast<int32_t>(k), next_tok, st, err_out)) { return st; }
+            if (is_recurrent) {
+                runner->commit_recurrent_tx(recr_tx);
+                tx_guard.active = false;
+            }
             cur_pos += static_cast<zwaan_pos_t>(k + 1u);
         } else {
             st = do_rb(n_acc);

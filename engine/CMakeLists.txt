@@ -620,5 +620,19 @@ if(ZWAAN_BUILD_TESTS)
         target_compile_options(test_zwaan_spec_dflash2 PRIVATE ${ZWAAN_WARN_FLAGS})
     endif()
 # [Z10F-SPEC-C2-END]
+# [Z10F-HYBRID-BEGIN]
+    add_executable(test_zwaan_recurrent_tx "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_recurrent_tx.cpp")
+    target_include_directories(test_zwaan_recurrent_tx PRIVATE
+        "${ZWAAN_REPO_ROOT}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_recurrent_tx PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_recurrent_tx PRIVATE zwaan_native_ext zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_recurrent_tx PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+# [Z10F-HYBRID-END]
 # [Z10F-W4-NATIVE-EXT-END]
 endif()

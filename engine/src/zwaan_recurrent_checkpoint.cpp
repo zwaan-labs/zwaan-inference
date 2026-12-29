@@ -25,7 +25,179 @@ inline bool d2d_backup_env_enabled_ckpt() {
     return !(v && std::strcmp(v, "0") == 0);
 }
 
+inline void reset_tx_keep_cap(RecurrentTxHandle & tx) {
+    tx.valid            = false;
+    tx.on_gpu_shadow    = false;
+    tx.has_host_payload = false;
+    tx.seq_id           = -1;
+    tx.seq_gen          = 0;
+    tx.tier_epoch       = 0;
+    tx.prefix_len       = 0;
+    tx.token_ids_len    = 0;
+    tx.origin_store     = nullptr;
+    tx.isolation_domain.clear();
+}
+
 } // namespace
+
+RecurrentStatus RecurrentStateStore::begin_seq_tx(
+        int32_t             seq_id,
+        RecurrentTxHandle & tx,
+        std::string *       err_out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!allocated_ || seq_id < 0 || seq_id >= cfg_.n_seq_max || !seqs_[static_cast<size_t>(seq_id)].active) {
+        set_err(err_out, "inactive or invalid seq_id");
+        return RecurrentStatus::InactiveSequence;
+    }
+    const size_t su = static_cast<size_t>(seq_id);
+    if (tx.valid || tx_active_gen_[su] != 0u) {
+        set_err(err_out, "active recurrent transaction already open on handle or seq_id");
+        return RecurrentStatus::InvalidArgument;
+    }
+    reset_tx_keep_cap(tx);
+    const auto & sq = seqs_[su];
+    if (active_tier_ == KvTier::Gpu && d2d_backup_active_ && gpu_backend_) {
+        if (!copy_seq_shadow_locked(seq_id, /*save_to_shadow=*/true, err_out, /*sync_ops=*/false)) {
+            return RecurrentStatus::InternalError;
+        }
+        tx.on_gpu_shadow = true;
+        tx_owns_gpu_shadow_[su] = 1u;
+    } else {
+        if (!read_seq_bytes_locked(seq_id, tx.conv_scratch, tx.ssm_scratch, tx.ple_scratch, err_out)) {
+            return RecurrentStatus::InternalError;
+        }
+        tx.has_host_payload = true;
+    }
+    tx.seq_id        = seq_id;
+    tx.seq_gen       = sq.gen;
+    tx.tier_epoch    = tier_epoch_;
+    tx.prefix_len    = sq.n_used;
+    tx.token_ids_len = sq.token_ids.size();
+    tx.origin_store  = this;
+    if (sq.isolation_domain.empty()) {
+        char dom_buf[64];
+        const int n = std::snprintf(dom_buf, sizeof(dom_buf), "__private_seq_%d_g%u", seq_id, sq.gen);
+        tx.isolation_domain.assign(dom_buf, n > 0 ? static_cast<size_t>(n) : 0u);
+    } else {
+        tx.isolation_domain = sq.isolation_domain;
+    }
+    tx_active_gen_[su]   = sq.gen;
+    tx_active_epoch_[su] = tier_epoch_;
+    tx.valid             = true;
+    counters_.tx_backups += 1;
+    return RecurrentStatus::Ok;
+}
+
+void RecurrentStateStore::commit_seq_tx(RecurrentTxHandle & tx) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (tx.valid && allocated_ && tx.origin_store == this && tx.seq_id >= 0 && tx.seq_id < cfg_.n_seq_max) {
+        const size_t su = static_cast<size_t>(tx.seq_id);
+        if (tx_active_gen_[su] == tx.seq_gen && tx_active_epoch_[su] == tx.tier_epoch) {
+            tx_owns_gpu_shadow_[su] = 0u;
+            tx_active_gen_[su]      = 0u;
+            tx_active_epoch_[su]    = 0u;
+        }
+    }
+    reset_tx_keep_cap(tx);
+}
+
+RecurrentStatus RecurrentStateStore::rollback_seq_tx(RecurrentTxHandle & tx, std::string * err_out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const bool    was_valid    = tx.valid;
+    const bool    on_gpu       = tx.on_gpu_shadow;
+    const bool    has_host     = tx.has_host_payload;
+    const int32_t seq_id       = tx.seq_id;
+    const uint32_t seq_gen     = tx.seq_gen;
+    const uint64_t epoch       = tx.tier_epoch;
+    const int32_t prefix_len   = tx.prefix_len;
+    const size_t  tok_len      = tx.token_ids_len;
+    const void *  origin       = tx.origin_store;
+
+    auto release_owner = [&]() {
+        if (origin == this && allocated_ && seq_id >= 0 && seq_id < cfg_.n_seq_max) {
+            const size_t su = static_cast<size_t>(seq_id);
+            if (tx_active_gen_[su] == seq_gen && tx_active_epoch_[su] == epoch) {
+                tx_owns_gpu_shadow_[su] = 0u;
+                tx_active_gen_[su]      = 0u;
+                tx_active_epoch_[su]    = 0u;
+            }
+        }
+    };
+
+    if (!was_valid) {
+        reset_tx_keep_cap(tx);
+        set_err(err_out, "cannot roll back invalid recurrent transaction");
+        return RecurrentStatus::InvalidArgument;
+    }
+    if (!allocated_ || origin != this || seq_id < 0 || seq_id >= cfg_.n_seq_max ||
+        !seqs_[static_cast<size_t>(seq_id)].active) {
+        release_owner();
+        reset_tx_keep_cap(tx);
+        set_err(err_out, "inactive sequence or foreign store during recurrent transaction rollback");
+        return RecurrentStatus::IncompatibleState;
+    }
+    const size_t su = static_cast<size_t>(seq_id);
+    if (epoch != tier_epoch_) {
+        release_owner();
+        reset_tx_keep_cap(tx);
+        set_err(err_out, "recurrent tier migrated during active transaction; tx invalidated");
+        return RecurrentStatus::IncompatibleState;
+    }
+    auto & sq = seqs_[su];
+    if (sq.gen != seq_gen) {
+        release_owner();
+        reset_tx_keep_cap(tx);
+        set_err(err_out, "sequence generation mismatch during active transaction; tx invalidated");
+        return RecurrentStatus::IncompatibleState;
+    }
+    const bool dom_match = sq.isolation_domain.empty()
+        ? (tx.isolation_domain == default_domain_locked(seq_id, sq.gen))
+        : (tx.isolation_domain == sq.isolation_domain);
+    if (!dom_match) {
+        release_owner();
+        reset_tx_keep_cap(tx);
+        set_err(err_out, "isolation domain mismatch during active transaction; tx invalidated");
+        return RecurrentStatus::IncompatibleState;
+    }
+    if (prefix_len < 0 || tok_len > sq.token_ids.size()) {
+        release_owner();
+        reset_tx_keep_cap(tx);
+        set_err(err_out, "recurrent transaction metadata mismatch during rollback");
+        return RecurrentStatus::IntegrityMismatch;
+    }
+    if (on_gpu) {
+        if (active_tier_ != KvTier::Gpu || !d2d_backup_active_ || !gpu_backend_ || tx_owns_gpu_shadow_[su] == 0u) {
+            release_owner();
+            reset_tx_keep_cap(tx);
+            set_err(err_out, "GPU shadow backup unavailable during transaction rollback; tx invalidated");
+            return RecurrentStatus::IncompatibleState;
+        }
+        if (!copy_seq_shadow_locked(seq_id, /*save_to_shadow=*/false, err_out, /*sync_ops=*/false)) {
+            release_owner();
+            reset_tx_keep_cap(tx);
+            return RecurrentStatus::InternalError;
+        }
+    } else if (has_host) {
+        if (!write_seq_bytes_locked(seq_id, tx.conv_scratch, tx.ssm_scratch, tx.ple_scratch, err_out)) {
+            release_owner();
+            reset_tx_keep_cap(tx);
+            return RecurrentStatus::InternalError;
+        }
+    } else {
+        release_owner();
+        reset_tx_keep_cap(tx);
+        set_err(err_out, "recurrent transaction has no backing payload");
+        return RecurrentStatus::InternalError;
+    }
+    sq.n_used = prefix_len;
+    if (sq.token_ids.size() > tok_len) {
+        sq.token_ids.resize(tok_len);
+    }
+    release_owner();
+    reset_tx_keep_cap(tx);
+    counters_.tx_rollbacks += 1;
+    return RecurrentStatus::Ok;
+}
 
 RecurrentStatus RecurrentStateStore::save_seq_snapshot(
         int32_t                  seq_id,
@@ -272,6 +444,10 @@ RecurrentStatus RecurrentStateStore::fork_seq_state(
     auto & dst = seqs_[static_cast<size_t>(dst_seq_id)];
     if (dst.n_used != 0) {
         set_err(err_out, "destination sequence must be empty before recurrent fork");
+        return RecurrentStatus::InvalidArgument;
+    }
+    if (tx_active_gen_[static_cast<size_t>(dst_seq_id)] != 0u) {
+        set_err(err_out, "cannot fork into sequence with active recurrent transaction");
         return RecurrentStatus::InvalidArgument;
     }
     if (!src.isolation_domain.empty() && !dst.isolation_domain.empty() &&
@@ -552,6 +728,9 @@ RecurrentStatus RecurrentStateStore::migrate_all_tier(
     tier_bytes_ = new_bytes;
     d2d_backup_active_ = new_has_shadow;
     tier_epoch_ += 1;
+    std::fill(tx_owns_gpu_shadow_.begin(), tx_owns_gpu_shadow_.end(), uint8_t{0});
+    std::fill(tx_active_gen_.begin(), tx_active_gen_.end(), uint32_t{0});
+    std::fill(tx_active_epoch_.begin(), tx_active_epoch_.end(), uint64_t{0});
 
     for (const auto & sr : rows) {
         if (!write_seq_bytes_locked(sr.s, sr.c, sr.m, sr.p, err_out)) {

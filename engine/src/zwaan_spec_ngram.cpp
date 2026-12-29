@@ -204,6 +204,7 @@ zwaan_status_t ngram_generate(
     std::vector<zwaan_pos_t>   verify_pos;
     std::vector<zwaan_seq_id_t> verify_sids;
     std::vector<uint8_t>       verify_mask;
+    zwaan::native::RecurrentTxHandle recr_tx{};
 
     zwaan_token_t next_tok = 0;
     if (!greedy_argmax_view(ctx, -1, next_tok, st, err_out)) {
@@ -258,18 +259,24 @@ zwaan_status_t ngram_generate(
         bv.logits_mask = verify_mask.data();
         bv.n_tokens    = len;
 
-        zwaan::native::RecurrentStateSnapshot pre_snap{};
         if (is_recurrent) {
             std::string serr;
-            const auto rst = runner->save_recurrent_snapshot(seq_id, pre_snap, &serr);
+            const auto rst = runner->begin_recurrent_tx(seq_id, recr_tx, &serr);
             if (rst != zwaan::native::RecurrentStatus::Ok) {
-                err_out = std::string("save_recurrent_snapshot failed: ") +
+                err_out = std::string("begin_recurrent_tx failed: ") +
                           (serr.empty() ? zwaan::native::recurrent_status_name(rst) : serr);
                 return (rst == zwaan::native::RecurrentStatus::Unsupported)
                     ? ZWAAN_STATUS_UNSUPPORTED
                     : ZWAAN_STATUS_INTERNAL_ERROR;
             }
         }
+        struct TxGuard {
+            zwaan::native::Qwen2Runner *       r;
+            zwaan::native::RecurrentTxHandle & t;
+            zwaan_pos_t                        pos;
+            bool                               active;
+            ~TxGuard() { if (active) { (void)r->rollback_recurrent_tx(t, pos); } }
+        } tx_guard{runner, recr_tx, cur_pos, is_recurrent};
 
         const auto tv0 = std::chrono::steady_clock::now();
         st = zwaan_eval_batch(ctx, &bv);
@@ -316,9 +323,10 @@ zwaan_status_t ngram_generate(
                 stats.rollback_calls++;
                 return ZWAAN_STATUS_OK;
             }
-            const auto rr = runner->rollback_seq_with_recurrent_snapshot(seq_id, cur_pos, pre_snap);
+            tx_guard.active = false;
+            const auto rr = runner->rollback_recurrent_tx(recr_tx, cur_pos);
             if (!rr.ok()) {
-                err_out = std::string("recurrent snapshot rollback failed ") + ctx_label + ": " + rr.error;
+                err_out = std::string("recurrent tx rollback failed ") + ctx_label + ": " + rr.error;
                 return zwaan_native_abi_detail::map_exec_status(rr.status);
             }
             stats.rollback_calls++;
@@ -352,6 +360,9 @@ zwaan_status_t ngram_generate(
             if (n_acc < k) {
                 st = rollback_after_verify(n_acc, "on stop trim");
                 if (st != ZWAAN_STATUS_OK) { return st; }
+            } else if (is_recurrent) {
+                runner->commit_recurrent_tx(recr_tx);
+                tx_guard.active = false;
             }
             break;
         }
@@ -359,6 +370,10 @@ zwaan_status_t ngram_generate(
         if (n_acc == k) {
             if (!greedy_argmax_view(ctx, static_cast<int32_t>(k), next_tok, st, err_out)) {
                 return st;
+            }
+            if (is_recurrent) {
+                runner->commit_recurrent_tx(recr_tx);
+                tx_guard.active = false;
             }
             cur_pos += static_cast<zwaan_pos_t>(len);
         } else {

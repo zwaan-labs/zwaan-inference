@@ -89,15 +89,33 @@ struct RecurrentStateSnapshot {
     bool                  valid             = false;
 };
 
+struct RecurrentTxHandle {
+    bool                 valid            = false;
+    bool                 on_gpu_shadow    = false;
+    bool                 has_host_payload = false;
+    int32_t              seq_id           = -1;
+    uint32_t             seq_gen          = 0;
+    uint64_t             tier_epoch       = 0;
+    int32_t              prefix_len       = 0;
+    size_t               token_ids_len    = 0;
+    const void *         origin_store     = nullptr;
+    std::string          isolation_domain;
+    // Reusable host/VRAM-tight fallback scratch buffers (retained across steps; zero per-step realloc).
+    std::vector<uint8_t> conv_scratch;
+    std::vector<uint8_t> ssm_scratch;
+    std::vector<uint8_t> ple_scratch;
+};
+
 struct RecurrentBatchBackup {
-    int32_t              seq_id        = -1;
-    int32_t              prev_n_used   = 0;
-    size_t               prev_tok_len  = 0;
-    bool                 on_gpu_shadow = false;
+    int32_t              seq_id         = -1;
+    int32_t              prev_n_used    = 0;
+    size_t               prev_tok_len   = 0;
+    bool                 on_gpu_shadow  = false;
+    bool                 outer_tx_owned = false;
     std::vector<uint8_t> conv_bytes;
     std::vector<uint8_t> ssm_bytes;
     std::vector<uint8_t> ple_bytes;
-    uint64_t             checksum      = 0;
+    uint64_t             checksum       = 0;
 };
 
 struct RecurrentBatchPlan {
@@ -156,6 +174,7 @@ public:
 
     bool is_allocated() const { return allocated_; }
     bool has_gpu() const { return has_gpu_; }
+    bool d2d_backup_active() const { return d2d_backup_active_; }
     KvTier active_tier() const { return active_tier_; }
     int32_t n_seq_max() const { return cfg_.n_seq_max; }
     const RecurrentStoreConfig & config() const { return cfg_; }
@@ -190,6 +209,11 @@ public:
         bool                 skip_tx_backups = false);
     void            commit_batch_write(RecurrentBatchPlan & plan);
     RecurrentStatus abort_batch_write(RecurrentBatchPlan & plan, std::string * err_out = nullptr);
+
+    // Lightweight reusable speculative transaction (async GPU D2D shadow or reusable host scratch; zero FNV-1a).
+    RecurrentStatus begin_seq_tx(int32_t seq_id, RecurrentTxHandle & tx, std::string * err_out = nullptr);
+    void            commit_seq_tx(RecurrentTxHandle & tx);
+    RecurrentStatus rollback_seq_tx(RecurrentTxHandle & tx, std::string * err_out = nullptr);
 
     // Explicit snapshots & compatibility-checked prefix reuse.
     RecurrentStatus save_seq_snapshot(int32_t seq_id, RecurrentStateSnapshot & out_snap, std::string * err_out = nullptr) const;
@@ -287,7 +311,7 @@ private:
     };
 
     void sync_gpu_locked() const;
-    bool copy_seq_shadow_locked(int32_t seq_id, bool save_to_shadow, std::string * err_out);
+    bool copy_seq_shadow_locked(int32_t seq_id, bool save_to_shadow, std::string * err_out, bool sync_ops = true);
     RecurrentStatus copy_qsa_kpool_rows_locked(
         uint32_t      src_row_start,
         uint32_t      dst_row_start,
@@ -338,6 +362,10 @@ private:
     std::vector<BufferHandle>    handles_;
     std::vector<LayerBufs>       layers_;
     std::vector<SeqMeta>         seqs_;
+    std::vector<uint8_t>         tx_owns_gpu_shadow_;
+    std::vector<uint32_t>        tx_active_gen_;
+    std::vector<uint64_t>        tx_active_epoch_;
+    std::vector<uint8_t>         shadow_meta_scratch_;
     std::list<RecurrentStateSnapshot> checkpoints_; // LRU: front = newest
     uint64_t                     checkpoint_bytes_ = 0;
     RecurrentStats               counters_{};

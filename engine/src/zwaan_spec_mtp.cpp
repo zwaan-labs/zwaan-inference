@@ -621,7 +621,7 @@ MtpStatus NativeMtpExecutor::draft_step(
         err_out = aerr.empty() ? "failed to acquire MTP scratch buffer from ZwaanBufferPool" : aerr;
         return MtpStatus::OutOfMemory;
     }
-    info_.scratch_pool_bytes = std::max(info_.scratch_pool_bytes, sh.capacity);
+    info_.scratch_pool_bytes = std::max(info_.scratch_pool_bytes, static_cast<uint64_t>(sh.capacity));
     info_.mtp_ram_bytes      = info_.kv_bytes + info_.scratch_pool_bytes;
 
     struct ScratchGuard {

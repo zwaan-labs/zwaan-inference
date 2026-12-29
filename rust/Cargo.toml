@@ -14,7 +14,7 @@ repository = "https://github.com/zwaan-labs/zwaan-inference"
 authors = ["Muhammed Emin Çelik"]
 
 [workspace.dependencies]
-zwaan-core = { path = "crates/zwaan-core" }
+zwaan-core = { path = "crates/zwaan-core", version = "0.1.0-beta.6" }
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"

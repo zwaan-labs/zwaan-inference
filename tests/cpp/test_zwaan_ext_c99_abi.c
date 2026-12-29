@@ -124,6 +124,10 @@ static int check_no_forbidden_phdr(struct dl_phdr_info * info, size_t size, void
 #endif
 
 static int check_static_headers(void) {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4127)
+#endif
     if (ZWAAN_ENGINE_ABI_VERSION != 1u || ZWAAN_ENCODE_ABI_VERSION != 1u ||
         ZWAAN_ENCDEC_ABI_VERSION != 1u || ZWAAN_MM_ABI_VERSION != 1u ||
         ZWAAN_SPEC_ABI_VERSION != 1u || ZWAAN_SPEC_SESSION_ABI_VERSION != 2u ||
@@ -146,6 +150,9 @@ static int check_static_headers(void) {
         fprintf(stderr, "FAIL: extension POD struct size mismatch on LP64\n");
         return 1;
     }
+#endif
+#if defined(_MSC_VER)
+#pragma warning(pop)
 #endif
     return 0;
 }

@@ -109,9 +109,11 @@ HybridSplitPlan validate_hybrid_split_plan_caps(
         if (arch.hc.enabled && (!hc_attn_ok || !hc_ffn_ok)) {
             return fail("hybrid split executor missing HyperConn layer tensors");
         }
-        if (!lw.ffn_gate_inp || !lw.ffn_down_exps ||
-            (!lw.ffn_gate_up_exps && (!lw.ffn_gate_exps || !lw.ffn_up_exps))) {
-            return fail("hybrid split executor requires uniform MoE router + routed expert tensors");
+        const bool is_moe = (lw.ffn_gate_inp != nullptr);
+        const bool is_dense = (!is_moe && lw.ffn_gate && lw.ffn_up && lw.ffn_down);
+        if (!is_dense && (!is_moe || !lw.ffn_down_exps ||
+            (!lw.ffn_gate_up_exps && (!lw.ffn_gate_exps || !lw.ffn_up_exps)))) {
+            return fail("hybrid split executor requires dense FFN or MoE router + routed expert tensors");
         }
     }
 
@@ -167,9 +169,8 @@ uint64_t MoESplitHybridExecutor::estimate_vram_bytes(
     return align_up_sz_h(static_cast<size_t>(io + pre_ws + static_ws), 4096);
 }
 
-MoESplitHybridExecutor::~MoESplitHybridExecutor() { destroy(); }
-
 void MoESplitHybridExecutor::free_staging() {
+    free_batch_scratch();
     if (pre_moe_galloc_)    { ggml_gallocr_free(pre_moe_galloc_);    pre_moe_galloc_ = nullptr; }
     if (static_gpu_galloc_) { ggml_gallocr_free(static_gpu_galloc_); static_gpu_galloc_ = nullptr; }
     if (cpu_galloc_)        { ggml_gallocr_free(cpu_galloc_);        cpu_galloc_ = nullptr; }
@@ -585,6 +586,8 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
         return res;
     }
     const uint64_t t0 = now_us_hyb();
+    const bool tp = time_phases_;
+    auto ema_upd = [](double & ema, double sample) { ema = (ema <= 0.0) ? sample : (0.85 * ema + 0.15 * sample); };
     bool ple_prefetched = false;
     if (plan_.has_ple_ngram && ple_table_ && ple_table_->is_open() && plan_.ple_layer_idx > 0) {
         const uint64_t tp0 = now_us_hyb();
@@ -631,8 +634,16 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
     }
 
     uint64_t step_syncs = 0;
+    const int do_cap = prepare_tok_capture(inp.hidden_capture, &res.error);
+    if (do_cap < 0) { (void)drain_ple(nullptr); res.fallback_monolithic = true; return res; }
     const uint64_t cur_gen = cache_->arena_generation();
     if (built_arena_gen_ != cur_gen) {
+        if (has_failed_arena_gen_ && failed_arena_gen_ == cur_gen) {
+            (void)drain_ple(nullptr);
+            res.fallback_monolithic = true;
+            res.error = "hybrid split subgraph rebuild previously failed for current arena generation";
+            return res;
+        }
         ggml_backend_synchronize(gpu_backend_);
         step_syncs++;
         if (!build_static_subgraphs()) {
@@ -645,6 +656,8 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
             res.error = "failed rebuilding hybrid split static subgraphs";
             return res;
         }
+        has_failed_arena_gen_ = false;
+        failed_arena_gen_ = 0;
     }
 
     const int32_t q_np = (qsa_active_ && inp.qsa_plan) ? static_cast<int32_t>(inp.qsa_plan->n_pool) : 0;
@@ -666,6 +679,7 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
     bool gpu_submitted = false;
     bool state_mutated = false;
     int32_t pending_hit_slots = 0;
+    int32_t global_hit_slots[32]{};
     auto fail_step = [&](bool aborted, const std::string & msg) -> HybridSplitStepResult {
         (void)drain_ple(nullptr);
         if (gpu_submitted && gpu_backend_) {
@@ -673,10 +687,11 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
             step_syncs++;
         }
         if (pending_hit_slots > 0) {
-            cache_->release_acquired_slots(h_hit_slots_, pending_hit_slots, nullptr, inp.step_id, false);
+            cache_->release_acquired_slots(global_hit_slots, pending_hit_slots, nullptr, inp.step_id, false);
             pending_hit_slots = 0;
         }
         timers_.sync_calls += step_syncs;
+        split_timers_.sync_calls += step_syncs;
         res.ok = false;
         res.aborted = aborted;
         res.state_mutated = state_mutated;
@@ -703,9 +718,18 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
     }
 
     // Upload initial HyperConn state [n_embd, hc, 1] + position/KV/recurrent/QSA inputs.
+    const uint64_t temb0 = tp ? now_us_hyb() : 0;
     const size_t embd_b = static_cast<size_t>(n_embd_) * sizeof(float);
     for (int64_t c = 0; c < hc_; ++c) {
         std::memcpy(h_hc_init_ + static_cast<size_t>(c) * n_embd_, inp.embd_host_f32, embd_b);
+    }
+    if (inp.hidden_capture) {
+        for (auto & sp : *inp.hidden_capture) {
+            if (sp.dst && sp.layer == -4) {
+                sp.n_embd = n_embd_; sp.n_tokens = 1;
+                sp.dst->assign(inp.embd_host_f32, inp.embd_host_f32 + static_cast<size_t>(n_embd_));
+            }
+        }
     }
     if (model_->arch().rope_mode == RopeMode::Imrope) {
         h_pos_[0] = inp.pos_val; h_pos_[1] = inp.pos_val; h_pos_[2] = inp.pos_val; h_pos_[3] = 0;
@@ -743,7 +767,12 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
         if (!pt) { err = "missing per_layer_tok_embd"; return false; }
         const int64_t n_elems = static_cast<int64_t>(ple_f32_host_.size());
         if (pt->type == GGML_TYPE_F32) {
-            std::memcpy(ple_f32_host_.data(), ple_raw_host_.data(), static_cast<size_t>(n_elems) * sizeof(float));
+            const size_t need_bytes = static_cast<size_t>(n_elems) * sizeof(float);
+            if (ple_raw_host_.size() < need_bytes) {
+                err = "PLE raw host buffer smaller than expected F32 payload";
+                return false;
+            }
+            std::memcpy(ple_f32_host_.data(), ple_raw_host_.data(), need_bytes);
         } else {
             const ggml_type_traits * tr = ggml_get_type_traits(pt->type);
             if (!tr || !tr->to_float) {
@@ -763,10 +792,12 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
         }
     }
 
+    if (tp) { split_timers_.embd_h2d_us += now_us_hyb() - temb0; }
     cache_->begin_decode_step(inp.step_id);
     int32_t miss_ids[32];
     float   miss_w[32];
 
+    const uint64_t tr0 = tp ? now_us_hyb() : 0;
     if (!ggml_gallocr_alloc_graph(pre_moe_galloc_, pre_0_.gf) ||
         ggml_gallocr_get_buffer_size(pre_moe_galloc_, 0) != pre_moe_buf_size_) {
         return fail_step(false, "hybrid pre_0 gallocr invariant violated");
@@ -775,9 +806,16 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
     if (ggml_backend_graph_compute_async(gpu_backend_, pre_0_.gf) != GGML_STATUS_SUCCESS) {
         return fail_step(false, "hybrid pre_0 GPU compute failed");
     }
+    const uint64_t td2h0 = tp ? now_us_hyb() : 0;
     ggml_backend_tensor_get_async(gpu_backend_, io_d2h_pkt_, h_d2h_pkt_, 0, d2h_pkt_bytes_);
     ggml_backend_synchronize(gpu_backend_);
     step_syncs++;
+    if (tp) {
+        const uint64_t sdt = now_us_hyb() - td2h0;
+        ema_upd(pre_only_ema_us_, static_cast<double>(sdt));
+        split_timers_.router_sync_us += td2h0 - tr0;
+        split_timers_.act_d2h_us += sdt;
+    }
 
     const int32_t n_layers = plan_.n_layers;
     const int32_t n_used = plan_.n_expert_used;
@@ -786,36 +824,58 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
             return fail_step(true, "hybrid split decode cancelled");
         }
         const size_t li = static_cast<size_t>(il);
+        const uint8_t lmode = (li < layer_mode_.size()) ? layer_mode_[li] : 1u;
+        const int32_t gid = (li < layer_group_id_.size()) ? layer_group_id_[li] : -1;
         const bool has_sh = (li < layer_has_shared_ffn_.size() && layer_has_shared_ffn_[li] != 0);
         if (model_->arch().is_recurrent_at(il)) { timers_.gdn_layers_exec++; }
         else if (qsa_active_) { timers_.qsa_layers_exec++; }
         if (plan_.has_hyperconn) { timers_.hc_mix_ops += 2; }
 
+        const uint64_t tpart0 = tp ? now_us_hyb() : 0;
         int32_t n_hit = 0, n_miss = 0;
-        for (int32_t j = 0; j < n_used; ++j) {
-            const int32_t eid = h_topk_[j];
-            const float   w   = h_weights_[j];
-            const int32_t slot = cache_->lookup_and_acquire(il, eid, true);
-            if (slot >= 0) {
-                h_hit_slots_[n_hit] = slot;
-                h_hit_weights_[n_hit] = w;
-                n_hit++;
-            } else {
-                miss_ids[static_cast<size_t>(n_miss)] = eid;
-                miss_w[static_cast<size_t>(n_miss)] = w;
-                n_miss++;
+        if (lmode == 1u && gid >= 0) {
+            for (int32_t j = 0; j < n_used; ++j) {
+                const int32_t eid = h_topk_[j];
+                const float   w   = h_weights_[j];
+                const int32_t slot = cache_->lookup_and_acquire(il, eid, true);
+                if (slot >= 0) {
+                    global_hit_slots[n_hit] = slot;
+                    h_hit_slots_[n_hit] = static_cast<int32_t>(cache_->arena_slot_index(slot));
+                    h_hit_weights_[n_hit] = w;
+                    n_hit++;
+                } else {
+                    miss_ids[static_cast<size_t>(n_miss)] = eid;
+                    miss_w[static_cast<size_t>(n_miss)] = w;
+                    n_miss++;
+                }
             }
+            pending_hit_slots = n_hit;
+        } else if (lmode == 2u) {
+            n_hit = n_used;
+        } else if (lmode == 3u) {
+            for (int32_t j = 0; j < n_used; ++j) {
+                miss_ids[static_cast<size_t>(j)] = h_topk_[j];
+                miss_w[static_cast<size_t>(j)] = h_weights_[j];
+            }
+            n_miss = n_used;
         }
-        pending_hit_slots = n_hit;
 
+        if (tp) { split_timers_.partition_us += now_us_hyb() - tpart0; }
+        const uint64_t tgl0 = tp ? now_us_hyb() : 0;
         ggml_cgraph * branch_gf = nullptr;
-        if (n_hit > 0) {
+        if (lmode == 0u || lmode == 2u) {
+            branch_gf = branch_[li][0].gf;
+            if (lmode == 2u) { timers_.moe_hit_launches++; if (tp) { split_timers_.hit_launches++; } }
+            if (tp && has_sh) { split_timers_.shared_ffn_launches++; }
+        } else if (lmode == 1u && n_hit > 0) {
             const size_t hs = static_cast<size_t>(n_hit);
             ggml_backend_tensor_set_async(gpu_backend_, io_hit_pkt_[hs], h_hit_pkt_, 0, hit_pkt_bytes_[hs]);
-            branch_gf = has_sh ? branch_[li][hs].gf : hit_experts_[hs].gf;
+            branch_gf = has_sh ? branch_[li][hs].gf : hit_experts_g_[static_cast<size_t>(gid)][hs].gf;
             timers_.moe_hit_launches++;
+            if (tp) { split_timers_.hit_launches++; if (has_sh) { split_timers_.shared_ffn_launches++; } }
         } else if (has_sh) {
             branch_gf = branch_[li][0].gf;
+            if (tp) { split_timers_.shared_ffn_launches++; }
         }
         if (branch_gf) {
             if (!ggml_gallocr_alloc_graph(static_gpu_galloc_, branch_gf) ||
@@ -824,11 +884,15 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
                 return fail_step(false, "hybrid GPU branch compute failed");
             }
         }
+        const uint64_t tgl1 = tp ? now_us_hyb() : 0;
+        if (tp) { split_timers_.gpu_branch_launch_us += tgl1 - tgl0; }
         if (!overlap_cpu_gpu_ && branch_gf) {
             ggml_backend_synchronize(gpu_backend_);
             step_syncs++;
+            if (tp) { const uint64_t sdt = now_us_hyb() - tgl1; split_timers_.gpu_branch_serial_us += sdt; ema_upd(branch_no_cpu_ema_us_, static_cast<double>(sdt)); }
         }
 
+        const uint64_t tcpu0 = tp ? now_us_hyb() : 0;
         if (n_miss > 0) {
             const size_t ms = static_cast<size_t>(n_miss);
             std::memcpy(c_moe_in_->data, h_moe_in_, embd_b);
@@ -840,18 +904,25 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
             }
             std::memcpy(h_miss_sum_, c_miss_sum_->data, embd_b);
             timers_.moe_miss_launches++;
+            if (tp) { split_timers_.miss_launches++; }
         }
+        const uint64_t tcpu_dt = tp ? (now_us_hyb() - tcpu0) : 0;
+        if (tp) { split_timers_.cpu_miss_us += tcpu_dt; }
 
         if (pending_hit_slots > 0) {
-            cache_->release_acquired_slots(h_hit_slots_, pending_hit_slots, nullptr, inp.step_id, true);
+            cache_->release_acquired_slots(global_hit_slots, pending_hit_slots, nullptr, inp.step_id, true);
             pending_hit_slots = 0;
         }
-        cache_->observe_layer_decode(il, h_topk_, n_used, n_hit, inp.step_id);
+        if (lmode == 1u || lmode == 3u) {
+            cache_->observe_layer_decode(il, h_topk_, n_used, n_hit, inp.step_id);
+        }
+        if (do_cap > 0) { snapshot_tok_trace(lmode, n_used); }
 
+        const uint64_t tj0 = tp ? now_us_hyb() : 0;
         if (n_miss > 0) {
             ggml_backend_tensor_set_async(gpu_backend_, io_miss_sum_, h_miss_sum_, 0, embd_b);
         }
-        const size_t pmode = (n_hit == 0) ? 0u : ((n_miss == 0) ? 1u : 2u);
+        const size_t pmode = (lmode == 0u) ? 0u : ((n_hit == 0) ? 0u : ((n_miss == 0) ? 1u : 2u));
         if (il + 1 < n_layers) {
             // Wait & upload Layer-(il+1) PLE bytes RIGHT BEFORE post_pre_[il] launches (maximizes blk.0 overlap!).
             if (plan_.has_ple_ngram && (il + 1) == plan_.ple_layer_idx && io_ple_raw_) {
@@ -865,9 +936,22 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
                 ggml_backend_graph_compute_async(gpu_backend_, post_pre_[li][pmode].gf) != GGML_STATUS_SUCCESS) {
                 return fail_step(false, "hybrid post_pre GPU compute failed");
             }
+            const uint64_t td0 = tp ? now_us_hyb() : 0;
             ggml_backend_tensor_get_async(gpu_backend_, io_d2h_pkt_, h_d2h_pkt_, 0, d2h_pkt_bytes_);
             ggml_backend_synchronize(gpu_backend_);
             step_syncs++;
+            if (tp) {
+                const uint64_t sdt = now_us_hyb() - td0;
+                split_timers_.join_h2d_launch_us += td0 - tj0;
+                split_timers_.act_d2h_us += sdt;
+                if (n_miss == 0 && branch_gf && pre_only_ema_us_ > 0.0) {
+                    ema_upd(branch_no_cpu_ema_us_, std::max(0.0, static_cast<double>(sdt) - pre_only_ema_us_));
+                }
+                if (overlap_cpu_gpu_ && n_miss > 0 && branch_gf) {
+                    split_timers_.overlap_eff_den_us += static_cast<double>(tcpu_dt);
+                    if (branch_no_cpu_ema_us_ > 0.0) { split_timers_.overlap_eff_num_us += std::min(static_cast<double>(tcpu_dt), branch_no_cpu_ema_us_); }
+                }
+            }
         } else {
             if (!ggml_gallocr_alloc_graph(static_gpu_galloc_, post_lm_[pmode].gf) ||
                 ggml_gallocr_get_buffer_size(static_gpu_galloc_, 0) != static_gpu_buf_size_ ||
@@ -884,12 +968,23 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
             }
             ggml_backend_synchronize(gpu_backend_);
             step_syncs++;
+            if (tp) {
+                split_timers_.lm_head_sync_us += now_us_hyb() - tj0;
+                if (overlap_cpu_gpu_ && n_miss > 0 && branch_gf) {
+                    split_timers_.overlap_eff_den_us += static_cast<double>(tcpu_dt);
+                    if (branch_no_cpu_ema_us_ > 0.0) { split_timers_.overlap_eff_num_us += std::min(static_cast<double>(tcpu_dt), branch_no_cpu_ema_us_); }
+                }
+            }
         }
+        if (do_cap > 0) { capture_tok_layer_out(il, inp.hidden_capture, lmode, n_used); }
     }
 
     timers_.sync_calls += step_syncs;
-    timers_.total_decode_us += (now_us_hyb() - t0);
+    split_timers_.sync_calls += step_syncs;
+    const uint64_t total_dt = now_us_hyb() - t0;
+    timers_.total_decode_us += total_dt;
     timers_.eval_tokens++;
+    if (tp) { split_timers_.total_decode_us += total_dt; split_timers_.eval_tokens++; }
     res.sync_calls = step_syncs;
     res.ok = true;
     res.state_mutated = true;

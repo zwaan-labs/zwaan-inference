@@ -1,0 +1,447 @@
+"""Dynamic library discovery, Windows CUDA 12/13 diagnostics, and 47-symbol C ABI binding."""
+
+from __future__ import annotations
+
+import ctypes
+import importlib.util
+import os
+import platform
+from pathlib import Path
+from typing import List, Optional, Tuple, Union
+
+from ._native_abi import (
+    _ABORT_CALLBACK_FN,
+    _BatchView,
+    _ChatMessage,
+    _ContextParams,
+    _DeviceInfo,
+    _EngineCapabilities,
+    _EngineParams,
+    _ExecStats,
+    _LogitsView,
+    _ModelInfo,
+    _ModelParams,
+    _PagedKvParams,
+    _PagedKvStats,
+    _SamplingExParams,
+    _SamplingParams,
+    _Telemetry,
+)
+
+_IS_WINDOWS = os.name == "nt" or platform.system().lower().startswith("win")
+_IS_MACOS = platform.system().lower() == "darwin"
+_NATIVE_LIB_NAMES: Tuple[str, ...] = (
+    ("zwaan_native_engine.dll",)
+    if _IS_WINDOWS
+    else (
+        ("libzwaan_native_engine.dylib", "libzwaan_native_engine.1.dylib")
+        if _IS_MACOS
+        else ("libzwaan_native_engine.so", "libzwaan_native_engine.so.1")
+    )
+)
+_CUDA_PLUGIN_NAMES: Tuple[str, ...] = (
+    ("ggml-cuda.dll",)
+    if _IS_WINDOWS
+    else (() if _IS_MACOS else ("libggml-cuda.so", "libggml-cuda.so.1"))
+)
+_METAL_PLUGIN_NAMES: Tuple[str, ...] = (
+    ("libggml-metal.so", "libggml-metal.dylib") if _IS_MACOS else ()
+)
+_DLL_DIR_HANDLES: List[object] = []
+
+_REQUIRED_CUDA12_DLLS: Tuple[str, ...] = (
+    "cudart64_12.dll",
+    "cublasLt64_12.dll",
+    "cublas64_12.dll",
+)
+_REQUIRED_CUDA13_DLLS: Tuple[str, ...] = (
+    "cudart64_13.dll",
+    "cublasLt64_13.dll",
+    "cublas64_13.dll",
+)
+_DEFAULT_WIN_CUDA_ROOT = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+
+
+def _add_dll_search_dir(path: Path) -> None:
+    if not _IS_WINDOWS or not path.is_dir():
+        return
+    add_dir = getattr(os, "add_dll_directory", None)
+    if add_dir is None:
+        return
+    try:
+        _DLL_DIR_HANDLES.append(add_dir(str(path)))
+    except OSError:
+        pass
+
+
+def _bundled_lib_dir() -> Path:
+    return Path(__file__).resolve().parent / "_lib"
+
+
+def native_library_path(explicit_path: Optional[Union[str, Path]] = None) -> Optional[Path]:
+    """Return the first discovered path to the native engine library, or `None`."""
+    if explicit_path is not None:
+        return Path(explicit_path)
+    env_val = os.environ.get("ZWAAN_NATIVE_ENGINE_LIB", "").strip()
+    if env_val:
+        return Path(env_val)
+    lib_dir = _bundled_lib_dir()
+    for name in _NATIVE_LIB_NAMES:
+        cand = lib_dir / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _cuda_plugin_lib_dirs(lib_dir: Path) -> List[Path]:
+    """Return directories that contain the GGML CUDA plugin (bundled or `zwaan-inference-cuda`)."""
+    if not _CUDA_PLUGIN_NAMES:
+        return []
+    dirs: List[Path] = []
+    candidates: List[Path] = [lib_dir, lib_dir.parent.parent / "zwaan_cuda" / "_lib"]
+    spec = importlib.util.find_spec("zwaan_cuda")
+    if spec and spec.submodule_search_locations:
+        for loc in spec.submodule_search_locations:
+            candidates.append(Path(loc) / "_lib")
+    for cand in candidates:
+        if cand.is_dir() and cand not in dirs and any((cand / n).exists() for n in _CUDA_PLUGIN_NAMES):
+            dirs.append(cand)
+    return dirs
+
+
+def _metal_plugin_lib_dirs(
+    lib_dir: Path, *, plugin_names: Optional[Tuple[str, ...]] = None
+) -> List[Path]:
+    """Return directories containing the GGML Metal backend plugin on macOS."""
+    names = _METAL_PLUGIN_NAMES if plugin_names is None else plugin_names
+    if not names or os.environ.get("ZWAAN_DISABLE_METAL") == "1":
+        return []
+    dirs: List[Path] = []
+    candidates: List[Path] = [lib_dir, lib_dir.parent.parent / "zwaan_metal" / "_lib"]
+    for cand in candidates:
+        if cand.is_dir() and cand not in dirs and any((cand / n).exists() for n in names):
+            dirs.append(cand)
+    return dirs
+
+
+def _parse_cuda_version_tuple(dirname: str) -> Optional[Tuple[int, ...]]:
+    """Parse directory names like 'v12.8' or 'v12.10.1' into numeric tuples."""
+    raw = dirname.strip()
+    if raw.startswith(("v", "V")):
+        raw = raw[1:]
+    parts = raw.split(".")
+    if not parts or not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def _has_dlls(directory: Path, dlls: Tuple[str, ...]) -> bool:
+    return directory.is_dir() and all((directory / name).is_file() for name in dlls)
+
+
+def _has_required_cuda12_dlls(directory: Path) -> bool:
+    return _has_dlls(directory, _REQUIRED_CUDA12_DLLS)
+
+
+def _detect_cuda13_runtime_dirs(
+    cuda_root: Optional[Path] = None,
+    cuda_path_env: Optional[str] = None,
+    path_env: Optional[str] = None,
+) -> List[Path]:
+    """Detect Windows CUDA 13.x runtime directories (`bin\\x64` or `bin`) for diagnostics only."""
+    found: List[Path] = []
+    env_cuda = (os.environ.get("CUDA_PATH", "") if cuda_path_env is None else cuda_path_env).strip()
+    if env_cuda:
+        for rel in ("bin/x64", "bin"):
+            cand = Path(env_cuda) / rel
+            if _has_dlls(cand, _REQUIRED_CUDA13_DLLS) and cand not in found:
+                found.append(cand)
+    env_path = os.environ.get("PATH", "") if path_env is None else path_env
+    for seg in env_path.split(";"):
+        seg = seg.strip()
+        if not seg:
+            continue
+        cand = Path(seg)
+        if _has_dlls(cand, _REQUIRED_CUDA13_DLLS) and cand not in found:
+            found.append(cand)
+    root = _DEFAULT_WIN_CUDA_ROOT if cuda_root is None else cuda_root
+    if root.is_dir():
+        cands: List[Tuple[Tuple[int, ...], Path]] = []
+        for child in root.iterdir():
+            if not child.is_dir():
+                continue
+            ver = _parse_cuda_version_tuple(child.name)
+            if ver is None or ver[0] != 13:
+                continue
+            for rel in ("bin/x64", "bin"):
+                cand = child / rel
+                if _has_dlls(cand, _REQUIRED_CUDA13_DLLS):
+                    cands.append((ver, cand))
+                    break
+        cands.sort(key=lambda item: item[0], reverse=True)
+        for _, cand in cands:
+            if cand not in found:
+                found.append(cand)
+    return found
+
+
+def _diagnose_windows_cuda_runtime(
+    cuda_root: Optional[Path] = None,
+    cuda_path_env: Optional[str] = None,
+    path_env: Optional[str] = None,
+) -> Optional[str]:
+    """Return explicit side-by-side CUDA 12/13 guidance when CUDA 12 DLLs are missing."""
+    if _discover_cuda_runtime_dirs(cuda_root=cuda_root, cuda_path_env=cuda_path_env, path_env=path_env):
+        return None
+    cuda13_dirs = _detect_cuda13_runtime_dirs(cuda_root=cuda_root, cuda_path_env=cuda_path_env, path_env=path_env)
+    if not cuda13_dirs:
+        return None
+    joined = ", ".join(str(d) for d in cuda13_dirs)
+    return (
+        f"CUDA 12.x DLLs not found, but CUDA 13.x (*_13.dll) was detected at: {joined}. "
+        "Zwaan CUDA 12.8 builds are NOT binary-compatible with CUDA 13.x; install CUDA 12.8 "
+        "side-by-side and point CUDA_PATH to the v12.8 directory."
+    )
+
+
+def _discover_cuda_runtime_dirs(
+    cuda_root: Optional[Path] = None,
+    cuda_path_env: Optional[str] = None,
+    path_env: Optional[str] = None,
+) -> List[Path]:
+    """Locate compatible user-installed NVIDIA CUDA runtime dirs.
+
+    On Windows, strictly validates all required CUDA 12.x DLLs so CUDA 13.x or incomplete
+    directories are never added to AddDllDirectory/PATH.
+    """
+    search_dirs: List[Path] = []
+    if _IS_WINDOWS:
+        for mod_name in ("nvidia.cuda_runtime", "nvidia.cublas"):
+            try:
+                spec = importlib.util.find_spec(mod_name)
+            except ModuleNotFoundError:
+                spec = None
+            if spec and spec.submodule_search_locations:
+                for loc in spec.submodule_search_locations:
+                    cand = Path(loc) / "bin"
+                    if (
+                        cand.is_dir()
+                        and any((cand / name).is_file() for name in _REQUIRED_CUDA12_DLLS)
+                        and cand not in search_dirs
+                    ):
+                        search_dirs.append(cand)
+
+        env_cuda = (os.environ.get("CUDA_PATH", "") if cuda_path_env is None else cuda_path_env).strip()
+        if env_cuda:
+            cand = Path(env_cuda) / "bin"
+            if _has_required_cuda12_dlls(cand) and cand not in search_dirs:
+                search_dirs.append(cand)
+
+        env_path = os.environ.get("PATH", "") if path_env is None else path_env
+        for seg in env_path.split(";"):
+            seg = seg.strip()
+            if not seg:
+                continue
+            cand = Path(seg)
+            if _has_required_cuda12_dlls(cand) and cand not in search_dirs:
+                search_dirs.append(cand)
+
+        root = _DEFAULT_WIN_CUDA_ROOT if cuda_root is None else cuda_root
+        if root.is_dir():
+            candidates: List[Tuple[Tuple[int, ...], Path]] = []
+            for child in root.iterdir():
+                if not child.is_dir():
+                    continue
+                ver = _parse_cuda_version_tuple(child.name)
+                if ver is None or ver[0] != 12:
+                    continue
+                cand = child / "bin"
+                if _has_required_cuda12_dlls(cand):
+                    candidates.append((ver, cand))
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            for _, cand in candidates:
+                if cand not in search_dirs:
+                    search_dirs.append(cand)
+        return search_dirs
+
+    for mod_name in ("nvidia.cuda_runtime", "nvidia.cublas"):
+        try:
+            spec = importlib.util.find_spec(mod_name)
+        except ModuleNotFoundError:
+            spec = None
+        if spec and spec.submodule_search_locations:
+            for loc in spec.submodule_search_locations:
+                cand = Path(loc) / "lib"
+                if cand.is_dir() and cand not in search_dirs:
+                    search_dirs.append(cand)
+    for sys_dir in ("/usr/local/cuda/lib64", "/opt/cuda/lib64"):
+        p = Path(sys_dir)
+        if p.is_dir() and p not in search_dirs:
+            search_dirs.append(p)
+    return search_dirs
+
+
+def _preload_optional_cuda_runtime(lib_dir: Path) -> None:
+    """Best-effort preload of user-installed NVIDIA CUDA runtime libraries when ggml-cuda is present."""
+    if not _cuda_plugin_lib_dirs(lib_dir):
+        return
+    search_dirs = _discover_cuda_runtime_dirs()
+    if _IS_WINDOWS:
+        for d in search_dirs:
+            _add_dll_search_dir(d)
+        for dll_name in _REQUIRED_CUDA12_DLLS:
+            for d in search_dirs:
+                cand = d / dll_name
+                if cand.is_file():
+                    try:
+                        ctypes.CDLL(str(cand))
+                        break
+                    except OSError:
+                        continue
+        return
+    rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
+    for lib_base in ("libcudart.so", "libcublasLt.so", "libcublas.so"):
+        loaded = False
+        for d in search_dirs:
+            for cand in sorted(d.glob(f"{lib_base}.*"), reverse=True):
+                if cand.is_file():
+                    try:
+                        ctypes.CDLL(str(cand), mode=rtld_global)
+                        loaded = True
+                        break
+                    except OSError:
+                        continue
+            if loaded:
+                break
+
+
+def _bind_api(lib: ctypes.CDLL) -> ctypes.CDLL:
+    """Bind all 47 frozen C ABI v1 symbols from `include/zwaan_engine.h`."""
+    vp = ctypes.c_void_p
+    i32 = ctypes.c_int32
+    u32 = ctypes.c_uint32
+    sz = ctypes.c_size_t
+    cp = ctypes.c_char_p
+    cb = ctypes.c_bool
+
+    lib.zwaan_engine_abi_version.restype = u32
+    lib.zwaan_status_name.argtypes = [i32]
+    lib.zwaan_status_name.restype = cp
+    lib.zwaan_last_error_message.restype = cp
+    if hasattr(lib, "zwaan_clear_last_error"):
+        lib.zwaan_clear_last_error.argtypes = []
+        lib.zwaan_clear_last_error.restype = None
+
+    lib.zwaan_engine_default_params.restype = _EngineParams
+    lib.zwaan_model_default_params.restype = _ModelParams
+    lib.zwaan_context_default_params.restype = _ContextParams
+    lib.zwaan_sampling_default_params.restype = _SamplingParams
+    if hasattr(lib, "zwaan_sampling_ex_default_params"):
+        lib.zwaan_sampling_ex_default_params.restype = _SamplingExParams
+
+    lib.zwaan_engine_create.argtypes = [ctypes.POINTER(_EngineParams), ctypes.POINTER(vp)]
+    lib.zwaan_engine_create.restype = i32
+    lib.zwaan_engine_free.argtypes = [vp]
+    lib.zwaan_engine_get_capabilities.argtypes = [vp, ctypes.POINTER(_EngineCapabilities)]
+    lib.zwaan_engine_get_capabilities.restype = i32
+    lib.zwaan_engine_discover_devices.argtypes = [vp, ctypes.POINTER(_DeviceInfo), sz, ctypes.POINTER(sz)]
+    lib.zwaan_engine_discover_devices.restype = i32
+
+    lib.zwaan_model_load.argtypes = [vp, cp, ctypes.POINTER(_ModelParams), ctypes.POINTER(vp)]
+    lib.zwaan_model_load.restype = i32
+    lib.zwaan_model_free.argtypes = [vp]
+    lib.zwaan_model_get_info.argtypes = [vp, ctypes.POINTER(_ModelInfo)]
+    lib.zwaan_model_get_info.restype = i32
+
+    lib.zwaan_context_create.argtypes = [vp, ctypes.POINTER(_ContextParams), ctypes.POINTER(vp)]
+    lib.zwaan_context_create.restype = i32
+    lib.zwaan_context_free.argtypes = [vp]
+    if hasattr(lib, "zwaan_context_is_invalid"):
+        lib.zwaan_context_is_invalid.argtypes = [vp]
+        lib.zwaan_context_is_invalid.restype = cb
+    lib.zwaan_context_reset.argtypes = [vp]
+    lib.zwaan_context_reset.restype = i32
+    if hasattr(lib, "zwaan_context_cancel"):
+        lib.zwaan_context_cancel.argtypes = [vp]
+        lib.zwaan_context_cancel.restype = None
+    if hasattr(lib, "zwaan_context_reset_cancel"):
+        lib.zwaan_context_reset_cancel.argtypes = [vp]
+        lib.zwaan_context_reset_cancel.restype = None
+    if hasattr(lib, "zwaan_context_set_abort_callback"):
+        lib.zwaan_context_set_abort_callback.argtypes = [vp, _ABORT_CALLBACK_FN, vp]
+        lib.zwaan_context_set_abort_callback.restype = i32
+
+    lib.zwaan_eval_prefill.argtypes = [vp, i32, ctypes.POINTER(i32), sz, i32, cb]
+    lib.zwaan_eval_prefill.restype = i32
+    lib.zwaan_eval_decode.argtypes = [vp, i32, i32, i32, cb]
+    lib.zwaan_eval_decode.restype = i32
+    lib.zwaan_eval_batch.argtypes = [vp, ctypes.POINTER(_BatchView)]
+    lib.zwaan_eval_batch.restype = i32
+    if hasattr(lib, "zwaan_context_get_logits_view"):
+        lib.zwaan_context_get_logits_view.argtypes = [vp, i32, ctypes.POINTER(_LogitsView)]
+        lib.zwaan_context_get_logits_view.restype = i32
+    if hasattr(lib, "zwaan_context_get_telemetry"):
+        lib.zwaan_context_get_telemetry.argtypes = [vp, ctypes.POINTER(_Telemetry)]
+        lib.zwaan_context_get_telemetry.restype = i32
+    if hasattr(lib, "zwaan_context_get_exec_stats"):
+        lib.zwaan_context_get_exec_stats.argtypes = [vp, ctypes.POINTER(_ExecStats)]
+        lib.zwaan_context_get_exec_stats.restype = i32
+
+    lib.zwaan_kv_rollback.argtypes = [vp, i32, i32, i32]
+    lib.zwaan_kv_rollback.restype = i32
+    lib.zwaan_kv_seq_pos_max.argtypes = [vp, i32, ctypes.POINTER(i32)]
+    lib.zwaan_kv_seq_pos_max.restype = i32
+    if hasattr(lib, "zwaan_seq_create"):
+        lib.zwaan_seq_create.argtypes = [vp, i32, ctypes.POINTER(i32)]
+        lib.zwaan_seq_create.restype = i32
+    if hasattr(lib, "zwaan_seq_destroy"):
+        lib.zwaan_seq_destroy.argtypes = [vp, i32]
+        lib.zwaan_seq_destroy.restype = i32
+    if hasattr(lib, "zwaan_seq_reset"):
+        lib.zwaan_seq_reset.argtypes = [vp, i32]
+        lib.zwaan_seq_reset.restype = i32
+    if hasattr(lib, "zwaan_seq_set_seed"):
+        lib.zwaan_seq_set_seed.argtypes = [vp, i32, u32]
+        lib.zwaan_seq_set_seed.restype = i32
+    if hasattr(lib, "zwaan_paged_kv_default_params"):
+        lib.zwaan_paged_kv_default_params.restype = _PagedKvParams
+        lib.zwaan_context_create_paged.argtypes = [
+            vp,
+            ctypes.POINTER(_ContextParams),
+            ctypes.POINTER(_PagedKvParams),
+            ctypes.POINTER(vp),
+        ]
+        lib.zwaan_context_create_paged.restype = i32
+        lib.zwaan_seq_fork_prefix.argtypes = [vp, i32, i32, i32, ctypes.POINTER(i32)]
+        lib.zwaan_seq_fork_prefix.restype = i32
+        lib.zwaan_kv_get_paged_stats.argtypes = [vp, ctypes.POINTER(_PagedKvStats)]
+        lib.zwaan_kv_get_paged_stats.restype = i32
+        lib.zwaan_kv_migrate_seq.argtypes = [vp, i32, u32]
+        lib.zwaan_kv_migrate_seq.restype = i32
+
+    lib.zwaan_sample_next.argtypes = [vp, i32, ctypes.POINTER(_SamplingParams), ctypes.POINTER(i32), sz, ctypes.POINTER(i32)]
+    lib.zwaan_sample_next.restype = i32
+    if hasattr(lib, "zwaan_sample_next_ex"):
+        lib.zwaan_sample_next_ex.argtypes = [vp, i32, ctypes.POINTER(_SamplingExParams), ctypes.POINTER(i32), sz, ctypes.POINTER(i32)]
+        lib.zwaan_sample_next_ex.restype = i32
+
+    lib.zwaan_tokenize.argtypes = [vp, cp, sz, cb, cb, ctypes.POINTER(i32), sz, ctypes.POINTER(sz)]
+    lib.zwaan_tokenize.restype = i32
+    lib.zwaan_token_to_piece.argtypes = [vp, i32, cb, ctypes.c_char_p, sz, ctypes.POINTER(sz)]
+    lib.zwaan_token_to_piece.restype = i32
+    lib.zwaan_detokenize.argtypes = [vp, ctypes.POINTER(i32), sz, cb, cb, ctypes.c_char_p, sz, ctypes.POINTER(sz)]
+    lib.zwaan_detokenize.restype = i32
+    lib.zwaan_token_is_eog.argtypes = [vp, i32]
+    lib.zwaan_token_is_eog.restype = cb
+    lib.zwaan_apply_chat_template.argtypes = [
+        vp,
+        cp,
+        ctypes.POINTER(_ChatMessage),
+        sz,
+        cb,
+        ctypes.c_char_p,
+        sz,
+        ctypes.POINTER(sz),
+    ]
+    lib.zwaan_apply_chat_template.restype = i32
+    return lib

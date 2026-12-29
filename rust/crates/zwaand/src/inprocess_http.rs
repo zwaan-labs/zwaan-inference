@@ -64,7 +64,89 @@ fn parse_stop_sequences(val: Option<&Value>) -> Vec<String> {
     }
 }
 
-fn parse_sampling(obj: &Map<String, Value>) -> SamplingParams {
+fn reject_unsupported_inprocess_params(obj: &Map<String, Value>) -> Option<Response> {
+    for key in [
+        "tools",
+        "tool_choice",
+        "parallel_tool_calls",
+        "logit_bias",
+        "top_logprobs",
+        "reasoning_effort",
+        "suffix",
+        "voc",
+        "moe_top_k",
+        "moe_top_k_layers",
+        "think_k",
+        "lora_id",
+        "lora",
+        "zwaan_routing",
+        "argus_routing",
+    ] {
+        if obj.get(key).is_some_and(|v| !v.is_null()) {
+            return Some(openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "unsupported_parameter",
+                Some(key),
+                format!(
+                    "Parameter '{key}' is not supported by the in-process native engine yet (fail-closed; no silent drop)."
+                ),
+            ));
+        }
+    }
+    if obj.get("echo").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return Some(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "unsupported_parameter",
+            Some("echo"),
+            "Parameter 'echo' is not supported by the in-process native engine yet (fail-closed; no silent drop).",
+        ));
+    }
+    if obj
+        .get("prompt")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| arr.len() != 1)
+    {
+        return Some(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "unsupported_parameter",
+            Some("prompt"),
+            "Batched 'prompt' arrays with len != 1 are not supported by the in-process native engine yet (fail-closed; no silent drop).",
+        ));
+    }
+    if obj
+        .get("logprobs")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return Some(openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "unsupported_parameter",
+            Some("logprobs"),
+            "Parameter 'logprobs' is not supported by the in-process native engine yet (fail-closed; no silent drop).",
+        ));
+    }
+    if let Some(rf) = obj.get("response_format").filter(|v| !v.is_null()) {
+        let rf_type = rf.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if rf_type != "text" {
+            return Some(openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "unsupported_parameter",
+                Some("response_format"),
+                format!(
+                    "response_format.type={rf_type:?} is not supported by the in-process native engine yet (only 'text' is supported; fail-closed)."
+                ),
+            ));
+        }
+    }
+    None
+}
+
+fn parse_sampling(obj: &Map<String, Value>) -> (SamplingParams, f32, f32) {
     let mut sp = SamplingParams::default();
     if let Some(t) = obj.get("temperature").and_then(|v| v.as_f64()) {
         sp.temperature = t as f32;
@@ -84,7 +166,15 @@ fn parse_sampling(obj: &Map<String, Value>) -> SamplingParams {
     if let Some(seed) = obj.get("seed").and_then(|v| v.as_u64()) {
         sp.seed = seed as u32;
     }
-    sp
+    let freq_pen = obj
+        .get("frequency_penalty")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as f32;
+    let pres_pen = obj
+        .get("presence_penalty")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as f32;
+    (sp, freq_pen, pres_pen)
 }
 
 fn map_submit_error(state: &AppState, err: RuntimeSubmitError) -> Response {
@@ -203,7 +293,11 @@ pub async fn handle_openai_inprocess(
         .and_then(|v| v.as_u64())
         .map(|v| v as u32)
         .unwrap_or_else(|| 512.min(state.max_tokens_limit));
-    let sampling = parse_sampling(&obj);
+    if let Some(err_resp) = reject_unsupported_inprocess_params(&obj) {
+        state.metrics.record_invalid();
+        return err_resp;
+    }
+    let (sampling, frequency_penalty, presence_penalty) = parse_sampling(&obj);
     let stop_sequences = parse_stop_sequences(obj.get("stop"));
     let req_timeout =
         state.effective_request_timeout(state.config.read().await.request_timeout_secs);
@@ -219,6 +313,8 @@ pub async fn handle_openai_inprocess(
             prompt: String::new(),
             messages: Some(msgs),
             sampling,
+            frequency_penalty,
+            presence_penalty,
             max_tokens,
             stop_sequences,
         }
@@ -236,6 +332,8 @@ pub async fn handle_openai_inprocess(
             prompt,
             messages: None,
             sampling,
+            frequency_penalty,
+            presence_penalty,
             max_tokens,
             stop_sequences,
         }
@@ -603,6 +701,8 @@ pub async fn handle_api_chat_inprocess(
             temperature: req.temperature as f32,
             ..SamplingParams::default()
         },
+        frequency_penalty: 0.0,
+        presence_penalty: 0.0,
         max_tokens: req.max_tokens,
         stop_sequences: Vec::new(),
     };
@@ -651,7 +751,7 @@ pub async fn handle_api_chat_inprocess(
                         if sse_tx
                             .send(Ok(Event::default()
                                 .event("token")
-                                .data(json!({ "content": d }).to_string())))
+                                .data(json!({ "content": d, "text": d }).to_string())))
                             .await
                             .is_err()
                         {
@@ -747,4 +847,46 @@ pub async fn handle_api_chat_inprocess(
     resp.headers_mut()
         .insert("x-accel-buffering", HeaderValue::from_static("no"));
     resp
+}
+
+#[cfg(test)]
+mod param_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unsupported_openai_params_fail_closed() {
+        for payload in [
+            json!({"tools": []}),
+            json!({"tool_choice": "auto"}),
+            json!({"parallel_tool_calls": false}),
+            json!({"logit_bias": {"1": 2.0}}),
+            json!({"logprobs": true}),
+            json!({"top_logprobs": 5}),
+            json!({"reasoning_effort": "high"}),
+            json!({"response_format": {"type": "json_object"}}),
+            json!({"echo": true}),
+            json!({"suffix": "end"}),
+            json!({"lora_id": 0}),
+            json!({"moe_top_k": 2}),
+            json!({"zwaan_routing": "fast"}),
+            json!({"prompt": ["a", "b"]}),
+        ] {
+            let obj = payload.as_object().unwrap();
+            let resp = reject_unsupported_inprocess_params(obj)
+                .expect("unsupported param must return 400");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{payload}");
+        }
+        let ok_obj = json!({
+            "response_format": {"type": "text"},
+            "logprobs": false,
+            "echo": false,
+            "prompt": ["only-one"],
+            "frequency_penalty": 0.3,
+            "presence_penalty": 0.2,
+        });
+        assert!(reject_unsupported_inprocess_params(ok_obj.as_object().unwrap()).is_none());
+        let (_sp, fp, pp) = parse_sampling(ok_obj.as_object().unwrap());
+        assert!((fp - 0.3).abs() < 1e-6);
+        assert!((pp - 0.2).abs() < 1e-6);
+    }
 }

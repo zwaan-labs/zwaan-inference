@@ -1,0 +1,67 @@
+# Visibility Drafts — Community Announcements & Positioning (Z10-B.7 Items #26–#28)
+
+> **DRAFTS ONLY — NEVER POST OR PUBLISH** without explicit maintainer approval (`D-08`).  
+> Numbers synced to verified `docs/measurements/z10b-validation/b6-integrated-final-report.md` (`152dfe01` on `61c1824`, Stage 4 Dynamic Boost canonical). Do **not** publish without explicit maintainer approval!
+
+---
+
+## 1. Accurate Competitive Positioning Guardrails (#28)
+
+- **State only what we physically measured:**
+  - Verified native single-GPU/CPU runs on `i5-11300H` + `RTX 3050 Ti` 4 GB (`SM86`) against pinned `llama.cpp` `1579b02` only.
+  - **Where Zwaan trails or is unverified:** single-shot cold/warm 1st-call prefill vs `1579b02` on `Qwen2.5-0.5B` (prior `G3-P` disclosure); `Qwen3.5-0.8B` SM86 decode gap (`Z10B-53`); `Q4_0` KV cache (`EXPERIMENTAL`, collapsed to `PPL 774.173` on `qwen2.5-q4_k_m`); `FerrousLLM` (`e0fa06a`) & `ik_llama.cpp` (`NOT_TESTED` locally — never cite unverified README numbers as comparisons); physical multi-GPU / multi-node (`HARDWARE_BLOCKED` / `NOT_TESTED` — Z9 is synthetic only); Phase 2 speculative `[UNVERIFIED]` gaps (`ablation_groups`, 32-tok fallback horizon, `editing`/`nl` MoE top-`k` routing sensitivity; default-OFF `ZWAAN_SPEC_MODE_OFF`). *(GGML patch status: `0` patches on unmodified `1579b02` after `f43162f` removed `pr33386`; historical `beta.5` archives shipped `pr33386`.)*
+  - **Do NOT attribute hardware changes (`low-power -> performance + Dynamic Boost 60–90 W + no_turbo=0`) to Z10-B software.**
+  - **Credit honestly:** `nootxlm` (matched benchmark protocol + `D-11` sequence-condition hypothesis, controlled recovery experiment & observed-vs-enforced safety distinction), Benny Labs (`BENNY-9.3`), Shifu/`project-zero`, `MrDiyaRoy` (PR `#33386` MIT), and `@Alias4D` (`#96` Windows report).
+
+---
+
+## 2. GitHub Discussions Draft (#26)
+
+**Title:** `Zwaan Inference Z10-B Update — Sequence-Aware Safety, 4-Layer Decoupling & Honest Benchmark Isolation`
+
+We just completed the Z10-B engineering pass on top of Z7.7, Z8, and Z9 (remaining strictly `Apache-2.0`, zero `libllama`, zero `libgomp`, frozen `47/47` C99 ABI):
+
+- **Correctness & hard-ceiling splits (`B.1`):** Unified Rust/C++ memory/PSI thresholds (`1:1`), single-pass NVML polling, Optimus GPU selection fix, Python ctypes `47/47` ABI parity, `zwaand` fail-closed HTTP `400` validation (`num_ctx < 4096` and unsupported OpenAI params), Windows CUDA `12/13` DLL diagnostics, and `<1000L` splits across core Rust/C++/Python modules.
+- **Algorithms & caching (`B.2`):** Linear-time `O(B·bs)` chained prefix attach (`attach_1024 = 0.009 ms`, ABA-guarded), fair-RR LFU promotion window, lazy `O(k)` decay, opt-in zero-alloc 9-policy `MetaAdaptiveExpertController` (default OFF; legacy naive dynamic LRU remains `NO-GO`), and persistent `MoESplitPrefillScratch`.
+- **Format independence & patch exit track (`B.3`):** Unified `zwaan.hw_probe.v1` probe (`pinned H2D/D2H`, `4 KiB` latency, MT DDR sweep), standalone SafeTensors loader (`VERIFIED_SYNTHETIC`), and `ZwaanBlockQ4_0x8` native `Q4_0` AVX2/AVX-512/VNNI kernel (`36/0`, `mad=3.576e-07`, beats `base` `1.20–1.34×` and `pr33386` `1.04–1.22×` on synthetic microbench). `ggml-cpu-q40-repack-pr33386.patch` was honestly `INTERIM_RETAINED` at Z10-B (`61c1824`) *(historical Z10-B draft — subsequently **removed in `f43162f`** on `0f5fc9d`; current tree has `0` GGML patches)*.
+- **Sequence-aware safety (`B.4`, credit: `nootxlm`):** Shared `zwaan.d11_boundary.v1` across Rust and C++ modeling 8 sequence factors, 6 OS-safe actions, and 8 observed-vs-enforced safety distinctions (*"A sampled measurement is not proof that a resource floor was continuously maintained."*).
+- **Supply chain (`B.5`):** `NOTICE`, `REUSE.toml` (`929/929` files at B.5 `e61f554f`; `977` at B.6 `61c1824`; `1000` at Z10-F base `e5c3b3f`), `deny.toml`, stdlib CycloneDX/SPDX SBOM generator, digest-pinned Dockerfiles, and `verify_provenance.py` in CI.
+- **Integrated validation (`B.6`, `61c1824` vs `b9894d9c`):** `132/132` CMake, `20/20` C++ suites (`79/0` threadpool, `530/0` paged KV `attach_1024=0.009 ms`, `36/0` native `Q4_0`, `142/0` synthetic mGPU), `216/0` Rust tests, `4/4` Stage 4 GPU A/B/A **parity-neutral / non-regressing** (`tok_eq=True`, `sw_d=0.0 MiB`, `ΔVRAM=0.0 MiB`; hardware S1→S4 deltas isolated separately, `>60W` bursts `0.543–0.771s` in B.0, continuous `>=1.0s` `NOT_TESTED`), `D-11` Exp A/B `3/3 PASS`, Exp C `1/3 FAIL` (thermal `96°C`, `sw_d=0.0`), Exp D `#1/#2/#3/#4/#6 PASS` / `#5/#7 NOT_TESTED` / `#8 HARDWARE_BLOCKED`. Note: physical multi-GPU, `>=48 GB` RAM `Qwen4 pp>2048`, Windows post-`beta.2`, physical macOS/Metal, and ROCm/Vulkan remain **`NOT_TESTED` / `HARDWARE_BLOCKED`** — community hardware reports welcome in `#42`, `#69`, `#71`, `#96`!
+
+---
+
+## 3. Platform-Specific Announcement Drafts (#27)
+
+### Hugging Face Model/Community Post
+- **Angle:** Developer-focused note on running GGUF models with strict `dtype` separation (`F16` KV default; `Q4_0` KV flagged `EXPERIMENTAL` due to measured `PPL 774.173` collapse on `qwen2.5-q4_k_m`), `52/52` exact tokenizer parity across 9 local models (incl. `gemma-3-270m` SPM and `gemma-4`), zero-`libllama` runtime, and honest `VERIFIED_REAL_MODEL` vs `VERIFIED_SYNTHETIC` labeling (link `docs/measurements/z10b-validation/b6-integrated-final-report.md`).
+
+### Hacker News (`Show HN` / Update Comment)
+- **Title:** `Zwaan Inference: Native zero-libllama GGUF engine in Rust/C++/CUDA (Apache-2.0)`
+- **Draft copy:** Lead with engineering tradeoffs, not hype: why 4 GB VRAM laptops expose allocator/PCIe/thermal walls; why we reject silent `Q4_0` KV defaults and legacy dynamic LRU (`-73.9s` modeled loss on `gemma26`); why Z10-B kept `pr33386` documented as interim before `f43162f` removed it (`0` GGML patches on `0f5fc9d`); how we caught our own Dynamic Boost `60->80->90 W` environment drift mid-benchmark and invalidated transitional runs; and our `nootxlm`-credited sequence-aware safety caveat. Link repo + `docs/measurements/z10b-validation/b6-integrated-final-report.md` (`4/4` Stage 4 parity-neutral A/B/A, Exp A/B `3/3 PASS`, Exp C `1/3` thermal abort `96°C`).
+
+### Reddit (`r/LocalLLaMA` / `r/rust`)
+- **Angle:** Transparent benchmark + systems design post: single-GPU `RTX 3050 Ti` 4 GB verified numbers separated strictly from synthetic multi-GPU tests, exact `47/47` C99 ABI, zero Python runtime deps, `D-11` sequence-level safety (no OS cache drops/swap hacks/`sysctl` mutations), and explicit invitation for community `SM75/80/89`, Windows, and Apple Silicon verification (`tools/validation/z9_external_hw_kit.py`). Link `b6-integrated-final-report.md` (`#39` `2K–32K` cold `OK`, `64K NOT_TESTED`).
+
+### DEV.to / Engineering Blog Post
+- **Outline:** (1) Why "sampled telemetry != continuously enforced floor" (`nootxlm` credit); (2) Isolating a 4-stage laptop power/Dynamic Boost transition without faking software gains; (3) Profiling scalar `std::lrintf` `Q8_0` quant (64% of kernel time -> `9.6×` speedup with AVX-512F/AVX2!); (4) `O(B²·bs) -> O(B·bs)` chained prefix attach (`attach_1024 = 0.009 ms`); (5) Honest `NOT_TESTED` & Z10-B interim-patch-to-removal (`f43162f`, `0` GGML patches) scorecard (`b6-integrated-final-report.md`).
+
+### LinkedIn Post
+- **Angle:** *Free Engine, Paid Expertise* Apache-2.0 open-source engineering update — disciplined supply-chain hygiene (`NOTICE`, `REUSE.toml`, deterministic CycloneDX/SPDX SBOM, `deny.toml`), reproducible hardware-isolated benchmarking, and honest status reporting over vanity numbers (`b6-integrated-final-report.md`).
+
+---
+
+## 4. Proposed `v0.1.0` Stable Release Announcement Draft *(DO NOT POST — NOT APPROVED OR PUBLISHED)*
+
+> **Gate:** `v0.1.0` is **NOT** tagged, approved, or published. Replace `[PENDING: ...]` placeholders only after final Z10-F integration, independent `verifier` GO verdict, Colab SM75 C2–C5 completion, and explicit maintainer sign-off.
+
+**Title:** `Zwaan Inference v0.1.0 (Draft) — Hardware-Adaptive Native GGUF Engine, Zero libllama, Maintenance-First`
+
+**Core message (all channels — GitHub Release / Discussions / HF / HN / Reddit / DEV / LinkedIn):**
+- **What ships:** Independent zero-`libllama` native GGUF engine (`47/47` frozen C99 ABI v1, `ZERO_LIBGOMP`, zero Python runtime deps, `Apache-2.0` core), Rust control plane (`zwaan`/`zwaand`), `D-11` sequence-aware admission & resource safety (`zwaan.d11_boundary.v1`), `52/52` exact tokenizers across verified local families, and reproducible supply-chain provenance (`NOTICE`, `REUSE.toml`, deterministic CycloneDX 1.5 / SPDX 2.3 SBOM, `verify_provenance.py`).
+- **Verified Z10-Final snapshot (`0f5fc9d`; replace only with release SHA-256 / final verdict post-approval; published pre-release community threads tracked in `docs/community/outreach-tracker.md`):**
+  - Core/ext ABI & substrate: **`47/47` frozen core C99 ABI + `57/57` optional `libzwaan_native_ext` ABI**, unmodified upstream GGML `1579b02` (**`0` GGML patches**; interim `pr33386` removed in `f43162f`, zero regression in Wave 3A), Engram/PLE 3-tier budgeter & bounded async IO ring (`6b9ba72`, zero `liburing`), default-OFF Adaptive Speculative (`ZWAAN_SPEC_MODE_OFF`, opt-in `AUTO`/`FORCE`).
+  - Independent Colab Tesla T4 (`SM75`, `is_rtx_3050_ti: false`, **`9.86 CU`** cum. F1, `994.79 CU` left, `session_terminated: true`, `0` active; `100 tok/s` research target only, zero competitor claims): `33/34 OK`, Wave 3A (`lfm2` exact, `plamo2 Q8_0` upstream non-finite in `1579b02`, `5/10` new HF OK incl. `lfm3` `121.22 dec`, `#39` `mig_rc=[8,0]`), ModernBERT `ChrisGVE` cosine `0.99276699`, `Qwen4-35B-A3B` R3 (`ctx=8192/512` `25.50 tok/s` peak / `22.47` mean, `32/32` vs `oo=0 13.135`), Phase D Step 2 `NativeMtpDrafter` (`15/15 rc=0`, `50%–100%` acc, slower `3.35–5.14`), Phase 2 (`dflash2` `probe==load` fixed `"missing DFlash2 tensor: enc_output_norm.weight"`, `AUTO` `15/15 rc=0`, `save_recurrent_snapshot` `xfer_us` `399–2714 ms`, `[UNVERIFIED]` `ablation_groups` & 32-tok fallback horizon, `editing`/`nl` MoE top-`k` divergences).
+  - Hygiene & reconciliation: `reuse 1129/1129` (`c27d79f`), `cargo-audit EXIT=0`, `twine`/`auditwheel` PASS, clean unmod GGML ASan/LSan/UBSan `3/3`, `0` code/doc files `>=1000L`, `35` open issues reconciled (zero remote closures), live Project #2 sync tracked in `docs/plans/z10f-project2-reconciliation.{md,json}`.
+  - Release-time placeholders: `[PENDING: final release SHA-256 checksums & final verifier verdict]`.
+- **Honest scope disclosure:** State verified stable envelope (`Linux x86_64 CPU + tested NVIDIA SM86 [cooling-suspended] + independent SM75 [C0–C4 PASS / C5 PARTIAL / 33/34 OK / Phase 2 partial]`, `F16` KV default) strictly separately from `VERIFIED_SYNTHETIC`, `PARTIAL` (`qwen4exp` `pp>2048`, `plamo2`), `EXPERIMENTAL` (`Q4_0` KV, `ZWAAN_CPU_REPACK`, `ZWAAN_PLE_CONT`, `ZWAAN_SPEC_MODE_AUTO`, `meta_controller_enabled`), owner-selectable `D-ABI-1..3`/`D-SUB-4` (`Pre-v0.1.0` / `v0.2.0 additive minor` / `Deferred`), and `HARDWARE_BLOCKED`/`NOT_TESTED` (physical multi-GPU, physical Apple Silicon Metal, AMD ROCm, Vulkan discrete, Windows post-`beta.2`, `>=48 GB` RAM hosts).
+- **Z-Reset note:** After `v0.1.0` stabilizes and ships, Zwaan enters a **maintenance-first** lifecycle (bug fixes, security patches, correctness/safety, OS/driver/dependency compatibility) — see `SUPPORT.md` and `docs/releases/v0.1.0-draft.md`.

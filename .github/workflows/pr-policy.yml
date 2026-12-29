@@ -5,8 +5,10 @@
 #   default public-repository policy without weakening repo/org Actions settings.
 # - Always checks out ONLY the default branch (`persist-credentials: false`),
 #   never executes PR head code, and never downloads untrusted artifacts/caches.
-# - Serializes all evaluations (`concurrency.group: pr-policy-eval`,
-#   `cancel-in-progress: false`) to prevent concurrent PR open/update races.
+# - Scopes concurrency per head repository owner / PR number / SHA so different
+#   contributors cannot evict each other's pending runs (`cancel-in-progress: false`).
+#   Note: shared GitHub Actions `app_id: 15368` check-name spoofing isolation remains
+#   a maintainer repo-setting item (dedicated App or outside-collaborator approval).
 # - Publishes a single `pr-policy-gate` Check Run per `head_sha` (fail-closed on
 #   API errors) and never auto-closes or auto-merges PRs.
 name: pr-policy
@@ -27,7 +29,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: pr-policy-eval
+  group: pr-policy-eval-${{ github.event.workflow_run.head_repository.owner.login || inputs.pr_number || github.sha }}
   cancel-in-progress: false
 
 jobs:

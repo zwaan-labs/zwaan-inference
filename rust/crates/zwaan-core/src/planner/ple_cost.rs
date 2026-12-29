@@ -124,7 +124,9 @@ pub(super) fn evaluate_moe_cpu_experts(
     let cpu_rem = model.non_moe_bytes.saturating_sub(model.gpu_non_moe_bytes);
     let non_ple_host = model.moe_total_bytes.saturating_add(cpu_rem);
     let ple_plan = resolve_ple_storage_plan(model, hw, non_ple_host)?;
-    let min_exp_ws = ((model.moe_total_bytes as f64) * 0.45).ceil() as u64;
+    // Lower-bound sparse MoE mmap working-set fraction (distinct from conservative admission `DEFAULT_FILE_RESIDENCY_FRAC = 0.85`).
+    const MMAP_MOE_MIN_WS_FRAC: f64 = 0.45;
+    let min_exp_ws = ((model.moe_total_bytes as f64) * MMAP_MOE_MIN_WS_FRAC).ceil() as u64;
     let ram_req = add_checked(
         add_checked(
             add_checked(min_exp_ws, cpu_rem, "mc_exp_rem")?,
@@ -425,7 +427,7 @@ pub(super) fn evaluate_moe_hybrid_hot_cache(
     let ram_req = add_checked(
         add_checked(
             add_checked(
-                ((model.moe_total_bytes as f64) * 0.45).ceil() as u64,
+                ((model.moe_total_bytes as f64) * 0.45).ceil() as u64, // matches MMAP_MOE_MIN_WS_FRAC lower bound
                 ple_plan.ram_bytes,
                 "mh_ple",
             )?,

@@ -1,0 +1,18 @@
+{
+  "n_points": 1025,
+  "range": [
+    -8.0,
+    8.0
+  ],
+  "max_abs_cpu_vs_cuda": 0.0009665489197,
+  "mean_abs_cpu_vs_cuda": 7.712211732e-05,
+  "max_abs_cpu_vs_tanh_ref": 0.0009666445013,
+  "max_abs_cuda_vs_tanh_ref": 5.045401361e-06,
+  "max_abs_cpu_vs_erf_ref": 0.001409122392,
+  "max_abs_cuda_vs_erf_ref": 0.0004739163268,
+  "worst_x": 2.90625,
+  "worst_cpu": 2.90234375,
+  "worst_cuda": 2.901377201,
+  "worst_tanh_ref": 2.901377105,
+  "status": "OK"
+}

@@ -114,6 +114,15 @@ public:
         const std::string &   label        = {},
         ggml_backend_buffer_t ggml_wrapper = nullptr);
 
+    // Register an externally owned host weight buffer (e.g. ZwaanBlockQ4_0x8 tiles) wrapped
+    // via ggml_backend_cpu_buffer_from_ptr. Counted under ModelWeightHost (not file-mapped);
+    // release()/release_all() frees only the GGML wrapper handle.
+    BufferHandle register_host_weight_wrapper(
+        void *                base,
+        size_t                length,
+        const std::string &   label,
+        ggml_backend_buffer_t ggml_wrapper);
+
     // Allocate an immutable GPU or host model weight buffer via GGML backend buffer type.
     // Returns invalid handle (and sets err_out) on OOM or budget overflow.
     BufferHandle allocate_weight_buffer(

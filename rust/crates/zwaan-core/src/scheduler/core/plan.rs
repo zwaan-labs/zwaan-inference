@@ -221,6 +221,7 @@ impl<E: BatchEngine> Scheduler<E> {
             } else {
                 let seq_call = self.seq_create_calls;
                 self.seq_create_calls += 1;
+                #[cfg(any(test, debug_assertions))]
                 let mut seq_res = if self.faults.fail_seq_create_on_call == Some(seq_call) {
                     self.faults.fail_seq_create_on_call = None;
                     Err(crate::engine::EngineError::Native {
@@ -228,6 +229,11 @@ impl<E: BatchEngine> Scheduler<E> {
                         message: "injected seq_create failure".to_string(),
                     })
                 } else {
+                    self.engine.seq_create()
+                };
+                #[cfg(not(any(test, debug_assertions)))]
+                let mut seq_res = {
+                    let _ = seq_call;
                     self.engine.seq_create()
                 };
                 // Free unreferenced retained prefix cache slots on slot exhaustion and retry.
@@ -488,6 +494,7 @@ impl<E: BatchEngine> Scheduler<E> {
         }
 
         // Fault-injection check for stale sequence generation.
+        #[cfg(any(test, debug_assertions))]
         if self.faults.inject_stale_seq_generation {
             self.faults.inject_stale_seq_generation = false;
             return Err("detected stale sequence slot generation mismatch".to_string());
@@ -700,6 +707,7 @@ impl<E: BatchEngine> Scheduler<E> {
         Ok((plan, effective_chunk, aging_promoted_req_id))
     }
 
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn validate_seq_owner_map(
         &self,
         batch_sids: &[i32],
@@ -709,6 +717,7 @@ impl<E: BatchEngine> Scheduler<E> {
         Err("corrupted req-to-seq mapping".to_string())
     }
 
+    #[cfg(any(test, debug_assertions))]
     pub(super) fn validate_batch_positions(
         &self,
         plan: &[PlannedItem],

@@ -23,6 +23,8 @@
 
 namespace zwaan::native {
 
+struct StateCompatDescriptor;
+
 enum class KvTier : uint8_t {
     Host = 0,
     Gpu  = 1,
@@ -82,7 +84,8 @@ struct PrefixIdentity {
     ggml_type            type_v     = GGML_TYPE_F16;
     uint32_t             block_size = 0;
     int32_t              pos_start  = 0;
-    uint64_t             compat_digest = 0;
+    uint64_t             compat_digest   = 0;
+    uint64_t             geometry_digest = 0;
     std::vector<int32_t> token_ids;
 
     bool operator==(const PrefixIdentity & o) const;
@@ -202,6 +205,12 @@ struct PagedBatchPlan {
     std::vector<BlockHandle> pinned_blocks;   // exec_pins held until release_exec_pins()
     std::vector<BlockHandle> deferred_releases; // old COW blocks kept alive until commit
     std::vector<BlockHandle> new_allocs;        // newly allocated blocks released on abort
+    struct CowBlockCopy {
+        uint32_t src_slot = 0;
+        uint32_t dst_slot = 0;
+        uint32_t n_rows   = 0;
+    };
+    std::vector<CowBlockCopy> cow_slot_copies;  // physical slot copies for auxiliary slabs (e.g. QSA k-pool)
     bool                     committed     = false;
     bool                     aborted       = false;
     bool                     pins_released = false;
@@ -226,6 +235,20 @@ struct PagedBlockInfo {
     bool        has_checksum     = false;
     uint64_t    checksum         = 0;
     uint64_t    last_access_tick = 0;
+};
+
+struct PagedAuxMirrorCallbacks {
+    void * user_data      = nullptr;
+    bool * dirty_flag_out = nullptr;
+    bool (*copy_slots)(
+        void *        user_data,
+        KvTier        tier,
+        uint32_t      src_slot,
+        uint32_t      dst_slot,
+        uint32_t      block_size,
+        uint32_t      n_rows,
+        std::string * err_out) = nullptr;
+    bool (*has_tier_coupled_aux)(void * user_data) = nullptr;
 };
 
 class PagedKvCache {
@@ -268,6 +291,11 @@ public:
             ? cfg_.kv_source_layer[static_cast<size_t>(il)] : -1;
     }
     bool owns_kv_at(int32_t il) const { return kv_source_at(il) == -1; }
+    bool is_latent_layer(int32_t il) const;
+    bool has_latent_kv() const { return has_latent_kv_; }
+    uint32_t n_latent_layers() const { return n_latent_layers_; }
+    uint64_t geometry_digest() const { return geometry_digest_; }
+    size_t slab_handle_count(KvTier tier) const;
     uint64_t block_bytes_all_layers() const { return block_bytes_all_layers_; }
 
     // Test-only fault injection control.
@@ -338,6 +366,10 @@ public:
     PagedKvStatus attach_cached_prefix(int32_t seq_id, const std::vector<int32_t> & tokens, int32_t & out_reused_tokens, std::string * err_out = nullptr);
     PagedKvStatus ensure_writable_block(int32_t seq_id, uint32_t logical_block_idx, BlockHandle & out_h, std::string * err_out = nullptr);
 
+    // Auxiliary slot-indexed slab mirror hook (e.g. QSA k-pool synced on COW, compaction, and tier moves).
+    void set_aux_mirror(const PagedAuxMirrorCallbacks & cb);
+    bool set_coordinated_aux_cross_tier(bool enabled);
+
     // Heterogeneous residency & explicit migration (Z2.3).
     PagedKvStatus migrate_block(BlockHandle h, KvTier dst_tier, bool async_transfer, std::string * err_out = nullptr);
     PagedKvStatus complete_migration(BlockHandle h, std::string * err_out = nullptr);
@@ -370,6 +402,7 @@ public:
     // Single-lock physical slot snapshot for a sequence's logical blocks (UINT32_MAX on invalid handle).
     bool seq_block_slots(int32_t seq_id, std::vector<uint32_t> & out_slots) const;
     PagedKvStats stats() const;
+    uint64_t     layout_epoch() const { std::lock_guard<std::mutex> lk(mu_); return layout_epoch_; }
     bool check_invariants(std::string * err_out = nullptr) const;
 
 private:
@@ -385,6 +418,8 @@ private:
         bool           has_prefix_key    = false;
         bool           has_checksum      = false;
         uint64_t       prefix_hash       = 0;
+        uint32_t       prev_block_id     = std::numeric_limits<uint32_t>::max();
+        uint32_t       prev_block_gen    = 0;
         PrefixIdentity prefix_key;
         uint64_t       checksum          = 0;
         uint64_t       last_access_tick  = 0;
@@ -409,6 +444,7 @@ private:
     struct TierSlab {
         uint32_t                   total_blocks = 0;
         std::vector<bool>          slot_used;
+        std::vector<uint32_t>      free_slots;
         std::vector<ggml_tensor *> k_layers;
         std::vector<ggml_tensor *> v_layers;
         std::vector<BufferHandle>  handles;
@@ -428,9 +464,17 @@ private:
     PagedKvStatus evict_or_demote_for_tier_locked(KvTier target_tier, std::string * err_out);
     PagedKvStatus copy_all_layers_locked(KvTier src_tier, uint32_t src_slot, KvTier dst_tier, uint32_t dst_slot, uint32_t n_rows, bool async_transfer, ggml_backend_event_t * out_event, std::string * err_out);
     PagedKvStatus can_seal_seq_prefix_locked(int32_t seq_id, int32_t prefix_len, std::string * err_out) const;
-    PagedKvStatus seal_block_locked(BlockHandle h, const PrefixIdentity & id, std::string * err_out);
+    PagedKvStatus seal_block_locked(
+        BlockHandle            h,
+        const PrefixIdentity & id,
+        std::string *          err_out,
+        BlockHandle            prev_h = {},
+        uint64_t               chained_hash = 0,
+        bool                   use_chained_hash = false);
     bool          try_get_slab_offset_locked(KvTier tier, uint32_t slot, int32_t il, bool is_k, size_t & out_off, size_t & out_bytes) const;
     void          unindex_prefix_locked(uint32_t block_id);
+    uint64_t      hash_meta_base_locked(const PrefixIdentity & id) const;
+    uint64_t      hash_chain_step_locked(uint64_t prev_hash, int32_t pos_start, const int32_t * tokens, uint32_t n_valid) const;
     uint64_t      hash_prefix_locked(const PrefixIdentity & id) const;
     PrefixIdentity make_block_prefix_id_locked(int32_t seq_id, uint32_t logical_blk, uint32_t n_valid) const;
     uint64_t      compute_checksum_locked(const BlockEntry & b) const;
@@ -438,6 +482,8 @@ private:
     PagedKvStatus ensure_writable_locked(int32_t seq_id, uint32_t logical_blk, BlockHandle & out_h, std::string * err_out);
     PagedKvStatus migrate_block_locked(BlockHandle h, KvTier dst_tier, bool async_transfer, std::string * err_out);
     PagedKvStatus complete_migration_locked(BlockHandle h, std::string * err_out);
+    bool          has_tier_coupled_aux_locked() const;
+    bool          mirror_aux_slots_locked(KvTier tier, uint32_t src_slot, uint32_t dst_slot, uint32_t n_rows, std::string * err_out);
     TierSlab &       slab(KvTier t) { return t == KvTier::Gpu ? gpu_slab_ : host_slab_; }
     const TierSlab & slab(KvTier t) const { return t == KvTier::Gpu ? gpu_slab_ : host_slab_; }
     std::string      default_private_domain(int32_t seq_id, uint32_t seq_gen) const;
@@ -455,6 +501,9 @@ private:
     bool                 allocated_    = false;
     bool                 has_gpu_      = false;
     bool                 swa_reclaim_active_ = false;
+    bool                 has_latent_kv_ = false;
+    uint32_t             n_latent_layers_ = 0;
+    uint64_t             geometry_digest_ = 0;
     size_t               k_row_bytes_  = 0;
     size_t               v_row_bytes_  = 0;
     uint64_t             row_bytes_all_layers_ = 0;
@@ -462,6 +511,7 @@ private:
     std::vector<size_t>  v_row_bytes_layer_;
     uint64_t             block_bytes_all_layers_ = 0;
     uint64_t             tick_         = 1;
+    uint64_t             layout_epoch_ = 1;
     int32_t              alloc_calls_  = 0;
     int32_t              copy_calls_   = 0;
 
@@ -478,9 +528,25 @@ private:
     std::vector<SeqState>   seqs_;
     std::unordered_map<uint64_t, std::vector<uint32_t>> prefix_index_;
     PagedKvStats            counters_{};
+    PagedAuxMirrorCallbacks aux_mirror_{};
+    bool                    coordinated_aux_cross_tier_ = false;
 };
 
-// Overflow-safe validation helper shared by runner & tests.
+struct ScopedCoordinatedAuxCrossTier {
+    PagedKvCache & cache;
+    bool           prev = false;
+    explicit ScopedCoordinatedAuxCrossTier(PagedKvCache & c)
+        : cache(c), prev(c.set_coordinated_aux_cross_tier(true)) {}
+    ~ScopedCoordinatedAuxCrossTier() { cache.set_coordinated_aux_cross_tier(prev); }
+    ScopedCoordinatedAuxCrossTier(const ScopedCoordinatedAuxCrossTier &) = delete;
+    ScopedCoordinatedAuxCrossTier & operator=(const ScopedCoordinatedAuxCrossTier &) = delete;
+};
+
+// Overflow-safe validation & latent/asymmetric geometry helpers shared by runner & tests.
 bool validate_paged_kv_config(const PagedKvConfig & cfg, bool has_gpu_device, std::string * err_out);
+bool paged_kv_layer_is_latent(const PagedKvConfig & cfg, int64_t il);
+uint64_t compute_paged_kv_geometry_digest(const PagedKvConfig & cfg);
+bool validate_paged_kv_latent_geometry(const PagedKvConfig & cfg, uint32_t * out_latent_count, std::string * err_out);
+void fill_state_compat_kv_geometry(const PagedKvConfig & cfg, StateCompatDescriptor & desc);
 
 } // namespace zwaan::native

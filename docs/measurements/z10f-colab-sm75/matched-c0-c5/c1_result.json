@@ -1,0 +1,69 @@
+{
+  "stage": "C1",
+  "status": "PASS",
+  "pcie_bw": {
+    "probe": "pcie_bw",
+    "size_mib": 128,
+    "iters": 8,
+    "h2d_pinned_gbs": 12.367,
+    "d2h_pinned_gbs": 13.15,
+    "h2d_pageable_gbs": 4.59646,
+    "d2h_pageable_gbs": 4.66338
+  },
+  "cpp_tests": [
+    {
+      "test": "test_zwaan_z10b_d04_d10",
+      "rc": 0,
+      "status": "PASS",
+      "tail": "D04_BENCH N=8 (K=2048 M=1024 t=4): raw=0.5006ms | cpu_repack=0.2323ms (cos=1.0000 mad=0.0078) | zwaan_q40_avx512_bw_dq_vl=0.1472ms (cos=0.999993)\ntest_zwaan_z10b_d04_d10: 40 PASS, 0 FAIL\n\nggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nrepack: repack tensor leaf_0 with q4_0_8x8\nrepack: repack tensor leaf_0 with q4_0_8x8\nrepack: repack tensor leaf_0 with q4_0_8x8"
+    },
+    {
+      "test": "test_zwaan_repack_loader",
+      "rc": 0,
+      "status": "PASS",
+      "tail": "repack: repack tensor blk.1.ffn_down_exps.weight with q4_K_8x8\nrepack: repack tensor blk.2.ffn_gate_exps.weight with q4_K_8x8\nrepack: repack tensor blk.2.ffn_up_exps.weight with q4_K_8x8\nrepack: repack tensor blk.2.ffn_down_exps.weight with q4_K_8x8\nrepack: repack tensor blk.3.ffn_gate_exps.weight with q4_K_8x8\nrepack: repack tensor blk.3.ffn_up_exps.weight with q4_K_8x8\nrepack: repack tensor blk.3.ffn_down_exps.weight with q4_K_8x8\n[zwaan-native] WARNING (Z77-FAOFF-01): Standard attention (FA=OFF) with paged_kv prefix reuse can exhibit masked-hole numerical drift; prefer FlashAttention=ON.\n[zwaan-native] WARNING (Z77-FAOFF-01): Standard attention (FA=OFF) with paged_kv prefix reuse can exhibit masked-hole numerical drift; prefer FlashAttention=ON.\n[zwaan-native] WARNING (Z77-FAOFF-01): Standard attention (FA=OFF) with paged_kv prefix reuse can exhibit masked-hole numerical drift; prefer FlashAttention=ON."
+    },
+    {
+      "test": "test_zwaan_repack_rollback",
+      "rc": 0,
+      "status": "PASS",
+      "tail": "repack: repack tensor blk.1.ffn_down_exps.weight with q4_0_8x8\nrepack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8\nrepack: repack tensor blk.0.ffn_gate_exps.weight with q4_0_8x8\nrepack: repack tensor blk.0.ffn_up_exps.weight with q4_0_8x8\nrepack: repack tensor blk.1.ffn_gate_exps.weight with q4_0_8x8\nrepack: repack tensor blk.1.ffn_up_exps.weight with q4_0_8x8\nrepack: repack tensor blk.0.ffn_down_exps.weight with q4_0_8x8\nrepack: repack tensor blk.1.ffn_down_exps.weight with q4_0_8x8\n[zwaan-native] WARNING (Z77-FAOFF-01): Standard attention (FA=OFF) with paged_kv prefix reuse can exhibit masked-hole numerical drift; prefer FlashAttention=ON.\n[zwaan-native] WARNING (Z77-FAOFF-01): Standard attention (FA=OFF) with paged_kv prefix reuse can exhibit masked-hole numerical drift; prefer FlashAttention=ON."
+    },
+    {
+      "test": "test_zwaan_z10b_kernels",
+      "rc": 0,
+      "status": "PASS",
+      "tail": "test_zwaan_z10b_kernels: 64 PASS, 0 FAIL"
+    },
+    {
+      "test": "test_zwaan_z72_paged_kv",
+      "rc": 0,
+      "status": "PASS",
+      "tail": "[digest-no-rss] tensor=16MiB rss_file_delta=0 KiB\n  [z10b-02-chained-prefix] attach_1024=0.021 ms collision_guard=OK aba_guard=OK\ntest_zwaan_z72_paged_kv: 297 passed, 0 failed\n\n[WARN] CPU backend unavailable; skipping SWA FA parity"
+    },
+    {
+      "test": "test_zwaan_z9_mgpu",
+      "rc": 0,
+      "status": "PASS",
+      "tail": "[z9_mgpu] passed=142 failed=0\n\nggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+    },
+    {
+      "test": "test_zwaan_expert_cache",
+      "rc": 0,
+      "status": "PASS",
+      "tail": "  [cpu-split-runtime] parity=0.00e+00 rebuild_fail/release/regrowth/midstep/owner OK\n  [SKIP] real ARGETRC v1 traces (set ZWAAN_TRACE_DIR)\n  [z10b-01b/32] meta_controller clamps/overrides/dwell/fallback + shadow_scratch OK\n  [z10b-05b-d11-boundary] actions=6/6 events=8/8 uma/cg0/frag/timeout/audit=OK max_eval_ns=301\nALL Z6.2 EXPERT CACHE UNIT & RUNTIME CONCURRENCY TESTS PASSED\n\nggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+    },
+    {
+      "test": "test_zwaan_c99_abi",
+      "rc": 0,
+      "status": "PASS",
+      "tail": "PASS: zwaan C99 static ABI check ok"
+    },
+    {
+      "test": "test_zwaan_z8_format_quant",
+      "rc": 0,
+      "status": "PASS",
+      "tail": "gguf_init_from_reader: tensor 'w' of type 36 (TYPE_IQ4_NL_4_4 REMOVED, use IQ4_NL with runtime repacking) has 32 elements per row, not a multiple of block size (0)\ngguf_init_from_reader: failed to read tensor info\ngguf_init_from_reader: tensor 'w' of type 37 (TYPE_IQ4_NL_4_8 REMOVED, use IQ4_NL with runtime repacking) has 32 elements per row, not a multiple of block size (0)\ngguf_init_from_reader: failed to read tensor info\ngguf_init_from_reader: tensor 'w' of type 38 (TYPE_IQ4_NL_8_8 REMOVED, use IQ4_NL with runtime repacking) has 32 elements per row, not a multiple of block size (0)\ngguf_init_from_reader: failed to read tensor info\ngguf_init_from_reader: tensor 'w' has invalid ggml type 44. should be in [0, 44)\ngguf_init_from_reader: failed to read tensor info\ngguf_init_from_reader: tensor 'w' has invalid ggml type 999. should be in [0, 44)\ngguf_init_from_reader: failed to read tensor info"
+    }
+  ]
+}

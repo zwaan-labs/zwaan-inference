@@ -886,6 +886,9 @@ static void test_thread_ownership_and_cpu_split_runtime(const ScopedTempDir & tm
     std::printf("  [cpu-split-runtime] parity=%.2e rebuild_fail/release/regrowth/midstep/owner OK\n", max_abs);
 }
 
+#include "test_zwaan_expert_cache_b2.inl"
+#include "test_zwaan_expert_cache_b4.inl"
+
 int main() {
     ScopedTempDir tmp;
     test_budget_admission();
@@ -893,6 +896,8 @@ int main() {
     test_argetrc_loader(tmp);
     test_production_expert_cache_runtime(tmp);
     test_thread_ownership_and_cpu_split_runtime(tmp);
+    test_b2_meta_controller_and_traces(tmp);
+    test_b4_d11_sequence_boundary(tmp);
     std::puts("ALL Z6.2 EXPERT CACHE UNIT & RUNTIME CONCURRENCY TESTS PASSED");
     return 0;
 }

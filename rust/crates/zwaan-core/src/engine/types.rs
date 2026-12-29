@@ -1,10 +1,10 @@
-//! Safe Rust types, errors, configs, and streaming stop-sequence helper for `argus_engine`.
+//! Safe Rust types, errors, configs, and streaming stop-sequence helper for `zwaan_engine`.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Inference engine implementation selection — strictly orthogonal to execution transport
-/// (`subprocess` vs `inprocess`). Selecting `Native` loads `libargus_native_engine.so`
+/// (`subprocess` vs `inprocess`). Selecting `Native` loads `libzwaan_native_engine.so`
 /// (zero `libllama.so`) with NO silent fallback to `Reference`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

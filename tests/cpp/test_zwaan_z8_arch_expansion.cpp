@@ -14,6 +14,7 @@
 #include "zwaan_arch_desc.h"
 #include "zwaan_arch_ops.h"
 #include "zwaan_engine.h"
+#include "zwaan_moe_streamer.h"
 #include "zwaan_qwen2_runner.h"
 #include "zwaan_weight_loader.h"
 #include "ggml.h"
@@ -722,10 +723,9 @@ void test_synthetic_architectures(ggml_backend_dev_t gpu_dev) {
 // ---------------------------------------------------------------------------
 void test_fail_closed_contracts() {
     const std::vector<std::string> unsupported = {
-        "qwen3.8", "gemma3n", "mamba", "mamba2", "rwkv6", "rwkv7", "jamba",
-        "falcon-h1", "nemotron-h", "inkling2", "inkling2-moe", "kimi-linear",
-        "kimi-k3", "glm4", "glm4moe", "glm-dsa", "bitnet", "llama4",
-        "deepseek32", "deepseek4"
+        "qwen3.8", "gemma3n", "nemotron-h", "inkling2", "inkling2-moe",
+        "kimi-linear", "kimi-k3",
+        "pixtral", "t5", "llava"
     };
     for (const auto & a : unsupported) {
         GgufBuilder gb;
@@ -780,19 +780,154 @@ void test_fail_closed_contracts() {
         check(!r.ok && r.error.find("attn_kv_b") != std::string::npos, "fail-closed ds2 legacy kv_b");
     }
 
-    // mistral3 attention.temperature_scale rejected fail-closed
+    // mistral3 attention.temperature_scale now supported via inp_attn_scale (llama-graph.cpp:339-341)
     {
         GgufBuilder gb;
         init_common_meta(gb, "mistral3", 1, 64, 64, 4, 2, 16, 64, 64);
         gb.set_f32("mistral3.attention.temperature_scale", 0.1f);
+        gb.set_u32("mistral3.rope.scaling.original_context_length", 64);
         const std::string p = tmp_dir().file("m3_temp.gguf");
         check(gb.write(p), "write m3 temp");
         std::unique_ptr<NativeGgufModel> g;
         check(NativeGgufModel::open(p, {}, g).ok(), "open m3 temp");
         ModelArchDesc d;
         auto r = extract_and_validate_arch(*g, d);
-        check(!r.ok && r.error.find("temperature_scale") != std::string::npos, "fail-closed mistral3 temp_scale");
+        check(!r.ok && r.error.find("missing required tensor") != std::string::npos,
+              "mistral3 temp_scale accepted metadata and validates tensors: " + r.error);
+        check(std::fabs(d.attn_temp_scale - 0.1f) < 1e-6f && d.attn_temp_floor_scale == 64 && d.attn_temp_offset == 0.0f,
+              "mistral3 temp_scale parsed correctly");
     }
+}
+
+void test_gemma4_e2b_and_26b() {
+    const int64_t ne = 16, nh = 2, hkv = 1, hd_g = 16, hd_s = 8, nv = 32, nl = 4, ple = 8;
+    const uint32_t ff_arr[4] = {32u, 32u, 64u, 64u};
+    const int32_t swa_pat[4] = {1, 0, 1, 0};
+    auto build_e2b = [&](const std::string & path, const std::vector<uint32_t> & ffs) {
+        GgufBuilder gb;
+        gb.set_str("general.architecture", "gemma4");
+        gb.set_u32("gemma4.block_count", static_cast<uint32_t>(nl));
+        gb.set_u32("gemma4.context_length", 32);
+        gb.set_u32("gemma4.embedding_length", static_cast<uint32_t>(ne));
+        gguf_set_arr_data(gb.gctx, "gemma4.feed_forward_length", GGUF_TYPE_UINT32, ffs.data(), ffs.size());
+        gb.set_u32("gemma4.attention.head_count", static_cast<uint32_t>(nh));
+        gb.set_u32("gemma4.attention.head_count_kv", static_cast<uint32_t>(hkv));
+        gb.set_u32("gemma4.attention.key_length", static_cast<uint32_t>(hd_g));
+        gb.set_u32("gemma4.attention.value_length", static_cast<uint32_t>(hd_g));
+        gb.set_u32("gemma4.attention.key_length_swa", static_cast<uint32_t>(hd_s));
+        gb.set_u32("gemma4.attention.value_length_swa", static_cast<uint32_t>(hd_s));
+        gb.set_u32("gemma4.attention.sliding_window", 8);
+        gb.set_u32("gemma4.attention.shared_kv_layers", 2);
+        gb.set_u32("gemma4.embedding_length_per_layer_input", static_cast<uint32_t>(ple));
+        gguf_set_arr_data(gb.gctx, "gemma4.attention.sliding_window_pattern", GGUF_TYPE_INT32, swa_pat, 4);
+        gb.set_f32("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+        gb.set_f32("gemma4.rope.freq_base", 10000.0f);
+        gb.set_f32("gemma4.rope.freq_base_swa", 10000.0f);
+        gb.set_u32("gemma4.vocab_size", static_cast<uint32_t>(nv));
+        gb.add_dummy_vocab(nv);
+        gb.add_f32("token_embd.weight", {ne, nv}, 0.2f);
+        gb.add_f32("output_norm.weight", {ne}, 0.05f, 0.0f, true);
+        gb.add_f32("per_layer_token_embd.weight", {ple * nl, nv}, 0.1f);
+        gb.add_f32("per_layer_model_proj.weight", {ne, ple * nl}, 0.1f);
+        gb.add_f32("per_layer_proj_norm.weight", {ple}, 0.05f, 0.0f, true);
+        for (int64_t il = 0; il < nl; ++il) {
+            const int64_t hd = swa_pat[il] ? hd_s : hd_g;
+            const int64_t nff = (il < static_cast<int64_t>(ffs.size())) ? static_cast<int64_t>(ffs[static_cast<size_t>(il)]) : 32;
+            const std::string p = "blk." + std::to_string(il) + ".";
+            gb.add_f32(p + "attn_norm.weight", {ne}, 0.05f, 0.0f, true);
+            gb.add_f32(p + "attn_q.weight", {ne, nh * hd}, 0.1f);
+            gb.add_f32(p + "attn_q_norm.weight", {hd}, 0.05f, 0.0f, true);
+            if (il < 2) {
+                gb.add_f32(p + "attn_k.weight", {ne, hkv * hd}, 0.1f);
+                gb.add_f32(p + "attn_k_norm.weight", {hd}, 0.05f, 0.0f, true);
+                if (il == 0) { gb.add_f32(p + "attn_v.weight", {ne, hkv * hd}, 0.1f); } // layer 1 omits wv (alt attn)
+            }
+            gb.add_f32(p + "attn_output.weight", {nh * hd, ne}, 0.1f);
+            gb.add_f32(p + "post_attention_norm.weight", {ne}, 0.05f, 0.0f, true);
+            gb.add_f32(p + "ffn_norm.weight", {ne}, 0.05f, 0.0f, true);
+            gb.add_f32(p + "ffn_gate.weight", {ne, nff}, 0.1f);
+            gb.add_f32(p + "ffn_up.weight", {ne, nff}, 0.1f);
+            gb.add_f32(p + "ffn_down.weight", {nff, ne}, 0.1f);
+            gb.add_f32(p + "post_ffw_norm.weight", {ne}, 0.05f, 0.0f, true);
+            gb.add_f32(p + "inp_gate.weight", {ne, ple}, 0.1f);
+            gb.add_f32(p + "proj.weight", {ple, ne}, 0.1f);
+            gb.add_f32(p + "post_norm.weight", {ne}, 0.05f, 0.0f, true);
+            gb.add_f32(p + "layer_output_scale.weight", {1}, 0.0f, 1.0f, false);
+        }
+        return gb.write(path);
+    };
+    const std::string p_bad = tmp_dir().file("gemma4_e2b_badff.gguf");
+    check(build_e2b(p_bad, {32u, 32u}), "write gemma4 e2b bad ff len");
+    {
+        std::unique_ptr<NativeGgufModel> gm;
+        check(NativeGgufModel::open(p_bad, {}, gm).ok(), "open gemma4 e2b bad ff len");
+        ModelArchDesc d;
+        auto r = extract_and_validate_arch(*gm, d);
+        check(!r.ok && r.error.find("feed_forward_length") != std::string::npos, "gemma4 bad feed_forward_length len rejected");
+    }
+    const std::string p_ok = tmp_dir().file("gemma4_e2b_ok.gguf");
+    check(build_e2b(p_ok, std::vector<uint32_t>(ff_arr, ff_arr + 4)), "write gemma4 e2b ok");
+    std::unique_ptr<NativeWeightModel> wm;
+    auto lr = NativeWeightModel::load(p_ok, WeightMaterializeOptions{}, wm);
+    check(lr.ok && wm, "gemma4 e2b load: " + lr.error);
+    if (!lr.ok || !wm) { return; }
+    const auto & ad = wm->arch();
+    check(ad.n_ff == 64 && ad.n_ff_per_layer.size() == 4u && ad.ff_at(0) == 32 && ad.ff_at(2) == 64 && ad.ff_at(3) == 64,
+          "gemma4 e2b per-layer double-wide ff parsed and n_ff is max");
+    check(ad.kv_source_at(0) == -1 && ad.kv_source_at(1) == -1 && ad.kv_source_at(2) == 0 && ad.kv_source_at(3) == 1,
+          "gemma4 e2b shared_kv mapping exact");
+    const auto est = estimate_native_memory(*wm, 16, 1, GGML_TYPE_F16, GGML_TYPE_F16, 0, 0, 0, false, 0);
+    const uint64_t exp_kv = static_cast<uint64_t>(16) * 2u * static_cast<uint64_t>((hd_s + hd_g) * hkv) * 2u;
+    check(est.kv_cache_bytes == exp_kv, "gemma4 e2b estimate excludes shared KV layers");
+    check(est.ple_table_mmap_bytes == static_cast<uint64_t>(ple * nl * nv) * sizeof(float),
+          "gemma4 e2b estimate tracks PLE table bytes");
+    Qwen2ContextConfig cfg{};
+    cfg.n_ctx = 16; cfg.n_ubatch = 16; cfg.n_threads = 2; cfg.n_threads_batch = 2; cfg.kv_offload = false;
+    std::unique_ptr<Qwen2Runner> runner;
+    check(Qwen2Runner::create(*wm, cfg, runner).ok() && runner, "gemma4 e2b runner create");
+    if (!runner) { return; }
+    const int32_t toks[3] = {1, 4, 7};
+    const uint8_t mask[3] = {0u, 0u, 1u};
+    check(runner->eval_tokens_masked(toks, 3, 0, mask).ok(), "gemma4 e2b eval (prune_shared ON)");
+    const float * lp_ref = runner->logits_data(-1);
+    check(lp_ref != nullptr, "gemma4 e2b ref logits non-null");
+    std::vector<float> lg_ref(lp_ref, lp_ref + nv);
+    check(std::isfinite(lg_ref[0]) && std::isfinite(lg_ref[nv - 1]), "gemma4 e2b logits finite");
+    // Shared-layer hidden capture must disable prune_shared and preserve all 3 rows.
+    runner->set_hidden_capture_layers({2});
+    check(runner->reset().ok(), "gemma4 e2b reset");
+    check(runner->eval_tokens_masked(toks, 3, 0, mask).ok(), "gemma4 e2b eval (capture layer 2)");
+    int32_t cne = 0, cnt = 0;
+    const float * ch = runner->captured_hidden(2, cne, cnt);
+    check(ch != nullptr && cne == ne && cnt == 3, "gemma4 e2b capture on shared layer keeps all rows");
+    const float * lp_cap = runner->logits_data(-1);
+    check(lp_cap != nullptr, "gemma4 e2b cap logits non-null");
+    std::vector<float> lg_cap(lp_cap, lp_cap + nv);
+    check(max_abs_diff(lg_ref.data(), lg_cap.data(), static_cast<size_t>(nv)) < 1e-4f,
+          "gemma4 e2b prune_shared vs capture-unpruned logits parity");
+    // Regression: Gemma 4 26B-style MoE with per-layer head_count_kv array.
+    GgufBuilder gm26;
+    init_common_meta(gm26, "gemma4", 4, 16, 32, 4, 2, 16, 32, 32);
+    const int32_t hkv26[4] = {2, 2, 2, 1};
+    const int32_t swa26[4] = {1, 1, 1, 0};
+    gguf_set_arr_data(gm26.gctx, "gemma4.attention.head_count_kv", GGUF_TYPE_INT32, hkv26, 4);
+    gguf_set_arr_data(gm26.gctx, "gemma4.attention.sliding_window_pattern", GGUF_TYPE_INT32, swa26, 4);
+    gm26.set_u32("gemma4.attention.sliding_window", 8);
+    gm26.set_u32("gemma4.attention.shared_kv_layers", 0);
+    gm26.set_u32("gemma4.attention.key_length_swa", 16);
+    gm26.set_u32("gemma4.attention.value_length_swa", 16);
+    gm26.set_u32("gemma4.expert_count", 4);
+    gm26.set_u32("gemma4.expert_used_count", 2);
+    gm26.set_u32("gemma4.expert_feed_forward_length", 16);
+    const std::string p26 = tmp_dir().file("gemma4_26b_hdr.gguf");
+    check(gm26.write(p26), "write gemma4 26b header");
+    std::unique_ptr<NativeGgufModel> g26;
+    check(NativeGgufModel::open(p26, {}, g26).ok(), "open gemma4 26b header");
+    ModelArchDesc d26;
+    auto r26 = extract_and_validate_arch(*g26, d26);
+    check(!r26.ok && r26.error.find("missing required tensor") != std::string::npos &&
+          d26.kind == ArchKind::Gemma4Moe && d26.n_head_kv_per_layer[3] == 1 && d26.shared_kv_layers == 0,
+          "gemma4 26b moe per-layer head_count_kv regression");
 }
 
 } // namespace
@@ -804,6 +939,7 @@ int main() {
 
     test_fail_closed_contracts();
     test_synthetic_architectures(gpu_dev);
+    test_gemma4_e2b_and_26b();
     test_real_gemma4_prune_shared(gpu_dev, false);
     if (gpu_dev) { test_real_gemma4_prune_shared(gpu_dev, true); }
     test_real_olmoe_c_abi(false);

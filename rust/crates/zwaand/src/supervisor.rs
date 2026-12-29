@@ -1,4 +1,5 @@
 use std::fs::{self, OpenOptions};
+#[cfg(unix)]
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -95,6 +96,7 @@ impl WinJobGuard {
             fn AssignProcessToJobObject(job: Handle, proc_h: Handle) -> i32;
             fn CloseHandle(h: Handle) -> i32;
         }
+        // SAFETY: Win32 job/process handles are null-checked, `ExtendedLimit` is zero-initialized repr(C) POD, and handles are closed on error or transferred into `WinJobGuard`.
         unsafe {
             let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
             if job.is_null() {
@@ -137,6 +139,7 @@ impl Drop for WinJobGuard {
             fn CloseHandle(h: *mut c_void) -> i32;
         }
         if self.0 != 0 {
+            // SAFETY: `self.0` holds the unique owned job handle created by `CreateJobObjectW` and `Drop` runs at most once.
             unsafe {
                 CloseHandle(self.0 as *mut c_void);
             }
@@ -156,21 +159,54 @@ pub struct ProcessSupervisor {
     shutdown_tx: watch::Sender<bool>,
 }
 
+fn fill_os_csprng(buf: &mut [u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(buf))
+            .map_err(|e| format!("failed to read /dev/urandom: {e}"))
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                alg: *mut std::ffi::c_void,
+                buffer: *mut u8,
+                count: u32,
+                flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let len = u32::try_from(buf.len()).map_err(|_| "CSPRNG buffer too large".to_string())?;
+        // SAFETY: `buf` is writable for `len` bytes and `BCRYPT_USE_SYSTEM_PREFERRED_RNG` allows a null algorithm handle.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "BCryptGenRandom failed with NTSTATUS 0x{status:08x}"
+            ))
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = buf;
+        Err("no OS CSPRNG available on this platform".to_string())
+    }
+}
+
 fn generate_ephemeral_backend_key() -> String {
     let mut bytes = [0u8; 32];
-    let ok = fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .is_ok();
-    if !ok {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let pid = std::process::id() as u128;
-        let seed = now ^ (pid << 64) ^ 0xA5A5_5A5A_1234_5678u128;
-        for (i, b) in bytes.iter_mut().enumerate() {
-            *b = ((seed >> ((i % 16) * 8)) as u8) ^ ((i as u8).wrapping_mul(31));
-        }
+    if let Err(err) = fill_os_csprng(&mut bytes) {
+        panic!("refusing to generate ephemeral backend API key without OS CSPRNG: {err}");
     }
     let mut hex = String::with_capacity(64);
     for b in bytes {
@@ -274,6 +310,7 @@ impl ProcessSupervisor {
                     pid,
                     "cleaning up orphan llama-server process from previous session"
                 );
+                // SAFETY: `pid > 1` was verified as a `llama-server` process above.
                 unsafe {
                     if libc::kill(-pid, libc::SIGTERM) != 0 {
                         libc::kill(pid, libc::SIGTERM);
@@ -281,12 +318,15 @@ impl ProcessSupervisor {
                 }
                 for _ in 0..30 {
                     std::thread::sleep(Duration::from_millis(100));
+                    // SAFETY: `pid > 1`; signal 0 probes existence without delivering a signal.
                     let alive = unsafe { libc::kill(pid, 0) == 0 };
                     if !alive {
                         break;
                     }
                 }
+                // SAFETY: `pid > 1`; signal 0 probes existence without side effects.
                 if unsafe { libc::kill(pid, 0) == 0 } {
+                    // SAFETY: `pid > 1` remained alive past grace timeout; force termination of its group/PID.
                     unsafe {
                         libc::kill(-pid, libc::SIGKILL);
                         libc::kill(pid, libc::SIGKILL);
@@ -316,6 +356,7 @@ impl ProcessSupervisor {
                 fn WaitForSingleObject(h: Handle, ms: u32) -> u32;
                 fn CloseHandle(h: Handle) -> i32;
             }
+            // SAFETY: Win32 handle from `OpenProcess` is null-checked, stack/vec buffers match passed sizes, and `CloseHandle` runs on every path.
             unsafe {
                 let h = OpenProcess(
                     PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
@@ -422,6 +463,7 @@ impl ProcessSupervisor {
             .stderr(Stdio::from(stderr_file));
 
         let nice_val = nice_level.clamp(0, 19);
+        // SAFETY: Closure only invokes async-signal-safe OS calls (`setpgid`, `prctl`, `nice`) with zero allocations, locks, or unwinding.
         #[cfg(unix)]
         unsafe {
             cmd.pre_exec(move || {
@@ -471,6 +513,7 @@ impl ProcessSupervisor {
             #[cfg(unix)]
             if let Some(pid) = child.id() {
                 info!(pid, "stopping managed llama-server");
+                // SAFETY: `pid` is the live spawned child placed in its own process group by `setpgid(0, 0)`.
                 unsafe {
                     // Send SIGTERM once to the dedicated process group (created by setpgid(0,0));
                     // sending twice triggers llama-server's immediate exit(1) signal handler.
@@ -488,6 +531,7 @@ impl ProcessSupervisor {
                 warn!("managed llama-server did not exit cleanly; forcing termination");
                 #[cfg(unix)]
                 if let Some(pid) = child.id() {
+                    // SAFETY: `pid` is the owned child still alive past shutdown timeout; `SIGKILL` forces group exit.
                     unsafe {
                         libc::kill(-(pid as i32), libc::SIGKILL);
                     }

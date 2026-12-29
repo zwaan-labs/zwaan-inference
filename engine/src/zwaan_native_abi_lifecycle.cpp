@@ -5,7 +5,10 @@
 #include "zwaan_backend.h"
 #include "ggml-backend.h"
 
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <mutex>
@@ -29,10 +32,11 @@ bool map_kv_dtype(uint32_t abi_dtype, ggml_type & out_type, std::string & err) {
         case ZWAAN_KV_DTYPE_F16:  out_type = GGML_TYPE_F16;  return true;
         case ZWAAN_KV_DTYPE_F32:  out_type = GGML_TYPE_F32;  return true;
         case ZWAAN_KV_DTYPE_Q8_0: out_type = GGML_TYPE_Q8_0; return true;
+        case ZWAAN_KV_DTYPE_Q5_0: out_type = GGML_TYPE_Q5_0; return true;
         case ZWAAN_KV_DTYPE_Q4_0: out_type = GGML_TYPE_Q4_0; return true;
         default:
             err = "unsupported KV dtype enum " + std::to_string(abi_dtype) +
-                  " in native runtime (supported: F16 [default], Q8_0, F32; experimental opt-in: Q4_0; unsupported: BF16, Q5_0, Q5_1, Q4_1)";
+                  " in native runtime (supported: F16 [default], Q8_0, F32; experimental opt-in: Q5_0, Q4_0; unsupported: BF16, Q5_1, Q4_1)";
             return false;
     }
 }
@@ -192,6 +196,7 @@ ZWAAN_API zwaan_status_t zwaan_engine_create(
         eng->quiet_logs    = eff.quiet_logs;
         eng->enable_timing = eff.enable_timing;
         eng->capability_flags = ZWAAN_CAP_FLASH_ATTN
+                              | ZWAAN_CAP_KV_HOST_MIRROR
                               | ZWAAN_CAP_TOKENIZER
                               | ZWAAN_CAP_CHAT_TEMPLATE
                               | ZWAAN_CAP_MID_PREFILL_ABORT;
@@ -207,6 +212,9 @@ ZWAAN_API zwaan_status_t zwaan_engine_create(
                 ? "gpu"
                 : zwaan_backend_kind_name(bk);
             eng->capability_flags |= ZWAAN_CAP_P3_LAYER_MAJOR;
+            if (gpu_caps.has_async_p3_dma) {
+                eng->capability_flags |= ZWAAN_CAP_P3_ASYNC_DMA;
+            }
         } else {
             eng->primary_backend_name = "cpu";
         }
@@ -389,10 +397,12 @@ ZWAAN_API zwaan_status_t zwaan_model_load(
         // Native WeightMaterializeOptions uses a model-wide expert residency toggle:
         // n_cpu_moe == 0 keeps all routed experts on GPU; n_cpu_moe > 0 keeps routed experts
         // zero-copy on CPU mmap (conservative, never exceeds caller's GPU expert request).
-        wopt.offload_routed_experts = (eff.n_cpu_moe <= 0);
+        wopt.offload_routed_experts = (gpu_dev != nullptr) && (eff.n_cpu_moe <= 0);
 
         std::unique_ptr<NativeWeightModel> weights;
+        const uint64_t t_load0_ms = zwaan_sequence_monotonic_ms();
         auto wres = NativeWeightModel::load(model_path, wopt, weights);
+        const uint64_t load_elapsed_ms = zwaan_sequence_monotonic_ms() - t_load0_ms;
         if (!wres.ok) {
             set_last_error(wres.error);
             if (wres.error.find("unsupported") != std::string::npos ||
@@ -416,6 +426,13 @@ ZWAAN_API zwaan_status_t zwaan_model_load(
                 ? ZWAAN_STATUS_UNSUPPORTED : ZWAAN_STATUS_INVALID_ARGUMENT;
         }
 
+        ZwaanSequenceLifecycleEvent load_ev{};
+        load_ev.event      = ZwaanBoundaryEventKind::PostModelLoad;
+        load_ev.timestamp_ms = zwaan_sequence_monotonic_ms();
+        load_ev.cold_load  = true;
+        load_ev.latency_ms = load_elapsed_ms;
+        weights->residency().record_lifecycle_event(load_ev);
+
         auto m = std::make_unique<zwaan_model>();
         m->engine     = engine;
         m->weights    = std::move(weights);
@@ -436,7 +453,15 @@ ZWAAN_API zwaan_status_t zwaan_model_load(
 
 ZWAAN_API void zwaan_model_free(zwaan_model_t * model) {
     if (!model) { return; }
-    try { delete model; } catch (...) {}
+    try {
+        if (model->weights) {
+            ZwaanSequenceLifecycleEvent pre_unload{};
+            pre_unload.event = ZwaanBoundaryEventKind::PreModelUnload;
+            pre_unload.timestamp_ms = zwaan_sequence_monotonic_ms();
+            model->weights->residency().record_lifecycle_event(pre_unload);
+        }
+        delete model;
+    } catch (...) {}
 }
 
 ZWAAN_API zwaan_status_t zwaan_model_get_info(
@@ -553,6 +578,32 @@ static zwaan_status_t create_context_impl(
         cfg.moe_policy          = MoEPlacementPolicy::GpuStreamLayerMajor;
         cfg.moe_ring_slots      = (eff.p3_buffers == 1u) ? 1u : 2u;
         cfg.vram_reserve_bytes  = eff.vram_margin_bytes > 0 ? eff.vram_margin_bytes : cfg.vram_reserve_bytes;
+    }
+    if (const char * ec_env = std::getenv("ZWAAN_EXPERT_CACHE_MODE"); ec_env && ec_env[0] != '\0') {
+        if (std::strcmp(ec_env, "lfu") == 0) { cfg.expert_cache.mode = ExpertCacheMode::Lfu; }
+        else if (std::strcmp(ec_env, "static") == 0) { cfg.expert_cache.mode = ExpertCacheMode::Static; }
+        else if (std::strcmp(ec_env, "off") == 0) { cfg.expert_cache.mode = ExpertCacheMode::Off; }
+        else {
+            set_last_error(std::string("invalid ZWAAN_EXPERT_CACHE_MODE: ") + ec_env);
+            return ZWAAN_STATUS_INVALID_ARGUMENT;
+        }
+    }
+    if (const char * slots_env = std::getenv("ZWAAN_EXPERT_CACHE_SLOTS"); slots_env && slots_env[0] != '\0') {
+        const bool all_digits = [&]() {
+            for (const unsigned char * p = reinterpret_cast<const unsigned char *>(slots_env); *p; ++p) {
+                if (*p < '0' || *p > '9') { return false; }
+            }
+            return true;
+        }();
+        errno = 0;
+        char * end = nullptr;
+        const unsigned long parsed = all_digits ? std::strtoul(slots_env, &end, 10) : 0ul;
+        if (!all_digits || errno != 0 || !end || end == slots_env || *end != '\0' ||
+            parsed > static_cast<unsigned long>(std::numeric_limits<uint32_t>::max())) {
+            set_last_error(std::string("invalid ZWAAN_EXPERT_CACHE_SLOTS: ") + slots_env);
+            return ZWAAN_STATUS_INVALID_ARGUMENT;
+        }
+        cfg.expert_cache.max_slots_cap = static_cast<uint32_t>(parsed);
     }
 
     if (paged_params) {

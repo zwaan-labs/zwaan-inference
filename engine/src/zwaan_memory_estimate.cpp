@@ -96,11 +96,18 @@ NativeMemoryEstimate estimate_native_memory(
                     ggml_backend_buffer_type_t buft = t->buffer ? ggml_backend_buffer_get_type(t->buffer) : nullptr;
                     const char * bname = buft ? ggml_backend_buft_name(buft) : nullptr;
                     const bool is_rp = bname && std::strcmp(bname, "CPU_REPACK") == 0;
+                    const bool is_z40 =
+                        (lw.ffn_gate_up_exps == t && (lw.ffn_gate_up_exps_z40 || lw.ffn_gate_up_exps_z4k)) ||
+                        (lw.ffn_gate_exps == t && (lw.ffn_gate_exps_z40 || lw.ffn_gate_exps_z4k)) ||
+                        (lw.ffn_up_exps == t && (lw.ffn_up_exps_z40 || lw.ffn_up_exps_z4k)) ||
+                        (lw.ffn_down_exps == t && (lw.ffn_down_exps_z40 || lw.ffn_down_exps_z4k));
                     est.exp_mmap_logical_bytes = sat_add_u64(est.exp_mmap_logical_bytes, nb);
                     if (is_rp) {
                         est.exp_repack_anon_bytes = sat_add_u64(
                             est.exp_repack_anon_bytes,
                             static_cast<uint64_t>(ggml_backend_buft_get_alloc_size(buft, t)));
+                    } else if (is_z40) {
+                        est.exp_repack_anon_bytes = sat_add_u64(est.exp_repack_anon_bytes, nb);
                     } else {
                         est.routed_experts_cpu_mmap = sat_add_u64(est.routed_experts_cpu_mmap, nb);
                     }

@@ -61,6 +61,7 @@ struct PleIoReader::Impl {
     size_t                           page_align      = 4096;
 
     // Persistent worker pool for zero per-token thread spawn overhead.
+    std::mutex                       batch_mu; // serializes concurrent read_batch() callers (e.g. EngramIoRing + foreground gather)
     std::vector<std::thread>         workers;
     std::unique_ptr<WorkerScratch[]> scratch;
     std::mutex                       mu;
@@ -117,7 +118,8 @@ struct PleIoReader::Impl {
             return;
         }
         const ShardHandle & sh = shards[g.shard_index];
-        const bool is_direct = (backend == PleIoBackendKind::PosixODirectMtSorted);
+        const bool is_direct = (backend == PleIoBackendKind::PosixODirectMtSorted ||
+                                backend == PleIoBackendKind::Win32OverlappedNoBuffering);
         std::string err;
 
         if (!is_direct && (g.req_end - g.req_begin) == 1) {
@@ -130,7 +132,7 @@ struct PleIoReader::Impl {
             return;
         }
 
-        // Coalesced multi-request same-page read OR O_DIRECT aligned read (handles straddling rows).
+        // Coalesced multi-request same-page read OR direct unbuffered aligned read (handles straddling rows).
         const uint64_t span_len = g.p1 - g.p0;
         if (span_len <= kMaxDirectChunkBytes) {
             uint64_t valid_len = span_len;
@@ -326,6 +328,12 @@ PleReadBatchResult PleIoReader::read_batch(
         return res;
     }
 
+    std::lock_guard<std::mutex> batch_lk(impl_->batch_mu);
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+        res.cancelled = true;
+        res.error = "cancelled";
+        return res;
+    }
     const uint64_t t0 = now_us_ple_io();
     const size_t ps = impl_->page_align;
 

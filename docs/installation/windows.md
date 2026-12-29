@@ -1,6 +1,6 @@
 # Installing & Building Zwaan Inference on Windows x86_64
 
-> **Status:** `v0.1.0-beta.5` — Native Windows x86_64 CPU and CUDA 12.8 portable ZIP archives are produced by `.github/workflows/release-windows.yml` on GitHub Releases (no Windows PyPI wheels). Z6 Windows CUDA CI is **compile-only**; prior `v0.1.0-beta.2` physical CUDA runtime validation covered **RTX 3050 Ti 4 GB (SM 8.6)** + `Qwen2.5-0.5B-Instruct Q4_0` only (`SM 7.5`/`8.0`/`8.9` and Z6 changes are `NOT_TESTED` physically on Windows).
+> **Status:** `v0.1.0-beta.6` — Native Windows x86_64 CPU and CUDA 12.8 portable ZIP archives are produced by `.github/workflows/release-windows.yml` on GitHub Releases (no Windows PyPI wheels). Windows CUDA CI is **compile-only**; prior `v0.1.0-beta.2` physical CUDA runtime validation covered **RTX 3050 Ti 4 GB (SM 8.6)** + `Qwen2.5-0.5B-Instruct Q4_0` only (`SM 7.5`/`8.0`/`8.9` and Z6–Z10-F changes are `NOT_TESTED` physically on Windows). *GGML patch honesty (`D-04`):* **`0` GGML patches** on unmodified `1579b02` post-`f43162f` (historical `v0.1.0-beta.5` ZIPs shipped `pr33386`).
 
 ## Prerequisites (Building from Source)
 
@@ -54,7 +54,7 @@ Native-only portable ZIPs intentionally omit `llama-server.exe`; `zwaan.exe doct
 
 ```powershell
 python tools\packaging\build_windows_zip.py `
-  --version 0.1.0-beta.5 --variant cpu `
+  --version 0.1.0-beta.6 --variant cpu `
   --rust-bin-dir rust\target\release `
   --engine-lib-dir build-native\out `
   --ggml-lib-dir build-ggml\bin `

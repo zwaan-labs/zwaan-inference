@@ -370,6 +370,7 @@ pub fn query_nvml_by_bus_ids(active_bus_ids: &[String]) -> BTreeMap<String, Nvml
     }
     let _nvml_guard = NVML_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(lib) = NVML_LIB
+        // SAFETY: Loading the system NVML shared library once and retaining it in a static `OnceLock` so resolved symbols stay valid for process lifetime.
         .get_or_init(|| unsafe {
             libloading::Library::new("libnvidia-ml.so.1")
                 .or_else(|_| libloading::Library::new("libnvidia-ml.so"))
@@ -380,6 +381,7 @@ pub fn query_nvml_by_bus_ids(active_bus_ids: &[String]) -> BTreeMap<String, Nvml
         return map;
     };
 
+    // SAFETY: NVML function signatures match the stable C ABI, `NVML_LOCK` serializes init/shutdown, and all output pointers are valid stack locals.
     unsafe {
         let Ok(init) = lib.get::<unsafe extern "C" fn() -> NvmlReturn>(b"nvmlInit_v2") else {
             return map;
@@ -577,6 +579,7 @@ pub(crate) fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> 
         .spawn()
         .ok()?;
     let deadline = std::time::Instant::now() + timeout;
+    let mut poll_ms = 1u64;
     loop {
         if let Ok(Some(status)) = child.try_wait() {
             if !status.success() {
@@ -585,12 +588,15 @@ pub(crate) fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> 
             let out = child.wait_with_output().ok()?;
             return Some(String::from_utf8_lossy(&out.stdout).into_owned());
         }
-        if std::time::Instant::now() >= deadline {
+        let now = std::time::Instant::now();
+        if now >= deadline {
             let _ = child.kill();
             let _ = child.wait();
             return None;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        let rem = deadline.saturating_duration_since(now);
+        std::thread::sleep(Duration::from_millis(poll_ms).min(rem));
+        poll_ms = (poll_ms * 2).min(20);
     }
 }
 

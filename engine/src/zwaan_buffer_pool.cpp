@@ -75,6 +75,39 @@ BufferHandle ModelWeightStore::register_file_mapped_view(
     return h;
 }
 
+BufferHandle ModelWeightStore::register_host_weight_wrapper(
+        void *                base,
+        size_t                length,
+        const std::string &   label,
+        ggml_backend_buffer_t ggml_wrapper) {
+    if (!base || length == 0 || !ggml_wrapper) {
+        if (ggml_wrapper) { ggml_backend_buffer_free(ggml_wrapper); }
+        return {};
+    }
+    ggml_backend_buffer_set_usage(ggml_wrapper, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    std::lock_guard<std::mutex> lk(mu_);
+    Entry e{};
+    e.id     = next_id_++;
+    e.cls    = BufferClass::ModelWeightHost;
+    e.buffer = ggml_wrapper;
+    e.base   = base;
+    e.size   = length;
+    e.label  = label;
+    host_bytes_ += length;
+    entries_.push_back(std::move(e));
+
+    BufferHandle h{};
+    h.id           = entries_.back().id;
+    h.cls          = BufferClass::ModelWeightHost;
+    h.buffer       = ggml_wrapper;
+    h.base         = base;
+    h.requested    = length;
+    h.capacity     = length;
+    h.is_host      = true;
+    h.is_immutable = true;
+    return h;
+}
+
 BufferHandle ModelWeightStore::allocate_weight_buffer(
         BufferClass                cls,
         ggml_backend_buffer_type_t buft,
@@ -228,7 +261,11 @@ BufferHandle ZwaanBufferPool::acquire(
 
     // Step 1: Best-fit reuse search for reusable classes (bounded slack <= max(2x, +64 KiB) to control fragmentation).
     if (buffer_class_is_reusable(cls)) {
-        const size_t max_acceptable = std::max(size_bytes * 2, size_bytes + (size_t(64) << 10));
+        constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+        constexpr size_t kSlack = size_t(64) << 10;
+        const size_t twice = (size_bytes > kMaxSz / 2u) ? kMaxSz : (size_bytes * 2u);
+        const size_t plus64 = (size_bytes > kMaxSz - kSlack) ? kMaxSz : (size_bytes + kSlack);
+        const size_t max_acceptable = std::max(twice, plus64);
         size_t best_idx = std::numeric_limits<size_t>::max();
         size_t best_cap = std::numeric_limits<size_t>::max();
 
@@ -283,7 +320,9 @@ BufferHandle ZwaanBufferPool::acquire(
 
     // Step 2: Check budget cap; if idle cached slots would push us over cap, trim idle slots first!
     if (max_budget_bytes_ > 0) {
-        if (total_backing_bytes_locked() + size_bytes > max_budget_bytes_ && stats_.pooled_free_slots > 0) {
+        const uint64_t cur_before = total_backing_bytes_locked();
+        if ((size_bytes > max_budget_bytes_ || cur_before > max_budget_bytes_ - size_bytes) &&
+            stats_.pooled_free_slots > 0) {
             for (auto it = slots_.begin(); it != slots_.end();) {
                 if (!it->in_use) {
                     stats_.pooled_free_slots -= 1;
@@ -307,7 +346,11 @@ BufferHandle ZwaanBufferPool::acquire(
 
     // Step 3: Allocate fresh backing buffer from GGML backend buffer type.
     const size_t align = std::max<size_t>(ggml_backend_buft_get_alignment(buft), 64u);
-    const size_t alloc_size = (size_bytes + align - 1) & ~(align - 1);
+    if (size_bytes > std::numeric_limits<size_t>::max() - (align - 1u)) {
+        if (err_out) { *err_out = "ZwaanBufferPool allocation size overflow"; }
+        return {};
+    }
+    const size_t alloc_size = (size_bytes + align - 1u) & ~(align - 1u);
     ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(buft, alloc_size);
     if (!buf) {
         if (err_out) {
@@ -315,6 +358,19 @@ BufferHandle ZwaanBufferPool::acquire(
                        " bytes (" + buffer_class_name(cls) + ")";
         }
         return {};
+    }
+    const size_t actual_cap = ggml_backend_buffer_get_size(buf);
+    if (max_budget_bytes_ > 0) {
+        const uint64_t cur_after = total_backing_bytes_locked();
+        if (actual_cap > max_budget_bytes_ || cur_after > max_budget_bytes_ - actual_cap) {
+            ggml_backend_buffer_free(buf);
+            if (err_out) {
+                *err_out = "ZwaanBufferPool post-alloc capacity exceeds budget cap (" +
+                           std::to_string(cur_after) + " + " + std::to_string(actual_cap) +
+                           " > " + std::to_string(max_budget_bytes_) + ")";
+            }
+            return {};
+        }
     }
     if (cls == BufferClass::TempExecGpu || cls == BufferClass::TempExecHost) {
         ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_COMPUTE);

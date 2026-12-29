@@ -1,7 +1,7 @@
 //! Multi-vendor PCIe, NVML, AMD sysfs/ROCm, and Intel/Vulkan iGPU/dGPU discovery
 //! with strict D3cold protection.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::providers::{
     detect_vulkan_icds_from, estimate_uma_vram_from_meminfo, is_gpu_pci_class,
     normalize_pci_bus_id, query_nvml_by_bus_ids, read_amd_sysfs_info, read_pci_hwmon_metrics,
+    NvmlDeviceInfo,
 };
 
 fn classify_integrated_gpu(
@@ -227,10 +228,10 @@ fn read_pcie_link(dev: &Path) -> (f64, u32, f64, u32) {
     (max_speed, max_width, cur_speed, cur_width)
 }
 
-/// Discover all display/3D/compute PCIe GPUs across NVIDIA, AMD, and Intel with explicit
-/// host path injection for deterministic cross-vendor tests.
+/// Discover GPUs and return the single NVML query map from the same pass so callers
+/// (e.g. `telemetry::gpu`) never run `nvmlInit_v2`/`nvmlShutdown` twice per poll (Z10B-06).
 #[allow(clippy::too_many_arguments)]
-pub fn discover_gpus_with_paths(
+pub fn discover_gpus_with_nvml_paths(
     pci_root: &Path,
     meminfo_path: &Path,
     vulkan_icd_dirs: &[&Path],
@@ -238,9 +239,9 @@ pub fn discover_gpus_with_paths(
     amdgpu_mod_ver: &Path,
     kfd_dev_path: &Path,
     allow_wake: bool,
-) -> Vec<GpuProfile> {
+) -> (Vec<GpuProfile>, BTreeMap<String, NvmlDeviceInfo>) {
     let Ok(entries) = fs::read_dir(pci_root) else {
-        return Vec::new();
+        return (Vec::new(), BTreeMap::new());
     };
     let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     dirs.sort();
@@ -532,18 +533,45 @@ pub fn discover_gpus_with_paths(
         out.push(profile);
     }
 
-    out.sort_by(|a, b| {
-        (!a.usable)
-            .cmp(&(!b.usable))
-            .then_with(|| a.is_unified_memory.cmp(&b.is_unified_memory))
-            .then_with(|| a.backend.priority_rank().cmp(&b.backend.priority_rank()))
-            .then_with(|| b.total_vram_mib.total_cmp(&a.total_vram_mib))
-            .then_with(|| a.bus_id.cmp(&b.bus_id))
-    });
+    out.sort_by(cmp_gpu_profile_priority);
     for (idx, g) in out.iter_mut().enumerate() {
         g.index = idx;
     }
-    out
+    (out, nvml_map)
+}
+
+/// Deterministic primary-GPU selection order: usable > discrete (non-UMA) > backend priority > VRAM > PCI bus ID.
+pub(crate) fn cmp_gpu_profile_priority(a: &GpuProfile, b: &GpuProfile) -> std::cmp::Ordering {
+    (!a.usable)
+        .cmp(&(!b.usable))
+        .then_with(|| a.is_unified_memory.cmp(&b.is_unified_memory))
+        .then_with(|| a.backend.priority_rank().cmp(&b.backend.priority_rank()))
+        .then_with(|| b.total_vram_mib.total_cmp(&a.total_vram_mib))
+        .then_with(|| a.bus_id.cmp(&b.bus_id))
+}
+
+/// Discover all display/3D/compute PCIe GPUs across NVIDIA, AMD, and Intel with explicit
+/// host path injection for deterministic cross-vendor tests.
+#[allow(clippy::too_many_arguments)]
+pub fn discover_gpus_with_paths(
+    pci_root: &Path,
+    meminfo_path: &Path,
+    vulkan_icd_dirs: &[&Path],
+    rocm_version_file: &Path,
+    amdgpu_mod_ver: &Path,
+    kfd_dev_path: &Path,
+    allow_wake: bool,
+) -> Vec<GpuProfile> {
+    discover_gpus_with_nvml_paths(
+        pci_root,
+        meminfo_path,
+        vulkan_icd_dirs,
+        rocm_version_file,
+        amdgpu_mod_ver,
+        kfd_dev_path,
+        allow_wake,
+    )
+    .0
 }
 
 /// Discover NVIDIA GPUs via `nvidia-smi` on Windows when Linux `/sys/bus/pci/devices` is absent.

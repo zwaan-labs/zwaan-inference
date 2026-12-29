@@ -142,6 +142,8 @@ pub struct GenerationRequest {
     pub prompt: String,
     pub messages: Option<Vec<ChatMessage>>,
     pub sampling: SamplingParams,
+    pub frequency_penalty: f32,
+    pub presence_penalty: f32,
     pub max_tokens: u32,
     pub stop_sequences: Vec<String>,
 }
@@ -256,11 +258,18 @@ impl LoadedBackend {
     }
 }
 
+pub struct AttachedEncoder {
+    pub model_id: String,
+    pub codec: Arc<dyn TextCodec>,
+    pub encoder: Arc<StdMutex<zwaan_core::ext_ffi::EncodeContext>>,
+}
+
 pub struct InProcessRuntime {
     implementation: EngineImplementation,
     engine: StdMutex<Option<NativeEngine>>,
     active_handle: StdMutex<Option<SchedulerHandle>>,
     loaded: Arc<RwLock<Option<LoadedBackend>>>,
+    encoder: StdMutex<Option<Arc<AttachedEncoder>>>,
     status: Arc<RwLock<InProcessStatus>>,
     safety_floor_headroom: Arc<SafetyFloorHeadroom>,
     closed_loop: StdMutex<Option<ClosedLoopBridge>>,
@@ -287,6 +296,7 @@ impl InProcessRuntime {
             engine: StdMutex::new(None),
             active_handle: StdMutex::new(None),
             loaded: Arc::new(RwLock::new(None)),
+            encoder: StdMutex::new(None),
             status: Arc::new(RwLock::new(InProcessStatus {
                 state: "IDLE".into(),
                 ..InProcessStatus::default()
@@ -298,6 +308,21 @@ impl InProcessRuntime {
 
     pub fn safety_floor_headroom(&self) -> Arc<SafetyFloorHeadroom> {
         Arc::clone(&self.safety_floor_headroom)
+    }
+
+    pub fn attach_encoder(&self, enc: AttachedEncoder) {
+        *self.encoder.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(enc));
+    }
+
+    pub fn clear_encoder(&self) {
+        *self.encoder.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn attached_encoder(&self) -> Option<Arc<AttachedEncoder>> {
+        self.encoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub(crate) fn init_closed_loop(
@@ -399,6 +424,7 @@ impl InProcessRuntime {
 
     pub async fn unload(&self) {
         *self.active_handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.clear_encoder();
         *self.closed_loop.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.safety_floor_headroom
             .update(SafetyFloorHeadroomSnapshot::default());
@@ -586,6 +612,7 @@ impl InProcessRuntime {
             let sched_cfg = resolved.sched_cfg;
             let summary = resolved.summary;
             let hw_snap = resolved.hw_snap;
+            let weight_split_bytes = resolved.weight_split_bytes;
             let model = Arc::new(
                 engine
                     .load_model(&model_path, &model_params)
@@ -601,7 +628,7 @@ impl InProcessRuntime {
                     .create_context(&ctx_params)
                     .map_err(|e| e.to_string())?
             };
-            let batch_engine = NativeBatchEngine::new(
+            let mut batch_engine = NativeBatchEngine::new(
                 Arc::clone(&model),
                 ctx,
                 ctx_params.clone(),
@@ -609,6 +636,9 @@ impl InProcessRuntime {
                 caps.backend_name.clone(),
             )
             .map_err(|e| e.to_string())?;
+            if let Some((gpu_w, host_w)) = weight_split_bytes {
+                batch_engine = batch_engine.with_weight_split(gpu_w, host_w);
+            }
             let out_cap = sched_cfg.output_buffer_capacity;
             let worker = start_scheduler_worker_with_headroom(
                 batch_engine,
@@ -780,6 +810,8 @@ impl InProcessRuntime {
 
         let sampling_ex = SamplingExParams {
             base: req.sampling,
+            frequency_penalty: req.frequency_penalty,
+            presence_penalty: req.presence_penalty,
             ..SamplingExParams::default()
         };
         let cancel_flag = Arc::new(AtomicBool::new(false));

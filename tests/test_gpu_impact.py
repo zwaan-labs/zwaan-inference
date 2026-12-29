@@ -64,6 +64,7 @@ def test_build_windows_zip_cpu_and_cuda_isolation(tmp_path: Path) -> None:
     (eng_lib / "zwaan_native_core.dll").write_bytes(b"MZ-core")
     (eng_lib / "zwaan_native_runtime.dll").write_bytes(b"MZ-rt")
     (eng_lib / "zwaan_native_engine.dll").write_bytes(b"MZ-eng")
+    (eng_lib / "zwaan_native_ext.dll").write_bytes(b"MZ-ext")
     (ggml_lib / "ggml-base.dll").write_bytes(b"MZ-base")
     (ggml_lib / "ggml-cpu.dll").write_bytes(b"MZ-cpu")
     (ggml_lib / "ggml-cuda.dll").write_bytes(b"MZ-cuda")
@@ -83,6 +84,9 @@ def test_build_windows_zip_cpu_and_cuda_isolation(tmp_path: Path) -> None:
     with zipfile.ZipFile(cpu_zip) as zf:
         names = zf.namelist()
         assert not any("ggml-cuda.dll" in n for n in names)
+        assert "zwaan-inference-0.1.0-beta.2-windows-x86_64-cpu/zwaan_native_ext.dll" in names
+        for hdr in ("zwaan_encode.h", "zwaan_encdec.h", "zwaan_mm.h", "zwaan_spec.h", "zwaan_diffusion.h"):
+            assert f"zwaan-inference-0.1.0-beta.2-windows-x86_64-cpu/include/{hdr}" in names
         assert "zwaan-inference-0.1.0-beta.2-windows-x86_64-cpu/start-zwaan.ps1" in names
         assert "zwaan-inference-0.1.0-beta.2-windows-x86_64-cpu/start-zwaan.cmd" in names
         prov = json.loads(zf.read("zwaan-inference-0.1.0-beta.2-windows-x86_64-cpu/BUILD_PROVENANCE.json"))

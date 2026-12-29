@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "environment": "COLAB_INDEPENDENT_HW",
+  "is_rtx_3050_ti": false,
+  "zero_competitor_claims": true,
+  "research_target_note": "100 tok/s is a research target only",
+  "batch": "s1-batch-1-companions-muse",
+  "batch_cap_cu": 2.5,
+  "total_closure_ceiling_cu": 20.0,
+  "prior_phase2_end_balance": 994.79,
+  "delayed_billing_settle_cu": 0.0,
+  "runs": [
+    {
+      "run_id": "task-1440",
+      "mode": "companions_real",
+      "session": "zwaan-z10f-s1-comp-sm75",
+      "runner_commit": "715e9d03712f5cc024c744ef779956e540a27b6b",
+      "outcome": "PASS",
+      "cu_before": 994.79,
+      "cu_after": 994.12,
+      "cu_delta": 0.67,
+      "session_terminated": true
+    },
+    {
+      "run_id": "task-1455",
+      "mode": "muse_glimmer (attempt 1)",
+      "session": "zwaan-z10f-s1-muse-sm75",
+      "runner_commit": "715e9d03712f5cc024c744ef779956e540a27b6b",
+      "outcome": "HEARTBEAT_STALL",
+      "error": "hb stalled >480s",
+      "cu_before": 994.12,
+      "cu_after": 993.83,
+      "cu_delta": 0.29,
+      "session_terminated": true
+    },
+    {
+      "run_id": "task-1474",
+      "mode": "muse_glimmer (retry)",
+      "session": "zwaan-z10f-s1-muse-r2-sm75",
+      "runner_commit": "f1fab686c72745c247b4cff0dc5a7dbb82ece278",
+      "outcome": "PASS",
+      "cu_before": 993.83,
+      "cu_after": 993.4,
+      "cu_delta": 0.43,
+      "session_terminated": true
+    }
+  ],
+  "batch1_total_cu_delta": 1.39,
+  "prior_cumulative_f1_delta": 9.86,
+  "cumulative_f1_delta": 11.25,
+  "final_balance_cu": 993.4,
+  "live_post_run_verified_at": "2026-12-29T12:09+03:00",
+  "active_assignments": 0,
+  "usage_rate_hr": 0.0,
+  "colab_sessions_output": "No active sessions found on server."
+}

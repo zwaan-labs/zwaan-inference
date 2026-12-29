@@ -1,0 +1,414 @@
+{
+  "schema_version": "zwaan.z10f_project2_reconciliation.v1",
+  "generated_at_utc": "2026-12-28T20:08:55Z",
+  "mode": "APPLIED_AND_VERIFIED_WAVE_4C",
+  "evaluated_commit": "0f5fc9d81063004ca28bd060529245e03fd58dbb",
+  "project": {
+    "org": "zwaan-labs",
+    "number": 2,
+    "id": "PVT_kwDOFhLmYs4BwSTb",
+    "title": "Zwaan Development",
+    "url": "https://github.com/orgs/zwaan-labs/projects/2",
+    "public": true,
+    "closed": false,
+    "total_items": 106,
+    "total_fields": 18
+  },
+  "inventory_summary": {
+    "issue_cards": 44,
+    "repo_issues_total": 44,
+    "repo_issues_open": 35,
+    "repo_issues_closed": 9,
+    "issues_missing_from_board": [],
+    "pr_cards": 62,
+    "repo_prs_total": 63,
+    "repo_prs_open": 0,
+    "repo_prs_merged": 52,
+    "repo_prs_closed_unmerged": 11,
+    "prs_missing_from_board": [
+      2
+    ],
+    "duplicate_cards": 0,
+    "draft_cards": 0,
+    "closed_unmerged_pr_cards_marked_done": [
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      80
+    ],
+    "pr_cards_missing_priority": 51,
+    "pr_cards_missing_area": 50,
+    "pr_cards_missing_target_release": 61
+  },
+  "missing_board_items": [],
+  "new_field_options_recommended": {
+    "field_name": "Target Release",
+    "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls",
+    "missing_options": [
+      "v0.1.0-beta.3",
+      "v0.1.0-beta.4",
+      "v0.1.0-beta.5",
+      "v0.1.0"
+    ],
+    "note": "Do NOT mutate existing options without owner approval; add v0.1.0 once maintainer approves release planning."
+  },
+  "milestone_drift_notes": [
+    "Z7.7 — Stabilization & Reconciliation still holds open issues #45, #69, #96.",
+    "Z10-A — Architecture Audit & Research still holds 8 open issues (#29, #33-#36, #38, #39, #72) despite Z10-A closing and Z10-B/Z10-Final executing them.",
+    "Z8 — Model & Format Expansion holds 14 open issues (#26, #27, #32, #37, #43, #51-#55, #59-#61, #68)."
+  ],
+  "builtin_workflows": [
+    {
+      "id": "PWF_lADOFhLmYs4BwSTbzghTEpk",
+      "name": "Auto-add sub-issues to project",
+      "enabled": true
+    },
+    {
+      "id": "PWF_lADOFhLmYs4BwSTbzghTEzA",
+      "name": "Auto-add to project",
+      "enabled": true
+    },
+    {
+      "id": "PWF_lADOFhLmYs4BwSTbzghTEpc",
+      "name": "Auto-close issue",
+      "enabled": false
+    },
+    {
+      "id": "PWF_lADOFhLmYs4BwSTbzghTEpw",
+      "name": "Item added to project",
+      "enabled": true
+    },
+    {
+      "id": "PWF_lADOFhLmYs4BwSTbzghTEpM",
+      "name": "Item closed",
+      "enabled": true
+    },
+    {
+      "id": "PWF_lADOFhLmYs4BwSTbzghTHJw",
+      "name": "Item reopened",
+      "enabled": true
+    },
+    {
+      "id": "PWF_lADOFhLmYs4BwSTbzghTEpo",
+      "name": "Pull request linked to issue",
+      "enabled": true
+    },
+    {
+      "id": "PWF_lADOFhLmYs4BwSTbzghTEpU",
+      "name": "Pull request merged",
+      "enabled": true
+    }
+  ],
+  "views": [
+    {
+      "id": "PVTV_lADOFhLmYs4BwSTbzgNDhro",
+      "number": 1,
+      "url": "https://github.com/orgs/zwaan-labs/projects/2/views/1",
+      "name": "Development Board",
+      "layout": "BOARD_LAYOUT",
+      "filter": "-label:dependencies -status:Done",
+      "fields": [
+        "Title",
+        "Assignees",
+        "Status",
+        "Linked pull requests",
+        "Sub-issues progress"
+      ],
+      "matching_cards_after": 35
+    },
+    {
+      "id": "PVTV_lADOFhLmYs4BwSTbzgNDicA",
+      "number": 2,
+      "url": "https://github.com/orgs/zwaan-labs/projects/2/views/2",
+      "name": "Dependencies",
+      "layout": "TABLE_LAYOUT",
+      "filter": "label:dependencies",
+      "fields": [
+        "Title",
+        "Assignees",
+        "Status",
+        "Linked pull requests",
+        "Sub-issues progress"
+      ],
+      "matching_cards_after": 14
+    },
+    {
+      "id": "PVTV_lADOFhLmYs4BwSTbzgNExRA",
+      "number": 3,
+      "url": "https://github.com/orgs/zwaan-labs/projects/2/views/3",
+      "name": "New Features / Roadmap",
+      "layout": "TABLE_LAYOUT",
+      "filter": "-label:dependencies -status:Done",
+      "fields": [
+        "Title",
+        "Assignees",
+        "Status",
+        "Labels",
+        "Milestone",
+        "Priority",
+        "Area",
+        "Difficulty",
+        "Target Release",
+        "Hardware Required"
+      ],
+      "matching_cards_after": 35
+    }
+  ],
+  "proposed_change_count": 61,
+  "proposed_open_done_promotions": 0,
+  "issue_matrix_status_counts_at_head": {
+    "VERIFIED_RESOLVED": 0,
+    "DUPLICATE": 0,
+    "OBSOLETE": 0,
+    "APPROVAL_BLOCKED": 9,
+    "HARDWARE_BLOCKED": 4,
+    "UNRESOLVED": 22
+  },
+  "owner_closure_candidates_at_head": [
+    {
+      "number": 60,
+      "closure_readiness": "READY_TO_CLOSE_ON_MAIN_MERGE"
+    },
+    {
+      "number": 32,
+      "closure_readiness": "READY_TO_CLOSE_ON_MAIN_MERGE"
+    },
+    {
+      "number": 61,
+      "closure_readiness": "ALL_CORE_AC_MET_OWNER_CLOSE_CANDIDATE"
+    },
+    {
+      "number": 39,
+      "closure_readiness": "KEEP_OPEN_MANDATORY_AC_REMAINING"
+    }
+  ],
+  "registry_counts_at_head": {
+    "baseline_commit_on_disk": "44bf69d672ff2f61a59ad7531be4d0e1068e4d77",
+    "note": "Parallel @arch-inventory Wave 4C commit updates docs/architecture/compatibility-registry.json",
+    "total": 159,
+    "top_level": {
+      "VERIFIED_REAL_MODEL": 34,
+      "PARTIAL": 10,
+      "VERIFIED_SYNTHETIC": 64,
+      "UNSUPPORTED": 51
+    },
+    "cpu_x86_64": {
+      "VERIFIED_REAL_MODEL": 35,
+      "PARTIAL": 9,
+      "VERIFIED_SYNTHETIC": 64,
+      "UNSUPPORTED": 51
+    },
+    "cuda_sm75": {
+      "VERIFIED_REAL_MODEL": 33,
+      "IMPLEMENTED_UNVERIFIED": 66,
+      "VERIFIED_SYNTHETIC": 1,
+      "UNSUPPORTED": 58,
+      "PARTIAL": 1
+    },
+    "cuda_sm86": {
+      "VERIFIED_REAL_MODEL": 7,
+      "PARTIAL": 2,
+      "VERIFIED_SYNTHETIC": 12,
+      "IMPLEMENTED_UNVERIFIED": 80,
+      "UNSUPPORTED": 58
+    }
+  },
+  "remote_issues_closed": 0,
+  "pr2_item_added": {
+    "number": 2,
+    "item_id": "PVTI_lADOFhLmYs4BwSTbzhVkNeg",
+    "status_after": "Done",
+    "command": "gh project item-add 2 --owner zwaan-labs --url https://github.com/zwaan-labs/zwaan-inference/pull/2"
+  },
+  "inventory_summary_after": {
+    "total_items": 107,
+    "issue_cards": 44,
+    "pr_cards": 63,
+    "issues_missing_from_board": [],
+    "prs_missing_from_board": [],
+    "duplicate_cards": 0,
+    "draft_cards": 0,
+    "auto_close_issue_enabled": false,
+    "all_status_after": {
+      "Done": 72,
+      "In Review": 8,
+      "Testing": 19,
+      "Backlog": 6,
+      "In Progress": 2
+    },
+    "open_issue_status_after": {
+      "Testing": 19,
+      "In Review": 8,
+      "Backlog": 6,
+      "In Progress": 2
+    },
+    "closed_issue_status_after": {
+      "Done": 9
+    },
+    "open_issue_hw_after": {
+      "NVIDIA GPU": 15,
+      "Windows": 2,
+      "Apple Silicon": 1,
+      "None (CPU only)": 14,
+      "NVIDIA GPU ≥ 8 GB": 3
+    },
+    "open_issues_missing_difficulty": [
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      59,
+      60,
+      61,
+      96
+    ],
+    "open_issues_marked_done": 0
+  },
+  "applied_change_count": 61,
+  "verified_mismatches": 0,
+  "unexpected_diffs": 0,
+  "wave4c_applied_change_count": 5,
+  "wave4c_applied_changes": [
+    {"index": 1, "issue_number": 28, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7VY", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": "NVIDIA GPU", "after_target": "NVIDIA GPU ≥ 8 GB", "option_id": "b2c95387", "reason": "Real Qwen4-35B-A3B ran on SM75 T4 15 GiB + 51 GiB RAM (pp=2080 still gated)", "rc": 0, "elapsed_s": 1.24, "stderr": "", "after": "NVIDIA GPU ≥ 8 GB", "verified_after": true},
+    {"index": 2, "issue_number": 44, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE9I0", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after_target": "Testing", "option_id": "298f693e", "reason": "Phase C/D Adaptive Speculative (zwaan_spec.h, NativeMtpDrafter, N-gram, DFlash2, 15/15 rc=0 real Qwen4 SM75, default-OFF)", "rc": 0, "elapsed_s": 1.24, "stderr": "", "after": "Testing", "verified_after": true},
+    {"index": 3, "issue_number": 44, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE9I0", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": "None (CPU only)", "after_target": "NVIDIA GPU", "option_id": "3fd14898", "reason": "Real Qwen4-35B-A3B speculative + future multi-GPU serving requires NVIDIA GPU", "rc": 0, "elapsed_s": 1.35, "stderr": "", "after": "NVIDIA GPU", "verified_after": true},
+    {"index": 4, "issue_number": 55, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODiA", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after_target": "Testing", "option_id": "298f693e", "reason": "Wave 1.5/1.6 implemented HC ops, inkling2*, kimi-k3/k31, deepseek4/41, glm5-next, minimax-m3, nextn fix, real qwen4exp blk.40 MTP", "rc": 0, "elapsed_s": 0.88, "stderr": "", "after": "Testing", "verified_after": true},
+    {"index": 5, "issue_number": 72, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y9s", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": "NVIDIA GPU", "after_target": "Windows", "option_id": "b8688f73", "reason": "FerrousLLM src/tiered.rs is Windows-only Win32 (CreateFileW/VirtualAlloc/FILE_FLAG_NO_BUFFERING)", "rc": 0, "elapsed_s": 0.89, "stderr": "", "after": "Windows", "verified_after": true}
+  ],
+  "applied_changes": [
+    {"index": 1, "issue_number": 18, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhSrjUY", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Inbox", "after": "In Review", "option_id": "4968ff47", "rc": 0, "elapsed_s": 1.03, "verified_after": true},
+    {"index": 2, "issue_number": 18, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhSrjUY", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 1.63, "verified_after": true},
+    {"index": 3, "issue_number": 26, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7Iw", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": "v0.1.0-beta.1", "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 0.86, "verified_after": true},
+    {"index": 4, "issue_number": 27, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7PQ", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": "v0.1.0-beta.1", "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 1.17, "verified_after": true},
+    {"index": 5, "issue_number": 28, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7VY", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": "v0.1.0-beta.1", "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 1.17, "verified_after": true},
+    {"index": 6, "issue_number": 29, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7a0", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "In Review", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 1.16, "verified_after": true},
+    {"index": 7, "issue_number": 30, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7iY", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 0.76, "verified_after": true},
+    {"index": 8, "issue_number": 32, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7r8", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Inbox", "after": "In Review", "option_id": "4968ff47", "rc": 0, "elapsed_s": 0.85, "verified_after": true},
+    {"index": 9, "issue_number": 32, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7r8", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 1.09, "verified_after": true},
+    {"index": 10, "issue_number": 33, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7w4", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 1.01, "verified_after": true},
+    {"index": 11, "issue_number": 34, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE71Y", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 0.97, "verified_after": true},
+    {"index": 12, "issue_number": 35, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE79A", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Testing", "after": "Backlog", "option_id": "f75ad846", "rc": 0, "elapsed_s": 0.86, "verified_after": true},
+    {"index": 13, "issue_number": 35, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE79A", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 2.89, "verified_after": true},
+    {"index": 14, "issue_number": 36, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8Ck", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Testing", "after": "Backlog", "option_id": "f75ad846", "rc": 0, "elapsed_s": 1.46, "verified_after": true},
+    {"index": 15, "issue_number": 36, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8Ck", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 0.91, "verified_after": true},
+    {"index": 16, "issue_number": 37, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8Hc", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Inbox", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 1.25, "verified_after": true},
+    {"index": 17, "issue_number": 37, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8Hc", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 2.05, "verified_after": true},
+    {"index": 18, "issue_number": 38, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8NQ", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Ready", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 2.19, "verified_after": true},
+    {"index": 19, "issue_number": 39, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8Rs", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 0.89, "verified_after": true},
+    {"index": 20, "issue_number": 41, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8b4", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "In Review", "option_id": "4968ff47", "rc": 0, "elapsed_s": 0.8, "verified_after": true},
+    {"index": 21, "issue_number": 44, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE9I0", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Inbox", "after": "Backlog", "option_id": "f75ad846", "rc": 0, "elapsed_s": 1.05, "verified_after": true},
+    {"index": 22, "issue_number": 44, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE9I0", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 3.02, "verified_after": true},
+    {"index": 23, "issue_number": 45, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE9PA", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 3.6, "verified_after": true},
+    {"index": 24, "issue_number": 49, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTNoLk", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "In Review", "option_id": "4968ff47", "rc": 0, "elapsed_s": 4.62, "verified_after": true},
+    {"index": 25, "issue_number": 49, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTNoLk", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "before": "P2", "after": "P3", "option_id": "13945dc4", "rc": 0, "elapsed_s": 3.14, "verified_after": true},
+    {"index": 26, "issue_number": 49, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTNoLk", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "None (CPU only)", "option_id": "585dff8f", "rc": 0, "elapsed_s": 1.99, "verified_after": true},
+    {"index": 27, "issue_number": 50, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTNoYM", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "before": "P2", "after": "P3", "option_id": "13945dc4", "rc": 0, "elapsed_s": 1.29, "verified_after": true},
+    {"index": 28, "issue_number": 50, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTNoYM", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "None (CPU only)", "option_id": "585dff8f", "rc": 0, "elapsed_s": 1.99, "verified_after": true},
+    {"index": 29, "issue_number": 51, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODJU", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 3.91, "verified_after": true},
+    {"index": 30, "issue_number": 51, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODJU", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "NVIDIA GPU", "option_id": "3fd14898", "rc": 0, "elapsed_s": 2.45, "verified_after": true},
+    {"index": 31, "issue_number": 52, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODV4", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": "v0.1.0-beta.1", "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 2.4, "verified_after": true},
+    {"index": 32, "issue_number": 52, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODV4", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "NVIDIA GPU", "option_id": "3fd14898", "rc": 0, "elapsed_s": 1.3, "verified_after": true},
+    {"index": 33, "issue_number": 53, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODZc", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 1.6, "verified_after": true},
+    {"index": 34, "issue_number": 53, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODZc", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "NVIDIA GPU", "option_id": "3fd14898", "rc": 0, "elapsed_s": 1.03, "verified_after": true},
+    {"index": 35, "issue_number": 54, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODdk", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 1.35, "verified_after": true},
+    {"index": 36, "issue_number": 54, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODdk", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "None (CPU only)", "option_id": "585dff8f", "rc": 0, "elapsed_s": 0.96, "verified_after": true},
+    {"index": 37, "issue_number": 55, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODiA", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "NVIDIA GPU", "option_id": "3fd14898", "rc": 0, "elapsed_s": 0.99, "verified_after": true},
+    {"index": 38, "issue_number": 59, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRups", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "In Progress", "option_id": "47fc9ee4", "rc": 0, "elapsed_s": 1.07, "verified_after": true},
+    {"index": 39, "issue_number": 59, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRups", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "None (CPU only)", "option_id": "585dff8f", "rc": 0, "elapsed_s": 0.96, "verified_after": true},
+    {"index": 40, "issue_number": 60, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRuwY", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "In Review", "option_id": "4968ff47", "rc": 0, "elapsed_s": 1.17, "verified_after": true},
+    {"index": 41, "issue_number": 60, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRuwY", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "None (CPU only)", "option_id": "585dff8f", "rc": 0, "elapsed_s": 1.09, "verified_after": true},
+    {"index": 42, "issue_number": 61, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRu1Q", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "In Review", "option_id": "4968ff47", "rc": 0, "elapsed_s": 1.53, "verified_after": true},
+    {"index": 43, "issue_number": 61, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRu1Q", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "NVIDIA GPU ≥ 8 GB", "option_id": "b2c95387", "rc": 0, "elapsed_s": 0.87, "verified_after": true},
+    {"index": 44, "issue_number": 67, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTwdHQ", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "before": "P1", "after": "P3", "option_id": "13945dc4", "rc": 0, "elapsed_s": 0.9, "verified_after": true},
+    {"index": 45, "issue_number": 69, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTwdec", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Backlog", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 0.74, "verified_after": true},
+    {"index": 46, "issue_number": 71, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y7g", "field_name": "Area", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlk", "before": null, "after": "Native Engine", "option_id": "ad94f842", "rc": 0, "elapsed_s": 0.92, "verified_after": true},
+    {"index": 47, "issue_number": 71, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y7g", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 0.91, "verified_after": true},
+    {"index": 48, "issue_number": 72, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y9s", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "before": "P2", "after": "P3", "option_id": "13945dc4", "rc": 0, "elapsed_s": 0.98, "verified_after": true},
+    {"index": 49, "issue_number": 72, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y9s", "field_name": "Area", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlk", "before": null, "after": "Native Engine", "option_id": "ad94f842", "rc": 0, "elapsed_s": 1.4, "verified_after": true},
+    {"index": 50, "issue_number": 72, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y9s", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 1.31, "verified_after": true},
+    {"index": 51, "issue_number": 81, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhUQiuU", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "before": null, "after": "P2", "option_id": "9e8faf85", "rc": 0, "elapsed_s": 1.14, "verified_after": true},
+    {"index": 52, "issue_number": 81, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhUQiuU", "field_name": "Area", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlk", "before": null, "after": "Rust Control Plane", "option_id": "aa2192b7", "rc": 0, "elapsed_s": 1.64, "verified_after": true},
+    {"index": 53, "issue_number": 81, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhUQiuU", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "Windows", "option_id": "b8688f73", "rc": 0, "elapsed_s": 1.61, "verified_after": true},
+    {"index": 54, "issue_number": 94, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVCFaU", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "before": null, "after": "P3", "option_id": "13945dc4", "rc": 0, "elapsed_s": 3.49, "verified_after": true},
+    {"index": 55, "issue_number": 94, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVCFaU", "field_name": "Area", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlk", "before": null, "after": "Rust Control Plane", "option_id": "aa2192b7", "rc": 0, "elapsed_s": 0.76, "verified_after": true},
+    {"index": 56, "issue_number": 94, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVCFaU", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "None (CPU only)", "option_id": "585dff8f", "rc": 0, "elapsed_s": 1.33, "verified_after": true},
+    {"index": 57, "issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "before": "Inbox", "after": "Testing", "option_id": "298f693e", "rc": 0, "elapsed_s": 0.82, "verified_after": true},
+    {"index": 58, "issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "before": null, "after": "P2", "option_id": "9e8faf85", "rc": 0, "elapsed_s": 0.92, "verified_after": true},
+    {"index": 59, "issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Area", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlk", "before": null, "after": "Memory Planner", "option_id": "1268d85f", "rc": 0, "elapsed_s": 0.75, "verified_after": true},
+    {"index": 60, "issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "before": null, "after": "Later", "option_id": "455926ea", "rc": 0, "elapsed_s": 1.04, "verified_after": true},
+    {"index": 61, "issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "before": null, "after": "NVIDIA GPU", "option_id": "3fd14898", "rc": 0, "elapsed_s": 3.64, "verified_after": true}
+  ],
+  "proposed_changes": [
+    {"issue_number": 18, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhSrjUY", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Inbox", "proposed_value": "In Review", "proposed_option_id": "4968ff47", "reason": "ec940cf Risk 1 + 1f01bf4 Risk 2 fixed; Risk 3 (dedicated App / outside-collaborator approval) & protect-main remain APPROVAL_BLOCKED"},
+    {"issue_number": 18, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhSrjUY", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": null, "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Post-v0.1.0 CI hardening unless maintainer chooses to configure dedicated App"},
+    {"issue_number": 26, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7Iw", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": "v0.1.0-beta.1", "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Stale v0.1.0-beta.1 tag; Wave B GELU probe (9.665489e-04) & NeoX 44bf69d landed, plamo2 CPU [0]*16 + GPU non-finite & real GGUF parity remain open at f953b45"},
+    {"issue_number": 27, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7PQ", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": "v0.1.0-beta.1", "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Stale v0.1.0-beta.1 tag; 17301f1/44bf69d NeoX fix (429/0) landed, plamo2 downgraded to cpu_x86_64=PARTIAL (f953b45) & post-NeoX falcon-h1/lfm2 real re-check open"},
+    {"issue_number": 28, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7VY", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": "v0.1.0-beta.1", "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Stale v0.1.0-beta.1 tag; primary hold gate is Qwen4-35B-A3B pp=2080 on >=48 GB RAM host (HARDWARE_BLOCKED)"},
+    {"issue_number": 29, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7a0", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "In Review", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "Wave B SM75 dense Q4_0x8 493.87 vs pr33386 323.28 GF (1.53x), bit-exact dense CPU, unmodified GGML MoE pass & removal plan drafted (803dbf8); local RTX 3050 Ti & owner pr33386 approval open"},
+    {"issue_number": 30, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7iY", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "47bac5d P4 + PR #112 zwaan_mgpu_* + Wave A2 Z10B-11/15 audit clean (9b03439) + ASan 302/0 (803dbf8); RFC-Z9-ABI-01/Z10B-27/Z10B-48 approval-gated"},
+    {"issue_number": 32, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7r8", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Inbox", "proposed_value": "In Review", "proposed_option_id": "4968ff47", "reason": "Synth (24/0) + real SmolLM2-135M KV dump (9b03439, 5/0, 0.000% zero, 0.992x NO-GO lossless) complete; kept UNRESOLVED pending owner closure decision vs optional Zstd/LZ4 cold spill"},
+    {"issue_number": 32, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7r8", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": null, "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Post-v0.1.0 research track"},
+    {"issue_number": 33, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE7w4", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "SIGILL ISA + Z10B-04 + AVX-512 VNNI Q4_0x8/Q4_Kx8 (5031112) landed; Z10B-43/44 & Win >64 CPU remain open"},
+    {"issue_number": 34, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE71Y", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "45bc869 adaptive dispatch/autotuner + Wave A2 CudaGraphCircuitBreaker audit (9b03439) + SM86 Graphs ON landed; Z10B-34/Z10B-49 & multi-shape check remain open"},
+    {"issue_number": 35, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE79A", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Testing", "proposed_value": "Backlog", "proposed_option_id": "f75ad846", "reason": "Pure upstream ggml-cuda defect (APPROVAL_BLOCKED); no active local test loop"},
+    {"issue_number": 35, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE79A", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": null, "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Upstream ggml-org/llama.cpp PR gated on maintainer approval"},
+    {"issue_number": 36, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8Ck", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Testing", "proposed_value": "Backlog", "proposed_option_id": "f75ad846", "reason": "Pure upstream ggml-cuda initcheck defect (APPROVAL_BLOCKED); no active local test loop"},
+    {"issue_number": 36, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8Ck", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": null, "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Upstream ggml-org/llama.cpp PR gated on maintainer approval"},
+    {"issue_number": 37, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8Hc", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Inbox", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "61be727 wired CPU bitnet E2E + Q4_0 KV PPL 774.173 measured (OFF default); CUDA/I2_S & Z10B-35 remain open"},
+    {"issue_number": 37, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8Hc", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": null, "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Ongoing research track"},
+    {"issue_number": 38, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8NQ", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Ready", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "Harness + watchdog fixes + Colab SM75 C3 Exp A-D PASS & C5 5/6; local RTX 3050 Ti & nootxlm second-reader pending"},
+    {"issue_number": 39, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8Rs", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "Colab SM75 C4 verified 2K..64K qwen25_q40 (5/5 OK) & BENNY-9.3 (15/15 OK); local RTX 3050 Ti & #27 hybrid arms pending"},
+    {"issue_number": 41, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE8b4", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "In Review", "proposed_option_id": "4968ff47", "reason": "1f01bf4 added generate_pep503_index.py + tests; GH Releases publish & SSE4.2 audit remain APPROVAL_BLOCKED"},
+    {"issue_number": 44, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE9I0", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Inbox", "proposed_value": "Backlog", "proposed_option_id": "f75ad846", "reason": "Z9 synthetic foundations merged (PR #112); grammar/MTP/real multi-GPU remain long-horizon research"},
+    {"issue_number": 44, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE9I0", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": null, "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Post-v0.1.0 research/multi-GPU track"},
+    {"issue_number": 45, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTE9PA", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "5031112 Z10B-31 + // SAFETY:, eab2490 HTTP E2E, 9b03439 Z10B-19 clean, 803dbf8 pytest 0-leak + ASan 3/3 RC=0; soak & Z10B-27 open"},
+    {"issue_number": 49, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTNoLk", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "In Review", "proposed_option_id": "4968ff47", "reason": "1f01bf4 added cuda-sharded-build.yml draft; live GH Actions cold run awaits maintainer push/PR (APPROVAL_BLOCKED)"},
+    {"issue_number": 49, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTNoLk", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "current_value": "P2", "proposed_value": "P3", "proposed_option_id": "13945dc4", "reason": "Align board P2 with repo label priority: p3-low"},
+    {"issue_number": 49, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTNoLk", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "current_value": null, "proposed_value": "None (CPU only)", "proposed_option_id": "585dff8f", "reason": "Hosted ubuntu-latest CI sharding"},
+    {"issue_number": 50, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTNoYM", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "current_value": "P2", "proposed_value": "P3", "proposed_option_id": "13945dc4", "reason": "Align board P2 with repo label priority: p3-low (APPROVAL_BLOCKED GHCR publish)"},
+    {"issue_number": 50, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTNoYM", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "current_value": null, "proposed_value": "None (CPU only)", "proposed_option_id": "585dff8f", "reason": "fa5018e drafted Dockerfile.manylinux-cuda128; GHCR publish & @sha256 pin APPROVAL_BLOCKED"},
+    {"issue_number": 51, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODJU", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "a1f804a/98d13c5 deepseek2/Kimi K2 MLA enhancements (SM75 C1 793/0); PagedKvCache latent slab & real GGUFs open"},
+    {"issue_number": 51, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODJU", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "current_value": null, "proposed_value": "NVIDIA GPU", "proposed_option_id": "3fd14898", "reason": "CUDA MLA/real-checkpoint validation needed"},
+    {"issue_number": 52, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODV4", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": "v0.1.0-beta.1", "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Stale v0.1.0-beta.1 tag; Z10B-09 closed (0e3a4e3), hetero PagedKvCache MoE validation still open"},
+    {"issue_number": 52, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODV4", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "current_value": null, "proposed_value": "NVIDIA GPU", "proposed_option_id": "3fd14898", "reason": "Mixed-KV/FA/PagedKvCache validation"},
+    {"issue_number": 53, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODZc", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "a1f804a/98d13c5 wave-1/2 primitives synth; MXFP4/NVFP4/F8_E4M3 remain fail-closed"},
+    {"issue_number": 53, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODZc", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "current_value": null, "proposed_value": "NVIDIA GPU", "proposed_option_id": "3fd14898", "reason": "MXFP4/attention primitive parity validation"},
+    {"issue_number": 54, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODdk", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "52/52 tok, Z10B-10 closed, 98d13c5 kimi-k2 pretok added; real checkpoints for synth tokenizers open"},
+    {"issue_number": 54, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODdk", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "current_value": null, "proposed_value": "None (CPU only)", "proposed_option_id": "585dff8f", "reason": "CPU tokenizer/template verification"},
+    {"issue_number": 55, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTODiA", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "current_value": null, "proposed_value": "NVIDIA GPU", "proposed_option_id": "3fd14898", "reason": "Looped/hyper-connection real-checkpoint tracking"},
+    {"issue_number": 59, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRups", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "In Progress", "proposed_option_id": "47fc9ee4", "reason": "Recurring umbrella program actively executing Z10-Final wave"},
+    {"issue_number": 59, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRups", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "current_value": null, "proposed_value": "None (CPU only)", "proposed_option_id": "585dff8f", "reason": "Coordination umbrella issue"},
+    {"issue_number": 60, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRuwY", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "In Review", "proposed_option_id": "4968ff47", "reason": "Policy, AGENTS.md:77, weekly workflow, registry fail-loud (f099e33), & audit_registry_coverage (1f01bf4) all landed; strongest owner closure candidate"},
+    {"issue_number": 60, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRuwY", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "current_value": null, "proposed_value": "None (CPU only)", "proposed_option_id": "585dff8f", "reason": "Metadata-only GitHub Actions workflow"},
+    {"issue_number": 61, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRu1Q", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "In Review", "proposed_option_id": "4968ff47", "reason": "718613f --diff-registry + 7003a00 SM75 34-checkpoint matrix + 07936c7 Wave B + f953b45 RC=0 0-drift complete; optional >=48 GB RAM Qwen4 pp=2080 & 1579b02 oracle remain"},
+    {"issue_number": 61, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTRu1Q", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "current_value": null, "proposed_value": "NVIDIA GPU ≥ 8 GB", "proposed_option_id": "b2c95387", "reason": "Requires SM75/SM86 + >=48 GB RAM host for Qwen4 pp=2080"},
+    {"issue_number": 67, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTwdHQ", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "current_value": "P1", "proposed_value": "P3", "proposed_option_id": "13945dc4", "reason": "Historical closed issue shows board P1 vs repo label priority: p3-low (keep Done)"},
+    {"issue_number": 69, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhTwdec", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Backlog", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "L1/SESSIONNAME/L3/L5/L8/Z10B-12 fixed + 9b03439 windows_cpu.rs/gpu.rs audit clean (0 bare expf); CUDA 13.5 eval & Win L6 MSVC expf remain"},
+    {"issue_number": 71, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y7g", "field_name": "Area", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlk", "current_value": null, "proposed_value": "Native Engine", "proposed_option_id": "ad94f842", "reason": "Backfill missing Area (matches repo label area: native-engine)"},
+    {"issue_number": 71, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y7g", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": null, "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "HARDWARE_BLOCKED on physical Apple Silicon / Intel Mac"},
+    {"issue_number": 72, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y9s", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "current_value": "P2", "proposed_value": "P3", "proposed_option_id": "13945dc4", "reason": "Align board P2 with repo label priority: p3-low"},
+    {"issue_number": 72, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y9s", "field_name": "Area", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlk", "current_value": null, "proposed_value": "Native Engine", "proposed_option_id": "ad94f842", "reason": "Backfill missing Area (matches repo label area: native-engine)"},
+    {"issue_number": 72, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhT3y9s", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": null, "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Static study complete; runtime bench HARDWARE_BLOCKED on Win32"},
+    {"issue_number": 81, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhUQiuU", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "current_value": null, "proposed_value": "P2", "proposed_option_id": "9e8faf85", "reason": "Backfill closed issue Priority from label priority: p2-medium (keep Done)"},
+    {"issue_number": 81, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhUQiuU", "field_name": "Area", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlk", "current_value": null, "proposed_value": "Rust Control Plane", "proposed_option_id": "aa2192b7", "reason": "Backfill closed issue Area (golden_fixtures.rs NTFS sparse fix)"},
+    {"issue_number": 81, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhUQiuU", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "current_value": null, "proposed_value": "Windows", "proposed_option_id": "b8688f73", "reason": "Windows CI verified"},
+    {"issue_number": 94, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVCFaU", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "current_value": null, "proposed_value": "P3", "proposed_option_id": "13945dc4", "reason": "Backfill closed issue Priority from label priority: p3-low (keep Done)"},
+    {"issue_number": 94, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVCFaU", "field_name": "Area", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlk", "current_value": null, "proposed_value": "Rust Control Plane", "proposed_option_id": "aa2192b7", "reason": "Backfill closed issue Area (matches area: rust-control-plane)"},
+    {"issue_number": 94, "repo_state": "CLOSED", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVCFaU", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "current_value": null, "proposed_value": "None (CPU only)", "proposed_option_id": "585dff8f", "reason": "Pure Rust prompt sizing fix"},
+    {"issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Status", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPO0Y", "current_value": "Inbox", "proposed_value": "Testing", "proposed_option_id": "298f693e", "reason": "eab2490 hetero MoE PagedKvCache + HTTP E2E + 9b03439 n_tensor_overrides fail-closed verified; @Alias4D Win beta.5 & ABI decision open"},
+    {"issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Priority", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlg", "current_value": null, "proposed_value": "P2", "proposed_option_id": "9e8faf85", "reason": "Backfill missing Priority from label priority: p2-medium"},
+    {"issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Area", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRlk", "current_value": null, "proposed_value": "Memory Planner", "proposed_option_id": "1268d85f", "reason": "Backfill missing Area (matches primary area: memory-planner)"},
+    {"issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Target Release", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRls", "current_value": null, "proposed_value": "Later", "proposed_option_id": "455926ea", "reason": "Pending @Alias4D Windows confirmation & MoE HTTP/PagedKV checks"},
+    {"issue_number": 96, "repo_state": "OPEN", "item_id": "PVTI_lADOFhLmYs4BwSTbzhVFjwo", "field_name": "Hardware Required", "field_id": "PVTSSF_lADOFhLmYs4BwSTbzhuPRmo", "current_value": null, "proposed_value": "NVIDIA GPU", "proposed_option_id": "3fd14898", "reason": "Community RTX 3050 Laptop / discrete GPU check"}
+  ]
+}

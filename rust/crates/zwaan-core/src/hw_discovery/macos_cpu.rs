@@ -4,6 +4,7 @@ pub(crate) fn sysctl_u64(name: &str) -> Option<u64> {
     let cname = std::ffi::CString::new(name).ok()?;
     let mut val: u64 = 0;
     let mut size = std::mem::size_of::<u64>();
+    // SAFETY: `cname` is NUL-terminated, `val` is writable for `size` bytes, and `sysctlbyname` writes at most `size` bytes.
     let rc = unsafe {
         libc::sysctlbyname(
             cname.as_ptr(),
@@ -28,6 +29,7 @@ pub(crate) fn sysctl_u64(name: &str) -> Option<u64> {
 fn sysctl_string(name: &str) -> Option<String> {
     let cname = std::ffi::CString::new(name).ok()?;
     let mut size: libc::size_t = 0;
+    // SAFETY: `cname` is NUL-terminated; passing null `oldp` safely queries required byte length into `size`.
     let rc = unsafe {
         libc::sysctlbyname(
             cname.as_ptr(),
@@ -41,6 +43,7 @@ fn sysctl_string(name: &str) -> Option<String> {
         return None;
     }
     let mut buf = vec![0u8; size];
+    // SAFETY: `cname` is NUL-terminated and `buf` holds `size` writable bytes (`<= 4096`).
     let rc2 = unsafe {
         libc::sysctlbyname(
             cname.as_ptr(),

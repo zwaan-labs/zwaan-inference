@@ -14,6 +14,10 @@
 #include "zwaan_arch_desc.h"
 #include "zwaan_buffer_pool.h"
 #include "zwaan_gguf_loader.h"
+#include "zwaan_native_q40.h"
+// [Z10F-C2-NATIVE-BEGIN]
+#include "zwaan_native_q4k.h"
+// [Z10F-C2-NATIVE-END]
 #include "zwaan_residency.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -25,12 +29,24 @@
 
 namespace zwaan::native {
 
+struct Z10fHybridExtraWeights;
+// [Z10F-W4-DENSE-BEGIN]
+struct Z10fW4Weights;
+// [Z10F-W4-DENSE-END]
+
 struct Qwen2LayerWeights {
     ggml_tensor * attn_norm          = nullptr;
     ggml_tensor * attn_norm_b        = nullptr;
     ggml_tensor * attn_q_norm        = nullptr;
     ggml_tensor * attn_k_norm        = nullptr;
     ggml_tensor * attn_post_norm     = nullptr;
+// [Z10F-DENSE-BEGIN]
+    ggml_tensor * attn_norm_2        = nullptr;
+    ggml_tensor * attn_norm_2_b      = nullptr;
+    ggml_tensor * attn_q_norm_b      = nullptr;
+    ggml_tensor * attn_k_norm_b      = nullptr;
+    ggml_tensor * ffn_norm_exps      = nullptr;
+// [Z10F-DENSE-END]
     ggml_tensor * wqkv_dense         = nullptr; // fused attn_qkv.weight (phi3/phimoe/mistral3/openai-moe)
     ggml_tensor * bqkv_dense         = nullptr;
     ggml_tensor * wq                 = nullptr;
@@ -50,6 +66,9 @@ struct Qwen2LayerWeights {
     ggml_tensor * wkv_a_norm         = nullptr;
     ggml_tensor * wk_b               = nullptr;
     ggml_tensor * wv_b               = nullptr;
+// [Z10F-C2-DENSE-BEGIN]
+    ggml_tensor * wkv_b              = nullptr; // minicpm3 non-absorbed attn_kv_b.weight
+// [Z10F-C2-DENSE-END]
     ggml_tensor * ffn_norm           = nullptr;
     ggml_tensor * ffn_norm_b         = nullptr;
     ggml_tensor * ffn_post_norm      = nullptr;
@@ -79,6 +98,16 @@ struct Qwen2LayerWeights {
     ggml_tensor * ffn_down_exps_b    = nullptr; // openai-moe [n_embd, n_expert]
     ggml_tensor * ffn_down_exps_s    = nullptr; // Gemma 4 per-expert down scale
     ggml_tensor * ffn_gate_up_exps   = nullptr;
+    q40::CustomQ40MatMulCtx * ffn_gate_up_exps_z40 = nullptr; // D-04 native Q4_0x8
+    q40::CustomQ40MatMulCtx * ffn_gate_exps_z40    = nullptr;
+    q40::CustomQ40MatMulCtx * ffn_up_exps_z40      = nullptr;
+    q40::CustomQ40MatMulCtx * ffn_down_exps_z40    = nullptr;
+    // [Z10F-C2-NATIVE-BEGIN]
+    q4k::CustomQ4KMatMulCtx * ffn_gate_up_exps_z4k = nullptr; // D-04 native Q4_Kx8
+    q4k::CustomQ4KMatMulCtx * ffn_gate_exps_z4k    = nullptr;
+    q4k::CustomQ4KMatMulCtx * ffn_up_exps_z4k      = nullptr;
+    q4k::CustomQ4KMatMulCtx * ffn_down_exps_z4k    = nullptr;
+    // [Z10F-C2-NATIVE-END]
     ggml_tensor * ffn_pre_norm_2     = nullptr; // Gemma 4 MoE expert branch pre-norm
     ggml_tensor * ffn_post_norm_1    = nullptr; // Gemma 4 MoE shared dense post-norm
     ggml_tensor * ffn_post_norm_2    = nullptr; // Gemma 4 MoE expert branch post-norm
@@ -86,6 +115,11 @@ struct Qwen2LayerWeights {
     ggml_tensor * ffn_up_shexp       = nullptr;
     ggml_tensor * ffn_down_shexp     = nullptr;
     ggml_tensor * ffn_gate_inp_shexp = nullptr;
+// [Z10F-C2-DENSE-BEGIN]
+    ggml_tensor * ffn_gate_chexps    = nullptr; // grovemoe chunk experts
+    ggml_tensor * ffn_up_chexps      = nullptr;
+    ggml_tensor * ffn_down_chexps    = nullptr;
+// [Z10F-C2-DENSE-END]
     // Hybrid Gated DeltaNet / HyperConn / QSA / PLE-ngram tensors (Z4.2)
     ggml_tensor * wqkv_z             = nullptr; // attn_qkv_gate (flat [qkv | z])
     ggml_tensor * ssm_in             = nullptr; // legacy interleaved [qkvz]
@@ -187,6 +221,10 @@ struct WeightMaterializeStats {
     uint64_t repack_fadv_evicted_bytes      = 0;
     uint32_t repack_fadv_evicted_tensors    = 0;
     uint32_t repack_fadv_skipped_tensors    = 0;
+    uint32_t repack_native_q40_tensors      = 0;
+    // [Z10F-C2-NATIVE-BEGIN]
+    uint32_t repack_native_q4k_tensors      = 0;
+    // [Z10F-C2-NATIVE-END]
     uint32_t gpu_buffer_count       = 0;
     uint32_t offloaded_layers       = 0;
     bool     output_on_gpu          = false;
@@ -194,6 +232,18 @@ struct WeightMaterializeStats {
     bool     tied_output_weight     = false;
     double   materialize_ms         = 0.0;
 };
+
+struct NativeQ40Binding {
+    q40::OwnedQ40Tensor     tensor;
+    q40::CustomQ40MatMulCtx op_ctx;
+};
+
+// [Z10F-C2-NATIVE-BEGIN]
+struct NativeQ4KBinding {
+    q4k::OwnedQ4KTensor     tensor;
+    q4k::CustomQ4KMatMulCtx op_ctx;
+};
+// [Z10F-C2-NATIVE-END]
 
 struct MaterializeResult {
     bool        ok = false;
@@ -231,6 +281,11 @@ public:
     ggml_backend_dev_t             gpu_device() const { return gpu_device_; }
 
     ggml_tensor * tok_embd() const { return tok_embd_; }
+// [Z10F-DENSE-BEGIN]
+    ggml_tensor * pos_embd() const { return pos_embd_; }
+    ggml_tensor * tok_norm() const { return tok_norm_; }
+    ggml_tensor * tok_norm_b() const { return tok_norm_b_; }
+// [Z10F-DENSE-END]
     ggml_tensor * output_norm() const { return output_norm_; }
     ggml_tensor * output_norm_b() const { return output_norm_b_; }
     ggml_tensor * output() const { return output_; }
@@ -243,15 +298,24 @@ public:
     ggml_tensor * hc_head_down() const { return hc_head_down_; }
     ggml_tensor * hc_head_up() const { return hc_head_up_; }
     const std::vector<Qwen2LayerWeights> & layers() const { return layers_; }
+    const Z10fHybridExtraWeights * hybrid_extra() const { return hybrid_extra_.get(); }
+// [Z10F-W4-DENSE-BEGIN]
+    const Z10fW4Weights * w4_weights() const { return w4_weights_.get(); }
+// [Z10F-W4-DENSE-END]
 
 private:
     // Member declaration order enforces safe reverse-destruction:
     // 1. ggml_ctx_ freed first (tensor metadata)
     // 2. residency_ freed second
     // 3. weight_store_ freed third (frees GPU buffers + CPU buffer-from-ptr wrappers)
-    // 4. gguf_ freed LAST (munmaps file backing only after all wrappers are gone)
-    std::unique_ptr<NativeGgufModel>     gguf_;
-    ModelWeightStore                     weight_store_;
+    // 4. native_q40_store_ freed fourth (releases owned D-04 tile backing after wrappers)
+    // 5. gguf_ freed LAST (munmaps file backing only after all wrappers are gone)
+    std::unique_ptr<NativeGgufModel>                gguf_;
+    std::vector<std::unique_ptr<NativeQ40Binding>>  native_q40_store_;
+    // [Z10F-C2-NATIVE-BEGIN]
+    std::vector<std::unique_ptr<NativeQ4KBinding>>  native_q4k_store_;
+    // [Z10F-C2-NATIVE-END]
+    ModelWeightStore                                weight_store_;
     std::unique_ptr<ResidencyController> residency_;
     ggml_context *                       ggml_ctx_   = nullptr;
     ggml_backend_dev_t                   gpu_device_ = nullptr;
@@ -260,6 +324,11 @@ private:
     WeightMaterializeStats               stats_{};
 
     ggml_tensor *                        tok_embd_             = nullptr;
+// [Z10F-DENSE-BEGIN]
+    ggml_tensor *                        pos_embd_             = nullptr;
+    ggml_tensor *                        tok_norm_             = nullptr;
+    ggml_tensor *                        tok_norm_b_           = nullptr;
+// [Z10F-DENSE-END]
     ggml_tensor *                        output_norm_          = nullptr;
     ggml_tensor *                        output_norm_b_        = nullptr;
     ggml_tensor *                        output_               = nullptr;
@@ -272,6 +341,10 @@ private:
     ggml_tensor *                        hc_head_down_         = nullptr;
     ggml_tensor *                        hc_head_up_           = nullptr;
     std::vector<Qwen2LayerWeights>       layers_;
+    std::unique_ptr<Z10fHybridExtraWeights> hybrid_extra_;
+// [Z10F-W4-DENSE-BEGIN]
+    std::unique_ptr<Z10fW4Weights> w4_weights_;
+// [Z10F-W4-DENSE-END]
 };
 
 } // namespace zwaan::native

@@ -149,7 +149,7 @@ Cross-swarm handoffs & replies written in `scratch/global-coordination/`:
 
 ## 10. Verdict — **`CONDITIONAL GO`**
 
-All Z9 deliverables, contract invariants (`47/47` ABI, `ZERO_LIBLLAMA`/`ZERO_LIBGOMP`, zero GGML patches, `< 1000L`), synthetic topology checks (`15/15`), independent verifier reviews (3 real defects caught & fixed in Wave 1), and physical RTX 3050 Ti single-GPU regression checks (`0 MiB` leak, identical `gen_tokens`, prefill `+0.09%`, decode `-0.59%`) passed.
+All Z9 deliverables, contract invariants (`47/47` ABI, `ZERO_LIBLLAMA`/`ZERO_LIBGOMP`, zero new GGML patches — pre-existing CPU-only `engine/patches/ggml-cpu-q40-repack-pr33386.patch` remains `INTERIM_RETAINED` in CI/release CPU builds and `scripts/build_backend.sh:162` under `D-04`/`Z10B-40`, `< 1000L`), synthetic topology checks (`15/15`), independent verifier reviews (3 real defects caught & fixed in Wave 1), and physical RTX 3050 Ti single-GPU regression checks (`0 MiB` leak, identical `gen_tokens`, prefill `+0.09%`, decode `-0.59%`) passed.
 
 **Conditions before lifting `CONDITIONAL GO` to full `GO`:**
 1. Run `tools/validation/z9_external_hw_kit.py` on physical multi-GPU hardware (2+ GPUs / NVLink / PCIe P2P & non-P2P / `8–80 GB` hosts) to lift `NOT_TESTED` disclosures.

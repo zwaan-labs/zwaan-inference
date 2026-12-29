@@ -487,3 +487,65 @@ def test_windows_jobs_do_not_use_bash_heredoc_without_shell_bash():
                     assert shell == "bash", (
                         f"{wf.name}:{jname}:{step.get('name')} uses bash heredoc with shell={shell!r}"
                     )
+
+
+def test_workflow_container_images_are_digest_pinned():
+    for wf in sorted(WORKFLOWS_DIR.glob("*.yml")):
+        for lineno, line in enumerate(wf.read_text(encoding="utf-8").splitlines(), start=1):
+            if re.match(r"^\s*image:\s*\S+", line):
+                assert re.search(r"@sha256:[0-9a-f]{64}\b", line), (
+                    f"{wf.name}:{lineno} uses unpinned container image: {line.strip()}"
+                )
+
+
+def test_no_workflow_applies_removed_pr33386_patch():
+    patch_token = "ggml-cpu-q40-repack-pr33386.patch"
+    assert not (REPO / "engine" / "patches" / patch_token).exists()
+    for wf in sorted(WORKFLOWS_DIR.glob("*.yml")):
+        text = wf.read_text(encoding="utf-8")
+        assert patch_token not in text, f"{wf.name} must not reference removed {patch_token}"
+
+
+def test_cuda_sharded_build_workflow_is_opt_in_and_isolated():
+    wf = WORKFLOWS_DIR / "cuda-sharded-build.yml"
+    assert wf.is_file(), "Missing opt-in .github/workflows/cuda-sharded-build.yml"
+    text = wf.read_text(encoding="utf-8")
+    data = yaml.safe_load(text)
+    triggers = data.get("on", data.get(True))
+    assert list(triggers.keys()) == ["workflow_dispatch"]
+    assert data.get("permissions") == {"contents": "read"}
+    assert "id-token" not in text
+    assert "gh-action-pypi-publish" not in text
+    assert "actions/cache/save" not in text
+    pub_data = yaml.safe_load((WORKFLOWS_DIR / "publish-pypi.yml").read_text(encoding="utf-8"))
+    assert data["env"]["LLAMA_CPP_REV"] == pub_data["env"]["LLAMA_CPP_REV"]
+    assert data["env"]["MANYLINUX_IMAGE"] == pub_data["env"]["MANYLINUX_IMAGE"]
+
+
+def test_sanitizer_source_lists_stay_synced_with_engine_cmake():
+    cmake = (REPO / "engine" / "CMakeLists.txt").read_text(encoding="utf-8")
+    core_m = re.search(r"add_library\(zwaan_native_core_objs OBJECT(.*?)\)", cmake, re.S)
+    rt_m = re.search(r"add_library\(zwaan_native_runtime_objs OBJECT(.*?)\)", cmake, re.S)
+    assert core_m and rt_m
+    expected = {f"engine/{s}" for s in re.findall(r"src/[a-zA-Z0-9_]+\.cpp", core_m.group(1) + rt_m.group(1))}
+
+    ci_text = (WORKFLOWS_DIR / "ci.yml").read_text(encoding="utf-8")
+    ec_m = re.search(r'EC_PROD_SRCS="([^"]+)"', ci_text)
+    assert ec_m
+    actual = set(ec_m.group(1).split())
+    assert actual == expected, (
+        f"EC_PROD_SRCS drift vs engine/CMakeLists.txt: "
+        f"missing={sorted(expected - actual)} extra={sorted(actual - expected)}"
+    )
+
+    nightly_text = (WORKFLOWS_DIR / "nightly.yml").read_text(encoding="utf-8")
+    paged_idx = nightly_text.index("test_zwaan_paged_kv.cpp")
+    paged_cmd = nightly_text[nightly_text.rfind("c++ -std=c++17", 0, paged_idx) : paged_idx]
+    assert "-Iengine/src" in paged_cmd
+    for req in (
+        "engine/src/zwaan_arch_desc.cpp",
+        "engine/src/zwaan_arch_catalog_extra.cpp",
+        "engine/src/zwaan_native_q4k.cpp",
+    ):
+        assert req in paged_cmd, f"nightly.yml test_paged_kv_asan missing {req}"
+

@@ -15,6 +15,7 @@ from zwaan.native import (
     NativeEngine,
     NativeEngineError,
     NativeModel,
+    PagedKvParams,
     SamplingParams,
     native_library_path,
 )
@@ -27,6 +28,7 @@ __all__ = [
     "NativeEngine",
     "NativeEngineError",
     "NativeModel",
+    "PagedKvParams",
     "SamplingParams",
     "SseEvent",
     "ZwaanClient",
@@ -34,4 +36,4 @@ __all__ = [
     "__version__",
     "native_library_path",
 ]
-__version__ = "0.1.0b5"
+__version__ = "0.1.0b6"

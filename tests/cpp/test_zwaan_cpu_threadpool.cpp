@@ -335,7 +335,7 @@ void test_env_and_params() {
     flat.p_core_ids = {0, 1, 2, 3};
     const auto p_flat = build_threadpool_params(4, 10u, flat);
     check(mask_has_only(p_flat.cpumask, {}), "cpumask zero when p_core_ids.size() == logical_cores");
-    check(p_flat.poll == 0u, "flat topology at logical_cores sets poll=0 when not explicit");
+    check(p_flat.poll == 10u, "flat non-SMT topology preserves poll=10 when not explicit (Z10B-04)");
 }
 
 void test_pool_lifecycle_idle_and_probe_sync() {

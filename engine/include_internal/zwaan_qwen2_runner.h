@@ -11,6 +11,7 @@
 //   - Atomic cancellation + abort callback teardown barrier + context invalidation contract
 
 #include "zwaan_adaptive_exec.h"
+#include "zwaan_hybrid_dispatch.h"
 #include "zwaan_backend.h"
 #include "zwaan_backend_loader.h"
 #include "zwaan_buffer_pool.h"
@@ -48,6 +49,10 @@
 namespace zwaan::native {
 
 
+struct Z10fW4RunnerState;
+// [Z10F-W4-DENSE-BEGIN]
+// Helper declared in zwaan_w4_dense.h; keeps Qwen2Runner header lean.
+// [Z10F-W4-DENSE-END]
 enum class AttentionDispatch : uint8_t {
     Auto       = 0,
     FlashAttn  = 1,
@@ -101,6 +106,9 @@ struct Qwen2ContextConfig {
     // Z6.4 kernel/HW efficiency controls.
     bool              enable_mixed_kv_dtype          = true;  // promote hd>256 quantized KV to F16 on GPU FA
     bool              pin_decode_p_cores             = false; // opt-in physical P-core decode thread pinning
+// [Z10F-W4-NATIVE-EXT-BEGIN]
+    bool              enable_hidden_capture          = false; // opt-in zero-overhead hidden-state capture for spec sidecar
+// [Z10F-W4-NATIVE-EXT-END]
 };
 
 enum class ExecStatus : int32_t {
@@ -317,6 +325,30 @@ public:
         const uint8_t * logits_mask,
         size_t          n_tokens);
 
+// [Z10F-W4-MM-BEGIN]
+    struct MixedEmbeddingsInput {
+        int32_t         seq_id             = 0;
+        const int32_t * tokens             = nullptr; // length n_tokens (for KV/prefix tracking)
+        const float *   embeddings         = nullptr; // [n_tokens * n_embd] F32
+        const int32_t * kv_positions       = nullptr; // [n_tokens] monotonic 1D KV positions
+        const int32_t * mrope_pos_4        = nullptr; // optional [n_tokens * 4] [t,h,w,0] planes
+        const float *   deepstack          = nullptr; // optional [n_tokens * n_ds_layers * n_embd]
+        int32_t         n_deepstack_layers = 0;
+        const float *   cross_k            = nullptr; // optional mllama [n_cross_tokens * cross_kv_dim]
+        const float *   cross_v            = nullptr; // optional mllama [n_cross_tokens * cross_kv_dim]
+        int32_t         n_cross_tokens     = 0;
+        int32_t         n_cross_head_kv    = 0;
+        int32_t         cross_head_dim     = 0;
+        int32_t         n_tokens           = 0;
+        bool            use_mrope          = false;
+        bool            compute_last_logits = true;
+        int32_t         vq_mask_begin      = 0;       // chameleon text-only VQ logit clamp [begin, end)
+        int32_t         vq_mask_end        = 0;
+    };
+
+    ExecResult eval_mixed_embeddings(const MixedEmbeddingsInput & input);
+// [Z10F-W4-MM-END]
+
     const float * logits_data(int32_t output_index = -1) const;
     int32_t       n_outputs() const { return n_outputs_; }
     int32_t       vocab_size() const { return static_cast<int32_t>(model_->arch().n_vocab); }
@@ -334,16 +366,25 @@ public:
     ExecResult reset();
     ExecResult kv_rollback(int32_t pos_min, int32_t pos_max);
     ExecResult kv_rollback_seq(int32_t seq_id, int32_t pos_min, int32_t pos_max);
-    int32_t    kv_pos_max(int32_t seq_id = 0) const {
-        return cfg_.paged_kv ? pkv_.seq_pos_max(seq_id) : kv_.seq_pos_max(seq_id);
-    }
+    RecurrentStatus save_recurrent_snapshot(
+        int32_t                  seq_id,
+        RecurrentStateSnapshot & out_snap,
+        std::string *            err_out = nullptr) const;
+    ExecResult rollback_seq_with_recurrent_snapshot(
+        int32_t                        seq_id,
+        int32_t                        pos_min,
+        const RecurrentStateSnapshot & snap);
+    RecurrentStatus begin_recurrent_tx(
+        int32_t             seq_id,
+        RecurrentTxHandle & tx,
+        std::string *       err_out = nullptr);
+    void       commit_recurrent_tx(RecurrentTxHandle & tx);
+    ExecResult rollback_recurrent_tx(RecurrentTxHandle & tx, int32_t pos_min);
+    bool       has_shared_qsa_partial_tail(int32_t seq_id) const;
+    int32_t    kv_pos_max(int32_t seq_id = 0) const;
     int32_t    kv_n_used() const;
-    bool       is_seq_active(int32_t seq_id) const {
-        return cfg_.paged_kv ? pkv_.is_seq_active(seq_id) : kv_.is_seq_active(seq_id);
-    }
-    int32_t    seq_n_used(int32_t seq_id) const {
-        return cfg_.paged_kv ? pkv_.seq_n_used(seq_id) : kv_.seq_n_used(seq_id);
-    }
+    bool       is_seq_active(int32_t seq_id) const;
+    int32_t    seq_n_used(int32_t seq_id) const;
 
     ExecResult seq_create(int32_t requested_seq_id, int32_t & out_seq_id);
     ExecResult seq_destroy(int32_t seq_id);
@@ -359,8 +400,23 @@ public:
     void reset_cancel();
     void set_abort_callback(NativeAbortCallbackFn cb, void * user_data);
     void set_node_observer(NodeObserverFn observer, NodeFilterFn filter = {});
-    void set_routing_trace_enabled(bool enabled);
+    bool set_routing_trace_enabled(bool enabled);
     bool routing_trace_enabled() const { return routing_trace_enabled_; }
+// [Z10F-W4-NATIVE-EXT-BEGIN]
+    enum class HiddenTapId : int32_t {
+        ResultNorm        = -1,
+        HyperConnResidual = -2,
+        PreNormFinal      = -3,
+        InputEmbd         = -4,
+    };
+    bool set_hidden_capture_layers(const std::vector<int32_t> & layer_ids);
+    bool hidden_capture_enabled() const { return hidden_capture_enabled_; }
+    bool supports_hidden_capture() const { return !is_z10f_w4_; }
+    bool has_valid_scheduler() const { return sched_ != nullptr; }
+    void set_sched_create_fail_next_for_test(bool fail) { sched_create_fail_next_for_test_ = fail; }
+    const float * captured_hidden(int32_t layer_idx, int32_t & out_n_embd, int32_t & out_n_tokens) const;
+    size_t hidden_capture_buffer_bytes() const;
+// [Z10F-W4-NATIVE-EXT-END]
     size_t drain_routing_ring(std::vector<RoutingRingEntry> & out);
     size_t snapshot_routing_ring(std::vector<RoutingRingEntry> & out) const;
     void clear_routing_ring();
@@ -415,7 +471,11 @@ private:
         ggml_tensor *  inp_rs_write  = nullptr; // [n_seqs] I64 for recurrent set_rows
         ggml_tensor *  inp_ple_rows  = nullptr; // [ple_n_heads * n_tokens] I32
         ggml_tensor *  inp_ple_raw   = nullptr; // raw quantized PLE rows when ple_storage_active_
+// [Z10F-DENSE-BEGIN]
+        ggml_tensor *  inp_attn_scale = nullptr; // [1, 1, n_tokens] F32 attn temp tuning
+// [Z10F-DENSE-END]
         qsa::QsaGraphInputs qsa{};
+        Z10fDsub4GraphInputs dsub4{};
         ggml_tensor *  logits        = nullptr;
         ggml_tensor *  argmax        = nullptr; // GPU greedy argmax [1] I32
         ggml_tensor *  logits_sum    = nullptr; // GPU finite guard [1] F32 (catches NaN/Inf)
@@ -424,6 +484,13 @@ private:
             ggml_tensor * node  = nullptr;
         };
         std::vector<TopkNodeRef> topk_nodes;
+// [Z10F-W4-NATIVE-EXT-BEGIN]
+        struct HiddenNodeRef {
+            int32_t       layer = -1; // -1 = result_norm, >=0 = l_out-<il>
+            ggml_tensor * node  = nullptr;
+        };
+        std::vector<HiddenNodeRef> hidden_nodes;
+// [Z10F-W4-NATIVE-EXT-END]
         int32_t        n_tokens      = 0;
         int32_t        n_seq_tokens  = 0;
         int32_t        n_seqs        = 0;
@@ -522,13 +589,48 @@ private:
         const std::function<void()> & abort_active_plan,
         const std::function<void()> & release_pins_only,
         bool &                       plan_settled,
-        ExecResult &                 out_res);
+        ExecResult &                 out_res,
+        int32_t                      rs_slot = 0,
+        const qsa::QsaKpoolPlan *    qsa_plan = nullptr,
+        RecurrentBatchPlan *         rplan = nullptr);
+    bool prepare_hybrid_hidden_capture(std::vector<HybridHiddenCaptureSpec> & out_specs);
+    void commit_hybrid_hidden_capture(const std::vector<HybridHiddenCaptureSpec> & specs);
+    static bool parity_trace_layers_enabled();
+    void tag_parity_trace_nodes(const GraphHandles & gh);
+    void emit_parity_trace_layers(const GraphHandles & gh, int32_t n_tokens);
     void collect_qsa_seq_cells(
         const std::vector<int32_t> & plan_seq_ids,
         const std::vector<int32_t> & plan_positions,
         const std::vector<int64_t> & plan_kv_idxs,
         int32_t                      n_tokens,
         std::vector<std::vector<std::pair<int32_t, int32_t>>> & out_cells) const;
+    void upload_attention_mask(
+        ggml_tensor *                target,
+        PinnedHostBuf &              buf,
+        int64_t                      swa_window,
+        int32_t                      eff_n_kv,
+        bool                         use_ring,
+        bool                         allow_delta,
+        int32_t                      n_tokens,
+        bool                         reusing_cached,
+        bool                         can_cache_decode,
+        bool                         plan_is_overwrite,
+        bool                         single_seq_fast,
+        const std::vector<int32_t> & plan_seq_ids,
+        const std::vector<int32_t> & plan_positions,
+        const std::vector<int64_t> & plan_kv_idxs,
+        ggml_backend_t               gpu_be);
+    void capture_routing_trace(const GraphHandles & gh, int32_t n_tokens, bool time_phases);
+    void capture_hidden_states(const GraphHandles & gh);
+    void tag_hidden_capture_nodes(
+        ggml_context * ctx,
+        ggml_cgraph *  gf,
+        ggml_tensor *  inp_layer0,
+        ggml_tensor *  inpL,
+        ggml_tensor *  res_hc,
+        int64_t        n_embd,
+        int64_t        hc_count,
+        GraphHandles & out_h);
     void set_cpu_threads(int32_t n_threads, bool is_batch = false);
     bool recreate_sched(bool op_offload);
     bool check_aborted() const;
@@ -546,9 +648,11 @@ private:
         return cfg_.paged_kv ? pkv_.build_v_read_view(ctx, il, pkv_.default_exec_tier(), n_kv) : kv_.build_v_read_view(ctx, il, n_kv);
     }
     int32_t kv_tier_row_capacity() const {
+        if (!has_kv_) { return 0; }
         return cfg_.paged_kv ? pkv_.tier_slot_capacity(pkv_.default_exec_tier()) : kv_.kv_size_padded();
     }
     int32_t kv_swa_row_capacity() const {
+        if (!has_kv_) { return 0; }
         return (!cfg_.paged_kv && kv_.is_swa_ring_active()) ? kv_.swa_kv_capacity() : kv_tier_row_capacity();
     }
 
@@ -575,6 +679,19 @@ private:
     RecurrentStateStore       recr_;
     StateCompatDescriptor     compat_desc_{};
     bool                      is_hybrid_       = false;
+    bool                      is_z10f_hybrid_  = false;
+// [Z10F-W4-DENSE-BEGIN]
+    bool                      is_z10f_w4_      = false;
+    std::unique_ptr<Z10fW4RunnerState> w4_state_;
+    ExecResult eval_w4_dense_ubatch(
+        const int32_t *              tokens,
+        const int32_t *              positions,
+        const int32_t *              seq_ids,
+        int32_t                      n_tokens,
+        const std::vector<int32_t> & out_ids,
+        int32_t                      n_seqs);
+// [Z10F-W4-DENSE-END]
+    bool                      has_kv_          = true;
     bool                      has_global_attn_ = true;
     bool                      qsa_active_      = false;
     bool                      qsa_use_li_op_   = false;
@@ -643,6 +760,9 @@ private:
     PinnedHostBuf             pinned_rs_write_;
     PinnedHostBuf             pinned_ple_rows_;
     PinnedHostBuf             pinned_ple_raw_;
+// [Z10F-DENSE-BEGIN]
+    PinnedHostBuf             pinned_attn_scale_;
+// [Z10F-DENSE-END]
     PinnedHostBuf             pinned_qsa_pool_cells_;
     PinnedHostBuf             pinned_qsa_pool_idxs_;
     PinnedHostBuf             pinned_qsa_pool_mask_;
@@ -653,6 +773,11 @@ private:
     PinnedHostBuf             pinned_scalars_; // [0..3]=int32 argmax, [4..7]=float logits_sum
     int32_t                   cached_mask_pos_ = -2;
     int32_t                   cached_mask_nkv_ = 0;
+    int32_t                   cached_mask_seq_id_ = -1;
+    uint64_t                  cached_mask_paged_epoch_ = 0;
+    uint64_t                  cached_auto_oo_free_vram_ = 0;
+    uint64_t                  cached_auto_oo_tot_vram_  = 0;
+    uint64_t                  auto_oo_vram_query_step_  = 0;
 
     // Lazy full-logits / GPU greedy argmax state (zero 608 KB D2H unless caller asks for logits!)
     mutable bool              logits_host_valid_  = false;
@@ -665,7 +790,9 @@ private:
     uint64_t                  logits_generation_ = 0;
     int32_t                   cur_threads_       = 0;
     bool                      last_eval_cb_      = false;
+    bool                      last_trace_layers_ = false;
     bool                      cur_op_offload_    = true;
+    bool                      sched_create_fail_next_for_test_ = false;
     size_t                    graph_nodes_cap_   = 0;
     uint64_t                  cpu_exp_bytes_     = 0;
     uint64_t                  max_cpu_exp_tensor_bytes_ = 0;
@@ -692,6 +819,17 @@ private:
     NodeObserverFn            node_observer_;
     NodeFilterFn              node_filter_;
     bool                      routing_trace_enabled_ = false;
+// [Z10F-W4-NATIVE-EXT-BEGIN]
+    bool                      hidden_capture_enabled_ = false;
+    std::vector<int32_t>      hidden_capture_layers_;
+    struct HiddenCaptureBuf {
+        int32_t            layer    = -1;
+        int32_t            n_embd   = 0;
+        int32_t            n_tokens = 0;
+        std::vector<float> data;
+    };
+    std::vector<HiddenCaptureBuf> hidden_capture_bufs_;
+// [Z10F-W4-NATIVE-EXT-END]
     bool                      phase_timers_enabled_  = false;
     uint32_t                  routing_step_          = 0;
     RoutingRingBuffer         routing_ring_;

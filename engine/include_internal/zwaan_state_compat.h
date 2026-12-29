@@ -137,9 +137,12 @@ struct StateCompatDescriptor {
     uint32_t               kv_block_size      = 0;
     uint32_t               kv_layout_ver      = 1;
     bool                   has_hetero_kv      = false;
+    bool                   has_latent_kv      = false;
     uint32_t               n_attn_layers      = 0;
     uint32_t               n_shared_kv_layers = 0;
+    uint32_t               n_latent_layers    = 0;
     uint64_t               kv_layout_digest   = 0;
+    uint64_t               kv_geometry_digest = 0;
     AttentionExecSemantics attn_semantics;
     RecurrentStateSchema   recurrent_schema;
 };
@@ -172,7 +175,8 @@ inline StateCompatResult evaluate_state_compatibility(
         const StateCompatDescriptor & saved,
         const StateCompatDescriptor & current,
         StateTransitionKind           transition,
-        bool                          physical_move_checksum_verified = false) {
+        bool                          physical_move_checksum_verified = false,
+        bool                          allow_unverified_same_seq_live = false) {
     if (transition == StateTransitionKind::ByteChangingMove) {
         return {StateCompatVerdict::IncompatibleByteChange,
                 "byte-changing transition (precision/layout/quantization) invalidates saved state"};
@@ -181,8 +185,12 @@ inline StateCompatResult evaluate_state_compatibility(
         return {StateCompatVerdict::UnverifiedPhysicalMove,
                 "lossless physical migration requires verified checksum integrity"};
     }
+    const bool id_verified_ok =
+        (saved.model_identity_verified && current.model_identity_verified) ||
+        (allow_unverified_same_seq_live &&
+         !saved.model_identity_verified && !current.model_identity_verified);
     if (saved.isolation_domain != current.isolation_domain ||
-        !saved.model_identity_verified || !current.model_identity_verified ||
+        !id_verified_ok ||
         saved.model_sha256 != current.model_sha256 ||
         saved.model_sampled_fingerprint != current.model_sampled_fingerprint ||
         saved.tokenizer_sha256 != current.tokenizer_sha256 ||
@@ -199,9 +207,12 @@ inline StateCompatResult evaluate_state_compatibility(
         saved.kv_block_size != current.kv_block_size ||
         saved.kv_layout_ver != current.kv_layout_ver ||
         saved.has_hetero_kv != current.has_hetero_kv ||
+        saved.has_latent_kv != current.has_latent_kv ||
         saved.n_attn_layers != current.n_attn_layers ||
         saved.n_shared_kv_layers != current.n_shared_kv_layers ||
-        saved.kv_layout_digest != current.kv_layout_digest) {
+        saved.n_latent_layers != current.n_latent_layers ||
+        saved.kv_layout_digest != current.kv_layout_digest ||
+        saved.kv_geometry_digest != current.kv_geometry_digest) {
         return {StateCompatVerdict::IncompatibleKvFormat,
                 "KV precision, block size, heterogeneity, or physical layout mismatch"};
     }

@@ -41,6 +41,12 @@ VALID_LABELS = (
     "NOT_RUN",
 )
 TAXONOMY_6 = VALID_LABELS[:6]
+REGISTRY_STATUSES = (
+    "VERIFIED_REAL_MODEL", "PARTIAL", "VERIFIED_SYNTHETIC", "IMPLEMENTED_UNVERIFIED",
+    "HARDWARE_BLOCKED", "ACCESS_BLOCKED", "UNSUPPORTED",
+)
+_STATUS_POS = {s: i for i, s in enumerate(REGISTRY_STATUSES)}
+DEFAULT_REGISTRY_PATH = Path(__file__).resolve().parents[2] / "docs/architecture/compatibility-registry.json"
 LIBGOM_DELTA_NOTE = (
     "Cross-build CPU delta note: 1579b02 build-cuda/bin/libggml-cpu.so links libgomp.so.1 "
     "while z66-results/backend-base/libggml-cpu-*.so is zero-libgomp; minor FP reduction-order "
@@ -362,7 +368,110 @@ def run_cmd_json(
         return 1, None, f"json decode error: {exc}", vram_poll
 
 
-def diff_matrices(old_doc: dict[str, Any], new_doc: dict[str, Any]) -> tuple[dict[str, Any], str]:
+def load_canonical_registry(registry_path: Path) -> dict[str, Any]:
+    """Load and validate canonical compatibility-registry.json (never silent)."""
+    if not registry_path.is_file():
+        raise ValueError(f"canonical registry not found: {registry_path}")
+    try:
+        reg = json.loads(registry_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"failed to load canonical registry {registry_path}: {exc}") from exc
+    archs = reg.get("architectures") if isinstance(reg, dict) else None
+    if not isinstance(archs, list):
+        raise ValueError(f"invalid canonical registry {registry_path}: missing 'architectures' list")
+    for idx, a in enumerate(archs):
+        if not isinstance(a, dict) or not str(a.get("id", "")).strip() or a.get("status") not in _STATUS_POS:
+            raise ValueError(f"invalid canonical registry {registry_path}: bad architectures[{idx}]")
+    return reg
+
+
+def _resolve_backend_key(entry: dict[str, Any], host: dict[str, Any]) -> str | None:
+    be = str(entry.get("backend") or "").lower()
+    if be.startswith("cpu") or be == "c_abi_cpu":
+        return "cpu_x86_64"
+    if "sm75" in be:
+        return "cuda_sm75"
+    if "sm86" in be:
+        return "cuda_sm86"
+    if "cuda" in be:
+        gname = str((host.get("gpu") or {}).get("name") or "").lower() if isinstance(host, dict) else ""
+        return "cuda_sm75" if ("t4" in gname or "sm75" in gname) else ("cuda_sm86" if ("3050" in gname or "sm86" in gname) else None)
+    return None
+
+
+def diff_against_registry(matrix_doc: dict[str, Any], reg: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """Compare matrix entries deterministically against canonical compatibility-registry.json."""
+    by_id = {str(a["id"]).lower(): a for a in reg["architectures"]}
+    by_gguf: dict[str, list[dict[str, Any]]] = {}
+    for a in reg["architectures"]:
+        gg = a.get("gguf_arch")
+        if isinstance(gg, str) and gg:
+            for k in {gg.lower(), gg.lower().replace("-", "_")}:
+                by_gguf.setdefault(k, []).append(a)
+    host = matrix_doc.get("host") if isinstance(matrix_doc.get("host"), dict) else {}
+    matched: list[dict[str, Any]] = []
+    promoted: list[dict[str, Any]] = []
+    drifted: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    not_run, skipped_kv, unmapped = [], [], []
+    entries = matrix_doc.get("entries", [])
+    weak_statuses = ("IMPLEMENTED_UNVERIFIED", "HARDWARE_BLOCKED", "ACCESS_BLOCKED", "UNSUPPORTED")
+    for e in sorted(entries, key=lambda x: str(x.get("id", ""))):
+        eid, label = str(e.get("id", "")), str(e.get("label", ""))
+        if e.get("category") == "kv_drift":
+            skipped_kv.append(eid)
+            continue
+        if label == "NOT_RUN":
+            not_run.append(eid)
+            continue
+        raw_key = e.get("registry_id") or e.get("arch")
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            unmapped.append(eid)
+            continue
+        key = raw_key.strip().lower()
+        matches = [by_id[key]] if key in by_id else by_gguf.get(key, by_gguf.get(key.replace("-", "_"), []))
+        if not matches:
+            missing.append({"id": eid, "arch_key": key, "matrix_label": label})
+            continue
+        be_key = _resolve_backend_key(e, host)
+        reg_statuses = {
+            str((a.get("backends") or {}).get(be_key) or a["status"]) if be_key else str(a["status"])
+            for a in matches
+        }
+        is_promo = (label == "VERIFIED_REAL_MODEL" and "VERIFIED_REAL_MODEL" not in reg_statuses) or (
+            label == "VERIFIED_SYNTHETIC" and all(s in weak_statuses for s in reg_statuses)
+        )
+        kind = "matched" if label in reg_statuses else ("promoted" if is_promo else "drifted")
+        row = {
+            "id": eid, "arch_key": key, "registry_ids": sorted(str(a["id"]) for a in matches),
+            "backend_checked": be_key or "top_level", "matrix_label": label,
+            "registry_status": "|".join(sorted(reg_statuses, key=lambda s: (_STATUS_POS.get(s, 99), s))), "kind": kind,
+        }
+        {"matched": matched, "promoted": promoted, "drifted": drifted}[kind].append(row)
+    result = {
+        "registry_schema_version": reg.get("schema_version"), "registry_baseline_commit": reg.get("baseline_commit"),
+        "total_matrix_entries": len(entries), "matched": matched, "promoted": promoted, "drifted": drifted,
+        "missing_in_registry": missing, "not_run": not_run, "skipped_kv_drift": skipped_kv,
+        "unmapped_entries": unmapped, "has_findings": bool(missing or drifted or promoted),
+    }
+    lines = [
+        "## Canonical Registry Diff", "", f"- Baseline commit: `{result['registry_baseline_commit']}`",
+        f"- Matched: {len(matched)} | Promoted: {len(promoted)} | Drifted: {len(drifted)} | Missing: {len(missing)}",
+        f"- Non-arch / excluded: NOT_RUN={len(not_run)}, kv_drift={len(skipped_kv)}, unmapped={len(unmapped)}",
+    ]
+    if result["has_findings"]:
+        lines.extend(["", "| ID | Arch | Kind | Backend | Matrix | Registry |", "| --- | --- | --- | --- | --- | --- |"])
+        lines.extend(
+            f"| `{r['id']}` | `{r['arch_key']}` | `{r['kind']}` | `{r['backend_checked']}` | `{r['matrix_label']}` | `{r['registry_status']}` |"
+            for r in promoted + drifted
+        )
+        lines.extend(f"| `{r['id']}` | `{r['arch_key']}` | `missing_in_registry` | `-` | `{r['matrix_label']}` | `-` |" for r in missing)
+    return result, "\n".join(lines) + "\n"
+
+
+def diff_matrices(
+    old_doc: dict[str, Any], new_doc: dict[str, Any], registry: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str]:
     old_map = {e["id"]: e for e in old_doc.get("entries", [])}
     new_map = {e["id"]: e for e in new_doc.get("entries", [])}
     changes: list[dict[str, Any]] = []
@@ -380,7 +489,13 @@ def diff_matrices(old_doc: dict[str, Any], new_doc: dict[str, Any]) -> tuple[dic
              "| ID | Kind | Old Label | New Label |", "| --- | --- | --- | --- |"]
     for c in changes:
         lines.append(f"| `{c['id']}` | {c['kind']} | `{c['old_label']}` | `{c['new_label']}` |")
-    return {"changes": changes, "total_changes": len(changes)}, "\n".join(lines) + "\n"
+    out: dict[str, Any] = {"changes": changes, "total_changes": len(changes)}
+    md = "\n".join(lines) + "\n"
+    if registry is not None:
+        reg_diff, reg_md = diff_against_registry(new_doc, registry)
+        out["registry_diff"] = reg_diff
+        md = md + "\n" + reg_md
+    return out, md
 
 
 def _make_entry(
@@ -577,7 +692,7 @@ def build_synthetic_and_notrun_entries(z8_results_root: Path) -> list[dict[str, 
     return entries
 
 
-def render_markdown_summary(doc: dict[str, Any]) -> str:
+def render_markdown_summary(doc: dict[str, Any], registry_md: str | None = None) -> str:
     counts: dict[str, int] = {k: 0 for k in VALID_LABELS}
     for e in doc["entries"]:
         counts[e["label"]] = counts.get(e["label"], 0) + 1
@@ -609,6 +724,8 @@ def render_markdown_summary(doc: dict[str, Any]) -> str:
         rss = (e.get("telemetry") or {}).get("peak_rss_mib_nat")
         rss_s = f"{rss:.1f}" if rss is not None else "-"
         lines.append(f"| `{e['id']}` | `{e['label']}` | `{e['backend']}` | `{e.get('kv', '-')}` | {ppl_s} | {kl_s} | {cos_s} | {t1_s} | {pm_s} | {rss_s} |")
+    if registry_md:
+        lines.extend(["", registry_md.rstrip()])
     return "\n".join(lines) + "\n"
 
 
@@ -799,10 +916,14 @@ def run_campaign(args: argparse.Namespace) -> int:
         "drift_summary": drift_summary,
         "entries": entries,
     }
+    reg = load_canonical_registry(Path(args.registry)) if args.registry else None
+    reg_diff, reg_md = diff_against_registry(doc, reg) if reg is not None else (None, None)
+    if reg_diff is not None:
+        doc["registry_diff"] = reg_diff
     mat_path = out_dir / "matrix.json"
     md_path = out_dir / "summary.md"
     mat_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-    md_path.write_text(render_markdown_summary(doc), encoding="utf-8")
+    md_path.write_text(render_markdown_summary(doc, registry_md=reg_md), encoding="utf-8")
     print(f"[DONE] wrote {mat_path} and {md_path}", flush=True)
     try:
         tmp_dir.rmdir()
@@ -823,22 +944,37 @@ def main() -> int:
     ap.add_argument("--hw-lock", required=False)
     ap.add_argument("--campaign", action="store_true")
     ap.add_argument("--diff", nargs=2, metavar=("OLD_JSON", "NEW_JSON"))
+    ap.add_argument("--diff-registry", metavar="MATRIX_JSON")
+    ap.add_argument("--registry", metavar="REGISTRY_JSON")
     ap.add_argument("--diff-out")
     ap.add_argument("--diff-md")
     args = ap.parse_args()
-    if args.diff:
-        old_doc = json.loads(Path(args.diff[0]).read_text(encoding="utf-8"))
-        new_doc = json.loads(Path(args.diff[1]).read_text(encoding="utf-8"))
-        dj, dm = diff_matrices(old_doc, new_doc)
+    if args.diff_registry or args.diff:
+        try:
+            reg = load_canonical_registry(Path(args.registry) if args.registry else DEFAULT_REGISTRY_PATH) if (args.diff_registry or args.registry) else None
+            if args.diff_registry:
+                mat_doc = json.loads(Path(args.diff_registry).read_text(encoding="utf-8"))
+                if not isinstance(mat_doc, dict) or not isinstance(mat_doc.get("entries"), list):
+                    raise ValueError(f"invalid matrix JSON {args.diff_registry}: missing 'entries' list")
+                dj, dm = diff_against_registry(mat_doc, reg)
+                rc = 1 if dj["has_findings"] else 0
+            else:
+                old_doc = json.loads(Path(args.diff[0]).read_text(encoding="utf-8"))
+                new_doc = json.loads(Path(args.diff[1]).read_text(encoding="utf-8"))
+                dj, dm = diff_matrices(old_doc, new_doc, registry=reg)
+                rc = 0
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         if args.diff_out:
             Path(args.diff_out).write_text(json.dumps(dj, indent=2) + "\n", encoding="utf-8")
         if args.diff_md:
             Path(args.diff_md).write_text(dm, encoding="utf-8")
         print(dm, end="")
-        return 0
+        return rc
     if args.campaign:
         return run_campaign(args)
-    ap.error("pass --campaign or --diff OLD NEW")
+    ap.error("pass --campaign, --diff OLD NEW, or --diff-registry MATRIX_JSON")
     return 2
 
 

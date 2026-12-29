@@ -490,462 +490,237 @@ void test_qsa_long_context(bool use_gpu, ggml_backend_dev_t gpu_dev) {
     std::filesystem::remove_all(dir);
 }
 
-void test_qsa_gpu_flash_attn_and_unsupported(ggml_backend_dev_t gpu_dev) {
-    std::printf("\n--- QSA GPU FlashAttention, qsa_f16_mask & Unsupported Rejection ---\n");
-    std::string dtmpl = (std::filesystem::temp_directory_path() / "zwaan_z43_qsafa_XXXXXX").string();
+#include "test_zwaan_z43_moe_qsa_gpu.inl"
+#include "test_zwaan_qwen4_parity.inl"
+
+void test_qsa_paged_kv_mirroring() {
+    std::printf("\n--- QSA PagedKV Mirroring Suite (COW / Compact / Guard / Cycle Remap) ---\n");
+    std::string dtmpl = (std::filesystem::temp_directory_path() / "zwaan_z43_qsamir_XXXXXX").string();
     std::vector<char> dbuf(dtmpl.begin(), dtmpl.end()); dbuf.push_back('\0');
     char * dptr = mkdtemp(dbuf.data());
-    check(dptr != nullptr, "mkdtemp for QSA FA fixture");
+    check(dptr != nullptr, "mkdtemp for QSA mirroring fixture");
     if (!dptr) { return; }
     const std::string dir(dptr);
 
-    // 1. Explicit unsupported-capability handling: hd=16 with FlashAttn requested must fail closed.
+    const std::string fpath = write_qwen4_qsa_fixture(dir, /*top_k=*/16, /*kpool=*/4, /*n_ctx_train=*/4096);
+    WeightMaterializeOptions mo{};
+    mo.n_gpu_layers = 0;
+    std::unique_ptr<NativeWeightModel> model;
+    auto lr = NativeWeightModel::load(fpath, mo, model);
+    check(lr.ok && model, "load QSA mirroring fixture: " + lr.error);
+    if (!lr.ok || !model) { std::filesystem::remove_all(dir); return; }
+
+    auto find_qsa_tensor = [](const RecurrentStateStore & recr) -> ggml_tensor * {
+        for (int32_t il = 0; il < 16; ++il) {
+            if (ggml_tensor * t = recr.qsa_kpool_layer(il)) { return t; }
+        }
+        return nullptr;
+    };
+    auto read_slot_bytes = [](ggml_tensor * t, uint32_t slot, uint32_t bs, uint32_t n_rows) -> std::vector<uint8_t> {
+        const size_t rb = t->nb[1];
+        std::vector<uint8_t> out(static_cast<size_t>(n_rows) * rb, 0u);
+        ggml_backend_tensor_get(t, out.data(), static_cast<size_t>(slot) * bs * rb, out.size());
+        return out;
+    };
+
+    // 1. Direct ensure_writable_block COW mirrors qsa_kpool byte-for-byte and yields bit-exact logits.
     {
-        const std::string unsup_path = write_qwen4_qsa_fixture(dir, /*top_k=*/16, /*kpool=*/4, /*n_ctx_train=*/4096);
-        WeightMaterializeOptions mo{};
-        mo.n_gpu_layers = 99;
-        mo.gpu_device = gpu_dev;
-        std::unique_ptr<NativeWeightModel> model;
-        auto lr = NativeWeightModel::load(unsup_path, mo, model);
-        check(lr.ok, "load hd=16 QSA fixture: " + lr.error);
-        if (lr.ok) {
-            Qwen2ContextConfig cc{};
-            cc.n_ctx = 256;
-            cc.n_ubatch = 64;
-            cc.paged_kv = true;
-            cc.paged_block_size = 16;
-            cc.kv_offload = true;
-            cc.attn_dispatch = AttentionDispatch::FlashAttn;
-            std::unique_ptr<Qwen2Runner> runner;
-            auto cr = Qwen2Runner::create(*model, cc, runner);
-            check(cr.status == ExecStatus::Unsupported && runner == nullptr,
-                  "GPU FlashAttn on unsupported hd=16 must return Unsupported (no silent Standard fallback)");
+        Qwen2ContextConfig cc{};
+        cc.n_ctx = 64; cc.n_ubatch = 32; cc.n_seq_max = 2;
+        cc.paged_kv = true; cc.paged_block_size = 16; cc.paged_host_blocks = 8;
+        cc.kv_offload = false; cc.attn_dispatch = AttentionDispatch::Standard;
+        std::unique_ptr<Qwen2Runner> runner;
+        auto cr = Qwen2Runner::create(*model, cc, runner);
+        check(cr.ok() && runner && runner->qsa_active(), "QSA mirror COW runner create");
+        if (cr.ok() && runner) {
+            const std::vector<int32_t> p9 = {3, 4, 5, 6, 7, 8, 9, 10, 11};
+            const std::vector<int32_t> ext = {12, 13, 14, 15, 16};
+            std::vector<int32_t> full_p = p9;
+            full_p.insert(full_p.end(), ext.begin(), ext.end());
+            check(runner->eval_seq_tokens(0, full_p.data(), full_p.size(), 0, true).ok(), "QSA mirror COW base eval");
+            const std::vector<float> bl(runner->logits_data(-1), runner->logits_data(-1) + runner->vocab_size());
+
+            check(runner->reset().ok(), "QSA mirror COW reset");
+            check(runner->eval_seq_tokens(0, p9.data(), p9.size(), 0, false).ok(), "QSA mirror COW p9 eval");
+            int32_t s1 = -1, reused = 0;
+            check(runner->seq_create(-1, s1).ok() && s1 == 1, "QSA mirror COW create s1");
+            check(runner->seq_fork_prefix(0, s1, 9, reused).ok() && reused == 9, "QSA mirror COW fork");
+            auto & pkv = runner->paged_kv_cache();
+            const BlockHandle h0 = pkv.seq_block_handles(0)[0];
+            PagedBlockInfo i0{}, i1{};
+            check(pkv.inspect_block(h0, i0) == PagedKvStatus::Ok, "QSA mirror COW inspect h0");
+            const uint64_t cow_pre = pkv.stats().cow_copies;
+            BlockHandle h1_cow{};
+            std::string err;
+            check(pkv.ensure_writable_block(s1, 0, h1_cow, &err) == PagedKvStatus::Ok && h1_cow != h0,
+                  "QSA mirror ensure_writable_block COW ok: " + err);
+            check(pkv.stats().cow_copies == cow_pre + 1u, "QSA mirror cow_copies incremented");
+            check(pkv.inspect_block(h1_cow, i1) == PagedKvStatus::Ok && i1.slot_index != i0.slot_index,
+                  "QSA mirror COW allocated distinct slot");
+            ggml_tensor * qp = find_qsa_tensor(runner->recurrent_state());
+            check(qp != nullptr, "QSA mirror kpool tensor located");
+            if (qp) {
+                const auto src_b = read_slot_bytes(qp, i0.slot_index, 16u, 9u);
+                const auto dst_b = read_slot_bytes(qp, i1.slot_index, 16u, 9u);
+                check(src_b == dst_b, "QSA mirror ensure_writable_block copied qsa_kpool byte-exactly");
+            }
+            check(runner->eval_seq_tokens(s1, ext.data(), ext.size(), 9, true).ok(), "QSA mirror COW ext eval");
+            const float mad = max_abs_diff(bl.data(), runner->logits_data(-1), static_cast<size_t>(runner->vocab_size()));
+            check(mad == 0.0f, "QSA mirror ensure_writable_block bit-exact logits mad=" + std::to_string(mad));
         }
     }
 
-    // 2. Supported GPU FlashAttention (hd=64) + Lightning Indexer (idx_dim=128, n_head=4) -> qsa_f16_mask=true.
+    // 2. compact_tier mirrors qsa_kpool, preserves continuation logits, and fails closed on mirror error.
     {
-        const std::string fa_path = write_qwen4_qsa_fixture(
-            dir, /*top_k=*/16, /*kpool=*/4, /*n_ctx_train=*/4096,
-            /*hd=*/64, /*idx_dim=*/128, /*rsec0=*/16, /*rsec1=*/16);
-        WeightMaterializeOptions mo{};
-        mo.n_gpu_layers = 99;
-        mo.gpu_device = gpu_dev;
-        std::unique_ptr<NativeWeightModel> model;
-        auto lr = NativeWeightModel::load(fa_path, mo, model);
-        check(lr.ok, "load FA QSA fixture (hd=64, idx_dim=128): " + lr.error);
-        if (lr.ok) {
-            const std::vector<int32_t> chunks = {4, 4, 4, 4, 8, 5, 1};
-            std::vector<int32_t> ref_toks;
-            std::vector<float> ref_logits;
-            for (int run = 0; run < 2; ++run) {
-                Qwen2ContextConfig cc{};
-                cc.n_ctx = 256;
-                cc.n_ubatch = 64;
-                cc.paged_kv = true;
-                cc.paged_block_size = 16;
-                cc.kv_offload = true;
-                cc.attn_dispatch = AttentionDispatch::FlashAttn;
-                std::unique_ptr<Qwen2Runner> runner;
-                auto cr = Qwen2Runner::create(*model, cc, runner);
-                check(cr.ok() && runner != nullptr, "create GPU FA QSA runner: " + cr.error);
-                if (!cr.ok() || !runner) { break; }
-
-                check(runner->stats().using_flash_attn, "GPU FA QSA runner must keep FlashAttn enabled");
-                check(runner->qsa_active(), "GPU FA QSA runner must have qsa_active=true");
-                check(runner->qsa_uses_f16_mask(), "GPU FA QSA runner must use qsa_f16_mask=true");
-                const StateCompatDescriptor sc = runner->state_compat();
-                check(sc.attn_semantics.impl == AttentionImplKind::FlashAttn &&
-                      sc.attn_semantics.flash_attn_on &&
-                      sc.attn_semantics.qsa_enabled,
-                      "GPU FA QSA compat metadata records FlashAttn + qsa_enabled");
-                check(sc.attn_semantics.effective_accum == AccumPrecision::Unknown,
-                      "GPU FA effective_accum must be AccumPrecision::Unknown");
-                check(evaluate_state_compatibility(sc, sc, StateTransitionKind::ReuseInPlace).compatible(),
-                      "GPU FA QSA compat self-match");
-                auto sc_f16 = sc;
-                sc_f16.attn_semantics.effective_accum = AccumPrecision::F16;
-                check(evaluate_state_compatibility(sc, sc_f16, StateTransitionKind::ReuseInPlace).verdict ==
-                      StateCompatVerdict::IncompatibleAttention,
-                      "GPU FA Unknown vs F16 must be IncompatibleAttention");
-                auto sc_f32 = sc;
-                sc_f32.attn_semantics.effective_accum = AccumPrecision::F32;
-                check(evaluate_state_compatibility(sc, sc_f32, StateTransitionKind::ReuseInPlace).verdict ==
-                      StateCompatVerdict::IncompatibleAttention,
-                      "GPU FA Unknown vs F32 must be IncompatibleAttention");
-
-                // First 4 steps keep (n_tokens=4, n_seqs=1, n_kv=16, n_out=1) identical while n_pool grows 1->2->3->4.
-                std::vector<int32_t> out;
-                uint32_t prev_buckets = runner->stats().graph_bucket_count;
-                int32_t pos = 0;
-                for (size_t ci = 0; ci < chunks.size(); ++ci) {
-                    const int32_t ch = chunks[ci];
-                    std::vector<int32_t> in(static_cast<size_t>(ch));
-                    for (int32_t i = 0; i < ch; ++i) { in[static_cast<size_t>(i)] = 7 + ((pos + i) % 37); }
-                    auto er = runner->eval_seq_tokens(0, in.data(), in.size(), pos, true);
-                    check(er.ok(), "GPU FA QSA eval pos=" + std::to_string(pos) + ": " + er.error);
-                    const uint32_t cur_buckets = runner->stats().graph_bucket_count;
-                    if (ci < 4) {
-                        check(cur_buckets == prev_buckets + 1,
-                              "GraphShapeKey must separate qsa_n_pool steps at constant n_kv=16 (step " +
-                              std::to_string(ci) + ": " + std::to_string(prev_buckets) + " -> " +
-                              std::to_string(cur_buckets) + ")");
-                    }
-                    prev_buckets = cur_buckets;
-                    pos += ch;
-                    int32_t tok = -1;
-                    check(runner->sample_greedy(-1, tok).ok() && tok >= 0, "GPU FA QSA sample");
-                    out.push_back(tok);
-                }
-                const int32_t nv = runner->vocab_size();
-                const float * lg = runner->logits_data();
-                std::vector<float> cur_logits(lg, lg + nv);
-                if (run == 0) {
-                    ref_toks = out;
-                    ref_logits = cur_logits;
-                } else {
-                    check(out == ref_toks, "GPU FA QSA deterministic greedy tokens across runs");
-                    const float mad = max_abs_diff(cur_logits.data(), ref_logits.data(), static_cast<size_t>(nv));
-                    check(mad == 0.0f, "GPU FA QSA bit-exact logits across runs (mad=" + std::to_string(mad) + ")");
-                }
+        Qwen2ContextConfig cc{};
+        cc.n_ctx = 64; cc.n_ubatch = 32; cc.n_seq_max = 4;
+        cc.paged_kv = true; cc.paged_block_size = 16; cc.paged_host_blocks = 8;
+        cc.kv_offload = false; cc.attn_dispatch = AttentionDispatch::Standard;
+        std::unique_ptr<Qwen2Runner> runner;
+        auto cr = Qwen2Runner::create(*model, cc, runner);
+        check(cr.ok() && runner && runner->qsa_active(), "QSA mirror compact runner create");
+        if (cr.ok() && runner) {
+            const std::vector<int32_t> seq_toks = {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+            const int32_t cont_tok = 15;
+            int32_t sid = -1;
+            for (int i = 1; i < 4; ++i) {
+                check(runner->seq_create(i, sid).ok(), "QSA compact create seq " + std::to_string(i));
             }
-            std::printf("[QSA GPU FA qsa_f16_mask=1 accum=Unknown key_sep=1 chunks=4,4,4,4,8,5,1] PASS\n");
+            for (int i = 0; i < 4; ++i) {
+                std::vector<int32_t> p = seq_toks;
+                p[0] = 3 + i;
+                check(runner->eval_seq_tokens(i, p.data(), p.size(), 0, i == 2).ok(),
+                      "QSA compact prefill seq " + std::to_string(i));
+            }
+            // Reference continuation on seq 2 without compaction.
+            std::vector<int32_t> full2 = seq_toks;
+            full2[0] = 5;
+            full2.push_back(cont_tok);
+            Qwen2Runner * r_ref_ptr = nullptr;
+            std::unique_ptr<Qwen2Runner> r_ref;
+            check(Qwen2Runner::create(*model, cc, r_ref).ok() && r_ref, "QSA compact ref runner create");
+            r_ref_ptr = r_ref.get();
+            check(r_ref_ptr->eval_seq_tokens(0, full2.data(), full2.size(), 0, true).ok(), "QSA compact ref eval");
+            const std::vector<float> ref_lg(r_ref_ptr->logits_data(-1), r_ref_ptr->logits_data(-1) + r_ref_ptr->vocab_size());
+
+            auto & pkv = runner->paged_kv_cache();
+            const BlockHandle h2 = pkv.seq_block_handles(2)[0];
+            PagedBlockInfo pre2{};
+            check(pkv.inspect_block(h2, pre2) == PagedKvStatus::Ok, "QSA compact inspect h2 pre");
+            ggml_tensor * qp = find_qsa_tensor(runner->recurrent_state());
+            const auto pre2_qsa = qp ? read_slot_bytes(qp, pre2.slot_index, 16u, 12u) : std::vector<uint8_t>{};
+
+            // Destroy seq 0 and seq 1 -> holes at slots 0, 1.
+            check(runner->seq_destroy(0).ok() && runner->seq_destroy(1).ok(), "QSA compact create holes");
+            uint32_t moved = 0;
+            std::string err;
+            check(pkv.compact_tier(KvTier::Host, 100u, &moved, &err) == PagedKvStatus::Ok && moved == 2u,
+                  "QSA compact moved 2 blocks: " + err);
+            PagedBlockInfo post2{};
+            check(pkv.inspect_block(h2, post2) == PagedKvStatus::Ok && post2.slot_index < pre2.slot_index,
+                  "QSA compact relocated h2 to lower slot");
+            if (qp) {
+                const auto post2_qsa = read_slot_bytes(qp, post2.slot_index, 16u, 12u);
+                check(post2_qsa == pre2_qsa, "QSA compact mirrored qsa_kpool byte-exactly");
+            }
+            check(runner->eval_seq_tokens(2, &cont_tok, 1, 12, true).ok(), "QSA compact cont eval seq2");
+            const float mad = max_abs_diff(ref_lg.data(), runner->logits_data(-1), static_cast<size_t>(runner->vocab_size()));
+            check(mad == 0.0f, "QSA compact continuation bit-exact logits mad=" + std::to_string(mad));
+            check(pkv.check_invariants(&err), "QSA compact invariants ok");
+
+            // 3. Uncoordinated cross-tier single-block and seq moves fail closed BEFORE GPU availability check.
+            check(pkv.migrate_block(h2, KvTier::Gpu, false, &err) == PagedKvStatus::Unsupported &&
+                  err.find("tier-coupled auxiliary slab") != std::string::npos,
+                  "QSA uncoordinated migrate_block cross-tier denied: " + err);
+            err.clear();
+            check(pkv.migrate_seq(2, KvTier::Gpu, false, &err) == PagedKvStatus::Unsupported &&
+                  err.find("tier-coupled auxiliary slab") != std::string::npos,
+                  "QSA uncoordinated migrate_seq cross-tier denied: " + err);
+            PagedBlockInfo chk2{};
+            check(pkv.inspect_block(h2, chk2) == PagedKvStatus::Ok &&
+                  chk2.tier == KvTier::Host && chk2.slot_index == post2.slot_index,
+                  "QSA failed cross-tier guard preserved block state");
+            check(runner->kv_migrate_seq(2, KvTier::Host, false).ok(), "QSA kv_migrate_seq Host->Host ok");
+            check(runner->kv_migrate_seq(2, KvTier::Gpu, false).status == ExecStatus::Unsupported,
+                  "QSA kv_migrate_seq Host->Gpu unsupported on CPU-only");
+
+            // Failure-injection control: compact_tier fails closed on aux mirror error and preserves source slot.
+            struct FailMirrorCtx { int calls = 0; int fail_on = 1; RecurrentStateStore * recr = nullptr; };
+            FailMirrorCtx fctx{0, 1, &runner->recurrent_state()};
+            int32_t s4 = -1, s5 = -1;
+            check(runner->seq_create(0, s4).ok() && runner->seq_create(1, s5).ok(), "QSA compact fail recreate 0,1");
+            check(runner->eval_seq_tokens(0, seq_toks.data(), 12, 0, false).ok() &&
+                  runner->eval_seq_tokens(1, seq_toks.data(), 12, 0, false).ok(), "QSA compact fail fill 0,1");
+            check(runner->seq_destroy(2).ok() && runner->seq_destroy(3).ok(), "QSA compact fail destroy 2,3");
+            const BlockHandle hf0 = pkv.seq_block_handles(0)[0];
+            const BlockHandle hf1 = pkv.seq_block_handles(1)[0];
+            PagedBlockInfo bif0{}, bif1{};
+            check(pkv.inspect_block(hf0, bif0) == PagedKvStatus::Ok && pkv.inspect_block(hf1, bif1) == PagedKvStatus::Ok,
+                  "QSA compact fail inspect pre");
+            PagedAuxMirrorCallbacks fcb{};
+            fcb.user_data = &fctx;
+            fcb.copy_slots = [](void * ud, KvTier tier, uint32_t src_slot, uint32_t dst_slot,
+                                uint32_t bs, uint32_t nr, std::string * e) -> bool {
+                auto * f = static_cast<FailMirrorCtx *>(ud);
+                if (f->calls++ == f->fail_on) {
+                    if (e) { *e = "injected aux mirror failure"; }
+                    return false;
+                }
+                return f->recr->copy_qsa_kpool_slots(tier, src_slot, dst_slot, bs, nr, e) == RecurrentStatus::Ok;
+            };
+            fcb.has_tier_coupled_aux = [](void * ud) -> bool {
+                return static_cast<FailMirrorCtx *>(ud)->recr->stats().qsa_kpool_bytes > 0u;
+            };
+            pkv.set_aux_mirror(fcb);
+            moved = 99u;
+            const PagedKvStatus cst = pkv.compact_tier(KvTier::Host, 100u, &moved, &err);
+            check(cst == PagedKvStatus::InternalError && moved == 1u,
+                  "QSA compact aux mirror failure returned InternalError with flushed moved=1");
+            PagedBlockInfo aif0{}, aif1{};
+            check(pkv.inspect_block(hf0, aif0) == PagedKvStatus::Ok && pkv.inspect_block(hf1, aif1) == PagedKvStatus::Ok,
+                  "QSA compact fail inspect post");
+            check(aif0.slot_index == bif0.slot_index, "QSA compact fail preserved unmoved block slot");
+            check(pkv.check_invariants(&err), "QSA compact fail invariants intact");
+            bool dummy_dirty = false;
+            bind_qsa_paged_aux_mirror(pkv, runner->recurrent_state(), dummy_dirty);
+
+            // 4. Cycle-safe remap_qsa_kpool_slots, migrate_all_tier remap, and negative controls.
+            auto & recr = runner->recurrent_state();
+            if (qp) {
+                const size_t rb = qp->nb[1];
+                const size_t blk_b = 4u * rb;
+                std::vector<uint8_t> p0(blk_b, 0x11u), p1(blk_b, 0x22u), p2(blk_b, 0x33u);
+                ggml_backend_tensor_set(qp, p0.data(), 0u * 16u * rb, blk_b);
+                ggml_backend_tensor_set(qp, p1.data(), 1u * 16u * rb, blk_b);
+                ggml_backend_tensor_set(qp, p2.data(), 2u * 16u * rb, blk_b);
+                const std::vector<RecurrentStateStore::QsaSlotRemap> cyc = {{0u, 2u, 4u}, {1u, 0u, 4u}, {2u, 1u, 4u}};
+                check(recr.remap_qsa_kpool_slots(cyc, 16u, &err) == RecurrentStatus::Ok, "QSA cycle remap ok: " + err);
+                check(read_slot_bytes(qp, 2u, 16u, 4u) == p0 &&
+                      read_slot_bytes(qp, 0u, 16u, 4u) == p1 &&
+                      read_slot_bytes(qp, 1u, 16u, 4u) == p2,
+                      "QSA cycle remap 0->2, 1->0, 2->1 byte-exact");
+                const std::vector<RecurrentStateStore::QsaSlotRemap> inv = {{2u, 0u, 4u}, {0u, 1u, 4u}, {1u, 2u, 4u}};
+                check(recr.migrate_all_tier(KvTier::Host, true, &err, &inv, 16u) == RecurrentStatus::Ok,
+                      "QSA migrate_all_tier same-tier inverse cycle ok: " + err);
+                check(read_slot_bytes(qp, 0u, 16u, 4u) == p0 &&
+                      read_slot_bytes(qp, 1u, 16u, 4u) == p1 &&
+                      read_slot_bytes(qp, 2u, 16u, 4u) == p2,
+                      "QSA migrate_all_tier inverse cycle restored byte-exactly");
+                const std::vector<RecurrentStateStore::QsaSlotRemap> dup = {{0u, 1u, 4u}, {2u, 1u, 4u}};
+                check(recr.remap_qsa_kpool_slots(dup, 16u, &err) == RecurrentStatus::InvalidArgument,
+                      "QSA remap duplicate dst_slot rejected");
+                check(recr.remap_qsa_kpool_slots(cyc, 0u, &err) == RecurrentStatus::InvalidArgument,
+                      "QSA remap block_size=0 rejected");
+                const std::vector<RecurrentStateStore::QsaSlotRemap> oob = {{0u, 999u, 4u}};
+                check(recr.remap_qsa_kpool_slots(oob, 16u, &err) == RecurrentStatus::InvalidArgument,
+                      "QSA remap OOB slot rejected");
+                check(recr.copy_qsa_kpool_slots(KvTier::Gpu, 0u, 1u, 16u, 4u, &err) == RecurrentStatus::IncompatibleState,
+                      "QSA copy_qsa_kpool_slots tier mismatch rejected");
+            }
         }
     }
 
     std::filesystem::remove_all(dir);
-}
-
-void test_moe_streamer_gates(const std::string & model_path, ggml_backend_dev_t gpu_dev) {
-    std::printf("\n--- NativeMoEStreamer Unit & Failure Gates (%s) ---\n", model_path.c_str());
-    WeightMaterializeOptions mo{};
-    mo.n_gpu_layers = 99;
-    mo.offload_routed_experts = false;
-    mo.gpu_device = gpu_dev;
-    std::unique_ptr<NativeWeightModel> model;
-    auto lr = NativeWeightModel::load(model_path, mo, model);
-    check(lr.ok, "load MoE model (non-expert GPU): " + lr.error);
-    if (!lr.ok) { return; }
-
-    ggml_backend_t cbe = ggml_backend_dev_init(gpu_dev, nullptr);
-    check(cbe != nullptr, "init GPU backend for streamer test");
-    if (!cbe) { return; }
-
-    NativeMoEStreamer strm;
-    check(strm.init(*model, gpu_dev, cbe, 128ULL << 20, nullptr) == MoEStreamStatus::Ok, "streamer init");
-
-    // 1. OutOfBudget fail-closed check
-    std::vector<MoEStreamLayerPlan> plans;
-    for (int64_t il = 0; il < model->arch().n_layers; ++il) {
-        MoEStreamLayerPlan lp{};
-        lp.layer_idx = static_cast<int32_t>(il);
-        lp.residence = MoEStreamTier::HostMmap;
-        plans.push_back(lp);
-    }
-    MoEStreamConfig tiny_cfg{};
-    tiny_cfg.vram_stage_budget_bytes = 1024; // impossibly tiny
-    tiny_cfg.ring_slots = 2;
-    std::string err;
-    check(strm.plan_layers(plans, tiny_cfg, &err) == MoEStreamStatus::OutOfBudget, "reject OutOfBudget ring: " + err);
-
-    // 2. InvalidLayer & duplicate layer_idx fail-closed checks
-    auto bad_plans = plans;
-    bad_plans[0].layer_idx = 9999;
-    check(strm.plan_layers(bad_plans, tiny_cfg, &err) == MoEStreamStatus::InvalidLayer, "reject InvalidLayer");
-    auto dup_plans = plans;
-    dup_plans.push_back(plans[0]);
-    check(strm.plan_layers(dup_plans, tiny_cfg, &err) == MoEStreamStatus::InvalidLayer, "reject duplicate layer_idx");
-
-    // 2b. Overflow-safe ring_slots * max_layer_bytes check
-    MoEStreamConfig ovf_cfg{};
-    ovf_cfg.vram_stage_budget_bytes = UINT64_MAX;
-    ovf_cfg.ring_slots = UINT32_MAX;
-    check(strm.plan_layers(plans, ovf_cfg, &err) == MoEStreamStatus::OutOfBudget, "reject overflow ring_slots");
-
-    // 2c. Explicit host_pin_budget_bytes == 0 allocates ZERO pinned host staging bytes
-    MoEStreamConfig nopin_cfg{};
-    nopin_cfg.vram_stage_budget_bytes = 1024ULL << 20;
-    nopin_cfg.host_pin_budget_bytes = 0;
-    nopin_cfg.ring_slots = 2;
-    check(strm.plan_layers(plans, nopin_cfg, &err) == MoEStreamStatus::Ok, "plan valid ring without host pinning");
-    check(strm.extended_stats().host_pin_bytes_alloc == 0, "host_pin_budget=0 allocates 0 pinned staging bytes");
-
-    // 3. Valid double-buffered ring with explicit pinned host budget + cancel + injected transfer failure
-    MoEStreamConfig ok_cfg{};
-    ok_cfg.vram_stage_budget_bytes = 1024ULL << 20;
-    ok_cfg.host_pin_budget_bytes = 1024ULL << 20;
-    ok_cfg.ring_slots = 2;
-    ok_cfg.async_prefetch = true;
-    check(strm.plan_layers(plans, ok_cfg, &err) == MoEStreamStatus::Ok, "plan valid double-buffered ring: " + err);
-    check(strm.enabled(), "streamer enabled");
-    const uint64_t pin_once = strm.extended_stats().vram_pinned_bytes_alloc;
-    check(strm.plan_layers(plans, ok_cfg, &err) == MoEStreamStatus::Ok, "re-plan valid double-buffered ring");
-    check(strm.extended_stats().vram_pinned_bytes_alloc == pin_once, "re-plan resets vram_pinned_bytes_alloc");
-
-    strm.set_fail_next_transfer_for_test(true);
-    check(strm.prefetch_layer(0, &err) == MoEStreamStatus::TransferFailed, "injected transfer failure returns TransferFailed");
-
-    strm.cancel();
-    check(strm.prefetch_layer(0, &err) == MoEStreamStatus::Cancelled, "cancel returns Cancelled");
-    ggml_tensor * g = nullptr, * u = nullptr, * d = nullptr, * gu = nullptr;
-    check(strm.wait_layer(0, g, u, d, gu, &err) == MoEStreamStatus::Cancelled, "cancel during wait_layer returns Cancelled");
-    strm.reset_cancel();
-
-    // 4. Prefetch + wait + eviction + slot reuse roundtrip across 6 layers on 2-slot ring
-    for (int32_t li = 0; li < 6; ++li) {
-        check(strm.prefetch_layer(li, &err) == MoEStreamStatus::Ok, "prefetch layer " + std::to_string(li));
-        if (li + 1 < 6) {
-            check(strm.prefetch_layer(li + 1, &err) == MoEStreamStatus::Ok, "overlap prefetch layer " + std::to_string(li + 1));
-        }
-        check(strm.wait_layer(li, g, u, d, gu, &err) == MoEStreamStatus::Ok && d != nullptr,
-              "wait layer " + std::to_string(li) + " returns GPU tensor");
-        strm.release_layer(li);
-    }
-
-    auto xs = strm.extended_stats();
-    std::printf("[STREAMER GATES] ring_slots=%u vram_stage=%llu MiB h2d=%llu MiB xfer_us=%llu wait_us=%llu overlap_us=%llu bw=%.2f GB/s events_rec=%llu events_wait=%llu\n",
-                xs.active_ring_slots,
-                static_cast<unsigned long long>(xs.vram_stage_bytes_alloc >> 20),
-                static_cast<unsigned long long>(xs.base.dma_bytes_h2d >> 20),
-                static_cast<unsigned long long>(xs.total_transfer_us),
-                static_cast<unsigned long long>(xs.base.dma_wait_us),
-                static_cast<unsigned long long>(xs.overlap_us),
-                xs.effective_h2d_gbps,
-                static_cast<unsigned long long>(xs.sync_events_recorded),
-                static_cast<unsigned long long>(xs.sync_events_waited));
-    check(xs.base.dma_bytes_h2d > 0 && xs.sync_events_recorded >= 4, "DMA bytes & sync events recorded");
-    strm.reset();
-    strm.destroy();
-
-    // 5. Zero-usable-VRAM admission guard & vram_pinned_bytes_alloc reset on early OutOfBudget
-    if (!gpu_dev) {
-        check(false, "test_moe_streamer_gates requires a GPU device");
-        ggml_backend_free(cbe);
-        return;
-    }
-    NativeMoEStreamer zero_strm;
-    size_t df = 0, dt = 0;
-    ggml_backend_dev_memory(gpu_dev, &df, &dt);
-    const uint64_t huge_reserve = (dt > 0 ? static_cast<uint64_t>(dt) : (1ULL << 40));
-    check(zero_strm.init(*model, gpu_dev, cbe, huge_reserve, &err) == MoEStreamStatus::Ok, "init zero-usable-VRAM streamer");
-    std::vector<MoEStreamLayerPlan> mixed_plans = plans;
-    if (!mixed_plans.empty()) { mixed_plans[0].residence = MoEStreamTier::VramPinned; }
-    check(zero_strm.plan_layers(mixed_plans, ok_cfg, &err) == MoEStreamStatus::OutOfBudget,
-          "zero-usable-VRAM rejects streaming ring with OutOfBudget");
-    check(zero_strm.extended_stats().vram_pinned_bytes_alloc == 0,
-          "early OutOfBudget resets vram_pinned_bytes_alloc to 0");
-    zero_strm.destroy();
-
-    // 6. NativeMemoryEstimate includes QSA/recurrent bytes and saturates on overflow
-    NativeMemoryEstimate ovf_est{};
-    ovf_est.kv_cache_bytes = UINT64_MAX - 16;
-    ovf_est.qsa_kpool_bytes = 64;
-    ovf_est.recurrent_state_bytes = 32;
-    check(ovf_est.total_vram_required() == UINT64_MAX, "total_vram_required saturates on overflow");
-    NativeMemoryEstimate inc_est{};
-    inc_est.recurrent_state_bytes = 4096;
-    inc_est.qsa_kpool_bytes = 8192;
-    check(inc_est.total_vram_required() == 12288, "total_vram_required includes recurrent + qsa_kpool bytes");
-    strm.destroy(); // idempotent double-destroy check
-    ggml_backend_free(cbe);
-}
-
-void bench_real_moe_model(
-        const std::string &  name,
-        const std::string &  model_path,
-        const std::string &  prompt_text,
-        int32_t              n_ctx,
-        int32_t              n_gen,
-        ggml_backend_dev_t   gpu_dev,
-        bool                 run_stream_mode,
-        uint64_t             vram_stage_budget_bytes,
-        bool                 run_oracle) {
-    std::printf("\n============================================================\n");
-    std::printf("REAL MODEL: %s\nPATH: %s\n", name.c_str(), model_path.c_str());
-    std::printf("============================================================\n");
-
-    const auto t_load0 = std::chrono::steady_clock::now();
-    WeightMaterializeOptions mo{};
-    mo.n_gpu_layers = gpu_dev ? 999 : 0; // offload non-expert trunk only when a GPU device is present
-    mo.offload_routed_experts = false; // routed experts stay zero-copy HostMmap (4 GB VRAM fits trunk!)
-    mo.gpu_device = gpu_dev;
-    mo.vram_reserve_bytes = gpu_dev ? (256ULL << 20) : 0;
-    std::unique_ptr<NativeWeightModel> model;
-    auto lr = NativeWeightModel::load(model_path, mo, model);
-    const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
-    check(lr.ok, name + " load: " + lr.error);
-    if (!lr.ok) { return; }
-
-    const auto & arch = model->arch();
-    const auto & ms = model->stats();
-    std::printf("[LOAD] arch=%s layers=%lld n_exp=%lld top_k=%lld load_ms=%.1f gpu_alloc=%.1f MiB cpu_mmap=%.1f MiB rss=%llu MiB\n",
-                arch_kind_name(arch.kind),
-                static_cast<long long>(arch.n_layers),
-                static_cast<long long>(arch.moe.n_expert),
-                static_cast<long long>(arch.moe.n_expert_used),
-                load_ms,
-                static_cast<double>(ms.gpu_alloc_bytes) / (1024.0 * 1024.0),
-                static_cast<double>(ms.cpu_zero_copy_bytes) / (1024.0 * 1024.0),
-                static_cast<unsigned long long>(read_rss_mib()));
-    std::printf("[DTYPES]");
-    for (const auto & kv : arch.tensor_dtype_counts) {
-        std::printf(" %s=%u", kv.first.c_str(), kv.second);
-    }
-    std::printf("\n");
-
-    std::unique_ptr<ZwaanTokenizer> tok;
-    std::vector<int32_t> prompt_ids;
-    auto tr = ZwaanTokenizer::load(model->gguf(), tok);
-    if (tr.ok && tok) {
-        prompt_ids = tok->encode(prompt_text, arch.add_bos_token, false);
-        std::printf("[TOKENIZER] model=%s pre=%s prompt_tokens=%zu first5=[",
-                    arch.tokenizer_model.c_str(), arch.tokenizer_pre.c_str(), prompt_ids.size());
-        for (size_t i = 0; i < std::min<size_t>(5, prompt_ids.size()); ++i) {
-            std::printf("%s%d", i ? "," : "", prompt_ids[i]);
-        }
-        std::printf("]\n");
-    } else {
-        std::printf("[TOKENIZER] load failed: %s\n", tr.error.c_str());
-    }
-    if (prompt_ids.empty()) {
-        prompt_ids = {1, 100, 200, 300, 400, 500, 600, 700};
-    }
-
-    std::vector<float> cpu_exp_logits;
-    std::vector<int32_t> cpu_exp_gen;
-
-    auto run_mode = [&](const char * mode_label, MoEPlacementPolicy policy, uint64_t stage_bytes, bool save_ref) {
-        Qwen2ContextConfig cc{};
-        cc.n_ctx = n_ctx;
-        cc.n_ubatch = std::min<int32_t>(n_ctx, 256);
-        cc.paged_kv = true;
-        cc.paged_block_size = 16;
-        cc.n_threads = 4;
-        cc.n_threads_batch = 8;
-        cc.kv_type_k = GGML_TYPE_F16;
-        cc.kv_type_v = GGML_TYPE_F16;
-        cc.attn_dispatch = AttentionDispatch::Auto;
-        cc.moe_policy = policy;
-        cc.moe_vram_stage_budget_bytes = stage_bytes;
-        cc.moe_host_pin_budget_bytes = stage_bytes;
-        cc.moe_ring_slots = 2;
-        cc.moe_async_prefetch = true;
-        cc.vram_reserve_bytes = 256ULL << 20;
-
-        std::unique_ptr<Qwen2Runner> runner;
-        auto cr = Qwen2Runner::create(*model, cc, runner);
-        if (!cr.ok()) {
-            std::printf("[%s %s] create rejected: %s\n", name.c_str(), mode_label, cr.error.c_str());
-            return;
-        }
-        auto est = runner->memory_estimate();
-        size_t vf = 0, vt = 0;
-        if (gpu_dev) {
-            ggml_backend_dev_memory(gpu_dev, &vf, &vt);
-        }
-        std::printf("[%s %s] MEM non_exp_gpu=%.1fMiB exp_mmap=%.1fMiB ple_mmap=%.1fMiB ring=%.1fMiB kv=%.1fMiB recr=%.1fMiB qsa=%.1fMiB ws_gpu=%.1fMiB free_vram=%.1fMiB qsa_on=%d\n",
-                    name.c_str(), mode_label,
-                    est.non_expert_gpu_bytes / 1048576.0,
-                    est.routed_experts_cpu_mmap / 1048576.0,
-                    est.ple_table_mmap_bytes / 1048576.0,
-                    est.staging_vram_ring_bytes / 1048576.0,
-                    est.kv_cache_bytes / 1048576.0,
-                    est.recurrent_state_bytes / 1048576.0,
-                    est.qsa_kpool_bytes / 1048576.0,
-                    est.compute_workspace_gpu / 1048576.0,
-                    vf / 1048576.0,
-                    runner->qsa_active() ? 1 : 0);
-
-        // Prefill (TTFT)
-        const auto tp0 = std::chrono::steady_clock::now();
-        auto pr = runner->eval_seq_tokens(0, prompt_ids.data(), prompt_ids.size(), 0, true);
-        const double ttft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
-        check(pr.ok(), name + " " + mode_label + " prefill: " + pr.error);
-        if (!pr.ok()) { return; }
-
-        const int32_t nv = runner->vocab_size();
-        const float * lg = runner->logits_data();
-        std::vector<float> cur_logits(lg, lg + nv);
-        int32_t next_tok = -1;
-        check(runner->sample_greedy(-1, next_tok).ok(), name + " " + mode_label + " sample0");
-        if (save_ref) {
-            cpu_exp_logits = cur_logits;
-        } else if (!cpu_exp_logits.empty()) {
-            const float mad = max_abs_diff(cur_logits.data(), cpu_exp_logits.data(), static_cast<size_t>(nv));
-            std::printf("[%s %s] parity vs CpuExperts: max_abs=%.3e argmax=%d vs %d\n",
-                        name.c_str(), mode_label, mad, next_tok, argmax_f32(cpu_exp_logits.data(), static_cast<size_t>(nv)));
-        }
-
-        // Decode n_gen tokens
-        std::vector<int32_t> gen_toks;
-        gen_toks.push_back(next_tok);
-        const auto td0 = std::chrono::steady_clock::now();
-        int32_t pos = static_cast<int32_t>(prompt_ids.size());
-        for (int32_t step = 0; step < n_gen - 1; ++step) {
-            auto dr = runner->eval_seq_tokens(0, &next_tok, 1, pos++, true);
-            if (!dr.ok()) {
-                check(false, name + " " + mode_label + " decode step " + std::to_string(step) + ": " + dr.error);
-                break;
-            }
-            runner->sample_greedy(-1, next_tok);
-            gen_toks.push_back(next_tok);
-        }
-        const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
-        const double dec_tps = (gen_toks.size() > 1 && dec_ms > 0.0) ? ((gen_toks.size() - 1) * 1000.0 / dec_ms) : 0.0;
-        const double pp_tps = (ttft_ms > 0.0) ? (prompt_ids.size() * 1000.0 / ttft_ms) : 0.0;
-
-        if (save_ref) { cpu_exp_gen = gen_toks; }
-        std::printf("[%s %s] prefill=%zu toks %.1f ms (%.2f tok/s) | decode=%zu toks %.1f ms (%.2f tok/s) | rss=%llu MiB hwm=%llu MiB | gen=[",
-                    name.c_str(), mode_label,
-                    prompt_ids.size(), ttft_ms, pp_tps,
-                    gen_toks.size(), dec_ms, dec_tps,
-                    static_cast<unsigned long long>(read_rss_mib()),
-                    static_cast<unsigned long long>(read_hwm_mib()));
-        for (size_t i = 0; i < std::min<size_t>(8, gen_toks.size()); ++i) {
-            std::printf("%s%d", i ? "," : "", gen_toks[i]);
-        }
-        std::printf("]\n");
-        if (runner->moe_streamer()) {
-            auto xs = runner->moe_streamer()->extended_stats();
-            if (xs.base.dma_bytes_h2d > 0) {
-                std::printf("[%s %s] STREAMER dma_h2d=%.1f MiB xfer_us=%llu wait_us=%llu overlap_us=%llu eff_bw=%.2f GB/s hits=%llu misses=%llu\n",
-                            name.c_str(), mode_label,
-                            xs.base.dma_bytes_h2d / 1048576.0,
-                            static_cast<unsigned long long>(xs.total_transfer_us),
-                            static_cast<unsigned long long>(xs.base.dma_wait_us),
-                            static_cast<unsigned long long>(xs.overlap_us),
-                            xs.effective_h2d_gbps,
-                            static_cast<unsigned long long>(xs.base.stage_hits),
-                            static_cast<unsigned long long>(xs.base.stage_misses));
-            }
-        }
-    };
-
-    run_mode("CpuExperts", MoEPlacementPolicy::CpuExperts, 0, true);
-    if (run_stream_mode) {
-        run_mode("GpuStreamLM", MoEPlacementPolicy::GpuStreamLayerMajor, vram_stage_budget_bytes, false);
-        run_mode("Mixed", MoEPlacementPolicy::Mixed, vram_stage_budget_bytes, false);
-    }
-
-    // Drop native model BEFORE running oracle so peak RAM stays within 32 GB box!
-    model.reset();
-
-#ifdef ZWAAN_Z4_WITH_LLAMA_REF
-    if (run_oracle && !cpu_exp_logits.empty()) {
-        std::vector<float> ref_logits;
-        double ref_ms = 0.0;
-        if (run_llama_oracle_tokens(model_path, prompt_ids, n_ctx, 0, 256, true, ref_logits, ref_ms)) {
-            const float mad = max_abs_diff(cpu_exp_logits.data(), ref_logits.data(), cpu_exp_logits.size());
-            const int32_t zw_top = argmax_f32(cpu_exp_logits.data(), cpu_exp_logits.size());
-            const int32_t rf_top = argmax_f32(ref_logits.data(), ref_logits.size());
-            std::printf("[%s ORACLE llama.cpp 1579b02 CPU] prefill=%.1f ms (%.2f tok/s) | max_abs=%.3e | argmax zw=%d ref=%d\n",
-                        name.c_str(), ref_ms, prompt_ids.size() * 1000.0 / ref_ms, mad, zw_top, rf_top);
-            check(zw_top == rf_top || mad < 0.25f, name + " oracle parity check");
-        }
-    }
-#else
-    (void)run_oracle;
-#endif
 }
 
 } // namespace
@@ -979,6 +754,8 @@ int main(int argc, char ** argv) {
 
     if (do_qsa) {
         test_qsa_long_context(false, nullptr);
+        test_qsa_paged_kv_mirroring();
+        test_qwen4_parity_suite();
         if (gpu_dev) {
             test_qsa_long_context(true, gpu_dev);
             test_qsa_gpu_flash_attn_and_unsupported(gpu_dev);

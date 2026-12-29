@@ -12,10 +12,26 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/sysinfo.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
 namespace zwaan::native {
 
@@ -174,96 +190,325 @@ inline OpOffloadDecision estimate_op_offload(const OpOffloadModelInput & in) {
     return out;
 }
 
-struct AdaptiveHardwareProfile {
-    bool             probed           = false;
-    double           pcie_h2d_bps     = 0.0;
-    double           ddr_bw_bps       = 0.0;
-    double           cpu_moe_gflops   = 0.0;
-    double           gpu_moe_gflops   = 0.0;
-    double           probe_elapsed_ms = 0.0;
-    RobustProbeStats pcie_h2d_stats{};
-    RobustProbeStats ddr_bw_stats{};
-    RobustProbeStats cpu_moe_stats{};
-    RobustProbeStats gpu_moe_stats{};
+struct AdaptiveProbeOptions {
+    bool     is_unified_memory      = false; // true = UMA zero-copy host/GPU; skip PCIe transfers
+    bool     dgpu_runtime_suspended = false; // true = D3cold suspended; skip unless allow_wake
+    bool     allow_wake             = false; // explicit opt-in to wake suspended dGPU (#20)
+    bool     skip_pcie_probe        = false; // explicit opt-out
+    uint64_t l3_bytes_override      = 0;     // 0 = auto-detect host L3 cache size
+    uint64_t avail_ram_bytes        = 0;     // 0 = auto-detect host available RAM
+    int32_t  physical_cores         = 0;     // 0 = auto-detect (conservative fallback)
+    int32_t  logical_cores          = 0;     // 0 = auto-detect (std::thread::hardware_concurrency)
+    double   pcie_budget_ms         = 150.0; // T0 PCIe probe budget cap
+    double   ddr_budget_ms          = 100.0; // T0 DDR probe budget cap
+    double   max_valid_rel_iqr      = 0.35;  // >0.35 flags high variance & falls back
+    bool     probe_matmul_compute   = true;  // set false for lightweight T0 link/DDR-only probe
 };
 
-// Bounded repeated hardware probe with median/IQR aggregation (used only when op_offload_mode == Auto
-// and CPU MoE experts exist; bypassed completely for explicit ForceOff/ForceOn overrides).
+struct AdaptiveHardwareProfile {
+    bool                                    probed                    = false;
+    double                                  pcie_h2d_bps              = 0.0;
+    double                                  pcie_d2h_bps              = 0.0;
+    double                                  pcie_pageable_h2d_bps     = 0.0;
+    double                                  pcie_pageable_d2h_bps     = 0.0;
+    double                                  pcie_lat_4k_h2d_us        = 0.0;
+    double                                  pcie_lat_4k_d2h_us        = 0.0;
+    bool                                    pcie_bw_measured          = false;
+    const char *                            pcie_probe_skipped_reason = "not_run";
+    double                                  ddr_bw_bps                = 0.0;
+    uint64_t                                ddr_working_set_bytes     = 0;
+    uint64_t                                ddr_l3_bytes_reported     = 0;
+    int32_t                                 ddr_probe_threads         = 1;
+    std::vector<std::pair<int32_t, double>> ddr_mt_sweep; // (threads, GB/s)
+    double                                  cpu_moe_gflops            = 0.0;
+    double                                  gpu_moe_gflops            = 0.0;
+    double                                  probe_elapsed_ms          = 0.0;
+    RobustProbeStats                        pcie_h2d_stats{};
+    RobustProbeStats                        pcie_d2h_stats{};
+    RobustProbeStats                        pcie_pageable_h2d_stats{};
+    RobustProbeStats                        pcie_pageable_d2h_stats{};
+    RobustProbeStats                        pcie_lat_4k_h2d_stats{};
+    RobustProbeStats                        pcie_lat_4k_d2h_stats{};
+    RobustProbeStats                        ddr_bw_stats{};
+    RobustProbeStats                        cpu_moe_stats{};
+    RobustProbeStats                        gpu_moe_stats{};
+};
+
+// Best-effort L3 cache size detection (returns 0 if unavailable).
+inline uint64_t detect_host_l3_bytes() {
+#if defined(__linux__)
+    for (int idx = 0; idx < 6; ++idx) {
+        const std::string base = "/sys/devices/system/cpu/cpu0/cache/index" + std::to_string(idx);
+        std::ifstream fl(base + "/level");
+        int level = 0;
+        if (!(fl >> level) || level != 3) { continue; }
+        std::ifstream fs(base + "/size");
+        std::string tok;
+        if (!(fs >> tok) || tok.empty()) { continue; }
+        uint64_t mul = 1;
+        if (tok.back() == 'K' || tok.back() == 'k') { mul = 1024ULL; tok.pop_back(); }
+        else if (tok.back() == 'M' || tok.back() == 'm') { mul = 1024ULL * 1024ULL; tok.pop_back(); }
+        char * end = nullptr;
+        const unsigned long long val = std::strtoull(tok.c_str(), &end, 10);
+        if (end && end != tok.c_str() && *end == '\0' && val > 0) {
+            return static_cast<uint64_t>(val) * mul;
+        }
+    }
+#elif defined(__APPLE__)
+    uint64_t sz = 0;
+    size_t len = sizeof(sz);
+    if (sysctlbyname("hw.l3cachesize", &sz, &len, nullptr, 0) == 0 && sz > 0) {
+        return sz;
+    }
+#endif
+    return 0;
+}
+
+inline uint64_t detect_host_avail_ram_bytes() {
+#if defined(__linux__)
+    std::ifstream f("/proc/meminfo");
+    std::string key;
+    uint64_t kb = 0;
+    std::string unit;
+    while (f >> key >> kb >> unit) {
+        if (key == "MemAvailable:") { return kb * 1024ULL; }
+    }
+    struct sysinfo si{};
+    if (sysinfo(&si) == 0) {
+        return static_cast<uint64_t>(si.freeram) * static_cast<uint64_t>(si.mem_unit);
+    }
+#elif defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) { return static_cast<uint64_t>(ms.ullAvailPhys); }
+#endif
+    return 0;
+}
+
+inline size_t compute_ddr_working_set_bytes(uint64_t l3_bytes, uint64_t avail_ram_bytes) {
+    constexpr uint64_t kMinBytes = 64ULL << 20;
+    constexpr uint64_t kMaxBytes = 256ULL << 20;
+    uint64_t desired = (l3_bytes > 0)
+        ? std::clamp<uint64_t>(l3_bytes * 16ULL, kMinBytes, kMaxBytes)
+        : (128ULL << 20);
+    if (avail_ram_bytes > 0) {
+        const uint64_t cap = std::max<uint64_t>(16ULL << 20, avail_ram_bytes / 8ULL);
+        desired = std::min(desired, cap);
+    }
+    return static_cast<size_t>((desired / 4096ULL) * 4096ULL);
+}
+
+// Unified T0 multi-threaded L3-exceeding DDR sweep + bounded 4 MiB pinned/pageable H2D/D2H
+// + 4 KiB latency PCIe probe (Z10B-03). Preserves UMA skip & D3cold guard (#20).
 inline AdaptiveHardwareProfile probe_adaptive_hardware(
-        ggml_backend_dev_t gpu_dev,
-        ggml_backend_t     gpu_backend,
-        ggml_backend_t     cpu_backend,
-        ggml_type          expert_type,
-        bool               repack_active,
-        int32_t            probe_cpu_threads,
+        ggml_backend_dev_t           gpu_dev,
+        ggml_backend_t               gpu_backend,
+        ggml_backend_t               cpu_backend,
+        ggml_type                    expert_type,
+        bool                         repack_active,
+        int32_t                      probe_cpu_threads,
         ggml_backend_set_n_threads_t set_n_threads_fn,
-        int32_t            restore_cpu_threads = 0) {
+        int32_t                      restore_cpu_threads = 0,
+        const AdaptiveProbeOptions & opts = {}) {
     AdaptiveHardwareProfile prof{};
     prof.probed = true;
     using Clock = std::chrono::steady_clock;
     const auto t_probe_all0 = Clock::now();
 
-    // 1. Live pinned PCIe H2D probe (16 MiB: 1 warmup + up to 5 timed samples, 150 ms budget after >=3).
-    if (gpu_dev && gpu_backend) {
-        constexpr size_t kXferBytes = 16ULL << 20;
+    // 1. Live PCIe probe: 4 MiB captures ~99.7% H2D / ~100.2% D2H in <40 ms warm (Z10-A P3).
+    //    Includes pinned H2D/D2H, pageable H2D/D2H, and 4 KiB small-packet latency.
+    if (opts.is_unified_memory) {
+        prof.pcie_probe_skipped_reason = "uma";
+    } else if (opts.skip_pcie_probe) {
+        prof.pcie_probe_skipped_reason = "disabled";
+    } else if (opts.dgpu_runtime_suspended && !opts.allow_wake) {
+        prof.pcie_probe_skipped_reason = "d3cold_suspended";
+    } else if (!gpu_dev || !gpu_backend) {
+        prof.pcie_probe_skipped_reason = "no_gpu";
+    } else {
+        constexpr size_t kXferBytes = 4ULL << 20;
+        constexpr size_t kLatBytes  = 4096ULL;
+        const auto t_pcie0 = Clock::now();
+        auto pcie_elapsed_ms = [&]() -> double {
+            return std::chrono::duration<double, std::milli>(Clock::now() - t_pcie0).count();
+        };
         ggml_backend_buffer_type_t dev_buft = ggml_backend_dev_buffer_type(gpu_dev);
         ggml_backend_buffer_type_t pin_buft = ggml_backend_dev_host_buffer_type(gpu_dev);
         ggml_backend_buffer_t dev_buf = dev_buft ? ggml_backend_buft_alloc_buffer(dev_buft, kXferBytes) : nullptr;
         ggml_backend_buffer_t pin_buf = pin_buft ? ggml_backend_buft_alloc_buffer(pin_buft, kXferBytes) : nullptr;
+        std::vector<uint8_t> pageable_buf(kXferBytes, 0xA5);
         if (dev_buf && pin_buf) {
             uint8_t * pin_ptr = static_cast<uint8_t *>(ggml_backend_buffer_get_base(pin_buf));
             std::memset(pin_ptr, 0x5A, kXferBytes);
-            ggml_init_params gp{ggml_tensor_overhead() * 4, nullptr, true};
+            ggml_init_params gp{ggml_tensor_overhead() * 8, nullptr, true};
             if (ggml_context * ctx = ggml_init(gp)) {
-                ggml_tensor * dt = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, static_cast<int64_t>(kXferBytes));
-                if (ggml_backend_tensor_alloc(dev_buf, dt, ggml_backend_buffer_get_base(dev_buf)) == GGML_STATUS_SUCCESS) {
-                    ggml_backend_tensor_set(dt, pin_ptr, 0, kXferBytes);
-                    ggml_backend_synchronize(gpu_backend);
-                    std::vector<double> samples;
-                    samples.reserve(5);
-                    const auto t_lim0 = Clock::now();
-                    for (int i = 0; i < 5; ++i) {
-                        const auto t0 = Clock::now();
-                        ggml_backend_tensor_set_async(gpu_backend, dt, pin_ptr, 0, kXferBytes);
+                ggml_tensor * dt     = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, static_cast<int64_t>(kXferBytes));
+                ggml_tensor * dt_lat = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, static_cast<int64_t>(kLatBytes));
+                void * dev_base = ggml_backend_buffer_get_base(dev_buf);
+                if (ggml_backend_tensor_alloc(dev_buf, dt, dev_base) == GGML_STATUS_SUCCESS &&
+                    ggml_backend_tensor_alloc(dev_buf, dt_lat, dev_base) == GGML_STATUS_SUCCESS) {
+                    auto run_bw_arm = [&](ggml_tensor * t, void * host_ptr, size_t nbytes, bool h2d, int max_n) -> RobustProbeStats {
+                        if (h2d) { ggml_backend_tensor_set_async(gpu_backend, t, host_ptr, 0, nbytes); }
+                        else     { ggml_backend_tensor_get_async(gpu_backend, t, host_ptr, 0, nbytes); }
                         ggml_backend_synchronize(gpu_backend);
-                        const double s = std::chrono::duration<double>(Clock::now() - t0).count();
-                        if (s > 1e-6) { samples.push_back(static_cast<double>(kXferBytes) / s); }
-                        const double loop_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_lim0).count();
-                        if (samples.size() >= 3 && loop_ms > 150.0) { break; }
-                    }
-                    prof.pcie_h2d_stats = summarize_probe_samples(std::move(samples));
+                        std::vector<double> samples;
+                        samples.reserve(static_cast<size_t>(max_n));
+                        for (int i = 0; i < max_n; ++i) {
+                            const auto t0 = Clock::now();
+                            if (h2d) { ggml_backend_tensor_set_async(gpu_backend, t, host_ptr, 0, nbytes); }
+                            else     { ggml_backend_tensor_get_async(gpu_backend, t, host_ptr, 0, nbytes); }
+                            ggml_backend_synchronize(gpu_backend);
+                            const double s = std::chrono::duration<double>(Clock::now() - t0).count();
+                            if (s > 1e-7) { samples.push_back(static_cast<double>(nbytes) / s); }
+                            if (samples.size() >= 3 && pcie_elapsed_ms() > opts.pcie_budget_ms) { break; }
+                        }
+                        return summarize_probe_samples(std::move(samples));
+                    };
+                    auto run_lat_arm = [&](bool h2d, int max_n) -> RobustProbeStats {
+                        if (h2d) { ggml_backend_tensor_set_async(gpu_backend, dt_lat, pin_ptr, 0, kLatBytes); }
+                        else     { ggml_backend_tensor_get_async(gpu_backend, dt_lat, pin_ptr, 0, kLatBytes); }
+                        ggml_backend_synchronize(gpu_backend);
+                        std::vector<double> us_samples;
+                        us_samples.reserve(static_cast<size_t>(max_n));
+                        for (int i = 0; i < max_n; ++i) {
+                            const auto t0 = Clock::now();
+                            if (h2d) { ggml_backend_tensor_set_async(gpu_backend, dt_lat, pin_ptr, 0, kLatBytes); }
+                            else     { ggml_backend_tensor_get_async(gpu_backend, dt_lat, pin_ptr, 0, kLatBytes); }
+                            ggml_backend_synchronize(gpu_backend);
+                            const double us = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+                            if (us > 0.0) { us_samples.push_back(us); }
+                            if (us_samples.size() >= 3 && pcie_elapsed_ms() > opts.pcie_budget_ms) { break; }
+                        }
+                        return summarize_probe_samples(std::move(us_samples));
+                    };
+
+                    prof.pcie_h2d_stats = run_bw_arm(dt, pin_ptr, kXferBytes, true, 5);
                     prof.pcie_h2d_bps   = prof.pcie_h2d_stats.median;
+                    prof.pcie_d2h_stats = run_bw_arm(dt, pin_ptr, kXferBytes, false, 5);
+                    prof.pcie_d2h_bps   = prof.pcie_d2h_stats.median;
+                    if (pcie_elapsed_ms() < opts.pcie_budget_ms) {
+                        prof.pcie_pageable_h2d_stats = run_bw_arm(dt, pageable_buf.data(), kXferBytes, true, 5);
+                        prof.pcie_pageable_h2d_bps   = prof.pcie_pageable_h2d_stats.median;
+                    }
+                    if (pcie_elapsed_ms() < opts.pcie_budget_ms) {
+                        prof.pcie_pageable_d2h_stats = run_bw_arm(dt, pageable_buf.data(), kXferBytes, false, 5);
+                        prof.pcie_pageable_d2h_bps   = prof.pcie_pageable_d2h_stats.median;
+                    }
+                    if (pcie_elapsed_ms() < opts.pcie_budget_ms) {
+                        prof.pcie_lat_4k_h2d_stats = run_lat_arm(true, 5);
+                        prof.pcie_lat_4k_h2d_us    = prof.pcie_lat_4k_h2d_stats.median;
+                        prof.pcie_lat_4k_d2h_stats = run_lat_arm(false, 5);
+                        prof.pcie_lat_4k_d2h_us    = prof.pcie_lat_4k_d2h_stats.median;
+                    }
+
+                    const bool have_bw = (prof.pcie_h2d_bps > 0.0 && prof.pcie_d2h_bps > 0.0);
+                    const double max_iqr = std::max(prof.pcie_h2d_stats.rel_iqr, prof.pcie_d2h_stats.rel_iqr);
+                    if (!have_bw) {
+                        prof.pcie_probe_skipped_reason = "probe_failed";
+                    } else if (max_iqr > opts.max_valid_rel_iqr) {
+                        prof.pcie_bw_measured          = false;
+                        prof.pcie_probe_skipped_reason = "high_variance_iqr";
+                    } else {
+                        prof.pcie_bw_measured          = true;
+                        prof.pcie_probe_skipped_reason = "none";
+                    }
+                } else {
+                    prof.pcie_probe_skipped_reason = "alloc_failed";
                 }
                 ggml_free(ctx);
+            } else {
+                prof.pcie_probe_skipped_reason = "alloc_failed";
             }
+        } else {
+            prof.pcie_probe_skipped_reason = "alloc_failed";
         }
         if (pin_buf) { ggml_backend_buffer_free(pin_buf); }
         if (dev_buf) { ggml_backend_buffer_free(dev_buf); }
     }
 
-    // 2. Bounded 32 MiB sequential read probe (1 warmup + 5 timed samples) for DDR baseline.
+    // 2. Unified multi-threaded L3-exceeding DDR read sweep (16x L3, clamped 64..256 MiB, <=12.5% avail RAM).
+    //    Replaces legacy 32 MiB 1T probe that underestimated 4C/8T DDR4 by 2.37x.
     {
-        constexpr size_t kMemBytes = 32ULL << 20;
-        std::vector<uint64_t> buf(kMemBytes / sizeof(uint64_t), 0x123456789ABCDEF0ULL);
-        auto read_pass = [&]() -> double {
-            volatile uint64_t sink = 0;
+        const auto t_ddr0 = Clock::now();
+        const uint64_t l3_bytes = (opts.l3_bytes_override > 0) ? opts.l3_bytes_override : detect_host_l3_bytes();
+        const uint64_t avail_ram = (opts.avail_ram_bytes > 0) ? opts.avail_ram_bytes : detect_host_avail_ram_bytes();
+        const size_t kMemBytes = compute_ddr_working_set_bytes(l3_bytes, avail_ram);
+        const int32_t hw_log = std::max<int32_t>(1, static_cast<int32_t>(std::thread::hardware_concurrency()));
+        const int32_t log_t  = (opts.logical_cores > 0) ? opts.logical_cores : hw_log;
+        const int32_t phys_t = (opts.physical_cores > 0)
+            ? std::clamp(opts.physical_cores, 1, log_t)
+            : ((probe_cpu_threads > 0) ? std::clamp(probe_cpu_threads, 1, log_t) : std::max<int32_t>(1, log_t / 2));
+
+        prof.ddr_l3_bytes_reported = l3_bytes;
+        prof.ddr_working_set_bytes = static_cast<uint64_t>(kMemBytes);
+        prof.ddr_probe_threads     = phys_t;
+
+        const size_t n_u64 = kMemBytes / sizeof(uint64_t);
+        std::vector<uint64_t> buf(n_u64, 0x123456789ABCDEF0ULL);
+        auto read_mt_bps = [&](int32_t nt) -> double {
             const auto t0 = Clock::now();
-            uint64_t acc = 0;
-            for (size_t i = 0; i < buf.size(); i += 8) {
-                acc += buf[i] + buf[i + 1] + buf[i + 2] + buf[i + 3] +
-                       buf[i + 4] + buf[i + 5] + buf[i + 6] + buf[i + 7];
+            if (nt <= 1) {
+                uint64_t acc = 0;
+                for (size_t i = 0; i + 7 < n_u64; i += 8) {
+                    acc += buf[i] + buf[i + 1] + buf[i + 2] + buf[i + 3] +
+                           buf[i + 4] + buf[i + 5] + buf[i + 6] + buf[i + 7];
+                }
+                volatile uint64_t sink = acc;
+                (void) sink;
+            } else {
+                std::vector<std::thread> ths;
+                std::vector<uint64_t> sinks(static_cast<size_t>(nt), 0);
+                ths.reserve(static_cast<size_t>(nt));
+                const size_t chunk = n_u64 / static_cast<size_t>(nt);
+                for (int32_t tid = 0; tid < nt; ++tid) {
+                    ths.emplace_back([&, tid]() {
+                        const size_t beg = static_cast<size_t>(tid) * chunk;
+                        const size_t end = (tid + 1 == nt) ? n_u64 : (beg + chunk);
+                        uint64_t acc = 0;
+                        for (size_t i = beg; i + 7 < end; i += 8) {
+                            acc += buf[i] + buf[i + 1] + buf[i + 2] + buf[i + 3] +
+                                   buf[i + 4] + buf[i + 5] + buf[i + 6] + buf[i + 7];
+                        }
+                        sinks[static_cast<size_t>(tid)] = acc;
+                    });
+                }
+                for (auto & th : ths) { th.join(); }
+                volatile uint64_t keep = 0;
+                for (uint64_t v : sinks) { keep ^= v; }
+                (void) keep;
             }
-            sink = acc;
-            (void) sink;
             const double s = std::chrono::duration<double>(Clock::now() - t0).count();
             return s > 1e-6 ? (static_cast<double>(kMemBytes) / s) : 0.0;
         };
-        (void) read_pass();
-        std::vector<double> samples;
-        samples.reserve(5);
-        for (int i = 0; i < 5; ++i) { samples.push_back(read_pass()); }
-        prof.ddr_bw_stats = summarize_probe_samples(std::move(samples));
+
+        (void) read_mt_bps(phys_t); // warm pages + TLB
+        std::vector<double> peak_samples;
+        peak_samples.reserve(5);
+        for (int i = 0; i < 5; ++i) {
+            peak_samples.push_back(read_mt_bps(phys_t));
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t_ddr0).count();
+            if (peak_samples.size() >= 3 && ms > opts.ddr_budget_ms) { break; }
+        }
+        prof.ddr_bw_stats = summarize_probe_samples(std::move(peak_samples));
         prof.ddr_bw_bps   = prof.ddr_bw_stats.median;
+        prof.ddr_mt_sweep.emplace_back(phys_t, prof.ddr_bw_bps / 1e9);
+        if (phys_t > 1 && std::chrono::duration<double, std::milli>(Clock::now() - t_ddr0).count() < opts.ddr_budget_ms) {
+            prof.ddr_mt_sweep.emplace_back(1, read_mt_bps(1) / 1e9);
+        }
+        if (log_t > phys_t && std::chrono::duration<double, std::milli>(Clock::now() - t_ddr0).count() < opts.ddr_budget_ms) {
+            const double log_bps = read_mt_bps(log_t);
+            prof.ddr_mt_sweep.emplace_back(log_t, log_bps / 1e9);
+            if (log_bps > prof.ddr_bw_bps) {
+                prof.ddr_bw_bps = log_bps;
+                prof.ddr_probe_threads = log_t;
+            }
+        }
+        std::sort(prof.ddr_mt_sweep.begin(), prof.ddr_mt_sweep.end());
+    }
+
+    if (!opts.probe_matmul_compute) {
+        prof.probe_elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_probe_all0).count();
+        return prof;
     }
 
     // 3. Synthetic quantized matmul throughput probes sized > typical L3 cache (>9 MiB for Q4_0)
@@ -490,6 +735,48 @@ inline std::vector<std::pair<int32_t, double>> probe_ddr_thread_sweep(int32_t ph
         results.emplace_back(nt, std::max(r1, r2));
     }
     return results;
+}
+
+inline std::string format_adaptive_probe_json(const AdaptiveHardwareProfile & prof) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(4);
+    oss << "{"
+        << "\"schema_version\":\"zwaan.hw_probe.v1\","
+        << "\"probed\":" << (prof.probed ? "true" : "false") << ","
+        << "\"probe_elapsed_ms\":" << prof.probe_elapsed_ms << ","
+        << "\"pcie\":{"
+        << "\"measured\":" << (prof.pcie_bw_measured ? "true" : "false") << ","
+        << "\"skipped_reason\":\"" << (prof.pcie_probe_skipped_reason ? prof.pcie_probe_skipped_reason : "unknown") << "\","
+        << "\"transfer_bytes\":" << (4ULL << 20) << ","
+        << "\"pinned_h2d_gbs\":" << (prof.pcie_h2d_bps / 1e9) << ","
+        << "\"pinned_d2h_gbs\":" << (prof.pcie_d2h_bps / 1e9) << ","
+        << "\"pageable_h2d_gbs\":" << (prof.pcie_pageable_h2d_bps / 1e9) << ","
+        << "\"pageable_d2h_gbs\":" << (prof.pcie_pageable_d2h_bps / 1e9) << ","
+        << "\"lat_4k_h2d_us\":" << prof.pcie_lat_4k_h2d_us << ","
+        << "\"lat_4k_d2h_us\":" << prof.pcie_lat_4k_d2h_us << ","
+        << "\"pinned_h2d_rel_iqr\":" << prof.pcie_h2d_stats.rel_iqr << ","
+        << "\"pinned_d2h_rel_iqr\":" << prof.pcie_d2h_stats.rel_iqr
+        << "},"
+        << "\"ddr\":{"
+        << "\"l3_bytes_reported\":" << prof.ddr_l3_bytes_reported << ","
+        << "\"working_set_bytes\":" << prof.ddr_working_set_bytes << ","
+        << "\"probe_threads\":" << prof.ddr_probe_threads << ","
+        << "\"peak_bw_gbs\":" << (prof.ddr_bw_bps / 1e9) << ","
+        << "\"rel_iqr\":" << prof.ddr_bw_stats.rel_iqr << ","
+        << "\"sweep\":[";
+    for (size_t i = 0; i < prof.ddr_mt_sweep.size(); ++i) {
+        if (i > 0) { oss << ","; }
+        oss << "{\"threads\":" << prof.ddr_mt_sweep[i].first
+            << ",\"bw_gbs\":" << prof.ddr_mt_sweep[i].second << "}";
+    }
+    oss << "]},"
+        << "\"compute\":{"
+        << "\"cpu_moe_gflops\":" << prof.cpu_moe_gflops << ","
+        << "\"gpu_moe_gflops\":" << prof.gpu_moe_gflops << ","
+        << "\"cpu_moe_rel_iqr\":" << prof.cpu_moe_stats.rel_iqr << ","
+        << "\"gpu_moe_rel_iqr\":" << prof.gpu_moe_stats.rel_iqr
+        << "}}";
+    return oss.str();
 }
 
 } // namespace zwaan::native

@@ -32,6 +32,22 @@ enum ZwaanPressureLevel : int {
     ZWAAN_PRESSURE_CRITICAL = 2,
 };
 
+// Canonical shared host-pressure thresholds aligned 1:1 with Rust adaptive_control/controller.rs (Z10B-05).
+namespace zwaan_pressure_thresholds {
+inline constexpr double kPsiSomeElevEnter       = 15.0;
+inline constexpr double kPsiSomeElevExit        = 10.0;
+inline constexpr double kPsiFullElevEnter       = 5.0;
+inline constexpr double kPsiFullElevExit        = 3.0;
+inline constexpr double kPsiSomeCritEnter       = 35.0;
+inline constexpr double kPsiSomeCritExit        = 15.0;
+inline constexpr double kPsiFullCritEnter       = 15.0;
+inline constexpr double kPsiFullCritExit        = 5.0;
+inline constexpr double kReserveElevEnterRatio  = 0.25; // 1.25x reserve
+inline constexpr double kReserveElevExitRatio   = 0.50; // 1.50x reserve
+inline constexpr double kReserveCritExitRatio   = 0.25; // 1.25x reserve
+inline constexpr double kDefaultFileResidencyFrac = 0.85;
+} // namespace zwaan_pressure_thresholds
+
 enum ZwaanExecutionPlanKind : int {
     ZWAAN_EXEC_PLAN_REJECT      = -1,
     ZWAAN_EXEC_PLAN_BATCH_MAJOR = 0,
@@ -142,10 +158,12 @@ struct ZwaanHostMemorySnapshot {
     }
 
     ZwaanPressureLevel pressure_level(size_t explicit_reserve_bytes = 0) const {
+        using namespace zwaan_pressure_thresholds;
         const size_t eff_avail = effective_available_bytes();
         const size_t reserve   = dynamic_os_reserve_bytes(explicit_reserve_bytes);
-        const bool psi_crit    = psi_available && (psi_full_avg10 >= 20.0 || psi_some_avg10 >= 45.0);
-        const bool psi_elev    = psi_available && (psi_full_avg10 >= 5.0 || psi_some_avg10 >= 15.0);
+        const size_t elev_enter_bytes = reserve + static_cast<size_t>(static_cast<double>(reserve) * kReserveElevEnterRatio);
+        const bool psi_crit    = psi_available && (psi_full_avg10 >= kPsiFullCritEnter || psi_some_avg10 >= kPsiSomeCritEnter);
+        const bool psi_elev    = psi_available && (psi_full_avg10 >= kPsiFullElevEnter || psi_some_avg10 >= kPsiSomeElevEnter);
         bool swap_crit = false;
         if (swap_breakdown_available) {
             const bool disk_swap_crit = disk_swap_total_bytes > 0 && disk_swap_free_bytes < (disk_swap_total_bytes / 8);
@@ -159,7 +177,7 @@ struct ZwaanHostMemorySnapshot {
         const bool swap_elev   = proc_vmswap_bytes > (mem_total_bytes > 0 ? std::max<size_t>(size_t(32) << 20, mem_total_bytes / 256) : (size_t(64) << 20));
         // Windows-specific pressure rule using commit headroom rather than fabricated swap metrics.
         const bool commit_crit = win_commit_limit_bytes > 0 && win_commit_avail_bytes < reserve;
-        const bool commit_elev = win_commit_limit_bytes > 0 && win_commit_avail_bytes < (reserve * 7) / 4;
+        const bool commit_elev = win_commit_limit_bytes > 0 && win_commit_avail_bytes < elev_enter_bytes;
         // macOS Darwin kernel memory pressure level (never fabricates Linux PSI).
         const bool darwin_crit = darwin_pressure_level >= 4;
         const bool darwin_elev = darwin_pressure_level == 2;
@@ -167,10 +185,75 @@ struct ZwaanHostMemorySnapshot {
         if (psi_crit || swap_crit || commit_crit || darwin_crit || (eff_avail > 0 && eff_avail < reserve)) {
             return ZWAAN_PRESSURE_CRITICAL;
         }
-        if (psi_elev || swap_elev || commit_elev || darwin_elev || (eff_avail > 0 && eff_avail < (reserve * 7) / 4)) {
+        if (psi_elev || swap_elev || commit_elev || darwin_elev || (eff_avail > 0 && eff_avail < elev_enter_bytes)) {
             return ZWAAN_PRESSURE_ELEVATED;
         }
         return ZWAAN_PRESSURE_NORMAL;
+    }
+};
+
+// Stateful hysteresis wrapper preventing oscillation on borderline PSI/RAM readings (Z10B-05).
+struct ZwaanPressureHysteresis {
+    ZwaanPressureLevel current            = ZWAAN_PRESSURE_NORMAL;
+    uint32_t           healthy_samples    = 0;
+    uint32_t           min_healthy_exit   = 5;
+    uint64_t           entered_at_ms      = 0;
+    uint64_t           crit_to_elev_ms    = 5000;
+    uint64_t           elev_to_norm_ms    = 3000;
+
+    ZwaanPressureLevel update(const ZwaanHostMemorySnapshot & snap,
+                              uint64_t now_ms,
+                              size_t explicit_reserve_bytes = 0) {
+        using namespace zwaan_pressure_thresholds;
+        const ZwaanPressureLevel instant = snap.pressure_level(explicit_reserve_bytes);
+        if (instant > current) {
+            current = instant;
+            healthy_samples = 0;
+            entered_at_ms = now_ms;
+            return current;
+        }
+        if (current == ZWAAN_PRESSURE_NORMAL) {
+            return current;
+        }
+        const size_t eff_avail = snap.effective_available_bytes();
+        const size_t reserve   = snap.dynamic_os_reserve_bytes(explicit_reserve_bytes);
+        if (current == ZWAAN_PRESSURE_CRITICAL) {
+            const size_t crit_exit_bytes = reserve + static_cast<size_t>(static_cast<double>(reserve) * kReserveCritExitRatio);
+            const bool psi_ok = !snap.psi_available ||
+                (snap.psi_full_avg10 < kPsiFullCritExit && snap.psi_some_avg10 < kPsiSomeCritExit);
+            const bool ram_ok = (eff_avail == 0) || (eff_avail >= crit_exit_bytes);
+            const bool commit_ok = (snap.win_commit_limit_bytes == 0) || (snap.win_commit_avail_bytes >= crit_exit_bytes);
+            const bool darwin_ok = (snap.darwin_pressure_level < 4);
+            if (instant < ZWAAN_PRESSURE_CRITICAL && psi_ok && ram_ok && commit_ok && darwin_ok) {
+                ++healthy_samples;
+                if (healthy_samples >= min_healthy_exit && (now_ms >= entered_at_ms + crit_to_elev_ms)) {
+                    current = ZWAAN_PRESSURE_ELEVATED;
+                    healthy_samples = 0;
+                    entered_at_ms = now_ms;
+                }
+            } else {
+                healthy_samples = 0;
+            }
+            return current;
+        }
+        // current == ZWAAN_PRESSURE_ELEVATED
+        const size_t elev_exit_bytes = reserve + static_cast<size_t>(static_cast<double>(reserve) * kReserveElevExitRatio);
+        const bool psi_ok = !snap.psi_available ||
+            (snap.psi_full_avg10 < kPsiFullElevExit && snap.psi_some_avg10 < kPsiSomeElevExit);
+        const bool ram_ok = (eff_avail == 0) || (eff_avail >= elev_exit_bytes);
+        const bool commit_ok = (snap.win_commit_limit_bytes == 0) || (snap.win_commit_avail_bytes >= elev_exit_bytes);
+        const bool darwin_ok = (snap.darwin_pressure_level < 2);
+        if (instant == ZWAAN_PRESSURE_NORMAL && psi_ok && ram_ok && commit_ok && darwin_ok) {
+            ++healthy_samples;
+            if (healthy_samples >= min_healthy_exit && (now_ms >= entered_at_ms + elev_to_norm_ms)) {
+                current = ZWAAN_PRESSURE_NORMAL;
+                healthy_samples = 0;
+                entered_at_ms = now_ms;
+            }
+        } else {
+            healthy_samples = 0;
+        }
+        return current;
     }
 };
 
@@ -274,7 +357,8 @@ inline bool zwaan_apply_instantaneous_psi_window(
     const double inst_some = std::clamp(100.0 * static_cast<double>(d_some) / static_cast<double>(elapsed_us), 0.0, 100.0);
     const double inst_full = std::clamp(100.0 * static_cast<double>(d_full) / static_cast<double>(elapsed_us), 0.0, 100.0);
     snap = after;
-    if (inst_full < 5.0 && inst_some < 15.0) {
+    if (inst_full < zwaan_pressure_thresholds::kPsiFullElevEnter &&
+        inst_some < zwaan_pressure_thresholds::kPsiSomeElevEnter) {
         snap.psi_full_avg10 = inst_full;
         snap.psi_some_avg10 = inst_some;
         return true;
@@ -635,7 +719,8 @@ inline ZwaanP3AdmissionDecision zwaan_evaluate_p3_admission(const ZwaanP3Admissi
 
     // Severe host RAM/PSI/swap thrashing guard: P3 allocates large inter-layer host activation buffers
     // (`n_tokens * n_embd_hc * 4`) that worsen thrashing compared to single-ubatch batch-major.
-    const bool severe_psi_thrash = in.host_mem.psi_available && in.host_mem.psi_full_avg10 >= 20.0;
+    const bool severe_psi_thrash = in.host_mem.psi_available &&
+        in.host_mem.psi_full_avg10 >= zwaan_pressure_thresholds::kPsiFullCritEnter;
     const bool p3_staging_risky_under_pressure =
         (ram_pressure == ZWAAN_PRESSURE_CRITICAL) &&
         (severe_psi_thrash || !ram_fits(p3_ram_single) ||
@@ -729,7 +814,7 @@ struct ZwaanResourceBudget {
     bool   is_unified_memory           = false;
     bool   kv_on_gpu                   = true;
     bool   recurrent_on_gpu            = true;
-    double file_residency_frac         = 0.85; // Expected active fraction of file-backed pages
+    double file_residency_frac         = zwaan_pressure_thresholds::kDefaultFileResidencyFrac; // Expected active fraction of file-backed pages
 
     size_t resident_model_weights_bytes = 0; // Non-reclaimable anonymous host weights (e.g. CPU_REPACK)
     size_t file_backed_tensor_bytes     = 0; // Clean demand-paged mmap weights + lazy PLE

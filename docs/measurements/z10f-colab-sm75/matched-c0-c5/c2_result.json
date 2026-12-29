@@ -1,0 +1,122 @@
+{
+  "stage": "C2",
+  "status": "PASS",
+  "models": [
+    {
+      "model": "qwen25_q40",
+      "sha256_16": "7671c0c304e6ce5a",
+      "status": "OK",
+      "gpu_vs_cpu_exact": true,
+      "gpu": {
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 276.242,
+        "prefill_tok_s": 7648.08,
+        "ttft_ms": 16.7362,
+        "load_ms": 148.221,
+        "vram_delta_mib": 378,
+        "rss_mib": 836.402,
+        "gen_tokens_sha256_16": "3e7f56a38db24395",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      },
+      "cpu": {
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 54.5558,
+        "prefill_tok_s": 122.974,
+        "ttft_ms": 1040.87,
+        "load_ms": 33.7271,
+        "rss_mib": 643.559,
+        "gen_tokens_sha256_16": "3e7f56a38db24395",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      }
+    },
+    {
+      "model": "qwen35_q40",
+      "sha256_16": "444406ddd926550c",
+      "status": "OK",
+      "gpu_vs_cpu_exact": true,
+      "gpu": {
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 182.345,
+        "prefill_tok_s": 5155.76,
+        "ttft_ms": 24.8266,
+        "load_ms": 220.938,
+        "vram_delta_mib": 558,
+        "rss_mib": 847.816,
+        "gen_tokens_sha256_16": "6c392ed2634b48b1",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      },
+      "cpu": {
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 13.544,
+        "prefill_tok_s": 83.3625,
+        "ttft_ms": 1535.46,
+        "load_ms": 62.8948,
+        "rss_mib": 839.031,
+        "gen_tokens_sha256_16": "6c392ed2634b48b1",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      }
+    },
+    {
+      "model": "gemma3_q40",
+      "sha256_16": "e479ea2962bdcdc7",
+      "status": "OK",
+      "gpu_vs_cpu_exact": false,
+      "gpu": {
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 315.279,
+        "prefill_tok_s": 8157.13,
+        "ttft_ms": 15.6918,
+        "load_ms": 115.207,
+        "vram_delta_mib": 266,
+        "rss_mib": 424.777,
+        "gen_tokens_sha256_16": "7dce914f0a223180",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      },
+      "cpu": {
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 79.1293,
+        "prefill_tok_s": 367.157,
+        "ttft_ms": 348.625,
+        "load_ms": 38.22,
+        "rss_mib": 533.168,
+        "gen_tokens_sha256_16": "21454b6afbb55919",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      }
+    },
+    {
+      "model": "olmoe_q40",
+      "sha256_16": "361e8d83f0820e50",
+      "status": "OK",
+      "gpu_vs_cpu_exact": false,
+      "gpu": {
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 209.137,
+        "prefill_tok_s": 2568.55,
+        "ttft_ms": 49.8335,
+        "load_ms": 1052.01,
+        "vram_delta_mib": 3896,
+        "rss_mib": 987.691,
+        "gen_tokens_sha256_16": "f36b509ea5a8fa29",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      },
+      "cpu": {
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 24.0859,
+        "prefill_tok_s": 43.4323,
+        "ttft_ms": 2947.11,
+        "load_ms": 10.6932,
+        "rss_mib": 3954.79,
+        "gen_tokens_sha256_16": "13ed1fd521b6e396",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      }
+    }
+  ]
+}

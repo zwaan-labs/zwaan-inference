@@ -22,7 +22,8 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-FORBIDDEN_SUBSTRINGS = ("libllama", "llama.dll", "cudart", "cublas", "cublaslt", "nvrtc", "cudnn", "libargus")
+FORBIDDEN_SUBSTRINGS = ("libllama", "llama.dll", "libmtmd", "mtmd.dll", "cudart", "cublas", "cublaslt", "nvrtc", "cudnn", "libargus")
+EXT_HEADERS = ("zwaan_encode.h", "zwaan_encdec.h", "zwaan_mm.h", "zwaan_spec.h", "zwaan_diffusion.h")
 
 
 def sha256_file(path: Path) -> str:
@@ -48,6 +49,8 @@ def _quick_start_text(version: str, variant: str) -> str:
         "    2. Microsoft Visual C++ Redistributable (x64) -- vcruntime140.dll / msvcp140.dll.\n"
         "    3. CUDA 12.8 runtime DLLs (cudart64_12.dll, cublas64_12.dll, cublasLt64_12.dll)\n"
         "       on PATH or under CUDA_PATH\\bin (full developer Toolkit/nvcc is NOT required).\n"
+        "       NOTE: CUDA 13.x (*_13.dll, e.g. under bin\\x64) is NOT binary-compatible with\n"
+        "       CUDA 12.8 builds; install CUDA 12.8 side-by-side and point CUDA_PATH to v12.8.\n"
         if variant == "cuda"
         else "\nExternal Runtime Requirement:\n"
         "  Requires Microsoft Visual C++ Redistributable (x64) -- vcruntime140.dll / msvcp140.dll.\n"
@@ -108,7 +111,21 @@ def _launcher_ps1(variant: str) -> str:
             "if ($cudaBin) {\n"
             "    $env:PATH = \"$cudaBin;$env:PATH\"\n"
             "} else {\n"
-            "    Write-Warning 'CUDA 12.x runtime bin containing cudart64_12.dll, cublas64_12.dll, and cublasLt64_12.dll not found. Install CUDA 12.8 runtime or set CUDA_PATH.'\n"
+            "    $cuda13Hits = @()\n"
+            "    $cudaRoot = 'C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA'\n"
+            "    if (Test-Path $cudaRoot) {\n"
+            "        Get-ChildItem $cudaRoot -Directory -Filter 'v13.*' | ForEach-Object {\n"
+            "            foreach ($rel in @('bin\\x64', 'bin')) {\n"
+            "                $cand = Join-Path $_.FullName $rel\n"
+            "                if ((Test-Path (Join-Path $cand 'cudart64_13.dll')) -and (Test-Path (Join-Path $cand 'cublas64_13.dll'))) { $cuda13Hits += $cand; break }\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "    if ($cuda13Hits.Count -gt 0) {\n"
+            "        Write-Warning \"CUDA 12.x DLLs not found, but CUDA 13.x (*_13.dll) was detected at: $($cuda13Hits -join ', '). CUDA 12.8 builds are NOT binary-compatible with CUDA 13.x; install CUDA 12.8 side-by-side and set CUDA_PATH to v12.8.\"\n"
+            "    } else {\n"
+            "        Write-Warning 'CUDA 12.x runtime bin containing cudart64_12.dll, cublas64_12.dll, and cublasLt64_12.dll not found. Install CUDA 12.8 runtime or set CUDA_PATH.'\n"
+            "    }\n"
             "}\n"
         )
     return (
@@ -154,7 +171,16 @@ def _launcher_cmd(variant: str) -> str:
             "if defined CUDA_BIN (\r\n"
             "  set \"PATH=%CUDA_BIN%;%PATH%\"\r\n"
             ") else (\r\n"
-            "  echo WARNING: CUDA 12.x runtime bin containing cudart64_12.dll, cublas64_12.dll, and cublasLt64_12.dll not found. Install CUDA 12.8 runtime or set CUDA_PATH. 1>&2\r\n"
+            "  set \"CUDA13_FOUND=\"\r\n"
+            "  for /f \"delims=\" %%D in ('dir /b /ad \"C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v13.*\" 2^>nul') do (\r\n"
+            "    if exist \"C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\%%D\\bin\\x64\\cudart64_13.dll\" set \"CUDA13_FOUND=C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\%%D\\bin\\x64\"\r\n"
+            "    if not defined CUDA13_FOUND if exist \"C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\%%D\\bin\\cudart64_13.dll\" set \"CUDA13_FOUND=C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\%%D\\bin\"\r\n"
+            "  )\r\n"
+            "  if defined CUDA13_FOUND (\r\n"
+            "    echo WARNING: CUDA 12.x DLLs not found, but CUDA 13.x ^(*_13.dll^) was detected at %CUDA13_FOUND%. Install CUDA 12.8 side-by-side and point CUDA_PATH to v12.8. 1>&2\r\n"
+            "  ) else (\r\n"
+            "    echo WARNING: CUDA 12.x runtime bin containing cudart64_12.dll, cublas64_12.dll, and cublasLt64_12.dll not found. Install CUDA 12.8 runtime or set CUDA_PATH. 1>&2\r\n"
+            "  )\r\n"
             ")\r\n"
         )
     return (
@@ -209,6 +235,8 @@ def build_zip(
     engine_dlls = sorted(engine_lib_dir.glob("zwaan_native_*.dll"))
     if not engine_dlls:
         raise FileNotFoundError(f"no zwaan_native_*.dll found in {engine_lib_dir}")
+    if not any(p.name.lower() == "zwaan_native_ext.dll" for p in engine_dlls):
+        raise FileNotFoundError(f"required extension library missing: zwaan_native_ext.dll in {engine_lib_dir}")
     for p in engine_dlls:
         _check_allowed(p.name)
         files.append((p, p.name))
@@ -229,6 +257,10 @@ def build_zip(
         p = repo_root / doc
         if p.is_file():
             files.append((p, doc))
+    for hdr in EXT_HEADERS:
+        p = repo_root / "include" / hdr
+        if p.is_file():
+            files.append((p, f"include/{hdr}"))
 
     provenance = {
         "product": "zwaan-inference",

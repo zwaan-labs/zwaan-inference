@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "environment": "COLAB_INDEPENDENT_HW",
+  "is_rtx_3050_ti": false,
+  "run_id": "task-897",
+  "session": "zwaan-z10f-qwen4-sm75",
+  "runner_commit": "478e08d5c34e8bf5cc71342503443fcae50f6bb1",
+  "engine_tree_sha": "602d61579647f7ec5c04960e3676e4ae54eebc83",
+  "base_integrated_commit": "e6fd642e4aff356b0559cc6df8283ed3caea9d8e",
+  "prior_wave3a_end_balance": 3817.15,
+  "external_balance_change_note": "Live colab usage before launch reported 1000.00 CU (down from 3817.15 CU prior to session launch; not spent by F1).",
+  "cu_before": 1000.0,
+  "cu_after": 999.46,
+  "cu_delta": 0.54,
+  "prior_cumulative_f1_delta": 4.65,
+  "cumulative_f1_delta": 5.19,
+  "session_terminated": true,
+  "active_assignments": 0,
+  "usage_rate_hr": 0.0
+}

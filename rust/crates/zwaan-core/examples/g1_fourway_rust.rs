@@ -32,12 +32,7 @@ fn read_vmhwm_mib() -> f64 {
 }
 
 fn fnv1a_64(s: &str) -> u64 {
-    let mut h: u64 = 14695981039346656037;
-    for b in s.as_bytes() {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(1099511628211);
-    }
-    h
+    zwaan_core::hw_discovery::fnv1a_64_bytes(s.as_bytes())
 }
 
 fn main() {

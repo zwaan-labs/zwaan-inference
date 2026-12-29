@@ -48,6 +48,7 @@ impl InstanceLock {
 
         #[cfg(unix)]
         {
+            // SAFETY: `file` is an open owned file descriptor for the duration of this call.
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
             if rc != 0 {
                 let err = std::io::Error::last_os_error();
@@ -94,6 +95,7 @@ impl Drop for InstanceLock {
             // fork()/posix_spawn() window in another thread cannot pin flock past Drop.
             let fd = self._file.as_raw_fd();
             loop {
+                // SAFETY: `fd` is the owned open file descriptor held by `self._file` and not yet closed.
                 let rc = unsafe { libc::flock(fd, libc::LOCK_UN) };
                 if rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
                     break;
@@ -141,6 +143,7 @@ mod tests {
         let lock_path = tmp.path().join("zwaand.lock");
 
         let first = InstanceLock::acquire(&lock_path).expect("first acquire must succeed");
+        // SAFETY: `first._file` is a valid open owned file descriptor; `F_GETFD` takes no pointer arguments.
         let fd_flags = unsafe { libc::fcntl(first._file.as_raw_fd(), libc::F_GETFD) };
         assert!(
             fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0,

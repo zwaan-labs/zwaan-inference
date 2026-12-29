@@ -1,0 +1,13 @@
+{
+  "cand_sha": "e53aba522c0452b75bfa1f640e4675c8ecac9b06",
+  "base_sha": "b9894d9c72d5bb536492a3b91015d87205f4bf1c",
+  "engine_tree_sha": "5d0105349cc758b67bcfa8357b3fd681c6c2249f",
+  "cand_tar_sha256": "20a70baf5c9c3b0f33d724b628d3806294b3bc10869cd816759c8c4e95ff918c",
+  "base_tar_sha256": "4eb6d8c73bb4caead9dc79a210269a55d3caa6bd5ba2f657f380385bf133cafd",
+  "paths": [
+    "engine",
+    "include",
+    "tests/cpp",
+    "tools"
+  ]
+}

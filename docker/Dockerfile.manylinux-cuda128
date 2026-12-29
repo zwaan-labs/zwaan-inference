@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+# DRAFT pre-baked manylinux_2_28 + CUDA 12.8 builder image for #50.
+# Status: DRAFT — NOT built or pushed; owner-gated for GHCR publish and @sha256 pin.
+# Do NOT wire into .github/workflows/publish-pypi.yml or cuda-substrate-cache.yml
+# until maintainer approves publishing, retention, and exact CUDA RPM NEVRA pinning.
+#
+# Base digest matches .github/workflows/publish-pypi.yml env.MANYLINUX_IMAGE.
+FROM quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
+
+ARG CUDA_REPO_URL=https://developer.download.nvidia.com/compute/cuda/repos/rhel8/x86_64/cuda-rhel8.repo
+ARG CUDA_RPM_PACKAGES="cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8"
+
+LABEL org.opencontainers.image.title="zwaan-manylinux-cuda128-builder" \
+      org.opencontainers.image.description="Pre-baked manylinux_2_28 x86_64 + CUDA 12.8 devel toolchain for Zwaan Inference plugin wheel builds (#50)" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.source="https://github.com/zwaan-labs/zwaan-inference"
+
+# Install minimal CUDA 12.8 build/header tooling matching publish-pypi.yml.
+# Optional: override CUDA_RPM_PACKAGES with exact NEVRA strings for immutable rebuilds.
+RUN set -euo pipefail \
+ && dnf -y -q install dnf-plugins-core \
+ && dnf config-manager --add-repo "${CUDA_REPO_URL}" \
+ && dnf -y -q install ${CUDA_RPM_PACKAGES} \
+ && dnf clean all \
+ && rm -rf /var/cache/dnf \
+ && rpm -q cuda-nvcc-12-8 cuda-cudart-devel-12-8 cuda-driver-devel-12-8 \
+          cuda-nvml-devel-12-8 libcublas-devel-12-8 cuda-cuobjdump-12-8 \
+      | sort > /etc/zwaan-cuda-rpms.txt
+
+ENV CUDA_HOME=/usr/local/cuda-12.8
+ENV PATH="/usr/local/cuda-12.8/bin:${PATH}"
+
+WORKDIR /work

@@ -27,10 +27,11 @@ use super::prefix_cache::{
     evaluate_prefix_cache_support, validate_isolation_domain, PrefixCacheCompatKey,
     PrefixCacheConfig, PrefixCacheSupport, PrefixRadixCache,
 };
+#[cfg(any(test, debug_assertions))]
+use super::types::SchedulerFaultConfig;
 use super::types::{
     AdmissionError, DecisionReason, EventSink, FinishReason, RequestId, RequestSpec, RequestState,
-    SchedulerConfig, SchedulerEvent, SchedulerFaultConfig, SchedulerSnapshot, SchedulingDecision,
-    SeqSlot,
+    SchedulerConfig, SchedulerEvent, SchedulerSnapshot, SchedulingDecision, SeqSlot,
 };
 use request::ActiveRequest;
 
@@ -40,6 +41,7 @@ pub struct Scheduler<E: BatchEngine> {
     engine: E,
     cfg: SchedulerConfig,
     admission: AdmissionController,
+    #[cfg(any(test, debug_assertions))]
     faults: SchedulerFaultConfig,
     next_req_id: u64,
     next_seq_gen: u64,
@@ -118,6 +120,7 @@ impl<E: BatchEngine> Scheduler<E> {
             engine,
             cfg,
             admission,
+            #[cfg(any(test, debug_assertions))]
             faults: SchedulerFaultConfig::default(),
             next_req_id: 1,
             next_seq_gen: 1,
@@ -291,6 +294,7 @@ impl<E: BatchEngine> Scheduler<E> {
         &self.admission
     }
 
+    #[cfg(any(test, debug_assertions))]
     pub fn set_fault_config(&mut self, fc: SchedulerFaultConfig) {
         self.faults = fc;
     }

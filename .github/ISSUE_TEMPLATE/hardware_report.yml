@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Use this issue form for **actionable hardware compatibility bugs or support tracking**.
-        For general community hardware benchmark reports, post in [Discussions — Hardware Reports](https://github.com/zwaan-labs/zwaan-inference/discussions/categories/hardware-reports).
+        For general community hardware benchmark reports, post in [Discussions — Hardware Reports](https://github.com/zwaan-labs/zwaan-inference/discussions/categories/hardware-reports) or see the [Voluntary Community Hardware Validation Program](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/community/hardware-validation-program.md).
         Generate anonymized output with `zwaan bench --share --hardware-only --markdown` (strictly local, zero automatic telemetry; strip private paths, tokens, or proprietary models).
   - type: input
     id: device

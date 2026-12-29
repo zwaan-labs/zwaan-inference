@@ -368,6 +368,102 @@ pub fn binary_has_ref_extensions(binary_path: &Path, expected_argus_bin: Option<
 
 #[cfg(any(windows, test))]
 const REQUIRED_CUDA12_DLLS: &[&str] = &["cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll"];
+#[cfg(any(windows, test))]
+const REQUIRED_CUDA13_DLLS: &[&str] = &["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"];
+
+#[cfg(any(windows, test))]
+fn has_dll_set(dir: &Path, dlls: &[&str]) -> bool {
+    dir.is_dir() && dlls.iter().all(|dll| dir.join(dll).is_file())
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn detect_cuda13_runtime_dirs_from(
+    cuda_path_env: Option<&str>,
+    path_env: Option<&str>,
+    cuda_root: &Path,
+) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !found.iter().any(|p| p == &dir) {
+            found.push(dir);
+        }
+    };
+    if let Some(raw) = cuda_path_env.map(str::trim).filter(|s| !s.is_empty()) {
+        for rel in ["bin/x64", "bin"] {
+            let cand = Path::new(raw).join(rel);
+            if has_dll_set(&cand, REQUIRED_CUDA13_DLLS) {
+                push_unique(cand);
+            }
+        }
+    }
+    if let Some(raw_path) = path_env {
+        for seg in raw_path.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let cand = Path::new(seg);
+            if has_dll_set(cand, REQUIRED_CUDA13_DLLS) {
+                push_unique(cand.to_path_buf());
+            }
+        }
+    }
+    if cuda_root.is_dir() {
+        let mut cands: Vec<(Vec<u32>, PathBuf)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(cuda_root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let Some(ver) = parse_cuda_version_tuple(name) else {
+                    continue;
+                };
+                if ver.first().copied() != Some(13) {
+                    continue;
+                }
+                for rel in ["bin/x64", "bin"] {
+                    let bin = path.join(rel);
+                    if has_dll_set(&bin, REQUIRED_CUDA13_DLLS) {
+                        cands.push((ver.clone(), bin));
+                        break;
+                    }
+                }
+            }
+        }
+        cands.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, dir) in cands {
+            push_unique(dir);
+        }
+    }
+    found
+}
+
+/// Produce explicit side-by-side CUDA 12/13 diagnostic text when CUDA 12 DLLs are missing (Z10B-12).
+#[cfg(any(windows, test))]
+pub(crate) fn cuda_runtime_diagnostic_from(
+    cuda_path_env: Option<&str>,
+    path_env: Option<&str>,
+    cuda_root: &Path,
+) -> Option<String> {
+    if find_cuda12_bin_dir_from(cuda_path_env, path_env, cuda_root).is_some() {
+        return None;
+    }
+    let cuda13_dirs = detect_cuda13_runtime_dirs_from(cuda_path_env, path_env, cuda_root);
+    if cuda13_dirs.is_empty() {
+        return Some(
+            "CUDA 12.x runtime DLLs (cudart64_12.dll, cublas64_12.dll, cublasLt64_12.dll) were not found. Install the CUDA 12.8 runtime or set CUDA_PATH to a CUDA 12.x install."
+                .into(),
+        );
+    }
+    let dirs = cuda13_dirs
+        .iter()
+        .map(|d| d.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "CUDA 12.x runtime DLLs not found, but CUDA 13.x runtime DLLs (*_13.dll) were detected at: {dirs}. Zwaan CUDA 12.8 builds require CUDA 12.x DLLs (cudart64_12.dll, cublas64_12.dll, cublasLt64_12.dll) and are NOT binary-compatible with CUDA 13.x. Install CUDA 12.8 side-by-side and point CUDA_PATH to the v12.8 directory (leaving CUDA 13.x intact if other tools use it)."
+    ))
+}
 
 #[cfg(any(windows, test))]
 fn parse_cuda_version_tuple(dirname: &str) -> Option<Vec<u32>> {
@@ -389,10 +485,7 @@ fn parse_cuda_version_tuple(dirname: &str) -> Option<Vec<u32>> {
 
 #[cfg(any(windows, test))]
 fn has_required_cuda12_dlls(dir: &Path) -> bool {
-    dir.is_dir()
-        && REQUIRED_CUDA12_DLLS
-            .iter()
-            .all(|dll| dir.join(dll).is_file())
+    has_dll_set(dir, REQUIRED_CUDA12_DLLS)
 }
 
 #[cfg(any(windows, test))]
@@ -518,6 +611,21 @@ mod cuda12_selection_tests {
         for dll in REQUIRED_CUDA12_DLLS {
             fs::write(bin.join(dll), b"MZ").unwrap();
         }
+    }
+
+    #[test]
+    fn diagnoses_cuda13_x64_when_cuda12_absent() {
+        let tmp = TempDir::new().unwrap();
+        let cuda13_x64 = tmp.path().join("v13.0").join("bin").join("x64");
+        fs::create_dir_all(&cuda13_x64).unwrap();
+        for dll in REQUIRED_CUDA13_DLLS {
+            fs::write(cuda13_x64.join(dll), b"MZ").unwrap();
+        }
+        assert!(find_cuda12_bin_dir_from(None, None, tmp.path()).is_none());
+        let diag = cuda_runtime_diagnostic_from(None, None, tmp.path()).unwrap();
+        assert!(diag.contains("side-by-side"));
+        assert!(diag.contains("*_13.dll"));
+        assert!(diag.contains("v13.0"));
     }
 
     #[test]

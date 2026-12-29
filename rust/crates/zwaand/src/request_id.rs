@@ -38,6 +38,31 @@ fn boot_tag() -> u64 {
                 return u64::from_le_bytes(bytes);
             }
         }
+        #[cfg(windows)]
+        {
+            #[link(name = "bcrypt")]
+            extern "system" {
+                fn BCryptGenRandom(
+                    alg: *mut std::ffi::c_void,
+                    buffer: *mut u8,
+                    count: u32,
+                    flags: u32,
+                ) -> i32;
+            }
+            const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+            // SAFETY: `bytes` is a valid stack buffer writable for `bytes.len()` bytes and `BCRYPT_USE_SYSTEM_PREFERRED_RNG` allows a null algorithm handle.
+            let status = unsafe {
+                BCryptGenRandom(
+                    std::ptr::null_mut(),
+                    bytes.as_mut_ptr(),
+                    bytes.len() as u32,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            };
+            if status == 0 {
+                return u64::from_le_bytes(bytes);
+            }
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)

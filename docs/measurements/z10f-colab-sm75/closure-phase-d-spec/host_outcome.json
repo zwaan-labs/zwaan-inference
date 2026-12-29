@@ -1,0 +1,14 @@
+{
+  "outcome": "PASS",
+  "error": null,
+  "cand_sha": "e53aba522c0452b75bfa1f640e4675c8ecac9b06",
+  "engine_tree_sha": "5d0105349cc758b67bcfa8357b3fd681c6c2249f",
+  "session": "zwaan-z10f-phase-d-spec-sm75",
+  "session_terminated": true,
+  "compute_units_before": 996.23,
+  "compute_units_after": 995.62,
+  "compute_units_delta": 0.61,
+  "environment": "COLAB_INDEPENDENT_HW",
+  "is_rtx_3050_ti": false,
+  "zero_competitor_claims": true
+}

@@ -30,6 +30,7 @@ pub(crate) fn read_ram_metrics_windows() -> Option<RamMetrics> {
         ull_avail_virtual: 0,
         ull_avail_extended_virtual: 0,
     };
+    // SAFETY: `ms` is an initialized `MemoryStatusEx` with `dw_length` set to its exact struct size.
     if unsafe { GlobalMemoryStatusEx(&mut ms) } == 0 {
         return None;
     }

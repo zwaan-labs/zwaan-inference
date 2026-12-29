@@ -11,6 +11,7 @@
 #include "zwaan_arch_desc.h"
 #include "zwaan_expert_cache.h"
 #include "zwaan_kv_cache.h"
+#include "zwaan_moe_split_exec.h"
 #include "zwaan_paged_kv.h"
 #include "zwaan_ple_storage.h"
 #include "zwaan_qsa_ops.h"
@@ -22,6 +23,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -72,6 +74,64 @@ struct HybridSplitDecodeTimers {
     uint64_t moe_hit_launches     = 0;
     uint64_t moe_miss_launches    = 0;
     uint64_t sync_calls           = 0;
+    uint64_t batch_calls          = 0;
+    uint64_t batch_tokens         = 0;
+    uint64_t batch_hit_pairs      = 0;
+    uint64_t batch_miss_pairs     = 0;
+    uint64_t batch_unique_hits    = 0;
+    uint64_t batch_unique_misses  = 0;
+};
+
+static constexpr int32_t kMaxHybridVerifyBatchTokens = 8;
+
+struct HybridHiddenCaptureSpec {
+    int32_t              layer    = -1; // >=0 l_out-<il>, -1 ResultNorm, -2 HyperConnResidual, -3 PreNormFinal
+    int32_t              n_embd   = 0;  // populated on success
+    int32_t              n_tokens = 0;  // populated on success
+    std::vector<float> * dst      = nullptr;
+};
+
+struct HybridSplitBatchInput {
+    const int32_t *           token_ids           = nullptr; // [n_tokens] (required when model has PLE-ngram)
+    const int32_t *           prev_tokens         = nullptr; // [n_tokens * (ngram_size - 1)] oldest-first (-1 missing)
+    int32_t                   n_tokens            = 0;       // 2 <= n_tokens <= kMaxHybridVerifyBatchTokens
+    int32_t                   n_kv                = 0;
+    const int32_t *           positions           = nullptr; // [n_tokens]
+    const int64_t *           kv_slots            = nullptr; // [n_tokens]
+    int32_t                   rs_read_slot        = 0;
+    int64_t                   rs_write_slot       = 0;
+    const float *             embd_host_f32       = nullptr; // [n_embd * n_tokens]
+    const void *              mask_global         = nullptr; // [n_kv * n_tokens] F16 (FA) or F32 (STD)
+    size_t                    mask_global_bytes   = 0;
+    const NativeKvCache *     kv_contig           = nullptr;
+    const PagedKvCache *      kv_paged            = nullptr;
+    RecurrentStateStore *     recr_store          = nullptr;
+    const qsa::QsaKpoolPlan * qsa_plan            = nullptr;
+    uint64_t                  step_id             = 0;
+    const int32_t *           out_ids             = nullptr; // optional subset in [0, n_tokens); nullptr => all n_tokens
+    int32_t                   n_out               = 0;       // 0 when out_ids == nullptr
+    bool                      want_gpu_argmax     = false;
+    float *                   logits_host_out     = nullptr; // [eff_n_out * n_vocab]
+    int32_t *                 argmax_host_out     = nullptr; // optional [eff_n_out]
+    float *                   logits_sum_host_out = nullptr; // optional [eff_n_out]
+    float *                   hidden_out_host     = nullptr; // optional S2 hook: [n_embd * eff_n_out] final norm/hc_head output
+    std::vector<HybridHiddenCaptureSpec> * hidden_capture = nullptr; // optional general HiddenTapId capture
+    const std::atomic<bool> * cancel_flag         = nullptr;
+};
+
+struct HybridSplitBatchResult {
+    bool        ok                  = false;
+    bool        aborted             = false;
+    bool        state_mutated       = false;
+    bool        fallback_monolithic = false;
+    int32_t     argmax_token        = -1;    // last selected output's argmax if want_gpu_argmax
+    float       logits_sum          = 0.0f;  // last selected output's logits_sum if want_gpu_argmax
+    uint64_t    hits                = 0;     // total (token, expert) hit pairs
+    uint64_t    misses              = 0;     // total (token, expert) miss pairs
+    uint64_t    unique_hit_experts  = 0;     // unique cached GPU experts evaluated across layers
+    uint64_t    unique_miss_experts = 0;     // unique CPU miss experts evaluated across layers
+    uint64_t    sync_calls          = 0;
+    std::string error;
 };
 
 struct HybridSplitStepInput {
@@ -92,6 +152,7 @@ struct HybridSplitStepInput {
     uint64_t                  step_id           = 0;
     bool                      want_gpu_argmax   = true;
     float *                   logits_host_out   = nullptr;
+    std::vector<HybridHiddenCaptureSpec> * hidden_capture = nullptr; // optional general HiddenTapId capture
     const std::atomic<bool> * cancel_flag       = nullptr;
 };
 
@@ -115,7 +176,7 @@ struct HybridSplitStepResult {
 //   5. hc_head mix -> lm_head -> optional GPU argmax + finite guard
 class MoESplitHybridExecutor {
 public:
-    MoESplitHybridExecutor() = default;
+    MoESplitHybridExecutor();
     ~MoESplitHybridExecutor();
 
     MoESplitHybridExecutor(const MoESplitHybridExecutor &) = delete;
@@ -152,10 +213,13 @@ public:
     bool                          ready() const { return ready_; }
     bool                          overlap() const { return overlap_cpu_gpu_; }
     void                          set_overlap(bool v) { overlap_cpu_gpu_ = v; }
+    void                          set_time_phases(bool v) { time_phases_ = v; }
     const HybridSplitPlan &       plan() const { return plan_; }
     const HybridSplitDecodeTimers & timers() const { return timers_; }
-    void                          reset_timers() { timers_ = HybridSplitDecodeTimers{}; }
+    const SplitDecodeTimers &     split_timers() const { return split_timers_; }
+    void                          reset_timers() { timers_ = HybridSplitDecodeTimers{}; split_timers_ = SplitDecodeTimers{}; }
     ggml_tensor *                 last_logits_tensor() const { return io_logits_; }
+    ggml_tensor *                 last_batch_logits_tensor() const;
     int32_t                       max_mask_nkv() const { return max_mask_nkv_; }
     uint64_t                      io_vram_bytes() const;
     uint64_t                      owner_violations() const { return decode_owner_.violations(); }
@@ -197,18 +261,34 @@ public:
         ggml_tensor *  res_hc,
         bool           want_gpu_argmax,
         ggml_tensor *& out_argmax,
-        ggml_tensor *& out_logits_sum) const;
+        ggml_tensor *& out_logits_sum,
+        ggml_tensor ** out_normed = nullptr) const;
 
     HybridSplitStepResult run_token(const HybridSplitStepInput & inp);
+
+    // Small-batch (2 <= n_tokens <= 8) ExpertCache-aware single-sequence verify execution.
+    // Reuses the same GPU/CPU expert split as run_token(), deduplicating unique cached GPU experts
+    // per layer so each hit expert's weights are read once across all batch tokens routed to it.
+    HybridSplitBatchResult run_batch(const HybridSplitBatchInput & inp);
 
 private:
     struct Subgraph {
         ggml_context * ctx = nullptr;
         ggml_cgraph *  gf  = nullptr;
     };
+    struct HybridBatchScratch;
 
     bool allocate_staging(std::string * err_out);
     void free_staging();
+    void free_batch_scratch();
+    bool ensure_capture_io();
+    void free_capture_io();
+    static bool parity_trace_enabled();
+    int  prepare_tok_capture(const std::vector<HybridHiddenCaptureSpec> * caps, std::string * err_out);
+    void snapshot_tok_trace(uint8_t lmode, int32_t n_used);
+    void capture_tok_layer_out(int32_t il, std::vector<HybridHiddenCaptureSpec> * caps, uint8_t lmode, int32_t n_used);
+    void emit_layer_trace_json(const char * path, int32_t nt, int32_t il, const int32_t * topk, const float * topw, int32_t n_used, const float * lout_f32, size_t lout_elems) const;
+    void dump_split_timers_if_env() const;
     void free_nkv_graphs();
     void free_static_subgraphs();
     bool reserve_and_bind_group(
@@ -245,6 +325,7 @@ private:
     ggml_backend_t            cpu_backend_         = nullptr;
     bool                      use_flash_attn_      = true;
     bool                      overlap_cpu_gpu_     = false;
+    bool                      time_phases_         = false;
     bool                      qsa_active_          = false;
     bool                      qsa_use_li_op_       = false;
     bool                      qsa_use_topk_mask_op_ = false;
@@ -268,6 +349,9 @@ private:
     HybridSplitPlan           plan_{};
     SingleThreadOwner         decode_owner_;
     HybridSplitDecodeTimers   timers_{};
+    SplitDecodeTimers         split_timers_{};
+    double                    pre_only_ema_us_     = 0.0;
+    double                    branch_no_cpu_ema_us_ = 0.0;
 
     // Persistent GPU IO staging.
     ggml_context *            io_ctx_              = nullptr;
@@ -346,9 +430,22 @@ private:
     std::vector<std::vector<Subgraph>>    post_pre_;
     std::vector<std::vector<Subgraph>>    branch_;
     std::vector<uint8_t>                  layer_has_shared_ffn_;
+    std::vector<uint8_t>                  layer_is_dense_;
+    std::vector<uint8_t>                  layer_mode_; // 0=Dense, 1=CachedMoe, 2=GpuDirectMoe, 3=CpuFallbackMoe
+    std::vector<int32_t>                  layer_group_id_;
     std::vector<Subgraph>                 hit_experts_;
+    std::vector<std::vector<Subgraph>>    hit_experts_g_;
     std::vector<std::vector<Subgraph>>    cpu_miss_;
     Subgraph                              post_lm_[3]{};
+    std::unique_ptr<HybridBatchScratch>   batch_scratch_;
+    ggml_context *                        cap_io_ctx_     = nullptr;
+    ggml_backend_buffer_t                 cap_io_buf_     = nullptr;
+    ggml_tensor *                         io_layer_out_   = nullptr;
+    ggml_tensor *                         io_normed_out_  = nullptr;
+    std::vector<float>                    h_cap_lout_;
+    std::vector<float>                    h_cap_norm_;
+    int32_t                               cap_trace_topk_[32]{};
+    float                                 cap_trace_topw_[32]{};
 };
 
 } // namespace zwaan::native

@@ -143,7 +143,11 @@ async fn stream_turn(
                         }
                     }
                     "token" => {
-                        if let Some(t) = data.get("text").and_then(|v| v.as_str()) {
+                        if let Some(t) = data
+                            .get("content")
+                            .or_else(|| data.get("text"))
+                            .and_then(|v| v.as_str())
+                        {
                             reply.push_str(t);
                             let _ = write!(stdout, "{t}");
                             let _ = stdout.flush();

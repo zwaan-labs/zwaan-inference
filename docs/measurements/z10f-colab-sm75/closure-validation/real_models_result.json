@@ -1,0 +1,3133 @@
+{
+  "schema_version": "zwaan.z10f.real_models.v1",
+  "environment": "COLAB_INDEPENDENT_HW",
+  "is_rtx_3050_ti": false,
+  "hw": {
+    "environment": "COLAB_INDEPENDENT_HW",
+    "is_rtx_3050_ti": false,
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "gpu": {
+      "name": "Tesla T4",
+      "driver": "580.82.07",
+      "compute_cap": "7.5",
+      "vram_total_mib": 15360.0,
+      "vram_free_mib": 14913.0,
+      "power_limit_w": 70.0
+    },
+    "logical_cpus": 8,
+    "cpu_isa": {
+      "avx2": true,
+      "fma": true,
+      "f16c": true,
+      "avx512f": true,
+      "avx512bw": true,
+      "avx512vl": true,
+      "avx512vnni": false
+    },
+    "lscpu_head": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  8\nOn-line CPU(s) list:                     0-7\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Xeon(R) CPU @ 2.00GHz\nCPU family:                              6\nModel:                                   85\nThread(s) per core:                      2\nCore(s) per socket:                      4\nSocket(s):                               1\nStepping:                                3\nBogoMIPS:                                4000.36\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch ssbd ibrs ibpb stibp fsgsbase tsc_adjust bmi1 hle avx2 smep bmi2 erms invpcid rtm mpx avx512f avx512dq rdseed adx smap clflushopt clwb avx512cd avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves arat md_clear arch_capabilities\nHypervisor vendor:                       KVM\nVirtualization type:                     full",
+    "mem_mib": {
+      "MemTotal": 52214.0,
+      "MemAvailable": 50717.0,
+      "SwapTotal": 0.0,
+      "SwapFree": 0.0
+    },
+    "disk_free_gib": 233.26,
+    "nvcc_version": "Cuda compilation tools, release 13.0, V13.0.88 | Build cuda_13.0.r13.0/compiler.36424714_0",
+    "gxx_version": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0"
+  },
+  "has_dump_logits_topk": true,
+  "excluded_notes": {
+    "bitnet": "microsoft/bitnet-b1.58-2B-4T-gguf (rev a1f2f1c765812aa8af3f6eda4a313707064bba15) publishes ggml-model-i2_s.gguf (1132.8 MiB) using I2_S, absent in pinned GGML 1579b02; no un-gated public <2 GiB TQ1_0/TQ2_0 GGUF found on HF.",
+    "exaone": "Excluded from default run list only to stay lean; bartowski/EXAONE-3.5-2.4B-Instruct-GGUF (21324b51..., 1503.2 MiB Q4_0) verified un-gated if desired."
+  },
+  "part_a_matrix": [
+    {
+      "key": "openelm",
+      "gguf_arch": "openelm",
+      "group": "per_layer_dims",
+      "repo": "RichardErkhov/apple_-_OpenELM-270M-Instruct-gguf",
+      "rev": "2075c58812eb88a591f9e708eed162ad7ddc5fca",
+      "filename": "OpenELM-270M-Instruct.Q4_0.gguf",
+      "quant": "Q4_0",
+      "dl": {
+        "size_bytes": 164179104,
+        "sha256": "f3ba2a2a985ee73b25cc20c0ad3a0bd4759d6059b1c397cdb34be5f0fb6c95c2",
+        "url": "https://huggingface.co/RichardErkhov/apple_-_OpenELM-270M-Instruct-gguf/resolve/2075c58812eb88a591f9e708eed162ad7ddc5fca/OpenELM-270M-Instruct.Q4_0.gguf"
+      },
+      "gpu": {
+        "tag": "a_openelm_gpu",
+        "status": "FAIL",
+        "exit_code": -6,
+        "decode_tok_s": null,
+        "prefill_tok_s": null,
+        "ttft_ms": null,
+        "load_ms": null,
+        "rss_mib": null,
+        "vram_delta_mib": null,
+        "swap_delta_mib": null,
+        "repack_native_q40_tensors": null,
+        "repack_native_q4k_tensors": null,
+        "repack_skipped_reason": null,
+        "gen_tokens_head_8": null,
+        "gen_tokens_sha256_16": null,
+        "logits_topk": [],
+        "stderr_head": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\n/content/z10b/llama_ggml/ggml/src/ggml.c:5533: GGML_ASSERT(ggml_can_mul_mat(k, q)) failed\n/content/z10b/ggml_backend/libggml-base.so.1(+0x16c4b)[0x78af13b52c4b]\n/content/z10b/ggml_backend/libggml-base.so.1(+0x170cc)[0x78af13b530cc]\n/content/z10b/ggml_backend/libggml-base.so.1(ggml_abort+0x15b)[0x78af13b",
+        "stderr_tail": "wen2Runner6createERKNS0_17NativeWeightModelERKNS0_18Qwen2ContextConfigERSt10unique_ptrIS1_St14default_deleteIS1_EE+0x104d)[0x78af13e33b5d]\n/content/z10b/build_cand/z5_native_bench(+0x72d8)[0x5aeb6b0f52d8]\n/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x78af136981ca]\n/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x78af1369828b]\n/content/z10b/build_cand/z5_native_bench(+0x99f5)[0x5aeb6b0f79f5]"
+      },
+      "cpu": {
+        "tag": "a_openelm_cpu",
+        "status": "FAIL",
+        "exit_code": -6,
+        "decode_tok_s": null,
+        "prefill_tok_s": null,
+        "ttft_ms": null,
+        "load_ms": null,
+        "rss_mib": null,
+        "vram_delta_mib": null,
+        "swap_delta_mib": null,
+        "repack_native_q40_tensors": null,
+        "repack_native_q4k_tensors": null,
+        "repack_skipped_reason": null,
+        "gen_tokens_head_8": null,
+        "gen_tokens_sha256_16": null,
+        "logits_topk": [],
+        "stderr_head": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\n/content/z10b/llama_ggml/ggml/src/ggml.c:5533: GGML_ASSERT(ggml_can_mul_mat(k, q)) failed\n/content/z10b/ggml_backend/libggml-base.so.1(+0x16c4b)[0x7b5689bcec4b]\n/content/z10b/ggml_backend/libggml-base.so.1(+0x170cc)[0x7b5689bcf0cc]\n/content/z10b/ggml_backend/libggml-base.so.1(ggml_abort+0x15b)[0x7b5689b",
+        "stderr_tail": "wen2Runner6createERKNS0_17NativeWeightModelERKNS0_18Qwen2ContextConfigERSt10unique_ptrIS1_St14default_deleteIS1_EE+0x104d)[0x7b5689eafb5d]\n/content/z10b/build_cand/z5_native_bench(+0x72d8)[0x55af2ff022d8]\n/lib/x86_64-linux-gnu/libc.so.6(+0x2a1ca)[0x7b56897141ca]\n/lib/x86_64-linux-gnu/libc.so.6(__libc_start_main+0x8b)[0x7b568971428b]\n/content/z10b/build_cand/z5_native_bench(+0x99f5)[0x55af2ff049f5]"
+      },
+      "gpu_vs_cpu_exact": false,
+      "status": "FAIL"
+    },
+    {
+      "key": "mistral3",
+      "gguf_arch": "mistral3",
+      "group": "attn_temp_scale",
+      "repo": "unsloth/Ministral-3-3B-Instruct-2512-GGUF",
+      "rev": "7564922f37fa5bbb62b87f09a55c12f1f91d7a6a",
+      "filename": "Ministral-3-3B-Instruct-2512-Q4_0.gguf",
+      "quant": "Q4_0",
+      "dl": {
+        "size_bytes": 2046375200,
+        "sha256": "bd1eef40a7fdb1ba9728ec977bd4aab40fb76993d6ec37377fd6522703dc88a5",
+        "url": "https://huggingface.co/unsloth/Ministral-3-3B-Instruct-2512-GGUF/resolve/7564922f37fa5bbb62b87f09a55c12f1f91d7a6a/Ministral-3-3B-Instruct-2512-Q4_0.gguf"
+      },
+      "gpu": {
+        "tag": "a_mistral3_gpu",
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 81.4441,
+        "prefill_tok_s": 1623.42,
+        "ttft_ms": 39.423,
+        "load_ms": 643.034,
+        "rss_mib": 658.555,
+        "vram_delta_mib": 2074,
+        "swap_delta_mib": 0,
+        "repack_native_q40_tensors": 0,
+        "repack_native_q4k_tensors": 0,
+        "repack_skipped_reason": "not_requested",
+        "gen_tokens_head_8": [
+          1109,
+          1267,
+          1358,
+          14940,
+          1032,
+          1049,
+          1048,
+          1267
+        ],
+        "gen_tokens_sha256_16": "9b33a0d1dcfbff6e",
+        "logits_topk": [],
+        "stderr_head": "",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      },
+      "cpu": {
+        "tag": "a_mistral3_cpu",
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 8.68693,
+        "prefill_tok_s": 13.7063,
+        "ttft_ms": 4669.38,
+        "load_ms": 47.3249,
+        "rss_mib": 2298.17,
+        "vram_delta_mib": 0,
+        "swap_delta_mib": 0,
+        "repack_native_q40_tensors": 0,
+        "repack_native_q4k_tensors": 0,
+        "repack_skipped_reason": "not_requested",
+        "gen_tokens_head_8": [
+          1109,
+          1267,
+          1358,
+          14940,
+          1032,
+          1049,
+          1048,
+          1267
+        ],
+        "gen_tokens_sha256_16": "9b33a0d1dcfbff6e",
+        "logits_topk": [],
+        "stderr_head": "",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      },
+      "gpu_vs_cpu_exact": true,
+      "status": "OK"
+    },
+    {
+      "key": "mamba",
+      "gguf_arch": "mamba",
+      "group": "ssm_mamba",
+      "repo": "mradermacher/mamba-130m-hf-GGUF",
+      "rev": "ecd441bd76c60ebf9c3e71bfc3f83ba64fa1edd1",
+      "filename": "mamba-130m-hf.Q4_K_M.gguf",
+      "quant": "Q4_K_M",
+      "dl": {
+        "size_bytes": 89900640,
+        "sha256": "ee04d6721c33e5ff8e7eb42c735f81751b8053a5209b67f183517599fa82f464",
+        "url": "https://huggingface.co/mradermacher/mamba-130m-hf-GGUF/resolve/ecd441bd76c60ebf9c3e71bfc3f83ba64fa1edd1/mamba-130m-hf.Q4_K_M.gguf"
+      },
+      "gpu": {
+        "tag": "a_mamba_gpu",
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 264.089,
+        "prefill_tok_s": 5558.92,
+        "ttft_ms": 11.513,
+        "load_ms": 48.2138,
+        "rss_mib": 486.898,
+        "vram_delta_mib": 192,
+        "swap_delta_mib": 0,
+        "repack_native_q40_tensors": 0,
+        "repack_native_q4k_tensors": 0,
+        "repack_skipped_reason": "not_requested",
+        "gen_tokens_head_8": [
+          15911,
+          14,
+          15911,
+          15911,
+          15911,
+          15911,
+          15911,
+          15911
+        ],
+        "gen_tokens_sha256_16": "b0de7bb7c1c2a5e6",
+        "logits_topk": [],
+        "stderr_head": "",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      },
+      "cpu": {
+        "tag": "a_mamba_cpu",
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 81.1555,
+        "prefill_tok_s": 293.207,
+        "ttft_ms": 218.276,
+        "load_ms": 11.9383,
+        "rss_mib": 380.938,
+        "vram_delta_mib": 0,
+        "swap_delta_mib": 0,
+        "repack_native_q40_tensors": 0,
+        "repack_native_q4k_tensors": 0,
+        "repack_skipped_reason": "not_requested",
+        "gen_tokens_head_8": [
+          15911,
+          14,
+          15911,
+          15911,
+          15911,
+          15911,
+          15911,
+          15911
+        ],
+        "gen_tokens_sha256_16": "b0de7bb7c1c2a5e6",
+        "logits_topk": [],
+        "stderr_head": "",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      },
+      "gpu_vs_cpu_exact": true,
+      "status": "OK"
+    },
+    {
+      "key": "mamba2",
+      "gguf_arch": "mamba2",
+      "group": "ssm_mamba2",
+      "repo": "rpatel622/mamba2-130m-hf-Q8_0-GGUF",
+      "rev": "0daf70963405439f2102f6fefe92d7584e2c76eb",
+      "filename": "mamba2-130m-hf-q8_0.gguf",
+      "quant": "Q8_0",
+      "dl": {
+        "size_bytes": 180669152,
+        "sha256": "c5d91a0653794a159f19d60159c362b179b506a206be120f8b63f43013155839",
+        "url": "https://huggingface.co/rpatel622/mamba2-130m-hf-Q8_0-GGUF/resolve/0daf70963405439f2102f6fefe92d7584e2c76eb/mamba2-130m-hf-q8_0.gguf"
+      },
+      "gpu": {
+        "tag": "a_mamba2_gpu",
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 245.68,
+        "prefill_tok_s": 4871.12,
+        "ttft_ms": 13.1387,
+        "load_ms": 60.9567,
+        "rss_mib": 587.988,
+        "vram_delta_mib": 270,
+        "swap_delta_mib": 0,
+        "repack_native_q40_tensors": 0,
+        "repack_native_q4k_tensors": 0,
+        "repack_skipped_reason": "not_requested",
+        "gen_tokens_head_8": [
+          10,
+          187,
+          187,
+          510,
+          1563,
+          310,
+          247,
+          1618
+        ],
+        "gen_tokens_sha256_16": "1d849a9373d6b982",
+        "logits_topk": [],
+        "stderr_head": "",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      },
+      "cpu": {
+        "tag": "a_mamba2_cpu",
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 21.729,
+        "prefill_tok_s": 64.1343,
+        "ttft_ms": 997.906,
+        "load_ms": 12.6219,
+        "rss_mib": 462.961,
+        "vram_delta_mib": 0,
+        "swap_delta_mib": 0,
+        "repack_native_q40_tensors": 0,
+        "repack_native_q4k_tensors": 0,
+        "repack_skipped_reason": "not_requested",
+        "gen_tokens_head_8": [
+          10,
+          187,
+          187,
+          510,
+          1563,
+          403,
+          253,
+          954
+        ],
+        "gen_tokens_sha256_16": "9c257c1703fc529d",
+        "logits_topk": [],
+        "stderr_head": "",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      },
+      "gpu_vs_cpu_exact": false,
+      "status": "OK"
+    },
+    {
+      "key": "lfm2",
+      "gguf_arch": "lfm2",
+      "group": "shortconv_hybrid",
+      "repo": "LiquidAI/LFM2-350M-GGUF",
+      "rev": "8fdc9d526b7ed346b19257551b05816c7912ecc2",
+      "filename": "LFM2-350M-Q4_0.gguf",
+      "quant": "Q4_0",
+      "dl": {
+        "size_bytes": 219306944,
+        "sha256": "8e3ebc1c608dc8683adf8c3b3e6a40e2f4eab22aa33b908bff2ac03a1c16d796",
+        "url": "https://huggingface.co/LiquidAI/LFM2-350M-GGUF/resolve/8fdc9d526b7ed346b19257551b05816c7912ecc2/LFM2-350M-Q4_0.gguf"
+      },
+      "gpu": {
+        "tag": "a_lfm2_gpu",
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 334.453,
+        "prefill_tok_s": 6994.04,
+        "ttft_ms": 9.15065,
+        "load_ms": 88.5997,
+        "rss_mib": 477.465,
+        "vram_delta_mib": 350,
+        "swap_delta_mib": 0,
+        "repack_native_q40_tensors": 0,
+        "repack_native_q4k_tensors": 0,
+        "repack_skipped_reason": "not_requested",
+        "gen_tokens_head_8": [
+          1399,
+          1399,
+          1399,
+          1399,
+          1399,
+          1399,
+          1399,
+          1399
+        ],
+        "gen_tokens_sha256_16": "0bdd6db64eb6ef6b",
+        "logits_topk": [],
+        "stderr_head": "",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      },
+      "cpu": {
+        "tag": "a_lfm2_cpu",
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 64.3434,
+        "prefill_tok_s": 114.555,
+        "ttft_ms": 558.685,
+        "load_ms": 15.6258,
+        "rss_mib": 512.043,
+        "vram_delta_mib": 0,
+        "swap_delta_mib": 0,
+        "repack_native_q40_tensors": 0,
+        "repack_native_q4k_tensors": 0,
+        "repack_skipped_reason": "not_requested",
+        "gen_tokens_head_8": [
+          1399,
+          1399,
+          1399,
+          1399,
+          1399,
+          1399,
+          1399,
+          1399
+        ],
+        "gen_tokens_sha256_16": "0bdd6db64eb6ef6b",
+        "logits_topk": [],
+        "stderr_head": "",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      },
+      "gpu_vs_cpu_exact": true,
+      "status": "OK"
+    },
+    {
+      "key": "falcon_h1",
+      "gguf_arch": "falcon-h1",
+      "group": "parallel_mamba2_hybrid",
+      "repo": "tiiuae/Falcon-H1-0.5B-Instruct-GGUF",
+      "rev": "9bf0c2d4391cf4850aa62bfee1d8fe71afba8be2",
+      "filename": "Falcon-H1-0.5B-Instruct-Q4_0.gguf",
+      "quant": "Q4_0",
+      "dl": {
+        "size_bytes": 304466208,
+        "sha256": "05bf28a1fdb3ffe9d111e88303631eb38dc4bb8392f66d015fccfa3fba3f937e",
+        "url": "https://huggingface.co/tiiuae/Falcon-H1-0.5B-Instruct-GGUF/resolve/9bf0c2d4391cf4850aa62bfee1d8fe71afba8be2/Falcon-H1-0.5B-Instruct-Q4_0.gguf"
+      },
+      "gpu": {
+        "tag": "a_falcon_h1_gpu",
+        "status": "FAIL",
+        "exit_code": 1,
+        "decode_tok_s": null,
+        "prefill_tok_s": null,
+        "ttft_ms": null,
+        "load_ms": null,
+        "rss_mib": null,
+        "vram_delta_mib": null,
+        "swap_delta_mib": null,
+        "repack_native_q40_tensors": null,
+        "repack_native_q4k_tensors": null,
+        "repack_skipped_reason": null,
+        "gen_tokens_head_8": null,
+        "gen_tokens_sha256_16": null,
+        "logits_topk": [],
+        "stderr_head": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nload failed: missing required tensor 'blk.0.ffn_norm.weight'",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nload failed: missing required tensor 'blk.0.ffn_norm.weight'"
+      },
+      "cpu": {
+        "tag": "a_falcon_h1_cpu",
+        "status": "FAIL",
+        "exit_code": 1,
+        "decode_tok_s": null,
+        "prefill_tok_s": null,
+        "ttft_ms": null,
+        "load_ms": null,
+        "rss_mib": null,
+        "vram_delta_mib": null,
+        "swap_delta_mib": null,
+        "repack_native_q40_tensors": null,
+        "repack_native_q4k_tensors": null,
+        "repack_skipped_reason": null,
+        "gen_tokens_head_8": null,
+        "gen_tokens_sha256_16": null,
+        "logits_topk": [],
+        "stderr_head": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nload failed: missing required tensor 'blk.0.ffn_norm.weight'",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nload failed: missing required tensor 'blk.0.ffn_norm.weight'"
+      },
+      "gpu_vs_cpu_exact": false,
+      "status": "FAIL"
+    },
+    {
+      "key": "granitehybrid",
+      "gguf_arch": "granitehybrid",
+      "group": "mamba2_attn_hybrid",
+      "repo": "ibm-granite/granite-4.0-h-micro-GGUF",
+      "rev": "4a3531463f3d8d2294ee6f629e2f691f15f8f5c3",
+      "filename": "granite-4.0-h-micro-Q4_0.gguf",
+      "quant": "Q4_0",
+      "dl": {
+        "size_bytes": 1855516320,
+        "sha256": "a7879163f9fdd4bc61d3f7d377c41ae3309b983fb70a11db57b02bf7237a209b",
+        "url": "https://huggingface.co/ibm-granite/granite-4.0-h-micro-GGUF/resolve/4a3531463f3d8d2294ee6f629e2f691f15f8f5c3/granite-4.0-h-micro-Q4_0.gguf"
+      },
+      "gpu": {
+        "tag": "a_granitehybrid_gpu",
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 72.1834,
+        "prefill_tok_s": 1248.11,
+        "ttft_ms": 51.2773,
+        "load_ms": 596.293,
+        "rss_mib": 479.758,
+        "vram_delta_mib": 2122,
+        "swap_delta_mib": 0,
+        "repack_native_q40_tensors": 0,
+        "repack_native_q4k_tensors": 0,
+        "repack_skipped_reason": "not_requested",
+        "gen_tokens_head_8": [
+          13,
+          100257,
+          100257,
+          100258,
+          100260,
+          68,
+          11,
+          323
+        ],
+        "gen_tokens_sha256_16": "3a0a5132bf36f6bc",
+        "logits_topk": [],
+        "stderr_head": "",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      },
+      "cpu": {
+        "tag": "a_granitehybrid_cpu",
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 3.32538,
+        "prefill_tok_s": 10.2547,
+        "ttft_ms": 6241.05,
+        "load_ms": 23.4217,
+        "rss_mib": 2168.26,
+        "vram_delta_mib": 0,
+        "swap_delta_mib": 0,
+        "repack_native_q40_tensors": 0,
+        "repack_native_q4k_tensors": 0,
+        "repack_skipped_reason": "not_requested",
+        "gen_tokens_head_8": [
+          13,
+          100257,
+          100257,
+          100258,
+          100260,
+          68,
+          11,
+          323
+        ],
+        "gen_tokens_sha256_16": "3a0a5132bf36f6bc",
+        "logits_topk": [],
+        "stderr_head": "",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      },
+      "gpu_vs_cpu_exact": true,
+      "status": "OK"
+    },
+    {
+      "key": "plamo2",
+      "gguf_arch": "plamo2",
+      "group": "mamba2_attn_hybrid_w2",
+      "repo": "mmnga/plamo-2-1b-gguf",
+      "rev": "aaaa8e55117b528f5633822bab0c5c41e5f09757",
+      "filename": "plamo-2-1b-Q4_0.gguf",
+      "quant": "Q4_0",
+      "dl": {
+        "size_bytes": 782666304,
+        "sha256": "8a25e686d3c8e3e13f483cdd68e4fb18ca937a492f58fabbb2f72ea3c430e1f8",
+        "url": "https://huggingface.co/mmnga/plamo-2-1b-gguf/resolve/aaaa8e55117b528f5633822bab0c5c41e5f09757/plamo-2-1b-Q4_0.gguf"
+      },
+      "gpu": {
+        "tag": "a_plamo2_gpu",
+        "status": "FAIL",
+        "exit_code": 1,
+        "decode_tok_s": null,
+        "prefill_tok_s": null,
+        "ttft_ms": null,
+        "load_ms": null,
+        "rss_mib": null,
+        "vram_delta_mib": null,
+        "swap_delta_mib": null,
+        "repack_native_q40_tensors": null,
+        "repack_native_q4k_tensors": null,
+        "repack_skipped_reason": null,
+        "gen_tokens_head_8": null,
+        "gen_tokens_sha256_16": null,
+        "logits_topk": [],
+        "stderr_head": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nload failed: missing required tensor 'blk.0.ssm_dt_norm.weight'",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nload failed: missing required tensor 'blk.0.ssm_dt_norm.weight'"
+      },
+      "cpu": {
+        "tag": "a_plamo2_cpu",
+        "status": "FAIL",
+        "exit_code": 1,
+        "decode_tok_s": null,
+        "prefill_tok_s": null,
+        "ttft_ms": null,
+        "load_ms": null,
+        "rss_mib": null,
+        "vram_delta_mib": null,
+        "swap_delta_mib": null,
+        "repack_native_q40_tensors": null,
+        "repack_native_q4k_tensors": null,
+        "repack_skipped_reason": null,
+        "gen_tokens_head_8": null,
+        "gen_tokens_sha256_16": null,
+        "logits_topk": [],
+        "stderr_head": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nload failed: missing required tensor 'blk.0.ssm_dt_norm.weight'",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nload failed: missing required tensor 'blk.0.ssm_dt_norm.weight'"
+      },
+      "gpu_vs_cpu_exact": false,
+      "status": "FAIL"
+    },
+    {
+      "key": "rwkv6",
+      "gguf_arch": "rwkv6",
+      "group": "rwkv_wkv6",
+      "repo": "mradermacher/rwkv-6-world-1b6-GGUF",
+      "rev": "ee849b0695764084e9650c5e8c4129acacf43bc3",
+      "filename": "rwkv-6-world-1b6.Q4_K_M.gguf",
+      "quant": "Q4_K_M",
+      "dl": {
+        "size_bytes": 1014361024,
+        "sha256": "ec297ea0459a83b3c40e7edf61040fdc437a4a5890351f64798d0de478969c0f",
+        "url": "https://huggingface.co/mradermacher/rwkv-6-world-1b6-GGUF/resolve/ee849b0695764084e9650c5e8c4129acacf43bc3/rwkv-6-world-1b6.Q4_K_M.gguf"
+      },
+      "gpu": {
+        "tag": "a_rwkv6_gpu",
+        "status": "FAIL",
+        "exit_code": 1,
+        "decode_tok_s": null,
+        "prefill_tok_s": null,
+        "ttft_ms": null,
+        "load_ms": null,
+        "rss_mib": null,
+        "vram_delta_mib": null,
+        "swap_delta_mib": null,
+        "repack_native_q40_tensors": null,
+        "repack_native_q4k_tensors": null,
+        "repack_skipped_reason": null,
+        "gen_tokens_head_8": null,
+        "gen_tokens_sha256_16": null,
+        "logits_topk": [],
+        "stderr_head": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nload failed: missing required tensor 'blk.0.ffn_norm.weight'",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nload failed: missing required tensor 'blk.0.ffn_norm.weight'"
+      },
+      "cpu": {
+        "tag": "a_rwkv6_cpu",
+        "status": "FAIL",
+        "exit_code": 1,
+        "decode_tok_s": null,
+        "prefill_tok_s": null,
+        "ttft_ms": null,
+        "load_ms": null,
+        "rss_mib": null,
+        "vram_delta_mib": null,
+        "swap_delta_mib": null,
+        "repack_native_q40_tensors": null,
+        "repack_native_q4k_tensors": null,
+        "repack_skipped_reason": null,
+        "gen_tokens_head_8": null,
+        "gen_tokens_sha256_16": null,
+        "logits_topk": [],
+        "stderr_head": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nload failed: missing required tensor 'blk.0.ffn_norm.weight'",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nload failed: missing required tensor 'blk.0.ffn_norm.weight'"
+      },
+      "gpu_vs_cpu_exact": false,
+      "status": "FAIL"
+    },
+    {
+      "key": "rwkv7",
+      "gguf_arch": "rwkv7",
+      "group": "rwkv_wkv7",
+      "repo": "mradermacher/rwkv7-0.1B-g1-GGUF",
+      "rev": "f93aaafdb5ec6b7d2c4ad6928681de67090e7699",
+      "filename": "rwkv7-0.1B-g1.Q4_K_M.gguf",
+      "quant": "Q4_K_M",
+      "dl": {
+        "size_bytes": 132549824,
+        "sha256": "4b271491962023df90ef12d05d0020d0f0d569b80d2cb244ce9423673a2ec9a3",
+        "url": "https://huggingface.co/mradermacher/rwkv7-0.1B-g1-GGUF/resolve/f93aaafdb5ec6b7d2c4ad6928681de67090e7699/rwkv7-0.1B-g1.Q4_K_M.gguf"
+      },
+      "gpu": {
+        "tag": "a_rwkv7_gpu",
+        "status": "FAIL",
+        "exit_code": 1,
+        "decode_tok_s": null,
+        "prefill_tok_s": null,
+        "ttft_ms": null,
+        "load_ms": null,
+        "rss_mib": null,
+        "vram_delta_mib": null,
+        "swap_delta_mib": null,
+        "repack_native_q40_tensors": null,
+        "repack_native_q4k_tensors": null,
+        "repack_skipped_reason": null,
+        "gen_tokens_head_8": null,
+        "gen_tokens_sha256_16": null,
+        "logits_topk": [],
+        "stderr_head": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nload failed: missing required tensor 'blk.0.ffn_norm.weight'",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nload failed: missing required tensor 'blk.0.ffn_norm.weight'"
+      },
+      "cpu": {
+        "tag": "a_rwkv7_cpu",
+        "status": "FAIL",
+        "exit_code": 1,
+        "decode_tok_s": null,
+        "prefill_tok_s": null,
+        "ttft_ms": null,
+        "load_ms": null,
+        "rss_mib": null,
+        "vram_delta_mib": null,
+        "swap_delta_mib": null,
+        "repack_native_q40_tensors": null,
+        "repack_native_q4k_tensors": null,
+        "repack_skipped_reason": null,
+        "gen_tokens_head_8": null,
+        "gen_tokens_sha256_16": null,
+        "logits_topk": [],
+        "stderr_head": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nload failed: missing required tensor 'blk.0.ffn_norm.weight'",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nload failed: missing required tensor 'blk.0.ffn_norm.weight'"
+      },
+      "gpu_vs_cpu_exact": false,
+      "status": "FAIL"
+    },
+    {
+      "key": "ernie4_5",
+      "gguf_arch": "ernie4_5",
+      "group": "dense_w2",
+      "repo": "unsloth/ERNIE-4.5-0.3B-PT-GGUF",
+      "rev": "32b9743ef4cb56af53d71a6ab4b822d191ccb4fc",
+      "filename": "ERNIE-4.5-0.3B-PT-Q4_0.gguf",
+      "quant": "Q4_0",
+      "dl": {
+        "size_bytes": 232738272,
+        "sha256": "95acb8aaac992e3637bced4722ab4d4072b5381b6cd92eabf003d7c5f059a145",
+        "url": "https://huggingface.co/unsloth/ERNIE-4.5-0.3B-PT-GGUF/resolve/32b9743ef4cb56af53d71a6ab4b822d191ccb4fc/ERNIE-4.5-0.3B-PT-Q4_0.gguf"
+      },
+      "gpu": {
+        "tag": "a_ernie4_5_gpu",
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 229.273,
+        "prefill_tok_s": 4882.33,
+        "ttft_ms": 13.1085,
+        "load_ms": 100.642,
+        "rss_mib": 623.984,
+        "vram_delta_mib": 258,
+        "swap_delta_mib": 0,
+        "repack_native_q40_tensors": 0,
+        "repack_native_q4k_tensors": 0,
+        "repack_skipped_reason": "not_requested",
+        "gen_tokens_head_8": [
+          93919,
+          23,
+          342,
+          93949,
+          1192,
+          93949,
+          1192,
+          93949
+        ],
+        "gen_tokens_sha256_16": "0679e70604c6312f",
+        "logits_topk": [],
+        "stderr_head": "",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      },
+      "cpu": {
+        "tag": "a_ernie4_5_cpu",
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 62.0694,
+        "prefill_tok_s": 140.063,
+        "ttft_ms": 456.937,
+        "load_ms": 16.5251,
+        "rss_mib": 509.562,
+        "vram_delta_mib": 0,
+        "swap_delta_mib": 0,
+        "repack_native_q40_tensors": 0,
+        "repack_native_q4k_tensors": 0,
+        "repack_skipped_reason": "not_requested",
+        "gen_tokens_head_8": [
+          93919,
+          23,
+          342,
+          93949,
+          1192,
+          93949,
+          1192,
+          93949
+        ],
+        "gen_tokens_sha256_16": "0679e70604c6312f",
+        "logits_topk": [],
+        "stderr_head": "",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      },
+      "gpu_vs_cpu_exact": true,
+      "status": "OK"
+    }
+  ],
+  "part_b_olmoe_logits_topk": {
+    "status": "PASS",
+    "runs": {
+      "no_ec_off": {
+        "tag": "b_no_ec_off",
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 32.1263,
+        "prefill_tok_s": 80.5925,
+        "ttft_ms": 794.118,
+        "load_ms": 89.1765,
+        "rss_mib": 4344.73,
+        "vram_delta_mib": 388,
+        "swap_delta_mib": 0,
+        "repack_native_q40_tensors": 0,
+        "repack_native_q4k_tensors": 0,
+        "repack_skipped_reason": "not_requested",
+        "gen_tokens_head_8": [
+          272,
+          85,
+          621,
+          61,
+          1669,
+          1766,
+          1863,
+          1095
+        ],
+        "gen_tokens_sha256_16": "5b9ee23e33b8489a",
+        "logits_topk": [
+          {
+            "step": 0,
+            "margin": 0.545175,
+            "top": [
+              {
+                "id": 272,
+                "logit": 6.80985
+              },
+              {
+                "id": 61,
+                "logit": 6.26468
+              },
+              {
+                "id": 10,
+                "logit": 6.20582
+              },
+              {
+                "id": 296,
+                "logit": 6.03339
+              },
+              {
+                "id": 187,
+                "logit": 6.00606
+              }
+            ]
+          },
+          {
+            "step": 1,
+            "margin": 0.0301409,
+            "top": [
+              {
+                "id": 85,
+                "logit": 5.74509
+              },
+              {
+                "id": 61,
+                "logit": 5.71495
+              },
+              {
+                "id": 72,
+                "logit": 5.62004
+              },
+              {
+                "id": 10,
+                "logit": 5.51276
+              },
+              {
+                "id": 9485,
+                "logit": 5.28665
+              }
+            ]
+          }
+        ],
+        "stderr_head": "",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      },
+      "no_ec_native": {
+        "tag": "b_no_ec_native",
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 48.4281,
+        "prefill_tok_s": 133.131,
+        "ttft_ms": 480.729,
+        "load_ms": 1046.94,
+        "rss_mib": 3926.09,
+        "vram_delta_mib": 388,
+        "swap_delta_mib": 0,
+        "repack_native_q40_tensors": 48,
+        "repack_native_q4k_tensors": 0,
+        "repack_skipped_reason": "none",
+        "gen_tokens_head_8": [
+          272,
+          61,
+          1669,
+          1766,
+          1863,
+          1095,
+          83,
+          546
+        ],
+        "gen_tokens_sha256_16": "fcf47d8ec4d3e77c",
+        "logits_topk": [
+          {
+            "step": 0,
+            "margin": 0.560177,
+            "top": [
+              {
+                "id": 272,
+                "logit": 6.83966
+              },
+              {
+                "id": 61,
+                "logit": 6.27948
+              },
+              {
+                "id": 10,
+                "logit": 6.14482
+              },
+              {
+                "id": 296,
+                "logit": 6.0969
+              },
+              {
+                "id": 187,
+                "logit": 6.06153
+              }
+            ]
+          },
+          {
+            "step": 1,
+            "margin": 0.0670881,
+            "top": [
+              {
+                "id": 61,
+                "logit": 5.77063
+              },
+              {
+                "id": 85,
+                "logit": 5.70354
+              },
+              {
+                "id": 72,
+                "logit": 5.56457
+              },
+              {
+                "id": 10,
+                "logit": 5.49941
+              },
+              {
+                "id": 9485,
+                "logit": 5.17119
+              }
+            ]
+          }
+        ],
+        "stderr_head": "",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nrepack: repack tensor leaf_0 with q4_0_8x8"
+      },
+      "ec256_off": {
+        "tag": "b_ec256_off",
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 33.0009,
+        "prefill_tok_s": 77.7546,
+        "ttft_ms": 823.102,
+        "load_ms": 83.6966,
+        "rss_mib": 3776.04,
+        "vram_delta_mib": 1254,
+        "swap_delta_mib": 0,
+        "repack_native_q40_tensors": 0,
+        "repack_native_q4k_tensors": 0,
+        "repack_skipped_reason": "not_requested",
+        "gen_tokens_head_8": [
+          272,
+          61,
+          1669,
+          1766,
+          1863,
+          1095,
+          83,
+          546
+        ],
+        "gen_tokens_sha256_16": "fcf47d8ec4d3e77c",
+        "logits_topk": [
+          {
+            "step": 0,
+            "margin": 0.545175,
+            "top": [
+              {
+                "id": 272,
+                "logit": 6.80985
+              },
+              {
+                "id": 61,
+                "logit": 6.26468
+              },
+              {
+                "id": 10,
+                "logit": 6.20582
+              },
+              {
+                "id": 296,
+                "logit": 6.03339
+              },
+              {
+                "id": 187,
+                "logit": 6.00606
+              }
+            ]
+          },
+          {
+            "step": 1,
+            "margin": 0.175938,
+            "top": [
+              {
+                "id": 61,
+                "logit": 5.81645
+              },
+              {
+                "id": 85,
+                "logit": 5.64051
+              },
+              {
+                "id": 10,
+                "logit": 5.56475
+              },
+              {
+                "id": 72,
+                "logit": 5.55169
+              },
+              {
+                "id": 9485,
+                "logit": 5.29325
+              }
+            ]
+          }
+        ],
+        "stderr_head": "",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+      },
+      "ec256_native": {
+        "tag": "b_ec256_native",
+        "status": "OK",
+        "exit_code": 0,
+        "decode_tok_s": 47.1957,
+        "prefill_tok_s": 132.075,
+        "ttft_ms": 484.572,
+        "load_ms": 965.443,
+        "rss_mib": 4140.66,
+        "vram_delta_mib": 1254,
+        "swap_delta_mib": 0,
+        "repack_native_q40_tensors": 48,
+        "repack_native_q4k_tensors": 0,
+        "repack_skipped_reason": "none",
+        "gen_tokens_head_8": [
+          272,
+          61,
+          1669,
+          1766,
+          1863,
+          1095,
+          83,
+          546
+        ],
+        "gen_tokens_sha256_16": "fcf47d8ec4d3e77c",
+        "logits_topk": [
+          {
+            "step": 0,
+            "margin": 0.560177,
+            "top": [
+              {
+                "id": 272,
+                "logit": 6.83966
+              },
+              {
+                "id": 61,
+                "logit": 6.27948
+              },
+              {
+                "id": 10,
+                "logit": 6.14482
+              },
+              {
+                "id": 296,
+                "logit": 6.0969
+              },
+              {
+                "id": 187,
+                "logit": 6.06153
+              }
+            ]
+          },
+          {
+            "step": 1,
+            "margin": 0.0819383,
+            "top": [
+              {
+                "id": 61,
+                "logit": 5.76484
+              },
+              {
+                "id": 85,
+                "logit": 5.6829
+              },
+              {
+                "id": 72,
+                "logit": 5.57478
+              },
+              {
+                "id": 10,
+                "logit": 5.50276
+              },
+              {
+                "id": 9485,
+                "logit": 5.15041
+              }
+            ]
+          }
+        ],
+        "stderr_head": "",
+        "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nrepack: repack tensor leaf_0 with q4_0_8x8"
+      }
+    }
+  },
+  "part_c_d04_q40_q4k": [
+    {
+      "key": "qwen2_q40",
+      "variant": "no_ec",
+      "mode": "cpu",
+      "exact_off_vs_native": true,
+      "exact_off_vs_ggml": true,
+      "exact_native_vs_pr33386": true,
+      "arms": {
+        "off": {
+          "tag": "c_qwen2_q40_no_ec_off",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 50.5872,
+          "prefill_tok_s": 113.509,
+          "ttft_ms": 563.832,
+          "load_ms": 40.9218,
+          "rss_mib": 627.07,
+          "vram_delta_mib": 0,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "not_requested",
+          "gen_tokens_head_8": [
+            1669,
+            1766,
+            1863,
+            1960,
+            2057,
+            2154,
+            2251,
+            2348
+          ],
+          "gen_tokens_sha256_16": "126b3d8cc5aef10e",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.0831337,
+              "top": [
+                {
+                  "id": 1669,
+                  "logit": 12.9346
+                },
+                {
+                  "id": 220,
+                  "logit": 12.8515
+                },
+                {
+                  "id": 256,
+                  "logit": 12.1966
+                },
+                {
+                  "id": 262,
+                  "logit": 11.9547
+                },
+                {
+                  "id": 284,
+                  "logit": 11.9105
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.191393,
+              "top": [
+                {
+                  "id": 1766,
+                  "logit": 13.2302
+                },
+                {
+                  "id": 220,
+                  "logit": 13.0388
+                },
+                {
+                  "id": 4094,
+                  "logit": 13.0256
+                },
+                {
+                  "id": 2647,
+                  "logit": 12.36
+                },
+                {
+                  "id": 6923,
+                  "logit": 12.0306
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+        },
+        "native": {
+          "tag": "c_qwen2_q40_no_ec_native",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 46.5498,
+          "prefill_tok_s": 110.795,
+          "ttft_ms": 577.645,
+          "load_ms": 35.4736,
+          "rss_mib": 627.332,
+          "vram_delta_mib": 0,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "no_candidates",
+          "gen_tokens_head_8": [
+            1669,
+            1766,
+            1863,
+            1960,
+            2057,
+            2154,
+            2251,
+            2348
+          ],
+          "gen_tokens_sha256_16": "126b3d8cc5aef10e",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.0831337,
+              "top": [
+                {
+                  "id": 1669,
+                  "logit": 12.9346
+                },
+                {
+                  "id": 220,
+                  "logit": 12.8515
+                },
+                {
+                  "id": 256,
+                  "logit": 12.1966
+                },
+                {
+                  "id": 262,
+                  "logit": 11.9547
+                },
+                {
+                  "id": 284,
+                  "logit": 11.9105
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.191393,
+              "top": [
+                {
+                  "id": 1766,
+                  "logit": 13.2302
+                },
+                {
+                  "id": 220,
+                  "logit": 13.0388
+                },
+                {
+                  "id": 4094,
+                  "logit": 13.0256
+                },
+                {
+                  "id": 2647,
+                  "logit": 12.36
+                },
+                {
+                  "id": 6923,
+                  "logit": 12.0306
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+        },
+        "ggml_repack": {
+          "tag": "c_qwen2_q40_no_ec_ggml_repack",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 48.6396,
+          "prefill_tok_s": 110.772,
+          "ttft_ms": 577.764,
+          "load_ms": 37.3251,
+          "rss_mib": 627.152,
+          "vram_delta_mib": 0,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "no_candidates",
+          "gen_tokens_head_8": [
+            1669,
+            1766,
+            1863,
+            1960,
+            2057,
+            2154,
+            2251,
+            2348
+          ],
+          "gen_tokens_sha256_16": "126b3d8cc5aef10e",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.0831337,
+              "top": [
+                {
+                  "id": 1669,
+                  "logit": 12.9346
+                },
+                {
+                  "id": 220,
+                  "logit": 12.8515
+                },
+                {
+                  "id": 256,
+                  "logit": 12.1966
+                },
+                {
+                  "id": 262,
+                  "logit": 11.9547
+                },
+                {
+                  "id": 284,
+                  "logit": 11.9105
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.191393,
+              "top": [
+                {
+                  "id": 1766,
+                  "logit": 13.2302
+                },
+                {
+                  "id": 220,
+                  "logit": 13.0388
+                },
+                {
+                  "id": 4094,
+                  "logit": 13.0256
+                },
+                {
+                  "id": 2647,
+                  "logit": 12.36
+                },
+                {
+                  "id": 6923,
+                  "logit": 12.0306
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+        },
+        "pr33386_repack": {
+          "tag": "c_qwen2_q40_no_ec_pr33386",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 50.2739,
+          "prefill_tok_s": 112.544,
+          "ttft_ms": 568.668,
+          "load_ms": 36.8395,
+          "rss_mib": 627.309,
+          "vram_delta_mib": 0,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "no_candidates",
+          "gen_tokens_head_8": [
+            1669,
+            1766,
+            1863,
+            1960,
+            2057,
+            2154,
+            2251,
+            2348
+          ],
+          "gen_tokens_sha256_16": "126b3d8cc5aef10e",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.0831337,
+              "top": [
+                {
+                  "id": 1669,
+                  "logit": 12.9346
+                },
+                {
+                  "id": 220,
+                  "logit": 12.8515
+                },
+                {
+                  "id": 256,
+                  "logit": 12.1966
+                },
+                {
+                  "id": 262,
+                  "logit": 11.9547
+                },
+                {
+                  "id": 284,
+                  "logit": 11.9105
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.191393,
+              "top": [
+                {
+                  "id": 1766,
+                  "logit": 13.2302
+                },
+                {
+                  "id": 220,
+                  "logit": 13.0388
+                },
+                {
+                  "id": 4094,
+                  "logit": 13.0256
+                },
+                {
+                  "id": 2647,
+                  "logit": 12.36
+                },
+                {
+                  "id": 6923,
+                  "logit": 12.0306
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend_pr33386/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend_pr33386/libggml-cpu.so"
+        }
+      }
+    },
+    {
+      "key": "qwen2_q4km",
+      "variant": "no_ec",
+      "mode": "cpu",
+      "exact_off_vs_native": true,
+      "exact_off_vs_ggml": true,
+      "exact_native_vs_pr33386": true,
+      "arms": {
+        "off": {
+          "tag": "c_qwen2_q4km_no_ec_off",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 49.9744,
+          "prefill_tok_s": 119.702,
+          "ttft_ms": 534.659,
+          "load_ms": 35.821,
+          "rss_mib": 673.812,
+          "vram_delta_mib": 0,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "not_requested",
+          "gen_tokens_head_8": [
+            1669,
+            1766,
+            1863,
+            1960,
+            2057,
+            2154,
+            2251,
+            2348
+          ],
+          "gen_tokens_sha256_16": "126b3d8cc5aef10e",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.821588,
+              "top": [
+                {
+                  "id": 1669,
+                  "logit": 13.589
+                },
+                {
+                  "id": 220,
+                  "logit": 12.7674
+                },
+                {
+                  "id": 284,
+                  "logit": 12.3858
+                },
+                {
+                  "id": 549,
+                  "logit": 12.1198
+                },
+                {
+                  "id": 256,
+                  "logit": 11.8122
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 1.66821,
+              "top": [
+                {
+                  "id": 1766,
+                  "logit": 14.3306
+                },
+                {
+                  "id": 220,
+                  "logit": 12.6624
+                },
+                {
+                  "id": 6923,
+                  "logit": 12.3335
+                },
+                {
+                  "id": 4081,
+                  "logit": 12.1784
+                },
+                {
+                  "id": 2647,
+                  "logit": 11.3615
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+        },
+        "native": {
+          "tag": "c_qwen2_q4km_no_ec_native",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 42.4399,
+          "prefill_tok_s": 109.126,
+          "ttft_ms": 586.476,
+          "load_ms": 34.5482,
+          "rss_mib": 673.898,
+          "vram_delta_mib": 0,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "no_candidates",
+          "gen_tokens_head_8": [
+            1669,
+            1766,
+            1863,
+            1960,
+            2057,
+            2154,
+            2251,
+            2348
+          ],
+          "gen_tokens_sha256_16": "126b3d8cc5aef10e",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.821588,
+              "top": [
+                {
+                  "id": 1669,
+                  "logit": 13.589
+                },
+                {
+                  "id": 220,
+                  "logit": 12.7674
+                },
+                {
+                  "id": 284,
+                  "logit": 12.3858
+                },
+                {
+                  "id": 549,
+                  "logit": 12.1198
+                },
+                {
+                  "id": 256,
+                  "logit": 11.8122
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 1.66821,
+              "top": [
+                {
+                  "id": 1766,
+                  "logit": 14.3306
+                },
+                {
+                  "id": 220,
+                  "logit": 12.6624
+                },
+                {
+                  "id": 6923,
+                  "logit": 12.3335
+                },
+                {
+                  "id": 4081,
+                  "logit": 12.1784
+                },
+                {
+                  "id": 2647,
+                  "logit": 11.3615
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+        },
+        "ggml_repack": {
+          "tag": "c_qwen2_q4km_no_ec_ggml_repack",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 48.6789,
+          "prefill_tok_s": 116.226,
+          "ttft_ms": 550.652,
+          "load_ms": 38.1667,
+          "rss_mib": 673.73,
+          "vram_delta_mib": 0,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "no_candidates",
+          "gen_tokens_head_8": [
+            1669,
+            1766,
+            1863,
+            1960,
+            2057,
+            2154,
+            2251,
+            2348
+          ],
+          "gen_tokens_sha256_16": "126b3d8cc5aef10e",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.821588,
+              "top": [
+                {
+                  "id": 1669,
+                  "logit": 13.589
+                },
+                {
+                  "id": 220,
+                  "logit": 12.7674
+                },
+                {
+                  "id": 284,
+                  "logit": 12.3858
+                },
+                {
+                  "id": 549,
+                  "logit": 12.1198
+                },
+                {
+                  "id": 256,
+                  "logit": 11.8122
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 1.66821,
+              "top": [
+                {
+                  "id": 1766,
+                  "logit": 14.3306
+                },
+                {
+                  "id": 220,
+                  "logit": 12.6624
+                },
+                {
+                  "id": 6923,
+                  "logit": 12.3335
+                },
+                {
+                  "id": 4081,
+                  "logit": 12.1784
+                },
+                {
+                  "id": 2647,
+                  "logit": 11.3615
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+        },
+        "pr33386_repack": {
+          "tag": "c_qwen2_q4km_no_ec_pr33386",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 50.1557,
+          "prefill_tok_s": 115.141,
+          "ttft_ms": 555.842,
+          "load_ms": 35.3193,
+          "rss_mib": 673.895,
+          "vram_delta_mib": 0,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "no_candidates",
+          "gen_tokens_head_8": [
+            1669,
+            1766,
+            1863,
+            1960,
+            2057,
+            2154,
+            2251,
+            2348
+          ],
+          "gen_tokens_sha256_16": "126b3d8cc5aef10e",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.821588,
+              "top": [
+                {
+                  "id": 1669,
+                  "logit": 13.589
+                },
+                {
+                  "id": 220,
+                  "logit": 12.7674
+                },
+                {
+                  "id": 284,
+                  "logit": 12.3858
+                },
+                {
+                  "id": 549,
+                  "logit": 12.1198
+                },
+                {
+                  "id": 256,
+                  "logit": 11.8122
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 1.66821,
+              "top": [
+                {
+                  "id": 1766,
+                  "logit": 14.3306
+                },
+                {
+                  "id": 220,
+                  "logit": 12.6624
+                },
+                {
+                  "id": 6923,
+                  "logit": 12.3335
+                },
+                {
+                  "id": 4081,
+                  "logit": 12.1784
+                },
+                {
+                  "id": 2647,
+                  "logit": 11.3615
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend_pr33386/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend_pr33386/libggml-cpu.so"
+        }
+      }
+    },
+    {
+      "key": "olmoe_q40",
+      "variant": "no_ec",
+      "mode": "moe-cpu",
+      "exact_off_vs_native": false,
+      "exact_off_vs_ggml": false,
+      "exact_native_vs_pr33386": false,
+      "arms": {
+        "off": {
+          "tag": "c_olmoe_q40_no_ec_off",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 32.3629,
+          "prefill_tok_s": 80.8315,
+          "ttft_ms": 791.77,
+          "load_ms": 84.6242,
+          "rss_mib": 3829.77,
+          "vram_delta_mib": 388,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "not_requested",
+          "gen_tokens_head_8": [
+            272,
+            85,
+            621,
+            61,
+            1669,
+            1766,
+            1863,
+            1095
+          ],
+          "gen_tokens_sha256_16": "41d43009a7052924",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.545175,
+              "top": [
+                {
+                  "id": 272,
+                  "logit": 6.80985
+                },
+                {
+                  "id": 61,
+                  "logit": 6.26468
+                },
+                {
+                  "id": 10,
+                  "logit": 6.20582
+                },
+                {
+                  "id": 296,
+                  "logit": 6.03339
+                },
+                {
+                  "id": 187,
+                  "logit": 6.00606
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.0301409,
+              "top": [
+                {
+                  "id": 85,
+                  "logit": 5.74509
+                },
+                {
+                  "id": 61,
+                  "logit": 5.71495
+                },
+                {
+                  "id": 72,
+                  "logit": 5.62004
+                },
+                {
+                  "id": 10,
+                  "logit": 5.51276
+                },
+                {
+                  "id": 9485,
+                  "logit": 5.28665
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+        },
+        "native": {
+          "tag": "c_olmoe_q40_no_ec_native",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 48.6368,
+          "prefill_tok_s": 130.4,
+          "ttft_ms": 490.798,
+          "load_ms": 1081.42,
+          "rss_mib": 3926.22,
+          "vram_delta_mib": 388,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 48,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "none",
+          "gen_tokens_head_8": [
+            272,
+            61,
+            1669,
+            1766,
+            1863,
+            1095,
+            83,
+            546
+          ],
+          "gen_tokens_sha256_16": "cc1cc4c15e4c6907",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.560177,
+              "top": [
+                {
+                  "id": 272,
+                  "logit": 6.83966
+                },
+                {
+                  "id": 61,
+                  "logit": 6.27948
+                },
+                {
+                  "id": 10,
+                  "logit": 6.14482
+                },
+                {
+                  "id": 296,
+                  "logit": 6.0969
+                },
+                {
+                  "id": 187,
+                  "logit": 6.06153
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.0670881,
+              "top": [
+                {
+                  "id": 61,
+                  "logit": 5.77063
+                },
+                {
+                  "id": 85,
+                  "logit": 5.70354
+                },
+                {
+                  "id": 72,
+                  "logit": 5.56457
+                },
+                {
+                  "id": 10,
+                  "logit": 5.49941
+                },
+                {
+                  "id": 9485,
+                  "logit": 5.17119
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nrepack: repack tensor leaf_0 with q4_0_8x8"
+        },
+        "ggml_repack": {
+          "tag": "c_olmoe_q40_no_ec_ggml_repack",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 38.7406,
+          "prefill_tok_s": 93.7618,
+          "ttft_ms": 682.581,
+          "load_ms": 924.322,
+          "rss_mib": 3921.5,
+          "vram_delta_mib": 388,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "none",
+          "gen_tokens_head_8": [
+            272,
+            85,
+            621,
+            61,
+            990,
+            1087,
+            62,
+            187
+          ],
+          "gen_tokens_sha256_16": "2ba9e17b1d70df7f",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.489633,
+              "top": [
+                {
+                  "id": 272,
+                  "logit": 6.58129
+                },
+                {
+                  "id": 61,
+                  "logit": 6.09166
+                },
+                {
+                  "id": 10,
+                  "logit": 6.0707
+                },
+                {
+                  "id": 187,
+                  "logit": 6.01048
+                },
+                {
+                  "id": 13,
+                  "logit": 5.97735
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.062973,
+              "top": [
+                {
+                  "id": 85,
+                  "logit": 5.67471
+                },
+                {
+                  "id": 61,
+                  "logit": 5.61173
+                },
+                {
+                  "id": 72,
+                  "logit": 5.60775
+                },
+                {
+                  "id": 10,
+                  "logit": 5.5456
+                },
+                {
+                  "id": 187,
+                  "logit": 5.11891
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "blk.14.ffn_gate_exps.weight with q4_0_8x8\nrepack: repack tensor blk.14.ffn_up_exps.weight with q4_0_8x8\nrepack: repack tensor blk.14.ffn_down_exps.weight with q4_0_8x8\nrepack: repack tensor blk.15.ffn_gate_exps.weight with q4_0_8x8\nrepack: repack tensor blk.15.ffn_up_exps.weight with q4_0_8x8\nrepack: repack tensor blk.15.ffn_down_exps.weight with q4_0_8x8\nrepack: repack tensor leaf_0 with q4_0_8x8"
+        },
+        "pr33386_repack": {
+          "tag": "c_olmoe_q40_no_ec_pr33386",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 41.4377,
+          "prefill_tok_s": 95.2356,
+          "ttft_ms": 672.018,
+          "load_ms": 937.348,
+          "rss_mib": 3921.86,
+          "vram_delta_mib": 388,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "none",
+          "gen_tokens_head_8": [
+            272,
+            85,
+            621,
+            61,
+            990,
+            1087,
+            62,
+            187
+          ],
+          "gen_tokens_sha256_16": "2ba9e17b1d70df7f",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.489633,
+              "top": [
+                {
+                  "id": 272,
+                  "logit": 6.58129
+                },
+                {
+                  "id": 61,
+                  "logit": 6.09166
+                },
+                {
+                  "id": 10,
+                  "logit": 6.0707
+                },
+                {
+                  "id": 187,
+                  "logit": 6.01048
+                },
+                {
+                  "id": 13,
+                  "logit": 5.97735
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.062973,
+              "top": [
+                {
+                  "id": 85,
+                  "logit": 5.67471
+                },
+                {
+                  "id": 61,
+                  "logit": 5.61173
+                },
+                {
+                  "id": 72,
+                  "logit": 5.60775
+                },
+                {
+                  "id": 10,
+                  "logit": 5.5456
+                },
+                {
+                  "id": 187,
+                  "logit": 5.11891
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "blk.14.ffn_gate_exps.weight with q4_0_8x8\nrepack: repack tensor blk.14.ffn_up_exps.weight with q4_0_8x8\nrepack: repack tensor blk.14.ffn_down_exps.weight with q4_0_8x8\nrepack: repack tensor blk.15.ffn_gate_exps.weight with q4_0_8x8\nrepack: repack tensor blk.15.ffn_up_exps.weight with q4_0_8x8\nrepack: repack tensor blk.15.ffn_down_exps.weight with q4_0_8x8\nrepack: repack tensor leaf_0 with q4_0_8x8"
+        }
+      }
+    },
+    {
+      "key": "olmoe_q40",
+      "variant": "ec256",
+      "mode": "moe-cpu",
+      "exact_off_vs_native": false,
+      "exact_off_vs_ggml": false,
+      "exact_native_vs_pr33386": false,
+      "arms": {
+        "off": {
+          "tag": "c_olmoe_q40_ec256_off",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 45.8516,
+          "prefill_tok_s": 80.5931,
+          "ttft_ms": 794.113,
+          "load_ms": 87.0022,
+          "rss_mib": 3785.65,
+          "vram_delta_mib": 1254,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "not_requested",
+          "gen_tokens_head_8": [
+            272,
+            61,
+            1669,
+            1766,
+            1863,
+            1095,
+            83,
+            546
+          ],
+          "gen_tokens_sha256_16": "cc1cc4c15e4c6907",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.545175,
+              "top": [
+                {
+                  "id": 272,
+                  "logit": 6.80985
+                },
+                {
+                  "id": 61,
+                  "logit": 6.26468
+                },
+                {
+                  "id": 10,
+                  "logit": 6.20582
+                },
+                {
+                  "id": 296,
+                  "logit": 6.03339
+                },
+                {
+                  "id": 187,
+                  "logit": 6.00606
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.20733,
+              "top": [
+                {
+                  "id": 61,
+                  "logit": 5.77597
+                },
+                {
+                  "id": 10,
+                  "logit": 5.56864
+                },
+                {
+                  "id": 85,
+                  "logit": 5.45209
+                },
+                {
+                  "id": 9485,
+                  "logit": 5.34442
+                },
+                {
+                  "id": 72,
+                  "logit": 5.2042
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+        },
+        "native": {
+          "tag": "c_olmoe_q40_ec256_native",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 55.0418,
+          "prefill_tok_s": 83.8543,
+          "ttft_ms": 763.228,
+          "load_ms": 960.375,
+          "rss_mib": 4365.43,
+          "vram_delta_mib": 1254,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 48,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "none",
+          "gen_tokens_head_8": [
+            272,
+            61,
+            990,
+            1542,
+            61,
+            990,
+            1542,
+            61
+          ],
+          "gen_tokens_sha256_16": "e086efd3d7cec779",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.560177,
+              "top": [
+                {
+                  "id": 272,
+                  "logit": 6.83966
+                },
+                {
+                  "id": 61,
+                  "logit": 6.27948
+                },
+                {
+                  "id": 10,
+                  "logit": 6.14482
+                },
+                {
+                  "id": 296,
+                  "logit": 6.0969
+                },
+                {
+                  "id": 187,
+                  "logit": 6.06153
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.051867,
+              "top": [
+                {
+                  "id": 61,
+                  "logit": 5.75012
+                },
+                {
+                  "id": 85,
+                  "logit": 5.69826
+                },
+                {
+                  "id": 72,
+                  "logit": 5.5524
+                },
+                {
+                  "id": 10,
+                  "logit": 5.50418
+                },
+                {
+                  "id": 9485,
+                  "logit": 5.17327
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nrepack: repack tensor leaf_0 with q4_0_8x8"
+        },
+        "ggml_repack": {
+          "tag": "c_olmoe_q40_ec256_ggml_repack",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 42.3186,
+          "prefill_tok_s": 88.0996,
+          "ttft_ms": 726.45,
+          "load_ms": 937.211,
+          "rss_mib": 4359.07,
+          "vram_delta_mib": 1254,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "none",
+          "gen_tokens_head_8": [
+            272,
+            85,
+            621,
+            61,
+            990,
+            1087,
+            62,
+            187
+          ],
+          "gen_tokens_sha256_16": "27bc5df6f6105774",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.489633,
+              "top": [
+                {
+                  "id": 272,
+                  "logit": 6.58129
+                },
+                {
+                  "id": 61,
+                  "logit": 6.09166
+                },
+                {
+                  "id": 10,
+                  "logit": 6.0707
+                },
+                {
+                  "id": 187,
+                  "logit": 6.01048
+                },
+                {
+                  "id": 13,
+                  "logit": 5.97735
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.0156546,
+              "top": [
+                {
+                  "id": 85,
+                  "logit": 5.6304
+                },
+                {
+                  "id": 61,
+                  "logit": 5.61474
+                },
+                {
+                  "id": 72,
+                  "logit": 5.57984
+                },
+                {
+                  "id": 10,
+                  "logit": 5.54664
+                },
+                {
+                  "id": 187,
+                  "logit": 5.10747
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "blk.14.ffn_gate_exps.weight with q4_0_8x8\nrepack: repack tensor blk.14.ffn_up_exps.weight with q4_0_8x8\nrepack: repack tensor blk.14.ffn_down_exps.weight with q4_0_8x8\nrepack: repack tensor blk.15.ffn_gate_exps.weight with q4_0_8x8\nrepack: repack tensor blk.15.ffn_up_exps.weight with q4_0_8x8\nrepack: repack tensor blk.15.ffn_down_exps.weight with q4_0_8x8\nrepack: repack tensor leaf_0 with q4_0_8x8"
+        },
+        "pr33386_repack": {
+          "tag": "c_olmoe_q40_ec256_pr33386",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 45.1783,
+          "prefill_tok_s": 97.4855,
+          "ttft_ms": 656.508,
+          "load_ms": 930.374,
+          "rss_mib": 4359.69,
+          "vram_delta_mib": 1254,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "none",
+          "gen_tokens_head_8": [
+            272,
+            85,
+            621,
+            61,
+            990,
+            1087,
+            62,
+            187
+          ],
+          "gen_tokens_sha256_16": "27bc5df6f6105774",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.489633,
+              "top": [
+                {
+                  "id": 272,
+                  "logit": 6.58129
+                },
+                {
+                  "id": 61,
+                  "logit": 6.09166
+                },
+                {
+                  "id": 10,
+                  "logit": 6.0707
+                },
+                {
+                  "id": 187,
+                  "logit": 6.01048
+                },
+                {
+                  "id": 13,
+                  "logit": 5.97735
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.0156546,
+              "top": [
+                {
+                  "id": 85,
+                  "logit": 5.6304
+                },
+                {
+                  "id": 61,
+                  "logit": 5.61474
+                },
+                {
+                  "id": 72,
+                  "logit": 5.57984
+                },
+                {
+                  "id": 10,
+                  "logit": 5.54664
+                },
+                {
+                  "id": 187,
+                  "logit": 5.10747
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "blk.14.ffn_gate_exps.weight with q4_0_8x8\nrepack: repack tensor blk.14.ffn_up_exps.weight with q4_0_8x8\nrepack: repack tensor blk.14.ffn_down_exps.weight with q4_0_8x8\nrepack: repack tensor blk.15.ffn_gate_exps.weight with q4_0_8x8\nrepack: repack tensor blk.15.ffn_up_exps.weight with q4_0_8x8\nrepack: repack tensor blk.15.ffn_down_exps.weight with q4_0_8x8\nrepack: repack tensor leaf_0 with q4_0_8x8"
+        }
+      }
+    },
+    {
+      "key": "olmoe_q4km",
+      "variant": "no_ec",
+      "mode": "moe-cpu",
+      "exact_off_vs_native": true,
+      "exact_off_vs_ggml": true,
+      "exact_native_vs_pr33386": true,
+      "arms": {
+        "off": {
+          "tag": "c_olmoe_q4km_no_ec_off",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 38.5857,
+          "prefill_tok_s": 75.5958,
+          "ttft_ms": 846.608,
+          "load_ms": 91.3333,
+          "rss_mib": 4376.16,
+          "vram_delta_mib": 396,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "not_requested",
+          "gen_tokens_head_8": [
+            10,
+            187,
+            187,
+            11202,
+            187,
+            187,
+            1552,
+            2127
+          ],
+          "gen_tokens_sha256_16": "77e4d280e5e8412f",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.15387,
+              "top": [
+                {
+                  "id": 10,
+                  "logit": 5.87257
+                },
+                {
+                  "id": 272,
+                  "logit": 5.7187
+                },
+                {
+                  "id": 61,
+                  "logit": 5.6095
+                },
+                {
+                  "id": 187,
+                  "logit": 5.5543
+                },
+                {
+                  "id": 13,
+                  "logit": 5.43099
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.468428,
+              "top": [
+                {
+                  "id": 187,
+                  "logit": 7.6641
+                },
+                {
+                  "id": 1040,
+                  "logit": 7.19567
+                },
+                {
+                  "id": 3706,
+                  "logit": 7.17263
+                },
+                {
+                  "id": 2387,
+                  "logit": 6.90987
+                },
+                {
+                  "id": 544,
+                  "logit": 6.90536
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+        },
+        "native": {
+          "tag": "c_olmoe_q4km_no_ec_native",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 31.8234,
+          "prefill_tok_s": 63.501,
+          "ttft_ms": 1007.86,
+          "load_ms": 943.521,
+          "rss_mib": 4190.36,
+          "vram_delta_mib": 396,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 40,
+          "repack_skipped_reason": "none",
+          "gen_tokens_head_8": [
+            10,
+            187,
+            187,
+            11202,
+            187,
+            187,
+            1552,
+            2127
+          ],
+          "gen_tokens_sha256_16": "77e4d280e5e8412f",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.160839,
+              "top": [
+                {
+                  "id": 10,
+                  "logit": 5.9895
+                },
+                {
+                  "id": 272,
+                  "logit": 5.82866
+                },
+                {
+                  "id": 61,
+                  "logit": 5.74443
+                },
+                {
+                  "id": 187,
+                  "logit": 5.61637
+                },
+                {
+                  "id": 13,
+                  "logit": 5.48292
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.249903,
+              "top": [
+                {
+                  "id": 187,
+                  "logit": 7.53017
+                },
+                {
+                  "id": 1040,
+                  "logit": 7.28027
+                },
+                {
+                  "id": 3706,
+                  "logit": 7.19421
+                },
+                {
+                  "id": 2387,
+                  "logit": 6.8793
+                },
+                {
+                  "id": 544,
+                  "logit": 6.87379
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nrepack: repack tensor leaf_0 with q4_0_8x8"
+        },
+        "ggml_repack": {
+          "tag": "c_olmoe_q4km_no_ec_ggml_repack",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 38.4494,
+          "prefill_tok_s": 91.7714,
+          "ttft_ms": 697.385,
+          "load_ms": 1562.92,
+          "rss_mib": 4128.65,
+          "vram_delta_mib": 396,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "none",
+          "gen_tokens_head_8": [
+            10,
+            187,
+            187,
+            11202,
+            187,
+            187,
+            1552,
+            2127
+          ],
+          "gen_tokens_sha256_16": "77e4d280e5e8412f",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.163437,
+              "top": [
+                {
+                  "id": 10,
+                  "logit": 5.98409
+                },
+                {
+                  "id": 272,
+                  "logit": 5.82066
+                },
+                {
+                  "id": 61,
+                  "logit": 5.75405
+                },
+                {
+                  "id": 187,
+                  "logit": 5.59793
+                },
+                {
+                  "id": 13,
+                  "logit": 5.4577
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.222467,
+              "top": [
+                {
+                  "id": 187,
+                  "logit": 7.42269
+                },
+                {
+                  "id": 3706,
+                  "logit": 7.20023
+                },
+                {
+                  "id": 1040,
+                  "logit": 7.12673
+                },
+                {
+                  "id": 2387,
+                  "logit": 6.88348
+                },
+                {
+                  "id": 544,
+                  "logit": 6.82592
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "r blk.13.ffn_gate_exps.weight with q4_K_8x8\nrepack: repack tensor blk.13.ffn_up_exps.weight with q4_K_8x8\nrepack: repack tensor blk.14.ffn_gate_exps.weight with q4_K_8x8\nrepack: repack tensor blk.14.ffn_up_exps.weight with q4_K_8x8\nrepack: repack tensor blk.15.ffn_gate_exps.weight with q4_K_8x8\nrepack: repack tensor blk.15.ffn_up_exps.weight with q4_K_8x8\nrepack: repack tensor leaf_0 with q4_0_8x8"
+        },
+        "pr33386_repack": {
+          "tag": "c_olmoe_q4km_no_ec_pr33386",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 34.0632,
+          "prefill_tok_s": 93.1386,
+          "ttft_ms": 687.148,
+          "load_ms": 1371.17,
+          "rss_mib": 4128.86,
+          "vram_delta_mib": 396,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "none",
+          "gen_tokens_head_8": [
+            10,
+            187,
+            187,
+            11202,
+            187,
+            187,
+            1552,
+            2127
+          ],
+          "gen_tokens_sha256_16": "77e4d280e5e8412f",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.163437,
+              "top": [
+                {
+                  "id": 10,
+                  "logit": 5.98409
+                },
+                {
+                  "id": 272,
+                  "logit": 5.82066
+                },
+                {
+                  "id": 61,
+                  "logit": 5.75405
+                },
+                {
+                  "id": 187,
+                  "logit": 5.59793
+                },
+                {
+                  "id": 13,
+                  "logit": 5.4577
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.222467,
+              "top": [
+                {
+                  "id": 187,
+                  "logit": 7.42269
+                },
+                {
+                  "id": 3706,
+                  "logit": 7.20023
+                },
+                {
+                  "id": 1040,
+                  "logit": 7.12673
+                },
+                {
+                  "id": 2387,
+                  "logit": 6.88348
+                },
+                {
+                  "id": 544,
+                  "logit": 6.82592
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "r blk.13.ffn_gate_exps.weight with q4_K_8x8\nrepack: repack tensor blk.13.ffn_up_exps.weight with q4_K_8x8\nrepack: repack tensor blk.14.ffn_gate_exps.weight with q4_K_8x8\nrepack: repack tensor blk.14.ffn_up_exps.weight with q4_K_8x8\nrepack: repack tensor blk.15.ffn_gate_exps.weight with q4_K_8x8\nrepack: repack tensor blk.15.ffn_up_exps.weight with q4_K_8x8\nrepack: repack tensor leaf_0 with q4_0_8x8"
+        }
+      }
+    },
+    {
+      "key": "olmoe_q4km",
+      "variant": "ec256",
+      "mode": "moe-cpu",
+      "exact_off_vs_native": true,
+      "exact_off_vs_ggml": true,
+      "exact_native_vs_pr33386": true,
+      "arms": {
+        "off": {
+          "tag": "c_olmoe_q4km_ec256_off",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 39.0738,
+          "prefill_tok_s": 74.082,
+          "ttft_ms": 863.908,
+          "load_ms": 89.0576,
+          "rss_mib": 4149.47,
+          "vram_delta_mib": 396,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "not_requested",
+          "gen_tokens_head_8": [
+            10,
+            187,
+            187,
+            11202,
+            187,
+            187,
+            1552,
+            2127
+          ],
+          "gen_tokens_sha256_16": "77e4d280e5e8412f",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.15387,
+              "top": [
+                {
+                  "id": 10,
+                  "logit": 5.87257
+                },
+                {
+                  "id": 272,
+                  "logit": 5.7187
+                },
+                {
+                  "id": 61,
+                  "logit": 5.6095
+                },
+                {
+                  "id": 187,
+                  "logit": 5.5543
+                },
+                {
+                  "id": 13,
+                  "logit": 5.43099
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.468428,
+              "top": [
+                {
+                  "id": 187,
+                  "logit": 7.6641
+                },
+                {
+                  "id": 1040,
+                  "logit": 7.19567
+                },
+                {
+                  "id": 3706,
+                  "logit": 7.17263
+                },
+                {
+                  "id": 2387,
+                  "logit": 6.90987
+                },
+                {
+                  "id": 544,
+                  "logit": 6.90536
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so"
+        },
+        "native": {
+          "tag": "c_olmoe_q4km_ec256_native",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 30.1741,
+          "prefill_tok_s": 64.5063,
+          "ttft_ms": 992.151,
+          "load_ms": 869.037,
+          "rss_mib": 4135.43,
+          "vram_delta_mib": 396,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 40,
+          "repack_skipped_reason": "none",
+          "gen_tokens_head_8": [
+            10,
+            187,
+            187,
+            11202,
+            187,
+            187,
+            1552,
+            2127
+          ],
+          "gen_tokens_sha256_16": "77e4d280e5e8412f",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.146026,
+              "top": [
+                {
+                  "id": 10,
+                  "logit": 5.91802
+                },
+                {
+                  "id": 272,
+                  "logit": 5.77199
+                },
+                {
+                  "id": 61,
+                  "logit": 5.7513
+                },
+                {
+                  "id": 187,
+                  "logit": 5.6192
+                },
+                {
+                  "id": 13,
+                  "logit": 5.47551
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.317502,
+              "top": [
+                {
+                  "id": 187,
+                  "logit": 7.485
+                },
+                {
+                  "id": 1040,
+                  "logit": 7.16749
+                },
+                {
+                  "id": 3706,
+                  "logit": 7.1064
+                },
+                {
+                  "id": 544,
+                  "logit": 6.84952
+                },
+                {
+                  "id": 2387,
+                  "logit": 6.84833
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):\n  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB\nload_backend: loaded CUDA backend from /content/z10b/ggml_backend/libggml-cuda.so\nload_backend: loaded CPU backend from /content/z10b/ggml_backend/libggml-cpu.so\nrepack: repack tensor leaf_0 with q4_0_8x8"
+        },
+        "ggml_repack": {
+          "tag": "c_olmoe_q4km_ec256_ggml_repack",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 37.4542,
+          "prefill_tok_s": 85.8532,
+          "ttft_ms": 745.459,
+          "load_ms": 1545.74,
+          "rss_mib": 4192.23,
+          "vram_delta_mib": 396,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "none",
+          "gen_tokens_head_8": [
+            10,
+            187,
+            187,
+            11202,
+            187,
+            187,
+            1552,
+            2127
+          ],
+          "gen_tokens_sha256_16": "77e4d280e5e8412f",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.103586,
+              "top": [
+                {
+                  "id": 10,
+                  "logit": 5.98934
+                },
+                {
+                  "id": 272,
+                  "logit": 5.88575
+                },
+                {
+                  "id": 61,
+                  "logit": 5.83288
+                },
+                {
+                  "id": 187,
+                  "logit": 5.67024
+                },
+                {
+                  "id": 13,
+                  "logit": 5.59302
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.238133,
+              "top": [
+                {
+                  "id": 187,
+                  "logit": 7.56914
+                },
+                {
+                  "id": 3706,
+                  "logit": 7.33101
+                },
+                {
+                  "id": 1040,
+                  "logit": 7.21336
+                },
+                {
+                  "id": 2387,
+                  "logit": 6.92436
+                },
+                {
+                  "id": 544,
+                  "logit": 6.8596
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "r blk.13.ffn_gate_exps.weight with q4_K_8x8\nrepack: repack tensor blk.13.ffn_up_exps.weight with q4_K_8x8\nrepack: repack tensor blk.14.ffn_gate_exps.weight with q4_K_8x8\nrepack: repack tensor blk.14.ffn_up_exps.weight with q4_K_8x8\nrepack: repack tensor blk.15.ffn_gate_exps.weight with q4_K_8x8\nrepack: repack tensor blk.15.ffn_up_exps.weight with q4_K_8x8\nrepack: repack tensor leaf_0 with q4_0_8x8"
+        },
+        "pr33386_repack": {
+          "tag": "c_olmoe_q4km_ec256_pr33386",
+          "status": "OK",
+          "exit_code": 0,
+          "decode_tok_s": 33.331,
+          "prefill_tok_s": 91.4086,
+          "ttft_ms": 700.153,
+          "load_ms": 1340.4,
+          "rss_mib": 4129.16,
+          "vram_delta_mib": 396,
+          "swap_delta_mib": 0,
+          "repack_native_q40_tensors": 0,
+          "repack_native_q4k_tensors": 0,
+          "repack_skipped_reason": "none",
+          "gen_tokens_head_8": [
+            10,
+            187,
+            187,
+            11202,
+            187,
+            187,
+            1552,
+            2127
+          ],
+          "gen_tokens_sha256_16": "77e4d280e5e8412f",
+          "logits_topk": [
+            {
+              "step": 0,
+              "margin": 0.163437,
+              "top": [
+                {
+                  "id": 10,
+                  "logit": 5.98409
+                },
+                {
+                  "id": 272,
+                  "logit": 5.82066
+                },
+                {
+                  "id": 61,
+                  "logit": 5.75405
+                },
+                {
+                  "id": 187,
+                  "logit": 5.59793
+                },
+                {
+                  "id": 13,
+                  "logit": 5.4577
+                }
+              ]
+            },
+            {
+              "step": 1,
+              "margin": 0.222467,
+              "top": [
+                {
+                  "id": 187,
+                  "logit": 7.42269
+                },
+                {
+                  "id": 3706,
+                  "logit": 7.20023
+                },
+                {
+                  "id": 1040,
+                  "logit": 7.12673
+                },
+                {
+                  "id": 2387,
+                  "logit": 6.88348
+                },
+                {
+                  "id": 544,
+                  "logit": 6.82592
+                }
+              ]
+            }
+          ],
+          "stderr_head": "",
+          "stderr_tail": "r blk.13.ffn_gate_exps.weight with q4_K_8x8\nrepack: repack tensor blk.13.ffn_up_exps.weight with q4_K_8x8\nrepack: repack tensor blk.14.ffn_gate_exps.weight with q4_K_8x8\nrepack: repack tensor blk.14.ffn_up_exps.weight with q4_K_8x8\nrepack: repack tensor blk.15.ffn_gate_exps.weight with q4_K_8x8\nrepack: repack tensor blk.15.ffn_up_exps.weight with q4_K_8x8\nrepack: repack tensor leaf_0 with q4_0_8x8"
+        }
+      }
+    }
+  ],
+  "status": "PARTIAL"
+}

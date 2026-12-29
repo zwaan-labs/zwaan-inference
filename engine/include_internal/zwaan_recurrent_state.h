@@ -77,6 +77,8 @@ struct RecurrentStoreConfig {
 struct RecurrentStateSnapshot {
     int32_t               prefix_len        = 0;
     uint32_t              seq_gen           = 0;
+    int32_t               owner_seq_id      = -1;
+    const void *          origin_store      = nullptr;
     std::string           isolation_domain;
     std::vector<int32_t>  token_ids;
     StateCompatDescriptor compat;
@@ -87,15 +89,33 @@ struct RecurrentStateSnapshot {
     bool                  valid             = false;
 };
 
+struct RecurrentTxHandle {
+    bool                 valid            = false;
+    bool                 on_gpu_shadow    = false;
+    bool                 has_host_payload = false;
+    int32_t              seq_id           = -1;
+    uint32_t             seq_gen          = 0;
+    uint64_t             tier_epoch       = 0;
+    int32_t              prefix_len       = 0;
+    size_t               token_ids_len    = 0;
+    const void *         origin_store     = nullptr;
+    std::string          isolation_domain;
+    // Reusable host/VRAM-tight fallback scratch buffers (retained across steps; zero per-step realloc).
+    std::vector<uint8_t> conv_scratch;
+    std::vector<uint8_t> ssm_scratch;
+    std::vector<uint8_t> ple_scratch;
+};
+
 struct RecurrentBatchBackup {
-    int32_t              seq_id        = -1;
-    int32_t              prev_n_used   = 0;
-    size_t               prev_tok_len  = 0;
-    bool                 on_gpu_shadow = false;
+    int32_t              seq_id         = -1;
+    int32_t              prev_n_used    = 0;
+    size_t               prev_tok_len   = 0;
+    bool                 on_gpu_shadow  = false;
+    bool                 outer_tx_owned = false;
     std::vector<uint8_t> conv_bytes;
     std::vector<uint8_t> ssm_bytes;
     std::vector<uint8_t> ple_bytes;
-    uint64_t             checksum      = 0;
+    uint64_t             checksum       = 0;
 };
 
 struct RecurrentBatchPlan {
@@ -154,6 +174,7 @@ public:
 
     bool is_allocated() const { return allocated_; }
     bool has_gpu() const { return has_gpu_; }
+    bool d2d_backup_active() const { return d2d_backup_active_; }
     KvTier active_tier() const { return active_tier_; }
     int32_t n_seq_max() const { return cfg_.n_seq_max; }
     const RecurrentStoreConfig & config() const { return cfg_; }
@@ -189,6 +210,11 @@ public:
     void            commit_batch_write(RecurrentBatchPlan & plan);
     RecurrentStatus abort_batch_write(RecurrentBatchPlan & plan, std::string * err_out = nullptr);
 
+    // Lightweight reusable speculative transaction (async GPU D2D shadow or reusable host scratch; zero FNV-1a).
+    RecurrentStatus begin_seq_tx(int32_t seq_id, RecurrentTxHandle & tx, std::string * err_out = nullptr);
+    void            commit_seq_tx(RecurrentTxHandle & tx);
+    RecurrentStatus rollback_seq_tx(RecurrentTxHandle & tx, std::string * err_out = nullptr);
+
     // Explicit snapshots & compatibility-checked prefix reuse.
     RecurrentStatus save_seq_snapshot(int32_t seq_id, RecurrentStateSnapshot & out_snap, std::string * err_out = nullptr) const;
     RecurrentStatus restore_seq_snapshot(
@@ -197,7 +223,8 @@ public:
         const StateCompatDescriptor &  current_compat,
         StateTransitionKind            transition,
         bool                           physical_move_checksum_verified,
-        std::string *                  err_out = nullptr);
+        std::string *                  err_out = nullptr,
+        bool                           allow_unverified_same_seq_live = false);
 
     RecurrentStatus seal_prefix_checkpoint(int32_t seq_id, int32_t prefix_len, std::string * err_out = nullptr);
     RecurrentStatus find_and_restore_prefix_checkpoint(
@@ -220,13 +247,44 @@ public:
         int32_t       expected_prefix_len,
         std::string * err_out = nullptr);
 
+    // Keep physical QSA k-pool slabs synchronized when PagedKvCache COW-copies, compacts, or migrates blocks.
+    struct QsaSlotRemap {
+        uint32_t src_slot = 0;
+        uint32_t dst_slot = 0;
+        uint32_t n_rows   = 0;
+    };
+    bool            has_qsa_kpool_capacity(uint64_t required_rows) const;
+    RecurrentStatus copy_qsa_kpool_rows(
+        uint32_t      src_row_start,
+        uint32_t      dst_row_start,
+        uint32_t      n_rows,
+        std::string * err_out = nullptr);
+    RecurrentStatus copy_qsa_kpool_slots(
+        KvTier        expected_tier,
+        uint32_t      src_slot,
+        uint32_t      dst_slot,
+        uint32_t      block_size,
+        uint32_t      n_rows,
+        std::string * err_out = nullptr);
+    RecurrentStatus remap_qsa_kpool_slots(
+        const std::vector<QsaSlotRemap> & remaps,
+        uint32_t                          block_size,
+        std::string *                     err_out = nullptr);
+
     // Checksum verification & lossless GPU<->Host state relocation.
     RecurrentStatus compute_seq_checksum(int32_t seq_id, uint64_t & out_checksum, std::string * err_out = nullptr) const;
     RecurrentStatus verify_seq_integrity(int32_t seq_id, uint64_t expected_checksum, std::string * err_out = nullptr) const;
-    RecurrentStatus migrate_all_tier(KvTier dst_tier, bool verify_checksum, std::string * err_out = nullptr);
+    RecurrentStatus migrate_all_tier(
+        KvTier                            dst_tier,
+        bool                              verify_checksum,
+        std::string *                     err_out = nullptr,
+        const std::vector<QsaSlotRemap> * qsa_remap = nullptr,
+        uint32_t                          qsa_block_size = 0);
 
-    // Test-only negative-control hook to flip a byte in live state (never exposed on C ABI).
+#ifdef ZWAAN_ENABLE_TEST_HOOKS
+    // Test-only negative-control hook to flip a byte in live state (never compiled into production or C ABI).
     bool corrupt_seq_byte_for_test(int32_t seq_id, size_t offset);
+#endif
 
     RecurrentStats stats() const;
 
@@ -253,7 +311,16 @@ private:
     };
 
     void sync_gpu_locked() const;
-    bool copy_seq_shadow_locked(int32_t seq_id, bool save_to_shadow, std::string * err_out);
+    bool copy_seq_shadow_locked(int32_t seq_id, bool save_to_shadow, std::string * err_out, bool sync_ops = true);
+    RecurrentStatus copy_qsa_kpool_rows_locked(
+        uint32_t      src_row_start,
+        uint32_t      dst_row_start,
+        uint32_t      n_rows,
+        std::string * err_out);
+    RecurrentStatus validate_qsa_remaps_locked(
+        const std::vector<QsaSlotRemap> & remaps,
+        uint32_t                          block_size,
+        std::string *                     err_out) const;
 
     std::string default_domain_locked(int32_t seq_id, uint32_t gen) const;
     bool zero_seq_slot_locked(int32_t seq_id, std::string * err_out);
@@ -295,9 +362,28 @@ private:
     std::vector<BufferHandle>    handles_;
     std::vector<LayerBufs>       layers_;
     std::vector<SeqMeta>         seqs_;
+    std::vector<uint8_t>         tx_owns_gpu_shadow_;
+    std::vector<uint32_t>        tx_active_gen_;
+    std::vector<uint64_t>        tx_active_epoch_;
+    std::vector<uint8_t>         shadow_meta_scratch_;
     std::list<RecurrentStateSnapshot> checkpoints_; // LRU: front = newest
     uint64_t                     checkpoint_bytes_ = 0;
     RecurrentStats               counters_{};
 };
+
+inline void bind_qsa_paged_aux_mirror(PagedKvCache & pkv, RecurrentStateStore & recr, bool & qsa_dirty_flag) {
+    PagedAuxMirrorCallbacks cb{};
+    cb.user_data      = &recr;
+    cb.dirty_flag_out = &qsa_dirty_flag;
+    cb.copy_slots = [](void * ud, KvTier tier, uint32_t src_slot, uint32_t dst_slot,
+                       uint32_t block_size, uint32_t n_rows, std::string * err_out) -> bool {
+        return static_cast<RecurrentStateStore *>(ud)->copy_qsa_kpool_slots(
+                   tier, src_slot, dst_slot, block_size, n_rows, err_out) == RecurrentStatus::Ok;
+    };
+    cb.has_tier_coupled_aux = [](void * ud) -> bool {
+        return static_cast<const RecurrentStateStore *>(ud)->stats().qsa_kpool_bytes > 0u;
+    };
+    pkv.set_aux_mirror(cb);
+}
 
 } // namespace zwaan::native

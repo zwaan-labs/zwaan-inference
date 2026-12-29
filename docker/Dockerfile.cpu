@@ -1,6 +1,7 @@
 # Zwaan Inference — Native-only CPU build (portable AVX2, zero libllama, zero argus.patch)
 # Status: Native-only recipe; container build NOT_TESTED in Z5.1 (no docker build run).
-FROM ubuntu:24.04 AS builder
+# Base digest verified from Docker Hub OCI index (library/ubuntu:24.04).
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 ARG LLAMA_CPP_REV=1579b02545274244eb159d204218d8dfab37baf0
@@ -47,21 +48,27 @@ RUN git init -q /tmp/ggml-substrate \
  && cp -a /tmp/ggml-build/bin/. /opt/zwaan/lib/ \
  && cp -a /tmp/engine-out/. /opt/zwaan/lib/
 
-FROM ubuntu:24.04 AS runtime
+FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl3 ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -r zwaan && useradd -r -g zwaan -d /var/lib/zwaan -m -s /usr/sbin/nologin zwaan
 
 COPY --from=builder /src/zwaan/rust/target/release/zwaan /usr/local/bin/zwaan
 COPY --from=builder /src/zwaan/rust/target/release/zwaand /usr/local/bin/zwaand
 COPY --from=builder /opt/zwaan/lib/ /opt/zwaan/lib/
+RUN chown -R zwaan:zwaan /opt/zwaan /var/lib/zwaan
 
+ENV HOME="/var/lib/zwaan"
 ENV LD_LIBRARY_PATH="/opt/zwaan/lib"
 ENV ZWAAN_NATIVE_ENGINE_LIB="/opt/zwaan/lib/libzwaan_native_engine.so.1"
 ENV ZWAAN_ENGINE_MODE="inprocess"
 ENV ZWAAN_ENGINE_BACKEND="native"
 ENV ZWAAN_DEVICE_MODE="cpu"
 
-EXPOSE 8899
-ENTRYPOINT ["/usr/local/bin/zwaand", "--host", "0.0.0.0", "--port", "8899", "--engine", "inprocess", "--engine-backend", "native"]
+USER zwaan
+EXPOSE 8090
+# Safe default: loopback only (matches DEFAULT_GATEWAY_PORT=8090). For remote access,
+# pass `--host 0.0.0.0 --allow-remote` and set `ZWAAN_API_TOKEN` (>=16 chars).
+ENTRYPOINT ["/usr/local/bin/zwaand", "--host", "127.0.0.1", "--port", "8090", "--engine", "inprocess", "--engine-backend", "native"]

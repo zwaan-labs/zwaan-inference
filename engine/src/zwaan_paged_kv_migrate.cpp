@@ -19,6 +19,38 @@ inline bool set_err(std::string * err_out, const std::string & msg) {
 
 } // namespace
 
+void PagedKvCache::set_aux_mirror(const PagedAuxMirrorCallbacks & cb) {
+    std::lock_guard<std::mutex> lk(mu_);
+    aux_mirror_ = cb;
+}
+
+bool PagedKvCache::set_coordinated_aux_cross_tier(bool enabled) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const bool prev = coordinated_aux_cross_tier_;
+    coordinated_aux_cross_tier_ = enabled;
+    return prev;
+}
+
+bool PagedKvCache::has_tier_coupled_aux_locked() const {
+    return aux_mirror_.has_tier_coupled_aux && aux_mirror_.has_tier_coupled_aux(aux_mirror_.user_data);
+}
+
+bool PagedKvCache::mirror_aux_slots_locked(
+        KvTier        tier,
+        uint32_t      src_slot,
+        uint32_t      dst_slot,
+        uint32_t      n_rows,
+        std::string * err_out) {
+    if (!aux_mirror_.copy_slots || n_rows == 0 || src_slot == dst_slot) {
+        return true;
+    }
+    if (!aux_mirror_.copy_slots(aux_mirror_.user_data, tier, src_slot, dst_slot, cfg_.block_size, n_rows, err_out)) {
+        return false;
+    }
+    if (aux_mirror_.dirty_flag_out) { *aux_mirror_.dirty_flag_out = true; }
+    return true;
+}
+
 PagedKvStatus PagedKvCache::migrate_block_locked(
         BlockHandle   h,
         KvTier        dst_tier,
@@ -36,6 +68,10 @@ PagedKvStatus PagedKvCache::migrate_block_locked(
     }
     if (b->tier == dst_tier) {
         return PagedKvStatus::Ok;
+    }
+    if (!coordinated_aux_cross_tier_ && has_tier_coupled_aux_locked()) {
+        set_err(err_out, "uncoordinated cross-tier migration denied for tier-coupled auxiliary slab (QSA k-pool); use kv_migrate_seq");
+        return PagedKvStatus::Unsupported;
     }
     if (dst_tier == KvTier::Gpu && !has_gpu_) {
         set_err(err_out, "GPU tier unavailable");
@@ -135,6 +171,18 @@ PagedKvStatus PagedKvCache::complete_migration_locked(BlockHandle h, std::string
             return PagedKvStatus::IntegrityMismatch;
         }
     }
+    if (old_tier == new_tier && old_slot != new_slot && aux_mirror_.copy_slots && b->valid_tokens > 0) {
+        std::string merr;
+        const uint32_t n_rows = std::min(b->valid_tokens, cfg_.block_size);
+        if (!mirror_aux_slots_locked(old_tier, old_slot, new_slot, n_rows, &merr)) {
+            free_tier_slot_locked(new_tier, new_slot);
+            b->state = b->mig_prev_state;
+            b->mig_pending = false;
+            counters_.mig_failures += 1;
+            set_err(err_out, merr.empty() ? "auxiliary slab mirror failed during migration commit" : merr);
+            return PagedKvStatus::InternalError;
+        }
+    }
 
     b->tier        = new_tier;
     b->slot_index  = new_slot;
@@ -168,10 +216,22 @@ PagedKvStatus PagedKvCache::migrate_seq(int32_t seq_id, KvTier dst_tier, bool as
     }
     SeqState & sq = seqs_[static_cast<size_t>(seq_id)];
     std::vector<BlockHandle> handles = sq.blocks;
+    if (!coordinated_aux_cross_tier_ && has_tier_coupled_aux_locked()) {
+        for (const auto & h : handles) {
+            if (!h.valid()) { continue; }
+            PagedKvStatus lk_st = PagedKvStatus::Ok;
+            const BlockEntry * b = lookup_block_locked(h, lk_st);
+            if (b && b->tier != dst_tier) {
+                set_err(err_out, "uncoordinated cross-tier seq migration denied for tier-coupled auxiliary slab (QSA k-pool); use kv_migrate_seq");
+                return PagedKvStatus::Unsupported;
+            }
+        }
+    }
     // Pin already-migrated blocks so evict/demote during later blocks cannot undo earlier ones,
-    // and roll back moved blocks on partial failure in synchronous mode.
+    // and roll back moved/pending blocks on partial failure (including async fallback to sync).
     std::vector<BlockHandle> local_pins;
     std::vector<std::pair<BlockHandle, KvTier>> moved;
+    std::vector<std::pair<BlockHandle, KvTier>> pending_async;
     std::unordered_set<uint32_t> seen_ids;
     for (const auto & h : handles) {
         if (!h.valid()) { continue; }
@@ -179,6 +239,10 @@ PagedKvStatus PagedKvCache::migrate_seq(int32_t seq_id, KvTier dst_tier, bool as
         PagedKvStatus lk_st = PagedKvStatus::Ok;
         const BlockEntry * b = lookup_block_locked(h, lk_st);
         if (!b) {
+            for (const auto & [ph, orig_tier] : pending_async) {
+                (void)orig_tier;
+                (void)complete_migration_locked(ph, nullptr);
+            }
             for (const auto & p : local_pins) { blocks_[p.id].exec_pins -= 1; }
             set_err(err_out, paged_kv_status_name(lk_st));
             return lk_st;
@@ -186,15 +250,22 @@ PagedKvStatus PagedKvCache::migrate_seq(int32_t seq_id, KvTier dst_tier, bool as
         const KvTier prev_tier = b->tier;
         PagedKvStatus st = migrate_block_locked(h, dst_tier, async_transfer, err_out);
         if (st != PagedKvStatus::Ok) {
-            if (!async_transfer) {
-                for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
-                    migrate_block_locked(it->first, it->second, false, nullptr);
+            // Complete any already-dispatched async block migrations before rolling back so
+            // no block is left stranded in Migrating state after migrate_seq fails.
+            for (const auto & [ph, orig_tier] : pending_async) {
+                if (complete_migration_locked(ph, nullptr) == PagedKvStatus::Ok && orig_tier != dst_tier) {
+                    moved.emplace_back(ph, orig_tier);
                 }
             }
             for (const auto & p : local_pins) { blocks_[p.id].exec_pins -= 1; }
+            for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
+                (void)migrate_block_locked(it->first, it->second, false, nullptr);
+            }
             return st;
         }
-        if (!async_transfer) {
+        if (blocks_[h.id].mig_pending) {
+            pending_async.emplace_back(h, prev_tier);
+        } else {
             if (prev_tier != dst_tier) {
                 moved.emplace_back(h, prev_tier);
             }
@@ -300,6 +371,7 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
         PagedBatchPlan & plan) {
     plan = PagedBatchPlan{};
     plan.exec_tier = exec_tier;
+    std::lock_guard<std::mutex> lk(mu_);
     if (!allocated_ || !tokens || !seq_ids || !positions || n_tokens == 0) {
         plan.error = "invalid arguments to prepare_batch_write";
         plan.status = PagedKvStatus::InvalidArgument;
@@ -311,7 +383,6 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
         return plan.status;
     }
 
-    std::lock_guard<std::mutex> lk(mu_);
     // Snapshot all sequences before mutating anything for full transactional rollback.
     plan.saved_seq_n_used.resize(seqs_.size(), 0);
     plan.saved_seq_swa_evicted.resize(seqs_.size(), 0);
@@ -434,6 +505,8 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
     }
 
     int32_t max_phys_row_seen = 0;
+    uint64_t cow_copies_delta = 0;
+    uint64_t cow_bytes_delta = 0;
     for (int32_t sid : batch_seqs) {
         const SeqState & sq = seqs_[static_cast<size_t>(sid)];
         for (size_t lb = sq.swa_evicted_blocks; lb < sq.blocks.size(); ++lb) {
@@ -509,13 +582,14 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
             }
             blocks_[nh.id].valid_tokens = n_valid;
             blocks_[nh.id].last_access_tick = ++tick_;
+            plan.cow_slot_copies.push_back({src_slot, blocks_[nh.id].slot_index, n_valid});
             plan.new_allocs.push_back(nh);
             plan.deferred_releases.push_back(old_h);
             sq.blocks[lb] = nh;
             target_h = nh;
             pin_once(nh);
-            counters_.cow_copies += 1;
-            counters_.cow_bytes += static_cast<uint64_t>(n_valid) * row_bytes_all_layers_;
+            cow_copies_delta += 1;
+            cow_bytes_delta += static_cast<uint64_t>(n_valid) * row_bytes_all_layers_;
         }
 
         BlockEntry & wb = blocks_[target_h.id];
@@ -539,6 +613,8 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
 
     const int32_t cap = static_cast<int32_t>(slab(exec_tier).total_blocks * cfg_.block_size);
     plan.active_kv_pad = std::min(cap, std::max<int32_t>(1, max_phys_row_seen));
+    counters_.cow_copies += cow_copies_delta;
+    counters_.cow_bytes += cow_bytes_delta;
     plan.ok = true;
     plan.status = PagedKvStatus::Ok;
     return PagedKvStatus::Ok;
@@ -552,6 +628,7 @@ void PagedKvCache::commit_batch_write(PagedBatchPlan & plan) {
     }
     plan.deferred_releases.clear();
     plan.new_allocs.clear();
+    plan.cow_slot_copies.clear();
     plan.saved_seq_n_used.clear();
     plan.saved_seq_swa_evicted.clear();
     plan.saved_seq_blocks.clear();
@@ -600,6 +677,7 @@ void PagedKvCache::abort_batch_write(PagedBatchPlan & plan) {
         release_block_locked(nh, nullptr);
     }
     plan.new_allocs.clear();
+    plan.cow_slot_copies.clear();
     plan.deferred_releases.clear();
     plan.saved_seq_n_used.clear();
     plan.saved_seq_swa_evicted.clear();
@@ -717,6 +795,7 @@ bool PagedKvCache::copy_block_k_to_host(BlockHandle h, int32_t il, std::vector<u
     if (!try_get_slab_offset_locked(b->tier, b->slot_index, il, true, off, nbytes)) { return false; }
     out.resize(nbytes);
     ggml_tensor * t = slab(b->tier).k_layers[static_cast<size_t>(il)];
+    if (!t) { return false; }
     if (b->tier == KvTier::Host) {
         std::memcpy(out.data(), static_cast<const uint8_t *>(t->data) + off, nbytes);
     } else {
@@ -734,6 +813,7 @@ bool PagedKvCache::copy_block_v_to_host(BlockHandle h, int32_t il, std::vector<u
     if (!try_get_slab_offset_locked(b->tier, b->slot_index, il, false, off, nbytes)) { return false; }
     out.resize(nbytes);
     ggml_tensor * t = slab(b->tier).v_layers[static_cast<size_t>(il)];
+    if (!t) { return false; }
     if (b->tier == KvTier::Host) {
         std::memcpy(out.data(), static_cast<const uint8_t *>(t->data) + off, nbytes);
     } else {
@@ -750,6 +830,7 @@ bool PagedKvCache::write_block_k_from_host(BlockHandle h, int32_t il, const std:
     size_t off = 0, nbytes = 0;
     if (!try_get_slab_offset_locked(b->tier, b->slot_index, il, true, off, nbytes) || src.size() != nbytes) { return false; }
     ggml_tensor * t = slab(b->tier).k_layers[static_cast<size_t>(il)];
+    if (!t) { return false; }
     if (b->tier == KvTier::Host) {
         std::memcpy(static_cast<uint8_t *>(t->data) + off, src.data(), nbytes);
     } else {
@@ -768,6 +849,7 @@ bool PagedKvCache::write_block_v_from_host(BlockHandle h, int32_t il, const std:
     size_t off = 0, nbytes = 0;
     if (!try_get_slab_offset_locked(b->tier, b->slot_index, il, false, off, nbytes) || src.size() != nbytes) { return false; }
     ggml_tensor * t = slab(b->tier).v_layers[static_cast<size_t>(il)];
+    if (!t) { return false; }
     if (b->tier == KvTier::Host) {
         std::memcpy(static_cast<uint8_t *>(t->data) + off, src.data(), nbytes);
     } else {

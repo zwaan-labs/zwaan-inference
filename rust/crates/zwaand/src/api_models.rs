@@ -236,8 +236,17 @@ pub(crate) async fn api_switch_model(
     };
     next_cfg.mmproj = mmproj.clone();
     next_cfg.vision_enabled = req.enable_vision;
-    if let Some(ctx) = req.num_ctx.filter(|&c| c >= 4096 && c != AUTO_NUM_CTX) {
-        next_cfg.num_ctx = ctx;
+    if let Some(ctx) = req.num_ctx {
+        if ctx != AUTO_NUM_CTX && ctx < 4096 {
+            return typed_json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_num_ctx",
+                format!("Geçersiz num_ctx: {ctx} (minimum 4096 veya 'auto')"),
+            );
+        }
+        if ctx != AUTO_NUM_CTX {
+            next_cfg.num_ctx = ctx;
+        }
     }
     if let Some(prof) = req.vram_profile {
         next_cfg.vram_profile = prof;

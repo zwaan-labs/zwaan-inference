@@ -27,6 +27,70 @@ namespace zwaan::native {
 //   2. The shared library's own directory (e.g. site-packages/zwaan/_lib)
 //   3. Sibling CUDA plugin package (<lib_dir>/../../zwaan_cuda/_lib/{ggml-cuda.dll,libggml-cuda.so})
 // so GGML_BACKEND_DL=ON split CPU + CUDA layouts work without LD_LIBRARY_PATH/PATH hacks.
+// Portable CUDA 12.x / 13.x runtime DLL layout classifier for diagnostics (Z10B-12 / Z10B-25).
+enum class CudaToolkitDllKind : uint8_t {
+    None = 0,
+    Cuda12Only,
+    Cuda13Only,
+    SideBySide12And13,
+    Incomplete,
+};
+
+struct CudaDllDiagnostic {
+    CudaToolkitDllKind kind          = CudaToolkitDllKind::None;
+    bool               has_cudart_12 = false;
+    bool               has_cublas_12 = false;
+    bool               has_lt_12     = false;
+    bool               has_cudart_13 = false;
+    bool               has_cublas_13 = false;
+    bool               has_lt_13     = false;
+    std::string        guidance;
+};
+
+inline CudaDllDiagnostic diagnose_cuda_dll_entries(const std::vector<std::string> & filenames) {
+    CudaDllDiagnostic d{};
+    auto eq_ci = [](const std::string & a, const char * b) -> bool {
+        size_t i = 0;
+        for (; i < a.size() && b[i] != '\0'; ++i) {
+            char ca = a[i];
+            if (ca >= 'A' && ca <= 'Z') { ca = static_cast<char>(ca - 'A' + 'a'); }
+            char cb = b[i];
+            if (cb >= 'A' && cb <= 'Z') { cb = static_cast<char>(cb - 'A' + 'a'); }
+            if (ca != cb) { return false; }
+        }
+        return i == a.size() && b[i] == '\0';
+    };
+    for (const auto & fn : filenames) {
+        if (eq_ci(fn, "cudart64_12.dll"))   { d.has_cudart_12 = true; }
+        if (eq_ci(fn, "cublas64_12.dll"))   { d.has_cublas_12 = true; }
+        if (eq_ci(fn, "cublaslt64_12.dll")) { d.has_lt_12     = true; }
+        if (eq_ci(fn, "cudart64_13.dll"))   { d.has_cudart_13 = true; }
+        if (eq_ci(fn, "cublas64_13.dll"))   { d.has_cublas_13 = true; }
+        if (eq_ci(fn, "cublaslt64_13.dll")) { d.has_lt_13     = true; }
+    }
+    const bool full_12 = d.has_cudart_12 && d.has_cublas_12 && d.has_lt_12;
+    const bool full_13 = d.has_cudart_13 && d.has_cublas_13 && d.has_lt_13;
+    const bool any_12  = d.has_cudart_12 || d.has_cublas_12 || d.has_lt_12;
+    const bool any_13  = d.has_cudart_13 || d.has_cublas_13 || d.has_lt_13;
+    if (full_12 && full_13) {
+        d.kind = CudaToolkitDllKind::SideBySide12And13;
+        d.guidance = "CUDA 12.x and 13.x DLLs detected side-by-side; ggml-cuda.dll binds strictly to the major version it was built against (never mix *_12.dll and *_13.dll).";
+    } else if (full_12) {
+        d.kind = CudaToolkitDllKind::Cuda12Only;
+        d.guidance = "Complete CUDA 12.x runtime DLL set found (cudart64_12, cublas64_12, cublasLt64_12).";
+    } else if (full_13) {
+        d.kind = CudaToolkitDllKind::Cuda13Only;
+        d.guidance = "Only CUDA 13.x runtime DLLs found (cudart64_13, cublas64_13, cublasLt64_13). If ggml-cuda.dll targets CUDA 12.x, install CUDA 12.x runtime side-by-side (bin) or use a CUDA 13.x-built plugin (bin\\x64).";
+    } else if (any_12 || any_13) {
+        d.kind = CudaToolkitDllKind::Incomplete;
+        d.guidance = "Incomplete CUDA runtime DLL set detected; verify cudart64_{12,13}.dll, cublas64_{12,13}.dll, and cublasLt64_{12,13}.dll are all present in the matching toolkit bin/bin\\x64 folder.";
+    } else {
+        d.kind = CudaToolkitDllKind::None;
+        d.guidance = "No CUDA 12.x/13.x runtime DLLs detected on search paths; install CUDA Toolkit (12.x bin or 13.x bin\\x64) matching ggml-cuda.dll.";
+    }
+    return d;
+}
+
 #if defined(_WIN32)
 inline bool dir_contains_file_win32(const std::wstring & dir, const wchar_t * filename) {
     if (dir.empty()) { return false; }
@@ -73,6 +137,45 @@ inline bool has_required_cuda12_dlls_win32(const std::wstring & dir) {
     return dir_contains_file_win32(dir, L"cudart64_12.dll") &&
            dir_contains_file_win32(dir, L"cublas64_12.dll") &&
            dir_contains_file_win32(dir, L"cublasLt64_12.dll");
+}
+
+inline bool has_required_cuda13_dlls_win32(const std::wstring & dir) {
+    return dir_contains_file_win32(dir, L"cudart64_13.dll") &&
+           dir_contains_file_win32(dir, L"cublas64_13.dll") &&
+           dir_contains_file_win32(dir, L"cublasLt64_13.dll");
+}
+
+inline std::wstring find_cuda13_bin_dir_win32(
+    const wchar_t * cuda_root_override = nullptr,
+    const wchar_t * cuda_path_override = nullptr) {
+    const wchar_t * env_cuda = cuda_path_override ? cuda_path_override : _wgetenv(L"CUDA_PATH");
+    if (env_cuda && env_cuda[0] != L'\0') {
+        std::wstring base(env_cuda);
+        if (base.back() != L'\\' && base.back() != L'/') { base.push_back(L'\\'); }
+        for (const wchar_t * sub : { L"bin\\x64", L"bin" }) {
+            std::wstring cand = base + sub;
+            if (has_required_cuda13_dlls_win32(cand)) { return cand; }
+        }
+    }
+    const std::wstring root = cuda_root_override
+        ? std::wstring(cuda_root_override)
+        : std::wstring(L"C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA");
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((root + L"\\v13.*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) { continue; }
+            for (const wchar_t * sub : { L"\\bin\\x64", L"\\bin" }) {
+                std::wstring cand = root + L"\\" + fd.cFileName + sub;
+                if (has_required_cuda13_dlls_win32(cand)) {
+                    FindClose(h);
+                    return cand;
+                }
+            }
+        } while (FindNextFileW(h, &fd) != 0);
+        FindClose(h);
+    }
+    return {};
 }
 
 // Discover a CUDA 12.x bin directory that actually contains cudart64_12.dll,
@@ -208,14 +311,20 @@ inline void load_ggml_backend_dll_win32(const std::wstring & full_path) {
     if (!mod) {
         const DWORD err = GetLastError();
         if (is_cuda) {
+            const std::wstring c13_bin = find_cuda13_bin_dir_win32();
+            const std::wstring c12_bin = find_cuda12_bin_dir_win32();
             std::fprintf(
                 stderr,
                 "zwaan: failed to load CUDA backend '%s' (Win32 error %lu: %s). "
-                "Verify CUDA 12.x runtime DLLs (cudart64_12.dll, cublas64_12.dll, cublasLt64_12.dll) "
-                "and Visual C++ Redistributable (vcruntime140.dll, msvcp140.dll) are installed.\n",
+                "Detected CUDA 12.x bin='%s', CUDA 13.x bin='%s'. "
+                "Verify matching CUDA runtime DLLs (12.x: cudart64_12/cublas64_12/cublasLt64_12 in bin; "
+                "13.x: *_13.dll in bin\\x64 — do not mix majors) and Visual C++ Redistributable "
+                "(vcruntime140.dll, msvcp140.dll).\n",
                 platform::wide_to_utf8(key).c_str(),
                 static_cast<unsigned long>(err),
-                platform::last_error_string(err).c_str());
+                platform::last_error_string(err).c_str(),
+                c12_bin.empty() ? "<none>" : platform::wide_to_utf8(c12_bin).c_str(),
+                c13_bin.empty() ? "<none>" : platform::wide_to_utf8(c13_bin).c_str());
         } else {
             std::fprintf(
                 stderr,

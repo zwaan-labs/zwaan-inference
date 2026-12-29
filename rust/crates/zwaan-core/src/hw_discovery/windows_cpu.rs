@@ -66,15 +66,19 @@ fn detect_x86_cpuid_brand() -> Option<String> {
     use std::arch::x86_64::__cpuid;
 
     // Older Rust toolchains mark __cpuid unsafe while newer ones make it safe.
+    // SAFETY: CPUID leaf 0x8000_0000 is universally supported on x86/x86_64.
     #[allow(unused_unsafe)]
     let max_ext = unsafe { __cpuid(0x8000_0000) }.eax;
     if max_ext < 0x8000_0004 {
         return None;
     }
+    // SAFETY: Guarded by `max_ext >= 0x8000_0004`.
     #[allow(unused_unsafe)]
     let l2 = unsafe { __cpuid(0x8000_0002) };
+    // SAFETY: Guarded by `max_ext >= 0x8000_0004`.
     #[allow(unused_unsafe)]
     let l3 = unsafe { __cpuid(0x8000_0003) };
+    // SAFETY: Guarded by `max_ext >= 0x8000_0004`.
     #[allow(unused_unsafe)]
     let l4 = unsafe { __cpuid(0x8000_0004) };
     parse_x86_cpuid_brand(&[
@@ -144,6 +148,7 @@ pub(crate) fn discover_cpu_topology_windows() -> super::CpuTopology {
     #[cfg(target_pointer_width = "64")]
     {
         let mut ex_len: u32 = 0;
+        // SAFETY: Passing null buffer with valid `&mut ex_len` queries required byte length per Win32 docs.
         unsafe {
             let _ = GetLogicalProcessorInformationEx(
                 REL_PROCESSOR_CORE,
@@ -153,6 +158,7 @@ pub(crate) fn discover_cpu_topology_windows() -> super::CpuTopology {
         }
         if ex_len > 0 {
             let mut ex_buf = vec![0u8; ex_len as usize];
+            // SAFETY: `ex_buf` is allocated and writable for `ex_len` bytes, updated with bytes written on return.
             if unsafe {
                 GetLogicalProcessorInformationEx(
                     REL_PROCESSOR_CORE,
@@ -200,14 +206,17 @@ pub(crate) fn discover_cpu_topology_windows() -> super::CpuTopology {
 
     let elem_size = std::mem::size_of::<SystemLogicalProcessorInformation>();
     let mut ret_len: u32 = 0;
+    // SAFETY: Passing null buffer with valid `&mut ret_len` queries required byte length per Win32 docs.
     unsafe {
         let _ = GetLogicalProcessorInformation(std::ptr::null_mut(), &mut ret_len);
     }
     if ret_len > 0 && elem_size > 0 {
         let cap = (ret_len as usize).div_ceil(elem_size);
+        // SAFETY: `SystemLogicalProcessorInformation` is a `repr(C)` POD struct/union where all-zero bytes are valid.
         let mut buf: Vec<SystemLogicalProcessorInformation> =
             vec![unsafe { std::mem::zeroed() }; cap];
         let mut actual_len = (buf.len() * elem_size) as u32;
+        // SAFETY: `buf` is writable for `actual_len` bytes matching `buf.len() * elem_size`.
         let ok = unsafe { GetLogicalProcessorInformation(buf.as_mut_ptr(), &mut actual_len) };
         if ok != 0 {
             let count = (actual_len as usize) / elem_size;
@@ -221,6 +230,7 @@ pub(crate) fn discover_cpu_topology_windows() -> super::CpuTopology {
                         numa_nodes += 1;
                     }
                     REL_CACHE => {
+                        // SAFETY: Win32 guarantees `entry.info.cache` is the active union variant when `relationship == REL_CACHE`.
                         let c = unsafe { entry.info.cache };
                         let kib = u64::from(c.size) / 1024;
                         match (c.level, c.cache_type) {

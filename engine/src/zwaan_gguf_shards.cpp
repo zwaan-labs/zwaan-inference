@@ -2,6 +2,7 @@
 // Links ONLY against libggml-base (ZERO libllama dependency).
 
 #include "zwaan_gguf_internal.h"
+#include "zwaan_gguf_i2s.h"
 #include "zwaan_platform.h"
 
 #include "ggml.h"
@@ -126,6 +127,19 @@ size_t pread_callback(void * userdata, void * output, uint64_t offset, size_t le
     return done;
 }
 
+struct MemReadState {
+    const uint8_t * data = nullptr;
+    size_t          size = 0;
+};
+
+size_t mem_read_callback(void * userdata, void * output, uint64_t offset, size_t len) {
+    auto * st = static_cast<MemReadState *>(userdata);
+    if (!st || !st->data || !output || len == 0 || offset >= st->size) { return 0; }
+    const size_t take = std::min<size_t>(len, st->size - static_cast<size_t>(offset));
+    std::memcpy(output, st->data + offset, take);
+    return take;
+}
+
 // Parse & strictly validate a single GGUF shard file via bounded pre-flight + libggml-base callback.
 LoaderError open_and_validate_shard(
         const std::string &   path,
@@ -134,10 +148,12 @@ LoaderError open_and_validate_shard(
         UniqueGguf &          out_gguf,
         ShardInfo &           out_info,
         std::vector<TensorDesc> & out_tensors,
-        std::unique_ptr<MappedShard> & out_mapping) {
+        std::unique_ptr<MappedShard> & out_mapping,
+        std::unordered_map<std::string, std::vector<uint8_t>> & out_transcoded) {
     out_gguf.reset();
     out_tensors.clear();
     out_mapping.reset();
+    out_transcoded.clear();
     out_info = ShardInfo{};
     out_info.path = path;
 
@@ -188,22 +204,32 @@ LoaderError open_and_validate_shard(
             "GGUF n_kv " + std::to_string(raw_n_kv) + " exceeds safety cap " + std::to_string(options.max_kv_entries));
     }
 
-    // Step 2: Reuse libggml-base's GGUF parser through our bounded pread callback.
+    // Step 1.5: Intercept raw BitNet I2_S (type 36) before libggml-base (unmodified 1579b02 rejects enum 36).
+    i2s::RewriteResult i2s_rw;
+    LoaderError i2s_err = i2s::rewrite_shard_header_if_i2s(*mapping, file_size, path, options, i2s_rw);
+    if (!i2s_err.ok()) {
+        return i2s_err;
+    }
+
+    // Step 2: Reuse libggml-base's GGUF parser through our bounded pread (or rewritten header) callback.
     PreadState pst{};
     pst.mapping   = mapping.get();
     pst.file_size = file_size;
     pst.max_bytes = std::min<uint64_t>(file_size, std::max<uint64_t>(options.max_header_bytes, 4096ULL));
+    MemReadState mst{i2s_rw.patched_header.data(), i2s_rw.patched_header.size()};
 
     gguf_init_params gparams{};
     gparams.no_alloc = true;
     gparams.ctx      = nullptr;
 
-    UniqueGguf gctx(gguf_init_from_callback(pread_callback, &pst, 1ULL << 20, pst.max_bytes, gparams));
+    UniqueGguf gctx(i2s_rw.has_i2s
+        ? gguf_init_from_callback(mem_read_callback, &mst, 1ULL << 20, mst.size, gparams)
+        : gguf_init_from_callback(pread_callback, &pst, 1ULL << 20, pst.max_bytes, gparams));
     if (!gctx) {
-        if (pst.io_error) {
+        if (!i2s_rw.has_i2s && pst.io_error) {
             return make_err(LoaderErrorCode::IoError, "I/O error reading GGUF header from '" + path + "'");
         }
-        if (pst.hit_cap) {
+        if (!i2s_rw.has_i2s && pst.hit_cap) {
             return make_err(LoaderErrorCode::HeaderLimitExceeded,
                 "GGUF metadata/header exceeded cap (" + std::to_string(options.max_header_bytes) + " bytes) in '" + path + "'");
         }
@@ -219,7 +245,7 @@ LoaderError open_and_validate_shard(
     }
 
     const int64_t n_tensors = gguf_get_n_tensors(gctx.get());
-    const uint64_t data_offset = gguf_get_data_offset(gctx.get());
+    const uint64_t data_offset = i2s_rw.has_i2s ? i2s_rw.orig_data_offset : gguf_get_data_offset(gctx.get());
     if (data_offset > file_size) {
         return make_err(LoaderErrorCode::TruncatedFile,
             "GGUF data_offset (" + std::to_string(data_offset) + ") exceeds file size (" + std::to_string(file_size) + ")");
@@ -305,22 +331,25 @@ LoaderError open_and_validate_shard(
                 " vs gguf " + std::to_string(gguf_sz));
         }
 
-        const uint64_t rel_off = static_cast<uint64_t>(gguf_get_tensor_offset(gctx.get(), i));
+        const bool is_tx = i2s_rw.has_i2s && (i2s_rw.transcoded_tq2.find(tname) != i2s_rw.transcoded_tq2.end());
+        const uint64_t rel_off = (i2s_rw.has_i2s && static_cast<size_t>(i) < i2s_rw.orig_rel_offsets.size())
+            ? i2s_rw.orig_rel_offsets[static_cast<size_t>(i)]
+            : static_cast<uint64_t>(gguf_get_tensor_offset(gctx.get(), i));
         if ((rel_off % alignment) != 0) {
             return make_err(LoaderErrorCode::InvalidTensorOffset,
                 "tensor '" + tname + "' offset " + std::to_string(rel_off) +
                 " is not aligned to " + std::to_string(alignment));
         }
-        if (rel_off < expected_min_offset) {
+        if (!i2s_rw.has_i2s && rel_off < expected_min_offset) {
             return make_err(LoaderErrorCode::InvalidTensorOffset,
                 "tensor '" + tname + "' overlaps previous tensor (offset " + std::to_string(rel_off) +
                 " < " + std::to_string(expected_min_offset) + ")");
         }
         uint64_t rel_end = 0;
-        if (!checked_add_u64(rel_off, nbytes, rel_end)) {
+        if (!is_tx && !checked_add_u64(rel_off, nbytes, rel_end)) {
             return make_err(LoaderErrorCode::IntegerOverflow, "tensor end offset overflow on '" + tname + "'");
         }
-        if (rel_off > data_section_avail || nbytes > data_section_avail - rel_off) {
+        if (!is_tx && (rel_off > data_section_avail || nbytes > data_section_avail - rel_off)) {
             return make_err(LoaderErrorCode::OutOfBoundsLayout,
                 "tensor '" + tname + "' [" + std::to_string(data_offset + rel_off) + ".." +
                 std::to_string(data_offset + rel_off) + "+" + std::to_string(nbytes) +
@@ -330,13 +359,15 @@ LoaderError open_and_validate_shard(
         if (!checked_add_u64(data_offset, rel_off, abs_off)) {
             return make_err(LoaderErrorCode::IntegerOverflow, "absolute file offset overflow on '" + tname + "'");
         }
-        uint64_t padded_nbytes = 0;
-        if (!checked_add_u64(nbytes, alignment - 1, padded_nbytes)) {
-            return make_err(LoaderErrorCode::IntegerOverflow, "padded tensor size overflow on '" + tname + "'");
-        }
-        padded_nbytes &= ~(alignment - 1);
-        if (!checked_add_u64(rel_off, padded_nbytes, expected_min_offset)) {
-            return make_err(LoaderErrorCode::IntegerOverflow, "next tensor offset overflow on '" + tname + "'");
+        if (!i2s_rw.has_i2s) {
+            uint64_t padded_nbytes = 0;
+            if (!checked_add_u64(nbytes, alignment - 1, padded_nbytes)) {
+                return make_err(LoaderErrorCode::IntegerOverflow, "padded tensor size overflow on '" + tname + "'");
+            }
+            padded_nbytes &= ~(alignment - 1);
+            if (!checked_add_u64(rel_off, padded_nbytes, expected_min_offset)) {
+                return make_err(LoaderErrorCode::IntegerOverflow, "next tensor offset overflow on '" + tname + "'");
+            }
         }
         if (!checked_add_u64(shard_tensor_bytes, nbytes, shard_tensor_bytes)) {
             return make_err(LoaderErrorCode::IntegerOverflow, "shard total tensor bytes overflow");
@@ -396,6 +427,7 @@ LoaderError open_and_validate_shard(
 
     out_gguf    = std::move(gctx);
     out_mapping = std::move(mapping);
+    out_transcoded = std::move(i2s_rw.transcoded_tq2);
     return {};
 }
 
@@ -493,8 +525,9 @@ LoaderError NativeGgufModel::open(
     ShardInfo first_info{};
     std::vector<TensorDesc> first_tensors;
     std::unique_ptr<MappedShard> first_map;
+    std::unordered_map<std::string, std::vector<uint8_t>> first_tx;
     LoaderError err = open_and_validate_shard(
-        shard_paths[0], 0, options, primary_gguf, first_info, first_tensors, first_map);
+        shard_paths[0], 0, options, primary_gguf, first_info, first_tensors, first_map, first_tx);
     if (!err.ok()) {
         if (is_split_pattern && err.code == LoaderErrorCode::IoError) {
             return make_err(LoaderErrorCode::MissingShard,
@@ -569,6 +602,13 @@ LoaderError NativeGgufModel::open(
 
     auto model = std::make_unique<NativeGgufModel>();
     model->kv_store_ = std::make_unique<KvStore>();
+    if (!first_tx.empty()) {
+        model->transcoded_store_ = std::make_unique<TranscodedStore>();
+        for (auto & [k, v] : first_tx) {
+            model->transcoded_store_->payloads.emplace(k, TranscodedStore::AlignedBytes::from_vec(v));
+            std::vector<uint8_t>().swap(v);
+        }
+    }
     detail::populate_model_metadata(primary_gguf.get(), kv_split_count, model->meta_);
     const std::string primary_arch = model->meta_.architecture;
 
@@ -600,7 +640,8 @@ LoaderError NativeGgufModel::open(
         ShardInfo sinfo{};
         std::vector<TensorDesc> stensors;
         std::unique_ptr<MappedShard> smap;
-        LoaderError serr = open_and_validate_shard(shard_paths[s], s, options, sg, sinfo, stensors, smap);
+        std::unordered_map<std::string, std::vector<uint8_t>> stx;
+        LoaderError serr = open_and_validate_shard(shard_paths[s], s, options, sg, sinfo, stensors, smap, stx);
         if (!serr.ok()) {
             if (serr.code == LoaderErrorCode::IoError) {
                 return make_err(LoaderErrorCode::MissingShard,
@@ -661,6 +702,13 @@ LoaderError NativeGgufModel::open(
                     "duplicate tensor '" + td.name + "' across shard " + std::to_string(s));
             }
             model->tensors_.push_back(std::move(td));
+        }
+        if (!stx.empty()) {
+            if (!model->transcoded_store_) { model->transcoded_store_ = std::make_unique<TranscodedStore>(); }
+            for (auto & [k, v] : stx) {
+                model->transcoded_store_->payloads.emplace(k, TranscodedStore::AlignedBytes::from_vec(v));
+                std::vector<uint8_t>().swap(v);
+            }
         }
 
         model->shards_.push_back(sinfo);

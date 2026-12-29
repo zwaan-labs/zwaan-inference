@@ -1,3 +1,5 @@
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod api;
 mod api_models;
 mod api_ops;
@@ -6,6 +8,7 @@ pub mod body_limit;
 pub mod cache;
 pub mod chat_proxy;
 pub mod inprocess;
+mod inprocess_embeddings;
 pub mod inprocess_http;
 pub mod inprocess_plan;
 pub mod lock;

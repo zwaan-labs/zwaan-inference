@@ -1,0 +1,80 @@
+{
+  "ggml_cpu": {
+    "schema_version": 1,
+    "source_sha": "1579b02545274244eb159d204218d8dfab37baf0",
+    "ggml_rev": "1579b02545274244eb159d204218d8dfab37baf0",
+    "compiler": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+    "cuda_version": "none",
+    "sm_arch": "cpu_avx512=ON",
+    "cmake_flags": [
+      "-DBUILD_SHARED_LIBS=ON",
+      "-DCMAKE_BUILD_TYPE=Release",
+      "-DGGML_AVX2=ON",
+      "-DGGML_AVX512=ON",
+      "-DGGML_BACKEND_DL=ON",
+      "-DGGML_CPU_ALL_VARIANTS=OFF",
+      "-DGGML_CUDA=OFF",
+      "-DGGML_F16C=ON",
+      "-DGGML_FMA=ON",
+      "-DGGML_NATIVE=OFF",
+      "-DGGML_OPENMP=OFF"
+    ],
+    "artifact_path": "/content/z10b/ggml_backend/libggml-base.so",
+    "artifact_sha256": "824af1f325f4c11918e338976693afeba2288fb6611337c398660fcdc23e26ed"
+  },
+  "ggml_cuda": {
+    "schema_version": 1,
+    "source_sha": "1579b02545274244eb159d204218d8dfab37baf0",
+    "ggml_rev": "1579b02545274244eb159d204218d8dfab37baf0",
+    "compiler": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+    "cuda_version": "13.0",
+    "sm_arch": "sm_75",
+    "cmake_flags": [
+      "-DBUILD_SHARED_LIBS=ON",
+      "-DCMAKE_BUILD_TYPE=Release",
+      "-DCMAKE_CUDA_ARCHITECTURES=75",
+      "-DGGML_BACKEND_DL=ON",
+      "-DGGML_CUDA=ON",
+      "-DGGML_CUDA_FA=ON",
+      "-DGGML_CUDA_FA_ALL_QUANTS=OFF",
+      "-DGGML_CUDA_FA_QUANTS=q4_0-q4_0;q8_0-q8_0;f16-f16;bf16-bf16",
+      "-DGGML_CUDA_GRAPHS=ON",
+      "-DGGML_NATIVE=OFF",
+      "-DGGML_OPENMP=OFF"
+    ],
+    "artifact_path": "/content/z10b/ggml_backend/libggml-cuda.so",
+    "artifact_sha256": "cf0563d4448ac7a2cb236608ce244df476db074ae33eedc844f8deefc2764257"
+  },
+  "engine_base": {
+    "schema_version": 1,
+    "source_sha": "b9894d9c72d5bb536492a3b91015d87205f4bf1c",
+    "ggml_rev": "1579b02545274244eb159d204218d8dfab37baf0",
+    "compiler": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+    "cuda_version": "13.0",
+    "sm_arch": "sm_75",
+    "cmake_flags": [
+      "-DCMAKE_BUILD_TYPE=Release",
+      "-DZWAAN_BUILD_TESTS=ON",
+      "-DZWAAN_GGML_INCLUDE_DIR=/content/z10b/llama_ggml/ggml/include",
+      "-DZWAAN_GGML_LIB_DIR=/content/z10b/ggml_backend"
+    ],
+    "artifact_path": "/content/z10b/build_base/z5_native_bench",
+    "artifact_sha256": "1a409e95cef63d416073da65eec6c0cba474b1e2c797b0dcbfaf7f219b580957"
+  },
+  "engine_cand": {
+    "schema_version": 1,
+    "source_sha": "5457da80fbba54805d412ef4c0aefaea84059e82",
+    "ggml_rev": "1579b02545274244eb159d204218d8dfab37baf0",
+    "compiler": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+    "cuda_version": "13.0",
+    "sm_arch": "sm_75",
+    "cmake_flags": [
+      "-DCMAKE_BUILD_TYPE=Release",
+      "-DZWAAN_BUILD_TESTS=ON",
+      "-DZWAAN_GGML_INCLUDE_DIR=/content/z10b/llama_ggml/ggml/include",
+      "-DZWAAN_GGML_LIB_DIR=/content/z10b/ggml_backend"
+    ],
+    "artifact_path": "/content/z10b/build_cand/z5_native_bench",
+    "artifact_sha256": "4f4cc2f5b12a93d960627ceef3f6e1cf6c2cf3faa7fb0f2dc352ff2ca8f39186"
+  }
+}

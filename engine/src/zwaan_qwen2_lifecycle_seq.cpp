@@ -1,6 +1,9 @@
 // Zwaan Native Qwen2 Runner: Sampling, Multi-Sequence Lifecycle, Rollback & Observability (Z1.0 / Z1.1).
 
 #include "zwaan_qwen2_runner.h"
+// [Z10F-W4-DENSE-BEGIN]
+#include "zwaan_w4_dense.h"
+// [Z10F-W4-DENSE-END]
 
 #include <cmath>
 #include <limits>
@@ -98,7 +101,41 @@ ExecResult Qwen2Runner::sample_next(
     return {ExecStatus::Ok, {}};
 }
 
+int32_t Qwen2Runner::kv_pos_max(int32_t seq_id) const {
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) { return w4_state_ ? w4_state_->seq_pos_max(seq_id) : -1; }
+// [Z10F-W4-DENSE-END]
+    if (!has_kv_) { return recr_.seq_n_used(seq_id) - 1; }
+    return cfg_.paged_kv ? pkv_.seq_pos_max(seq_id) : kv_.seq_pos_max(seq_id);
+}
+
+bool Qwen2Runner::is_seq_active(int32_t seq_id) const {
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) { return w4_state_ ? w4_state_->is_seq_active(seq_id) : false; }
+// [Z10F-W4-DENSE-END]
+    if (!has_kv_) { return recr_.is_seq_active(seq_id); }
+    return cfg_.paged_kv ? pkv_.is_seq_active(seq_id) : kv_.is_seq_active(seq_id);
+}
+
+int32_t Qwen2Runner::seq_n_used(int32_t seq_id) const {
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) { return w4_state_ ? w4_state_->seq_n_used(seq_id) : 0; }
+// [Z10F-W4-DENSE-END]
+    if (!has_kv_) { return recr_.seq_n_used(seq_id); }
+    return cfg_.paged_kv ? pkv_.seq_n_used(seq_id) : kv_.seq_n_used(seq_id);
+}
+
 int32_t Qwen2Runner::kv_n_used() const {
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) { return w4_state_ ? w4_state_->total_n_used() : 0; }
+// [Z10F-W4-DENSE-END]
+    if (!has_kv_) {
+        int32_t total = 0;
+        for (int32_t s = 0; s < cfg_.n_seq_max; ++s) {
+            if (recr_.is_seq_active(s)) { total += recr_.seq_n_used(s); }
+        }
+        return total;
+    }
     if (!cfg_.paged_kv) { return kv_.n_used(); }
     return static_cast<int32_t>(pkv_.stats().total_logical_tokens);
 }
@@ -140,7 +177,20 @@ ExecResult Qwen2Runner::reset() {
     }
     release_last_temp_graph();
     invalidate_cached_graph();
-    if (cfg_.paged_kv) {
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) {
+        if (w4_state_) { w4_state_->clear_all(); }
+        for (size_t s = 0; s < samplers_.size(); ++s) {
+            samplers_[s].reset(42u, static_cast<uint64_t>(s) + 1u);
+        }
+        n_outputs_ = 0; output_seq_ids_.clear(); logits_generation_++;
+        cancel_flag_.store(false, std::memory_order_release);
+        return {ExecStatus::Ok, {}};
+    }
+// [Z10F-W4-DENSE-END]
+    if (!has_kv_) {
+        // Pure-recurrent models have no KV cache to clear.
+    } else if (cfg_.paged_kv) {
         for (int32_t s = 0; s < cfg_.n_seq_max; ++s) {
             if (pkv_.is_seq_active(s)) {
                 std::string rerr;
@@ -194,6 +244,15 @@ ExecResult Qwen2Runner::kv_rollback_seq(int32_t seq_id, int32_t pos_min, int32_t
     logits_generation_++;
     n_outputs_ = 0;
     output_seq_ids_.clear();
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) {
+        std::string werr;
+        if (!w4_state_ || !w4_state_->rollback_seq_range(seq_id, pos_min, pos_max, werr)) {
+            return {ExecStatus::InvalidArgument, werr.empty() ? "W4 rollback failed" : werr};
+        }
+        return {ExecStatus::Ok, {}};
+    }
+// [Z10F-W4-DENSE-END]
     if (is_hybrid_) {
         if (pos_max >= 0) {
             invalidated_.store(true, std::memory_order_release);
@@ -214,6 +273,14 @@ ExecResult Qwen2Runner::kv_rollback_seq(int32_t seq_id, int32_t pos_min, int32_t
         }
     }
     if (qsa_active_) { qsa_dirty_ = true; }
+    if (!has_kv_) {
+        release_last_temp_graph();
+        invalidate_cached_graph();
+        n_outputs_ = 0;
+        output_seq_ids_.clear();
+        logits_generation_++;
+        return {ExecStatus::Ok, {}};
+    }
     if (cfg_.paged_kv) {
         std::string err;
         const PagedKvStatus st = pkv_.rollback_seq_range(seq_id, pos_min, pos_max, &err);
@@ -241,11 +308,129 @@ ExecResult Qwen2Runner::kv_rollback_seq(int32_t seq_id, int32_t pos_min, int32_t
     return {ExecStatus::InvalidArgument, "invalid KV rollback range or inactive seq_id"};
 }
 
+RecurrentStatus Qwen2Runner::save_recurrent_snapshot(
+        int32_t                  seq_id,
+        RecurrentStateSnapshot & out_snap,
+        std::string *            err_out) const {
+    if (invalidated_.load(std::memory_order_acquire)) {
+        if (err_out) { *err_out = "invalidated context cannot snapshot recurrent state"; }
+        return RecurrentStatus::InternalError;
+    }
+    if (!is_hybrid_) {
+        if (err_out) { *err_out = "context has no recurrent state"; }
+        return RecurrentStatus::Unsupported;
+    }
+    return recr_.save_seq_snapshot(seq_id, out_snap, err_out);
+}
+
+RecurrentStatus Qwen2Runner::begin_recurrent_tx(int32_t seq_id, RecurrentTxHandle & tx, std::string * err_out) {
+    if (invalidated_.load(std::memory_order_acquire)) {
+        if (err_out) { *err_out = "invalidated context cannot open recurrent tx"; }
+        return RecurrentStatus::InternalError;
+    }
+    if (!is_hybrid_) {
+        if (err_out) { *err_out = "context has no recurrent state"; }
+        return RecurrentStatus::Unsupported;
+    }
+    return recr_.begin_seq_tx(seq_id, tx, err_out);
+}
+
+void Qwen2Runner::commit_recurrent_tx(RecurrentTxHandle & tx) {
+    recr_.commit_seq_tx(tx);
+}
+
+bool Qwen2Runner::has_shared_qsa_partial_tail(int32_t seq_id) const {
+    if (!qsa_active_ || !cfg_.paged_kv || !pkv_.is_seq_active(seq_id)) { return false; }
+    const int32_t used = pkv_.seq_n_used(seq_id);
+    const uint32_t bs = pkv_.block_size();
+    if (used <= 0 || bs == 0u || (static_cast<uint32_t>(used) % bs) == 0u) { return false; }
+    const auto handles = pkv_.seq_block_handles(seq_id);
+    if (handles.empty() || !handles.back().valid()) { return true; }
+    PagedBlockInfo info{};
+    if (pkv_.inspect_block(handles.back(), info) != PagedKvStatus::Ok) { return true; }
+    if (info.migration_active) { return true; }
+    const uint64_t end_row = static_cast<uint64_t>(info.slot_index) * bs + info.valid_tokens;
+    return !recr_.has_qsa_kpool_capacity(end_row);
+}
+
+ExecResult Qwen2Runner::rollback_seq_with_recurrent_snapshot(
+        int32_t                        seq_id,
+        int32_t                        pos_min,
+        const RecurrentStateSnapshot & snap) {
+    if (invalidated_.load(std::memory_order_acquire)) {
+        return {ExecStatus::ContextInvalid, "invalidated context cannot roll back recurrent snapshot"};
+    }
+    if (!is_hybrid_) {
+        return {ExecStatus::Unsupported, "rollback_seq_with_recurrent_snapshot requires hybrid/recurrent context"};
+    }
+    if (!snap.valid || pos_min < 0 || pos_min != snap.prefix_len) {
+        return {ExecStatus::InvalidArgument, "recurrent snapshot invalid or prefix_len mismatch"};
+    }
+    release_last_temp_graph();
+    invalidate_cached_graph();
+    logits_generation_++;
+    n_outputs_ = 0;
+    output_seq_ids_.clear();
+    if (qsa_active_) { qsa_dirty_ = true; }
+    std::string rerr;
+    const RecurrentStatus rst = recr_.restore_seq_snapshot(
+        seq_id, snap, compat_desc_, StateTransitionKind::ReuseInPlace, false, &rerr,
+        /*allow_unverified_same_seq_live=*/true);
+    if (rst != RecurrentStatus::Ok) {
+        if (rst == RecurrentStatus::IntegrityMismatch) {
+            invalidated_.store(true, std::memory_order_release);
+            stats_.context_invalid = true;
+            return {ExecStatus::ContextInvalid, rerr};
+        }
+        return {rst == RecurrentStatus::IncompatibleState ? ExecStatus::Unsupported : ExecStatus::InvalidArgument,
+                rerr.empty() ? recurrent_status_name(rst) : rerr};
+    }
+    if (!has_kv_) {
+        return {ExecStatus::Ok, {}};
+    }
+    if (cfg_.paged_kv) {
+        std::string err;
+        const PagedKvStatus st = pkv_.rollback_seq_range(seq_id, pos_min, -1, &err);
+        if (st != PagedKvStatus::Ok) {
+            invalidated_.store(true, std::memory_order_release);
+            stats_.context_invalid = true;
+            return {ExecStatus::ContextInvalid,
+                    "KV rollback failed after recurrent snapshot restore; context invalidated: " + err};
+        }
+        return {ExecStatus::Ok, {}};
+    }
+    const KvRollbackStatus st = kv_.rollback_seq_range(seq_id, pos_min, -1);
+    if (st != KvRollbackStatus::Ok) {
+        invalidated_.store(true, std::memory_order_release);
+        stats_.context_invalid = true;
+        return {ExecStatus::ContextInvalid,
+                "KV rollback failed after recurrent snapshot restore; context invalidated"};
+    }
+    return {ExecStatus::Ok, {}};
+}
+
 ExecResult Qwen2Runner::seq_create(int32_t requested_seq_id, int32_t & out_seq_id) {
     if (invalidated_.load(std::memory_order_acquire)) {
         return {ExecStatus::ContextInvalid, "invalidated context cannot create sequences"};
     }
     std::string err;
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) {
+        if (!w4_state_ || !w4_state_->create_seq(requested_seq_id, out_seq_id, err)) {
+            return {ExecStatus::InvalidArgument, err};
+        }
+        samplers_[static_cast<size_t>(out_seq_id)].reset(42u, static_cast<uint64_t>(out_seq_id) + 1u);
+        return {ExecStatus::Ok, {}};
+    }
+// [Z10F-W4-DENSE-END]
+    if (!has_kv_) {
+        const RecurrentStatus rst = recr_.create_seq(requested_seq_id, out_seq_id, &err);
+        if (rst != RecurrentStatus::Ok) {
+            return {rst == RecurrentStatus::OutOfMemory ? ExecStatus::OutOfMemory : ExecStatus::InvalidArgument, err};
+        }
+        samplers_[static_cast<size_t>(out_seq_id)].reset(42u, static_cast<uint64_t>(out_seq_id) + 1u);
+        return {ExecStatus::Ok, {}};
+    }
     if (cfg_.paged_kv) {
         const PagedKvStatus st = pkv_.create_seq(requested_seq_id, out_seq_id, &err);
         if (st != PagedKvStatus::Ok) {
@@ -273,6 +458,25 @@ ExecResult Qwen2Runner::seq_destroy(int32_t seq_id) {
         return {ExecStatus::ContextInvalid, "invalidated context cannot destroy sequences"};
     }
     std::string err;
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) {
+        if (!w4_state_ || !w4_state_->destroy_seq(seq_id, err)) {
+            return {ExecStatus::InvalidArgument, err};
+        }
+        samplers_[static_cast<size_t>(seq_id)].reset(42u, static_cast<uint64_t>(seq_id) + 1u);
+        for (int32_t & os : output_seq_ids_) { if (os == seq_id) { os = -1; } }
+        return {ExecStatus::Ok, {}};
+    }
+// [Z10F-W4-DENSE-END]
+    if (!has_kv_) {
+        std::string rerr;
+        if (recr_.destroy_seq(seq_id, &rerr) != RecurrentStatus::Ok) {
+            return {ExecStatus::InvalidArgument, rerr};
+        }
+        samplers_[static_cast<size_t>(seq_id)].reset(42u, static_cast<uint64_t>(seq_id) + 1u);
+        for (int32_t & os : output_seq_ids_) { if (os == seq_id) { os = -1; } }
+        return {ExecStatus::Ok, {}};
+    }
     if (cfg_.paged_kv) {
         if (pkv_.destroy_seq(seq_id, &err) != PagedKvStatus::Ok) {
             return {ExecStatus::InvalidArgument, err};
@@ -304,6 +508,28 @@ ExecResult Qwen2Runner::seq_reset(int32_t seq_id) {
         return {ExecStatus::ContextInvalid, "invalidated context cannot reset sequence"};
     }
     std::string err;
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_) {
+        if (!w4_state_ || !w4_state_->reset_seq(seq_id, err)) {
+            return {ExecStatus::InvalidArgument, err};
+        }
+        n_outputs_ = 0; output_seq_ids_.clear(); logits_generation_++;
+        samplers_[static_cast<size_t>(seq_id)].reset(42u, static_cast<uint64_t>(seq_id) + 1u);
+        return {ExecStatus::Ok, {}};
+    }
+// [Z10F-W4-DENSE-END]
+    if (!has_kv_) {
+        std::string rerr;
+        if (recr_.reset_seq(seq_id, &rerr) != RecurrentStatus::Ok) {
+            return {ExecStatus::InvalidArgument, rerr};
+        }
+        release_last_temp_graph();
+        invalidate_cached_graph();
+        logits_generation_++;
+        samplers_[static_cast<size_t>(seq_id)].reset(42u, static_cast<uint64_t>(seq_id) + 1u);
+        for (int32_t & os : output_seq_ids_) { if (os == seq_id) { os = -1; } }
+        return {ExecStatus::Ok, {}};
+    }
     if (cfg_.paged_kv) {
         if (pkv_.reset_seq(seq_id, &err) != PagedKvStatus::Ok) {
             return {ExecStatus::InvalidArgument, err};
@@ -352,6 +578,15 @@ ExecResult Qwen2Runner::seq_fork_prefix(int32_t src_seq_id, int32_t dst_seq_id, 
         return {ExecStatus::Unsupported, "seq_fork_prefix requires paged_kv=true"};
     }
     std::string err;
+    if (!has_kv_) {
+        const RecurrentStatus rst = recr_.fork_seq_state(src_seq_id, dst_seq_id, prefix_len, &err);
+        if (rst != RecurrentStatus::Ok) {
+            return {rst == RecurrentStatus::NoCheckpoint ? ExecStatus::Unsupported : ExecStatus::InvalidArgument,
+                    err.empty() ? recurrent_status_name(rst) : err};
+        }
+        out_reused_tokens = prefix_len;
+        return {ExecStatus::Ok, {}};
+    }
     if (is_hybrid_) {
         const RecurrentStatus rst = recr_.fork_seq_state(src_seq_id, dst_seq_id, prefix_len, &err);
         if (rst != RecurrentStatus::Ok) {
@@ -386,6 +621,12 @@ ExecResult Qwen2Runner::seq_set_isolation_domain(int32_t seq_id, const std::stri
         return {ExecStatus::Unsupported, "isolation_domain requires paged_kv=true"};
     }
     std::string err;
+    if (!has_kv_) {
+        if (recr_.set_seq_isolation_domain(seq_id, domain, &err) != RecurrentStatus::Ok) {
+            return {ExecStatus::InvalidArgument, err};
+        }
+        return {ExecStatus::Ok, {}};
+    }
     if (is_hybrid_) {
         const std::string prev_domain = pkv_.seq_isolation_domain(seq_id);
         const PagedKvStatus st = pkv_.set_seq_isolation_domain(seq_id, domain, &err);
@@ -411,6 +652,16 @@ ExecResult Qwen2Runner::seq_seal_prefix(int32_t seq_id, int32_t prefix_len) {
         return {ExecStatus::Unsupported, "seal_prefix requires paged_kv=true"};
     }
     std::string err;
+    if (!has_kv_) {
+        if (!recr_.is_seq_active(seq_id)) { return {ExecStatus::InvalidArgument, "inactive or invalid seq_id"}; }
+        const RecurrentStatus rst = recr_.seal_prefix_checkpoint(seq_id, prefix_len, &err);
+        if (rst != RecurrentStatus::Ok) {
+            return {rst == RecurrentStatus::OutOfMemory ? ExecStatus::OutOfMemory :
+                    rst == RecurrentStatus::NoCheckpoint ? ExecStatus::Unsupported : ExecStatus::InvalidArgument,
+                    err.empty() ? recurrent_status_name(rst) : err};
+        }
+        return {ExecStatus::Ok, {}};
+    }
     if (is_hybrid_) {
         if (!recr_.is_seq_active(seq_id) || !pkv_.is_seq_active(seq_id)) {
             return {ExecStatus::InvalidArgument, "inactive or invalid seq_id"};
@@ -455,6 +706,15 @@ ExecResult Qwen2Runner::seq_attach_prefix(int32_t seq_id, const std::vector<int3
         return {ExecStatus::Unsupported, "attach_prefix requires paged_kv=true"};
     }
     std::string err;
+    if (!has_kv_) {
+        const RecurrentStatus rst = recr_.find_and_restore_prefix_checkpoint(seq_id, tokens, compat_desc_, out_reused_tokens, &err);
+        if (rst != RecurrentStatus::Ok) {
+            return {rst == RecurrentStatus::IntegrityMismatch ? ExecStatus::InternalError :
+                    rst == RecurrentStatus::NoCheckpoint ? ExecStatus::Unsupported : ExecStatus::InvalidArgument,
+                    err.empty() ? recurrent_status_name(rst) : err};
+        }
+        return {ExecStatus::Ok, {}};
+    }
     if (is_hybrid_) {
         int32_t r_reused = 0;
         const RecurrentStatus rst = recr_.find_and_restore_prefix_checkpoint(seq_id, tokens, compat_desc_, r_reused, &err);
@@ -492,17 +752,44 @@ ExecResult Qwen2Runner::kv_migrate_seq(int32_t seq_id, KvTier dst_tier, bool asy
     if (!pkv_.is_seq_active(seq_id)) {
         return {ExecStatus::InvalidArgument, "invalid or inactive seq_id"};
     }
+    if (qsa_active_ && has_kv_ && cfg_.paged_kv && recr_.is_allocated()) {
+        bind_qsa_paged_aux_mirror(pkv_, recr_, qsa_dirty_);
+    }
     const bool migrate_recr = is_hybrid_ && recr_.is_allocated() && recr_.active_tier() != dst_tier;
     if (migrate_recr && pkv_.has_other_seq_tier_mismatch(seq_id, dst_tier)) {
         return {ExecStatus::Unsupported,
                 "hybrid recurrent state is slab-scoped across sequences; cannot migrate single seq_id while another active sequence holds KV on a different tier"};
     }
     std::vector<std::pair<BlockHandle, KvTier>> saved_tiers;
+    struct OrigBlockSlot {
+        BlockHandle handle;
+        uint32_t    slot_index   = 0;
+        uint32_t    valid_tokens = 0;
+    };
+    std::vector<OrigBlockSlot> orig_slots;
     if (migrate_recr && !pkv_.seq_block_tiers(seq_id, saved_tiers)) {
         return {ExecStatus::InternalError, "failed to snapshot sequence KV tiers prior to migration"};
     }
+    if (migrate_recr && qsa_active_) {
+        for (const auto & [h, orig_tier] : saved_tiers) {
+            (void)orig_tier;
+            PagedBlockInfo info{};
+            if (pkv_.inspect_block(h, info) != PagedKvStatus::Ok) {
+                return {ExecStatus::InternalError, "failed to snapshot QSA block slots prior to migration"};
+            }
+            orig_slots.push_back({h, info.slot_index, info.valid_tokens});
+        }
+    }
     std::string err;
-    const PagedKvStatus st = pkv_.migrate_seq(seq_id, dst_tier, async_transfer, &err);
+    // Hybrid rollback via restore_block_tiers requires completed (non-Migrating) KV blocks.
+    const bool eff_kv_async = async_transfer && !migrate_recr;
+    PagedKvStatus st = PagedKvStatus::Ok;
+    if (migrate_recr) {
+        ScopedCoordinatedAuxCrossTier guard(pkv_);
+        st = pkv_.migrate_seq(seq_id, dst_tier, eff_kv_async, &err);
+    } else {
+        st = pkv_.migrate_seq(seq_id, dst_tier, eff_kv_async, &err);
+    }
     if (st != PagedKvStatus::Ok) {
         if (st == PagedKvStatus::OutOfMemory) { return {ExecStatus::OutOfMemory, err}; }
         if (st == PagedKvStatus::Unsupported) { return {ExecStatus::Unsupported, err}; }
@@ -513,16 +800,62 @@ ExecResult Qwen2Runner::kv_migrate_seq(int32_t seq_id, KvTier dst_tier, bool asy
         return {ExecStatus::InvalidArgument, err};
     }
     if (migrate_recr) {
+        const uint32_t bs = pkv_.block_size();
+        std::vector<RecurrentStateStore::QsaSlotRemap> qsa_remap;
+        if (qsa_active_) {
+            qsa_remap.reserve(orig_slots.size());
+            for (const auto & ob : orig_slots) {
+                PagedBlockInfo post{};
+                if (pkv_.inspect_block(ob.handle, post) != PagedKvStatus::Ok) {
+                    ScopedCoordinatedAuxCrossTier guard(pkv_);
+                    (void)pkv_.restore_block_tiers(saved_tiers, nullptr);
+                    invalidated_.store(true, std::memory_order_release);
+                    stats_.context_invalid = true;
+                    return {ExecStatus::ContextInvalid, "failed to inspect migrated QSA block slot; context invalidated"};
+                }
+                const uint32_t n_rows = std::min(ob.valid_tokens, bs);
+                if (post.slot_index != ob.slot_index && n_rows > 0) {
+                    qsa_remap.push_back({ob.slot_index, post.slot_index, n_rows});
+                }
+            }
+        }
         std::string rerr;
-        const RecurrentStatus rst = recr_.migrate_all_tier(dst_tier, /*verify_checksum=*/true, &rerr);
+        const RecurrentStatus rst = recr_.migrate_all_tier(
+            dst_tier, /*verify_checksum=*/true, &rerr, qsa_active_ ? &qsa_remap : nullptr, bs);
         if (rst != RecurrentStatus::Ok) {
             std::string rb_err;
-            const PagedKvStatus rb_st = pkv_.restore_block_tiers(saved_tiers, &rb_err);
+            PagedKvStatus rb_st = PagedKvStatus::Ok;
+            {
+                ScopedCoordinatedAuxCrossTier guard(pkv_);
+                rb_st = pkv_.restore_block_tiers(saved_tiers, &rb_err);
+            }
             if (rb_st != PagedKvStatus::Ok) {
                 invalidated_.store(true, std::memory_order_release);
                 stats_.context_invalid = true;
                 return {ExecStatus::ContextInvalid,
                         "recurrent migration failed and KV rollback failed; context invalidated"};
+            }
+            if (qsa_active_) {
+                std::vector<RecurrentStateStore::QsaSlotRemap> rb_remap;
+                for (const auto & ob : orig_slots) {
+                    PagedBlockInfo rest{};
+                    if (pkv_.inspect_block(ob.handle, rest) != PagedKvStatus::Ok) {
+                        invalidated_.store(true, std::memory_order_release);
+                        stats_.context_invalid = true;
+                        return {ExecStatus::ContextInvalid, "failed to inspect restored QSA block slot; context invalidated"};
+                    }
+                    const uint32_t n_rows = std::min(ob.valid_tokens, bs);
+                    if (rest.slot_index != ob.slot_index && n_rows > 0) {
+                        rb_remap.push_back({ob.slot_index, rest.slot_index, n_rows});
+                    }
+                }
+                std::string rm_err;
+                if (!rb_remap.empty() && recr_.remap_qsa_kpool_slots(rb_remap, bs, &rm_err) != RecurrentStatus::Ok) {
+                    invalidated_.store(true, std::memory_order_release);
+                    stats_.context_invalid = true;
+                    return {ExecStatus::ContextInvalid,
+                            "QSA k-pool rollback slot remap failed; context invalidated: " + rm_err};
+                }
             }
             return {rst == RecurrentStatus::Unsupported ? ExecStatus::Unsupported :
                     rst == RecurrentStatus::OutOfMemory ? ExecStatus::OutOfMemory : ExecStatus::InternalError,
@@ -570,14 +903,17 @@ void Qwen2Runner::set_node_observer(NodeObserverFn observer, NodeFilterFn filter
     node_filter_   = std::move(filter);
 }
 
-void Qwen2Runner::set_routing_trace_enabled(bool enabled) {
-    if (routing_trace_enabled_ == enabled) { return; }
-    routing_trace_enabled_ = enabled;
-    if (enabled) {
-        routing_ring_.reserve(cfg_.routing_ring_capacity);
+bool Qwen2Runner::set_routing_trace_enabled(bool enabled) {
+    if (routing_trace_enabled_ == enabled) { return true; }
+    if (sched_) {
+        if (!recreate_sched(cur_op_offload_)) { return false; }
+    } else {
+        release_last_temp_graph();
+        invalidate_cached_graph();
     }
-    release_last_temp_graph();
-    invalidate_cached_graph();
+    routing_trace_enabled_ = enabled;
+    if (enabled) { routing_ring_.reserve(cfg_.routing_ring_capacity); }
+    return true;
 }
 
 size_t Qwen2Runner::drain_routing_ring(std::vector<RoutingRingEntry> & out) {
@@ -645,348 +981,7 @@ RunnerStats Qwen2Runner::stats() const {
 }
 
 
-ExecResult Qwen2Runner::eval_tokens(
-        const int32_t * tokens,
-        size_t          n_tokens,
-        int32_t         pos_start,
-        bool            compute_last_logits) {
-    return eval_seq_tokens(0, tokens, n_tokens, pos_start, compute_last_logits);
-}
+#include "zwaan_qwen2_eval_batch.inl"
 
-ExecResult Qwen2Runner::eval_seq_tokens(
-        int32_t         seq_id,
-        const int32_t * tokens,
-        size_t          n_tokens,
-        int32_t         pos_start,
-        bool            compute_last_logits) {
-    if (!tokens || n_tokens == 0) {
-        return {ExecStatus::InvalidArgument, "tokens pointer null or n_tokens == 0"};
-    }
-    if (invalidated_.load(std::memory_order_acquire)) {
-        return {ExecStatus::ContextInvalid, "context is invalidated"};
-    }
-    std::vector<int32_t> positions(n_tokens);
-    std::vector<int32_t> seq_ids(n_tokens, seq_id);
-    std::vector<uint8_t> logits_mask(n_tokens, 0u);
-    for (size_t i = 0; i < n_tokens; ++i) {
-        positions[i] = pos_start + static_cast<int32_t>(i);
-    }
-    if (compute_last_logits) {
-        logits_mask[n_tokens - 1] = 1u;
-    }
-    return eval_batch(tokens, positions.data(), seq_ids.data(), logits_mask.data(), n_tokens);
-}
-
-ExecResult Qwen2Runner::eval_tokens_masked(
-        const int32_t * tokens,
-        size_t          n_tokens,
-        int32_t         pos_start,
-        const uint8_t * logits_mask) {
-    if (!tokens || n_tokens == 0) {
-        return {ExecStatus::InvalidArgument, "tokens pointer null or n_tokens == 0"};
-    }
-    std::vector<int32_t> positions(n_tokens);
-    for (size_t i = 0; i < n_tokens; ++i) {
-        positions[i] = pos_start + static_cast<int32_t>(i);
-    }
-    return eval_batch(tokens, positions.data(), nullptr, logits_mask, n_tokens);
-}
-
-ExecResult Qwen2Runner::eval_batch(
-        const int32_t * tokens,
-        const int32_t * positions,
-        const int32_t * seq_ids,
-        const uint8_t * logits_mask,
-        size_t          n_tokens) {
-    SingleThreadOwner::ScopedGuard owner_guard(decode_owner_);
-    if (!owner_guard) {
-        return {ExecStatus::InternalError, "concurrent decode-thread ownership violation in Qwen2Runner::eval_batch"};
-    }
-    if (!tokens || !positions || n_tokens == 0) {
-        return {ExecStatus::InvalidArgument, "tokens/positions pointer null or n_tokens == 0"};
-    }
-    if (invalidated_.load(std::memory_order_acquire)) {
-        return {ExecStatus::ContextInvalid, "context is invalidated"};
-    }
-
-    // Track whole-batch overwrite check so a multi-ubatch failure rolls back cleanly across sequences.
-    std::vector<int32_t> saved_used(static_cast<size_t>(cfg_.n_seq_max), 0);
-    bool whole_is_overwrite = false;
-    for (int32_t s = 0; s < cfg_.n_seq_max; ++s) {
-        saved_used[static_cast<size_t>(s)] = seq_n_used(s);
-    }
-    for (size_t i = 0; i < n_tokens; ++i) {
-        const int32_t s = seq_ids ? seq_ids[i] : 0;
-        if (!is_seq_active(s)) {
-            return {ExecStatus::InvalidArgument, "invalid or inactive seq_id " + std::to_string(s)};
-        }
-        if (positions[i] < saved_used[static_cast<size_t>(s)]) {
-            whole_is_overwrite = true;
-        }
-    }
-
-    uint64_t sum_build = 0, sum_alloc = 0, sum_comp = 0, sum_d2h = 0;
-
-    // Hybrid models (Gated DeltaNet / PLE conv) require per-sequence equal-length ubatches.
-    // Group ragged continuous-batching calls by seq_id transparently with full atomic rollback.
-    if (is_hybrid_) {
-        struct SeqGroup {
-            int32_t seq_id = 0;
-            std::vector<int32_t> toks;
-            std::vector<int32_t> pos;
-            std::vector<int32_t> sids;
-            std::vector<int32_t> out_local_ids;
-            std::vector<int32_t> out_global_slot;
-        };
-        std::vector<SeqGroup> groups;
-        std::vector<int32_t> g_of_seq(static_cast<size_t>(cfg_.n_seq_max), -1);
-        int32_t total_out = 0;
-        for (size_t i = 0; i < n_tokens; ++i) {
-            const int32_t s = seq_ids ? seq_ids[i] : 0;
-            if (g_of_seq[static_cast<size_t>(s)] < 0) {
-                g_of_seq[static_cast<size_t>(s)] = static_cast<int32_t>(groups.size());
-                SeqGroup g; g.seq_id = s;
-                groups.push_back(std::move(g));
-            }
-            auto & g = groups[static_cast<size_t>(g_of_seq[static_cast<size_t>(s)])];
-            const int32_t li = static_cast<int32_t>(g.toks.size());
-            g.toks.push_back(tokens[i]);
-            g.pos.push_back(positions[i]);
-            g.sids.push_back(s);
-            const bool want = logits_mask ? (logits_mask[i] != 0) : (i + 1 == n_tokens);
-            if (want) {
-                g.out_local_ids.push_back(li);
-                g.out_global_slot.push_back(total_out++);
-            }
-        }
-        bool uniform = (groups.size() > 1);
-        const size_t n_st0 = groups[0].toks.size();
-        for (size_t gi = 1; gi < groups.size(); ++gi) {
-            if (groups[gi].toks.size() != n_st0) { uniform = false; break; }
-        }
-        const bool single_ubatch_call =
-            (uniform && n_tokens <= static_cast<size_t>(cfg_.n_ubatch)) ||
-            (groups.size() == 1 && n_tokens <= static_cast<size_t>(cfg_.n_ubatch));
-
-        // Z4.3 memory optimization: NEVER take redundant double backups.
-        // - Single-ubatch calls rely solely on eval_ubatch()'s internal rplan.backups.
-        // - Multi-chunk / non-uniform calls take pre_snaps ONCE here and pass skip_tx_backups=true.
-        std::vector<RecurrentStateSnapshot> pre_snaps;
-        if (!single_ubatch_call) {
-            pre_snaps.resize(groups.size());
-            for (size_t gi = 0; gi < groups.size(); ++gi) {
-                std::string serr;
-                if (recr_.save_seq_snapshot(groups[gi].seq_id, pre_snaps[gi], &serr) != RecurrentStatus::Ok) {
-                    return {ExecStatus::InternalError, serr};
-                }
-            }
-        }
-        auto rollback_all_hybrid = [&]() {
-            release_last_temp_graph();
-            invalidate_cached_graph();
-            logits_generation_++;
-            n_outputs_ = 0;
-            output_seq_ids_.clear();
-            if (single_ubatch_call) { return; } // already rolled back atomically by eval_ubatch
-            bool ok_rb = true;
-            for (size_t gi = 0; gi < groups.size(); ++gi) {
-                const int32_t s = groups[gi].seq_id;
-                if (cfg_.paged_kv) {
-                    if (pkv_.rollback_seq_range(s, saved_used[static_cast<size_t>(s)], -1) != PagedKvStatus::Ok) {
-                        ok_rb = false;
-                    }
-                } else {
-                    if (kv_.rollback_seq_range(s, saved_used[static_cast<size_t>(s)], -1) != KvRollbackStatus::Ok) {
-                        ok_rb = false;
-                    }
-                }
-                std::string rerr;
-                if (recr_.restore_seq_snapshot(s, pre_snaps[gi], compat_desc_,
-                        StateTransitionKind::ReuseInPlace, false, &rerr) != RecurrentStatus::Ok) {
-                    ok_rb = false;
-                }
-            }
-            if (qsa_active_) { qsa_dirty_ = true; }
-            if (!ok_rb) {
-                invalidated_.store(true, std::memory_order_release);
-                stats_.context_invalid = true;
-            }
-        };
-
-        if (uniform && (n_tokens <= static_cast<size_t>(cfg_.n_ubatch))) {
-            std::vector<int32_t> packed_toks, packed_pos, packed_sids, rs_slots, packed_out_ids;
-            packed_toks.reserve(n_tokens); packed_pos.reserve(n_tokens); packed_sids.reserve(n_tokens);
-            rs_slots.reserve(groups.size());
-            std::vector<int32_t> out_remap;
-            std::vector<int32_t> out_sids;
-            for (size_t gi = 0; gi < groups.size(); ++gi) {
-                const auto & g = groups[gi];
-                const int32_t base = static_cast<int32_t>(packed_toks.size());
-                rs_slots.push_back(g.seq_id);
-                packed_toks.insert(packed_toks.end(), g.toks.begin(), g.toks.end());
-                packed_pos.insert(packed_pos.end(), g.pos.begin(), g.pos.end());
-                packed_sids.insert(packed_sids.end(), g.sids.begin(), g.sids.end());
-                for (size_t k = 0; k < g.out_local_ids.size(); ++k) {
-                    packed_out_ids.push_back(base + g.out_local_ids[k]);
-                    out_remap.push_back(g.out_global_slot[k]);
-                    out_sids.push_back(g.seq_id);
-                }
-            }
-            auto r = eval_ubatch(packed_toks.data(), packed_pos.data(), packed_sids.data(),
-                                 static_cast<int32_t>(n_tokens), packed_out_ids,
-                                 static_cast<int32_t>(groups.size()), rs_slots.data());
-            if (!r.ok()) {
-                if (!invalidated_.load(std::memory_order_acquire)) { rollback_all_hybrid(); }
-                return r;
-            }
-            if (total_out > 0) {
-                ensure_host_logits();
-                const int64_t nv = model_->arch().n_vocab;
-                std::vector<float> reordered(static_cast<size_t>(total_out) * static_cast<size_t>(nv));
-                output_seq_ids_.assign(static_cast<size_t>(total_out), -1);
-                for (size_t k = 0; k < out_remap.size(); ++k) {
-                    std::memcpy(reordered.data() + static_cast<size_t>(out_remap[k]) * nv,
-                                pinned_logits_.as<float>() + k * nv, static_cast<size_t>(nv) * sizeof(float));
-                    output_seq_ids_[static_cast<size_t>(out_remap[k])] = out_sids[k];
-                }
-                std::memcpy(pinned_logits_.data(), reordered.data(), reordered.size() * sizeof(float));
-                logits_host_valid_ = true;
-                gpu_argmax_ready_ = false;
-                n_outputs_ = total_out;
-            }
-        } else {
-            const int64_t nv = model_->arch().n_vocab;
-            std::vector<float> gathered;
-            if (total_out > 0) {
-                gathered.assign(static_cast<size_t>(total_out) * static_cast<size_t>(nv), 0.0f);
-            }
-            std::vector<int32_t> gathered_sids(static_cast<size_t>(total_out), -1);
-            for (const auto & g : groups) {
-                size_t goff = 0;
-                while (goff < g.toks.size()) {
-                    const int32_t chunk = static_cast<int32_t>(
-                        std::min<size_t>(g.toks.size() - goff, static_cast<size_t>(cfg_.n_ubatch)));
-                    std::vector<int32_t> c_outs;
-                    std::vector<int32_t> c_slots;
-                    for (size_t k = 0; k < g.out_local_ids.size(); ++k) {
-                        const int32_t lid = g.out_local_ids[k];
-                        if (lid >= static_cast<int32_t>(goff) && lid < static_cast<int32_t>(goff) + chunk) {
-                            c_outs.push_back(lid - static_cast<int32_t>(goff));
-                            c_slots.push_back(g.out_global_slot[k]);
-                        }
-                    }
-                    const int32_t sid_arr[1] = {g.seq_id};
-                    auto r = eval_ubatch(g.toks.data() + goff, g.pos.data() + goff, g.sids.data() + goff,
-                                         chunk, c_outs, 1, sid_arr, /*skip_tx_backups=*/!single_ubatch_call);
-                    if (!r.ok()) {
-                        if (!invalidated_.load(std::memory_order_acquire)) { rollback_all_hybrid(); }
-                        return r;
-                    }
-                    if (!c_outs.empty()) {
-                        ensure_host_logits();
-                        for (size_t k = 0; k < c_outs.size(); ++k) {
-                            std::memcpy(gathered.data() + static_cast<size_t>(c_slots[k]) * nv,
-                                        pinned_logits_.as<float>() + k * nv, static_cast<size_t>(nv) * sizeof(float));
-                            gathered_sids[static_cast<size_t>(c_slots[k])] = g.seq_id;
-                        }
-                    }
-                    sum_build += stats_.last_graph_build_us;
-                    sum_alloc += stats_.last_graph_alloc_us;
-                    sum_comp  += stats_.last_compute_us;
-                    sum_d2h   += stats_.last_logits_d2h_us;
-                    goff += static_cast<size_t>(chunk);
-                }
-            }
-            if (total_out > 0) {
-                const size_t bytes = gathered.size() * sizeof(float);
-                pinned_logits_.ensure_bytes(bytes);
-                std::memcpy(pinned_logits_.data(), gathered.data(), bytes);
-                logits_host_valid_ = true;
-                gpu_argmax_ready_ = false;
-                n_outputs_ = total_out;
-                output_seq_ids_ = std::move(gathered_sids);
-            } else {
-                n_outputs_ = 0;
-                output_seq_ids_.clear();
-            }
-            stats_.last_graph_build_us = sum_build;
-            stats_.last_graph_alloc_us = sum_alloc;
-            stats_.last_compute_us     = sum_comp;
-            stats_.last_logits_d2h_us  = sum_d2h;
-        }
-        if (n_tokens == 1) { stats_.eval_decode_calls++; stats_.tokens_decoded += 1; }
-        else               { stats_.eval_prefill_calls++; stats_.tokens_prefilled += n_tokens; }
-        return {ExecStatus::Ok, {}};
-    }
-
-    size_t offset = 0;
-    while (offset < n_tokens) {
-        const int32_t chunk = static_cast<int32_t>(
-            std::min<size_t>(n_tokens - offset, static_cast<size_t>(cfg_.n_ubatch)));
-        std::vector<int32_t> out_ids;
-        for (int32_t i = 0; i < chunk; ++i) {
-            const bool want = logits_mask
-                ? (logits_mask[offset + static_cast<size_t>(i)] != 0)
-                : (offset + static_cast<size_t>(i) + 1 == n_tokens);
-            if (want) { out_ids.push_back(i); }
-        }
-        auto r = eval_ubatch(
-            tokens + offset,
-            positions + offset,
-            seq_ids ? (seq_ids + offset) : nullptr,
-            chunk,
-            out_ids);
-        if (!r.ok()) {
-            if (!whole_is_overwrite && !invalidated_.load(std::memory_order_acquire)) {
-                release_last_temp_graph();
-                invalidate_cached_graph();
-                logits_generation_++;
-                n_outputs_ = 0;
-                output_seq_ids_.clear();
-                for (int32_t s = 0; s < cfg_.n_seq_max; ++s) {
-                    if (is_seq_active(s)) {
-                        if (cfg_.paged_kv) { (void)pkv_.rollback_seq_range(s, saved_used[static_cast<size_t>(s)], -1); }
-                        else               { (void)kv_.rollback_seq_range(s, saved_used[static_cast<size_t>(s)], -1); }
-                    }
-                }
-            } else if (whole_is_overwrite && offset > 0) {
-                // Earlier ubatches already mutated KV in place, so later failure cannot roll back cleanly.
-                invalidated_.store(true, std::memory_order_release);
-                stats_.context_invalid = true;
-            }
-            return r;
-        }
-        sum_build += stats_.last_graph_build_us;
-        sum_alloc += stats_.last_graph_alloc_us;
-        sum_comp  += stats_.last_compute_us;
-        sum_d2h   += stats_.last_logits_d2h_us;
-        offset += static_cast<size_t>(chunk);
-    }
-    stats_.last_graph_build_us = sum_build;
-    stats_.last_graph_alloc_us = sum_alloc;
-    stats_.last_compute_us     = sum_comp;
-    stats_.last_logits_d2h_us  = sum_d2h;
-    if (cfg_.paged_kv && pkv_.swa_reclaim_active()) {
-        (void)pkv_.reclaim_swa_blocks(-1);
-    }
-
-    if (n_tokens == 1) {
-        stats_.eval_decode_calls++;
-        stats_.tokens_decoded += 1;
-    } else {
-        stats_.eval_prefill_calls++;
-        stats_.tokens_prefilled += n_tokens;
-        // Free prefill-only oo=1 scheduler workspace immediately when no lazy GPU logits tensor is pending.
-        if (cfg_.op_offload_mode == OpOffloadMode::Auto && cur_op_offload_ &&
-            expert_cache_ && expert_cache_->active() && split_exec_ && !last_logits_tensor_) {
-            if (recreate_sched(false)) {
-                stats_.op_offload_switches++;
-                if (gpu_backend_) { stats_.compute_workspace_gpu = ggml_backend_sched_get_buffer_size(sched_, gpu_backend_); }
-                stats_.compute_workspace_cpu = ggml_backend_sched_get_buffer_size(sched_, cpu_backend_);
-            }
-        }
-    }
-    return {ExecStatus::Ok, {}};
-}
 
 } // namespace zwaan::native

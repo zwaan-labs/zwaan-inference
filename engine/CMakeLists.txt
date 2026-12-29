@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.18)
 # Product release version (SemVer) is strictly decoupled from the C ABI SONAME/SOVERSION (1.0.0 / 1).
 project(zwaan_engine VERSION 0.1.0 LANGUAGES C CXX)
-set(ZWAAN_PRODUCT_VERSION "0.1.0-beta.5")
+set(ZWAAN_PRODUCT_VERSION "0.1.0-beta.6")
 set(ZWAAN_ABI_SO_VERSION "1.0.0")
 set(ZWAAN_ABI_SOVERSION "1")
 
@@ -13,6 +13,7 @@ get_filename_component(ZWAAN_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE
 option(ZWAAN_BUILD_REFERENCE "Build optional legacy llama.cpp reference adapter libraries (oracle/transition only)" OFF)
 option(ZWAAN_BUILD_LEGACY_ARGUS_LIBS "Build legacy libargus_* compatibility shared libraries" OFF)
 option(ZWAAN_BUILD_TESTS "Build standalone C++ verification tests and benches with header dep tracking" OFF)
+option(ZWAAN_ENABLE_IO_URING "Enable optional Linux io_uring runtime probe for Engram/PLE I/O (zero liburing link dep)" OFF)
 
 set(ZWAAN_GGML_INCLUDE_DIR "" CACHE PATH "Path to isolated GGML headers (zero llama.h required)")
 set(ZWAAN_GGML_LIB_DIR "" CACHE PATH "Path to built libggml shared libraries")
@@ -71,12 +72,17 @@ endif()
 add_library(zwaan_native_core_objs OBJECT
     src/zwaan_gguf_loader.cpp
     src/zwaan_gguf_shards.cpp
+    src/zwaan_gguf_i2s.cpp
+    src/zwaan_bitnet_i2s.cpp
     src/zwaan_gguf_kv.cpp
     src/zwaan_gguf_digest.cpp
     src/zwaan_quant_caps.cpp
     src/zwaan_buffer_pool.cpp
     src/zwaan_cpu_isa.cpp
     src/zwaan_residency.cpp
+    src/zwaan_safetensors_loader.cpp
+    src/zwaan_kernel_dispatch.cpp
+    src/zwaan_autotune.cpp
 )
 target_compile_options(zwaan_native_core_objs PRIVATE ${ZWAAN_WARN_FLAGS})
 target_include_directories(zwaan_native_core_objs
@@ -89,29 +95,80 @@ target_include_directories(zwaan_native_core_objs
 add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_arch_desc.cpp
     src/zwaan_arch_dense_moe_desc.cpp
+# [Z10F-DENSE-BEGIN]
+    src/zwaan_arch_catalog_dense.cpp
+    src/zwaan_arch_catalog_moe.cpp
+# [Z10F-DENSE-END]
+# [Z10F-C2-DENSE-BEGIN]
+    src/zwaan_arch_catalog_extra.cpp
+# [Z10F-C2-DENSE-END]
+# [Z10F-W4-DENSE-BEGIN]
+    src/zwaan_hc_ops.cpp
+    src/zwaan_sparse_indexer.cpp
+    src/zwaan_arch_granite_switch.cpp
+    src/zwaan_arch_catalog_mla_next.cpp
+    src/zwaan_w4_state.cpp
+    src/zwaan_w4_eval.cpp
+    src/zwaan_arch_mla_next_graph.cpp
+# [Z10F-W4-DENSE-END]
     src/zwaan_arch_hybrid_desc.cpp
     src/zwaan_arch_mla.cpp
     src/zwaan_arch_ops.cpp
     src/zwaan_hybrid_ops.cpp
     src/zwaan_qsa_ops.cpp
+# [Z10F-HYBRID-BEGIN]
+    src/zwaan_ssm_ops.cpp
+    src/zwaan_rwkv_ops.cpp
+    src/zwaan_encoder_ops.cpp
+    src/zwaan_hybrid_weights.cpp
+    src/zwaan_hybrid_dispatch.cpp
+# [Z10F-HYBRID-END]
+# [Z10F-HYBRID-C3-BEGIN]
+    src/zwaan_hidden_capture.cpp
+    src/zwaan_spec_mtp.cpp
+# [Z10F-HYBRID-C3-END]
+# [Z10F-W4-HYBRID-BEGIN]
+    src/zwaan_rel_pos_ops.cpp
+    src/zwaan_arch_lfm3.cpp
+    src/zwaan_arch_lightning.cpp
+    src/zwaan_arch_inkling.cpp
+    src/zwaan_arch_kimi.cpp
+# [Z10F-W4-HYBRID-END]
+# [Z10F-W4-HYBRID-EXT-BEGIN]
+    src/zwaan_tokenizer_plamo2.cpp
+# [Z10F-W4-HYBRID-EXT-END]
     src/zwaan_memory_estimate.cpp
     src/zwaan_ple_io_platform.cpp
     src/zwaan_ple_io.cpp
+    src/zwaan_ple_cache.cpp
     src/zwaan_ple_storage.cpp
+    src/zwaan_engram_budget.cpp
+    src/zwaan_engram_io_ring.cpp
     src/zwaan_moe_streamer.cpp
     src/zwaan_expert_cache.cpp
+    src/zwaan_expert_cache_groups.cpp
     src/zwaan_expert_cache_lfu.cpp
     src/zwaan_moe_split_exec.cpp
     src/zwaan_moe_split_graphs.cpp
     src/zwaan_moe_split_prefill.cpp
     src/zwaan_moe_split_hybrid.cpp
     src/zwaan_moe_split_hybrid_graphs.cpp
+    src/zwaan_moe_split_hybrid_batch.cpp
     src/zwaan_repack_loader.cpp
+    src/zwaan_native_q40.cpp
+    src/zwaan_native_q40_simd.cpp
+# [Z10F-C2-NATIVE-BEGIN]
+    src/zwaan_native_q4k.cpp
+    src/zwaan_native_q4k_simd.cpp
+# [Z10F-C2-NATIVE-END]
     src/zwaan_weight_loader.cpp
     src/zwaan_kv_cache.cpp
     src/zwaan_recurrent_state.cpp
     src/zwaan_recurrent_checkpoint.cpp
     src/zwaan_paged_kv_alloc.cpp
+# [Z10F-W4-NATIVE-BEGIN]
+    src/zwaan_paged_kv_latent.cpp
+# [Z10F-W4-NATIVE-END]
     src/zwaan_paged_kv_seq.cpp
     src/zwaan_paged_kv_share.cpp
     src/zwaan_paged_kv_migrate.cpp
@@ -122,6 +179,9 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_qwen2_runner.cpp
     src/zwaan_qwen2_create.cpp
     src/zwaan_qwen2_eval.cpp
+# [Z10F-W4-NATIVE-EXT-BEGIN]
+    src/zwaan_qwen2_eval_helpers.cpp
+# [Z10F-W4-NATIVE-EXT-END]
     src/zwaan_qwen2_eval_split.cpp
     src/zwaan_qwen2_lifecycle_seq.cpp
     src/zwaan_sampling.cpp
@@ -134,6 +194,9 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_mgpu_exec.cpp
 )
 target_compile_options(zwaan_native_runtime_objs PRIVATE ${ZWAAN_WARN_FLAGS})
+if(ZWAAN_ENABLE_IO_URING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(zwaan_native_runtime_objs PRIVATE ZWAAN_ENABLE_IO_URING=1)
+endif()
 target_include_directories(zwaan_native_runtime_objs
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
@@ -210,6 +273,54 @@ endif()
 target_link_directories(zwaan_native_engine PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
 target_link_libraries(zwaan_native_engine PRIVATE zwaan_native_runtime zwaan_native_core ggml ggml-base ${CMAKE_DL_LIBS} ${ZWAAN_PLATFORM_LIBS})
 zwaan_configure_shared_target(zwaan_native_engine FALSE)
+
+# [Z10F-W4-MM-BEGIN]
+target_sources(zwaan_native_runtime_objs PRIVATE src/zwaan_qwen2_eval_mixed.cpp)
+
+add_library(zwaan_mm_objs OBJECT
+    src/zwaan_mm_loader.cpp
+    src/zwaan_mm_vision.cpp
+    src/zwaan_mm_fusion.cpp
+    src/zwaan_mm_abi.cpp
+)
+target_compile_definitions(zwaan_mm_objs PRIVATE ZWAAN_EXT_BUILD=1)
+target_compile_options(zwaan_mm_objs PRIVATE ${ZWAAN_ABI_VIS_FLAGS})
+target_include_directories(zwaan_mm_objs
+    PUBLIC
+        "${ZWAAN_REPO_ROOT}/include"
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+)
+# [Z10F-W4-MM-END]
+# [Z10F-W4-NATIVE-EXT-BEGIN]
+add_library(zwaan_spec_objs OBJECT
+    src/zwaan_spec_runner.cpp
+    src/zwaan_spec_steps.cpp
+    src/zwaan_spec_ngram.cpp
+    src/zwaan_ext_abi_spec.cpp
+# [Z10F-SPEC-C2-BEGIN]
+    src/zwaan_spec_controller.cpp
+    src/zwaan_spec_registry.cpp
+    src/zwaan_spec_dflash2_header.cpp
+    src/zwaan_spec_dflash2.cpp
+# [Z10F-HYBRID-BEGIN]
+    src/zwaan_spec_adapters.cpp
+# [Z10F-HYBRID-END]
+# [Z10F-SPEC-C2-END]
+)
+target_compile_definitions(zwaan_spec_objs PRIVATE ZWAAN_EXT_BUILD=1)
+target_compile_options(zwaan_spec_objs PRIVATE ${ZWAAN_ABI_VIS_FLAGS})
+target_include_directories(zwaan_spec_objs
+    PUBLIC
+        "${ZWAAN_REPO_ROOT}/include"
+    PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+)
+# [Z10F-W4-NATIVE-EXT-END]
 
 # ---------- Legacy ARGUS Compatibility Shared Libraries (transition) ----------
 
@@ -319,14 +430,54 @@ if(ZWAAN_BUILD_REFERENCE)
     endif()
 endif()
 
+# [Z10F-W4-HYBRID-EXT-BEGIN]
+add_library(zwaan_ext_hybrid_objs OBJECT
+    src/zwaan_encoder_runner.cpp
+    src/zwaan_ext_abi_encode.cpp
+    src/zwaan_encdec_runner.cpp
+    src/zwaan_ext_abi_encdec.cpp
+    src/zwaan_diffusion_runner.cpp
+    src/zwaan_ext_abi_diffusion.cpp
+)
+set_target_properties(zwaan_ext_hybrid_objs PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_definitions(zwaan_ext_hybrid_objs PRIVATE ZWAAN_EXT_BUILD=1)
+target_include_directories(zwaan_ext_hybrid_objs PRIVATE
+    "${ZWAAN_REPO_ROOT}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${ZWAAN_GGML_INCLUDE_DIR}"
+)
+if(NOT MSVC)
+    target_compile_options(zwaan_ext_hybrid_objs PRIVATE ${ZWAAN_WARN_FLAGS} -fvisibility=hidden)
+endif()
+# [Z10F-W4-HYBRID-EXT-END]
+
+# [Z10F-W4-NATIVE-EXT-BEGIN]
+# Unified optional extension library exporting 51 C99 symbols (encode + encdec + diffusion + mm + spec/ngram).
+add_library(zwaan_native_ext SHARED
+    $<TARGET_OBJECTS:zwaan_ext_hybrid_objs>
+    $<TARGET_OBJECTS:zwaan_mm_objs>
+    $<TARGET_OBJECTS:zwaan_spec_objs>
+)
+if(NOT MSVC AND NOT APPLE)
+    target_link_options(zwaan_native_ext PRIVATE -Wl,--allow-shlib-undefined)
+endif()
+target_link_directories(zwaan_native_ext PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+target_link_libraries(zwaan_native_ext PRIVATE zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${CMAKE_DL_LIBS} ${ZWAAN_PLATFORM_LIBS})
+zwaan_configure_shared_target(zwaan_native_ext FALSE)
+# [Z10F-W4-NATIVE-EXT-END]
+
 if(ZWAAN_BUILD_TESTS)
     include("${ZWAAN_REPO_ROOT}/tests/cpp/CMakeLists.txt")
     zwaan_add_native_cpp_test(test_zwaan_z72_paged_kv "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zwaan_z72_paged_kv.cpp")
+    zwaan_add_native_cpp_test(test_zwaan_engram_async_io "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_engram_async_io.cpp")
     zwaan_add_native_cpp_test(test_zwaan_z9_mgpu "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zwaan_z9_mgpu.cpp")
     add_executable(test_zwaan_z8_format_quant
         "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z8_format_quant.cpp"
         src/zwaan_gguf_loader.cpp
         src/zwaan_gguf_shards.cpp
+        src/zwaan_gguf_i2s.cpp
+        src/zwaan_bitnet_i2s.cpp
         src/zwaan_gguf_kv.cpp
         src/zwaan_quant_caps.cpp
     )
@@ -349,4 +500,145 @@ if(ZWAAN_BUILD_TESTS)
     zwaan_add_native_cpp_test(test_zwaan_paged_kv "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_paged_kv.cpp")
     zwaan_add_native_cpp_test(test_zwaan_z2_boundary "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z2_boundary.cpp")
     zwaan_add_native_cpp_test(test_zwaan_z2_integration "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z2_integration.cpp")
+# [Z10F-HYBRID-BEGIN]
+    zwaan_add_native_cpp_test(test_zwaan_arch_hybrid_ssm "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_arch_hybrid_ssm.cpp")
+    zwaan_add_native_cpp_test(test_zwaan_hybrid_split_batch "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_hybrid_split_batch.cpp")
+    zwaan_add_native_cpp_test(test_zwaan_arch_encoder_embed "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_arch_encoder_embed.cpp")
+    add_executable(test_zwaan_hybrid_e2e "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_hybrid_e2e.cpp")
+    target_include_directories(test_zwaan_hybrid_e2e PRIVATE "${ZWAAN_REPO_ROOT}/include" "${CMAKE_CURRENT_SOURCE_DIR}/include_internal" "${ZWAAN_GGML_INCLUDE_DIR}")
+    target_link_directories(test_zwaan_hybrid_e2e PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_hybrid_e2e PRIVATE zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_hybrid_e2e PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+# [Z10F-HYBRID-END]
+# [Z10F-HYBRID-C3-BEGIN]
+    add_executable(test_zwaan_spec_mtp "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_spec_mtp.cpp")
+    target_include_directories(test_zwaan_spec_mtp PRIVATE
+        "${ZWAAN_REPO_ROOT}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_spec_mtp PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_spec_mtp PRIVATE zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_spec_mtp PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+# [Z10F-HYBRID-C3-END]
+# [Z10F-W4-HYBRID-BEGIN]
+    add_executable(test_zwaan_arch_dsub4_internal "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_arch_dsub4_internal.cpp")
+    target_include_directories(test_zwaan_arch_dsub4_internal PRIVATE "${ZWAAN_REPO_ROOT}/include" "${CMAKE_CURRENT_SOURCE_DIR}/include_internal" "${ZWAAN_GGML_INCLUDE_DIR}")
+    target_link_directories(test_zwaan_arch_dsub4_internal PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_arch_dsub4_internal PRIVATE zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_arch_dsub4_internal PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+# [Z10F-W4-HYBRID-END]
+# [Z10F-W4-HYBRID-EXT-BEGIN]
+    add_executable(test_zwaan_ext_encode_encdec_diff
+        "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_ext_encode_encdec_diff.cpp"
+    )
+    target_include_directories(test_zwaan_ext_encode_encdec_diff PRIVATE
+        "${ZWAAN_REPO_ROOT}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_ext_encode_encdec_diff PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_ext_encode_encdec_diff PRIVATE zwaan_native_ext zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_ext_encode_encdec_diff PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+# [Z10F-W4-HYBRID-EXT-END]
+# [Z10F-W4-MM-BEGIN]
+    add_executable(test_zwaan_mm_sidecar "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_mm_sidecar.cpp")
+    target_include_directories(test_zwaan_mm_sidecar PRIVATE
+        "${ZWAAN_REPO_ROOT}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_mm_sidecar PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_mm_sidecar PRIVATE zwaan_native_ext zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_mm_sidecar PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+# [Z10F-W4-MM-END]
+# [Z10F-W4-NATIVE-EXT-BEGIN]
+    add_executable(test_zwaan_spec_sidecar "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_spec_sidecar.cpp")
+    target_include_directories(test_zwaan_spec_sidecar PRIVATE
+        "${ZWAAN_REPO_ROOT}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_spec_sidecar PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_spec_sidecar PRIVATE zwaan_native_ext zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_spec_sidecar PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+    add_executable(test_zwaan_spec_ngram "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_spec_ngram.cpp")
+    target_include_directories(test_zwaan_spec_ngram PRIVATE
+        "${ZWAAN_REPO_ROOT}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_spec_ngram PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_spec_ngram PRIVATE zwaan_native_ext zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_spec_ngram PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+    add_executable(test_zwaan_ext_c99_abi "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_ext_c99_abi.c")
+    set_target_properties(test_zwaan_ext_c99_abi PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+    target_include_directories(test_zwaan_ext_c99_abi PRIVATE "${ZWAAN_REPO_ROOT}/include")
+    target_link_libraries(test_zwaan_ext_c99_abi PRIVATE ${CMAKE_DL_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_ext_c99_abi PRIVATE -Wall -Wextra -Werror -pedantic)
+    endif()
+# [Z10F-SPEC-C2-BEGIN]
+    add_executable(test_zwaan_spec_controller
+        "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_spec_controller.cpp"
+        $<TARGET_OBJECTS:zwaan_spec_objs>
+    )
+    target_include_directories(test_zwaan_spec_controller PRIVATE
+        "${ZWAAN_REPO_ROOT}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_spec_controller PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_spec_controller PRIVATE zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_spec_controller PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+    add_executable(test_zwaan_spec_dflash2
+        "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_spec_dflash2.cpp"
+        $<TARGET_OBJECTS:zwaan_spec_objs>
+    )
+    target_include_directories(test_zwaan_spec_dflash2 PRIVATE
+        "${ZWAAN_REPO_ROOT}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_spec_dflash2 PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_spec_dflash2 PRIVATE zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_spec_dflash2 PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+# [Z10F-SPEC-C2-END]
+# [Z10F-HYBRID-BEGIN]
+    add_executable(test_zwaan_recurrent_tx "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_recurrent_tx.cpp")
+    target_include_directories(test_zwaan_recurrent_tx PRIVATE
+        "${ZWAAN_REPO_ROOT}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_recurrent_tx PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_recurrent_tx PRIVATE zwaan_native_ext zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_recurrent_tx PRIVATE ${ZWAAN_WARN_FLAGS})
+    endif()
+# [Z10F-HYBRID-END]
+# [Z10F-W4-NATIVE-EXT-END]
 endif()

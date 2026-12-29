@@ -1,0 +1,74 @@
+name: Benchmark Results
+description: Share reproducible single-engine, matched comparison, sequence-safety, or long-context benchmark results.
+title: "[Benchmark]: "
+labels: ["area: benchmarks", "status: needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for sharing benchmark evidence! Read the [Voluntary Community Hardware Validation Program](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/community/hardware-validation-program.md) and [Matched Comparison Protocol](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/benchmarks/nootxlm-matched-comparison-protocol.md) first.
+        **Zero mandatory telemetry:** strip personal paths, API tokens, hostnames, and private prompts before posting. Never attribute results from one GPU/host to another.
+  - type: dropdown
+    id: benchmark_scope
+    attributes:
+      label: Benchmark Scope
+      options:
+        - "Single-engine hardware baseline (zwaan bench / z5_native_bench)"
+        - "Matched cross-engine comparison (nootxlm 6-session Z,R,Z,R,Z,R)"
+        - "D-11 sequence resource-safety (Experiments A-D)"
+        - "BENNY-9.3 expert-residency 4-way sweep"
+        - "Long-context state-reuse scaling (2K-64K, #39)"
+        - "Other"
+    validations:
+      required: true
+  - type: dropdown
+    id: cache_regime
+    attributes:
+      label: Cache Regime Measured
+      options:
+        - "Both cold and warm (reported separately)"
+        - "Warm RAM-resident only"
+        - "Cold (page-cache dropped / fresh boot) only"
+        - "Not applicable / unknown"
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Hardware, Power Profile & Software Fingerprint
+      description: Anonymized `zwaan doctor --json` or `zwaan bench --share --hardware-only --markdown` plus driver, CUDA/ROCm/Vulkan, power profile, cooling/thermal state, and exact commit SHA or release version.
+      placeholder: |
+        - Commit / Version:
+        - OS / Kernel:
+        - CPU / Physical Cores / RAM / Swap:
+        - GPU / VRAM / Driver / Backend:
+        - Power Profile / Cooling / Thermal Abort Notes:
+    validations:
+      required: true
+  - type: textarea
+    id: model_config
+    attributes:
+      label: Model, Quantization & Exact Reproducible Command
+      description: Include GGUF repo/revision, filename, SHA-256 prefix, quant, KV dtype, n_ctx, pp/gen, threads, and exact CLI flags.
+      render: bash
+      validations:
+        required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Raw Paired Measurements & Correctness Check
+      description: Include all trials (including failed/aborted/outlier runs), TTFT, prefill/decode tok/s, peak RSS/VRAM/swap deltas, and greedy output hash / parity status.
+      placeholder: |
+        | Arm / Trial | Status | TTFT (ms) | Prefill tok/s | Decode tok/s | Peak VRAM/RSS/Swap | Output Hash / Parity |
+        | --- | --- | ---: | ---: | ---: | --- | --- |
+    validations:
+      required: true
+  - type: checkboxes
+    id: honesty_checklist
+    attributes:
+      label: Reporting Verification
+      options:
+        - label: I removed personal paths, tokens, secrets, and private prompts.
+          required: true
+        - label: Cold and warm runs are separated, and outliers/aborts/unverified items are disclosed honestly.
+          required: true

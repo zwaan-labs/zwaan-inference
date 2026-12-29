@@ -11,6 +11,7 @@
 
 #include "zwaan_admission.h"
 #include "zwaan_gguf_loader.h"
+#include "zwaan_sequence_boundary.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -150,6 +151,30 @@ public:
     // Full non-double-counted residency + kernel memory pressure snapshot.
     ResidencySnapshot snapshot(const ZwaanHostMemorySnapshot & host_mem) const;
 
+    // Z10B-01b (D-02): feed live ResidencySnapshot pressure + MoE residency fraction
+    // directly into ExpertCache's single meta-adaptive controller (zero competing loops).
+    void populate_expert_cache_residency_signals(
+        const ZwaanHostMemorySnapshot & host_mem,
+        double &                        out_moe_residency_frac,
+        ZwaanPressureLevel &            out_pressure) const;
+
+    // Z10B-05b (D-11): event-driven sequence-aware boundary check embedded in the single
+    // model-scoped ResidencyController (zero competing controllers, zero OS mutations).
+    ZwaanSequenceBoundaryDecision evaluate_boundary(
+        ZwaanBoundaryEventKind               event,
+        const ZwaanHostMemorySnapshot &      host_mem,
+        uint64_t                             timestamp_ms,
+        const ZwaanSequenceResourceContext & ctx,
+        bool                                 is_unified_memory = false,
+        bool                                 has_discrete_vram = false,
+        std::optional<uint64_t>              vram_free_bytes   = std::nullopt,
+        std::optional<uint64_t>              vram_floor_bytes  = std::nullopt,
+        bool                                 explicit_bound_conflict = false) const;
+
+    void record_lifecycle_event(const ZwaanSequenceLifecycleEvent & ev) const;
+    const ZwaanSequenceTracker & sequence_tracker() const { return sequence_tracker_; }
+    ZwaanSequenceTracker &       sequence_tracker() { return sequence_tracker_; }
+
     const std::vector<TensorResidencyPolicy> & policies() const { return policies_; }
 
 private:
@@ -158,6 +183,7 @@ private:
     uint64_t                           mutable_runtime_bytes_ = 0;
     uint64_t                           reclaimed_file_bytes_  = 0;
     bool                               prefer_seq_streaming_  = false;
+    mutable ZwaanSequenceTracker       sequence_tracker_{};
 };
 
 } // namespace zwaan::native

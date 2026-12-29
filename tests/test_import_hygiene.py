@@ -107,10 +107,11 @@ def test_scratch_is_excluded_from_test_collection():
     assert "experiments" in config
 
 
-def test_scratch_is_documented_as_unsupported():
-    readme = REPO / "scratch" / "README.md"
-    assert readme.exists(), "scratch/ must state that it is unsupported"
-    assert "not part of the package" in readme.read_text(encoding="utf-8").lower()
+def test_scratch_is_gitignored_and_not_tracked():
+    assert not (REPO / "scratch" / "README.md").exists(), "scratch/README.md was retired in Wave 4B"
+    gitignore = (REPO / ".gitignore").read_text(encoding="utf-8")
+    assert "scratch/" in gitignore
+    assert "!scratch/README.md" not in gitignore
 
 
 def test_package_import_needs_no_torch():
@@ -142,3 +143,102 @@ def test_ci_llama_cpp_rev_matches_readme():
     m_rd = re.search(r"Pinned upstream revision:\s*`([0-9a-f]{40})`", readme)
     assert m_wf and m_rd, f"Both {wf_path.name} and integrations/llama.cpp/README.md must pin a 40-char SHA"
     assert m_wf.group(1) == m_rd.group(1), f"CI rev {m_wf.group(1)} != README rev {m_rd.group(1)}"
+
+
+def test_native_engine_load_model_and_create_context_use_imported_os():
+    """Regression test: NativeEngine.load_model() and create_context(n_threads=None) must not hit NameError on `os`."""
+    import ctypes
+    from types import SimpleNamespace
+
+    from zwaan import PagedKvParams as RootPagedKvParams
+    from zwaan.native import NativeEngine, NativeModel, PagedKvParams
+
+    assert RootPagedKvParams is PagedKvParams
+
+    captured = {}
+
+    class _FakeModelParams(ctypes.Structure):
+        _fields_ = [("n_gpu_layers", ctypes.c_int32), ("pci_bus_id", ctypes.c_char_p)]
+
+    class _FakeCtxParams(ctypes.Structure):
+        _fields_ = [
+            ("n_ctx", ctypes.c_uint32),
+            ("n_batch", ctypes.c_uint32),
+            ("n_ubatch", ctypes.c_uint32),
+            ("n_seq_max", ctypes.c_uint32),
+            ("n_threads", ctypes.c_int32),
+            ("n_threads_batch", ctypes.c_int32),
+            ("kv_offload", ctypes.c_bool),
+            ("flash_attn", ctypes.c_bool),
+            ("kv_type_k", ctypes.c_int32),
+            ("kv_type_v", ctypes.c_int32),
+        ]
+
+    def _fake_load(_h, path_b, _params_ref, _out_ref):
+        captured["path_b"] = path_b
+        return 0
+
+    def _fake_ctx(_h, params_ref, _out_ref):
+        p = params_ref._obj
+        captured["n_threads"] = p.n_threads
+        return 0
+
+    eng = object.__new__(NativeEngine)
+    eng._handle = ctypes.c_void_p(1)
+    eng._lib = SimpleNamespace(
+        zwaan_model_default_params=lambda: _FakeModelParams(),
+        zwaan_model_load=_fake_load,
+        zwaan_context_default_params=lambda: _FakeCtxParams(),
+        zwaan_context_create=_fake_ctx,
+    )
+    eng.devices = lambda: []
+    model = eng.load_model("/tmp/fake-model.gguf", n_gpu_layers=0)
+    assert captured["path_b"] == b"/tmp/fake-model.gguf"
+    assert isinstance(model, NativeModel)
+    ctx = model.create_context(n_ctx=128, n_threads=None)
+    assert captured["n_threads"] >= 1
+    model._handle = ctypes.c_void_p()
+    ctx._handle = ctypes.c_void_p()
+    eng._handle = ctypes.c_void_p()
+
+
+def test_release_build_isolates_test_hooks():
+    """ZWAAN_ENABLE_TEST_HOOKS must stay OFF by default and absent from release shared libs."""
+    import os
+    import shutil
+
+    cmake = (REPO / "engine" / "CMakeLists.txt").read_text(encoding="utf-8")
+    assert "ZWAAN_ENABLE_TEST_HOOKS" not in cmake, (
+        "engine/CMakeLists.txt must not enable ZWAAN_ENABLE_TEST_HOOKS in release builds"
+    )
+
+    for rel in (
+        "engine/include_internal/zwaan_recurrent_state.h",
+        "engine/src/zwaan_recurrent_checkpoint.cpp",
+    ):
+        lines = (REPO / rel).read_text(encoding="utf-8").splitlines()
+        hits = [i for i, ln in enumerate(lines) if "corrupt_seq_byte_for_test" in ln]
+        assert hits, f"Expected corrupt_seq_byte_for_test declaration/definition in {rel}"
+        for idx in hits:
+            window = "\n".join(lines[max(0, idx - 3) : idx])
+            assert "#ifdef ZWAAN_ENABLE_TEST_HOOKS" in window, (
+                f"{rel}:{idx + 1} corrupt_seq_byte_for_test must be guarded by #ifdef ZWAAN_ENABLE_TEST_HOOKS"
+            )
+
+    lib_dir = os.environ.get("ZWAAN_VERIFY_LIB_DIR")
+    if lib_dir:
+        nm_bin = shutil.which("nm")
+        assert nm_bin, "nm is required when ZWAAN_VERIFY_LIB_DIR is set"
+        so_files = sorted(Path(lib_dir).glob("libzwaan_native_*.so"))
+        assert so_files, f"No libzwaan_native_*.so found in {lib_dir}"
+        pattern = re.compile(r"for_test|corrupt_seq_byte_for_test|ZWAAN_ENABLE_TEST_HOOKS")
+        for so in so_files:
+            for flag in ("-D", "-C"):
+                res = subprocess.run(
+                    [nm_bin, flag, "--defined-only", str(so)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                bad = [ln for ln in res.stdout.splitlines() if pattern.search(ln)]
+                assert not bad, f"Test hook symbol leaked in {so.name} ({flag}): {bad[:5]}"

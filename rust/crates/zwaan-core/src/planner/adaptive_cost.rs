@@ -160,8 +160,9 @@ pub(super) fn evaluate_cpu_only(
     let non_ple_model = model.non_moe_bytes.saturating_add(model.moe_total_bytes);
     let ple_plan = resolve_ple_storage_plan(model, hw, non_ple_model)?;
     let ram_reserve = os_ram_reserve_bytes(hw, non_ple_model.saturating_add(ple_plan.ram_bytes))?;
-    // File-backed mmap requires at least active non-PLE working set + PLE (or bounded row cache) + OS margin.
-    let min_mmap_ws = ((non_ple_model as f64) * 0.50).ceil() as u64;
+    // Cost-model lower-bound dense working-set fraction (distinct from conservative admission `DEFAULT_FILE_RESIDENCY_FRAC = 0.85`).
+    const MMAP_DENSE_MIN_WS_FRAC: f64 = 0.50;
+    let min_mmap_ws = ((non_ple_model as f64) * MMAP_DENSE_MIN_WS_FRAC).ceil() as u64;
     let ram_req = add_checked(
         add_checked(
             add_checked(ram_base, min_mmap_ws, "cpu_ws")?,

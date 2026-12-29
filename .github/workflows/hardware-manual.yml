@@ -4,11 +4,6 @@ name: hardware-manual
 
 on:
   workflow_dispatch:
-    inputs:
-      runner_label:
-        description: "Target runner label (default ubuntu-latest; self-hosted GPU runners require maintainer dispatch)"
-        required: false
-        default: "ubuntu-latest"
 
 permissions:
   contents: read

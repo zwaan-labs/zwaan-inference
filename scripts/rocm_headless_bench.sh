@@ -159,16 +159,20 @@ def run_arm(name, binary, extra_args, extra_env, prompt_tokens=2048):
     with open(log_p, "w") as lf:
         proc = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT)
         try:
+            healthy = False
             for _ in range(300):
                 if proc.poll() is not None:
                     raise RuntimeError(f"{name} exited rc={proc.returncode}")
                 try:
                     with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as r:
                         if r.status == 200:
+                            healthy = True
                             break
                 except Exception:
                     pass
                 time.sleep(0.5)
+            if not healthy:
+                raise RuntimeError(f"{name} did not become healthy on port {port} within 150s")
             boot_s = round(time.monotonic() - t0, 2)
             def chat(msg, max_tok=128):
                 body = json.dumps({
@@ -203,7 +207,7 @@ def run_arm(name, binary, extra_args, extra_env, prompt_tokens=2048):
 summary = {
     "g6_r3_stock": run_arm("g6_r3_stock", stock_bin, ["-ngl", "99"], {}),
     "g6_r3_argus_disabled": run_arm("g6_r3_argus_disabled", argus_bin, ["-ngl", "99"], {"ARGUS_AUTO": "0", "ARGUS_DECODE_PROFILE": "2"}),
-    "g6_r3_argus_auto": run_arm("g6_r3_argus_auto", argus_bin, ["-ngl", "99"], {"ARGUS_AUTO": "0", "ARGUS_DECODE_PROFILE": "2"}),
+    "g6_r3_argus_auto": run_arm("g6_r3_argus_auto", argus_bin, ["-ngl", "99"], {"ARGUS_AUTO": "1", "ARGUS_DECODE_PROFILE": "2"}),
     "g4_g5_kv_mirror_p3_forced": run_arm(
         "g4_g5_kv_mirror_p3_forced", argus_bin,
         ["-ngl", "99", "-ncmoe", "8", "-nkvo", "--load-mode", "none", "--no-host"],
@@ -235,8 +239,13 @@ else
   # shellcheck disable=SC2086
   scp ${SSH_OPTS} "${TAR_TMP}" "${SSH_TARGET}:${REMOTE_DIR}/zwaan-src.tar.gz"
   rm -f "${TAR_TMP}"
+  printf -v Q_MODEL '%q' "${MODEL_SPEC}"
+  printf -v Q_MTP '%q' "${MTP_SPEC}"
+  printf -v Q_TARGETS '%q' "${AMDGPU_TARGETS}"
+  printf -v Q_CTX '%q' "${NUM_CTX}"
+  printf -v Q_LONG_CTX '%q' "${LONG_CTX}"
   # shellcheck disable=SC2086
-  ssh ${SSH_OPTS} "${SSH_TARGET}" "tar -xzf ${REMOTE_DIR}/zwaan-src.tar.gz -C ${REMOTE_DIR}/repo && bash ${REMOTE_DIR}/repo/scripts/rocm_headless_bench.sh --local --model '${MODEL_SPEC}' --mtp-model '${MTP_SPEC}' --amdgpu-targets '${AMDGPU_TARGETS}' --ctx '${NUM_CTX}' --long-ctx '${LONG_CTX}' --out-dir ${REMOTE_DIR}/out"
+  ssh ${SSH_OPTS} "${SSH_TARGET}" "tar -xzf ${REMOTE_DIR}/zwaan-src.tar.gz -C ${REMOTE_DIR}/repo && bash ${REMOTE_DIR}/repo/scripts/rocm_headless_bench.sh --local --model ${Q_MODEL} --mtp-model ${Q_MTP} --amdgpu-targets ${Q_TARGETS} --ctx ${Q_CTX} --long-ctx ${Q_LONG_CTX} --out-dir ${REMOTE_DIR}/out"
   # shellcheck disable=SC2086
   scp -r ${SSH_OPTS} "${SSH_TARGET}:${REMOTE_DIR}/out/." "${OUT_LOCAL}/"
   echo "Pulled ROCm validation artifacts to ${OUT_LOCAL}"

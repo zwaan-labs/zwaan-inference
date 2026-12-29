@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "environment": "COLAB_INDEPENDENT_HW",
+  "is_rtx_3050_ti": false,
+  "zero_competitor_claims": true,
+  "phase": "phase-2-spec-v2",
+  "base_integrated_commit": "481708487ebcc1d56832d836ec01aebfc78cfea2",
+  "attempts": [
+    {
+      "run_id": "task-1315",
+      "session": "zwaan-z10f-phase-d-spec-v2-sm75",
+      "runner_commit": "055d690ef22d37af84f6e68b51f136400be6890d",
+      "engine_tree_sha": "6af73c9e9db6eb9b5dd6fbc506ef64aacfd554aa",
+      "outcome": "TIMEOUT_EXPIRED_150S_COLD_ABLATION",
+      "host_outcome_raw": "IN_PROGRESS",
+      "cu_before": 995.62,
+      "cu_after": 995.29,
+      "cu_delta": 0.33,
+      "session_terminated": true
+    },
+    {
+      "run_id": "task-1347",
+      "session": "zwaan-z10f-phase-d-spec-v2r-sm75",
+      "runner_commit": "903fc6f1a38f73a514e7767d063536861fc6a4c3",
+      "engine_tree_sha": "6af73c9e9db6eb9b5dd6fbc506ef64aacfd554aa",
+      "outcome": "TIMEOUT",
+      "error": "exceeded max_wait_s=900",
+      "cu_before": 995.29,
+      "cu_after": 994.79,
+      "cu_delta": 0.5,
+      "session_terminated": true
+    }
+  ],
+  "prior_phase_d_spec_end_balance": 995.62,
+  "delayed_billing_settle_cu": 0.0,
+  "phase2_total_cu_delta": 0.83,
+  "phase2_approved_cap_cu": 0.85,
+  "final_balance_cu": 994.79,
+  "prior_cumulative_f1_delta": 9.03,
+  "cumulative_f1_delta": 9.86,
+  "live_post_run_verified_at": "2026-12-28T23:02+03:00",
+  "active_assignments": 0,
+  "usage_rate_hr": 0.0,
+  "colab_sessions_output": "No active sessions found on server."
+}

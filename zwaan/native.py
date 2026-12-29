@@ -11,10 +11,8 @@ from __future__ import annotations
 
 import codecs
 import ctypes
-import importlib.util
 import os
 import platform
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
@@ -28,13 +26,16 @@ from ._native_abi import (
     _DeviceInfo,
     _EngineCapabilities,
     _EngineParams,
+    _ExecStats,
     _KV_DTYPE_MAP,
+    _LogitsView,
     _ModelInfo,
     _ModelParams,
     _PagedKvParams,
     _PagedKvStats,
     _SamplingExParams,
     _SamplingParams,
+    _Telemetry,
     DeviceInfo,
     EngineCapabilities,
     ModelInfo,
@@ -42,319 +43,49 @@ from ._native_abi import (
     PagedKvParams,
     SamplingParams,
 )
-
-
-_IS_WINDOWS = os.name == "nt" or platform.system().lower().startswith("win")
-_IS_MACOS = platform.system().lower() == "darwin"
-_NATIVE_LIB_NAMES: Tuple[str, ...] = (
-    ("zwaan_native_engine.dll",)
-    if _IS_WINDOWS
-    else (
-        ("libzwaan_native_engine.dylib", "libzwaan_native_engine.1.dylib")
-        if _IS_MACOS
-        else ("libzwaan_native_engine.so", "libzwaan_native_engine.so.1")
-    )
+from ._native_loader import (
+    _CUDA_PLUGIN_NAMES,
+    _IS_MACOS,
+    _IS_WINDOWS,
+    _METAL_PLUGIN_NAMES,
+    _NATIVE_LIB_NAMES,
+    _REQUIRED_CUDA12_DLLS,
+    _REQUIRED_CUDA13_DLLS,
+    _add_dll_search_dir,
+    _bind_api,
+    _bundled_lib_dir,
+    _cuda_plugin_lib_dirs,
+    _detect_cuda13_runtime_dirs,
+    _diagnose_windows_cuda_runtime,
+    _discover_cuda_runtime_dirs,
+    _has_required_cuda12_dlls,
+    _metal_plugin_lib_dirs as _loader_metal_plugin_lib_dirs,
+    _parse_cuda_version_tuple,
+    _preload_optional_cuda_runtime,
+    native_library_path,
 )
-_CUDA_PLUGIN_NAMES: Tuple[str, ...] = (
-    ("ggml-cuda.dll",)
-    if _IS_WINDOWS
-    else (
-        ()
-        if _IS_MACOS
-        else ("libggml-cuda.so", "libggml-cuda.so.1")
-    )
-)
-_METAL_PLUGIN_NAMES: Tuple[str, ...] = ("libggml-metal.so", "libggml-metal.dylib") if _IS_MACOS else ()
-_DLL_DIR_HANDLES: List[object] = []
-
-
-def _add_dll_search_dir(path: Path) -> None:
-    if not _IS_WINDOWS or not path.is_dir():
-        return
-    add_dir = getattr(os, "add_dll_directory", None)
-    if add_dir is None:
-        return
-    try:
-        _DLL_DIR_HANDLES.append(add_dir(str(path)))
-    except OSError:
-        pass
-
-
-def _bundled_lib_dir() -> Path:
-    return Path(__file__).resolve().parent / "_lib"
-
-
-def native_library_path(explicit_path: Optional[Union[str, Path]] = None) -> Optional[Path]:
-    """Return the first discovered path to the native engine library, or `None`."""
-    if explicit_path is not None:
-        return Path(explicit_path)
-    env_val = os.environ.get("ZWAAN_NATIVE_ENGINE_LIB", "").strip()
-    if env_val:
-        return Path(env_val)
-    lib_dir = _bundled_lib_dir()
-    for name in _NATIVE_LIB_NAMES:
-        cand = lib_dir / name
-        if cand.is_file():
-            return cand
-    return None
-
-
-def _cuda_plugin_lib_dirs(lib_dir: Path) -> List[Path]:
-    """Return directories that contain the GGML CUDA plugin (either bundled or `zwaan-inference-cuda`)."""
-    if not _CUDA_PLUGIN_NAMES:
-        return []
-    dirs: List[Path] = []
-    candidates: List[Path] = [lib_dir, lib_dir.parent.parent / "zwaan_cuda" / "_lib"]
-    spec = importlib.util.find_spec("zwaan_cuda")
-    if spec and spec.submodule_search_locations:
-        for loc in spec.submodule_search_locations:
-            candidates.append(Path(loc) / "_lib")
-    for cand in candidates:
-        if cand.is_dir() and cand not in dirs and any((cand / n).exists() for n in _CUDA_PLUGIN_NAMES):
-            dirs.append(cand)
-    return dirs
 
 
 def _metal_plugin_lib_dirs(lib_dir: Path) -> List[Path]:
-    """Return directories containing the GGML Metal backend plugin on macOS."""
-    if not _METAL_PLUGIN_NAMES or os.environ.get("ZWAAN_DISABLE_METAL") == "1":
-        return []
-    dirs: List[Path] = []
-    candidates: List[Path] = [lib_dir, lib_dir.parent.parent / "zwaan_metal" / "_lib"]
-    for cand in candidates:
-        if cand.is_dir() and cand not in dirs and any((cand / n).exists() for n in _METAL_PLUGIN_NAMES):
-            dirs.append(cand)
-    return dirs
+    return _loader_metal_plugin_lib_dirs(lib_dir, plugin_names=_METAL_PLUGIN_NAMES)
 
-
-_REQUIRED_CUDA12_DLLS: Tuple[str, ...] = (
-    "cudart64_12.dll",
-    "cublasLt64_12.dll",
-    "cublas64_12.dll",
-)
-
-
-def _parse_cuda_version_tuple(dirname: str) -> Optional[Tuple[int, ...]]:
-    """Parse directory names like 'v12.8' or 'v12.10.1' into numeric tuples."""
-    raw = dirname.strip()
-    if raw.startswith(("v", "V")):
-        raw = raw[1:]
-    parts = raw.split(".")
-    if not parts or not all(p.isdigit() for p in parts):
-        return None
-    return tuple(int(p) for p in parts)
-
-
-def _has_required_cuda12_dlls(directory: Path) -> bool:
-    return directory.is_dir() and all((directory / name).is_file() for name in _REQUIRED_CUDA12_DLLS)
-
-
-def _discover_cuda_runtime_dirs(
-    cuda_root: Optional[Path] = None,
-    cuda_path_env: Optional[str] = None,
-    path_env: Optional[str] = None,
-) -> List[Path]:
-    """Locate compatible user-installed NVIDIA CUDA runtime dirs.
-
-    On Windows, strictly validates all required CUDA 12.x DLLs (cudart64_12.dll,
-    cublasLt64_12.dll, cublas64_12.dll) so CUDA 13.x or incomplete directories
-    are never added to AddDllDirectory/PATH.
-    """
-    search_dirs: List[Path] = []
-    if _IS_WINDOWS:
-        # 1. pip runtime wheels that ship CUDA 12 DLLs.
-        for mod_name in ("nvidia.cuda_runtime", "nvidia.cublas"):
-            try:
-                spec = importlib.util.find_spec(mod_name)
-            except ModuleNotFoundError:
-                spec = None
-            if spec and spec.submodule_search_locations:
-                for loc in spec.submodule_search_locations:
-                    cand = Path(loc) / "bin"
-                    if (
-                        cand.is_dir()
-                        and any((cand / name).is_file() for name in _REQUIRED_CUDA12_DLLS)
-                        and cand not in search_dirs
-                    ):
-                        search_dirs.append(cand)
-
-        # 2. CUDA_PATH\bin only when all required CUDA 12 DLLs are present.
-        env_cuda = (os.environ.get("CUDA_PATH", "") if cuda_path_env is None else cuda_path_env).strip()
-        if env_cuda:
-            cand = Path(env_cuda) / "bin"
-            if _has_required_cuda12_dlls(cand) and cand not in search_dirs:
-                search_dirs.append(cand)
-
-        # 3. Valid CUDA 12 entries already on PATH.
-        env_path = os.environ.get("PATH", "") if path_env is None else path_env
-        for seg in env_path.split(";"):
-            seg = seg.strip()
-            if not seg:
-                continue
-            cand = Path(seg)
-            if _has_required_cuda12_dlls(cand) and cand not in search_dirs:
-                search_dirs.append(cand)
-
-        # 4. Standard NVIDIA Toolkit install root: strictly v12.*, numeric descending.
-        root = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA") if cuda_root is None else cuda_root
-        if root.is_dir():
-            candidates: List[Tuple[Tuple[int, ...], Path]] = []
-            for child in root.iterdir():
-                if not child.is_dir():
-                    continue
-                ver = _parse_cuda_version_tuple(child.name)
-                if ver is None or ver[0] != 12:
-                    continue
-                cand = child / "bin"
-                if _has_required_cuda12_dlls(cand):
-                    candidates.append((ver, cand))
-            candidates.sort(key=lambda item: item[0], reverse=True)
-            for _, cand in candidates:
-                if cand not in search_dirs:
-                    search_dirs.append(cand)
-        return search_dirs
-
-    for mod_name in ("nvidia.cuda_runtime", "nvidia.cublas"):
-        try:
-            spec = importlib.util.find_spec(mod_name)
-        except ModuleNotFoundError:
-            spec = None
-        if spec and spec.submodule_search_locations:
-            for loc in spec.submodule_search_locations:
-                cand = Path(loc) / "lib"
-                if cand.is_dir() and cand not in search_dirs:
-                    search_dirs.append(cand)
-    for sys_dir in ("/usr/local/cuda/lib64", "/opt/cuda/lib64"):
-        p = Path(sys_dir)
-        if p.is_dir() and p not in search_dirs:
-            search_dirs.append(p)
-    return search_dirs
-
-
-def _preload_optional_cuda_runtime(lib_dir: Path) -> None:
-    """Best-effort preload of user-installed NVIDIA CUDA runtime libraries when ggml-cuda is present."""
-    if not _cuda_plugin_lib_dirs(lib_dir):
-        return
-    search_dirs = _discover_cuda_runtime_dirs()
-    if _IS_WINDOWS:
-        for d in search_dirs:
-            _add_dll_search_dir(d)
-        for dll_name in _REQUIRED_CUDA12_DLLS:
-            for d in search_dirs:
-                cand = d / dll_name
-                if cand.is_file():
-                    try:
-                        ctypes.CDLL(str(cand))
-                        break
-                    except OSError:
-                        continue
-        return
-    rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
-    for lib_base in ("libcudart.so", "libcublasLt.so", "libcublas.so"):
-        loaded = False
-        for d in search_dirs:
-            for cand in sorted(d.glob(f"{lib_base}.*"), reverse=True):
-                if cand.is_file():
-                    try:
-                        ctypes.CDLL(str(cand), mode=rtld_global)
-                        loaded = True
-                        break
-                    except OSError:
-                        continue
-            if loaded:
-                break
-
-
-def _bind_api(lib: ctypes.CDLL) -> ctypes.CDLL:
-    vp = ctypes.c_void_p
-    i32 = ctypes.c_int32
-    u32 = ctypes.c_uint32
-    sz = ctypes.c_size_t
-    cp = ctypes.c_char_p
-    cb = ctypes.c_bool
-
-    lib.zwaan_engine_abi_version.restype = u32
-    lib.zwaan_status_name.argtypes = [i32]
-    lib.zwaan_status_name.restype = cp
-    lib.zwaan_last_error_message.restype = cp
-
-    lib.zwaan_engine_default_params.restype = _EngineParams
-    lib.zwaan_model_default_params.restype = _ModelParams
-    lib.zwaan_context_default_params.restype = _ContextParams
-    lib.zwaan_sampling_default_params.restype = _SamplingParams
-    if hasattr(lib, "zwaan_sampling_ex_default_params"):
-        lib.zwaan_sampling_ex_default_params.restype = _SamplingExParams
-
-    lib.zwaan_engine_create.argtypes = [ctypes.POINTER(_EngineParams), ctypes.POINTER(vp)]
-    lib.zwaan_engine_create.restype = i32
-    lib.zwaan_engine_free.argtypes = [vp]
-    lib.zwaan_engine_get_capabilities.argtypes = [vp, ctypes.POINTER(_EngineCapabilities)]
-    lib.zwaan_engine_get_capabilities.restype = i32
-    lib.zwaan_engine_discover_devices.argtypes = [vp, ctypes.POINTER(_DeviceInfo), sz, ctypes.POINTER(sz)]
-    lib.zwaan_engine_discover_devices.restype = i32
-
-    lib.zwaan_model_load.argtypes = [vp, cp, ctypes.POINTER(_ModelParams), ctypes.POINTER(vp)]
-    lib.zwaan_model_load.restype = i32
-    lib.zwaan_model_free.argtypes = [vp]
-    lib.zwaan_model_get_info.argtypes = [vp, ctypes.POINTER(_ModelInfo)]
-    lib.zwaan_model_get_info.restype = i32
-
-    lib.zwaan_context_create.argtypes = [vp, ctypes.POINTER(_ContextParams), ctypes.POINTER(vp)]
-    lib.zwaan_context_create.restype = i32
-    lib.zwaan_context_free.argtypes = [vp]
-    lib.zwaan_context_reset.argtypes = [vp]
-    lib.zwaan_context_reset.restype = i32
-    lib.zwaan_eval_prefill.argtypes = [vp, i32, ctypes.POINTER(i32), sz, i32, cb]
-    lib.zwaan_eval_prefill.restype = i32
-    lib.zwaan_eval_decode.argtypes = [vp, i32, i32, i32, cb]
-    lib.zwaan_eval_decode.restype = i32
-    lib.zwaan_eval_batch.argtypes = [vp, ctypes.POINTER(_BatchView)]
-    lib.zwaan_eval_batch.restype = i32
-    lib.zwaan_kv_rollback.argtypes = [vp, i32, i32, i32]
-    lib.zwaan_kv_rollback.restype = i32
-    lib.zwaan_kv_seq_pos_max.argtypes = [vp, i32, ctypes.POINTER(i32)]
-    lib.zwaan_kv_seq_pos_max.restype = i32
-    if hasattr(lib, "zwaan_seq_create"):
-        lib.zwaan_seq_create.argtypes = [vp, i32, ctypes.POINTER(i32)]
-        lib.zwaan_seq_create.restype = i32
-    if hasattr(lib, "zwaan_seq_destroy"):
-        lib.zwaan_seq_destroy.argtypes = [vp, i32]
-        lib.zwaan_seq_destroy.restype = i32
-    if hasattr(lib, "zwaan_seq_reset"):
-        lib.zwaan_seq_reset.argtypes = [vp, i32]
-        lib.zwaan_seq_reset.restype = i32
-    if hasattr(lib, "zwaan_seq_set_seed"):
-        lib.zwaan_seq_set_seed.argtypes = [vp, i32, u32]
-        lib.zwaan_seq_set_seed.restype = i32
-    if hasattr(lib, "zwaan_paged_kv_default_params"):
-        lib.zwaan_paged_kv_default_params.restype = _PagedKvParams
-        lib.zwaan_context_create_paged.argtypes = [vp, ctypes.POINTER(_ContextParams), ctypes.POINTER(_PagedKvParams), ctypes.POINTER(vp)]
-        lib.zwaan_context_create_paged.restype = i32
-        lib.zwaan_seq_fork_prefix.argtypes = [vp, i32, i32, i32, ctypes.POINTER(i32)]
-        lib.zwaan_seq_fork_prefix.restype = i32
-        lib.zwaan_kv_get_paged_stats.argtypes = [vp, ctypes.POINTER(_PagedKvStats)]
-        lib.zwaan_kv_get_paged_stats.restype = i32
-        lib.zwaan_kv_migrate_seq.argtypes = [vp, i32, u32]
-        lib.zwaan_kv_migrate_seq.restype = i32
-    lib.zwaan_sample_next.argtypes = [vp, i32, ctypes.POINTER(_SamplingParams), ctypes.POINTER(i32), sz, ctypes.POINTER(i32)]
-    lib.zwaan_sample_next.restype = i32
-    if hasattr(lib, "zwaan_sample_next_ex"):
-        lib.zwaan_sample_next_ex.argtypes = [vp, i32, ctypes.POINTER(_SamplingExParams), ctypes.POINTER(i32), sz, ctypes.POINTER(i32)]
-        lib.zwaan_sample_next_ex.restype = i32
-
-    lib.zwaan_tokenize.argtypes = [vp, cp, sz, cb, cb, ctypes.POINTER(i32), sz, ctypes.POINTER(sz)]
-    lib.zwaan_tokenize.restype = i32
-    lib.zwaan_token_to_piece.argtypes = [vp, i32, cb, ctypes.c_char_p, sz, ctypes.POINTER(sz)]
-    lib.zwaan_token_to_piece.restype = i32
-    lib.zwaan_detokenize.argtypes = [vp, ctypes.POINTER(i32), sz, cb, cb, ctypes.c_char_p, sz, ctypes.POINTER(sz)]
-    lib.zwaan_detokenize.restype = i32
-    lib.zwaan_token_is_eog.argtypes = [vp, i32]
-    lib.zwaan_token_is_eog.restype = cb
-    lib.zwaan_apply_chat_template.argtypes = [
-        vp, cp, ctypes.POINTER(_ChatMessage), sz, cb, ctypes.c_char_p, sz, ctypes.POINTER(sz)
-    ]
-    lib.zwaan_apply_chat_template.restype = i32
-    return lib
+__all__ = [
+    "ZWAAN_ENGINE_ABI_VERSION",
+    "DeviceInfo",
+    "EngineCapabilities",
+    "ModelInfo",
+    "NativeContext",
+    "NativeEngine",
+    "NativeEngineError",
+    "NativeModel",
+    "PagedKvParams",
+    "SamplingParams",
+    "native_library_path",
+    "_BatchView",
+    "_SamplingExParams",
+    "_discover_cuda_runtime_dirs",
+    "_diagnose_windows_cuda_runtime",
+]
 
 
 def _check(lib: ctypes.CDLL, status: int, action: str) -> None:
@@ -397,8 +128,13 @@ class NativeEngine:
         if lib is None:
             sys_desc = f"{platform.system()} {platform.machine()}"
             expected = _NATIVE_LIB_NAMES[0]
+            cuda_hint = ""
+            if _IS_WINDOWS:
+                diag = _diagnose_windows_cuda_runtime()
+                if diag:
+                    cuda_hint = f" {diag}"
             raise NativeEngineError(
-                f"Unable to load {expected} on {sys_desc} ({last_err}). "
+                f"Unable to load {expected} on {sys_desc} ({last_err}).{cuda_hint} "
                 "Prebuilt native wheels target Linux x86_64; portable releases are provided for "
                 "Windows x86_64 (ZIP) and macOS (tar.gz). Build from source or set ZWAAN_NATIVE_ENGINE_LIB. See "
                 "https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/installation/building-from-source.md"
@@ -407,12 +143,22 @@ class NativeEngine:
         self._lib = _bind_api(lib)
         abi = int(self._lib.zwaan_engine_abi_version())
         if abi != ZWAAN_ENGINE_ABI_VERSION:
-            raise NativeEngineError(f"ABI version mismatch: library reports {abi}, expected {ZWAAN_ENGINE_ABI_VERSION}")
+            raise NativeEngineError(
+                f"ABI version mismatch: library reports {abi}, expected {ZWAAN_ENGINE_ABI_VERSION}"
+            )
 
         params = self._lib.zwaan_engine_default_params()
         params.quiet_logs = quiet_logs
         params.enable_timing = enable_timing
-        _check(self._lib, self._lib.zwaan_engine_create(ctypes.byref(params), ctypes.byref(self._handle)), "zwaan_engine_create")
+        _check(
+            self._lib,
+            self._lib.zwaan_engine_create(ctypes.byref(params), ctypes.byref(self._handle)),
+            "zwaan_engine_create",
+        )
+
+    def clear_last_error(self) -> None:
+        if hasattr(self._lib, "zwaan_clear_last_error"):
+            self._lib.zwaan_clear_last_error()
 
     def close(self) -> None:
         if getattr(self, "_handle", None) and self._handle.value:
@@ -432,8 +178,15 @@ class NativeEngine:
             pass
 
     def capabilities(self) -> EngineCapabilities:
-        caps = _EngineCapabilities(struct_size=ctypes.sizeof(_EngineCapabilities), abi_version=ZWAAN_ENGINE_ABI_VERSION)
-        _check(self._lib, self._lib.zwaan_engine_get_capabilities(self._handle, ctypes.byref(caps)), "zwaan_engine_get_capabilities")
+        caps = _EngineCapabilities(
+            struct_size=ctypes.sizeof(_EngineCapabilities),
+            abi_version=ZWAAN_ENGINE_ABI_VERSION,
+        )
+        _check(
+            self._lib,
+            self._lib.zwaan_engine_get_capabilities(self._handle, ctypes.byref(caps)),
+            "zwaan_engine_get_capabilities",
+        )
         return EngineCapabilities(
             implementation_name=caps.implementation_name.decode("utf-8", "replace"),
             backend_name=caps.backend_name.decode("utf-8", "replace"),
@@ -447,7 +200,13 @@ class NativeEngine:
             item.struct_size = ctypes.sizeof(_DeviceInfo)
             item.abi_version = ZWAAN_ENGINE_ABI_VERSION
         count = ctypes.c_size_t(0)
-        _check(self._lib, self._lib.zwaan_engine_discover_devices(self._handle, arr, max_devs, ctypes.byref(count)), "zwaan_engine_discover_devices")
+        _check(
+            self._lib,
+            self._lib.zwaan_engine_discover_devices(
+                self._handle, arr, max_devs, ctypes.byref(count)
+            ),
+            "zwaan_engine_discover_devices",
+        )
         out: List[DeviceInfo] = []
         for i in range(min(int(count.value), max_devs)):
             d = arr[i]
@@ -480,7 +239,13 @@ class NativeEngine:
         params.pci_bus_id = pci_b
         handle = ctypes.c_void_p()
         path_b = os.fsencode(str(model_path))
-        _check(self._lib, self._lib.zwaan_model_load(self._handle, path_b, ctypes.byref(params), ctypes.byref(handle)), "zwaan_model_load")
+        _check(
+            self._lib,
+            self._lib.zwaan_model_load(
+                self._handle, path_b, ctypes.byref(params), ctypes.byref(handle)
+            ),
+            "zwaan_model_load",
+        )
         return NativeModel(self, handle)
 
 
@@ -510,8 +275,14 @@ class NativeModel:
             pass
 
     def info(self) -> ModelInfo:
-        mi = _ModelInfo(struct_size=ctypes.sizeof(_ModelInfo), abi_version=ZWAAN_ENGINE_ABI_VERSION)
-        _check(self._lib, self._lib.zwaan_model_get_info(self._handle, ctypes.byref(mi)), "zwaan_model_get_info")
+        mi = _ModelInfo(
+            struct_size=ctypes.sizeof(_ModelInfo), abi_version=ZWAAN_ENGINE_ABI_VERSION
+        )
+        _check(
+            self._lib,
+            self._lib.zwaan_model_get_info(self._handle, ctypes.byref(mi)),
+            "zwaan_model_get_info",
+        )
         return ModelInfo(
             arch_name=mi.arch_name.decode("utf-8", "replace"),
             vocab_size=int(mi.vocab_size),
@@ -522,41 +293,70 @@ class NativeModel:
             eos_token=int(mi.eos_token),
             has_chat_template=bool(mi.has_chat_template),
             model_size_bytes=int(mi.model_size_bytes),
+            n_experts=int(mi.n_experts),
+            n_experts_used=int(mi.n_experts_used),
+            has_recurrent_state=bool(mi.has_recurrent_state),
+            has_sparse_indexer=bool(mi.has_sparse_indexer),
+            has_per_layer_embd=bool(mi.has_per_layer_embd),
         )
 
-    def tokenize(self, text: str, *, add_special: bool = True, parse_special: bool = False) -> List[int]:
+    def tokenize(
+        self, text: str, *, add_special: bool = True, parse_special: bool = False
+    ) -> List[int]:
         raw = text.encode("utf-8")
         need = ctypes.c_size_t(0)
-        st = self._lib.zwaan_tokenize(self._handle, raw, len(raw), add_special, parse_special, None, 0, ctypes.byref(need))
-        if st not in (0, 9):  # OK or BUFFER_TOO_SMALL
+        st = self._lib.zwaan_tokenize(
+            self._handle, raw, len(raw), add_special, parse_special, None, 0, ctypes.byref(need)
+        )
+        if st not in (0, 9):
             _check(self._lib, st, "zwaan_tokenize")
         n = int(need.value)
         if n == 0:
             return []
         buf = (ctypes.c_int32 * n)()
-        _check(self._lib, self._lib.zwaan_tokenize(self._handle, raw, len(raw), add_special, parse_special, buf, n, ctypes.byref(need)), "zwaan_tokenize")
+        _check(
+            self._lib,
+            self._lib.zwaan_tokenize(
+                self._handle, raw, len(raw), add_special, parse_special, buf, n, ctypes.byref(need)
+            ),
+            "zwaan_tokenize",
+        )
         return [int(buf[i]) for i in range(int(need.value))]
 
     def token_to_bytes(self, token: int, *, special: bool = False) -> bytes:
         need = ctypes.c_size_t(0)
         buf = ctypes.create_string_buffer(256)
-        st = self._lib.zwaan_token_to_piece(self._handle, int(token), special, buf, len(buf), ctypes.byref(need))
+        st = self._lib.zwaan_token_to_piece(
+            self._handle, int(token), special, buf, len(buf), ctypes.byref(need)
+        )
         if st == 9:
             buf = ctypes.create_string_buffer(int(need.value) + 1)
-            st = self._lib.zwaan_token_to_piece(self._handle, int(token), special, buf, len(buf), ctypes.byref(need))
+            st = self._lib.zwaan_token_to_piece(
+                self._handle, int(token), special, buf, len(buf), ctypes.byref(need)
+            )
         _check(self._lib, st, "zwaan_token_to_piece")
         return buf.raw[: int(need.value)]
 
-    def detokenize(self, tokens: Sequence[int], *, remove_special: bool = False, unparse_special: bool = False) -> str:
+    def detokenize(
+        self, tokens: Sequence[int], *, remove_special: bool = False, unparse_special: bool = False
+    ) -> str:
         if not tokens:
             return ""
         arr = (ctypes.c_int32 * len(tokens))(*tokens)
         need = ctypes.c_size_t(0)
-        st = self._lib.zwaan_detokenize(self._handle, arr, len(tokens), remove_special, unparse_special, None, 0, ctypes.byref(need))
+        st = self._lib.zwaan_detokenize(
+            self._handle, arr, len(tokens), remove_special, unparse_special, None, 0, ctypes.byref(need)
+        )
         if st not in (0, 9):
             _check(self._lib, st, "zwaan_detokenize")
         buf = ctypes.create_string_buffer(int(need.value) + 1)
-        _check(self._lib, self._lib.zwaan_detokenize(self._handle, arr, len(tokens), remove_special, unparse_special, buf, len(buf), ctypes.byref(need)), "zwaan_detokenize")
+        _check(
+            self._lib,
+            self._lib.zwaan_detokenize(
+                self._handle, arr, len(tokens), remove_special, unparse_special, buf, len(buf), ctypes.byref(need)
+            ),
+            "zwaan_detokenize",
+        )
         return buf.raw[: int(need.value)].decode("utf-8", "replace")
 
     def is_eog(self, token: int) -> bool:
@@ -578,17 +378,32 @@ class NativeModel:
             c_msgs[i] = _ChatMessage(role=rb, content=cb)
         tmpl_b = template_override.encode("utf-8") if template_override is not None else None
         need = ctypes.c_size_t(0)
-        st = self._lib.zwaan_apply_chat_template(self._handle, tmpl_b, c_msgs, len(messages), add_assistant, None, 0, ctypes.byref(need))
+        st = self._lib.zwaan_apply_chat_template(
+            self._handle, tmpl_b, c_msgs, len(messages), add_assistant, None, 0, ctypes.byref(need)
+        )
         if st not in (0, 9):
             _check(self._lib, st, "zwaan_apply_chat_template")
         buf = ctypes.create_string_buffer(int(need.value) + 1)
-        _check(self._lib, self._lib.zwaan_apply_chat_template(self._handle, tmpl_b, c_msgs, len(messages), add_assistant, buf, len(buf), ctypes.byref(need)), "zwaan_apply_chat_template")
+        _check(
+            self._lib,
+            self._lib.zwaan_apply_chat_template(
+                self._handle, tmpl_b, c_msgs, len(messages), add_assistant, buf, len(buf), ctypes.byref(need)
+            ),
+            "zwaan_apply_chat_template",
+        )
         return buf.raw[: int(need.value)].decode("utf-8", "replace")
 
     def create_context(
-        self, *, n_ctx: int = 2048, n_ubatch: int = 512, n_seq_max: int = 1,
-        n_threads: Optional[int] = None, kv_type: str = "f16", kv_offload: bool = True,
-        flash_attn: bool = True, paged_kv: Optional[PagedKvParams] = None,
+        self,
+        *,
+        n_ctx: int = 2048,
+        n_ubatch: int = 512,
+        n_seq_max: int = 1,
+        n_threads: Optional[int] = None,
+        kv_type: str = "f16",
+        kv_offload: bool = True,
+        flash_attn: bool = True,
+        paged_kv: Optional[PagedKvParams] = None,
     ) -> "NativeContext":
         kv_code = _KV_DTYPE_MAP.get(kv_type.lower())
         if kv_code is None:
@@ -617,13 +432,23 @@ class NativeModel:
             pk.use_pinned_host = bool(paged_kv.use_pinned_host)
             pk.enable_checksums = bool(paged_kv.enable_checksums)
             pk.max_cached_blocks = int(paged_kv.max_cached_blocks)
-            rev_b = paged_kv.model_revision.encode("utf-8") if paged_kv.model_revision else None
-            ad_b = paged_kv.adapter_id.encode("utf-8") if paged_kv.adapter_id else None
-            pk.model_revision = rev_b
-            pk.adapter_id = ad_b
-            _check(self._lib, self._lib.zwaan_context_create_paged(self._handle, ctypes.byref(params), ctypes.byref(pk), ctypes.byref(handle)), "zwaan_context_create_paged")
+            pk.model_revision = paged_kv.model_revision.encode("utf-8") if paged_kv.model_revision else None
+            pk.adapter_id = paged_kv.adapter_id.encode("utf-8") if paged_kv.adapter_id else None
+            _check(
+                self._lib,
+                self._lib.zwaan_context_create_paged(
+                    self._handle, ctypes.byref(params), ctypes.byref(pk), ctypes.byref(handle)
+                ),
+                "zwaan_context_create_paged",
+            )
         else:
-            _check(self._lib, self._lib.zwaan_context_create(self._handle, ctypes.byref(params), ctypes.byref(handle)), "zwaan_context_create")
+            _check(
+                self._lib,
+                self._lib.zwaan_context_create(
+                    self._handle, ctypes.byref(params), ctypes.byref(handle)
+                ),
+                "zwaan_context_create",
+            )
         return NativeContext(self, handle)
 
     def generate_stream(
@@ -701,8 +526,55 @@ class NativeContext:
         except Exception:
             pass
 
+    def is_invalid(self) -> bool:
+        if not hasattr(self._lib, "zwaan_context_is_invalid"):
+            raise NativeEngineError("Loaded engine library does not export zwaan_context_is_invalid")
+        return bool(self._lib.zwaan_context_is_invalid(self._handle))
+
+    def cancel(self) -> None:
+        if hasattr(self._lib, "zwaan_context_cancel"):
+            self._lib.zwaan_context_cancel(self._handle)
+
+    def reset_cancel(self) -> None:
+        if hasattr(self._lib, "zwaan_context_reset_cancel"):
+            self._lib.zwaan_context_reset_cancel(self._handle)
+
     def reset(self) -> None:
         _check(self._lib, self._lib.zwaan_context_reset(self._handle), "zwaan_context_reset")
+
+    def telemetry(self) -> Dict[str, Union[int, bool]]:
+        if not hasattr(self._lib, "zwaan_context_get_telemetry"):
+            raise NativeEngineError("Loaded engine library does not export zwaan_context_get_telemetry")
+        st = _Telemetry(struct_size=ctypes.sizeof(_Telemetry), abi_version=ZWAAN_ENGINE_ABI_VERSION)
+        _check(self._lib, self._lib.zwaan_context_get_telemetry(self._handle, ctypes.byref(st)), "zwaan_context_get_telemetry")
+        return {
+            k: getattr(st, k)
+            for k, _ in _Telemetry._fields_
+            if not k.startswith("_") and k not in ("struct_size", "abi_version")
+        }
+
+    def exec_stats(self) -> Dict[str, Union[int, bool]]:
+        if not hasattr(self._lib, "zwaan_context_get_exec_stats"):
+            raise NativeEngineError("Loaded engine library does not export zwaan_context_get_exec_stats")
+        st = _ExecStats(struct_size=ctypes.sizeof(_ExecStats), abi_version=ZWAAN_ENGINE_ABI_VERSION)
+        _check(self._lib, self._lib.zwaan_context_get_exec_stats(self._handle, ctypes.byref(st)), "zwaan_context_get_exec_stats")
+        return {
+            k: getattr(st, k)
+            for k, _ in _ExecStats._fields_
+            if not k.startswith("_") and k not in ("struct_size", "abi_version")
+        }
+
+    def logits_view(self, output_index: int = -1) -> Tuple[List[float], int]:
+        if not hasattr(self._lib, "zwaan_context_get_logits_view"):
+            raise NativeEngineError("Loaded engine library does not export zwaan_context_get_logits_view")
+        view = _LogitsView(struct_size=ctypes.sizeof(_LogitsView), abi_version=ZWAAN_ENGINE_ABI_VERSION)
+        _check(
+            self._lib,
+            self._lib.zwaan_context_get_logits_view(self._handle, int(output_index), ctypes.byref(view)),
+            "zwaan_context_get_logits_view",
+        )
+        n = int(view.vocab_size)
+        return ([float(view.data[i]) for i in range(n)], int(view.generation))
 
     def prefill(self, tokens: Sequence[int], *, pos_start: int = 0, seq_id: int = 0, compute_last_logits: bool = True) -> None:
         arr = (ctypes.c_int32 * len(tokens))(*tokens)

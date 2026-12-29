@@ -107,7 +107,7 @@ def _audit_elf(path: Path, *, is_shared: bool, variant: str, plat_name: str = ""
 
     for lib in needed:
         low = lib.lower()
-        if "llama" in low or "argus" in low:
+        if "llama" in low or "argus" in low or "mtmd" in low:
             raise RuntimeError(f"FORBIDDEN DT_NEEDED {lib!r} in {path.name}")
         if variant == "cpu" and ("cuda" in low or "cublas" in low or "libgomp" in low):
             raise RuntimeError(f"Non-portable dependency {lib!r} leaked into CPU wheel in {path.name}")
@@ -120,7 +120,7 @@ def _audit_elf(path: Path, *, is_shared: bool, variant: str, plat_name: str = ""
                 raise RuntimeError(f"Unexpected non-whitelisted DT_NEEDED {lib!r} in CUDA plugin {path.name}")
 
     low_name = path.name.lower()
-    if low_name.startswith(("libcudart", "libcublas", "libnvidia")):
+    if low_name.startswith(("libcudart", "libcublas", "libnvidia", "libnvrtc", "libcudnn")) or low_name == "libcuda.so" or low_name.startswith("libcuda.so."):
         raise RuntimeError(f"FORBIDDEN proprietary NVIDIA library staged inside wheel: {path.name}")
 
     for rp in runpaths:
@@ -170,7 +170,7 @@ def _collect_shared_libs(
         _audit_elf(dst, is_shared=True, variant=variant, plat_name=plat_name)
         collected[out_name] = dst
 
-    for req in ("libzwaan_native_core.so", "libzwaan_native_runtime.so", "libzwaan_native_engine.so"):
+    for req in ("libzwaan_native_core.so", "libzwaan_native_runtime.so", "libzwaan_native_engine.so", "libzwaan_native_ext.so"):
         cand = zwaan_lib_dir / req
         if not cand.exists():
             cand = zwaan_lib_dir / f"{req}.1"
@@ -322,6 +322,14 @@ def build_native_wheel(
                 data = bin_path.read_bytes()
                 _write_zip_entry(zout, arc, data, mode=0o755)
                 records.append(_record_entry(arc, data))
+
+            for hdr in ("zwaan_encode.h", "zwaan_encdec.h", "zwaan_mm.h", "zwaan_spec.h", "zwaan_diffusion.h"):
+                hdr_path = repo_root / "include" / hdr
+                if hdr_path.is_file():
+                    arc = f"zwaan/_include/{hdr}"
+                    data = hdr_path.read_bytes()
+                    _write_zip_entry(zout, arc, data, mode=0o644)
+                    records.append(_record_entry(arc, data))
 
             if not dist_info_prefix:
                 raise RuntimeError("Missing .dist-info/RECORD in base wheel")

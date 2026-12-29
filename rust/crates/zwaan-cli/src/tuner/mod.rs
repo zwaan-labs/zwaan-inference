@@ -78,6 +78,7 @@ impl TempServerGuard {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::from(log_f))
             .stderr(Stdio::from(stderr_f));
+        // SAFETY: Closure only invokes async-signal-safe OS calls (`setpgid`, `prctl`, `nice`) with no allocations, locks, or Rust unwinding.
         #[cfg(unix)]
         unsafe {
             cmd.pre_exec(|| {
@@ -112,6 +113,7 @@ impl TempServerGuard {
             {
                 let pid = c.id() as i32;
                 if pid > 1 {
+                    // SAFETY: `pid > 1` belongs to the spawned child whose process group was set via `setpgid(0, 0)`.
                     unsafe {
                         if libc::kill(-pid, libc::SIGTERM) != 0 {
                             libc::kill(pid, libc::SIGTERM);
@@ -127,6 +129,7 @@ impl TempServerGuard {
                 }
                 if c.try_wait().ok().flatten().is_none() {
                     if pid > 1 {
+                        // SAFETY: `pid > 1` is still alive past the shutdown deadline; send `SIGKILL` to its process group.
                         unsafe {
                             libc::kill(-pid, libc::SIGKILL);
                         }

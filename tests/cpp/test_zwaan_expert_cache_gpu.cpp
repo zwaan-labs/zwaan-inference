@@ -638,6 +638,7 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
                     name, match_am, ref_am.size(), match_top5, ref_am.size(),
                     max_abs, cnt ? sum_abs / cnt : 0.0,
                     ref_lg.empty() ? 0.0 : sum_kl / static_cast<double>(ref_lg.size()), min_cos);
+        std::fflush(stdout);
         if (match_am < static_cast<int>(ref_am.size())) {
             std::printf("    min ref top1-top2 margin at flipped step: %.6f\n", min_flip_margin);
         }
@@ -653,6 +654,7 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
         }
     }
     std::printf("  parity ser_vs_ov   : max_abs=%.6f (must be ~0)\n", ser_vs_ov_max);
+    std::fflush(stdout);
     ZWAAN_CHECK(ser_vs_ov_max <= 1e-5);
 
     compare("[synthetic-raw-stress] static_ser", ser_lg, ser_am, tol);
@@ -738,6 +740,7 @@ static void run_parity_and_lifecycle(const std::string & model_path, const std::
                 const double mean_kl = b_ref_lg.empty() ? 0.0 : sum_kl / static_cast<double>(b_ref_lg.size());
                 std::printf("  [bos-real P%d] %-10s: argmax=%d/%zu top5=%d/%zu max_abs=%.4f mean_kl=%.3e min_cos=%.6f\n",
                             pi + 1, nm, am_eq, b_ref_am.size(), t5_eq, b_ref_am.size(), max_abs, mean_kl, min_cos);
+                std::fflush(stdout);
                 ZWAAN_CHECK(am_eq >= std::max(1, static_cast<int>(b_ref_am.size()) - 1));
                 ZWAAN_CHECK(t5_eq == static_cast<int>(b_ref_am.size()));
                 ZWAAN_CHECK(max_abs <= max_abs_limit);

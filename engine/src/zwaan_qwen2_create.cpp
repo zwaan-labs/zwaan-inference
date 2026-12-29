@@ -2,10 +2,14 @@
 // Split out of zwaan_qwen2_runner.cpp to keep translation units cohesive and <850 lines.
 
 #include "zwaan_gguf_digest.h"
+#include "zwaan_hybrid_dispatch.h"
 #include "zwaan_kv_policy.h"
 #include "zwaan_paged_kv_caps.h"
 #include "zwaan_qwen2_runner.h"
 #include "zwaan_repack_loader.h"
+// [Z10F-W4-DENSE-BEGIN]
+#include "zwaan_w4_dense.h"
+// [Z10F-W4-DENSE-END]
 
 #include <algorithm>
 #include <cstdio>
@@ -88,13 +92,58 @@ ExecResult Qwen2Runner::create(
         else if (std::strcmp(env_pin, "1") == 0) { r->cfg_.pin_decode_p_cores = true; }
     }
 
-    std::string attn_err;
-    if (!r->resolve_attention_dispatch(attn_err)) {
-        return {ExecStatus::Unsupported, attn_err};
-    }
-
     const auto & arch = model.arch();
-    r->is_hybrid_ = is_hybrid_arch(arch.kind);
+// [Z10F-W4-DENSE-BEGIN]
+    if (is_z10f_w4_custom_arch(arch.kind)) {
+        r->is_z10f_w4_ = true;
+        r->has_kv_ = true;
+        r->use_flash_attn_ = false;
+        r->w4_state_ = std::make_unique<Z10fW4RunnerState>();
+        std::string werr;
+        if (!r->w4_state_->init(model, r->pool_, gpu_dev, r->gpu_backend_, r->cpu_backend_,
+                                cfg.n_ctx, cfg.n_seq_max, werr)) {
+            return {ExecStatus::OutOfMemory, werr};
+        }
+        r->graph_nodes_cap_ = std::max<size_t>(8192u, static_cast<size_t>(arch.n_layers) * 512u + 4096u);
+        r->graph_meta_min_bytes_ = ggml_tensor_overhead() * r->graph_nodes_cap_
+                                 + ggml_graph_overhead_custom(r->graph_nodes_cap_, false) + 65536u;
+        if (!r->recreate_sched(false)) {
+            return {ExecStatus::OutOfMemory, "ggml_backend_sched_new failed for W4 runner"};
+        }
+        r->pinned_logits_.ensure_bytes(static_cast<size_t>(arch.n_vocab) * sizeof(float));
+        r->samplers_.resize(static_cast<size_t>(cfg.n_seq_max));
+        for (int32_t s = 0; s < cfg.n_seq_max; ++s) {
+            r->samplers_[static_cast<size_t>(s)].reset(42u, static_cast<uint64_t>(s) + 1u);
+        }
+        out_runner = std::move(r);
+        return {ExecStatus::Ok, {}};
+    }
+// [Z10F-W4-DENSE-END]
+    r->is_z10f_hybrid_ = is_z10f_wired_hybrid_arch(arch.kind);
+    bool any_kv_layer = false;
+    for (int64_t il = 0; il < arch.n_layers; ++il) {
+        if (arch.kv_source_at(il) >= -1) { any_kv_layer = true; break; }
+    }
+    r->has_kv_         = !is_z10f_pure_recurrent_arch(arch.kind) && (!r->is_z10f_hybrid_ || any_kv_layer);
+// [Z10F-C2-HYBRID-BEGIN]
+    if (arch.kind == ArchKind::BitNet && gpu_dev != nullptr) {
+        return {ExecStatus::Unsupported,
+                "bitnet TQ1_0/TQ2_0 requires CPU execution (pinned ggml-cuda 1579b02 lacks ternary matmul kernels)"};
+    }
+    r->is_hybrid_      = is_hybrid_arch(arch.kind) || (r->is_z10f_hybrid_ && arch.kind != ArchKind::BitNet);
+// [Z10F-C2-HYBRID-END]
+    if (r->is_z10f_hybrid_) {
+        r->use_flash_attn_ = false;
+        if (r->has_kv_ && (ggml_is_quantized(cfg.kv_type_k) || ggml_is_quantized(cfg.kv_type_v))) {
+            return {ExecStatus::Unsupported,
+                    "Z10F hybrid attention currently requires non-quantized KV cache (F16/F32)"};
+        }
+    } else {
+        std::string attn_err;
+        if (!r->resolve_attention_dispatch(attn_err)) {
+            return {ExecStatus::Unsupported, attn_err};
+        }
+    }
     r->has_global_attn_ = false;
     for (int64_t il = 0; il < arch.n_layers; ++il) {
         if (arch.is_recurrent_at(il)) { continue; }
@@ -119,7 +168,7 @@ ExecResult Qwen2Runner::create(
 
     const bool use_gpu_kv_eff = cfg.kv_offload && (gpu_dev != nullptr);
     PagedKvCapDecision pkv_cap{};
-    if (cfg.paged_kv) {
+    if (r->has_kv_ && cfg.paged_kv) {
         PagedKvCapRequest creq{};
         creq.arch                        = &arch;
         creq.type_k                      = cfg.kv_type_k;
@@ -141,14 +190,16 @@ ExecResult Qwen2Runner::create(
     }
     std::vector<ggml_type> eff_kv_k;
     std::vector<ggml_type> eff_kv_v;
-    const uint32_t kv_promoted = cfg.paged_kv
-        ? (eff_kv_k = pkv_cap.eff_type_k, eff_kv_v = pkv_cap.eff_type_v, pkv_cap.promoted_mixed_layers)
-        : resolve_mixed_kv_dtypes(
-            arch.n_layers, cfg.kv_type_k, cfg.kv_type_v,
-            arch.head_dim_k, arch.head_dim_v,
-            arch.head_dim_k_per_layer, arch.head_dim_v_per_layer,
-            arch.kv_source_layer, use_gpu_kv_eff, r->use_flash_attn_,
-            r->cfg_.enable_mixed_kv_dtype, eff_kv_k, eff_kv_v);
+    const uint32_t kv_promoted = !r->has_kv_
+        ? 0u
+        : (cfg.paged_kv
+            ? (eff_kv_k = pkv_cap.eff_type_k, eff_kv_v = pkv_cap.eff_type_v, pkv_cap.promoted_mixed_layers)
+            : resolve_mixed_kv_dtypes(
+                arch.n_layers, cfg.kv_type_k, cfg.kv_type_v,
+                arch.head_dim_k, arch.head_dim_v,
+                arch.head_dim_k_per_layer, arch.head_dim_v_per_layer,
+                arch.kv_source_layer, use_gpu_kv_eff, r->use_flash_attn_,
+                r->cfg_.enable_mixed_kv_dtype, eff_kv_k, eff_kv_v));
 
     GgufIdentityDigests digests{};
     const LoaderError dig_err = compute_gguf_identity_digests(model.gguf(), digests);
@@ -171,13 +222,14 @@ ExecResult Qwen2Runner::create(
 
     // Build canonical StateCompatDescriptor (covers identity, KV layout, effective attention & recurrent schema).
     uint64_t kv_dig = 14695981039346656037ULL;
-    uint32_t n_attn_l = 0, n_shared_l = 0;
+    uint32_t n_attn_l = 0, n_shared_l = 0, n_latent_l = 0;
     bool any_kv_quant = false;
     for (int64_t il = 0; il < arch.n_layers; ++il) {
         const size_t i = static_cast<size_t>(il);
         const int32_t src = arch.kv_source_at(il);
         if (src == -1) { n_attn_l++; }
         else if (src >= 0) { n_attn_l++; n_shared_l++; }
+        if (src != -2 && arch.head_kv_at(il) == 1 && arch.head_dim_v_at(il) == 0) { n_latent_l++; }
         if (src != -2 && (ggml_is_quantized(eff_kv_k[i]) || ggml_is_quantized(eff_kv_v[i]))) {
             any_kv_quant = true;
         }
@@ -217,10 +269,30 @@ ExecResult Qwen2Runner::create(
     cd.kv_type_v          = cfg.kv_type_v;
     cd.kv_block_size      = cfg.paged_kv ? (cfg.paged_block_size > 0 ? cfg.paged_block_size : 16u) : 256u;
     cd.kv_layout_ver      = cfg.paged_kv ? 2u : 1u;
-    cd.has_hetero_kv      = arch.has_hetero_kv || r->is_hybrid_;
+    cd.has_hetero_kv      = arch.has_hetero_kv || r->is_hybrid_ || (n_latent_l > 0u);
+    cd.has_latent_kv      = (n_latent_l > 0u);
     cd.n_attn_layers      = n_attn_l;
     cd.n_shared_kv_layers = n_shared_l;
+    cd.n_latent_layers    = n_latent_l;
     cd.kv_layout_digest   = kv_dig;
+    {
+        PagedKvConfig geo_cfg{};
+        geo_cfg.n_layers             = arch.n_layers;
+        geo_cfg.n_head_kv            = arch.n_head_kv;
+        geo_cfg.n_head_kv_per_layer  = arch.n_head_kv_per_layer;
+        geo_cfg.head_dim_k           = arch.head_dim_k;
+        geo_cfg.head_dim_v           = arch.head_dim_v;
+        geo_cfg.head_dim_k_per_layer = arch.head_dim_k_per_layer;
+        geo_cfg.head_dim_v_per_layer = arch.head_dim_v_per_layer;
+        geo_cfg.kv_source_layer      = arch.kv_source_layer;
+        geo_cfg.block_size           = cd.kv_block_size;
+        geo_cfg.type_k               = cfg.kv_type_k;
+        geo_cfg.type_v               = cfg.kv_type_v;
+        geo_cfg.type_k_per_layer     = eff_kv_k;
+        geo_cfg.type_v_per_layer     = eff_kv_v;
+        cd.kv_geometry_digest        = compute_paged_kv_geometry_digest(geo_cfg);
+    }
+    r->hidden_capture_enabled_ = cfg.enable_hidden_capture;
     cd.attn_semantics.impl            = r->use_flash_attn_ ? AttentionImplKind::FlashAttn : AttentionImplKind::Standard;
     cd.attn_semantics.backend_name    = use_gpu_kv_eff ? (ggml_backend_name(r->gpu_backend_)) : "cpu";
     cd.attn_semantics.device_arch     = use_gpu_kv_eff ? (ggml_backend_dev_description(gpu_dev)) : "cpu";
@@ -263,7 +335,9 @@ ExecResult Qwen2Runner::create(
     hu64(cd.recurrent_schema.state_bytes_seq);
 
     std::string kv_err;
-    if (cfg.paged_kv) {
+    if (!r->has_kv_) {
+        // Pure-recurrent SSM/RWKV models allocate zero KV cache.
+    } else if (cfg.paged_kv) {
         const uint32_t bs = cfg.paged_block_size > 0 ? cfg.paged_block_size : 16u;
         const bool use_gpu_kv = cfg.kv_offload && (gpu_dev != nullptr);
         // Pad auto-sized GPU FlashAttention slabs to GGML's FATTN_KQ_STRIDE (256 rows) so
@@ -293,7 +367,9 @@ ExecResult Qwen2Runner::create(
         pcfg.type_v_per_layer    = eff_kv_v;
         pcfg.sliding_window      = arch.sliding_window;
         pcfg.is_swa_layer        = arch.is_swa_layer;
-        pcfg.enable_swa_reclaim  = pkv_cap.swa_reclaim_supported;
+// [Z10F-DENSE-BEGIN]
+        pcfg.enable_swa_reclaim  = pkv_cap.swa_reclaim_supported && !arch.swa_chunked;
+// [Z10F-DENSE-END]
         pcfg.kv_offload          = use_gpu_kv;
         pcfg.flash_attn          = r->use_flash_attn_;
         pcfg.use_pinned_host     = cfg.paged_pinned_host;
@@ -343,7 +419,9 @@ ExecResult Qwen2Runner::create(
         kv_cfg.sliding_window = arch.sliding_window;
         kv_cfg.n_ubatch = r->cfg_.n_ubatch;
         kv_cfg.is_swa_layer = arch.is_swa_layer;
-        kv_cfg.enable_swa_ring = arch.any_swa_layer && (cfg.n_seq_max == 1);
+// [Z10F-DENSE-BEGIN]
+        kv_cfg.enable_swa_ring = arch.any_swa_layer && !arch.swa_chunked && !r->is_z10f_hybrid_ && (cfg.n_seq_max == 1);
+// [Z10F-DENSE-END]
         {
             const char * env_rd = std::getenv("ZWAAN_KV_ROT_DISABLE");
             kv_cfg.enable_kv_rotation = !(env_rd && std::strcmp(env_rd, "1") == 0);
@@ -363,6 +441,16 @@ ExecResult Qwen2Runner::create(
     // Allocate hybrid O(1) recurrent / conv / PLE-conv state store when model has recurrent layers.
     if (r->is_hybrid_) {
         RecurrentStoreConfig rcfg{};
+        std::string rerr;
+        if (r->is_z10f_hybrid_) {
+            if (!build_z10f_hybrid_store_config(
+                    arch, cfg.n_seq_max, cfg.kv_offload && (gpu_dev != nullptr),
+                    cfg.enable_recurrent_tx_backups, cfg.recurrent_max_checkpoint_bytes,
+                    cfg.recurrent_max_checkpoints, r->compat_desc_, rcfg, &rerr,
+                    std::max<int32_t>(cfg.n_ctx, r->kv_tier_row_capacity()))) {
+                return {ExecStatus::InvalidArgument, rerr.empty() ? "failed to build Z10F recurrent config" : rerr};
+            }
+        } else {
         rcfg.schema               = arch.recurrent;
         rcfg.n_seq_max            = cfg.n_seq_max;
         // QSA kpool rows are indexed by physical KV slot (kv_idxs), which can exceed cfg.n_ctx
@@ -401,7 +489,7 @@ ExecResult Qwen2Runner::create(
                 ls.qsa_kpool_dim = 2 * arch.indexer.head_size;
             }
         }
-        std::string rerr;
+        }
         const RecurrentStatus rst = r->recr_.allocate(
             r->pool_, gpu_dev, r->gpu_backend_, r->cpu_backend_, rcfg, &rerr);
         if (rst != RecurrentStatus::Ok) {
@@ -414,13 +502,14 @@ ExecResult Qwen2Runner::create(
     // true when GPU holds all transformer layers + output + KV, while token_embd stays on CPU mmap.
     const auto & ms = model.stats();
     const ggml_tensor * te = model.tok_embd();
-    const bool kv_on_gpu = cfg.paged_kv ? (r->pkv_.default_exec_tier() == KvTier::Gpu) : r->kv_.on_gpu();
+    const bool kv_on_gpu = r->has_kv_ && (cfg.paged_kv ? (r->pkv_.default_exec_tier() == KvTier::Gpu) : r->kv_.on_gpu());
     const bool te_dequant_ok = te && te->data &&
         (te->type == GGML_TYPE_F32 ||
          (ggml_get_type_traits(te->type) && ggml_get_type_traits(te->type)->to_float != nullptr));
     r->host_embd_cap_ = (r->gpu_backend_ != nullptr)
                      && kv_on_gpu
                      && !r->is_hybrid_
+                     && !r->is_z10f_hybrid_
                      && !arch.is_mla_arch()
                      && (arch.ple_dim == 0)
                      && !ms.tok_embd_on_gpu
@@ -429,7 +518,7 @@ ExecResult Qwen2Runner::create(
                      && te_dequant_ok;
 
     // Capability check for GPU-side greedy argmax + finite guard (eliminates 608 KB D2H + CPU scan).
-    if (r->gpu_backend_ && ms.output_on_gpu) {
+    if (r->gpu_backend_ && ms.output_on_gpu && !r->is_z10f_hybrid_) {
         const char * env_ga = std::getenv("ZWAAN_NATIVE_GPU_ARGMAX");
         if (!env_ga || std::strcmp(env_ga, "0") != 0) {
             std::vector<uint8_t> tmp(ggml_tensor_overhead() * 8 + 1024);
@@ -484,7 +573,9 @@ ExecResult Qwen2Runner::create(
     const size_t mask_elem_bytes = r->use_flash_attn_ ? sizeof(uint16_t) : sizeof(float);
     const int32_t max_kv_rows = r->kv_tier_row_capacity();
     const int32_t max_swa_kv_rows = r->kv_swa_row_capacity();
-    r->pinned_mask_.ensure_bytes(ubatch_sz * static_cast<size_t>(max_kv_rows) * mask_elem_bytes);
+    if (r->has_kv_) {
+        r->pinned_mask_.ensure_bytes(ubatch_sz * static_cast<size_t>(max_kv_rows) * mask_elem_bytes);
+    }
     if (arch.any_swa_layer) {
         r->pinned_mask_swa_.ensure_bytes(ubatch_sz * static_cast<size_t>(max_swa_kv_rows) * mask_elem_bytes);
     }
@@ -619,7 +710,13 @@ ExecResult Qwen2Runner::create(
             r->stats_.ple_io_backend     = ple_io_backend_name(r->ple_table_.io_backend());
             const uint64_t rows_per_tok = arch.ple_ngram.enabled ? static_cast<uint64_t>(arch.ple_ngram.n_heads) : 1u;
             const uint64_t row_f32_elems = static_cast<uint64_t>(model.per_layer_tok_embd()->ne[0]);
-            r->pinned_ple_raw_.ensure_bytes(static_cast<size_t>(ubatch_sz * rows_per_tok * row_f32_elems * sizeof(float)));
+            const uint64_t raw_ple_bytes = static_cast<uint64_t>(ubatch_sz * rows_per_tok * row_f32_elems * sizeof(float));
+            ZwaanSequenceResourceContext bctx{};
+            bctx.next_workload_peak_host_bytes = raw_ple_bytes;
+            bctx.optional_cache_host_bytes     = explicit_cache;
+            (void) model.residency().evaluate_boundary(
+                ZwaanBoundaryEventKind::PreLargeAlloc, hsnap, zwaan_sequence_monotonic_ms(), bctx);
+            r->pinned_ple_raw_.ensure_bytes(static_cast<size_t>(raw_ple_bytes));
         } else if (model.per_layer_tok_embd()->data == nullptr) {
             return {ExecStatus::InternalError, "unbound per_layer_token_embd.weight without active PLE storage"};
         }
@@ -699,6 +796,10 @@ ExecResult Qwen2Runner::create(
                         r->host_embd_cap_, r->gpu_argmax_cap_, measure, 1, measure_qsa_ptr)) {
         return {ExecStatus::InternalError, "failed to construct worst-case measure graph"};
     }
+    if (parity_trace_layers_enabled()) {
+        r->tag_parity_trace_nodes(measure);
+        r->last_trace_layers_ = true;
+    }
     r->pin_graph_inputs_to_gpu(measure);
     const bool reserved = ggml_backend_sched_reserve(r->sched_, measure.gf);
     ggml_free(measure.gctx);
@@ -710,7 +811,9 @@ ExecResult Qwen2Runner::create(
         r->stats_.compute_workspace_gpu = ggml_backend_sched_get_buffer_size(r->sched_, r->gpu_backend_);
     }
     r->stats_.compute_workspace_cpu = ggml_backend_sched_get_buffer_size(r->sched_, r->cpu_backend_);
-    if (cfg.paged_kv) {
+    if (!r->has_kv_) {
+        r->stats_.kv_cache_bytes = 0;
+    } else if (cfg.paged_kv) {
         const auto pst = r->pkv_.stats();
         r->stats_.kv_cache_bytes = pst.gpu_bytes_total + pst.host_bytes_total;
     } else {
@@ -722,7 +825,7 @@ ExecResult Qwen2Runner::create(
         r->stats_.recurrent_bytes_seq   = rs.state_bytes_seq;
     }
     r->stats_.using_flash_attn      = r->use_flash_attn_;
-    if (arch.moe.enabled && r->gpu_backend_ &&
+    if (arch.moe.enabled && r->gpu_backend_ && !r->is_z10f_hybrid_ &&
         (cfg.moe_policy == MoEPlacementPolicy::GpuStreamLayerMajor || cfg.moe_policy == MoEPlacementPolicy::Mixed)) {
         auto strm = std::make_unique<NativeMoEStreamer>();
         std::string serr;
@@ -763,7 +866,7 @@ ExecResult Qwen2Runner::create(
     }
 
     // Z6.2: optional global expert residency cache + split-tier decode executor.
-    if (cfg.expert_cache.mode != ExpertCacheMode::Off && arch.moe.enabled && r->gpu_backend_) {
+    if (cfg.expert_cache.mode != ExpertCacheMode::Off && arch.moe.enabled && r->gpu_backend_ && !r->is_z10f_hybrid_) {
         ExpertCacheConfig ecfg = cfg.expert_cache;
         if (ecfg.vram_reserve_bytes == 0) { ecfg.vram_reserve_bytes = cfg.vram_reserve_bytes; }
         // Dynamic VRAM budget: subtract estimated split-exec IO/gallocr footprint plus
@@ -774,15 +877,14 @@ ExecResult Qwen2Runner::create(
         const uint64_t split_est_ws = r->is_hybrid_
             ? MoESplitHybridExecutor::estimate_vram_bytes(model, max_kv_rows, r->use_flash_attn_)
             : MoESplitDecodeExecutor::estimate_vram_bytes(model, max_kv_rows, max_swa_kv_rows, r->use_flash_attn_);
-        const uint64_t runtime_margin = (ec_total_vram > 0)
-            ? std::clamp<uint64_t>(static_cast<uint64_t>(ec_total_vram) / 40ULL, 32ULL << 20, 128ULL << 20)
-            : (32ULL << 20);
+        const uint64_t runtime_margin = compute_expert_cache_runtime_margin(static_cast<uint64_t>(ec_total_vram));
         uint64_t extra_ws = split_est_ws + runtime_margin;
         if (r->cfg_.op_offload_mode == OpOffloadMode::Auto && !r->cur_op_offload_ && r->cpu_exp_bytes_ > 0 && !r->qsa_active_) {
             const uint64_t ws_oo0 = r->stats_.compute_workspace_gpu;
             if (r->recreate_sched(true)) {
                 GraphHandles m1{};
                 if (r->build_graph(r->cfg_.n_ubatch, max_kv_rows, measure_out, r->host_embd_cap_, r->gpu_argmax_cap_, m1, 1, measure_qsa_ptr)) {
+                    if (r->last_trace_layers_) { r->tag_parity_trace_nodes(m1); }
                     r->pin_graph_inputs_to_gpu(m1);
                     if (ggml_backend_sched_reserve(r->sched_, m1.gf)) {
                         const uint64_t ws_oo1 = ggml_backend_sched_get_buffer_size(r->sched_, r->gpu_backend_);
@@ -800,6 +902,7 @@ ExecResult Qwen2Runner::create(
                 if (!r->build_graph(r->cfg_.n_ubatch, max_kv_rows, measure_out, r->host_embd_cap_, r->gpu_argmax_cap_, m0, 1, measure_qsa_ptr)) {
                     return {ExecStatus::InternalError, "failed building measure graph while restoring oo=0 sched"};
                 }
+                if (r->last_trace_layers_) { r->tag_parity_trace_nodes(m0); }
                 r->pin_graph_inputs_to_gpu(m0);
                 const bool m0_ok = ggml_backend_sched_reserve(r->sched_, m0.gf);
                 ggml_free(m0.gctx);
@@ -825,6 +928,7 @@ ExecResult Qwen2Runner::create(
             const bool allow_hs = !(env_hs && std::strcmp(env_hs, "0") == 0);
             if (r->is_hybrid_ && allow_hs) {
                 auto hse = std::make_unique<MoESplitHybridExecutor>();
+                hse->set_time_phases(r->phase_timers_enabled_);
                 std::string se_err;
                 if (hse->init(model, r->expert_cache_.get(), r->ple_storage_active_ ? &r->ple_table_ : nullptr,
                               gpu_dev, r->gpu_backend_, r->cpu_backend_,
@@ -836,7 +940,7 @@ ExecResult Qwen2Runner::create(
                     r->enforce_expert_cache_vram_reserve();
                 } else {
                     std::fprintf(stderr, "[zwaan-native] hybrid split init declined: %s\n", se_err.c_str());
-                    r->expert_cache_->destroy();
+                    r->expert_cache_->release_arena_with_reason("hybrid_split_declined", se_err);
                 }
             } else if (!r->is_hybrid_) {
                 auto se = std::make_unique<MoESplitDecodeExecutor>();
@@ -848,13 +952,19 @@ ExecResult Qwen2Runner::create(
                     r->split_exec_ = std::move(se);
                     r->enforce_expert_cache_vram_reserve();
                 } else {
-                    // Unsupported arch for split executor -> cleanly release cache arena so zero VRAM is wasted.
-                    r->expert_cache_->destroy();
+                    r->expert_cache_->release_arena_with_reason("split_exec_declined", se_err);
                 }
             } else {
-                r->expert_cache_->destroy();
+                r->expert_cache_->release_arena_with_reason("hybrid_split_disabled_by_env", "ZWAAN_HYBRID_SPLIT=0");
             }
         }
+        log_expert_cache_summary(r->expert_cache_->stats());
+        emit_expert_cache_runtime_json_if_env(r->expert_cache_->stats(), r->hybrid_split_exec_ != nullptr);
+    } else {
+        ExpertCacheStats off_st{};
+        off_st.mode = cfg.expert_cache.mode;
+        off_st.status_reason = !r->gpu_backend_ ? "no_gpu_backend" : (!arch.moe.enabled ? "dense_model" : (r->is_z10f_hybrid_ ? "z10f_hybrid" : "disabled"));
+        emit_expert_cache_runtime_json_if_env(off_st, false);
     }
     r->samplers_.resize(static_cast<size_t>(cfg.n_seq_max));
     for (int32_t s = 0; s < cfg.n_seq_max; ++s) {

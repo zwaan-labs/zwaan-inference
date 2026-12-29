@@ -14,6 +14,8 @@
 
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -35,12 +37,17 @@ struct RepackHeadroomPlan {
 // GGML's CPU_REPACK buffer type sets .is_host = nullptr (repack.cpp:5271), so
 // ggml_backend_buffer_is_host() returns false for repacked host MoE experts.
 // Treat both regular host buffers and CPU_REPACK buffers as CPU-resident.
-inline bool is_host_or_cpu_repack_buffer(ggml_backend_buffer_t buf) {
+inline bool is_cpu_repack_buffer(ggml_backend_buffer_t buf) {
     if (!buf) { return false; }
-    if (ggml_backend_buffer_is_host(buf)) { return true; }
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(buf);
     const char * nm = buft ? ggml_backend_buft_name(buft) : nullptr;
     return nm && std::strcmp(nm, "CPU_REPACK") == 0;
+}
+
+inline bool is_host_or_cpu_repack_buffer(ggml_backend_buffer_t buf) {
+    if (!buf) { return false; }
+    if (ggml_backend_buffer_is_host(buf)) { return true; }
+    return is_cpu_repack_buffer(buf);
 }
 
 // Global POSIX_FADV_DONTNEED policy during CPU_REPACK: evict clean OS page cache on real
@@ -74,16 +81,20 @@ RepackHeadroomPlan plan_cpu_repack_headroom(
     size_t                          n_candidates,
     bool                            repack_overflow);
 
-// Attempts selective parallel CPU_REPACK for eligible Q4_0/Q4_K MoE expert tensors.
-// Populates `anon_host_names`, updates `stats`, and returns the remaining non-repacked
-// CPU tensors in `out_remaining_cpu` (on any rollback/skip, returns all original `cpu_list`).
+// Attempts selective parallel CPU_REPACK (or Zwaan native D-04 Q4_0x8 when ZWAAN_CPU_REPACK=native)
+// for eligible MoE expert tensors. Populates `anon_host_names`, updates `stats`, and returns the
+// remaining non-repacked CPU tensors in `out_remaining_cpu` (on any rollback/skip, returns all `cpu_list`).
 void materialize_cpu_repack_tensors(
-    const NativeGgufModel &              gguf,
-    ModelWeightStore &                   weight_store,
-    const WeightMaterializeOptions &     options,
-    const std::vector<PendingCpuTensor> & cpu_list,
-    std::unordered_set<std::string> &    anon_host_names,
-    WeightMaterializeStats &             stats,
-    std::vector<PendingCpuTensor> &      out_remaining_cpu);
+    const NativeGgufModel &                                       gguf,
+    ModelWeightStore &                                            weight_store,
+    const WeightMaterializeOptions &                              options,
+    const std::vector<PendingCpuTensor> &                         cpu_list,
+    std::unordered_set<std::string> &                             anon_host_names,
+    WeightMaterializeStats &                                      stats,
+    std::vector<PendingCpuTensor> &                               out_remaining_cpu,
+    std::vector<std::unique_ptr<NativeQ40Binding>> *                     out_native_q40_store = nullptr,
+    std::unordered_map<const ggml_tensor *, q40::CustomQ40MatMulCtx *> * out_native_q40_map = nullptr,
+    std::vector<std::unique_ptr<NativeQ4KBinding>> *                     out_native_q4k_store = nullptr,
+    std::unordered_map<const ggml_tensor *, q4k::CustomQ4KMatMulCtx *> * out_native_q4k_map = nullptr);
 
 } // namespace zwaan::native

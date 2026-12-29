@@ -259,7 +259,7 @@ pub fn generate_candidates(
             let flipped = !pl.rs_gpu_opt.unwrap_or(false);
             out.push(TuneCandidate {
                 id: "rs_gpu_flip".into(),
-                label: format!("ARGUS_RS_GPU_OPT={}", u8::from(flipped)),
+                label: format!("ZWAAN_RS_GPU_OPT={}", u8::from(flipped)),
                 rs_gpu_opt: Some(flipped),
                 ..out[0].clone()
             });

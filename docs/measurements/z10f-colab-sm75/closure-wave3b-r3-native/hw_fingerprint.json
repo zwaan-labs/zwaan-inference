@@ -1,0 +1,33 @@
+{
+  "environment": "COLAB_INDEPENDENT_HW",
+  "is_rtx_3050_ti": false,
+  "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+  "gpu": {
+    "name": "Tesla T4",
+    "driver": "580.82.07",
+    "compute_cap": "7.5",
+    "vram_total_mib": 15360.0,
+    "vram_free_mib": 14913.0,
+    "power_limit_w": 70.0
+  },
+  "logical_cpus": 8,
+  "cpu_isa": {
+    "avx2": true,
+    "fma": true,
+    "f16c": true,
+    "avx512f": true,
+    "avx512bw": true,
+    "avx512vl": true,
+    "avx512vnni": false
+  },
+  "lscpu_head": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  8\nOn-line CPU(s) list:                     0-7\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Xeon(R) CPU @ 2.00GHz\nCPU family:                              6\nModel:                                   85\nThread(s) per core:                      2\nCore(s) per socket:                      4\nSocket(s):                               1\nStepping:                                3\nBogoMIPS:                                4000.28\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch ssbd ibrs ibpb stibp fsgsbase tsc_adjust bmi1 hle avx2 smep bmi2 erms invpcid rtm mpx avx512f avx512dq rdseed adx smap clflushopt clwb avx512cd avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves arat md_clear arch_capabilities\nHypervisor vendor:                       KVM\nVirtualization type:                     full",
+  "mem_mib": {
+    "MemTotal": 52214.0,
+    "MemAvailable": 50724.1,
+    "SwapTotal": 0.0,
+    "SwapFree": 0.0
+  },
+  "disk_free_gib": 235.57,
+  "nvcc_version": "Cuda compilation tools, release 13.0, V13.0.88 | Build cuda_13.0.r13.0/compiler.36424714_0",
+  "gxx_version": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0"
+}

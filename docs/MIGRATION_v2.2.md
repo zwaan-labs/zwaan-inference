@@ -1,5 +1,7 @@
 # ARGUS `v2.1.x` → `v2.2.0` Geçiş Kılavuzu (Rust Control Plane)
 
+> **ARŞİVLENMİŞ TARİHSEL BELGE.** `v2.1.x -> v2.2.0` dönemini belgeler (`argus`/`argusd` CLI, `argus_cache` ve `ev.data["text"]`). Güncel geçiş ve kullanım için [`docs/development/migration-from-argus.md`](development/migration-from-argus.md) ve [`README_TR.md`](../README_TR.md) dosyalarına bakın.
+
 ## Neler Değişti?
 
 `v2.2.0` ile ARGUS kontrol düzlemi tamamen **native Rust (`argusd` + `argus` CLI)** üzerine taşındı; C++/CUDA hesaplama düzlemi (`llama-server` + `libargus`) sıfır-FFI sınırı korunarak olduğu gibi devam eder.

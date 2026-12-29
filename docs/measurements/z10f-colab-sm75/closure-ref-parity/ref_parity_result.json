@@ -1,0 +1,1795 @@
+{
+  "schema_version": "zwaan.z10f.ref_parity.v1",
+  "environment": "COLAB_INDEPENDENT_HW",
+  "is_rtx_3050_ti": false,
+  "hw": {
+    "environment": "COLAB_INDEPENDENT_HW",
+    "is_rtx_3050_ti": false,
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "gpu": {
+      "name": "Tesla T4",
+      "driver": "580.82.07",
+      "compute_cap": "7.5",
+      "vram_total_mib": 15360.0,
+      "vram_free_mib": 14913.0,
+      "power_limit_w": 70.0
+    },
+    "logical_cpus": 8,
+    "cpu_isa": {
+      "avx2": true,
+      "fma": true,
+      "f16c": true,
+      "avx512f": true,
+      "avx512bw": true,
+      "avx512vl": true,
+      "avx512vnni": false
+    },
+    "lscpu_head": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  8\nOn-line CPU(s) list:                     0-7\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Xeon(R) CPU @ 2.00GHz\nCPU family:                              6\nModel:                                   85\nThread(s) per core:                      2\nCore(s) per socket:                      4\nSocket(s):                               1\nStepping:                                3\nBogoMIPS:                                4000.38\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch ssbd ibrs ibpb stibp fsgsbase tsc_adjust bmi1 hle avx2 smep bmi2 erms invpcid rtm mpx avx512f avx512dq rdseed adx smap clflushopt clwb avx512cd avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves arat md_clear arch_capabilities\nHypervisor vendor:                       KVM\nVirtualization type:                     full",
+    "mem_mib": {
+      "MemTotal": 52214.0,
+      "MemAvailable": 50718.1,
+      "SwapTotal": 0.0,
+      "SwapFree": 0.0
+    },
+    "disk_free_gib": 235.57,
+    "nvcc_version": "Cuda compilation tools, release 13.0, V13.0.88 | Build cuda_13.0.r13.0/compiler.36424714_0",
+    "gxx_version": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0"
+  },
+  "ggml_rev": "1579b02545274244eb159d204218d8dfab37baf0",
+  "ggml_unmodified_clean": true,
+  "prompt_text": "The capital of France is",
+  "models": [
+    {
+      "key": "plamo2",
+      "repo": "mmnga/plamo-2-1b-gguf",
+      "rev": "aaaa8e55117b528f5633822bab0c5c41e5f09757",
+      "dl": {
+        "size_bytes": 782666304,
+        "sha256": "8a25e686d3c8e3e13f483cdd68e4fb18ca937a492f58fabbb2f72ea3c430e1f8",
+        "url": "https://huggingface.co/mmnga/plamo-2-1b-gguf/resolve/aaaa8e55117b528f5633822bab0c5c41e5f09757/plamo-2-1b-Q4_0.gguf"
+      },
+      "arms": {
+        "llama_cpu": {
+          "status": "OK",
+          "vocab": 100000,
+          "nonfinite": 0,
+          "all_equal": true,
+          "min": 0.0,
+          "max": 0.0,
+          "logit0": 0.0,
+          "prompt_ids": [
+            1097,
+            3849,
+            1079,
+            7148,
+            45119
+          ],
+          "gen_tokens": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "topk": [
+            {
+              "id": 8,
+              "logit": 0.0
+            },
+            {
+              "id": 9,
+              "logit": 0.0
+            },
+            {
+              "id": 4,
+              "logit": 0.0
+            },
+            {
+              "id": 7,
+              "logit": 0.0
+            },
+            {
+              "id": 5,
+              "logit": 0.0
+            },
+            {
+              "id": 3,
+              "logit": 0.0
+            },
+            {
+              "id": 1,
+              "logit": 0.0
+            },
+            {
+              "id": 0,
+              "logit": 0.0
+            },
+            {
+              "id": 2,
+              "logit": 0.0
+            },
+            {
+              "id": 6,
+              "logit": 0.0
+            }
+          ],
+          "exit_code": 0,
+          "stderr_tail": ""
+        },
+        "llama_gpu": {
+          "status": "OK",
+          "vocab": 100000,
+          "nonfinite": 100000,
+          "all_equal": true,
+          "min": 0.0,
+          "max": 0.0,
+          "logit0": 0.0,
+          "prompt_ids": [
+            1097,
+            3849,
+            1079,
+            7148,
+            45119
+          ],
+          "gen_tokens": [],
+          "topk": [],
+          "exit_code": 0,
+          "stderr_tail": "s = 2, input objects = 4, input tensors = 10\nsched_reserve: reserve took 14.80 ms, sched copies = 1\n~llama_context:      CUDA0 compute buffer size is 211.8293 MiB, matches expectation of 211.8293 MiB\n~llama_context:  CUDA_Host compute buffer size is  16.5196 MiB, matches expectation of  16.5196 MiB\n"
+        },
+        "zwaan_cpu": {
+          "status": "FAIL",
+          "exit_code": 1,
+          "stderr_tail": "load: unsupported tokenizer.ggml.model 'plamo2' (supports 'gpt2', 'gemma4', 'llama' SPM, 't5' UGM)\n"
+        },
+        "zwaan_gpu": {
+          "status": "FAIL",
+          "exit_code": 1,
+          "stderr_tail": "load: unsupported tokenizer.ggml.model 'plamo2' (supports 'gpt2', 'gemma4', 'llama' SPM, 't5' UGM)\n"
+        }
+      },
+      "logits_cmp": {
+        "llama_cpu_vs_zwaan_cpu": {
+          "error": "missing_logits_file"
+        },
+        "llama_gpu_vs_zwaan_gpu": {
+          "error": "missing_logits_file"
+        },
+        "llama_cpu_vs_llama_gpu": {
+          "vocab": 100000,
+          "nonfinite_pairs": 100000,
+          "cosine": null,
+          "max_abs": 0.0,
+          "mean_abs": null
+        },
+        "zwaan_cpu_vs_zwaan_gpu": {
+          "error": "missing_logits_file"
+        }
+      },
+      "tok_exact_cpu": false,
+      "tok_exact_gpu": false,
+      "tok_exact_llama_cg": false,
+      "plamo2_syn64_llama_cpu": {
+        "status": "OK",
+        "vocab": 100000,
+        "nonfinite": 0,
+        "all_equal": true,
+        "min": 0.0,
+        "max": 0.0,
+        "logit0": 0.0,
+        "prompt_ids": [
+          117,
+          214,
+          311,
+          408,
+          505,
+          602,
+          699,
+          796,
+          893,
+          990,
+          1087,
+          1184,
+          1281,
+          1378,
+          1475,
+          1572,
+          1669,
+          1766,
+          1863,
+          1960,
+          2057,
+          2154,
+          2251,
+          2348,
+          2445,
+          2542,
+          2639,
+          2736,
+          2833,
+          2930,
+          3027,
+          3124,
+          3221,
+          3318,
+          3415,
+          3512,
+          3609,
+          3706,
+          3803,
+          3900,
+          3997,
+          4094,
+          4191,
+          4288,
+          4385,
+          4482,
+          4579,
+          4676,
+          4773,
+          4870,
+          4967,
+          5064,
+          5161,
+          5258,
+          5355,
+          5452,
+          5549,
+          5646,
+          5743,
+          5840,
+          5937,
+          6034,
+          6131,
+          6228
+        ],
+        "gen_tokens": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "topk": [
+          {
+            "id": 8,
+            "logit": 0.0
+          },
+          {
+            "id": 9,
+            "logit": 0.0
+          },
+          {
+            "id": 4,
+            "logit": 0.0
+          },
+          {
+            "id": 7,
+            "logit": 0.0
+          },
+          {
+            "id": 5,
+            "logit": 0.0
+          },
+          {
+            "id": 3,
+            "logit": 0.0
+          },
+          {
+            "id": 1,
+            "logit": 0.0
+          },
+          {
+            "id": 0,
+            "logit": 0.0
+          },
+          {
+            "id": 2,
+            "logit": 0.0
+          },
+          {
+            "id": 6,
+            "logit": 0.0
+          }
+        ],
+        "exit_code": 0,
+        "stderr_tail": ""
+      },
+      "plamo2_syn64_llama_gpu": {
+        "status": "OK",
+        "vocab": 100000,
+        "nonfinite": 100000,
+        "all_equal": true,
+        "min": 0.0,
+        "max": 0.0,
+        "logit0": 0.0,
+        "prompt_ids": [
+          117,
+          214,
+          311,
+          408,
+          505,
+          602,
+          699,
+          796,
+          893,
+          990,
+          1087,
+          1184,
+          1281,
+          1378,
+          1475,
+          1572,
+          1669,
+          1766,
+          1863,
+          1960,
+          2057,
+          2154,
+          2251,
+          2348,
+          2445,
+          2542,
+          2639,
+          2736,
+          2833,
+          2930,
+          3027,
+          3124,
+          3221,
+          3318,
+          3415,
+          3512,
+          3609,
+          3706,
+          3803,
+          3900,
+          3997,
+          4094,
+          4191,
+          4288,
+          4385,
+          4482,
+          4579,
+          4676,
+          4773,
+          4870,
+          4967,
+          5064,
+          5161,
+          5258,
+          5355,
+          5452,
+          5549,
+          5646,
+          5743,
+          5840,
+          5937,
+          6034,
+          6131,
+          6228
+        ],
+        "gen_tokens": [],
+        "topk": [],
+        "exit_code": 0,
+        "stderr_tail": "s = 2, input objects = 4, input tensors = 10\nsched_reserve: reserve took 16.34 ms, sched copies = 1\n~llama_context:      CUDA0 compute buffer size is 211.8293 MiB, matches expectation of 211.8293 MiB\n~llama_context:  CUDA_Host compute buffer size is  16.5196 MiB, matches expectation of  16.5196 MiB\n"
+      }
+    },
+    {
+      "key": "gpt2",
+      "repo": "mradermacher/gpt2-GGUF",
+      "rev": "0cda0c2b1459ccd32256c6ddde9d230934112c1c",
+      "dl": {
+        "size_bytes": 112859296,
+        "sha256": "371425b33a2f6ec683ba1746cc288703da48584641d521176f35866059f13946",
+        "url": "https://huggingface.co/mradermacher/gpt2-GGUF/resolve/0cda0c2b1459ccd32256c6ddde9d230934112c1c/gpt2.Q4_K_M.gguf"
+      },
+      "arms": {
+        "llama_cpu": {
+          "status": "OK",
+          "vocab": 50257,
+          "nonfinite": 0,
+          "all_equal": false,
+          "min": -133.193329,
+          "max": -98.143326,
+          "logit0": -107.966553,
+          "prompt_ids": [
+            464,
+            3139,
+            286,
+            4881,
+            318
+          ],
+          "gen_tokens": [
+            262,
+            3139,
+            286,
+            262,
+            995,
+            13,
+            198,
+            198,
+            464,
+            366,
+            33,
+            2120,
+            286,
+            262,
+            3687,
+            1
+          ],
+          "topk": [
+            {
+              "id": 262,
+              "logit": -98.143326
+            },
+            {
+              "id": 287,
+              "logit": -99.402901
+            },
+            {
+              "id": 257,
+              "logit": -99.497948
+            },
+            {
+              "id": 783,
+              "logit": -99.611839
+            },
+            {
+              "id": 281,
+              "logit": -100.653481
+            },
+            {
+              "id": 407,
+              "logit": -100.796318
+            },
+            {
+              "id": 284,
+              "logit": -100.870285
+            },
+            {
+              "id": 11,
+              "logit": -101.033051
+            },
+            {
+              "id": 319,
+              "logit": -101.080025
+            },
+            {
+              "id": 991,
+              "logit": -101.085678
+            }
+          ],
+          "exit_code": 0,
+          "stderr_tail": ""
+        },
+        "llama_gpu": {
+          "status": "OK",
+          "vocab": 50257,
+          "nonfinite": 0,
+          "all_equal": false,
+          "min": -130.887512,
+          "max": -98.076859,
+          "logit0": -107.410767,
+          "prompt_ids": [
+            464,
+            3139,
+            286,
+            4881,
+            318
+          ],
+          "gen_tokens": [
+            262,
+            3139,
+            286,
+            262,
+            2066,
+            286,
+            4881,
+            11,
+            290,
+            262,
+            3139,
+            286,
+            262,
+            2066,
+            286,
+            262
+          ],
+          "topk": [
+            {
+              "id": 262,
+              "logit": -98.076859
+            },
+            {
+              "id": 783,
+              "logit": -98.622551
+            },
+            {
+              "id": 257,
+              "logit": -99.150475
+            },
+            {
+              "id": 287,
+              "logit": -99.346352
+            },
+            {
+              "id": 635,
+              "logit": -99.655457
+            },
+            {
+              "id": 1363,
+              "logit": -99.819443
+            },
+            {
+              "id": 991,
+              "logit": -99.96199
+            },
+            {
+              "id": 407,
+              "logit": -100.183395
+            },
+            {
+              "id": 319,
+              "logit": -100.199631
+            },
+            {
+              "id": 4881,
+              "logit": -100.208054
+            }
+          ],
+          "exit_code": 0,
+          "stderr_tail": ""
+        },
+        "zwaan_cpu": {
+          "status": "OK",
+          "vocab": 50257,
+          "nonfinite": 0,
+          "all_equal": false,
+          "min": -133.193329,
+          "max": -98.143326,
+          "logit0": -107.966553,
+          "sample_err": "",
+          "gen_tokens": [
+            262,
+            3139,
+            286,
+            262,
+            995,
+            13,
+            198,
+            198,
+            464,
+            366,
+            33,
+            2120,
+            286,
+            262,
+            3687,
+            1
+          ],
+          "topk": [
+            {
+              "id": 262,
+              "logit": -98.143326
+            },
+            {
+              "id": 287,
+              "logit": -99.402901
+            },
+            {
+              "id": 257,
+              "logit": -99.497948
+            },
+            {
+              "id": 783,
+              "logit": -99.611839
+            },
+            {
+              "id": 281,
+              "logit": -100.653481
+            },
+            {
+              "id": 407,
+              "logit": -100.796318
+            },
+            {
+              "id": 284,
+              "logit": -100.870285
+            },
+            {
+              "id": 11,
+              "logit": -101.033051
+            },
+            {
+              "id": 319,
+              "logit": -101.080025
+            },
+            {
+              "id": 991,
+              "logit": -101.085678
+            }
+          ],
+          "exit_code": 0,
+          "stderr_tail": ""
+        },
+        "zwaan_gpu": {
+          "status": "OK",
+          "vocab": 50257,
+          "nonfinite": 0,
+          "all_equal": false,
+          "min": -130.887512,
+          "max": -98.076859,
+          "logit0": -107.410767,
+          "sample_err": "",
+          "gen_tokens": [
+            262,
+            3139,
+            286,
+            262,
+            2066,
+            286,
+            4881,
+            11,
+            290,
+            262,
+            3139,
+            286,
+            262,
+            2066,
+            286,
+            262
+          ],
+          "topk": [
+            {
+              "id": 262,
+              "logit": -98.076859
+            },
+            {
+              "id": 783,
+              "logit": -98.622551
+            },
+            {
+              "id": 257,
+              "logit": -99.150475
+            },
+            {
+              "id": 287,
+              "logit": -99.346352
+            },
+            {
+              "id": 635,
+              "logit": -99.655457
+            },
+            {
+              "id": 1363,
+              "logit": -99.819443
+            },
+            {
+              "id": 991,
+              "logit": -99.96199
+            },
+            {
+              "id": 407,
+              "logit": -100.183395
+            },
+            {
+              "id": 319,
+              "logit": -100.199631
+            },
+            {
+              "id": 4881,
+              "logit": -100.208054
+            }
+          ],
+          "exit_code": 0,
+          "stderr_tail": ""
+        }
+      },
+      "logits_cmp": {
+        "llama_cpu_vs_zwaan_cpu": {
+          "vocab": 50257,
+          "nonfinite_pairs": 0,
+          "cosine": 1.0,
+          "max_abs": 0.0,
+          "mean_abs": 0.0
+        },
+        "llama_gpu_vs_zwaan_gpu": {
+          "vocab": 50257,
+          "nonfinite_pairs": 0,
+          "cosine": 1.0,
+          "max_abs": 0.0,
+          "mean_abs": 0.0
+        },
+        "llama_cpu_vs_llama_gpu": {
+          "vocab": 50257,
+          "nonfinite_pairs": 0,
+          "cosine": 0.99998385,
+          "max_abs": 4.365952,
+          "mean_abs": 1.479806
+        },
+        "zwaan_cpu_vs_zwaan_gpu": {
+          "vocab": 50257,
+          "nonfinite_pairs": 0,
+          "cosine": 0.99998385,
+          "max_abs": 4.365952,
+          "mean_abs": 1.479806
+        }
+      },
+      "tok_exact_cpu": true,
+      "tok_exact_gpu": true,
+      "tok_exact_llama_cg": false
+    },
+    {
+      "key": "falcon_h1",
+      "repo": "tiiuae/Falcon-H1-0.5B-Instruct-GGUF",
+      "rev": "9bf0c2d4391cf4850aa62bfee1d8fe71afba8be2",
+      "dl": {
+        "size_bytes": 304466208,
+        "sha256": "05bf28a1fdb3ffe9d111e88303631eb38dc4bb8392f66d015fccfa3fba3f937e",
+        "url": "https://huggingface.co/tiiuae/Falcon-H1-0.5B-Instruct-GGUF/resolve/9bf0c2d4391cf4850aa62bfee1d8fe71afba8be2/Falcon-H1-0.5B-Instruct-Q4_0.gguf"
+      },
+      "arms": {
+        "llama_cpu": {
+          "status": "OK",
+          "vocab": 32784,
+          "nonfinite": 0,
+          "all_equal": false,
+          "min": -33.513611,
+          "max": 1.97989,
+          "logit0": -11.779148,
+          "prompt_ids": [
+            17,
+            1243,
+            7889,
+            813,
+            10513,
+            860
+          ],
+          "gen_tokens": [
+            16430,
+            537,
+            228,
+            709,
+            227,
+            2101,
+            709,
+            4662,
+            860,
+            784,
+            7889,
+            813,
+            10513,
+            554,
+            228,
+            709
+          ],
+          "topk": [
+            {
+              "id": 16430,
+              "logit": 1.97989
+            },
+            {
+              "id": 1122,
+              "logit": 1.278328
+            },
+            {
+              "id": 7890,
+              "logit": 1.027905
+            },
+            {
+              "id": 228,
+              "logit": 0.430967
+            },
+            {
+              "id": 784,
+              "logit": -0.289968
+            },
+            {
+              "id": 925,
+              "logit": -0.768559
+            },
+            {
+              "id": 4870,
+              "logit": -0.786541
+            },
+            {
+              "id": 5667,
+              "logit": -0.794195
+            },
+            {
+              "id": 10209,
+              "logit": -1.024689
+            },
+            {
+              "id": 731,
+              "logit": -1.078744
+            }
+          ],
+          "exit_code": 0,
+          "stderr_tail": ""
+        },
+        "llama_gpu": {
+          "status": "OK",
+          "vocab": 32784,
+          "nonfinite": 0,
+          "all_equal": false,
+          "min": -33.300823,
+          "max": 1.800414,
+          "logit0": -11.824676,
+          "prompt_ids": [
+            17,
+            1243,
+            7889,
+            813,
+            10513,
+            860
+          ],
+          "gen_tokens": [
+            16430,
+            537,
+            228,
+            709,
+            227,
+            2101,
+            709,
+            4662,
+            860,
+            784,
+            7889,
+            813,
+            10513,
+            554,
+            228,
+            709
+          ],
+          "topk": [
+            {
+              "id": 16430,
+              "logit": 1.800414
+            },
+            {
+              "id": 7890,
+              "logit": 0.935534
+            },
+            {
+              "id": 1122,
+              "logit": 0.730674
+            },
+            {
+              "id": 228,
+              "logit": 0.355725
+            },
+            {
+              "id": 784,
+              "logit": -0.493366
+            },
+            {
+              "id": 4870,
+              "logit": -0.738487
+            },
+            {
+              "id": 925,
+              "logit": -0.933904
+            },
+            {
+              "id": 10209,
+              "logit": -0.939985
+            },
+            {
+              "id": 5667,
+              "logit": -1.029647
+            },
+            {
+              "id": 731,
+              "logit": -1.233219
+            }
+          ],
+          "exit_code": 0,
+          "stderr_tail": ""
+        },
+        "zwaan_cpu": {
+          "status": "OK",
+          "vocab": 32784,
+          "nonfinite": 0,
+          "all_equal": false,
+          "min": -33.703011,
+          "max": 1.979095,
+          "logit0": -11.845064,
+          "sample_err": "",
+          "gen_tokens": [
+            16430,
+            537,
+            228,
+            709,
+            227,
+            2101,
+            709,
+            4662,
+            860,
+            784,
+            7889,
+            813,
+            10513,
+            554,
+            228,
+            709
+          ],
+          "topk": [
+            {
+              "id": 16430,
+              "logit": 1.979095
+            },
+            {
+              "id": 1122,
+              "logit": 1.16957
+            },
+            {
+              "id": 7890,
+              "logit": 0.988678
+            },
+            {
+              "id": 228,
+              "logit": 0.403186
+            },
+            {
+              "id": 784,
+              "logit": -0.363586
+            },
+            {
+              "id": 925,
+              "logit": -0.734274
+            },
+            {
+              "id": 4870,
+              "logit": -0.848254
+            },
+            {
+              "id": 5667,
+              "logit": -0.8532
+            },
+            {
+              "id": 10209,
+              "logit": -1.014079
+            },
+            {
+              "id": 731,
+              "logit": -1.12156
+            }
+          ],
+          "exit_code": 0,
+          "stderr_tail": ""
+        },
+        "zwaan_gpu": {
+          "status": "OK",
+          "vocab": 32784,
+          "nonfinite": 0,
+          "all_equal": false,
+          "min": -33.201996,
+          "max": 1.822208,
+          "logit0": -11.802644,
+          "sample_err": "",
+          "gen_tokens": [
+            16430,
+            537,
+            228,
+            709,
+            227,
+            2101,
+            709,
+            4662,
+            860,
+            784,
+            7889,
+            813,
+            10513,
+            554,
+            228,
+            709
+          ],
+          "topk": [
+            {
+              "id": 16430,
+              "logit": 1.822208
+            },
+            {
+              "id": 7890,
+              "logit": 0.981944
+            },
+            {
+              "id": 1122,
+              "logit": 0.938324
+            },
+            {
+              "id": 228,
+              "logit": 0.372235
+            },
+            {
+              "id": 784,
+              "logit": -0.46097
+            },
+            {
+              "id": 4870,
+              "logit": -0.711535
+            },
+            {
+              "id": 5667,
+              "logit": -0.942703
+            },
+            {
+              "id": 925,
+              "logit": -0.959546
+            },
+            {
+              "id": 10209,
+              "logit": -0.981425
+            },
+            {
+              "id": 731,
+              "logit": -1.107716
+            }
+          ],
+          "exit_code": 0,
+          "stderr_tail": ""
+        }
+      },
+      "logits_cmp": {
+        "llama_cpu_vs_zwaan_cpu": {
+          "vocab": 32784,
+          "nonfinite_pairs": 0,
+          "cosine": 0.99997914,
+          "max_abs": 0.467129,
+          "mean_abs": 0.088652
+        },
+        "llama_gpu_vs_zwaan_gpu": {
+          "vocab": 32784,
+          "nonfinite_pairs": 0,
+          "cosine": 0.99997969,
+          "max_abs": 0.426044,
+          "mean_abs": 0.084466
+        },
+        "llama_cpu_vs_llama_gpu": {
+          "vocab": 32784,
+          "nonfinite_pairs": 0,
+          "cosine": 0.99992614,
+          "max_abs": 1.034204,
+          "mean_abs": 0.16157
+        },
+        "zwaan_cpu_vs_zwaan_gpu": {
+          "vocab": 32784,
+          "nonfinite_pairs": 0,
+          "cosine": 0.99992087,
+          "max_abs": 0.879189,
+          "mean_abs": 0.150137
+        }
+      },
+      "tok_exact_cpu": true,
+      "tok_exact_gpu": true,
+      "tok_exact_llama_cg": true
+    },
+    {
+      "key": "lfm2",
+      "repo": "LiquidAI/LFM2-350M-GGUF",
+      "rev": "8fdc9d526b7ed346b19257551b05816c7912ecc2",
+      "dl": {
+        "size_bytes": 219306944,
+        "sha256": "8e3ebc1c608dc8683adf8c3b3e6a40e2f4eab22aa33b908bff2ac03a1c16d796",
+        "url": "https://huggingface.co/LiquidAI/LFM2-350M-GGUF/resolve/8fdc9d526b7ed346b19257551b05816c7912ecc2/LFM2-350M-Q4_0.gguf"
+      },
+      "arms": {
+        "llama_cpu": {
+          "status": "FAIL",
+          "error": "'utf-8' codec can't decode byte 0xc4 in position 3216: invalid continuation byte"
+        },
+        "llama_gpu": {
+          "status": "SKIP"
+        },
+        "zwaan_cpu": {
+          "status": "SKIP"
+        },
+        "zwaan_gpu": {
+          "status": "SKIP"
+        }
+      },
+      "logits_cmp": {
+        "llama_cpu_vs_zwaan_cpu": {
+          "error": "missing_logits_file"
+        },
+        "llama_gpu_vs_zwaan_gpu": {
+          "error": "missing_logits_file"
+        },
+        "llama_cpu_vs_llama_gpu": {
+          "error": "missing_logits_file"
+        },
+        "zwaan_cpu_vs_zwaan_gpu": {
+          "error": "missing_logits_file"
+        }
+      },
+      "tok_exact_cpu": false,
+      "tok_exact_gpu": false,
+      "tok_exact_llama_cg": false
+    }
+  ],
+  "plamo2_inventory": {
+    "version": 3,
+    "n_tensors": 218,
+    "n_kv": 35,
+    "metadata": {
+      "general.architecture": "plamo2",
+      "general.type": "model",
+      "general.name": "Plamo 2 1b",
+      "general.basename": "plamo-2",
+      "general.size_label": "1B",
+      "general.license": "apache-2.0",
+      "general.tags": [
+        "text-generation"
+      ],
+      "general.languages": [
+        "en",
+        "ja"
+      ],
+      "plamo2.vocab_size": 100000,
+      "plamo2.attention.head_count_kv": [
+        0,
+        1,
+        0,
+        1,
+        0,
+        1,
+        0,
+        1,
+        0,
+        1,
+        0,
+        1,
+        0,
+        1,
+        0,
+        1
+      ],
+      "plamo2.context_length": 10485760,
+      "plamo2.embedding_length": 2048,
+      "plamo2.block_count": 16,
+      "plamo2.attention.head_count": 16,
+      "plamo2.attention.layer_norm_rms_epsilon": 9.999999974752427e-07,
+      "plamo2.rope.freq_base": 10000.0,
+      "plamo2.ssm.state_size": 64,
+      "plamo2.ssm.conv_kernel": 4,
+      "plamo2.ssm.time_step_rank": 32,
+      "plamo2.ssm.inner_size": 4096,
+      "plamo2.ssm.group_count": 0,
+      "plamo2.feed_forward_length": 8192,
+      "tokenizer.ggml.model": "plamo2",
+      "tokenizer.ggml.pre": "default",
+      "tokenizer.ggml.token_type": "<array type=5 len=100000>",
+      "tokenizer.ggml.bos_token_id": 1,
+      "tokenizer.ggml.eos_token_id": 2,
+      "tokenizer.ggml.padding_token_id": 3,
+      "tokenizer.ggml.unknown_token_id": 0,
+      "tokenizer.ggml.eot_token_id": 4,
+      "tokenizer.ggml.add_space_prefix": false,
+      "general.quantization_version": 2,
+      "general.file_type": 2
+    },
+    "tensors_sample": [
+      {
+        "name": "output_norm.weight",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "token_embd.weight",
+        "type_id": 14,
+        "dims": [
+          2048,
+          100000
+        ]
+      },
+      {
+        "name": "blk.0.attn_norm.weight",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.0.ffn_down.weight",
+        "type_id": 2,
+        "dims": [
+          8192,
+          2048
+        ]
+      },
+      {
+        "name": "blk.0.ffn_norm.weight",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.0.ffn_up.weight",
+        "type_id": 2,
+        "dims": [
+          2048,
+          16384
+        ]
+      },
+      {
+        "name": "blk.0.post_attention_norm",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.0.post_ffw_norm",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.0.ssm_a",
+        "type_id": 0,
+        "dims": [
+          32
+        ]
+      },
+      {
+        "name": "blk.0.ssm_b_norm",
+        "type_id": 0,
+        "dims": [
+          64
+        ]
+      },
+      {
+        "name": "blk.0.ssm_c_norm",
+        "type_id": 0,
+        "dims": [
+          64
+        ]
+      },
+      {
+        "name": "blk.0.ssm_conv1d.weight",
+        "type_id": 0,
+        "dims": [
+          4,
+          4096
+        ]
+      },
+      {
+        "name": "blk.0.ssm_d",
+        "type_id": 0,
+        "dims": [
+          32
+        ]
+      },
+      {
+        "name": "blk.0.ssm_dt.bias",
+        "type_id": 0,
+        "dims": [
+          32
+        ]
+      },
+      {
+        "name": "blk.0.ssm_dt.weight",
+        "type_id": 2,
+        "dims": [
+          128,
+          32
+        ]
+      },
+      {
+        "name": "blk.0.ssm_dt_norm",
+        "type_id": 0,
+        "dims": [
+          128
+        ]
+      },
+      {
+        "name": "blk.0.ssm_in.weight",
+        "type_id": 2,
+        "dims": [
+          2048,
+          8192
+        ]
+      },
+      {
+        "name": "blk.0.ssm_out.weight",
+        "type_id": 2,
+        "dims": [
+          4096,
+          2048
+        ]
+      },
+      {
+        "name": "blk.0.ssm_x.weight",
+        "type_id": 2,
+        "dims": [
+          4096,
+          256
+        ]
+      },
+      {
+        "name": "blk.1.attn_k_norm.weight",
+        "type_id": 0,
+        "dims": [
+          128
+        ]
+      },
+      {
+        "name": "blk.1.attn_norm.weight",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.1.attn_output.weight",
+        "type_id": 2,
+        "dims": [
+          2048,
+          2048
+        ]
+      },
+      {
+        "name": "blk.1.attn_q_norm.weight",
+        "type_id": 0,
+        "dims": [
+          128,
+          16
+        ]
+      },
+      {
+        "name": "blk.1.attn_qkv.weight",
+        "type_id": 2,
+        "dims": [
+          2048,
+          2304
+        ]
+      },
+      {
+        "name": "blk.1.ffn_down.weight",
+        "type_id": 2,
+        "dims": [
+          8192,
+          2048
+        ]
+      },
+      {
+        "name": "blk.1.ffn_norm.weight",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.1.ffn_up.weight",
+        "type_id": 2,
+        "dims": [
+          2048,
+          16384
+        ]
+      },
+      {
+        "name": "blk.1.post_attention_norm",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.1.post_ffw_norm",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.2.attn_norm.weight",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.2.ffn_down.weight",
+        "type_id": 2,
+        "dims": [
+          8192,
+          2048
+        ]
+      },
+      {
+        "name": "blk.2.ffn_norm.weight",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.2.ffn_up.weight",
+        "type_id": 2,
+        "dims": [
+          2048,
+          16384
+        ]
+      },
+      {
+        "name": "blk.2.post_attention_norm",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.2.post_ffw_norm",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.2.ssm_a",
+        "type_id": 0,
+        "dims": [
+          32
+        ]
+      },
+      {
+        "name": "blk.2.ssm_b_norm",
+        "type_id": 0,
+        "dims": [
+          64
+        ]
+      },
+      {
+        "name": "blk.2.ssm_c_norm",
+        "type_id": 0,
+        "dims": [
+          64
+        ]
+      },
+      {
+        "name": "blk.2.ssm_conv1d.weight",
+        "type_id": 0,
+        "dims": [
+          4,
+          4096
+        ]
+      },
+      {
+        "name": "blk.2.ssm_d",
+        "type_id": 0,
+        "dims": [
+          32
+        ]
+      },
+      {
+        "name": "blk.2.ssm_dt.bias",
+        "type_id": 0,
+        "dims": [
+          32
+        ]
+      },
+      {
+        "name": "blk.2.ssm_dt.weight",
+        "type_id": 2,
+        "dims": [
+          128,
+          32
+        ]
+      },
+      {
+        "name": "blk.2.ssm_dt_norm",
+        "type_id": 0,
+        "dims": [
+          128
+        ]
+      },
+      {
+        "name": "blk.2.ssm_in.weight",
+        "type_id": 2,
+        "dims": [
+          2048,
+          8192
+        ]
+      },
+      {
+        "name": "blk.2.ssm_out.weight",
+        "type_id": 2,
+        "dims": [
+          4096,
+          2048
+        ]
+      },
+      {
+        "name": "blk.2.ssm_x.weight",
+        "type_id": 2,
+        "dims": [
+          4096,
+          256
+        ]
+      },
+      {
+        "name": "blk.3.attn_k_norm.weight",
+        "type_id": 0,
+        "dims": [
+          128
+        ]
+      },
+      {
+        "name": "blk.3.attn_norm.weight",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.3.attn_output.weight",
+        "type_id": 2,
+        "dims": [
+          2048,
+          2048
+        ]
+      },
+      {
+        "name": "blk.3.attn_q_norm.weight",
+        "type_id": 0,
+        "dims": [
+          128,
+          16
+        ]
+      },
+      {
+        "name": "blk.3.attn_qkv.weight",
+        "type_id": 2,
+        "dims": [
+          2048,
+          2304
+        ]
+      },
+      {
+        "name": "blk.3.ffn_down.weight",
+        "type_id": 2,
+        "dims": [
+          8192,
+          2048
+        ]
+      },
+      {
+        "name": "blk.3.ffn_norm.weight",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.3.ffn_up.weight",
+        "type_id": 2,
+        "dims": [
+          2048,
+          16384
+        ]
+      },
+      {
+        "name": "blk.3.post_attention_norm",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.3.post_ffw_norm",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.4.attn_norm.weight",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.4.ffn_down.weight",
+        "type_id": 2,
+        "dims": [
+          8192,
+          2048
+        ]
+      },
+      {
+        "name": "blk.4.ffn_norm.weight",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.4.ffn_up.weight",
+        "type_id": 2,
+        "dims": [
+          2048,
+          16384
+        ]
+      },
+      {
+        "name": "blk.4.post_attention_norm",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.4.post_ffw_norm",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.4.ssm_a",
+        "type_id": 0,
+        "dims": [
+          32
+        ]
+      },
+      {
+        "name": "blk.4.ssm_b_norm",
+        "type_id": 0,
+        "dims": [
+          64
+        ]
+      },
+      {
+        "name": "blk.4.ssm_c_norm",
+        "type_id": 0,
+        "dims": [
+          64
+        ]
+      },
+      {
+        "name": "blk.4.ssm_conv1d.weight",
+        "type_id": 0,
+        "dims": [
+          4,
+          4096
+        ]
+      },
+      {
+        "name": "blk.4.ssm_d",
+        "type_id": 0,
+        "dims": [
+          32
+        ]
+      },
+      {
+        "name": "blk.4.ssm_dt.bias",
+        "type_id": 0,
+        "dims": [
+          32
+        ]
+      },
+      {
+        "name": "blk.4.ssm_dt.weight",
+        "type_id": 2,
+        "dims": [
+          128,
+          32
+        ]
+      },
+      {
+        "name": "blk.4.ssm_dt_norm",
+        "type_id": 0,
+        "dims": [
+          128
+        ]
+      },
+      {
+        "name": "blk.4.ssm_in.weight",
+        "type_id": 2,
+        "dims": [
+          2048,
+          8192
+        ]
+      },
+      {
+        "name": "blk.4.ssm_out.weight",
+        "type_id": 2,
+        "dims": [
+          4096,
+          2048
+        ]
+      },
+      {
+        "name": "blk.4.ssm_x.weight",
+        "type_id": 2,
+        "dims": [
+          4096,
+          256
+        ]
+      },
+      {
+        "name": "blk.5.attn_k_norm.weight",
+        "type_id": 0,
+        "dims": [
+          128
+        ]
+      },
+      {
+        "name": "blk.5.attn_norm.weight",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      },
+      {
+        "name": "blk.5.attn_output.weight",
+        "type_id": 2,
+        "dims": [
+          2048,
+          2048
+        ]
+      },
+      {
+        "name": "blk.5.attn_q_norm.weight",
+        "type_id": 0,
+        "dims": [
+          128,
+          16
+        ]
+      },
+      {
+        "name": "blk.5.attn_qkv.weight",
+        "type_id": 2,
+        "dims": [
+          2048,
+          2304
+        ]
+      },
+      {
+        "name": "blk.5.ffn_down.weight",
+        "type_id": 2,
+        "dims": [
+          8192,
+          2048
+        ]
+      },
+      {
+        "name": "blk.5.ffn_norm.weight",
+        "type_id": 0,
+        "dims": [
+          2048
+        ]
+      }
+    ]
+  },
+  "status": "PASS"
+}

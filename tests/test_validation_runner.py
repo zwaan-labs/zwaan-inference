@@ -145,6 +145,8 @@ def test_colab_resume_and_checksum_mismatch(tmp_path):
         "cmd = sys.argv[1]\n"
         "if cmd in ('upload', 'exec'):\n"
         "    raise SystemExit(99)\n"
+        "if cmd != 'download' or len(sys.argv) < 4:\n"
+        "    raise SystemExit(0)\n"
         "rpath, lpath = sys.argv[-2], pathlib.Path(sys.argv[-1])\n"
         "if rpath.endswith('.done'):\n"
         "    lpath.write_text(json.dumps({'rc': 0, 'elapsed_s': 0.5, 'report_sha256': 'deadbeef'}))\n"
@@ -158,6 +160,7 @@ def test_colab_resume_and_checksum_mismatch(tmp_path):
     result = subprocess.run(
         [sys.executable, str(TOOLS / "colab.py"), "--resume", str(state), "--out", str(out),
          "--retries", "1", "--poll-interval", "1"],
+        cwd=tmp_path,
         env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}"),
         check=False,
     )
@@ -185,6 +188,8 @@ def test_colab_heartbeat_stall_aborts_with_infrastructure_error(tmp_path):
     fake.write_text(
         "#!/usr/bin/env python3\n"
         "import json, pathlib, sys\n"
+        "if len(sys.argv) < 4 or sys.argv[1] != 'download':\n"
+        "    raise SystemExit(0)\n"
         "rpath, lpath = sys.argv[-2], pathlib.Path(sys.argv[-1])\n"
         "if rpath.endswith('.done'):\n"
         "    raise SystemExit(1)\n"
@@ -198,6 +203,7 @@ def test_colab_heartbeat_stall_aborts_with_infrastructure_error(tmp_path):
     result = subprocess.run(
         [sys.executable, str(TOOLS / "colab.py"), "--resume", str(state), "--out", str(out),
          "--heartbeat-timeout", "2", "--poll-interval", "1", "--transport-timeout", "15"],
+        cwd=tmp_path,
         env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}"),
         check=False,
     )

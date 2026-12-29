@@ -1,7 +1,7 @@
 # Zwaan Inference — Z8.2 Format, Quantization & Conversion Contract
 
 > **Version:** `1.1` (`2026-12-26`, post-Z8 Wave 1+3 empirical probe & `Q4_0` KV measurements)
-> **Pinned GGML Substrate:** `1579b02545274244eb159d204218d8dfab37baf0` (`ggml.h`, `ggml-common.h`; zero GGML patches)
+> **Pinned GGML Substrate:** `1579b02545274244eb159d204218d8dfab37baf0` (`ggml.h`, `ggml-common.h`; Z8 added zero GGML patches — note pre-existing interim CI `engine/patches/ggml-cpu-q40-repack-pr33386.patch` remains `INTERIM_RETAINED` under `D-04`/`Z10B-40`)
 > **Related Issues:** `#32` (packed KV research), `#37` (ternary/BitNet, tokenizer/template gates, `Q4_0` KV quality), `#53` (MXFP4 type 39), `#68` (`f16` KV default), `#96` (policy-gated `Q8_0` KV candidacy)
 > **Companion Doc:** [`z8-capability-matrix.md`](z8-capability-matrix.md)
 

@@ -5,6 +5,7 @@
 #include "zwaan_moe_streamer.h"
 #include "zwaan_qwen2_runner.h"
 #include "zwaan_residency.h"
+#include "zwaan_tokenizer.h"
 #include "zwaan_weight_loader.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -211,10 +212,15 @@ struct Options {
     int32_t expert_cache_slots = 0;
     int32_t expert_cache_overlap = 0;
     int32_t expert_cache_cooldown = 8;
-    int32_t expert_cache_max_promos = 2;
+    int32_t expert_cache_max_promos = -1; // -1 = measurement-driven adaptive auto mode; >=0 = explicit override
     double expert_cache_hyst = 1.15;
     double expert_cache_decay = 0.995;
     bool expert_cache_cold = false;
+    int32_t fair_rr = 1;
+    int32_t meta_ctrl = 0;
+    std::string prompt_file;
+    int32_t cancel_after_tokens = 0;
+    int32_t dump_logits_topk = 0;
 };
 
 } // namespace
@@ -267,6 +273,11 @@ int main(int argc, char ** argv) {
         else if (a == "--expert-cache-hyst") opt.expert_cache_hyst = std::atof(need().c_str());
         else if (a == "--expert-cache-decay") opt.expert_cache_decay = std::atof(need().c_str());
         else if (a == "--expert-cache-cold") opt.expert_cache_cold = true;
+        else if (a == "--fair-rr")           opt.fair_rr = std::atoi(need().c_str());
+        else if (a == "--meta-ctrl")         opt.meta_ctrl = std::atoi(need().c_str());
+        else if (a == "--prompt-file")       opt.prompt_file = need();
+        else if (a == "--cancel-after-tokens") opt.cancel_after_tokens = std::atoi(need().c_str());
+        else if (a == "--dump-logits-topk") opt.dump_logits_topk = std::atoi(need().c_str());
         else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); return 2; }
     }
 
@@ -320,11 +331,41 @@ int main(int argc, char ** argv) {
     const auto & arch = model->arch();
     const auto & wstats = model->stats();
 
-    // Deterministic synthetic prompt token IDs strictly inside vocab (excluding BOS/EOS specials).
-    const int32_t vlim = std::max<int32_t>(128, std::min<int32_t>(static_cast<int32_t>(arch.n_vocab), 50000));
-    std::vector<int32_t> prompt(static_cast<size_t>(opt.n_pp));
-    for (int32_t i = 0; i < opt.n_pp; ++i) {
-        prompt[static_cast<size_t>(i)] = 100 + ((i * 97 + 17) % (vlim - 100));
+    // Deterministic synthetic prompt token IDs strictly inside vocab (excluding BOS/EOS specials),
+    // or tokenized real prompt corpus when --prompt-file is given (splits on "\n%%%\n").
+    std::vector<int32_t> prompt;
+    if (!opt.prompt_file.empty()) {
+        std::ifstream pf(opt.prompt_file);
+        if (!pf) { std::fprintf(stderr, "cannot open --prompt-file %s\n", opt.prompt_file.c_str()); return 2; }
+        std::ostringstream ss;
+        ss << pf.rdbuf();
+        const std::string body = ss.str();
+        std::unique_ptr<ZwaanTokenizer> tok;
+        auto tr = ZwaanTokenizer::load(model->gguf(), tok);
+        if (!tr.ok || !tok) { std::fprintf(stderr, "tokenizer init failed: %s\n", tr.error.c_str()); return 1; }
+        size_t pos_s = 0;
+        const std::string delim = "\n%%%\n";
+        while (pos_s <= body.size()) {
+            size_t next_s = body.find(delim, pos_s);
+            std::string seg = (next_s == std::string::npos) ? body.substr(pos_s) : body.substr(pos_s, next_s - pos_s);
+            while (!seg.empty() && (seg.back() == '\n' || seg.back() == '\r' || seg.back() == ' ')) { seg.pop_back(); }
+            if (!seg.empty()) {
+                std::vector<int32_t> ids = tok->encode(seg, prompt.empty(), false);
+                prompt.insert(prompt.end(), ids.begin(), ids.end());
+            }
+            if (next_s == std::string::npos) { break; }
+            pos_s = next_s + delim.size();
+        }
+        if (prompt.empty()) { std::fprintf(stderr, "--prompt-file produced 0 tokens\n"); return 2; }
+        if (opt.n_pp > 0 && static_cast<int32_t>(prompt.size()) > opt.n_pp) { prompt.resize(static_cast<size_t>(opt.n_pp)); }
+        if (static_cast<int32_t>(prompt.size()) >= opt.n_ctx) { prompt.resize(static_cast<size_t>(std::max<int32_t>(1, opt.n_ctx - opt.n_gen - 1))); }
+        opt.n_pp = static_cast<int32_t>(prompt.size());
+    } else {
+        const int32_t vlim = std::max<int32_t>(128, std::min<int32_t>(static_cast<int32_t>(arch.n_vocab), 50000));
+        prompt.resize(static_cast<size_t>(opt.n_pp));
+        for (int32_t i = 0; i < opt.n_pp; ++i) {
+            prompt[static_cast<size_t>(i)] = 100 + ((i * 97 + 17) % (vlim - 100));
+        }
     }
     if (opt.print_prompt_ids) {
         std::printf("prompt_ids=[");
@@ -368,8 +409,16 @@ int main(int argc, char ** argv) {
     ccfg.expert_cache.lfu_hysteresis        = opt.expert_cache_hyst;
     ccfg.expert_cache.lfu_decay             = opt.expert_cache_decay;
     ccfg.expert_cache.lfu_cooldown_tokens   = static_cast<uint32_t>(std::max<int32_t>(0, opt.expert_cache_cooldown));
-    ccfg.expert_cache.lfu_max_promos_per_tok = static_cast<uint32_t>(std::max<int32_t>(0, opt.expert_cache_max_promos));
+    if (opt.expert_cache_max_promos >= 0) {
+        ccfg.expert_cache.lfu_explicit_max_promos = true;
+        ccfg.expert_cache.lfu_max_promos_per_tok  = static_cast<uint32_t>(opt.expert_cache_max_promos);
+    } else {
+        ccfg.expert_cache.lfu_explicit_max_promos = false;
+        ccfg.expert_cache.lfu_max_promos_per_tok  = 0u;
+    }
     ccfg.expert_cache.lfu_warm_start        = !opt.expert_cache_cold;
+    ccfg.expert_cache.lfu_fair_layer_rr     = (opt.fair_rr != 0);
+    ccfg.expert_cache.meta_controller_enabled = (opt.meta_ctrl != 0);
 
     std::unique_ptr<Qwen2Runner> runner;
     ExecResult cr = Qwen2Runner::create(*model, ccfg, runner);
@@ -415,13 +464,60 @@ int main(int argc, char ** argv) {
         if (opt.phase_timers) { runner->reset_phase_timers(); }
         if (runner->expert_cache()) { runner->expert_cache()->reset_stats(); }
         if (runner->split_executor()) { runner->split_executor()->reset_timers(); }
+        if (runner->hybrid_split_executor()) { runner->hybrid_split_executor()->reset_timers(); }
         route_events = route_unique_sum = route_sel_sum = 0;
         const double swap0 = read_swap_used_mib();
         struct rusage ru0{}, ru1{};
         getrusage(RUSAGE_SELF, &ru0);
         const RunnerStats st0 = runner->stats();
+        const uint64_t z4k_mm0 = q4k::z4k_mul_mat_calls();
+        const uint64_t z4k_mmid0 = q4k::z4k_mul_mat_id_calls();
         MoEStreamExtendedStats ms0{};
         if (runner->moe_streamer()) { ms0 = runner->moe_streamer()->extended_stats(); }
+
+        double cancel_reclaim_ms = -1.0;
+        if (!is_warmup && opt.cancel_after_tokens > 0) {
+            const auto tc0 = Clock::now();
+            ExecResult cer = runner->eval_tokens(prompt.data(), prompt.size(), 0, true);
+            if (!cer.ok()) { std::fprintf(stderr, "cancel prefill failed: %s\n", cer.error.c_str()); std::exit(1); }
+            int32_t ctok = 0;
+            cer = runner->sample_greedy(-1, ctok);
+            int32_t cpos = opt.n_pp;
+            for (int32_t g = 1; g < opt.cancel_after_tokens; ++g) {
+                if (!runner->eval_tokens(&ctok, 1, cpos++, true).ok() || !runner->sample_greedy(-1, ctok).ok()) { break; }
+            }
+            runner->cancel();
+            ExecResult aborted = runner->eval_tokens(&ctok, 1, cpos++, true);
+            if (aborted.ok()) { std::fprintf(stderr, "expected abort after cancel()\n"); std::exit(1); }
+            runner->reset();
+            cancel_reclaim_ms = ms_since(tc0, Clock::now());
+        }
+
+        auto capture_topk = [&](int32_t step_idx, std::vector<std::vector<std::pair<int32_t, float>>> & dst) {
+            if (is_warmup || opt.dump_logits_topk <= 0 || step_idx > 1) { return; }
+            const float * lp = runner->logits_data(-1);
+            const int32_t nv = runner->vocab_size();
+            if (!lp || nv <= 0) { return; }
+            const int32_t k = std::min<int32_t>(opt.dump_logits_topk, nv);
+            std::vector<std::pair<int32_t, float>> pairs;
+            pairs.reserve(static_cast<size_t>(k));
+            for (int32_t v = 0; v < nv; ++v) {
+                const float lv = lp[v];
+                if (static_cast<int32_t>(pairs.size()) < k) {
+                    pairs.emplace_back(v, lv);
+                    std::sort(pairs.begin(), pairs.end(), [](const auto & a, const auto & b) {
+                        return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
+                    });
+                } else if (lv > pairs.back().second || (lv == pairs.back().second && v < pairs.back().first)) {
+                    pairs.back() = {v, lv};
+                    std::sort(pairs.begin(), pairs.end(), [](const auto & a, const auto & b) {
+                        return (a.second != b.second) ? (a.second > b.second) : (a.first < b.first);
+                    });
+                }
+            }
+            dst.push_back(std::move(pairs));
+        };
+        std::vector<std::vector<std::pair<int32_t, float>>> topk_steps;
 
         const auto tp0 = Clock::now();
         ExecResult er = runner->eval_tokens(prompt.data(), prompt.size(), 0, true);
@@ -435,6 +531,7 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "sample_greedy failed: %s\n", er.error.c_str());
             std::exit(1);
         }
+        capture_topk(0, topk_steps);
         const auto tp1 = Clock::now();
         const double ttft_ms = ms_since(tp0, tp1);
 
@@ -458,6 +555,7 @@ int main(int argc, char ** argv) {
                 std::fprintf(stderr, "sample failed at %d: %s\n", g, er.error.c_str());
                 std::exit(1);
             }
+            capture_topk(g, topk_steps);
             const auto ts1 = Clock::now();
             itl_ms.push_back(ms_since(ts0, ts1));
             gen.push_back(tok);
@@ -492,11 +590,15 @@ int main(int argc, char ** argv) {
         const uint64_t d_hits = ms1.base.stage_hits >= ms0.base.stage_hits ? (ms1.base.stage_hits - ms0.base.stage_hits) : ms1.base.stage_hits;
         const uint64_t d_miss = ms1.base.stage_misses >= ms0.base.stage_misses ? (ms1.base.stage_misses - ms0.base.stage_misses) : ms1.base.stage_misses;
 
+        const char * trial_phase = (!opt.warmup && trial_idx == 0)
+            ? "cold_start"
+            : "steady_state";
         std::ostringstream js;
         js << "{"
            << "\"engine\":\"zwaan_native\""
            << ",\"tag\":\"" << json_escape(opt.tag) << "\""
            << ",\"trial\":" << trial_idx
+           << ",\"trial_phase\":\"" << trial_phase << "\""
            << ",\"gpu\":\"" << json_escape(gpu_name) << "\""
            << ",\"sha256\":\"" << json_escape(opt.model_sha256) << "\""
            << ",\"arch\":\"" << json_escape(arch.arch_name) << "\""
@@ -580,7 +682,18 @@ int main(int argc, char ** argv) {
            << ",\"repack_fadv_mib\":" << (static_cast<double>(wstats.repack_fadv_evicted_bytes) / (1024.0 * 1024.0))
            << ",\"repack_fadv_evicted_tensors\":" << wstats.repack_fadv_evicted_tensors
            << ",\"repack_fadv_skipped_tensors\":" << wstats.repack_fadv_skipped_tensors
-           << ",\"host_reclaimed_mib\":" << (static_cast<double>(wstats.host_reclaimed_bytes) / (1024.0 * 1024.0))
+           << ",\"repack_native_q40_tensors\":" << wstats.repack_native_q40_tensors
+           << ",\"repack_native_q4k_tensors\":" << wstats.repack_native_q4k_tensors
+           << ",\"repack_active\":" << (wstats.repack_anon_bytes > 0 ? 1 : 0)
+           << ",\"repack_q4k_tensors\":" << wstats.repack_native_q4k_tensors
+           << ",\"repack_q40_tensors\":" << wstats.repack_native_q40_tensors
+           << ",\"z4k_mul_mat_calls\":" << (q4k::z4k_mul_mat_calls() - z4k_mm0)
+           << ",\"z4k_mul_mat_id_calls\":" << (q4k::z4k_mul_mat_id_calls() - z4k_mmid0)
+           << ",\"ec_fair_rr\":" << (opt.fair_rr != 0 ? 1 : 0)
+           << ",\"ec_meta_ctrl\":" << (opt.meta_ctrl != 0 ? 1 : 0)
+           << ",\"host_reclaimed_mib\":" << (static_cast<double>(wstats.host_reclaimed_bytes) / (1024.0 * 1024.0));
+        if (cancel_reclaim_ms >= 0.0) { js << ",\"cancel_reclaim_ms\":" << cancel_reclaim_ms; }
+        js
            << ",\"routing_ring_pushed\":" << st1.routing_ring_pushed
            << ",\"routing_ring_dropped\":" << st1.routing_ring_dropped
            << ",\"routing_ring_bytes\":" << st1.routing_ring_bytes
@@ -624,15 +737,28 @@ int main(int argc, char ** argv) {
             js << ",\"ec_active\":" << (ecs.active ? 1 : 0)
                << ",\"ec_mode\":\"" << expert_cache_mode_name(ecs.mode) << "\""
                << ",\"ec_reason\":\"" << (ecs.status_reason ? ecs.status_reason : "") << "\""
+               << ",\"ec_detail_reason\":\"" << json_escape(ecs.detail_reason) << "\""
                << ",\"ec_cap\":" << ecs.capacity_slots
                << ",\"ec_res\":" << ecs.resident_slots
                << ",\"ec_pinned_load\":" << ecs.pinned_on_load
+               << ",\"ec_groups\":" << ecs.num_groups
+               << ",\"ec_active_groups\":" << ecs.active_groups
+               << ",\"ec_cached_layers\":" << ecs.cached_layers
+               << ",\"ec_fallback_cpu_layers\":" << ecs.fallback_cpu_layers
+               << ",\"ec_already_gpu_layers\":" << ecs.already_gpu_layers
+               << ",\"ec_dense_layers\":" << ecs.dense_layers
                << ",\"ec_arena_mib\":" << (static_cast<double>(ecs.arena_vram_bytes) / (1024.0 * 1024.0))
+               << ",\"ec_unused_vram_mib\":" << (static_cast<double>(ecs.unused_vram_bytes) / (1024.0 * 1024.0))
                << ",\"ec_stg_host_mib\":" << (static_cast<double>(ecs.staging_host_bytes) / (1024.0 * 1024.0))
                << ",\"ec_load_pin_ms\":" << ecs.load_pin_ms
                << ",\"ec_hit_rate\":" << ecs.hit_rate()
+               << ",\"ec_fill_ratio\":" << ecs.fill_ratio()
+               << ",\"ec_byte_weighted_hit_rate\":" << ecs.byte_weighted_hit_rate()
+               << ",\"ec_promo_amortization\":" << ecs.promo_amortization()
                << ",\"ec_hits\":" << ecs.hits
                << ",\"ec_misses\":" << ecs.misses
+               << ",\"ec_hit_bytes\":" << ecs.hit_bytes
+               << ",\"ec_miss_bytes\":" << ecs.miss_bytes
                << ",\"ec_allk\":" << ecs.all_k_hit_layers
                << ",\"ec_partial\":" << ecs.partial_hit_layers
                << ",\"ec_zero\":" << ecs.zero_hit_layers
@@ -641,16 +767,57 @@ int main(int argc, char ** argv) {
                << ",\"ec_promos_fail\":" << ecs.promotions_failed
                << ",\"ec_evictions\":" << ecs.evictions
                << ",\"ec_promo_tok\":" << ecs.promos_per_tok()
+               << ",\"ec_effective_promos_per_tok\":" << ecs.effective_promos_per_tok()
+               << ",\"ec_promo_budget\":" << ecs.adaptive_promo_budget
+               << ",\"ec_promo_budget_mode\":\"" << (ecs.adaptive_promo_enabled ? "adaptive" : (opt.meta_ctrl ? "meta" : "explicit")) << "\""
+               << ",\"ec_promo_bytes\":" << ecs.promo_bytes
                << ",\"ec_promo_dma_ms\":" << (static_cast<double>(ecs.promo_dma_us) / 1000.0)
                << ",\"ec_evict_wait_ms\":" << (static_cast<double>(ecs.promo_wait_evict_us) / 1000.0)
+               << ",\"ec_promo_wait_evict_ms\":" << (static_cast<double>(ecs.promo_wait_evict_us) / 1000.0)
                << ",\"ec_null_sync_fallbacks\":" << ecs.null_event_sync_fallbacks
+               << ",\"ec_event_count_allocated\":" << ecs.events_allocated
+               << ",\"ec_init_events_ms\":" << ecs.init_events_ms
+               << ",\"ec_free_vram_post_init_mib\":" << (static_cast<double>(ecs.post_init_free_vram_bytes) / (1024.0 * 1024.0))
                << ",\"ec_vram_shrinks\":" << ecs.vram_pressure_shrinks
-               << ",\"ec_owner_violations\":" << ecs.owner_violations;
+               << ",\"ec_vram_pressure_shrinks\":" << ecs.vram_pressure_shrinks
+               << ",\"ec_owner_violations\":" << ecs.owner_violations
+               << ",\"ec_group_stats\":[";
+            for (size_t g = 0; g < ecs.groups.size(); ++g) {
+                const auto & gs = ecs.groups[g];
+                if (g) js << ",";
+                js << "{\"id\":" << gs.group_id
+                   << ",\"active\":" << (gs.active ? 1 : 0)
+                   << ",\"fused\":" << (gs.fused ? 1 : 0)
+                   << ",\"layers\":" << gs.n_layers
+                   << ",\"cap\":" << gs.capacity_slots
+                   << ",\"res\":" << gs.resident_slots
+                   << ",\"slot_bytes\":" << gs.slot_bytes
+                   << ",\"arena_mib\":" << (static_cast<double>(gs.arena_vram_bytes) / (1024.0 * 1024.0))
+                   << ",\"hits\":" << gs.hits
+                   << ",\"misses\":" << gs.misses
+                   << ",\"evictions\":" << gs.evictions
+                   << ",\"promo_bytes\":" << gs.promo_bytes << "}";
+            }
+            js << "],\"ec_layer_hit_rates\":[";
+            for (size_t li = 0; li < ecs.layers.size(); ++li) {
+                const auto & ls = ecs.layers[li];
+                const uint64_t ltot = ls.hits + ls.misses;
+                const double lhr = ltot > 0 ? static_cast<double>(ls.hits) / static_cast<double>(ltot) : 0.0;
+                if (li) js << ",";
+                js << lhr;
+            }
+            js << "]";
         }
-        if (runner->split_executor()) {
-            const auto sdt = runner->split_executor()->timers();
-            js << ",\"sd_overlap\":" << (runner->split_executor()->overlap() ? 1 : 0)
-               << ",\"sd_io_vram_mib\":" << (static_cast<double>(runner->split_executor()->io_vram_bytes()) / (1024.0 * 1024.0))
+        if (runner->split_executor() || runner->hybrid_split_executor()) {
+            const bool is_hs = (runner->split_executor() == nullptr);
+            const auto sdt = is_hs ? runner->hybrid_split_executor()->split_timers()
+                                   : runner->split_executor()->timers();
+            const bool sd_ov = is_hs ? runner->hybrid_split_executor()->overlap()
+                                     : runner->split_executor()->overlap();
+            const uint64_t sd_io = is_hs ? runner->hybrid_split_executor()->io_vram_bytes()
+                                         : runner->split_executor()->io_vram_bytes();
+            js << ",\"sd_overlap\":" << (sd_ov ? 1 : 0)
+               << ",\"sd_io_vram_mib\":" << (static_cast<double>(sd_io) / (1024.0 * 1024.0))
                << ",\"sd_tokens\":" << sdt.eval_tokens
                << ",\"sd_total_ms\":" << (static_cast<double>(sdt.total_decode_us) / 1000.0)
                << ",\"sd_embd_ms\":" << (static_cast<double>(sdt.embd_h2d_us) / 1000.0)
@@ -696,6 +863,21 @@ int main(int argc, char ** argv) {
                << ",\"hs_moe_hit_launches\":" << hdt.moe_hit_launches
                << ",\"hs_moe_miss_launches\":" << hdt.moe_miss_launches
                << ",\"hs_syncs\":" << hdt.sync_calls;
+        }
+        if (!topk_steps.empty()) {
+            js << ",\"logits_topk\":[";
+            for (size_t s = 0; s < topk_steps.size(); ++s) {
+                if (s) js << ",";
+                const auto & row = topk_steps[s];
+                const double margin = (row.size() >= 2) ? (static_cast<double>(row[0].second) - static_cast<double>(row[1].second)) : 0.0;
+                js << "{\"step\":" << s << ",\"margin\":" << margin << ",\"top\":[";
+                for (size_t j = 0; j < row.size(); ++j) {
+                    if (j) js << ",";
+                    js << "{\"id\":" << row[j].first << ",\"logit\":" << row[j].second << "}";
+                }
+                js << "]}";
+            }
+            js << "]";
         }
         js << ",\"gen_tokens\":[";
         for (size_t k = 0; k < gen.size(); ++k) {

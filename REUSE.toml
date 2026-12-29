@@ -1,0 +1,95 @@
+# REUSE Specification v3.3 metadata for Zwaan Inference.
+# License texts referenced here live in `.reuse/LICENSES/` (with root `LICENSE`
+# and `THIRD_PARTY_LICENSES.txt` preserved unmodified for packaging compatibility).
+#
+# Rules use `precedence = "override"` for files with third-party or mixed
+# provenance so every tracked file resolves unambiguously to SPDX metadata.
+
+version = 1
+SPDX-PackageName = "zwaan-inference"
+SPDX-PackageSupplier = "Muhammed Emin Çelik (@Zwannfrederick)"
+SPDX-PackageDownloadLocation = "https://github.com/zwaan-labs/zwaan-inference"
+
+# Default rule covering Zwaan-authored source, docs, tests, configs, and CI files.
+[[annotations]]
+path = "**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Muhammed Emin Çelik"
+SPDX-License-Identifier = "Apache-2.0"
+
+# Canonical root license and notice documents.
+[[annotations]]
+path = "LICENSE"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Muhammed Emin Çelik"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "NOTICE"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Muhammed Emin Çelik"
+SPDX-License-Identifier = "Apache-2.0"
+
+# Third-party license compendium (Apache-2.0 commentary + verbatim GGML MIT text).
+[[annotations]]
+path = "THIRD_PARTY_LICENSES.txt"
+precedence = "override"
+SPDX-FileCopyrightText = [
+    "2023-2026 The ggml authors",
+    "2026 Muhammed Emin Çelik",
+]
+SPDX-License-Identifier = "Apache-2.0 AND MIT"
+
+# Standard SPDX license texts bundled under `.reuse/LICENSES/` and root `LICENSES/`
+# (root `LICENSES/` enables upstream `reuse lint` directly; `.reuse/LICENSES/` kept for compatibility).
+[[annotations]]
+path = [".reuse/LICENSES/Apache-2.0.txt", "LICENSES/Apache-2.0.txt"]
+precedence = "override"
+SPDX-FileCopyrightText = "Apache Software Foundation"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = [".reuse/LICENSES/MIT.txt", "LICENSES/MIT.txt"]
+precedence = "override"
+SPDX-FileCopyrightText = "2023-2026 The ggml authors"
+SPDX-License-Identifier = "MIT"
+
+# Temporary reference/oracle patch (diff context from MIT llama.cpp + Zwaan changes).
+[[annotations]]
+path = "integrations/llama.cpp/argus.patch"
+precedence = "override"
+SPDX-FileCopyrightText = [
+    "2023-2026 The ggml authors (llama.cpp 1579b02 diff context)",
+    "2026 Muhammed Emin Çelik",
+]
+SPDX-License-Identifier = "Apache-2.0 AND MIT"
+
+# Attributed community benchmark protocol (explicit Apache-2.0 inclusion permission).
+[[annotations]]
+path = "docs/benchmarks/nootxlm-matched-comparison-protocol.md"
+precedence = "override"
+SPDX-FileCopyrightText = [
+    "nootxlm (Hugging Face forum posts #12 and #14, 2026-12-19)",
+    "2026 Muhammed Emin Çelik (optional additive extensions)",
+]
+SPDX-License-Identifier = "Apache-2.0"
+
+# Rust lockfile referencing third-party crates.io packages (audited by deny.toml).
+[[annotations]]
+path = "rust/Cargo.lock"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Muhammed Emin Çelik and third-party crates.io contributors (see deny.toml)"
+SPDX-License-Identifier = "Apache-2.0"
+
+# Historical measurement logs, provenance manifests, and branding assets.
+[[annotations]]
+path = "docs/measurements/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Muhammed Emin Çelik"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "assets/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Muhammed Emin Çelik"
+SPDX-License-Identifier = "Apache-2.0"

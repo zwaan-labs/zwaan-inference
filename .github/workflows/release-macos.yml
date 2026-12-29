@@ -20,9 +20,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Product version label for dry-run packaging (e.g. 0.1.0-beta.5)"
+        description: "Product version label for dry-run packaging (e.g. 0.1.0-beta.6)"
         type: string
-        default: "0.1.0-beta.5"
+        default: "0.1.0-beta.6"
       build_metal:
         description: "Compile libggml-metal.so (embedded shaders) and package experimental Metal archives"
         type: boolean
@@ -170,9 +170,6 @@ jobs:
           git -C ggml-substrate fetch -q --depth 1 origin "$LLAMA_CPP_REV"
           git -C ggml-substrate checkout -q FETCH_HEAD
           rm -rf ggml-substrate/src ggml-substrate/include ggml-substrate/common ggml-substrate/tools ggml-substrate/examples
-          if [ "$MATRIX_ARCH" = "x86_64" ]; then
-            git -C ggml-substrate apply "$PWD/engine/patches/ggml-cpu-q40-repack-pr33386.patch"
-          fi
 
       - name: Build GGML CPU, optional Metal backend, native engine dylibs, and Rust release binaries
         env:
@@ -211,10 +208,17 @@ jobs:
           SYM_COUNT="$(nm -gU build-native/out/libzwaan_native_engine.dylib | awk '$3 ~ /^_zwaan_/ {print $3}' | sort -u | wc -l | tr -d ' ')"
           echo "Exported zwaan_* symbols: $SYM_COUNT"
           test "$SYM_COUNT" -eq 47
+          EXT_SYM_COUNT="$(nm -gU build-native/out/libzwaan_native_ext.dylib | awk '$3 ~ /^_zwaan_/ {print $3}' | sort -u | wc -l | tr -d ' ')"
+          echo "Exported ext zwaan_* symbols: $EXT_SYM_COUNT"
+          test "$EXT_SYM_COUNT" -eq 57
           cc -std=c99 -Wall -Wextra -Werror -Iinclude tests/cpp/test_zwaan_c99_abi.c -ldl -o /tmp/test_zwaan_c99_abi
           ZWAAN_BACKEND_DIR="$PWD/build-ggml-cpu/bin" \
           DYLD_LIBRARY_PATH="$PWD/build-native/out:$PWD/build-ggml-cpu/bin" \
             /tmp/test_zwaan_c99_abi "$PWD/build-native/out/libzwaan_native_engine.dylib"
+          cc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude tests/cpp/test_zwaan_ext_c99_abi.c -ldl -o /tmp/test_zwaan_ext_c99_abi
+          ZWAAN_BACKEND_DIR="$PWD/build-ggml-cpu/bin" \
+          DYLD_LIBRARY_PATH="$PWD/build-native/out:$PWD/build-ggml-cpu/bin" \
+            /tmp/test_zwaan_ext_c99_abi "$PWD/build-native/out/libzwaan_native_ext.dylib"
 
           c++ -std=c++17 -O2 -Wall -Wextra -Werror -Iengine/include_internal \
             tests/cpp/test_posix_platform.cpp -o /tmp/test_posix_platform

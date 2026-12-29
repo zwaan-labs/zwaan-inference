@@ -25,9 +25,10 @@ pub use hardware::{
     cached_hardware_snapshot, conservative_defaults_for, HardwareExecutionSnapshot,
 };
 pub use policy::{
-    compute_dynamic_prefill_chunk, derive_adaptive_policy, AdaptivePolicyRecommendation,
-    ChunkShrinkCause, ComputeTier, HardwarePolicyInput, PolicyOverrideFlags, PressureBand,
-    SafetyFloorHeadroom, SafetyFloorHeadroomSnapshot, SchedulerOverrides, SloTargets,
+    compute_dynamic_prefill_chunk, compute_dynamic_prefill_chunk_with_bw, derive_adaptive_policy,
+    derive_sequence_policy_gate, AdaptivePolicyRecommendation, ChunkShrinkCause, ComputeTier,
+    HardwarePolicyInput, PolicyOverrideFlags, PressureBand, SafetyFloorHeadroom,
+    SafetyFloorHeadroomSnapshot, SchedulerOverrides, SequencePolicyGate, SloTargets,
 };
 pub use preemption::{
     resolve_preemption_action, select_preemption_victim, PreemptionCandidate, PreemptionDecision,
@@ -38,11 +39,13 @@ pub use prefix_cache::{
     PrefixCacheConfig, PrefixCacheError, PrefixCacheSupport, PrefixCacheTelemetry, PrefixLookupHit,
     PrefixRadixCache, RESERVED_PRIVATE_SEQ_PREFIX,
 };
+#[cfg(any(test, debug_assertions))]
+pub use types::SchedulerFaultConfig;
 pub use types::{
     AdmissionError, DecisionReason, EventSink, FinishReason, PushResult, RequestId, RequestSpec,
-    RequestState, RequestStats, SchedulerConfig, SchedulerEvent, SchedulerFaultConfig,
-    SchedulerSnapshot, SchedulingDecision, SchedulingDecisionCounters, SeqSlot, SlowConsumerPolicy,
-    StepTelemetry, SubmitError, SyncChannelSink,
+    RequestState, RequestStats, SchedulerConfig, SchedulerEvent, SchedulerSnapshot,
+    SchedulingDecision, SchedulingDecisionCounters, SeqSlot, SlowConsumerPolicy, StepTelemetry,
+    SubmitError, SyncChannelSink,
 };
 pub use worker::{
     start_scheduler_worker, start_scheduler_worker_with_headroom, SchedulerHandle, SchedulerWorker,

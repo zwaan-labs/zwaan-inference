@@ -1,6 +1,6 @@
 # Public C99 ABI Reference (`include/zwaan_engine.h`)
 
-[`include/zwaan_engine.h`](../../include/zwaan_engine.h) is the single stable public native interface for Zwaan Inference (ABI v1, `46` `zwaan_*` symbols; decoupled from product release versions).
+[`include/zwaan_engine.h`](../../include/zwaan_engine.h) is the single stable public native interface for Zwaan Inference (ABI v1, **`47` `zwaan_*` symbols** — `41` base + `5` Z2 paged KV + `1` Z3 read-only `zwaan_context_get_exec_stats`; decoupled from product release versions).
 
 ## Core Contracts
 
@@ -57,4 +57,4 @@ All `41` prior symbols and struct layouts remain unchanged. Five additive symbol
 - `zwaan_kv_get_paged_stats(ctx, out_stats)` — distinguishes `logical_kv_bytes`, live block occupancy (`physical_kv_bytes_used`), and total backing tier reservation (`gpu_bytes_total`, `host_bytes_total`, including rotation buffers).
 - `zwaan_kv_migrate_seq(ctx, seq_id, target_tier)` — **strictly synchronous** migration (`0 = host`, `1 = gpu`); blocks until transfer and checksum verification finish before returning, and invalidates borrowed logits on success.
 
-In Python (`zwaan.NativeContext`), the corresponding wrappers are `create_context(..., paged_kv=PagedKvParams(...))`, `seq_fork_prefix`, `kv_migrate_seq`, and `paged_kv_stats`. Each guards with `hasattr` so loading an older `alpha.3` shared library raises `NativeEngineError` cleanly.
+In Python, `NativeModel.create_context(..., paged_kv=PagedKvParams(...))` (`PagedKvParams` re-exported from `zwaan` since `9e5c69e..90dd94a`, also in `zwaan.native`) and `NativeContext.{seq_fork_prefix, kv_migrate_seq, paged_kv_stats, exec_stats}` wrap these extensions. Each guards with `hasattr` so loading an older shared library raises `NativeEngineError` cleanly. *(Note: `zwaan_context_get_exec_stats` is the 47th symbol, added in Z3 `v0.1.0-alpha.5`. Optional encoder/encdec/multimodal/speculative/diffusion APIs ship separately in unified `libzwaan_native_ext` — **`57/57` additive `T zwaan_*` exports**, zero `libllama`/`libmtmd`/`libgomp`/`libpython`/`liburing`, verified by `tests/cpp/test_zwaan_ext_c99_abi.c`, leaving `include/zwaan_engine.h` frozen at `47/47`.)*

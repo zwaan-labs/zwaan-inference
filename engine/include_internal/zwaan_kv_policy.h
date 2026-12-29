@@ -24,6 +24,7 @@ inline bool is_supported_kv_dtype(ggml_type t) {
     return t == GGML_TYPE_F32
         || t == GGML_TYPE_F16
         || t == GGML_TYPE_Q8_0
+        || t == GGML_TYPE_Q5_0
         || t == GGML_TYPE_Q4_0;
 }
 
@@ -125,7 +126,9 @@ inline bool validate_kv_per_layer_dtypes(
         const std::vector<ggml_type> & type_k_per_layer,
         const std::vector<ggml_type> & type_v_per_layer,
         bool                         flash_attn,
-        std::string *                err_out) {
+        std::string *                err_out,
+        int64_t                      default_nh_kv = 0,
+        const std::vector<int64_t> & nh_kv_per_layer = {}) {
     auto fail = [&](const std::string & msg) {
         if (err_out) { *err_out = msg; }
         return false;
@@ -140,6 +143,7 @@ inline bool validate_kv_per_layer_dtypes(
     auto tv_at = [&](int64_t il) { return !type_v_per_layer.empty() ? type_v_per_layer[static_cast<size_t>(il)] : default_v; };
     auto hk_at = [&](int64_t il) { return !hd_k_per_layer.empty() ? hd_k_per_layer[static_cast<size_t>(il)] : default_hd_k; };
     auto hv_at = [&](int64_t il) { return !hd_v_per_layer.empty() ? hd_v_per_layer[static_cast<size_t>(il)] : default_hd_v; };
+    auto nh_at = [&](int64_t il) { return !nh_kv_per_layer.empty() ? nh_kv_per_layer[static_cast<size_t>(il)] : default_nh_kv; };
     for (int64_t il = 0; il < n_layers; ++il) {
         const int32_t src = !kv_source_layer.empty() ? kv_source_layer[static_cast<size_t>(il)] : -1;
         if (src == -2) { continue; }
@@ -155,10 +159,11 @@ inline bool validate_kv_per_layer_dtypes(
         const int64_t bv = ggml_blck_size(tv);
         const int64_t hk = hk_at(il);
         const int64_t hv = hv_at(il);
+        const bool is_latent = (default_nh_kv > 0 && hv == 0 && nh_at(il) == 1);
         if (bk <= 0 || hk <= 0 || (hk % bk) != 0) {
             return fail("KV head_dim_k not divisible by K dtype block size at layer " + std::to_string(il));
         }
-        if (bv <= 0 || hv <= 0 || (hv % bv) != 0) {
+        if (!is_latent && (bv <= 0 || hv <= 0 || (hv % bv) != 0)) {
             return fail("KV head_dim_v not divisible by V dtype block size at layer " + std::to_string(il));
         }
         if (src != -1) {
@@ -172,11 +177,11 @@ inline bool validate_kv_per_layer_dtypes(
                 return fail("kv_source_layer dtype mismatch at layer " + std::to_string(il) + " -> " + std::to_string(src));
             }
         }
-        if (!flash_attn && ggml_is_quantized(tv)) {
+        if (!is_latent && !flash_attn && ggml_is_quantized(tv)) {
             return fail("quantized V KV cache (" + std::string(ggml_type_name(tv)) + ") requires flash_attn=true");
         }
-        if (flash_attn && (tk == GGML_TYPE_F32 || tv == GGML_TYPE_F32)) {
-            return fail("F32 KV cache is unsupported with flash_attn=true (use F16, Q8_0, or Q4_0)");
+        if (flash_attn && (tk == GGML_TYPE_F32 || (!is_latent && tv == GGML_TYPE_F32))) {
+            return fail("F32 KV cache is unsupported with flash_attn=true (use F16, Q8_0, Q5_0, or Q4_0)");
         }
     }
     return true;

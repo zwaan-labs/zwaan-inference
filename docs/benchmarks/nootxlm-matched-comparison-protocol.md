@@ -298,3 +298,57 @@ Rules (enforced by `serving_ext.rs`):
 - **Safety floor reuse:** Reuses `benchmark.safety_floors` verbatim via `safety_floors_ref` rather than duplicating floor fields.
 - **Expert-residency generalization backlog (credit: Benny Labs):** Optional `expert_residency_validation` tracks phase-separated prefill/decode hit rates, H2D/D2H transfer cost vs saved compute, and strictly disjoint prompt-set SHA-256 digests (`profile` vs held-out `in_domain` / `out_of_domain`) across static pinning, adaptive caching, frozen domain-profile, and domain-profile + adaptive arms. Unrun arms stay `NOT_RUN`.
 - **Privacy preservation (`#40`):** Scrub filesystem paths, usernames, hostnames, PCI bus IDs, and bearer/API tokens before emitting any shareable artifact.
+
+### Sequence-Aware Resource Safety Validation Extension (`D-11`, `nootxlm` Addendum — Additive)
+
+> **Attribution:** Credit **`nootxlm`** for the sequence-condition hypothesis, controlled recovery experiment, and observed-versus-enforced safety distinction (`docs/research/z10a/12-research-decision-ledger.md#d-11`). Implemented as additive optional `sequence_validation` inside `rust/crates/zwaan-cli/src/bench_report/serving_ext.rs` and automated by `tools/bench/nootxlm_sequence_harness.py` (extends this document; zero duplicate protocol).
+
+**Invariant:** *"A sampled measurement is not proof that a resource floor was continuously maintained."*
+
+#### 1. Mandatory Experiments (A–D)
+- **Experiment A — Accumulated Pressure (`experiment_a_accumulated_pressure`):** `>= 3` consecutive cold-model starts without artificially clearing residual system pressure (no `drop_caches`, swap toggles, `sysctl`, or killing unrelated PIDs).
+- **Experiment B — Controlled Recovery (`experiment_b_controlled_recovery`):** Repeat the same sequence waiting for swap and memory-pressure indicators to return within a predefined baseline tolerance. If natural recovery cannot complete within the configured timeout, set `recovery_timed_out: true` and record the failure explicitly.
+- **Experiment C — Matched-Capacity Repacking (`experiment_c_matched_capacity_repack`):** Compare `CPU_REPACK=OFF`, `CPU_REPACK=ON`, current default, and the proposed Zwaan-owned `D-04` replacement using **identical `matched_expert_cache_slots`** and matched execution settings.
+- **Experiment D — Mixed Workload Sequences (`experiment_d_mixed_transitions`):** Validate all 8 transitions:
+  1. `repeated_same_model` — repeated loading of the same model
+  2. `architecture_switch` — switching between different model architectures
+  3. `quantization_switch` — switching between different quantization formats
+  4. `short_to_long_context` — short-to-long context transitions
+  5. `serving_then_model_switch` — concurrent serving followed by model switching
+  6. `failed_alloc_then_valid_workload` — failed allocation followed by a valid workload
+  7. `cancel_then_recovery` — cancellation and subsequent recovery
+  8. `multi_gpu_placement_change` — multi-GPU placement changes (marked `NOT_RUN` / `HARDWARE_BLOCKED` on single-GPU hosts)
+
+#### 2. Observed vs Enforced Safety (8 Distinctions)
+Each `sequence_validation.safety_distinctions` record separates: (1) `configured_floors`, (2) `predicted_floor_violations`, (3) `observed_floor_violations`, (4) `enforced_admission_limits`, (5) `watchdog_interventions`, (6) `aborted_workloads`, (7) `recovery_outcomes`, and (8) `unobserved_interval_caveat`.
+
+#### 3. Sequence-Level Metrics (13 Required — `measured` / `estimated` / `unavailable` Separated)
+Every metric uses `{ "value": <number|null>, "basis": "measured" | "estimated" | "unavailable" }`; `unavailable` MUST stay `null` (never coerced to `0`):
+1. `peak_additional_swap_mib` & `cumulative_additional_swap_mib`
+2. `min_resource_headroom_mib`
+3. `observed_floor_violations` & `enforced_floor_violations`
+4. `time_below_floor_ms`
+5. `resource_recovery_time_ms`
+6. `admission_count` & `rejection_count`
+7. `model_readiness_latency_ms`
+8. `per_run_decode_tok_s` & `sequence_throughput_tok_s`
+9. `reclamation_efficiency_pct`
+10. `residual_allocations_mib` & `fragmentation_ratio`
+11. `telemetry_overhead_pct`
+12. `watchdog_interventions`
+13. `successful_completion_ratio`
+
+**Retention Rule:** Preserve raw JSONL outputs, failed runs, and aborted sequences verbatim (`raw_run_refs`, `failed_or_aborted_run_refs`); never delete or average away failed/aborted entries.
+
+#### 4. Environment Telemetry, Thermal Gates & Drift Isolation
+Captured read-only via `tools/bench/env_telemetry.py` before, during (polling), and after every session: `platform_profile`, `ac_online`, `scaling_governor`, `energy_performance_preference`, `intel_pstate_no_turbo`, RAPL PL1/PL2, idle and load-sampled CPU/GPU clocks, GPU power draw / enforced limit / max limit / `clocks_event_reasons.active`, `hwmon` temperatures, and fan RPM (or `"UNAVAILABLE"` when sysfs omits it).
+- **Pre-run thermal gate:** `GPU < 75°C` and `CPU < 80°C`.
+- **Safety abort:** terminate active child process group and cool down if `GPU >= 90°C` or `CPU >= 95°C`.
+- **Taint flag:** mark run `tainted: true` if `GPU >= 92°C` or NVML `sw_thermal_slowdown` / `hw_thermal_slowdown` asserts.
+- **Drift guard:** flag `ENVIRONMENT_DRIFT` if power profile, AC state, governor, EPP, `no_turbo`, RAPL PL1/PL2, driver version, or GPU power limit differs from baseline snapshot. Unrecorded historical power settings MUST be labeled `UNKNOWN` and power-profile deltas MUST NEVER be attributed to engine software.
+
+### Long-Context State-Reuse & Live Expert-Residency Suite (`#39` / `BENNY-9.3` — Additive)
+
+Automated via `tools/bench/state_reuse_and_benny_suite.py`:
+- **`#39` 2K–64K state-reuse sweep:** measures cold vs warm reuse, `hit_rate` and `compatible_hit_rate` (never reporting a reuse ratio without hit rate), lookup/restore/eviction/COW costs, and models both **`8%` realistic** and **`100%` best-case** amortized TTFT/E2E economics. Contexts exceeding host VRAM/RAM safely emit `HARDWARE_BLOCKED`.
+- **`BENNY-9.3` 4-way expert-residency sweep (credit: Benny Labs):** compares (1) static pinning, (2) adaptive caching, (3) frozen domain-profile, and (4) domain-profile + adaptive at matched slot capacity with strictly disjoint SHA-256 prompt sets (`profile`, `eval_in_domain`, `eval_out_of_domain`), reporting phase-separated prefill/decode hit rates and H2D/D2H cost vs saved compute.

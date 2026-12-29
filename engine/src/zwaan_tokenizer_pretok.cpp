@@ -308,7 +308,8 @@ void split_tekken_range(
         size_t                        lo,
         size_t                        hi,
         bool                          num3_right,
-        RangeVec &                    out) {
+        RangeVec &                    out,
+        bool                          gpt4o_mode = false) {
     auto is_lm = [](uint32_t cp) { return unicode::is_letter(cp) || is_unicode_mark(cp); };
     auto is_not_az_lower = [is_lm](uint32_t cp) { return is_lm(cp) && !(cp >= 'a' && cp <= 'z'); };
     auto is_not_az_upper = [is_lm](uint32_t cp) { return is_lm(cp) && !(cp >= 'A' && cp <= 'Z'); };
@@ -354,11 +355,19 @@ void split_tekken_range(
         size_t end = i;
         if (const size_t wlen = match_word(i); wlen > 0) {
             end = i + wlen;
+            if (gpt4o_mode) { end += match_en_contraction(cpts, end, hi, true); }
             out.emplace_back(i, end);
             i = end;
             continue;
         }
         if (unicode::is_number(cpts[i])) {
+            if (gpt4o_mode) {
+                end = i + 1;
+                while (end < hi && (end - i) < 3 && unicode::is_number(cpts[end])) { ++end; }
+                out.emplace_back(i, end);
+                i = end;
+                continue;
+            }
             if (!num3_right) {
                 end = i + 1;
                 out.emplace_back(i, end);
@@ -516,6 +525,35 @@ void pretokenize_default_bpe(const std::string & text, std::vector<std::string> 
     emit_ranges(text, offs, pass2, out);
 }
 
+void pretokenize_bloom(const std::string & text, std::vector<std::string> & out) {
+    std::vector<uint32_t> cpts;
+    std::vector<size_t> offs;
+    decode_utf8_with_offsets(text, cpts, offs);
+    auto is_stop = [](uint32_t cp) {
+        if (unicode::is_whitespace(cp)) { return true; }
+        switch (cp) {
+            case '.': case ',': case '!': case '?':
+            case 0x2026u: case 0x3002u: case 0xFF0Cu: case 0x3001u:
+            case 0x0964u: case 0x06D4u: case 0x060Cu: case ')':
+                return true;
+            default:
+                return false;
+        }
+    };
+    RangeVec ranges;
+    size_t i = 0;
+    while (i < cpts.size()) {
+        size_t j = i;
+        if (cpts[j] == ' ' && j + 1 < cpts.size() && !is_stop(cpts[j + 1])) { ++j; }
+        if (!is_stop(cpts[j])) {
+            while (j < cpts.size() && !is_stop(cpts[j])) { ++j; }
+            ranges.emplace_back(i, j);
+        }
+        i = (j > i) ? j : (i + 1);
+    }
+    emit_ranges(text, offs, ranges, out);
+}
+
 void pretokenize_newlines_only(const std::string & text, std::vector<std::string> & out) {
     size_t i = 0;
     const size_t n = text.size();
@@ -560,10 +598,11 @@ bool resolve_bpe_pre_kind(
     out_bos_null      = false;
     out_prepend       = MetaspacePrepend::Never;
 
-    if (pre_name.empty() || pre_name == "default") {
+    if (pre_name.empty() || pre_name == "default" || pre_name == "falcon") {
         out_pre = PreKind::Default;
     } else if (pre_name == "qwen2" || pre_name == "deepseek-r1-qwen" || pre_name == "kormo" ||
-               pre_name == "f2llmv2" || pre_name == "domyn-edge") {
+               pre_name == "f2llmv2" || pre_name == "domyn-edge" ||
+               pre_name == "bailingmoe" || pre_name == "bailingmoe2") {
         out_pre = PreKind::Qwen2;
         out_clean_spaces = false;
     } else if (pre_name == "stablelm2" || pre_name == "hunyuan" || pre_name == "solar-open") {
@@ -638,11 +677,24 @@ bool resolve_bpe_pre_kind(
         out_escape_ws = true;
         out_raw_utf8 = true;
         out_clean_spaces = (pre_name == "domyn-small");
+    } else if (pre_name == "bloom") {
+        out_pre = PreKind::Bloom;
+    } else if (pre_name == "gpt-4o" || pre_name == "llama4" || pre_name == "minimax-m2") {
+        out_pre = PreKind::Gpt4o;
+        out_clean_spaces = false; // llama-vocab.cpp:2678-2683
+    } else if (pre_name == "inkling2") {
+        out_pre = PreKind::Gpt4o;
+        out_bos_null = true;
+        out_clean_spaces = false;
+        out_ignore_merges = true; // llama-vocab.cpp:2685-2690
     } else if (pre_name == "mmbert") {
         out_pre = PreKind::Gemma4;
         out_escape_ws = true;
         out_raw_utf8 = true;
         out_prepend = MetaspacePrepend::Always;
+    } else if (pre_name == "kimi-k2") {
+        out_pre = PreKind::KimiK2;
+        out_clean_spaces = false;
     } else {
         return false;
     }
@@ -670,6 +722,7 @@ void pretokenize_family(
         return;
     }
     if (pre == PreKind::Default)       { pretokenize_default_bpe(text, out_words); return; }
+    if (pre == PreKind::Bloom)         { pretokenize_bloom(text, out_words); return; }
     if (pre == PreKind::DeepseekLlm)   { pretokenize_deepseek_llm(text, out_words); return; }
     if (pre == PreKind::DeepseekCoder) { pretokenize_deepseek_coder(text, out_words); return; }
 
@@ -705,6 +758,86 @@ void pretokenize_family(
         case PreKind::TekkenNum3:
             split_tekken_range(cpts, 0, cpts.size(), true, ranges);
             break;
+        case PreKind::Gpt4o:
+            split_tekken_range(cpts, 0, cpts.size(), false, ranges, true);
+            break;
+        case PreKind::KimiK2: {
+            // Exact match to llama.cpp unicode_regex_split_custom_kimi_k2 (unicode.cpp:933-1101).
+            auto is_han = [](uint32_t cp) -> bool {
+                return (cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0x3400u && cp <= 0x4DBFu) ||
+                       (cp >= 0x20000u && cp <= 0x2A6DFu) || (cp >= 0x2A700u && cp <= 0x2B73Fu) ||
+                       (cp >= 0x2B740u && cp <= 0x2B81Fu) || (cp >= 0x2B820u && cp <= 0x2CEAFu) ||
+                       (cp >= 0x2CEB0u && cp <= 0x2EBEFu) || (cp >= 0xF900u && cp <= 0xFAFFu) ||
+                       (cp >= 0x2F800u && cp <= 0x2FA1Fu);
+            };
+            const size_t n = cpts.size();
+            auto get_cp = [&](size_t p) -> uint32_t { return p < n ? cpts[p] : 0xFFFFFFFFu; };
+            size_t pos = 0;
+            while (pos < n) {
+                const uint32_t cp = cpts[pos];
+                if (is_han(cp)) {
+                    const size_t ini = pos;
+                    while (pos < n && is_han(cpts[pos])) { ++pos; }
+                    ranges.push_back({ini, pos});
+                    continue;
+                }
+                const bool cur_non_han_l = unicode::is_letter(cp) && !is_han(cp);
+                const bool cur_lead_ok = !is_crlf(cp) && !unicode::is_letter(cp) && !unicode::is_number(cp);
+                if (cur_non_han_l || (cur_lead_ok && pos + 1 < n && unicode::is_letter(cpts[pos + 1]) && !is_han(cpts[pos + 1]))) {
+                    const size_t ini = pos;
+                    if (cur_lead_ok) { ++pos; }
+                    while (pos < n && unicode::is_letter(cpts[pos]) && !is_han(cpts[pos])) { ++pos; }
+                    pos += match_en_contraction(cpts, pos, n, true);
+                    ranges.push_back({ini, pos});
+                    continue;
+                }
+                if (unicode::is_number(cp)) {
+                    size_t ini = pos;
+                    while (pos < n && unicode::is_number(cpts[pos])) {
+                        if (++pos - ini >= 3) {
+                            ranges.push_back({ini, pos});
+                            ini = pos;
+                        }
+                    }
+                    if (pos > ini) { ranges.push_back({ini, pos}); }
+                    continue;
+                }
+                const size_t p2_idx = (cp == ' ') ? (pos + 1) : pos;
+                if (p2_idx < n && !unicode::is_whitespace(cpts[p2_idx]) &&
+                    !unicode::is_letter(cpts[p2_idx]) && !unicode::is_number(cpts[p2_idx])) {
+                    const size_t ini = pos;
+                    pos = p2_idx;
+                    while (pos < n && !unicode::is_whitespace(cpts[pos]) &&
+                           !unicode::is_letter(cpts[pos]) && !unicode::is_number(cpts[pos])) { ++pos; }
+                    while (pos < n && is_crlf(cpts[pos])) { ++pos; }
+                    ranges.push_back({ini, pos});
+                    continue;
+                }
+                size_t ws = 0, last_nl = 0;
+                while (pos + ws < n && unicode::is_whitespace(cpts[pos + ws])) {
+                    if (is_crlf(cpts[pos + ws])) { last_nl = pos + ws + 1; }
+                    ++ws;
+                }
+                if (last_nl > 0) {
+                    ranges.push_back({pos, last_nl});
+                    pos = last_nl;
+                    continue;
+                }
+                if (ws > 1 && get_cp(pos + ws) != 0xFFFFFFFFu) {
+                    ranges.push_back({pos, pos + ws - 1});
+                    pos += ws - 1;
+                    continue;
+                }
+                if (ws > 0) {
+                    ranges.push_back({pos, pos + ws});
+                    pos += ws;
+                    continue;
+                }
+                ranges.push_back({pos, pos + 1});
+                ++pos;
+            }
+            break;
+        }
         case PreKind::DeepseekV3: {
             RangeVec r = {{0, cpts.size()}};
             split_ranges_if(cpts, r, unicode::is_number, 3);

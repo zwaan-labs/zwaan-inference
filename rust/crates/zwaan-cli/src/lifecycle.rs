@@ -93,6 +93,7 @@ fn rollback_and_report(args: &mut WaitReadyArgs<'_>, reason: &str) -> i32 {
         #[cfg(unix)]
         {
             let pid = args.daemon.id();
+            // SAFETY: `args.daemon` is an owned child confirmed still running by `try_wait() == Ok(None)`.
             unsafe {
                 libc::kill(pid as i32, libc::SIGTERM);
             }

@@ -35,7 +35,8 @@ import tarfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-FORBIDDEN_SUBSTRINGS = ("libllama", "libargus", "libcudart", "libcublas", "libnvidia")
+FORBIDDEN_SUBSTRINGS = ("libllama", "libargus", "libmtmd", "libcudart", "libcublas", "libnvidia")
+EXT_HEADERS = ("zwaan_encode.h", "zwaan_encdec.h", "zwaan_mm.h", "zwaan_spec.h", "zwaan_diffusion.h")
 ALLOWED_SYSTEM_PREFIXES = ("/usr/lib/", "/System/Library/Frameworks/", "@rpath/", "@loader_path/")
 
 
@@ -245,6 +246,8 @@ def build_tarball(
     engine_dylibs = _collect_real_dylibs(engine_lib_dir, "libzwaan_native_*.dylib", variant)
     if not engine_dylibs:
         raise FileNotFoundError(f"no libzwaan_native_*.dylib found in {engine_lib_dir}")
+    if not any(name == "libzwaan_native_ext.dylib" or name.startswith("libzwaan_native_ext.") for _, name in engine_dylibs):
+        raise FileNotFoundError(f"required extension library missing: libzwaan_native_ext.dylib in {engine_lib_dir}")
 
     # On macOS, CMake emits SHARED libraries as libggml*.dylib and GGML_BACKEND_DL
     # MODULE backend plugins (cpu, blas, metal) as libggml-*.so.
@@ -297,6 +300,10 @@ def build_tarball(
         p = repo_root / doc
         if p.is_file():
             doc_files.append((p, doc, 0o644))
+    for hdr in EXT_HEADERS:
+        p = repo_root / "include" / hdr
+        if p.is_file():
+            doc_files.append((p, f"include/{hdr}", 0o644))
 
     provenance = {
         "product": "zwaan-inference",

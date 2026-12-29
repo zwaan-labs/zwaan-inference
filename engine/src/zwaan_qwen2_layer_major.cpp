@@ -49,6 +49,9 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
     if (!moe_streamer_ || !moe_streamer_->enabled()) {
         return {ExecStatus::Unsupported, "layer-major execution requires enabled NativeMoEStreamer"};
     }
+    if (!sched_) {
+        return {ExecStatus::OutOfMemory, "compute scheduler not initialized"};
+    }
     const auto & arch = model_->arch();
     const int32_t eff_n_seqs = is_hybrid_ ? std::max<int32_t>(1, n_seqs) : 1;
     const int32_t n_seq_tokens = is_hybrid_ ? (n_tokens / eff_n_seqs) : n_tokens;
@@ -401,6 +404,7 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
         } else {
             const int64_t hd_k = arch.head_dim_k_at(il);
             const int64_t hd_v = arch.head_dim_v_at(il);
+            const int64_t nh_l = arch.head_at(il);
             const int64_t hkv_l = arch.head_kv_at(il);
             const int64_t rope_dim = (is_swa && arch.rope_dim_swa > 0) ? arch.rope_dim_swa : arch.rope_dim;
             const float rope_base = is_swa ? arch.rope_freq_base_swa : arch.rope_freq_base;
@@ -411,7 +415,7 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
             ggml_tensor * cur = lw.attn_norm ? ops::build_norm(ctx, inp_h, lw.attn_norm, nullptr, arch.norm_kind, arch.norm_eps) : inp_h;
             ggml_tensor * Qcur = ggml_mul_mat(ctx, lw.wq, cur);
             if (lw.bq) { Qcur = ggml_add(ctx, Qcur, lw.bq); }
-            Qcur = ggml_reshape_3d(ctx, Qcur, hd_k, arch.n_head, cur_n_tokens);
+            Qcur = ggml_reshape_3d(ctx, Qcur, hd_k, nh_l, cur_n_tokens);
             ggml_tensor * Kcur = nullptr, * Vcur = nullptr;
             if (has_kv_l) {
                 Kcur = ggml_mul_mat(ctx, lw.wk, cur);
@@ -421,7 +425,7 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
                 Kcur = ggml_reshape_3d(ctx, Kcur, hd_k, hkv_l, cur_n_tokens);
             }
             if (arch.use_qk_norm) {
-                Qcur = ops::build_qk_norm(ctx, Qcur, lw.attn_q_norm, arch.norm_kind, arch.norm_eps, hd_k, arch.n_head, cur_n_tokens);
+                Qcur = ops::build_qk_norm(ctx, Qcur, lw.attn_q_norm, arch.norm_kind, arch.norm_eps, hd_k, nh_l, cur_n_tokens);
                 if (has_kv_l) {
                     Kcur = ops::build_qk_norm(ctx, Kcur, lw.attn_k_norm, arch.norm_kind, arch.norm_eps, hd_k, hkv_l, cur_n_tokens);
                 }
@@ -458,7 +462,7 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
                 ggml_flash_attn_ext_set_n_kv_max(cur, fa_n_kv_max);
                 ggml_prec_set_acc(cur, GGML_PREC_F32);
                 if (ggml_tensor * v_rot = kv_v_rot_at(layer_idx)) { cur = ops::apply_hadamard_rot(ctx, cur, v_rot); }
-                cur = ggml_reshape_2d(ctx, cur, hd_v * arch.n_head, cur_n_tokens);
+                cur = ggml_reshape_2d(ctx, cur, hd_v * nh_l, cur_n_tokens);
             } else {
                 ggml_tensor * kq = ggml_mul_mat(ctx, kp, qp);
                 ggml_prec_set_acc(kq, GGML_PREC_F32);
@@ -469,7 +473,7 @@ ExecResult Qwen2Runner::eval_ubatch_layer_major(
                     kq = ggml_soft_max_ext(ctx, kq, inp_m, kq_scale, 0.0f);
                 }
                 cur = ggml_cont_2d(ctx, ggml_permute(ctx, ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, vp)), kq), 0, 2, 1, 3),
-                                   hd_v * arch.n_head, cur_n_tokens);
+                                   hd_v * nh_l, cur_n_tokens);
             }
             cur = ggml_mul_mat(ctx, lw.wo, cur);
             if (lw.bo) { cur = ggml_add(ctx, cur, lw.bo); }

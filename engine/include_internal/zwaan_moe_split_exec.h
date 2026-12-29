@@ -74,6 +74,70 @@ struct SplitPrefillResult {
     std::string error;
 };
 
+struct MoESplitPrefillScratch {
+    ggml_context *        ctx          = nullptr;
+    ggml_backend_buffer_t buf          = nullptr;
+    size_t                buf_cap      = 0;
+    ggml_gallocr_t        gpu_galloc   = nullptr;
+    ggml_gallocr_t        cpu_galloc   = nullptr;
+    ggml_backend_buffer_t gpu_tmp_buf  = nullptr;
+    size_t                gpu_tmp_cap  = 0;
+    ggml_backend_buffer_t cpu_tmp_buf  = nullptr;
+    size_t                cpu_tmp_cap  = 0;
+    int32_t               shape_nt     = 0;
+    int32_t               shape_nkv    = 0;
+    int32_t               shape_nkv_swa = 0;
+    ggml_type             shape_mask_t = GGML_TYPE_F16;
+    bool                  shape_swa_l  = false;
+    bool                  shape_glob_l = false;
+    ggml_tensor *         h_state      = nullptr;
+    ggml_tensor *         ffn_inp      = nullptr;
+    ggml_tensor *         moe_in       = nullptr;
+    ggml_tensor *         topk         = nullptr;
+    ggml_tensor *         weights      = nullptr;
+    ggml_tensor *         mlp_out      = nullptr;
+    ggml_tensor *         hit_sum      = nullptr;
+    ggml_tensor *         miss_sum     = nullptr;
+    ggml_tensor *         pos          = nullptr;
+    ggml_tensor *         kv_idx       = nullptr;
+    ggml_tensor *         kv_idx_swa   = nullptr;
+    ggml_tensor *         mask         = nullptr;
+    ggml_tensor *         mask_swa     = nullptr;
+    std::vector<int64_t>  swa_slots;
+    std::vector<int32_t>  h_topk;
+    std::vector<float>    h_weights;
+    std::vector<float>    h_moe_in;
+    std::vector<float>    h_miss_sum;
+    std::vector<int32_t>  acquired_slots;
+    std::vector<int32_t>  exp_slot_map;
+    std::vector<int32_t>  uniq_miss;
+    std::vector<int32_t>  slot_ids;
+    std::vector<int32_t>  hit_tok;
+    std::vector<int32_t>  hit_slot;
+    std::vector<float>    hit_w;
+    std::vector<int32_t>  miss_tok;
+    std::vector<int32_t>  miss_eid;
+    std::vector<float>    miss_w;
+    std::vector<float>    hS;
+    std::vector<size_t>   hS_nz_idx;
+    std::vector<uint8_t>  meta_gpu;
+    std::vector<uint8_t>  meta_cpu;
+    std::vector<uint8_t>  meta_aux;
+    void release() {
+        if (cpu_tmp_buf) { ggml_backend_buffer_free(cpu_tmp_buf); cpu_tmp_buf = nullptr; }
+        if (gpu_tmp_buf) { ggml_backend_buffer_free(gpu_tmp_buf); gpu_tmp_buf = nullptr; }
+        cpu_tmp_cap = gpu_tmp_cap = 0;
+        if (cpu_galloc)  { ggml_gallocr_free(cpu_galloc); cpu_galloc = nullptr; }
+        if (gpu_galloc)  { ggml_gallocr_free(gpu_galloc); gpu_galloc = nullptr; }
+        if (ctx)         { ggml_free(ctx); ctx = nullptr; }
+        if (buf)         { ggml_backend_buffer_free(buf); buf = nullptr; }
+        buf_cap = 0;
+        shape_nt = shape_nkv = shape_nkv_swa = 0;
+        h_state = ffn_inp = moe_in = topk = weights = mlp_out = nullptr;
+        hit_sum = miss_sum = pos = kv_idx = kv_idx_swa = mask = mask_swa = nullptr;
+    }
+};
+
 // Thread-ownership contract:
 //   - At most ONE decode thread may call init, destroy, release_buffers, reacquire_buffers,
 //     or run_token at a time. Sequential thread migration (Thread A completes -> Thread B
@@ -311,12 +375,17 @@ private:
     std::vector<std::vector<Subgraph>>    post_pre_;    // [n_layers - 1][3]: fused post_moe[il] + pre_moe[il+1]
     std::vector<std::vector<Subgraph>>    branch_;      // [n_layers][n_used + 1]: fused shared_ffn[il] + hit_experts[h] (if layer has shared FFN)
     std::vector<uint8_t>                  layer_has_shared_ffn_;
-    std::vector<Subgraph>                 hit_experts_; // [n_used + 1]: shared across layers without shared_ffn
+    std::vector<uint8_t>                  layer_is_dense_;
+    std::vector<uint8_t>                  layer_mode_; // 0=Dense, 1=CachedMoe, 2=GpuDirectMoe, 3=CpuFallbackMoe
+    std::vector<int32_t>                  layer_group_id_;
+    std::vector<Subgraph>                 hit_experts_; // [n_used + 1] (uniform K==1 alias / group 0)
+    std::vector<std::vector<Subgraph>>    hit_experts_g_; // [num_groups][n_used + 1]
     std::vector<std::vector<Subgraph>>    cpu_miss_;    // [n_layers][n_used + 1], indexed by m in [1..n_used]
     Subgraph                              post_lm_[3]{}; // fused post_moe[n_layers - 1][pmode] + lm_head
     double                                pre_only_ema_us_      = 0.0;
     double                                branch_no_cpu_ema_us_ = 0.0;
 
+    MoESplitPrefillScratch    pp_scratch_{};
     SplitDecodeTimers         timers_{};
 };
 

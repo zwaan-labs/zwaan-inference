@@ -171,6 +171,23 @@ MoEStreamStatus NativeMoEStreamer::init(
         dst.is_moe       = (lw.ffn_down_exps != nullptr) &&
                            (lw.ffn_gate_up_exps != nullptr || (lw.ffn_gate_exps != nullptr && lw.ffn_up_exps != nullptr));
         if (dst.is_moe) {
+            const bool has_z40 = lw.ffn_gate_up_exps_z40 || lw.ffn_gate_exps_z40 ||
+                                 lw.ffn_up_exps_z40 || lw.ffn_down_exps_z40 ||
+                                 lw.ffn_gate_up_exps_z4k || lw.ffn_gate_exps_z4k ||
+                                 lw.ffn_up_exps_z4k || lw.ffn_down_exps_z4k;
+            const bool has_cpu_repack =
+                (dst.gate_up_exps && is_cpu_repack_buffer(dst.gate_up_exps->buffer)) ||
+                (dst.gate_exps && is_cpu_repack_buffer(dst.gate_exps->buffer)) ||
+                (dst.up_exps && is_cpu_repack_buffer(dst.up_exps->buffer)) ||
+                (dst.down_exps && is_cpu_repack_buffer(dst.down_exps->buffer)) ||
+                (dst.down_scale && is_cpu_repack_buffer(dst.down_scale->buffer));
+            if (has_z40 || has_cpu_repack) {
+                destroy();
+                if (err_out) {
+                    *err_out = "NativeMoEStreamer cannot stream CPU_REPACK or Zwaan native Q4_0x8 repacked tensors directly to GPU";
+                }
+                return MoEStreamStatus::TransferFailed;
+            }
             if (dst.gate_up_exps) { dst.total_bytes += ggml_nbytes(dst.gate_up_exps); }
             if (dst.gate_exps)    { dst.total_bytes += ggml_nbytes(dst.gate_exps); }
             if (dst.up_exps)      { dst.total_bytes += ggml_nbytes(dst.up_exps); }
@@ -619,6 +636,10 @@ MoEStreamStatus NativeMoEStreamer::prefetch_layer(int32_t layer_idx, std::string
             if (err_out) { *err_out = "source MoE expert tensor data pointer is null"; }
             return MoEStreamStatus::TransferFailed;
         }
+        if (is_cpu_repack_buffer(st_src->buffer)) {
+            if (err_out) { *err_out = "refusing to copy CPU_REPACK tensor bytes directly to GPU"; }
+            return MoEStreamStatus::TransferFailed;
+        }
         size_t end_off = 0;
         if (pin_ptr && checked_add_sz(pin_off, nb, end_off) && end_off <= src.total_bytes) {
             ggml_backend_tensor_set_async(transfer_backend_, st_dst, pin_ptr + pin_off, 0, nb);
@@ -806,7 +827,8 @@ void NativeMoEStreamer::record_routing_selections(
     }
     auto & hist = routing_.hit_histogram[static_cast<size_t>(layer_idx)];
     const int32_t n_exp = static_cast<int32_t>(hist.size());
-    std::vector<uint8_t> seen(static_cast<size_t>(n_exp), 0);
+    routing_seen_scratch_.assign(static_cast<size_t>(n_exp), 0u);
+    auto & seen = routing_seen_scratch_;
     uint32_t unique_cnt = 0;
     const int64_t total = static_cast<int64_t>(n_used) * static_cast<int64_t>(n_tokens);
     for (int64_t i = 0; i < total; ++i) {

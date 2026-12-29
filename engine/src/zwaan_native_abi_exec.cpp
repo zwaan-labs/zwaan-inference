@@ -336,8 +336,7 @@ ZWAAN_API zwaan_status_t zwaan_sample_next_ex(
             return ZWAAN_STATUS_CONTEXT_INVALID;
         }
         const zwaan_sampling_ex_params_t eff = params ? *params : zwaan_sampling_ex_default_params();
-        if (params && params->base.struct_size != 0 &&
-            !validate_pod_in(&params->base, "zwaan_sampling_ex_params_t.base")) {
+        if (params && !validate_pod_in(&params->base, "zwaan_sampling_ex_params_t.base")) {
             return ZWAAN_STATUS_ABI_MISMATCH;
         }
         return run_sample_next(
@@ -379,9 +378,28 @@ ZWAAN_API zwaan_status_t zwaan_context_get_telemetry(
         out_telemetry->last_eval_us        = s.last_compute_us;
         out_telemetry->last_logits_view_us = s.last_logits_d2h_us;
         out_telemetry->last_cancel_us      = s.last_cancel_us;
-        out_telemetry->kv_mirror_cells     = 0;
+        uint64_t kv_mirror_cells = 0;
+        if (ctx->runner->uses_paged_kv()) {
+            const auto ps = ctx->runner->paged_kv_cache().stats();
+            kv_mirror_cells = static_cast<uint64_t>(ps.host_blocks_used) * static_cast<uint64_t>(ps.block_size);
+        }
+        bool p3_ready = false;
+        uint64_t p3_calls = 0;
+        uint64_t p3_arena_bytes = 0;
+        int32_t p3_buffers_active = 0;
+        if (const auto * strm = ctx->runner->moe_streamer()) {
+            const auto ms = strm->extended_stats();
+            p3_ready          = strm->enabled();
+            p3_calls          = ms.base.prefetch_requests;
+            p3_arena_bytes    = ms.vram_stage_bytes_alloc;
+            p3_buffers_active = static_cast<int32_t>(ms.active_ring_slots);
+        }
+        out_telemetry->kv_mirror_cells     = kv_mirror_cells;
         out_telemetry->kv_total_cells      = static_cast<uint64_t>(ctx->runner->config().n_ctx);
-        out_telemetry->p3_ready            = false;
+        out_telemetry->p3_calls            = p3_calls;
+        out_telemetry->p3_arena_bytes      = p3_arena_bytes;
+        out_telemetry->p3_buffers_active   = p3_buffers_active;
+        out_telemetry->p3_ready            = p3_ready;
         out_telemetry->context_invalid     = s.context_invalid;
         if (ctx->model && ctx->model->weights && ctx->model->weights->gpu_device()) {
             size_t vf = 0, vt = 0;

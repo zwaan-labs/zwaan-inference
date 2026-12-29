@@ -39,6 +39,161 @@ enum class ArchKind : uint8_t {
     Mistral3    = 19,
     OpenAiMoe   = 20,
     DeepSeek2   = 21,
+// [Z10F-DENSE-BEGIN]
+    Llama4       = 22,
+    GemmaDense   = 23,
+    Phi2         = 24,
+    Gpt2         = 25,
+    GptNeoX      = 26,
+    OlmoDense    = 27,
+    Granite      = 28,
+    ChatGlm      = 29,
+    Glm4         = 30,
+    Glm4Moe      = 31,
+    CommandR     = 32,
+    Cohere2      = 33,
+    SmolLm3      = 34,
+    Falcon       = 35,
+    StarCoder    = 36,
+    StarCoder2   = 37,
+    InternLm2    = 38,
+    Baichuan     = 39,
+    Mpt          = 40,
+    Bloom        = 41,
+    StableLm     = 42,
+    Exaone       = 43,
+    Exaone4      = 44,
+    OpenElm      = 45,
+    Jais         = 46,
+    Orion        = 47,
+    Xverse       = 48,
+    Plamo        = 49,
+    CodeShell    = 50,
+    Refact       = 51,
+    Mellum       = 52,
+    DeepSeek1    = 53,
+    MiniMaxM2    = 54,
+    HunyuanDense = 55,
+    HunyuanMoe   = 56,
+    Dbrx         = 57,
+    Grok         = 58,
+    Arctic       = 59,
+    BailingMoe   = 60,
+    BailingMoe2  = 61,
+    Nemotron     = 62,
+    MuseGlimmer  = 63,
+// [Z10F-DENSE-END]
+// [Z10F-HYBRID-BEGIN]
+    Mamba         = 64,
+    Mamba2        = 65,
+    Jamba         = 66,
+    FalconH1      = 67,
+    NemotronH     = 68,
+    NemotronHMoe  = 69,
+    GraniteHybrid = 70,
+    Lfm2          = 71,
+    Lfm2Moe       = 72,
+    KimiLinear    = 73,
+    Rwkv6         = 74,
+    Rwkv6Qwen2    = 75,
+    Rwkv7         = 76,
+    BitNet        = 77,
+    Bert          = 78,
+    NomicBert     = 79,
+    JinaBertV2    = 80,
+    ModernBert    = 81,
+    GritLm        = 82,
+// [Z10F-HYBRID-END]
+// [Z10F-C2-HYBRID-BEGIN]
+    Arwkv7        = 83,
+    Plamo2        = 84,
+// [Z10F-C2-HYBRID-END]
+// [Z10F-C2-DENSE-BEGIN]
+    Ernie45       = 85,
+    Ernie45Moe    = 86,
+    SeedOss       = 87,
+    Jais2         = 88,
+    Arcee         = 89,
+    MiniCpm       = 90,
+    MiniCpm3      = 91,
+    GraniteSwa    = 92,
+    Cohere2Moe    = 93,
+    ExaoneMoe     = 94,
+    SmallThinker  = 95,
+    Dots1         = 96,
+    Mimo2         = 97,
+    Plamo3        = 98,
+    Qwen1         = 99,
+    Apertus       = 100,
+    MainCoder     = 101,
+    HyV3          = 102,
+    PanguEmbedded = 103,
+    Deci          = 104,
+    Step35        = 105,
+    Afmoe         = 106,
+    Nanbeige      = 107,
+    GroveMoe      = 108,
+// [Z10F-C2-DENSE-END]
+// [Z10F-W4-DENSE-BEGIN]
+    Mistral4      = 120,
+    MobileLlm     = 121,
+    GptJ          = 122,
+    GraniteSwitch = 123,
+    DeepSeek32    = 124,
+    DeepSeek4     = 125,
+    DeepSeek41    = 126,
+    GlmDsa        = 127,
+    Glm5Next      = 128,
+    BailingMoe3   = 129,
+    MiniMaxM3     = 130,
+    MistralLarge4 = 131,
+    HyV4          = 132,
+    HyV4Flash     = 133,
+// [Z10F-W4-DENSE-END]
+// [Z10F-W4-HYBRID-BEGIN]
+    Inkling2      = 150,
+    Inkling2Loop  = 151,
+    Lfm3          = 152,
+    KimiK3        = 153,
+    KimiK31       = 154,
+    MiniMax01       = 155,
+    MiniMaxM1       = 156,
+    EuroBert        = 157,
+    NeoBert         = 158,
+    LlamaEmbed      = 159,
+    GemmaEmbedding  = 160,
+    GemmaEmbedding2 = 161,
+    NomicBertMoe    = 162,
+    JinaBertV3      = 163,
+    T5Encoder       = 164,
+    T5EncDec        = 165,
+    Dream           = 166,
+    Llada           = 167,
+    LladaMoe        = 168,
+    Rnd1            = 169,
+// [Z10F-W4-HYBRID-END]
+// [Z10F-W4-MM-BEGIN]
+    MmLlava         = 190,
+    MmPixtral       = 191,
+    MmQwen2Vl       = 192,
+    MmQwen3Vl       = 193,
+    MmQwen3VlMoe    = 194,
+    MmMiniCpmV      = 195,
+    MmInternVl      = 196,
+    MmMoondream     = 197,
+    MmClipMmproj    = 198,
+    MmCogVlm        = 199,
+    MmHunyuanVl     = 200,
+    MmDeepSeek2Ocr  = 201,
+    MmPaddleOcr     = 202,
+    MmGemma3n       = 203,
+    MmMllama        = 204,
+    MmChameleon     = 205,
+// [Z10F-W4-MM-END]
+// [Z10F-W4-SPEC-BEGIN]
+    SpecEagle3          = 220,
+    SpecGemma4Assistant = 221,
+// [Z10F-W4-SPEC-END]
 };
 
 const char * arch_kind_name(ArchKind kind);
@@ -64,6 +219,13 @@ enum class FfnActivation : uint8_t {
     GeGluQuick = 3,
     ReGlu      = 4,
     SwiGluOai  = 5,
+// [Z10F-DENSE-BEGIN]
+    Gelu       = 6, // non-gated: down(gelu(up(x)))
+    ReluSqr    = 7, // non-gated: down(relu(up(x))^2)
+// [Z10F-DENSE-END]
+// [Z10F-C2-DENSE-BEGIN]
+    XIelu      = 8, // non-gated: down(ggml_xielu(up(x), alpha_n, alpha_p, beta, eps))
+// [Z10F-C2-DENSE-END]
 };
 
 enum class RopeScalingType : uint8_t {
@@ -117,6 +279,15 @@ struct MoeSpec {
     int64_t       n_expert_shared        = 0;
     bool          has_exp_probs_b        = false;
     bool          has_exp_biases         = false;
+// [Z10F-C2-DENSE-BEGIN]
+    bool          router_from_inp_l      = false;
+    bool          has_fused_shexp_up     = false;
+    int64_t       n_group_experts        = 0;
+    int64_t       n_ff_chexp             = 0;
+    float         expert_group_scale     = 1.0f;
+    std::vector<float> swiglu_clamp_exp;
+    std::vector<float> swiglu_clamp_shexp;
+// [Z10F-C2-DENSE-END]
 };
 
 // Descriptor for DeepSeek V2/V3 Multi-head Latent Attention (MLA).
@@ -129,6 +300,9 @@ struct MlaSpec {
     int64_t qk_rope_head_dim  = 0;
     int64_t qk_nope_head_dim  = 0;
     bool    has_split_kv_b    = true;
+// [Z10F-C2-DENSE-BEGIN]
+    bool    non_absorbed      = false;
+// [Z10F-C2-DENSE-END]
 };
 
 // Reusable hybrid attention / Gated DeltaNet / HyperConn / QSA / PLE-ngram specs (Z4.2).
@@ -222,6 +396,23 @@ struct LayerTensorFlags {
     bool has_moe_down_exp_bias  = false;
     bool has_mla_q_a            = false;
     bool has_mla_split_kv_b     = false;
+// [Z10F-DENSE-BEGIN]
+    bool has_attn_norm_2        = false;
+    bool has_attn_norm_2_bias   = false;
+    bool has_q_norm_bias        = false;
+    bool has_k_norm_bias        = false;
+    bool has_ffn_norm_exps      = false;
+    bool has_dense_ffn_with_moe = false;
+    bool has_attn_out_norm_as_ffn  = false;
+    bool has_attn_out_norm_as_post = false;
+    bool has_layer_out_norm_as_post = false;
+// [Z10F-DENSE-END]
+// [Z10F-C2-DENSE-BEGIN]
+    bool has_attn_gate          = false;
+    bool has_fused_shexp_up     = false;
+    bool has_mla_unsplit_kv_b   = false;
+    bool has_chexps             = false;
+// [Z10F-C2-DENSE-END]
 };
 
 using LayerBiasFlags = LayerTensorFlags;
@@ -277,6 +468,68 @@ struct ModelArchDesc {
     bool          has_attn_post_norm_only = false; // openai-moe: attn_post_norm before MoE, no ffn_norm/post_ffw_norm
     float         attn_temp_scale       = 0.0f;
     int64_t       attn_temp_floor_scale = 0;
+// [Z10F-DENSE-BEGIN]
+    float         attn_temp_offset      = 0.0f;
+    float         residual_scale        = 1.0f;
+    float         logit_scale           = 1.0f;
+    float         router_logit_softcap  = 0.0f;
+    float         max_alibi_bias        = 0.0f;
+    int64_t       moe_layer_step        = 0;
+    bool          swa_chunked           = false;
+    bool          use_pos_embd          = false;
+    bool          pos_embd_optional     = false;
+    bool          has_pos_embd          = false;
+    bool          has_tok_norm          = false;
+    bool          tok_norm_no_weight    = false; // weightless embedding RMSNorm (muse-glimmer.cpp:70)
+    float         post_norm_eps         = 0.0f;  // 0 = fallback to norm_eps (muse-glimmer.cpp:64 = 1e-8f)
+    bool          tok_embd_fallback_out = false;
+    bool          norm_no_weight        = false;
+    bool          has_output_norm       = true;
+    bool          output_norm_optional  = false;
+    bool          attn_norm_optional    = false;
+    bool          ffn_norm_optional     = false;
+    bool          parallel_residual     = false;
+    bool          parallel_uses_attn_norm = false;
+    bool          parallel_moe_from_inp = false;
+    bool          grok_moe_dense_blend  = false;
+    bool          qk_norm_no_weight     = false;
+    bool          qk_norm_after_rope    = false;
+    bool          qk_norm_optional      = false;
+    bool          qk_norm_per_head_2d   = false;
+    bool          qk_norm_layer_norm    = false;
+    bool          use_fused_ffn_up_always = false;
+    bool          attn_post_norm_after_res = false;
+    bool          ffn_use_attn_out_norm = false;
+    bool          attn_post_use_attn_out_norm = false;
+    bool          ffn_post_use_layer_out_norm = false;
+    bool          use_attn_qkv_2d_heads = false;
+    std::vector<uint8_t> use_rope_layer;
+    std::vector<int64_t> n_head_per_layer;
+    std::vector<int64_t> n_ff_per_layer;
+    std::vector<int64_t> n_ff_exp_per_layer;
+// [Z10F-DENSE-END]
+// [Z10F-C2-DENSE-BEGIN]
+    float         attn_value_scale      = 1.0f;
+    uint8_t       attn_gate_kind        = 0; // 0=none, 1=head-wise [n_embd, n_head_l], 2=dim-wise [n_embd, n_head_l*hd_k]
+    bool          attn_gate_optional    = false;
+    bool          use_wo_bias_req       = false;
+    bool          ignore_rope_freqs     = false;
+    bool          qwen1_half_ff         = false;
+    bool          moe_shared_half_blend = false;
+    bool          allow_zero_attn_or_ffn = false;
+    bool          moe_detect_by_tensor  = false;
+    bool          shexp_optional        = false;
+    bool          exp_probs_b_required  = false;
+    int64_t       n_vocab_out           = 0;
+    int64_t       n_phys_layers         = 0;
+    int64_t       n_loops               = 1;
+    bool          skip_loop_final_norm  = false;
+    std::vector<int64_t> rope_dim_per_layer;
+    std::vector<float>   xielu_alpha_n;
+    std::vector<float>   xielu_alpha_p;
+    std::vector<float>   xielu_beta;
+    std::vector<float>   xielu_eps;
+// [Z10F-C2-DENSE-END]
     RopeScalingSpec rope_scaling;
     bool          any_qkv_bias          = false;
     bool          any_wo_bias           = false;
@@ -291,6 +544,38 @@ struct ModelArchDesc {
         return (il >= 0 && il < static_cast<int64_t>(n_head_kv_per_layer.size()))
             ? n_head_kv_per_layer[static_cast<size_t>(il)] : n_head_kv;
     }
+// [Z10F-DENSE-BEGIN]
+    int64_t head_at(int64_t il) const {
+        return (il >= 0 && il < static_cast<int64_t>(n_head_per_layer.size()))
+            ? n_head_per_layer[static_cast<size_t>(il)] : n_head;
+    }
+    int64_t ff_at(int64_t il) const {
+        return (il >= 0 && il < static_cast<int64_t>(n_ff_per_layer.size()))
+            ? n_ff_per_layer[static_cast<size_t>(il)] : n_ff;
+    }
+    int64_t ff_exp_at(int64_t il) const {
+        return (il >= 0 && il < static_cast<int64_t>(n_ff_exp_per_layer.size()) &&
+                n_ff_exp_per_layer[static_cast<size_t>(il)] > 0)
+            ? n_ff_exp_per_layer[static_cast<size_t>(il)] : moe.n_ff_exp;
+    }
+    bool use_rope_at(int64_t il) const {
+        if (rope_mode == RopeMode::None) { return false; }
+        if (!use_rope_layer.empty() && il >= 0 && il < static_cast<int64_t>(use_rope_layer.size())) {
+            return use_rope_layer[static_cast<size_t>(il)] != 0;
+        }
+        return true;
+    }
+// [Z10F-DENSE-END]
+// [Z10F-C2-DENSE-BEGIN]
+    int64_t rope_dim_at(int64_t il, bool is_swa) const {
+        if (!rope_dim_per_layer.empty() && il >= 0 &&
+            il < static_cast<int64_t>(rope_dim_per_layer.size()) &&
+            rope_dim_per_layer[static_cast<size_t>(il)] > 0) {
+            return rope_dim_per_layer[static_cast<size_t>(il)];
+        }
+        return (is_swa && rope_dim_swa > 0) ? rope_dim_swa : rope_dim;
+    }
+// [Z10F-C2-DENSE-END]
 
     int64_t head_dim_k_at(int64_t il) const {
         return (il >= 0 && il < static_cast<int64_t>(head_dim_k_per_layer.size()))
@@ -315,7 +600,8 @@ struct ModelArchDesc {
                ple_ngram.is_ple_layer[static_cast<size_t>(il)] != 0;
     }
     bool is_mla_arch() const {
-        return kind == ArchKind::DeepSeek2 && mla.present;
+        return (kind == ArchKind::DeepSeek2 || kind == ArchKind::MiniCpm3 ||
+                kind == ArchKind::Mistral4) && mla.present;
     }
 
     // Composable subsystem specs
@@ -393,15 +679,77 @@ ArchValidationResult validate_mla_arch_and_tensors(
 ArchValidationResult validate_hybrid_arch_and_tensors(
     const NativeGgufModel & model,
     ModelArchDesc &         out_desc);
+// [Z10F-DENSE-BEGIN]
+const char * catalog_arch_kind_name(ArchKind kind);
+bool try_map_catalog_dense_profile(const NativeGgufModel & model, ModelArchDesc & d, std::string & err, bool & handled);
+bool try_map_catalog_moe_profile(const NativeGgufModel & model, ModelArchDesc & d, std::string & err, bool & handled);
+bool allow_catalog_partial_rope(ArchKind kind);
+bool allow_catalog_grouped_moe(const std::string & arch);
+bool catalog_moe_uses_n_ff_directly(ArchKind kind);
+ArchValidationResult finalize_catalog_arch_hparams(const NativeGgufModel & model, ModelArchDesc & d);
+ArchValidationResult finalize_catalog_moe_hparams(const NativeGgufModel & model, ModelArchDesc & d);
+// [Z10F-DENSE-END]
+// [Z10F-C2-DENSE-BEGIN]
+const char * catalog_extra_arch_kind_name(ArchKind kind);
+bool try_map_catalog_extra_profile(const NativeGgufModel & model, ModelArchDesc & d, std::string & err, bool & handled);
+bool allow_extra_partial_rope(ArchKind kind);
+bool extra_moe_uses_n_ff_directly(ArchKind kind);
+bool allow_extra_per_layer_heads(ArchKind kind);
+bool allow_extra_mla_arch(const std::string & arch);
+ArchValidationResult finalize_catalog_extra_hparams(const NativeGgufModel & model, ModelArchDesc & d);
+// [Z10F-C2-DENSE-END]
 } // namespace detail
 
 inline bool is_mla_arch(ArchKind kind) {
-    return kind == ArchKind::DeepSeek2;
+    return kind == ArchKind::DeepSeek2 || kind == ArchKind::MiniCpm3 ||
+           kind == ArchKind::Mistral4;
 }
 
 inline bool is_hybrid_arch(ArchKind kind) {
     return kind == ArchKind::Qwen35Dense || kind == ArchKind::Qwen35Moe ||
            kind == ArchKind::Qwen3Next   || kind == ArchKind::Qwen4Exp;
 }
+
+inline bool resolve_trunk_layers(const ModelMetadata & m, int64_t & out_n_layers, std::string & err_out) {
+    if (m.block_count <= 0 || m.block_count > 512) {
+        err_out = "invalid or missing " + m.architecture + ".block_count: " + std::to_string(m.block_count);
+        return false;
+    }
+    if (m.nextn_predict_layers < 0 || m.nextn_predict_layers >= m.block_count) {
+        err_out = "invalid " + m.architecture + ".nextn_predict_layers: " +
+                  std::to_string(m.nextn_predict_layers) + " for block_count=" +
+                  std::to_string(m.block_count);
+        return false;
+    }
+    out_n_layers = m.block_count - m.nextn_predict_layers;
+    return true;
+}
+
+// [Z10F-HYBRID-BEGIN]
+const char * hybrid_arch_kind_name(ArchKind kind);
+
+inline bool is_ssm_or_recurrent_primitive_arch(ArchKind kind) {
+    return kind == ArchKind::Mamba        || kind == ArchKind::Mamba2       ||
+           kind == ArchKind::Jamba        || kind == ArchKind::FalconH1     ||
+           kind == ArchKind::NemotronH    || kind == ArchKind::NemotronHMoe ||
+           kind == ArchKind::GraniteHybrid|| kind == ArchKind::Lfm2         ||
+           kind == ArchKind::Lfm2Moe      || kind == ArchKind::KimiLinear   ||
+           kind == ArchKind::Rwkv6        || kind == ArchKind::Rwkv6Qwen2   ||
+           kind == ArchKind::Rwkv7;
+}
+
+inline bool is_encoder_primitive_arch(ArchKind kind) {
+    return kind == ArchKind::Bert       || kind == ArchKind::NomicBert  ||
+           kind == ArchKind::JinaBertV2 || kind == ArchKind::ModernBert ||
+           kind == ArchKind::GritLm;
+}
+
+// Strict metadata & tensor validator for Z10-Final SSM, hybrid, RWKV, BitNet, and
+// bidirectional encoder architectures (does NOT enable Qwen2Runner dispatch; runtime
+// callers execute these through zwaan_ssm_ops / zwaan_rwkv_ops / zwaan_encoder_ops).
+ArchValidationResult validate_ssm_rwkv_bitnet_encoder_arch(
+    const NativeGgufModel & model,
+    ModelArchDesc &         out_desc);
+// [Z10F-HYBRID-END]
 
 } // namespace zwaan::native

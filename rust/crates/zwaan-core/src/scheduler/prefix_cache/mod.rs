@@ -534,6 +534,10 @@ impl PrefixRadixCache {
                 entry.retained_by_cache = true;
                 self.access_tick = self.access_tick.saturating_add(1);
                 entry.last_access_tick = self.access_tick;
+                let bs = entry.compat.block_size;
+                if self.cfg.max_cached_blocks > 0 {
+                    evicted.extend(self.ensure_capacity(0, 0, bs));
+                }
                 return (true, evicted);
             }
             entry.source_alive = false;
@@ -581,18 +585,23 @@ impl PrefixRadixCache {
     }
 
     /// Shrink retained unreferenced cache so total retained tokens stay within `max_tokens`.
+    /// Sorts eligible victims once (`O(E log E)` instead of repeated `O(E)` scans per eviction).
     pub fn evict_to_token_budget(&mut self, max_tokens: usize) -> Vec<SeqSlot> {
         let mut evicted = Vec::new();
-        while (self.telemetry.retained_tokens as usize) > max_tokens {
-            let Some(victim) = self
-                .entries
-                .values()
-                .filter(|e| e.ref_count == 0 && e.retained_by_cache)
-                .min_by_key(|e| (e.last_access_tick, e.id))
-                .map(|e| e.id)
-            else {
+        if (self.telemetry.retained_tokens as usize) <= max_tokens {
+            return evicted;
+        }
+        let mut victims: Vec<(u64, u64)> = self
+            .entries
+            .values()
+            .filter(|e| e.ref_count == 0 && e.retained_by_cache)
+            .map(|e| (e.last_access_tick, e.id))
+            .collect();
+        victims.sort_unstable();
+        for (_, victim) in victims {
+            if (self.telemetry.retained_tokens as usize) <= max_tokens {
                 break;
-            };
+            }
             if let Some(slot) = self.remove_entry_internal(victim, true) {
                 evicted.push(slot);
             }
@@ -635,25 +644,41 @@ impl PrefixRadixCache {
         block_size: u32,
     ) -> Vec<SeqSlot> {
         let add_blocks = blocks_for(add_tokens, block_size);
+        let mut cur_blocks = if self.cfg.max_cached_blocks > 0 {
+            self.current_blocks(block_size)
+        } else {
+            0
+        };
         let mut evicted = Vec::new();
-        loop {
-            let over_entries =
+        let over_entries =
+            self.entries.len().saturating_add(add_entries) > self.cfg.max_retained_entries;
+        let over_blocks = self.cfg.max_cached_blocks > 0
+            && cur_blocks.saturating_add(add_blocks) > self.cfg.max_cached_blocks;
+        if !over_entries && !over_blocks {
+            return evicted;
+        }
+        let mut victims: Vec<(u64, u64, usize)> = self
+            .entries
+            .values()
+            .filter(|e| e.ref_count == 0)
+            .map(|e| {
+                (
+                    e.last_access_tick,
+                    e.id,
+                    blocks_for(e.depth_tokens, block_size),
+                )
+            })
+            .collect();
+        victims.sort_unstable_by_key(|v| (v.0, v.1));
+        for (_, victim, v_blocks) in victims {
+            let still_over_entries =
                 self.entries.len().saturating_add(add_entries) > self.cfg.max_retained_entries;
-            let over_blocks = self.cfg.max_cached_blocks > 0
-                && self.current_blocks(block_size).saturating_add(add_blocks)
-                    > self.cfg.max_cached_blocks;
-            if !over_entries && !over_blocks {
+            let still_over_blocks = self.cfg.max_cached_blocks > 0
+                && cur_blocks.saturating_add(add_blocks) > self.cfg.max_cached_blocks;
+            if !still_over_entries && !still_over_blocks {
                 break;
             }
-            let Some(victim) = self
-                .entries
-                .values()
-                .filter(|e| e.ref_count == 0)
-                .min_by_key(|e| (e.last_access_tick, e.id))
-                .map(|e| e.id)
-            else {
-                break;
-            };
+            cur_blocks = cur_blocks.saturating_sub(v_blocks);
             if let Some(slot) = self.remove_entry_internal(victim, true) {
                 evicted.push(slot);
             }

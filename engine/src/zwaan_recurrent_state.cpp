@@ -1,6 +1,7 @@
 // Zwaan Native Hybrid Recurrent, Convolution, PLE-Conv & QSA K-Pool State Store (Z4.2 / #27).
 // Zero llama.cpp dependencies (wraps ZwaanBufferPool + libggml directly).
 
+#include "zwaan_checked_math.h"
 #include "zwaan_recurrent_state.h"
 
 #include <algorithm>
@@ -32,26 +33,9 @@ inline uint64_t fnv1a_update(uint64_t h, const void * data, size_t len) {
     return h;
 }
 
-inline bool checked_align_up(size_t v, size_t align, size_t & out) {
-    if (align <= 1) { out = v; return true; }
-    const size_t r = v % align;
-    if (r == 0) { out = v; return true; }
-    const size_t pad = align - r;
-    if (v > std::numeric_limits<size_t>::max() - pad) { return false; }
-    out = v + pad;
-    return true;
-}
-
 inline bool d2d_backup_env_enabled() {
     const char * v = std::getenv("ZWAAN_RECR_D2D_BACKUP");
     return !(v && std::strcmp(v, "0") == 0);
-}
-
-inline bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t & out) {
-    if (a == 0 || b == 0) { out = 0; return true; }
-    if (a > std::numeric_limits<uint64_t>::max() / b) { return false; }
-    out = a * b;
-    return true;
 }
 
 } // namespace
@@ -111,6 +95,10 @@ void RecurrentStateStore::destroy_locked() {
     ssm_seq_bytes_ = 0;
     ple_seq_bytes_ = 0;
     seqs_.clear();
+    tx_owns_gpu_shadow_.clear();
+    tx_active_gen_.clear();
+    tx_active_epoch_.clear();
+    shadow_meta_scratch_.clear();
     checkpoints_.clear();
     checkpoint_bytes_ = 0;
     counters_ = {};
@@ -160,7 +148,10 @@ bool RecurrentStateStore::allocate_tier_buffers_locked(
     const bool use_gpu_shadow = allow_gpu_shadow && use_gpu && cfg_.enable_tx_backups && gpu_backend_ && d2d_backup_env_enabled();
     size_t n_tensors = 0;
     for (const auto & ls : cfg_.layers) {
-        if (ls.is_recurrent) { n_tensors += use_gpu_shadow ? 4 : 2; }
+        if (ls.is_recurrent) {
+            if (ls.conv_cols * ls.conv_channels > 0) { n_tensors += use_gpu_shadow ? 2 : 1; }
+            if (ls.ssm_elems > 0)                     { n_tensors += use_gpu_shadow ? 2 : 1; }
+        }
         if (ls.is_ple_conv)  { n_tensors += use_gpu_shadow ? 2 : 1; }
         if (ls.is_qsa_kpool) { n_tensors += 1; }
     }
@@ -199,32 +190,37 @@ bool RecurrentStateStore::allocate_tier_buffers_locked(
         auto & lb = out_layers[i];
         if (ls.is_recurrent) {
             const int64_t conv_row = ls.conv_cols * ls.conv_channels;
-            if (conv_row <= 0 || ls.ssm_elems <= 0) {
+            if (conv_row < 0 || ls.ssm_elems < 0 || (conv_row == 0 && ls.ssm_elems == 0)) {
                 ggml_free(out_ctx); out_ctx = nullptr;
                 return set_err(err_out, "invalid recurrent layer dimensions at layer " + std::to_string(ls.layer_idx));
             }
-            lb.conv = ggml_new_tensor_2d(out_ctx, GGML_TYPE_F32, conv_row, cfg_.n_seq_max);
-            std::snprintf(name_buf, sizeof(name_buf), "zwaan_rc_%s-%d", tag, ls.layer_idx);
-            ggml_set_name(lb.conv, name_buf);
-            lb.conv_row_bytes = static_cast<size_t>(conv_row) * sizeof(float);
-            if (!push_tensor(lb.conv)) { ggml_free(out_ctx); out_ctx = nullptr; return false; }
-
-            lb.ssm = ggml_new_tensor_2d(out_ctx, GGML_TYPE_F32, ls.ssm_elems, cfg_.n_seq_max);
-            std::snprintf(name_buf, sizeof(name_buf), "zwaan_rs_%s-%d", tag, ls.layer_idx);
-            ggml_set_name(lb.ssm, name_buf);
-            lb.ssm_row_bytes = static_cast<size_t>(ls.ssm_elems) * sizeof(float);
-            if (!push_tensor(lb.ssm)) { ggml_free(out_ctx); out_ctx = nullptr; return false; }
-
+            if (conv_row > 0) {
+                lb.conv = ggml_new_tensor_2d(out_ctx, GGML_TYPE_F32, conv_row, cfg_.n_seq_max);
+                std::snprintf(name_buf, sizeof(name_buf), "zwaan_rc_%s-%d", tag, ls.layer_idx);
+                ggml_set_name(lb.conv, name_buf);
+                lb.conv_row_bytes = static_cast<size_t>(conv_row) * sizeof(float);
+                if (!push_tensor(lb.conv)) { ggml_free(out_ctx); out_ctx = nullptr; return false; }
+            }
+            if (ls.ssm_elems > 0) {
+                lb.ssm = ggml_new_tensor_2d(out_ctx, GGML_TYPE_F32, ls.ssm_elems, cfg_.n_seq_max);
+                std::snprintf(name_buf, sizeof(name_buf), "zwaan_rs_%s-%d", tag, ls.layer_idx);
+                ggml_set_name(lb.ssm, name_buf);
+                lb.ssm_row_bytes = static_cast<size_t>(ls.ssm_elems) * sizeof(float);
+                if (!push_tensor(lb.ssm)) { ggml_free(out_ctx); out_ctx = nullptr; return false; }
+            }
             if (use_gpu_shadow) {
-                lb.conv_bak = ggml_new_tensor_2d(out_ctx, GGML_TYPE_F32, conv_row, cfg_.n_seq_max);
-                std::snprintf(name_buf, sizeof(name_buf), "zwaan_rcb_%s-%d", tag, ls.layer_idx);
-                ggml_set_name(lb.conv_bak, name_buf);
-                if (!push_tensor(lb.conv_bak)) { ggml_free(out_ctx); out_ctx = nullptr; return false; }
-
-                lb.ssm_bak = ggml_new_tensor_2d(out_ctx, GGML_TYPE_F32, ls.ssm_elems, cfg_.n_seq_max);
-                std::snprintf(name_buf, sizeof(name_buf), "zwaan_rsb_%s-%d", tag, ls.layer_idx);
-                ggml_set_name(lb.ssm_bak, name_buf);
-                if (!push_tensor(lb.ssm_bak)) { ggml_free(out_ctx); out_ctx = nullptr; return false; }
+                if (lb.conv) {
+                    lb.conv_bak = ggml_new_tensor_2d(out_ctx, GGML_TYPE_F32, conv_row, cfg_.n_seq_max);
+                    std::snprintf(name_buf, sizeof(name_buf), "zwaan_rcb_%s-%d", tag, ls.layer_idx);
+                    ggml_set_name(lb.conv_bak, name_buf);
+                    if (!push_tensor(lb.conv_bak)) { ggml_free(out_ctx); out_ctx = nullptr; return false; }
+                }
+                if (lb.ssm) {
+                    lb.ssm_bak = ggml_new_tensor_2d(out_ctx, GGML_TYPE_F32, ls.ssm_elems, cfg_.n_seq_max);
+                    std::snprintf(name_buf, sizeof(name_buf), "zwaan_rsb_%s-%d", tag, ls.layer_idx);
+                    ggml_set_name(lb.ssm_bak, name_buf);
+                    if (!push_tensor(lb.ssm_bak)) { ggml_free(out_ctx); out_ctx = nullptr; return false; }
+                }
             }
         }
         if (ls.is_ple_conv) {
@@ -300,17 +296,21 @@ bool RecurrentStateStore::allocate_tier_buffers_locked(
     return true;
 }
 
-bool RecurrentStateStore::copy_seq_shadow_locked(int32_t seq_id, bool save_to_shadow, std::string * err_out) {
+bool RecurrentStateStore::copy_seq_shadow_locked(
+        int32_t seq_id, bool save_to_shadow, std::string * err_out, bool sync_ops) {
     if (seq_id < 0 || seq_id >= cfg_.n_seq_max) {
         return set_err(err_out, "seq_id out of range for shadow copy");
     }
     if (!gpu_backend_ || !d2d_backup_active_) {
         return set_err(err_out, "GPU shadow backup not active");
     }
-    // Temporary header-only context for per-row views (zero device/host buffer allocation).
+    // Reusable header-only arena for per-row views (zero per-step heap or device allocation).
     const size_t n_views = layers_.size() * 6u + 4u;
-    std::vector<uint8_t> meta(ggml_tensor_overhead() * n_views + 1024u);
-    ggml_init_params gp{meta.size(), meta.data(), true};
+    const size_t meta_need = ggml_tensor_overhead() * n_views + 1024u;
+    if (shadow_meta_scratch_.size() < meta_need) {
+        shadow_meta_scratch_.resize(meta_need);
+    }
+    ggml_init_params gp{meta_need, shadow_meta_scratch_.data(), true};
     ggml_context * vctx = ggml_init(gp);
     if (!vctx) {
         return set_err(err_out, "ggml_init failed for recurrent shadow view");
@@ -329,7 +329,7 @@ bool RecurrentStateStore::copy_seq_shadow_locked(int32_t seq_id, bool save_to_sh
             ggml_backend_tensor_copy_async(gpu_backend_, gpu_backend_, s_bak, s_live);
         }
     };
-    if (!save_to_shadow) {
+    if (!save_to_shadow && sync_ops) {
         ggml_backend_synchronize(gpu_backend_);
     }
     for (const auto & lb : layers_) {
@@ -337,7 +337,7 @@ bool RecurrentStateStore::copy_seq_shadow_locked(int32_t seq_id, bool save_to_sh
         copy_pair(lb.ssm, lb.ssm_bak, lb.ssm_row_bytes);
         copy_pair(lb.ple_conv, lb.ple_bak, lb.ple_row_bytes);
     }
-    if (!save_to_shadow) {
+    if (!save_to_shadow && sync_ops) {
         ggml_backend_synchronize(gpu_backend_);
     }
     ggml_free(vctx);
@@ -430,6 +430,9 @@ RecurrentStatus RecurrentStateStore::allocate(
     d2d_backup_active_ = has_shadow;
 
     seqs_.resize(static_cast<size_t>(cfg_.n_seq_max));
+    tx_owns_gpu_shadow_.assign(static_cast<size_t>(cfg_.n_seq_max), 0u);
+    tx_active_gen_.assign(static_cast<size_t>(cfg_.n_seq_max), 0u);
+    tx_active_epoch_.assign(static_cast<size_t>(cfg_.n_seq_max), 0u);
     seqs_[0].active = true;
     seqs_[0].gen    = 1;
     seqs_[0].n_used = 0;
@@ -593,6 +596,9 @@ RecurrentStatus RecurrentStateStore::destroy_seq(int32_t seq_id, std::string * e
     sq.n_used = 0;
     sq.isolation_domain.clear();
     sq.token_ids.clear();
+    tx_owns_gpu_shadow_[static_cast<size_t>(seq_id)] = 0u;
+    tx_active_gen_[static_cast<size_t>(seq_id)] = 0u;
+    tx_active_epoch_[static_cast<size_t>(seq_id)] = 0u;
     return RecurrentStatus::Ok;
 }
 
@@ -606,6 +612,9 @@ RecurrentStatus RecurrentStateStore::reset_seq(int32_t seq_id, std::string * err
     sq.gen = next_gen(sq.gen);
     sq.n_used = 0;
     sq.token_ids.clear();
+    tx_owns_gpu_shadow_[static_cast<size_t>(seq_id)] = 0u;
+    tx_active_gen_[static_cast<size_t>(seq_id)] = 0u;
+    tx_active_epoch_[static_cast<size_t>(seq_id)] = 0u;
     return RecurrentStatus::Ok;
 }
 
@@ -623,6 +632,9 @@ RecurrentStatus RecurrentStateStore::clear_all(std::string * err_out) {
         seqs_[s].token_ids.clear();
         seqs_[s].gen = next_gen(seqs_[s].gen);
     }
+    std::fill(tx_owns_gpu_shadow_.begin(), tx_owns_gpu_shadow_.end(), uint8_t{0});
+    std::fill(tx_active_gen_.begin(), tx_active_gen_.end(), uint32_t{0});
+    std::fill(tx_active_epoch_.begin(), tx_active_epoch_.end(), uint64_t{0});
     (void)err_out;
     return RecurrentStatus::Ok;
 }
@@ -680,6 +692,10 @@ RecurrentStatus RecurrentStateStore::prepare_batch_write(
         return RecurrentStatus::InternalError;
     }
     if (n_tokens == 0) { plan.ok = true; return RecurrentStatus::Ok; }
+    if (!tokens || !positions) {
+        plan.error = "null tokens or positions pointer in recurrent batch";
+        return RecurrentStatus::InvalidArgument;
+    }
 
     std::unordered_map<int32_t, size_t> seq_idx;
     std::vector<int32_t> expected_pos(static_cast<size_t>(cfg_.n_seq_max), 0);
@@ -714,15 +730,27 @@ RecurrentStatus RecurrentStateStore::prepare_batch_write(
     }
 
     if (cfg_.enable_tx_backups && !skip_tx_backups) {
+        const bool gpu_shadow = (active_tier_ == KvTier::Gpu && d2d_backup_active_ && gpu_backend_);
         plan.backups.reserve(plan.touched_seqs.size());
         for (int32_t s : plan.touched_seqs) {
+            const size_t su = static_cast<size_t>(s);
             RecurrentBatchBackup bk;
             bk.seq_id = s;
-            bk.prev_n_used = seqs_[static_cast<size_t>(s)].n_used;
-            bk.prev_tok_len = seqs_[static_cast<size_t>(s)].token_ids.size();
+            bk.prev_n_used = seqs_[su].n_used;
+            bk.prev_tok_len = seqs_[su].token_ids.size();
+            const bool outer_owns_tx =
+                su < tx_active_gen_.size() &&
+                tx_active_gen_[su] == seqs_[su].gen &&
+                tx_active_epoch_[su] == tier_epoch_ &&
+                (gpu_shadow ? (tx_owns_gpu_shadow_[su] != 0u) : (tx_owns_gpu_shadow_[su] == 0u));
+            if (outer_owns_tx) {
+                bk.outer_tx_owned = true;
+                plan.backups.push_back(std::move(bk));
+                continue;
+            }
             std::string rerr;
-            if (active_tier_ == KvTier::Gpu && d2d_backup_active_ && gpu_backend_) {
-                if (!copy_seq_shadow_locked(s, /*save_to_shadow=*/true, &rerr)) {
+            if (gpu_shadow) {
+                if (!copy_seq_shadow_locked(s, /*save_to_shadow=*/true, &rerr, /*sync_ops=*/false)) {
                     sync_gpu_locked();
                     plan.backups.clear();
                     plan.error = rerr;
@@ -786,8 +814,11 @@ RecurrentStatus RecurrentStateStore::abort_batch_write(RecurrentBatchPlan & plan
             set_err(err_out, "stale sequence generation during recurrent batch rollback");
             return RecurrentStatus::InternalError;
         }
+        if (bk.outer_tx_owned) {
+            continue;
+        }
         if (bk.on_gpu_shadow) {
-            if (!copy_seq_shadow_locked(bk.seq_id, /*save_to_shadow=*/false, err_out)) {
+            if (!copy_seq_shadow_locked(bk.seq_id, /*save_to_shadow=*/false, err_out, /*sync_ops=*/true)) {
                 return RecurrentStatus::InternalError;
             }
         } else if (!write_seq_bytes_locked(bk.seq_id, bk.conv_bytes, bk.ssm_bytes, bk.ple_bytes, err_out)) {
@@ -801,6 +832,92 @@ RecurrentStatus RecurrentStateStore::abort_batch_write(RecurrentBatchPlan & plan
     }
     plan.backups.clear();
     return RecurrentStatus::Ok;
+}
+
+bool RecurrentStateStore::has_qsa_kpool_capacity(uint64_t required_rows) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!allocated_) { return false; }
+    bool any_qsa = false;
+    for (const auto & lb : layers_) {
+        if (!lb.qsa_kpool) { continue; }
+        any_qsa = true;
+        if (lb.qsa_kpool->ne[1] < 0 || required_rows > static_cast<uint64_t>(lb.qsa_kpool->ne[1])) {
+            return false;
+        }
+    }
+    return any_qsa || required_rows == 0;
+}
+
+RecurrentStatus RecurrentStateStore::copy_qsa_kpool_rows_locked(
+        uint32_t      src_row_start,
+        uint32_t      dst_row_start,
+        uint32_t      n_rows,
+        std::string * err_out) {
+    if (n_rows == 0 || src_row_start == dst_row_start) { return RecurrentStatus::Ok; }
+    if (!allocated_) {
+        set_err(err_out, "recurrent store not allocated for QSA k-pool copy");
+        return RecurrentStatus::InternalError;
+    }
+    const uint64_t src_end = static_cast<uint64_t>(src_row_start) + n_rows;
+    const uint64_t dst_end = static_cast<uint64_t>(dst_row_start) + n_rows;
+    for (const auto & lb : layers_) {
+        if (!lb.qsa_kpool) { continue; }
+        const uint64_t cap = lb.qsa_kpool->ne[1] > 0 ? static_cast<uint64_t>(lb.qsa_kpool->ne[1]) : 0u;
+        if (src_end > cap || dst_end > cap) {
+            set_err(err_out, "QSA k-pool COW copy row range out of bounds");
+            return RecurrentStatus::InvalidArgument;
+        }
+    }
+    sync_gpu_locked();
+    ggml_context * vctx = nullptr;
+    std::vector<uint8_t> meta;
+    if (active_tier_ == KvTier::Gpu && gpu_backend_) {
+        const size_t n_views = layers_.size() * 2u + 4u;
+        meta.resize(ggml_tensor_overhead() * n_views + 1024u);
+        ggml_init_params gp{meta.size(), meta.data(), true};
+        vctx = ggml_init(gp);
+        if (!vctx) {
+            set_err(err_out, "ggml_init failed for QSA k-pool GPU COW copy");
+            return RecurrentStatus::InternalError;
+        }
+    }
+    std::vector<uint8_t> bounce;
+    for (const auto & lb : layers_) {
+        if (!lb.qsa_kpool) { continue; }
+        const size_t row_bytes = lb.qsa_kpool->nb[1];
+        const size_t src_off = static_cast<size_t>(src_row_start) * row_bytes;
+        const size_t dst_off = static_cast<size_t>(dst_row_start) * row_bytes;
+        const size_t nbytes  = static_cast<size_t>(n_rows) * row_bytes;
+        if (active_tier_ == KvTier::Host && lb.qsa_kpool->data) {
+            auto * base = static_cast<uint8_t *>(lb.qsa_kpool->data);
+            std::memmove(base + dst_off, base + src_off, nbytes);
+        } else if (vctx && gpu_backend_ && lb.qsa_kpool->buffer &&
+                   !ggml_backend_buffer_is_host(lb.qsa_kpool->buffer)) {
+            ggml_tensor * sv = ggml_view_2d(vctx, lb.qsa_kpool, lb.qsa_kpool->ne[0], n_rows, row_bytes, src_off);
+            ggml_tensor * dv = ggml_view_2d(vctx, lb.qsa_kpool, lb.qsa_kpool->ne[0], n_rows, row_bytes, dst_off);
+            sv->buffer = lb.qsa_kpool->buffer;
+            dv->buffer = lb.qsa_kpool->buffer;
+            ggml_backend_tensor_copy_async(gpu_backend_, gpu_backend_, sv, dv);
+        } else {
+            bounce.resize(nbytes);
+            ggml_backend_tensor_get(lb.qsa_kpool, bounce.data(), src_off, nbytes);
+            ggml_backend_tensor_set(lb.qsa_kpool, bounce.data(), dst_off, nbytes);
+        }
+    }
+    if (vctx && gpu_backend_) {
+        ggml_backend_synchronize(gpu_backend_);
+        ggml_free(vctx);
+    }
+    return RecurrentStatus::Ok;
+}
+
+RecurrentStatus RecurrentStateStore::copy_qsa_kpool_rows(
+        uint32_t      src_row_start,
+        uint32_t      dst_row_start,
+        uint32_t      n_rows,
+        std::string * err_out) {
+    std::lock_guard<std::mutex> lk(mu_);
+    return copy_qsa_kpool_rows_locked(src_row_start, dst_row_start, n_rows, err_out);
 }
 
 

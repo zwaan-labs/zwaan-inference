@@ -519,6 +519,14 @@ void test_chat_templates() {
     check_tmpl("mistral-v3", "[INST] ", "mistral-v3");
     check_tmpl("mistral-v7", "[SYSTEM_PROMPT] ", "mistral-v7");
     check_tmpl("olmo", "<|assistant|>\nSelam!<eos>\n", "olmo");
+    {
+        std::string olmo_out;
+        auto ro = detail::render_chat_template("", "olmo", "<bos>", "<eos>", msgs, true, olmo_out);
+        const std::string suffix = "<|assistant|>";
+        CHECK(ro.ok && olmo_out.size() >= suffix.size() &&
+              olmo_out.compare(olmo_out.size() - suffix.size(), suffix.size(), suffix) == 0,
+              "Z10B-55 olmo add_assistant has no trailing newline");
+    }
     check_tmpl("phi3", "<|user|>\nMerhaba<|end|>\n", "phi3");
     check_tmpl("phi4", "<|im_start|>assistant<|im_sep|>", "phi4");
     check_tmpl("deepseek3", "<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>", "deepseek3");
@@ -537,6 +545,8 @@ void test_chat_templates() {
           "reject arbitrary Jinja override");
     CHECK(!detail::render_chat_template("", "my_custom_unknown_fmt", "", "", msgs, true, out).ok,
           "reject unknown override name");
+    CHECK(!detail::render_chat_template("", "bogus<|im_start|>partial", "", "", msgs, true, out).ok,
+          "Z10B-10 reject partial ChatML override missing <|im_end|>");
     CHECK(!detail::render_chat_template("{% if foo %}bar{% endif %}", "", "", "", msgs, true, out).ok,
           "reject unknown model Jinja template");
     CHECK(!detail::render_chat_template("", "", "", "", msgs, true, out).ok,

@@ -1,6 +1,7 @@
 # Zwaan Inference `v0.1.0-alpha.2` — Public Launch Drafts
 
-> **Status:** Draft copy only. **Do NOT post until `v0.1.0-alpha.2` is tagged, published, and explicitly approved by maintainers.**
+> **ARCHIVED HISTORICAL DRAFT — SUPERSEDED.** Retained solely for provenance of the `v0.1.0-alpha.2` launch era (`35` symbols, Qwen2-only). For current drafts, see [`docs/visibility-drafts/community-announcements.md`](../visibility-drafts/community-announcements.md) and [`docs/releases/v0.1.0-draft.md`](../releases/v0.1.0-draft.md).
+> **Status:** Historical draft copy only. **Do NOT post.**
 > **Evidence rules:** Every performance claim below traces directly to [`docs/measurements/v3-integration/v3_integration_perf_gate.json`](../measurements/v3-integration/v3_integration_perf_gate.json) and [`docs/measurements/g3p-perf-sprint/G3P_FINAL_REPORT.md`](../measurements/g3p-perf-sprint/G3P_FINAL_REPORT.md). No general speed claims over `llama.cpp`, no unverified hardware claims, and explicit scope disclosure throughout.
 
 ---

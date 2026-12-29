@@ -541,9 +541,16 @@ fn plan_launch_once(
         .as_deref()
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false)
-        || std::env::var("ARGUS_VOC_DIR")
+        || std::env::var("ZWAAN_VOC_DIR")
             .map(|v| !v.trim().is_empty())
-            .unwrap_or(false);
+            .unwrap_or(false)
+        || std::env::var("ARGUS_VOC_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .is_some_and(|_| {
+                tracing::warn!("ARGUS_VOC_DIR is deprecated; use ZWAAN_VOC_DIR instead");
+                true
+            });
     let enable_embeddings = placement.embeddings_only || cfg.embeddings || has_voc;
     let effective_pooling = if placement.embeddings_only {
         placement.default_pooling.as_deref().or(Some("mean"))

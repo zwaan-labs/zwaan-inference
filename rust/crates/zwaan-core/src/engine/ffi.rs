@@ -494,8 +494,9 @@ pub struct ZwaanEngineSymbols {
     _lib: Library,
 }
 
-// Safety: `ZwaanEngineSymbols` holds immutable function pointers into a loaded shared library.
+// SAFETY: `ZwaanEngineSymbols` holds immutable function pointers into a loaded shared library.
 unsafe impl Send for ZwaanEngineSymbols {}
+// SAFETY: `ZwaanEngineSymbols` holds immutable function pointers into a loaded shared library.
 unsafe impl Sync for ZwaanEngineSymbols {}
 
 impl ZwaanEngineSymbols {
@@ -545,6 +546,7 @@ impl ZwaanEngineSymbols {
                 // lookup is restricted to explicit opt-in `Reference` transition loads.
                 let found = unsafe { lib.get($zwaan) }.or_else(|e| {
                     if allow_legacy {
+                        // SAFETY: `allow_legacy` is only true for explicit `Reference` backend loads.
                         unsafe { lib.get($legacy) }
                     } else {
                         Err(e)
@@ -570,11 +572,13 @@ impl ZwaanEngineSymbols {
         }
         macro_rules! opt_sym {
             ($zwaan:literal) => {
+                // SAFETY: Symbol signature matches the frozen C99 ABI declaration in `include/zwaan_engine.h`.
                 unsafe { lib.get($zwaan) }.ok().map(|s| *s)
             };
         }
         let engine_abi_version: unsafe extern "C" fn() -> u32 =
             sym!(b"zwaan_engine_abi_version\0", b"argus_engine_abi_version\0");
+        // SAFETY: `engine_abi_version` is a pure symbol resolved from the loaded Zwaan shared library returning `u32`.
         let abi = unsafe { engine_abi_version() };
         if abi != ZWAAN_ENGINE_ABI_VERSION {
             return Err(format!(
@@ -657,7 +661,7 @@ impl ZwaanEngineSymbols {
             kv_migrate_seq: opt_sym!(b"zwaan_kv_migrate_seq\0"),
             context_get_exec_stats: opt_sym!(b"zwaan_context_get_exec_stats\0"),
             tokenize: sym!(b"zwaan_tokenize\0", b"argus_tokenize\0"),
-            token_to_piece: sym!(b"zwaan_token_to_piece\0", b"zwaan_token_to_piece\0"),
+            token_to_piece: sym!(b"zwaan_token_to_piece\0", b"argus_token_to_piece\0"),
             detokenize: sym!(b"zwaan_detokenize\0", b"argus_detokenize\0"),
             token_is_eog: sym!(b"zwaan_token_is_eog\0", b"argus_token_is_eog\0"),
             apply_chat_template: sym!(

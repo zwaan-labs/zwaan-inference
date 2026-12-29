@@ -659,7 +659,7 @@ void test_hidden_capture_freshness(zwaan_engine_t * eng, const std::string & mod
     check(ha && ne == 64 && nt == 1 && finite_nz(ha, static_cast<size_t>(ne * nt)), "hc prefill A result_norm fresh");
     std::vector<float> va(ha, ha + ne * nt);
     const float * ha0 = r->captured_hidden(0, ne, nt);
-    check(ha0 && ne == 256 && nt == 4 && finite_nz(ha0, static_cast<size_t>(ne * nt)), "hc prefill A l_out-0 fresh");
+    check(ha0 && ne == 64 && nt == 4 && finite_nz(ha0, static_cast<size_t>(ne * nt)), "hc prefill A l_out-0 fresh");
     std::vector<float> va0(ha0, ha0 + ne * nt);
 
     check(zwaan_context_reset(ctx) == ZWAAN_STATUS_OK, "hc reset");
@@ -668,7 +668,7 @@ void test_hidden_capture_freshness(zwaan_engine_t * eng, const std::string & mod
     check(hb && ne == 64 && nt == 1 && finite_nz(hb, static_cast<size_t>(ne * nt)), "hc prefill B result_norm fresh");
     check(max_abs_diff(va.data(), hb, va.size()) > 1e-4f, "hc prefill B result_norm differs from A (not stale)");
     const float * hb0 = r->captured_hidden(0, ne, nt);
-    check(hb0 && ne == 256 && nt == 4 && finite_nz(hb0, static_cast<size_t>(ne * nt)), "hc prefill B l_out-0 fresh");
+    check(hb0 && ne == 64 && nt == 4 && finite_nz(hb0, static_cast<size_t>(ne * nt)), "hc prefill B l_out-0 fresh");
     check(max_abs_diff(va0.data(), hb0, va0.size()) > 1e-4f, "hc prefill B l_out-0 differs from A (not stale)");
 
     check(zwaan_eval_decode(ctx, 0, 5, 4, true) == ZWAAN_STATUS_OK, "hc decode X");

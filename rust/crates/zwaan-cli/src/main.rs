@@ -21,8 +21,27 @@ use clap::Parser;
 use cli::{Cli, Commands};
 use zwaan_core::config::{default_config_path, runtime_dir};
 
-#[tokio::main]
-async fn main() {
+fn run_async<F, Fut>(make_fut: F) -> i32
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = i32>,
+{
+    std::thread::Builder::new()
+        .name("zwaan-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("build tokio runtime");
+            rt.block_on(make_fut())
+        })
+        .expect("spawn zwaan runtime thread")
+        .join()
+        .unwrap_or(1)
+}
+
+fn main() {
     let cli = Cli::parse();
     let rt_dir = cli.runtime_dir.unwrap_or_else(runtime_dir);
     let cfg_path = cli.config.unwrap_or_else(|| {
@@ -108,7 +127,7 @@ async fn main() {
             store_path,
             out,
             json: as_json,
-        } => {
+        } => run_async(move || {
             tuner::run_tune(tuner::TuneOptions {
                 cfg_path,
                 repo_root,
@@ -124,17 +143,16 @@ async fn main() {
                 out_path: out,
                 as_json,
             })
-            .await
-        }
+        }),
         Commands::Profile {
             url,
             api_token,
             reset,
             reset_expert_stats,
             json,
-        } => {
+        } => run_async(move || async move {
             dispatch::cmd_profile(&cfg_path, url, api_token, reset, reset_expert_stats, json).await
-        }
+        }),
         Commands::Bench {
             url,
             api_token,
@@ -158,7 +176,7 @@ async fn main() {
             load_mode,
             out,
             json: as_json,
-        } => {
+        } => run_async(move || {
             dispatch::cmd_bench(dispatch::BenchCmdArgs {
                 cfg_path,
                 repo_root,
@@ -185,8 +203,7 @@ async fn main() {
                 out,
                 as_json,
             })
-            .await
-        }
+        }),
         Commands::Replay {
             train,
             eval,
@@ -219,8 +236,12 @@ async fn main() {
             allow_wake,
             json,
         ),
-        Commands::Ps { json } => dispatch::cmd_ps(&rt_dir, &cfg_path, json).await,
-        Commands::Status { json } => dispatch::cmd_status(&rt_dir, &cfg_path, json).await,
+        Commands::Ps { json } => {
+            run_async(move || async move { dispatch::cmd_ps(&rt_dir, &cfg_path, json).await })
+        }
+        Commands::Status { json } => {
+            run_async(move || async move { dispatch::cmd_status(&rt_dir, &cfg_path, json).await })
+        }
         Commands::Logs { service, lines } => dispatch::cmd_logs(&rt_dir, &service, lines),
         Commands::Chat {
             prompt,
@@ -236,7 +257,7 @@ async fn main() {
             engine,
             engine_backend,
             model,
-        } => {
+        } => run_async(move || {
             dispatch::cmd_chat(dispatch::ChatCmdArgs {
                 cfg_path,
                 prompt,
@@ -253,8 +274,7 @@ async fn main() {
                 engine_backend,
                 model,
             })
-            .await
-        }
+        }),
         Commands::Stop => dispatch::cmd_stop(&rt_dir),
         Commands::Restart => dispatch::cmd_restart(&rt_dir, &cfg_path),
         Commands::Start {
@@ -292,7 +312,7 @@ async fn main() {
             foreground,
             engine,
             engine_backend,
-        } => {
+        } => run_async(move || {
             dispatch::cmd_start(dispatch::StartCmdArgs {
                 rt_dir,
                 cfg_path,
@@ -331,8 +351,7 @@ async fn main() {
                 engine,
                 engine_backend,
             })
-            .await
-        }
+        }),
     };
 
     std::process::exit(code);

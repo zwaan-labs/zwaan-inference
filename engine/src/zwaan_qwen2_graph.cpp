@@ -349,11 +349,23 @@ bool Qwen2Runner::build_graph(
     // Gemma 4 KV-shared layers (il >= n_layer_kv_from_start) never write KV cache,
     // so prune non-output rows before the first shared layer (matching llama.cpp gemma4.cpp:241-255).
     // Safely disabled when full-prompt logits are requested (n_outputs == n_tokens) or n_outputs == 0.
+    bool cap_needs_shared_rows = false;
+    if (hidden_capture_enabled_) {
+        for (int32_t lid : hidden_capture_layers_) {
+            if (lid == static_cast<int32_t>(HiddenTapId::PreNormFinal) ||
+                lid == static_cast<int32_t>(HiddenTapId::HyperConnResidual) ||
+                lid >= arch.n_layer_kv_from_start - 1) {
+                cap_needs_shared_rows = true;
+                break;
+            }
+        }
+    }
     const bool prune_shared =
         (arch.kind == ArchKind::Gemma4Dense || arch.kind == ArchKind::Gemma4Moe) &&
         arch.n_layer_kv_from_start > 0 &&
         arch.n_layer_kv_from_start < arch.n_layers &&
-        slice_last_layer;
+        slice_last_layer &&
+        !cap_needs_shared_rows;
     ggml_tensor * inp_out_id = nullptr;
     if (slice_last_layer) {
         inp_out_id = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_outputs);

@@ -453,12 +453,14 @@ ArchValidationResult extract_and_validate_arch(
     int64_t eff_head_count = meta.head_count;
     int64_t eff_head_count_kv = meta.head_count_kv;
     int64_t eff_ff_len = meta.feed_forward_length;
+    if (eff_ff_len <= 0) {
+        if (auto fa = model.kv_i64_array(meta.architecture + ".feed_forward_length"); fa && !fa->empty()) {
+            for (int64_t v : *fa) { if (v > 0) { eff_ff_len = v; break; } }
+        }
+    }
     if (is_openelm) {
         if (auto ha = model.kv_i64_array(meta.architecture + ".attention.head_count"); ha && !ha->empty()) {
             for (int64_t v : *ha) { if (v > 0) { eff_head_count = v; break; } }
-        }
-        if (auto fa = model.kv_i64_array(meta.architecture + ".feed_forward_length"); fa && !fa->empty()) {
-            for (int64_t v : *fa) { if (v > 0) { eff_ff_len = v; break; } }
         }
         if (!meta.head_count_kv_per_layer.empty()) {
             for (int64_t v : meta.head_count_kv_per_layer) { if (v > 0) { eff_head_count_kv = v; break; } }
@@ -529,7 +531,7 @@ ArchValidationResult extract_and_validate_arch(
         out_desc.moe.n_ff_exp      = n_ff_exp;
         out_desc.moe.n_ff_shexp    = meta.expert_shared_ffn_length > 0
             ? meta.expert_shared_ffn_length
-            : (out_desc.moe.has_shared_expert ? meta.feed_forward_length : 0);
+            : (out_desc.moe.has_shared_expert ? eff_ff_len : 0);
         if (meta.has_expert_weights_norm) {
             out_desc.moe.norm_weights = meta.expert_weights_norm;
         }
@@ -741,6 +743,21 @@ ArchValidationResult extract_and_validate_arch(
         return w4_r;
     }
 // [Z10F-W4-DENSE-END]
+    if (out_desc.n_ff_per_layer.empty()) {
+        if (auto fa = model.kv_i64_array(meta.architecture + ".feed_forward_length")) {
+            if (static_cast<int64_t>(fa->size()) != out_desc.n_layers &&
+                static_cast<int64_t>(fa->size()) != meta.block_count) {
+                return fail_arch(meta.architecture + ".feed_forward_length array length mismatch vs block_count");
+            }
+            out_desc.n_ff_per_layer.assign(fa->begin(), fa->begin() + out_desc.n_layers);
+            for (int64_t il = 0; il < out_desc.n_layers; ++il) {
+                const int64_t nff = out_desc.n_ff_per_layer[static_cast<size_t>(il)];
+                if (nff < 0 || (!out_desc.allow_zero_attn_or_ffn && nff == 0 && !out_desc.moe.enabled)) {
+                    return fail_arch(meta.architecture + " invalid per-layer feed_forward_length at layer " + std::to_string(il));
+                }
+            }
+        }
+    }
     out_desc.ple_dim = is_gemma4_any ? meta.embd_length_per_layer : 0;
     if (is_gemma4_any) {
         if (!meta.head_count_kv_per_layer.empty()) {
@@ -779,13 +796,20 @@ ArchValidationResult extract_and_validate_arch(
             return fail_arch("gemma4 requires n_layers - shared_kv_layers >= 2");
         }
         for (int64_t il = out_desc.n_layer_kv_from_start; il < out_desc.n_layers; ++il) {
-            const int32_t src =
-                static_cast<int32_t>(out_desc.n_layer_kv_from_start - (out_desc.is_swa_layer[static_cast<size_t>(il)] ? 2 : 1));
-            if (src < 0 || src >= il || out_desc.kv_source_layer[static_cast<size_t>(src)] >= 0) {
+            int32_t src = -1;
+            const uint8_t want_swa = out_desc.is_swa_layer[static_cast<size_t>(il)];
+            for (int64_t cand = out_desc.n_layer_kv_from_start - 1; cand >= 0; --cand) {
+                if (out_desc.is_swa_layer[static_cast<size_t>(cand)] == want_swa &&
+                    out_desc.kv_source_layer[static_cast<size_t>(cand)] < 0) {
+                    src = static_cast<int32_t>(cand);
+                    break;
+                }
+            }
+            if (src < 0 || src >= il) {
                 return fail_arch("gemma4 shared_kv_layers maps layer " + std::to_string(il) +
                                  " to invalid KV source layer " + std::to_string(src));
             }
-            if (out_desc.is_swa_layer[static_cast<size_t>(src)] != out_desc.is_swa_layer[static_cast<size_t>(il)] ||
+            if (out_desc.n_head_kv_per_layer[static_cast<size_t>(src)] != out_desc.n_head_kv_per_layer[static_cast<size_t>(il)] ||
                 out_desc.head_dim_k_per_layer[static_cast<size_t>(src)] != out_desc.head_dim_k_per_layer[static_cast<size_t>(il)] ||
                 out_desc.head_dim_v_per_layer[static_cast<size_t>(src)] != out_desc.head_dim_v_per_layer[static_cast<size_t>(il)]) {
                 return fail_arch("gemma4 shared_kv_layers source/target mismatch at layer " + std::to_string(il) +

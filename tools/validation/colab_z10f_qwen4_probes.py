@@ -58,8 +58,8 @@ static double ms_between(Clk::time_point a, Clk::time_point b) {
 }
 int main(int argc, char ** argv) {
     const char * mp = nullptr; int ngl = 99, n_ctx = 512, n_pp = 64, n_gen = 32, n_thr = 4, topk = 0;
-    int op_offload_arg = -1;
-    bool cpu_moe = false;
+    int op_offload_arg = -1, n_trials = 1;
+    bool cpu_moe = false, do_warmup = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--model") && i + 1 < argc) mp = argv[++i];
         else if (!std::strcmp(argv[i], "--ngl") && i + 1 < argc) ngl = std::atoi(argv[++i]);
@@ -69,6 +69,8 @@ int main(int argc, char ** argv) {
         else if (!std::strcmp(argv[i], "--threads") && i + 1 < argc) n_thr = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--op-offload") && i + 1 < argc) op_offload_arg = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--dump-logits-topk") && i + 1 < argc) topk = std::atoi(argv[++i]);
+        else if (!std::strcmp(argv[i], "--trials") && i + 1 < argc) n_trials = std::max(1, std::atoi(argv[++i]));
+        else if (!std::strcmp(argv[i], "--warmup")) do_warmup = true;
         else if (!std::strcmp(argv[i], "--cpu-moe")) cpu_moe = true;
     }
     if (!mp) return 2;
@@ -110,40 +112,88 @@ int main(int argc, char ** argv) {
         }
         return v;
     };
-    auto t0 = Clk::now();
-    if (llama_decode(ctx, llama_batch_get_one(prompt.data(), n_pp)) != 0) return 1;
-    auto t_pp = Clk::now();
+    struct PassRes {
+        bool ok = false;
+        double ttft_ms = 0.0, pp_tps = 0.0, dec_tps = 0.0;
+        std::vector<int32_t> gen;
+        std::vector<std::vector<std::pair<float, int32_t>>> topks;
+    };
     auto argmax = [&](const float * l) -> int32_t {
         int32_t b = 0; float bv = -INFINITY;
         for (int32_t i = 0; i < nv; ++i) if (std::isfinite(l[i]) && l[i] > bv) { bv = l[i]; b = i; }
         return b;
     };
-    const float * l0 = llama_get_logits_ith(ctx, n_pp - 1);
-    std::vector<std::vector<std::pair<float, int32_t>>> topks;
-    if (topk > 0) topks.push_back(get_topk(l0));
-    int32_t tok = argmax(l0);
-    std::vector<int32_t> gen; gen.push_back(tok);
-    auto td0 = Clk::now();
-    for (int g = 1; g < n_gen; ++g) {
-        if (llama_decode(ctx, llama_batch_get_one(&tok, 1)) != 0) break;
-        const float * lg = llama_get_logits_ith(ctx, 0);
-        if (topk > 0) topks.push_back(get_topk(lg));
-        tok = argmax(lg); gen.push_back(tok);
+    auto run_pass = [&](const char * pass_lbl, bool capture_topk) -> PassRes {
+        PassRes pr;
+        llama_memory_clear(llama_get_memory(ctx), true);
+        auto t0 = Clk::now();
+        if (llama_decode(ctx, llama_batch_get_one(prompt.data(), n_pp)) != 0) return pr;
+        auto t_pp = Clk::now();
+        const float * l0 = llama_get_logits_ith(ctx, n_pp - 1);
+        if (capture_topk && topk > 0) pr.topks.push_back(get_topk(l0));
+        int32_t tok = argmax(l0);
+        pr.gen.push_back(tok);
+        auto td0 = Clk::now();
+        for (int g = 1; g < n_gen; ++g) {
+            if (llama_decode(ctx, llama_batch_get_one(&tok, 1)) != 0) break;
+            const float * lg = llama_get_logits_ith(ctx, 0);
+            if (capture_topk && topk > 0) pr.topks.push_back(get_topk(lg));
+            tok = argmax(lg); pr.gen.push_back(tok);
+            if ((g % 16) == 0 || g + 1 == n_gen) {
+                std::fprintf(stderr, "[llama_probe] pass=%s step=%d/%d\n", pass_lbl, g + 1, n_gen);
+                std::fflush(stderr);
+            }
+        }
+        auto td1 = Clk::now();
+        pr.ttft_ms = ms_between(t0, t_pp);
+        double dec_ms = ms_between(td0, td1);
+        pr.pp_tps = (n_pp * 1000.0) / (pr.ttft_ms > 1e-6 ? pr.ttft_ms : 1e-6);
+        pr.dec_tps = pr.gen.size() > 1 ? ((pr.gen.size() - 1) * 1000.0) / (dec_ms > 1e-6 ? dec_ms : 1e-6) : 0.0;
+        pr.ok = true;
+        std::fprintf(stderr, "[llama_probe] pass=%s done gen=%zu dec_tps=%.3f\n", pass_lbl, pr.gen.size(), pr.dec_tps);
+        std::fflush(stderr);
+        return pr;
+    };
+    PassRes cold_r;
+    if (do_warmup) {
+        cold_r = run_pass("cold_warmup", false);
+        if (!cold_r.ok) { llama_free(ctx); llama_model_free(mod); llama_backend_free(); return 1; }
     }
-    auto td1 = Clk::now();
-    double ttft_ms = ms_between(t0, t_pp), dec_ms = ms_between(td0, td1);
-    double pp_tps = (n_pp * 1000.0) / (ttft_ms > 1e-6 ? ttft_ms : 1e-6);
-    double dec_tps = gen.size() > 1 ? ((gen.size() - 1) * 1000.0) / (dec_ms > 1e-6 ? dec_ms : 1e-6) : 0.0;
-    std::printf("{\"status\":\"OK\",\"ctx\":%d,\"pp\":%d,\"gen\":%zu,\"op_offload\":%d,\"ttft_ms\":%.3f,\"prefill_tok_s\":%.3f,\"decode_tok_s\":%.3f,\"prompt_ids\":[",
-                n_ctx, n_pp, gen.size(), cpar.op_offload ? 1 : 0, ttft_ms, pp_tps, dec_tps);
+    PassRes last_r;
+    std::vector<double> trial_dec_tps;
+    double sum_ttft = 0.0, sum_pp = 0.0, sum_dec = 0.0;
+    for (int t = 0; t < n_trials; ++t) {
+        char plbl[32];
+        std::snprintf(plbl, sizeof(plbl), "%s_%d", do_warmup ? "warm" : "cold", t);
+        PassRes r = run_pass(plbl, t + 1 == n_trials);
+        if (!r.ok) { llama_free(ctx); llama_model_free(mod); llama_backend_free(); return 1; }
+        sum_ttft += r.ttft_ms; sum_pp += r.pp_tps; sum_dec += r.dec_tps;
+        trial_dec_tps.push_back(r.dec_tps);
+        last_r = std::move(r);
+    }
+    double ttft_ms = sum_ttft / (double)n_trials;
+    double pp_tps = sum_pp / (double)n_trials;
+    double dec_tps = sum_dec / (double)n_trials;
+    std::printf("{\"status\":\"OK\",\"ctx\":%d,\"pp\":%d,\"gen\":%zu,\"op_offload\":%d,\"measurement_mode\":\"%s\",\"warmup\":%d,\"trials\":%d,\"ttft_ms\":%.3f,\"prefill_tok_s\":%.3f,\"decode_tok_s\":%.3f,\"trial_decode_tok_s\":[",
+                n_ctx, n_pp, last_r.gen.size(), cpar.op_offload ? 1 : 0, do_warmup ? "warm" : "cold", do_warmup ? 1 : 0, n_trials, ttft_ms, pp_tps, dec_tps);
+    for (size_t i = 0; i < trial_dec_tps.size(); ++i) std::printf("%s%.3f", i ? "," : "", trial_dec_tps[i]);
+    std::printf("]");
+    if (do_warmup) {
+        const bool cwe = (cold_r.gen == last_r.gen);
+        std::printf(",\"cold_ttft_ms\":%.3f,\"cold_prefill_tok_s\":%.3f,\"cold_decode_tok_s\":%.3f,\"cold_vs_warm_exact\":%s,\"cold_gen_tokens\":[",
+                    cold_r.ttft_ms, cold_r.pp_tps, cold_r.dec_tps, cwe ? "true" : "false");
+        for (size_t i = 0; i < cold_r.gen.size(); ++i) std::printf("%s%d", i ? "," : "", cold_r.gen[i]);
+        std::printf("]");
+    }
+    std::printf(",\"prompt_ids\":[");
     for (size_t i = 0; i < prompt.size(); ++i) std::printf("%s%d", i ? "," : "", prompt[i]);
     std::printf("],\"gen_tokens\":[");
-    for (size_t i = 0; i < gen.size(); ++i) std::printf("%s%d", i ? "," : "", gen[i]);
+    for (size_t i = 0; i < last_r.gen.size(); ++i) std::printf("%s%d", i ? "," : "", last_r.gen[i]);
     std::printf("],\"logits_topk\":[");
-    for (size_t s = 0; s < topks.size(); ++s) {
+    for (size_t s = 0; s < last_r.topks.size(); ++s) {
         std::printf("%s[", s ? "," : "");
-        for (size_t j = 0; j < topks[s].size(); ++j)
-            std::printf("%s[%d,%.6f]", j ? "," : "", topks[s][j].second, topks[s][j].first);
+        for (size_t j = 0; j < last_r.topks[s].size(); ++j)
+            std::printf("%s[%d,%.6f]", j ? "," : "", last_r.topks[s][j].second, last_r.topks[s][j].first);
         std::printf("]");
     }
     std::printf("]}\n");

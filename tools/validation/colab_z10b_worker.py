@@ -364,6 +364,23 @@ def _resolve_wheel_cuda_substrate(whl_dir: Path, cuda_so: Path, ggml_dir: Path, 
         return sub_tel
 
 
+def ensure_extracted_source(dst: Path, tar_p: Path, expected_sha: str, expected_tar_sha: str) -> bool:
+    prov_p = dst / ".src_provenance.json"
+    if dst.exists() and prov_p.is_file():
+        try:
+            prov = json.loads(prov_p.read_text(encoding="utf-8"))
+            if prov.get("source_sha") == expected_sha and prov.get("tar_sha256") == expected_tar_sha:
+                return False
+        except (OSError, json.JSONDecodeError):
+            pass
+    if dst.exists():
+        shutil.rmtree(dst, ignore_errors=True)
+    dst.mkdir(parents=True, exist_ok=True)
+    _sh(["tar", "-xzf", str(tar_p), "-C", str(dst)])
+    _write_atomic(prov_p, {"source_sha": expected_sha, "tar_sha256": expected_tar_sha})
+    return True
+
+
 def _stage_c0(expected_hw: dict[str, Any] | None = None, expected_cand_sha: str | None = None) -> dict[str, Any]:
     _set_substage("discover_hw")
     hw = _discover_hw()
@@ -399,20 +416,18 @@ def _stage_c0(expected_hw: dict[str, Any] | None = None, expected_cand_sha: str 
             raise RuntimeError("src_cand.tar.gz SHA-256 mismatch")
         if _sha256_file(BASE_TAR) != smeta["base_tar_sha256"]:
             raise RuntimeError("src_base.tar.gz SHA-256 mismatch")
-        if not src_cand.exists():
-            src_cand.mkdir(parents=True, exist_ok=True)
-            _sh(["tar", "-xzf", str(CAND_TAR), "-C", str(src_cand)])
-        if not src_base.exists():
-            src_base.mkdir(parents=True, exist_ok=True)
-            _sh(["tar", "-xzf", str(BASE_TAR), "-C", str(src_base)])
+        ensure_extracted_source(src_cand, CAND_TAR, cand_sha, smeta["cand_tar_sha256"])
+        ensure_extracted_source(src_base, BASE_TAR, base_actual, smeta["base_tar_sha256"])
     else:
         cand_bundle = WORK / "z10b.bundle"
-        if not src_cand.exists():
-            _sh(["git", "clone", str(cand_bundle), str(src_cand)])
-            _sh(["git", "-C", str(src_cand), "checkout", "--detach", "HEAD"])
-        if not src_base.exists():
-            _sh(["git", "clone", str(cand_bundle), str(src_base)])
-            _sh(["git", "-C", str(src_base), "checkout", "--detach", BASE_SHA])
+        for d_s, ref_s, exp_s in ((src_cand, "HEAD", expected_cand_sha), (src_base, BASE_SHA, BASE_SHA)):
+            if d_s.exists() and exp_s:
+                cur_s = _sh(["git", "-C", str(d_s), "rev-parse", "HEAD"], check=False).stdout.strip()
+                if cur_s != exp_s:
+                    shutil.rmtree(d_s, ignore_errors=True)
+            if not d_s.exists():
+                _sh(["git", "clone", str(cand_bundle), str(d_s)])
+                _sh(["git", "-C", str(d_s), "checkout", "--detach", ref_s])
         cand_sha = _sh(["git", "-C", str(src_cand), "rev-parse", "HEAD"]).stdout.strip()
         base_actual = _sh(["git", "-C", str(src_base), "rev-parse", "HEAD"]).stdout.strip()
         engine_tree_sha = _sh(["git", "-C", str(src_cand), "rev-parse", "HEAD:engine"]).stdout.strip()

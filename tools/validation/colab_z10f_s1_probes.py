@@ -169,13 +169,29 @@ static int run_ablation(const char * mp, const char * grp, const char * text, in
     if (!load_model(grp, mp, ngl, cpu_moe, &eng, &mod)) return 1;
     std::vector<zwaan_token_t> pvec;
     zwaan_token_t tok0 = 0; zwaan_token_t bt[6] = {0, 15, 15, 15, 15, 15};
-    bool have_canon = load_canonical_tokens(load_toks, pvec, tok0, bt);
-    if (!have_canon) {
+    bool have_canon = false;
+    if (load_toks && load_toks[0]) {
+        if (!load_canonical_tokens(load_toks, pvec, tok0, bt)) {
+            emit("{\"type\":\"fatal\",\"grp\":" + jesc(grp) + ",\"err\":\"failed to load --load-tokens\"}");
+            zwaan_model_free(mod); zwaan_engine_free(eng); return 1;
+        }
+        have_canon = true;
+    } else {
         zwaan_token_t pbuf[256] = {0}; size_t np = 0;
-        if (zwaan_tokenize(mod, text, std::strlen(text), true, false, pbuf, 256, &np) != ZWAAN_STATUS_OK || np == 0) return 1;
+        if (zwaan_tokenize(mod, text, std::strlen(text), true, false, pbuf, 256, &np) != ZWAAN_STATUS_OK || np == 0) {
+            emit("{\"type\":\"fatal\",\"grp\":" + jesc(grp) + ",\"err\":\"zwaan_tokenize failed\"}");
+            zwaan_model_free(mod); zwaan_engine_free(eng); return 1;
+        }
         pvec.assign(pbuf, pbuf + np);
     }
-    std::vector<float> ext_ref = read_bin(ref_l1);
+    std::vector<float> ext_ref;
+    if (ref_l1 && ref_l1[0]) {
+        ext_ref = read_bin(ref_l1);
+        if (ext_ref.empty()) {
+            emit("{\"type\":\"fatal\",\"grp\":" + jesc(grp) + ",\"err\":\"failed to load --ref-l1\"}");
+            zwaan_model_free(mod); zwaan_engine_free(eng); return 1;
+        }
+    }
     const char * ec_mode = std::getenv("ZWAAN_EXPERT_CACHE_MODE") ? std::getenv("ZWAAN_EXPERT_CACHE_MODE") : "off";
     const char * ec_slots = std::getenv("ZWAAN_EXPERT_CACHE_SLOTS") ? std::getenv("ZWAAN_EXPERT_CACHE_SLOTS") : "0";
     for (const auto & spec : subs) {
@@ -219,11 +235,11 @@ static int run_ablation(const char * mp, const char * grp, const char * text, in
             char b[640];
             std::snprintf(b, sizeof(b),
                 "{\"type\":\"ablation\",\"grp\":%s,\"arm\":%s,\"L\":%d,\"fa\":%d,\"tb\":%d,\"ngl\":%d,\"rc\":%d,"
-                "\"prompt_len\":%d,\"pos0\":%d,\"tok0\":%d,\"bt\":%s,\"ec_mode\":%s,\"ec_slots\":%s,"
+                "\"prompt_len\":%d,\"pos0\":%d,\"tok0\":%d,\"bt\":%s,\"requested_ec_mode\":%s,\"requested_ec_slots\":%s,\"ec_mode\":%s,\"ec_slots\":%s,"
                 "\"top1\":%d,\"logit_13\":%.6f,\"logit_15\":%.6f,\"max_abs_vs_arm_L1\":%.6f,\"max_abs_vs_ref_L1\":%.6f,"
                 "\"hybrid_split\":%s,\"repack\":%s,\"oo\":%s,\"d2d\":%s,\"top5\":",
                 jesc(grp).c_str(), jesc(p[0].c_str()).c_str(), L, fa ? 1 : 0, tb, ngl, (int)st,
-                pos0, pos0, tok0, bt_json.c_str(), jesc(ec_mode).c_str(), jesc(ec_slots).c_str(),
+                pos0, pos0, tok0, bt_json.c_str(), jesc(ec_mode).c_str(), jesc(ec_slots).c_str(), jesc(ec_mode).c_str(), jesc(ec_slots).c_str(),
                 tk.empty() ? -1 : tk[0].first,
                 cur.size() > 13 ? cur[13] : NAN, cur.size() > 15 ? cur[15] : NAN, max_abs_vec(cur, arm_l1), max_abs_vec(cur, ext_ref),
                 jesc(std::getenv("ZWAAN_HYBRID_SPLIT") ? std::getenv("ZWAAN_HYBRID_SPLIT") : "").c_str(),
@@ -324,6 +340,66 @@ static int run_eval_tasks(const char * mp, int ngl, int cpu_moe, int n_ctx, int 
     }
     zwaan_spec_session_free(sess); zwaan_context_free(ctx); zwaan_model_free(mod); zwaan_engine_free(eng); return 0;
 }
+static int run_sched_lifecycle(const char * mp, const char * dp, const char * comp_nm, int ngl, int cpu_moe,
+                               int n_ctx, int n_thr, int max_new, int cycles, const char * text) {
+    zwaan_engine_t * eng = nullptr; zwaan_model_t * mod = nullptr;
+    if (!load_model("sched_lifecycle", mp, ngl, cpu_moe, &eng, &mod)) return 1;
+    auto * ctx = make_ctx(mod, ngl, n_ctx, n_thr, std::max(n_thr, 8), true);
+    if (!ctx) { zwaan_model_free(mod); zwaan_engine_free(eng); return 1; }
+    zwaan_token_t pbuf[256] = {0}; size_t np = 0;
+    const char * ptxt = (text && text[0]) ? text : "Hello world, explain memory bandwidth briefly.";
+    if (zwaan_tokenize(mod, ptxt, std::strlen(ptxt), true, false, pbuf, 256, &np) != ZWAAN_STATUS_OK || np == 0) {
+        emit("{\"type\":\"fatal\",\"err\":\"sched_lifecycle tokenize failed\"}");
+        zwaan_context_free(ctx); zwaan_model_free(mod); zwaan_engine_free(eng); return 1;
+    }
+    auto run_off = [&](std::vector<zwaan_token_t> & out, size_t & ng) -> zwaan_status_t {
+        zwaan_context_reset(ctx);
+        auto sp = zwaan_spec_session_default_params();
+        sp.mode = ZWAAN_SPEC_MODE_OFF; sp.n_ctx = n_ctx; sp.n_seq_max = 1; sp.n_threads = n_thr;
+        zwaan_spec_session_t * s = nullptr;
+        auto sc = zwaan_spec_session_create(ctx, nullptr, &sp, &s);
+        if (sc != ZWAAN_STATUS_OK || !s) return sc;
+        out.assign((size_t)max_new, 0); ng = 0; zwaan_spec_session_stats_t st{};
+        auto grc = zwaan_spec_session_generate(s, 0, pbuf, np, (size_t)max_new, nullptr, 0, out.data(), out.size(), &ng, &st);
+        out.resize(ng); zwaan_spec_session_free(s); return grc;
+    };
+    std::vector<zwaan_token_t> ref_toks; size_t ref_ng = 0;
+    if (run_off(ref_toks, ref_ng) != ZWAAN_STATUS_OK || ref_ng == 0) {
+        emit("{\"type\":\"fatal\",\"err\":\"sched_lifecycle baseline failed\"}");
+        zwaan_context_free(ctx); zwaan_model_free(mod); zwaan_engine_free(eng); return 1;
+    }
+    bool all_ok = true;
+    for (int cyc = 0; cyc < std::max(1, cycles); ++cyc) {
+        zwaan_context_reset(ctx);
+        long r0 = proc_kib("VmRSS:"), s0 = proc_kib("VmSwap:");
+        auto sp = zwaan_spec_session_default_params();
+        sp.mode = (dp && dp[0]) ? ZWAAN_SPEC_MODE_FORCE : ZWAAN_SPEC_MODE_OFF;
+        sp.forced_method = (dp && dp[0]) ? method_from_name(comp_nm) : static_cast<uint32_t>(ZWAAN_SPEC_METHOD_NONE);
+        sp.max_draft_tokens = 4; sp.n_ctx = n_ctx; sp.n_seq_max = 1; sp.n_threads = n_thr;
+        zwaan_spec_session_t * s = nullptr;
+        auto sc = zwaan_spec_session_create(ctx, (dp && dp[0]) ? dp : nullptr, &sp, &s);
+        std::vector<zwaan_token_t> got((size_t)max_new, 0); size_t ng = 0; zwaan_spec_session_stats_t st{};
+        zwaan_status_t grc = sc;
+        if (sc == ZWAAN_STATUS_OK && s) {
+            grc = zwaan_spec_session_generate(s, 0, pbuf, np, (size_t)max_new, nullptr, 0, got.data(), got.size(), &ng, &st);
+            got.resize(ng); zwaan_spec_session_free(s);
+        }
+        std::vector<zwaan_token_t> post_toks; size_t post_ng = 0;
+        const auto prc = run_off(post_toks, post_ng);
+        long r1 = proc_kib("VmRSS:"), s1 = proc_kib("VmSwap:");
+        const bool exact_spec = (grc == ZWAAN_STATUS_OK && got == ref_toks);
+        const bool exact_post = (prc == ZWAAN_STATUS_OK && post_toks == ref_toks);
+        if (!exact_spec || !exact_post) all_ok = false;
+        emit("{\"type\":\"sched_lifecycle\",\"cycle\":" + std::to_string(cyc) +
+             ",\"rc_spec\":" + std::to_string((int)grc) + ",\"rc_post\":" + std::to_string((int)prc) +
+             ",\"exact_spec\":" + (exact_spec ? "true" : "false") + ",\"exact_post\":" + (exact_post ? "true" : "false") +
+             ",\"fallback_events\":" + std::to_string((unsigned long long)st.fallback_events) +
+             ",\"rss_kib_before\":" + std::to_string(r0) + ",\"rss_kib_after\":" + std::to_string(r1) +
+             ",\"swap_kib_before\":" + std::to_string(s0) + ",\"swap_kib_after\":" + std::to_string(s1) + "}");
+    }
+    zwaan_context_free(ctx); zwaan_model_free(mod); zwaan_engine_free(eng);
+    return all_ok ? 0 : 1;
+}
 int main(int argc, char ** argv) {
     const char * mode = ""; const char * mp = nullptr; const char * dp = nullptr; const char * comp_nm = "";
     const char * jo = nullptr; const char * grp = "grp"; const char * wlnl = ""; const char * save_l1 = ""; const char * ref_l1 = "";
@@ -357,6 +433,7 @@ int main(int argc, char ** argv) {
     if (!std::strcmp(mode, "ablation_group")) rc = run_ablation(mp, grp, wlnl, ngl, cpu_moe, thr, subs, save_l1, ref_l1, save_toks, load_toks);
     else if (!std::strcmp(mode, "spec_matrix")) rc = run_spec_matrix(mp, dp, comp_nm, ngl, cpu_moe, n_ctx, thr, max_new, reps, wls);
     else if (!std::strcmp(mode, "eval_tasks")) rc = run_eval_tasks(mp, ngl, cpu_moe, n_ctx, thr, max_new, wls);
+    else if (!std::strcmp(mode, "sched_lifecycle")) rc = run_sched_lifecycle(mp, dp, comp_nm, ngl, cpu_moe, n_ctx, thr, max_new, reps, wlnl);
     if (g_jf) std::fclose(g_jf);
     return rc;
 }
@@ -570,15 +647,53 @@ def download_pinned_file(
     }
 
 
+def validate_llama_ref_cache(
+    lbin: Path, fp_path: Path, expected_spec: dict[str, Any], *, extra_files: tuple[Path, ...] = (),
+) -> bool:
+    if not lbin.is_file() or not fp_path.is_file():
+        return False
+    try:
+        fp = json.loads(fp_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    for k, v in expected_spec.items():
+        if fp.get(k) != v:
+            return False
+    cur_bin = hashlib.sha256(lbin.read_bytes()).hexdigest()
+    if fp.get("bin_sha256") != cur_bin:
+        return False
+    for ef in extra_files:
+        if not ef.is_file():
+            return False
+        if fp.get(f"file:{ef.name}") != hashlib.sha256(ef.read_bytes()).hexdigest():
+            return False
+    return True
+
+
 def build_llama_ref_once(
     work: Path, ggml_dir: Path, hw: dict[str, Any], *, hb_path: Path | None = None,
 ) -> tuple[Path, Path]:
     llama_src, lbuild = work / "llama_ggml", work / "build_llama_ref"
-    lbin = Path("/tmp/s1_llama_ref")
-    if lbin.is_file():
-        return lbin, lbuild / "bin"
+    lbin, fp_path = Path("/tmp/s1_llama_ref"), Path("/tmp/s1_llama_ref.fp.json")
     isa = hw["cpu_isa"]
     avx512 = "ON" if (isa.get("avx512f") and isa.get("avx512bw") and isa.get("avx512vl")) else "OFF"
+    ggml_rev = "unknown"
+    rp = subprocess.run(["git", "-C", str(llama_src), "rev-parse", "HEAD"], text=True, capture_output=True, check=False)
+    if rp.returncode == 0 and rp.stdout.strip():
+        ggml_rev = rp.stdout.strip()
+    cuda_so = ggml_dir / "libggml-cuda.so"
+    cuda_sha = hashlib.sha256(cuda_so.read_bytes()).hexdigest() if cuda_so.is_file() else "missing"
+    spec = {
+        "probe_src_sha256": hashlib.sha256(LLAMA_TIMING_PROBE_CPP.encode("utf-8")).hexdigest(),
+        "ggml_rev": ggml_rev,
+        "compiler": str(hw.get("gxx_version") or "unknown"),
+        "avx512": avx512,
+        "cuda_so_sha256": cuda_sha,
+    }
+    if validate_llama_ref_cache(lbin, fp_path, spec):
+        return lbin, lbuild / "bin"
+    lbin.unlink(missing_ok=True)
+    fp_path.unlink(missing_ok=True)
     run_cmd_with_output_hb([
         "cmake", "-S", str(llama_src), "-B", str(lbuild), "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=ON",
         "-DGGML_BACKEND_DL=ON", "-DGGML_CUDA=OFF", "-DGGML_OPENMP=OFF", "-DGGML_NATIVE=OFF",
@@ -590,7 +705,7 @@ def build_llama_ref_once(
     run_cmd_with_output_hb([
         "cmake", "--build", str(lbuild), f"-j{max(1, hw.get('logical_cpus', 2))}", "--target", "llama", "ggml-cpu",
     ], hb_path=hb_path, phase="llama_ref_build", timeout=600)
-    shutil.copy2(ggml_dir / "libggml-cuda.so", lbuild / "bin/libggml-cuda.so")
+    shutil.copy2(cuda_so, lbuild / "bin/libggml-cuda.so")
     lsrc = Path("/tmp/s1_llama_ref.cpp")
     lsrc.write_text(LLAMA_TIMING_PROBE_CPP, encoding="utf-8")
     run_cmd_with_output_hb([
@@ -598,7 +713,22 @@ def build_llama_ref_once(
         str(lsrc), f"-L{lbuild / 'bin'}", f"-Wl,-rpath,{lbuild / 'bin'}", "-lllama", "-lggml", "-lggml-base", "-o", str(lbin),
     ], hb_path=hb_path, phase="llama_ref_link", timeout=120)
     lsrc.unlink(missing_ok=True)
+    _write_atomic(fp_path, {**spec, "bin_sha256": hashlib.sha256(lbin.read_bytes()).hexdigest()})
     return lbin, lbuild / "bin"
+
+
+def parse_expert_cache_runtime_stderr(stderr_text: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for ln in (stderr_text or "").splitlines():
+        s = ln.strip()
+        if s.startswith("{") and '"expert_cache_runtime"' in s:
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("type") == "expert_cache_runtime":
+                out.append(obj)
+    return out
 
 
 def parse_split_timers_stderr(stderr_text: str) -> list[dict[str, Any]]:
@@ -628,8 +758,12 @@ def parse_layer_trace_diff(stderr_text: str, *, target_nt: int | None = None) ->
                 continue
             if obj.get("type") == "layer_trace" and isinstance(obj.get("il"), int) and isinstance(obj.get("nt"), int):
                 all_rows.append(obj)
-                # Keep the first occurrence per (nt, il) corresponding to the first compared step.
-                by_nt.setdefault(obj["nt"], {}).setdefault(obj["il"], obj)
+                # Keep latest occurrence per (nt, il) so prompt prefill with n_prompt == target_nt does not shadow L>1 batch trace.
+                by_nt.setdefault(obj["nt"], {})[obj["il"]] = obj
+    paths_by_nt = {
+        str(nt): sorted({str(r.get("path") or "") for r in layers.values()})
+        for nt, layers in sorted(by_nt.items())
+    }
     nt1 = by_nt.get(1, {})
     cmp_nts = sorted(k for k in by_nt if k > 1)
     cmp_nt: int | None = None
@@ -651,7 +785,41 @@ def parse_layer_trace_diff(stderr_text: str, *, target_nt: int | None = None) ->
                     "out_l2_a": a.get("out_l2"), "out_l2_b": b.get("out_l2"), "out_l2_abs_diff": round(l2_diff, 8),
                 }
                 break
-    return {"trace_rows": len(all_rows), "nts_seen": sorted(by_nt), "compared_nt": cmp_nt, "first_diverging_layer": first_div}
+    return {
+        "trace_rows": len(all_rows), "nts_seen": sorted(by_nt), "compared_nt": cmp_nt,
+        "paths_by_nt": paths_by_nt, "first_diverging_layer": first_div,
+    }
+
+
+def verify_hybrid_split_proof(
+    timers: list[dict[str, Any]], ec_runtime: list[dict[str, Any]],
+    trace_diff: dict[str, Any] | None = None, *, target_nt: int = 5,
+) -> dict[str, Any]:
+    reasons: list[str] = []
+    ec_ok = any(int(r.get("active") or 0) == 1 and int(r.get("hybrid_split_active") or 0) == 1 for r in ec_runtime)
+    if not ec_ok:
+        reasons.append("expert_cache_runtime missing active=1 hybrid_split_active=1")
+    tm_ok = any(
+        int(r.get("eval_tokens") or 0) > 0 and (
+            int(r.get("batch_calls") or 0) > 0 or
+            int(r.get("moe_hit_launches") or 0) > 0 or
+            int(r.get("moe_miss_launches") or 0) > 0
+        )
+        for r in timers
+    )
+    if not tm_ok:
+        reasons.append("hybrid_split_timers missing non-zero execution counters")
+    if trace_diff is not None:
+        pbn = trace_diff.get("paths_by_nt") or {}
+        p1 = pbn.get("1") or []
+        pn = pbn.get(str(target_nt)) or []
+        if "hybrid_split_tok" not in p1:
+            reasons.append("trace nt=1 missing hybrid_split_tok")
+        if "hybrid_split_batch" not in pn:
+            reasons.append(f"trace nt={target_nt} missing hybrid_split_batch")
+        if "monolithic" in p1 or "monolithic" in pn:
+            reasons.append("monolithic fallback observed on hybrid_split run")
+    return {"proved": not reasons, "ec_active_split": ec_ok, "timers_active": tm_ok, "reasons": reasons}
 
 
 def parse_s1_rows(rows_path: Path) -> dict[str, Any]:

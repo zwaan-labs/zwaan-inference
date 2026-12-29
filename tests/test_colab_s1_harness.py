@@ -302,3 +302,141 @@ def test_ud35_equalized_gen_and_prefix_vs_full_metrics(tmp_path: Path, monkeypat
     assert ok_dr.returncode == 0 and json.loads(ok_dr.stdout)["selected"]["ud35_gen"] == 64
     bad_dr = subprocess.run([sys.executable, script, "--mode", "ud35_matched", "--ud35-gen", "0", "--dry-run"], text=True, capture_output=True, check=False)
     assert bad_dr.returncode != 0
+
+
+def test_p1_2_ablation_fail_closed_and_hybrid_split_proof(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert "failed to load --load-tokens" in prb.S1_PROBE_CPP
+    assert "failed to load --ref-l1" in prb.S1_PROBE_CPP
+    assert '\\"requested_ec_mode\\"' in prb.S1_PROBE_CPP
+
+    ec_txt = '{"type":"expert_cache_runtime","active":1,"mode":"lfu","capacity_slots":2048,"cached_layers":40,"hybrid_split_active":1,"reason":"ok"}\n'
+    ecs = prb.parse_expert_cache_runtime_stderr("noise\n" + ec_txt)
+    assert len(ecs) == 1 and ecs[0]["active"] == 1 and ecs[0]["hybrid_split_active"] == 1
+
+    same_trace = "\n".join([
+        '{"type":"layer_trace","path":"hybrid_split_tok","nt":1,"il":0,"topk":[1,2],"out_l2":1.5}',
+        '{"type":"layer_trace","path":"hybrid_split_batch","nt":5,"il":0,"topk":[1,2],"out_l2":1.5002}',
+    ])
+    diff_same = prb.parse_layer_trace_diff(same_trace, target_nt=5)
+    assert diff_same["first_diverging_layer"] is None
+    assert diff_same["paths_by_nt"] == {"1": ["hybrid_split_tok"], "5": ["hybrid_split_batch"]}
+
+    good_tm = [{"eval_tokens": 5, "moe_hit_launches": 1, "moe_miss_launches": 1, "batch_calls": 1}]
+    assert prb.verify_hybrid_split_proof(good_tm, ecs, diff_same, target_nt=5)["proved"] is True
+
+    mono_trace = "\n".join([
+        '{"type":"layer_trace","path":"monolithic","nt":1,"il":0,"topk":[1,2],"out_l2":1.5}',
+        '{"type":"layer_trace","path":"monolithic","nt":5,"il":0,"topk":[1,2],"out_l2":1.5}',
+    ])
+    mono_diff = prb.parse_layer_trace_diff(mono_trace, target_nt=5)
+    bad_proof = prb.verify_hybrid_split_proof(good_tm, ecs, mono_diff, target_nt=5)
+    assert bad_proof["proved"] is False
+    st, bd = drv.classify_ablation_status({"cpu_oracle_rp0": 0, "gpu_ec_split1_rp1_fa01": 0}, {"trace_ec_split1_fa1": bad_proof})
+    assert st == "PARTIAL" and bd["unproved_hybrid_splits"] == ["trace_ec_split1_fa1"]
+
+    calls: list[str] = []
+    monkeypatch.setattr(drv, "_download_variant", lambda *a, **kw: (tmp_path / "m.gguf", [{"status": "OK"}]))
+    monkeypatch.setattr(drv, "run_subproc_with_file_hb", lambda cmd, **kw: (calls.append(cmd[cmd.index("--grp") + 1]), 1)[1])
+    res: dict = {"downloads": {}}
+    drv._run_mode_ablation(tmp_path, tmp_path / "p", {}, 2, tmp_path / "rows.jsonl", tmp_path / "out.json", res)
+    assert calls == ["cpu_oracle_rp0"]
+    assert res["status"] == "FAIL" and res["error"] == "canonical_cpu_oracle_missing"
+
+
+def test_p1_4_ud35_hb_timeout_and_llama_warmup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import colab_z10f_qwen4_t4 as q4t
+
+    assert drv.HOST_HB_STALL_S > drv.SUBPROC_TIMEOUT_S
+    for tok in ("--warmup", "--trials", "llama_memory_clear", "measurement_mode", "cold_decode_tok_s", "trial_decode_tok_s", "[llama_probe]"):
+        assert tok in prb.LLAMA_TIMING_PROBE_CPP, tok
+
+    hb = tmp_path / "p14_hb.json"
+    writes: list[dict] = []
+    orig_w = q4t._write_atomic
+    q4t._write_atomic = lambda p, d: (writes.append(d), orig_w(p, d))[1]
+    try:
+        rc, out, _ = q4t._run_proc_with_progress_hb(
+            [sys.executable, "-c", "import time\nfor i in range(3):\n print(f'x{i}', flush=True)\n time.sleep(0.08)\n"],
+            env={}, timeout_s=5, hb_path=hb, hb_phase="emit", poll_s=0.05,
+        )
+        assert rc == 0 and "x2" in out and len(writes) >= 2
+        writes.clear()
+        rc2, _, _ = q4t._run_proc_with_progress_hb(
+            [sys.executable, "-c", "import time; time.sleep(0.4)"],
+            env={}, timeout_s=5, hb_path=hb, hb_phase="silent", poll_s=0.05,
+        )
+        assert rc2 == 0 and len(writes) == 1
+    finally:
+        q4t._write_atomic = orig_w
+
+    seen_kw: list[dict] = []
+    monkeypatch.setattr(drv, "build_llama_ref_once", lambda *a, **kw: (tmp_path / "lref", tmp_path))
+    monkeypatch.setattr(drv, "_download_variant", lambda *a, **kw: (tmp_path / "m.gguf", [{"status": "OK"}]))
+    monkeypatch.setattr(drv, "_run_z5_metrics", lambda _b, _e, _m, _t, _c, _p, gen, **kw: {
+        "status": "OK", "trials": [], "gen_tokens": [1, 2, 3] if kw.get("cold") else [1, 2, 4], "prompt_ids_sha256": "a" * 64,
+    })
+    monkeypatch.setattr(drv, "_run_llama_ref_row", lambda *a, **kw: (seen_kw.append(kw), {"status": "OK"})[1])
+    monkeypatch.setattr(drv, "run_subproc_with_file_hb", lambda *a, **kw: 0)
+    res: dict = {"downloads": {}}
+    drv._run_mode_ud35(tmp_path, tmp_path, tmp_path, tmp_path / "p", {}, {}, 2, ["ud_q4_k_m_3260a77d"], tmp_path / "out.json", res, ud35_gen=64)
+    c0 = res["native_metrics"]["variants"]["ud_q4_k_m_3260a77d"]["contexts"][0]
+    assert c0["zwaan"]["cold"]["measurement_mode"] == "cold" and c0["zwaan"]["warm"]["measurement_mode"] == "warm"
+    assert c0["cold_vs_warm_parity"]["first_mismatch_idx"] == 2
+    assert all(k["warmup"] is True and k["trials"] == 3 and k["hb_path"] is not None for k in seen_kw)
+
+
+def test_p1_5_source_aba_and_llama_ref_fingerprint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+    import tarfile
+    import colab_z10b_worker as zw
+
+    monkeypatch.setattr(zw, "LOG_PATH", tmp_path / "worker.log")
+
+    def _make_tar(name: str, content: bytes) -> tuple[Path, str]:
+        src = tmp_path / f"mk_{name}"
+        src.mkdir()
+        (src / "ver.txt").write_bytes(content)
+        tp = tmp_path / f"{name}.tar.gz"
+        with tarfile.open(tp, "w:gz") as tf:
+            tf.add(src / "ver.txt", arcname="ver.txt")
+        return tp, hashlib.sha256(tp.read_bytes()).hexdigest()
+
+    tar_a, sha_a = _make_tar("A", b"tree-A")
+    tar_b, sha_b = _make_tar("B", b"tree-B")
+    dst = tmp_path / "src_cand"
+    assert zw.ensure_extracted_source(dst, tar_a, "a" * 40, sha_a) is True
+    assert (dst / "ver.txt").read_bytes() == b"tree-A"
+    assert zw.ensure_extracted_source(dst, tar_a, "a" * 40, sha_a) is False
+    assert zw.ensure_extracted_source(dst, tar_b, "b" * 40, sha_b) is True
+    assert (dst / "ver.txt").read_bytes() == b"tree-B"
+    assert zw.ensure_extracted_source(dst, tar_a, "a" * 40, sha_a) is True
+    assert (dst / "ver.txt").read_bytes() == b"tree-A"
+
+    lbin = tmp_path / "s1_llama_ref"
+    fpp = tmp_path / "s1_llama_ref.fp.json"
+    lbin.write_bytes(b"bin-v1")
+    spec = {"probe_src_sha256": "p1", "ggml_rev": "1579b02", "compiler": "g++ 13", "avx512": "ON", "cuda_so_sha256": "c1"}
+    fpp.write_text(json.dumps({**spec, "bin_sha256": hashlib.sha256(b"bin-v1").hexdigest()}), encoding="utf-8")
+    assert prb.validate_llama_ref_cache(lbin, fpp, spec) is True
+    assert prb.validate_llama_ref_cache(lbin, fpp, {**spec, "probe_src_sha256": "p2"}) is False
+    assert prb.validate_llama_ref_cache(lbin, fpp, {**spec, "ggml_rev": "other"}) is False
+    assert prb.validate_llama_ref_cache(lbin, fpp, {**spec, "cuda_so_sha256": "c2"}) is False
+    lbin.write_bytes(b"tampered")
+    assert prb.validate_llama_ref_cache(lbin, fpp, spec) is False
+
+
+def test_p2_4_trace_collision_and_sec6_session_conflict() -> None:
+    # n_prompt == target_nt == 5: prompt prefill emits nt=5 first, batch verify emits nt=5 second.
+    trace_txt = "\n".join([
+        '{"type":"layer_trace","path":"hybrid_split_batch","nt":5,"il":0,"topk":[1,2],"out_l2":9.9}',
+        '{"type":"layer_trace","path":"hybrid_split_tok","nt":1,"il":0,"topk":[3,4],"out_l2":1.5}',
+        '{"type":"layer_trace","path":"hybrid_split_batch","nt":5,"il":0,"topk":[3,9],"out_l2":2.5}',
+    ])
+    diff = prb.parse_layer_trace_diff(trace_txt, target_nt=5)
+    assert diff["first_diverging_layer"] is not None
+    assert diff["first_diverging_layer"]["topk_b"] == [3, 9]
+    assert diff["paths_by_nt"] == {"1": ["hybrid_split_tok"], "5": ["hybrid_split_batch"]}
+
+    assert drv.check_active_sessions_for_conflict("No active sessions found on server.\n", "s1") == []
+    assert drv.check_active_sessions_for_conflict("zaef-l4-train  RUNNING  L4\n", "s1") == ["zaef-l4-train"]
+    assert "run_sched_lifecycle" in prb.S1_PROBE_CPP and "sched_lifecycle" in man.S1_MODES

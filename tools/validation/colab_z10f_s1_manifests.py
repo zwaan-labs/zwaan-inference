@@ -25,6 +25,7 @@ S1_MODES: tuple[str, ...] = (
     "companions_real",
     "adaptive_matrix",
     "muse_glimmer",
+    "sched_lifecycle",
 )
 
 TOTAL_CLOSURE_CU_CEILING = 20.00

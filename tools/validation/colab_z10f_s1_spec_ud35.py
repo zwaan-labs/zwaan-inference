@@ -25,6 +25,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 from colab_z10f_phase_d_spec import _link_ext_bin  # noqa: E402
+from colab_z10f_qwen4_probes import compare_greedy_tokens  # noqa: E402
 from colab_z10f_qwen4_t4 import COLAB_HIGH_RAM_FLAG, _run_llama_ref_row, _run_z5_metrics, check_preflight_capacity  # noqa: E402
 from colab_z10f_real_models import _sha256_file, _strip_tokens, _write_atomic  # noqa: E402
 from colab_z10f_s1_manifests import (  # noqa: E402
@@ -35,14 +36,22 @@ from colab_z10f_s1_manifests import (  # noqa: E402
 )
 from colab_z10f_s1_probes import (  # noqa: E402
     S1_PROBE_CPP, _emit_hb, build_llama_ref_once, collect_build_fingerprint,
-    download_pinned_file, extract_batch_metrics, parse_layer_trace_diff,
-    parse_s1_rows, parse_split_timers_stderr, run_cmd_with_output_hb,
-    run_subproc_with_file_hb,
+    download_pinned_file, extract_batch_metrics, parse_expert_cache_runtime_stderr,
+    parse_layer_trace_diff, parse_s1_rows, parse_split_timers_stderr,
+    run_cmd_with_output_hb, run_subproc_with_file_hb, verify_hybrid_split_proof,
 )
 
 RESULT_FILENAME = "s1_result.json"
 ROWS_FILENAME = "s1_rows.jsonl"
 LOG_FILENAME = "s1_run.log"
+SUBPROC_TIMEOUT_S = 600
+HOST_HB_STALL_S = 660
+TRACE_LABELS: tuple[tuple[str, str, str, str, str], ...] = (
+    ("mono_fa1", "off", "0", "0", "1"),
+    ("mono_fa0", "off", "0", "0", "0"),
+    ("ec_split1_fa1", "lfu", "2048", "1", "1"),
+    ("ec_split1_fa0", "lfu", "2048", "1", "0"),
+)
 UPLOAD_MODULES: tuple[str, ...] = (
     "colab_z10b_worker.py", "colab_z10f_real_models.py", "colab_z10f_ref_parity.py",
     "colab_z10f_wave3.py", "colab_z10f_qwen4_probes.py", "colab_z10f_qwen4_t4.py",
@@ -51,16 +60,44 @@ UPLOAD_MODULES: tuple[str, ...] = (
 )
 
 
-def classify_ablation_status(ablation_rc: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+def check_active_sessions_for_conflict(sessions_output: str, target_session: str) -> list[str]:
+    text = (sessions_output or "").strip()
+    if not text or "no active sessions" in text.lower():
+        return []
+    conflicts: list[str] = []
+    for raw in text.splitlines():
+        ln = raw.strip()
+        if not ln or ln.startswith(("---", "===", "Session", "NAME", "ID")):
+            continue
+        if ln.lower().startswith("no active"):
+            continue
+        tok = ln.split()[0]
+        if tok != target_session:
+            conflicts.append(tok)
+        else:
+            conflicts.append(f"{tok}(already_active)")
+    return conflicts
+
+
+def classify_ablation_status(
+    ablation_rc: dict[str, Any],
+    hybrid_split_proof: dict[str, Any] | None = None,
+    layer_trace_rc: dict[str, Any] | None = None,
+) -> tuple[str, dict[str, Any]]:
     passed = [k for k, v in ablation_rc.items() if v == 0]
     failed = [k for k, v in ablation_rc.items() if v != 0]
+    unproved = [k for k, v in (hybrid_split_proof or {}).items() if not (v or {}).get("proved")]
+    failed_traces = [k for k, v in (layer_trace_rc or {}).items() if v != 0]
     if not ablation_rc or not passed:
         overall = "FAIL"
-    elif not failed:
+    elif not failed and not unproved and not failed_traces:
         overall = "PASS"
     else:
         overall = "PARTIAL"
-    return overall, {"passed_groups": passed, "failed_groups": failed}
+    return overall, {
+        "passed_groups": passed, "failed_groups": failed,
+        "unproved_hybrid_splits": unproved, "failed_traces": failed_traces,
+    }
 
 
 def classify_companions_status(pairs_meta: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -178,9 +215,13 @@ def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, r
         res["status"] = "DOWNLOAD_FAILED"; _write_atomic(out_p, res); return
     ref_l1 = Path("/tmp/s1_gpu_l1.bin")
     tok_p = Path("/tmp/s1_abl_tokens.txt")
-    res["ablation_rc"], res["hybrid_split_timers"], res["layer_trace_diffs"], res["layer_trace_rc"] = {}, {}, {}, {}
+    ref_l1.unlink(missing_ok=True)
+    tok_p.unlink(missing_ok=True)
+    res["ablation_rc"], res["hybrid_split_timers"], res["effective_ec"] = {}, {}, {}
+    res["layer_trace_diffs"], res["layer_trace_rc"], res["layer_trace_timers"] = {}, {}, {}
+    res["layer_trace_effective_ec"], res["hybrid_split_proof"] = {}, {}
     try:
-        for g in ABLATION_S1_GROUPS:
+        for idx, g in enumerate(ABLATION_S1_GROUPS):
             env = {**zenv, "ZWAAN_HYBRID_SPLIT": g["hybrid_split"], "ZWAAN_CPU_REPACK": g["repack"],
                    "ZWAAN_SCHED_OP_OFFLOAD": g["oo"], "ZWAAN_RECR_D2D_BACKUP": g["d2d"],
                    "ZWAAN_EXPERT_CACHE_MODE": g["ec_mode"], "ZWAAN_EXPERT_CACHE_SLOTS": g["ec_slots"],
@@ -188,36 +229,42 @@ def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, r
             cmd = [str(pbin), "--mode", "ablation_group", "--model", str(model_p), "--grp", g["grp"],
                    "--wl-nl", S1_WORKLOADS["natural_language"], "--ngl", str(g["ngl"]), "--threads", str(thr),
                    "--jsonl-out", str(rows_p), "--save-l1", str(ref_l1)]
-            if tok_p.is_file():
-                cmd.extend(["--load-tokens", str(tok_p)])
-                grp_timeout = 300
-            else:
+            if idx == 0:
                 cmd.extend(["--save-tokens", str(tok_p)])
                 grp_timeout = 420
-            if ref_l1.is_file(): cmd.extend(["--ref-l1", str(ref_l1)])
+            else:
+                cmd.extend(["--load-tokens", str(tok_p), "--ref-l1", str(ref_l1)])
+                grp_timeout = 300
             for s in g["subs"]: cmd.extend(["--sub", s])
             se_p = work / f"s1_abl_{g['grp']}_stderr.log"
-            res["ablation_rc"][g["grp"]] = run_subproc_with_file_hb(
+            rc = run_subproc_with_file_hb(
                 cmd, hb_path=hb_p, phase=f"ablation_{g['grp']}", env=env,
                 stderr_path=se_p, watch_paths=(rows_p, se_p), timeout_s=grp_timeout,
             )
+            res["ablation_rc"][g["grp"]] = rc
             if se_p.is_file():
-                res["hybrid_split_timers"][g["grp"]] = parse_split_timers_stderr(se_p.read_text(encoding="utf-8", errors="replace"))
+                se_txt = se_p.read_text(encoding="utf-8", errors="replace")
+                res["hybrid_split_timers"][g["grp"]] = parse_split_timers_stderr(se_txt)
+                res["effective_ec"][g["grp"]] = parse_expert_cache_runtime_stderr(se_txt)
+                if g["ec_mode"] != "off" and g["hybrid_split"] == "1":
+                    res["hybrid_split_proof"][g["grp"]] = verify_hybrid_split_proof(
+                        res["hybrid_split_timers"][g["grp"]], res["effective_ec"][g["grp"]],
+                    )
             res["parsed"] = parse_s1_rows(rows_p); _write_atomic(out_p, res)
+            if idx == 0 and (rc != 0 or not tok_p.is_file() or not ref_l1.is_file() or ref_l1.stat().st_size == 0):
+                res["status"] = "FAIL"
+                res["error"] = "canonical_cpu_oracle_missing"
+                res["ablation_status_breakdown"] = {"passed_groups": [], "failed_groups": [g["grp"]], "unproved_hybrid_splits": [], "failed_traces": []}
+                _write_atomic(out_p, res)
+                return
         # Targeted token-0 L=1 vs L=5 layer_trace diffs across monolithic and EC-active hybrid split.
-        for label, ec_mode, ec_slots, hs, fa in (
-            ("mono_fa1", "off", "0", "0", "1"),
-            ("mono_fa0", "off", "0", "0", "0"),
-            ("ec_split1_fa1", "lfu", "2048", "1", "1"),
-            ("ec_split1_fa0", "lfu", "2048", "1", "0"),
-        ):
+        for label, ec_mode, ec_slots, hs, fa in TRACE_LABELS:
             tr_p, tr_j = work / f"s1_trace_{label}.log", work / f"s1_trace_{label}.jsonl"
             tr_j.unlink(missing_ok=True)
             tcmd = [str(pbin), "--mode", "ablation_group", "--model", str(model_p), "--grp", f"trace_{label}",
                     "--wl-nl", S1_WORKLOADS["natural_language"], "--ngl", "99", "--threads", str(thr),
-                    "--jsonl-out", str(tr_j), "--sub", f"trace_{label}:{fa}:8:1,5:0"]
-            if tok_p.is_file():
-                tcmd.extend(["--load-tokens", str(tok_p)])
+                    "--jsonl-out", str(tr_j), "--load-tokens", str(tok_p), "--ref-l1", str(ref_l1),
+                    "--sub", f"trace_{label}:{fa}:8:1,5:0"]
             tenv = {**zenv, "ZWAAN_HYBRID_SPLIT": hs, "ZWAAN_CPU_REPACK": "native", "ZWAAN_SCHED_OP_OFFLOAD": "auto",
                     "ZWAAN_RECR_D2D_BACKUP": "1", "ZWAAN_EXPERT_CACHE_MODE": ec_mode,
                     "ZWAAN_EXPERT_CACHE_SLOTS": ec_slots, "ZWAAN_SPLIT_TIMERS": "1", "ZWAAN_PARITY_TRACE_LAYERS": "1"}
@@ -226,13 +273,23 @@ def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, r
                 stderr_path=tr_p, watch_paths=(tr_j, tr_p), timeout_s=240,
             )
             if tr_p.is_file():
-                res["layer_trace_diffs"][label] = parse_layer_trace_diff(tr_p.read_text(encoding="utf-8", errors="replace"), target_nt=5)
+                tr_txt = tr_p.read_text(encoding="utf-8", errors="replace")
+                res["layer_trace_diffs"][label] = parse_layer_trace_diff(tr_txt, target_nt=5)
+                res["layer_trace_timers"][label] = parse_split_timers_stderr(tr_txt)
+                res["layer_trace_effective_ec"][label] = parse_expert_cache_runtime_stderr(tr_txt)
+                if ec_mode != "off" and hs == "1":
+                    res["hybrid_split_proof"][f"trace_{label}"] = verify_hybrid_split_proof(
+                        res["layer_trace_timers"][label], res["layer_trace_effective_ec"][label],
+                        res["layer_trace_diffs"][label], target_nt=5,
+                    )
             _write_atomic(out_p, res)
     finally:
         ref_l1.unlink(missing_ok=True)
         tok_p.unlink(missing_ok=True)
         shutil.rmtree(work / "models/ud_q4_k_m", ignore_errors=True)
-    res["status"], res["ablation_status_breakdown"] = classify_ablation_status(res["ablation_rc"])
+    res["status"], res["ablation_status_breakdown"] = classify_ablation_status(
+        res["ablation_rc"], res["hybrid_split_proof"], res["layer_trace_rc"],
+    )
 
 
 def _run_mode_ud35(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv: dict[str, str], hw: dict[str, Any],
@@ -255,18 +312,30 @@ def _run_mode_ud35(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv: dic
                 res["native_metrics"]["variants"][vk] = {"status": "DOWNLOAD_FAILED"}; _write_atomic(out_p, res); continue
             vrec: dict[str, Any] = {"quant_label": v["quant_label"], "rev": v["rev"], "is_immutable_baseline": v["is_immutable_baseline"], "contexts": [], "task_evals": []}
             for ctx_len, pp_len in ((512, 64), (2048, 256), (8192, 512)):
-                warm_toks, warm_psha = None, None
+                cold_toks, warm_toks, warm_psha = None, None, None
                 c_rec: dict[str, Any] = {"allocated_n_ctx": ctx_len, "real_filled_ctx_tokens": pp_len, "matched_gen_len": ud35_gen, "zwaan": {}, "llama_ref": {}}
                 for kind, cold, trials in (("cold", True, 1), ("warm", False, 3)):
                     _emit_hb(hb_p, f"ud35_{vk}_{ctx_len}_{kind}")
-                    zr = _run_z5_metrics(binary, zenv, model_p, f"s1_{vk}_{ctx_len}_{kind}", ctx_len, pp_len, ud35_gen, ngl=99, ec_slots=2048, cold=cold, threads=thr, trials=trials)
-                    if zr.get("status") == "OK" and not cold:
-                        warm_toks, warm_psha = zr.get("gen_tokens"), zr.get("prompt_ids_sha256")
+                    zr = _run_z5_metrics(
+                        binary, zenv, model_p, f"s1_{vk}_{ctx_len}_{kind}", ctx_len, pp_len, ud35_gen,
+                        ngl=99, ec_slots=2048, cold=cold, threads=thr, trials=trials,
+                        hb_path=hb_p, hb_phase=f"ud35_{vk}_{ctx_len}_{kind}", timeout_s=SUBPROC_TIMEOUT_S,
+                    )
+                    if zr.get("status") == "OK":
+                        if cold:
+                            cold_toks = zr.get("gen_tokens")
+                        else:
+                            warm_toks, warm_psha = zr.get("gen_tokens"), zr.get("prompt_ids_sha256")
                     last_t = zr["trials"][-1] if zr.get("trials") else {}
-                    c_rec["zwaan"][kind] = {"batch_metrics": extract_batch_metrics(last_t), "majflt": last_t.get("majflt"), "swap_delta_mib": last_t.get("swap_delta_mib"), **_strip_tokens(zr)}
+                    c_rec["zwaan"][kind] = {"measurement_mode": kind, "batch_metrics": extract_batch_metrics(last_t), "majflt": last_t.get("majflt"), "swap_delta_mib": last_t.get("swap_delta_mib"), **_strip_tokens(zr)}
+                c_rec["cold_vs_warm_parity"] = compare_greedy_tokens(cold_toks, warm_toks)
                 for oo in (0, 1):
                     _emit_hb(hb_p, f"ud35_{vk}_{ctx_len}_llama_oo{oo}")
-                    c_rec["llama_ref"][f"op_offload_{oo}"] = _run_llama_ref_row(lbin, lenv, model_p, ctx_len, pp_len, thr, oo, warm_toks, warm_psha, gen_len=ud35_gen)
+                    c_rec["llama_ref"][f"op_offload_{oo}"] = _run_llama_ref_row(
+                        lbin, lenv, model_p, ctx_len, pp_len, thr, oo, warm_toks, warm_psha,
+                        gen_len=ud35_gen, warmup=True, trials=3, cold_tokens=cold_toks,
+                        hb_path=hb_p, hb_phase=f"ud35_{vk}_{ctx_len}_llama_oo{oo}", timeout_s=SUBPROC_TIMEOUT_S,
+                    )
                 vrec["contexts"].append(c_rec)
                 res["native_metrics"]["variants"][vk] = vrec; _write_atomic(out_p, res)
             eval_j = work / f"s1_eval_{vk}.jsonl"; eval_j.unlink(missing_ok=True)
@@ -419,6 +488,33 @@ def _run_mode_muse(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv: dic
     res["status"] = "PASS" if (rc == 0 and zr.get("status") == "OK") else "ARCH_NOT_SUPPORTED_OR_PARTIAL"
 
 
+def _run_mode_sched_lifecycle(work: Path, pbin: Path, zenv: dict[str, str], thr: int, pair_key: str,
+                               max_new: int, repeats: int, rows_p: Path, out_p: Path, res: dict[str, Any]) -> None:
+    hb_p = work / "closure_hb.json"
+    pair = S1_COMPANION_PAIRS[pair_key]
+    mdir = work / "models" / f"sched_{pair_key}"
+    ti = download_pinned_file(pair["target"], mdir / "target", timeout=600, hb_path=hb_p, hb_phase="sched_dl_t")
+    di = download_pinned_file(pair["draft"], mdir / "draft", timeout=480, hb_path=hb_p, hb_phase="sched_dl_d")
+    res["downloads"][f"{pair_key}_target"], res["downloads"][f"{pair_key}_draft"] = ti, di
+    if ti["status"] != "OK" or di["status"] != "OK":
+        res["status"] = "DOWNLOAD_FAILED"; _write_atomic(out_p, res); return
+    se_p = work / f"s1_sched_{pair_key}.log"
+    cmd = [str(pbin), "--mode", "sched_lifecycle", "--model", ti["path"], "--draft", di["path"],
+           "--companion-method", pair["method"], "--ngl", "99", "--cpu-moe", "0",
+           "--ctx", "512", "--threads", str(thr), "--max-new", str(min(max_new, 32)),
+           "--repeats", str(max(1, repeats)), "--jsonl-out", str(rows_p),
+           "--wl-nl", S1_WORKLOADS["natural_language"]]
+    rc = run_subproc_with_file_hb(
+        cmd, hb_path=hb_p, phase="sched_lifecycle", env={**zenv, "ZWAAN_DRAFT_NGL": "99"},
+        stderr_path=se_p, watch_paths=(rows_p, se_p), timeout_s=SUBPROC_TIMEOUT_S,
+    )
+    rows = [json.loads(ln) for ln in rows_p.read_text(encoding="utf-8").splitlines() if ln.strip().startswith("{")] if rows_p.is_file() else []
+    cycles = [r for r in rows if r.get("type") == "sched_lifecycle"]
+    res["native_metrics"] = {"sched_lifecycle_rc": rc, "pair": pair_key, "cycles": cycles}
+    shutil.rmtree(mdir, ignore_errors=True)
+    res["status"] = "PASS" if (rc == 0 and cycles and all(c.get("exact_spec") and c.get("exact_post") for c in cycles)) else "FAIL"
+
+
 def _remote_s1(args: argparse.Namespace) -> int:
     work = args.work_dir.resolve(); os.environ["Z10B_REMOTE_DIR"] = str(work); sys.path.insert(0, str(work))
     out_p, rows_p = work / RESULT_FILENAME, work / ROWS_FILENAME
@@ -455,6 +551,7 @@ def _remote_s1(args: argparse.Namespace) -> int:
             elif args.mode == "companions_real": _run_mode_companions(work, pbin, zenv, thr, args.companions.split(","), args.max_new, args.repeats, rows_p, out_p, res)
             elif args.mode == "adaptive_matrix": _run_mode_adaptive(work, bdir, ggml_dir, pbin, zenv, hw, thr, args.max_new, args.repeats, rows_p, out_p, res)
             elif args.mode == "muse_glimmer": _run_mode_muse(work, bdir, ggml_dir, pbin, zenv, hw, thr, rows_p, out_p, res)
+            elif args.mode == "sched_lifecycle": _run_mode_sched_lifecycle(work, pbin, zenv, thr, args.companions.split(",")[0].strip(), args.max_new, args.repeats, rows_p, out_p, res)
         finally:
             Path("/tmp/s1_probe.cpp").unlink(missing_ok=True); pbin.unlink(missing_ok=True)
         _write_atomic(out_p, res); rc = 0 if res["status"] == "PASS" else 1
@@ -488,6 +585,10 @@ def _build_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
         selected["max_new"], selected["repeats"] = args.max_new, args.repeats
     elif args.mode == "muse_glimmer":
         selected["muse"] = MUSE_GLIMMER_PIN
+    elif args.mode == "sched_lifecycle":
+        first_pair = [k.strip() for k in args.companions.split(",") if k.strip()][0]
+        selected["pair"] = S1_COMPANION_PAIRS[first_pair]
+        selected["cycles"] = args.repeats
     return {**COLAB_ENV_META, "dry_run": True, "network_calls": 0, "mode": args.mode, "session": args.session, "budget": budget, "selected": selected}
 
 
@@ -508,6 +609,18 @@ def _host_launch(args: argparse.Namespace) -> int:
                                "cand_tar_sha256": _sha256_file(cand_tar), "base_tar_sha256": _sha256_file(base_tar), "paths": list(apaths)})
 
     cu_before = parse_compute_units(invoke_retry(30, 3, 2.0, "usage"))
+    if not args.allow_concurrent_sessions:
+        sess_out = invoke_retry(20, 2, 1.0, "sessions")
+        conflicts = check_active_sessions_for_conflict(sess_out, args.session)
+        if conflicts:
+            _write_atomic(out_dir / "cu_accounting.json", {
+                **COLAB_ENV_META, "mode": args.mode, "session": args.session, "budget": budget,
+                "cand_sha": cand_sha, "engine_tree_sha": engine_tree_sha,
+                "outcome": "SESSION_CONFLICT", "error": f"active sessions conflict: {conflicts}",
+                "session_terminated": None, "cu_before": cu_before, "cu_after": cu_before, "cu_delta": 0.0,
+            })
+            print(f"[abort] SESSION_CONFLICT: {conflicts}", flush=True)
+            return 1
     started, outcome, err_msg = False, "INFRASTRUCTURE_ERROR", None
     try:
         for attempt in range(2):
@@ -553,14 +666,18 @@ def _host_launch(args: argparse.Namespace) -> int:
                 consec_fail += 1
                 if consec_fail >= 3 and _session_alive(args.session, invoke) is False: outcome, err_msg = "SESSION_DEAD", "session vanished"; break
                 if consec_fail >= 12: outcome, err_msg = "TRANSPORT_FAILURE", "12 consecutive hb failures"; break
-            if (time.monotonic() - last_prog) > 480: outcome, err_msg = "HEARTBEAT_STALL", "hb stalled >480s"; break
+            if (time.monotonic() - last_prog) > HOST_HB_STALL_S: outcome, err_msg = "HEARTBEAT_STALL", f"hb stalled >{HOST_HB_STALL_S}s"; break
         else:
             outcome, err_msg = "TIMEOUT", f"exceeded max_wait_s={args.max_wait_s}"
     except Exception as exc:
         outcome, err_msg = "INFRASTRUCTURE_ERROR", str(exc)
     finally:
         if started:
-            for rname in ("closure_done.json", RESULT_FILENAME, ROWS_FILENAME, "c0_result.json", "hw_fingerprint.json", "build_fingerprints.json", "worker.log", LOG_FILENAME):
+            extra_dl: list[str] = []
+            if args.mode == "ablation_parity":
+                extra_dl.extend(f"s1_abl_{g['grp']}_stderr.log" for g in ABLATION_S1_GROUPS)
+                extra_dl.extend(f"s1_trace_{lbl}.log" for lbl, *_ in TRACE_LABELS)
+            for rname in ("closure_done.json", RESULT_FILENAME, ROWS_FILENAME, "c0_result.json", "hw_fingerprint.json", "build_fingerprints.json", "worker.log", LOG_FILENAME, *extra_dl):
                 _download_opt(args.session, f"/content/z10b/{rname}", out_dir / rname, 60, invoke)
             terminated = _stop_with_retries(args.session, invoke, retries=3, timeout=45)
         else:
@@ -616,6 +733,7 @@ def main() -> int:
     p.add_argument("--companions", default=",".join(S1_COMPANION_PAIRS.keys()))
     p.add_argument("--max-new", type=int, default=128)
     p.add_argument("--repeats", type=int, default=3)
+    p.add_argument("--allow-concurrent-sessions", action="store_true")
     args = p.parse_args()
     if args.self_test: return _self_test()
     if args.dry_run: print(json.dumps(_build_dry_run_plan(args), indent=2)); return 0

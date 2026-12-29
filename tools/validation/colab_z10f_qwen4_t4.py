@@ -112,11 +112,77 @@ def _download_shards(models_dir: Path, hb_path: Path | None = None) -> tuple[Pat
     return first, meta
 
 
+def _run_proc_with_progress_hb(
+    cmd: list[str], *, env: dict[str, str], timeout_s: int = 600,
+    hb_path: Path | None = None, hb_phase: str = "", watch_paths: tuple[Path, ...] = (),
+    poll_s: float = 10.0,
+) -> tuple[int, str, str]:
+    """Run subprocess and emit heartbeat ONLY on real stdout/stderr/file-size growth."""
+    import threading
+
+    proc = subprocess.Popen(
+        cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, errors="replace", bufsize=1,
+    )
+    lock = threading.Lock()
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
+    counts = {"bytes": 0}
+
+    def _drain(stream: Any, dst: list[str]) -> None:
+        while True:
+            chunk = stream.readline()
+            if not chunk:
+                break
+            dst.append(chunk)
+            with lock:
+                counts["bytes"] += len(chunk)
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start(); t_err.start()
+
+    def _sig() -> tuple[int, ...]:
+        with lock:
+            b = counts["bytes"]
+        return (b, *(p.stat().st_size if p.is_file() else 0 for p in watch_paths))
+
+    t0 = time.monotonic()
+    last_sig = _sig()
+    last_emit = t0
+    if hb_path is not None:
+        _write_atomic(hb_path, {"ts": time.time(), "phase": hb_phase, "alive": True, "bytes": sum(last_sig), "pid": proc.pid})
+    try:
+        while proc.poll() is None:
+            now = time.monotonic()
+            if (now - t0) >= timeout_s:
+                proc.kill()
+                proc.wait(timeout=10)
+                t_out.join(timeout=5); t_err.join(timeout=5)
+                raise subprocess.TimeoutExpired(cmd, timeout_s, output="".join(out_chunks), stderr="".join(err_chunks))
+            cur_sig = _sig()
+            if hb_path is not None and cur_sig != last_sig and (now - last_emit) >= poll_s:
+                _write_atomic(hb_path, {"ts": time.time(), "phase": hb_phase, "alive": True, "bytes": sum(cur_sig), "pid": proc.pid})
+                last_sig, last_emit = cur_sig, now
+            time.sleep(min(poll_s, 0.25))
+        t_out.join(timeout=10); t_err.join(timeout=10)
+        cur_sig = _sig()
+        if hb_path is not None and cur_sig != last_sig:
+            _write_atomic(hb_path, {"ts": time.time(), "phase": hb_phase, "alive": True, "bytes": sum(cur_sig), "pid": proc.pid})
+        return proc.returncode, "".join(out_chunks), "".join(err_chunks)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        t_out.join(timeout=5); t_err.join(timeout=5)
+
+
 def _run_z5_metrics(
     binary: Path, env: dict[str, str], model: Path, tag: str, ctx: int, pp: int, gen: int, *,
     ngl: int, ec_slots: int, cold: bool, threads: int, trials: int = 3,
     ec_mode: str = "lfu", repack: str = "native", attn: str = "auto", paged_kv: bool = True,
     print_ids: bool = True, dump_logits_topk: int = 0,
+    hb_path: Path | None = None, hb_phase: str = "", timeout_s: int = 600,
 ) -> dict[str, Any]:
     with tempfile.NamedTemporaryFile(prefix=f"q4_{tag}_", suffix=".jsonl", delete=False) as tf:
         jout = Path(tf.name)
@@ -136,19 +202,26 @@ def _run_z5_metrics(
     ]
     rows: list[dict[str, Any]] = []
     try:
-        p = subprocess.run(cmd, env=run_env, text=True, errors="replace", capture_output=True, timeout=600, check=False)
+        if hb_path is not None:
+            rc, stdout_s, stderr_s = _run_proc_with_progress_hb(
+                cmd, env=run_env, timeout_s=timeout_s, hb_path=hb_path,
+                hb_phase=hb_phase or f"z5_{tag}", watch_paths=(jout,),
+            )
+        else:
+            p = subprocess.run(cmd, env=run_env, text=True, errors="replace", capture_output=True, timeout=timeout_s, check=False)
+            rc, stdout_s, stderr_s = p.returncode, p.stdout, p.stderr
         if jout.is_file():
             for ln in jout.read_text(encoding="utf-8", errors="replace").splitlines():
                 if ln.strip().startswith("{"):
                     rows.append(json.loads(ln))
-        pids = parse_prompt_ids(p.stdout) if print_ids else None
+        pids = parse_prompt_ids(stdout_s) if print_ids else None
         return {
-            "tag": tag, "exit_code": p.returncode, "status": "OK" if (p.returncode == 0 and rows) else "FAIL",
+            "tag": tag, "exit_code": rc, "status": "OK" if (rc == 0 and rows) else "FAIL",
             "cmd": " ".join(cmd), "trials": [_strip_tokens(r) for r in rows],
             "prompt_ids_sha256": prompt_sha256(pids),
             "gen_tokens_head_8": (rows[-1].get("gen_tokens") or [])[:8] if rows else None,
             "gen_tokens": rows[-1].get("gen_tokens") if rows else None,
-            "stderr_tail": (p.stderr or "")[-320:] if p.returncode != 0 else "",
+            "stderr_tail": (stderr_s or "")[-320:] if rc != 0 else "",
         }
     except Exception as exc:
         return {"tag": tag, "status": "FAIL", "error": str(exc), "cmd": " ".join(cmd), "trials": []}
@@ -282,18 +355,39 @@ def _pick_r3_slots(probes: list[dict[str, Any]]) -> tuple[int, str]:
 
 def _run_llama_ref_row(pbin: Path, lenv: dict[str, str], model_p: Path, ctx_len: int, pp_len: int, thr: int,
                        oo: int | None, warm_tokens: list[int] | None, warm_psha: str | None,
-                       *, gen_len: int = 32) -> dict[str, Any]:
+                       *, gen_len: int = 32, warmup: bool = False, trials: int = 1,
+                       cold_tokens: list[int] | None = None,
+                       hb_path: Path | None = None, hb_phase: str = "", timeout_s: int = 600) -> dict[str, Any]:
     cmd = [str(pbin), "--model", str(model_p), "--ngl", "99", "--cpu-moe",
            *(["--op-offload", str(oo)] if oo is not None else []),
+           *(["--warmup"] if warmup else []),
+           *(["--trials", str(max(1, trials))] if trials > 1 else []),
            "--ctx", str(ctx_len), "--pp", str(pp_len), "--gen", str(gen_len), "--threads", str(thr)]
-    lp = subprocess.run(cmd, env=lenv, text=True, errors="replace", capture_output=True, timeout=600, check=False)
-    lines = [ln for ln in (lp.stdout or "").splitlines() if ln.strip().startswith("{")]
-    ll_row = json.loads(lines[-1]) if (lp.returncode == 0 and lines) else {"status": "FAIL", "rc": lp.returncode, "stderr_tail": (lp.stderr or "")[-300:]}
+    try:
+        if hb_path is not None:
+            rc, stdout_s, stderr_s = _run_proc_with_progress_hb(
+                cmd, env=lenv, timeout_s=timeout_s, hb_path=hb_path,
+                hb_phase=hb_phase or f"llama_ref_{ctx_len}_oo{oo}",
+            )
+        else:
+            lp = subprocess.run(cmd, env=lenv, text=True, errors="replace", capture_output=True, timeout=timeout_s, check=False)
+            rc, stdout_s, stderr_s = lp.returncode, lp.stdout, lp.stderr
+    except Exception as exc:
+        return {"status": "FAIL", "error": str(exc), "cmd": " ".join(cmd)}
+    lines = [ln for ln in (stdout_s or "").splitlines() if ln.strip().startswith("{")]
+    ll_row = json.loads(lines[-1]) if (rc == 0 and lines) else {"status": "FAIL", "rc": rc, "stderr_tail": (stderr_s or "")[-300:]}
     ll_psha = prompt_sha256(ll_row.pop("prompt_ids", None))
     ll_row.pop("logits_topk", None)
-    ll_row.update({"prompt_ids_sha256_llama": ll_psha, "prompt_ids_sha256_zwaan": warm_psha,
-                   "prompts_match": (ll_psha == warm_psha) if (ll_psha and warm_psha) else None,
-                   **compare_greedy_tokens(warm_tokens, ll_row.get("gen_tokens"))})
+    ll_cold_toks = ll_row.pop("cold_gen_tokens", None)
+    extra: dict[str, Any] = {
+        "prompt_ids_sha256_llama": ll_psha, "prompt_ids_sha256_zwaan": warm_psha,
+        "prompts_match": (ll_psha == warm_psha) if (ll_psha and warm_psha) else None,
+        **compare_greedy_tokens(warm_tokens, ll_row.get("gen_tokens")),
+    }
+    if ll_cold_toks is not None:
+        extra["cold_vs_warm_parity"] = compare_greedy_tokens(cold_tokens, ll_cold_toks)
+        extra["llama_cold_vs_warm_parity"] = compare_greedy_tokens(ll_cold_toks, ll_row.get("gen_tokens"))
+    ll_row.update(extra)
     return ll_row
 
 

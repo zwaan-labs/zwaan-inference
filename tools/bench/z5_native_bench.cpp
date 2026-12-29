@@ -590,7 +590,7 @@ int main(int argc, char ** argv) {
 
         const char * trial_phase = (!opt.warmup && trial_idx == 0)
             ? "cold_start"
-            : ((opt.warmup && trial_idx == 0) ? "warm_up" : "steady_state");
+            : "steady_state";
         std::ostringstream js;
         js << "{"
            << "\"engine\":\"zwaan_native\""

@@ -769,8 +769,10 @@ int main() {
         gguf_set_val_f32(gb.g, "gemma4.rope.freq_base", 10000.0f);
         gguf_set_val_f32(gb.g, "gemma4.rope.freq_base_swa", 1000.0f);
         std::vector<std::string> ts; std::vector<const char *> tp;
+        ts.reserve(static_cast<size_t>(nv)); tp.reserve(static_cast<size_t>(nv));
         std::vector<float> sc(nv, 0.0f); std::vector<int32_t> tt(nv, 1);
-        for (int64_t i = 0; i < nv; ++i) { ts.push_back("t" + std::to_string(i)); tp.push_back(ts.back().c_str()); }
+        for (int64_t i = 0; i < nv; ++i) { ts.push_back("t" + std::to_string(i)); }
+        for (const auto & s : ts) { tp.push_back(s.c_str()); }
         gguf_set_val_str(gb.g, "tokenizer.ggml.model", "gpt2");
         gguf_set_arr_str(gb.g, "tokenizer.ggml.tokens", tp.data(), tp.size());
         const char * mg[1] = {"t0 t1"}; gguf_set_arr_str(gb.g, "tokenizer.ggml.merges", mg, 1);
@@ -853,8 +855,10 @@ int main() {
         const uint32_t lpat[3] = {0u, 1u, 0u};
         gguf_set_arr_data(lb.g, "lfm3.attention.sliding_window_pattern", GGUF_TYPE_UINT32, lpat, 3);
         std::vector<std::string> ts; std::vector<const char *> tp;
+        ts.reserve(static_cast<size_t>(nv)); tp.reserve(static_cast<size_t>(nv));
         std::vector<float> sc(nv, 0.0f); std::vector<int32_t> tt(nv, 1);
-        for (int64_t i = 0; i < nv; ++i) { ts.push_back("t" + std::to_string(i)); tp.push_back(ts.back().c_str()); }
+        for (int64_t i = 0; i < nv; ++i) { ts.push_back("t" + std::to_string(i)); }
+        for (const auto & s : ts) { tp.push_back(s.c_str()); }
         gguf_set_val_str(lb.g, "tokenizer.ggml.model", "gpt2");
         gguf_set_arr_str(lb.g, "tokenizer.ggml.tokens", tp.data(), tp.size());
         const char * mg[1] = {"t0 t1"}; gguf_set_arr_str(lb.g, "tokenizer.ggml.merges", mg, 1);

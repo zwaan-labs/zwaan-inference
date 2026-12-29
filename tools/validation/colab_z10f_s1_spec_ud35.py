@@ -79,7 +79,7 @@ def check_active_sessions_for_conflict(
             continue
         if ln.lower().startswith("no active"):
             continue
-        tok = ln.split()[0]
+        tok = ln.split()[0].strip("[]")
         if tok != target_session:
             conflicts.append(tok)
         else:
@@ -378,16 +378,18 @@ def _count_rows(rows_p: Path) -> int:
     return sum(1 for ln in rows_p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip().startswith("{"))
 
 
-def _summarize_row_slice(rows_p: Path, start_idx: int) -> dict[str, int]:
+def _summarize_row_slice(rows_p: Path, start_idx: int, *, require_companion_checks: bool = False) -> dict[str, int]:
     if not rows_p.is_file():
-        return {"load_fails": 0, "fatals": 0, "unexpected_run_failures": 0, "parity_mismatches": 0}
+        return {"load_fails": 0, "fatals": 0, "unexpected_run_failures": 1 if require_companion_checks else 0, "parity_mismatches": 0}
     rows = [json.loads(ln) for ln in rows_p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip().startswith("{")][start_idx:]
     runs = [r for r in rows if r.get("type") == "run"]
     nat_ref = {r["workload"]: r.get("tokens") for r in runs if r.get("arm") == "native_off" and r.get("rep") == 0 and r.get("rc") == 0}
     unexp = sum(1 for r in runs if r.get("arm") != "native_mtp_force" and r.get("rc", 0) != 0)
     mm = sum(1 for r in runs if r.get("rc") == 0 and "rep" in r and r.get("workload") in nat_ref and r.get("tokens") != nat_ref[r["workload"]])
     cc = [r for r in rows if r.get("type") == "companion_checks"]
+    cc_skip = [r for r in rows if r.get("type") == "companion_checks_skip"]
     cc_fail = sum(1 for r in cc if not (r.get("chunked_prefill_exact") and r.get("stop_multiturn_exact") and r.get("post_rollback_native_exact")))
+    unexp += len(cc_skip) + (1 if (require_companion_checks and not cc) else 0)
     return {
         "load_fails": sum(1 for r in rows if r.get("type") == "load_fail"),
         "fatals": sum(1 for r in rows if r.get("type") == "fatal"),
@@ -397,11 +399,12 @@ def _summarize_row_slice(rows_p: Path, start_idx: int) -> dict[str, int]:
 
 
 def _run_mode_companions(work: Path, pbin: Path, zenv: dict[str, str], thr: int, pair_keys: list[str],
-                         max_new: int, repeats: int, rows_p: Path, out_p: Path, res: dict[str, Any], *, keep_models: bool = False) -> None:
+                         max_new: int, repeats: int, rows_p: Path, out_p: Path, res: dict[str, Any],
+                         *, keep_models: bool = False, companion_checks_only: bool = False) -> None:
     hb_p = work / "closure_hb.json"
     shared_dir = (work / "models/_shared_shards") if keep_models else None
     cache_dir = (work / "models/_verified_cache") if keep_models else None
-    res["speculative_metrics"] = {"pairs": {}}
+    res["speculative_metrics"] = {"pairs": {}, "companion_checks_only": companion_checks_only}
     for pk in pair_keys:
         pair = S1_COMPANION_PAIRS[pk]
         mdir = work / "models" / pk
@@ -423,17 +426,25 @@ def _run_mode_companions(work: Path, pbin: Path, zenv: dict[str, str], thr: int,
         for draft_ngl in (0, 99):
             se_p = work / f"s1_{pk}_d{draft_ngl}.log"
             row_start = _count_rows(rows_p)
-            cmd = [str(pbin), "--mode", "spec_matrix", "--model", str(model_p), "--draft", str(draft_p),
-                   "--companion-method", pair["method"], "--ngl", "99", "--cpu-moe", "1" if "qwen4" in pk else "0",
-                   "--ctx", "512", "--threads", str(thr), "--max-new", str(max_new), "--repeats", str(repeats),
-                   "--jsonl-out", str(rows_p)]
-            for k, txt in S1_WORKLOADS.items(): cmd.extend(["--wl", k, txt])
+            if companion_checks_only:
+                cmd = [str(pbin), "--mode", "companion_checks", "--model", str(model_p), "--draft", str(draft_p),
+                       "--companion-method", pair["method"], "--ngl", "99", "--cpu-moe", "1" if "qwen4" in pk else "0",
+                       "--ctx", "512", "--threads", str(thr), "--wl-nl", S1_WORKLOADS["natural_language"],
+                       "--jsonl-out", str(rows_p)]
+                sub_timeout = 180
+            else:
+                cmd = [str(pbin), "--mode", "spec_matrix", "--model", str(model_p), "--draft", str(draft_p),
+                       "--companion-method", pair["method"], "--ngl", "99", "--cpu-moe", "1" if "qwen4" in pk else "0",
+                       "--ctx", "512", "--threads", str(thr), "--max-new", str(max_new), "--repeats", str(repeats),
+                       "--jsonl-out", str(rows_p)]
+                for k, txt in S1_WORKLOADS.items(): cmd.extend(["--wl", k, txt])
+                sub_timeout = 600
             env = {**zenv, "ZWAAN_CPU_REPACK": "native", "ZWAAN_DRAFT_NGL": str(draft_ngl), "ZWAAN_SPLIT_TIMERS": "1"}
             pair_rcs[f"draft_ngl_{draft_ngl}"] = run_subproc_with_file_hb(
                 cmd, hb_path=hb_p, phase=f"comp_{pk}_d{draft_ngl}", env=env,
-                stderr_path=se_p, watch_paths=(rows_p, se_p), timeout_s=360,
+                stderr_path=se_p, watch_paths=(rows_p, se_p), timeout_s=sub_timeout,
             )
-            sub_c = _summarize_row_slice(rows_p, row_start)
+            sub_c = _summarize_row_slice(rows_p, row_start, require_companion_checks=companion_checks_only)
             for ck in pair_counts:
                 pair_counts[ck] += sub_c[ck]
             if se_p.is_file():
@@ -469,7 +480,7 @@ def _run_mode_adaptive(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv:
     rc = run_subproc_with_file_hb(
         cmd, hb_path=hb_p, phase="adaptive_spec_matrix",
         env={**zenv, "ZWAAN_CPU_REPACK": "native", "ZWAAN_SPLIT_TIMERS": "1"},
-        stderr_path=se_p, watch_paths=(rows_p, se_p), timeout_s=900,
+        stderr_path=se_p, watch_paths=(rows_p, se_p), timeout_s=1200,
     )
     timers = parse_split_timers_stderr(se_p.read_text(encoding="utf-8", errors="replace")) if se_p.is_file() else []
     res["speculative_metrics"] = {"adaptive_rc": rc, "max_new": max_new, "repeats": repeats, "hybrid_split_timers": timers}
@@ -624,7 +635,7 @@ def _remote_s1(args: argparse.Namespace) -> int:
         try:
             if args.mode == "ablation_parity": _run_mode_ablation(work, pbin, zenv, thr, rows_p, out_p, res, keep_models=args.keep_models)
             elif args.mode == "ud35_matched": _run_mode_ud35(work, bdir, ggml_dir, pbin, zenv, hw, thr, [k.strip() for k in args.ud35_variants.split(",") if k.strip()], out_p, res, ud35_gen=args.ud35_gen, keep_models=args.keep_models)
-            elif args.mode == "companions_real": _run_mode_companions(work, pbin, zenv, thr, [k.strip() for k in args.companions.split(",") if k.strip()], args.max_new, args.repeats, rows_p, out_p, res, keep_models=args.keep_models)
+            elif args.mode == "companions_real": _run_mode_companions(work, pbin, zenv, thr, [k.strip() for k in args.companions.split(",") if k.strip()], args.max_new, args.repeats, rows_p, out_p, res, keep_models=args.keep_models, companion_checks_only=args.companion_checks_only)
             elif args.mode == "adaptive_matrix": _run_mode_adaptive(work, bdir, ggml_dir, pbin, zenv, hw, thr, args.max_new, args.repeats, rows_p, out_p, res, keep_models=args.keep_models)
             elif args.mode == "muse_glimmer": _run_mode_muse(work, bdir, ggml_dir, pbin, zenv, hw, thr, rows_p, out_p, res)
             elif args.mode == "sched_lifecycle": _run_mode_sched_lifecycle(work, pbin, zenv, thr, [k.strip() for k in args.companions.split(",") if k.strip()], args.max_new, args.repeats, rows_p, out_p, res, keep_models=args.keep_models)
@@ -724,7 +735,8 @@ def _host_launch(args: argparse.Namespace) -> int:
             cmd_args = ["/content/z10b/colab_z10f_s1_spec_ud35.py", "--remote-s1", "--mode", args.mode, "--work-dir", "/content/z10b",
                         "--expected-cand-sha", cand_sha, "--ud35-variants", args.ud35_variants, "--companions", args.companions,
                         "--ud35-gen", str(args.ud35_gen), "--max-new", str(args.max_new), "--repeats", str(args.repeats),
-                        *(["--keep-models"] if args.keep_models else [])]
+                        *(["--keep-models"] if args.keep_models else []),
+                        *(["--companion-checks-only"] if args.companion_checks_only else [])]
             launch = Path(td) / "launch.py"
             launch.write_text(f"import subprocess, sys\np = subprocess.Popen([sys.executable, '-u', *{cmd_args!r}], stdin=subprocess.DEVNULL, stdout=open('/content/z10b/{LOG_FILENAME}','w'), stderr=subprocess.STDOUT, start_new_session=True)\nprint('PID=' + str(p.pid))\n", encoding="utf-8")
             print(invoke_retry(40, 3, 2.0, "exec", "--timeout", "30", "-s", args.session, "-f", str(launch)).strip(), flush=True)
@@ -775,7 +787,8 @@ def _host_launch(args: argparse.Namespace) -> int:
                 _download_opt(args.session, f"/content/z10b/{rname}", out_dir / rname, 60, invoke)
             if (out_dir / RESULT_FILENAME).is_file() and err_msg is None:
                 outcome = str(json.loads((out_dir / RESULT_FILENAME).read_text(encoding="utf-8")).get("status", outcome))
-            if args.keep_session and outcome == "PASS" and err_msg is None:
+            keep_outcomes = ("PASS", "PARTIAL") if args.keep_on_partial else ("PASS",)
+            if args.keep_session and outcome in keep_outcomes and err_msg is None:
                 terminated = False
             else:
                 terminated = _stop_with_retries(args.session, invoke, retries=3, timeout=45)
@@ -833,8 +846,10 @@ def main() -> int:
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--allow-concurrent-sessions", action="store_true")
     p.add_argument("--keep-session", action="store_true")
+    p.add_argument("--keep-on-partial", action="store_true")
     p.add_argument("--reuse-session", action="store_true")
     p.add_argument("--keep-models", action="store_true")
+    p.add_argument("--companion-checks-only", action="store_true")
     args = p.parse_args()
     if args.self_test: return _self_test()
     if args.dry_run: print(json.dumps(_build_dry_run_plan(args), indent=2)); return 0

@@ -125,14 +125,18 @@ def run_subproc_with_file_hb(
     cmd: list[str], *, hb_path: Path | None = None, phase: str = "",
     env: dict[str, str] | None = None, stderr_path: Path | None = None,
     watch_paths: tuple[Path, ...] = (), timeout_s: int = 360, poll_s: float = 10.0,
+    merge_stdout: bool = False,
 ) -> int | str:
     """Run a child process and update heartbeat ONLY when watched file sizes change."""
     se_fh = stderr_path.open("w", encoding="utf-8") if stderr_path is not None else None
     try:
-        proc = subprocess.Popen(
-            cmd, env=env, stdout=subprocess.DEVNULL,
-            stderr=se_fh if se_fh is not None else subprocess.DEVNULL,
-        )
+        if merge_stdout and se_fh is not None:
+            out_dst: Any = se_fh
+            err_dst: Any = subprocess.STDOUT
+        else:
+            out_dst = subprocess.DEVNULL
+            err_dst = se_fh if se_fh is not None else subprocess.DEVNULL
+        proc = subprocess.Popen(cmd, env=env, stdout=out_dst, stderr=err_dst)
         t0 = time.monotonic()
         jsonl_p = next((p for p in watch_paths if p.suffix == ".jsonl"), None)
 

@@ -290,10 +290,22 @@ static int run_ablation(const char * mp, const char * grp, const char * text, in
 static void run_companion_edge_checks(zwaan_model_t * mod, const char * dp, const char * comp_nm, int ngl, int n_ctx, int n_thr, const std::string & text) {
     if (!dp || !dp[0] || !comp_nm || !comp_nm[0]) return;
     auto * cctx = make_ctx(mod, ngl, std::min(n_ctx, 192), n_thr, std::max(n_thr, 8), true, 8);
-    if (!cctx) return;
-    std::string expanded = text + " " + text + " " + text;
-    zwaan_token_t pbuf[64] = {0}; size_t np = 0;
-    if (zwaan_tokenize(mod, expanded.data(), expanded.size(), true, false, pbuf, 64, &np) != ZWAAN_STATUS_OK || np < 18) {
+    if (!cctx) {
+        emit("{\"type\":\"companion_checks_skip\",\"method\":" + jesc(comp_nm) + ",\"reason\":\"make_ctx_failed\",\"rc\":-1,\"np\":0}");
+        return;
+    }
+    std::string expanded = text;
+    zwaan_token_t pbuf[512] = {0}; size_t np = 0; zwaan_status_t trc = ZWAAN_STATUS_OK;
+    for (int tries = 0; tries < 4; ++tries) {
+        np = 0;
+        trc = zwaan_tokenize(mod, expanded.data(), expanded.size(), true, false, pbuf, 512, &np);
+        if (trc == ZWAAN_STATUS_OK && np >= 18) break;
+        if (trc != ZWAAN_STATUS_OK) break;
+        expanded += " " + text;
+    }
+    if (trc != ZWAAN_STATUS_OK || np < 18) {
+        emit("{\"type\":\"companion_checks_skip\",\"method\":" + jesc(comp_nm) +
+             ",\"reason\":\"tokenize_or_short\",\"rc\":" + std::to_string((int)trc) + ",\"np\":" + std::to_string(np) + "}");
         zwaan_context_free(cctx); return;
     }
     np = std::min<size_t>(np, 22);
@@ -435,6 +447,12 @@ static int run_spec_matrix(const char * mp, const char * dp, const char * comp_n
     if (dp && dp[0] && comp_nm && comp_nm[0] && !wls.empty() && max_new <= 64) {
         run_companion_edge_checks(mod, dp, comp_nm, ngl, n_ctx, n_thr, wls[0].second);
     }
+    zwaan_model_free(mod); zwaan_engine_free(eng); return 0;
+}
+static int run_companion_checks_only(const char * mp, const char * dp, const char * comp_nm, int ngl, int cpu_moe, int n_ctx, int n_thr, const char * text) {
+    zwaan_engine_t * eng = nullptr; zwaan_model_t * mod = nullptr;
+    if (!load_model("companion_checks", mp, ngl, cpu_moe, &eng, &mod)) return 1;
+    run_companion_edge_checks(mod, dp, comp_nm, ngl, n_ctx, n_thr, (text && text[0]) ? text : "Hello world, explain memory bandwidth briefly.");
     zwaan_model_free(mod); zwaan_engine_free(eng); return 0;
 }
 static int run_eval_tasks(const char * mp, int ngl, int cpu_moe, int n_ctx, int n_thr, int max_new,
@@ -662,6 +680,7 @@ int main(int argc, char ** argv) {
     else if (!std::strcmp(mode, "spec_matrix")) rc = run_spec_matrix(mp, dp, comp_nm, ngl, cpu_moe, n_ctx, thr, max_new, reps, wls);
     else if (!std::strcmp(mode, "eval_tasks")) rc = run_eval_tasks(mp, ngl, cpu_moe, n_ctx, thr, max_new, wls);
     else if (!std::strcmp(mode, "sched_lifecycle")) rc = run_sched_lifecycle(mp, dp, comp_nm, ngl, cpu_moe, n_ctx, thr, max_new, reps, wlnl);
+    else if (!std::strcmp(mode, "companion_checks")) rc = run_companion_checks_only(mp, dp, comp_nm, ngl, cpu_moe, n_ctx, thr, wlnl);
     if (g_jf) std::fclose(g_jf);
     return rc;
 }

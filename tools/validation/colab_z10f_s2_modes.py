@@ -101,6 +101,28 @@ def run_mode_gemma4_26b(
     res["status"] = "PASS" if all_ok else "PARTIAL"
 
 
+def _prepare_cpu_ggml_dir(ggml_dir: Path, work: Path) -> Path:
+    cpu_dir = work / "ggml_cpu_only"
+    if cpu_dir.exists():
+        shutil.rmtree(cpu_dir, ignore_errors=True)
+    cpu_dir.mkdir(parents=True, exist_ok=True)
+    if ggml_dir.is_dir():
+        for entry in sorted(ggml_dir.iterdir()):
+            if "cuda" in entry.name.lower():
+                continue
+            dst = cpu_dir / entry.name
+            dst.symlink_to(entry)
+    return cpu_dir
+
+
+def _san_target_cmd(bdir: Path, tgt: str) -> list[str]:
+    if tgt == "test_zwaan_c99_abi":
+        return [str(bdir / tgt), str(bdir / "out/libzwaan_native_engine.so")]
+    if tgt == "test_zwaan_ext_c99_abi":
+        return [str(bdir / tgt), str(bdir / "out/libzwaan_native_ext.so")]
+    return [str(bdir / tgt)]
+
+
 def _run_san_suite(
     kind: str, bdir: Path, src_dir: Path, inc_dir: Path, ggml_dir: Path,
     targets: tuple[str, ...], san_flags: str, run_env: dict[str, str],
@@ -120,13 +142,19 @@ def _run_san_suite(
         ["cmake", "--build", str(bdir), f"-j{ncpu}", "--target", "zwaan_native_engine", "zwaan_native_ext", *targets],
         hb_path=hb_p, phase=f"{kind}_build", env=run_env, timeout=900,
     )
-    env = {**run_env, "CUDA_VISIBLE_DEVICES": "", "LD_LIBRARY_PATH": f"{bdir / 'out'}:{ggml_dir}:{run_env.get('LD_LIBRARY_PATH', '')}"}
+    cpu_ggml_dir = _prepare_cpu_ggml_dir(ggml_dir, work)
+    env = {
+        **run_env,
+        "CUDA_VISIBLE_DEVICES": "",
+        "ZWAAN_BACKEND_DIR": str(cpu_ggml_dir),
+        "LD_LIBRARY_PATH": f"{bdir / 'out'}:{cpu_ggml_dir}:{run_env.get('LD_LIBRARY_PATH', '')}",
+    }
     all_ok = True
     for tgt in targets:
         log_p = work / f"s2_{kind}_{tgt}.log"
         rc = run_subproc_with_file_hb(
-            [str(bdir / tgt)], hb_path=hb_p, phase=f"{kind}_{tgt}",
-            env=env, stderr_path=log_p, watch_paths=(log_p,), timeout_s=300,
+            _san_target_cmd(bdir, tgt), hb_path=hb_p, phase=f"{kind}_{tgt}",
+            env=env, stderr_path=log_p, watch_paths=(log_p,), timeout_s=300, merge_stdout=True,
         )
         tail = log_p.read_text(encoding="utf-8", errors="replace")[-600:] if log_p.is_file() else ""
         suite_res["targets"].append({"target": tgt, "rc": rc, "log": log_p.name, "tail": tail})

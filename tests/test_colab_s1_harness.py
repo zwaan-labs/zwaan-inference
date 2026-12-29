@@ -570,5 +570,56 @@ def test_new4_new5_and_reuse_session(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
     # --reuse-session conflict checks.
     assert drv.check_active_sessions_for_conflict("s2  RUNNING  T4\n", "s2", allow_existing_target=True) == []
+    assert drv.check_active_sessions_for_conflict("[s2] gpu-t4-hm | Hardware: T4\n", "s2", allow_existing_target=True) == []
     assert drv.check_active_sessions_for_conflict("zaef-l4  RUNNING  L4\ns2  RUNNING  T4\n", "s2", allow_existing_target=True) == ["zaef-l4"]
     assert drv.check_active_sessions_for_conflict("No active sessions found on server.\n", "s2", allow_existing_target=True) == ["s2(missing_for_reuse)"]
+
+
+def test_s2_companion_checks_and_cpu_only_sanitizer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import colab_z10f_s2_modes as s2m
+    from colab_z10f_s1_probes import S1_PROBE_CPP
+
+    assert "pbuf[512]" in S1_PROBE_CPP
+    assert "companion_checks_skip" in S1_PROBE_CPP
+    assert "run_companion_checks_only" in S1_PROBE_CPP
+
+    rp = tmp_path / "cc.jsonl"
+    rp.write_text('{"type":"companion_checks_skip","method":"dflash2","reason":"tokenize_or_short","rc":0,"np":5}\n', encoding="utf-8")
+    c1 = drv._summarize_row_slice(rp, 0, require_companion_checks=False)
+    assert c1["unexpected_run_failures"] == 1
+
+    rp.write_text('{"type":"run","workload":"nl","arm":"native_off","rep":0,"rc":0,"tokens":[1]}\n', encoding="utf-8")
+    assert drv._summarize_row_slice(rp, 0, require_companion_checks=False)["unexpected_run_failures"] == 0
+    assert drv._summarize_row_slice(rp, 0, require_companion_checks=True)["unexpected_run_failures"] == 1
+
+    rp.write_text('{"type":"companion_checks","method":"dflash2","chunked_prefill_exact":true,"stop_multiturn_exact":true,"post_rollback_native_exact":true}\n', encoding="utf-8")
+    c3 = drv._summarize_row_slice(rp, 0, require_companion_checks=True)
+    assert c3["unexpected_run_failures"] == 0 and c3["parity_mismatches"] == 0
+
+    ggml_dir = tmp_path / "ggml"
+    ggml_dir.mkdir()
+    for name in ("libggml.so", "libggml-base.so", "libggml-cpu-x64.so", "libggml-cuda.so"):
+        (ggml_dir / name).write_bytes(b"")
+    captured: list[tuple[list[str], dict[str, str], bool]] = []
+    monkeypatch.setattr(s2m, "run_cmd_with_output_hb", lambda *a, **kw: None)
+
+    def _fake_san(cmd: list[str], **kw: object) -> int:
+        captured.append((cmd, dict(kw["env"]), bool(kw.get("merge_stdout"))))  # type: ignore[arg-type]
+        Path(kw["stderr_path"]).write_text("PASS\n", encoding="utf-8")  # type: ignore[arg-type]
+        return 0
+
+    monkeypatch.setattr(s2m, "run_subproc_with_file_hb", _fake_san)
+    work = tmp_path / "work"
+    res = s2m._run_san_suite(
+        "asan", work / "build_asan", tmp_path / "src", tmp_path / "inc", ggml_dir,
+        ("test_zwaan_c99_abi", "test_zwaan_ext_c99_abi", "test_zwaan_recurrent_tx"),
+        "-fsanitize=address", {}, work / "hb.json", work, 2,
+    )
+    assert res["status"] == "PASS"
+    cpu_dir = work / "ggml_cpu_only"
+    names = sorted(p.name for p in cpu_dir.iterdir())
+    assert names == ["libggml-base.so", "libggml-cpu-x64.so", "libggml.so"]
+    assert captured[0][0] == [str(work / "build_asan/test_zwaan_c99_abi"), str(work / "build_asan/out/libzwaan_native_engine.so")]
+    assert captured[1][0] == [str(work / "build_asan/test_zwaan_ext_c99_abi"), str(work / "build_asan/out/libzwaan_native_ext.so")]
+    assert captured[2][0] == [str(work / "build_asan/test_zwaan_recurrent_tx")]
+    assert all(env["ZWAAN_BACKEND_DIR"] == str(cpu_dir) and ms is True for _, env, ms in captured)

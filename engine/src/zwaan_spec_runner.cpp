@@ -543,7 +543,11 @@ SpecStatus SpecDraftRunner::load(
     }
     uint32_t rdim = 0;
     get_u32_any(g, kv_key(arch_s, "rope.dimension_count"), rdim);
-    info.rope_dim = (rdim > 0) ? static_cast<int32_t>(std::min<uint32_t>(rdim, head_dim)) : info.head_dim;
+    if (rdim > 0 && (rdim > head_dim || (rdim % 2u) != 0u)) {
+        err_out = "invalid draft rope.dimension_count (must be even and <= head_dim)";
+        return SpecStatus::InvalidArgument;
+    }
+    info.rope_dim = (rdim > 0) ? static_cast<int32_t>(rdim) : info.head_dim;
     const std::string rsp = kv_key(arch_s, "rope.scaling.");
     const std::string rtype = g.kv_string(rsp + "type").value_or("");
     if (rtype == "yarn") {
@@ -551,15 +555,31 @@ SpecStatus SpecDraftRunner::load(
         if (!(factor > 0.0f)) { err_out = "draft yarn rope scaling requires factor > 0"; return SpecStatus::InvalidArgument; }
         info.rope_freq_scale = 1.0f / factor;
         uint32_t orig_ctx = 0;
-        get_u32_any(g, rsp + "original_context_length", orig_ctx);
+        if (!get_u32_any(g, rsp + "original_context_length", orig_ctx) || orig_ctx == 0) {
+            get_u32_any(g, kv_key(arch_s, "context_length"), orig_ctx);
+        }
         info.rope_n_ctx_orig = static_cast<int32_t>(orig_ctx);
         const float raw_ext = static_cast<float>(g.kv_f64(rsp + "yarn_ext_factor").value_or(-1.0));
         info.rope_ext_factor = (raw_ext >= 0.0f) ? raw_ext : 1.0f;
         const float log_mul = static_cast<float>(g.kv_f64(rsp + "yarn_log_multiplier").value_or(0.0));
         const float raw_yaf = static_cast<float>(g.kv_f64(rsp + "yarn_attn_factor").value_or(-1.0));
         const float base_af = static_cast<float>(g.kv_f64(rsp + "attn_factor").value_or(1.0));
-        const float mscale = (factor <= 1.0f) ? 1.0f : (0.1f * log_mul * std::log(factor) + 1.0f);
-        info.rope_attn_factor = (raw_yaf > 0.0f) ? raw_yaf : (base_af * mscale);
+        auto get_mscale = [](float s, float ms) {
+            return s <= 1.0f ? 1.0f : (0.1f * ms * std::log(s) + 1.0f);
+        };
+        float yaf = 1.0f;
+        if (info.rope_ext_factor == 0.0f) {
+            yaf = (raw_yaf >= 0.0f) ? raw_yaf : 1.0f;
+        } else if (log_mul != 0.0f) {
+            yaf = get_mscale(factor, 1.0f) / get_mscale(factor, log_mul);
+        } else {
+            yaf = get_mscale(factor, 1.0f);
+        }
+        // Cancel ggml_rope_ext's internal (1 + 0.1*log(factor)) per zwaan_arch_desc.cpp:623-627.
+        if (info.rope_ext_factor != 0.0f) {
+            yaf *= 1.0f / (1.0f + 0.1f * std::log(factor));
+        }
+        info.rope_attn_factor = yaf * base_af;
         info.rope_beta_fast = static_cast<float>(g.kv_f64(rsp + "yarn_beta_fast").value_or(32.0));
         info.rope_beta_slow = static_cast<float>(g.kv_f64(rsp + "yarn_beta_slow").value_or(1.0));
     } else if (!rtype.empty() && rtype != "none") {

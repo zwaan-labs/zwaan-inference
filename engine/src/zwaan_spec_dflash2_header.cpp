@@ -169,8 +169,9 @@ SpecStatus inspect_dflash2_header(
     }
 
     uint32_t mask_tok = 0;
-    if (!df_u32(g, "tokenizer.ggml.mask_token_id", mask_tok)) {
-        err_out = "DFlash2 requires non-negative tokenizer.ggml.mask_token_id";
+    if (!df_u32(g, "tokenizer.ggml.mask_token_id", mask_tok) ||
+        mask_tok > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+        err_out = "DFlash2 requires non-negative INT32 tokenizer.ggml.mask_token_id";
         return SpecStatus::InvalidArgument;
     }
     out_info.mask_token_id = static_cast<int32_t>(mask_tok);

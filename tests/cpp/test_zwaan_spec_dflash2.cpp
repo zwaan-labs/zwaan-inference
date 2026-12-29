@@ -476,12 +476,132 @@ void test_gemma4_shared_kv_provider() {
     std::filesystem::remove_all(dir);
 }
 
+void test_yarn_attn_factor_parity_and_mask_bounds() {
+    std::string dtmpl = (std::filesystem::temp_directory_path() / "zwaan_yarn_XXXXXX").string();
+    std::vector<char> dbuf(dtmpl.begin(), dtmpl.end()); dbuf.push_back('\0');
+    char * dptr = mkdtemp(dbuf.data());
+    check(dptr != nullptr, "mkdtemp for yarn parity test");
+    if (!dptr) { return; }
+    const std::string dir(dptr);
+
+    auto make_e3_yarn = [&](const std::string & tag, float factor, float ext, float log_mul, float raw_yaf, float base_af, uint32_t rdim = 0) {
+        const std::string p = dir + "/" + tag + ".gguf";
+        const int64_t ne = 16, nv = 16;
+        gguf_context * gc = gguf_init_empty();
+        gguf_set_val_str(gc, "general.architecture", "eagle3");
+        gguf_set_val_u32(gc, "eagle3.block_count", 1);
+        gguf_set_val_u32(gc, "eagle3.embedding_length", ne);
+        gguf_set_val_u32(gc, "eagle3.target_hidden_size", ne);
+        gguf_set_val_u32(gc, "eagle3.feed_forward_length", ne * 2);
+        gguf_set_val_u32(gc, "eagle3.context_length", 128);
+        gguf_set_val_u32(gc, "eagle3.vocab_size", nv);
+        gguf_set_val_u32(gc, "eagle3.attention.head_count", 2);
+        gguf_set_val_u32(gc, "eagle3.attention.head_count_kv", 2);
+        if (rdim > 0) { gguf_set_val_u32(gc, "eagle3.rope.dimension_count", rdim); }
+        gguf_set_val_str(gc, "eagle3.rope.scaling.type", "yarn");
+        gguf_set_val_f32(gc, "eagle3.rope.scaling.factor", factor);
+        gguf_set_val_f32(gc, "eagle3.rope.scaling.yarn_ext_factor", ext);
+        gguf_set_val_f32(gc, "eagle3.rope.scaling.yarn_log_multiplier", log_mul);
+        if (raw_yaf >= 0.0f) { gguf_set_val_f32(gc, "eagle3.rope.scaling.yarn_attn_factor", raw_yaf); }
+        gguf_set_val_f32(gc, "eagle3.rope.scaling.attn_factor", base_af);
+        const int32_t el[3] = {0, 1, 2};
+        gguf_set_arr_data(gc, "eagle3.target_layers", GGUF_TYPE_INT32, el, 3);
+        ggml_context * tc = ggml_init({4ULL << 20, nullptr, false});
+        auto af = [&](const char * nm, std::vector<int64_t> sh) {
+            ggml_tensor * t = (sh.size() == 1) ? ggml_new_tensor_1d(tc, GGML_TYPE_F32, sh[0])
+                                               : ggml_new_tensor_2d(tc, GGML_TYPE_F32, sh[0], sh[1]);
+            ggml_set_name(t, nm);
+            std::fill_n(static_cast<float *>(t->data), ggml_nelements(t), 0.05f);
+            gguf_add_tensor(gc, t);
+        };
+        af("fc.weight", {ne * 3, ne}); af("output_norm.weight", {ne});
+        af("token_embd.weight", {ne, nv}); af("output.weight", {ne, nv});
+        af("blk.0.attn_norm.weight", {ne}); af("blk.0.attn_norm_2.weight", {ne});
+        af("blk.0.attn_q.weight", {ne * 2, ne}); af("blk.0.attn_k.weight", {ne * 2, ne});
+        af("blk.0.attn_v.weight", {ne * 2, ne}); af("blk.0.attn_output.weight", {ne, ne});
+        af("blk.0.ffn_norm.weight", {ne}); af("blk.0.ffn_gate.weight", {ne, ne * 2});
+        af("blk.0.ffn_up.weight", {ne, ne * 2}); af("blk.0.ffn_down.weight", {ne * 2, ne});
+        gguf_write_to_file(gc, p.c_str(), false);
+        ggml_free(tc); gguf_free(gc);
+        return p;
+    };
+
+    SpecConfig cfg{}; cfg.n_ctx = 32; cfg.n_seq_max = 1; cfg.n_threads = 2;
+    std::unique_ptr<SpecDraftRunner> sr; std::string err;
+    const float inv_ggml_m = 1.0f / (1.0f + 0.1f * std::log(32.0f));
+    // Case 1: factor=32, ext=1.0, log_mul=1.0, base_af=1.0 -> cancels ggml_rope_ext's internal multiplier to 1.0x.
+    check(SpecDraftRunner::load(make_e3_yarn("y1", 32.0f, 1.0f, 1.0f, -1.0f, 1.0f), cfg, nullptr, nullptr, sr, err) == SpecStatus::Ok &&
+          sr && std::fabs(sr->info().rope_attn_factor - inv_ggml_m) < 1e-5f && sr->info().rope_n_ctx_orig == 128,
+          "YaRN ext=1 log_mul=1 cancels ggml_rope_ext internal scale and falls back orig_ctx");
+    // Case 2: factor=32, ext=1.0, log_mul=0.0, base_af=1.0 -> net multiplier 1.0.
+    check(SpecDraftRunner::load(make_e3_yarn("y2", 32.0f, 1.0f, 0.0f, -1.0f, 1.0f), cfg, nullptr, nullptr, sr, err) == SpecStatus::Ok &&
+          sr && std::fabs(sr->info().rope_attn_factor - 1.0f) < 1e-5f,
+          "YaRN ext=1 log_mul=0 yields rope_attn_factor=1.0");
+    // Case 3: ext=0.0 uses yarn_attn_factor * base_af without cancellation.
+    check(SpecDraftRunner::load(make_e3_yarn("y3", 32.0f, 0.0f, 1.0f, 0.75f, 2.0f), cfg, nullptr, nullptr, sr, err) == SpecStatus::Ok &&
+          sr && std::fabs(sr->info().rope_attn_factor - 1.5f) < 1e-5f,
+          "YaRN ext=0 applies yarn_attn_factor * attn_factor directly");
+    // Odd rope.dimension_count rejected.
+    check(SpecDraftRunner::load(make_e3_yarn("y_odd", 32.0f, 1.0f, 0.0f, -1.0f, 1.0f, 5u), cfg, nullptr, nullptr, sr, err) == SpecStatus::InvalidArgument,
+          "reject odd draft rope.dimension_count");
+
+    // DFlash2 mask_token_id > INT32_MAX rejected directly by inspect_dflash2_header.
+    const std::string p_bigm = write_dflash2_fixture(dir, "bigmask", 32, 4, 2, 8, 8, 4);
+    {
+        // Rewrite mask_token_id > INT32_MAX in a minimal header-only fixture.
+        const std::string pm = dir + "/df_bigmask_u32.gguf";
+        gguf_context * gc = gguf_init_empty();
+        gguf_set_val_str(gc, "general.architecture", "dflash");
+        gguf_set_val_u32(gc, "dflash.embedding_length", 32);
+        gguf_set_val_u32(gc, "dflash.block_count", 1);
+        gguf_set_val_u32(gc, "dflash.attention.head_count", 4);
+        gguf_set_val_u32(gc, "dflash.block_size", 4);
+        gguf_set_val_u32(gc, "dflash.conv_kernel_size", 2);
+        gguf_set_val_u32(gc, "dflash.conv_group_size", 8);
+        gguf_set_val_u32(gc, "dflash.selector_rank", 8);
+        gguf_set_val_u32(gc, "dflash.selector_top_k", 4);
+        const int32_t tl[2] = {0, 1};
+        gguf_set_arr_data(gc, "dflash.target_layers", GGUF_TYPE_INT32, tl, 2);
+        gguf_set_val_u32(gc, "tokenizer.ggml.mask_token_id", 0x80000001u);
+        ggml_context * tc = ggml_init({4ULL << 20, nullptr, false});
+        auto af = [&](const std::string & nm, std::vector<int64_t> sh) {
+            ggml_tensor * t = (sh.size() == 1) ? ggml_new_tensor_1d(tc, GGML_TYPE_F32, sh[0])
+                            : (sh.size() == 2) ? ggml_new_tensor_2d(tc, GGML_TYPE_F32, sh[0], sh[1])
+                                               : ggml_new_tensor_3d(tc, GGML_TYPE_F32, sh[0], sh[1], sh[2]);
+            ggml_set_name(t, nm.c_str());
+            std::fill_n(static_cast<float *>(t->data), ggml_nelements(t), 0.1f);
+            gguf_add_tensor(gc, t);
+        };
+        for (const char * nm : {"fc.weight", "enc.output_norm.weight", "output_norm.weight",
+                                "selector_predecessor.weight", "selector_successor.weight", "selector_hidden.weight"}) {
+            af(nm, {32});
+        }
+        for (const char * nm : {"attn_norm.weight", "attn_q_norm.weight", "attn_k_norm.weight",
+                                "attn_q.weight", "attn_k.weight", "attn_output.weight",
+                                "ffn_norm.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+                                "attn_conv_base", "attn_conv_proj.weight", "ffn_conv_base", "ffn_conv_proj.weight"}) {
+            af(std::string("blk.0.") + nm, {32});
+        }
+        gguf_write_to_file(gc, pm.c_str(), false);
+        ggml_free(tc); gguf_free(gc);
+        std::unique_ptr<NativeGgufModel> gm; LoaderOptions lo{}; lo.map_tensors = false;
+        DFlash2Info di{};
+        check(NativeGgufModel::open(pm, lo, gm).ok() && gm &&
+              inspect_dflash2_header(*gm, di, err) == SpecStatus::InvalidArgument &&
+              err.find("INT32") != std::string::npos,
+              "inspect_dflash2_header rejects mask_token_id > INT32_MAX");
+    }
+    (void)p_bigm;
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
     test_dp_path_walk();
     test_safe_tensor_and_backend_helpers();
     test_gemma4_shared_kv_provider();
+    test_yarn_attn_factor_parity_and_mask_bounds();
     test_dflash2_load_and_run();
     std::printf("RESULT test_zwaan_spec_dflash2 (VERIFIED_SYNTHETIC): %d PASS, %d FAIL\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

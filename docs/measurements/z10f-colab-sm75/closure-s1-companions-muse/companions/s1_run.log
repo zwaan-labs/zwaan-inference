@@ -1,0 +1,30 @@
+[  0%] Building CXX object CMakeFiles/zwaan_spec_objs.dir/src/zwaan_spec_runner.cpp.o
+[  3%] Building CXX object CMakeFiles/zwaan_mm_objs.dir/src/zwaan_mm_loader.cpp.o
+[  3%] Building CXX object CMakeFiles/zwaan_spec_objs.dir/src/zwaan_spec_ngram.cpp.o
+[  3%] Building CXX object CMakeFiles/zwaan_ext_hybrid_objs.dir/src/zwaan_encoder_runner.cpp.o
+[  3%] Building CXX object CMakeFiles/zwaan_spec_objs.dir/src/zwaan_spec_steps.cpp.o
+[  5%] Built target zwaan_native_abi_objs
+[  7%] Building CXX object CMakeFiles/zwaan_ext_hybrid_objs.dir/src/zwaan_ext_abi_encode.cpp.o
+[ 19%] Built target zwaan_native_core_objs
+[ 19%] Building CXX object CMakeFiles/zwaan_mm_objs.dir/src/zwaan_mm_vision.cpp.o
+[ 88%] Built target zwaan_native_runtime_objs
+[ 90%] Building CXX object CMakeFiles/zwaan_mm_objs.dir/src/zwaan_mm_fusion.cpp.o
+[ 90%] Building CXX object CMakeFiles/zwaan_spec_objs.dir/src/zwaan_ext_abi_spec.cpp.o
+[ 90%] Built target zwaan_native_core
+[ 92%] Building CXX object CMakeFiles/zwaan_spec_objs.dir/src/zwaan_spec_controller.cpp.o
+[ 92%] Building CXX object CMakeFiles/zwaan_ext_hybrid_objs.dir/src/zwaan_encdec_runner.cpp.o
+[ 92%] Built target zwaan_native_runtime
+[ 92%] Building CXX object CMakeFiles/zwaan_ext_hybrid_objs.dir/src/zwaan_ext_abi_encdec.cpp.o
+[ 92%] Building CXX object CMakeFiles/zwaan_mm_objs.dir/src/zwaan_mm_abi.cpp.o
+[ 94%] Building CXX object CMakeFiles/zwaan_ext_hybrid_objs.dir/src/zwaan_diffusion_runner.cpp.o
+[ 94%] Building CXX object CMakeFiles/zwaan_ext_hybrid_objs.dir/src/zwaan_ext_abi_diffusion.cpp.o
+[ 94%] Building CXX object CMakeFiles/zwaan_spec_objs.dir/src/zwaan_spec_registry.cpp.o
+[ 94%] Built target zwaan_native_engine
+[ 96%] Building CXX object CMakeFiles/zwaan_spec_objs.dir/src/zwaan_spec_dflash2_header.cpp.o
+[ 96%] Building CXX object CMakeFiles/zwaan_spec_objs.dir/src/zwaan_spec_dflash2.cpp.o
+[ 98%] Building CXX object CMakeFiles/zwaan_spec_objs.dir/src/zwaan_spec_adapters.cpp.o
+[ 98%] Built target zwaan_mm_objs
+[ 98%] Built target zwaan_ext_hybrid_objs
+[ 98%] Built target zwaan_spec_objs
+[100%] Linking CXX shared library out/libzwaan_native_ext.so
+[100%] Built target zwaan_native_ext

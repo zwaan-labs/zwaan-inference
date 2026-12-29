@@ -1,0 +1,22 @@
+{
+  "environment": "COLAB_INDEPENDENT_HW",
+  "is_rtx_3050_ti": false,
+  "zero_competitor_claims": true,
+  "research_target_note": "100 tok/s is a research target only",
+  "mode": "muse_glimmer",
+  "session": "zwaan-z10f-s1-muse-r2-sm75",
+  "budget": {
+    "prior_cu": 0.96,
+    "max_cu_session": 1.0,
+    "remaining_after_cap": 18.04,
+    "max_wait_s": 1500
+  },
+  "cand_sha": "f1fab686c72745c247b4cff0dc5a7dbb82ece278",
+  "engine_tree_sha": "06be1afbdddd652fe6c74100d9d43dda8887723a",
+  "outcome": "PASS",
+  "error": null,
+  "session_terminated": true,
+  "cu_before": 993.83,
+  "cu_after": 993.4,
+  "cu_delta": 0.43
+}

@@ -1,0 +1,37 @@
+[2026-12-29T08:16:27Z] RUN: nvidia-smi --query-gpu=name,driver_version,compute_cap,memory.total,memory.free,power.limit --format=csv,noheader,nounits
+[2026-12-29T08:16:27Z] RUN: lscpu
+[2026-12-29T08:16:27Z] RUN: nvcc --version
+[2026-12-29T08:16:27Z] RUN: g++ --version
+[2026-12-29T08:16:27Z] SUBSTAGE: discover_hw
+[2026-12-29T08:16:27Z] RUN: nvidia-smi --query-gpu=name,driver_version,compute_cap,memory.total,memory.free,power.limit --format=csv,noheader,nounits
+[2026-12-29T08:16:27Z] RUN: lscpu
+[2026-12-29T08:16:27Z] RUN: nvcc --version
+[2026-12-29T08:16:27Z] RUN: g++ --version
+[2026-12-29T08:16:27Z] SUBSTAGE: unpack_sources
+[2026-12-29T08:16:27Z] RUN: tar -xzf /content/z10b/src_cand.tar.gz -C /content/z10b/src_cand
+[2026-12-29T08:16:27Z] RUN: tar -xzf /content/z10b/src_base.tar.gz -C /content/z10b/src_base
+[2026-12-29T08:16:27Z] SUBSTAGE: fetch_ggml
+[2026-12-29T08:16:27Z] RUN: git init /content/z10b/llama_ggml
+[2026-12-29T08:16:27Z] RUN: git -C /content/z10b/llama_ggml remote add origin https://github.com/ggml-org/llama.cpp.git
+[2026-12-29T08:16:27Z] RUN: git -C /content/z10b/llama_ggml fetch --depth 1 origin 1579b02545274244eb159d204218d8dfab37baf0
+[2026-12-29T08:16:33Z] RUN: git -C /content/z10b/llama_ggml checkout --detach FETCH_HEAD
+[2026-12-29T08:16:34Z] SUBSTAGE: build_ggml_cpu
+[2026-12-29T08:16:34Z] RUN: cmake -S /content/z10b/src_cand/engine/cmake/ggml_substrate -B /content/z10b/build_ggml_cpu -DZWAAN_GGML_SRC_DIR=/content/z10b/llama_ggml/ggml -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DGGML_OPENMP=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=ON -DGGML_CUDA=OFF
+[2026-12-29T08:16:35Z] RUN: cmake --build /content/z10b/build_ggml_cpu -j8
+[2026-12-29T08:17:04Z] SUBSTAGE: resolve_ggml_cuda
+[2026-12-29T08:17:04Z] RUN: /usr/bin/python3 -m pip download --no-deps --only-binary=:all: -d /content/z10b/whl_dl zwaan-inference-cuda==0.1.0b5
+[2026-12-29T08:17:07Z] RUN: cuobjdump --list-ptx /content/z10b/ggml_backend/libggml-cuda.so
+[2026-12-29T08:17:08Z] RUN: cuobjdump --list-elf /content/z10b/ggml_backend/libggml-cuda.so
+[2026-12-29T08:17:09Z] RUN: ldd /content/z10b/ggml_backend/libggml-cuda.so
+[2026-12-29T08:17:09Z] RUN: /usr/bin/python3 -m pip install --no-deps --target /content/z10b/cu12_libs nvidia-cuda-runtime-cu12 nvidia-cublas-cu12
+[2026-12-29T08:17:25Z] RUN: ldd /content/z10b/ggml_backend/libggml-cuda.so
+[2026-12-29T08:17:26Z] SUBSTAGE: build_base
+[2026-12-29T08:17:26Z] RUN: cmake -S /content/z10b/src_base/engine -B /content/z10b/build_base -DCMAKE_BUILD_TYPE=Release -DZWAAN_BUILD_TESTS=ON -DZWAAN_GGML_INCLUDE_DIR=/content/z10b/llama_ggml/ggml/include -DZWAAN_GGML_LIB_DIR=/content/z10b/ggml_backend
+[2026-12-29T08:17:27Z] RUN: cmake --build /content/z10b/build_base -j8 --target zwaan_native_engine z5_native_bench
+[2026-12-29T08:17:59Z] SUBSTAGE: build_cand
+[2026-12-29T08:17:59Z] RUN: cmake -S /content/z10b/src_cand/engine -B /content/z10b/build_cand -DCMAKE_BUILD_TYPE=Release -DZWAAN_BUILD_TESTS=ON -DZWAAN_GGML_INCLUDE_DIR=/content/z10b/llama_ggml/ggml/include -DZWAAN_GGML_LIB_DIR=/content/z10b/ggml_backend
+[2026-12-29T08:18:00Z] RUN: cmake --build /content/z10b/build_cand -j8 --target zwaan_native_engine z5_native_bench test_zwaan_z10b_d04_d10 test_zwaan_repack_loader test_zwaan_repack_rollback test_zwaan_z10b_kernels test_zwaan_z72_paged_kv test_zwaan_z9_mgpu test_zwaan_expert_cache test_zwaan_c99_abi test_zwaan_z8_format_quant test_zwaan_arch_dense_moe_expanded test_zwaan_arch_hybrid_ssm test_zwaan_hybrid_e2e test_zwaan_arch_encoder_embed test_zwaan_z10f_adaptive_serving test_zwaan_z4_architectures test_zwaan_z4_hybrid
+[2026-12-29T08:19:59Z] SUBSTAGE: abi_and_probe
+[2026-12-29T08:19:59Z] RUN: nm -D --defined-only /content/z10b/build_cand/out/libzwaan_native_engine.so
+[2026-12-29T08:19:59Z] RUN: ldd /content/z10b/build_cand/out/libzwaan_native_engine.so
+[2026-12-29T08:19:59Z] RUN: /content/z10b/build_cand/z5_native_bench --probe-bw

@@ -1,0 +1,61 @@
+{
+  "stage": "C0",
+  "status": "PASS",
+  "hw": {
+    "environment": "COLAB_INDEPENDENT_HW",
+    "is_rtx_3050_ti": false,
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "gpu": {
+      "name": "Tesla T4",
+      "driver": "580.82.07",
+      "compute_cap": "7.5",
+      "vram_total_mib": 15360.0,
+      "vram_free_mib": 14913.0,
+      "power_limit_w": 70.0
+    },
+    "logical_cpus": 8,
+    "cpu_isa": {
+      "avx2": true,
+      "fma": true,
+      "f16c": true,
+      "avx512f": true,
+      "avx512bw": true,
+      "avx512vl": true,
+      "avx512vnni": false
+    },
+    "lscpu_head": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  8\nOn-line CPU(s) list:                     0-7\nVendor ID:                               GenuineIntel\nModel name:                              Intel(R) Xeon(R) CPU @ 2.00GHz\nCPU family:                              6\nModel:                                   85\nThread(s) per core:                      2\nCore(s) per socket:                      4\nSocket(s):                               1\nStepping:                                3\nBogoMIPS:                                4000.30\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc rep_good nopl xtopology nonstop_tsc cpuid tsc_known_freq pni pclmulqdq ssse3 fma cx16 pcid sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand hypervisor lahf_lm abm 3dnowprefetch ssbd ibrs ibpb stibp fsgsbase tsc_adjust bmi1 hle avx2 smep bmi2 erms invpcid rtm mpx avx512f avx512dq rdseed adx smap clflushopt clwb avx512cd avx512bw avx512vl xsaveopt xsavec xgetbv1 xsaves arat md_clear arch_capabilities\nHypervisor vendor:                       KVM\nVirtualization type:                     full",
+    "mem_mib": {
+      "MemTotal": 52214.0,
+      "MemAvailable": 50735.1,
+      "SwapTotal": 0.0,
+      "SwapFree": 0.0
+    },
+    "disk_free_gib": 235.57,
+    "nvcc_version": "Cuda compilation tools, release 13.0, V13.0.88 | Build cuda_13.0.r13.0/compiler.36424714_0",
+    "gxx_version": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0"
+  },
+  "hw_compat": {
+    "checked": false,
+    "errors": [],
+    "warnings": []
+  },
+  "substrate_telemetry": {
+    "source": "release_wheel_substrate_only",
+    "wheel": "zwaan_inference_cuda-0.1.0b5-py3-none-manylinux_2_28_x86_64.whl",
+    "cu12_runtime_pkgs": [
+      "nvidia-cuda-runtime-cu12",
+      "nvidia-cublas-cu12"
+    ],
+    "sha256": "cf0563d4448ac7a2cb236608ce244df476db074ae33eedc844f8deefc2764257",
+    "fallback_reasons": []
+  },
+  "build_fingerprints_sha256": "b8a48a005626a6a4195fbe2f0e0a34a2c332b42f8b81c84a9643f04ca840c89e",
+  "ggml_rev": "1579b02545274244eb159d204218d8dfab37baf0",
+  "ggml_patched": false,
+  "base_sha": "b9894d9c72d5bb536492a3b91015d87205f4bf1c",
+  "cand_sha": "f1fab686c72745c247b4cff0dc5a7dbb82ece278",
+  "engine_tree_sha": "06be1afbdddd652fe6c74100d9d43dda8887723a",
+  "abi_exports": 47,
+  "zero_libllama_libgomp": true,
+  "probe_bw_raw": "{\"probe\":\"pcie_bw\",\"size_mib\":128,\"iters\":8,\"h2d_pinned_gbs\":12.3307,\"d2h_pinned_gbs\":13.1027,\"h2d_pageable_gbs\":4.63161,\"d2h_pageable_gbs\":4.6578}"
+}

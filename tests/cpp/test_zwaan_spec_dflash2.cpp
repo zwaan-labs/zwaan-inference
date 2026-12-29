@@ -305,6 +305,21 @@ void test_safe_tensor_and_backend_helpers() {
     check(!picked_gpu && !on_gpu && !owns_be && sel_be == cpu_be,
           "select_draft_backend falls back cleanly to CPU when no GPU available");
 
+    // ZWAAN_DRAFT_NGL=0 forces CPU selection deterministically even when a GPU is present.
+    {
+        const char * prev = std::getenv("ZWAAN_DRAFT_NGL");
+        const std::string saved = prev ? prev : "";
+        const bool had_prev = (prev != nullptr);
+        setenv("ZWAAN_DRAFT_NGL", "0", 1);
+        on_gpu = true; owns_be = true; sel_dev = nullptr; sel_be = nullptr;
+        const bool forced_gpu = select_draft_backend(
+            1024, 1024, 1024, 0, 2, cpu_dev, cpu_be, sel_dev, sel_be, on_gpu, owns_be);
+        if (had_prev) { setenv("ZWAAN_DRAFT_NGL", saved.c_str(), 1); }
+        else { unsetenv("ZWAAN_DRAFT_NGL"); }
+        check(!forced_gpu && !on_gpu && !owns_be && sel_be == cpu_be,
+              "ZWAAN_DRAFT_NGL=0 forces select_draft_backend to CPU");
+    }
+
     ggml_context * ctx = ggml_init({ggml_tensor_overhead() * 16u + 4096u, nullptr, true});
     ggml_tensor * unalloc = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 8);
     ggml_tensor * emb_f32 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 8);

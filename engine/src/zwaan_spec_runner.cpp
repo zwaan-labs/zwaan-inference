@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -100,6 +101,9 @@ bool select_draft_backend(
     out_be = cpu_be;
     out_on_gpu = false;
     out_owns_be = false;
+
+    const char * dngl = std::getenv("ZWAAN_DRAFT_NGL");
+    if (dngl && std::strcmp(dngl, "0") == 0) { return false; }
 
     ggml_backend_dev_t gdev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
     if (!gdev) { gdev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU); }

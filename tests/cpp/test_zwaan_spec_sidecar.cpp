@@ -462,6 +462,126 @@ int main() {
               "gemma4 shared-kv-only fails closed without target KV view");
         zwaan_spec_free(g4nk);
     }
+    // 5b. Gemma-4 Assistant shared-KV via SpecSession (contiguous F32/F16 + paged multi-block + incompatible fail-closed).
+    {
+        auto write_g4_shared = [&](const std::string & path, int64_t hd_swa, int64_t hd_glob) {
+            GgufBuilder b;
+            const int64_t ne = 16, ntgt = 32, nv = 24;
+            gguf_set_val_str(b.g, "general.architecture", "gemma4-assistant");
+            gguf_set_val_u32(b.g, "gemma4-assistant.block_count", 2);
+            gguf_set_val_u32(b.g, "gemma4-assistant.embedding_length", ne);
+            gguf_set_val_u32(b.g, "gemma4-assistant.embedding_length_out", ntgt);
+            gguf_set_val_u32(b.g, "gemma4-assistant.feed_forward_length", ne * 2);
+            gguf_set_val_u32(b.g, "gemma4-assistant.vocab_size", nv);
+            gguf_set_val_u32(b.g, "gemma4-assistant.attention.head_count", 2);
+            gguf_set_val_u32(b.g, "gemma4-assistant.attention.head_count_kv", 2);
+            gguf_set_val_u32(b.g, "gemma4-assistant.attention.key_length", static_cast<uint32_t>(hd_glob));
+            gguf_set_val_u32(b.g, "gemma4-assistant.attention.key_length_swa", static_cast<uint32_t>(hd_swa));
+            gguf_set_val_u32(b.g, "gemma4-assistant.attention.sliding_window", 4);
+            const std::vector<int32_t> swa = {1, 0};
+            gguf_set_arr_data(b.g, "gemma4-assistant.attention.sliding_window_pattern", GGUF_TYPE_INT32, swa.data(), swa.size());
+            gguf_set_val_f32(b.g, "gemma4-assistant.attention.layer_norm_rms_epsilon", 1e-5f);
+            gguf_set_val_f32(b.g, "gemma4-assistant.rope.freq_base", 10000.0f);
+            gguf_set_val_f32(b.g, "gemma4-assistant.rope.freq_base_swa", 1000.0f);
+            b.add_f32_2d("token_embd.weight", ne, nv, 0.2f);
+            b.add_f32_1d("output_norm.weight", ne, 1.0f);
+            b.add_f32_1d("rope_freqs.weight", hd_glob / 2, 1.0f);
+            b.add_f32_2d("nextn.pre_projection.weight", ntgt * 2, ne);
+            b.add_f32_2d("nextn.post_projection.weight", ne, ntgt);
+            for (int i = 0; i < 2; ++i) {
+                const int64_t lhd = (i == 0) ? hd_swa : hd_glob;
+                const int64_t qdim = lhd * 2;
+                auto p = [&](const char * s) { return "blk." + std::to_string(i) + "." + s; };
+                b.add_f32_1d(p("attn_norm.weight").c_str(), ne, 1.0f);
+                b.add_f32_2d(p("attn_q.weight").c_str(), ne, qdim);
+                b.add_f32_1d(p("attn_q_norm.weight").c_str(), lhd, 1.0f);
+                b.add_f32_1d(p("post_attention_norm.weight").c_str(), ne, 1.0f);
+                b.add_f32_2d(p("attn_output.weight").c_str(), qdim, ne);
+                b.add_f32_1d(p("ffn_norm.weight").c_str(), ne, 1.0f);
+                b.add_f32_2d(p("ffn_gate.weight").c_str(), ne, ne * 2);
+                b.add_f32_2d(p("ffn_up.weight").c_str(), ne, ne * 2);
+                b.add_f32_2d(p("ffn_down.weight").c_str(), ne * 2, ne);
+                b.add_f32_1d(p("post_ffw_norm.weight").c_str(), ne, 1.0f);
+                b.add_f32_1d(p("layer_output_scale.weight").c_str(), 1, 1.0f);
+            }
+            check(b.save(path), "save shared-kv gemma4-assistant GGUF");
+        };
+        const std::string p_g4_match = p_tgt + ".g4match.gguf";
+        const std::string p_g4_bad   = p_tgt + ".g4bad.gguf";
+        write_g4_shared(p_g4_match, 16, 16);
+        write_g4_shared(p_g4_bad,   8,  16);
+        cleanup.push_back(p_g4_match);
+        cleanup.push_back(p_g4_bad);
+
+        const zwaan_token_t pr[6] = {1, 2, 3, 4, 5, 6};
+        for (int mode = 0; mode < 4; ++mode) {
+            const bool paged = (mode >= 2);
+            const bool f16_kv = (mode == 1 || mode == 3);
+            const std::string mtag = paged
+                ? (f16_kv ? "paged_f16" : "paged_f32")
+                : (f16_kv ? "contig_f16" : "contig_f32");
+            zwaan_context_params_t tcp = zwaan_context_default_params();
+            tcp.n_ctx = 64; tcp.n_batch = 64; tcp.n_ubatch = 64; tcp.n_seq_max = 2;
+            tcp.n_threads = 2; tcp.n_threads_batch = 2; tcp.kv_offload = false;
+            tcp.flash_attn = f16_kv;
+            tcp.kv_type_k = f16_kv ? ZWAAN_KV_DTYPE_F16 : ZWAAN_KV_DTYPE_F32;
+            tcp.kv_type_v = f16_kv ? ZWAAN_KV_DTYPE_F16 : ZWAAN_KV_DTYPE_F32;
+            zwaan_context_t * tref = nullptr;
+            zwaan_context_t * tctx = nullptr;
+            if (paged) {
+                zwaan_paged_kv_params_t pk = zwaan_paged_kv_default_params();
+                pk.block_size = 4; pk.host_blocks = 32; pk.enable_prefix_cache = false;
+                check(zwaan_context_create_paged(mdl, &tcp, &pk, &tref) == ZWAAN_STATUS_OK && tref, mtag + " ref ctx");
+                check(zwaan_context_create_paged(mdl, &tcp, &pk, &tctx) == ZWAAN_STATUS_OK && tctx, mtag + " spec ctx");
+            } else {
+                check(zwaan_context_create(mdl, &tcp, &tref) == ZWAAN_STATUS_OK && tref, mtag + " ref ctx");
+                check(zwaan_context_create(mdl, &tcp, &tctx) == ZWAAN_STATUS_OK && tctx, mtag + " spec ctx");
+            }
+            if (!tref || !tctx) {
+                if (tref) { zwaan_context_free(tref); }
+                if (tctx) { zwaan_context_free(tctx); }
+                continue;
+            }
+            // Baseline native greedy generation via SpecSession OFF.
+            zwaan_spec_session_params_t sp_off = zwaan_spec_session_default_params();
+            sp_off.mode = ZWAAN_SPEC_MODE_OFF;
+            zwaan_spec_session_t * s_off = nullptr;
+            std::vector<zwaan_token_t> o_ref(8), o_g4(8);
+            size_t g_ref = 0, g_g4 = 0;
+            check(zwaan_spec_session_create(tref, nullptr, &sp_off, &s_off) == ZWAAN_STATUS_OK && s_off, mtag + " off session");
+            check(zwaan_spec_session_generate(s_off, 0, pr, 6, 8, nullptr, 0, o_ref.data(), o_ref.size(), &g_ref, nullptr) == ZWAAN_STATUS_OK, mtag + " off gen");
+            zwaan_spec_session_free(s_off);
+
+            // Gemma 4 Assistant FORCE mode borrowing live target KV (must draft > 0 and match greedy output).
+            zwaan_spec_session_params_t sp_g4 = zwaan_spec_session_default_params();
+            sp_g4.mode = ZWAAN_SPEC_MODE_FORCE;
+            sp_g4.forced_method = ZWAAN_SPEC_METHOD_GEMMA4_ASSISTANT;
+            sp_g4.disabled_mask = (1u << ZWAAN_SPEC_METHOD_NGRAM);
+            sp_g4.max_draft_tokens = 2;
+            sp_g4.n_ctx = 64;
+            zwaan_spec_session_t * s_g4 = nullptr;
+            zwaan_spec_session_stats_t gs{};
+            check(zwaan_spec_session_create(tctx, p_g4_match.c_str(), &sp_g4, &s_g4) == ZWAAN_STATUS_OK && s_g4, mtag + " g4 shared-kv session");
+            if (s_g4) {
+                check(zwaan_spec_session_generate(s_g4, 0, pr, 6, 8, nullptr, 0, o_g4.data(), o_g4.size(), &g_g4, &gs) == ZWAAN_STATUS_OK, mtag + " g4 shared-kv gen");
+                check(gs.draft_proposals > 0, mtag + " g4 shared-kv drafted tokens via live target KV");
+                check(g_g4 == g_ref && std::equal(o_ref.begin(), o_ref.begin() + g_ref, o_g4.begin()), mtag + " g4 shared-kv greedy parity + rollback");
+                zwaan_spec_session_free(s_g4);
+            }
+            // Mismatched target head_dim must fail closed (0 proposals, zero crash).
+            check(zwaan_context_reset(tctx) == ZWAAN_STATUS_OK, mtag + " reset before mismatch");
+            zwaan_spec_session_t * s_bad = nullptr;
+            zwaan_spec_session_stats_t bs{};
+            check(zwaan_spec_session_create(tctx, p_g4_bad.c_str(), &sp_g4, &s_bad) == ZWAAN_STATUS_OK && s_bad, mtag + " g4 bad-hd session");
+            if (s_bad) {
+                check(zwaan_spec_session_generate(s_bad, 0, pr, 6, 4, nullptr, 0, o_g4.data(), o_g4.size(), &g_g4, &bs) == ZWAAN_STATUS_OK &&
+                      bs.draft_proposals == 0, mtag + " g4 bad-hd fails closed with 0 proposals");
+                zwaan_spec_session_free(s_bad);
+            }
+            zwaan_context_free(tctx);
+            zwaan_context_free(tref);
+        }
+    }
     check(zwaan_spec_load(eng, p_tgt.c_str(), ctx, &sp, &bad_spec) == ZWAAN_STATUS_UNSUPPORTED, "unsupported draft arch rejected");
 
     zwaan_context_free(ctx);

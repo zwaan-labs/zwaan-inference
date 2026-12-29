@@ -15,6 +15,17 @@
 
 namespace zwaan::native::spec {
 
+// Defined in zwaan_spec_adapters.cpp (keeps zwaan_spec_framework.h unchanged).
+std::unique_ptr<ISpecDrafter> make_sidecar_drafter_with_target(
+    std::unique_ptr<SpecDraftRunner> runner,
+    const Qwen2Runner *              target_runner);
+SpecStatus make_native_mtp_drafter(
+    const NativeGgufModel &         gguf,
+    const ModelArchDesc &           trunk_arch,
+    const MtpConfig &               cfg,
+    std::unique_ptr<ISpecDrafter> & out_drafter,
+    std::string &                   err_out);
+
 namespace {
 
 std::mutex          g_mtp_mu;
@@ -63,229 +74,7 @@ bool s_greedy_argmax(
     return true;
 }
 
-class SidecarDrafter final : public ISpecDrafter {
-public:
-    explicit SidecarDrafter(std::unique_ptr<SpecDraftRunner> runner) : runner_(std::move(runner)) {
-        const auto & info = runner_->info();
-        caps_.method = (info.arch == ZWAAN_SPEC_ARCH_EAGLE3)
-            ? SpecMethodId::Eagle3 : SpecMethodId::Gemma4Assistant;
-        caps_.tap_kind = (info.arch == ZWAAN_SPEC_ARCH_EAGLE3)
-            ? SpecTapKind::LayerOut : SpecTapKind::ResultNorm;
-        caps_.device_affinity           = SpecDeviceAffinity::Cpu;
-        caps_.requires_hidden_capture   = true;
-        caps_.supports_recurrent_target = true;
-        caps_.requires_own_kv           = true;
-        caps_.has_d2t                   = info.has_d2t;
-        caps_.parallel_block_size       = 1;
-        if (info.arch == ZWAAN_SPEC_ARCH_EAGLE3) {
-            caps_.tap_layer_ids.assign(info.extract_layers, info.extract_layers + info.n_extract_layers);
-        } else {
-            caps_.tap_layer_ids = {-1};
-        }
-        caps_.estimated_weight_bytes  = info.weight_bytes;
-        caps_.estimated_kv_bytes      = info.kv_bytes;
-        caps_.estimated_scratch_bytes = static_cast<uint64_t>(std::max(1, info.n_embd)) * 64u * sizeof(float);
-        caps_.admitted                = true;
-    }
-
-    const SpecCapabilities & capabilities() const override { return caps_; }
-
-    SpecAdmissionResult admit(
-            const ZwaanResourceBudget &, const ZwaanHostMemorySnapshot & host_mem,
-            size_t free_vram, size_t total_vram) const override {
-        return check_draft_budget_admission(caps_, runner_->config().max_draft_vram_bytes, 0,
-                                            host_mem, free_vram, total_vram);
-    }
-
-    SpecStatus on_target_commit(
-            int32_t seq_id, const int32_t * tokens, const int32_t * positions, size_t n_tokens,
-            const float * target_hidden, size_t width, std::string & err_out) override {
-        if (!tokens || !positions || !target_hidden || n_tokens == 0) {
-            return SpecStatus::Ok;
-        }
-        const auto & info = runner_->info();
-        const size_t gw = (info.arch == ZWAAN_SPEC_ARCH_EAGLE3)
-            ? static_cast<size_t>(info.n_embd) : static_cast<size_t>(info.n_embd_target);
-        g_last_.resize(n_tokens * gw);
-        SpecStatus st = runner_->encode_features(seq_id, target_hidden, n_tokens, width, g_last_.data(), g_last_.size(), err_out);
-        if (st != SpecStatus::Ok) { return st; }
-        const size_t out_v = info.has_d2t ? static_cast<size_t>(info.n_vocab) : static_cast<size_t>(info.n_draft_vocab);
-        std::vector<float> lg(out_v * n_tokens);
-        std::vector<float> hnext(static_cast<size_t>(info.arch == ZWAAN_SPEC_ARCH_EAGLE3 ? info.n_embd : info.n_embd_target) * n_tokens);
-        st = runner_->draft_step(seq_id, tokens, positions, n_tokens, g_last_.data(), g_last_.size(),
-                                 lg.data(), lg.size(), hnext.data(), hnext.size(), err_out);
-        if (st == SpecStatus::Ok) {
-            last_h_.assign(hnext.end() - static_cast<std::ptrdiff_t>(hnext.size() / n_tokens), hnext.end());
-        }
-        return st;
-    }
-
-    SpecStatus propose(
-            int32_t seq_id, const std::vector<int32_t> &, int32_t next_tok, int32_t cur_pos,
-            size_t max_k, std::vector<int32_t> & out_draft, std::string & err_out) override {
-        const auto t0 = std::chrono::steady_clock::now();
-        out_draft.clear();
-        if (last_h_.empty() || max_k == 0) {
-            last_draft_us_ = s_elapsed_us(t0, std::chrono::steady_clock::now());
-            return SpecStatus::Ok;
-        }
-        const auto & info = runner_->info();
-        const size_t out_v = info.has_d2t ? static_cast<size_t>(info.n_vocab) : static_cast<size_t>(info.n_draft_vocab);
-        std::vector<float> lg(out_v);
-        std::vector<float> hcur = last_h_;
-        std::vector<float> hnext(last_h_.size());
-        int32_t tok = next_tok;
-        for (size_t i = 0; i < max_k; ++i) {
-            const int32_t pos = cur_pos + static_cast<int32_t>(i);
-            if (pos >= runner_->config().n_ctx) { break; }
-            SpecStatus st = runner_->draft_step(
-                seq_id, &tok, &pos, 1u, hcur.data(), hcur.size(),
-                lg.data(), lg.size(), hnext.data(), hnext.size(), err_out);
-            if (st != SpecStatus::Ok) { return st; }
-            int32_t best = 0;
-            for (size_t v = 1; v < out_v; ++v) {
-                if (lg[v] > lg[static_cast<size_t>(best)]) { best = static_cast<int32_t>(v); }
-            }
-            out_draft.push_back(best);
-            tok = best;
-            hcur.swap(hnext);
-        }
-        last_draft_us_ = s_elapsed_us(t0, std::chrono::steady_clock::now());
-        return SpecStatus::Ok;
-    }
-
-    SpecStatus rollback(int32_t seq_id, int32_t n_past, std::string & err_out) override {
-        return runner_->rollback_seq(seq_id, n_past, nullptr, err_out);
-    }
-
-    void reset_seq(int32_t seq_id) override {
-        std::string ignored;
-        runner_->reset_seq(seq_id, ignored);
-        last_h_.clear();
-    }
-
-    uint64_t last_draft_us() const override { return last_draft_us_; }
-    BufferPoolStats pool_stats() const override { return runner_->pool_stats(); }
-
-private:
-    std::unique_ptr<SpecDraftRunner> runner_;
-    SpecCapabilities   caps_{};
-    std::vector<float> g_last_;
-    std::vector<float> last_h_;
-    uint64_t           last_draft_us_ = 0;
-};
-
-class NativeMtpDrafter final : public ISpecDrafter {
-public:
-    NativeMtpDrafter() = default;
-
-    static SpecStatus create(
-            const NativeGgufModel &         gguf,
-            const ModelArchDesc &           trunk_arch,
-            const MtpConfig &               cfg,
-            std::unique_ptr<ISpecDrafter> & out_drafter,
-            std::string &                   err_out) {
-        out_drafter.reset();
-        auto d = std::make_unique<NativeMtpDrafter>();
-        const MtpStatus mst = NativeMtpExecutor::load(gguf, trunk_arch, cfg, d->pool_, d->exec_, err_out);
-        if (mst != MtpStatus::Ok || !d->exec_) {
-            switch (mst) {
-                case MtpStatus::InvalidArgument:   return SpecStatus::InvalidArgument;
-                case MtpStatus::Unsupported:       return SpecStatus::Unsupported;
-                case MtpStatus::AdmissionRejected: return SpecStatus::AdmissionRejected;
-                case MtpStatus::OutOfMemory:       return SpecStatus::OutOfMemory;
-                default:                           return SpecStatus::InternalError;
-            }
-        }
-        const auto & info = d->exec_->info();
-        const bool is_hc = (info.layout_kind == MtpLayoutKind::Qwen4HyperConn);
-        d->expected_h_dim_ = is_hc ? (info.n_embd * info.hc_count) : info.n_embd;
-        d->caps_.method                    = SpecMethodId::NativeMtp;
-        d->caps_.tap_kind                  = is_hc ? SpecTapKind::HyperConnResidual : SpecTapKind::PreNormFinal;
-        d->caps_.device_affinity           = SpecDeviceAffinity::Cpu; // zero-copy mmap host-streaming (mtp_vram_bytes=0)
-        d->caps_.requires_hidden_capture   = true;
-        d->caps_.supports_recurrent_target = true;
-        d->caps_.requires_own_kv           = true;
-        d->caps_.parallel_block_size       = 1;
-        d->caps_.tap_layer_ids = {static_cast<int32_t>(
-            is_hc ? Qwen2Runner::HiddenTapId::HyperConnResidual : Qwen2Runner::HiddenTapId::PreNormFinal)};
-        d->caps_.estimated_weight_bytes  = 0; // file-backed mmap, never steals ExpertCache VRAM
-        d->caps_.estimated_kv_bytes      = info.kv_bytes;
-        d->caps_.estimated_scratch_bytes = info.scratch_pool_bytes;
-        d->caps_.admitted                = true;
-        out_drafter = std::move(d);
-        return SpecStatus::Ok;
-    }
-
-    const SpecCapabilities & capabilities() const override { return caps_; }
-
-    SpecAdmissionResult admit(
-            const ZwaanResourceBudget &, const ZwaanHostMemorySnapshot & host_mem,
-            size_t free_vram, size_t total_vram) const override {
-        return check_draft_budget_admission(
-            caps_, 0, static_cast<size_t>(exec_->config().max_mtp_ram_bytes),
-            host_mem, free_vram, total_vram);
-    }
-
-    SpecStatus on_target_commit(
-            int32_t, const int32_t *, const int32_t *, size_t n_tokens,
-            const float * target_hidden, size_t width, std::string & err_out) override {
-        if (!target_hidden || n_tokens == 0) { return SpecStatus::Ok; }
-        if (expected_h_dim_ <= 0 || width != static_cast<size_t>(expected_h_dim_)) {
-            err_out = "NativeMtpDrafter target_hidden width mismatch";
-            return SpecStatus::InvalidArgument;
-        }
-        const float * last_row = target_hidden + (n_tokens - 1u) * width;
-        last_h_.assign(last_row, last_row + width);
-        return SpecStatus::Ok;
-    }
-
-    SpecStatus propose(
-            int32_t seq_id, const std::vector<int32_t> &, int32_t next_tok, int32_t cur_pos,
-            size_t max_k, std::vector<int32_t> & out_draft, std::string & err_out) override {
-        out_draft.clear();
-        if (last_h_.empty() || max_k == 0) {
-            last_draft_us_ = 0;
-            return SpecStatus::Ok;
-        }
-        const MtpStatus mst = exec_->draft_chain(
-            seq_id, next_tok, cur_pos, last_h_.data(), static_cast<int32_t>(last_h_.size()),
-            static_cast<int32_t>(max_k), out_draft, err_out);
-        last_draft_us_ = exec_->info().last_draft_us;
-        if (mst != MtpStatus::Ok) {
-            out_draft.clear();
-            return (mst == MtpStatus::InvalidArgument) ? SpecStatus::InvalidArgument : SpecStatus::InternalError;
-        }
-        return SpecStatus::Ok;
-    }
-
-    SpecStatus rollback(int32_t seq_id, int32_t n_past, std::string &) override {
-        return (exec_->rollback_seq(seq_id, n_past) == MtpStatus::Ok)
-            ? SpecStatus::Ok : SpecStatus::InvalidArgument;
-    }
-
-    void reset_seq(int32_t seq_id) override {
-        if (exec_) { exec_->reset_seq(seq_id); }
-        last_h_.clear();
-    }
-
-    uint64_t last_draft_us() const override { return last_draft_us_; }
-    BufferPoolStats pool_stats() const override { return pool_.stats(); }
-
-private:
-    ZwaanBufferPool                    pool_{0}; // strictly outlives exec_
-    std::unique_ptr<NativeMtpExecutor> exec_;
-    SpecCapabilities                   caps_{};
-    int32_t                            expected_h_dim_ = 0;
-    std::vector<float>                 last_h_;
-    uint64_t                           last_draft_us_ = 0;
-};
-
 } // namespace
-
-std::unique_ptr<ISpecDrafter> make_sidecar_drafter(std::unique_ptr<SpecDraftRunner> runner) {
-    return std::make_unique<SidecarDrafter>(std::move(runner));
-}
 
 void SpecCapabilityRegistry::set_mtp_factory(MtpDrafterFactoryFn factory) {
     std::lock_guard<std::mutex> lk(g_mtp_mu);
@@ -514,7 +303,7 @@ SpecStatus SpecSession::create(
             mc.max_mtp_ram_bytes       = params.max_extra_ram_bytes;
             mc.max_mtp_vram_bytes      = 0;
             mc.keep_moe_host_streaming = true;
-            mst = NativeMtpDrafter::create(
+            mst = make_native_mtp_drafter(
                 ctx->model->weights->gguf(), ctx->model->weights->arch(), mc, md, merr);
         }
         if (mst == SpecStatus::Ok && md) {
@@ -581,7 +370,7 @@ SpecStatus SpecSession::create(
                     const auto mid = (sr->info().arch == ZWAAN_SPEC_ARCH_EAGLE3)
                         ? SpecMethodId::Eagle3 : SpecMethodId::Gemma4Assistant;
                     admitted_ids.push_back(mid);
-                    sess->drafters_.push_back(make_sidecar_drafter(std::move(sr)));
+                    sess->drafters_.push_back(make_sidecar_drafter_with_target(std::move(sr), ctx->runner.get()));
                 } else if (!skip_opt(sst, serr)) {
                     err_out = serr;
                     return sst;

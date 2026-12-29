@@ -305,6 +305,9 @@ add_library(zwaan_spec_objs OBJECT
     src/zwaan_spec_registry.cpp
     src/zwaan_spec_dflash2_header.cpp
     src/zwaan_spec_dflash2.cpp
+# [Z10F-HYBRID-BEGIN]
+    src/zwaan_spec_adapters.cpp
+# [Z10F-HYBRID-END]
 # [Z10F-SPEC-C2-END]
 )
 target_compile_definitions(zwaan_spec_objs PRIVATE ZWAAN_EXT_BUILD=1)

@@ -632,6 +632,117 @@ int main() {
         }
         ctx->runner->set_hidden_capture_layers({});
     }
+    // 5d. P0-3: EAGLE-3 chunked prefill (ubatch-1/ubatch/ubatch+1/2*ubatch+1), multi-turn stop/limit,
+    // interleaved seq_id=0/1 & selective reset(0) preserving seq 1.
+    {
+        zwaan_context_t * cctx = nullptr;
+        zwaan_context_params_t ccp = zwaan_context_default_params();
+        ccp.n_ctx = 64; ccp.n_batch = 4; ccp.n_ubatch = 4; ccp.n_seq_max = 2; ccp.n_threads = 2; ccp.n_threads_batch = 2;
+        check(zwaan_context_create(mdl, &ccp, &cctx) == ZWAAN_STATUS_OK && cctx, "e3_chunk ctx create");
+        if (cctx) {
+            auto run_turn = [&](zwaan_spec_session_t * s, zwaan_seq_id_t sid,
+                                const std::vector<zwaan_token_t> & pr, size_t max_new,
+                                const zwaan_token_t * stops, size_t n_stops,
+                                std::vector<zwaan_token_t> & out, size_t & ng,
+                                zwaan_spec_session_stats_t * st, zwaan_pos_t & pos_max) -> zwaan_status_t {
+                out.assign(max_new, -1); ng = 0;
+                const auto rc = zwaan_spec_session_generate(
+                    s, sid, pr.data(), pr.size(), max_new, stops, n_stops, out.data(), out.size(), &ng, st);
+                out.resize(ng);
+                (void)zwaan_kv_seq_pos_max(cctx, sid, &pos_max);
+                return rc;
+            };
+            zwaan_spec_session_params_t spo = zwaan_spec_session_default_params();
+            spo.mode = ZWAAN_SPEC_MODE_OFF; spo.max_draft_tokens = 3; spo.n_ctx = 64; spo.n_seq_max = 2; spo.n_threads = 2;
+            zwaan_spec_session_params_t spf = spo;
+            spf.mode = ZWAAN_SPEC_MODE_FORCE; spf.forced_method = ZWAAN_SPEC_METHOD_EAGLE3;
+            spf.disabled_mask = (1u << ZWAAN_SPEC_METHOD_NGRAM);
+            zwaan_spec_session_params_t spa = spo;
+            spa.mode = ZWAAN_SPEC_MODE_AUTO; spa.disabled_mask = (1u << ZWAAN_SPEC_METHOD_NGRAM);
+
+            for (size_t plen : {size_t(3), size_t(4), size_t(5), size_t(9)}) {
+                std::vector<zwaan_token_t> pr(plen);
+                for (size_t i = 0; i < plen; ++i) { pr[i] = static_cast<zwaan_token_t>(1 + (i % 7)); }
+                zwaan_spec_session_t * so = nullptr, * sf = nullptr, * sa = nullptr;
+                std::vector<zwaan_token_t> oo, of, oa; size_t go = 0, gf = 0, ga = 0;
+                zwaan_pos_t po = -1, pf = -1, pa = -1; zwaan_spec_session_stats_t stf{}, sta{};
+                zwaan_context_reset(cctx);
+                check(zwaan_spec_session_create(cctx, nullptr, &spo, &so) == ZWAAN_STATUS_OK && so &&
+                      run_turn(so, 0, pr, 8, nullptr, 0, oo, go, nullptr, po) == ZWAAN_STATUS_OK, "e3_chunk OFF plen=" + std::to_string(plen));
+                if (so) { zwaan_spec_session_free(so); }
+                zwaan_context_reset(cctx);
+                check(zwaan_spec_session_create(cctx, p_e3_own.c_str(), &spf, &sf) == ZWAAN_STATUS_OK && sf &&
+                      run_turn(sf, 0, pr, 8, nullptr, 0, of, gf, &stf, pf) == ZWAAN_STATUS_OK, "e3_chunk FORCE plen=" + std::to_string(plen));
+                check(of == oo && pf == po && stf.draft_proposals > 0 && stf.fallback_events == 0,
+                      "e3_chunk FORCE parity/pos/active plen=" + std::to_string(plen));
+                if (sf) { zwaan_spec_session_free(sf); }
+                zwaan_context_reset(cctx);
+                check(zwaan_spec_session_create(cctx, p_e3_own.c_str(), &spa, &sa) == ZWAAN_STATUS_OK && sa &&
+                      run_turn(sa, 0, pr, 8, nullptr, 0, oa, ga, &sta, pa) == ZWAAN_STATUS_OK, "e3_chunk AUTO plen=" + std::to_string(plen));
+                check(oa == oo && pa == po && sta.fallback_events == 0,
+                      "e3_chunk AUTO parity/pos plen=" + std::to_string(plen));
+                if (sa) { zwaan_spec_session_free(sa); }
+            }
+
+            // Multi-turn without reset (both max_new_tokens limit AND stop-token exit) + interleaved seq 0/1.
+            const std::vector<zwaan_token_t> t1 = {1, 2, 3, 4, 5}, t2 = {6, 7}, s1_p = {2, 4, 6};
+            std::vector<zwaan_token_t> oo1, oo2, os1, of1, of2, osf1, osf1b;
+            size_t go1 = 0, go2 = 0, gs1 = 0, gf1 = 0, gf2 = 0, gsf1 = 0, gsf1b = 0;
+            zwaan_pos_t po1 = -1, po2 = -1, pos1 = -1, pf1 = -1, pf2 = -1, psf1 = -1, psf1b = -1;
+            zwaan_spec_session_stats_t sf_st1{}, sf_st2{}, sf_sts{};
+            zwaan_spec_session_t * so = nullptr, * sf = nullptr;
+            zwaan_context_reset(cctx);
+            zwaan_seq_id_t s1_id = -1;
+            check(zwaan_seq_create(cctx, 1, &s1_id) == ZWAAN_STATUS_OK && s1_id == 1, "e3_mt OFF create seq1");
+            check(zwaan_spec_session_create(cctx, nullptr, &spo, &so) == ZWAAN_STATUS_OK && so, "e3_mt OFF sess");
+            if (so) {
+                check(run_turn(so, 0, t1, 6, nullptr, 0, oo1, go1, nullptr, po1) == ZWAAN_STATUS_OK &&
+                      run_turn(so, 1, s1_p, 5, nullptr, 0, os1, gs1, nullptr, pos1) == ZWAAN_STATUS_OK &&
+                      run_turn(so, 0, t2, 5, nullptr, 0, oo2, go2, nullptr, po2) == ZWAAN_STATUS_OK, "e3_mt OFF turns");
+                zwaan_spec_session_free(so);
+            }
+            zwaan_context_reset(cctx);
+            check(zwaan_spec_session_create(cctx, p_e3_own.c_str(), &spf, &sf) == ZWAAN_STATUS_OK && sf, "e3_mt FORCE sess");
+            if (sf) {
+                check(run_turn(sf, 0, t1, 6, nullptr, 0, of1, gf1, &sf_st1, pf1) == ZWAAN_STATUS_OK &&
+                      run_turn(sf, 1, s1_p, 5, nullptr, 0, osf1, gsf1, &sf_sts, psf1) == ZWAAN_STATUS_OK &&
+                      run_turn(sf, 0, t2, 5, nullptr, 0, of2, gf2, &sf_st2, pf2) == ZWAAN_STATUS_OK, "e3_mt FORCE turns");
+                check(of1 == oo1 && pf1 == po1 && sf_st1.draft_proposals > 0 && sf_st1.fallback_events == 0, "e3_mt turn1 parity+pos");
+                check(osf1 == os1 && psf1 == pos1 && sf_sts.fallback_events == 0, "e3_mt interleaved seq1 parity+pos");
+                check(of2 == oo2 && pf2 == po2 && sf_st2.draft_proposals > 0 && sf_st2.fallback_events == 0, "e3_mt turn2 continuation parity+pos");
+                // Selective reset(0) preserves seq 1.
+                check(zwaan_seq_reset(cctx, 0) == ZWAAN_STATUS_OK &&
+                      run_turn(sf, 1, t2, 4, nullptr, 0, osf1b, gsf1b, nullptr, psf1b) == ZWAAN_STATUS_OK &&
+                      gsf1b == 4 && psf1b == psf1 + static_cast<zwaan_pos_t>(t2.size() + 3), "e3_mt reset(0) preserves seq1");
+                zwaan_spec_session_free(sf);
+            }
+            // Stop-token exit followed by Turn 2 continuation.
+            if (!oo1.empty() && oo1.size() >= 4) {
+                const zwaan_token_t stop_tok = oo1[3];
+                std::vector<zwaan_token_t> eos_o1, eos_o2, eos_f1, eos_f2;
+                size_t ego1 = 0, ego2 = 0, egf1 = 0, egf2 = 0;
+                zwaan_pos_t epo1 = -1, epo2 = -1, epf1 = -1, epf2 = -1;
+                zwaan_spec_session_stats_t est1{}, est2{};
+                zwaan_context_reset(cctx);
+                check(zwaan_spec_session_create(cctx, nullptr, &spo, &so) == ZWAAN_STATUS_OK && so, "e3_stop OFF sess");
+                if (so) {
+                    check(run_turn(so, 0, t1, 8, &stop_tok, 1, eos_o1, ego1, nullptr, epo1) == ZWAAN_STATUS_OK &&
+                          run_turn(so, 0, t2, 5, nullptr, 0, eos_o2, ego2, nullptr, epo2) == ZWAAN_STATUS_OK, "e3_stop OFF turns");
+                    zwaan_spec_session_free(so);
+                }
+                zwaan_context_reset(cctx);
+                check(zwaan_spec_session_create(cctx, p_e3_own.c_str(), &spf, &sf) == ZWAAN_STATUS_OK && sf, "e3_stop FORCE sess");
+                if (sf) {
+                    check(run_turn(sf, 0, t1, 8, &stop_tok, 1, eos_f1, egf1, &est1, epf1) == ZWAAN_STATUS_OK &&
+                          run_turn(sf, 0, t2, 5, nullptr, 0, eos_f2, egf2, &est2, epf2) == ZWAAN_STATUS_OK, "e3_stop FORCE turns");
+                    check(eos_f1 == eos_o1 && epf1 == epo1 && eos_f2 == eos_o2 && epf2 == epo2 &&
+                          est1.fallback_events == 0 && est2.fallback_events == 0, "e3_stop multi-turn parity+pos");
+                    zwaan_spec_session_free(sf);
+                }
+            }
+            zwaan_context_free(cctx);
+        }
+    }
     check(zwaan_spec_load(eng, p_tgt.c_str(), ctx, &sp, &bad_spec) == ZWAAN_STATUS_UNSUPPORTED, "unsupported draft arch rejected");
 
     zwaan_context_free(ctx);

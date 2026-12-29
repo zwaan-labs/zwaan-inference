@@ -642,6 +642,13 @@ void test_dflash2_layer_inp_and_fail_closed() {
                   "DFlash2 propose fails closed when KV missing for cur_pos>0");
             check(d->propose(0, {}, 1, 6, 3, draft, err) == SpecStatus::Ok && draft.empty(),
                   "DFlash2 propose returns empty Ok when cur_pos+bsz > n_ctx");
+            std::vector<float> hh(2 * 32 * 2, 0.1f);
+            const int32_t t2[2] = {1, 2}, p_nc[2] = {0, 2}, p_gap[2] = {2, 3};
+            check(d->on_target_commit(0, t2, p_nc, 2, hh.data(), 64, err) == SpecStatus::InvalidArgument,
+                  "DFlash2 rejects non-contiguous positions in on_target_commit");
+            check(d->on_target_commit(0, t2, p_gap, 2, hh.data(), 64, err) == SpecStatus::Unsupported &&
+                  d->propose(0, {}, 1, 4, 3, draft, err) == SpecStatus::Unsupported && draft.empty(),
+                  "DFlash2 rejects position gap and blocks zero-filled prefix KV");
         }
     }
 

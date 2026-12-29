@@ -512,14 +512,29 @@ zwaan_status_t SpecSession::generate(
         }
     }
 
-    st = zwaan_eval_prefill(ctx_, seq_id, prompt_tokens, n_prompt, cur_pos, max_new_tokens > 0);
-    if (st != ZWAAN_STATUS_OK) {
-        err_out = std::string("zwaan_eval_prefill failed: ") + zwaan_last_error_message();
-        return st;
-    }
-    cur_pos += static_cast<zwaan_pos_t>(n_prompt);
+    bool pending_capture_sync = false;
+    auto sync_hidden_capture = [&]() {
+        std::vector<int32_t> needed;
+        for (const auto & d : drafters_) {
+            if (!d || !d->capabilities().requires_hidden_capture) { continue; }
+            if (!controller_.is_allowed(d->capabilities().method)) { continue; }
+            for (int32_t lid : d->capabilities().tap_layer_ids) {
+                if (std::find(needed.begin(), needed.end(), lid) == needed.end()) {
+                    needed.push_back(lid);
+                }
+            }
+        }
+        (void)runner->set_hidden_capture_layers(needed);
+    };
+    auto flush_capture_sync = [&]() {
+        if (pending_capture_sync) {
+            pending_capture_sync = false;
+            sync_hidden_capture();
+        }
+    };
     auto feed_hidden_drafters = [&](const zwaan_token_t * toks, const zwaan_pos_t * pos, size_t n_tok) {
         if (n_tok == 0) { return; }
+        bool disabled_any = false;
         for (auto & d : drafters_) {
             if (!d || !d->capabilities().requires_hidden_capture) { continue; }
             const auto mid = d->capabilities().method;
@@ -527,11 +542,13 @@ zwaan_status_t SpecSession::generate(
             const auto & taps = d->capabilities().tap_layer_ids;
             if (taps.empty() || !runner->hidden_capture_enabled()) {
                 controller_.disable_method_on_error(mid);
+                disabled_any = true;
                 continue;
             }
             int32_t ne0 = 0, nt0 = 0;
             if (!runner->captured_hidden(taps[0], ne0, nt0) || ne0 <= 0 || nt0 <= 0) {
                 controller_.disable_method_on_error(mid);
+                disabled_any = true;
                 continue;
             }
             const bool sliced_tail = (static_cast<size_t>(nt0) < n_tok);
@@ -554,22 +571,43 @@ zwaan_status_t SpecSession::generate(
             }
             if (!ok) {
                 controller_.disable_method_on_error(mid);
+                disabled_any = true;
                 continue;
             }
             std::string cerr;
             if (d->on_target_commit(seq_id, toks + tok_off, pos + tok_off, eff_n, packed.data(), w, cerr) != SpecStatus::Ok) {
                 controller_.disable_method_on_error(mid);
+                disabled_any = true;
             }
+        }
+        if (disabled_any) {
+            pending_capture_sync = true;
         }
     };
 
-    std::vector<zwaan_pos_t> prompt_pos(n_prompt);
-    for (size_t i = 0; i < n_prompt; ++i) {
-        prompt_pos[i] = cur_pos - static_cast<zwaan_pos_t>(n_prompt) + static_cast<zwaan_pos_t>(i);
+    const size_t ubatch_cap = static_cast<size_t>(std::max<int32_t>(1, runner->config().n_ubatch));
+    for (size_t off = 0; off < n_prompt; ) {
+        const size_t chunk = std::min(ubatch_cap, n_prompt - off);
+        const bool is_last = (off + chunk == n_prompt);
+        st = zwaan_eval_prefill(ctx_, seq_id, prompt_tokens + off, chunk, cur_pos, is_last && max_new_tokens > 0);
+        if (st != ZWAAN_STATUS_OK) {
+            err_out = std::string("zwaan_eval_prefill failed: ") + zwaan_last_error_message();
+            return st;
+        }
+        std::vector<zwaan_pos_t> cpos(chunk);
+        for (size_t i = 0; i < chunk; ++i) { cpos[i] = cur_pos + static_cast<zwaan_pos_t>(i); }
+        cur_pos += static_cast<zwaan_pos_t>(chunk);
+        feed_hidden_drafters(prompt_tokens + off, cpos.data(), chunk);
+        if (!is_last) {
+            flush_capture_sync();
+        }
+        off += chunk;
     }
-    feed_hidden_drafters(prompt_tokens, prompt_pos.data(), n_prompt);
 
-    if (max_new_tokens == 0) { return ZWAAN_STATUS_OK; }
+    if (max_new_tokens == 0) {
+        flush_capture_sync();
+        return ZWAAN_STATUS_OK;
+    }
 
     std::vector<zwaan_token_t> history(prompt_tokens, prompt_tokens + n_prompt);
     std::vector<int32_t> draft;
@@ -581,6 +619,7 @@ zwaan_status_t SpecSession::generate(
 
     zwaan_token_t next_tok = 0;
     if (!s_greedy_argmax(ctx_, -1, next_tok, st, err_out)) { return st; }
+    flush_capture_sync();
 
     while (generated < max_new_tokens) {
         out_tokens[generated++] = next_tok;
@@ -621,6 +660,7 @@ zwaan_status_t SpecSession::generate(
                     } else {
                         draft.clear();
                         controller_.disable_method_on_error(dec.method);
+                        sync_hidden_capture();
                     }
                 }
             }
@@ -641,6 +681,7 @@ zwaan_status_t SpecSession::generate(
             cur_pos += 1;
             controller_.on_native_step(1u, cost.total_us());
             if (!s_greedy_argmax(ctx_, -1, next_tok, st, err_out)) { return st; }
+            flush_capture_sync();
             continue;
         }
 
@@ -754,9 +795,12 @@ zwaan_status_t SpecSession::generate(
         };
 
         if (stopped) {
-            if (n_acc < k) {
-                st = do_rb(n_acc);
+            if (n_acc > 0) {
+                st = do_rb(n_acc - 1u);
                 if (st != ZWAAN_STATUS_OK) { return st; }
+                feed_hidden_drafters(v_toks.data(), v_pos.data(), n_acc);
+                flush_capture_sync();
+                cur_pos += static_cast<zwaan_pos_t>(n_acc);
             } else if (is_recurrent) {
                 runner->commit_recurrent_tx(recr_tx);
                 tx_guard.active = false;
@@ -767,6 +811,7 @@ zwaan_status_t SpecSession::generate(
         if (n_acc == k) {
             feed_hidden_drafters(v_toks.data(), v_pos.data(), k + 1u);
             if (!s_greedy_argmax(ctx_, static_cast<int32_t>(k), next_tok, st, err_out)) { return st; }
+            flush_capture_sync();
             if (is_recurrent) {
                 runner->commit_recurrent_tx(recr_tx);
                 tx_guard.active = false;
@@ -776,11 +821,13 @@ zwaan_status_t SpecSession::generate(
             st = do_rb(n_acc);
             if (st != ZWAAN_STATUS_OK) { return st; }
             feed_hidden_drafters(v_toks.data(), v_pos.data(), 1u + n_acc);
+            flush_capture_sync();
             next_tok = corr_tok;
             cur_pos += static_cast<zwaan_pos_t>(1u + n_acc);
         }
         controller_.on_spec_step(dec.method, static_cast<int32_t>(k), n_acc, k, cost, used_comp);
     }
+    flush_capture_sync();
     *out_n_generated = generated;
     return ZWAAN_STATUS_OK;
 }

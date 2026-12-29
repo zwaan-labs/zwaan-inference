@@ -499,11 +499,289 @@ void test_session_c99_v2_abi() {
     std::filesystem::remove_all(dir);
 }
 
+void test_dflash2_chunked_multiturn_and_capture_cleanup() {
+    ensure_ggml_backends_loaded();
+    std::string dtmpl = (std::filesystem::temp_directory_path() / "zwaan_spec_df2_XXXXXX").string();
+    std::vector<char> dbuf(dtmpl.begin(), dtmpl.end()); dbuf.push_back('\0');
+    char * dptr = mkdtemp(dbuf.data());
+    check(dptr != nullptr, "mkdtemp for dflash2 chunked test");
+    if (!dptr) { return; }
+    const std::string dir(dptr);
+    const std::string p_lfm = dir + "/lfm3_chunk.gguf";
+    auto write_df = [&](const std::string & tag, int32_t tl0, int32_t tl1) -> std::string {
+        const std::string p = dir + "/df2_" + tag + ".gguf";
+        const int64_t ne = 32, n_layer = 2, nh = 4, nkv = 2, hd = 8, nff = 64, nv = 24, bsz = 4, cks = 2, cgs = 8, rank = 8, tk = 4;
+        const int64_t proj_dim = 2 * cks * (ne / cgs);
+        const int32_t tl[2] = {tl0, tl1};
+        gguf_context * gc = gguf_init_empty();
+        gguf_set_val_str(gc, "general.architecture", "dflash");
+        gguf_set_val_u32(gc, "dflash.embedding_length", ne);
+        gguf_set_val_u32(gc, "dflash.block_count", n_layer);
+        gguf_set_val_u32(gc, "dflash.attention.head_count", nh);
+        gguf_set_val_u32(gc, "dflash.attention.head_count_kv", nkv);
+        gguf_set_val_u32(gc, "dflash.attention.key_length", hd);
+        gguf_set_val_u32(gc, "dflash.feed_forward_length", nff);
+        gguf_set_val_u32(gc, "dflash.vocab_size", nv);
+        gguf_set_val_u32(gc, "dflash.block_size", bsz);
+        gguf_set_val_u32(gc, "dflash.conv_kernel_size", cks);
+        gguf_set_val_u32(gc, "dflash.conv_group_size", cgs);
+        gguf_set_val_u32(gc, "dflash.selector_rank", rank);
+        gguf_set_val_u32(gc, "dflash.selector_top_k", tk);
+        gguf_set_val_f32(gc, "dflash.attention.layer_norm_rms_epsilon", 1e-5f);
+        gguf_set_val_f32(gc, "dflash.rope.freq_base", 10000.0f);
+        gguf_set_val_bool(gc, "dflash.attention.causal", true);
+        gguf_set_val_i32(gc, "tokenizer.ggml.mask_token_id", 3);
+        gguf_set_arr_data(gc, "dflash.target_layers", GGUF_TYPE_INT32, tl, 2);
+        ggml_context * tc = ggml_init({16ULL << 20, nullptr, false});
+        TinyRng rng;
+        auto af = [&](const std::string & nm, std::vector<int64_t> sh, float fill = 0.0f, bool is_fill = false) {
+            ggml_tensor * t = (sh.size() == 1) ? ggml_new_tensor_1d(tc, GGML_TYPE_F32, sh[0])
+                            : (sh.size() == 2) ? ggml_new_tensor_2d(tc, GGML_TYPE_F32, sh[0], sh[1])
+                                               : ggml_new_tensor_3d(tc, GGML_TYPE_F32, sh[0], sh[1], sh[2]);
+            ggml_set_name(t, nm.c_str());
+            float * d = static_cast<float *>(t->data);
+            for (int64_t i = 0; i < ggml_nelements(t); ++i) { d[i] = is_fill ? fill : rng.f32(0.08f); }
+            gguf_add_tensor(gc, t);
+        };
+        af("token_embd_norm.weight", {ne}, 1.0f, true);
+        af("fc.weight", {ne * 2, ne});
+        af("enc.output_norm.weight", {ne}, 1.0f, true);
+        af("output_norm.weight", {ne}, 1.0f, true);
+        af("selector_predecessor.weight", {rank, nv});
+        af("selector_successor.weight", {rank, nv});
+        af("selector_hidden.weight", {ne, rank});
+        for (int64_t i = 0; i < n_layer; ++i) {
+            const std::string pf = "blk." + std::to_string(i) + ".";
+            af(pf + "attn_norm.weight", {ne}, 1.0f, true);
+            af(pf + "attn_q_norm.weight", {hd}, 1.0f, true);
+            af(pf + "attn_k_norm.weight", {hd}, 1.0f, true);
+            af(pf + "attn_q.weight", {ne, nh * hd});
+            af(pf + "attn_k.weight", {ne, nkv * hd});
+            af(pf + "attn_v.weight", {ne, nkv * hd});
+            af(pf + "attn_output.weight", {nh * hd, ne});
+            af(pf + "ffn_norm.weight", {ne}, 1.0f, true);
+            af(pf + "ffn_gate.weight", {ne, nff});
+            af(pf + "ffn_up.weight", {ne, nff});
+            af(pf + "ffn_down.weight", {nff, ne});
+            af(pf + "attn_conv_base", {ne, cks, 2}, 0.5f, true);
+            af(pf + "attn_conv_proj.weight", {ne, proj_dim});
+            af(pf + "ffn_conv_base", {ne, cks, 2}, 0.5f, true);
+            af(pf + "ffn_conv_proj.weight", {ne, proj_dim});
+        }
+        gguf_write_to_file(gc, p.c_str(), false);
+        ggml_free(tc); gguf_free(gc);
+        return p;
+    };
+    {
+        const int64_t nl = 3, ne = 32, nff = 64, nv = 24, nh = 4, hkv = 2, hd = 8, lc = 3;
+        gguf_context * gc = gguf_init_empty();
+        gguf_set_val_str(gc, "general.architecture", "lfm3");
+        gguf_set_val_u32(gc, "lfm3.block_count", nl);
+        gguf_set_val_u32(gc, "lfm3.embedding_length", ne);
+        gguf_set_val_u32(gc, "lfm3.context_length", 64);
+        gguf_set_val_u32(gc, "lfm3.feed_forward_length", nff);
+        gguf_set_val_u32(gc, "lfm3.attention.head_count", nh);
+        const uint32_t hkv_a[3] = {0, static_cast<uint32_t>(hkv), static_cast<uint32_t>(hkv)};
+        const uint32_t swa_a[3] = {0, 1, 0};
+        gguf_set_arr_data(gc, "lfm3.attention.head_count_kv", GGUF_TYPE_UINT32, hkv_a, 3);
+        gguf_set_val_u32(gc, "lfm3.attention.key_length", hd);
+        gguf_set_val_u32(gc, "lfm3.attention.value_length", hd);
+        gguf_set_val_u32(gc, "lfm3.rope.dimension_count", hd);
+        gguf_set_val_f32(gc, "lfm3.rope.freq_base", 10000.0f);
+        gguf_set_val_f32(gc, "lfm3.rope.freq_base_swa", 10000.0f);
+        gguf_set_val_f32(gc, "lfm3.attention.layer_norm_rms_epsilon", 1e-5f);
+        gguf_set_val_u32(gc, "lfm3.shortconv.l_cache", lc);
+        gguf_set_val_u32(gc, "lfm3.attention.sliding_window", 4);
+        gguf_set_arr_data(gc, "lfm3.attention.sliding_window_pattern", GGUF_TYPE_UINT32, swa_a, 3);
+        gguf_set_val_u32(gc, "lfm3.vocab_size", nv);
+        std::vector<std::string> toks; std::vector<const char *> ptrs;
+        for (int64_t i = 0; i < nv; ++i) { toks.push_back("t" + std::to_string(i)); }
+        for (const auto & tk : toks) { ptrs.push_back(tk.c_str()); }
+        gguf_set_arr_str(gc, "tokenizer.ggml.tokens", ptrs.data(), ptrs.size());
+        gguf_set_val_str(gc, "tokenizer.ggml.model", "gpt2");
+        gguf_set_val_str(gc, "tokenizer.ggml.pre", "default");
+        const char * dm[] = {"t0 t1"}; gguf_set_arr_str(gc, "tokenizer.ggml.merges", dm, 1);
+        std::vector<float> scores(static_cast<size_t>(nv), 0.0f);
+        gguf_set_arr_data(gc, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+        std::vector<int32_t> tt(static_cast<size_t>(nv), 1);
+        gguf_set_arr_data(gc, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, tt.data(), tt.size());
+        gguf_set_val_u32(gc, "tokenizer.ggml.bos_token_id", 1);
+        gguf_set_val_u32(gc, "tokenizer.ggml.eos_token_id", 2);
+        ggml_context * tc = ggml_init({16ULL << 20, nullptr, false});
+        TinyRng rng;
+        auto af = [&](const std::string & nm, std::vector<int64_t> sh, bool ones = false) {
+            ggml_tensor * t = (sh.size() == 1) ? ggml_new_tensor_1d(tc, GGML_TYPE_F32, sh[0])
+                                               : ggml_new_tensor_2d(tc, GGML_TYPE_F32, sh[0], sh[1]);
+            ggml_set_name(t, nm.c_str());
+            float * d = static_cast<float *>(t->data);
+            for (int64_t i = 0; i < ggml_nelements(t); ++i) { d[i] = ones ? 1.0f : rng.f32(0.12f); }
+            gguf_add_tensor(gc, t);
+        };
+        af("token_embd.weight", {ne, nv}); af("output_norm.weight", {ne}, true);
+        for (int64_t il = 0; il < nl; ++il) {
+            const std::string p = "blk." + std::to_string(il) + ".";
+            af(p + "attn_norm.weight", {ne}, true); af(p + "ffn_norm.weight", {ne}, true);
+            af(p + "post_attention_norm.weight", {ne}, true); af(p + "post_ffw_norm.weight", {ne}, true);
+            af(p + "ffn_gate.weight", {ne, nff}); af(p + "ffn_up.weight", {ne, nff}); af(p + "ffn_down.weight", {nff, ne});
+            if (il == 0) {
+                af(p + "shortconv.conv.weight", {lc, ne}); af(p + "shortconv.in_proj.weight", {ne, 3 * ne}); af(p + "shortconv.out_proj.weight", {ne, ne});
+            } else {
+                af(p + "attn_q.weight", {ne, nh * hd}); af(p + "attn_k.weight", {ne, hkv * hd});
+                af(p + "attn_v.weight", {ne, hkv * hd}); af(p + "attn_output.weight", {nh * hd, ne});
+                af(p + "attn_q_norm.weight", {hd}, true); af(p + "attn_k_norm.weight", {hd}, true);
+                af(p + "attn_gate.weight", {ne, nh});
+                if (il == 2) { af(p + "rope_freqs.weight", {hd / 2}, true); }
+            }
+        }
+        gguf_write_to_file(gc, p_lfm.c_str(), false);
+        ggml_free(tc); gguf_free(gc);
+    }
+    const std::string p_ok = write_df("ok", 1, 2);
+    const std::string p_bad = write_df("bad", 0, 99);
+
+    auto ep = zwaan_engine_default_params(); ep.quiet_logs = true;
+    zwaan_engine_t * eng = nullptr; zwaan_model_t * mod = nullptr; zwaan_context_t * ctx = nullptr;
+    check(zwaan_engine_create(&ep, &eng) == ZWAAN_STATUS_OK && eng, "df2_chunk engine");
+    auto mp = zwaan_model_default_params(); mp.n_gpu_layers = 0;
+    check(eng && zwaan_model_load(eng, p_lfm.c_str(), &mp, &mod) == ZWAAN_STATUS_OK && mod, "df2_chunk model");
+    auto cp = zwaan_context_default_params();
+    cp.n_ctx = 64; cp.n_batch = 4; cp.n_ubatch = 4; cp.n_seq_max = 2; cp.n_threads = 2; cp.n_threads_batch = 2;
+    cp.kv_offload = false; cp.flash_attn = false; cp.kv_type_k = ZWAAN_KV_DTYPE_F32; cp.kv_type_v = ZWAAN_KV_DTYPE_F32;
+    check(mod && zwaan_context_create(mod, &cp, &ctx) == ZWAAN_STATUS_OK && ctx, "df2_chunk ctx");
+    if (ctx) {
+        auto run_t = [&](zwaan_spec_session_t * s, zwaan_seq_id_t sid, const std::vector<zwaan_token_t> & pr,
+                         size_t mn, const zwaan_token_t * stp, size_t nst, std::vector<zwaan_token_t> & out,
+                         zwaan_spec_session_stats_t * st, zwaan_pos_t & pmax) {
+            out.assign(mn, -1); size_t ng = 0;
+            const auto rc = zwaan_spec_session_generate(s, sid, pr.data(), pr.size(), mn, stp, nst, out.data(), out.size(), &ng, st);
+            out.resize(ng); (void)zwaan_kv_seq_pos_max(ctx, sid, &pmax); return rc;
+        };
+        auto spo = zwaan_spec_session_default_params();
+        spo.mode = ZWAAN_SPEC_MODE_OFF; spo.max_draft_tokens = 3; spo.n_ctx = 64; spo.n_seq_max = 2; spo.n_threads = 2;
+        auto spf = spo; spf.mode = ZWAAN_SPEC_MODE_FORCE; spf.forced_method = ZWAAN_SPEC_METHOD_DFLASH2;
+        spf.disabled_mask = (1u << ZWAAN_SPEC_METHOD_NGRAM);
+
+        for (size_t plen : {size_t(3), size_t(4), size_t(5), size_t(9)}) {
+            std::vector<zwaan_token_t> pr(plen);
+            for (size_t i = 0; i < plen; ++i) { pr[i] = static_cast<zwaan_token_t>(1 + (i % 7)); }
+            zwaan_spec_session_t * so = nullptr, * sf = nullptr;
+            std::vector<zwaan_token_t> oo, of; zwaan_pos_t po = -1, pf = -1; zwaan_spec_session_stats_t stf{};
+            zwaan_context_reset(ctx);
+            check(zwaan_spec_session_create(ctx, nullptr, &spo, &so) == ZWAAN_STATUS_OK && so &&
+                  run_t(so, 0, pr, 6, nullptr, 0, oo, nullptr, po) == ZWAAN_STATUS_OK, "df2_chunk OFF plen=" + std::to_string(plen));
+            if (so) { zwaan_spec_session_free(so); }
+            zwaan_context_reset(ctx);
+            check(zwaan_spec_session_create(ctx, p_ok.c_str(), &spf, &sf) == ZWAAN_STATUS_OK && sf &&
+                  run_t(sf, 0, pr, 6, nullptr, 0, of, &stf, pf) == ZWAAN_STATUS_OK, "df2_chunk FORCE plen=" + std::to_string(plen));
+            check(of == oo && pf == po && stf.draft_proposals > 0 && stf.fallback_events == 0,
+                  "df2_chunk parity/pos/no-gap plen=" + std::to_string(plen));
+            if (sf) { zwaan_spec_session_free(sf); }
+        }
+        // Multi-turn continuation + stop token + interleaved seq 0/1 on recurrent LFM3 + DFlash2.
+        const std::vector<zwaan_token_t> t1 = {1, 2, 3, 4, 5}, t2 = {6, 7}, s1p = {2, 3, 4};
+        std::vector<zwaan_token_t> oo1, oo2, os1, of1, of2, osf1;
+        zwaan_pos_t po1 = -1, po2 = -1, pos1 = -1, pf1 = -1, pf2 = -1, psf1 = -1;
+        zwaan_spec_session_stats_t st1{}, st2{}, sts{};
+        zwaan_spec_session_t * so = nullptr, * sf = nullptr;
+        zwaan_context_reset(ctx);
+        zwaan_seq_id_t s1_id = -1;
+        check(zwaan_seq_create(ctx, 1, &s1_id) == ZWAAN_STATUS_OK && s1_id == 1, "df2_mt OFF create seq1");
+        if (zwaan_spec_session_create(ctx, nullptr, &spo, &so) == ZWAAN_STATUS_OK && so) {
+            check(run_t(so, 0, t1, 5, nullptr, 0, oo1, nullptr, po1) == ZWAAN_STATUS_OK &&
+                  run_t(so, 1, s1p, 4, nullptr, 0, os1, nullptr, pos1) == ZWAAN_STATUS_OK &&
+                  run_t(so, 0, t2, 4, nullptr, 0, oo2, nullptr, po2) == ZWAAN_STATUS_OK, "df2_mt OFF turns");
+            zwaan_spec_session_free(so);
+        }
+        zwaan_context_reset(ctx);
+        if (zwaan_spec_session_create(ctx, p_ok.c_str(), &spf, &sf) == ZWAAN_STATUS_OK && sf) {
+            check(run_t(sf, 0, t1, 5, nullptr, 0, of1, &st1, pf1) == ZWAAN_STATUS_OK &&
+                  run_t(sf, 1, s1p, 4, nullptr, 0, osf1, &sts, psf1) == ZWAAN_STATUS_OK &&
+                  run_t(sf, 0, t2, 4, nullptr, 0, of2, &st2, pf2) == ZWAAN_STATUS_OK, "df2_mt FORCE turns");
+            check(of1 == oo1 && pf1 == po1 && osf1 == os1 && psf1 == pos1 && of2 == oo2 && pf2 == po2 &&
+                  st1.fallback_events == 0 && st2.fallback_events == 0 && sts.fallback_events == 0,
+                  "df2_mt multi-turn + interleaved seq0/1 parity+pos");
+            zwaan_spec_session_free(sf);
+        }
+        // Stop-token exit + Turn 2 continuation without reset on recurrent LFM3 + DFlash2.
+        if (!oo1.empty()) {
+            const zwaan_token_t stp = oo1.size() > 1 ? oo1[1] : oo1[0];
+            std::vector<zwaan_token_t> oo_s1, oo_s2, of_s1, of_s2;
+            zwaan_pos_t po_s1 = -1, po_s2 = -1, pf_s1 = -1, pf_s2 = -1;
+            zwaan_spec_session_stats_t sts1{}, sts2{};
+            zwaan_context_reset(ctx);
+            if (zwaan_spec_session_create(ctx, nullptr, &spo, &so) == ZWAAN_STATUS_OK && so) {
+                check(run_t(so, 0, t1, 5, &stp, 1, oo_s1, nullptr, po_s1) == ZWAAN_STATUS_OK &&
+                      run_t(so, 0, t2, 4, nullptr, 0, oo_s2, nullptr, po_s2) == ZWAAN_STATUS_OK, "df2_stop OFF turns");
+                zwaan_spec_session_free(so);
+            }
+            zwaan_context_reset(ctx);
+            if (zwaan_spec_session_create(ctx, p_ok.c_str(), &spf, &sf) == ZWAAN_STATUS_OK && sf) {
+                check(run_t(sf, 0, t1, 5, &stp, 1, of_s1, &sts1, pf_s1) == ZWAAN_STATUS_OK &&
+                      run_t(sf, 0, t2, 4, nullptr, 0, of_s2, &sts2, pf_s2) == ZWAAN_STATUS_OK, "df2_stop FORCE turns");
+                check(of_s1 == oo_s1 && pf_s1 == po_s1 && of_s2 == oo_s2 && pf_s2 == po_s2 &&
+                      sts1.fallback_events == 0 && sts2.fallback_events == 0,
+                      "df2_stop exit + Turn 2 continuation parity+pos");
+                zwaan_spec_session_free(sf);
+            }
+        }
+        // Selective seq_reset(0) preserves seq 1 state on recurrent LFM3 + DFlash2.
+        {
+            const std::vector<zwaan_token_t> t3 = {3, 5, 1};
+            std::vector<zwaan_token_t> oo_r0, oo_c1, of_r0, of_c1;
+            zwaan_pos_t po_r0 = -1, po_c1 = -1, pf_r0 = -1, pf_c1 = -1;
+            zwaan_spec_session_stats_t str0{}, stc1{};
+            zwaan_context_reset(ctx);
+            if (zwaan_spec_session_create(ctx, nullptr, &spo, &so) == ZWAAN_STATUS_OK && so) {
+                (void)run_t(so, 0, t1, 5, nullptr, 0, oo1, nullptr, po1);
+                (void)run_t(so, 1, s1p, 4, nullptr, 0, os1, nullptr, pos1);
+                check(zwaan_seq_reset(ctx, 0) == ZWAAN_STATUS_OK &&
+                      run_t(so, 0, t3, 4, nullptr, 0, oo_r0, nullptr, po_r0) == ZWAAN_STATUS_OK &&
+                      run_t(so, 1, t2, 4, nullptr, 0, oo_c1, nullptr, po_c1) == ZWAAN_STATUS_OK, "df2_selrst OFF");
+                zwaan_spec_session_free(so);
+            }
+            zwaan_context_reset(ctx);
+            if (zwaan_spec_session_create(ctx, p_ok.c_str(), &spf, &sf) == ZWAAN_STATUS_OK && sf) {
+                (void)run_t(sf, 0, t1, 5, nullptr, 0, of1, &st1, pf1);
+                (void)run_t(sf, 1, s1p, 4, nullptr, 0, osf1, &sts, psf1);
+                check(zwaan_seq_reset(ctx, 0) == ZWAAN_STATUS_OK &&
+                      run_t(sf, 0, t3, 4, nullptr, 0, of_r0, &str0, pf_r0) == ZWAAN_STATUS_OK &&
+                      run_t(sf, 1, t2, 4, nullptr, 0, of_c1, &stc1, pf_c1) == ZWAAN_STATUS_OK, "df2_selrst FORCE");
+                check(of_r0 == oo_r0 && pf_r0 == po_r0 && of_c1 == oo_c1 && pf_c1 == po_c1 &&
+                      str0.fallback_events == 0 && stc1.fallback_events == 0,
+                      "df2_selrst seq0 reset preserves seq1 parity+pos");
+                zwaan_spec_session_free(sf);
+            }
+        }
+        // P2-1: disabling the only hidden-capture companion clears runner capture immediately before ~SpecSession().
+        zwaan_context_reset(ctx);
+        zwaan_spec_session_t * sb = nullptr; zwaan_spec_session_stats_t stb{};
+        std::vector<zwaan_token_t> ob, oo_ref; zwaan_pos_t pb = -1, pr_ref = -1;
+        if (zwaan_spec_session_create(ctx, nullptr, &spo, &so) == ZWAAN_STATUS_OK && so) {
+            (void)run_t(so, 0, t1, 5, nullptr, 0, oo_ref, nullptr, pr_ref);
+            zwaan_spec_session_free(so);
+        }
+        zwaan_context_reset(ctx);
+        check(zwaan_spec_session_create(ctx, p_bad.c_str(), &spf, &sb) == ZWAAN_STATUS_OK && sb, "df2_bad sess");
+        if (sb) {
+            check(ctx->runner->hidden_capture_enabled(), "df2_bad capture initially ON");
+            check(run_t(sb, 0, t1, 5, nullptr, 0, ob, &stb, pb) == ZWAAN_STATUS_OK && ob == oo_ref && pb == pr_ref &&
+                  stb.fallback_events >= 1 && stb.draft_proposals == 0, "df2_bad fails closed with exact target parity");
+            check(!ctx->runner->hidden_capture_enabled(), "P2-1 disabling last hidden companion turns capture OFF immediately");
+            zwaan_spec_session_free(sb);
+        }
+        zwaan_context_free(ctx);
+    }
+    if (mod) { zwaan_model_free(mod); }
+    if (eng) { zwaan_engine_free(eng); }
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
     test_controller_policies();
     test_session_c99_v2_abi();
+    test_dflash2_chunked_multiturn_and_capture_cleanup();
     std::printf("RESULT test_zwaan_spec_controller (VERIFIED_SYNTHETIC): %d PASS, %d FAIL\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

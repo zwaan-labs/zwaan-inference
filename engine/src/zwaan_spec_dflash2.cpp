@@ -362,7 +362,16 @@ public:
                 err_out = "DFlash2 inject position out of draft n_ctx bounds";
                 return SpecStatus::InvalidArgument;
             }
+            if (i > 0 && positions[i] != positions[i - 1] + 1) {
+                err_out = "DFlash2 non-contiguous positions in on_target_commit";
+                return SpecStatus::InvalidArgument;
+            }
         }
+        if (positions[0] != 0 && positions[0] > skv.n_used) {
+            err_out = "DFlash2 position gap in on_target_commit (zero-filled prefix forbidden)";
+            return SpecStatus::Unsupported;
+        }
+        const int32_t old_n_used = skv.n_used;
         std::vector<float> inp_g(n_tokens * static_cast<size_t>(ne));
         {
             ggml_context * c0 = ggml_init({ggml_tensor_overhead() * 24u + 4096u, nullptr, true});
@@ -411,9 +420,18 @@ public:
                 const size_t dst = static_cast<size_t>(positions[i]) * static_cast<size_t>(kv_stride);
                 std::memcpy(skv.k[static_cast<size_t>(il)].data() + dst, kn.data() + i * kv_stride, kv_stride * sizeof(float));
                 std::memcpy(skv.v[static_cast<size_t>(il)].data() + dst, vn.data() + i * kv_stride, kv_stride * sizeof(float));
-                skv.n_used = std::max(skv.n_used, positions[i] + 1);
             }
         }
+        const int32_t new_n_used = positions[n_tokens - 1] + 1;
+        if (new_n_used < old_n_used) {
+            const size_t beg = static_cast<size_t>(new_n_used) * static_cast<size_t>(kv_stride);
+            const size_t end = static_cast<size_t>(old_n_used) * static_cast<size_t>(kv_stride);
+            for (int32_t il = 0; il < info_.n_layers; ++il) {
+                std::fill(skv.k[static_cast<size_t>(il)].begin() + beg, skv.k[static_cast<size_t>(il)].begin() + end, 0.0f);
+                std::fill(skv.v[static_cast<size_t>(il)].begin() + beg, skv.v[static_cast<size_t>(il)].begin() + end, 0.0f);
+            }
+        }
+        skv.n_used = new_n_used;
         return SpecStatus::Ok;
     }
 

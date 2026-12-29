@@ -219,7 +219,9 @@ struct HybridGraphInputs {
     ggml_tensor * inp_mask     = nullptr; // F32 [n_kv, n_tokens, 1, 1]
     ggml_tensor * inp_rs_read  = nullptr; // I32 [n_seqs]
     ggml_tensor * inp_rs_write = nullptr; // I64 [n_seqs]
-    ggml_tensor * logits       = nullptr; // F32 [n_vocab, n_tokens]
+    ggml_tensor * logits         = nullptr; // F32 [n_vocab, n_tokens]
+    ggml_tensor * layer0_inp     = nullptr; // F32 [n_embd, n_tokens]
+    ggml_tensor * pre_norm_final = nullptr; // F32 [n_embd, n_tokens]
 };
 
 // Complete end-to-end forward graph builder for mamba, mamba2, jamba, falcon-h1,
@@ -324,7 +326,9 @@ struct RwkvGraphInputs {
     ggml_tensor * inp_tokens   = nullptr; // I32 [n_tokens]
     ggml_tensor * inp_rs_read  = nullptr; // I32 [n_seqs]
     ggml_tensor * inp_rs_write = nullptr; // I64 [n_seqs]
-    ggml_tensor * logits       = nullptr; // F32 [n_vocab, n_tokens]
+    ggml_tensor * logits         = nullptr; // F32 [n_vocab, n_tokens]
+    ggml_tensor * layer0_inp     = nullptr; // F32 [n_embd, n_tokens]
+    ggml_tensor * pre_norm_final = nullptr; // F32 [n_embd, n_tokens]
 };
 
 ArchValidationResult extract_rwkv_config(const NativeGgufModel & model, ArchKind kind, RwkvConfig & out_cfg);

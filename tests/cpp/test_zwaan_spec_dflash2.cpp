@@ -1,6 +1,9 @@
 // Zwaan Track C2 Unit & Synthetic Verification: DFlash2Drafter (block-local conv + selector + DP).
 // Status: VERIFIED_SYNTHETIC (CPU-only; no real Qwen3.8/Qwen4 DFlash2 checkpoint run locally).
 
+#include "zwaan_engine.h"
+#include "zwaan_spec.h"
+#include "zwaan_native_abi_internal.h"
 #include "zwaan_spec_framework.h"
 #include "zwaan_backend_loader.h"
 #include "ggml.h"
@@ -53,14 +56,18 @@ std::string write_dflash2_fixture(
         bool include_mask_token = true,
         bool causal = true,
         int32_t sliding_window = 0,
-        bool with_mrope_sections = false) {
+        bool with_mrope_sections = false,
+        int32_t target_layer0 = 0,
+        int32_t target_layer1 = 1,
+        int64_t n_vocab_override = 32,
+        bool own_tok_embd = true) {
     const std::string p = dir + "/dflash2_" + tag + ".gguf";
     gguf_context * gc = gguf_init_empty();
     const int64_t n_layer = 2, n_head = 4, n_kv = 2, hd = n_embd / n_head, n_ff = n_embd * 2;
-    const int64_t n_vocab = 32, n_draft_vocab = with_d2t ? 16 : 32;
+    const int64_t n_vocab = n_vocab_override, n_draft_vocab = with_d2t ? 16 : n_vocab_override;
     const int64_t n_groups = n_embd / cgs;
     const int64_t proj_dim = 2 * cks * n_groups;
-    const int32_t tl[2] = {0, 1};
+    const int32_t tl[2] = {target_layer0, target_layer1};
 
     gguf_set_val_str(gc, "general.architecture", "dflash");
     gguf_set_val_u32(gc, "dflash.embedding_length", static_cast<uint32_t>(n_embd));
@@ -105,12 +112,14 @@ std::string write_dflash2_fixture(
         gguf_add_tensor(gc, t);
     };
 
-    add_f("token_embd.weight", {n_embd, n_vocab});
+    if (own_tok_embd) {
+        add_f("token_embd.weight", {n_embd, n_vocab});
+        add_f("output.weight", {n_embd, n_draft_vocab});
+    }
     add_f("token_embd_norm.weight", {n_embd}, 1.0f, true);
     add_f("fc.weight", {n_embd * 2, n_embd});
     add_f(use_underscore_enc_norm ? "enc_output_norm.weight" : "enc.output_norm.weight", {n_embd}, 1.0f, true);
     add_f("output_norm.weight", {n_embd}, 1.0f, true);
-    add_f("output.weight", {n_embd, n_draft_vocab});
     if (with_d2t) {
         ggml_tensor * dt = ggml_new_tensor_1d(tc, GGML_TYPE_I64, n_draft_vocab);
         ggml_set_name(dt, "d2t");
@@ -484,7 +493,7 @@ void test_gemma4_shared_kv_provider() {
             return false;
         };
         check(sr->draft_step(0, &tok, &pos, 1, inp_h.data(), inp_h.size(), lg.data(), lg.size(), hn.data(), hn.size(), err, &prov) == SpecStatus::Ok &&
-              detail::check_finite(lg.data(), lg.size()) && detail::check_finite(hn.data(), hn.size()),
+              spec::detail::check_finite(lg.data(), lg.size()) && spec::detail::check_finite(hn.data(), hn.size()),
               "gemma4-assistant succeeds with mock SharedKvProvider: " + err);
     }
     ggml_free(ect);
@@ -610,6 +619,209 @@ void test_yarn_attn_factor_parity_and_mask_bounds() {
     std::filesystem::remove_all(dir);
 }
 
+void test_dflash2_layer_inp_and_fail_closed() {
+    ensure_ggml_backends_loaded();
+    std::string dtmpl = (std::filesystem::temp_directory_path() / "zwaan_df2_e2e_XXXXXX").string();
+    std::vector<char> dbuf(dtmpl.begin(), dtmpl.end()); dbuf.push_back('\0');
+    char * dptr = mkdtemp(dbuf.data());
+    check(dptr != nullptr, "mkdtemp for dflash2 e2e");
+    if (!dptr) { return; }
+    const std::string dir(dptr);
+
+    // 1. Tap mapping & DFlash2 KV/n_ctx guards.
+    {
+        const std::string p_map = write_dflash2_fixture(dir, "tap01", 32, 4, 2, 8, 8, 4, true, true, false, false, false, 3, true, true, 0, false, 0, 1);
+        DFlash2Config dcfg{}; dcfg.n_ctx = 8; dcfg.n_seq_max = 1; dcfg.n_threads = 2;
+        std::unique_ptr<ISpecDrafter> d; std::string err;
+        check(make_dflash2_drafter(p_map, dcfg, nullptr, nullptr, d, err) == SpecStatus::Ok && d, "load tap01 dflash2");
+        if (d) {
+            const auto & taps = d->capabilities().tap_layer_ids;
+            check(taps.size() == 2 && taps[0] == -4 && taps[1] == 0, "DFlash2 target_layers={0,1} maps to {-4,0}");
+            std::vector<int32_t> draft;
+            check(d->propose(0, {}, 1, 2, 3, draft, err) == SpecStatus::Unsupported && draft.empty(),
+                  "DFlash2 propose fails closed when KV missing for cur_pos>0");
+            check(d->propose(0, {}, 1, 6, 3, draft, err) == SpecStatus::Ok && draft.empty(),
+                  "DFlash2 propose returns empty Ok when cur_pos+bsz > n_ctx");
+        }
+    }
+
+    // 2. Build minimal synthetic LFM3 (z10f_hybrid) target matching test_zwaan_arch_dsub4_internal.cpp.
+    const std::string p_lfm = dir + "/lfm3_target.gguf";
+    {
+        const int64_t n_layers = 3, n_embd = 32, n_ff = 64, n_vocab = 24, nh = 4, hkv = 2, hd = 8, lc = 3;
+        gguf_context * gc = gguf_init_empty();
+        gguf_set_val_str(gc, "general.architecture", "lfm3");
+        gguf_set_val_u32(gc, "lfm3.block_count", n_layers);
+        gguf_set_val_u32(gc, "lfm3.embedding_length", n_embd);
+        gguf_set_val_u32(gc, "lfm3.context_length", 64);
+        gguf_set_val_u32(gc, "lfm3.feed_forward_length", n_ff);
+        gguf_set_val_u32(gc, "lfm3.attention.head_count", nh);
+        const uint32_t hkv_a[3] = {0, static_cast<uint32_t>(hkv), static_cast<uint32_t>(hkv)};
+        const uint32_t swa_a[3] = {0, 1, 0};
+        gguf_set_arr_data(gc, "lfm3.attention.head_count_kv", GGUF_TYPE_UINT32, hkv_a, 3);
+        gguf_set_val_u32(gc, "lfm3.attention.key_length", hd);
+        gguf_set_val_u32(gc, "lfm3.attention.value_length", hd);
+        gguf_set_val_u32(gc, "lfm3.rope.dimension_count", hd);
+        gguf_set_val_f32(gc, "lfm3.rope.freq_base", 10000.0f);
+        gguf_set_val_f32(gc, "lfm3.rope.freq_base_swa", 1000.0f);
+        gguf_set_val_f32(gc, "lfm3.attention.layer_norm_rms_epsilon", 1e-5f);
+        gguf_set_val_u32(gc, "lfm3.shortconv.l_cache", lc);
+        gguf_set_val_u32(gc, "lfm3.attention.sliding_window", 4);
+        gguf_set_arr_data(gc, "lfm3.attention.sliding_window_pattern", GGUF_TYPE_UINT32, swa_a, 3);
+        gguf_set_val_u32(gc, "lfm3.vocab_size", n_vocab);
+        std::vector<std::string> toks;
+        std::vector<const char *> ptrs;
+        for (int64_t i = 0; i < n_vocab; ++i) { toks.push_back("t" + std::to_string(i)); }
+        for (const auto & tk : toks) { ptrs.push_back(tk.c_str()); }
+        gguf_set_arr_str(gc, "tokenizer.ggml.tokens", ptrs.data(), ptrs.size());
+        gguf_set_val_str(gc, "tokenizer.ggml.model", "gpt2");
+        gguf_set_val_str(gc, "tokenizer.ggml.pre", "default");
+        const char * dm[] = {"t0 t1"};
+        gguf_set_arr_str(gc, "tokenizer.ggml.merges", dm, 1);
+        std::vector<float> scores(static_cast<size_t>(n_vocab), 0.0f);
+        gguf_set_arr_data(gc, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), scores.size());
+        std::vector<int32_t> tt(static_cast<size_t>(n_vocab), 1);
+        gguf_set_arr_data(gc, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, tt.data(), tt.size());
+        gguf_set_val_u32(gc, "tokenizer.ggml.bos_token_id", 1);
+        gguf_set_val_u32(gc, "tokenizer.ggml.eos_token_id", 2);
+        ggml_context * tc = ggml_init({16ULL << 20, nullptr, false});
+        DetRng rng;
+        auto add_t = [&](const std::string & nm, std::vector<int64_t> sh, bool ones = false) {
+            ggml_tensor * t = (sh.size() == 1) ? ggml_new_tensor_1d(tc, GGML_TYPE_F32, sh[0])
+                                               : ggml_new_tensor_2d(tc, GGML_TYPE_F32, sh[0], sh[1]);
+            ggml_set_name(t, nm.c_str());
+            auto * d = static_cast<float *>(t->data);
+            for (int64_t i = 0; i < ggml_nelements(t); ++i) { d[i] = ones ? 1.0f : rng.f32(0.12f); }
+            gguf_add_tensor(gc, t);
+        };
+        add_t("token_embd.weight", {n_embd, n_vocab});
+        add_t("output_norm.weight", {n_embd}, true);
+        for (int64_t il = 0; il < n_layers; ++il) {
+            const std::string p = "blk." + std::to_string(il) + ".";
+            add_t(p + "attn_norm.weight", {n_embd}, true);
+            add_t(p + "ffn_norm.weight", {n_embd}, true);
+            add_t(p + "post_attention_norm.weight", {n_embd}, true);
+            add_t(p + "post_ffw_norm.weight", {n_embd}, true);
+            add_t(p + "ffn_gate.weight", {n_embd, n_ff});
+            add_t(p + "ffn_up.weight", {n_embd, n_ff});
+            add_t(p + "ffn_down.weight", {n_ff, n_embd});
+            if (il == 0) {
+                add_t(p + "shortconv.conv.weight", {lc, n_embd});
+                add_t(p + "shortconv.in_proj.weight", {n_embd, 3 * n_embd});
+                add_t(p + "shortconv.out_proj.weight", {n_embd, n_embd});
+            } else {
+                add_t(p + "attn_q.weight", {n_embd, nh * hd});
+                add_t(p + "attn_k.weight", {n_embd, hkv * hd});
+                add_t(p + "attn_v.weight", {n_embd, hkv * hd});
+                add_t(p + "attn_output.weight", {nh * hd, n_embd});
+                add_t(p + "attn_q_norm.weight", {hd}, true);
+                add_t(p + "attn_k_norm.weight", {hd}, true);
+                add_t(p + "attn_gate.weight", {n_embd, nh});
+                if (il == 2) { add_t(p + "rope_freqs.weight", {hd / 2}, true); }
+            }
+        }
+        gguf_write_to_file(gc, p_lfm.c_str(), false);
+        ggml_free(tc); gguf_free(gc);
+    }
+
+    const std::string p_df_ok = write_dflash2_fixture(dir, "lfm_ok", 32, 4, 2, 8, 8, 4, true, true, false, false, false, 3, true, true, 0, false, 1, 2, 24, false);
+    const std::string p_df_bad = write_dflash2_fixture(dir, "lfm_bad", 32, 4, 2, 8, 8, 4, true, true, false, false, false, 3, true, true, 0, false, 0, 99, 24, false);
+
+    auto ep = zwaan_engine_default_params(); ep.quiet_logs = true;
+    zwaan_engine_t * eng = nullptr;
+    zwaan_model_t * mdl = nullptr;
+    zwaan_context_t * ctx = nullptr;
+    check(zwaan_engine_create(&ep, &eng) == ZWAAN_STATUS_OK && eng, "lfm3 engine create");
+    auto mp = zwaan_model_default_params(); mp.n_gpu_layers = 0; mp.load_mode = ZWAAN_LOAD_MODE_MMAP;
+    check(zwaan_model_load(eng, p_lfm.c_str(), &mp, &mdl) == ZWAAN_STATUS_OK && mdl, "lfm3 model load");
+    auto cp = zwaan_context_default_params();
+    cp.n_ctx = 64; cp.n_batch = 64; cp.n_ubatch = 64; cp.n_seq_max = 1;
+    cp.n_threads = 2; cp.n_threads_batch = 2; cp.kv_offload = false; cp.flash_attn = false;
+    cp.kv_type_k = ZWAAN_KV_DTYPE_F32; cp.kv_type_v = ZWAAN_KV_DTYPE_F32;
+    check(zwaan_context_create(mdl, &cp, &ctx) == ZWAAN_STATUS_OK && ctx, "lfm3 ctx create");
+
+    if (ctx) {
+        const zwaan_token_t pr[4] = {1, 2, 3, 4};
+        std::vector<zwaan_token_t> o_off(6), o_df1(6), o_df2(6), o_fb(6);
+        size_t g_off = 0, g_df1 = 0, g_df2 = 0, g_fb = 0;
+        std::string err;
+
+        zwaan_spec_session_params_t sp{};
+        sp.struct_size = sizeof(sp);
+        sp.abi_version = ZWAAN_SPEC_SESSION_ABI_VERSION;
+        sp.mode = ZWAAN_SPEC_MODE_OFF;
+        sp.max_draft_tokens = 3; sp.n_ctx = 64; sp.n_seq_max = 1; sp.n_threads = 2;
+
+        // Verify non-aliased multi-layer hidden capture on z10f_hybrid (lfm3) after runner creation.
+        ctx->runner->set_hidden_capture_layers({-4, 0, 1});
+        check(zwaan_eval_prefill(ctx, 0, pr, 4, 0, true) == ZWAAN_STATUS_OK, "lfm3 prefill capture ON");
+        int32_t ne_m4 = 0, nt_m4 = 0, ne_0 = 0, nt_0 = 0, ne_1 = 0, nt_1 = 0;
+        const float * hm4 = ctx->runner->captured_hidden(-4, ne_m4, nt_m4);
+        const float * h0  = ctx->runner->captured_hidden(0, ne_0, nt_0);
+        const float * h1  = ctx->runner->captured_hidden(1, ne_1, nt_1);
+        auto diff_vec = [](const float * a, const float * b, size_t n) {
+            if (!a || !b) { return false; }
+            for (size_t i = 0; i < n; ++i) { if (std::fabs(a[i] - b[i]) > 1e-5f) { return true; } }
+            return false;
+        };
+        check(hm4 && ne_m4 == 32 && nt_m4 == 4 && spec::detail::check_finite(hm4, 128), "lfm3 captured InputEmbd (-4) valid");
+        check(h0  && ne_0  == 32 && nt_0  == 4 && spec::detail::check_finite(h0,  128), "lfm3 captured l_out-0 valid");
+        check(h1  && ne_1  == 32 && nt_1  == 4 && spec::detail::check_finite(h1,  128), "lfm3 captured l_out-1 valid");
+        check(diff_vec(hm4, h0, 128) && diff_vec(h0, h1, 128) && diff_vec(hm4, h1, 128), "lfm3 multi-layer captures pairwise distinct");
+        ctx->runner->set_hidden_capture_layers({});
+        zwaan_context_reset(ctx);
+
+        std::unique_ptr<SpecSession> s_off;
+        check(SpecSession::create(ctx, nullptr, sp, s_off, err) == SpecStatus::Ok && s_off, "lfm3 OFF session");
+        check(s_off->generate(0, pr, 4, 6, nullptr, 0, o_off.data(), o_off.size(), &g_off, nullptr, err) == ZWAAN_STATUS_OK && g_off == 6,
+              "lfm3 OFF generate");
+        s_off.reset();
+
+        // FORCE DFlash2 on synthetic LFM3 (z10f_hybrid).
+        zwaan_context_reset(ctx);
+        sp.mode = ZWAAN_SPEC_MODE_FORCE;
+        sp.forced_method = ZWAAN_SPEC_METHOD_DFLASH2;
+        sp.disabled_mask = (1u << ZWAAN_SPEC_METHOD_NGRAM);
+        std::unique_ptr<SpecSession> s_df;
+        zwaan_spec_session_stats_t st1{}, st2{};
+        check(SpecSession::create(ctx, p_df_ok.c_str(), sp, s_df, err) == SpecStatus::Ok && s_df, "lfm3 DFlash2 session: " + err);
+        if (s_df) {
+            check(s_df->generate(0, pr, 4, 6, nullptr, 0, o_df1.data(), o_df1.size(), &g_df1, &st1, err) == ZWAAN_STATUS_OK, "lfm3 DFlash2 gen1: " + err);
+            check(st1.draft_proposals > 0 && st1.fallback_events == 0, "lfm3 DFlash2 drafted with 0 fallbacks");
+            check(g_df1 == g_off && o_df1 == o_off, "lfm3 DFlash2 greedy parity == MODE_OFF");
+
+            // Repeat after reset: cur_pos==0 must reset drafter cleanly.
+            zwaan_context_reset(ctx);
+            check(s_df->generate(0, pr, 4, 6, nullptr, 0, o_df2.data(), o_df2.size(), &g_df2, &st2, err) == ZWAAN_STATUS_OK, "lfm3 DFlash2 gen2: " + err);
+            check(st2.draft_proposals > 0 && g_df2 == g_off && o_df2 == o_off, "lfm3 DFlash2 repeated gen deterministic");
+            s_df.reset();
+        }
+
+        // Fail-closed missing hidden state (target_layers={0,99}) under FORCE and AUTO.
+        for (uint32_t m : {ZWAAN_SPEC_MODE_FORCE, ZWAAN_SPEC_MODE_AUTO}) {
+            zwaan_context_reset(ctx);
+            sp.mode = m;
+            sp.forced_method = (m == ZWAAN_SPEC_MODE_FORCE) ? ZWAAN_SPEC_METHOD_DFLASH2 : ZWAAN_SPEC_METHOD_NONE;
+            sp.disabled_mask = (1u << ZWAAN_SPEC_METHOD_NGRAM);
+            std::unique_ptr<SpecSession> s_bad;
+            zwaan_spec_session_stats_t sb{};
+            check(SpecSession::create(ctx, p_df_bad.c_str(), sp, s_bad, err) == SpecStatus::Ok && s_bad, "lfm3 bad-tap session: " + err);
+            if (s_bad) {
+                const auto rc = s_bad->generate(0, pr, 4, 6, nullptr, 0, o_fb.data(), o_fb.size(), &g_fb, &sb, err);
+                check(rc == ZWAAN_STATUS_OK && g_fb == g_off && o_fb == o_off,
+                      std::string("lfm3 missing hidden fails closed cleanly (mode=") + std::to_string(m) + ")");
+                check(sb.fallback_events >= 1 && sb.draft_proposals == 0,
+                      std::string("lfm3 missing hidden disables companion without proposals (mode=") + std::to_string(m) + ")");
+                s_bad.reset();
+            }
+        }
+    }
+    if (ctx) { zwaan_context_free(ctx); }
+    if (mdl) { zwaan_model_free(mdl); }
+    if (eng) { zwaan_engine_free(eng); }
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
@@ -618,6 +830,7 @@ int main() {
     test_gemma4_shared_kv_provider();
     test_yarn_attn_factor_parity_and_mask_bounds();
     test_dflash2_load_and_run();
+    test_dflash2_layer_inp_and_fail_closed();
     std::printf("RESULT test_zwaan_spec_dflash2 (VERIFIED_SYNTHETIC): %d PASS, %d FAIL\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

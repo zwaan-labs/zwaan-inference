@@ -723,6 +723,14 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
     for (int64_t c = 0; c < hc_; ++c) {
         std::memcpy(h_hc_init_ + static_cast<size_t>(c) * n_embd_, inp.embd_host_f32, embd_b);
     }
+    if (inp.hidden_capture) {
+        for (auto & sp : *inp.hidden_capture) {
+            if (sp.dst && sp.layer == -4) {
+                sp.n_embd = n_embd_; sp.n_tokens = 1;
+                sp.dst->assign(inp.embd_host_f32, inp.embd_host_f32 + static_cast<size_t>(n_embd_));
+            }
+        }
+    }
     if (model_->arch().rope_mode == RopeMode::Imrope) {
         h_pos_[0] = inp.pos_val; h_pos_[1] = inp.pos_val; h_pos_[2] = inp.pos_val; h_pos_[3] = 0;
     } else {

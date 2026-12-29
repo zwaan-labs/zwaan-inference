@@ -246,7 +246,7 @@ void Qwen2Runner::set_hidden_capture_layers(const std::vector<int32_t> & layer_i
     std::vector<int32_t> uniq;
     uniq.reserve(layer_ids.size());
     for (int32_t id : layer_ids) {
-        if (id >= static_cast<int32_t>(HiddenTapId::PreNormFinal) &&
+        if (id >= static_cast<int32_t>(HiddenTapId::InputEmbd) &&
             std::find(uniq.begin(), uniq.end(), id) == uniq.end()) {
             uniq.push_back(id);
         }
@@ -260,7 +260,8 @@ void Qwen2Runner::set_hidden_capture_layers(const std::vector<int32_t> & layer_i
         hidden_capture_bufs_.clear();
         hidden_capture_bufs_.shrink_to_fit();
     }
-    invalidate_cached_graph();
+    if (sched_) { (void)recreate_sched(cur_op_offload_); }
+    else { invalidate_cached_graph(); }
 }
 
 const float * Qwen2Runner::captured_hidden(
@@ -327,7 +328,7 @@ bool Qwen2Runner::prepare_hybrid_hidden_capture(std::vector<HybridHiddenCaptureS
     out_specs.reserve(hidden_capture_layers_.size());
     for (size_t i = 0; i < hidden_capture_layers_.size(); ++i) {
         const int32_t id = hidden_capture_layers_[i];
-        if (id < static_cast<int32_t>(HiddenTapId::PreNormFinal) || id >= arch.n_layers) { return false; }
+        if (id < static_cast<int32_t>(HiddenTapId::InputEmbd) || id >= arch.n_layers) { return false; }
         if (id == static_cast<int32_t>(HiddenTapId::HyperConnResidual) && (!arch.hc.enabled || arch.hc.count <= 0)) { return false; }
         if (id == static_cast<int32_t>(HiddenTapId::PreNormFinal) && arch.hc.enabled) { return false; }
         auto & buf = hidden_capture_bufs_[i];

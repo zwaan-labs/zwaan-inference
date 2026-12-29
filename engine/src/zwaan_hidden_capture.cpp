@@ -46,6 +46,7 @@ ggml_tensor * collapse_hc_stream_mean(ggml_context * ctx, ggml_tensor * x, int32
 void Qwen2Runner::tag_hidden_capture_nodes(
         ggml_context * ctx,
         ggml_cgraph *  gf,
+        ggml_tensor *  inp_layer0,
         ggml_tensor *  inpL,
         ggml_tensor *  res_hc,
         int64_t        n_embd,
@@ -61,6 +62,12 @@ void Qwen2Runner::tag_hidden_capture_nodes(
                hidden_capture_layers_.end();
     };
 
+    if (want(static_cast<int32_t>(HiddenTapId::InputEmbd)) && inp_layer0) {
+        ggml_set_output(inp_layer0);
+        ggml_build_forward_expand(gf, inp_layer0);
+        out_h.hidden_nodes.push_back({static_cast<int32_t>(HiddenTapId::InputEmbd), inp_layer0});
+    }
+
     if (want(static_cast<int32_t>(HiddenTapId::HyperConnResidual)) && res_hc && hc_count > 0 && n_embd > 0) {
         ggml_tensor * hc_flat = ggml_reshape_2d(ctx, res_hc, n_embd * hc_count, res_hc->ne[2]);
         ggml_set_name(hc_flat, "result_hc_res");
@@ -69,10 +76,17 @@ void Qwen2Runner::tag_hidden_capture_nodes(
         out_h.hidden_nodes.push_back({static_cast<int32_t>(HiddenTapId::HyperConnResidual), hc_flat});
     }
 
-    if (want(static_cast<int32_t>(HiddenTapId::PreNormFinal)) && inpL && res_hc == nullptr) {
-        ggml_set_output(inpL);
-        ggml_build_forward_expand(gf, inpL);
-        out_h.hidden_nodes.push_back({static_cast<int32_t>(HiddenTapId::PreNormFinal), inpL});
+    if (want(static_cast<int32_t>(HiddenTapId::PreNormFinal))) {
+        if (inpL && res_hc == nullptr) {
+            ggml_set_output(inpL);
+            ggml_build_forward_expand(gf, inpL);
+            out_h.hidden_nodes.push_back({static_cast<int32_t>(HiddenTapId::PreNormFinal), inpL});
+        } else if (res_hc && hc_count > 1 && n_embd > 0) {
+            ggml_tensor * mean = collapse_hc_stream_mean(ctx, res_hc, static_cast<int32_t>(HiddenTapId::PreNormFinal));
+            ggml_set_output(mean);
+            ggml_build_forward_expand(gf, mean);
+            out_h.hidden_nodes.push_back({static_cast<int32_t>(HiddenTapId::PreNormFinal), mean});
+        }
     }
 
     const int n_nodes = ggml_graph_n_nodes(gf);

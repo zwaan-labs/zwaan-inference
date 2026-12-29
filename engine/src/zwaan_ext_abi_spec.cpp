@@ -273,7 +273,8 @@ ZWAAN_EXT_API zwaan_status_t zwaan_spec_draft_from_target(
             fused_in.resize(n_tokens * in_width);
             for (int l = 0; l < 3; ++l) {
                 int32_t ne = 0, nt = 0;
-                const float * h = tr.captured_hidden(info.extract_layers[l], ne, nt);
+                const int32_t tap_id = resolve_layer_inp_tap_id(info.extract_layers[l]);
+                const float * h = tr.captured_hidden(tap_id, ne, nt);
                 if (!h || ne != info.n_embd_target || static_cast<size_t>(nt) < n_tokens) {
                     set_spec_err("missing or mismatched captured target hidden layer " + std::to_string(info.extract_layers[l]));
                     return ZWAAN_STATUS_INVALID_ARGUMENT;

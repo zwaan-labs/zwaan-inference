@@ -439,6 +439,14 @@ HybridSplitBatchResult MoESplitHybridExecutor::run_batch(const HybridSplitBatchI
             std::memcpy(bs.h_hc_init.data() + (static_cast<size_t>(t) * static_cast<size_t>(hc_) + static_cast<size_t>(c)) * ne, src, embd_b);
         }
     }
+    if (inp.hidden_capture) {
+        for (auto & sp : *inp.hidden_capture) {
+            if (sp.dst && sp.layer == -4) {
+                sp.n_embd = n_embd_; sp.n_tokens = nt;
+                sp.dst->assign(inp.embd_host_f32, inp.embd_host_f32 + nts * ne);
+            }
+        }
+    }
     bs.h_pos.resize(static_cast<size_t>(n_pos_tok) * nts);
     for (int32_t t = 0; t < nt; ++t) {
         if (n_pos_tok == 4) {

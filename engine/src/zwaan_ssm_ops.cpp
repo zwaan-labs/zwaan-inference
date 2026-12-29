@@ -787,6 +787,8 @@ bool build_hybrid_model_graph(
 
     ggml_tensor * inpL = ggml_get_rows(ctx, weights.tok_embd, out_inp.inp_tokens);
     if (cfg.embd_scale != 1.0f) { inpL = ggml_scale(ctx, inpL, cfg.embd_scale); }
+    ggml_set_name(inpL, "inp_embd");
+    out_inp.layer0_inp = inpL;
 
     const bool pure_ssm = (cfg.kind == ArchKind::Mamba || cfg.kind == ArchKind::Mamba2);
     const bool single_sublayer = pure_ssm || cfg.kind == ArchKind::NemotronH || cfg.kind == ArchKind::NemotronHMoe;
@@ -855,7 +857,10 @@ bool build_hybrid_model_graph(
             cur = ggml_scale(ctx, cur, cfg.residual_scale);
         }
         inpL = ggml_add(ctx, cur, res_in);
-        if (single_sublayer) { continue; }
+        if (single_sublayer) {
+            ops::set_indexed_name(inpL, "l_out", li);
+            continue;
+        }
 
         ggml_tensor * ffn_in = ops::build_norm(ctx, inpL, lw.ffn_norm, nullptr, NormKind::RmsNorm, cfg.norm_eps);
         ggml_tensor * ffn_o = nullptr;
@@ -870,9 +875,12 @@ bool build_hybrid_model_graph(
         }
         if (cfg.residual_scale != 1.0f) { ffn_o = ggml_scale(ctx, ffn_o, cfg.residual_scale); }
         inpL = ggml_add(ctx, ffn_o, inpL);
+        ops::set_indexed_name(inpL, "l_out", li);
     }
 
+    out_inp.pre_norm_final = inpL;
     ggml_tensor * out_n = ops::build_norm(ctx, inpL, weights.output_norm, nullptr, NormKind::RmsNorm, cfg.norm_eps);
+    ggml_set_name(out_n, "result_norm");
     out_inp.logits = ggml_mul_mat(ctx, weights.output, out_n);
     if (cfg.logit_scale != 1.0f && cfg.logit_scale != 0.0f) {
         out_inp.logits = ggml_scale(ctx, out_inp.logits, 1.0f / cfg.logit_scale);

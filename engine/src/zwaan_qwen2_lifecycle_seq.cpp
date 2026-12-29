@@ -909,8 +909,8 @@ void Qwen2Runner::set_routing_trace_enabled(bool enabled) {
     if (enabled) {
         routing_ring_.reserve(cfg_.routing_ring_capacity);
     }
-    release_last_temp_graph();
-    invalidate_cached_graph();
+    if (sched_) { (void)recreate_sched(cur_op_offload_); }
+    else { release_last_temp_graph(); invalidate_cached_graph(); }
 }
 
 size_t Qwen2Runner::drain_routing_ring(std::vector<RoutingRingEntry> & out) {

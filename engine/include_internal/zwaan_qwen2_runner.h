@@ -407,6 +407,7 @@ public:
         ResultNorm        = -1,
         HyperConnResidual = -2,
         PreNormFinal      = -3,
+        InputEmbd         = -4,
     };
     void set_hidden_capture_layers(const std::vector<int32_t> & layer_ids);
     bool hidden_capture_enabled() const { return hidden_capture_enabled_; }
@@ -621,6 +622,7 @@ private:
     void tag_hidden_capture_nodes(
         ggml_context * ctx,
         ggml_cgraph *  gf,
+        ggml_tensor *  inp_layer0,
         ggml_tensor *  inpL,
         ggml_tensor *  res_hc,
         int64_t        n_embd,

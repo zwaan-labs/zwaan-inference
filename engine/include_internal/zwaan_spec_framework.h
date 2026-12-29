@@ -163,6 +163,8 @@ public:
 
     void set_admitted_methods(const std::vector<SpecMethodId> & methods);
     void set_method_enabled(SpecMethodId id, bool enabled);
+    void disable_method_on_error(SpecMethodId id);
+    bool is_allowed(SpecMethodId m) const;
     AdaptiveDecision choose(int32_t remaining_tokens, int32_t max_k_cap);
 
     void on_native_step(uint64_t emitted_tokens, uint64_t wall_us);
@@ -202,7 +204,6 @@ private:
         uint64_t proposed   = 0;
     };
 
-    bool is_allowed(SpecMethodId m) const;
     void maybe_advance_window(uint64_t emitted, uint64_t step_us, bool is_composed, bool is_spec);
 
     AdaptiveSpecConfig cfg_{};
@@ -231,6 +232,12 @@ private:
 };
 
 // Shared admission helper mapping draft bytes into ZwaanResourceBudget.
+// Upstream llama.cpp (1579b02) captures res->t_layer_inp[il] at layer il entry:
+// il == 0 -> HiddenTapId::InputEmbd (-4); il > 0 -> l_out-(il - 1).
+inline int32_t resolve_layer_inp_tap_id(int32_t upstream_layer_id) {
+    return (upstream_layer_id == 0) ? -4 : (upstream_layer_id - 1);
+}
+
 SpecAdmissionResult check_draft_budget_admission(
     const SpecCapabilities &        caps,
     size_t                          max_extra_vram_bytes,

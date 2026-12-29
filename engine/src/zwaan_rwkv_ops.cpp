@@ -293,6 +293,8 @@ bool build_rwkv_model_graph(
     if (!is_hybrid_mlp) {
         inpL = ops::build_norm(ctx, inpL, weights.tok_norm, weights.tok_norm_b, norm_kind, cfg.norm_eps);
     }
+    ggml_set_name(inpL, "inp_embd");
+    out_inp.layer0_inp = inpL;
     ggml_tensor * v_first = nullptr;
 
     for (int64_t il = 0; il < cfg.n_layers; ++il) {
@@ -345,10 +347,12 @@ bool build_rwkv_model_graph(
         if (!is_v7 && cfg.rescale_every_n > 0 && ((il + 1) % cfg.rescale_every_n) == 0) {
             inpL = ggml_scale(ctx, inpL, 0.5f);
         }
-        ops::set_indexed_name(inpL, "rwkv_l_out", li);
+        ops::set_indexed_name(inpL, "l_out", li);
     }
 
+    out_inp.pre_norm_final = inpL;
     ggml_tensor * out_n = ops::build_norm(ctx, inpL, weights.output_norm, is_hybrid_mlp ? nullptr : weights.output_norm_b, norm_kind, cfg.norm_eps);
+    ggml_set_name(out_n, "result_norm");
     out_inp.logits = ggml_mul_mat(ctx, weights.output, out_n);
     ggml_set_name(out_inp.logits, "result_output");
     ggml_set_output(out_inp.logits);

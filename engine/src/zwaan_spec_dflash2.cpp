@@ -188,7 +188,11 @@ public:
         caps_.has_d2t                   = info_.has_d2t;
         caps_.has_pairwise_selector     = true;
         caps_.parallel_block_size       = info_.block_size;
-        caps_.tap_layer_ids             = info_.target_layers;
+        caps_.tap_layer_ids.clear();
+        caps_.tap_layer_ids.reserve(info_.target_layers.size());
+        for (int32_t tid : info_.target_layers) {
+            caps_.tap_layer_ids.push_back(resolve_layer_inp_tap_id(tid));
+        }
         caps_.estimated_weight_bytes    = info_.weight_bytes;
         caps_.estimated_kv_bytes        = info_.kv_bytes;
         caps_.estimated_scratch_bytes   = info_.scratch_bytes;
@@ -424,8 +428,12 @@ public:
         }
         const int32_t bsz = info_.block_size;
         if (cur_pos + bsz > cfg_.n_ctx) {
-            err_out = "DFlash2 block exceeds draft n_ctx";
-            return SpecStatus::InvalidArgument;
+            last_draft_us_ = df_elapsed_us(t0, std::chrono::steady_clock::now());
+            return SpecStatus::Ok;
+        }
+        if (cur_pos > 0 && seqs_[static_cast<size_t>(seq_id)].n_used < cur_pos) {
+            err_out = "DFlash2 missing target hidden KV context for cur_pos";
+            return SpecStatus::Unsupported;
         }
         const ggml_tensor * emb_src = tok_embd_ ? tok_embd_ : ext_tok_embd_;
         const ggml_tensor * out_src = output_ ? output_ : ext_output_;

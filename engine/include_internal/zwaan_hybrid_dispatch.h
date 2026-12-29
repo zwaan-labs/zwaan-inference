@@ -281,8 +281,10 @@ struct Z10fHybridGraphInputs {
     ggml_tensor * inp_out_id   = nullptr;
     ggml_tensor * inp_rs_read  = nullptr;
     ggml_tensor * inp_rs_write = nullptr;
-    ggml_tensor * logits       = nullptr;
-    int32_t       n_outputs    = 0;
+    ggml_tensor * logits         = nullptr;
+    ggml_tensor * layer0_inp     = nullptr;
+    ggml_tensor * pre_norm_final = nullptr;
+    int32_t       n_outputs      = 0;
     Z10fDsub4GraphInputs dsub4{};
 };
 

@@ -404,6 +404,8 @@ bool build_kimi_graph(
 
     const float kq_scale = 1.0f / std::sqrt(static_cast<float>(kc.k_mla));
     ggml_tensor * inpL = ggml_get_rows(ctx, model.tok_embd(), out.inp_tokens);
+    ggml_set_name(inpL, "inp_embd");
+    out.layer0_inp = inpL;
     ggml_tensor * resi_stack = nullptr;
     ggml_tensor * prev_sel = nullptr;
 
@@ -535,10 +537,13 @@ bool build_kimi_graph(
             f_out = build_kimi_moe(ctx, gf, f_in, bw, ew, arch.moe, kc.is_k3, kc.situ_beta, kc.situ_linear_beta, arch.norm_eps);
         }
         inpL = ggml_add(ctx, prefix_sum, f_out);
+        ops::set_indexed_name(inpL, "l_out", li);
     }
 
     ggml_tensor * out_h = (kc.attn_res_block > 0) ? res_mix(ctx, resi_stack, inpL, extra.output_res_score, n_tokens, arch.norm_eps) : inpL;
+    out.pre_norm_final = out_h;
     out_h = ops::build_norm(ctx, out_h, model.output_norm(), nullptr, NormKind::RmsNorm, arch.norm_eps);
+    ggml_set_name(out_h, "result_norm");
     ggml_tensor * logits = ggml_mul_mat(ctx, model.output(), out_h);
     ggml_set_name(logits, "result_output");
     ggml_set_output(logits);

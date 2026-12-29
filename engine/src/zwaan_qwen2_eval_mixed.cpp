@@ -414,6 +414,7 @@ ExecResult Qwen2Runner::eval_mixed_embeddings(const MixedEmbeddingsInput & input
         if (model_->output_norm() != nullptr || arch.norm_no_weight) {
             last_h = ops::build_norm(gctx, last_h, model_->output_norm(), model_->output_norm_b(), arch.norm_kind, arch.norm_eps);
         }
+        ggml_set_name(last_h, "result_norm");
         logits = ggml_mul_mat(gctx, model_->output(), last_h);
         if (model_->output_b()) { logits = ggml_add(gctx, logits, model_->output_b()); }
         if (arch.logit_scale != 1.0f) { logits = ggml_scale(gctx, logits, arch.logit_scale); }

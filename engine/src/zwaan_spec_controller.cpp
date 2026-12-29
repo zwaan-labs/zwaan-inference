@@ -136,6 +136,15 @@ void AdaptiveSpecController::set_method_enabled(SpecMethodId id, bool enabled) {
     }
 }
 
+void AdaptiveSpecController::disable_method_on_error(SpecMethodId id) {
+    if (id == SpecMethodId::None) { return; }
+    const uint32_t bit = 1u << static_cast<uint32_t>(id);
+    if ((cfg_.disabled_mask & bit) == 0u) {
+        fallback_events_++;
+    }
+    set_method_enabled(id, false);
+}
+
 bool AdaptiveSpecController::is_allowed(SpecMethodId m) const {
     if (m == SpecMethodId::None) { return false; }
     if ((cfg_.disabled_mask & (1u << static_cast<uint32_t>(m))) != 0u) { return false; }

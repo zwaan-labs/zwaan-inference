@@ -290,7 +290,10 @@ public:
         caps_.has_d2t                   = info.has_d2t;
         caps_.parallel_block_size       = 1;
         if (info.arch == ZWAAN_SPEC_ARCH_EAGLE3) {
-            caps_.tap_layer_ids.assign(info.extract_layers, info.extract_layers + info.n_extract_layers);
+            caps_.tap_layer_ids.clear();
+            for (int32_t i = 0; i < info.n_extract_layers; ++i) {
+                caps_.tap_layer_ids.push_back(resolve_layer_inp_tap_id(info.extract_layers[i]));
+            }
         } else {
             caps_.tap_layer_ids = {-1};
         }

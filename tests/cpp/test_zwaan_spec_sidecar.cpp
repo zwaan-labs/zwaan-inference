@@ -369,11 +369,19 @@ int main() {
     check(zwaan_spec_draft_from_target(e3, ctx, 0, ptoks, pos3, 3, lg.data(), lg.size(), hn.data(), hn.size()) ==
           ZWAAN_STATUS_INVALID_ARGUMENT, "draft_from_target fails closed when capture OFF");
 
-    // Enable hidden capture on extract_layers [0, 1, 2] + result_norm (-1).
-    ctx->runner->set_hidden_capture_layers({0, 1, 2, -1});
+    // Enable hidden capture on upstream layer_inp [0, 1, 2] -> taps [-4, 0, 1] + result_norm (-1).
+    ctx->runner->set_hidden_capture_layers({-4, 0, 1, -1});
     check(zwaan_kv_rollback(ctx, 0, 0, -1) == ZWAAN_STATUS_OK, "reset target before capture");
     check(zwaan_eval_prefill(ctx, 0, ptoks, 3, 0, true) == ZWAAN_STATUS_OK, "target prefill with capture ON");
-    check(ctx->runner->captured_hidden(0, hne, hnt) != nullptr && hne == 32 && hnt == 3, "captured layer 0 shape exact");
+    int32_t hne_m4 = 0, hnt_m4 = 0, hne_1 = 0, hnt_1 = 0;
+    const float * h_m4 = ctx->runner->captured_hidden(-4, hne_m4, hnt_m4);
+    const float * h_0  = ctx->runner->captured_hidden(0, hne, hnt);
+    const float * h_1  = ctx->runner->captured_hidden(1, hne_1, hnt_1);
+    check(h_m4 != nullptr && hne_m4 == 32 && hnt_m4 == 3 && finite_nondeg(h_m4, 32 * 3), "captured InputEmbd (-4) shape exact & finite");
+    check(h_0 != nullptr && hne == 32 && hnt == 3 && finite_nondeg(h_0, 32 * 3), "captured layer 0 shape exact & finite");
+    check(h_1 != nullptr && hne_1 == 32 && hnt_1 == 3 && finite_nondeg(h_1, 32 * 3), "captured layer 1 shape exact & finite");
+    check(h_m4 != nullptr && h_0 != nullptr && !vec_close(h_m4, h_0, 32 * 3), "InputEmbd (-4) differs from l_out-0");
+    check(h_0 != nullptr && h_1 != nullptr && !vec_close(h_0, h_1, 32 * 3), "l_out-0 differs from l_out-1 (non-aliased)");
 
     check(zwaan_spec_draft_from_target(e3, ctx, 0, ptoks, pos3, 3, lg.data(), lg.size(), hn.data(), hn.size()) ==
           ZWAAN_STATUS_OK, "eagle3 draft_from_target E2E");

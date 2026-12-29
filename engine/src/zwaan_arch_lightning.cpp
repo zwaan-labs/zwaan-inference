@@ -308,6 +308,8 @@ bool build_lightning_graph(
     ggml_set_name(out.dsub4.inp_la_diag_decay, "la_diag_decay"); ggml_set_input(out.dsub4.inp_la_diag_decay);
 
     ggml_tensor * inpL = ggml_get_rows(ctx, model.tok_embd(), out.inp_tokens);
+    ggml_set_name(inpL, "inp_embd");
+    out.layer0_inp = inpL;
     for (int64_t il = 0; il < arch.n_layers; ++il) {
         const size_t i = static_cast<size_t>(il);
         const auto & bw = model.layers()[i];
@@ -379,8 +381,11 @@ bool build_lightning_graph(
             ? build_la_moe(ctx, gf, fn, bw, arch.moe, static_cast<int32_t>(il))
             : ops::build_dense_ffn(ctx, fn, bw.ffn_gate, nullptr, bw.ffn_up, nullptr, bw.ffn_down, nullptr, FfnActivation::SwiGlu, static_cast<int32_t>(il));
         inpL = ggml_add(ctx, fo, ffn_res);
+        ops::set_indexed_name(inpL, "l_out", static_cast<int32_t>(il));
     }
+    out.pre_norm_final = inpL;
     ggml_tensor * out_n = ops::build_norm(ctx, inpL, model.output_norm(), nullptr, NormKind::RmsNorm, arch.norm_eps);
+    ggml_set_name(out_n, "result_norm");
     ggml_tensor * logits = ggml_mul_mat(ctx, model.output(), out_n);
     ggml_set_name(logits, "result_output");
     ggml_set_output(logits);

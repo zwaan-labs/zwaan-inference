@@ -402,6 +402,8 @@ bool build_inkling_graph(
     ggml_set_name(out.dsub4.inp_rel_idx_full, "rel_idx_full"); ggml_set_input(out.dsub4.inp_rel_idx_full);
 
     ggml_tensor * cur = ops::build_norm(ctx, ggml_get_rows(ctx, model.tok_embd(), out.inp_tokens), model.tok_norm(), nullptr, NormKind::RmsNorm, arch.norm_eps);
+    ggml_set_name(cur, "inp_embd");
+    out.layer0_inp = cur;
     ggml_tensor * tau = ggml_scale_bias(ctx, ggml_cast(ctx, out.inp_pos, GGML_TYPE_F32), 1.0f, 1.0f);
     tau = ggml_log(ctx, ggml_clamp(ctx, ggml_scale(ctx, tau, 1.0f / static_cast<float>(ic.log_scale_floor)), 1.0f, INFINITY));
     tau = ggml_reshape_3d(ctx, ggml_scale_bias(ctx, tau, ic.log_scale_alpha, 1.0f), 1, 1, n_tokens);
@@ -485,7 +487,9 @@ bool build_inkling_graph(
         // Pack updated [tk | tv | ta | tf] into a single set_rows write to conv slab.
         ggml_tensor * row_cat = ggml_concat(ctx, ggml_concat(ctx, tk, tv, 0), ggml_concat(ctx, ta, tf, 0), 0);
         ggml_build_forward_expand(gf, ggml_set_rows(ctx, cs, row_cat, out.inp_rs_write));
-        return ggml_add(ctx, ffn_inp, fout);
+        ggml_tensor * lo = ggml_add(ctx, ffn_inp, fout);
+        ops::set_indexed_name(lo, "l_out", static_cast<int32_t>(il));
+        return lo;
     };
 
     std::vector<ggml_tensor *> blocks;
@@ -531,7 +535,9 @@ bool build_inkling_graph(
     }
 
     cur = ggml_reshape_2d(ctx, mix_blocks(ctx, blocks, cur, extra.output_res_query, arch.n_embd, n_tokens), arch.n_embd, n_tokens);
+    out.pre_norm_final = cur;
     cur = ops::build_norm(ctx, cur, model.output_norm(), nullptr, NormKind::RmsNorm, arch.norm_eps);
+    ggml_set_name(cur, "result_norm");
     ggml_tensor * logits = ggml_mul_mat(ctx, model.output(), cur);
     if (arch.final_logit_softcap > 0.0f) {
         logits = ops::build_softcap(ctx, logits, arch.final_logit_softcap);

@@ -99,6 +99,8 @@ bool build_bitnet_kv_graph(
     ggml_set_name(out.inp_mask, "KQ_mask");        ggml_set_input(out.inp_mask);
 
     ggml_tensor * inpL = ggml_get_rows(ctx, model.tok_embd(), out.inp_tokens);
+    ggml_set_name(inpL, "inp_embd");
+    out.layer0_inp = inpL;
     for (int64_t il = 0; il < arch.n_layers; ++il) {
         const size_t i = static_cast<size_t>(il);
         const auto & bw = model.layers()[i];
@@ -145,8 +147,11 @@ bool build_bitnet_kv_graph(
         ggml_tensor * act  = extra.bitnet_relu_sqr ? ggml_sqr(ctx, ggml_relu(ctx, gate)) : ggml_silu(ctx, gate);
         ggml_tensor * sub  = ops::build_norm(ctx, ggml_mul(ctx, act, up), ew.ffn_sub_norm, nullptr, NormKind::RmsNorm, arch.norm_eps);
         inpL = ggml_add(ctx, ggml_mul_mat(ctx, bw.ffn_down, sub), ffn_inp);
+        ops::set_indexed_name(inpL, "l_out", static_cast<int32_t>(il));
     }
+    out.pre_norm_final = inpL;
     ggml_tensor * out_n = ops::build_norm(ctx, inpL, model.output_norm(), nullptr, NormKind::RmsNorm, arch.norm_eps);
+    ggml_set_name(out_n, "result_norm");
     ggml_tensor * logits = ggml_mul_mat(ctx, model.output(), out_n);
     ggml_set_name(logits, "result_output");
     ggml_set_output(logits);
@@ -201,6 +206,8 @@ bool build_plamo2_graph(
     }
 
     ggml_tensor * inpL = ggml_get_rows(ctx, model.tok_embd(), out.inp_tokens);
+    ggml_set_name(inpL, "inp_embd");
+    out.layer0_inp = inpL;
     for (int64_t il = 0; il < arch.n_layers; ++il) {
         const size_t i = static_cast<size_t>(il);
         const int32_t li = static_cast<int32_t>(il);
@@ -278,8 +285,11 @@ bool build_plamo2_graph(
         ggml_tensor * fo = ggml_mul_mat(ctx, bw.ffn_down, ggml_swiglu(ctx, ggml_mul_mat(ctx, bw.ffn_up, fn)));
         fo = ops::build_norm(ctx, fo, bw.ffn_post_norm, nullptr, NormKind::RmsNorm, cfg.norm_eps);
         inpL = ggml_add(ctx, fo, res);
+        ops::set_indexed_name(inpL, "l_out", li);
     }
+    out.pre_norm_final = inpL;
     ggml_tensor * out_n = ops::build_norm(ctx, inpL, model.output_norm(), nullptr, NormKind::RmsNorm, cfg.norm_eps);
+    ggml_set_name(out_n, "result_norm");
     ggml_tensor * logits = ggml_mul_mat(ctx, model.output(), out_n);
     ggml_set_name(logits, "result_output");
     ggml_set_output(logits);
@@ -374,10 +384,12 @@ bool build_z10f_hybrid_graph(
         if (!rwkv::build_rwkv_model_graph(ctx, gf, extra->rwkv_cfg, mw, recr, n_seq_tokens, n_seqs, rinp)) {
             return false;
         }
-        out.inp_tokens   = rinp.inp_tokens;
-        out.inp_rs_read  = rinp.inp_rs_read;
-        out.inp_rs_write = rinp.inp_rs_write;
-        out.logits       = slice_logits_for_out_ids(ctx, gf, rinp.logits, n_tokens, out_ids, out.inp_out_id, out.n_outputs);
+        out.inp_tokens     = rinp.inp_tokens;
+        out.inp_rs_read    = rinp.inp_rs_read;
+        out.inp_rs_write   = rinp.inp_rs_write;
+        out.layer0_inp     = rinp.layer0_inp;
+        out.pre_norm_final = rinp.pre_norm_final;
+        out.logits         = slice_logits_for_out_ids(ctx, gf, rinp.logits, n_tokens, out_ids, out.inp_out_id, out.n_outputs);
         return true;
     }
 
@@ -445,13 +457,15 @@ bool build_z10f_hybrid_graph(
             n_seq_tokens, n_seqs, n_kv, sinp)) {
         return false;
     }
-    out.inp_tokens   = sinp.inp_tokens;
-    out.inp_pos      = sinp.inp_pos;
-    out.inp_kv_idxs  = sinp.inp_kv_idxs;
-    out.inp_mask     = sinp.inp_mask;
-    out.inp_rs_read  = sinp.inp_rs_read;
-    out.inp_rs_write = sinp.inp_rs_write;
-    out.logits       = slice_logits_for_out_ids(ctx, gf, sinp.logits, n_tokens, out_ids, out.inp_out_id, out.n_outputs);
+    out.inp_tokens     = sinp.inp_tokens;
+    out.inp_pos        = sinp.inp_pos;
+    out.inp_kv_idxs    = sinp.inp_kv_idxs;
+    out.inp_mask       = sinp.inp_mask;
+    out.inp_rs_read    = sinp.inp_rs_read;
+    out.inp_rs_write   = sinp.inp_rs_write;
+    out.layer0_inp     = sinp.layer0_inp;
+    out.pre_norm_final = sinp.pre_norm_final;
+    out.logits         = slice_logits_for_out_ids(ctx, gf, sinp.logits, n_tokens, out_ids, out.inp_out_id, out.n_outputs);
     return true;
 }
 

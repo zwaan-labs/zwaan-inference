@@ -185,7 +185,10 @@ SpecStatus SpecCapabilityRegistry::probe(
                 sc.has_d2t               = di.has_d2t;
                 sc.has_pairwise_selector = true;
                 sc.parallel_block_size   = di.block_size;
-                sc.tap_layer_ids         = di.target_layers;
+                sc.tap_layer_ids.clear();
+                for (int32_t tid : di.target_layers) {
+                    sc.tap_layer_ids.push_back(resolve_layer_inp_tap_id(tid));
+                }
                 sc.estimated_scratch_bytes = di.scratch_bytes;
                 const auto adm = check_draft_budget_admission(
                     sc, max_extra_vram_bytes, max_extra_ram_bytes, host_mem, 0, 0);
@@ -203,7 +206,9 @@ SpecStatus SpecCapabilityRegistry::probe(
                 auto tl = dg->kv_i64_array("eagle3.target_layers");
                 if (!tl) { tl = dg->kv_i64_array("eagle3.extract_layers"); }
                 if (tl) {
-                    for (int64_t id : *tl) { sc.tap_layer_ids.push_back(static_cast<int32_t>(id)); }
+                    for (int64_t id : *tl) {
+                        sc.tap_layer_ids.push_back(resolve_layer_inp_tap_id(static_cast<int32_t>(id)));
+                    }
                 }
             } else {
                 sc.tap_layer_ids = {-1};
@@ -474,6 +479,11 @@ zwaan_status_t SpecSession::generate(
         return ZWAAN_STATUS_UNSUPPORTED;
     }
     zwaan_pos_t cur_pos = (pos_max >= 0) ? (pos_max + 1) : 0;
+    if (cur_pos == 0) {
+        for (auto & d : drafters_) {
+            if (d) { d->reset_seq(seq_id); }
+        }
+    }
 
     st = zwaan_eval_prefill(ctx_, seq_id, prompt_tokens, n_prompt, cur_pos, max_new_tokens > 0);
     if (st != ZWAAN_STATUS_OK) {
@@ -482,13 +492,21 @@ zwaan_status_t SpecSession::generate(
     }
     cur_pos += static_cast<zwaan_pos_t>(n_prompt);
     auto feed_hidden_drafters = [&](const zwaan_token_t * toks, const zwaan_pos_t * pos, size_t n_tok) {
-        if (!runner->hidden_capture_enabled() || n_tok == 0) { return; }
+        if (n_tok == 0) { return; }
         for (auto & d : drafters_) {
             if (!d || !d->capabilities().requires_hidden_capture) { continue; }
+            const auto mid = d->capabilities().method;
+            if (!controller_.is_allowed(mid)) { continue; }
             const auto & taps = d->capabilities().tap_layer_ids;
-            if (taps.empty()) { continue; }
+            if (taps.empty() || !runner->hidden_capture_enabled()) {
+                controller_.disable_method_on_error(mid);
+                continue;
+            }
             int32_t ne0 = 0, nt0 = 0;
-            if (!runner->captured_hidden(taps[0], ne0, nt0) || ne0 <= 0 || nt0 <= 0) { continue; }
+            if (!runner->captured_hidden(taps[0], ne0, nt0) || ne0 <= 0 || nt0 <= 0) {
+                controller_.disable_method_on_error(mid);
+                continue;
+            }
             const bool sliced_tail = (static_cast<size_t>(nt0) < n_tok);
             const size_t eff_n = sliced_tail ? static_cast<size_t>(nt0) : n_tok;
             const size_t tok_off = sliced_tail ? (n_tok - eff_n) : 0u;
@@ -507,9 +525,14 @@ zwaan_status_t SpecSession::generate(
                                 static_cast<size_t>(ne0) * sizeof(float));
                 }
             }
-            if (!ok) { continue; }
+            if (!ok) {
+                controller_.disable_method_on_error(mid);
+                continue;
+            }
             std::string cerr;
-            d->on_target_commit(seq_id, toks + tok_off, pos + tok_off, eff_n, packed.data(), w, cerr);
+            if (d->on_target_commit(seq_id, toks + tok_off, pos + tok_off, eff_n, packed.data(), w, cerr) != SpecStatus::Ok) {
+                controller_.disable_method_on_error(mid);
+            }
         }
     };
 
@@ -570,6 +593,7 @@ zwaan_status_t SpecSession::generate(
                         cost.xfer_us  += d->last_xfer_us();
                     } else {
                         draft.clear();
+                        controller_.disable_method_on_error(dec.method);
                     }
                 }
             }

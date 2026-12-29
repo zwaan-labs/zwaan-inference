@@ -265,6 +265,7 @@ bool Qwen2Runner::build_graph(
         out_h.n_tokens = n_tokens; out_h.n_seq_tokens = n_st;
         out_h.n_seqs = eff_n_seqs; out_h.n_kv = n_kv;
         out_h.n_outputs = hi.n_outputs; out_h.valid = true;
+        tag_hidden_capture_nodes(ctx, gf, hi.layer0_inp, hi.pre_norm_final, nullptr, arch.n_embd, 0, out_h);
         return true;
     }
 
@@ -349,12 +350,22 @@ bool Qwen2Runner::build_graph(
     // Gemma 4 KV-shared layers (il >= n_layer_kv_from_start) never write KV cache,
     // so prune non-output rows before the first shared layer (matching llama.cpp gemma4.cpp:241-255).
     // Safely disabled when full-prompt logits are requested (n_outputs == n_tokens) or n_outputs == 0.
-    bool cap_needs_shared_rows = false;
+    bool cap_needs_last_rows = false;
     if (hidden_capture_enabled_) {
         for (int32_t lid : hidden_capture_layers_) {
             if (lid == static_cast<int32_t>(HiddenTapId::PreNormFinal) ||
                 lid == static_cast<int32_t>(HiddenTapId::HyperConnResidual) ||
-                lid >= arch.n_layer_kv_from_start - 1) {
+                lid == static_cast<int32_t>(arch.n_layers - 1)) {
+                cap_needs_last_rows = true;
+                break;
+            }
+        }
+    }
+    const bool slice_before_last = slice_last_layer && !cap_needs_last_rows;
+    bool cap_needs_shared_rows = cap_needs_last_rows;
+    if (!cap_needs_shared_rows && hidden_capture_enabled_) {
+        for (int32_t lid : hidden_capture_layers_) {
+            if (lid >= arch.n_layer_kv_from_start - 1) {
                 cap_needs_shared_rows = true;
                 break;
             }
@@ -516,6 +527,7 @@ bool Qwen2Runner::build_graph(
         ggml_set_name(res_hc, "hc_init");
     }
 
+    ggml_tensor * inp_layer0 = inpL;
     int32_t       cur_n_rows   = n_tokens;
     ggml_tensor * cur_pos      = inp_pos;
     ggml_tensor * cur_mask     = inp_mask;
@@ -558,7 +570,7 @@ bool Qwen2Runner::build_graph(
                         kv_build_v_read_view(ctx, layer_idx, n_kv),
                         kv_k_rot_at(layer_idx), kv_v_rot_at(layer_idx), use_flash_attn_, n_tokens, layer_idx, qsa_sel);
                 }
-                if (il == arch.n_layers - 1 && slice_last_layer) {
+                if (il == arch.n_layers - 1 && slice_before_last) {
                     cur = ggml_get_rows(ctx, cur, inp_out_id);
                     attn_mix.inject = ggml_get_rows(ctx, attn_mix.inject, inp_out_id);
                     res_hc = ggml_reshape_3d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, res_hc, arch.n_embd * arch.hc.count, res_hc->ne[2]), inp_out_id),
@@ -599,7 +611,7 @@ bool Qwen2Runner::build_graph(
                         kv_build_v_read_view(ctx, layer_idx, n_kv),
                         kv_k_rot_at(layer_idx), kv_v_rot_at(layer_idx), use_flash_attn_, n_tokens, layer_idx, qsa_sel);
                 }
-                if (il == arch.n_layers - 1 && slice_last_layer) {
+                if (il == arch.n_layers - 1 && slice_before_last) {
                     cur = ggml_get_rows(ctx, cur, inp_out_id);
                     inpSA = ggml_get_rows(ctx, inpSA, inp_out_id);
                 }
@@ -683,7 +695,7 @@ bool Qwen2Runner::build_graph(
                     eff_rope_factors, inp_attn_scale, use_flash_attn_);
             }
         }
-        if (!prune_shared && il == arch.n_layers - 1 && slice_last_layer) {
+        if (!prune_shared && il == arch.n_layers - 1 && slice_before_last) {
             cur   = ggml_get_rows(ctx, cur, inp_out_id);
             inpSA = ggml_get_rows(ctx, inpSA, inp_out_id);
             if (is_parallel && attn_norm_out) {
@@ -819,7 +831,7 @@ bool Qwen2Runner::build_graph(
                 ctx, inp_per_layer, inp_per_layer->ne[0], inp_per_layer->ne[1],
                 inp_per_layer->nb[1], static_cast<size_t>(il) * inp_per_layer->nb[2]);
             if ((prune_shared && il >= arch.n_layer_kv_from_start) ||
-                (!prune_shared && il == arch.n_layers - 1 && slice_last_layer)) {
+                (!prune_shared && il == arch.n_layers - 1 && slice_before_last)) {
                 inp_this = ggml_get_rows(ctx, inp_this, inp_out_id);
             }
             pe = ggml_mul(ctx, pe, inp_this);
@@ -849,13 +861,22 @@ bool Qwen2Runner::build_graph(
     if (n_outputs > 0) {
         ggml_tensor * cur = nullptr;
         if (is_hybrid_ && arch.hc.enabled) {
+            ggml_tensor * hc_out = (slice_last_layer && !slice_before_last && res_hc->ne[2] > n_outputs)
+                ? ggml_reshape_3d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, res_hc, arch.n_embd * arch.hc.count, res_hc->ne[2]), inp_out_id),
+                                  arch.n_embd, arch.hc.count, n_outputs)
+                : res_hc;
             cur = hybrid::build_hc_mix(
-                ctx, res_hc, model_->hc_head_norm(), model_->hc_head_down(), model_->hc_head_up(),
+                ctx, hc_out, model_->hc_head_norm(), model_->hc_head_down(), model_->hc_head_up(),
                 nullptr, nullptr, arch.n_embd, arch.hc.count, arch.norm_eps, -1).mixed;
-        } else if (model_->output_norm() != nullptr || arch.norm_no_weight) {
-            cur = ops::build_norm(ctx, inpL, model_->output_norm(), model_->output_norm_b(), arch.norm_kind, arch.norm_eps);
         } else {
-            cur = inpL;
+            ggml_tensor * head_in = (!prune_shared && slice_last_layer && !slice_before_last && inpL->ne[1] > n_outputs)
+                ? ggml_get_rows(ctx, inpL, inp_out_id)
+                : inpL;
+            if (model_->output_norm() != nullptr || arch.norm_no_weight) {
+                cur = ops::build_norm(ctx, head_in, model_->output_norm(), model_->output_norm_b(), arch.norm_kind, arch.norm_eps);
+            } else {
+                cur = head_in;
+            }
         }
         ggml_set_name(cur, "result_norm");
 
@@ -911,7 +932,7 @@ bool Qwen2Runner::build_graph(
         }
     }
 // [Z10F-W4-NATIVE-EXT-BEGIN]
-    tag_hidden_capture_nodes(ctx, gf, inpL, res_hc, arch.n_embd, arch.hc.count, out_h);
+    tag_hidden_capture_nodes(ctx, gf, inp_layer0, inpL, res_hc, arch.n_embd, arch.hc.count, out_h);
 // [Z10F-W4-NATIVE-EXT-END]
 
     out_h.gctx         = ctx;

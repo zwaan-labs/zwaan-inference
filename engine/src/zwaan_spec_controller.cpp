@@ -86,9 +86,9 @@ AdaptiveSpecController::AdaptiveSpecController(AdaptiveSpecConfig cfg) : cfg_(cf
     if (cfg_.hysteresis_pct < 1) { cfg_.hysteresis_pct = 1; }
     if (cfg_.regression_pct < 1) { cfg_.regression_pct = 1; }
     if (cfg_.compose_gain_pct < 1) { cfg_.compose_gain_pct = 1; }
-    if (cfg_.window_tokens == 0) { cfg_.window_tokens = 16; }
+    if (cfg_.window_tokens == 0) { cfg_.window_tokens = 12; }
     if (cfg_.window_confirm == 0) { cfg_.window_confirm = 2; }
-    if (cfg_.explore_interval == 0) { cfg_.explore_interval = 64; }
+    if (cfg_.explore_interval == 0) { cfg_.explore_interval = 16; }
     if (cfg_.ema_alpha <= 0.0 || cfg_.ema_alpha > 1.0) { cfg_.ema_alpha = 0.2; }
 }
 

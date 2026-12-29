@@ -223,6 +223,69 @@ void test_controller_policies() {
         check(ctrl.fallback_events() >= 1 && ctrl.in_fallback_cooldown(),
               "xfer_us recurrent snapshot overhead triggers AUTO native regression fallback");
     }
+    // 8. Default AUTO config triggers regression fallback cleanly inside 128 tokens.
+    {
+        AdaptiveSpecConfig cfg{};
+        cfg.mode = ZWAAN_SPEC_MODE_AUTO;
+        cfg.max_draft_tokens = 4;
+        AdaptiveSpecController ctrl(cfg);
+        ctrl.set_admitted_methods({SpecMethodId::NativeMtp});
+        int32_t emitted = 0;
+        int32_t first_fb_tok = -1;
+        while (emitted < 128) {
+            auto d = ctrl.choose(128 - emitted, 4);
+            if (d.method == SpecMethodId::None || d.k == 0) {
+                ctrl.on_native_step(1, 10000); // 100 tok/s
+                emitted += 1;
+            } else {
+                // Speculative regresses to 2 tok / 24000 us = 83.3 tok/s (-16.7% vs native).
+                StepCostTelemetry slow{2000, 14000, 2000, 6000, 0};
+                ctrl.on_spec_step(d.method, d.k, 1, static_cast<uint64_t>(d.k), slow);
+                emitted += 2;
+                if (first_fb_tok < 0 && ctrl.fallback_events() >= 1) { first_fb_tok = emitted; }
+            }
+        }
+        check(first_fb_tok > 0 && first_fb_tok <= 128 && ctrl.fallback_events() >= 1 && ctrl.fallback_events() <= 2,
+              "default AUTO triggers bounded regression fallback within 128-token horizon");
+    }
+    // 9. Default AUTO config switches to faster drafter inside 128 tokens and stays stable to 256.
+    {
+        AdaptiveSpecConfig cfg{};
+        cfg.mode = ZWAAN_SPEC_MODE_AUTO;
+        cfg.max_draft_tokens = 4;
+        AdaptiveSpecController ctrl(cfg);
+        ctrl.set_admitted_methods({SpecMethodId::Ngram, SpecMethodId::Eagle3});
+        int32_t emitted = 0;
+        uint64_t sw_at_128 = 0;
+        SpecMethodId m_at_128 = SpecMethodId::None;
+        bool checked_128 = false;
+        while (emitted < 256) {
+            auto d = ctrl.choose(256 - emitted, 4);
+            if (d.method == SpecMethodId::None || d.k == 0) {
+                ctrl.on_native_step(1, 14286); // ~70 tok/s
+                emitted += 1;
+            } else if (d.method == SpecMethodId::Ngram) {
+                // 2 tok / 25000 us = 80 tok/s.
+                StepCostTelemetry c_ng{500, 24000, 500, 0, 0};
+                ctrl.on_spec_step(d.method, d.k, 1, static_cast<uint64_t>(d.k), c_ng);
+                emitted += 2;
+            } else {
+                // 3 tok / 22222 us = 135 tok/s (+68.7% over Ngram).
+                StepCostTelemetry c_e3{1500, 20722, 0, 0, 0};
+                ctrl.on_spec_step(d.method, d.k, 2, static_cast<uint64_t>(d.k), c_e3);
+                emitted += 3;
+            }
+            if (!checked_128 && emitted >= 128) {
+                checked_128 = true;
+                sw_at_128 = ctrl.method_switches();
+                m_at_128 = ctrl.active_method();
+            }
+        }
+        check(m_at_128 == SpecMethodId::Eagle3 && sw_at_128 == 1,
+              "default AUTO switches from Ngram to faster Eagle3 within 128 tokens");
+        check(ctrl.active_method() == SpecMethodId::Eagle3 && ctrl.method_switches() == 1 && ctrl.fallback_events() == 0,
+              "default AUTO remains stable on Eagle3 through 256 tokens with zero thrash");
+    }
 }
 
 std::string write_ctxmix_dflash2_gguf(const std::string & dir) {

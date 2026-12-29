@@ -141,11 +141,11 @@ struct AdaptiveSpecConfig {
     int32_t  hysteresis_pct    = 5;
     int32_t  regression_pct    = 3;
     int32_t  compose_gain_pct  = 3;
-    uint32_t window_tokens     = 16;
+    uint32_t window_tokens     = 12;
     uint32_t window_confirm    = 2;
-    uint32_t explore_interval  = 64;
-    uint32_t fallback_cooldown = 128;
-    uint32_t warmup_steps      = 4;
+    uint32_t explore_interval  = 16;
+    uint32_t fallback_cooldown = 64;
+    uint32_t warmup_steps      = 3;
     double   ema_alpha         = 0.2;
     bool     allow_composition = false;
 };

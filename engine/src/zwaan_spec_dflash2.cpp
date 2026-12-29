@@ -359,6 +359,11 @@ public:
         auto set_nt = reg ? reinterpret_cast<ggml_backend_set_n_threads_t>(
             ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads")) : nullptr;
         if (set_nt) { set_nt(cpu_be_, cfg_.n_threads); }
+        detail::select_draft_backend(
+            info_.weight_bytes, info_.kv_bytes, info_.scratch_bytes,
+            cfg_.max_draft_vram_bytes, cfg_.n_threads, cpu_dev_, cpu_be_,
+            exec_dev_, exec_be_, use_gpu_, owns_exec_be_);
+        caps_.device_affinity = use_gpu_ ? SpecDeviceAffinity::Gpu : SpecDeviceAffinity::Cpu;
 
         wctx_ = ggml_init({ggml_tensor_overhead() * (gguf_->tensors().size() + 8u) + 4096u, nullptr, true});
         if (!wctx_) { err_out = "ggml_init failed for DFlash2 weights"; return SpecStatus::OutOfMemory; }
@@ -434,8 +439,14 @@ public:
             }
         }
 
-        wbuf_ = ggml_backend_alloc_ctx_tensors(wctx_, cpu_be_);
+        wbuf_ = ggml_backend_alloc_ctx_tensors(wctx_, exec_be_);
         if (!wbuf_) { err_out = "failed to alloc DFlash2 weight buffer"; return SpecStatus::OutOfMemory; }
+        if (!output_ && ext_output_ &&
+            !detail::tensor_matches_backend(ext_output_, exec_be_) &&
+            !detail::tensor_on_host(ext_output_) && ext_output_->buffer) {
+            ggml_backend_dev_t odev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(ext_output_->buffer));
+            if (odev) { ext_out_be_ = ggml_backend_dev_init(odev, nullptr); }
+        }
         for (ggml_tensor * t = ggml_get_first_tensor(wctx_); t; t = ggml_get_next_tensor(wctx_, t)) {
             const TensorDesc * td = gguf_->find_tensor(t->name);
             if (!td) { continue; }
@@ -502,7 +513,7 @@ public:
             ggml_tensor * xt = ggml_new_tensor_2d(c0, GGML_TYPE_F32, static_cast<int64_t>(exp_w), static_cast<int64_t>(n_tokens));
             ggml_tensor * g_t = detail::rms_norm_op(c0, ggml_mul_mat(c0, fc_, xt), enc_norm_, info_.rms_eps);
             std::vector<float> xv(target_hidden, target_hidden + n_tokens * exp_w);
-            const bool ok = detail::compute_and_extract(cpu_be_, c0, g_t, {{xt, std::move(xv)}}, {{g_t, inp_g.data()}}, err_out, &pool_);
+            const bool ok = detail::compute_and_extract(exec_be_, c0, g_t, {{xt, std::move(xv)}}, {{g_t, inp_g.data()}}, err_out, &pool_);
             ggml_free(c0);
             if (!ok) { return SpecStatus::InternalError; }
         }
@@ -520,7 +531,7 @@ public:
             kc = ggml_rope_ext(cl, kc, pp, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, info_.rope_freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
             ggml_backend_buffer_t b = nullptr;
             ggml_context * gctx = ggml_init({ggml_tensor_overhead() * 32u + ggml_graph_overhead() + 4096u, nullptr, true});
-            b = ggml_backend_alloc_ctx_tensors(cl, cpu_be_);
+            b = ggml_backend_alloc_ctx_tensors(cl, exec_be_);
             bool ok = (b != nullptr && gctx != nullptr);
             if (ok) {
                 ggml_backend_tensor_set(xg, inp_g.data(), 0, inp_g.size() * sizeof(float));
@@ -528,7 +539,7 @@ public:
                 ggml_cgraph * gf = ggml_new_graph(gctx);
                 ggml_build_forward_expand(gf, kc);
                 ggml_build_forward_expand(gf, vc);
-                ok = (ggml_backend_graph_compute(cpu_be_, gf) == GGML_STATUS_SUCCESS);
+                ok = (ggml_backend_graph_compute(exec_be_, gf) == GGML_STATUS_SUCCESS);
                 if (ok) {
                     ggml_backend_tensor_get(kc, kn.data(), 0, kn.size() * sizeof(float));
                     ggml_backend_tensor_get(vc, vn.data(), 0, vn.size() * sizeof(float));
@@ -584,7 +595,7 @@ public:
             ggml_tensor * y = tok_norm_ ? detail::rms_norm_op(cn, x, tok_norm_, info_.rms_eps) : x;
             if (info_.embd_scale != 0.0f) { y = ggml_scale(cn, y, info_.embd_scale); }
             std::vector<float> tmp(cur_h.size());
-            const bool ok = detail::compute_and_extract(cpu_be_, cn, y, {{x, std::move(cur_h)}}, {{y, tmp.data()}}, err_out, &pool_);
+            const bool ok = detail::compute_and_extract(exec_be_, cn, y, {{x, std::move(cur_h)}}, {{y, tmp.data()}}, err_out, &pool_);
             ggml_free(cn);
             if (!ok) { return SpecStatus::InternalError; }
             cur_h.swap(tmp);
@@ -617,7 +628,7 @@ public:
                 ggml_tensor * vc = lw.wv ? ggml_reshape_3d(c1, ggml_mul_mat(c1, lw.wv, nn), hd, nhkv, bsz) : ggml_rms_norm(c1, kc_raw, info_.rms_eps);
                 ggml_tensor * kc = ggml_rope_ext(c1, detail::rms_norm_op(c1, kc_raw, lw.k_norm, info_.rms_eps),
                                                  pp, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, info_.rope_freq_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-                ggml_backend_buffer_t b = ggml_backend_alloc_ctx_tensors(c1, cpu_be_);
+                ggml_backend_buffer_t b = ggml_backend_alloc_ctx_tensors(c1, exec_be_);
                 ggml_context * g1 = ggml_init({ggml_tensor_overhead() * 96u + ggml_graph_overhead() + 4096u, nullptr, true});
                 bool ok = (b != nullptr && g1 != nullptr);
                 if (ok) {
@@ -628,7 +639,7 @@ public:
                     ggml_build_forward_expand(gf, kc);
                     ggml_build_forward_expand(gf, vc);
                     ggml_build_forward_expand(gf, da);
-                    ok = (ggml_backend_graph_compute(cpu_be_, gf) == GGML_STATUS_SUCCESS);
+                    ok = (ggml_backend_graph_compute(exec_be_, gf) == GGML_STATUS_SUCCESS);
                     if (ok) {
                         ggml_backend_tensor_get(qc, q_buf.data(), 0, q_buf.size() * sizeof(float));
                         ggml_backend_tensor_get(kc, k_blk.data(), 0, k_blk.size() * sizeof(float));
@@ -678,7 +689,7 @@ public:
             ggml_tensor * lo = ggml_add(c2, ffn, ffn_inp);
             if (lw.out_scale) { lo = ggml_mul(c2, lo, lw.out_scale); }
             const bool ok = detail::compute_and_extract(
-                cpu_be_, c2, lo,
+                exec_be_, c2, lo,
                 {{xl, cur_h}, {qt, std::move(q_buf)}, {kt, std::move(k_all)}, {vt, std::move(v_all)}, {mt, mask}, {dat, std::move(dyn_a)}},
                 {{lo, next_h.data()}}, err_out, &pool_);
             ggml_free(c2);
@@ -696,17 +707,37 @@ public:
             ggml_context * cf = ggml_init({ggml_tensor_overhead() * 48u + 4096u, nullptr, true});
             ggml_tensor * x = ggml_new_tensor_2d(cf, GGML_TYPE_F32, ne, bsz);
             ggml_tensor * rn = detail::rms_norm_op(cf, x, out_norm_, info_.rms_eps);
-            ggml_tensor * lg = ggml_mul_mat(cf, const_cast<ggml_tensor *>(out_src), rn);
-            if (info_.logit_scale != 0.0f) { lg = ggml_scale(cf, lg, info_.logit_scale); }
-            if (info_.logit_softcap > 0.0f && !info_.softcap_post) {
-                lg = ggml_scale(cf, ggml_tanh(cf, ggml_scale(cf, lg, 1.0f / info_.logit_softcap)), info_.logit_softcap);
-            }
             ggml_tensor * gt = ggml_mul_mat(cf, sel_hid_, rn);
+            const bool direct_out = detail::tensor_matches_backend(out_src, exec_be_);
             std::vector<float> d_lg(static_cast<size_t>(info_.n_draft_vocab) * static_cast<size_t>(bsz));
-            const bool ok = detail::compute_and_extract(
-                cpu_be_, cf, lg, {{x, std::move(cur_h)}}, {{lg, d_lg.data()}, {gt, gate_buf.data()}}, err_out, &pool_);
+            std::vector<float> rn_buf;
+            bool ok = false;
+            if (direct_out) {
+                ggml_tensor * lg = ggml_mul_mat(cf, const_cast<ggml_tensor *>(out_src), rn);
+                if (info_.logit_scale != 0.0f) { lg = ggml_scale(cf, lg, info_.logit_scale); }
+                if (info_.logit_softcap > 0.0f && !info_.softcap_post) {
+                    lg = ggml_scale(cf, ggml_tanh(cf, ggml_scale(cf, lg, 1.0f / info_.logit_softcap)), info_.logit_softcap);
+                }
+                ok = detail::compute_and_extract(
+                    exec_be_, cf, lg, {{x, std::move(cur_h)}}, {{lg, d_lg.data()}, {gt, gate_buf.data()}}, err_out, &pool_);
+            } else {
+                rn_buf.resize(static_cast<size_t>(ne) * static_cast<size_t>(bsz));
+                ok = detail::compute_and_extract(
+                    exec_be_, cf, gt, {{x, std::move(cur_h)}}, {{rn, rn_buf.data()}, {gt, gate_buf.data()}}, err_out, &pool_);
+            }
             ggml_free(cf);
             if (!ok) { return SpecStatus::InternalError; }
+            if (!direct_out) {
+                if (!detail::project_external_output(out_src, rn_buf.data(), ne, static_cast<size_t>(bsz), d_lg.data(), cpu_be_, ext_out_be_, &pool_, err_out)) {
+                    return SpecStatus::InternalError;
+                }
+                for (float & v : d_lg) {
+                    if (info_.logit_scale != 0.0f) { v *= info_.logit_scale; }
+                    if (info_.logit_softcap > 0.0f && !info_.softcap_post) {
+                        v = info_.logit_softcap * std::tanh(v / info_.logit_softcap);
+                    }
+                }
+            }
             if (info_.has_d2t) {
                 for (int32_t p = 0; p < bsz; ++p) {
                     for (int32_t j = 0; j < info_.n_draft_vocab; ++j) {
@@ -743,33 +774,46 @@ public:
                 unary[static_cast<size_t>(p * tk + j)] = row[static_cast<size_t>(idx[static_cast<size_t>(j)])];
             }
         }
-        // Read selector_prev & selector_next rows for bilinear scoring: (prev * gate) . next + unary.
-        std::vector<float> prev_rows(static_cast<size_t>(rank)), next_rows(static_cast<size_t>(rank));
+        // Fetch unique selector_prev / selector_next rows safely via ggml_backend_tensor_get helper.
         std::vector<float> pair_scores(static_cast<size_t>(bsz * tk * tk), 0.0f);
-        const size_t prev_rb = ggml_row_size(sel_prev_->type, rank);
-        const size_t next_rb = ggml_row_size(sel_next_->type, rank);
-        const auto * p_base = static_cast<const uint8_t *>(sel_prev_->data);
-        const auto * n_base = static_cast<const uint8_t *>(sel_next_->data);
-        auto read_sel_row = [&](const ggml_tensor * t, const uint8_t * base, size_t rb, int32_t id, float * dst) {
-            if (id < 0 || id >= t->ne[1]) { std::fill_n(dst, rank, 0.0f); return; }
-            const uint8_t * src = base + static_cast<size_t>(id) * rb;
-            if (t->type == GGML_TYPE_F32) { std::memcpy(dst, src, static_cast<size_t>(rank) * sizeof(float)); }
-            else { ggml_get_type_traits(t->type)->to_float(src, dst, rank); }
+        std::vector<int32_t> prev_ids, next_ids;
+        prev_ids.reserve(static_cast<size_t>(1 + (bsz - 1) * tk));
+        next_ids.reserve(static_cast<size_t>((bsz - 1) * tk));
+        auto add_uid = [](std::vector<int32_t> & v, int32_t id, int64_t lim) {
+            if (id >= 0 && id < lim && std::find(v.begin(), v.end(), id) == v.end()) { v.push_back(id); }
+        };
+        add_uid(prev_ids, next_tok, sel_prev_->ne[1]);
+        for (int32_t p = 1; p < bsz; ++p) {
+            for (int32_t j = 0; j < tk; ++j) {
+                const int32_t cid = static_cast<int32_t>(std::llround(cand_ids[static_cast<size_t>(p * tk + j)]));
+                add_uid(next_ids, cid, sel_next_->ne[1]);
+                if (p + 1 < bsz) { add_uid(prev_ids, cid, sel_prev_->ne[1]); }
+            }
+        }
+        std::vector<float> prev_mat, next_mat;
+        if ((!prev_ids.empty() && !detail::read_tok_embd_rows(sel_prev_, prev_ids.data(), prev_ids.size(), rank, prev_mat, err_out)) ||
+            (!next_ids.empty() && !detail::read_tok_embd_rows(sel_next_, next_ids.data(), next_ids.size(), rank, next_mat, err_out))) {
+            return SpecStatus::InternalError;
+        }
+        const std::vector<float> zero_row(static_cast<size_t>(rank), 0.0f);
+        auto find_row = [&](const std::vector<int32_t> & ids, const std::vector<float> & mat, int32_t id) -> const float * {
+            auto it = std::find(ids.begin(), ids.end(), id);
+            return (it == ids.end()) ? zero_row.data() : (mat.data() + static_cast<size_t>(it - ids.begin()) * static_cast<size_t>(rank));
         };
         for (int32_t p = 1; p < bsz; ++p) {
             const float * gp = gate_buf.data() + static_cast<size_t>(p * rank);
             float * smat = pair_scores.data() + static_cast<size_t>(p * tk * tk);
             for (int32_t i = 0; i < tk; ++i) {
                 const int32_t pid = (p == 1) ? next_tok : static_cast<int32_t>(std::llround(cand_ids[static_cast<size_t>((p - 1) * tk + i)]));
-                read_sel_row(sel_prev_, p_base, prev_rb, pid, prev_rows.data());
+                const float * pr = find_row(prev_ids, prev_mat, pid);
                 for (int32_t j = 0; j < tk; ++j) {
                     const int32_t cid = static_cast<int32_t>(std::llround(cand_ids[static_cast<size_t>(p * tk + j)]));
-                    read_sel_row(sel_next_, n_base, next_rb, cid, next_rows.data());
+                    const float * nr = find_row(next_ids, next_mat, cid);
                     double dot = 0.0;
                     for (int32_t r = 0; r < rank; ++r) {
-                        dot += static_cast<double>(prev_rows[static_cast<size_t>(r)]) *
+                        dot += static_cast<double>(pr[static_cast<size_t>(r)]) *
                                static_cast<double>(gp[static_cast<size_t>(r)]) *
-                               static_cast<double>(next_rows[static_cast<size_t>(r)]);
+                               static_cast<double>(nr[static_cast<size_t>(r)]);
                     }
                     float s = static_cast<float>(dot) + unary[static_cast<size_t>(p * tk + j)];
                     if (info_.softcap_post && info_.logit_softcap > 0.0f) {
@@ -836,6 +880,12 @@ private:
         pool_.destroy_all();
         if (wbuf_) { ggml_backend_buffer_free(wbuf_); wbuf_ = nullptr; }
         if (wctx_) { ggml_free(wctx_); wctx_ = nullptr; }
+        if (owns_exec_be_ && exec_be_) { ggml_backend_free(exec_be_); }
+        exec_be_ = nullptr;
+        exec_dev_ = nullptr;
+        owns_exec_be_ = false;
+        use_gpu_ = false;
+        if (ext_out_be_) { ggml_backend_free(ext_out_be_); ext_out_be_ = nullptr; }
         if (cpu_be_) { ggml_backend_free(cpu_be_); cpu_be_ = nullptr; }
         gguf_.reset();
     }
@@ -846,6 +896,11 @@ private:
     std::unique_ptr<NativeGgufModel> gguf_;
     ggml_backend_dev_t cpu_dev_ = nullptr;
     ggml_backend_t cpu_be_ = nullptr;
+    ggml_backend_dev_t exec_dev_ = nullptr;
+    ggml_backend_t exec_be_ = nullptr;
+    ggml_backend_t ext_out_be_ = nullptr;
+    bool owns_exec_be_ = false;
+    bool use_gpu_ = false;
     ggml_context * wctx_ = nullptr;
     ggml_backend_buffer_t wbuf_ = nullptr;
     ZwaanBufferPool pool_{0};

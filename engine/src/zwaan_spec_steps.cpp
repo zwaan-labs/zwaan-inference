@@ -67,7 +67,7 @@ SpecStatus SpecDraftRunner::run_eagle3_step(
     std::vector<float> k_new(static_cast<size_t>(kv_stride) * n_tokens);
     std::vector<float> v_new(static_cast<size_t>(kv_stride) * n_tokens);
     std::vector<float> sa_out(static_cast<size_t>(ne) * n_tokens);
-    ggml_backend_buffer_t b1 = ggml_backend_alloc_ctx_tensors(ctx, cpu_be_);
+    ggml_backend_buffer_t b1 = ggml_backend_alloc_ctx_tensors(ctx, exec_be_);
     if (!b1) { ggml_free(ctx); err_out = "alloc failed for EAGLE3 stage 1"; return SpecStatus::OutOfMemory; }
     ggml_backend_tensor_set(inp_e, embd_host.data(), 0, embd_host.size() * sizeof(float));
     ggml_backend_tensor_set(inp_g, g_host.data(), 0, g_host.size() * sizeof(float));
@@ -78,7 +78,7 @@ SpecStatus SpecDraftRunner::run_eagle3_step(
     ggml_build_forward_expand(gf1, k_cur);
     ggml_build_forward_expand(gf1, v_cur);
     ggml_build_forward_expand(gf1, inp_sa_c);
-    const ggml_status s1 = ggml_backend_graph_compute(cpu_be_, gf1);
+    const ggml_status s1 = ggml_backend_graph_compute(exec_be_, gf1);
     if (s1 == GGML_STATUS_SUCCESS) {
         ggml_backend_tensor_get(q_cur, q_out.data(), 0, q_out.size() * sizeof(float));
         ggml_backend_tensor_get(k_cur, k_new.data(), 0, k_new.size() * sizeof(float));
@@ -116,17 +116,32 @@ SpecStatus SpecDraftRunner::run_eagle3_step(
     ggml_tensor * ffn = ggml_mul_mat(c2, lw.ffn_down, ggml_mul(c2, ggml_silu(c2, ggml_mul_mat(c2, lw.ffn_gate, fn)), ggml_mul_mat(c2, lw.ffn_up, fn)));
     ggml_tensor * h_next = ggml_add(c2, ffn, ffn_inp);
     ggml_tensor * rn = detail::rms_norm_op(c2, h_next, output_norm_, info_.rms_eps);
-    ggml_tensor * lg = ggml_mul_mat(c2, const_cast<ggml_tensor *>(out_src), rn);
-
+    const bool direct_out = detail::tensor_matches_backend(out_src, exec_be_);
     std::vector<float> draft_lg(static_cast<size_t>(info_.n_draft_vocab) * n_tokens);
     std::vector<float> h_buf(static_cast<size_t>(ne) * n_tokens);
-    const bool ok = detail::compute_and_extract(
-        cpu_be_, c2, lg,
-        {{qt, std::move(q_out)}, {kt, std::move(k_all)}, {vt, std::move(v_all)}, {mt, std::move(mask_host)}, {st, std::move(sa_out)}},
-        {{lg, draft_lg.data()}, {h_next, h_buf.data()}},
-        err_out, &pool_);
+    std::vector<float> rn_buf;
+    bool ok = false;
+    if (direct_out) {
+        ggml_tensor * lg = ggml_mul_mat(c2, const_cast<ggml_tensor *>(out_src), rn);
+        ok = detail::compute_and_extract(
+            exec_be_, c2, lg,
+            {{qt, std::move(q_out)}, {kt, std::move(k_all)}, {vt, std::move(v_all)}, {mt, std::move(mask_host)}, {st, std::move(sa_out)}},
+            {{lg, draft_lg.data()}, {h_next, h_buf.data()}},
+            err_out, &pool_);
+    } else {
+        rn_buf.resize(static_cast<size_t>(ne) * n_tokens);
+        ok = detail::compute_and_extract(
+            exec_be_, c2, rn,
+            {{qt, std::move(q_out)}, {kt, std::move(k_all)}, {vt, std::move(v_all)}, {mt, std::move(mask_host)}, {st, std::move(sa_out)}},
+            {{rn, rn_buf.data()}, {h_next, h_buf.data()}},
+            err_out, &pool_);
+    }
     ggml_free(c2);
     if (!ok) { return SpecStatus::InternalError; }
+    if (!direct_out &&
+        !detail::project_external_output(out_src, rn_buf.data(), ne, n_tokens, draft_lg.data(), cpu_be_, ext_out_be_, &pool_, err_out)) {
+        return SpecStatus::InternalError;
+    }
     if (!detail::check_finite(draft_lg.data(), draft_lg.size()) || !detail::check_finite(h_buf.data(), h_buf.size())) {
         err_out = "non-finite EAGLE3 draft output";
         return SpecStatus::InternalError;
@@ -195,7 +210,7 @@ SpecStatus SpecDraftRunner::run_gemma4_step(
         ggml_tensor * hh = ggml_new_tensor_2d(c0, GGML_TYPE_F32, nb, static_cast<int64_t>(n_tokens));
         ggml_tensor * pr = ggml_mul_mat(c0, nextn_proj_pre_, ggml_concat(c0, xe, hh, 0));
         std::vector<float> hv(inp_h, inp_h + n_tokens * static_cast<size_t>(nb));
-        const bool ok = detail::compute_and_extract(cpu_be_, c0, pr, {{xe, std::move(embd_host)}, {hh, std::move(hv)}}, {{pr, cur_h.data()}}, err_out, &pool_);
+        const bool ok = detail::compute_and_extract(exec_be_, c0, pr, {{xe, std::move(embd_host)}, {hh, std::move(hv)}}, {{pr, cur_h.data()}}, err_out, &pool_);
         ggml_free(c0);
         if (!ok) { return SpecStatus::InternalError; }
     }
@@ -224,7 +239,7 @@ SpecStatus SpecDraftRunner::run_gemma4_step(
             ggml_tensor * v = lw.wv
                 ? ggml_reshape_3d(c1, ggml_mul_mat(c1, lw.wv, xn), hd, nhkv, static_cast<int64_t>(n_tokens))
                 : k;
-            ggml_backend_buffer_t b1 = ggml_backend_alloc_ctx_tensors(c1, cpu_be_);
+            ggml_backend_buffer_t b1 = ggml_backend_alloc_ctx_tensors(c1, exec_be_);
             if (!b1) { ggml_free(c1); err_out = "alloc failed for gemma4-assistant stage 1"; return SpecStatus::OutOfMemory; }
             ggml_backend_tensor_set(xl, cur_h.data(), 0, cur_h.size() * sizeof(float));
             ggml_backend_tensor_set(pp, positions, 0, n_tokens * sizeof(int32_t));
@@ -233,7 +248,7 @@ SpecStatus SpecDraftRunner::run_gemma4_step(
             ggml_build_forward_expand(gf1, q);
             ggml_build_forward_expand(gf1, k);
             ggml_build_forward_expand(gf1, v);
-            const ggml_status s1 = ggml_backend_graph_compute(cpu_be_, gf1);
+            const ggml_status s1 = ggml_backend_graph_compute(exec_be_, gf1);
             if (s1 == GGML_STATUS_SUCCESS) {
                 ggml_backend_tensor_get(q, q_out.data(), 0, q_out.size() * sizeof(float));
                 ggml_backend_tensor_get(k, k_new.data(), 0, k_new.size() * sizeof(float));
@@ -269,7 +284,7 @@ SpecStatus SpecDraftRunner::run_gemma4_step(
         ggml_tensor * ffn = ggml_mul_mat(c2, lw.ffn_down, ggml_mul(c2, ggml_gelu(c2, ggml_mul_mat(c2, lw.ffn_gate, fn)), ggml_mul_mat(c2, lw.ffn_up, fn)));
         ggml_tensor * out_l = ggml_mul(c2, ggml_add(c2, detail::rms_norm_op(c2, ffn, lw.ffn_post_norm, info_.rms_eps), ao), lw.out_scale);
         const bool ok = detail::compute_and_extract(
-            cpu_be_, c2, out_l,
+            exec_be_, c2, out_l,
             {{xl, cur_h}, {qt, std::move(q_out)}, {kt, std::move(k_all)}, {vt, std::move(v_all)}, {mt, std::move(mask_host)}},
             {{out_l, next_h.data()}},
             err_out, &pool_);
@@ -286,7 +301,7 @@ SpecStatus SpecDraftRunner::run_gemma4_step(
     ggml_tensor * hn = ggml_mul_mat(cf, nextn_proj_post_, rn);
     std::vector<float> lg_buf(static_cast<size_t>(info_.n_draft_vocab) * n_tokens);
     std::vector<float> hn_buf(static_cast<size_t>(nb) * n_tokens);
-    const bool ok = detail::compute_and_extract(cpu_be_, cf, lg, {{xl, std::move(cur_h)}}, {{lg, lg_buf.data()}, {hn, hn_buf.data()}}, err_out, &pool_);
+    const bool ok = detail::compute_and_extract(exec_be_, cf, lg, {{xl, std::move(cur_h)}}, {{lg, lg_buf.data()}, {hn, hn_buf.data()}}, err_out, &pool_);
     ggml_free(cf);
     if (!ok) { return SpecStatus::InternalError; }
     if (!detail::check_finite(lg_buf.data(), lg_buf.size()) || !detail::check_finite(hn_buf.data(), hn_buf.size())) {

@@ -2,6 +2,7 @@
 // Implements pure-libggml encoder fusion, persistent per-seq draft KV cache, and rollback.
 
 #include "zwaan_spec_runner.h"
+#include "zwaan_admission.h"
 #include "zwaan_backend_loader.h"
 #include "ggml-alloc.h"
 
@@ -68,6 +69,70 @@ ggml_tensor * rms_norm_op(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, 
     return w ? ggml_mul(ctx, n, w) : n;
 }
 
+bool tensor_on_host(const ggml_tensor * t) {
+    return t && (!t->buffer || ggml_backend_buffer_is_host(t->buffer));
+}
+
+bool tensor_matches_backend(const ggml_tensor * t, ggml_backend_t be) {
+    if (!t || !be) { return false; }
+    ggml_backend_dev_t bdev = ggml_backend_get_device(be);
+    if (!bdev) { return false; }
+    const bool be_cpu = (ggml_backend_dev_type(bdev) == GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (!t->buffer) { return be_cpu; }
+    if (be_cpu && ggml_backend_buffer_is_host(t->buffer)) { return true; }
+    ggml_backend_dev_t tdev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+    return tdev != nullptr && tdev == bdev;
+}
+
+bool select_draft_backend(
+        uint64_t             weight_bytes,
+        uint64_t             kv_bytes,
+        uint64_t             scratch_bytes,
+        size_t               max_draft_vram_bytes,
+        int32_t              n_threads,
+        ggml_backend_dev_t   cpu_dev,
+        ggml_backend_t       cpu_be,
+        ggml_backend_dev_t & out_dev,
+        ggml_backend_t &     out_be,
+        bool &               out_on_gpu,
+        bool &               out_owns_be) {
+    out_dev = cpu_dev;
+    out_be = cpu_be;
+    out_on_gpu = false;
+    out_owns_be = false;
+
+    ggml_backend_dev_t gdev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (!gdev) { gdev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU); }
+    if (!gdev) { return false; }
+
+    size_t free_vram = 0, total_vram = 0;
+    ggml_backend_dev_memory(gdev, &free_vram, &total_vram);
+    const uint64_t umax = std::numeric_limits<uint64_t>::max();
+    if (free_vram == 0 || total_vram == 0 ||
+        weight_bytes > umax - kv_bytes || weight_bytes + kv_bytes > umax - scratch_bytes) {
+        return false;
+    }
+    const uint64_t total_need = weight_bytes + kv_bytes + scratch_bytes;
+    const size_t reserve = zwaan_dynamic_vram_floor(free_vram, total_vram, 256u, 3u, 0u, false);
+    if (free_vram <= reserve || total_need > static_cast<uint64_t>(free_vram - reserve)) {
+        return false;
+    }
+    if (max_draft_vram_bytes > 0 && total_need > static_cast<uint64_t>(max_draft_vram_bytes)) {
+        return false;
+    }
+    ggml_backend_t gbe = ggml_backend_dev_init(gdev, nullptr);
+    if (!gbe) { return false; }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(gdev);
+    auto set_nt = reg ? reinterpret_cast<ggml_backend_set_n_threads_t>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads")) : nullptr;
+    if (set_nt && n_threads > 0) { set_nt(gbe, n_threads); }
+    out_dev = gdev;
+    out_be = gbe;
+    out_on_gpu = true;
+    out_owns_be = true;
+    return true;
+}
+
 bool read_tok_embd_rows(
         const ggml_tensor * embd_t,
         const int32_t *     tokens,
@@ -75,11 +140,11 @@ bool read_tok_embd_rows(
         int32_t             n_embd,
         std::vector<float> & out,
         std::string &       err_out) {
-    if (!embd_t || !embd_t->data) {
+    if (!embd_t || (!embd_t->buffer && !embd_t->data)) {
         err_out = "token embedding tensor missing or unallocated";
         return false;
     }
-    if (embd_t->ne[0] != n_embd) {
+    if (n_embd <= 0 || embd_t->ne[0] != n_embd) {
         err_out = "token embedding width mismatch vs draft n_embd_target/n_embd";
         return false;
     }
@@ -88,16 +153,40 @@ bool read_tok_embd_rows(
         err_out = "unsupported token embedding dtype in draft sidecar";
         return false;
     }
+    const bool is_host = tensor_on_host(embd_t);
+    if (is_host && !embd_t->data) {
+        err_out = "host token embedding tensor has null data pointer";
+        return false;
+    }
     out.resize(n_tokens * static_cast<size_t>(n_embd));
     const size_t row_bytes = ggml_row_size(embd_t->type, n_embd);
-    const auto * base = static_cast<const uint8_t *>(embd_t->data);
+    const size_t tot_bytes = ggml_nbytes(embd_t);
+    if (row_bytes == 0 || row_bytes > tot_bytes) {
+        err_out = "invalid token embedding row size";
+        return false;
+    }
+    std::vector<uint8_t> row_tmp;
+    if (!is_host) { row_tmp.resize(row_bytes); }
+    const auto * base = is_host ? static_cast<const uint8_t *>(embd_t->data) : nullptr;
     for (size_t i = 0; i < n_tokens; ++i) {
         const int32_t tid = tokens[i];
         if (tid < 0 || tid >= embd_t->ne[1]) {
             err_out = "draft token ID out of embedding vocab bounds";
             return false;
         }
-        const uint8_t * src = base + static_cast<size_t>(tid) * row_bytes;
+        const size_t row_idx = static_cast<size_t>(tid);
+        if (row_idx > tot_bytes / row_bytes || row_idx * row_bytes > tot_bytes - row_bytes) {
+            err_out = "token embedding row offset out of bounds";
+            return false;
+        }
+        const size_t off = row_idx * row_bytes;
+        const uint8_t * src = nullptr;
+        if (is_host) {
+            src = base + off;
+        } else {
+            ggml_backend_tensor_get(embd_t, row_tmp.data(), off, row_bytes);
+            src = row_tmp.data();
+        }
         float * dst = out.data() + i * static_cast<size_t>(n_embd);
         if (embd_t->type == GGML_TYPE_F32) {
             std::memcpy(dst, src, static_cast<size_t>(n_embd) * sizeof(float));
@@ -106,6 +195,102 @@ bool read_tok_embd_rows(
         }
     }
     return true;
+}
+
+bool project_external_output(
+        const ggml_tensor * out_w,
+        const float *       rn_host,
+        int32_t             n_embd,
+        size_t              n_tokens,
+        float *             out_logits,
+        ggml_backend_t      cpu_be,
+        ggml_backend_t      ext_out_be,
+        ZwaanBufferPool *   pool,
+        std::string &       err_out) {
+    if (!out_w || !rn_host || !out_logits || n_embd <= 0 || n_tokens == 0 || out_w->ne[0] != n_embd || out_w->ne[1] <= 0) {
+        err_out = "invalid args to project_external_output";
+        return false;
+    }
+    const int64_t n_vocab = out_w->ne[1];
+    // Path 1 / 2: execute directly on owning backend (CPU host or borrowed GPU device backend).
+    ggml_backend_t direct_be = nullptr;
+    if (tensor_matches_backend(out_w, cpu_be)) { direct_be = cpu_be; }
+    else if (ext_out_be && tensor_matches_backend(out_w, ext_out_be)) { direct_be = ext_out_be; }
+    if (direct_be) {
+        ggml_context * c = ggml_init({ggml_tensor_overhead() * 16u + 4096u, nullptr, true});
+        if (!c) { err_out = "ggml_init failed for external output projection"; return false; }
+        ggml_tensor * xt = ggml_new_tensor_2d(c, GGML_TYPE_F32, n_embd, static_cast<int64_t>(n_tokens));
+        ggml_tensor * lg = ggml_mul_mat(c, const_cast<ggml_tensor *>(out_w), xt);
+        std::vector<float> xv(rn_host, rn_host + n_tokens * static_cast<size_t>(n_embd));
+        const bool ok = compute_and_extract(direct_be, c, lg, {{xt, std::move(xv)}}, {{lg, out_logits}}, err_out, pool);
+        ggml_free(c);
+        return ok;
+    }
+    // Path 3: non-host tensor without dedicated backend handle -> chunked staging via ZwaanBufferPool.
+    if (!out_w->buffer) {
+        err_out = "external output tensor lacks buffer backing";
+        return false;
+    }
+    const size_t row_bytes = ggml_row_size(out_w->type, n_embd);
+    if (row_bytes == 0) {
+        err_out = "invalid external output row size";
+        return false;
+    }
+    constexpr size_t kChunkBudget = size_t(16) << 20;
+    const int64_t max_rows = std::max<int64_t>(1, std::min<int64_t>(n_vocab, static_cast<int64_t>(kChunkBudget / row_bytes)));
+    const size_t max_bytes = static_cast<size_t>(max_rows) * row_bytes;
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_get_default_buffer_type(cpu_be);
+    BufferHandle stage{};
+    std::vector<uint8_t> raw_fb;
+    uint8_t * stage_ptr = nullptr;
+    if (pool) {
+        stage = pool->acquire(BufferClass::TempExecHost, cpu_buft, max_bytes, cpu_be, true, &err_out);
+        if (stage.valid()) { stage_ptr = static_cast<uint8_t *>(stage.base); }
+    }
+    if (!stage_ptr) {
+        raw_fb.resize(max_bytes);
+        stage_ptr = raw_fb.data();
+    }
+    std::vector<float> lg_chunk;
+    bool ok = true;
+    for (int64_t r0 = 0; r0 < n_vocab && ok; r0 += max_rows) {
+        const int64_t cr = std::min<int64_t>(max_rows, n_vocab - r0);
+        const size_t cbytes = static_cast<size_t>(cr) * row_bytes;
+        ggml_backend_tensor_get(out_w, stage_ptr, static_cast<size_t>(r0) * row_bytes, cbytes);
+        lg_chunk.resize(static_cast<size_t>(cr) * n_tokens);
+        ggml_context * c = ggml_init({ggml_tensor_overhead() * 16u + 4096u, nullptr, true});
+        if (!c) { err_out = "ggml_init failed for chunked external output"; ok = false; break; }
+        ggml_tensor * cw = ggml_new_tensor_2d(c, out_w->type, n_embd, cr);
+        ggml_tensor * xt = ggml_new_tensor_2d(c, GGML_TYPE_F32, n_embd, static_cast<int64_t>(n_tokens));
+        ggml_tensor * lg = ggml_mul_mat(c, cw, xt);
+        ggml_backend_buffer_t ab = ggml_backend_alloc_ctx_tensors(c, cpu_be);
+        ggml_context * gc = ggml_init({ggml_tensor_overhead() * 16u + ggml_graph_overhead() + 4096u, nullptr, true});
+        if (ab && gc) {
+            ggml_backend_tensor_set(cw, stage_ptr, 0, cbytes);
+            ggml_backend_tensor_set(xt, rn_host, 0, n_tokens * static_cast<size_t>(n_embd) * sizeof(float));
+            ggml_cgraph * gf = ggml_new_graph(gc);
+            ggml_build_forward_expand(gf, lg);
+            if (ggml_backend_graph_compute(cpu_be, gf) == GGML_STATUS_SUCCESS) {
+                ggml_backend_tensor_get(lg, lg_chunk.data(), 0, lg_chunk.size() * sizeof(float));
+                for (size_t t = 0; t < n_tokens; ++t) {
+                    std::memcpy(out_logits + t * static_cast<size_t>(n_vocab) + static_cast<size_t>(r0),
+                                lg_chunk.data() + t * static_cast<size_t>(cr),
+                                static_cast<size_t>(cr) * sizeof(float));
+                }
+            } else {
+                err_out = "chunked external output compute failed";
+                ok = false;
+            }
+        } else {
+            err_out = "chunked external output alloc failed";
+            ok = false;
+        }
+        if (gc) { ggml_free(gc); }
+        if (ab) { ggml_backend_buffer_free(ab); }
+        ggml_free(c);
+    }
+    if (stage.valid()) { pool->release(stage, cpu_be); }
+    return ok;
 }
 
 bool compute_and_extract(
@@ -128,7 +313,9 @@ bool compute_and_extract(
                 req += ggml_backend_buft_get_alloc_size(buft, t) + align;
             }
         }
-        pooled = pool->acquire(BufferClass::TempExecHost, buft, req, be, true, &err_out);
+        const BufferClass bcls = ggml_backend_buft_is_host(buft)
+            ? BufferClass::TempExecHost : BufferClass::TempExecGpu;
+        pooled = pool->acquire(bcls, buft, req, be, true, &err_out);
         if (pooled.valid() && pooled.buffer) {
             ggml_tallocr ta = ggml_tallocr_new(pooled.buffer);
             bool alloc_ok = true;
@@ -236,6 +423,12 @@ void SpecDraftRunner::free_resources() {
     pool_.destroy_all();
     if (wbuf_) { ggml_backend_buffer_free(wbuf_); wbuf_ = nullptr; }
     if (wctx_) { ggml_free(wctx_); wctx_ = nullptr; }
+    if (owns_exec_be_ && exec_be_) { ggml_backend_free(exec_be_); }
+    exec_be_ = nullptr;
+    exec_dev_ = nullptr;
+    owns_exec_be_ = false;
+    use_gpu_ = false;
+    if (ext_out_be_) { ggml_backend_free(ext_out_be_); ext_out_be_ = nullptr; }
     if (cpu_be_) { ggml_backend_free(cpu_be_); cpu_be_ = nullptr; }
     cpu_dev_ = nullptr;
     gguf_.reset();
@@ -438,6 +631,11 @@ SpecStatus SpecDraftRunner::load(
     auto set_nt = reg ? reinterpret_cast<ggml_backend_set_n_threads_t>(
         ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads")) : nullptr;
     if (set_nt) { set_nt(runner->cpu_be_, runner->cfg_.n_threads); }
+    const uint64_t scratch_est = static_cast<uint64_t>(info.n_embd) * 64u * sizeof(float);
+    detail::select_draft_backend(
+        wbytes, kv_total, scratch_est, runner->cfg_.max_draft_vram_bytes, runner->cfg_.n_threads,
+        runner->cpu_dev_, runner->cpu_be_, runner->exec_dev_, runner->exec_be_,
+        runner->use_gpu_, runner->owns_exec_be_);
 
     const size_t n_tensors = g.tensors().size() + 8u;
     runner->wctx_ = ggml_init({ggml_tensor_overhead() * n_tensors + 4096u, nullptr, true});
@@ -514,10 +712,16 @@ SpecStatus SpecDraftRunner::load(
         }
     }
 
-    runner->wbuf_ = ggml_backend_alloc_ctx_tensors(runner->wctx_, runner->cpu_be_);
+    runner->wbuf_ = ggml_backend_alloc_ctx_tensors(runner->wctx_, runner->exec_be_);
     if (!runner->wbuf_) {
         err_out = "failed to allocate draft weight buffer";
         return SpecStatus::OutOfMemory;
+    }
+    if (!runner->output_ && runner->ext_output_ &&
+        !detail::tensor_matches_backend(runner->ext_output_, runner->exec_be_) &&
+        !detail::tensor_on_host(runner->ext_output_) && runner->ext_output_->buffer) {
+        ggml_backend_dev_t odev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(runner->ext_output_->buffer));
+        if (odev) { runner->ext_out_be_ = ggml_backend_dev_init(odev, nullptr); }
     }
     for (ggml_tensor * t = ggml_get_first_tensor(runner->wctx_); t; t = ggml_get_next_tensor(runner->wctx_, t)) {
         const TensorDesc * meta = g.find_tensor(t->name);
@@ -610,7 +814,7 @@ SpecStatus SpecDraftRunner::encode_features(
     ggml_tensor * cur = info_.norm_before_fc ? detail::rms_norm_op(ctx, inp, enc_output_norm_, info_.rms_eps) : inp;
     cur = ggml_mul_mat(ctx, fc_, cur);
     std::vector<float> in_vec(target_hidden, target_hidden + n_tokens * exp_in);
-    const bool ok = detail::compute_and_extract(cpu_be_, ctx, cur, {{inp, std::move(in_vec)}}, {{cur, out_g_embd}}, err_out, &pool_);
+    const bool ok = detail::compute_and_extract(exec_be_, ctx, cur, {{inp, std::move(in_vec)}}, {{cur, out_g_embd}}, err_out, &pool_);
     ggml_free(ctx);
     if (!ok) { return SpecStatus::InternalError; }
     if (!detail::check_finite(out_g_embd, n_tokens * exp_out)) {

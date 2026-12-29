@@ -258,10 +258,101 @@ void test_dflash2_load_and_run() {
     std::filesystem::remove_all(dir);
 }
 
+void test_safe_tensor_and_backend_helpers() {
+    using namespace zwaan::native::spec::detail;
+    ensure_ggml_backends_loaded();
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_t cpu_be = cpu_dev ? ggml_backend_dev_init(cpu_dev, nullptr) : nullptr;
+    check(cpu_be != nullptr, "init cpu backend for helper tests");
+    if (!cpu_be) { return; }
+
+    // CPU-only environment selects CPU cleanly (zero VRAM impact).
+    ggml_backend_dev_t sel_dev = nullptr;
+    ggml_backend_t sel_be = nullptr;
+    bool on_gpu = true, owns_be = true;
+    const bool picked_gpu = select_draft_backend(
+        1024, 1024, 1024, 0, 2, cpu_dev, cpu_be, sel_dev, sel_be, on_gpu, owns_be);
+    check(!picked_gpu && !on_gpu && !owns_be && sel_be == cpu_be,
+          "select_draft_backend falls back cleanly to CPU when no GPU available");
+
+    ggml_context * ctx = ggml_init({ggml_tensor_overhead() * 16u + 4096u, nullptr, true});
+    ggml_tensor * unalloc = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 8);
+    ggml_tensor * emb_f32 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 8);
+    ggml_tensor * emb_q80 = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 32, 8);
+    ggml_tensor * out_f32 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 6);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, cpu_be);
+    // Keep unalloc explicitly unbacked to verify fail-closed null check.
+    unalloc->buffer = nullptr;
+    unalloc->data = nullptr;
+    check(buf != nullptr, "alloc cpu buffer for helper tests");
+    if (buf) {
+        std::vector<float> rows(32 * 8);
+        for (size_t i = 0; i < rows.size(); ++i) { rows[i] = static_cast<float>(i) * 0.05f - 2.0f; }
+        ggml_backend_tensor_set(emb_f32, rows.data(), 0, rows.size() * sizeof(float));
+
+        const ggml_type_traits * qtr = ggml_get_type_traits(GGML_TYPE_Q8_0);
+        std::vector<uint8_t> qbuf(ggml_nbytes(emb_q80));
+        qtr->from_float_ref(rows.data(), qbuf.data(), 32 * 8);
+        ggml_backend_tensor_set(emb_q80, qbuf.data(), 0, qbuf.size());
+
+        std::vector<float> wout(32 * 6);
+        for (size_t i = 0; i < wout.size(); ++i) { wout[i] = std::sin(static_cast<float>(i) * 0.13f); }
+        ggml_backend_tensor_set(out_f32, wout.data(), 0, wout.size() * sizeof(float));
+
+        check(tensor_on_host(emb_f32) && tensor_matches_backend(emb_f32, cpu_be),
+              "host tensor backend predicates true for CPU buffer");
+
+        std::vector<float> out_r;
+        std::string err;
+        const int32_t ids[2] = {2, 5};
+        check(!read_tok_embd_rows(nullptr, ids, 2, 32, out_r, err), "reject null embd tensor");
+        check(!read_tok_embd_rows(unalloc, ids, 2, 32, out_r, err), "reject unallocated embd tensor");
+        check(!read_tok_embd_rows(emb_f32, ids, 2, 16, out_r, err), "reject embd width mismatch");
+        const int32_t bad_neg[1] = {-1};
+        const int32_t bad_oob[1] = {8};
+        check(!read_tok_embd_rows(emb_f32, bad_neg, 1, 32, out_r, err), "reject negative token ID");
+        check(!read_tok_embd_rows(emb_f32, bad_oob, 1, 32, out_r, err), "reject OOB token ID");
+
+        check(read_tok_embd_rows(emb_f32, ids, 2, 32, out_r, err) && out_r.size() == 64 &&
+              std::fabs(out_r[0] - rows[2 * 32]) < 1e-6f &&
+              std::fabs(out_r[32 + 7] - rows[5 * 32 + 7]) < 1e-6f,
+              "read_tok_embd_rows matches F32 rows verbatim");
+
+        std::vector<float> q_out;
+        check(read_tok_embd_rows(emb_q80, ids, 2, 32, q_out, err) && q_out.size() == 64 &&
+              std::fabs(q_out[0] - rows[2 * 32]) < 0.05f &&
+              std::fabs(q_out[32 + 7] - rows[5 * 32 + 7]) < 0.05f,
+              "read_tok_embd_rows dequantizes Q8_0 rows accurately");
+
+        std::vector<float> rn(3 * 32, 0.0f);
+        for (size_t i = 0; i < rn.size(); ++i) { rn[i] = std::cos(static_cast<float>(i) * 0.07f); }
+        std::vector<float> lg(3 * 6, 0.0f);
+        ZwaanBufferPool pool(0);
+        check(!project_external_output(out_f32, rn.data(), 16, 3, lg.data(), cpu_be, nullptr, &pool, err),
+              "project_external_output rejects width mismatch");
+        check(project_external_output(out_f32, rn.data(), 32, 3, lg.data(), cpu_be, nullptr, &pool, err),
+              "project_external_output succeeds on host tensor: " + err);
+        float max_diff = 0.0f;
+        for (size_t t = 0; t < 3; ++t) {
+            for (size_t v = 0; v < 6; ++v) {
+                float ref = 0.0f;
+                for (size_t d = 0; d < 32; ++d) { ref += wout[v * 32 + d] * rn[t * 32 + d]; }
+                max_diff = std::max(max_diff, std::fabs(lg[t * 6 + v] - ref));
+            }
+        }
+        check(max_diff < 1e-4f, "project_external_output matches reference matmul");
+        pool.destroy_all();
+        ggml_backend_buffer_free(buf);
+    }
+    ggml_free(ctx);
+    ggml_backend_free(cpu_be);
+}
+
 } // namespace
 
 int main() {
     test_dp_path_walk();
+    test_safe_tensor_and_backend_helpers();
     test_dflash2_load_and_run();
     std::printf("RESULT test_zwaan_spec_dflash2 (VERIFIED_SYNTHETIC): %d PASS, %d FAIL\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

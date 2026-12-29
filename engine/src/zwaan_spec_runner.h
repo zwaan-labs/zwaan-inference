@@ -122,6 +122,7 @@ public:
     SpecStatus rollback_seq(int32_t seq_id, int32_t n_past, int32_t * out_pos_max, std::string & err_out);
     SpecStatus reset_seq(int32_t seq_id, std::string & err_out);
     int32_t    seq_pos_max(int32_t seq_id) const;
+    bool       using_gpu() const { return use_gpu_; }
     BufferPoolStats pool_stats() const { return pool_.stats(); }
 
 private:
@@ -162,6 +163,11 @@ private:
     std::unique_ptr<NativeGgufModel> gguf_;
     ggml_backend_dev_t               cpu_dev_ = nullptr;
     ggml_backend_t                   cpu_be_  = nullptr;
+    ggml_backend_dev_t               exec_dev_ = nullptr;
+    ggml_backend_t                   exec_be_  = nullptr;
+    ggml_backend_t                   ext_out_be_ = nullptr;
+    bool                             owns_exec_be_ = false;
+    bool                             use_gpu_      = false;
     ggml_context *                   wctx_    = nullptr;
     ggml_backend_buffer_t            wbuf_    = nullptr;
     ZwaanBufferPool                  pool_{0};
@@ -183,6 +189,30 @@ private:
 
 namespace detail {
 bool check_finite(const float * p, size_t n);
+bool tensor_on_host(const ggml_tensor * t);
+bool tensor_matches_backend(const ggml_tensor * t, ggml_backend_t be);
+bool select_draft_backend(
+    uint64_t             weight_bytes,
+    uint64_t             kv_bytes,
+    uint64_t             scratch_bytes,
+    size_t               max_draft_vram_bytes,
+    int32_t              n_threads,
+    ggml_backend_dev_t   cpu_dev,
+    ggml_backend_t       cpu_be,
+    ggml_backend_dev_t & out_dev,
+    ggml_backend_t &     out_be,
+    bool &               out_on_gpu,
+    bool &               out_owns_be);
+bool project_external_output(
+    const ggml_tensor * out_w,
+    const float *       rn_host,
+    int32_t             n_embd,
+    size_t              n_tokens,
+    float *             out_logits,
+    ggml_backend_t      cpu_be,
+    ggml_backend_t      ext_out_be,
+    ZwaanBufferPool *   pool,
+    std::string &       err_out);
 ggml_tensor * rms_norm_op(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, float eps);
 bool read_tok_embd_rows(
     const ggml_tensor *  embd_t,

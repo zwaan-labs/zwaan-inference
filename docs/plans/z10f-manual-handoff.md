@@ -2,7 +2,7 @@
 
 - **Durum:** `S2_REMEDIATION_READY_FOR_DELTA_REVIEW` (`2026-12-29`)
 - **Amaç:** Z10-Final swarm tabanlı geliştirme/doğrulama sürecinin güvenli kapatılması ve bağımsız sohbetler üzerinden manuel koordinasyonla S2 bağımsız delta incelemesi -> fiziksel SM75 doğrulama dalgası -> S3 -> owner onaylı `v0.1.0` akışına kesintisiz devam edilmesi.
-- **Kesin durum:** S2 bağımsız inceleme remediasyonu tamamlandı (`1b4f74d..a7584d4` kod/test + bu doküman commiti). Yeni Colab oturumu başlatılmadı (`0` aktif, `0.00/hr`, bütçe `1.39 / 20.00 CU`). `sprint/z10f-integrated @ 547cedc`, `docs/plans/z10f-final-audit.md` ve ZAEF worktree'lerine dokunulmadı.
+- **Kesin durum:** S2 bağımsız inceleme remediasyonu ve launch-gate mikro düzeltmeleri (`NEW-1..NEW-6`) tamamlandı (`494750c..HEAD`). Canlı Colab kontrolü (`2026-12-29`): `0` aktif oturum, `0.00/hr`, kayıtlı S0–S3 harcaması **`2.61 / 20.00 CU`** (kalan **`17.39 CU`**; canlı hesap bakiyesi `991.98 CU`, `ud35-p1` `SESSION_DEAD` sonrası `0.20 CU` gecikmeli uzlaşma/hesap farkı not edildi). `sprint/z10f-integrated @ 547cedc`, `docs/plans/z10f-final-audit.md` ve ZAEF worktree'lerine dokunulmadı.
 
 ---
 
@@ -20,9 +20,9 @@
 - **Yerel CPU/offline doğrulama (tümü exit 0, termal yasak nedeniyle `-j2`):** `test_zwaan_recurrent_tx` `284/0`, `test_zwaan_hybrid_split_batch` `ALL PASSED`, `test_zwaan_spec_sidecar` `175/0`, `test_zwaan_spec_dflash2` `129/0`, `test_zwaan_spec_controller` `81/0`, `test_zwaan_z4_architectures` `150/0`, `test_zwaan_z8_arch_expansion` `70/0`, `test_zwaan_arch_dense_moe_expanded` `841/0`, `test_zwaan_arch_dsub4_internal` `401/0`, `test_zwaan_arch_zero_abi` `184/0`, `test_zwaan_ext_c99_abi` `PASS`, `z5_native_bench` derlendi, `pytest tests/test_colab_s1_harness.py` `18 passed`, 3 Python `--self-test` `PASS`, `S1_PROBE_CPP` `-Wall -Wextra -Werror` temiz.
 - **Değişmezler:** Core ABI `47`, ext ABI `57`, `ldd` temiz (0 `libllama`/`libgomp`), `git diff 1b4f74d..HEAD -- include/` `0` byte, `engine/cmake/ggml_substrate` diff `0` byte, `engine/patches/` yok (`1579b02`), dokunulan en uzun dosya `991L` (`zwaan_qwen2_create.cpp`).
 - **Çalıştırılmayanlar / kalan fiziksel kapılar:** Yerel termal yasak nedeniyle tam Release+ASan/UBSan/TSan suite ve yerel GPU koşusu yapılmadı. Fiziksel Colab SM75 dalgası (1: Qwen4 L=1..6 ablation & first-diverging-layer, 2: gerçek EC-aktif hybrid split, 3: LFM3 DFlash2, 4: Qwen3 EAGLE-3, 5: Qwen4 DFlash2 recurrent rollback, 6: Gemma 4 E2B+Assistant ve 26B regresyon, 7: UD3.5 IQ3_XXS/Q4_K_M/Q4_K_XL eşlenmiş 64-tok, 8: `--mode sched_lifecycle`, 9: adaptive 128–256 tok >=3 trial) bağımsız delta incelemesi GO sonrasında çalıştırılmalıdır.
-- **Gemma 4 26B pin notu:** `gemma-4-26B_q4_0-it.gguf` şu an yalnızca yerel `scratch/models/` altında envanterlenmiştir (Colab indirmesi için sabit HF repo/rev/SHA pin'i henüz manifeste eklenmemiştir).
-- **Hazır yeni lifecycle komutu (çalıştırılmadı):**
-  `python3 -u tools/validation/colab_z10f_s1_spec_ud35.py --host-launch --mode sched_lifecycle --companions lfm3_dflash2 --max-new 32 --repeats 3 --prior-cu-spent 1.39 --max-cu-session 0.85 --total-cu-ceiling 20.0 --max-wait-s 1200 --session zwaan-z10f-sched-sm75 --gpu T4`
+- **Gemma 4 26B pin notu:** `google/gemma-4-26B-A4B-it-qat-q4_0-gguf @ d1c082be9cf3c8a514acf63b8761f4b41935842e` (`gemma-4-26B_q4_0-it.gguf`, `14439363584` B, SHA-256 `3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d`, kamuya açık/ungated) doğrulandı ve `GEMMA4_26B_PIN` olarak manifeste eklendi.
+- **Hazır yeni lifecycle komutu:**
+  `python3 -u tools/validation/colab_z10f_s1_spec_ud35.py --host-launch --mode sched_lifecycle --companions lfm3_dflash2,qwen4_dflash2 --max-new 32 --repeats 3 --prior-cu-spent 2.61 --max-cu-session 1.5 --total-cu-ceiling 20.0 --max-wait-s 1500 --session zwaan-z10f-s2-sm75 --gpu T4`
   *(Tüm `--host-launch` çağrıları `check_active_sessions_for_conflict` ile ZAEF/aktif Colab oturumlarını kontrol eder.)*
 
 ---
@@ -33,7 +33,7 @@
 | --- | --- | --- | ---: | --- |
 | `/home/zwannfrederick/Masaüstü/Sektor/Coding/mamba fix` | `faz0/engine-pivot` | `5000a2eed85138e5e2907d35a213089672c4069f` | `6` | Kök repo dokunulmadı (`6` eski izlenmeyen girdi: `--cpu`, `--gpu`, `.vscode/`, `s1`, `sessions`, `usage`). |
 | `wt-zwaan-z10f-integrated` | `sprint/z10f-integrated` | `547cedca2d303735fd8f85c3656b7bc4ca78b09f` | `0` | **IMMUTABLE F10v4 checkpoint.** `docs/plans/z10f-final-audit.md` (`127L`, `CONDITIONAL GO`). `origin/main @ b9894d9c` üstüne `163`, `e5c3b3f` üstüne `133`, `1dd2329` üstüne `71` doğrusal commit. |
-| `wt-zwaan-z10f-spec` | `sprint/z10f-spec-closure` | `715e9d03712f5cc024c744ef779956e540a27b6b` (+ bu rapor commiti) | `0` | **Aktif S0–S3 kapanış dalı.** `547cedc` üstüne `14/14` bağımsız `@verifier` PASS doğrusal commit. `engine` tree SHA: `06be1afbdddd652fe6c74100d9d43dda8887723a`. |
+| `wt-zwaan-z10f-spec` | `sprint/z10f-spec-closure` | `494750c68e8ab756bf989cb58c44022c87aa43a6` (+ launch-gate commiti) | `0` | **Aktif S0–S3 kapanış dalı.** `547cedc` üstüne S0+S1+S2 remediasyon commitleri (`engine` tree `b4fc4f70` -> launch-gate). |
 | `wt-zwaan-z10f-colab` | `sprint/z10f-colab` | `daca6420e683d46e6d4197fa2924b2b3ee023635` | `0` | **2 adet henüz entegre edilmemiş commit içerir** (aşağıya bakın). |
 | `wt-zwaan-z10f-arch-dense` | `sprint/z10f-arch-dense` | `b70ea8f6ac1f5964694c18984aee6864cfd726dd` | `0` | `git cherry`: `sprint/z10f-spec-closure` içinde `0` eksik commit. |
 | `wt-zwaan-z10f-arch-hybrid` | `sprint/z10f-arch-hybrid` | `fac3680a6e45927a663a814e89370e53d9b5fa4d` | `0` | `git cherry`: `0` eksik commit. |
@@ -170,7 +170,7 @@ Tüm 14 commit'in ortak kapıları: `REL_WARNINGS=0`, `ASAN_WARNINGS=0`, `nm_eng
 
 ## 5. S1 Batch 2 Hazır Harness, Komutlar, Model Pinleri ve Ablation Matrisi
 
-- **Harness dosyaları:** `tools/validation/colab_z10f_s1_{manifests,probes,spec_ud35}.py`, `tests/test_colab_s1_harness.py` (not: `f1fab686` heartbeat düzeltmesi `sprint/z10f-colab` üzerinde — Batch 2 öncesi `f1fab686` + `daca6420` doğrulayıp `sprint/z10f-spec-closure` dalına cherry-pick edin).
+- **Harness dosyaları:** `tools/validation/colab_z10f_s1_{manifests,probe_src,probes,spec_ud35}.py`, `colab_z10f_s2_modes.py`, `tests/test_colab_s1_harness.py` (not: `sprint/z10f-colab` üzerindeki `f1fab686` ve `daca6420` commitleri `8085531` + `f0867b5` + `a7584d4` ile zaten kapsanıp aşıldığından cherry-pick gerekmez).
 - **Önemli P3 ölçüm uyarısı (`#507`):** `ZWAAN_PARITY_TRACE_LAYERS=1` çıktısındaki `out_l2` tüm `nt` token toplamıdır (`L=5` vs `L=1` arasında `~sqrt(5)` ölçeklenir). Parity için `topk` eşitliğini veya eşlenmiş `nt` altında `hybrid_split=1` vs `0` karşılaştırmasını kullanın.
 
 ### 5.1 Sabitlenmiş Model Revizyonları ve Hash'ler
@@ -206,17 +206,17 @@ WT="/home/zwannfrederick/Masaüstü/Sektor/Coding/mamba fix/scratch/wt-zwaan-z10
 # 1) Qwen4 ablation_parity (D2D xfer_us düşüşü, run_batch sayaçları, ilk ayrışan katman il)
 python3 -u "$WT/tools/validation/colab_z10f_s1_spec_ud35.py" --host-launch \
   --mode ablation_parity \
-  --prior-cu-spent 1.39 --max-cu-session 1.5 --total-cu-ceiling 20.0 --max-wait-s 1500 \
-  --repo "$WT" --out-dir "/home/zwannfrederick/Masaüstü/Sektor/Coding/mamba fix/scratch/z10f-results/colab-sm75-s1-ablation" \
-  --session zwaan-z10f-s1-ablation-sm75 --gpu T4 --poll-s 15
+  --prior-cu-spent 2.61 --max-cu-session 1.5 --total-cu-ceiling 20.0 --max-wait-s 1500 \
+  --repo "$WT" --out-dir "/home/zwannfrederick/Masaüstü/Sektor/Coding/mamba fix/scratch/z10f-results/colab-sm75-s2-closure/wave1-ablation" \
+  --session zwaan-z10f-s2-sm75 --gpu T4 --poll-s 15 --keep-session --keep-models
 
-# 2) UD3.5 eşlenmiş llama.cpp 1579b02 benchmark (--prior-cu-spent değerini 1. koşu sonrası güncelleyin)
+# 2) UD3.5 eşlenmiş llama.cpp 1579b02 benchmark (--prior-cu-spent değerini önceki koşu sonrası güncelleyin)
 python3 -u "$WT/tools/validation/colab_z10f_s1_spec_ud35.py" --host-launch \
   --mode ud35_matched \
-  --ud35-variants ud_q4_k_m_3260a77d,ud_iq3_xxs_e1bd2361,ud_q4_k_xl_e1bd2361 \
-  --prior-cu-spent 2.89 --max-cu-session 2.0 --total-cu-ceiling 20.0 --max-wait-s 1500 \
-  --repo "$WT" --out-dir "/home/zwannfrederick/Masaüstü/Sektor/Coding/mamba fix/scratch/z10f-results/colab-sm75-s1-ud35" \
-  --session zwaan-z10f-s1-ud35-sm75 --gpu T4 --poll-s 15
+  --ud35-variants ud_q4_k_m_3260a77d \
+  --prior-cu-spent 2.61 --max-cu-session 2.0 --total-cu-ceiling 20.0 --max-wait-s 1500 \
+  --repo "$WT" --out-dir "/home/zwannfrederick/Masaüstü/Sektor/Coding/mamba fix/scratch/z10f-results/colab-sm75-s2-closure/wave4a-q4km" \
+  --session zwaan-z10f-s2-sm75 --gpu T4 --poll-s 15 --reuse-session --keep-session --keep-models
 ```
 
 *(Not: `--dry-run` önce ağ/CU harcamadan doğrulama için kullanılabilir. Her koşu sonrası canlı `colab sessions` / `colab usage` ile `0.00/hr` kontrolü yapın.)*
@@ -256,7 +256,7 @@ python3 -u "$WT/tools/validation/colab_z10f_s1_spec_ud35.py" --host-launch \
 
 ## 8. Colab Bütçesi, Termal Yasak ve Remote Kısıtlar
 
-- **Colab CU muhasebesi:** Önceki F1 `9.86 CU` + S1 Batch 1 `1.39 CU` (`0.67 + 0.29 + 0.43`) = **`11.25 CU`** kümülatif. Final bakiye: **`993.40 CU`** (`0.00` delayed settle). S0–S3 kapanış tavanı: **`20.00 CU`** (**`1.39 CU` harcandı / `18.61 CU` kaldı**; tavan üst sınırdır, harcama hedefi değildir, aşmadan önce onay alın). Canlı kontrol (`2026-12-29T12:09+03:00`): `No active sessions found on server.`, `Active assignments: 0`, `Usage rate: 0.00/hr`.
+- **Colab CU muhasebesi:** Önceki F1 `9.86 CU` + kayıtlı S0–S3 `cu_accounting.json` toplamı **`2.61 CU`** (`0.67 + 0.29 + 0.43 + 0.50 + 0.72 + 0.00`, `994.79 -> 992.18`). Canlı bakiye (`2026-12-29`): **`991.98 CU`** (`ud35-p1` `SESSION_DEAD` sonrası `0.20 CU` gecikmeli uzlaşma/hesap farkı not edildi). S0–S3 kapanış tavanı: **`20.00 CU`** (**`2.61 CU` kayıtlı harcama / `17.39 CU` kaldı**; tavan üst sınırdır, harcama hedefi değildir, aşmadan önce onay alın). Canlı kontrol: `No active sessions found on server.`, `Active assignments: 0`, `Usage rate: 0.00/hr`.
 - **Termal yasak:** Fiziksel soğutma bakımı doğrulanana kadar yerel RTX 3050 Ti üzerinde ağır CPU/GPU benchmark **YASAK**.
 - **Raporlama ve dürüstlük:** Colab = `COLAB_INDEPENDENT_HW` (`is_rtx_3050_ti: false`); rakip üstünlük iddiası yok; `100 tok/s` araştırma hedefidir; model/donanım bazlı performans hardcode'u yok; tolerans gevşeterek hata gizlemek yok; sentetik kanıtı gerçek model desteği diye sunmak yok.
 - **Git & remote kısıtları:** Doğrusal geçmiş, `0` `Co-Authored-By`, `main` merge/push/bump/tag/release/PyPI/issue-kapatma/remote branch silme/Z-Reset **sahip onayı olmadan yasak**. Her senkronizasyonda Project #2 `views/1`, `views/2`, `views/3` güncellenir (`Auto-close issue` kapalı).

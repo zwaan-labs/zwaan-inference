@@ -26,10 +26,12 @@ S1_MODES: tuple[str, ...] = (
     "adaptive_matrix",
     "muse_glimmer",
     "sched_lifecycle",
+    "gemma4_26b",
+    "sanitizer_gate",
 )
 
 TOTAL_CLOSURE_CU_CEILING = 20.00
-DEFAULT_PRIOR_CU_SPENT = 9.86
+DEFAULT_PRIOR_CU_SPENT = 2.61
 DEFAULT_MAX_CU_SESSION = 0.85
 HARD_MAX_CU_SESSION = 3.00
 DEFAULT_MAX_WAIT_S = 1200
@@ -147,6 +149,20 @@ MUSE_GLIMMER_PIN: dict[str, Any] = {
     "gguf_arch": "muse-glimmer",
     "target": {"repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF", "rev": "3fd47b689ebdc2e160b537717cae869a85e1811a", "path": "Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf", "filename": "Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf", "size_bytes": 13_124_419_872, "expected_sha256": None},
     "optional_draft": {"repo": "ggml-org/Muse-Glimmer-1.5-30B-GGUF", "rev": "4d7120d7c9272fb8b6a99856c30d1a551dcbc2aa", "path": "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf", "filename": "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf", "size_bytes": 1_573_620_736, "expected_sha256": None},
+}
+
+# Verified unauthenticated public HF pin matching local scratch/models/gemma-4-26B_q4_0-it.gguf (2026-12-29).
+GEMMA4_26B_PIN: dict[str, Any] = {
+    "key": "gemma4_26b_qat_q4_0",
+    "gguf_arch": "gemma4",
+    "target": {
+        "repo": "google/gemma-4-26B-A4B-it-qat-q4_0-gguf",
+        "rev": "d1c082be9cf3c8a514acf63b8761f4b41935842e",
+        "path": "gemma-4-26B_q4_0-it.gguf",
+        "filename": "gemma-4-26B_q4_0-it.gguf",
+        "size_bytes": 14_439_363_584,
+        "expected_sha256": "3eca3b8f6d7baf218a7dd6bba5fb59a56ee25fe2d567b6f5f589b4f697eca51d",
+    },
 }
 
 S1_WORKLOADS: dict[str, str] = dict(PHASE_D_WORKLOADS)

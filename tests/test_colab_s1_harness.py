@@ -43,6 +43,10 @@ def test_sha_pins_and_s0c_sizes() -> None:
     assert man.S1_COMPANION_PAIRS["qwen4_dflash2"]["draft"]["expected_sha256"] == "6105d5449d575c797247cd624b72fe8c36f5507d371285ce1036a902edb8b4ca"
     assert man.MUSE_GLIMMER_PIN["target"]["rev"] == "3fd47b689ebdc2e160b537717cae869a85e1811a"
     assert man.MUSE_GLIMMER_PIN["optional_draft"]["rev"] == "4d7120d7c9272fb8b6a99856c30d1a551dcbc2aa"
+    assert man.HEX40_RE.match(man.GEMMA4_26B_PIN["target"]["rev"])
+    assert man.GEMMA4_26B_PIN["target"]["size_bytes"] == 14_439_363_584
+    assert man.HEX64_RE.match(man.GEMMA4_26B_PIN["target"]["expected_sha256"])
+    assert man.DEFAULT_PRIOR_CU_SPENT == pytest.approx(2.61)
 
 
 def test_budget_validation_enforces_ceilings() -> None:
@@ -440,3 +444,131 @@ def test_p2_4_trace_collision_and_sec6_session_conflict() -> None:
     assert drv.check_active_sessions_for_conflict("No active sessions found on server.\n", "s1") == []
     assert drv.check_active_sessions_for_conflict("zaef-l4-train  RUNNING  L4\n", "s1") == ["zaef-l4-train"]
     assert "run_sched_lifecycle" in prb.S1_PROBE_CPP and "sched_lifecycle" in man.S1_MODES
+
+
+def test_new1_llama_ref_extra_files_and_lbuild_invalidation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import hashlib
+
+    def _mk_work(name: str, cuda_bytes: bytes) -> tuple[Path, Path]:
+        w = tmp_path / name
+        gd = w / "ggml_backend"
+        lb = w / "build_llama_ref" / "bin"
+        gd.mkdir(parents=True)
+        lb.mkdir(parents=True)
+        (gd / "libggml-cuda.so").write_bytes(cuda_bytes)
+        return w, gd
+
+    builds: list[str] = []
+    lbin_fake = tmp_path / "s1_llama_ref"
+    fp_fake = tmp_path / "s1_llama_ref.fp.json"
+    orig_path = prb.Path
+
+    def _fake_path(p: object) -> Path:
+        if str(p) == "/tmp/s1_llama_ref":
+            return lbin_fake
+        if str(p) == "/tmp/s1_llama_ref.fp.json":
+            return fp_fake
+        if str(p) == "/tmp/s1_llama_ref.cpp":
+            return tmp_path / "s1_llama_ref.cpp"
+        return orig_path(str(p))
+
+    monkeypatch.setattr(prb, "Path", _fake_path)
+
+    def _fake_run_hb(cmd: list[str], **kw: object) -> None:
+        if cmd[0] == "cmake" and "-B" in cmd:
+            b = Path(cmd[cmd.index("-B") + 1]) / "bin"
+            b.mkdir(parents=True, exist_ok=True)
+            (b / "libllama.so").write_bytes(b"llama-" + str(b).encode())
+            builds.append(str(b))
+        elif cmd[0] == "g++":
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"elf-" + str(len(builds)).encode())
+
+    orig_ver = prb.verify_llama_ref_runtime_libs
+    monkeypatch.setattr(prb, "run_cmd_with_output_hb", _fake_run_hb)
+    monkeypatch.setattr(prb, "verify_llama_ref_runtime_libs", lambda lb, lbb: (lbb / "libllama.so").is_file() and lb.is_file())
+    hw = {"cpu_isa": {"avx2": True, "fma": True, "f16c": True, "avx512f": True, "avx512bw": True, "avx512vl": True}, "gxx_version": "g++ 13", "logical_cpus": 2}
+    wa, gda = _mk_work("workA", b"cuda-A")
+    wb, gdb = _mk_work("workB", b"cuda-B")
+
+    prb.build_llama_ref_once(wa, gda, hw)
+    assert len(builds) == 1
+    prb.build_llama_ref_once(wa, gda, hw)
+    assert len(builds) == 1  # cache hit
+    # Missing dependency invalidates cache.
+    (wa / "build_llama_ref/bin/libllama.so").unlink()
+    prb.build_llama_ref_once(wa, gda, hw)
+    assert len(builds) == 2
+    # Changed dependency invalidates cache.
+    (wa / "build_llama_ref/bin/libggml-cuda.so").write_bytes(b"tampered")
+    prb.build_llama_ref_once(wa, gda, hw)
+    assert len(builds) == 3
+    # A -> B -> A work-dir switch invalidates cache.
+    prb.build_llama_ref_once(wb, gdb, hw)
+    assert len(builds) == 4
+    prb.build_llama_ref_once(wa, gda, hw)
+    assert len(builds) == 5
+
+    # Runtime ldd guard rejects libllama.so resolved outside lbuild_bin.
+    monkeypatch.setattr(prb, "Path", orig_path)
+    monkeypatch.setattr(prb, "verify_llama_ref_runtime_libs", orig_ver)
+    want_bin = wa / "build_llama_ref/bin"
+    wrong_bin = wb / "build_llama_ref/bin"
+    (wrong_bin / "libllama.so").write_bytes(b"x")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout=f"\tlibllama.so => {wrong_bin / 'libllama.so'} (0x1)\n"))
+    assert prb.verify_llama_ref_runtime_libs(lbin_fake, want_bin) is False
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout=f"\tlibllama.so => {want_bin / 'libllama.so'} (0x1)\n"))
+    assert prb.verify_llama_ref_runtime_libs(lbin_fake, want_bin) is True
+    assert hashlib.sha256(b"x").hexdigest()  # keep import used
+
+
+def test_new3_sched_lifecycle_gating_and_qwen4_pair() -> None:
+    good_sum = {
+        "abort_cb_preserved": True, "recreation_proved": True,
+        "cuda_graph_reuse_recovered": True, "steady_vram_drift_mib": 4.0,
+    }
+    good_cyc = [{"cycle": 0, "exact_spec": True, "exact_post": True, "fallback_events": 0, "draft_proposals": 12, "graph_reuses_post": 10}]
+    assert drv.classify_sched_lifecycle_pair(0, good_sum, good_cyc)[0] is True
+    assert drv.classify_sched_lifecycle_pair(0, good_sum, [{**good_cyc[0], "fallback_events": 1}])[0] is False
+    assert drv.classify_sched_lifecycle_pair(0, good_sum, [{**good_cyc[0], "draft_proposals": 0}])[0] is False
+    assert drv.classify_sched_lifecycle_pair(0, {**good_sum, "abort_cb_preserved": False}, good_cyc)[0] is False
+    assert drv.classify_sched_lifecycle_pair(0, {**good_sum, "recreation_proved": False}, good_cyc)[0] is False
+    assert drv.classify_sched_lifecycle_pair(0, {**good_sum, "cuda_graph_reuse_recovered": False}, good_cyc)[0] is False
+    assert drv.classify_sched_lifecycle_pair(0, {**good_sum, "steady_vram_drift_mib": 80.0}, good_cyc)[0] is False
+    assert drv.classify_sched_lifecycle_pair(0, good_sum, [{**good_cyc[0], "graph_reuses_post": 0}])[0] is False
+
+    script = str(VAL_DIR / "colab_z10f_s1_spec_ud35.py")
+    dr = subprocess.run([sys.executable, script, "--mode", "sched_lifecycle", "--companions", "lfm3_dflash2,qwen4_dflash2", "--dry-run"], text=True, capture_output=True, check=False)
+    assert dr.returncode == 0
+    pairs = json.loads(dr.stdout)["selected"]["pairs"]
+    assert [p["key"] for p in pairs] == ["lfm3_dflash2", "qwen4_dflash2"]
+
+
+def test_new4_new5_and_reuse_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import colab_z10f_qwen4_t4 as q4t
+
+    monkeypatch.setattr(q4t, "_run_proc_with_progress_hb", lambda *a, **kw: (0, json.dumps({"status": "OK", "gen_tokens": [1, 2], "cold_gen_tokens": [1, 3]}), ""))
+    row = q4t._run_llama_ref_row(tmp_path / "lref", {}, tmp_path / "m.gguf", 512, 64, 2, 0, [1, 2], None, cold_tokens=[1, 3], hb_path=tmp_path / "hb.json")
+    assert "zwaan_cold_vs_llama_cold_parity" in row and "cold_vs_warm_parity" not in row
+    assert row["zwaan_cold_vs_llama_cold_parity"]["full_sequence_exact_vs_llama"] is True
+
+    # NEW-5: missing stderr log on EC+split group still emits unproved hybrid_split_proof -> PARTIAL.
+    monkeypatch.setattr(drv, "_download_variant", lambda *a, **kw: (tmp_path / "m.gguf", [{"status": "OK"}]))
+
+    def _fake_sub(cmd: list[str], **kw: object) -> int:
+        if "--save-tokens" in cmd:
+            Path(cmd[cmd.index("--save-tokens") + 1]).write_text("1\n1\n1\n1\n1\n1\n1\n1\n1\n", encoding="utf-8")
+        if "--save-l1" in cmd:
+            Path(cmd[cmd.index("--save-l1") + 1]).write_bytes(b"\x00" * 16)
+        return 0
+
+    monkeypatch.setattr(drv, "run_subproc_with_file_hb", _fake_sub)
+    res: dict = {"downloads": {}}
+    drv._run_mode_ablation(tmp_path, tmp_path / "p", {}, 2, tmp_path / "rows.jsonl", tmp_path / "out.json", res)
+    assert res["status"] == "PARTIAL"
+    assert res["hybrid_split_proof"]["gpu_ec_split1_rp1_fa01"]["proved"] is False
+    assert res["hybrid_split_proof"]["trace_ec_split1_fa1"]["proved"] is False
+
+    # --reuse-session conflict checks.
+    assert drv.check_active_sessions_for_conflict("s2  RUNNING  T4\n", "s2", allow_existing_target=True) == []
+    assert drv.check_active_sessions_for_conflict("zaef-l4  RUNNING  L4\ns2  RUNNING  T4\n", "s2", allow_existing_target=True) == ["zaef-l4"]
+    assert drv.check_active_sessions_for_conflict("No active sessions found on server.\n", "s2", allow_existing_target=True) == ["s2(missing_for_reuse)"]

@@ -385,7 +385,7 @@ def _run_llama_ref_row(pbin: Path, lenv: dict[str, str], model_p: Path, ctx_len:
         **compare_greedy_tokens(warm_tokens, ll_row.get("gen_tokens")),
     }
     if ll_cold_toks is not None:
-        extra["cold_vs_warm_parity"] = compare_greedy_tokens(cold_tokens, ll_cold_toks)
+        extra["zwaan_cold_vs_llama_cold_parity"] = compare_greedy_tokens(cold_tokens, ll_cold_toks)
         extra["llama_cold_vs_warm_parity"] = compare_greedy_tokens(ll_cold_toks, ll_row.get("gen_tokens"))
     ll_row.update(extra)
     return ll_row

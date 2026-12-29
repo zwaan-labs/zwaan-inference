@@ -40,6 +40,10 @@ from colab_z10f_s1_probes import (  # noqa: E402
     parse_layer_trace_diff, parse_s1_rows, parse_split_timers_stderr,
     run_cmd_with_output_hb, run_subproc_with_file_hb, verify_hybrid_split_proof,
 )
+from colab_z10f_s2_modes import (  # noqa: E402
+    ASAN_TARGETS, TSAN_TARGETS, run_mode_gemma4_26b, run_mode_sanitizer_gate,
+)
+from colab_z10f_s1_manifests import GEMMA4_26B_PIN  # noqa: E402
 
 RESULT_FILENAME = "s1_result.json"
 ROWS_FILENAME = "s1_rows.jsonl"
@@ -56,15 +60,19 @@ UPLOAD_MODULES: tuple[str, ...] = (
     "colab_z10b_worker.py", "colab_z10f_real_models.py", "colab_z10f_ref_parity.py",
     "colab_z10f_wave3.py", "colab_z10f_qwen4_probes.py", "colab_z10f_qwen4_t4.py",
     "colab_z10f_phase_d_bench.py", "colab_z10f_phase_d_spec.py",
-    "colab_z10f_s1_manifests.py", "colab_z10f_s1_probes.py", "colab_z10f_s1_spec_ud35.py",
+    "colab_z10f_s1_manifests.py", "colab_z10f_s1_probe_src.py",
+    "colab_z10f_s1_probes.py", "colab_z10f_s2_modes.py", "colab_z10f_s1_spec_ud35.py",
 )
 
 
-def check_active_sessions_for_conflict(sessions_output: str, target_session: str) -> list[str]:
+def check_active_sessions_for_conflict(
+    sessions_output: str, target_session: str, *, allow_existing_target: bool = False,
+) -> list[str]:
     text = (sessions_output or "").strip()
     if not text or "no active sessions" in text.lower():
-        return []
+        return [f"{target_session}(missing_for_reuse)"] if allow_existing_target else []
     conflicts: list[str] = []
+    saw_target = False
     for raw in text.splitlines():
         ln = raw.strip()
         if not ln or ln.startswith(("---", "===", "Session", "NAME", "ID")):
@@ -75,7 +83,11 @@ def check_active_sessions_for_conflict(sessions_output: str, target_session: str
         if tok != target_session:
             conflicts.append(tok)
         else:
-            conflicts.append(f"{tok}(already_active)")
+            saw_target = True
+            if not allow_existing_target:
+                conflicts.append(f"{tok}(already_active)")
+    if allow_existing_target and not saw_target and not conflicts:
+        conflicts.append(f"{target_session}(missing_for_reuse)")
     return conflicts
 
 
@@ -207,9 +219,10 @@ def _download_variant(
     return first, meta
 
 
-def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, rows_p: Path, out_p: Path, res: dict[str, Any]) -> None:
+def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, rows_p: Path, out_p: Path, res: dict[str, Any], *, keep_models: bool = False) -> None:
     hb_p = work / "closure_hb.json"
-    model_p, dl_meta = _download_variant("ud_q4_k_m_3260a77d", work / "models/ud_q4_k_m", hb_path=hb_p, hb_prefix="ablation_dl")
+    shared_dir = (work / "models/_shared_shards") if keep_models else None
+    model_p, dl_meta = _download_variant("ud_q4_k_m_3260a77d", work / "models/ud_q4_k_m", hb_path=hb_p, hb_prefix="ablation_dl", shared_cache_dir=shared_dir)
     res["downloads"]["ud_q4_k_m_3260a77d"] = dl_meta
     if model_p is None:
         res["status"] = "DOWNLOAD_FAILED"; _write_atomic(out_p, res); return
@@ -242,14 +255,13 @@ def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, r
                 stderr_path=se_p, watch_paths=(rows_p, se_p), timeout_s=grp_timeout,
             )
             res["ablation_rc"][g["grp"]] = rc
-            if se_p.is_file():
-                se_txt = se_p.read_text(encoding="utf-8", errors="replace")
-                res["hybrid_split_timers"][g["grp"]] = parse_split_timers_stderr(se_txt)
-                res["effective_ec"][g["grp"]] = parse_expert_cache_runtime_stderr(se_txt)
-                if g["ec_mode"] != "off" and g["hybrid_split"] == "1":
-                    res["hybrid_split_proof"][g["grp"]] = verify_hybrid_split_proof(
-                        res["hybrid_split_timers"][g["grp"]], res["effective_ec"][g["grp"]],
-                    )
+            se_txt = se_p.read_text(encoding="utf-8", errors="replace") if se_p.is_file() else ""
+            res["hybrid_split_timers"][g["grp"]] = parse_split_timers_stderr(se_txt)
+            res["effective_ec"][g["grp"]] = parse_expert_cache_runtime_stderr(se_txt)
+            if g["ec_mode"] != "off" and g["hybrid_split"] == "1":
+                res["hybrid_split_proof"][g["grp"]] = verify_hybrid_split_proof(
+                    res["hybrid_split_timers"][g["grp"]], res["effective_ec"][g["grp"]],
+                )
             res["parsed"] = parse_s1_rows(rows_p); _write_atomic(out_p, res)
             if idx == 0 and (rc != 0 or not tok_p.is_file() or not ref_l1.is_file() or ref_l1.stat().st_size == 0):
                 res["status"] = "FAIL"
@@ -257,7 +269,6 @@ def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, r
                 res["ablation_status_breakdown"] = {"passed_groups": [], "failed_groups": [g["grp"]], "unproved_hybrid_splits": [], "failed_traces": []}
                 _write_atomic(out_p, res)
                 return
-        # Targeted token-0 L=1 vs L=5 layer_trace diffs across monolithic and EC-active hybrid split.
         for label, ec_mode, ec_slots, hs, fa in TRACE_LABELS:
             tr_p, tr_j = work / f"s1_trace_{label}.log", work / f"s1_trace_{label}.jsonl"
             tr_j.unlink(missing_ok=True)
@@ -272,28 +283,28 @@ def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, r
                 tcmd, hb_path=hb_p, phase=f"ablation_trace_{label}", env=tenv,
                 stderr_path=tr_p, watch_paths=(tr_j, tr_p), timeout_s=240,
             )
-            if tr_p.is_file():
-                tr_txt = tr_p.read_text(encoding="utf-8", errors="replace")
-                res["layer_trace_diffs"][label] = parse_layer_trace_diff(tr_txt, target_nt=5)
-                res["layer_trace_timers"][label] = parse_split_timers_stderr(tr_txt)
-                res["layer_trace_effective_ec"][label] = parse_expert_cache_runtime_stderr(tr_txt)
-                if ec_mode != "off" and hs == "1":
-                    res["hybrid_split_proof"][f"trace_{label}"] = verify_hybrid_split_proof(
-                        res["layer_trace_timers"][label], res["layer_trace_effective_ec"][label],
-                        res["layer_trace_diffs"][label], target_nt=5,
-                    )
+            tr_txt = tr_p.read_text(encoding="utf-8", errors="replace") if tr_p.is_file() else ""
+            res["layer_trace_diffs"][label] = parse_layer_trace_diff(tr_txt, target_nt=5)
+            res["layer_trace_timers"][label] = parse_split_timers_stderr(tr_txt)
+            res["layer_trace_effective_ec"][label] = parse_expert_cache_runtime_stderr(tr_txt)
+            if ec_mode != "off" and hs == "1":
+                res["hybrid_split_proof"][f"trace_{label}"] = verify_hybrid_split_proof(
+                    res["layer_trace_timers"][label], res["layer_trace_effective_ec"][label],
+                    res["layer_trace_diffs"][label], target_nt=5,
+                )
             _write_atomic(out_p, res)
     finally:
         ref_l1.unlink(missing_ok=True)
         tok_p.unlink(missing_ok=True)
-        shutil.rmtree(work / "models/ud_q4_k_m", ignore_errors=True)
+        if not keep_models:
+            shutil.rmtree(work / "models/ud_q4_k_m", ignore_errors=True)
     res["status"], res["ablation_status_breakdown"] = classify_ablation_status(
         res["ablation_rc"], res["hybrid_split_proof"], res["layer_trace_rc"],
     )
 
 
 def _run_mode_ud35(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv: dict[str, str], hw: dict[str, Any],
-                   thr: int, variant_keys: list[str], out_p: Path, res: dict[str, Any], *, ud35_gen: int = 64) -> None:
+                   thr: int, variant_keys: list[str], out_p: Path, res: dict[str, Any], *, ud35_gen: int = 64, keep_models: bool = False) -> None:
     if ud35_gen < 1:
         raise ValueError(f"ud35_gen must be >= 1 (got {ud35_gen})")
     hb_p = work / "closure_hb.json"
@@ -353,9 +364,11 @@ def _run_mode_ud35(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv: dic
             vrec["time_to_completion_ms"] = round(sum(float(e.get("total_us", 0)) for e in checked) / 1000.0, 3)
             vrec["task_accuracy"] = (sum(1 for e in checked if e.get("passed")) / len(checked)) if checked else None
             res["native_metrics"]["variants"][vk] = vrec; _write_atomic(out_p, res)
-            shutil.rmtree(mdir, ignore_errors=True)
+            if not (keep_models and vk == "ud_q4_k_m_3260a77d"):
+                shutil.rmtree(mdir, ignore_errors=True)
     finally:
-        shutil.rmtree(shared_dir, ignore_errors=True)
+        if not keep_models:
+            shutil.rmtree(shared_dir, ignore_errors=True)
     res["status"], res["native_metrics"]["status_breakdown"] = classify_ud35_status(res["native_metrics"]["variants"])
 
 
@@ -373,29 +386,33 @@ def _summarize_row_slice(rows_p: Path, start_idx: int) -> dict[str, int]:
     nat_ref = {r["workload"]: r.get("tokens") for r in runs if r.get("arm") == "native_off" and r.get("rep") == 0 and r.get("rc") == 0}
     unexp = sum(1 for r in runs if r.get("arm") != "native_mtp_force" and r.get("rc", 0) != 0)
     mm = sum(1 for r in runs if r.get("rc") == 0 and "rep" in r and r.get("workload") in nat_ref and r.get("tokens") != nat_ref[r["workload"]])
+    cc = [r for r in rows if r.get("type") == "companion_checks"]
+    cc_fail = sum(1 for r in cc if not (r.get("chunked_prefill_exact") and r.get("stop_multiturn_exact") and r.get("post_rollback_native_exact")))
     return {
         "load_fails": sum(1 for r in rows if r.get("type") == "load_fail"),
         "fatals": sum(1 for r in rows if r.get("type") == "fatal"),
         "unexpected_run_failures": unexp,
-        "parity_mismatches": mm,
+        "parity_mismatches": mm + cc_fail,
     }
 
 
 def _run_mode_companions(work: Path, pbin: Path, zenv: dict[str, str], thr: int, pair_keys: list[str],
-                         max_new: int, repeats: int, rows_p: Path, out_p: Path, res: dict[str, Any]) -> None:
+                         max_new: int, repeats: int, rows_p: Path, out_p: Path, res: dict[str, Any], *, keep_models: bool = False) -> None:
     hb_p = work / "closure_hb.json"
+    shared_dir = (work / "models/_shared_shards") if keep_models else None
+    cache_dir = (work / "models/_verified_cache") if keep_models else None
     res["speculative_metrics"] = {"pairs": {}}
     for pk in pair_keys:
         pair = S1_COMPANION_PAIRS[pk]
         mdir = work / "models" / pk
         if "target_variant" in pair:
-            model_p, t_dl = _download_variant(pair["target_variant"], mdir / "target", hb_path=hb_p, hb_prefix=f"comp_dl_{pk}_t")
+            model_p, t_dl = _download_variant(pair["target_variant"], mdir / "target", hb_path=hb_p, hb_prefix=f"comp_dl_{pk}_t", shared_cache_dir=shared_dir)
             res["downloads"][f"{pk}_target"] = t_dl
         else:
-            ti = download_pinned_file(pair["target"], mdir / "target", timeout=600, hb_path=hb_p, hb_phase=f"comp_dl_{pk}_t")
+            ti = download_pinned_file(pair["target"], mdir / "target", timeout=600, hb_path=hb_p, hb_phase=f"comp_dl_{pk}_t", cache_dir=cache_dir)
             res["downloads"][f"{pk}_target"] = ti
             model_p = Path(ti["path"]) if ti["status"] == "OK" else None
-        di = download_pinned_file(pair["draft"], mdir / "draft", timeout=480, hb_path=hb_p, hb_phase=f"comp_dl_{pk}_d")
+        di = download_pinned_file(pair["draft"], mdir / "draft", timeout=480, hb_path=hb_p, hb_phase=f"comp_dl_{pk}_d", cache_dir=cache_dir)
         res["downloads"][f"{pk}_draft"] = di
         draft_p = Path(di["path"]) if di["status"] == "OK" else None
         if model_p is None or draft_p is None:
@@ -423,15 +440,18 @@ def _run_mode_companions(work: Path, pbin: Path, zenv: dict[str, str], thr: int,
                 pair_timers[f"draft_ngl_{draft_ngl}"] = parse_split_timers_stderr(se_p.read_text(encoding="utf-8", errors="replace"))
         res["speculative_metrics"]["pairs"][pk] = {"method": pair["method"], "rcs": pair_rcs, "hybrid_split_timers": pair_timers, **pair_counts}
         res["parsed"] = parse_s1_rows(rows_p); _write_atomic(out_p, res)
-        shutil.rmtree(mdir, ignore_errors=True)
+        if not (keep_models and pk in ("lfm3_dflash2", "qwen4_dflash2")):
+            shutil.rmtree(mdir, ignore_errors=True)
     res["status"], res["speculative_metrics"]["status_breakdown"] = classify_companions_status(res["speculative_metrics"]["pairs"])
 
 
 def _run_mode_adaptive(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv: dict[str, str], hw: dict[str, Any],
-                       thr: int, max_new: int, repeats: int, rows_p: Path, out_p: Path, res: dict[str, Any]) -> None:
+                       thr: int, max_new: int, repeats: int, rows_p: Path, out_p: Path, res: dict[str, Any], *, keep_models: bool = False) -> None:
     hb_p = work / "closure_hb.json"
-    model_p, t_dl = _download_variant("ud_q4_k_m_3260a77d", work / "models/ud_q4_k_m", hb_path=hb_p, hb_prefix="adaptive_dl_t")
-    di = download_pinned_file(S1_COMPANION_PAIRS["qwen4_dflash2"]["draft"], work / "models/draft", timeout=480, hb_path=hb_p, hb_phase="adaptive_dl_d")
+    shared_dir = (work / "models/_shared_shards") if keep_models else None
+    cache_dir = (work / "models/_verified_cache") if keep_models else None
+    model_p, t_dl = _download_variant("ud_q4_k_m_3260a77d", work / "models/ud_q4_k_m", hb_path=hb_p, hb_prefix="adaptive_dl_t", shared_cache_dir=shared_dir)
+    di = download_pinned_file(S1_COMPANION_PAIRS["qwen4_dflash2"]["draft"], work / "models/draft", timeout=480, hb_path=hb_p, hb_phase="adaptive_dl_d", cache_dir=cache_dir)
     res["downloads"]["ud_q4_k_m_3260a77d"], res["downloads"]["qwen4_dflash2_draft"] = t_dl, di
     if model_p is None:
         res["status"] = "DOWNLOAD_FAILED"; _write_atomic(out_p, res); return
@@ -449,12 +469,13 @@ def _run_mode_adaptive(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv:
     rc = run_subproc_with_file_hb(
         cmd, hb_path=hb_p, phase="adaptive_spec_matrix",
         env={**zenv, "ZWAAN_CPU_REPACK": "native", "ZWAAN_SPLIT_TIMERS": "1"},
-        stderr_path=se_p, watch_paths=(rows_p, se_p), timeout_s=720,
+        stderr_path=se_p, watch_paths=(rows_p, se_p), timeout_s=900,
     )
     timers = parse_split_timers_stderr(se_p.read_text(encoding="utf-8", errors="replace")) if se_p.is_file() else []
     res["speculative_metrics"] = {"adaptive_rc": rc, "max_new": max_new, "repeats": repeats, "hybrid_split_timers": timers}
     res["parsed"] = parse_s1_rows(rows_p); _write_atomic(out_p, res)
-    shutil.rmtree(work / "models/ud_q4_k_m", ignore_errors=True); shutil.rmtree(work / "models/draft", ignore_errors=True)
+    if not keep_models:
+        shutil.rmtree(work / "models/ud_q4_k_m", ignore_errors=True); shutil.rmtree(work / "models/draft", ignore_errors=True)
     res["status"] = "PASS" if rc == 0 else "PARTIAL"
 
 
@@ -488,31 +509,86 @@ def _run_mode_muse(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv: dic
     res["status"] = "PASS" if (rc == 0 and zr.get("status") == "OK") else "ARCH_NOT_SUPPORTED_OR_PARTIAL"
 
 
-def _run_mode_sched_lifecycle(work: Path, pbin: Path, zenv: dict[str, str], thr: int, pair_key: str,
-                               max_new: int, repeats: int, rows_p: Path, out_p: Path, res: dict[str, Any]) -> None:
+def classify_sched_lifecycle_pair(
+    rc: int | str, summary: dict[str, Any] | None, cycles: list[dict[str, Any]], *, max_vram_drift_mib: float = 64.0,
+) -> tuple[bool, list[str]]:
+    reasons: list[str] = []
+    if rc != 0:
+        reasons.append(f"rc={rc}")
+    if not summary:
+        reasons.append("missing_summary")
+        return False, reasons
+    if not summary.get("abort_cb_preserved"):
+        reasons.append("abort_cb_not_preserved")
+    if not summary.get("recreation_proved"):
+        reasons.append("recreation_not_proved")
+    if not summary.get("cuda_graph_reuse_recovered"):
+        reasons.append("cuda_graph_reuse_not_recovered")
+    drift = summary.get("steady_vram_drift_mib")
+    if drift is not None and float(drift) > max_vram_drift_mib:
+        reasons.append(f"vram_drift_{drift:.1f}mib>{max_vram_drift_mib}")
+    if not cycles:
+        reasons.append("no_cycles")
+    for c in cycles:
+        if not c.get("exact_spec") or not c.get("exact_post"):
+            reasons.append(f"cycle_{c.get('cycle')}_parity_fail")
+        if int(c.get("fallback_events") or 0) != 0:
+            reasons.append(f"cycle_{c.get('cycle')}_unexpected_fallback")
+        if int(c.get("draft_proposals") or 0) <= 0:
+            reasons.append(f"cycle_{c.get('cycle')}_zero_draft_proposals")
+        if int(c.get("graph_reuses_post") or 0) <= 0:
+            reasons.append(f"cycle_{c.get('cycle')}_no_post_graph_reuse")
+    return not reasons, reasons
+
+
+def _run_mode_sched_lifecycle(
+    work: Path, pbin: Path, zenv: dict[str, str], thr: int, pair_keys: list[str],
+    max_new: int, repeats: int, rows_p: Path, out_p: Path, res: dict[str, Any], *, keep_models: bool = False,
+) -> None:
     hb_p = work / "closure_hb.json"
-    pair = S1_COMPANION_PAIRS[pair_key]
-    mdir = work / "models" / f"sched_{pair_key}"
-    ti = download_pinned_file(pair["target"], mdir / "target", timeout=600, hb_path=hb_p, hb_phase="sched_dl_t")
-    di = download_pinned_file(pair["draft"], mdir / "draft", timeout=480, hb_path=hb_p, hb_phase="sched_dl_d")
-    res["downloads"][f"{pair_key}_target"], res["downloads"][f"{pair_key}_draft"] = ti, di
-    if ti["status"] != "OK" or di["status"] != "OK":
-        res["status"] = "DOWNLOAD_FAILED"; _write_atomic(out_p, res); return
-    se_p = work / f"s1_sched_{pair_key}.log"
-    cmd = [str(pbin), "--mode", "sched_lifecycle", "--model", ti["path"], "--draft", di["path"],
-           "--companion-method", pair["method"], "--ngl", "99", "--cpu-moe", "0",
-           "--ctx", "512", "--threads", str(thr), "--max-new", str(min(max_new, 32)),
-           "--repeats", str(max(1, repeats)), "--jsonl-out", str(rows_p),
-           "--wl-nl", S1_WORKLOADS["natural_language"]]
-    rc = run_subproc_with_file_hb(
-        cmd, hb_path=hb_p, phase="sched_lifecycle", env={**zenv, "ZWAAN_DRAFT_NGL": "99"},
-        stderr_path=se_p, watch_paths=(rows_p, se_p), timeout_s=SUBPROC_TIMEOUT_S,
-    )
-    rows = [json.loads(ln) for ln in rows_p.read_text(encoding="utf-8").splitlines() if ln.strip().startswith("{")] if rows_p.is_file() else []
-    cycles = [r for r in rows if r.get("type") == "sched_lifecycle"]
-    res["native_metrics"] = {"sched_lifecycle_rc": rc, "pair": pair_key, "cycles": cycles}
-    shutil.rmtree(mdir, ignore_errors=True)
-    res["status"] = "PASS" if (rc == 0 and cycles and all(c.get("exact_spec") and c.get("exact_post") for c in cycles)) else "FAIL"
+    shared_dir = (work / "models/_shared_shards") if keep_models else None
+    cache_dir = (work / "models/_verified_cache") if keep_models else None
+    pairs_out: dict[str, Any] = {}
+    all_ok = bool(pair_keys)
+    for pk in pair_keys:
+        pair = S1_COMPANION_PAIRS[pk]
+        mdir = work / "models" / f"sched_{pk}"
+        if "target_variant" in pair:
+            model_p, ti = _download_variant(pair["target_variant"], mdir / "target", hb_path=hb_p, hb_prefix=f"sched_dl_{pk}_t", shared_cache_dir=shared_dir)
+            res["downloads"][f"{pk}_target"] = ti
+        else:
+            ti = download_pinned_file(pair["target"], mdir / "target", timeout=600, hb_path=hb_p, hb_phase=f"sched_dl_{pk}_t", cache_dir=cache_dir)
+            res["downloads"][f"{pk}_target"] = ti
+            model_p = Path(ti["path"]) if ti["status"] == "OK" else None
+        di = download_pinned_file(pair["draft"], mdir / "draft", timeout=480, hb_path=hb_p, hb_phase=f"sched_dl_{pk}_d", cache_dir=cache_dir)
+        res["downloads"][f"{pk}_draft"] = di
+        draft_p = Path(di["path"]) if di["status"] == "OK" else None
+        if model_p is None or draft_p is None:
+            pairs_out[pk] = {"passed": False, "reasons": ["DOWNLOAD_FAILED"]}; all_ok = False; _write_atomic(out_p, res); continue
+        se_p = work / f"s1_sched_{pk}.log"
+        row_start = _count_rows(rows_p)
+        cmd = [str(pbin), "--mode", "sched_lifecycle", "--model", str(model_p), "--draft", str(draft_p),
+               "--companion-method", pair["method"], "--ngl", "99", "--cpu-moe", "1" if "qwen4" in pk else "0",
+               "--ctx", "512", "--threads", str(thr), "--max-new", str(min(max_new, 32)),
+               "--repeats", str(max(1, repeats)), "--jsonl-out", str(rows_p),
+               "--wl-nl", S1_WORKLOADS["natural_language"]]
+        rc = run_subproc_with_file_hb(
+            cmd, hb_path=hb_p, phase=f"sched_lifecycle_{pk}", env={**zenv, "ZWAAN_DRAFT_NGL": "99"},
+            stderr_path=se_p, watch_paths=(rows_p, se_p), timeout_s=SUBPROC_TIMEOUT_S,
+        )
+        rows = [json.loads(ln) for ln in rows_p.read_text(encoding="utf-8").splitlines() if ln.strip().startswith("{")][row_start:] if rows_p.is_file() else []
+        cycles = [r for r in rows if r.get("type") == "sched_lifecycle"]
+        sums = [r for r in rows if r.get("type") == "sched_lifecycle_summary"]
+        snaps = [r for r in rows if r.get("type") == "memory_snapshot"]
+        summary = sums[-1] if sums else None
+        passed, reasons = classify_sched_lifecycle_pair(rc, summary, cycles)
+        if not passed:
+            all_ok = False
+        pairs_out[pk] = {"rc": rc, "passed": passed, "reasons": reasons, "summary": summary, "cycles": cycles, "memory_snapshots": snaps}
+        if not keep_models:
+            shutil.rmtree(mdir, ignore_errors=True)
+        res["native_metrics"] = {"pairs": pairs_out}; _write_atomic(out_p, res)
+    res["status"] = "PASS" if all_ok else "FAIL"
 
 
 def _remote_s1(args: argparse.Namespace) -> int:
@@ -546,12 +622,14 @@ def _remote_s1(args: argparse.Namespace) -> int:
         zenv, thr = zw._run_env(bdir, ggml_dir), max(1, (os.cpu_count() or 4) // 2)
         pbin = _link_ext_bin(work, bdir, ggml_dir, S1_PROBE_CPP, "s1_probe")
         try:
-            if args.mode == "ablation_parity": _run_mode_ablation(work, pbin, zenv, thr, rows_p, out_p, res)
-            elif args.mode == "ud35_matched": _run_mode_ud35(work, bdir, ggml_dir, pbin, zenv, hw, thr, args.ud35_variants.split(","), out_p, res, ud35_gen=args.ud35_gen)
-            elif args.mode == "companions_real": _run_mode_companions(work, pbin, zenv, thr, args.companions.split(","), args.max_new, args.repeats, rows_p, out_p, res)
-            elif args.mode == "adaptive_matrix": _run_mode_adaptive(work, bdir, ggml_dir, pbin, zenv, hw, thr, args.max_new, args.repeats, rows_p, out_p, res)
+            if args.mode == "ablation_parity": _run_mode_ablation(work, pbin, zenv, thr, rows_p, out_p, res, keep_models=args.keep_models)
+            elif args.mode == "ud35_matched": _run_mode_ud35(work, bdir, ggml_dir, pbin, zenv, hw, thr, [k.strip() for k in args.ud35_variants.split(",") if k.strip()], out_p, res, ud35_gen=args.ud35_gen, keep_models=args.keep_models)
+            elif args.mode == "companions_real": _run_mode_companions(work, pbin, zenv, thr, [k.strip() for k in args.companions.split(",") if k.strip()], args.max_new, args.repeats, rows_p, out_p, res, keep_models=args.keep_models)
+            elif args.mode == "adaptive_matrix": _run_mode_adaptive(work, bdir, ggml_dir, pbin, zenv, hw, thr, args.max_new, args.repeats, rows_p, out_p, res, keep_models=args.keep_models)
             elif args.mode == "muse_glimmer": _run_mode_muse(work, bdir, ggml_dir, pbin, zenv, hw, thr, rows_p, out_p, res)
-            elif args.mode == "sched_lifecycle": _run_mode_sched_lifecycle(work, pbin, zenv, thr, args.companions.split(",")[0].strip(), args.max_new, args.repeats, rows_p, out_p, res)
+            elif args.mode == "sched_lifecycle": _run_mode_sched_lifecycle(work, pbin, zenv, thr, [k.strip() for k in args.companions.split(",") if k.strip()], args.max_new, args.repeats, rows_p, out_p, res, keep_models=args.keep_models)
+            elif args.mode == "gemma4_26b": run_mode_gemma4_26b(work, bdir, ggml_dir, zenv, hw, thr, out_p, res, keep_models=args.keep_models, subproc_timeout_s=SUBPROC_TIMEOUT_S)
+            elif args.mode == "sanitizer_gate": run_mode_sanitizer_gate(work, ggml_dir, zenv, out_p, res)
         finally:
             Path("/tmp/s1_probe.cpp").unlink(missing_ok=True); pbin.unlink(missing_ok=True)
         _write_atomic(out_p, res); rc = 0 if res["status"] == "PASS" else 1
@@ -586,9 +664,13 @@ def _build_dry_run_plan(args: argparse.Namespace) -> dict[str, Any]:
     elif args.mode == "muse_glimmer":
         selected["muse"] = MUSE_GLIMMER_PIN
     elif args.mode == "sched_lifecycle":
-        first_pair = [k.strip() for k in args.companions.split(",") if k.strip()][0]
-        selected["pair"] = S1_COMPANION_PAIRS[first_pair]
+        keys = [k.strip() for k in args.companions.split(",") if k.strip()]
+        selected["pairs"] = [S1_COMPANION_PAIRS[k] for k in keys]
         selected["cycles"] = args.repeats
+    elif args.mode == "gemma4_26b":
+        selected["gemma4_26b"] = GEMMA4_26B_PIN
+    elif args.mode == "sanitizer_gate":
+        selected["asan_targets"], selected["tsan_targets"] = list(ASAN_TARGETS), list(TSAN_TARGETS)
     return {**COLAB_ENV_META, "dry_run": True, "network_calls": 0, "mode": args.mode, "session": args.session, "budget": budget, "selected": selected}
 
 
@@ -611,7 +693,7 @@ def _host_launch(args: argparse.Namespace) -> int:
     cu_before = parse_compute_units(invoke_retry(30, 3, 2.0, "usage"))
     if not args.allow_concurrent_sessions:
         sess_out = invoke_retry(20, 2, 1.0, "sessions")
-        conflicts = check_active_sessions_for_conflict(sess_out, args.session)
+        conflicts = check_active_sessions_for_conflict(sess_out, args.session, allow_existing_target=args.reuse_session)
         if conflicts:
             _write_atomic(out_dir / "cu_accounting.json", {
                 **COLAB_ENV_META, "mode": args.mode, "session": args.session, "budget": budget,
@@ -621,18 +703,19 @@ def _host_launch(args: argparse.Namespace) -> int:
             })
             print(f"[abort] SESSION_CONFLICT: {conflicts}", flush=True)
             return 1
-    started, outcome, err_msg = False, "INFRASTRUCTURE_ERROR", None
+    started, outcome, err_msg = bool(args.reuse_session), "INFRASTRUCTURE_ERROR", None
     try:
-        for attempt in range(2):
-            try:
-                invoke(240, "start", "-s", args.session, "--gpu", args.gpu, COLAB_HIGH_RAM_FLAG); started = True; break
-            except Exception as exc:
-                print(f"[start] attempt {attempt + 1}/2 failed: {exc}", flush=True)
-                _stop_with_retries(args.session, invoke, retries=2, timeout=30)
-                if attempt == 1: raise
-                time.sleep(5)
+        if not args.reuse_session:
+            for attempt in range(2):
+                try:
+                    invoke(240, "start", "-s", args.session, "--gpu", args.gpu, COLAB_HIGH_RAM_FLAG); started = True; break
+                except Exception as exc:
+                    print(f"[start] attempt {attempt + 1}/2 failed: {exc}", flush=True)
+                    _stop_with_retries(args.session, invoke, retries=2, timeout=30)
+                    if attempt == 1: raise
+                    time.sleep(5)
         with tempfile.TemporaryDirectory(prefix="z10f_s1_") as td:
-            mk = Path(td) / "mk.py"; mk.write_text("import os\nos.makedirs('/content/z10b', exist_ok=True)\nprint('OK')\n", encoding="utf-8")
+            mk = Path(td) / "mk.py"; mk.write_text("import os\nos.makedirs('/content/z10b', exist_ok=True)\nfor f in ('closure_hb.json','closure_done.json','s1_result.json','s1_rows.jsonl'):\n p='/content/z10b/'+f\n if os.path.exists(p): os.remove(p)\nprint('OK')\n", encoding="utf-8")
             invoke_retry(40, 3, 2.0, "exec", "--timeout", "30", "-s", args.session, "-f", str(mk))
             for fn in UPLOAD_MODULES:
                 invoke_retry(90, 4, 3.0, "upload", "-s", args.session, str(SCRIPT_DIR / fn), f"/content/z10b/{fn}")
@@ -640,7 +723,8 @@ def _host_launch(args: argparse.Namespace) -> int:
                 invoke_retry(90, 4, 3.0, "upload", "-s", args.session, str(lp), rp)
             cmd_args = ["/content/z10b/colab_z10f_s1_spec_ud35.py", "--remote-s1", "--mode", args.mode, "--work-dir", "/content/z10b",
                         "--expected-cand-sha", cand_sha, "--ud35-variants", args.ud35_variants, "--companions", args.companions,
-                        "--ud35-gen", str(args.ud35_gen), "--max-new", str(args.max_new), "--repeats", str(args.repeats)]
+                        "--ud35-gen", str(args.ud35_gen), "--max-new", str(args.max_new), "--repeats", str(args.repeats),
+                        *(["--keep-models"] if args.keep_models else [])]
             launch = Path(td) / "launch.py"
             launch.write_text(f"import subprocess, sys\np = subprocess.Popen([sys.executable, '-u', *{cmd_args!r}], stdin=subprocess.DEVNULL, stdout=open('/content/z10b/{LOG_FILENAME}','w'), stderr=subprocess.STDOUT, start_new_session=True)\nprint('PID=' + str(p.pid))\n", encoding="utf-8")
             print(invoke_retry(40, 3, 2.0, "exec", "--timeout", "30", "-s", args.session, "-f", str(launch)).strip(), flush=True)
@@ -677,19 +761,33 @@ def _host_launch(args: argparse.Namespace) -> int:
             if args.mode == "ablation_parity":
                 extra_dl.extend(f"s1_abl_{g['grp']}_stderr.log" for g in ABLATION_S1_GROUPS)
                 extra_dl.extend(f"s1_trace_{lbl}.log" for lbl, *_ in TRACE_LABELS)
+            elif args.mode == "companions_real":
+                for pk in [k.strip() for k in args.companions.split(",") if k.strip()]:
+                    extra_dl.extend([f"s1_{pk}_d0.log", f"s1_{pk}_d99.log"])
+            elif args.mode == "adaptive_matrix":
+                extra_dl.append("s1_adaptive.log")
+            elif args.mode == "sched_lifecycle":
+                extra_dl.extend(f"s1_sched_{pk.strip()}.log" for pk in args.companions.split(",") if pk.strip())
+            elif args.mode == "sanitizer_gate":
+                extra_dl.extend(f"s2_asan_{t}.log" for t in ASAN_TARGETS)
+                extra_dl.extend(f"s2_tsan_{t}.log" for t in TSAN_TARGETS)
             for rname in ("closure_done.json", RESULT_FILENAME, ROWS_FILENAME, "c0_result.json", "hw_fingerprint.json", "build_fingerprints.json", "worker.log", LOG_FILENAME, *extra_dl):
                 _download_opt(args.session, f"/content/z10b/{rname}", out_dir / rname, 60, invoke)
-            terminated = _stop_with_retries(args.session, invoke, retries=3, timeout=45)
+            if (out_dir / RESULT_FILENAME).is_file() and err_msg is None:
+                outcome = str(json.loads((out_dir / RESULT_FILENAME).read_text(encoding="utf-8")).get("status", outcome))
+            if args.keep_session and outcome == "PASS" and err_msg is None:
+                terminated = False
+            else:
+                terminated = _stop_with_retries(args.session, invoke, retries=3, timeout=45)
         else:
             terminated = None
         cu_after = parse_compute_units(invoke_retry(30, 3, 2.0, "usage")) if started else cu_before
         delta = round(cu_before - cu_after, 4) if (cu_before is not None and cu_after is not None) else None
-        if (out_dir / RESULT_FILENAME).is_file() and err_msg is None:
-            outcome = str(json.loads((out_dir / RESULT_FILENAME).read_text(encoding="utf-8")).get("status", outcome))
         _write_atomic(out_dir / "cu_accounting.json", {
             **COLAB_ENV_META, "mode": args.mode, "session": args.session, "budget": budget,
             "cand_sha": cand_sha, "engine_tree_sha": engine_tree_sha, "outcome": outcome, "error": err_msg,
-            "session_terminated": terminated, "cu_before": cu_before, "cu_after": cu_after, "cu_delta": delta,
+            "session_terminated": terminated, "kept_alive": bool(args.keep_session and terminated is False),
+            "reused_session": bool(args.reuse_session), "cu_before": cu_before, "cu_after": cu_after, "cu_delta": delta,
         })
         print(f"[cleanup] session={args.session} terminated={terminated} outcome={outcome} cu_delta={delta}", flush=True)
     return 0 if outcome in ("PASS", "BLOCKED") else 1
@@ -734,6 +832,9 @@ def main() -> int:
     p.add_argument("--max-new", type=int, default=128)
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--allow-concurrent-sessions", action="store_true")
+    p.add_argument("--keep-session", action="store_true")
+    p.add_argument("--reuse-session", action="store_true")
+    p.add_argument("--keep-models", action="store_true")
     args = p.parse_args()
     if args.self_test: return _self_test()
     if args.dry_run: print(json.dumps(_build_dry_run_plan(args), indent=2)); return 0

@@ -312,23 +312,18 @@ ExecResult Qwen2Runner::eval_ubatch(
                 stats_.op_offload_switches++;
                 if (gpu_backend_) { stats_.compute_workspace_gpu = ggml_backend_sched_get_buffer_size(sched_, gpu_backend_); }
                 stats_.compute_workspace_cpu = ggml_backend_sched_get_buffer_size(sched_, cpu_backend_);
-            } else if (!cur_op_offload_) {
-                // Transactional recreate_sched kept the valid oo=0 scheduler intact.
-                stats_.last_op_offload_reason = "recreate_failed_fallback_cpu";
-                if (n_tokens > 1) {
-                    stats_.last_prefill_op_offload_enabled = false;
-                    stats_.last_prefill_op_offload_reason  = "recreate_failed_fallback_cpu";
-                }
-            } else if (!recreate_sched(false)) {
-                abort_active_plan();
-                return {ExecStatus::OutOfMemory, "failed to recreate scheduler for adaptive op_offload"};
             } else {
-                if (gpu_backend_) { stats_.compute_workspace_gpu = ggml_backend_sched_get_buffer_size(sched_, gpu_backend_); }
-                stats_.compute_workspace_cpu = ggml_backend_sched_get_buffer_size(sched_, cpu_backend_);
-                stats_.last_op_offload_reason = "recreate_failed_fallback_cpu";
-                if (n_tokens > 1) {
-                    stats_.last_prefill_op_offload_enabled = false;
-                    stats_.last_prefill_op_offload_reason  = "recreate_failed_fallback_cpu";
+                // Transactional recreate_sched already failed for dec.enable_offload and kept valid state;
+                // fail closed if cur_op_offload_ was true (avoid duplicate recreate_sched(false) retry).
+                if (!cur_op_offload_) {
+                    stats_.last_op_offload_reason = "recreate_failed_fallback_cpu";
+                    if (n_tokens > 1) {
+                        stats_.last_prefill_op_offload_enabled = false;
+                        stats_.last_prefill_op_offload_reason  = "recreate_failed_fallback_cpu";
+                    }
+                } else {
+                    abort_active_plan();
+                    return {ExecStatus::OutOfMemory, "failed to recreate scheduler for adaptive op_offload"};
                 }
             }
         }

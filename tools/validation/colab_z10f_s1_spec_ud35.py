@@ -17,7 +17,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -35,9 +34,10 @@ from colab_z10f_s1_manifests import (  # noqa: E402
     check_deterministic_eval, validate_budget, validate_result_record,
 )
 from colab_z10f_s1_probes import (  # noqa: E402
-    S1_PROBE_CPP, build_llama_ref_once, collect_build_fingerprint,
+    S1_PROBE_CPP, _emit_hb, build_llama_ref_once, collect_build_fingerprint,
     download_pinned_file, extract_batch_metrics, parse_layer_trace_diff,
-    parse_s1_rows, parse_split_timers_stderr,
+    parse_s1_rows, parse_split_timers_stderr, run_cmd_with_output_hb,
+    run_subproc_with_file_hb,
 )
 
 RESULT_FILENAME = "s1_result.json"
@@ -51,13 +51,117 @@ UPLOAD_MODULES: tuple[str, ...] = (
 )
 
 
-def _download_variant(variant_key: str, target_dir: Path) -> tuple[Path | None, list[dict[str, Any]]]:
+def classify_ablation_status(ablation_rc: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    passed = [k for k, v in ablation_rc.items() if v == 0]
+    failed = [k for k, v in ablation_rc.items() if v != 0]
+    if not ablation_rc or not passed:
+        overall = "FAIL"
+    elif not failed:
+        overall = "PASS"
+    else:
+        overall = "PARTIAL"
+    return overall, {"passed_groups": passed, "failed_groups": failed}
+
+
+def classify_companions_status(pairs_meta: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    passed_pairs: list[str] = []
+    partial_pairs: list[str] = []
+    failed_pairs: list[str] = []
+    for pk, pdata in pairs_meta.items():
+        rcs = pdata.get("rcs") or {}
+        load_fails = int(pdata.get("load_fails", 0) or 0)
+        fatals = int(pdata.get("fatals", 0) or 0)
+        unexp_fails = int(pdata.get("unexpected_run_failures", 0) or 0)
+        parity_mm = int(pdata.get("parity_mismatches", 0) or 0)
+        if pdata.get("status") == "DOWNLOAD_FAILED" or not rcs or all(v != 0 for v in rcs.values()) or (load_fails > 0 and not any(v == 0 for v in rcs.values())):
+            failed_pairs.append(pk)
+        elif all(v == 0 for v in rcs.values()) and load_fails == 0 and fatals == 0 and unexp_fails == 0 and parity_mm == 0:
+            passed_pairs.append(pk)
+        else:
+            partial_pairs.append(pk)
+    if not pairs_meta or len(failed_pairs) == len(pairs_meta):
+        overall = "FAIL"
+    elif len(passed_pairs) == len(pairs_meta):
+        overall = "PASS"
+    else:
+        overall = "PARTIAL"
+    return overall, {"passed_pairs": passed_pairs, "partial_pairs": partial_pairs, "failed_pairs": failed_pairs}
+
+
+def classify_ud35_status(variants: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    passed_v: list[str] = []
+    partial_v: list[str] = []
+    failed_v: list[str] = []
+    for vk, vrec in variants.items():
+        ctxs = vrec.get("contexts") or []
+        if vrec.get("status") == "DOWNLOAD_FAILED" or not ctxs:
+            failed_v.append(vk)
+            continue
+        ok_runs = 0
+        all_ok = True
+        for c in ctxs:
+            zw_c = ((c.get("zwaan") or {}).get("cold") or {}).get("status") == "OK"
+            zw_w = ((c.get("zwaan") or {}).get("warm") or {}).get("status") == "OK"
+            ll_0 = ((c.get("llama_ref") or {}).get("op_offload_0") or {}).get("status") == "OK"
+            ll_1 = ((c.get("llama_ref") or {}).get("op_offload_1") or {}).get("status") == "OK"
+            ok_runs += sum(1 for fl in (zw_c, zw_w, ll_0, ll_1) if fl)
+            if not (zw_c and zw_w and ll_0 and ll_1):
+                all_ok = False
+        evals = vrec.get("task_evals") or []
+        evals_ok = bool(evals) and all(e.get("rc") == 0 for e in evals)
+        if ok_runs == 0:
+            failed_v.append(vk)
+        elif all_ok and evals_ok:
+            passed_v.append(vk)
+        else:
+            partial_v.append(vk)
+    if not variants or len(failed_v) == len(variants):
+        overall = "FAIL"
+    elif len(passed_v) == len(variants):
+        overall = "PASS"
+    else:
+        overall = "PARTIAL"
+    return overall, {"passed_variants": passed_v, "partial_variants": partial_v, "failed_variants": failed_v}
+
+
+def _link_cached_shard(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.unlink(missing_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        os.symlink(src, dst)
+
+
+def _download_variant(
+    variant_key: str, target_dir: Path, *,
+    hb_path: Path | None = None, hb_prefix: str = "", shared_cache_dir: Path | None = None,
+) -> tuple[Path | None, list[dict[str, Any]]]:
     v = QWEN4_UD35_VARIANTS[variant_key]
     meta: list[dict[str, Any]] = []
     first: Path | None = None
     for idx, sh in enumerate(v["shards"]):
-        spec = {"repo": v["repo"], "rev": v["rev"], **sh}
-        info = download_pinned_file(spec, target_dir, timeout=900)
+        exp_sha = sh.get("expected_sha256")
+        cache_p = (shared_cache_dir / f"{exp_sha}.gguf") if (shared_cache_dir is not None and exp_sha) else None
+        dst = target_dir / sh["filename"]
+        if cache_p is not None and cache_p.is_file() and cache_p.stat().st_size == sh["size_bytes"]:
+            _link_cached_shard(cache_p, dst)
+            info = {
+                "status": "OK", "path": str(dst), "repo": v["repo"], "rev": v["rev"],
+                "size_bytes": sh["size_bytes"], "expected_size_bytes": sh["size_bytes"], "size_match": True,
+                "sha256": exp_sha, "expected_sha256": exp_sha, "sha256_match": True, "cache_hit": True,
+            }
+            if hb_prefix:
+                _emit_hb(hb_path, f"{hb_prefix}_s{idx + 1}:cache_hit", bytes=sh["size_bytes"])
+        else:
+            spec = {"repo": v["repo"], "rev": v["rev"], **sh}
+            phase = f"{hb_prefix}_s{idx + 1}" if hb_prefix else ""
+            info = download_pinned_file(spec, target_dir, timeout=900, hb_path=hb_path, hb_phase=phase)
+            if cache_p is not None and info.get("status") == "OK" and info.get("sha256_match") is True:
+                try:
+                    _link_cached_shard(dst, cache_p)
+                except OSError:
+                    pass
         meta.append(info)
         if info["status"] != "OK":
             return None, meta
@@ -67,16 +171,16 @@ def _download_variant(variant_key: str, target_dir: Path) -> tuple[Path | None, 
 
 
 def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, rows_p: Path, out_p: Path, res: dict[str, Any]) -> None:
-    model_p, dl_meta = _download_variant("ud_q4_k_m_3260a77d", work / "models/ud_q4_k_m")
+    hb_p = work / "closure_hb.json"
+    model_p, dl_meta = _download_variant("ud_q4_k_m_3260a77d", work / "models/ud_q4_k_m", hb_path=hb_p, hb_prefix="ablation_dl")
     res["downloads"]["ud_q4_k_m_3260a77d"] = dl_meta
     if model_p is None:
         res["status"] = "DOWNLOAD_FAILED"; _write_atomic(out_p, res); return
     ref_l1 = Path("/tmp/s1_gpu_l1.bin")
-    res["ablation_rc"], res["hybrid_split_timers"], res["layer_trace_diffs"] = {}, {}, {}
+    res["ablation_rc"], res["hybrid_split_timers"], res["layer_trace_diffs"], res["layer_trace_rc"] = {}, {}, {}, {}
     try:
         # Warm cache with 1 fast GPU split run before toggling flags.
         for g in ABLATION_S1_GROUPS:
-            _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": f"ablation_{g['grp']}", "alive": True})
             env = {**zenv, "ZWAAN_HYBRID_SPLIT": g["hybrid_split"], "ZWAAN_CPU_REPACK": g["repack"],
                    "ZWAAN_SCHED_OP_OFFLOAD": g["oo"], "ZWAAN_RECR_D2D_BACKUP": g["d2d"], "ZWAAN_SPLIT_TIMERS": "1"}
             cmd = [str(pbin), "--mode", "ablation_group", "--model", str(model_p), "--grp", g["grp"],
@@ -85,12 +189,10 @@ def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, r
             if ref_l1.is_file(): cmd.extend(["--ref-l1", str(ref_l1)])
             for s in g["subs"]: cmd.extend(["--sub", s])
             se_p = work / f"s1_abl_{g['grp']}_stderr.log"
-            try:
-                with se_p.open("w", encoding="utf-8") as se:
-                    rp = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=se, timeout=240, check=False)
-                res["ablation_rc"][g["grp"]] = rp.returncode
-            except subprocess.TimeoutExpired:
-                res["ablation_rc"][g["grp"]] = "TIMEOUT_240S"
+            res["ablation_rc"][g["grp"]] = run_subproc_with_file_hb(
+                cmd, hb_path=hb_p, phase=f"ablation_{g['grp']}", env=env,
+                stderr_path=se_p, watch_paths=(rows_p, se_p), timeout_s=240,
+            )
             if se_p.is_file():
                 res["hybrid_split_timers"][g["grp"]] = parse_split_timers_stderr(se_p.read_text(encoding="utf-8", errors="replace"))
             res["parsed"] = parse_s1_rows(rows_p); _write_atomic(out_p, res)
@@ -103,133 +205,152 @@ def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, r
                     "--jsonl-out", str(tr_j), "--sub", f"trace_s{hs}:1:8:1,5:0"]
             tenv = {**zenv, "ZWAAN_HYBRID_SPLIT": hs, "ZWAAN_CPU_REPACK": "native", "ZWAAN_SCHED_OP_OFFLOAD": "auto",
                     "ZWAAN_RECR_D2D_BACKUP": "1", "ZWAAN_SPLIT_TIMERS": "1", "ZWAAN_PARITY_TRACE_LAYERS": "1"}
-            try:
-                with tr_p.open("w", encoding="utf-8") as se:
-                    subprocess.run(tcmd, env=tenv, stdout=subprocess.DEVNULL, stderr=se, timeout=180, check=False)
-            except subprocess.TimeoutExpired:
-                pass
+            res["layer_trace_rc"][f"hybrid_split_{hs}"] = run_subproc_with_file_hb(
+                tcmd, hb_path=hb_p, phase=f"ablation_trace_split{hs}", env=tenv,
+                stderr_path=tr_p, watch_paths=(tr_j, tr_p), timeout_s=180,
+            )
             if tr_p.is_file():
                 res["layer_trace_diffs"][f"hybrid_split_{hs}"] = parse_layer_trace_diff(tr_p.read_text(encoding="utf-8", errors="replace"))
             _write_atomic(out_p, res)
     finally:
         ref_l1.unlink(missing_ok=True)
         shutil.rmtree(work / "models/ud_q4_k_m", ignore_errors=True)
-    res["status"] = "PASS" if all(v == 0 for v in res["ablation_rc"].values()) else "PARTIAL"
+    res["status"], res["ablation_status_breakdown"] = classify_ablation_status(res["ablation_rc"])
 
 
 def _run_mode_ud35(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv: dict[str, str], hw: dict[str, Any],
                    thr: int, variant_keys: list[str], out_p: Path, res: dict[str, Any]) -> None:
-    lbin, ldir = build_llama_ref_once(work, ggml_dir, hw)
+    hb_p = work / "closure_hb.json"
+    shared_dir = work / "models/_shared_shards"
+    lbin, ldir = build_llama_ref_once(work, ggml_dir, hw, hb_path=hb_p)
     lenv = {**zenv, "LD_LIBRARY_PATH": f"{ldir}:{zenv.get('LD_LIBRARY_PATH', '')}"}
     binary = bdir / "z5_native_bench"
     res["native_metrics"] = {"variants": {}}
-    for vk in variant_keys:
-        v = QWEN4_UD35_VARIANTS[vk]
-        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": f"ud35_dl_{vk}", "alive": True})
-        mdir = work / "models" / vk
-        model_p, dl_meta = _download_variant(vk, mdir)
-        res["downloads"][vk] = dl_meta
-        if model_p is None:
-            res["native_metrics"]["variants"][vk] = {"status": "DOWNLOAD_FAILED"}; _write_atomic(out_p, res); continue
-        vrec: dict[str, Any] = {"quant_label": v["quant_label"], "rev": v["rev"], "is_immutable_baseline": v["is_immutable_baseline"], "contexts": [], "task_evals": []}
-        for ctx_len, pp_len in ((512, 64), (2048, 256), (8192, 512)):
-            warm_toks, warm_psha = None, None
-            c_rec: dict[str, Any] = {"allocated_n_ctx": ctx_len, "real_filled_ctx_tokens": pp_len, "zwaan": {}, "llama_ref": {}}
-            for kind, cold, trials in (("cold", True, 1), ("warm", False, 3)):
-                _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": f"ud35_{vk}_{ctx_len}_{kind}", "alive": True})
-                zr = _run_z5_metrics(binary, zenv, model_p, f"s1_{vk}_{ctx_len}_{kind}", ctx_len, pp_len, 64, ngl=99, ec_slots=2048, cold=cold, threads=thr, trials=trials)
-                if zr.get("status") == "OK" and not cold:
-                    warm_toks, warm_psha = zr.get("gen_tokens"), zr.get("prompt_ids_sha256")
-                last_t = zr["trials"][-1] if zr.get("trials") else {}
-                c_rec["zwaan"][kind] = {"batch_metrics": extract_batch_metrics(last_t), "majflt": last_t.get("majflt"), "swap_delta_mib": last_t.get("swap_delta_mib"), **_strip_tokens(zr)}
-            for oo in (0, 1):
-                c_rec["llama_ref"][f"op_offload_{oo}"] = _run_llama_ref_row(lbin, lenv, model_p, ctx_len, pp_len, thr, oo, warm_toks, warm_psha)
-            vrec["contexts"].append(c_rec)
-            res["native_metrics"]["variants"][vk] = vrec; _write_atomic(out_p, res)
-        eval_j = work / f"s1_eval_{vk}.jsonl"; eval_j.unlink(missing_ok=True)
-        ecmd = [str(pbin), "--mode", "eval_tasks", "--model", str(model_p), "--ngl", "99", "--cpu-moe", "1",
-                "--ctx", "512", "--threads", str(thr), "--max-new", "32", "--jsonl-out", str(eval_j)]
-        for ek, ep in DETERMINISTIC_EVAL_PROMPTS.items(): ecmd.extend(["--wl", ek, ep])
-        subprocess.run(ecmd, env={**zenv, "ZWAAN_CPU_REPACK": "native"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180, check=False)
-        evals = [json.loads(ln) for ln in eval_j.read_text(encoding="utf-8").splitlines() if ln.strip().startswith("{")] if eval_j.is_file() else []
-        checked = [{**ev, **check_deterministic_eval(ev["kind"], ev.get("text", ""))} for ev in evals if ev.get("type") == "eval_task"]
-        vrec["task_evals"] = checked
-        vrec["total_generated_tokens"] = sum(int(e.get("n_generated", 0)) for e in checked)
-        vrec["time_to_completion_ms"] = round(sum(float(e.get("total_us", 0)) for e in checked) / 1000.0, 3)
-        vrec["task_accuracy"] = (sum(1 for e in checked if e.get("passed")) / len(checked)) if checked else None
-        res["native_metrics"]["variants"][vk] = vrec; _write_atomic(out_p, res)
-        shutil.rmtree(mdir, ignore_errors=True)
-    res["status"] = "PASS" if all(v.get("status") != "DOWNLOAD_FAILED" for v in res["native_metrics"]["variants"].values()) else "PARTIAL"
-
-
-def _run_spec_subproc(pbin: Path, cmd: list[str], env: dict[str, str], rows_p: Path, hb_p: Path, se_p: Path, timeout_s: int) -> int | str:
-    stop_ev = threading.Event()
-    def _hb() -> None:
-        while not stop_ev.wait(10.0):
-            n_ln = sum(1 for ln in rows_p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()) if rows_p.is_file() else 0
-            _write_atomic(hb_p, {"ts": time.time(), "phase": f"spec_rows_{n_ln}", "alive": True})
-    th = threading.Thread(target=_hb, daemon=True); th.start()
     try:
-        with se_p.open("w", encoding="utf-8") as se:
-            rp = subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=se, timeout=timeout_s, check=False)
-        return rp.returncode
-    except subprocess.TimeoutExpired:
-        return f"TIMEOUT_{timeout_s}S"
+        for vk in variant_keys:
+            v = QWEN4_UD35_VARIANTS[vk]
+            mdir = work / "models" / vk
+            model_p, dl_meta = _download_variant(vk, mdir, hb_path=hb_p, hb_prefix=f"ud35_dl_{vk}", shared_cache_dir=shared_dir)
+            res["downloads"][vk] = dl_meta
+            if model_p is None:
+                res["native_metrics"]["variants"][vk] = {"status": "DOWNLOAD_FAILED"}; _write_atomic(out_p, res); continue
+            vrec: dict[str, Any] = {"quant_label": v["quant_label"], "rev": v["rev"], "is_immutable_baseline": v["is_immutable_baseline"], "contexts": [], "task_evals": []}
+            for ctx_len, pp_len in ((512, 64), (2048, 256), (8192, 512)):
+                warm_toks, warm_psha = None, None
+                c_rec: dict[str, Any] = {"allocated_n_ctx": ctx_len, "real_filled_ctx_tokens": pp_len, "zwaan": {}, "llama_ref": {}}
+                for kind, cold, trials in (("cold", True, 1), ("warm", False, 3)):
+                    _emit_hb(hb_p, f"ud35_{vk}_{ctx_len}_{kind}")
+                    zr = _run_z5_metrics(binary, zenv, model_p, f"s1_{vk}_{ctx_len}_{kind}", ctx_len, pp_len, 64, ngl=99, ec_slots=2048, cold=cold, threads=thr, trials=trials)
+                    if zr.get("status") == "OK" and not cold:
+                        warm_toks, warm_psha = zr.get("gen_tokens"), zr.get("prompt_ids_sha256")
+                    last_t = zr["trials"][-1] if zr.get("trials") else {}
+                    c_rec["zwaan"][kind] = {"batch_metrics": extract_batch_metrics(last_t), "majflt": last_t.get("majflt"), "swap_delta_mib": last_t.get("swap_delta_mib"), **_strip_tokens(zr)}
+                for oo in (0, 1):
+                    _emit_hb(hb_p, f"ud35_{vk}_{ctx_len}_llama_oo{oo}")
+                    c_rec["llama_ref"][f"op_offload_{oo}"] = _run_llama_ref_row(lbin, lenv, model_p, ctx_len, pp_len, thr, oo, warm_toks, warm_psha)
+                vrec["contexts"].append(c_rec)
+                res["native_metrics"]["variants"][vk] = vrec; _write_atomic(out_p, res)
+            eval_j = work / f"s1_eval_{vk}.jsonl"; eval_j.unlink(missing_ok=True)
+            ecmd = [str(pbin), "--mode", "eval_tasks", "--model", str(model_p), "--ngl", "99", "--cpu-moe", "1",
+                    "--ctx", "512", "--threads", str(thr), "--max-new", "32", "--jsonl-out", str(eval_j)]
+            for ek, ep in DETERMINISTIC_EVAL_PROMPTS.items(): ecmd.extend(["--wl", ek, ep])
+            run_subproc_with_file_hb(
+                ecmd, hb_path=hb_p, phase=f"ud35_{vk}_eval_tasks",
+                env={**zenv, "ZWAAN_CPU_REPACK": "native"}, watch_paths=(eval_j,), timeout_s=180,
+            )
+            evals = [json.loads(ln) for ln in eval_j.read_text(encoding="utf-8").splitlines() if ln.strip().startswith("{")] if eval_j.is_file() else []
+            checked = [{**ev, **check_deterministic_eval(ev["kind"], ev.get("text", ""))} for ev in evals if ev.get("type") == "eval_task"]
+            vrec["task_evals"] = checked
+            vrec["total_generated_tokens"] = sum(int(e.get("n_generated", 0)) for e in checked)
+            vrec["time_to_completion_ms"] = round(sum(float(e.get("total_us", 0)) for e in checked) / 1000.0, 3)
+            vrec["task_accuracy"] = (sum(1 for e in checked if e.get("passed")) / len(checked)) if checked else None
+            res["native_metrics"]["variants"][vk] = vrec; _write_atomic(out_p, res)
+            shutil.rmtree(mdir, ignore_errors=True)
     finally:
-        stop_ev.set(); th.join(timeout=5.0)
+        shutil.rmtree(shared_dir, ignore_errors=True)
+    res["status"], res["native_metrics"]["status_breakdown"] = classify_ud35_status(res["native_metrics"]["variants"])
+
+
+def _count_rows(rows_p: Path) -> int:
+    if not rows_p.is_file():
+        return 0
+    return sum(1 for ln in rows_p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip().startswith("{"))
+
+
+def _summarize_row_slice(rows_p: Path, start_idx: int) -> dict[str, int]:
+    if not rows_p.is_file():
+        return {"load_fails": 0, "fatals": 0, "unexpected_run_failures": 0, "parity_mismatches": 0}
+    rows = [json.loads(ln) for ln in rows_p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip().startswith("{")][start_idx:]
+    runs = [r for r in rows if r.get("type") == "run"]
+    nat_ref = {r["workload"]: r.get("tokens") for r in runs if r.get("arm") == "native_off" and r.get("rep") == 0 and r.get("rc") == 0}
+    unexp = sum(1 for r in runs if r.get("arm") != "native_mtp_force" and r.get("rc", 0) != 0)
+    mm = sum(1 for r in runs if r.get("rc") == 0 and "rep" in r and r.get("workload") in nat_ref and r.get("tokens") != nat_ref[r["workload"]])
+    return {
+        "load_fails": sum(1 for r in rows if r.get("type") == "load_fail"),
+        "fatals": sum(1 for r in rows if r.get("type") == "fatal"),
+        "unexpected_run_failures": unexp,
+        "parity_mismatches": mm,
+    }
 
 
 def _run_mode_companions(work: Path, pbin: Path, zenv: dict[str, str], thr: int, pair_keys: list[str],
                          max_new: int, repeats: int, rows_p: Path, out_p: Path, res: dict[str, Any]) -> None:
+    hb_p = work / "closure_hb.json"
     res["speculative_metrics"] = {"pairs": {}}
     for pk in pair_keys:
         pair = S1_COMPANION_PAIRS[pk]
-        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": f"comp_dl_{pk}", "alive": True})
         mdir = work / "models" / pk
         if "target_variant" in pair:
-            model_p, t_dl = _download_variant(pair["target_variant"], mdir / "target")
+            model_p, t_dl = _download_variant(pair["target_variant"], mdir / "target", hb_path=hb_p, hb_prefix=f"comp_dl_{pk}_t")
             res["downloads"][f"{pk}_target"] = t_dl
         else:
-            ti = download_pinned_file(pair["target"], mdir / "target", timeout=600)
+            ti = download_pinned_file(pair["target"], mdir / "target", timeout=600, hb_path=hb_p, hb_phase=f"comp_dl_{pk}_t")
             res["downloads"][f"{pk}_target"] = ti
             model_p = Path(ti["path"]) if ti["status"] == "OK" else None
-        di = download_pinned_file(pair["draft"], mdir / "draft", timeout=480)
+        di = download_pinned_file(pair["draft"], mdir / "draft", timeout=480, hb_path=hb_p, hb_phase=f"comp_dl_{pk}_d")
         res["downloads"][f"{pk}_draft"] = di
         draft_p = Path(di["path"]) if di["status"] == "OK" else None
         if model_p is None or draft_p is None:
             res["speculative_metrics"]["pairs"][pk] = {"status": "DOWNLOAD_FAILED"}; _write_atomic(out_p, res); continue
         pair_rcs: dict[str, Any] = {}
         pair_timers: dict[str, Any] = {}
+        pair_counts = {"load_fails": 0, "fatals": 0, "unexpected_run_failures": 0, "parity_mismatches": 0}
         for draft_ngl in (0, 99):
             se_p = work / f"s1_{pk}_d{draft_ngl}.log"
+            row_start = _count_rows(rows_p)
             cmd = [str(pbin), "--mode", "spec_matrix", "--model", str(model_p), "--draft", str(draft_p),
                    "--companion-method", pair["method"], "--ngl", "99", "--cpu-moe", "1" if "qwen4" in pk else "0",
                    "--ctx", "512", "--threads", str(thr), "--max-new", str(max_new), "--repeats", str(repeats),
                    "--jsonl-out", str(rows_p)]
             for k, txt in S1_WORKLOADS.items(): cmd.extend(["--wl", k, txt])
             env = {**zenv, "ZWAAN_CPU_REPACK": "native", "ZWAAN_DRAFT_NGL": str(draft_ngl), "ZWAAN_SPLIT_TIMERS": "1"}
-            pair_rcs[f"draft_ngl_{draft_ngl}"] = _run_spec_subproc(pbin, cmd, env, rows_p, work / "closure_hb.json", se_p, 360)
+            pair_rcs[f"draft_ngl_{draft_ngl}"] = run_subproc_with_file_hb(
+                cmd, hb_path=hb_p, phase=f"comp_{pk}_d{draft_ngl}", env=env,
+                stderr_path=se_p, watch_paths=(rows_p, se_p), timeout_s=360,
+            )
+            sub_c = _summarize_row_slice(rows_p, row_start)
+            for ck in pair_counts:
+                pair_counts[ck] += sub_c[ck]
             if se_p.is_file():
                 pair_timers[f"draft_ngl_{draft_ngl}"] = parse_split_timers_stderr(se_p.read_text(encoding="utf-8", errors="replace"))
-        res["speculative_metrics"]["pairs"][pk] = {"method": pair["method"], "rcs": pair_rcs, "hybrid_split_timers": pair_timers}
+        res["speculative_metrics"]["pairs"][pk] = {"method": pair["method"], "rcs": pair_rcs, "hybrid_split_timers": pair_timers, **pair_counts}
         res["parsed"] = parse_s1_rows(rows_p); _write_atomic(out_p, res)
         shutil.rmtree(mdir, ignore_errors=True)
-    res["status"] = "PASS"
+    res["status"], res["speculative_metrics"]["status_breakdown"] = classify_companions_status(res["speculative_metrics"]["pairs"])
 
 
 def _run_mode_adaptive(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv: dict[str, str], hw: dict[str, Any],
                        thr: int, max_new: int, repeats: int, rows_p: Path, out_p: Path, res: dict[str, Any]) -> None:
-    _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "adaptive_dl", "alive": True})
-    model_p, t_dl = _download_variant("ud_q4_k_m_3260a77d", work / "models/ud_q4_k_m")
-    di = download_pinned_file(S1_COMPANION_PAIRS["qwen4_dflash2"]["draft"], work / "models/draft", timeout=480)
+    hb_p = work / "closure_hb.json"
+    model_p, t_dl = _download_variant("ud_q4_k_m_3260a77d", work / "models/ud_q4_k_m", hb_path=hb_p, hb_prefix="adaptive_dl_t")
+    di = download_pinned_file(S1_COMPANION_PAIRS["qwen4_dflash2"]["draft"], work / "models/draft", timeout=480, hb_path=hb_p, hb_phase="adaptive_dl_d")
     res["downloads"]["ud_q4_k_m_3260a77d"], res["downloads"]["qwen4_dflash2_draft"] = t_dl, di
     if model_p is None:
         res["status"] = "DOWNLOAD_FAILED"; _write_atomic(out_p, res); return
     draft_p = Path(di["path"]) if di["status"] == "OK" else None
-    _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "adaptive_build_llama_ref", "alive": True})
-    lbin, ldir = build_llama_ref_once(work, ggml_dir, hw)
+    lbin, ldir = build_llama_ref_once(work, ggml_dir, hw, hb_path=hb_p)
     lenv = {**zenv, "LD_LIBRARY_PATH": f"{ldir}:{zenv.get('LD_LIBRARY_PATH', '')}"}
-    _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "adaptive_llama_ref_512", "alive": True})
+    _emit_hb(hb_p, "adaptive_llama_ref_512")
     res["native_metrics"] = {"llama_ref_512": _run_llama_ref_row(lbin, lenv, model_p, 512, 64, thr, 0, None, None)}
     cmd = [str(pbin), "--mode", "spec_matrix", "--model", str(model_p), "--companion-method", "dflash2",
            "--ngl", "99", "--cpu-moe", "1", "--ctx", "512", "--threads", str(thr),
@@ -237,7 +358,11 @@ def _run_mode_adaptive(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv:
     if draft_p is not None: cmd.extend(["--draft", str(draft_p)])
     for k, txt in S1_WORKLOADS.items(): cmd.extend(["--wl", k, txt])
     se_p = work / "s1_adaptive.log"
-    rc = _run_spec_subproc(pbin, cmd, {**zenv, "ZWAAN_CPU_REPACK": "native", "ZWAAN_SPLIT_TIMERS": "1"}, rows_p, work / "closure_hb.json", se_p, 720)
+    rc = run_subproc_with_file_hb(
+        cmd, hb_path=hb_p, phase="adaptive_spec_matrix",
+        env={**zenv, "ZWAAN_CPU_REPACK": "native", "ZWAAN_SPLIT_TIMERS": "1"},
+        stderr_path=se_p, watch_paths=(rows_p, se_p), timeout_s=720,
+    )
     timers = parse_split_timers_stderr(se_p.read_text(encoding="utf-8", errors="replace")) if se_p.is_file() else []
     res["speculative_metrics"] = {"adaptive_rc": rc, "max_new": max_new, "repeats": repeats, "hybrid_split_timers": timers}
     res["parsed"] = parse_s1_rows(rows_p); _write_atomic(out_p, res)
@@ -247,27 +372,29 @@ def _run_mode_adaptive(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv:
 
 def _run_mode_muse(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv: dict[str, str], hw: dict[str, Any],
                    thr: int, rows_p: Path, out_p: Path, res: dict[str, Any]) -> None:
-    _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "muse_download", "alive": True})
-    ti = download_pinned_file(MUSE_GLIMMER_PIN["target"], work / "models/muse", timeout=900)
+    hb_p = work / "closure_hb.json"
+    ti = download_pinned_file(MUSE_GLIMMER_PIN["target"], work / "models/muse", timeout=900, hb_path=hb_p, hb_phase="muse_dl")
     res["downloads"]["muse_glimmer_target"] = ti; _write_atomic(out_p, res)
     if ti["status"] != "OK":
         res["status"] = "DOWNLOAD_FAILED"; _write_atomic(out_p, res); return
     model_p = Path(ti["path"])
     binary = bdir / "z5_native_bench"
-    _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "muse_zwaan_512", "alive": True})
+    _emit_hb(hb_p, "muse_zwaan_512")
     zr = _run_z5_metrics(binary, zenv, model_p, "s1_muse_512", 512, 64, 32, ngl=99, ec_slots=0, cold=False, threads=thr, trials=1)
     res["native_metrics"] = {"muse_zwaan": _strip_tokens(zr), "muse_llama_ref": None}; _write_atomic(out_p, res)
-    _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "muse_build_llama_ref", "alive": True})
-    lbin, ldir = build_llama_ref_once(work, ggml_dir, hw)
+    lbin, ldir = build_llama_ref_once(work, ggml_dir, hw, hb_path=hb_p)
     lenv = {**zenv, "LD_LIBRARY_PATH": f"{ldir}:{zenv.get('LD_LIBRARY_PATH', '')}"}
-    _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "muse_llama_ref_512", "alive": True})
+    _emit_hb(hb_p, "muse_llama_ref_512")
     lr = _run_llama_ref_row(lbin, lenv, model_p, 512, 64, thr, 0, zr.get("gen_tokens"), zr.get("prompt_ids_sha256"))
     res["native_metrics"]["muse_llama_ref"] = lr; _write_atomic(out_p, res)
-    _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "muse_spec_matrix", "alive": True})
+    se_p = work / "s1_muse.log"
     cmd = [str(pbin), "--mode", "spec_matrix", "--model", str(model_p), "--ngl", "99", "--cpu-moe", "0",
            "--ctx", "512", "--threads", str(thr), "--max-new", "64", "--repeats", "1", "--jsonl-out", str(rows_p),
            "--wl", "natural_language", S1_WORKLOADS["natural_language"]]
-    rc = _run_spec_subproc(pbin, cmd, zenv, rows_p, work / "closure_hb.json", work / "s1_muse.log", 300)
+    rc = run_subproc_with_file_hb(
+        cmd, hb_path=hb_p, phase="muse_spec_matrix", env=zenv,
+        stderr_path=se_p, watch_paths=(rows_p, se_p), timeout_s=300,
+    )
     res["parsed"] = parse_s1_rows(rows_p)
     shutil.rmtree(work / "models/muse", ignore_errors=True)
     res["status"] = "PASS" if (rc == 0 and zr.get("status") == "OK") else "ARCH_NOT_SUPPORTED_OR_PARTIAL"
@@ -296,9 +423,11 @@ def _remote_s1(args: argparse.Namespace) -> int:
             res["status"] = "FAIL"; _write_atomic(out_p, res); return 1
         res["engine_tree_sha"] = c0.get("engine_tree_sha")
         res["build_fingerprint"] = collect_build_fingerprint(args.expected_cand_sha or "", res["engine_tree_sha"] or "", hw, "Release/ZWAAN_BUILD_TESTS=ON/ggml=1579b02")
-        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "build_ext", "alive": True})
         bdir, ggml_dir = work / "build_cand", work / "ggml_backend"
-        subprocess.check_call(["cmake", "--build", str(bdir), f"-j{os.cpu_count() or 2}", "--target", "zwaan_native_ext"], timeout=600)
+        run_cmd_with_output_hb(
+            ["cmake", "--build", str(bdir), f"-j{os.cpu_count() or 2}", "--target", "zwaan_native_ext"],
+            hb_path=work / "closure_hb.json", phase="build_ext", timeout=600,
+        )
         zenv, thr = zw._run_env(bdir, ggml_dir), max(1, (os.cpu_count() or 4) // 2)
         pbin = _link_ext_bin(work, bdir, ggml_dir, S1_PROBE_CPP, "s1_probe")
         try:
@@ -384,9 +513,13 @@ def _host_launch(args: argparse.Namespace) -> int:
         while (time.monotonic() - t0) < args.max_wait_s:
             time.sleep(args.poll_s); elapsed = int(time.monotonic() - t0); hb_p = out_dir / "closure_hb.json"
             if _download_opt(args.session, "/content/z10b/closure_hb.json", hb_p, 45, invoke):
-                consec_fail = 0; hb = json.loads(hb_p.read_text(encoding="utf-8")); marker = (hb.get("ts"), hb.get("phase"))
+                consec_fail = 0; hb = json.loads(hb_p.read_text(encoding="utf-8"))
+                marker = (hb.get("ts"), hb.get("phase"), hb.get("progress"), hb.get("bytes"))
                 if marker != last_marker: last_marker, last_prog = marker, time.monotonic()
-                print(f"[poll {elapsed}s] phase={hb.get('phase')} alive={hb.get('alive')}", flush=True)
+                extra_s = ""
+                if hb.get("progress") is not None: extra_s += f" progress={hb['progress']}"
+                if hb.get("bytes") is not None: extra_s += f" bytes={hb['bytes']}"
+                print(f"[poll {elapsed}s] phase={hb.get('phase')} alive={hb.get('alive')}{extra_s}", flush=True)
                 _download_opt(args.session, f"/content/z10b/{RESULT_FILENAME}", out_dir / RESULT_FILENAME, 60, invoke)
                 _download_opt(args.session, f"/content/z10b/{ROWS_FILENAME}", out_dir / ROWS_FILENAME, 45, invoke)
                 if hb.get("alive") is False: break

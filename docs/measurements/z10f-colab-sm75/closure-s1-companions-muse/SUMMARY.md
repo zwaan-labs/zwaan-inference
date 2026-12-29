@@ -11,7 +11,7 @@
 |---|---|---|---|---|---|---|---|
 | `task-1440` | `companions_real` | `zwaan-z10f-s1-comp-sm75` | `715e9d03712f5cc024c744ef779956e540a27b6b` | **`PASS`** (`280` JSONL rows) | `994.79 -> 994.12` | **`0.67 CU`** | `true` |
 | `task-1455` | `muse_glimmer` (attempt 1) | `zwaan-z10f-s1-muse-sm75` | `715e9d03712f5cc024c744ef779956e540a27b6b` | `HEARTBEAT_STALL` (`>480s` inside `llama.cpp` build at `93%`; preserved in `muse/attempt1-task1455/`) | `994.12 -> 993.83` | **`0.29 CU`** | `true` |
-| `task-1474` | `muse_glimmer` (retry) | `zwaan-z10f-s1-muse-r2-sm75` | `f1fab686c72745c247b4cff0dc5a7dbb82ece278` | **`PASS`** (`6` JSONL rows + matched `llama.cpp`) | `993.83 -> 993.40` | **`0.43 CU`** | `true` |
+| `task-1474` | `muse_glimmer` (retry) | `zwaan-z10f-s1-muse-r2-sm75` | `f1fab686c72745c247b4cff0dc5a7dbb82ece278` | **`PASS`** (`7` JSONL rows: `1` caps + `2` phase_mark + `4` run, + matched `llama.cpp`) | `993.83 -> 993.40` | **`0.43 CU`** | `true` |
 
 - **Batch 1 total spend:** `0.67 + 0.29 + 0.43 = 1.39 CU` (within **`<= 2.50 CU`** cap) | **Delayed settle:** `0.00 CU`
 - **Cumulative F1 delta:** `9.86 + 1.39 = 11.25 CU` | **Final balance:** `993.40 CU`
@@ -31,9 +31,9 @@
 
 ## 2. `companions_real` Results (`5` workloads × `3` reps, `max_new=64`, `swap=0` all rows)
 
-*(Each target lacks embedded MTP; `native_mtp_force` failed closed cleanly `rc=5` as expected.)*
+*(Each target lacks embedded MTP; `native_mtp_force` failed closed cleanly `rc=5` as expected. Note: under runner `715e9d0`, `companions/s1_result.json` recorded top-level `status: "PASS"` despite `gemma4_e2b_assistant` `TARGET_LOAD_FAIL` (`rc=1`, preserved in `load_fail` rows); this status-classification bug is fixed in the subsequent harness commit.)*
 
-| Pair | `ZWAAN_DRAFT_NGL` | `probe == load` | Arm | `rc=0` / Exact | `active_method` | Committed `tok/s` mean | `native_base` mean | `acc/prop` (`%`) | Avg `d/v/r/x ms` | `fb/sw` | Max RSS MiB |
+| Pair | `ZWAAN_DRAFT_NGL` | `probe == load` | Arm | `rc=0` / Exact | `active_method` | Committed `tok/s` mean | `native_base` mean | `acc/prop` (`%`) | Avg `d/v/r/x ms` | `fb/sw` | Proc Peak RSS MiB* |
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | `lfm3_dflash2` | `0` (CPU) | **PASS** (`dflash2` admitted) | `native_off` | `15/15` / `15/15` | `[0]` | `113.01` | `126.27` | `0/0` (`0.0%`) | `0.0 / 2841.2 / 0.0 / 0.0` | `0/0` | `1633.7` |
 | `lfm3_dflash2` | `0` (CPU) | PASS | `ngram_force` | `15/15` / `15/15` | `[1]` | **`184.07`** (`+62.9%`) | `97.70` | `435/600` (`72.5%`) | `0.0 / 412.9 / 36.2 / 0.7` | `0/0` | `1633.7` |
@@ -53,6 +53,8 @@
 | `qwen3_8b_eagle3` | `99` (GPU) | PASS | `adaptive_auto` | `15/15` / `15/15` | `[1]` | **`31.53`** (`+17.6%`) | `29.85` | `270/378` (`71.4%`) | `10.0 / 1760.7 / 0.0 / 0.0` | `0/0` | `2636.0` |
 | `gemma4_e2b_assistant` | `0` & `99` | **`TARGET_LOAD_FAIL`** | n/a | `0` | n/a | n/a | n/a | n/a | n/a | n/a | n/a |
 
+*\*`Proc Peak RSS MiB` reports the monotonic process-level peak RSS for the `(pair, ZWAAN_DRAFT_NGL)` process rather than isolated per-arm RSS. Pre-draft native-only peaks from raw `s1_rows.jsonl`: `lfm3_dflash2` `1235.3 MiB` (`ngl=0`) / `605.3 MiB` (`ngl=99`), `qwen3_8b_eagle3` `813.4 MiB` (`ngl=0`) / `686.5 MiB` (`ngl=99`).*
+
 - **Option A (`ZWAAN_DRAFT_NGL=0` vs `99`) PROVEN LIVE on CUDA:** `lfm3_dflash2` `draft_us` `5788.7 -> 1273.7 ms` (`4.5×`, RSS `1633.7 -> 833.5 MiB`); `qwen3_8b_eagle3` `draft_us` `3415.0 -> 709.7 ms` (`4.8×`, RSS `4761.3 -> 2636.0 MiB`).
 - **Live `AdaptiveSpecController` fallback & switching PROVEN:** `lfm3_dflash2` `draft_ngl=0` fired **`fallback_events=6, method_switches=4`** (recovered from slow CPU DFlash2 to `ngram`/`native`, `100%` bit-exact).
 
@@ -68,7 +70,7 @@
 ## Concrete Bugs Found (Engine Follow-Up)
 
 1. **`lfm3_dflash2` near-zero acceptance (`0/3630` CPU, `3/3618` GPU = `0.0–0.1%`):** loads & rolls back `100%` bit-exact, but draft predictions mismatch target (verify `DFlash2` `target_feature`/`mask_token_id`/`rope`/attention semantics on real `LFM3-1.7B-DFlash2`).
-2. **`qwen3_8b_eagle3` low acceptance (`267/2610 = 10.2%`, identical CPU & GPU):** consistent with S0-C finding (`zwaan_spec_steps.cpp:63-64` hardcodes `GGML_ROPE_TYPE_NEOX` vs upstream `LLAMA_ROPE_TYPE_NORM`).
+2. **`qwen3_8b_eagle3` low acceptance (`267/2610 = 10.2%`, identical CPU & GPU):** `zwaan_spec_steps.cpp:63-70` already uses `GGML_ROPE_TYPE_NORMAL` (fixed in `53a67a5`), so RoPE type is not the cause; S2 must investigate token/hidden alignment (`(embd(t_j), g_j) -> t_{j+1}`), `fc` concat order, `eagle3.target_layers` indexing, `d2t` remap, `norm_before_residual`/`hidden_norm` placement, and accepted-token KV advancement.
 3. **`gemma-4-E2B-it` target `LOAD_FAIL`:** `"architecture validation failed: invalid or missing gemma4.feed_forward_length"` blocked live `gemma4-assistant` testing (real checkpoint schema mismatch).
 
 ## Artifacts

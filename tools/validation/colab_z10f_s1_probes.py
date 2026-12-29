@@ -3,14 +3,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import shutil
 import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
-from colab_z10f_phase_d_spec import _curl_download
 from colab_z10f_qwen4_probes import LLAMA_TIMING_PROBE_CPP
+from colab_z10f_real_models import _write_atomic
 
 S1_BATCH_METRIC_KEYS: tuple[str, ...] = (
     "batch_calls", "batch_tokens", "batch_hit_pairs",
@@ -331,47 +336,225 @@ def extract_batch_metrics(trial: dict[str, Any]) -> dict[str, Any]:
     return {k: trial.get(k) for k in S1_BATCH_METRIC_KEYS}
 
 
-def download_pinned_file(spec: dict[str, Any], dst_dir: Path, *, timeout: int = 900) -> dict[str, Any]:
+def _emit_hb(hb_path: Path | None, phase: str, **extra: Any) -> None:
+    if hb_path is None:
+        return
+    _write_atomic(hb_path, {"ts": time.time(), "phase": phase, "alive": True, **extra})
+
+
+def run_cmd_with_output_hb(
+    cmd: list[str], *, hb_path: Path | None = None, phase: str = "",
+    env: dict[str, str] | None = None, timeout: int = 600, poll_s: float = 10.0,
+) -> None:
+    """Run a command and update heartbeat ONLY when stdout/stderr produces new lines."""
+    proc = subprocess.Popen(
+        cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, errors="replace", bufsize=1,
+    )
+    lock = threading.Lock()
+    state = {"lines": 0}
+
+    def _reader() -> None:
+        assert proc.stdout is not None
+        for ln in proc.stdout:
+            sys.stdout.write(ln)
+            sys.stdout.flush()
+            with lock:
+                state["lines"] += 1
+
+    th = threading.Thread(target=_reader, daemon=True)
+    th.start()
+    t0 = time.monotonic()
+    last_emit_lines = 0
+    last_emit_t = t0
+    _emit_hb(hb_path, phase, progress=0, pid=proc.pid)
+    try:
+        while proc.poll() is None:
+            now = time.monotonic()
+            if (now - t0) >= timeout:
+                proc.kill()
+                proc.wait(timeout=10)
+                th.join(timeout=5)
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            with lock:
+                cur_lines = state["lines"]
+            if cur_lines > last_emit_lines and (now - last_emit_t) >= poll_s:
+                _emit_hb(hb_path, phase, progress=cur_lines, pid=proc.pid)
+                last_emit_lines = cur_lines
+                last_emit_t = now
+            time.sleep(min(poll_s, 0.25))
+        th.join(timeout=10)
+        with lock:
+            final_lines = state["lines"]
+        if final_lines > last_emit_lines:
+            _emit_hb(hb_path, phase, progress=final_lines, pid=proc.pid)
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, cmd)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        th.join(timeout=5)
+
+
+def run_subproc_with_file_hb(
+    cmd: list[str], *, hb_path: Path | None = None, phase: str = "",
+    env: dict[str, str] | None = None, stderr_path: Path | None = None,
+    watch_paths: tuple[Path, ...] = (), timeout_s: int = 360, poll_s: float = 10.0,
+) -> int | str:
+    """Run a child process and update heartbeat ONLY when watched file sizes change."""
+    se_fh = stderr_path.open("w", encoding="utf-8") if stderr_path is not None else None
+    try:
+        proc = subprocess.Popen(
+            cmd, env=env, stdout=subprocess.DEVNULL,
+            stderr=se_fh if se_fh is not None else subprocess.DEVNULL,
+        )
+        t0 = time.monotonic()
+        jsonl_p = next((p for p in watch_paths if p.suffix == ".jsonl"), None)
+
+        def _sig() -> tuple[int, ...]:
+            return tuple(p.stat().st_size if p.is_file() else 0 for p in watch_paths)
+
+        def _jsonl_lines() -> int:
+            if jsonl_p is None or not jsonl_p.is_file():
+                return 0
+            return sum(1 for ln in jsonl_p.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip())
+
+        last_sig = _sig()
+        last_emit_t = t0
+        _emit_hb(hb_path, phase, progress=_jsonl_lines(), bytes=sum(last_sig), pid=proc.pid)
+        try:
+            while proc.poll() is None:
+                now = time.monotonic()
+                if (now - t0) >= timeout_s:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                    return f"TIMEOUT_{timeout_s}S"
+                cur_sig = _sig()
+                if cur_sig != last_sig and (now - last_emit_t) >= poll_s:
+                    _emit_hb(hb_path, phase, progress=_jsonl_lines(), bytes=sum(cur_sig), pid=proc.pid)
+                    last_sig = cur_sig
+                    last_emit_t = now
+                time.sleep(min(poll_s, 0.25))
+            cur_sig = _sig()
+            if cur_sig != last_sig:
+                _emit_hb(hb_path, phase, progress=_jsonl_lines(), bytes=sum(cur_sig), pid=proc.pid)
+            return proc.returncode
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+    finally:
+        if se_fh is not None:
+            se_fh.close()
+
+
+def download_pinned_file(
+    spec: dict[str, Any], dst_dir: Path, *, timeout: int = 900,
+    hb_path: Path | None = None, hb_phase: str = "", poll_s: float = 10.0,
+) -> dict[str, Any]:
     dst = dst_dir / spec["filename"]
+    dst.parent.mkdir(parents=True, exist_ok=True)
     url = f"https://huggingface.co/{spec['repo']}/resolve/{spec['rev']}/{spec['path']}"
-    dl = _curl_download(url, dst, timeout=timeout)
-    if dl["status"] != "OK":
-        return {"status": "DOWNLOAD_FAIL", "spec": spec, **dl}
-    size_ok = (dl["size_bytes"] == spec["size_bytes"])
+    cmd = [
+        "curl", "-fSL", "--retry", "3", "--speed-limit", "65536", "--speed-time", "120",
+        "-o", str(dst), url,
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
+    stderr_chunks: list[str] = []
+
+    def _drain_err() -> None:
+        assert proc.stderr is not None
+        stderr_chunks.append(proc.stderr.read())
+
+    th = threading.Thread(target=_drain_err, daemon=True)
+    th.start()
+    t0 = time.monotonic()
+    last_bytes = 0
+    last_emit_t = t0
+    if hb_phase:
+        _emit_hb(hb_path, f"{hb_phase}:dl", bytes=0, pid=proc.pid)
+    timed_out = False
+    try:
+        while proc.poll() is None:
+            now = time.monotonic()
+            if (now - t0) >= timeout:
+                proc.kill()
+                proc.wait(timeout=10)
+                timed_out = True
+                break
+            cur_bytes = dst.stat().st_size if dst.is_file() else 0
+            if hb_phase and cur_bytes > last_bytes and (now - last_emit_t) >= poll_s:
+                _emit_hb(hb_path, f"{hb_phase}:dl", bytes=cur_bytes, pid=proc.pid)
+                last_bytes = cur_bytes
+                last_emit_t = now
+            time.sleep(min(poll_s, 0.5))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        th.join(timeout=10)
+    rc = proc.returncode if proc.returncode is not None else -1
+    stderr_tail = ("".join(stderr_chunks))[-240:]
+    if timed_out or rc != 0 or not dst.is_file() or dst.stat().st_size == 0:
+        dst.unlink(missing_ok=True)
+        return {"status": "DOWNLOAD_FAIL", "spec": spec, "rc": "TIMEOUT" if timed_out else rc, "stderr_tail": stderr_tail}
+    size_bytes = dst.stat().st_size
+    if hb_phase and size_bytes > last_bytes:
+        _emit_hb(hb_path, f"{hb_phase}:dl", bytes=size_bytes, pid=proc.pid)
+    h = hashlib.sha256()
+    hashed = 0
+    next_hb = 1024 * 1024 * 1024
+    with dst.open("rb") as fh:
+        while True:
+            buf = fh.read(8 * 1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+            hashed += len(buf)
+            if hb_phase and hashed >= next_hb:
+                _emit_hb(hb_path, f"{hb_phase}:sha256", bytes=hashed)
+                next_hb += 1024 * 1024 * 1024
+    digest = h.hexdigest()
+    size_ok = (size_bytes == spec["size_bytes"])
     exp_sha = spec.get("expected_sha256")
-    sha_ok = (dl["sha256"] == exp_sha) if exp_sha else None
+    sha_ok = (digest == exp_sha) if exp_sha else None
     ok = size_ok and (sha_ok is not False)
     return {
         "status": "OK" if ok else "PIN_MISMATCH",
         "path": str(dst), "repo": spec["repo"], "rev": spec["rev"],
-        "size_bytes": dl["size_bytes"], "expected_size_bytes": spec["size_bytes"], "size_match": size_ok,
-        "sha256": dl["sha256"], "expected_sha256": exp_sha, "sha256_match": sha_ok,
+        "size_bytes": size_bytes, "expected_size_bytes": spec["size_bytes"], "size_match": size_ok,
+        "sha256": digest, "expected_sha256": exp_sha, "sha256_match": sha_ok,
     }
 
 
-def build_llama_ref_once(work: Path, ggml_dir: Path, hw: dict[str, Any]) -> tuple[Path, Path]:
+def build_llama_ref_once(
+    work: Path, ggml_dir: Path, hw: dict[str, Any], *, hb_path: Path | None = None,
+) -> tuple[Path, Path]:
     llama_src, lbuild = work / "llama_ggml", work / "build_llama_ref"
     lbin = Path("/tmp/s1_llama_ref")
     if lbin.is_file():
         return lbin, lbuild / "bin"
     isa = hw["cpu_isa"]
     avx512 = "ON" if (isa.get("avx512f") and isa.get("avx512bw") and isa.get("avx512vl")) else "OFF"
-    subprocess.check_call([
+    run_cmd_with_output_hb([
         "cmake", "-S", str(llama_src), "-B", str(lbuild), "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_SHARED_LIBS=ON",
         "-DGGML_BACKEND_DL=ON", "-DGGML_CUDA=OFF", "-DGGML_OPENMP=OFF", "-DGGML_NATIVE=OFF",
         f"-DGGML_AVX2={'ON' if isa.get('avx2') else 'OFF'}", f"-DGGML_FMA={'ON' if isa.get('fma') else 'OFF'}",
         f"-DGGML_F16C={'ON' if isa.get('f16c') else 'OFF'}", f"-DGGML_AVX512={avx512}",
         "-DLLAMA_BUILD_COMMON=OFF", "-DLLAMA_BUILD_TESTS=OFF", "-DLLAMA_BUILD_TOOLS=OFF",
         "-DLLAMA_BUILD_EXAMPLES=OFF", "-DLLAMA_BUILD_SERVER=OFF", "-DLLAMA_BUILD_APP=OFF",
-    ], timeout=300)
-    subprocess.check_call(["cmake", "--build", str(lbuild), f"-j{max(1, hw.get('logical_cpus', 2))}", "--target", "llama", "ggml-cpu"], timeout=600)
+    ], hb_path=hb_path, phase="llama_ref_cmake", timeout=300)
+    run_cmd_with_output_hb([
+        "cmake", "--build", str(lbuild), f"-j{max(1, hw.get('logical_cpus', 2))}", "--target", "llama", "ggml-cpu",
+    ], hb_path=hb_path, phase="llama_ref_build", timeout=600)
     shutil.copy2(ggml_dir / "libggml-cuda.so", lbuild / "bin/libggml-cuda.so")
     lsrc = Path("/tmp/s1_llama_ref.cpp")
     lsrc.write_text(LLAMA_TIMING_PROBE_CPP, encoding="utf-8")
-    subprocess.check_call([
+    run_cmd_with_output_hb([
         "g++", "-std=c++17", "-O2", f"-I{llama_src / 'include'}", f"-I{llama_src / 'ggml/include'}",
         str(lsrc), f"-L{lbuild / 'bin'}", f"-Wl,-rpath,{lbuild / 'bin'}", "-lllama", "-lggml", "-lggml-base", "-o", str(lbin),
-    ], timeout=120)
+    ], hb_path=hb_path, phase="llama_ref_link", timeout=120)
     lsrc.unlink(missing_ok=True)
     return lbin, lbuild / "bin"
 
@@ -425,7 +608,7 @@ def parse_layer_trace_diff(stderr_text: str) -> dict[str, Any]:
 
 def parse_s1_rows(rows_path: Path) -> dict[str, Any]:
     if not rows_path.is_file():
-        return {"caps_probes": [], "phase_marks": [], "ablation": [], "runs": [], "raw_row_count": 0}
+        return {"caps_probes": [], "phase_marks": [], "ablation": [], "runs": [], "load_fails": [], "fatals": [], "raw_row_count": 0}
     rows = [json.loads(ln) for ln in rows_path.read_text(encoding="utf-8").splitlines() if ln.strip().startswith("{")]
     runs = [r for r in rows if r.get("type") == "run"]
     nat_ref = {r["workload"]: r.get("tokens") for r in runs if r.get("arm") == "native_off" and r.get("rep") == 0 and r.get("rc") == 0}
@@ -437,5 +620,7 @@ def parse_s1_rows(rows_path: Path) -> dict[str, Any]:
         "phase_marks": [r for r in rows if r.get("type") == "phase_mark"],
         "ablation": [r for r in rows if r.get("type") == "ablation"],
         "runs": runs,
+        "load_fails": [r for r in rows if r.get("type") == "load_fail"],
+        "fatals": [r for r in rows if r.get("type") == "fatal"],
         "raw_row_count": len(rows),
     }

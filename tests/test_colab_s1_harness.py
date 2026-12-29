@@ -155,3 +155,97 @@ def test_driver_preflight_wiring_flags() -> None:
     assert "parse_layer_trace_diff(" in src and "parse_split_timers_stderr(" in src
     assert "check_deterministic_eval(" in src and "task_accuracy" in src and "time_to_completion_ms" in src
     assert "muse_llama_ref" in src and "_run_llama_ref_row(" in src
+
+
+def test_progress_hb_advances_on_output_and_does_not_mask_hang(tmp_path: Path) -> None:
+    hb_out = tmp_path / "hb_out.json"
+    prb.run_cmd_with_output_hb(
+        [sys.executable, "-c", "import time\nfor i in range(4):\n print(f'line {i}', flush=True)\n time.sleep(0.08)\n"],
+        hb_path=hb_out, phase="emit_test", timeout=5, poll_s=0.05,
+    )
+    hb1 = json.loads(hb_out.read_text(encoding="utf-8"))
+    assert hb1["phase"] == "emit_test" and hb1["progress"] == 4
+
+    hb_hang = tmp_path / "hb_hang.json"
+    orig_write = prb._write_atomic
+    ts_seen: list[float] = []
+
+    def _spy(path: Path, data: dict) -> None:
+        ts_seen.append(data["ts"])
+        orig_write(path, data)
+
+    old = prb._write_atomic
+    prb._write_atomic = _spy
+    try:
+        prb.run_cmd_with_output_hb(
+            [sys.executable, "-c", "import time; time.sleep(0.6)"],
+            hb_path=hb_hang, phase="silent_hang", timeout=5, poll_s=0.05,
+        )
+        assert len(ts_seen) == 1, f"expected only initial hb during silence, got {len(ts_seen)}"
+
+        ts_seen.clear()
+        watch = tmp_path / "watch.log"
+        rc = prb.run_subproc_with_file_hb(
+            [sys.executable, "-c", "import time; time.sleep(0.6)"],
+            hb_path=hb_hang, phase="file_hang", watch_paths=(watch,), timeout_s=5, poll_s=0.05,
+        )
+        assert rc == 0 and len(ts_seen) == 1, f"file hb masked silent hang: {len(ts_seen)}"
+
+        ts_seen.clear()
+        rc2 = prb.run_subproc_with_file_hb(
+            [sys.executable, "-c", f"import time, pathlib\np = pathlib.Path({str(watch)!r})\nfor i in range(3):\n p.write_text('x'*(i+1)*100)\n time.sleep(0.08)\n"],
+            hb_path=hb_hang, phase="file_grow", watch_paths=(watch,), timeout_s=5, poll_s=0.05,
+        )
+        assert rc2 == 0 and len(ts_seen) >= 2
+    finally:
+        prb._write_atomic = old
+
+
+def test_status_classifiers_separate_pass_partial_fail() -> None:
+    st, bd = drv.classify_companions_status({
+        "lfm3": {"rcs": {"draft_ngl_0": 0, "draft_ngl_99": 0}, "load_fails": 0, "fatals": 0, "unexpected_run_failures": 0, "parity_mismatches": 0},
+        "qwen3": {"rcs": {"draft_ngl_0": 0, "draft_ngl_99": 0}, "load_fails": 0, "fatals": 0, "unexpected_run_failures": 0, "parity_mismatches": 0},
+    })
+    assert st == "PASS" and bd["passed_pairs"] == ["lfm3", "qwen3"]
+
+    st, bd = drv.classify_companions_status({
+        "lfm3_dflash2": {"rcs": {"draft_ngl_0": 0, "draft_ngl_99": 0}, "load_fails": 0, "fatals": 0, "unexpected_run_failures": 0, "parity_mismatches": 0},
+        "qwen3_8b_eagle3": {"rcs": {"draft_ngl_0": 0, "draft_ngl_99": 0}, "load_fails": 0, "fatals": 0, "unexpected_run_failures": 0, "parity_mismatches": 0},
+        "gemma4_e2b_assistant": {"rcs": {"draft_ngl_0": 1, "draft_ngl_99": 1}, "load_fails": 2, "fatals": 0, "unexpected_run_failures": 0, "parity_mismatches": 0},
+    })
+    assert st == "PARTIAL" and bd["failed_pairs"] == ["gemma4_e2b_assistant"] and len(bd["passed_pairs"]) == 2
+
+    st, _ = drv.classify_companions_status({"gemma4": {"rcs": {"draft_ngl_0": 1}, "load_fails": 1}})
+    assert st == "FAIL"
+
+    assert drv.classify_ablation_status({"a": 0, "b": 0})[0] == "PASS"
+    assert drv.classify_ablation_status({"a": 0, "b": 1})[0] == "PARTIAL"
+    assert drv.classify_ablation_status({"a": 1, "b": "TIMEOUT_240S"})[0] == "FAIL"
+
+    ok_ctx = {"zwaan": {"cold": {"status": "OK"}, "warm": {"status": "OK"}}, "llama_ref": {"op_offload_0": {"status": "OK"}, "op_offload_1": {"status": "OK"}}}
+    fail_ctx = {"zwaan": {"cold": {"status": "FAIL"}, "warm": {"status": "OK"}}, "llama_ref": {"op_offload_0": {"status": "OK"}, "op_offload_1": {"status": "OK"}}}
+    assert drv.classify_ud35_status({"v1": {"contexts": [ok_ctx], "task_evals": [{"rc": 0}]}})[0] == "PASS"
+    assert drv.classify_ud35_status({"v1": {"contexts": [fail_ctx], "task_evals": [{"rc": 0}]}})[0] == "PARTIAL"
+    assert drv.classify_ud35_status({"v1": {"status": "DOWNLOAD_FAILED"}})[0] == "FAIL"
+
+
+def test_parse_s1_rows_preserves_load_fails_and_fatals(tmp_path: Path) -> None:
+    rp = tmp_path / "rows.jsonl"
+    rp.write_text("\n".join([
+        '{"type":"load_fail","grp":"spec_matrix","err":"missing key"}',
+        '{"type":"fatal","err":"oom"}',
+        '{"type":"run","workload":"code","arm":"native_off","rep":0,"rc":0,"tokens":[1,2]}',
+    ]) + "\n", encoding="utf-8")
+    parsed = prb.parse_s1_rows(rp)
+    assert len(parsed["load_fails"]) == 1 and parsed["load_fails"][0]["err"] == "missing key"
+    assert len(parsed["fatals"]) == 1 and parsed["fatals"][0]["err"] == "oom"
+    assert parsed["raw_row_count"] == 3
+
+
+def test_batch2_heartbeat_wiring_present() -> None:
+    drv_src = (VAL_DIR / "colab_z10f_s1_spec_ud35.py").read_text(encoding="utf-8")
+    prb_src = (VAL_DIR / "colab_z10f_s1_probes.py").read_text(encoding="utf-8")
+    for tok in ("run_cmd_with_output_hb(", "run_subproc_with_file_hb(", "classify_companions_status(", "classify_ud35_status(", "classify_ablation_status(", "shared_cache_dir="):
+        assert tok in drv_src, tok
+    assert "_run_spec_subproc" not in drv_src
+    assert "--speed-limit" in prb_src and "--speed-time" in prb_src

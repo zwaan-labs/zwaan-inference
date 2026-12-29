@@ -219,14 +219,17 @@ def _run_mode_companions(work: Path, pbin: Path, zenv: dict[str, str], thr: int,
 
 def _run_mode_adaptive(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv: dict[str, str], hw: dict[str, Any],
                        thr: int, max_new: int, repeats: int, rows_p: Path, out_p: Path, res: dict[str, Any]) -> None:
+    _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "adaptive_dl", "alive": True})
     model_p, t_dl = _download_variant("ud_q4_k_m_3260a77d", work / "models/ud_q4_k_m")
     di = download_pinned_file(S1_COMPANION_PAIRS["qwen4_dflash2"]["draft"], work / "models/draft", timeout=480)
     res["downloads"]["ud_q4_k_m_3260a77d"], res["downloads"]["qwen4_dflash2_draft"] = t_dl, di
     if model_p is None:
         res["status"] = "DOWNLOAD_FAILED"; _write_atomic(out_p, res); return
     draft_p = Path(di["path"]) if di["status"] == "OK" else None
+    _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "adaptive_build_llama_ref", "alive": True})
     lbin, ldir = build_llama_ref_once(work, ggml_dir, hw)
     lenv = {**zenv, "LD_LIBRARY_PATH": f"{ldir}:{zenv.get('LD_LIBRARY_PATH', '')}"}
+    _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "adaptive_llama_ref_512", "alive": True})
     res["native_metrics"] = {"llama_ref_512": _run_llama_ref_row(lbin, lenv, model_p, 512, 64, thr, 0, None, None)}
     cmd = [str(pbin), "--mode", "spec_matrix", "--model", str(model_p), "--companion-method", "dflash2",
            "--ngl", "99", "--cpu-moe", "1", "--ctx", "512", "--threads", str(thr),
@@ -244,17 +247,23 @@ def _run_mode_adaptive(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv:
 
 def _run_mode_muse(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv: dict[str, str], hw: dict[str, Any],
                    thr: int, rows_p: Path, out_p: Path, res: dict[str, Any]) -> None:
+    _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "muse_download", "alive": True})
     ti = download_pinned_file(MUSE_GLIMMER_PIN["target"], work / "models/muse", timeout=900)
-    res["downloads"]["muse_glimmer_target"] = ti
+    res["downloads"]["muse_glimmer_target"] = ti; _write_atomic(out_p, res)
     if ti["status"] != "OK":
         res["status"] = "DOWNLOAD_FAILED"; _write_atomic(out_p, res); return
     model_p = Path(ti["path"])
     binary = bdir / "z5_native_bench"
+    _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "muse_zwaan_512", "alive": True})
     zr = _run_z5_metrics(binary, zenv, model_p, "s1_muse_512", 512, 64, 32, ngl=99, ec_slots=0, cold=False, threads=thr, trials=1)
+    res["native_metrics"] = {"muse_zwaan": _strip_tokens(zr), "muse_llama_ref": None}; _write_atomic(out_p, res)
+    _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "muse_build_llama_ref", "alive": True})
     lbin, ldir = build_llama_ref_once(work, ggml_dir, hw)
     lenv = {**zenv, "LD_LIBRARY_PATH": f"{ldir}:{zenv.get('LD_LIBRARY_PATH', '')}"}
+    _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "muse_llama_ref_512", "alive": True})
     lr = _run_llama_ref_row(lbin, lenv, model_p, 512, 64, thr, 0, zr.get("gen_tokens"), zr.get("prompt_ids_sha256"))
-    res["native_metrics"] = {"muse_zwaan": _strip_tokens(zr), "muse_llama_ref": lr}
+    res["native_metrics"]["muse_llama_ref"] = lr; _write_atomic(out_p, res)
+    _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "muse_spec_matrix", "alive": True})
     cmd = [str(pbin), "--mode", "spec_matrix", "--model", str(model_p), "--ngl", "99", "--cpu-moe", "0",
            "--ctx", "512", "--threads", str(thr), "--max-new", "64", "--repeats", "1", "--jsonl-out", str(rows_p),
            "--wl", "natural_language", S1_WORKLOADS["natural_language"]]
@@ -287,6 +296,7 @@ def _remote_s1(args: argparse.Namespace) -> int:
             res["status"] = "FAIL"; _write_atomic(out_p, res); return 1
         res["engine_tree_sha"] = c0.get("engine_tree_sha")
         res["build_fingerprint"] = collect_build_fingerprint(args.expected_cand_sha or "", res["engine_tree_sha"] or "", hw, "Release/ZWAAN_BUILD_TESTS=ON/ggml=1579b02")
+        _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": "build_ext", "alive": True})
         bdir, ggml_dir = work / "build_cand", work / "ggml_backend"
         subprocess.check_call(["cmake", "--build", str(bdir), f"-j{os.cpu_count() or 2}", "--target", "zwaan_native_ext"], timeout=600)
         zenv, thr = zw._run_env(bdir, ggml_dir), max(1, (os.cpu_count() or 4) // 2)

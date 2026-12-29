@@ -634,6 +634,8 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
     }
 
     uint64_t step_syncs = 0;
+    const int do_cap = prepare_tok_capture(inp.hidden_capture, &res.error);
+    if (do_cap < 0) { (void)drain_ple(nullptr); res.fallback_monolithic = true; return res; }
     const uint64_t cur_gen = cache_->arena_generation();
     if (built_arena_gen_ != cur_gen) {
         if (has_failed_arena_gen_ && failed_arena_gen_ == cur_gen) {
@@ -906,6 +908,7 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
         if (lmode == 1u || lmode == 3u) {
             cache_->observe_layer_decode(il, h_topk_, n_used, n_hit, inp.step_id);
         }
+        if (do_cap > 0) { snapshot_tok_trace(lmode, n_used); }
 
         const uint64_t tj0 = tp ? now_us_hyb() : 0;
         if (n_miss > 0) {
@@ -965,6 +968,7 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
                 }
             }
         }
+        if (do_cap > 0) { capture_tok_layer_out(il, inp.hidden_capture, lmode, n_used); }
     }
 
     timers_.sync_calls += step_syncs;

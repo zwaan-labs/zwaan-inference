@@ -111,7 +111,7 @@ inline void add_weighted_moe_sum(
 
 struct MoESplitHybridExecutor::HybridBatchScratch {
     int32_t shape_nt = 0, shape_nkv = 0, shape_nout = 0, shape_qnp = 0, shape_qnn = 0;
-    bool shape_want_hid = false, shape_use_sub = false, shape_fa = true;
+    bool shape_want_hid = false, shape_use_sub = false, shape_fa = true, shape_cap_lout = false;
 
     ggml_context * io_ctx = nullptr;
     ggml_backend_buffer_t io_buf = nullptr, gpu_tmp_buf = nullptr, cpu_tmp_buf = nullptr;
@@ -125,10 +125,10 @@ struct MoESplitHybridExecutor::HybridBatchScratch {
     ggml_tensor * mask = nullptr, * ple_raw = nullptr;
     ggml_tensor * qsa_pool_cells = nullptr, * qsa_pool_idxs = nullptr, * qsa_pool_mask = nullptr;
     ggml_tensor * qsa_tail_idxs = nullptr, * qsa_new_idxs = nullptr, * qsa_new_rep = nullptr, * qsa_new_pos = nullptr;
-    ggml_tensor * out_ids = nullptr, * hidden_out = nullptr, * logits = nullptr, * argmax = nullptr, * logits_sum = nullptr;
+    ggml_tensor * out_ids = nullptr, * hidden_out = nullptr, * cap_lout = nullptr, * logits = nullptr, * argmax = nullptr, * logits_sum = nullptr;
 
     std::vector<uint8_t> meta_pre, meta_branch, meta_cpu, ple_raw_host;
-    std::vector<float> h_hc_init, h_weights, h_moe_in, h_miss_sum, h_logits_sum, ple_f32_host;
+    std::vector<float> h_hc_init, h_weights, h_moe_in, h_miss_sum, h_logits_sum, ple_f32_host, h_cap_lout, h_hidden_tmp;
     std::vector<int32_t> h_pos, h_topk, h_argmax, ple_rows, ple_missing_prev;
     std::vector<int32_t> eid_to_slot, uniq_acq, tok_hits, miss_tok, miss_eid;
     std::vector<float> miss_w;
@@ -138,7 +138,7 @@ struct MoESplitHybridExecutor::HybridBatchScratch {
         hit_sum = miss_sum = zero_vec = pos = kv_idx = rs_read = rs_write = nullptr;
         mask = ple_raw = qsa_pool_cells = qsa_pool_idxs = qsa_pool_mask = nullptr;
         qsa_tail_idxs = qsa_new_idxs = qsa_new_rep = qsa_new_pos = nullptr;
-        out_ids = hidden_out = logits = argmax = logits_sum = nullptr;
+        out_ids = hidden_out = cap_lout = logits = argmax = logits_sum = nullptr;
     }
 
     bool ensure_io(
@@ -147,11 +147,12 @@ struct MoESplitHybridExecutor::HybridBatchScratch {
             int32_t n_pos_tok, int32_t nt, int32_t n_kv, int32_t eff_n_out,
             bool has_attn, bool has_ple, int64_t ple_hd, int64_t ple_nh,
             bool use_qsa, int32_t q_kp, int32_t q_np, int32_t q_nn, bool pm_f16,
-            bool use_sub, bool want_hid, bool use_fa, std::string & err) {
+            bool use_sub, bool want_hid, bool use_fa, bool need_cap_lout, std::string & err) {
         if (io_ctx && io_buf && gpu_pre_galloc && gpu_branch_galloc && cpu_galloc &&
             shape_nt == nt && shape_nkv == n_kv && shape_nout == eff_n_out &&
             shape_qnp == q_np && shape_qnn == q_nn &&
-            shape_want_hid == want_hid && shape_use_sub == use_sub && shape_fa == use_fa) {
+            shape_want_hid == want_hid && shape_use_sub == use_sub &&
+            shape_fa == use_fa && shape_cap_lout == need_cap_lout) {
             return true;
         }
         if (io_ctx) { ggml_free(io_ctx); io_ctx = nullptr; }
@@ -186,6 +187,7 @@ struct MoESplitHybridExecutor::HybridBatchScratch {
         }
         if (use_sub) { out_ids = ggml_new_tensor_1d(io_ctx, GGML_TYPE_I32, eff_n_out); }
         if (want_hid) { hidden_out = ggml_new_tensor_2d(io_ctx, GGML_TYPE_F32, n_embd, eff_n_out); }
+        if (need_cap_lout) { cap_lout = ggml_new_tensor_3d(io_ctx, GGML_TYPE_F32, n_embd, hc, nt); }
         logits = ggml_new_tensor_2d(io_ctx, GGML_TYPE_F32, n_vocab, eff_n_out);
         argmax = ggml_new_tensor_1d(io_ctx, GGML_TYPE_I32, eff_n_out);
         logits_sum = ggml_new_tensor_2d(io_ctx, GGML_TYPE_F32, 1, eff_n_out);
@@ -194,7 +196,7 @@ struct MoESplitHybridExecutor::HybridBatchScratch {
             hc_state, ffn_inject, moe_in, topk, weights, mlp_out, hit_sum, miss_sum, zero_vec,
             pos, kv_idx, rs_read, rs_write, mask, ple_raw,
             qsa_pool_cells, qsa_pool_idxs, qsa_pool_mask, qsa_tail_idxs,
-            qsa_new_idxs, qsa_new_rep, qsa_new_pos, out_ids, hidden_out, logits, argmax, logits_sum,
+            qsa_new_idxs, qsa_new_rep, qsa_new_pos, out_ids, hidden_out, cap_lout, logits, argmax, logits_sum,
         };
         constexpr size_t kN = sizeof(all_t) / sizeof(all_t[0]);
         size_t offs[kN]{};
@@ -222,7 +224,7 @@ struct MoESplitHybridExecutor::HybridBatchScratch {
         }
         shape_nt = nt; shape_nkv = n_kv; shape_nout = eff_n_out;
         shape_qnp = q_np; shape_qnn = q_nn;
-        shape_want_hid = want_hid; shape_use_sub = use_sub; shape_fa = use_fa;
+        shape_want_hid = want_hid; shape_use_sub = use_sub; shape_fa = use_fa; shape_cap_lout = need_cap_lout;
         return true;
     }
 
@@ -236,16 +238,21 @@ struct MoESplitHybridExecutor::HybridBatchScratch {
         if (cpu_tmp_buf) { ggml_backend_buffer_free(cpu_tmp_buf); cpu_tmp_buf = nullptr; cpu_tmp_cap = 0; }
         clear_io_ptrs();
         shape_nt = shape_nkv = shape_nout = shape_qnp = shape_qnn = 0;
-        shape_want_hid = shape_use_sub = false;
+        shape_want_hid = shape_use_sub = shape_cap_lout = false;
+        shape_fa = true;
     }
 
     ~HybridBatchScratch() { release(); }
 };
 
 MoESplitHybridExecutor::MoESplitHybridExecutor() = default;
-MoESplitHybridExecutor::~MoESplitHybridExecutor() { destroy(); }
+MoESplitHybridExecutor::~MoESplitHybridExecutor() { dump_split_timers_if_env(); destroy(); }
 
-void MoESplitHybridExecutor::free_batch_scratch() { batch_scratch_.reset(); }
+void MoESplitHybridExecutor::free_batch_scratch() { batch_scratch_.reset(); free_capture_io(); }
+
+ggml_tensor * MoESplitHybridExecutor::last_batch_logits_tensor() const {
+    return batch_scratch_ ? batch_scratch_->logits : nullptr;
+}
 
 HybridSplitBatchResult MoESplitHybridExecutor::run_batch(const HybridSplitBatchInput & inp) {
     HybridSplitBatchResult res{};
@@ -290,8 +297,8 @@ HybridSplitBatchResult MoESplitHybridExecutor::run_batch(const HybridSplitBatchI
     }
     const bool has_attn = (plan_.n_qsa_layers > 0 || plan_.n_full_attn_layers > 0);
     if (has_attn && inp.mask_global &&
-        inp.mask_global_bytes > static_cast<size_t>(n_kv) * static_cast<size_t>(nt) * (use_flash_attn_ ? 2u : 4u)) {
-        return fail_fb("mask bytes exceed hybrid split run_batch mask shape");
+        inp.mask_global_bytes != static_cast<size_t>(n_kv) * static_cast<size_t>(nt) * (use_flash_attn_ ? 2u : 4u)) {
+        return fail_fb("mask bytes mismatch hybrid split run_batch mask shape");
     }
 
     ExpertCache::ScopedDecodeOwner ec_owner = cache_->acquire_decode_owner();
@@ -323,12 +330,21 @@ HybridSplitBatchResult MoESplitHybridExecutor::run_batch(const HybridSplitBatchI
     const int32_t q_kp = use_qsa ? static_cast<int32_t>(inp.qsa_plan->kpool) : 0;
     const int32_t n_used = plan_.n_expert_used;
     const int32_t n_pos_tok = (arch.rope_mode == RopeMode::Imrope) ? 4 : 1;
-    const bool want_hid = (inp.hidden_out_host != nullptr);
+    const bool do_trace = parity_trace_enabled();
+    bool cap_want_resnorm = false, need_cap_lout = do_trace;
+    if (inp.hidden_capture) {
+        for (const auto & sp : *inp.hidden_capture) {
+            if (!sp.dst) { continue; }
+            if (sp.layer == -1) { cap_want_resnorm = true; }
+            else if (sp.layer >= 0 || sp.layer == -2 || sp.layer == -3) { need_cap_lout = true; }
+        }
+    }
+    const bool want_hid = (inp.hidden_out_host != nullptr) || cap_want_resnorm;
 
     std::string io_err;
     if (!bs.ensure_io(gpu_buft, align, n_embd_, hc_, n_vocab_, n_used, n_pos_tok, nt, n_kv, eff_n_out,
                       has_attn, plan_.has_ple_ngram, arch.ple_ngram.head_dim, arch.ple_ngram.n_heads,
-                      use_qsa, q_kp, q_np, q_nn, pm_f16, use_sub_out, want_hid, use_flash_attn_, io_err)) {
+                      use_qsa, q_kp, q_np, q_nn, pm_f16, use_sub_out, want_hid, use_flash_attn_, need_cap_lout, io_err)) {
         return fail_fb(io_err.c_str());
     }
 
@@ -554,10 +570,12 @@ HybridSplitBatchResult MoESplitHybridExecutor::run_batch(const HybridSplitBatchI
             if (!ggml_gallocr_alloc_graph(bs.gpu_pre_galloc, gf)) { ggml_free(ctx); return fail_batch(false, "hybrid batch pre_moe gallocr failed"); }
             state_mutated = true;
             if (ggml_backend_graph_compute_async(gpu_backend_, gf) != GGML_STATUS_SUCCESS) { ggml_free(ctx); return fail_batch(false, "hybrid batch pre_moe GPU compute failed"); }
-            if (lmode == 1u || lmode == 3u) {
+            if (lmode == 1u || lmode == 3u || (do_trace && lmode == 2u)) {
                 ggml_backend_tensor_get_async(gpu_backend_, bs.topk, bs.h_topk.data(), 0, nu * nts * sizeof(int32_t));
                 ggml_backend_tensor_get_async(gpu_backend_, bs.weights, bs.h_weights.data(), 0, nu * nts * sizeof(float));
-                ggml_backend_tensor_get_async(gpu_backend_, bs.moe_in, bs.h_moe_in.data(), 0, ne * nts * sizeof(float));
+                if (lmode == 1u || lmode == 3u) {
+                    ggml_backend_tensor_get_async(gpu_backend_, bs.moe_in, bs.h_moe_in.data(), 0, ne * nts * sizeof(float));
+                }
             }
             ggml_backend_synchronize(gpu_backend_);
             step_syncs++;
@@ -804,7 +822,15 @@ HybridSplitBatchResult MoESplitHybridExecutor::run_batch(const HybridSplitBatchI
         // 3. Post-MoE combine (+ head stage on final layer).
         {
             const bool is_last = (il + 1 == n_layers);
-            const size_t cap = is_last ? 160u : 64u;
+            bool cap_il_lout = do_trace;
+            if (inp.hidden_capture) {
+                for (const auto & sp : *inp.hidden_capture) {
+                    if (sp.dst && (sp.layer == il || (is_last && ((sp.layer == -2 && arch.hc.enabled) || (sp.layer == -3 && !arch.hc.enabled))))) {
+                        cap_il_lout = true;
+                    }
+                }
+            }
+            const size_t cap = is_last ? 168u : 72u;
             ggml_context * ctx = init_hb_ctx(bs.meta_branch, ggml_tensor_overhead() * cap + ggml_graph_overhead_custom(cap, false) + 8192u);
             if (!ctx) { return fail_batch(false, "hybrid batch post_moe ctx alloc failed"); }
             ggml_cgraph * gf = ggml_new_graph_custom(ctx, cap, false);
@@ -814,6 +840,9 @@ HybridSplitBatchResult MoESplitHybridExecutor::run_batch(const HybridSplitBatchI
                               : ggml_add(ctx, bs.hit_sum, bs.miss_sum);
             ggml_tensor * cur = (!is_dense && has_sh) ? ggml_add(ctx, moe, bs.mlp_out) : moe;
             ggml_tensor * h_next = arch.hc.enabled ? hybrid::build_hc_combine(ctx, bs.hc_state, cur, bs.ffn_inject, n_embd_, hc_, il) : ggml_add(ctx, cur, ggml_reshape_2d(ctx, bs.hc_state, n_embd_, nt));
+            if (cap_il_lout && bs.cap_lout) {
+                emit_io_copy(ctx, gf, arch.hc.enabled ? h_next : ggml_reshape_3d(ctx, h_next, n_embd_, 1, nt), bs.cap_lout);
+            }
             if (!is_last) {
                 emit_io_copy(ctx, gf, arch.hc.enabled ? h_next : ggml_reshape_3d(ctx, h_next, n_embd_, 1, nt), bs.hc_state);
             } else {
@@ -839,9 +868,19 @@ HybridSplitBatchResult MoESplitHybridExecutor::run_batch(const HybridSplitBatchI
                 ggml_backend_graph_compute_async(gpu_backend_, gf) != GGML_STATUS_SUCCESS) {
                 ggml_free(ctx); return fail_batch(false, "hybrid batch post_moe GPU compute failed");
             }
+            const size_t lout_elems = ne * static_cast<size_t>(hc_) * nts;
+            if (cap_il_lout && bs.cap_lout) {
+                bs.h_cap_lout.resize(lout_elems);
+                ggml_backend_tensor_get_async(gpu_backend_, bs.cap_lout, bs.h_cap_lout.data(), 0, lout_elems * sizeof(float));
+            }
+            float * hid_dst = nullptr;
             if (is_last) {
                 if (inp.logits_host_out) { ggml_backend_tensor_get_async(gpu_backend_, bs.logits, inp.logits_host_out, 0, static_cast<size_t>(eff_n_out) * static_cast<size_t>(n_vocab_) * sizeof(float)); }
-                if (want_hid && bs.hidden_out) { ggml_backend_tensor_get_async(gpu_backend_, bs.hidden_out, inp.hidden_out_host, 0, static_cast<size_t>(eff_n_out) * ne * sizeof(float)); }
+                if (want_hid && bs.hidden_out) {
+                    if (inp.hidden_out_host) { hid_dst = inp.hidden_out_host; }
+                    else { bs.h_hidden_tmp.resize(static_cast<size_t>(eff_n_out) * ne); hid_dst = bs.h_hidden_tmp.data(); }
+                    ggml_backend_tensor_get_async(gpu_backend_, bs.hidden_out, hid_dst, 0, static_cast<size_t>(eff_n_out) * ne * sizeof(float));
+                }
                 if (inp.want_gpu_argmax) {
                     bs.h_argmax.resize(static_cast<size_t>(eff_n_out)); bs.h_logits_sum.resize(static_cast<size_t>(eff_n_out));
                     ggml_backend_tensor_get_async(gpu_backend_, bs.argmax, bs.h_argmax.data(), 0, static_cast<size_t>(eff_n_out) * sizeof(int32_t));
@@ -851,6 +890,46 @@ HybridSplitBatchResult MoESplitHybridExecutor::run_batch(const HybridSplitBatchI
             ggml_backend_synchronize(gpu_backend_);
             step_syncs++;
             ggml_free(ctx);
+            if (cap_il_lout && bs.cap_lout) {
+                if (inp.hidden_capture) {
+                    for (auto & sp : *inp.hidden_capture) {
+                        if (!sp.dst) { continue; }
+                        const bool m_hc = (is_last && sp.layer == -2 && arch.hc.enabled);
+                        const bool m_pn = (is_last && sp.layer == -3 && !arch.hc.enabled);
+                        if (sp.layer == il || m_hc || m_pn) {
+                            const int32_t w = m_pn ? n_embd_ : (n_embd_ * static_cast<int32_t>(hc_));
+                            sp.n_embd = w;
+                            if ((m_hc || m_pn) && use_sub_out) {
+                                sp.n_tokens = eff_n_out;
+                                sp.dst->resize(static_cast<size_t>(eff_n_out) * static_cast<size_t>(w));
+                                for (int32_t oi = 0; oi < eff_n_out; ++oi) {
+                                    const size_t src_off = static_cast<size_t>(inp.out_ids[oi]) * static_cast<size_t>(w);
+                                    const size_t dst_off = static_cast<size_t>(oi) * static_cast<size_t>(w);
+                                    std::memcpy(sp.dst->data() + dst_off, bs.h_cap_lout.data() + src_off, static_cast<size_t>(w) * sizeof(float));
+                                }
+                            } else {
+                                sp.n_tokens = nt;
+                                *sp.dst = bs.h_cap_lout;
+                            }
+                        }
+                    }
+                }
+                if (do_trace) {
+                    const size_t t_off = static_cast<size_t>(nt - 1) * nu;
+                    emit_layer_trace_json("hybrid_split_batch", nt, il,
+                                          is_dense ? nullptr : (bs.h_topk.data() + t_off),
+                                          is_dense ? nullptr : (bs.h_weights.data() + t_off),
+                                          is_dense ? 0 : n_used, bs.h_cap_lout.data(), lout_elems);
+                }
+            }
+            if (is_last && cap_want_resnorm && hid_dst && inp.hidden_capture) {
+                for (auto & sp : *inp.hidden_capture) {
+                    if (sp.dst && sp.layer == -1) {
+                        sp.n_embd = n_embd_; sp.n_tokens = eff_n_out;
+                        sp.dst->assign(hid_dst, hid_dst + static_cast<size_t>(eff_n_out) * ne);
+                    }
+                }
+            }
         }
     }
 

@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <type_traits>
@@ -315,6 +317,134 @@ void Qwen2Runner::capture_hidden_states(const GraphHandles & gh) {
             std::memcpy(dst.data.data(), t->data, n_elem * sizeof(float));
         }
     }
+}
+
+bool Qwen2Runner::prepare_hybrid_hidden_capture(std::vector<HybridHiddenCaptureSpec> & out_specs) {
+    out_specs.clear();
+    if (!hidden_capture_enabled_ || hidden_capture_layers_.empty()) { return true; }
+    const auto & arch = model_->arch();
+    hidden_capture_bufs_.resize(hidden_capture_layers_.size());
+    out_specs.reserve(hidden_capture_layers_.size());
+    for (size_t i = 0; i < hidden_capture_layers_.size(); ++i) {
+        const int32_t id = hidden_capture_layers_[i];
+        if (id < static_cast<int32_t>(HiddenTapId::PreNormFinal) || id >= arch.n_layers) { return false; }
+        if (id == static_cast<int32_t>(HiddenTapId::HyperConnResidual) && (!arch.hc.enabled || arch.hc.count <= 0)) { return false; }
+        if (id == static_cast<int32_t>(HiddenTapId::PreNormFinal) && arch.hc.enabled) { return false; }
+        auto & buf = hidden_capture_bufs_[i];
+        buf.layer = id;
+        buf.n_embd = 0;
+        buf.n_tokens = 0;
+        buf.data.clear();
+        out_specs.push_back({id, 0, 0, &buf.data});
+    }
+    return true;
+}
+
+void Qwen2Runner::commit_hybrid_hidden_capture(const std::vector<HybridHiddenCaptureSpec> & specs) {
+    const size_t n = std::min(specs.size(), hidden_capture_bufs_.size());
+    for (size_t i = 0; i < n; ++i) {
+        hidden_capture_bufs_[i].layer = specs[i].layer;
+        hidden_capture_bufs_[i].n_embd = specs[i].n_embd;
+        hidden_capture_bufs_[i].n_tokens = specs[i].n_tokens;
+    }
+}
+
+bool Qwen2Runner::parity_trace_layers_enabled() {
+    const char * e = std::getenv("ZWAAN_PARITY_TRACE_LAYERS");
+    return e && std::strcmp(e, "1") == 0;
+}
+
+void Qwen2Runner::tag_parity_trace_nodes(const GraphHandles & gh) {
+    if (!gh.gf) { return; }
+    const int n_nodes = ggml_graph_n_nodes(gh.gf);
+    for (int ni = 0; ni < n_nodes; ++ni) {
+        ggml_tensor * node = ggml_graph_node(gh.gf, ni);
+        if (!node) { continue; }
+        if (std::strncmp(node->name, "l_out-", 6) == 0 ||
+            std::strncmp(node->name, "ffn_moe_topk-", 13) == 0 ||
+            std::strncmp(node->name, "ffn_moe_weights-", 16) == 0) {
+            ggml_set_output(node);
+        }
+    }
+}
+
+void Qwen2Runner::emit_parity_trace_layers(const GraphHandles & gh, int32_t n_tokens) {
+    if (!gh.gf || n_tokens <= 0) { return; }
+    const int32_t n_layers = static_cast<int32_t>(model_->arch().n_layers);
+    if (n_layers <= 0) { return; }
+    struct TraceNodes {
+        ggml_tensor * lout = nullptr;
+        ggml_tensor * topk = nullptr;
+        ggml_tensor * topw = nullptr;
+    };
+    std::vector<TraceNodes> layers(static_cast<size_t>(n_layers));
+    const int n_nodes = ggml_graph_n_nodes(gh.gf);
+    for (int ni = 0; ni < n_nodes; ++ni) {
+        ggml_tensor * node = ggml_graph_node(gh.gf, ni);
+        if (!node) { continue; }
+        int32_t il = -1;
+        if (std::strncmp(node->name, "l_out-", 6) == 0) {
+            il = std::atoi(node->name + 6);
+            if (il >= 0 && il < n_layers) { layers[static_cast<size_t>(il)].lout = node; }
+        } else if (std::strncmp(node->name, "ffn_moe_topk-", 13) == 0) {
+            il = std::atoi(node->name + 13);
+            if (il >= 0 && il < n_layers) { layers[static_cast<size_t>(il)].topk = node; }
+        } else if (std::strncmp(node->name, "ffn_moe_weights-", 16) == 0) {
+            il = std::atoi(node->name + 16);
+            if (il >= 0 && il < n_layers) { layers[static_cast<size_t>(il)].topw = node; }
+        }
+    }
+    auto read_t = [](const ggml_tensor * t, void * dst, size_t nbytes) -> bool {
+        if (!t || nbytes == 0) { return false; }
+        if (t->buffer) { ggml_backend_tensor_get(t, dst, 0, nbytes); return true; }
+        if (t->data) { std::memcpy(dst, t->data, nbytes); return true; }
+        return false;
+    };
+    std::vector<float> fbuf, wbuf;
+    std::vector<int32_t> ibuf;
+    for (int32_t il = 0; il < n_layers; ++il) {
+        const auto & tn = layers[static_cast<size_t>(il)];
+        if (!tn.lout && !tn.topk) { continue; }
+        double sum_sq = 0.0, max_abs = 0.0;
+        if (tn.lout && tn.lout->type == GGML_TYPE_F32 && ggml_nelements(tn.lout) > 0) {
+            const size_t ne = static_cast<size_t>(ggml_nelements(tn.lout));
+            fbuf.resize(ne);
+            if (read_t(tn.lout, fbuf.data(), ne * sizeof(float))) {
+                for (size_t i = 0; i < ne; ++i) {
+                    const double v = static_cast<double>(fbuf[i]);
+                    sum_sq += v * v;
+                    const double av = std::fabs(v);
+                    if (av > max_abs) { max_abs = av; }
+                }
+            }
+        }
+        std::fprintf(stderr, "{\"type\":\"layer_trace\",\"path\":\"monolithic\",\"nt\":%d,\"il\":%d,\"topk\":[", n_tokens, il);
+        if (tn.topk && tn.topk->type == GGML_TYPE_I32 && ggml_nelements(tn.topk) > 0) {
+            const size_t ne = static_cast<size_t>(ggml_nelements(tn.topk));
+            const size_t k = std::max<size_t>(1, ne / static_cast<size_t>(n_tokens));
+            ibuf.resize(ne);
+            if (read_t(tn.topk, ibuf.data(), ne * sizeof(int32_t))) {
+                const size_t off = static_cast<size_t>(n_tokens - 1) * k;
+                for (size_t j = 0; j < k && off + j < ne; ++j) {
+                    std::fprintf(stderr, "%s%d", j ? "," : "", ibuf[off + j]);
+                }
+            }
+        }
+        std::fprintf(stderr, "],\"topw\":[");
+        if (tn.topw && tn.topw->type == GGML_TYPE_F32 && ggml_nelements(tn.topw) > 0) {
+            const size_t ne = static_cast<size_t>(ggml_nelements(tn.topw));
+            const size_t k = std::max<size_t>(1, ne / static_cast<size_t>(n_tokens));
+            wbuf.resize(ne);
+            if (read_t(tn.topw, wbuf.data(), ne * sizeof(float))) {
+                const size_t off = static_cast<size_t>(n_tokens - 1) * k;
+                for (size_t j = 0; j < k && off + j < ne; ++j) {
+                    std::fprintf(stderr, "%s%.6g", j ? "," : "", static_cast<double>(wbuf[off + j]));
+                }
+            }
+        }
+        std::fprintf(stderr, "],\"out_l2\":%.8g,\"out_max_abs\":%.8g}\n", std::sqrt(sum_sq), max_abs);
+    }
+    std::fflush(stderr);
 }
 
 } // namespace zwaan::native

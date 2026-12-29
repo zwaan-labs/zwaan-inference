@@ -585,7 +585,15 @@ private:
         const std::function<void()> & abort_active_plan,
         const std::function<void()> & release_pins_only,
         bool &                       plan_settled,
-        ExecResult &                 out_res);
+        ExecResult &                 out_res,
+        int32_t                      rs_slot = 0,
+        const qsa::QsaKpoolPlan *    qsa_plan = nullptr,
+        RecurrentBatchPlan *         rplan = nullptr);
+    bool prepare_hybrid_hidden_capture(std::vector<HybridHiddenCaptureSpec> & out_specs);
+    void commit_hybrid_hidden_capture(const std::vector<HybridHiddenCaptureSpec> & specs);
+    static bool parity_trace_layers_enabled();
+    void tag_parity_trace_nodes(const GraphHandles & gh);
+    void emit_parity_trace_layers(const GraphHandles & gh, int32_t n_tokens);
     void collect_qsa_seq_cells(
         const std::vector<int32_t> & plan_seq_ids,
         const std::vector<int32_t> & plan_positions,

@@ -84,6 +84,13 @@ struct HybridSplitDecodeTimers {
 
 static constexpr int32_t kMaxHybridVerifyBatchTokens = 8;
 
+struct HybridHiddenCaptureSpec {
+    int32_t              layer    = -1; // >=0 l_out-<il>, -1 ResultNorm, -2 HyperConnResidual, -3 PreNormFinal
+    int32_t              n_embd   = 0;  // populated on success
+    int32_t              n_tokens = 0;  // populated on success
+    std::vector<float> * dst      = nullptr;
+};
+
 struct HybridSplitBatchInput {
     const int32_t *           token_ids           = nullptr; // [n_tokens] (required when model has PLE-ngram)
     const int32_t *           prev_tokens         = nullptr; // [n_tokens * (ngram_size - 1)] oldest-first (-1 missing)
@@ -108,6 +115,7 @@ struct HybridSplitBatchInput {
     int32_t *                 argmax_host_out     = nullptr; // optional [eff_n_out]
     float *                   logits_sum_host_out = nullptr; // optional [eff_n_out]
     float *                   hidden_out_host     = nullptr; // optional S2 hook: [n_embd * eff_n_out] final norm/hc_head output
+    std::vector<HybridHiddenCaptureSpec> * hidden_capture = nullptr; // optional general HiddenTapId capture
     const std::atomic<bool> * cancel_flag         = nullptr;
 };
 
@@ -144,6 +152,7 @@ struct HybridSplitStepInput {
     uint64_t                  step_id           = 0;
     bool                      want_gpu_argmax   = true;
     float *                   logits_host_out   = nullptr;
+    std::vector<HybridHiddenCaptureSpec> * hidden_capture = nullptr; // optional general HiddenTapId capture
     const std::atomic<bool> * cancel_flag       = nullptr;
 };
 
@@ -210,6 +219,7 @@ public:
     const SplitDecodeTimers &     split_timers() const { return split_timers_; }
     void                          reset_timers() { timers_ = HybridSplitDecodeTimers{}; split_timers_ = SplitDecodeTimers{}; }
     ggml_tensor *                 last_logits_tensor() const { return io_logits_; }
+    ggml_tensor *                 last_batch_logits_tensor() const;
     int32_t                       max_mask_nkv() const { return max_mask_nkv_; }
     uint64_t                      io_vram_bytes() const;
     uint64_t                      owner_violations() const { return decode_owner_.violations(); }
@@ -251,7 +261,8 @@ public:
         ggml_tensor *  res_hc,
         bool           want_gpu_argmax,
         ggml_tensor *& out_argmax,
-        ggml_tensor *& out_logits_sum) const;
+        ggml_tensor *& out_logits_sum,
+        ggml_tensor ** out_normed = nullptr) const;
 
     HybridSplitStepResult run_token(const HybridSplitStepInput & inp);
 
@@ -270,6 +281,14 @@ private:
     bool allocate_staging(std::string * err_out);
     void free_staging();
     void free_batch_scratch();
+    bool ensure_capture_io();
+    void free_capture_io();
+    static bool parity_trace_enabled();
+    int  prepare_tok_capture(const std::vector<HybridHiddenCaptureSpec> * caps, std::string * err_out);
+    void snapshot_tok_trace(uint8_t lmode, int32_t n_used);
+    void capture_tok_layer_out(int32_t il, std::vector<HybridHiddenCaptureSpec> * caps, uint8_t lmode, int32_t n_used);
+    void emit_layer_trace_json(const char * path, int32_t nt, int32_t il, const int32_t * topk, const float * topw, int32_t n_used, const float * lout_f32, size_t lout_elems) const;
+    void dump_split_timers_if_env() const;
     void free_nkv_graphs();
     void free_static_subgraphs();
     bool reserve_and_bind_group(
@@ -419,6 +438,14 @@ private:
     std::vector<std::vector<Subgraph>>    cpu_miss_;
     Subgraph                              post_lm_[3]{};
     std::unique_ptr<HybridBatchScratch>   batch_scratch_;
+    ggml_context *                        cap_io_ctx_     = nullptr;
+    ggml_backend_buffer_t                 cap_io_buf_     = nullptr;
+    ggml_tensor *                         io_layer_out_   = nullptr;
+    ggml_tensor *                         io_normed_out_  = nullptr;
+    std::vector<float>                    h_cap_lout_;
+    std::vector<float>                    h_cap_norm_;
+    int32_t                               cap_trace_topk_[32]{};
+    float                                 cap_trace_topw_[32]{};
 };
 
 } // namespace zwaan::native

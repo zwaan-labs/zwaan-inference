@@ -9,6 +9,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace zwaan::native {
@@ -205,9 +208,11 @@ ggml_tensor * MoESplitHybridExecutor::build_head_stage(
         ggml_tensor *  res_hc,
         bool           want_gpu_argmax,
         ggml_tensor *& out_argmax,
-        ggml_tensor *& out_logits_sum) const {
+        ggml_tensor *& out_logits_sum,
+        ggml_tensor ** out_normed) const {
     out_argmax = nullptr;
     out_logits_sum = nullptr;
+    if (out_normed) { *out_normed = nullptr; }
     if (!initialized_ || !model_ || !ctx || !gf || !res_hc) {
         return nullptr;
     }
@@ -217,6 +222,7 @@ ggml_tensor * MoESplitHybridExecutor::build_head_stage(
               ctx, res_hc, model_->hc_head_norm(), model_->hc_head_down(), model_->hc_head_up(),
               nullptr, nullptr, arch.n_embd, arch.hc.count, arch.norm_eps, -1).mixed
         : ops::build_norm(ctx, res_hc, model_->output_norm(), nullptr, arch.norm_kind, arch.norm_eps);
+    if (out_normed) { *out_normed = normed; }
     ggml_tensor * logits = ggml_mul_mat(ctx, model_->output(), normed);
     if (model_->output_b()) {
         logits = ggml_add(ctx, logits, model_->output_b());
@@ -565,9 +571,13 @@ bool MoESplitHybridExecutor::build_static_subgraphs() {
             if (!ctx) { free_static_subgraphs(); return false; }
             ggml_cgraph * gf = ggml_new_graph_custom(ctx, cap, false);
             ggml_tensor * h_next = build_layer_post_moe(ctx, last_il, mode, last_mlp);
-            ggml_tensor * am = nullptr, * sm = nullptr;
-            ggml_tensor * lg = build_head_stage(ctx, gf, h_next, true, am, sm);
+            if (io_layer_out_) {
+                emit_io_copy(ctx, gf, arch.hc.enabled ? h_next : ggml_reshape_3d(ctx, h_next, n_embd_, 1, 1), io_layer_out_);
+            }
+            ggml_tensor * am = nullptr, * sm = nullptr, * normed = nullptr;
+            ggml_tensor * lg = build_head_stage(ctx, gf, h_next, true, am, sm, io_normed_out_ ? &normed : nullptr);
             if (!lg) { free_static_subgraphs(); return false; }
+            if (io_normed_out_ && normed) { emit_io_copy(ctx, gf, normed, io_normed_out_); }
             emit_io_copy(ctx, gf, lg, io_logits_);
             emit_io_copy(ctx, gf, am, io_argmax_);
             emit_io_copy(ctx, gf, sm, io_logits_sum_);
@@ -636,6 +646,9 @@ bool MoESplitHybridExecutor::rebuild_nkv_graphs(
                     if (!ctx) { free_nkv_graphs(); return false; }
                     ggml_cgraph * gf = ggml_new_graph_custom(ctx, cap, false);
                     ggml_tensor * h_next = build_layer_post_moe(ctx, il, mode, has_mlp);
+                    if (io_layer_out_) {
+                        emit_io_copy(ctx, gf, model_->arch().hc.enabled ? h_next : ggml_reshape_3d(ctx, h_next, n_embd_, 1, 1), io_layer_out_);
+                    }
                     if (!build_layer_pre_moe(ctx, gf, il + 1, h_next, n_kv, qsa_plan, kv_contig, kv_paged, recr_store)) {
                         free_sg_h(ctx, gf);
                         free_nkv_graphs();
@@ -658,6 +671,183 @@ bool MoESplitHybridExecutor::rebuild_nkv_graphs(
     }
     free_nkv_graphs();
     return false;
+}
+
+bool MoESplitHybridExecutor::parity_trace_enabled() {
+    const char * e = std::getenv("ZWAAN_PARITY_TRACE_LAYERS");
+    return e && std::strcmp(e, "1") == 0;
+}
+
+bool MoESplitHybridExecutor::ensure_capture_io() {
+    if (io_layer_out_ && io_normed_out_ && cap_io_buf_) { return true; }
+    free_capture_io();
+    if (!gpu_dev_) { return false; }
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(gpu_dev_);
+    if (!buft) { return false; }
+    cap_io_ctx_ = ggml_init({ggml_tensor_overhead() * 8u + 1024u, nullptr, true});
+    if (!cap_io_ctx_) { return false; }
+    io_layer_out_ = ggml_new_tensor_3d(cap_io_ctx_, GGML_TYPE_F32, n_embd_, hc_, 1);
+    io_normed_out_ = ggml_new_tensor_2d(cap_io_ctx_, GGML_TYPE_F32, n_embd_, 1);
+    const size_t align = std::max<size_t>(ggml_backend_buft_get_alignment(buft), 256u);
+    auto aup = [&](size_t v) { return (v % align == 0) ? v : (v + (align - (v % align))); };
+    const size_t s1 = static_cast<size_t>(ggml_backend_buft_get_alloc_size(buft, io_layer_out_));
+    const size_t s2 = static_cast<size_t>(ggml_backend_buft_get_alloc_size(buft, io_normed_out_));
+    const size_t off2 = aup(s1);
+    cap_io_buf_ = ggml_backend_buft_alloc_buffer(buft, aup(off2 + s2));
+    if (!cap_io_buf_) { free_capture_io(); return false; }
+    uint8_t * base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(cap_io_buf_));
+    if (ggml_backend_tensor_alloc(cap_io_buf_, io_layer_out_, base) != GGML_STATUS_SUCCESS ||
+        ggml_backend_tensor_alloc(cap_io_buf_, io_normed_out_, base + off2) != GGML_STATUS_SUCCESS) {
+        free_capture_io();
+        return false;
+    }
+    ggml_backend_buffer_clear(cap_io_buf_, 0);
+    h_cap_lout_.assign(static_cast<size_t>(n_embd_) * static_cast<size_t>(hc_), 0.0f);
+    h_cap_norm_.assign(static_cast<size_t>(n_embd_), 0.0f);
+    return true;
+}
+
+void MoESplitHybridExecutor::free_capture_io() {
+    if (cap_io_ctx_) { ggml_free(cap_io_ctx_); cap_io_ctx_ = nullptr; }
+    if (cap_io_buf_) { ggml_backend_buffer_free(cap_io_buf_); cap_io_buf_ = nullptr; }
+    io_layer_out_ = io_normed_out_ = nullptr;
+    h_cap_lout_.clear();
+    h_cap_norm_.clear();
+}
+
+int MoESplitHybridExecutor::prepare_tok_capture(
+        const std::vector<HybridHiddenCaptureSpec> * caps,
+        std::string * err_out) {
+    const bool need = parity_trace_enabled() || (caps && !caps->empty());
+    if (!need) { return 0; }
+    if (!io_layer_out_ || !io_normed_out_) {
+        if (!ensure_capture_io()) {
+            if (err_out) { *err_out = "failed allocating hybrid split capture IO"; }
+            return -1;
+        }
+        // Force one-time rebuild of static and n_kv subgraphs with capture copies attached.
+        built_arena_gen_ = 0;
+        built_n_kv_ = 0;
+    }
+    return 1;
+}
+
+void MoESplitHybridExecutor::snapshot_tok_trace(uint8_t lmode, int32_t n_used) {
+    if (!parity_trace_enabled() || lmode == 0u || !h_topk_ || !h_weights_) { return; }
+    const int32_t k = std::min<int32_t>(n_used, 32);
+    for (int32_t j = 0; j < k; ++j) {
+        cap_trace_topk_[j] = h_topk_[j];
+        cap_trace_topw_[j] = h_weights_[j];
+    }
+}
+
+void MoESplitHybridExecutor::emit_layer_trace_json(
+        const char *    path,
+        int32_t         nt,
+        int32_t         il,
+        const int32_t * topk,
+        const float *   topw,
+        int32_t         n_used,
+        const float *   lout_f32,
+        size_t          lout_elems) const {
+    double sum_sq = 0.0, max_abs = 0.0;
+    if (lout_f32) {
+        for (size_t i = 0; i < lout_elems; ++i) {
+            const double v = static_cast<double>(lout_f32[i]);
+            sum_sq += v * v;
+            const double av = std::fabs(v);
+            if (av > max_abs) { max_abs = av; }
+        }
+    }
+    std::fprintf(stderr, "{\"type\":\"layer_trace\",\"path\":\"%s\",\"nt\":%d,\"il\":%d,\"topk\":[", path, nt, il);
+    if (topk) {
+        for (int32_t j = 0; j < n_used; ++j) { std::fprintf(stderr, "%s%d", j ? "," : "", topk[j]); }
+    }
+    std::fprintf(stderr, "],\"topw\":[");
+    if (topw) {
+        for (int32_t j = 0; j < n_used; ++j) { std::fprintf(stderr, "%s%.6g", j ? "," : "", static_cast<double>(topw[j])); }
+    }
+    std::fprintf(stderr, "],\"out_l2\":%.8g,\"out_max_abs\":%.8g}\n", std::sqrt(sum_sq), max_abs);
+    std::fflush(stderr);
+}
+
+void MoESplitHybridExecutor::capture_tok_layer_out(
+        int32_t                                il,
+        std::vector<HybridHiddenCaptureSpec> * caps,
+        uint8_t                                lmode,
+        int32_t                                n_used) {
+    if (!io_layer_out_ || !io_normed_out_ || !gpu_backend_) { return; }
+    const bool is_last = (il + 1 == plan_.n_layers);
+    const bool do_trace = parity_trace_enabled();
+    const bool hc_en = model_->arch().hc.enabled;
+    const size_t lout_elems = static_cast<size_t>(n_embd_) * static_cast<size_t>(hc_);
+    bool need_lout = do_trace;
+    bool need_norm = false;
+    if (caps) {
+        for (const auto & sp : *caps) {
+            if (!sp.dst) { continue; }
+            if (sp.layer == il || (is_last && ((sp.layer == -2 && hc_en) || (sp.layer == -3 && !hc_en)))) {
+                need_lout = true;
+            }
+            if (is_last && sp.layer == -1) { need_norm = true; }
+        }
+    }
+    if (need_lout) {
+        h_cap_lout_.resize(lout_elems);
+        ggml_backend_tensor_get(io_layer_out_, h_cap_lout_.data(), 0, lout_elems * sizeof(float));
+        if (caps) {
+            for (auto & sp : *caps) {
+                if (!sp.dst) { continue; }
+                const bool match_hc = (is_last && sp.layer == -2 && hc_en);
+                const bool match_pn = (is_last && sp.layer == -3 && !hc_en);
+                if (sp.layer == il || match_hc || match_pn) {
+                    sp.n_embd = match_pn ? n_embd_ : static_cast<int32_t>(lout_elems);
+                    sp.n_tokens = 1;
+                    sp.dst->assign(h_cap_lout_.begin(), h_cap_lout_.begin() + static_cast<size_t>(sp.n_embd));
+                }
+            }
+        }
+        if (do_trace) {
+            const bool is_dense = (lmode == 0u);
+            emit_layer_trace_json("hybrid_split_tok", 1, il,
+                                  is_dense ? nullptr : cap_trace_topk_,
+                                  is_dense ? nullptr : cap_trace_topw_,
+                                  is_dense ? 0 : std::min<int32_t>(n_used, 32),
+                                  h_cap_lout_.data(), lout_elems);
+        }
+    }
+    if (need_norm) {
+        h_cap_norm_.resize(static_cast<size_t>(n_embd_));
+        ggml_backend_tensor_get(io_normed_out_, h_cap_norm_.data(), 0, static_cast<size_t>(n_embd_) * sizeof(float));
+        for (auto & sp : *caps) {
+            if (sp.dst && sp.layer == -1) {
+                sp.n_embd = n_embd_;
+                sp.n_tokens = 1;
+                *sp.dst = h_cap_norm_;
+            }
+        }
+    }
+}
+
+void MoESplitHybridExecutor::dump_split_timers_if_env() const {
+    const char * e = std::getenv("ZWAAN_SPLIT_TIMERS");
+    if (!e || std::strcmp(e, "1") != 0) { return; }
+    std::fprintf(stderr,
+        "{\"type\":\"hybrid_split_timers\",\"eval_tokens\":%llu,\"moe_hit_launches\":%llu,"
+        "\"moe_miss_launches\":%llu,\"sync_calls\":%llu,\"batch_calls\":%llu,"
+        "\"batch_tokens\":%llu,\"batch_hit_pairs\":%llu,\"batch_miss_pairs\":%llu,"
+        "\"batch_unique_hits\":%llu,\"batch_unique_misses\":%llu}\n",
+        static_cast<unsigned long long>(timers_.eval_tokens),
+        static_cast<unsigned long long>(timers_.moe_hit_launches),
+        static_cast<unsigned long long>(timers_.moe_miss_launches),
+        static_cast<unsigned long long>(timers_.sync_calls),
+        static_cast<unsigned long long>(timers_.batch_calls),
+        static_cast<unsigned long long>(timers_.batch_tokens),
+        static_cast<unsigned long long>(timers_.batch_hit_pairs),
+        static_cast<unsigned long long>(timers_.batch_miss_pairs),
+        static_cast<unsigned long long>(timers_.batch_unique_hits),
+        static_cast<unsigned long long>(timers_.batch_unique_misses));
+    std::fflush(stderr);
 }
 
 } // namespace zwaan::native

@@ -32,15 +32,21 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
+#include <fcntl.h>
+#include <unistd.h>
 
 using namespace zwaan::native;
 
+static int g_saved_stderr_fd = -1;
 #define ZB_CHECK(cond) do { \
     if (!(cond)) { \
+        if (g_saved_stderr_fd >= 0) { std::fflush(stderr); (void)::dup2(g_saved_stderr_fd, STDERR_FILENO); } \
         std::fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #cond); \
         std::abort(); \
     } \
@@ -448,9 +454,25 @@ void test_hybrid_batch_parity_suite(const ScopedTempDir & tmp, bool qwen4_mode) 
     rcfg.op_offload_mode = OpOffloadMode::ForceOff;
     rcfg.moe_policy = MoEPlacementPolicy::CpuExperts;
     rcfg.expert_cache.mode = ExpertCacheMode::Off;
+    rcfg.enable_hidden_capture = true;
     std::unique_ptr<Qwen2Runner> mono;
     ZB_CHECK(Qwen2Runner::create(*model, rcfg, mono).ok());
+    const int32_t tap_res = qwen4_mode ? -2 : -3;
+    mono->set_hidden_capture_layers({-1, tap_res, 0});
     ZB_CHECK(mono->eval_tokens(full_seq.data(), prefix_len, 0, true).ok());
+
+    const std::string trace_path = tmp.file(tag + "_trace.log");
+    const int saved_err = ::dup(STDERR_FILENO);
+    const int tr_fd = ::open(trace_path.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    ZB_CHECK(saved_err >= 0 && tr_fd >= 0);
+    auto set_cap_stderr = [&](bool on) {
+        std::fflush(stderr);
+        g_saved_stderr_fd = on ? saved_err : -1;
+        ZB_CHECK(::dup2(on ? tr_fd : saved_err, STDERR_FILENO) >= 0);
+    };
+    const std::vector<int32_t> tap_ids = {-1, tap_res, 0};
+    HybridSplitDecodeTimers t_end{};
+    {
 
     MoESplitHybridExecutor exec;
     const bool qsa_on = qwen4_mode;
@@ -677,10 +699,19 @@ void test_hybrid_batch_parity_suite(const ScopedTempDir & tmp, bool qwen4_mode) 
                 std::abort();
             }
 
-            // 4. Verify monolithic Qwen2Runner parity and out_ids subset + hidden_out_host on nt==4, ov==1.
+            // 4. Verify monolithic Qwen2Runner parity, hidden_capture, trace, mask check, and out_ids subset on nt==4, ov==1.
             if (overlap_i == 1 && nt == 4) {
-                std::vector<float> mono_lg(static_cast<size_t>(n_vocab));
-                ZB_CHECK(mono->eval_tokens(&full_seq[static_cast<size_t>(prefix_len)], nt, prefix_len, true).ok());
+                ZB_CHECK(exec.last_batch_logits_tensor() != nullptr);
+                if (exec.plan().n_qsa_layers + exec.plan().n_full_attn_layers > 0) {
+                    HybridSplitBatchInput mbad = bi;
+                    mbad.mask_global_bytes = (mbad.mask_global_bytes > 0) ? (mbad.mask_global_bytes - 1u) : 1u;
+                    const auto mr = exec.run_batch(mbad);
+                    ZB_CHECK(!mr.ok && mr.fallback_monolithic);
+                }
+                ::setenv("ZWAAN_PARITY_TRACE_LAYERS", "1", 1);
+                set_cap_stderr(true);
+                const uint8_t all_m[4] = {1, 1, 1, 1};
+                ZB_CHECK(mono->eval_tokens_masked(&full_seq[static_cast<size_t>(prefix_len)], nt, prefix_len, all_m).ok());
                 const float * mptr = mono->logits_data(-1);
                 ZB_CHECK(mptr != nullptr);
                 const double d_mono = max_abs_diff_finite(mptr, bat_lg.data() + static_cast<size_t>((nt - 1) * n_vocab), static_cast<size_t>(n_vocab));
@@ -690,7 +721,7 @@ void test_hybrid_batch_parity_suite(const ScopedTempDir & tmp, bool qwen4_mode) 
                 }
                 ZB_CHECK(cpu_argmax(mptr, n_vocab) == bat_am.back());
 
-                // Subset out_ids=[1, 3] check (must match full batch rows 1 and 3 identically).
+                // Subset out_ids=[1, 3] + hidden_capture check (vs monolithic & full batch).
                 ZwaanBufferPool pool_sub;
                 NativeKvCache kv_sub; RecurrentStateStore rs_sub;
                 make_state_pair(pool_sub, kv_sub, rs_sub);
@@ -698,33 +729,107 @@ void test_hybrid_batch_parity_suite(const ScopedTempDir & tmp, bool qwen4_mode) 
                 const int32_t oids[2] = {1, 3};
                 std::vector<float> sub_lg(static_cast<size_t>(2 * n_vocab)), sub_hid(static_cast<size_t>(2 * n_embd));
                 std::vector<int32_t> sub_am(2);
+                std::vector<std::vector<float>> b_taps(tap_ids.size());
+                std::vector<HybridHiddenCaptureSpec> bcaps;
+                for (size_t ti = 0; ti < tap_ids.size(); ++ti) { bcaps.push_back({tap_ids[ti], 0, 0, &b_taps[ti]}); }
                 bi.kv_contig = &kv_sub; bi.recr_store = &rs_sub;
                 bi.out_ids = oids; bi.n_out = 2;
                 bi.logits_host_out = sub_lg.data();
                 bi.argmax_host_out = sub_am.data();
                 bi.logits_sum_host_out = nullptr;
                 bi.hidden_out_host = sub_hid.data();
+                bi.hidden_capture = &bcaps;
                 bi.step_id = step_ctr++;
                 const auto sr = exec.run_batch(bi);
+                bi.hidden_capture = nullptr;
                 ZB_CHECK(sr.ok);
                 ZB_CHECK(max_abs_diff_finite(sub_lg.data(), bat_lg.data() + static_cast<size_t>(1 * n_vocab), static_cast<size_t>(n_vocab)) < 1e-5);
                 ZB_CHECK(max_abs_diff_finite(sub_lg.data() + static_cast<size_t>(n_vocab), bat_lg.data() + static_cast<size_t>(3 * n_vocab), static_cast<size_t>(n_vocab)) < 1e-5);
                 ZB_CHECK(max_abs_diff_finite(sub_hid.data(), bat_hid.data() + static_cast<size_t>(1 * n_embd), static_cast<size_t>(n_embd)) < 1e-5);
                 ZB_CHECK(max_abs_diff_finite(sub_hid.data() + static_cast<size_t>(n_embd), bat_hid.data() + static_cast<size_t>(3 * n_embd), static_cast<size_t>(n_embd)) < 1e-5);
                 ZB_CHECK(sub_am[0] == bat_am[1] && sub_am[1] == bat_am[3]);
+                for (size_t ti = 0; ti < tap_ids.size(); ++ti) {
+                    int32_t me = 0, mt = 0;
+                    const float * mp = mono->captured_hidden(tap_ids[ti], me, mt);
+                    ZB_CHECK(mp != nullptr && bcaps[ti].n_embd == me);
+                    if (tap_ids[ti] == -1) {
+                        ZB_CHECK(bcaps[ti].n_tokens == 2);
+                        ZB_CHECK(max_abs_diff_finite(b_taps[ti].data(), sub_hid.data(), static_cast<size_t>(2 * me)) < 1e-5);
+                    } else if (tap_ids[ti] == -2 || tap_ids[ti] == -3) {
+                        ZB_CHECK(bcaps[ti].n_tokens == 2 && mt == nt);
+                        ZB_CHECK(max_abs_diff_finite(b_taps[ti].data(), mp + static_cast<size_t>(1 * me), static_cast<size_t>(me)) < 1e-4);
+                        ZB_CHECK(max_abs_diff_finite(b_taps[ti].data() + static_cast<size_t>(me), mp + static_cast<size_t>(3 * me), static_cast<size_t>(me)) < 1e-4);
+                    } else {
+                        ZB_CHECK(bcaps[ti].n_tokens == mt && mt == nt);
+                        ZB_CHECK(max_abs_diff_finite(b_taps[ti].data(), mp, static_cast<size_t>(me * mt)) < 1e-4);
+                    }
+                }
+                // Single-token run_token() hidden_capture + hybrid_split_tok parity trace check.
+                std::vector<std::vector<float>> t_taps(tap_ids.size());
+                std::vector<HybridHiddenCaptureSpec> tcaps;
+                for (size_t ti = 0; ti < tap_ids.size(); ++ti) { tcaps.push_back({tap_ids[ti], 0, 0, &t_taps[ti]}); }
+                const int32_t p_t = prefix_len + nt;
+                std::vector<float> t_emb, t_mask;
+                dequant_embd_rows(*model, &full_seq[static_cast<size_t>(p_t)], 1, t_emb);
+                std::vector<int32_t> t_prev;
+                if (ngram_sz > 1) {
+                    t_prev.assign(static_cast<size_t>(ngram_sz - 1), -1);
+                    for (int64_t k = 0; k < ngram_sz - 1; ++k) {
+                        const int32_t hp = p_t - static_cast<int32_t>(ngram_sz - 1 - k);
+                        if (hp >= 0) { t_prev[static_cast<size_t>(k)] = full_seq[static_cast<size_t>(hp)]; }
+                    }
+                }
+                t_mask.assign(static_cast<size_t>(p_t + 1), 0.0f);
+                qsa::QsaKpoolPlan t_qp{};
+                build_qsa(p_t, 1, t_qp);
+                HybridSplitStepInput ti_in{};
+                ti_in.token_id = full_seq[static_cast<size_t>(p_t)];
+                ti_in.prev_tokens = t_prev.empty() ? nullptr : t_prev.data();
+                ti_in.n_kv = p_t + 1; ti_in.pos_val = p_t; ti_in.kv_slot = p_t;
+                ti_in.rs_read_slot = 0; ti_in.rs_write_slot = 0;
+                ti_in.embd_host_f32 = t_emb.data();
+                ti_in.mask_global = t_mask.data(); ti_in.mask_global_bytes = t_mask.size() * sizeof(float);
+                ti_in.kv_contig = &kv_sub; ti_in.recr_store = &rs_sub;
+                ti_in.qsa_plan = qsa_on ? &t_qp : nullptr;
+                ti_in.step_id = step_ctr++;
+                ti_in.want_gpu_argmax = false; ti_in.logits_host_out = tmp_lg.data();
+                ti_in.hidden_capture = &tcaps;
+                ZB_CHECK(exec.run_token(ti_in).ok);
+                for (size_t ti = 0; ti < tap_ids.size(); ++ti) {
+                    ZB_CHECK(tcaps[ti].n_tokens == 1 && tcaps[ti].n_embd == bcaps[ti].n_embd);
+                    for (float v : t_taps[ti]) { ZB_CHECK(std::isfinite(v)); }
+                }
+                set_cap_stderr(false);
+                ::unsetenv("ZWAAN_PARITY_TRACE_LAYERS");
             }
         }
     }
-    const auto t_end = exec.timers();
+    t_end = exec.timers();
     ZB_CHECK(saw_dedup_saving);
     ZB_CHECK(t_end.batch_calls >= 10u && t_end.batch_unique_hits < t_end.batch_hit_pairs);
     ZB_CHECK(exec.owner_violations() == 0u && ec.stats().owner_violations == 0u);
     ec.flush_promotions();
-    exec.destroy();
+    ::setenv("ZWAAN_SPLIT_TIMERS", "1", 1);
+    set_cap_stderr(true);
+    }
+    set_cap_stderr(false);
+    ::unsetenv("ZWAAN_SPLIT_TIMERS");
+    ::close(tr_fd);
+    ::close(saved_err);
+    {
+        std::ifstream ifs(trace_path);
+        std::ostringstream oss; oss << ifs.rdbuf();
+        const std::string log = oss.str();
+        ZB_CHECK(log.find("\"path\":\"monolithic\"") != std::string::npos);
+        ZB_CHECK(log.find("\"path\":\"hybrid_split_batch\"") != std::string::npos);
+        ZB_CHECK(log.find("\"path\":\"hybrid_split_tok\"") != std::string::npos);
+        ZB_CHECK(log.find("\"type\":\"hybrid_split_timers\"") != std::string::npos);
+        ZB_CHECK(log.find("\"batch_unique_hits\":") != std::string::npos);
+    }
     ec.destroy();
     ple_tbl.close();
     ggml_backend_free(be);
-    std::printf("  [%s-batch-parity] nt=2..6 ov=0,1 max_abs<1e-4 dedup=%llu/%llu OK\n",
+    std::printf("  [%s-batch-parity] nt=2..6 ov=0,1 max_abs<1e-4 dedup=%llu/%llu capture+trace OK\n",
                 tag.c_str(),
                 static_cast<unsigned long long>(t_end.batch_unique_hits),
                 static_cast<unsigned long long>(t_end.batch_hit_pairs));

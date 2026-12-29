@@ -416,11 +416,14 @@ ExecResult Qwen2Runner::eval_ubatch(
         if (try_eval_split_prefill(
                 tokens, n_tokens, out_ids, need_eval_cb, use_gpu_argmax, time_phases, n_kv,
                 plan, pplan, plan_seq_ids, plan_positions, plan_kv_idxs, plan_is_overwrite,
-                abort_active_plan, release_pins_only, plan_settled, split_pp_res)) {
+                abort_active_plan, release_pins_only, plan_settled, split_pp_res,
+                rs_slots ? rs_slots[0] : (plan_seq_ids.empty() ? 0 : plan_seq_ids[0]),
+                qsa_plan_ptr, is_hybrid_ ? &rplan : nullptr)) {
             return split_pp_res;
         }
     }
-    const bool can_cache_decode = (n_tokens == 1 && out_ids.size() == 1 && !need_eval_cb);
+    const bool trace_layers = parity_trace_layers_enabled();
+    const bool can_cache_decode = (n_tokens == 1 && out_ids.size() == 1 && !need_eval_cb && !trace_layers);
     const bool qsa_shape_match = !qsa_active_ || (
         !qsa_dirty_ && qsa_plan_ptr &&
         cached_decode_.qsa.n_pool == static_cast<int32_t>(qsa_plan_ptr->n_pool) &&
@@ -457,6 +460,7 @@ ExecResult Qwen2Runner::eval_ubatch(
             abort_active_plan();
             return {ExecStatus::InternalError, "failed to build Qwen2 compute graph"};
         }
+        if (trace_layers) { tag_parity_trace_nodes(target); }
         const auto t_build1 = std::chrono::steady_clock::now();
         step_build_us = elapsed_us(t_build0, t_build1);
         stats_.graph_builds++;
@@ -746,6 +750,7 @@ ExecResult Qwen2Runner::eval_ubatch(
         capture_hidden_states(gh);
     }
 // [Z10F-W4-NATIVE-EXT-END]
+    if (trace_layers) { emit_parity_trace_layers(gh, n_tokens); }
 
     if (gh.logits && gh.n_outputs > 0) {
         if (async_scalar_queued) {

@@ -137,30 +137,33 @@ def _run_san_suite(
         f"-DZWAAN_GGML_INCLUDE_DIR={inc_dir}", f"-DZWAAN_GGML_LIB_DIR={ggml_dir}",
         f"-DCMAKE_C_FLAGS={san_flags}", f"-DCMAKE_CXX_FLAGS={san_flags}",
     ]
-    run_cmd_with_output_hb(cfg_cmd, hb_path=hb_p, phase=f"{kind}_cmake", env=run_env, timeout=300)
-    run_cmd_with_output_hb(
-        ["cmake", "--build", str(bdir), f"-j{ncpu}", "--target", "zwaan_native_engine", "zwaan_native_ext", *targets],
-        hb_path=hb_p, phase=f"{kind}_build", env=run_env, timeout=900,
-    )
-    cpu_ggml_dir = _prepare_cpu_ggml_dir(ggml_dir, work)
-    env = {
-        **run_env,
-        "CUDA_VISIBLE_DEVICES": "",
-        "ZWAAN_BACKEND_DIR": str(cpu_ggml_dir),
-        "LD_LIBRARY_PATH": f"{bdir / 'out'}:{cpu_ggml_dir}:{run_env.get('LD_LIBRARY_PATH', '')}",
-    }
-    all_ok = True
-    for tgt in targets:
-        log_p = work / f"s2_{kind}_{tgt}.log"
-        rc = run_subproc_with_file_hb(
-            _san_target_cmd(bdir, tgt), hb_path=hb_p, phase=f"{kind}_{tgt}",
-            env=env, stderr_path=log_p, watch_paths=(log_p,), timeout_s=300, merge_stdout=True,
+    try:
+        run_cmd_with_output_hb(cfg_cmd, hb_path=hb_p, phase=f"{kind}_cmake", env=run_env, timeout=300)
+        run_cmd_with_output_hb(
+            ["cmake", "--build", str(bdir), f"-j{ncpu}", "--target", "zwaan_native_engine", "zwaan_native_ext", *targets],
+            hb_path=hb_p, phase=f"{kind}_build", env=run_env, timeout=900,
         )
-        tail = log_p.read_text(encoding="utf-8", errors="replace")[-600:] if log_p.is_file() else ""
-        suite_res["targets"].append({"target": tgt, "rc": rc, "log": log_p.name, "tail": tail})
-        if rc != 0:
-            all_ok = False
-    suite_res["status"] = "PASS" if all_ok else "FAIL"
+        cpu_ggml_dir = _prepare_cpu_ggml_dir(ggml_dir, work)
+        env = {
+            **run_env,
+            "CUDA_VISIBLE_DEVICES": "",
+            "ZWAAN_BACKEND_DIR": str(cpu_ggml_dir),
+            "LD_LIBRARY_PATH": f"{bdir / 'out'}:{cpu_ggml_dir}:{run_env.get('LD_LIBRARY_PATH', '')}",
+        }
+        all_ok = True
+        for tgt in targets:
+            log_p = work / f"s2_{kind}_{tgt}.log"
+            rc = run_subproc_with_file_hb(
+                _san_target_cmd(bdir, tgt), hb_path=hb_p, phase=f"{kind}_{tgt}",
+                env=env, stderr_path=log_p, watch_paths=(log_p,), timeout_s=300, merge_stdout=True,
+            )
+            tail = log_p.read_text(encoding="utf-8", errors="replace")[-600:] if log_p.is_file() else ""
+            suite_res["targets"].append({"target": tgt, "rc": rc, "log": log_p.name, "tail": tail})
+            if rc != 0:
+                all_ok = False
+        suite_res["status"] = "PASS" if all_ok else "FAIL"
+    finally:
+        shutil.rmtree(bdir, ignore_errors=True)
     return suite_res
 
 

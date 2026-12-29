@@ -398,13 +398,20 @@ def _summarize_row_slice(rows_p: Path, start_idx: int, *, require_companion_chec
     }
 
 
+def _parse_draft_ngls(spec: str) -> list[int]:
+    vals = [int(x.strip()) for x in (spec or "").split(",") if x.strip()]
+    return vals if vals else [0, 99]
+
+
 def _run_mode_companions(work: Path, pbin: Path, zenv: dict[str, str], thr: int, pair_keys: list[str],
                          max_new: int, repeats: int, rows_p: Path, out_p: Path, res: dict[str, Any],
-                         *, keep_models: bool = False, companion_checks_only: bool = False) -> None:
+                         *, keep_models: bool = False, companion_checks_only: bool = False,
+                         draft_ngls: str = "0,99") -> None:
     hb_p = work / "closure_hb.json"
     shared_dir = (work / "models/_shared_shards") if keep_models else None
     cache_dir = (work / "models/_verified_cache") if keep_models else None
-    res["speculative_metrics"] = {"pairs": {}, "companion_checks_only": companion_checks_only}
+    ngl_list = _parse_draft_ngls(draft_ngls)
+    res["speculative_metrics"] = {"pairs": {}, "companion_checks_only": companion_checks_only, "draft_ngls": ngl_list}
     for pk in pair_keys:
         pair = S1_COMPANION_PAIRS[pk]
         mdir = work / "models" / pk
@@ -423,7 +430,7 @@ def _run_mode_companions(work: Path, pbin: Path, zenv: dict[str, str], thr: int,
         pair_rcs: dict[str, Any] = {}
         pair_timers: dict[str, Any] = {}
         pair_counts = {"load_fails": 0, "fatals": 0, "unexpected_run_failures": 0, "parity_mismatches": 0}
-        for draft_ngl in (0, 99):
+        for draft_ngl in ngl_list:
             se_p = work / f"s1_{pk}_d{draft_ngl}.log"
             row_start = _count_rows(rows_p)
             if companion_checks_only:
@@ -438,7 +445,7 @@ def _run_mode_companions(work: Path, pbin: Path, zenv: dict[str, str], thr: int,
                        "--ctx", "512", "--threads", str(thr), "--max-new", str(max_new), "--repeats", str(repeats),
                        "--jsonl-out", str(rows_p)]
                 for k, txt in S1_WORKLOADS.items(): cmd.extend(["--wl", k, txt])
-                sub_timeout = 600
+                sub_timeout = 900
             env = {**zenv, "ZWAAN_CPU_REPACK": "native", "ZWAAN_DRAFT_NGL": str(draft_ngl), "ZWAAN_SPLIT_TIMERS": "1"}
             pair_rcs[f"draft_ngl_{draft_ngl}"] = run_subproc_with_file_hb(
                 cmd, hb_path=hb_p, phase=f"comp_{pk}_d{draft_ngl}", env=env,
@@ -635,7 +642,7 @@ def _remote_s1(args: argparse.Namespace) -> int:
         try:
             if args.mode == "ablation_parity": _run_mode_ablation(work, pbin, zenv, thr, rows_p, out_p, res, keep_models=args.keep_models)
             elif args.mode == "ud35_matched": _run_mode_ud35(work, bdir, ggml_dir, pbin, zenv, hw, thr, [k.strip() for k in args.ud35_variants.split(",") if k.strip()], out_p, res, ud35_gen=args.ud35_gen, keep_models=args.keep_models)
-            elif args.mode == "companions_real": _run_mode_companions(work, pbin, zenv, thr, [k.strip() for k in args.companions.split(",") if k.strip()], args.max_new, args.repeats, rows_p, out_p, res, keep_models=args.keep_models, companion_checks_only=args.companion_checks_only)
+            elif args.mode == "companions_real": _run_mode_companions(work, pbin, zenv, thr, [k.strip() for k in args.companions.split(",") if k.strip()], args.max_new, args.repeats, rows_p, out_p, res, keep_models=args.keep_models, companion_checks_only=args.companion_checks_only, draft_ngls=args.draft_ngls)
             elif args.mode == "adaptive_matrix": _run_mode_adaptive(work, bdir, ggml_dir, pbin, zenv, hw, thr, args.max_new, args.repeats, rows_p, out_p, res, keep_models=args.keep_models)
             elif args.mode == "muse_glimmer": _run_mode_muse(work, bdir, ggml_dir, pbin, zenv, hw, thr, rows_p, out_p, res)
             elif args.mode == "sched_lifecycle": _run_mode_sched_lifecycle(work, pbin, zenv, thr, [k.strip() for k in args.companions.split(",") if k.strip()], args.max_new, args.repeats, rows_p, out_p, res, keep_models=args.keep_models)
@@ -734,15 +741,24 @@ def _host_launch(args: argparse.Namespace) -> int:
                 invoke_retry(90, 4, 3.0, "upload", "-s", args.session, str(lp), rp)
             cmd_args = ["/content/z10b/colab_z10f_s1_spec_ud35.py", "--remote-s1", "--mode", args.mode, "--work-dir", "/content/z10b",
                         "--expected-cand-sha", cand_sha, "--ud35-variants", args.ud35_variants, "--companions", args.companions,
+                        "--draft-ngls", args.draft_ngls,
                         "--ud35-gen", str(args.ud35_gen), "--max-new", str(args.max_new), "--repeats", str(args.repeats),
                         *(["--keep-models"] if args.keep_models else []),
                         *(["--companion-checks-only"] if args.companion_checks_only else [])]
             launch = Path(td) / "launch.py"
             launch.write_text(f"import subprocess, sys\np = subprocess.Popen([sys.executable, '-u', *{cmd_args!r}], stdin=subprocess.DEVNULL, stdout=open('/content/z10b/{LOG_FILENAME}','w'), stderr=subprocess.STDOUT, start_new_session=True)\nprint('PID=' + str(p.pid))\n", encoding="utf-8")
             print(invoke_retry(40, 3, 2.0, "exec", "--timeout", "30", "-s", args.session, "-f", str(launch)).strip(), flush=True)
-        t0, consec_fail, last_marker, last_prog = time.monotonic(), 0, None, time.monotonic()
+        ka_p = out_dir / ".ka.py"
+        ka_p.write_text('print("ka")\n', encoding="utf-8")
+        t0, consec_fail, last_marker, last_prog, last_ka = time.monotonic(), 0, None, time.monotonic(), time.monotonic()
         while (time.monotonic() - t0) < args.max_wait_s:
             time.sleep(args.poll_s); elapsed = int(time.monotonic() - t0); hb_p = out_dir / "closure_hb.json"
+            if (time.monotonic() - last_ka) >= 300.0:
+                last_ka = time.monotonic()
+                try:
+                    invoke(20, "exec", "--timeout", "10", "-s", args.session, "-f", str(ka_p))
+                except Exception:
+                    pass
             if _download_opt(args.session, "/content/z10b/closure_hb.json", hb_p, 45, invoke):
                 consec_fail = 0; hb = json.loads(hb_p.read_text(encoding="utf-8"))
                 marker = (hb.get("ts"), hb.get("phase"), hb.get("progress"), hb.get("bytes"))
@@ -768,14 +784,16 @@ def _host_launch(args: argparse.Namespace) -> int:
     except Exception as exc:
         outcome, err_msg = "INFRASTRUCTURE_ERROR", str(exc)
     finally:
+        (out_dir / ".ka.py").unlink(missing_ok=True)
         if started:
             extra_dl: list[str] = []
             if args.mode == "ablation_parity":
                 extra_dl.extend(f"s1_abl_{g['grp']}_stderr.log" for g in ABLATION_S1_GROUPS)
                 extra_dl.extend(f"s1_trace_{lbl}.log" for lbl, *_ in TRACE_LABELS)
             elif args.mode == "companions_real":
+                ngls = _parse_draft_ngls(args.draft_ngls)
                 for pk in [k.strip() for k in args.companions.split(",") if k.strip()]:
-                    extra_dl.extend([f"s1_{pk}_d0.log", f"s1_{pk}_d99.log"])
+                    extra_dl.extend(f"s1_{pk}_d{d}.log" for d in ngls)
             elif args.mode == "adaptive_matrix":
                 extra_dl.append("s1_adaptive.log")
             elif args.mode == "sched_lifecycle":
@@ -788,18 +806,17 @@ def _host_launch(args: argparse.Namespace) -> int:
             if (out_dir / RESULT_FILENAME).is_file() and err_msg is None:
                 outcome = str(json.loads((out_dir / RESULT_FILENAME).read_text(encoding="utf-8")).get("status", outcome))
             keep_outcomes = ("PASS", "PARTIAL") if args.keep_on_partial else ("PASS",)
-            if args.keep_session and outcome in keep_outcomes and err_msg is None:
-                terminated = False
-            else:
-                terminated = _stop_with_retries(args.session, invoke, retries=3, timeout=45)
+            keep_alive_ok = bool(args.keep_session and outcome in keep_outcomes and err_msg is None)
+            terminated = False if keep_alive_ok else _stop_with_retries(args.session, invoke, retries=3, timeout=45)
         else:
+            keep_alive_ok = False
             terminated = None
         cu_after = parse_compute_units(invoke_retry(30, 3, 2.0, "usage")) if started else cu_before
         delta = round(cu_before - cu_after, 4) if (cu_before is not None and cu_after is not None) else None
         _write_atomic(out_dir / "cu_accounting.json", {
             **COLAB_ENV_META, "mode": args.mode, "session": args.session, "budget": budget,
             "cand_sha": cand_sha, "engine_tree_sha": engine_tree_sha, "outcome": outcome, "error": err_msg,
-            "session_terminated": terminated, "kept_alive": bool(args.keep_session and terminated is False),
+            "session_terminated": terminated, "kept_alive": keep_alive_ok,
             "reused_session": bool(args.reuse_session), "cu_before": cu_before, "cu_after": cu_after, "cu_delta": delta,
         })
         print(f"[cleanup] session={args.session} terminated={terminated} outcome={outcome} cu_delta={delta}", flush=True)
@@ -842,6 +859,7 @@ def main() -> int:
     p.add_argument("--ud35-variants", default=",".join(DEFAULT_UD35_KEYS))
     p.add_argument("--ud35-gen", type=int, default=64)
     p.add_argument("--companions", default=",".join(S1_COMPANION_PAIRS.keys()))
+    p.add_argument("--draft-ngls", default="0,99")
     p.add_argument("--max-new", type=int, default=128)
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--allow-concurrent-sessions", action="store_true")

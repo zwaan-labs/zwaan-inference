@@ -623,3 +623,9 @@ def test_s2_companion_checks_and_cpu_only_sanitizer(tmp_path: Path, monkeypatch:
     assert captured[1][0] == [str(work / "build_asan/test_zwaan_ext_c99_abi"), str(work / "build_asan/out/libzwaan_native_ext.so")]
     assert captured[2][0] == [str(work / "build_asan/test_zwaan_recurrent_tx")]
     assert all(env["ZWAAN_BACKEND_DIR"] == str(cpu_dir) and ms is True for _, env, ms in captured)
+    assert drv._parse_draft_ngls("99") == [99]
+    assert drv._parse_draft_ngls("0, 99") == [0, 99]
+    assert drv._parse_draft_ngls("") == [0, 99]
+    dr = subprocess.run([sys.executable, str(Path(drv.__file__).resolve()), "--mode", "companions_real", "--draft-ngls", "99", "--dry-run"], text=True, capture_output=True, check=False)
+    assert dr.returncode == 0
+    assert not (work / "build_asan").exists()

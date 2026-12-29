@@ -8,7 +8,9 @@ use zwaan_core::hw_discovery::GpuBackendKind;
 use zwaan_core::planner::{plan_universal_placement, UniversalPlanRequest};
 use zwaan_core::telemetry::GpuTelemetry;
 
-use super::fixture::{build_qwen4_sharded_fixture, write_gguf, KvVal};
+use super::fixture::build_qwen4_sharded_fixture;
+#[cfg(target_os = "linux")]
+use super::fixture::{write_gguf, KvVal};
 
 #[test]
 fn p0_hard_memory_admission_and_binary_cache_fingerprint_guards() {

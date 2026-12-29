@@ -98,6 +98,7 @@ impl WinJobGuard {
         }
         // SAFETY: Win32 job/process handles are null-checked, `ExtendedLimit` is zero-initialized repr(C) POD, and handles are closed on error or transferred into `WinJobGuard`.
         unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
             if job.is_null() {
                 return None;
             }

@@ -796,6 +796,10 @@ ExecResult Qwen2Runner::create(
                         r->host_embd_cap_, r->gpu_argmax_cap_, measure, 1, measure_qsa_ptr)) {
         return {ExecStatus::InternalError, "failed to construct worst-case measure graph"};
     }
+    if (parity_trace_layers_enabled()) {
+        r->tag_parity_trace_nodes(measure);
+        r->last_trace_layers_ = true;
+    }
     r->pin_graph_inputs_to_gpu(measure);
     const bool reserved = ggml_backend_sched_reserve(r->sched_, measure.gf);
     ggml_free(measure.gctx);

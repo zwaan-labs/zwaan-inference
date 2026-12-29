@@ -423,6 +423,10 @@ ExecResult Qwen2Runner::eval_ubatch(
         }
     }
     const bool trace_layers = parity_trace_layers_enabled();
+    if (trace_layers != last_trace_layers_) {
+        last_trace_layers_ = trace_layers;
+        if (sched_) { (void)recreate_sched(cur_op_offload_); }
+    }
     const bool can_cache_decode = (n_tokens == 1 && out_ids.size() == 1 && !need_eval_cb && !trace_layers);
     const bool qsa_shape_match = !qsa_active_ || (
         !qsa_dirty_ && qsa_plan_ptr &&

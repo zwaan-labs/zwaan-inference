@@ -759,7 +759,7 @@ void MoESplitHybridExecutor::emit_layer_trace_json(
             if (av > max_abs) { max_abs = av; }
         }
     }
-    std::fprintf(stderr, "{\"type\":\"layer_trace\",\"path\":\"%s\",\"nt\":%d,\"il\":%d,\"topk\":[", path, nt, il);
+    std::fprintf(stderr, "{\"type\":\"layer_trace\",\"path\":\"%s\",\"nt\":%d,\"tok_idx\":0,\"il\":%d,\"topk\":[", path, nt, il);
     if (topk) {
         for (int32_t j = 0; j < n_used; ++j) { std::fprintf(stderr, "%s%d", j ? "," : "", topk[j]); }
     }

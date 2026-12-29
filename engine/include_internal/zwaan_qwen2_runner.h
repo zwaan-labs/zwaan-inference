@@ -787,6 +787,7 @@ private:
     uint64_t                  logits_generation_ = 0;
     int32_t                   cur_threads_       = 0;
     bool                      last_eval_cb_      = false;
+    bool                      last_trace_layers_ = false;
     bool                      cur_op_offload_    = true;
     size_t                    graph_nodes_cap_   = 0;
     uint64_t                  cpu_exp_bytes_     = 0;

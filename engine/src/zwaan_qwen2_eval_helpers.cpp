@@ -409,9 +409,18 @@ void Qwen2Runner::emit_parity_trace_layers(const GraphHandles & gh, int32_t n_to
         double sum_sq = 0.0, max_abs = 0.0;
         if (tn.lout && tn.lout->type == GGML_TYPE_F32 && ggml_nelements(tn.lout) > 0) {
             const size_t ne = static_cast<size_t>(ggml_nelements(tn.lout));
-            fbuf.resize(ne);
-            if (read_t(tn.lout, fbuf.data(), ne * sizeof(float))) {
-                for (size_t i = 0; i < ne; ++i) {
+            size_t tok_elems = ne;
+            if (n_tokens > 1) {
+                if (ggml_n_dims(tn.lout) >= 3 && tn.lout->ne[2] == n_tokens) {
+                    tok_elems = static_cast<size_t>(tn.lout->ne[0]) * static_cast<size_t>(tn.lout->ne[1]);
+                } else if (ggml_n_dims(tn.lout) >= 2 && tn.lout->ne[1] == n_tokens) {
+                    tok_elems = static_cast<size_t>(tn.lout->ne[0]);
+                }
+            }
+            tok_elems = std::min(tok_elems, ne);
+            fbuf.resize(tok_elems);
+            if (read_t(tn.lout, fbuf.data(), tok_elems * sizeof(float))) {
+                for (size_t i = 0; i < tok_elems; ++i) {
                     const double v = static_cast<double>(fbuf[i]);
                     sum_sq += v * v;
                     const double av = std::fabs(v);
@@ -419,27 +428,25 @@ void Qwen2Runner::emit_parity_trace_layers(const GraphHandles & gh, int32_t n_to
                 }
             }
         }
-        std::fprintf(stderr, "{\"type\":\"layer_trace\",\"path\":\"monolithic\",\"nt\":%d,\"il\":%d,\"topk\":[", n_tokens, il);
+        std::fprintf(stderr, "{\"type\":\"layer_trace\",\"path\":\"monolithic\",\"nt\":%d,\"tok_idx\":0,\"il\":%d,\"topk\":[", n_tokens, il);
         if (tn.topk && tn.topk->type == GGML_TYPE_I32 && ggml_nelements(tn.topk) > 0) {
             const size_t ne = static_cast<size_t>(ggml_nelements(tn.topk));
-            const size_t k = std::max<size_t>(1, ne / static_cast<size_t>(n_tokens));
-            ibuf.resize(ne);
-            if (read_t(tn.topk, ibuf.data(), ne * sizeof(int32_t))) {
-                const size_t off = static_cast<size_t>(n_tokens - 1) * k;
-                for (size_t j = 0; j < k && off + j < ne; ++j) {
-                    std::fprintf(stderr, "%s%d", j ? "," : "", ibuf[off + j]);
+            const size_t k = std::min(ne, std::max<size_t>(1, static_cast<size_t>(tn.topk->ne[0])));
+            ibuf.resize(k);
+            if (read_t(tn.topk, ibuf.data(), k * sizeof(int32_t))) {
+                for (size_t j = 0; j < k; ++j) {
+                    std::fprintf(stderr, "%s%d", j ? "," : "", ibuf[j]);
                 }
             }
         }
         std::fprintf(stderr, "],\"topw\":[");
         if (tn.topw && tn.topw->type == GGML_TYPE_F32 && ggml_nelements(tn.topw) > 0) {
             const size_t ne = static_cast<size_t>(ggml_nelements(tn.topw));
-            const size_t k = std::max<size_t>(1, ne / static_cast<size_t>(n_tokens));
-            wbuf.resize(ne);
-            if (read_t(tn.topw, wbuf.data(), ne * sizeof(float))) {
-                const size_t off = static_cast<size_t>(n_tokens - 1) * k;
-                for (size_t j = 0; j < k && off + j < ne; ++j) {
-                    std::fprintf(stderr, "%s%.6g", j ? "," : "", static_cast<double>(wbuf[off + j]));
+            const size_t k = std::min(ne, std::max<size_t>(1, static_cast<size_t>(tn.topw->ne[0])));
+            wbuf.resize(k);
+            if (read_t(tn.topw, wbuf.data(), k * sizeof(float))) {
+                for (size_t j = 0; j < k; ++j) {
+                    std::fprintf(stderr, "%s%.6g", j ? "," : "", static_cast<double>(wbuf[j]));
                 }
             }
         }

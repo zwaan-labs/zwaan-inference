@@ -150,15 +150,16 @@ MUSE_GLIMMER_PIN: dict[str, Any] = {
 
 S1_WORKLOADS: dict[str, str] = dict(PHASE_D_WORKLOADS)
 
-# Grouped by env vars (split, repack, oo, d2d, ngl) to reuse zwaan_model_load; warm cache first.
+# Grouped by env vars (ec, split, repack, oo, d2d, ngl) to reuse zwaan_model_load; canonical CPU oracle saves prompt/tok0/bt/L1.
 ABLATION_S1_GROUPS: tuple[dict[str, Any], ...] = (
-    {"grp": "gpu_split1_rp1_oo1_d2d1", "ngl": 99, "hybrid_split": "1", "repack": "native", "oo": "auto", "d2d": "1", "subs": ("base_fa1:1:8:1,2,3,4,5,6:1", "fa0:0:8:1,4,5:0")},
-    {"grp": "gpu_split0_rp1_oo1_d2d1", "ngl": 99, "hybrid_split": "0", "repack": "native", "oo": "auto", "d2d": "1", "subs": ("split0:1:8:1,4,5:0",)},
-    {"grp": "gpu_split1_rp0_oo1_d2d1", "ngl": 99, "hybrid_split": "1", "repack": "0", "oo": "auto", "d2d": "1", "subs": ("rp0:1:8:1,4,5:0",)},
-    {"grp": "gpu_split1_rp1_oo0_d2d1", "ngl": 99, "hybrid_split": "1", "repack": "native", "oo": "0", "d2d": "1", "subs": ("oo0:1:8:1,4,5:0",)},
-    {"grp": "gpu_split1_rp1_oo1_d2d0", "ngl": 99, "hybrid_split": "1", "repack": "native", "oo": "auto", "d2d": "0", "subs": ("d2d0:1:8:1,4,5:0",)},
-    {"grp": "cpu_oracle_rp1", "ngl": 0, "hybrid_split": "0", "repack": "native", "oo": "0", "d2d": "1", "subs": ("cpu_rp1:0:8:1,4,5:0",)},
-    {"grp": "cpu_oracle_rp0", "ngl": 0, "hybrid_split": "0", "repack": "0", "oo": "0", "d2d": "1", "subs": ("cpu_rp0:0:8:1,4,5:0",)},
+    {"grp": "cpu_oracle_rp0", "ngl": 0, "ec_mode": "off", "ec_slots": "0", "hybrid_split": "0", "repack": "0", "oo": "0", "d2d": "1", "subs": ("cpu_rp0:0:8:1,4,5:1",)},
+    {"grp": "cpu_oracle_rp1", "ngl": 0, "ec_mode": "off", "ec_slots": "0", "hybrid_split": "0", "repack": "native", "oo": "0", "d2d": "1", "subs": ("cpu_rp1:0:8:1,4,5:0",)},
+    {"grp": "gpu_mono_rp0_fa01", "ngl": 99, "ec_mode": "off", "ec_slots": "0", "hybrid_split": "0", "repack": "0", "oo": "auto", "d2d": "1", "subs": ("mono_rp0_fa1:1:8:1,4,5:0", "mono_rp0_fa0:0:8:1,4,5:0")},
+    {"grp": "gpu_mono_rp1_fa01", "ngl": 99, "ec_mode": "off", "ec_slots": "0", "hybrid_split": "0", "repack": "native", "oo": "auto", "d2d": "1", "subs": ("mono_rp1_fa1:1:8:1,2,3,4,5,6:0", "mono_rp1_fa0:0:8:1,4,5:0")},
+    {"grp": "gpu_mono_rp1_oo0", "ngl": 99, "ec_mode": "off", "ec_slots": "0", "hybrid_split": "0", "repack": "native", "oo": "0", "d2d": "1", "subs": ("mono_oo0:1:8:1,4,5:0",)},
+    {"grp": "gpu_ec_split1_rp1_fa01", "ngl": 99, "ec_mode": "lfu", "ec_slots": "2048", "hybrid_split": "1", "repack": "native", "oo": "auto", "d2d": "1", "subs": ("ec_split1_fa1:1:8:1,4,5:0", "ec_split1_fa0:0:8:1,4,5:0")},
+    {"grp": "gpu_ec_split1_rp0_fa1", "ngl": 99, "ec_mode": "lfu", "ec_slots": "2048", "hybrid_split": "1", "repack": "0", "oo": "auto", "d2d": "1", "subs": ("ec_split1_rp0:1:8:1,4,5:0",)},
+    {"grp": "gpu_ec_split1_d2d0", "ngl": 99, "ec_mode": "lfu", "ec_slots": "2048", "hybrid_split": "1", "repack": "native", "oo": "auto", "d2d": "0", "subs": ("ec_split1_d2d0:1:8:1,4,5:0",)},
 )
 
 DETERMINISTIC_EVAL_PROMPTS: dict[str, str] = {

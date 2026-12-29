@@ -841,6 +841,83 @@ void run_negative_controls(const std::string & dir) {
     zwaan_engine_free(eng);
 }
 
+void test_parity_trace_tok0_and_ec_env(const std::string & dir) {
+    const std::string mp = dir + "/minimaxm1.gguf";
+    const std::string logp = dir + "/trace_tok0.log";
+    setenv("ZWAAN_PARITY_TRACE_LAYERS", "1", 1);
+    setenv("ZWAAN_EXPERT_CACHE_MODE", "lfu", 1);
+    setenv("ZWAAN_EXPERT_CACHE_SLOTS", "128", 1);
+
+    zwaan_engine_params_t ep = zwaan_engine_default_params(); ep.quiet_logs = true;
+    zwaan_engine_t * eng = nullptr;
+    zwaan_model_t * mdl = nullptr;
+    zwaan_context_t * ctx = nullptr;
+    check(zwaan_engine_create(&ep, &eng) == ZWAAN_STATUS_OK && eng, "trace_tok0 engine_create");
+    zwaan_model_params_t mpars = zwaan_model_default_params(); mpars.n_gpu_layers = 0;
+    check(eng && zwaan_model_load(eng, mp.c_str(), &mpars, &mdl) == ZWAAN_STATUS_OK && mdl, "trace_tok0 model_load");
+    zwaan_context_params_t cp = zwaan_context_default_params();
+    cp.n_ctx = 32; cp.n_batch = 16; cp.n_ubatch = 16; cp.n_seq_max = 1; cp.n_threads = 2; cp.n_threads_batch = 2;
+    cp.kv_offload = false; cp.flash_attn = false; cp.kv_type_k = ZWAAN_KV_DTYPE_F32; cp.kv_type_v = ZWAAN_KV_DTYPE_F32;
+    check(mdl && zwaan_context_create(mdl, &cp, &ctx) == ZWAAN_STATUS_OK && ctx, "trace_tok0 ctx_create with EC env on CPU");
+
+    if (ctx) {
+        std::fflush(stderr);
+        const int saved_fd = dup(STDERR_FILENO);
+        FILE * tf = std::fopen(logp.c_str(), "w");
+        if (tf) { dup2(fileno(tf), STDERR_FILENO); }
+        const zwaan_token_t pr[2] = {1, 2};
+        const zwaan_token_t bt[3] = {3, 4, 5};
+        const zwaan_pos_t bp[3] = {2, 3, 4};
+        const zwaan_seq_id_t bs[3] = {0, 0, 0};
+        const uint8_t bm[3] = {1, 1, 1};
+        check(zwaan_eval_prefill(ctx, 0, pr, 2, 0, true) == ZWAAN_STATUS_OK, "trace_tok0 prefill L1");
+        check(zwaan_eval_decode(ctx, 0, bt[0], 2, true) == ZWAAN_STATUS_OK, "trace_tok0 decode L=1");
+        check(zwaan_context_reset(ctx) == ZWAAN_STATUS_OK, "trace_tok0 reset");
+        check(zwaan_eval_prefill(ctx, 0, pr, 2, 0, true) == ZWAAN_STATUS_OK, "trace_tok0 prefill L3");
+        zwaan_batch_view_t bv{sizeof(zwaan_batch_view_t), ZWAAN_ENGINE_ABI_VERSION, bt, bp, bs, bm, 3};
+        check(zwaan_eval_batch(ctx, &bv) == ZWAAN_STATUS_OK, "trace_tok0 batch L=3");
+        std::fflush(stderr);
+        if (saved_fd >= 0) { dup2(saved_fd, STDERR_FILENO); close(saved_fd); }
+        if (tf) { std::fclose(tf); }
+
+        auto extract_l2 = [](const std::string & path, int want_nt, int want_il, double & out_l2, double & out_max, bool & has_tok0) -> bool {
+            FILE * f = std::fopen(path.c_str(), "r"); if (!f) { return false; }
+            char line[1024];
+            const std::string needle = "\"nt\":" + std::to_string(want_nt) + ",\"tok_idx\":0,\"il\":" + std::to_string(want_il) + ",";
+            bool found = false;
+            while (std::fgets(line, sizeof(line), f)) {
+                std::string s(line);
+                if (s.find("\"layer_trace\"") != std::string::npos && s.find(needle) != std::string::npos) {
+                    has_tok0 = true;
+                    const size_t p1 = s.find("\"out_l2\":");
+                    const size_t p2 = s.find("\"out_max_abs\":");
+                    if (p1 != std::string::npos && p2 != std::string::npos) {
+                        out_l2 = std::atof(s.c_str() + p1 + 9);
+                        out_max = std::atof(s.c_str() + p2 + 14);
+                        found = true;
+                    }
+                }
+            }
+            std::fclose(f);
+            return found;
+        };
+        double l2_1_0 = 0, mx_1_0 = 0, l2_3_0 = 0, mx_3_0 = 0, l2_1_1 = 0, mx_1_1 = 0;
+        bool t1 = false, t3 = false, t11 = false;
+        check(extract_l2(logp, 1, 0, l2_1_0, mx_1_0, t1) && extract_l2(logp, 3, 0, l2_3_0, mx_3_0, t3) && t1 && t3,
+              "trace_tok0 emits tok_idx:0 for nt=1 and nt=3");
+        check(std::fabs(l2_1_0 - l2_3_0) < 1e-4 && std::fabs(mx_1_0 - mx_3_0) < 1e-4,
+              "trace_tok0 il=0 out_l2/out_max_abs match between L=1 and L=3");
+        check(extract_l2(logp, 1, 1, l2_1_1, mx_1_1, t11) && std::fabs(l2_1_0 - l2_1_1) > 1e-4,
+              "trace_tok0 il=0 and il=1 are distinct (non-aliased)");
+        zwaan_context_free(ctx);
+    }
+    if (mdl) { zwaan_model_free(mdl); }
+    if (eng) { zwaan_engine_free(eng); }
+    unsetenv("ZWAAN_PARITY_TRACE_LAYERS");
+    unsetenv("ZWAAN_EXPERT_CACHE_MODE");
+    unsetenv("ZWAAN_EXPERT_CACHE_SLOTS");
+}
+
 } // namespace
 
 int main() {
@@ -856,6 +933,7 @@ int main() {
     { const std::string p = dir + "/lfm3.gguf"; write_lfm3_gguf(p); run_c_abi_e2e(p, "lfm3", 24); }
     { const std::string p = dir + "/minimax01.gguf"; write_lightning_gguf(p, "minimax-01", false); run_c_abi_e2e(p, "minimax-01", 24); }
     { const std::string p = dir + "/minimaxm1.gguf"; write_lightning_gguf(p, "minimax-m1", true); run_c_abi_e2e(p, "minimax-m1", 24); }
+    test_parity_trace_tok0_and_ec_env(dir);
     { const std::string p = dir + "/inkling2.gguf"; write_inkling_gguf(p, false); run_c_abi_e2e(p, "inkling2", 20); }
     { const std::string p = dir + "/inkling2_loop.gguf"; write_inkling_gguf(p, true); run_c_abi_e2e(p, "inkling2_loop", 20); }
     { const std::string p = dir + "/kimi_linear.gguf"; write_kimi_gguf(p, "kimi-linear"); run_c_abi_e2e(p, "kimi-linear", 24); }

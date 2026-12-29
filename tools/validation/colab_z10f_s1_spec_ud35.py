@@ -177,43 +177,60 @@ def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, r
     if model_p is None:
         res["status"] = "DOWNLOAD_FAILED"; _write_atomic(out_p, res); return
     ref_l1 = Path("/tmp/s1_gpu_l1.bin")
+    tok_p = Path("/tmp/s1_abl_tokens.txt")
     res["ablation_rc"], res["hybrid_split_timers"], res["layer_trace_diffs"], res["layer_trace_rc"] = {}, {}, {}, {}
     try:
-        # Warm cache with 1 fast GPU split run before toggling flags.
         for g in ABLATION_S1_GROUPS:
             env = {**zenv, "ZWAAN_HYBRID_SPLIT": g["hybrid_split"], "ZWAAN_CPU_REPACK": g["repack"],
-                   "ZWAAN_SCHED_OP_OFFLOAD": g["oo"], "ZWAAN_RECR_D2D_BACKUP": g["d2d"], "ZWAAN_SPLIT_TIMERS": "1"}
+                   "ZWAAN_SCHED_OP_OFFLOAD": g["oo"], "ZWAAN_RECR_D2D_BACKUP": g["d2d"],
+                   "ZWAAN_EXPERT_CACHE_MODE": g["ec_mode"], "ZWAAN_EXPERT_CACHE_SLOTS": g["ec_slots"],
+                   "ZWAAN_SPLIT_TIMERS": "1"}
             cmd = [str(pbin), "--mode", "ablation_group", "--model", str(model_p), "--grp", g["grp"],
                    "--wl-nl", S1_WORKLOADS["natural_language"], "--ngl", str(g["ngl"]), "--threads", str(thr),
                    "--jsonl-out", str(rows_p), "--save-l1", str(ref_l1)]
+            if tok_p.is_file():
+                cmd.extend(["--load-tokens", str(tok_p)])
+                grp_timeout = 300
+            else:
+                cmd.extend(["--save-tokens", str(tok_p)])
+                grp_timeout = 420
             if ref_l1.is_file(): cmd.extend(["--ref-l1", str(ref_l1)])
             for s in g["subs"]: cmd.extend(["--sub", s])
             se_p = work / f"s1_abl_{g['grp']}_stderr.log"
             res["ablation_rc"][g["grp"]] = run_subproc_with_file_hb(
                 cmd, hb_path=hb_p, phase=f"ablation_{g['grp']}", env=env,
-                stderr_path=se_p, watch_paths=(rows_p, se_p), timeout_s=240,
+                stderr_path=se_p, watch_paths=(rows_p, se_p), timeout_s=grp_timeout,
             )
             if se_p.is_file():
                 res["hybrid_split_timers"][g["grp"]] = parse_split_timers_stderr(se_p.read_text(encoding="utf-8", errors="replace"))
             res["parsed"] = parse_s1_rows(rows_p); _write_atomic(out_p, res)
-        # Targeted L=1 vs L=5 layer_trace diff under hybrid_split=1 and hybrid_split=0.
-        for hs in ("1", "0"):
-            tr_p, tr_j = work / f"s1_trace_split{hs}.log", work / f"s1_trace_split{hs}.jsonl"
+        # Targeted token-0 L=1 vs L=5 layer_trace diffs across monolithic and EC-active hybrid split.
+        for label, ec_mode, ec_slots, hs, fa in (
+            ("mono_fa1", "off", "0", "0", "1"),
+            ("mono_fa0", "off", "0", "0", "0"),
+            ("ec_split1_fa1", "lfu", "2048", "1", "1"),
+            ("ec_split1_fa0", "lfu", "2048", "1", "0"),
+        ):
+            tr_p, tr_j = work / f"s1_trace_{label}.log", work / f"s1_trace_{label}.jsonl"
             tr_j.unlink(missing_ok=True)
-            tcmd = [str(pbin), "--mode", "ablation_group", "--model", str(model_p), "--grp", f"trace_split{hs}",
+            tcmd = [str(pbin), "--mode", "ablation_group", "--model", str(model_p), "--grp", f"trace_{label}",
                     "--wl-nl", S1_WORKLOADS["natural_language"], "--ngl", "99", "--threads", str(thr),
-                    "--jsonl-out", str(tr_j), "--sub", f"trace_s{hs}:1:8:1,5:0"]
+                    "--jsonl-out", str(tr_j), "--sub", f"trace_{label}:{fa}:8:1,5:0"]
+            if tok_p.is_file():
+                tcmd.extend(["--load-tokens", str(tok_p)])
             tenv = {**zenv, "ZWAAN_HYBRID_SPLIT": hs, "ZWAAN_CPU_REPACK": "native", "ZWAAN_SCHED_OP_OFFLOAD": "auto",
-                    "ZWAAN_RECR_D2D_BACKUP": "1", "ZWAAN_SPLIT_TIMERS": "1", "ZWAAN_PARITY_TRACE_LAYERS": "1"}
-            res["layer_trace_rc"][f"hybrid_split_{hs}"] = run_subproc_with_file_hb(
-                tcmd, hb_path=hb_p, phase=f"ablation_trace_split{hs}", env=tenv,
-                stderr_path=tr_p, watch_paths=(tr_j, tr_p), timeout_s=180,
+                    "ZWAAN_RECR_D2D_BACKUP": "1", "ZWAAN_EXPERT_CACHE_MODE": ec_mode,
+                    "ZWAAN_EXPERT_CACHE_SLOTS": ec_slots, "ZWAAN_SPLIT_TIMERS": "1", "ZWAAN_PARITY_TRACE_LAYERS": "1"}
+            res["layer_trace_rc"][label] = run_subproc_with_file_hb(
+                tcmd, hb_path=hb_p, phase=f"ablation_trace_{label}", env=tenv,
+                stderr_path=tr_p, watch_paths=(tr_j, tr_p), timeout_s=240,
             )
             if tr_p.is_file():
-                res["layer_trace_diffs"][f"hybrid_split_{hs}"] = parse_layer_trace_diff(tr_p.read_text(encoding="utf-8", errors="replace"))
+                res["layer_trace_diffs"][label] = parse_layer_trace_diff(tr_p.read_text(encoding="utf-8", errors="replace"), target_nt=5)
             _write_atomic(out_p, res)
     finally:
         ref_l1.unlink(missing_ok=True)
+        tok_p.unlink(missing_ok=True)
         shutil.rmtree(work / "models/ud_q4_k_m", ignore_errors=True)
     res["status"], res["ablation_status_breakdown"] = classify_ablation_status(res["ablation_rc"])
 

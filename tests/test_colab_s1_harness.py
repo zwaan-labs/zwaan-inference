@@ -249,3 +249,22 @@ def test_batch2_heartbeat_wiring_present() -> None:
         assert tok in drv_src, tok
     assert "_run_spec_subproc" not in drv_src
     assert "--speed-limit" in prb_src and "--speed-time" in prb_src
+
+
+def test_ablation_frozen_tokens_ec_groups_and_target_nt() -> None:
+    grps = man.ABLATION_S1_GROUPS
+    assert grps[0]["grp"] == "cpu_oracle_rp0" and grps[0]["subs"][0].endswith(":1")
+    assert all("ec_mode" in g and "ec_slots" in g for g in grps)
+    assert any(g["ec_mode"] == "off" and g["hybrid_split"] == "0" and g["ngl"] == 99 for g in grps)
+    assert any(g["ec_mode"] == "lfu" and g["ec_slots"] == "2048" and g["hybrid_split"] == "1" for g in grps)
+    for tok in ("--save-tokens", "--load-tokens", "ZWAAN_EXPERT_CACHE_MODE", "ZWAAN_EXPERT_CACHE_SLOTS", '\\"tok0\\"', '\\"bt\\"'):
+        assert tok in prb.S1_PROBE_CPP, tok
+    trace_txt = "\n".join([
+        '{"type":"layer_trace","path":"monolithic","nt":23,"tok_idx":0,"il":0,"topk":[1,2],"out_l2":9.0}',
+        '{"type":"layer_trace","path":"monolithic","nt":1,"tok_idx":0,"il":0,"topk":[1,2],"out_l2":1.5}',
+        '{"type":"layer_trace","path":"monolithic","nt":5,"tok_idx":0,"il":0,"topk":[1,9],"out_l2":2.5}',
+    ])
+    diff = prb.parse_layer_trace_diff(trace_txt, target_nt=5)
+    assert diff["compared_nt"] == 5
+    fd = diff["first_diverging_layer"]
+    assert fd is not None and fd["nt_b"] == 5 and fd["tok_idx_a"] == 0 and fd["tok_idx_b"] == 0

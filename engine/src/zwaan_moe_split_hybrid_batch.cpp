@@ -935,11 +935,11 @@ HybridSplitBatchResult MoESplitHybridExecutor::run_batch(const HybridSplitBatchI
                     }
                 }
                 if (do_trace) {
-                    const size_t t_off = static_cast<size_t>(nt - 1) * nu;
+                    const size_t t_off = 0u;
                     emit_layer_trace_json("hybrid_split_batch", nt, il,
                                           is_dense ? nullptr : (bs.h_topk.data() + t_off),
                                           is_dense ? nullptr : (bs.h_weights.data() + t_off),
-                                          is_dense ? 0 : n_used, bs.h_cap_lout.data(), lout_elems);
+                                          is_dense ? 0 : n_used, bs.h_cap_lout.data(), ne * static_cast<size_t>(hc_));
                 }
             }
             if (is_last && cap_want_resnorm && hid_dst && inp.hidden_capture) {

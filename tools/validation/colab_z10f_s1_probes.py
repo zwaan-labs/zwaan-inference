@@ -143,35 +143,71 @@ static void emit_caps(zwaan_context_t * ctx, const char * lbl, const char * dp) 
     }
     emit(s + "]}");
 }
+static bool save_canonical_tokens(const char * p, const std::vector<zwaan_token_t> & pvec, zwaan_token_t tok0, const zwaan_token_t bt[6]) {
+    if (!p || !p[0] || pvec.empty()) return false;
+    std::ofstream f(p); if (!f) return false;
+    f << pvec.size() << "\n";
+    for (auto t : pvec) f << t << "\n";
+    f << tok0 << "\n";
+    for (int i = 0; i < 6; ++i) f << bt[i] << "\n";
+    return f.good();
+}
+static bool load_canonical_tokens(const char * p, std::vector<zwaan_token_t> & pvec, zwaan_token_t & tok0, zwaan_token_t bt[6]) {
+    if (!p || !p[0]) return false;
+    std::ifstream f(p); if (!f) return false;
+    size_t np = 0; if (!(f >> np) || np == 0 || np > 256) return false;
+    pvec.resize(np);
+    for (size_t i = 0; i < np; ++i) if (!(f >> pvec[i])) return false;
+    if (!(f >> tok0)) return false;
+    for (int i = 0; i < 6; ++i) if (!(f >> bt[i])) return false;
+    return true;
+}
 static int run_ablation(const char * mp, const char * grp, const char * text, int ngl, int cpu_moe, int n_thr,
-                        const std::vector<std::string> & subs, const char * save_l1, const char * ref_l1) {
+                        const std::vector<std::string> & subs, const char * save_l1, const char * ref_l1,
+                        const char * save_toks, const char * load_toks) {
     zwaan_engine_t * eng = nullptr; zwaan_model_t * mod = nullptr;
     if (!load_model(grp, mp, ngl, cpu_moe, &eng, &mod)) return 1;
-    zwaan_token_t pbuf[256] = {0}; size_t np = 0;
-    if (zwaan_tokenize(mod, text, std::strlen(text), true, false, pbuf, 256, &np) != ZWAAN_STATUS_OK || np == 0) return 1;
+    std::vector<zwaan_token_t> pvec;
+    zwaan_token_t tok0 = 0; zwaan_token_t bt[6] = {0, 15, 15, 15, 15, 15};
+    bool have_canon = load_canonical_tokens(load_toks, pvec, tok0, bt);
+    if (!have_canon) {
+        zwaan_token_t pbuf[256] = {0}; size_t np = 0;
+        if (zwaan_tokenize(mod, text, std::strlen(text), true, false, pbuf, 256, &np) != ZWAAN_STATUS_OK || np == 0) return 1;
+        pvec.assign(pbuf, pbuf + np);
+    }
     std::vector<float> ext_ref = read_bin(ref_l1);
+    const char * ec_mode = std::getenv("ZWAAN_EXPERT_CACHE_MODE") ? std::getenv("ZWAAN_EXPERT_CACHE_MODE") : "off";
+    const char * ec_slots = std::getenv("ZWAAN_EXPERT_CACHE_SLOTS") ? std::getenv("ZWAAN_EXPERT_CACHE_SLOTS") : "0";
     for (const auto & spec : subs) {
         auto p = split_ch(spec, ':'); if (p.size() < 5) continue;
         bool fa = (std::atoi(p[1].c_str()) != 0); int tb = std::atoi(p[2].c_str()); bool do_save = (p[4] == "1");
         auto * ctx = make_ctx(mod, ngl, 512, n_thr, tb, fa); if (!ctx) return 1;
-        zwaan_context_reset(ctx);
-        auto st0 = zwaan_eval_prefill(ctx, 0, pbuf, np, 0, true);
-        zwaan_logits_view_t lv0{}; if (st0 == ZWAAN_STATUS_OK) st0 = zwaan_context_get_logits_view(ctx, -1, &lv0);
-        auto t0 = topk(lv0.data, lv0.vocab_size, 5); zwaan_token_t tok0 = t0.empty() ? 0 : t0[0].first;
-        std::vector<zwaan_token_t> hist(pbuf, pbuf + np); hist.push_back(tok0);
-        auto npp = zwaan_spec_ngram_default_params(); npp.enabled = true; npp.max_draft_tokens = 4;
-        zwaan_token_t dt[4] = {15, 15, 15, 15}; size_t dl = 0;
-        zwaan_spec_ngram_draft(hist.data(), hist.size(), &npp, dt, 4, &dl);
-        zwaan_token_t bt[6] = {tok0, dl > 0 ? dt[0] : 15, dl > 1 ? dt[1] : 15, dl > 2 ? dt[2] : 15, dl > 3 ? dt[3] : 15, 15};
+        if (!have_canon) {
+            zwaan_context_reset(ctx);
+            auto st0 = zwaan_eval_prefill(ctx, 0, pvec.data(), pvec.size(), 0, true);
+            zwaan_logits_view_t lv0{}; if (st0 == ZWAAN_STATUS_OK) st0 = zwaan_context_get_logits_view(ctx, -1, &lv0);
+            auto t0 = topk(lv0.data, lv0.vocab_size, 5); tok0 = t0.empty() ? 0 : t0[0].first;
+            std::vector<zwaan_token_t> hist(pvec); hist.push_back(tok0);
+            auto npp = zwaan_spec_ngram_default_params(); npp.enabled = true; npp.max_draft_tokens = 4;
+            zwaan_token_t dt[4] = {15, 15, 15, 15}; size_t dl = 0;
+            zwaan_spec_ngram_draft(hist.data(), hist.size(), &npp, dt, 4, &dl);
+            bt[0] = tok0; for (int i = 0; i < 4; ++i) bt[i + 1] = ((size_t)i < dl) ? dt[i] : 15; bt[5] = 15;
+            if (save_toks && save_toks[0]) save_canonical_tokens(save_toks, pvec, tok0, bt);
+            have_canon = true;
+        }
+        std::string bt_json = "[";
+        for (int i = 0; i < 6; ++i) bt_json += (i ? "," : "") + std::to_string(bt[i]);
+        bt_json.push_back(']');
+        const int pos0 = (int)pvec.size();
         std::vector<float> arm_l1;
         for (const auto & ls : split_ch(p[3], ',')) {
             int L = std::atoi(ls.c_str()); if (L < 1 || L > 6) continue;
-            zwaan_context_reset(ctx); auto st = zwaan_eval_prefill(ctx, 0, pbuf, np, 0, true);
+            zwaan_context_reset(ctx); auto st = zwaan_eval_prefill(ctx, 0, pvec.data(), pvec.size(), 0, true);
             if (st == ZWAAN_STATUS_OK) {
-                if (L == 1) st = zwaan_eval_decode(ctx, 0, tok0, (zwaan_pos_t)np, true);
+                if (L == 1) st = zwaan_eval_decode(ctx, 0, tok0, (zwaan_pos_t)pos0, true);
                 else {
                     zwaan_pos_t bp[6]; zwaan_seq_id_t bs[6] = {0}; uint8_t bm[6] = {1, 1, 1, 1, 1, 1};
-                    for (int i = 0; i < L; ++i) bp[i] = (zwaan_pos_t)(np + i);
+                    for (int i = 0; i < L; ++i) bp[i] = (zwaan_pos_t)(pos0 + i);
                     zwaan_batch_view_t bv{sizeof(zwaan_batch_view_t), ZWAAN_ENGINE_ABI_VERSION, bt, bp, bs, bm, (size_t)L};
                     st = zwaan_eval_batch(ctx, &bv);
                 }
@@ -180,12 +216,15 @@ static int run_ablation(const char * mp, const char * grp, const char * text, in
             std::vector<float> cur; if (st == ZWAAN_STATUS_OK && lv.data && lv.vocab_size > 0) cur.assign(lv.data, lv.data + lv.vocab_size);
             if (L == 1 && !cur.empty()) { arm_l1 = cur; if (do_save && save_l1 && save_l1[0]) { write_bin(save_l1, cur); ext_ref = cur; } }
             auto tk = topk(cur.data(), (int32_t)cur.size(), 5);
-            char b[512];
+            char b[640];
             std::snprintf(b, sizeof(b),
                 "{\"type\":\"ablation\",\"grp\":%s,\"arm\":%s,\"L\":%d,\"fa\":%d,\"tb\":%d,\"ngl\":%d,\"rc\":%d,"
+                "\"prompt_len\":%d,\"pos0\":%d,\"tok0\":%d,\"bt\":%s,\"ec_mode\":%s,\"ec_slots\":%s,"
                 "\"top1\":%d,\"logit_13\":%.6f,\"logit_15\":%.6f,\"max_abs_vs_arm_L1\":%.6f,\"max_abs_vs_ref_L1\":%.6f,"
                 "\"hybrid_split\":%s,\"repack\":%s,\"oo\":%s,\"d2d\":%s,\"top5\":",
-                jesc(grp).c_str(), jesc(p[0].c_str()).c_str(), L, fa ? 1 : 0, tb, ngl, (int)st, tk.empty() ? -1 : tk[0].first,
+                jesc(grp).c_str(), jesc(p[0].c_str()).c_str(), L, fa ? 1 : 0, tb, ngl, (int)st,
+                pos0, pos0, tok0, bt_json.c_str(), jesc(ec_mode).c_str(), jesc(ec_slots).c_str(),
+                tk.empty() ? -1 : tk[0].first,
                 cur.size() > 13 ? cur[13] : NAN, cur.size() > 15 ? cur[15] : NAN, max_abs_vec(cur, arm_l1), max_abs_vec(cur, ext_ref),
                 jesc(std::getenv("ZWAAN_HYBRID_SPLIT") ? std::getenv("ZWAAN_HYBRID_SPLIT") : "").c_str(),
                 jesc(std::getenv("ZWAAN_CPU_REPACK") ? std::getenv("ZWAAN_CPU_REPACK") : "").c_str(),
@@ -288,6 +327,7 @@ static int run_eval_tasks(const char * mp, int ngl, int cpu_moe, int n_ctx, int 
 int main(int argc, char ** argv) {
     const char * mode = ""; const char * mp = nullptr; const char * dp = nullptr; const char * comp_nm = "";
     const char * jo = nullptr; const char * grp = "grp"; const char * wlnl = ""; const char * save_l1 = ""; const char * ref_l1 = "";
+    const char * save_toks = ""; const char * load_toks = "";
     int ngl = 99, cpu_moe = 1, n_ctx = 512, thr = 4, max_new = 128, reps = 3;
     std::vector<std::string> subs; std::vector<std::pair<std::string, std::string>> wls;
     for (int i = 1; i < argc; ++i) {
@@ -301,6 +341,8 @@ int main(int argc, char ** argv) {
         else if (!std::strcmp(argv[i], "--sub") && i + 1 < argc) subs.push_back(argv[++i]);
         else if (!std::strcmp(argv[i], "--save-l1") && i + 1 < argc) save_l1 = argv[++i];
         else if (!std::strcmp(argv[i], "--ref-l1") && i + 1 < argc) ref_l1 = argv[++i];
+        else if (!std::strcmp(argv[i], "--save-tokens") && i + 1 < argc) save_toks = argv[++i];
+        else if (!std::strcmp(argv[i], "--load-tokens") && i + 1 < argc) load_toks = argv[++i];
         else if (!std::strcmp(argv[i], "--ngl") && i + 1 < argc) ngl = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--cpu-moe") && i + 1 < argc) cpu_moe = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--ctx") && i + 1 < argc) n_ctx = std::atoi(argv[++i]);
@@ -312,7 +354,7 @@ int main(int argc, char ** argv) {
     if (!mp) return 2;
     if (jo) g_jf = std::fopen(jo, "a");
     int rc = 2;
-    if (!std::strcmp(mode, "ablation_group")) rc = run_ablation(mp, grp, wlnl, ngl, cpu_moe, thr, subs, save_l1, ref_l1);
+    if (!std::strcmp(mode, "ablation_group")) rc = run_ablation(mp, grp, wlnl, ngl, cpu_moe, thr, subs, save_l1, ref_l1, save_toks, load_toks);
     else if (!std::strcmp(mode, "spec_matrix")) rc = run_spec_matrix(mp, dp, comp_nm, ngl, cpu_moe, n_ctx, thr, max_new, reps, wls);
     else if (!std::strcmp(mode, "eval_tasks")) rc = run_eval_tasks(mp, ngl, cpu_moe, n_ctx, thr, max_new, wls);
     if (g_jf) std::fclose(g_jf);
@@ -573,7 +615,7 @@ def parse_split_timers_stderr(stderr_text: str) -> list[dict[str, Any]]:
     return out
 
 
-def parse_layer_trace_diff(stderr_text: str) -> dict[str, Any]:
+def parse_layer_trace_diff(stderr_text: str, *, target_nt: int | None = None) -> dict[str, Any]:
     """Compare L=1 vs L>1 layer_trace stderr records (or per-path) to pinpoint first diverging layer."""
     by_nt: dict[int, dict[int, dict[str, Any]]] = {}
     all_rows: list[dict[str, Any]] = []
@@ -590,20 +632,26 @@ def parse_layer_trace_diff(stderr_text: str) -> dict[str, Any]:
                 by_nt.setdefault(obj["nt"], {}).setdefault(obj["il"], obj)
     nt1 = by_nt.get(1, {})
     cmp_nts = sorted(k for k in by_nt if k > 1)
+    cmp_nt: int | None = None
+    if target_nt is not None and target_nt in by_nt and target_nt > 1:
+        cmp_nt = target_nt
+    elif cmp_nts:
+        cmp_nt = cmp_nts[0]
     first_div: dict[str, Any] | None = None
-    if nt1 and cmp_nts:
-        other = by_nt[cmp_nts[0]]
+    if nt1 and cmp_nt is not None:
+        other = by_nt[cmp_nt]
         for il in sorted(set(nt1) & set(other)):
             a, b = nt1[il], other[il]
             l2_diff = abs(float(a.get("out_l2", 0.0)) - float(b.get("out_l2", 0.0)))
             if a.get("topk") != b.get("topk") or l2_diff > 1e-3:
                 first_div = {
-                    "il": il, "nt_a": 1, "nt_b": cmp_nts[0], "path_a": a.get("path"), "path_b": b.get("path"),
+                    "il": il, "nt_a": 1, "nt_b": cmp_nt, "path_a": a.get("path"), "path_b": b.get("path"),
+                    "tok_idx_a": a.get("tok_idx"), "tok_idx_b": b.get("tok_idx"),
                     "topk_a": a.get("topk"), "topk_b": b.get("topk"),
                     "out_l2_a": a.get("out_l2"), "out_l2_b": b.get("out_l2"), "out_l2_abs_diff": round(l2_diff, 8),
                 }
                 break
-    return {"trace_rows": len(all_rows), "nts_seen": sorted(by_nt), "first_diverging_layer": first_div}
+    return {"trace_rows": len(all_rows), "nts_seen": sorted(by_nt), "compared_nt": cmp_nt, "first_diverging_layer": first_div}
 
 
 def parse_s1_rows(rows_path: Path) -> dict[str, Any]:

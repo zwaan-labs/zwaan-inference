@@ -206,8 +206,14 @@ int run_determinism(const DiagArgs & a) {
     cp.n_ctx = static_cast<uint32_t>(a.ctx); cp.n_batch = static_cast<uint32_t>(std::min(a.ctx, 512));
     cp.n_ubatch = cp.n_batch; cp.n_seq_max = 1; cp.n_threads = a.threads; cp.n_threads_batch = std::max(a.threads, 8);
     cp.kv_offload = (a.ngl > 0); cp.flash_attn = (a.fa != 0); cp.kv_type_k = ZWAAN_KV_DTYPE_F16; cp.kv_type_v = ZWAAN_KV_DTYPE_F16;
-    cp.paged_kv = (a.paged_kv != 0);
-    if (zwaan_context_create(mod, &cp, &ctx) != ZWAAN_STATUS_OK || !ctx || !ctx->runner) {
+    zwaan_status_t crc = ZWAAN_STATUS_OK;
+    if (a.paged_kv != 0) {
+        auto pp = zwaan_paged_kv_default_params();
+        crc = zwaan_context_create_paged(mod, &cp, &pp, &ctx);
+    } else {
+        crc = zwaan_context_create(mod, &cp, &ctx);
+    }
+    if (crc != ZWAAN_STATUS_OK || !ctx || !ctx->runner) {
         emit("{\"type\":\"fatal\",\"mode\":\"determinism\",\"err\":" + jesc(zwaan_last_error_message()) + "}");
         zwaan_model_free(mod); zwaan_engine_free(eng);
         return 1;
@@ -633,8 +639,8 @@ int run_spec_div_diag(const DiagArgs & a) {
         zwaan_context_reset(ctx);
         auto spf = zwaan_spec_session_default_params();
         spf.mode = ZWAAN_SPEC_MODE_FORCE;
-        spf.forced_method = (a.arm == "ngram_force") ? ZWAAN_SPEC_METHOD_NGRAM
-                          : (a.arm == "native_mtp_force") ? ZWAAN_SPEC_METHOD_NATIVE_MTP
+        spf.forced_method = (a.arm == "ngram_force") ? static_cast<uint32_t>(ZWAAN_SPEC_METHOD_NGRAM)
+                          : (a.arm == "native_mtp_force") ? static_cast<uint32_t>(ZWAAN_SPEC_METHOD_NATIVE_MTP)
                           : method_from_name(a.method);
         spf.max_draft_tokens = 4; spf.n_ctx = a.ctx; spf.n_seq_max = 1; spf.n_threads = a.threads;
         zwaan_spec_session_t * sf = nullptr;

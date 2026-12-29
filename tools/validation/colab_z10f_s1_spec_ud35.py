@@ -30,13 +30,14 @@ from colab_z10f_qwen4_t4 import COLAB_HIGH_RAM_FLAG, _run_llama_ref_row, _run_z5
 from colab_z10f_real_models import _sha256_file, _strip_tokens, _write_atomic  # noqa: E402
 from colab_z10f_s1_manifests import (  # noqa: E402
     ABLATION_S1_GROUPS, COLAB_ENV_META, DEFAULT_MAX_CU_SESSION, DEFAULT_MAX_WAIT_S,
-    DEFAULT_PRIOR_CU_SPENT, DEFAULT_UD35_KEYS, MUSE_GLIMMER_PIN, QWEN4_UD35_VARIANTS,
-    S1_COMPANION_PAIRS, S1_MODES, S1_WORKLOADS, TOTAL_CLOSURE_CU_CEILING,
-    validate_budget, validate_result_record,
+    DEFAULT_PRIOR_CU_SPENT, DEFAULT_UD35_KEYS, DETERMINISTIC_EVAL_PROMPTS, MUSE_GLIMMER_PIN,
+    QWEN4_UD35_VARIANTS, S1_COMPANION_PAIRS, S1_MODES, S1_WORKLOADS, TOTAL_CLOSURE_CU_CEILING,
+    check_deterministic_eval, validate_budget, validate_result_record,
 )
 from colab_z10f_s1_probes import (  # noqa: E402
     S1_PROBE_CPP, build_llama_ref_once, collect_build_fingerprint,
-    download_pinned_file, extract_batch_metrics, parse_s1_rows,
+    download_pinned_file, extract_batch_metrics, parse_layer_trace_diff,
+    parse_s1_rows, parse_split_timers_stderr,
 )
 
 RESULT_FILENAME = "s1_result.json"
@@ -71,13 +72,13 @@ def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, r
     if model_p is None:
         res["status"] = "DOWNLOAD_FAILED"; _write_atomic(out_p, res); return
     ref_l1 = Path("/tmp/s1_gpu_l1.bin")
-    res["ablation_rc"] = {}
+    res["ablation_rc"], res["hybrid_split_timers"], res["layer_trace_diffs"] = {}, {}, {}
     try:
         # Warm cache with 1 fast GPU split run before toggling flags.
         for g in ABLATION_S1_GROUPS:
             _write_atomic(work / "closure_hb.json", {"ts": time.time(), "phase": f"ablation_{g['grp']}", "alive": True})
             env = {**zenv, "ZWAAN_HYBRID_SPLIT": g["hybrid_split"], "ZWAAN_CPU_REPACK": g["repack"],
-                   "ZWAAN_SCHED_OP_OFFLOAD": g["oo"], "ZWAAN_RECR_D2D_BACKUP": g["d2d"]}
+                   "ZWAAN_SCHED_OP_OFFLOAD": g["oo"], "ZWAAN_RECR_D2D_BACKUP": g["d2d"], "ZWAAN_SPLIT_TIMERS": "1"}
             cmd = [str(pbin), "--mode", "ablation_group", "--model", str(model_p), "--grp", g["grp"],
                    "--wl-nl", S1_WORKLOADS["natural_language"], "--ngl", str(g["ngl"]), "--threads", str(thr),
                    "--jsonl-out", str(rows_p), "--save-l1", str(ref_l1)]
@@ -90,14 +91,33 @@ def _run_mode_ablation(work: Path, pbin: Path, zenv: dict[str, str], thr: int, r
                 res["ablation_rc"][g["grp"]] = rp.returncode
             except subprocess.TimeoutExpired:
                 res["ablation_rc"][g["grp"]] = "TIMEOUT_240S"
+            if se_p.is_file():
+                res["hybrid_split_timers"][g["grp"]] = parse_split_timers_stderr(se_p.read_text(encoding="utf-8", errors="replace"))
             res["parsed"] = parse_s1_rows(rows_p); _write_atomic(out_p, res)
+        # Targeted L=1 vs L=5 layer_trace diff under hybrid_split=1 and hybrid_split=0.
+        for hs in ("1", "0"):
+            tr_p, tr_j = work / f"s1_trace_split{hs}.log", work / f"s1_trace_split{hs}.jsonl"
+            tr_j.unlink(missing_ok=True)
+            tcmd = [str(pbin), "--mode", "ablation_group", "--model", str(model_p), "--grp", f"trace_split{hs}",
+                    "--wl-nl", S1_WORKLOADS["natural_language"], "--ngl", "99", "--threads", str(thr),
+                    "--jsonl-out", str(tr_j), "--sub", f"trace_s{hs}:1:8:1,5:0"]
+            tenv = {**zenv, "ZWAAN_HYBRID_SPLIT": hs, "ZWAAN_CPU_REPACK": "native", "ZWAAN_SCHED_OP_OFFLOAD": "auto",
+                    "ZWAAN_RECR_D2D_BACKUP": "1", "ZWAAN_SPLIT_TIMERS": "1", "ZWAAN_PARITY_TRACE_LAYERS": "1"}
+            try:
+                with tr_p.open("w", encoding="utf-8") as se:
+                    subprocess.run(tcmd, env=tenv, stdout=subprocess.DEVNULL, stderr=se, timeout=180, check=False)
+            except subprocess.TimeoutExpired:
+                pass
+            if tr_p.is_file():
+                res["layer_trace_diffs"][f"hybrid_split_{hs}"] = parse_layer_trace_diff(tr_p.read_text(encoding="utf-8", errors="replace"))
+            _write_atomic(out_p, res)
     finally:
         ref_l1.unlink(missing_ok=True)
         shutil.rmtree(work / "models/ud_q4_k_m", ignore_errors=True)
     res["status"] = "PASS" if all(v == 0 for v in res["ablation_rc"].values()) else "PARTIAL"
 
 
-def _run_mode_ud35(work: Path, bdir: Path, ggml_dir: Path, zenv: dict[str, str], hw: dict[str, Any],
+def _run_mode_ud35(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv: dict[str, str], hw: dict[str, Any],
                    thr: int, variant_keys: list[str], out_p: Path, res: dict[str, Any]) -> None:
     lbin, ldir = build_llama_ref_once(work, ggml_dir, hw)
     lenv = {**zenv, "LD_LIBRARY_PATH": f"{ldir}:{zenv.get('LD_LIBRARY_PATH', '')}"}
@@ -111,7 +131,7 @@ def _run_mode_ud35(work: Path, bdir: Path, ggml_dir: Path, zenv: dict[str, str],
         res["downloads"][vk] = dl_meta
         if model_p is None:
             res["native_metrics"]["variants"][vk] = {"status": "DOWNLOAD_FAILED"}; _write_atomic(out_p, res); continue
-        vrec: dict[str, Any] = {"quant_label": v["quant_label"], "rev": v["rev"], "is_immutable_baseline": v["is_immutable_baseline"], "contexts": []}
+        vrec: dict[str, Any] = {"quant_label": v["quant_label"], "rev": v["rev"], "is_immutable_baseline": v["is_immutable_baseline"], "contexts": [], "task_evals": []}
         for ctx_len, pp_len in ((512, 64), (2048, 256), (8192, 512)):
             warm_toks, warm_psha = None, None
             c_rec: dict[str, Any] = {"allocated_n_ctx": ctx_len, "real_filled_ctx_tokens": pp_len, "zwaan": {}, "llama_ref": {}}
@@ -126,6 +146,18 @@ def _run_mode_ud35(work: Path, bdir: Path, ggml_dir: Path, zenv: dict[str, str],
                 c_rec["llama_ref"][f"op_offload_{oo}"] = _run_llama_ref_row(lbin, lenv, model_p, ctx_len, pp_len, thr, oo, warm_toks, warm_psha)
             vrec["contexts"].append(c_rec)
             res["native_metrics"]["variants"][vk] = vrec; _write_atomic(out_p, res)
+        eval_j = work / f"s1_eval_{vk}.jsonl"; eval_j.unlink(missing_ok=True)
+        ecmd = [str(pbin), "--mode", "eval_tasks", "--model", str(model_p), "--ngl", "99", "--cpu-moe", "1",
+                "--ctx", "512", "--threads", str(thr), "--max-new", "32", "--jsonl-out", str(eval_j)]
+        for ek, ep in DETERMINISTIC_EVAL_PROMPTS.items(): ecmd.extend(["--wl", ek, ep])
+        subprocess.run(ecmd, env={**zenv, "ZWAAN_CPU_REPACK": "native"}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180, check=False)
+        evals = [json.loads(ln) for ln in eval_j.read_text(encoding="utf-8").splitlines() if ln.strip().startswith("{")] if eval_j.is_file() else []
+        checked = [{**ev, **check_deterministic_eval(ev["kind"], ev.get("text", ""))} for ev in evals if ev.get("type") == "eval_task"]
+        vrec["task_evals"] = checked
+        vrec["total_generated_tokens"] = sum(int(e.get("n_generated", 0)) for e in checked)
+        vrec["time_to_completion_ms"] = round(sum(float(e.get("total_us", 0)) for e in checked) / 1000.0, 3)
+        vrec["task_accuracy"] = (sum(1 for e in checked if e.get("passed")) / len(checked)) if checked else None
+        res["native_metrics"]["variants"][vk] = vrec; _write_atomic(out_p, res)
         shutil.rmtree(mdir, ignore_errors=True)
     res["status"] = "PASS" if all(v.get("status") != "DOWNLOAD_FAILED" for v in res["native_metrics"]["variants"].values()) else "PARTIAL"
 
@@ -167,15 +199,19 @@ def _run_mode_companions(work: Path, pbin: Path, zenv: dict[str, str], thr: int,
         if model_p is None or draft_p is None:
             res["speculative_metrics"]["pairs"][pk] = {"status": "DOWNLOAD_FAILED"}; _write_atomic(out_p, res); continue
         pair_rcs: dict[str, Any] = {}
+        pair_timers: dict[str, Any] = {}
         for draft_ngl in (0, 99):
+            se_p = work / f"s1_{pk}_d{draft_ngl}.log"
             cmd = [str(pbin), "--mode", "spec_matrix", "--model", str(model_p), "--draft", str(draft_p),
                    "--companion-method", pair["method"], "--ngl", "99", "--cpu-moe", "1" if "qwen4" in pk else "0",
                    "--ctx", "512", "--threads", str(thr), "--max-new", str(max_new), "--repeats", str(repeats),
                    "--jsonl-out", str(rows_p)]
             for k, txt in S1_WORKLOADS.items(): cmd.extend(["--wl", k, txt])
-            env = {**zenv, "ZWAAN_CPU_REPACK": "native", "ZWAAN_DRAFT_NGL": str(draft_ngl)}
-            pair_rcs[f"draft_ngl_{draft_ngl}"] = _run_spec_subproc(pbin, cmd, env, rows_p, work / "closure_hb.json", work / f"s1_{pk}_d{draft_ngl}.log", 360)
-        res["speculative_metrics"]["pairs"][pk] = {"method": pair["method"], "rcs": pair_rcs}
+            env = {**zenv, "ZWAAN_CPU_REPACK": "native", "ZWAAN_DRAFT_NGL": str(draft_ngl), "ZWAAN_SPLIT_TIMERS": "1"}
+            pair_rcs[f"draft_ngl_{draft_ngl}"] = _run_spec_subproc(pbin, cmd, env, rows_p, work / "closure_hb.json", se_p, 360)
+            if se_p.is_file():
+                pair_timers[f"draft_ngl_{draft_ngl}"] = parse_split_timers_stderr(se_p.read_text(encoding="utf-8", errors="replace"))
+        res["speculative_metrics"]["pairs"][pk] = {"method": pair["method"], "rcs": pair_rcs, "hybrid_split_timers": pair_timers}
         res["parsed"] = parse_s1_rows(rows_p); _write_atomic(out_p, res)
         shutil.rmtree(mdir, ignore_errors=True)
     res["status"] = "PASS"
@@ -197,25 +233,35 @@ def _run_mode_adaptive(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv:
            "--max-new", str(max_new), "--repeats", str(repeats), "--jsonl-out", str(rows_p)]
     if draft_p is not None: cmd.extend(["--draft", str(draft_p)])
     for k, txt in S1_WORKLOADS.items(): cmd.extend(["--wl", k, txt])
-    rc = _run_spec_subproc(pbin, cmd, {**zenv, "ZWAAN_CPU_REPACK": "native"}, rows_p, work / "closure_hb.json", work / "s1_adaptive.log", 720)
-    res["speculative_metrics"] = {"adaptive_rc": rc, "max_new": max_new, "repeats": repeats}
+    se_p = work / "s1_adaptive.log"
+    rc = _run_spec_subproc(pbin, cmd, {**zenv, "ZWAAN_CPU_REPACK": "native", "ZWAAN_SPLIT_TIMERS": "1"}, rows_p, work / "closure_hb.json", se_p, 720)
+    timers = parse_split_timers_stderr(se_p.read_text(encoding="utf-8", errors="replace")) if se_p.is_file() else []
+    res["speculative_metrics"] = {"adaptive_rc": rc, "max_new": max_new, "repeats": repeats, "hybrid_split_timers": timers}
     res["parsed"] = parse_s1_rows(rows_p); _write_atomic(out_p, res)
     shutil.rmtree(work / "models/ud_q4_k_m", ignore_errors=True); shutil.rmtree(work / "models/draft", ignore_errors=True)
     res["status"] = "PASS" if rc == 0 else "PARTIAL"
 
 
-def _run_mode_muse(work: Path, pbin: Path, zenv: dict[str, str], thr: int, rows_p: Path, out_p: Path, res: dict[str, Any]) -> None:
+def _run_mode_muse(work: Path, bdir: Path, ggml_dir: Path, pbin: Path, zenv: dict[str, str], hw: dict[str, Any],
+                   thr: int, rows_p: Path, out_p: Path, res: dict[str, Any]) -> None:
     ti = download_pinned_file(MUSE_GLIMMER_PIN["target"], work / "models/muse", timeout=900)
     res["downloads"]["muse_glimmer_target"] = ti
     if ti["status"] != "OK":
         res["status"] = "DOWNLOAD_FAILED"; _write_atomic(out_p, res); return
-    cmd = [str(pbin), "--mode", "spec_matrix", "--model", ti["path"], "--ngl", "99", "--cpu-moe", "0",
+    model_p = Path(ti["path"])
+    binary = bdir / "z5_native_bench"
+    zr = _run_z5_metrics(binary, zenv, model_p, "s1_muse_512", 512, 64, 32, ngl=99, ec_slots=0, cold=False, threads=thr, trials=1)
+    lbin, ldir = build_llama_ref_once(work, ggml_dir, hw)
+    lenv = {**zenv, "LD_LIBRARY_PATH": f"{ldir}:{zenv.get('LD_LIBRARY_PATH', '')}"}
+    lr = _run_llama_ref_row(lbin, lenv, model_p, 512, 64, thr, 0, zr.get("gen_tokens"), zr.get("prompt_ids_sha256"))
+    res["native_metrics"] = {"muse_zwaan": _strip_tokens(zr), "muse_llama_ref": lr}
+    cmd = [str(pbin), "--mode", "spec_matrix", "--model", str(model_p), "--ngl", "99", "--cpu-moe", "0",
            "--ctx", "512", "--threads", str(thr), "--max-new", "64", "--repeats", "1", "--jsonl-out", str(rows_p),
            "--wl", "natural_language", S1_WORKLOADS["natural_language"]]
     rc = _run_spec_subproc(pbin, cmd, zenv, rows_p, work / "closure_hb.json", work / "s1_muse.log", 300)
     res["parsed"] = parse_s1_rows(rows_p)
     shutil.rmtree(work / "models/muse", ignore_errors=True)
-    res["status"] = "PASS" if rc == 0 else "ARCH_NOT_SUPPORTED_OR_PARTIAL"
+    res["status"] = "PASS" if (rc == 0 and zr.get("status") == "OK") else "ARCH_NOT_SUPPORTED_OR_PARTIAL"
 
 
 def _remote_s1(args: argparse.Namespace) -> int:
@@ -247,10 +293,10 @@ def _remote_s1(args: argparse.Namespace) -> int:
         pbin = _link_ext_bin(work, bdir, ggml_dir, S1_PROBE_CPP, "s1_probe")
         try:
             if args.mode == "ablation_parity": _run_mode_ablation(work, pbin, zenv, thr, rows_p, out_p, res)
-            elif args.mode == "ud35_matched": _run_mode_ud35(work, bdir, ggml_dir, zenv, hw, thr, args.ud35_variants.split(","), out_p, res)
+            elif args.mode == "ud35_matched": _run_mode_ud35(work, bdir, ggml_dir, pbin, zenv, hw, thr, args.ud35_variants.split(","), out_p, res)
             elif args.mode == "companions_real": _run_mode_companions(work, pbin, zenv, thr, args.companions.split(","), args.max_new, args.repeats, rows_p, out_p, res)
             elif args.mode == "adaptive_matrix": _run_mode_adaptive(work, bdir, ggml_dir, pbin, zenv, hw, thr, args.max_new, args.repeats, rows_p, out_p, res)
-            elif args.mode == "muse_glimmer": _run_mode_muse(work, pbin, zenv, thr, rows_p, out_p, res)
+            elif args.mode == "muse_glimmer": _run_mode_muse(work, bdir, ggml_dir, pbin, zenv, hw, thr, rows_p, out_p, res)
         finally:
             Path("/tmp/s1_probe.cpp").unlink(missing_ok=True); pbin.unlink(missing_ok=True)
         _write_atomic(out_p, res); rc = 0 if res["status"] == "PASS" else 1

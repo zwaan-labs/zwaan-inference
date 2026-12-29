@@ -114,3 +114,44 @@ def test_probe_cpp_contract_and_batch_metrics() -> None:
     bm = prb.extract_batch_metrics({"batch_calls": 5, "batch_unique_hits": 12})
     assert bm["batch_calls"] == 5 and bm["batch_unique_hits"] == 12 and bm["batch_miss_pairs"] is None
     assert drv.RESULT_FILENAME == "s1_result.json"
+    for sym in ("zwaan_detokenize", "eval_task", "run_eval_tasks"):
+        assert sym in prb.S1_PROBE_CPP, sym
+
+
+def test_split_timers_and_layer_trace_parsers() -> None:
+    timer_line = (
+        '{"type":"hybrid_split_timers","eval_tokens":32,"moe_hit_launches":10,'
+        '"moe_miss_launches":30,"sync_calls":40,"batch_calls":5,"batch_tokens":25,'
+        '"batch_hit_pairs":120,"batch_miss_pairs":200,"batch_unique_hits":45,"batch_unique_misses":90}'
+    )
+    parsed = prb.parse_split_timers_stderr(f"noise line\n{timer_line}\n{{bad json\n")
+    assert len(parsed) == 1
+    assert parsed[0]["batch_calls"] == 5 and parsed[0]["batch_unique_hits"] == 45 and parsed[0]["batch_unique_misses"] == 90
+
+    trace_txt = "\n".join([
+        '{"type":"layer_trace","path":"hybrid_split_tok","nt":1,"il":0,"topk":[1,2],"topw":[0.6,0.4],"out_l2":1.5,"out_max_abs":0.5}',
+        '{"type":"layer_trace","path":"hybrid_split_tok","nt":1,"il":1,"topk":[3,4],"topw":[0.7,0.3],"out_l2":2.0,"out_max_abs":0.8}',
+        '{"type":"layer_trace","path":"hybrid_split_batch","nt":5,"il":0,"topk":[1,2],"topw":[0.6,0.4],"out_l2":1.5001,"out_max_abs":0.5}',
+        '{"type":"layer_trace","path":"hybrid_split_batch","nt":5,"il":1,"topk":[3,9],"topw":[0.7,0.3],"out_l2":2.2,"out_max_abs":0.9}',
+    ])
+    diff = prb.parse_layer_trace_diff(trace_txt)
+    assert diff["trace_rows"] == 4 and diff["nts_seen"] == [1, 5]
+    assert diff["first_diverging_layer"] is not None
+    assert diff["first_diverging_layer"]["il"] == 1
+    assert diff["first_diverging_layer"]["topk_a"] == [3, 4]
+    assert diff["first_diverging_layer"]["topk_b"] == [3, 9]
+
+    same = "\n".join([
+        '{"type":"layer_trace","path":"hybrid_split_tok","nt":1,"il":0,"topk":[1,2],"out_l2":1.5}',
+        '{"type":"layer_trace","path":"hybrid_split_batch","nt":5,"il":0,"topk":[1,2],"out_l2":1.5002}',
+    ])
+    assert prb.parse_layer_trace_diff(same)["first_diverging_layer"] is None
+
+
+def test_driver_preflight_wiring_flags() -> None:
+    src = (VAL_DIR / "colab_z10f_s1_spec_ud35.py").read_text(encoding="utf-8")
+    assert src.count('"ZWAAN_SPLIT_TIMERS": "1"') >= 4
+    assert '"ZWAAN_PARITY_TRACE_LAYERS": "1"' in src
+    assert "parse_layer_trace_diff(" in src and "parse_split_timers_stderr(" in src
+    assert "check_deterministic_eval(" in src and "task_accuracy" in src and "time_to_completion_ms" in src
+    assert "muse_llama_ref" in src and "_run_llama_ref_row(" in src

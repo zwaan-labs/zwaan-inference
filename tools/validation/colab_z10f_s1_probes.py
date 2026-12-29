@@ -250,6 +250,36 @@ static int run_spec_matrix(const char * mp, const char * dp, const char * comp_n
     }
     zwaan_context_free(ctx); zwaan_model_free(mod); zwaan_engine_free(eng); return 0;
 }
+static int run_eval_tasks(const char * mp, int ngl, int cpu_moe, int n_ctx, int n_thr, int max_new,
+                          const std::vector<std::pair<std::string, std::string>> & wls) {
+    zwaan_engine_t * eng = nullptr; zwaan_model_t * mod = nullptr;
+    if (!load_model("eval_tasks", mp, ngl, cpu_moe, &eng, &mod)) return 1;
+    auto * ctx = make_ctx(mod, ngl, n_ctx, n_thr, std::max(n_thr, 8), true);
+    if (!ctx) { zwaan_model_free(mod); zwaan_engine_free(eng); return 1; }
+    auto sp = zwaan_spec_session_default_params();
+    sp.mode = ZWAAN_SPEC_MODE_OFF; sp.n_ctx = n_ctx; sp.n_seq_max = 1; sp.n_threads = n_thr;
+    zwaan_spec_session_t * sess = nullptr;
+    if (zwaan_spec_session_create(ctx, nullptr, &sp, &sess) != ZWAAN_STATUS_OK || !sess) {
+        emit("{\"type\":\"fatal\",\"err\":" + jesc(zwaan_spec_last_error_message()) + "}");
+        zwaan_context_free(ctx); zwaan_model_free(mod); zwaan_engine_free(eng); return 1;
+    }
+    for (const auto & wl : wls) {
+        zwaan_token_t pbuf[256] = {0}; size_t np = 0;
+        if (zwaan_tokenize(mod, wl.second.data(), wl.second.size(), true, false, pbuf, 256, &np) != ZWAAN_STATUS_OK || np == 0) continue;
+        zwaan_context_reset(ctx);
+        std::vector<zwaan_token_t> out((size_t)max_new); size_t ng = 0; zwaan_spec_session_stats_t st{};
+        auto rc = zwaan_spec_session_generate(sess, 0, pbuf, np, (size_t)max_new, nullptr, 0, out.data(), out.size(), &ng, &st);
+        char txt[4096] = {0}; size_t tlen = 0;
+        if (rc == ZWAAN_STATUS_OK && ng > 0) zwaan_detokenize(mod, out.data(), ng, true, false, txt, sizeof(txt) - 1, &tlen);
+        std::string ln = "{\"type\":\"eval_task\",\"kind\":" + jesc(wl.first.c_str()) +
+            ",\"rc\":" + std::to_string((int)rc) + ",\"n_generated\":" + std::to_string(ng) +
+            ",\"total_us\":" + std::to_string((unsigned long long)st.total_us) +
+            ",\"text\":" + jesc(txt) + ",\"tokens\":[";
+        for (size_t k = 0; k < ng; ++k) ln += (k ? "," : "") + std::to_string(out[k]);
+        emit(ln + "]}");
+    }
+    zwaan_spec_session_free(sess); zwaan_context_free(ctx); zwaan_model_free(mod); zwaan_engine_free(eng); return 0;
+}
 int main(int argc, char ** argv) {
     const char * mode = ""; const char * mp = nullptr; const char * dp = nullptr; const char * comp_nm = "";
     const char * jo = nullptr; const char * grp = "grp"; const char * wlnl = ""; const char * save_l1 = ""; const char * ref_l1 = "";
@@ -279,6 +309,7 @@ int main(int argc, char ** argv) {
     int rc = 2;
     if (!std::strcmp(mode, "ablation_group")) rc = run_ablation(mp, grp, wlnl, ngl, cpu_moe, thr, subs, save_l1, ref_l1);
     else if (!std::strcmp(mode, "spec_matrix")) rc = run_spec_matrix(mp, dp, comp_nm, ngl, cpu_moe, n_ctx, thr, max_new, reps, wls);
+    else if (!std::strcmp(mode, "eval_tasks")) rc = run_eval_tasks(mp, ngl, cpu_moe, n_ctx, thr, max_new, wls);
     if (g_jf) std::fclose(g_jf);
     return rc;
 }
@@ -343,6 +374,53 @@ def build_llama_ref_once(work: Path, ggml_dir: Path, hw: dict[str, Any]) -> tupl
     ], timeout=120)
     lsrc.unlink(missing_ok=True)
     return lbin, lbuild / "bin"
+
+
+def parse_split_timers_stderr(stderr_text: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for ln in (stderr_text or "").splitlines():
+        s = ln.strip()
+        if s.startswith("{") and '"hybrid_split_timers"' in s:
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("type") == "hybrid_split_timers":
+                out.append({k: obj.get(k) for k in ("eval_tokens", "moe_hit_launches", "moe_miss_launches", "sync_calls", *S1_BATCH_METRIC_KEYS)})
+    return out
+
+
+def parse_layer_trace_diff(stderr_text: str) -> dict[str, Any]:
+    """Compare L=1 vs L>1 layer_trace stderr records (or per-path) to pinpoint first diverging layer."""
+    by_nt: dict[int, dict[int, dict[str, Any]]] = {}
+    all_rows: list[dict[str, Any]] = []
+    for ln in (stderr_text or "").splitlines():
+        s = ln.strip()
+        if s.startswith("{") and '"layer_trace"' in s:
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if obj.get("type") == "layer_trace" and isinstance(obj.get("il"), int) and isinstance(obj.get("nt"), int):
+                all_rows.append(obj)
+                # Keep the first occurrence per (nt, il) corresponding to the first compared step.
+                by_nt.setdefault(obj["nt"], {}).setdefault(obj["il"], obj)
+    nt1 = by_nt.get(1, {})
+    cmp_nts = sorted(k for k in by_nt if k > 1)
+    first_div: dict[str, Any] | None = None
+    if nt1 and cmp_nts:
+        other = by_nt[cmp_nts[0]]
+        for il in sorted(set(nt1) & set(other)):
+            a, b = nt1[il], other[il]
+            l2_diff = abs(float(a.get("out_l2", 0.0)) - float(b.get("out_l2", 0.0)))
+            if a.get("topk") != b.get("topk") or l2_diff > 1e-3:
+                first_div = {
+                    "il": il, "nt_a": 1, "nt_b": cmp_nts[0], "path_a": a.get("path"), "path_b": b.get("path"),
+                    "topk_a": a.get("topk"), "topk_b": b.get("topk"),
+                    "out_l2_a": a.get("out_l2"), "out_l2_b": b.get("out_l2"), "out_l2_abs_diff": round(l2_diff, 8),
+                }
+                break
+    return {"trace_rows": len(all_rows), "nts_seen": sorted(by_nt), "first_diverging_layer": first_div}
 
 
 def parse_s1_rows(rows_path: Path) -> dict[str, Any]:

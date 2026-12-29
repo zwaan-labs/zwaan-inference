@@ -153,6 +153,7 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_moe_split_prefill.cpp
     src/zwaan_moe_split_hybrid.cpp
     src/zwaan_moe_split_hybrid_graphs.cpp
+    src/zwaan_moe_split_hybrid_batch.cpp
     src/zwaan_repack_loader.cpp
     src/zwaan_native_q40.cpp
     src/zwaan_native_q40_simd.cpp
@@ -497,6 +498,7 @@ if(ZWAAN_BUILD_TESTS)
     zwaan_add_native_cpp_test(test_zwaan_z2_integration "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z2_integration.cpp")
 # [Z10F-HYBRID-BEGIN]
     zwaan_add_native_cpp_test(test_zwaan_arch_hybrid_ssm "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_arch_hybrid_ssm.cpp")
+    zwaan_add_native_cpp_test(test_zwaan_hybrid_split_batch "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_hybrid_split_batch.cpp")
     zwaan_add_native_cpp_test(test_zwaan_arch_encoder_embed "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_arch_encoder_embed.cpp")
     add_executable(test_zwaan_hybrid_e2e "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_hybrid_e2e.cpp")
     target_include_directories(test_zwaan_hybrid_e2e PRIVATE "${ZWAAN_REPO_ROOT}/include" "${CMAKE_CURRENT_SOURCE_DIR}/include_internal" "${ZWAAN_GGML_INCLUDE_DIR}")

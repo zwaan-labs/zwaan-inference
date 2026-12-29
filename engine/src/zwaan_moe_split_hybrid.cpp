@@ -169,9 +169,8 @@ uint64_t MoESplitHybridExecutor::estimate_vram_bytes(
     return align_up_sz_h(static_cast<size_t>(io + pre_ws + static_ws), 4096);
 }
 
-MoESplitHybridExecutor::~MoESplitHybridExecutor() { destroy(); }
-
 void MoESplitHybridExecutor::free_staging() {
+    free_batch_scratch();
     if (pre_moe_galloc_)    { ggml_gallocr_free(pre_moe_galloc_);    pre_moe_galloc_ = nullptr; }
     if (static_gpu_galloc_) { ggml_gallocr_free(static_gpu_galloc_); static_gpu_galloc_ = nullptr; }
     if (cpu_galloc_)        { ggml_gallocr_free(cpu_galloc_);        cpu_galloc_ = nullptr; }

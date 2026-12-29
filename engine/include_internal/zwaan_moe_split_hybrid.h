@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -73,6 +74,56 @@ struct HybridSplitDecodeTimers {
     uint64_t moe_hit_launches     = 0;
     uint64_t moe_miss_launches    = 0;
     uint64_t sync_calls           = 0;
+    uint64_t batch_calls          = 0;
+    uint64_t batch_tokens         = 0;
+    uint64_t batch_hit_pairs      = 0;
+    uint64_t batch_miss_pairs     = 0;
+    uint64_t batch_unique_hits    = 0;
+    uint64_t batch_unique_misses  = 0;
+};
+
+static constexpr int32_t kMaxHybridVerifyBatchTokens = 8;
+
+struct HybridSplitBatchInput {
+    const int32_t *           token_ids           = nullptr; // [n_tokens] (required when model has PLE-ngram)
+    const int32_t *           prev_tokens         = nullptr; // [n_tokens * (ngram_size - 1)] oldest-first (-1 missing)
+    int32_t                   n_tokens            = 0;       // 2 <= n_tokens <= kMaxHybridVerifyBatchTokens
+    int32_t                   n_kv                = 0;
+    const int32_t *           positions           = nullptr; // [n_tokens]
+    const int64_t *           kv_slots            = nullptr; // [n_tokens]
+    int32_t                   rs_read_slot        = 0;
+    int64_t                   rs_write_slot       = 0;
+    const float *             embd_host_f32       = nullptr; // [n_embd * n_tokens]
+    const void *              mask_global         = nullptr; // [n_kv * n_tokens] F16 (FA) or F32 (STD)
+    size_t                    mask_global_bytes   = 0;
+    const NativeKvCache *     kv_contig           = nullptr;
+    const PagedKvCache *      kv_paged            = nullptr;
+    RecurrentStateStore *     recr_store          = nullptr;
+    const qsa::QsaKpoolPlan * qsa_plan            = nullptr;
+    uint64_t                  step_id             = 0;
+    const int32_t *           out_ids             = nullptr; // optional subset in [0, n_tokens); nullptr => all n_tokens
+    int32_t                   n_out               = 0;       // 0 when out_ids == nullptr
+    bool                      want_gpu_argmax     = false;
+    float *                   logits_host_out     = nullptr; // [eff_n_out * n_vocab]
+    int32_t *                 argmax_host_out     = nullptr; // optional [eff_n_out]
+    float *                   logits_sum_host_out = nullptr; // optional [eff_n_out]
+    float *                   hidden_out_host     = nullptr; // optional S2 hook: [n_embd * eff_n_out] final norm/hc_head output
+    const std::atomic<bool> * cancel_flag         = nullptr;
+};
+
+struct HybridSplitBatchResult {
+    bool        ok                  = false;
+    bool        aborted             = false;
+    bool        state_mutated       = false;
+    bool        fallback_monolithic = false;
+    int32_t     argmax_token        = -1;    // last selected output's argmax if want_gpu_argmax
+    float       logits_sum          = 0.0f;  // last selected output's logits_sum if want_gpu_argmax
+    uint64_t    hits                = 0;     // total (token, expert) hit pairs
+    uint64_t    misses              = 0;     // total (token, expert) miss pairs
+    uint64_t    unique_hit_experts  = 0;     // unique cached GPU experts evaluated across layers
+    uint64_t    unique_miss_experts = 0;     // unique CPU miss experts evaluated across layers
+    uint64_t    sync_calls          = 0;
+    std::string error;
 };
 
 struct HybridSplitStepInput {
@@ -116,7 +167,7 @@ struct HybridSplitStepResult {
 //   5. hc_head mix -> lm_head -> optional GPU argmax + finite guard
 class MoESplitHybridExecutor {
 public:
-    MoESplitHybridExecutor() = default;
+    MoESplitHybridExecutor();
     ~MoESplitHybridExecutor();
 
     MoESplitHybridExecutor(const MoESplitHybridExecutor &) = delete;
@@ -204,14 +255,21 @@ public:
 
     HybridSplitStepResult run_token(const HybridSplitStepInput & inp);
 
+    // Small-batch (2 <= n_tokens <= 8) ExpertCache-aware single-sequence verify execution.
+    // Reuses the same GPU/CPU expert split as run_token(), deduplicating unique cached GPU experts
+    // per layer so each hit expert's weights are read once across all batch tokens routed to it.
+    HybridSplitBatchResult run_batch(const HybridSplitBatchInput & inp);
+
 private:
     struct Subgraph {
         ggml_context * ctx = nullptr;
         ggml_cgraph *  gf  = nullptr;
     };
+    struct HybridBatchScratch;
 
     bool allocate_staging(std::string * err_out);
     void free_staging();
+    void free_batch_scratch();
     void free_nkv_graphs();
     void free_static_subgraphs();
     bool reserve_and_bind_group(
@@ -360,6 +418,7 @@ private:
     std::vector<std::vector<Subgraph>>    hit_experts_g_;
     std::vector<std::vector<Subgraph>>    cpu_miss_;
     Subgraph                              post_lm_[3]{};
+    std::unique_ptr<HybridBatchScratch>   batch_scratch_;
 };
 
 } // namespace zwaan::native

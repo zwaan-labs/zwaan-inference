@@ -681,7 +681,12 @@ bool resolve_bpe_pre_kind(
         out_pre = PreKind::Bloom;
     } else if (pre_name == "gpt-4o" || pre_name == "llama4" || pre_name == "minimax-m2") {
         out_pre = PreKind::Gpt4o;
-        out_clean_spaces = (pre_name != "minimax-m2");
+        out_clean_spaces = false; // llama-vocab.cpp:2678-2683
+    } else if (pre_name == "inkling2") {
+        out_pre = PreKind::Gpt4o;
+        out_bos_null = true;
+        out_clean_spaces = false;
+        out_ignore_merges = true; // llama-vocab.cpp:2685-2690
     } else if (pre_name == "mmbert") {
         out_pre = PreKind::Gemma4;
         out_escape_ws = true;

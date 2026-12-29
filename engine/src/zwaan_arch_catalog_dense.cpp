@@ -53,6 +53,7 @@ const char * catalog_arch_kind_name(ArchKind kind) {
         case ArchKind::BailingMoe:   return "bailingmoe";
         case ArchKind::BailingMoe2:  return "bailingmoe2";
         case ArchKind::Nemotron:     return "nemotron";
+        case ArchKind::MuseGlimmer:  return "muse-glimmer";
         default:                     return "unsupported";
     }
 }
@@ -393,6 +394,20 @@ bool try_map_catalog_dense_profile(
         handled = true;
         return true;
     }
+    if (a == "muse-glimmer") {
+        if (reject_moe()) { return false; }
+        d.kind               = ArchKind::MuseGlimmer;
+        d.norm_kind          = NormKind::RmsNorm;
+        d.rope_mode          = RopeMode::Normal; // llama-model.cpp:3837 (NOT NEOX)
+        d.ffn_act            = FfnActivation::SwiGlu;
+        d.residual_style     = ResidualStyle::SandwichNorm;
+        d.use_qk_norm        = true;
+        d.attn_gate_kind     = 2;     // dim-wise sigmoid gate before wo (muse-glimmer.cpp:45,119-125)
+        d.tok_norm_no_weight = true;  // weightless embedding RMSNorm (muse-glimmer.cpp:70)
+        d.post_norm_eps      = 1e-8f; // distinct post-attn/post-FFN eps (muse-glimmer.cpp:64)
+        handled = true;
+        return true;
+    }
     return false;
 }
 
@@ -463,6 +478,23 @@ ArchValidationResult finalize_catalog_arch_hparams(const NativeGgufModel & model
             d.sliding_window = eff_swa;
             apply_swa_pattern_step(d, 4, meta.sliding_window_pattern);
             d.use_rope_layer = d.is_swa_layer;
+            d.rope_freq_base_swa = d.rope_freq_base;
+        }
+    } else if (d.kind == ArchKind::MuseGlimmer) {
+        // muse-glimmer.cpp:6-14: logit_scale, optional final_logit_softcap, period-4 SWA,
+        // and rope_pattern = is_swa_impl (global layers are NoPE, SWA layers use RoPE).
+        d.logit_scale = static_cast<float>(model.kv_f64(a + ".logit_scale").value_or(1.0));
+        d.final_logit_softcap = meta.final_logit_softcap;
+        if (d.final_logit_softcap < 0.0f || !std::isfinite(d.final_logit_softcap)) {
+            return fail_arch("invalid final_logit_softcap for " + a);
+        }
+        apply_swa_pattern_step(d, 4, meta.sliding_window_pattern);
+        d.use_rope_layer = d.is_swa_layer;
+        if (d.sliding_window <= 0) {
+            d.is_swa_layer.assign(static_cast<size_t>(d.n_layers), 0u);
+            d.any_swa_layer = false;
+        }
+        if (meta.rope_freq_base_swa <= 0.0f) {
             d.rope_freq_base_swa = d.rope_freq_base;
         }
     } else if (d.kind == ArchKind::OpenElm) {

@@ -408,6 +408,9 @@ bool Qwen2Runner::build_graph(
     if (arch.has_tok_norm && model_->tok_norm()) {
         inpL = ops::build_norm(ctx, inpL, model_->tok_norm(), model_->tok_norm_b(), arch.norm_kind, arch.norm_eps);
         ggml_set_name(inpL, "inp_tok_norm");
+    } else if (arch.tok_norm_no_weight) {
+        inpL = ops::build_norm(ctx, inpL, nullptr, nullptr, arch.norm_kind, arch.norm_eps);
+        ggml_set_name(inpL, "embd_norm");
     }
 // [Z10F-DENSE-END]
 
@@ -677,9 +680,10 @@ bool Qwen2Runner::build_graph(
         }
         if (skip_ffn_l) { continue; }
 
-        // Optional post-attention norm (OLMo2, Gemma2, Gemma3, GLM4, Grok; openai-moe/glm4moe apply after residual!)
+        // Optional post-attention norm (OLMo2, Gemma2, Gemma3, GLM4, Grok, MuseGlimmer; openai-moe/glm4moe apply after residual!)
+        const float post_norm_eps = (arch.post_norm_eps > 0.0f) ? arch.post_norm_eps : arch.norm_eps;
         if (lw.attn_post_norm != nullptr && !arch.has_attn_post_norm_only && !arch.attn_post_norm_after_res) {
-            cur = ops::build_norm(ctx, cur, lw.attn_post_norm, nullptr, arch.norm_kind, arch.norm_eps);
+            cur = ops::build_norm(ctx, cur, lw.attn_post_norm, nullptr, arch.norm_kind, post_norm_eps);
             ops::set_indexed_name(cur, "attn_post_norm", layer_idx);
         }
 
@@ -781,9 +785,9 @@ bool Qwen2Runner::build_graph(
                 ops::set_indexed_name(cur, "ffn_out", layer_idx);
             }
 
-            // Optional post-FFN norm (OLMo2, Gemma2, Gemma3, GLM4, Grok)
+            // Optional post-FFN norm (OLMo2, Gemma2, Gemma3, GLM4, Grok, MuseGlimmer)
             if (lw.ffn_post_norm != nullptr) {
-                cur = ops::build_norm(ctx, cur, lw.ffn_post_norm, nullptr, arch.norm_kind, arch.norm_eps);
+                cur = ops::build_norm(ctx, cur, lw.ffn_post_norm, nullptr, arch.norm_kind, post_norm_eps);
                 ops::set_indexed_name(cur, "ffn_post_norm", layer_idx);
             }
 

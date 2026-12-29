@@ -81,6 +81,7 @@ enum class ArchKind : uint8_t {
     BailingMoe   = 60,
     BailingMoe2  = 61,
     Nemotron     = 62,
+    MuseGlimmer  = 63,
 // [Z10F-DENSE-END]
 // [Z10F-HYBRID-BEGIN]
     Mamba         = 64,
@@ -479,6 +480,8 @@ struct ModelArchDesc {
     bool          pos_embd_optional     = false;
     bool          has_pos_embd          = false;
     bool          has_tok_norm          = false;
+    bool          tok_norm_no_weight    = false; // weightless embedding RMSNorm (muse-glimmer.cpp:70)
+    float         post_norm_eps         = 0.0f;  // 0 = fallback to norm_eps (muse-glimmer.cpp:64 = 1e-8f)
     bool          tok_embd_fallback_out = false;
     bool          norm_no_weight        = false;
     bool          has_output_norm       = true;

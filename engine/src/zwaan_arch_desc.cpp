@@ -347,7 +347,7 @@ static bool map_arch_profile(const NativeGgufModel & model, ModelArchDesc & d, s
 // [Z10F-C2-DENSE-END]
 
     err = "unsupported native architecture '" + a +
-          "' (supports qwen/2/3/35/3next/4exp, llama/llama4, gemma/2/3/4, olmo/2, phi2/3/moe, mistral3, gpt2/gptneox/gpt-oss, deepseek/2, granite/moe/swa, chatglm/glm4/moe, command-r/cohere2/moe, smollm3, falcon, starcoder/2, internlm2, baichuan, mpt, bloom, stablelm, exaone/4/moe, openelm, jais/2, orion, xverse, plamo/3, codeshell, refact, nemotron, mellum, minimax-m2, hunyuan-dense/moe, hy_v3, dbrx, grok, arctic, bailingmoe/2, ernie4_5/moe, seed_oss, arcee, minicpm/3, smallthinker, dots1, mimo2, apertus, maincoder, pangu-embedded, deci, step35, afmoe, nanbeige, grovemoe)";
+          "' (supports qwen/2/3/35/3next/4exp, llama/llama4, muse-glimmer, gemma/2/3/4, olmo/2, phi2/3/moe, mistral3, gpt2/gptneox/gpt-oss, deepseek/2, granite/moe/swa, chatglm/glm4/moe, command-r/cohere2/moe, smollm3, falcon, starcoder/2, internlm2, baichuan, mpt, bloom, stablelm, exaone/4/moe, openelm, jais/2, orion, xverse, plamo/3, codeshell, refact, nemotron, mellum, minimax-m2, hunyuan-dense/moe, hy_v3, dbrx, grok, arctic, bailingmoe/2, ernie4_5/moe, seed_oss, arcee, minicpm/3, smallthinker, dots1, mimo2, apertus, maincoder, pangu-embedded, deci, step35, afmoe, nanbeige, grovemoe)";
     return false;
 }
 

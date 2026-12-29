@@ -608,6 +608,20 @@ void test_tokenizer_templates_safetensors() {
     check_tpl("exaone3", "[|assistant|]");
     check_tpl("exaone4", "[|system|]Be concise.[|endofturn|]\n");
 
+    // Muse Glimmer pretokenizers: ggml-org ("llama4") vs unsloth ("inkling2") per llama-vocab.cpp:2678-2690.
+    {
+        detail::PreKind pk{}; bool im=false, ab=false, cs=true, ew=false, ru=false, bn=false;
+        detail::MetaspacePrepend mp{};
+        check(detail::resolve_bpe_pre_kind("llama4", pk, im, ab, cs, ew, ru, bn, mp) &&
+              pk == detail::PreKind::Gpt4o && !cs, "pretok llama4 clean_spaces=false");
+        cs = true; im = false; bn = false;
+        check(detail::resolve_bpe_pre_kind("inkling2", pk, im, ab, cs, ew, ru, bn, mp) &&
+              pk == detail::PreKind::Gpt4o && !cs && bn && im, "pretok inkling2 matches llama-vocab.cpp");
+        std::vector<std::string> w;
+        detail::pretokenize_family(pk, "Hello, world! 12345 it's", false, w);
+        check(!w.empty(), "pretok inkling2 emits words");
+    }
+
     // SafeTensors fail-closed check on U16/U32/U64/F8_E8M0
     for (const char * dt : {"U16", "U32", "U64", "F8_E8M0"}) {
         const size_t eb = (std::strcmp(dt, "U64") == 0) ? 8 : (std::strcmp(dt, "U32") == 0) ? 4 : (std::strcmp(dt, "U16") == 0) ? 2 : 1;
@@ -633,6 +647,303 @@ void test_tokenizer_templates_safetensors() {
     }
 }
 
+void test_muse_glimmer_exact() {
+    auto add_arr_f32 = [](GgufBuilder & gb, const std::string & name, std::vector<int64_t> ne, const std::vector<float> & vals) {
+        ggml_tensor * t = (ne.size() == 1) ? ggml_new_tensor_1d(gb.ctx, GGML_TYPE_F32, ne[0])
+                                           : ggml_new_tensor_2d(gb.ctx, GGML_TYPE_F32, ne[0], ne[1]);
+        ggml_set_name(t, name.c_str());
+        std::memcpy(t->data, vals.data(), vals.size() * sizeof(float));
+        gguf_add_tensor(gb.gctx, t);
+    };
+    auto make_vals = [](DetRng & rng, size_t n, float scale, bool norm = false) {
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i) { v[i] = norm ? (1.0f + rng.next(0.05f)) : rng.next(scale); }
+        return v;
+    };
+    auto rms_norm = [](const float * x, const float * w, int d, float eps, float * out) {
+        double ss = 0.0;
+        for (int i = 0; i < d; ++i) { ss += static_cast<double>(x[i]) * x[i]; }
+        const float inv = 1.0f / std::sqrt(static_cast<float>(ss / d) + eps);
+        for (int i = 0; i < d; ++i) { out[i] = x[i] * inv * (w ? w[i] : 1.0f); }
+    };
+    auto mm = [](const float * w, int ni, int no, const float * x, float * out) {
+        for (int o = 0; o < no; ++o) {
+            double s = 0.0;
+            for (int i = 0; i < ni; ++i) { s += static_cast<double>(w[static_cast<size_t>(o) * ni + i]) * x[i]; }
+            out[o] = static_cast<float>(s);
+        }
+    };
+    auto rope_norm = [](float * vec, int hd, int pos, float base) {
+        for (int i = 0; i < hd; i += 2) {
+            const float th = static_cast<float>(pos) * std::pow(base, -static_cast<float>(i) / hd);
+            const float c = std::cos(th), s = std::sin(th), x0 = vec[i], x1 = vec[i + 1];
+            vec[i] = x0 * c - x1 * s; vec[i + 1] = x0 * s + x1 * c;
+        }
+    };
+    const int n_layer = 4, n_vocab = 64, n_embd = 16, n_head = 4, n_kv = 2, hd = 4, n_ff = 32, n_ctx = 32, swa = 4;
+    const float norm_eps = 1e-5f, post_eps = 1e-8f, rope_base = 500000.0f, logit_scale = 0.19611613f, softcap = 20.0f;
+    auto run_case = [&](const std::string & tag, float ws, float ref_peps) -> float {
+        GgufBuilder gb;
+        gb.init_meta("muse-glimmer", n_layer, n_vocab, n_embd, n_head, n_kv, hd, n_ff, n_ctx, false);
+        gb.set_f32("muse-glimmer.attention.layer_norm_rms_epsilon", norm_eps);
+        gb.set_u32("muse-glimmer.attention.sliding_window", swa);
+        gb.set_f32("muse-glimmer.rope.freq_base", rope_base);
+        gb.set_f32("muse-glimmer.logit_scale", logit_scale);
+        gb.set_f32("muse-glimmer.final_logit_softcapping", softcap);
+        DetRng rng;
+        const auto tok_w = make_vals(rng, static_cast<size_t>(n_embd) * n_vocab, ws);
+        const auto out_w = make_vals(rng, static_cast<size_t>(n_embd) * n_vocab, 0.2f);
+        const auto on_w  = make_vals(rng, n_embd, 0.05f, true);
+        add_arr_f32(gb, "token_embd.weight", {n_embd, n_vocab}, tok_w);
+        add_arr_f32(gb, "output.weight", {n_embd, n_vocab}, out_w);
+        add_arr_f32(gb, "output_norm.weight", {n_embd}, on_w);
+        struct Lyr { std::vector<float> an, apn, wq, wk, wv, wo, qn, kn, gate, fn, fpn, fg, fu, fd; };
+        std::vector<Lyr> ly(n_layer);
+        const int qdim = n_head * hd, kvdim = n_kv * hd;
+        for (int il = 0; il < n_layer; ++il) {
+            const std::string p = "blk." + std::to_string(il) + ".";
+            auto & L = ly[il];
+            L.an = make_vals(rng, n_embd, 0.05f, true); L.apn = make_vals(rng, n_embd, 0.05f, true);
+            L.wq = make_vals(rng, n_embd * qdim, ws); L.wk = make_vals(rng, n_embd * kvdim, ws);
+            L.wv = make_vals(rng, n_embd * kvdim, ws); L.wo = make_vals(rng, qdim * n_embd, ws);
+            L.qn = make_vals(rng, hd, 0.05f, true); L.kn = make_vals(rng, hd, 0.05f, true);
+            L.gate = make_vals(rng, n_embd * qdim, 0.2f);
+            L.fn = make_vals(rng, n_embd, 0.05f, true); L.fpn = make_vals(rng, n_embd, 0.05f, true);
+            L.fg = make_vals(rng, n_embd * n_ff, ws); L.fu = make_vals(rng, n_embd * n_ff, ws);
+            L.fd = make_vals(rng, n_ff * n_embd, ws);
+            add_arr_f32(gb, p + "attn_norm.weight", {n_embd}, L.an);
+            add_arr_f32(gb, p + "post_attention_norm.weight", {n_embd}, L.apn);
+            add_arr_f32(gb, p + "attn_q.weight", {n_embd, qdim}, L.wq);
+            add_arr_f32(gb, p + "attn_k.weight", {n_embd, kvdim}, L.wk);
+            add_arr_f32(gb, p + "attn_v.weight", {n_embd, kvdim}, L.wv);
+            add_arr_f32(gb, p + "attn_output.weight", {qdim, n_embd}, L.wo);
+            add_arr_f32(gb, p + "attn_q_norm.weight", {hd}, L.qn);
+            add_arr_f32(gb, p + "attn_k_norm.weight", {hd}, L.kn);
+            add_arr_f32(gb, p + "attn_gate.weight", {n_embd, qdim}, L.gate);
+            add_arr_f32(gb, p + "ffn_norm.weight", {n_embd}, L.fn);
+            add_arr_f32(gb, p + "post_ffw_norm.weight", {n_embd}, L.fpn);
+            add_arr_f32(gb, p + "ffn_gate.weight", {n_embd, n_ff}, L.fg);
+            add_arr_f32(gb, p + "ffn_up.weight", {n_embd, n_ff}, L.fu);
+            add_arr_f32(gb, p + "ffn_down.weight", {n_ff, n_embd}, L.fd);
+        }
+        const std::string path = tmp_dir().file("muse_" + tag + ".gguf");
+        check(gb.write(path), tag + ": write");
+        std::unique_ptr<NativeWeightModel> wm;
+        auto lr = NativeWeightModel::load(path, WeightMaterializeOptions{}, wm);
+        check(lr.ok, tag + ": load (" + lr.error + ")");
+        if (!lr.ok) { return 0.0f; }
+        const auto & ad = wm->arch();
+        check(ad.kind == ArchKind::MuseGlimmer && std::strcmp(arch_kind_name(ad.kind), "muse-glimmer") == 0 &&
+              ad.rope_mode == RopeMode::Normal && ad.attn_gate_kind == 2 &&
+              ad.residual_style == ResidualStyle::SandwichNorm && ad.tok_norm_no_weight && !ad.has_tok_norm &&
+              std::fabs(ad.post_norm_eps - post_eps) < 1e-12f &&
+              ad.is_swa_layer == std::vector<uint8_t>({1, 1, 1, 0}) &&
+              ad.use_rope_layer == std::vector<uint8_t>({1, 1, 1, 0}) &&
+              std::fabs(ad.logit_scale - logit_scale) < 1e-6f &&
+              std::fabs(ad.final_logit_softcap - softcap) < 1e-6f, tag + ": arch flags");
+        const std::vector<int32_t> prompt = {1, 3, 5, 7, 9, 11};
+        const int T = static_cast<int>(prompt.size());
+        auto eval_mode = [&](AttentionDispatch disp, std::vector<float> & out_lg) {
+            Qwen2ContextConfig cfg{};
+            cfg.n_ctx = 32; cfg.n_ubatch = 32; cfg.n_threads = 2; cfg.n_threads_batch = 2;
+            cfg.kv_offload = false; cfg.attn_dispatch = disp;
+            std::unique_ptr<Qwen2Runner> r;
+            check(Qwen2Runner::create(*wm, cfg, r).ok() && r, tag + ": create");
+            if (!r) { return; }
+            check(r->eval_tokens(prompt.data(), prompt.size(), 0, true).ok(), tag + ": eval");
+            out_lg.assign(r->logits_data(-1), r->logits_data(-1) + n_vocab);
+        };
+        std::vector<float> lg_std, lg_fa;
+        eval_mode(AttentionDispatch::Standard, lg_std);
+        eval_mode(AttentionDispatch::FlashAttn, lg_fa);
+        check(max_abs_diff(lg_std.data(), lg_fa.data(), n_vocab) < 1e-3f, tag + ": std vs fa");
+
+        std::vector<float> h(T * n_embd);
+        for (int t = 0; t < T; ++t) { rms_norm(tok_w.data() + prompt[t] * n_embd, nullptr, n_embd, norm_eps, h.data() + t * n_embd); }
+        const float kq_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        for (int il = 0; il < n_layer; ++il) {
+            const auto & L = ly[il];
+            const bool is_swa = (il % 4) != 3;
+            std::vector<float> q(T * qdim), k(T * kvdim), v(T * kvdim), g(T * qdim), xn(n_embd);
+            for (int t = 0; t < T; ++t) {
+                rms_norm(h.data() + t * n_embd, L.an.data(), n_embd, norm_eps, xn.data());
+                mm(L.wq.data(), n_embd, qdim, xn.data(), q.data() + t * qdim);
+                mm(L.wk.data(), n_embd, kvdim, xn.data(), k.data() + t * kvdim);
+                mm(L.wv.data(), n_embd, kvdim, xn.data(), v.data() + t * kvdim);
+                mm(L.gate.data(), n_embd, qdim, xn.data(), g.data() + t * qdim);
+                for (int ih = 0; ih < n_head; ++ih) {
+                    float * qh = q.data() + t * qdim + ih * hd;
+                    rms_norm(qh, L.qn.data(), hd, norm_eps, qh);
+                    if (is_swa) { rope_norm(qh, hd, t, rope_base); }
+                }
+                for (int ikv = 0; ikv < n_kv; ++ikv) {
+                    float * kh = k.data() + t * kvdim + ikv * hd;
+                    rms_norm(kh, L.kn.data(), hd, norm_eps, kh);
+                    if (is_swa) { rope_norm(kh, hd, t, rope_base); }
+                }
+            }
+            for (int t = 0; t < T; ++t) {
+                std::vector<float> a_out(qdim, 0.0f), ao(n_embd), an2(n_embd), fi(n_embd), fn(n_embd);
+                std::vector<float> fgv(n_ff), fuv(n_ff), fmid(n_ff), fo(n_embd), fp(n_embd);
+                const int j0 = is_swa ? std::max(0, t - swa + 1) : 0;
+                for (int ih = 0; ih < n_head; ++ih) {
+                    const int ikv = ih / (n_head / n_kv);
+                    const float * qh = q.data() + t * qdim + ih * hd;
+                    std::vector<float> sc(t - j0 + 1); float mx = -1e30f, den = 0.0f;
+                    for (int j = j0; j <= t; ++j) {
+                        float dot = 0.0f;
+                        for (int d = 0; d < hd; ++d) { dot += qh[d] * k[j * kvdim + ikv * hd + d]; }
+                        sc[j - j0] = dot * kq_scale; mx = std::max(mx, sc[j - j0]);
+                    }
+                    for (float & s : sc) { s = std::exp(s - mx); den += s; }
+                    for (int j = j0; j <= t; ++j) {
+                        const float w = sc[j - j0] / den;
+                        for (int d = 0; d < hd; ++d) { a_out[ih * hd + d] += w * v[j * kvdim + ikv * hd + d]; }
+                    }
+                }
+                for (int d = 0; d < qdim; ++d) { a_out[d] *= 1.0f / (1.0f + std::exp(-g[t * qdim + d])); }
+                mm(L.wo.data(), qdim, n_embd, a_out.data(), ao.data());
+                rms_norm(ao.data(), L.apn.data(), n_embd, ref_peps, an2.data());
+                for (int d = 0; d < n_embd; ++d) { fi[d] = h[t * n_embd + d] + an2[d]; }
+                rms_norm(fi.data(), L.fn.data(), n_embd, norm_eps, fn.data());
+                mm(L.fg.data(), n_embd, n_ff, fn.data(), fgv.data());
+                mm(L.fu.data(), n_embd, n_ff, fn.data(), fuv.data());
+                for (int i = 0; i < n_ff; ++i) { fmid[i] = (fgv[i] / (1.0f + std::exp(-fgv[i]))) * fuv[i]; }
+                mm(L.fd.data(), n_ff, n_embd, fmid.data(), fo.data());
+                rms_norm(fo.data(), L.fpn.data(), n_embd, ref_peps, fp.data());
+                for (int d = 0; d < n_embd; ++d) { h[t * n_embd + d] = fi[d] + fp[d]; }
+            }
+        }
+        std::vector<float> fn(n_embd), ref_lg(n_vocab);
+        rms_norm(h.data() + (T - 1) * n_embd, on_w.data(), n_embd, norm_eps, fn.data());
+        mm(out_w.data(), n_embd, n_vocab, fn.data(), ref_lg.data());
+        for (float & x : ref_lg) { x = softcap * std::tanh((x * logit_scale) / softcap); }
+        return max_abs_diff(lg_std.data(), ref_lg.data(), n_vocab);
+    };
+    const float diff_exact = run_case("exact", 0.15f, post_eps);
+    const float diff_ok = run_case("eps_ok", 0.002f, post_eps);
+    const float diff_wrong = run_case("eps_wrong", 0.002f, norm_eps);
+    check(diff_exact < 1e-4f, "muse-glimmer ref parity max_abs=" + std::to_string(diff_exact));
+    check(diff_ok < 1e-4f && diff_wrong > 1e-3f,
+          "muse-glimmer post_norm_eps=1e-8 ok=" + std::to_string(diff_ok) + " wrong=" + std::to_string(diff_wrong));
+    auto expect_bad = [&](const std::string & tag, auto mutate) {
+        GgufBuilder gb;
+        gb.init_meta("muse-glimmer", 4, 64, 16, 4, 2, 4, 32, 32, false);
+        gb.set_u32("muse-glimmer.attention.sliding_window", 4);
+        gb.set_f32("muse-glimmer.logit_scale", logit_scale);
+        mutate(gb);
+        const std::string p = tmp_dir().file("muse_neg_" + tag + ".gguf");
+        check(gb.write(p), "muse neg write " + tag);
+        std::unique_ptr<NativeGgufModel> g;
+        check(NativeGgufModel::open(p, {}, g).ok(), "muse neg open " + tag);
+        ModelArchDesc d;
+        check(!extract_and_validate_arch(*g, d).ok, "muse neg fail-closed " + tag);
+    };
+    expect_bad("moe", [](GgufBuilder & gb) { gb.set_u32("muse-glimmer.expert_count", 4); gb.set_u32("muse-glimmer.expert_used_count", 2); });
+    expect_bad("ls0", [](GgufBuilder & gb) { gb.set_f32("muse-glimmer.logit_scale", 0.0f); });
+    expect_bad("cap_neg", [](GgufBuilder & gb) { gb.set_f32("muse-glimmer.final_logit_softcapping", -1.0f); });
+    std::printf("  [PASS] muse_glimmer_exact (diff=%g, eps_wrong=%g)\n", diff_exact, diff_wrong);
+}
+
+void test_qwen4exp_hc_stream_mean_capture() {
+    const int64_t ne = 16, nh = 2, nkv = 1, hd = 8, nv = 64, nff = 32, nl = 4, hc = 4, hclr = 8;
+    const int64_t nexp = 4, nused = 2, nffe = 16, inh = 2, idim = 8, topk = 8, kpool = 4;
+    const int64_t sk = 4, sd = 8, snv = 2, snk = 2, vdim = sd * snv, cdim = 2 * sd * snk + vdim;
+    GgufBuilder gb;
+    gb.set_str("general.architecture", "qwen4exp");
+    gb.set_u32("qwen4exp.block_count", nl); gb.set_u32("qwen4exp.context_length", 32);
+    gb.set_u32("qwen4exp.embedding_length", ne); gb.set_u32("qwen4exp.feed_forward_length", nff);
+    gb.set_u32("qwen4exp.attention.head_count", nh); gb.set_u32("qwen4exp.attention.head_count_kv", nkv);
+    gb.set_u32("qwen4exp.attention.key_length", hd); gb.set_u32("qwen4exp.attention.value_length", hd);
+    gb.set_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+    gb.set_f32("qwen4exp.rope.freq_base", 10000.0f); gb.set_u32("qwen4exp.rope.dimension_count", hd);
+    gb.set_arr_u32("qwen4exp.rope.dimension_sections", {2u, 2u, 0u, 0u});
+    gb.set_u32("qwen4exp.vocab_size", nv); gb.set_u32("qwen4exp.expert_count", nexp);
+    gb.set_u32("qwen4exp.expert_used_count", nused); gb.set_u32("qwen4exp.expert_feed_forward_length", nffe);
+    gb.set_u32("qwen4exp.expert_shared_feed_forward_length", nffe);
+    gb.set_u32("qwen4exp.ssm.conv_kernel", sk); gb.set_u32("qwen4exp.ssm.inner_size", vdim);
+    gb.set_u32("qwen4exp.ssm.state_size", sd); gb.set_u32("qwen4exp.ssm.time_step_rank", snv);
+    gb.set_u32("qwen4exp.ssm.group_count", snk); gb.set_u32("qwen4exp.full_attention_interval", 4);
+    gb.set_arr_bool("qwen4exp.attention.recurrent_layers", {1, 1, 1, 0});
+    gb.set_u32("qwen4exp.hyper_connection.count", hc); gb.set_u32("qwen4exp.hyper_connection.low_rank", hclr);
+    gb.set_u32("qwen4exp.attention.indexer.head_count", inh); gb.set_u32("qwen4exp.attention.indexer.key_length", idim);
+    gb.set_u32("qwen4exp.attention.indexer.top_k", topk);
+    const int32_t cr[4] = {0, 0, 0, static_cast<int32_t>(kpool)};
+    gguf_set_arr_data(gb.gctx, "qwen4exp.attention.compress_ratios", GGUF_TYPE_INT32, cr, 4);
+    gb.add_dummy_vocab(nv);
+    gb.add_f32("token_embd.weight", {ne, nv}, 0.25f); gb.add_f32("output.weight", {ne, nv}, 0.15f);
+    gb.add_f32("output_hc_norm.weight", {ne * hc}, 0.05f, true);
+    gb.add_f32("output_hc_down.weight", {ne * hc, hclr}, 0.08f); gb.add_f32("output_hc_up.weight", {hclr, ne * hc}, 0.08f);
+    for (int64_t il = 0; il < nl; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        gb.add_f32(p + "hc_attn_norm.weight", {ne * hc}, 0.05f, true);
+        gb.add_f32(p + "hc_attn_down_inject.weight", {ne * hc, hclr + hc}, 0.15f);
+        gb.add_f32(p + "hc_attn_up.weight", {hclr, ne * hc}, 0.12f);
+        gb.add_f32(p + "hc_ffn_norm.weight", {ne * hc}, 0.05f, true);
+        gb.add_f32(p + "hc_ffn_down_inject.weight", {ne * hc, hclr + hc}, 0.15f);
+        gb.add_f32(p + "hc_ffn_up.weight", {hclr, ne * hc}, 0.12f);
+        if (il < 3) {
+            gb.add_f32(p + "attn_qkv_gate.weight", {ne, cdim + vdim}, 0.08f);
+            gb.add_f32(p + "ssm_conv1d.weight", {sk, cdim}, 0.1f); gb.add_f32(p + "ssm_dt.bias", {snv}, 0.1f);
+            gb.add_f32(p + "ssm_a", {snv}, 0.05f); gb.add_f32(p + "ssm_beta_alpha.weight", {ne, 2 * snv}, 0.08f);
+            gb.add_f32(p + "ssm_norm.weight", {sd}, 0.05f, true); gb.add_f32(p + "ssm_out.weight", {vdim, ne}, 0.08f);
+        } else {
+            gb.add_f32(p + "attn_q.weight", {ne, nh * hd * 2}, 0.08f); gb.add_f32(p + "attn_k.weight", {ne, nkv * hd}, 0.08f);
+            gb.add_f32(p + "attn_v.weight", {ne, nkv * hd}, 0.08f); gb.add_f32(p + "attn_output.weight", {nh * hd, ne}, 0.08f);
+            gb.add_f32(p + "attn_q_norm.weight", {hd}, 0.05f, true); gb.add_f32(p + "attn_k_norm.weight", {hd}, 0.05f, true);
+            gb.add_f32(p + "indexer.q_proj.weight", {ne, inh * idim}, 0.12f); gb.add_f32(p + "indexer.k_proj.weight", {ne, idim}, 0.12f);
+            gb.add_f32(p + "indexer.q_norm.weight", {idim}, 0.05f, true); gb.add_f32(p + "indexer.k_norm.weight", {idim}, 0.05f, true);
+        }
+        gb.add_f32(p + "ffn_gate_inp.weight", {ne, nexp}, 0.12f);
+        gb.add_f32(p + "ffn_gate_exps.weight", {ne, nffe, nexp}, 0.08f); gb.add_f32(p + "ffn_up_exps.weight", {ne, nffe, nexp}, 0.08f);
+        gb.add_f32(p + "ffn_down_exps.weight", {nffe, ne, nexp}, 0.08f); gb.add_f32(p + "ffn_gate_shexp.weight", {ne, nffe}, 0.08f);
+        gb.add_f32(p + "ffn_up_shexp.weight", {ne, nffe}, 0.08f); gb.add_f32(p + "ffn_down_shexp.weight", {nffe, ne}, 0.08f);
+        gb.add_f32(p + "ffn_gate_inp_shexp.weight", {ne}, 0.08f);
+    }
+    const std::string path = tmp_dir().file("qwen4exp_hc_cap.gguf");
+    check(gb.write(path), "qwen4exp_hc_cap: write");
+    std::unique_ptr<NativeWeightModel> wm;
+    auto lr = NativeWeightModel::load(path, WeightMaterializeOptions{}, wm);
+    check(lr.ok, "qwen4exp_hc_cap: load (" + lr.error + ")");
+    if (!lr.ok) { return; }
+    Qwen2ContextConfig cfg{}; cfg.n_ctx = 32; cfg.n_ubatch = 32; cfg.n_threads = 2; cfg.n_threads_batch = 2; cfg.kv_offload = false;
+    std::unique_ptr<Qwen2Runner> r;
+    check(Qwen2Runner::create(*wm, cfg, r).ok() && r, "qwen4exp_hc_cap: create");
+    if (!r) { return; }
+    r->set_hidden_capture_layers({static_cast<int32_t>(Qwen2Runner::HiddenTapId::HyperConnResidual), 0, 3,
+                                  static_cast<int32_t>(Qwen2Runner::HiddenTapId::ResultNorm)});
+    const std::vector<int32_t> prompt = {1, 3, 5, 7};
+    const std::vector<uint8_t> omask(prompt.size(), 1u);
+    check(r->eval_tokens_masked(prompt.data(), prompt.size(), 0, omask.data()).ok(), "qwen4exp_hc_cap: eval");
+    int32_t ne_res = 0, nt_res = 0, ne0 = 0, nt0 = 0, ne3 = 0, nt3 = 0, nen = 0, ntn = 0;
+    const float * h_res = r->captured_hidden(static_cast<int32_t>(Qwen2Runner::HiddenTapId::HyperConnResidual), ne_res, nt_res);
+    const float * h_l0 = r->captured_hidden(0, ne0, nt0);
+    const float * h_l3 = r->captured_hidden(3, ne3, nt3);
+    const float * h_rn = r->captured_hidden(static_cast<int32_t>(Qwen2Runner::HiddenTapId::ResultNorm), nen, ntn);
+    check(h_res && ne_res == ne * hc && nt_res == 4, "hc_res width == hc*n_embd (got " + std::to_string(ne_res) + "x" + std::to_string(nt_res) + ")");
+    check(h_l0 && ne0 == ne && nt0 == 4 && all_finite(h_l0, ne * 4), "l_out-0 width == n_embd (got " + std::to_string(ne0) + "x" + std::to_string(nt0) + ")");
+    check(h_l3 && ne3 == ne && nt3 == 4 && all_finite(h_l3, ne * 4), "l_out-3 width == n_embd (got " + std::to_string(ne3) + "x" + std::to_string(nt3) + ")");
+    check(h_rn && nen == ne && ntn == 4 && all_finite(h_rn, ne * 4), "result_norm width == n_embd (got " + std::to_string(nen) + "x" + std::to_string(ntn) + ")");
+    if (h_res && h_l3 && ne_res == ne * hc && ne3 == ne && nt_res == 4 && nt3 == 4) {
+        std::vector<float> ref(ne * 4, 0.0f); float sdiv = 0.0f;
+        for (int t = 0; t < 4; ++t) {
+            const float * b = h_res + static_cast<size_t>(t) * ne_res;
+            for (int64_t d = 0; d < ne; ++d) {
+                sdiv = std::max(sdiv, std::fabs(b[d] - b[ne + d]));
+                double acc = 0.0;
+                for (int64_t s = 0; s < hc; ++s) { acc += b[s * ne + d]; }
+                ref[t * ne + d] = static_cast<float>(acc / hc);
+            }
+        }
+        const float mdiff = max_abs_diff(h_l3, ref.data(), ref.size());
+        check(sdiv > 1e-4f && mdiff < 1e-5f,
+              "hc_stream_mean parity sdiv=" + std::to_string(sdiv) + " mdiff=" + std::to_string(mdiff));
+        std::printf("  [PASS] qwen4exp_hc_stream_mean (sdiv=%g, mdiff=%g)\n", sdiv, mdiff);
+    }
+    r->set_hidden_capture_layers({});
+    check(!r->hidden_capture_enabled() && r->hidden_capture_buffer_bytes() == 0, "hc capture cleared cleanly");
+}
+
 } // namespace
 
 int main() {
@@ -642,6 +953,8 @@ int main() {
     test_llama4_chunked_isolation();
     test_catalog_specs();
     test_tokenizer_templates_safetensors();
+    test_muse_glimmer_exact();
+    test_qwen4exp_hc_stream_mean_capture();
     std::printf("Z10F dense/moe expanded suite: %d PASS, %d FAIL (%d arch configs verified)\n",
                 g_pass, g_fail, g_arch_verified);
     return g_fail == 0 ? 0 : 1;

@@ -632,6 +632,39 @@ def test_s2_companion_checks_and_cpu_only_sanitizer(tmp_path: Path, monkeypatch:
     assert len(s2m.TSAN_TARGETS) == 7
     assert "test_zwaan_spec_dflash2" in s2m.TSAN_TARGETS
     assert "test_zwaan_hybrid_split_batch" in s2m.TSAN_TARGETS
-    monkeypatch.setattr(s2m.shutil, "which", lambda nm: "/usr/bin/setarch" if nm == "setarch" else None)
-    assert s2m._san_target_cmd(work / "b", "test_zwaan_recurrent_tx", disable_aslr=True) == ["setarch", "x86_64", "-R", str(work / "b/test_zwaan_recurrent_tx")]
     assert "t1_eq" in S1_PROBE_CPP and "sref2" in S1_PROBE_CPP
+
+    # TSan retries ONLY unexpected memory mapping, NEVER real data race warnings.
+    calls = {"n": 0}
+
+    def _fake_aslr_then_ok(cmd: list[str], **kw: object) -> int:
+        calls["n"] += 1
+        p = Path(kw["stderr_path"])  # type: ignore[arg-type]
+        if calls["n"] == 1:
+            p.write_text("FATAL: ThreadSanitizer: unexpected memory mapping\n", encoding="utf-8")
+            return 66
+        p.write_text("PASS\n", encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(s2m, "run_subproc_with_file_hb", _fake_aslr_then_ok)
+    r_aslr = s2m._run_san_suite(
+        "tsan", work / "b_tsan1", tmp_path / "src", tmp_path / "inc", ggml_dir,
+        ("test_zwaan_recurrent_tx",), "-fsanitize=thread", {}, work / "hb.json", work, 2,
+    )
+    assert r_aslr["status"] == "PASS" and r_aslr["targets"][0]["aslr_retries"] == 1
+
+    race_calls = {"n": 0}
+
+    def _fake_race(cmd: list[str], **kw: object) -> int:
+        race_calls["n"] += 1
+        Path(kw["stderr_path"]).write_text("WARNING: ThreadSanitizer: data race\n", encoding="utf-8")  # type: ignore[arg-type]
+        return 66
+
+    monkeypatch.setattr(s2m, "run_subproc_with_file_hb", _fake_race)
+    r_race = s2m._run_san_suite(
+        "tsan", work / "b_tsan2", tmp_path / "src", tmp_path / "inc", ggml_dir,
+        ("test_zwaan_spec_controller",), "-fsanitize=thread", {}, work / "hb.json", work, 2,
+    )
+    assert r_race["status"] == "FAIL" and race_calls["n"] == 1 and r_race["targets"][0]["aslr_retries"] == 0
+    dr2 = subprocess.run([sys.executable, str(Path(drv.__file__).resolve()), "--mode", "sanitizer_gate", "--san-suites", "tsan", "--dry-run"], text=True, capture_output=True, check=False)
+    assert dr2.returncode == 0

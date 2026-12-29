@@ -647,7 +647,7 @@ def _remote_s1(args: argparse.Namespace) -> int:
             elif args.mode == "muse_glimmer": _run_mode_muse(work, bdir, ggml_dir, pbin, zenv, hw, thr, rows_p, out_p, res)
             elif args.mode == "sched_lifecycle": _run_mode_sched_lifecycle(work, pbin, zenv, thr, [k.strip() for k in args.companions.split(",") if k.strip()], args.max_new, args.repeats, rows_p, out_p, res, keep_models=args.keep_models)
             elif args.mode == "gemma4_26b": run_mode_gemma4_26b(work, bdir, ggml_dir, zenv, hw, thr, out_p, res, keep_models=args.keep_models, subproc_timeout_s=SUBPROC_TIMEOUT_S)
-            elif args.mode == "sanitizer_gate": run_mode_sanitizer_gate(work, ggml_dir, zenv, out_p, res)
+            elif args.mode == "sanitizer_gate": run_mode_sanitizer_gate(work, ggml_dir, zenv, out_p, res, suites=tuple(s.strip() for s in args.san_suites.split(",") if s.strip()))
         finally:
             Path("/tmp/s1_probe.cpp").unlink(missing_ok=True); pbin.unlink(missing_ok=True)
         _write_atomic(out_p, res); rc = 0 if res["status"] == "PASS" else 1
@@ -744,7 +744,8 @@ def _host_launch(args: argparse.Namespace) -> int:
                         "--draft-ngls", args.draft_ngls,
                         "--ud35-gen", str(args.ud35_gen), "--max-new", str(args.max_new), "--repeats", str(args.repeats),
                         *(["--keep-models"] if args.keep_models else []),
-                        *(["--companion-checks-only"] if args.companion_checks_only else [])]
+                        *(["--companion-checks-only"] if args.companion_checks_only else []),
+                        "--san-suites", args.san_suites]
             launch = Path(td) / "launch.py"
             launch.write_text(f"import subprocess, sys\np = subprocess.Popen([sys.executable, '-u', *{cmd_args!r}], stdin=subprocess.DEVNULL, stdout=open('/content/z10b/{LOG_FILENAME}','w'), stderr=subprocess.STDOUT, start_new_session=True)\nprint('PID=' + str(p.pid))\n", encoding="utf-8")
             print(invoke_retry(40, 3, 2.0, "exec", "--timeout", "30", "-s", args.session, "-f", str(launch)).strip(), flush=True)
@@ -868,6 +869,7 @@ def main() -> int:
     p.add_argument("--reuse-session", action="store_true")
     p.add_argument("--keep-models", action="store_true")
     p.add_argument("--companion-checks-only", action="store_true")
+    p.add_argument("--san-suites", default="asan,tsan")
     args = p.parse_args()
     if args.self_test: return _self_test()
     if args.dry_run: print(json.dumps(_build_dry_run_plan(args), indent=2)); return 0

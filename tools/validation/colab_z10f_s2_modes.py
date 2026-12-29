@@ -116,16 +116,12 @@ def _prepare_cpu_ggml_dir(ggml_dir: Path, work: Path) -> Path:
     return cpu_dir
 
 
-def _san_target_cmd(bdir: Path, tgt: str, *, disable_aslr: bool = False) -> list[str]:
+def _san_target_cmd(bdir: Path, tgt: str) -> list[str]:
     if tgt == "test_zwaan_c99_abi":
-        cmd = [str(bdir / tgt), str(bdir / "out/libzwaan_native_engine.so")]
-    elif tgt == "test_zwaan_ext_c99_abi":
-        cmd = [str(bdir / tgt), str(bdir / "out/libzwaan_native_ext.so")]
-    else:
-        cmd = [str(bdir / tgt)]
-    if disable_aslr and shutil.which("setarch"):
-        return ["setarch", "x86_64", "-R", *cmd]
-    return cmd
+        return [str(bdir / tgt), str(bdir / "out/libzwaan_native_engine.so")]
+    if tgt == "test_zwaan_ext_c99_abi":
+        return [str(bdir / tgt), str(bdir / "out/libzwaan_native_ext.so")]
+    return [str(bdir / tgt)]
 
 
 def _build_tsan_cpu_ggml(
@@ -154,7 +150,7 @@ def _build_tsan_cpu_ggml(
 def _run_san_suite(
     kind: str, bdir: Path, src_dir: Path, inc_dir: Path, ggml_dir: Path,
     targets: tuple[str, ...], san_flags: str, run_env: dict[str, str],
-    hb_p: Path, work: Path, ncpu: int, *, disable_aslr: bool = False,
+    hb_p: Path, work: Path, ncpu: int,
 ) -> dict[str, Any]:
     suite_res: dict[str, Any] = {"kind": kind, "targets": [], "status": "IN_PROGRESS"}
     if bdir.exists():
@@ -180,14 +176,29 @@ def _run_san_suite(
             "LD_LIBRARY_PATH": f"{bdir / 'out'}:{cpu_ggml_dir}:{run_env.get('LD_LIBRARY_PATH', '')}",
         }
         all_ok = True
+        max_attempts = 12 if kind == "tsan" else 1
         for tgt in targets:
             log_p = work / f"s2_{kind}_{tgt}.log"
-            rc = run_subproc_with_file_hb(
-                _san_target_cmd(bdir, tgt, disable_aslr=disable_aslr), hb_path=hb_p, phase=f"{kind}_{tgt}",
-                env=env, stderr_path=log_p, watch_paths=(log_p,), timeout_s=300, merge_stdout=True,
-            )
-            tail = log_p.read_text(encoding="utf-8", errors="replace")[-600:] if log_p.is_file() else ""
-            suite_res["targets"].append({"target": tgt, "rc": rc, "log": log_p.name, "tail": tail})
+            rc: int | str = 1
+            txt = ""
+            retries = 0
+            for attempt in range(max_attempts):
+                retries = attempt
+                rc = run_subproc_with_file_hb(
+                    _san_target_cmd(bdir, tgt), hb_path=hb_p, phase=f"{kind}_{tgt}",
+                    env=env, stderr_path=log_p, watch_paths=(log_p,), timeout_s=300, merge_stdout=True,
+                )
+                txt = log_p.read_text(encoding="utf-8", errors="replace") if log_p.is_file() else ""
+                aslr_clash = (
+                    kind == "tsan" and rc != 0
+                    and "unexpected memory mapping" in txt
+                    and "WARNING: ThreadSanitizer" not in txt
+                )
+                if not aslr_clash:
+                    break
+            suite_res["targets"].append({
+                "target": tgt, "rc": rc, "log": log_p.name, "tail": txt[-600:], "aslr_retries": retries,
+            })
             if rc != 0:
                 all_ok = False
         suite_res["status"] = "PASS" if all_ok else "FAIL"
@@ -198,34 +209,44 @@ def _run_san_suite(
 
 def run_mode_sanitizer_gate(
     work: Path, ggml_dir: Path, zenv: dict[str, str], out_p: Path, res: dict[str, Any],
+    *, suites: tuple[str, ...] = ("asan", "tsan"),
 ) -> None:
+    req = tuple(s for s in suites if s)
+    if not req or not set(req).issubset({"asan", "tsan"}):
+        raise ValueError(f"invalid sanitizer suites: {suites}")
     hb_p = work / "closure_hb.json"
     src_dir = work / "src_cand"
     inc_dir = work / "llama_ggml/ggml/include"
     ncpu = max(1, os.cpu_count() or 2)
     base_env = {**zenv, "CUDA_VISIBLE_DEVICES": ""}
-    asan_env = {
-        **base_env,
-        "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1:allocator_may_return_null=1",
-        "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
-    }
-    tsan_env = {**base_env, "TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"}
-    asan_res = _run_san_suite(
-        "asan", work / "build_asan", src_dir, inc_dir, ggml_dir,
-        ASAN_TARGETS, "-fsanitize=address,undefined -fno-omit-frame-pointer -O1",
-        asan_env, hb_p, work, ncpu,
-    )
-    res["native_metrics"] = {"asan_ubsan": asan_res, "tsan": None}
-    _write_atomic(out_p, res)
-    tsan_flags = "-fsanitize=thread -fno-omit-frame-pointer -O1"
-    try:
-        tsan_ggml_bin = _build_tsan_cpu_ggml(work, src_dir, tsan_flags, base_env, hb_p, ncpu)
-        tsan_res = _run_san_suite(
-            "tsan", work / "build_tsan", src_dir, inc_dir, tsan_ggml_bin,
-            TSAN_TARGETS, tsan_flags, tsan_env, hb_p, work, ncpu, disable_aslr=True,
+    asan_res: dict[str, Any] | None = None
+    tsan_res: dict[str, Any] | None = None
+    res["native_metrics"] = {"asan_ubsan": None, "tsan": None, "requested_suites": list(req)}
+    if "asan" in req:
+        asan_env = {
+            **base_env,
+            "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1:allocator_may_return_null=1",
+            "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1",
+        }
+        asan_res = _run_san_suite(
+            "asan", work / "build_asan", src_dir, inc_dir, ggml_dir,
+            ASAN_TARGETS, "-fsanitize=address,undefined -fno-omit-frame-pointer -O1",
+            asan_env, hb_p, work, ncpu,
         )
-    finally:
-        shutil.rmtree(work / "build_ggml_tsan", ignore_errors=True)
-    res["native_metrics"]["tsan"] = tsan_res
-    res["status"] = "PASS" if (asan_res["status"] == "PASS" and tsan_res["status"] == "PASS") else "FAIL"
+        res["native_metrics"]["asan_ubsan"] = asan_res
+        _write_atomic(out_p, res)
+    if "tsan" in req:
+        tsan_env = {**base_env, "TSAN_OPTIONS": "halt_on_error=1:second_deadlock_stack=1"}
+        tsan_flags = "-fsanitize=thread -fno-omit-frame-pointer -O1"
+        try:
+            tsan_ggml_bin = _build_tsan_cpu_ggml(work, src_dir, tsan_flags, base_env, hb_p, ncpu)
+            tsan_res = _run_san_suite(
+                "tsan", work / "build_tsan", src_dir, inc_dir, tsan_ggml_bin,
+                TSAN_TARGETS, tsan_flags, tsan_env, hb_p, work, ncpu,
+            )
+        finally:
+            shutil.rmtree(work / "build_ggml_tsan", ignore_errors=True)
+        res["native_metrics"]["tsan"] = tsan_res
+    statuses = [r["status"] for r in (asan_res, tsan_res) if r is not None]
+    res["status"] = "PASS" if (statuses and all(s == "PASS" for s in statuses)) else "FAIL"
     _write_atomic(out_p, res)

@@ -133,35 +133,63 @@ def compute_amortized_reuse_economics(
     }
 
 
+def evaluate_state_compatibility_matrix() -> list[dict[str, Any]]:
+    """Explicit #39 compatibility boundary matrix: lossless migration allowed, byte-changing rejected."""
+    return [
+        {"transition": "gpu_to_host_same_layout_checksum_verified", "expected": "COMPATIBLE", "reason": "lossless byte-copy migration"},
+        {"transition": "host_to_gpu_same_layout_checksum_verified", "expected": "COMPATIBLE", "reason": "lossless byte-copy migration"},
+        {"transition": "kv_precision_change_f16_to_q8_0", "expected": "REJECTED", "reason": "byte-changing precision transition"},
+        {"transition": "kv_layout_change_contiguous_to_paged", "expected": "REJECTED", "reason": "byte-changing layout transition"},
+        {"transition": "model_quant_change_q4_0_to_q4_k_m", "expected": "REJECTED", "reason": "byte-changing quantization transition"},
+        {"transition": "cross_tenant_default_policy", "expected": "REJECTED", "reason": "isolation_domain mismatch"},
+    ]
+
+
 def build_state_reuse_matrix_plan(
     model_name: str,
     kv_bytes_per_token: int,
     available_vram_mib: float,
     model_vram_mib: float,
     vram_reserve_mib: float = 256.0,
+    architecture: str = "dense",
+    recurrent_state_mib: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Build 2K-64K #39 plan marking oversized tiers HARDWARE_BLOCKED explicitly."""
+    if architecture not in ("dense", "hybrid"):
+        raise ValueError(f"unsupported architecture {architecture!r}; expected 'dense' or 'hybrid'")
+    if recurrent_state_mib < 0.0:
+        raise ValueError("recurrent_state_mib must be >= 0.0")
     usable_mib = max(0.0, available_vram_mib - model_vram_mib - vram_reserve_mib)
+    workloads = [
+        "first_question_cold",
+        "second_question_shared_prefix",
+        "repeated_question_warm",
+        "partial_doc_modification",
+        "incompatible_state_identity",
+        "host_vs_device_lossless_migration",
+    ]
+    if architecture == "hybrid":
+        workloads.extend([
+            "hybrid_recurrent_checkpoint_restore",
+            "hybrid_partial_doc_recurrent_replay",
+        ])
     rows = []
     for n_ctx in CONTEXT_TIERS:
         kv_mib = (n_ctx * kv_bytes_per_token) / (1024.0 * 1024.0)
-        fits = kv_mib <= usable_mib
+        state_mib = kv_mib + (recurrent_state_mib if architecture == "hybrid" else 0.0)
+        fits = state_mib <= usable_mib
         rows.append({
             "model": model_name,
+            "architecture": architecture,
             "n_ctx": n_ctx,
             "est_kv_mib": round(kv_mib, 2),
+            "est_recurrent_state_mib": round(recurrent_state_mib if architecture == "hybrid" else 0.0, 2),
+            "est_total_state_mib": round(state_mib, 2),
             "usable_vram_mib": round(usable_mib, 2),
             "status": "PLANNED" if fits else "HARDWARE_BLOCKED",
-            "reason": None if fits else f"est_kv_mib={kv_mib:.1f} > usable_vram_mib={usable_mib:.1f}",
+            "reason": None if fits else f"est_total_state_mib={state_mib:.1f} > usable_vram_mib={usable_mib:.1f}",
             "hit_rate_scenarios": list(AMORTIZED_HIT_RATES),
-            "workloads": [
-                "first_question_cold",
-                "second_question_shared_prefix",
-                "repeated_question_warm",
-                "partial_doc_modification",
-                "incompatible_state_identity",
-                "host_vs_device_lossless_migration",
-            ],
+            "workloads": list(workloads),
         })
     return rows
 
@@ -224,6 +252,12 @@ def _self_test() -> int:
 
     plan = build_state_reuse_matrix_plan("qwen2.5-0.5b", 12288, 3784.0, 330.0)
     assert len(plan) == 5 and all(r["n_ctx"] in CONTEXT_TIERS for r in plan)
+    hplan = build_state_reuse_matrix_plan("hybrid-moe", 4096, 3784.0, 2000.0, architecture="hybrid", recurrent_state_mib=128.0)
+    assert len(hplan) == 5 and all(r["architecture"] == "hybrid" and r["est_recurrent_state_mib"] == 128.0 for r in hplan)
+    assert all("hybrid_recurrent_checkpoint_restore" in r["workloads"] for r in hplan)
+    compat = evaluate_state_compatibility_matrix()
+    assert sum(1 for c in compat if c["expected"] == "COMPATIBLE") == 2
+    assert sum(1 for c in compat if c["expected"] == "REJECTED") == 4
     bplan = build_benny_4way_plan(400)
     assert len(bplan["arms"]) == 4 and bplan["attribution"] == "Benny Labs"
     # Verify exact ARGETRC v1 128B header / 140B record round-trip in _write_uniform_argetrc.
@@ -391,6 +425,8 @@ def main() -> int:
     parser.add_argument("--available-vram-mib", type=float, default=3784.0)
     parser.add_argument("--model-vram-mib", type=float, default=330.0)
     parser.add_argument("--kv-bytes-per-token", type=int, default=12288)
+    parser.add_argument("--architecture", choices=("dense", "hybrid"), default="dense")
+    parser.add_argument("--recurrent-state-mib", type=float, default=0.0)
     parser.add_argument("--model-name", default="qwen2.5-0.5b-instruct-q4_0.gguf")
     args = parser.parse_args()
 
@@ -407,8 +443,14 @@ def main() -> int:
     payload = {
         "schema_version": "zwaan.z10b.issue39_benny93_plan.v1",
         "state_reuse_2k_64k_plan": build_state_reuse_matrix_plan(
-            args.model_name, args.kv_bytes_per_token, args.available_vram_mib, args.model_vram_mib
+            args.model_name,
+            args.kv_bytes_per_token,
+            args.available_vram_mib,
+            args.model_vram_mib,
+            architecture=args.architecture,
+            recurrent_state_mib=args.recurrent_state_mib,
         ),
+        "state_compatibility_matrix": evaluate_state_compatibility_matrix(),
         "analytical_economics_example": {
             "label": "ANALYTICAL",
             "note": "Illustrative formula check (cold=100ms, warm=10ms, lookup=0.2ms, restore=1.0ms); replace with live measurements under hw_lock.",

@@ -793,4 +793,19 @@ if(ZWAAN_BUILD_TESTS)
         target_link_libraries(test_zwaan_glm_ownership PRIVATE pthread)
     endif()
 # [Z10F-W4-NATIVE-EXT-END]
+    add_executable(test_zwaan_john6666_regressions "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_john6666_regressions.cpp")
+    target_include_directories(test_zwaan_john6666_regressions PRIVATE
+        "${ZWAAN_REPO_ROOT}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_john6666_regressions PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_john6666_regressions PRIVATE zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_john6666_regressions PRIVATE ${ZWAAN_WARN_FLAGS} -pthread)
+    endif()
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(test_zwaan_john6666_regressions PRIVATE pthread)
+    endif()
 endif()

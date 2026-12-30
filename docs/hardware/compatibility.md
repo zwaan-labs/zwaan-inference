@@ -87,6 +87,8 @@ Tracked here per project Issue Closure Policy (`2026-12-30`) after retiring hard
 | Multi-GPU physical execution (`zwaan_mgpu_*`) | `#30`, `#42` | `NOT TESTED` | `VERIFIED_SYNTHETIC` only; use `tools/validation/z9_external_hw_kit.py` |
 | Unreleased/unacquired real GGUFs (`phi3`, `phimoe`, `mistral3`, `openai-moe`, `MXFP4`, `deepseek32/4/41`, `glm-dsa/5-next`, `kimi-k3/k31`, `inkling2*`, clean `plamo2`, `bitnet-b1.58`, `Qwen3-Next`) | `#26`, `#27`, `#51`–`#55` | `VERIFIED_SYNTHETIC` | Synthetic contract parity only; differential `1579b02` runs pending released GGUFs |
 | FerrousLLM Linux/Windows runtime comparison (`src/tiered.rs`) | `#72` | `NOT TESTED` | Static source study complete; Win32-only loader |
+| Long-context (2K–64K) dense & hybrid recurrent state-reuse benchmark sweep | `#39` | `NOT TESTED` | Harness self-test and unit tests verified (`tools/bench/state_reuse_and_benny_suite.py`); physical GPU sweep pending combined campaign |
+| Split-tier pinned-host alias (`cpu_pin_alias_buf_`), async prefill H2D streams, and pre-bound `gallocr` skip (`O6–O7`) | PR `#138` | `NOT TESTED` | CPU parity, negative allowlist/cancel/teardown checks, and 3/3 ASan+UBSan verified; physical CUDA/HIP/Metal/Vulkan `compute-sanitizer` (`memcheck`/`initcheck`) pending combined campaign |
 
 ## Reporting Your Hardware (Zero Telemetry)
 

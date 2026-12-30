@@ -78,7 +78,7 @@ def main():
             ref_env["LLAMA_ATTN_ROT_DISABLE"] = "1"
             nat_env["ZWAAN_KV_ROT_DISABLE"] = "1"
         subprocess.run(
-            [str(BIN / "argus_g3_ref_trace"), mpath, PROMPT_CSV, TURN2_CSV, str(steps), str(ngl), str(fa), kv, str(rdir)],
+            [str(BIN / "llama_oracle_trace"), mpath, PROMPT_CSV, TURN2_CSV, str(steps), str(ngl), str(fa), kv, str(rdir)],
             check=True, env=ref_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         subprocess.run(

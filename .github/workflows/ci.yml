@@ -40,7 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      reference_patch: ${{ steps.filter.outputs.reference_patch }}
+      oracle_build: ${{ steps.filter.outputs.oracle_build }}
       docs_only: ${{ steps.classify.outputs.docs_only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,12 +54,9 @@ jobs:
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           filters: |
-            reference_patch:
-              - 'integrations/llama.cpp/**'
-              - 'argus_cache/csrc/**'
-              - 'scripts/build_backend.sh'
-              - 'tests/cpp/test_ggml_decode_attention.cpp'
-              - 'tests/cpp/test_argus_adaptive_mtp.cpp'
+            oracle_build:
+              - 'tools/diff_diag/**'
+              - 'engine/cmake/ggml_substrate/**'
               - '.github/workflows/ci.yml'
       - id: classify
         env:
@@ -517,42 +514,50 @@ jobs:
           popd >/dev/null
           rm -rf /tmp/zwaan-wheel-ci-venv dist-wheel
 
-  llama-cpp-patch-build:
+  llama-oracle-compile:
     needs: [changes]
-    if: ((github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')) || needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') && (github.event_name == 'push' || needs.changes.outputs.reference_patch == 'true')
+    if: ((github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')) || needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') && (github.event_name == 'push' || needs.changes.outputs.oracle_build == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Fetch pinned llama.cpp and apply argus.patch
+      - name: Fetch unmodified pinned llama.cpp oracle (zero patches)
         run: |
           git init -q llama.cpp
           git -C llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git
           git -C llama.cpp fetch -q --depth 1 origin "$LLAMA_CPP_REV"
           git -C llama.cpp checkout -q FETCH_HEAD
-          git -C llama.cpp apply "$GITHUB_WORKSPACE/integrations/llama.cpp/argus.patch"
-      - name: Build reference llama-server (CPU portable AVX2)
+      - name: Build unmodified llama.cpp oracle libs (CPU portable AVX2)
         run: |
           cmake -S llama.cpp -B llama.cpp/build -DCMAKE_BUILD_TYPE=Release \
             -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF \
-            -DLLAMA_CURL=OFF -DARGUS_CORE_DIR="$GITHUB_WORKSPACE/argus_cache/csrc"
-          cmake --build llama.cpp/build --target llama-server -j4
-      - name: K1 decode attention & Adaptive MTP unit tests
+            -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
+          cmake --build llama.cpp/build --target llama -j4
+      - name: Compile-check unmodified differential oracle harnesses
         run: |
-          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Illama.cpp/include -Illama.cpp/ggml/include \
-            -isystem llama.cpp/ggml/src -Iargus_cache/csrc tests/cpp/test_ggml_decode_attention.cpp \
-            argus_cache/csrc/ggml_decode_attention.cpp -Lllama.cpp/build/bin -Wl,-rpath,llama.cpp/build/bin \
-            -lggml-base -lggml-cpu -lggml -o test_k1
-          ./test_k1
-          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Iargus_cache/csrc \
-            tests/cpp/test_argus_adaptive_mtp.cpp -o test_amtp
-          ./test_amtp
+          set -euo pipefail
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror \
+            -Illama.cpp/include -Illama.cpp/ggml/include \
+            tools/diff_diag/llama_oracle_diff_diag.cpp \
+            -Lllama.cpp/build/bin -Wl,-rpath,llama.cpp/build/bin \
+            -lllama -lggml -lggml-base -lggml-cpu -o /tmp/llama_oracle_diff_diag
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror \
+            -Illama.cpp/include -Illama.cpp/ggml/include \
+            tools/diff_diag/llama_oracle_tokenize.cpp \
+            -Lllama.cpp/build/bin -Wl,-rpath,llama.cpp/build/bin \
+            -lllama -lggml -lggml-base -lggml-cpu -o /tmp/llama_oracle_tokenize
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror \
+            -Illama.cpp/include -Illama.cpp/ggml/include \
+            tools/diff_diag/llama_oracle_trace.cpp \
+            -Lllama.cpp/build/bin -Wl,-rpath,llama.cpp/build/bin \
+            -lllama -lggml -lggml-base -lggml-cpu -o /tmp/llama_oracle_trace
+          echo "PASS: unmodified upstream llama.cpp oracle harnesses compiled cleanly"
 
   vulkan-compile:
     needs: [changes]
-    if: ((github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')) || needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') && (github.event_name == 'push' || needs.changes.outputs.reference_patch == 'true')
+    if: ((github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')) || needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') && (github.event_name == 'push' || needs.changes.outputs.oracle_build == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -563,19 +568,32 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libvulkan-dev glslc glslang-tools spirv-headers
-      - name: Fetch pinned llama.cpp & apply argus.patch
+      - name: Fetch unmodified isolated GGML substrate (zero libllama, zero patches)
         run: |
-          git init -q llama.cpp
-          git -C llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git
-          git -C llama.cpp fetch -q --depth 1 origin "$LLAMA_CPP_REV"
-          git -C llama.cpp checkout -q FETCH_HEAD
-          git -C llama.cpp apply "$GITHUB_WORKSPACE/integrations/llama.cpp/argus.patch"
-      - name: Compile-check reference backend (Vulkan portable AVX2 — compile-only)
+          git init -q ggml-substrate
+          git -C ggml-substrate remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C ggml-substrate fetch -q --depth 1 origin "$LLAMA_CPP_REV"
+          git -C ggml-substrate checkout -q FETCH_HEAD
+          rm -rf ggml-substrate/src ggml-substrate/include ggml-substrate/common ggml-substrate/tools ggml-substrate/examples
+      - name: Compile-check native GGML Vulkan plugin (compile-only; zero libllama)
         run: |
-          cmake -S llama.cpp -B llama.cpp/build-vulkan -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON \
-            -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF \
-            -DLLAMA_CURL=OFF -DARGUS_CORE_DIR="$GITHUB_WORKSPACE/argus_cache/csrc"
-          cmake --build llama.cpp/build-vulkan --target llama-server -j4
+          set -euo pipefail
+          cmake -S engine/cmake/ggml_substrate -B ggml-substrate/build-vulkan \
+            -DZWAAN_GGML_SRC_DIR="$PWD/ggml-substrate/ggml" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_VULKAN=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_OPENMP=OFF \
+            -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF
+          cmake --build ggml-substrate/build-vulkan -j4
+          VK_SO="$(find ggml-substrate/build-vulkan -name 'libggml-vulkan.so' | head -n1)"
+          test -n "$VK_SO" && test -f "$VK_SO"
+          if readelf -d "$VK_SO" | grep -q 'libllama'; then
+            echo "ERROR: libggml-vulkan.so must not depend on libllama" >&2
+            exit 1
+          fi
+          echo "PASS: native GGML Vulkan plugin compiled cleanly ($VK_SO; zero libllama, zero patches)"
 
   dependency-review:
     if: github.event_name == 'pull_request'
@@ -601,7 +619,7 @@ jobs:
       - rust-ci
       - native-independence
       - native-wheel-linux
-      - llama-cpp-patch-build
+      - llama-oracle-compile
       - vulkan-compile
       - dependency-review
     runs-on: ubuntu-latest
@@ -616,7 +634,7 @@ jobs:
       RES_RUST: ${{ needs.rust-ci.result }}
       RES_NATIVE: ${{ needs.native-independence.result }}
       RES_WHEEL: ${{ needs.native-wheel-linux.result }}
-      RES_PATCH: ${{ needs.llama-cpp-patch-build.result }}
+      RES_ORACLE: ${{ needs.llama-oracle-compile.result }}
       RES_VULKAN: ${{ needs.vulkan-compile.result }}
       RES_DEPREV: ${{ needs.dependency-review.result }}
     steps:
@@ -649,7 +667,7 @@ jobs:
             echo "FAIL: required job $name ended with status '$status' (intentional_docs_skip=$INTENTIONAL_DOCS_SKIP)" >&2
             exit 1
           done
-          for opt in "llama-cpp-patch-build:$RES_PATCH" "vulkan-compile:$RES_VULKAN" "dependency-review:$RES_DEPREV"; do
+          for opt in "llama-oracle-compile:$RES_ORACLE" "vulkan-compile:$RES_VULKAN" "dependency-review:$RES_DEPREV"; do
             name="${opt%%:*}"; status="${opt#*:}"
             echo "OPTIONAL  $name = $status"
             if [ "$status" != "success" ] && [ "$status" != "skipped" ]; then

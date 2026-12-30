@@ -44,7 +44,7 @@ static int32_t argmax(const float * logits, int32_t n) {
 
 int main(int argc, char ** argv) {
     if (argc < 9) {
-        std::cerr << "Usage: argus_g3_ref_trace <model> <prompt_csv> <turn2_csv> <n_steps> <ngl> <use_fa> <kv_type> <out_dir>\n";
+        std::cerr << "Usage: llama_oracle_trace <model> <prompt_csv> <turn2_csv> <n_steps> <ngl> <use_fa> <kv_type> <out_dir>\n";
         return 2;
     }
     const std::string model_path = argv[1];

@@ -3,7 +3,7 @@
 
 Compares standalone zero-libllama `zwaan_g3_native_diff` against:
   1. G2.6 golden intermediate tensors (all 24 layers + KV state + logits_step0)
-  2. Separate reference oracle `argus_g3_ref_trace` for 128-token free-running greedy,
+  2. Separate reference oracle `llama_oracle_trace` for 128-token free-running greedy,
      128-token teacher-forced logits, and Turn-2 multi-turn KV reuse across F16, Q4_0, Q4_K_M.
 """
 import json
@@ -113,7 +113,7 @@ def main():
 
         # Reference 128-token free-running + Turn-2 multi-turn trace
         ref_dir = WORK / f"ref_{key}"
-        run([str(BIN / "argus_g3_ref_trace"), mpath, PROMPT_CSV, TURN2_CSV, "128", "99", "1", "f16", str(ref_dir)])
+        run([str(BIN / "llama_oracle_trace"), mpath, PROMPT_CSV, TURN2_CSV, "128", "99", "1", "f16", str(ref_dir)])
         rtrace = json.loads((ref_dir / "trace.json").read_text())
         teacher_csv = ",".join(str(x) for x in rtrace["free_ids"])
 

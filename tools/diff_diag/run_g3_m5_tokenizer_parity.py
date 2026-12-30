@@ -2,7 +2,7 @@
 """Zwaan G3 M5 Tokenizer 100% Parity Verification Suite.
 
 Compares standalone zero-libllama `test_zwaan_g3_m5_tokenizer` against reference
-`argus_g3_ref_tokenize` across Turkish, English, Chinese, Unicode, Emoji, source code,
+`llama_oracle_tokenize` across Turkish, English, Chinese, Unicode, Emoji, source code,
 math, whitespace/newlines, special/added tokens, chat template boundaries, and streaming UTF-8.
 """
 import json
@@ -56,7 +56,7 @@ def main():
     nat_json = WORK / "native.json"
     ref_json = WORK / "ref.json"
     subprocess.run([str(NATIVE_BIN / "test_zwaan_g3_m5_tokenizer"), str(MODEL), str(corpus_file), str(nat_json)], check=True)
-    subprocess.run([str(BIN / "argus_g3_ref_tokenize"), str(MODEL), str(corpus_file), str(ref_json)], check=True)
+    subprocess.run([str(BIN / "llama_oracle_tokenize"), str(MODEL), str(corpus_file), str(ref_json)], check=True)
 
     nat = json.loads(nat_json.read_text())
     ref = json.loads(ref_json.read_text())

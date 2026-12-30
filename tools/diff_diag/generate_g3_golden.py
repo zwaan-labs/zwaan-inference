@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic G3 Golden Reference generator for Qwen2.5-0.5B-Instruct (G2.6).
 
-Runs `argus_diff_diag --g3-golden` over F16, Q4_0, and Q4_K_M variants on a fixed
+Runs `llama_oracle_diff_diag --g3-golden` over F16, Q4_0, and Q4_K_M variants on a fixed
 prompt, verifies every required forward-pass stage is captured (token IDs, embeddings,
 RMSNorm, Q/K/V projections, RoPE, attention, FFN, residuals, final norm, logits, KV state,
 greedy decode sequence), and emits a compact commit-safe JSON manifest (leaving raw .bin
@@ -124,7 +124,7 @@ def main() -> None:
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0:
-            raise RuntimeError(f"argus_diff_diag failed for {tag}:\n{res.stderr[-2000:]}")
+            raise RuntimeError(f"llama_oracle_diff_diag failed for {tag}:\n{res.stderr[-2000:]}")
 
         log_text = (out_dir / "tensor_log.txt").read_text(encoding="utf-8")
         missing_stages = [

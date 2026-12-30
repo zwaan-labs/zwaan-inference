@@ -36,7 +36,7 @@ static std::string json_escape(const std::string & s) {
 
 int main(int argc, char ** argv) {
     if (argc < 4) {
-        std::cerr << "Usage: argus_g3_ref_tokenize <model.gguf> <corpus_file> <out_json>\n";
+        std::cerr << "Usage: llama_oracle_tokenize <model.gguf> <corpus_file> <out_json>\n";
         return 2;
     }
     const std::string model_path  = argv[1];

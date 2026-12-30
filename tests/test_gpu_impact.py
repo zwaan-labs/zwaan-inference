@@ -612,3 +612,97 @@ def test_windows_cuda_cache_and_rust_manifest_canonicalize_lf_crlf(tmp_path: Pat
         expected_source_ref="refs/heads/main",
     )
     assert any("cargo_lock_sha256 mismatch" in e for e in errs)
+
+
+def test_classifier_matrix_docs_engine_rust_workflow_and_mixed() -> None:
+    # Markdown-only files anywhere (including component READMEs) are docs_only=True.
+    for path in (
+        "README.md",
+        "docs/guides/cli-python-http-reference.md",
+        "engine/README.md",
+        "rust/README.md",
+        "zwaan/README.md",
+        "org-profile-zwaan-labs/profile/README.md",
+    ):
+        r = classify_gpu_impact.classify_paths([path])
+        assert r["docs_only"] is True, path
+        assert r["gpu_validation_required"] is False, path
+
+    # Engine-only, Rust-only, workflow-only, and mixed changes must NOT be docs_only.
+    for paths in (
+        ["engine/src/zwaan_qwen2_eval.cpp"],
+        ["rust/crates/zwaan-engine-core/src/sampling.rs"],
+        ["rust/crates/zwaan-core/src/policy/mod.rs"],
+        ["zwaan/_native_loader.py"],
+        ["zwaan/_native_abi.py"],
+        [".github/workflows/ci.yml"],
+        ["engine/README.md", "engine/src/zwaan_sampling.cpp"],
+        ["docs/guides/a.md", "rust/Cargo.toml"],
+    ):
+        r = classify_gpu_impact.classify_paths(paths)
+        assert r["docs_only"] is False, paths
+        assert r["gpu_validation_required"] is True, paths
+
+
+def test_classifier_event_aware_git_diff_and_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = lambda *args: subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+    git("init", "-b", "main")
+    git("config", "user.email", "ci@example.invalid")
+    git("config", "user.name", "CI Test")
+
+    (repo / "engine").mkdir()
+    (repo / "engine" / "README.md").write_text("# Engine\n", encoding="utf-8")
+    (repo / "engine" / "foo.cpp").write_text("int x = 1;\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "base")
+    c_base = git("rev-parse", "HEAD")
+
+    (repo / "engine" / "README.md").write_text("# Engine updated\n", encoding="utf-8")
+    git("add", "engine/README.md")
+    git("commit", "-m", "docs only")
+    c_docs = git("rev-parse", "HEAD")
+
+    (repo / "engine" / "foo.cpp").write_text("int x = 2;\n", encoding="utf-8")
+    git("add", "engine/foo.cpp")
+    git("commit", "-m", "code change")
+    c_code = git("rev-parse", "HEAD")
+
+    monkeypatch.chdir(repo)
+
+    def run_cli(*argv: str) -> dict[str, object]:
+        out_json = tmp_path / "out.json"
+        rc = classify_gpu_impact.main([*argv, "--out", str(out_json)])
+        assert rc == 0
+        return json.loads(out_json.read_text(encoding="utf-8"))
+
+    # PR docs-only (3-dot)
+    pr_docs = run_cli("--event", "pull_request", "--ref", "refs/pull/1/merge", "--base", c_base, "--head", c_docs)
+    assert pr_docs["docs_only"] is True and pr_docs["gpu_validation_required"] is False
+
+    # PR mixed/code (3-dot)
+    pr_code = run_cli("--event", "pull_request", "--ref", "refs/pull/2/merge", "--base", c_base, "--head", c_code)
+    assert pr_code["docs_only"] is False and pr_code["gpu_validation_required"] is True
+
+    # main push docs-only (2-dot)
+    push_docs = run_cli("--event", "push", "--ref", "refs/heads/main", "--before", c_base, "--after", c_docs)
+    assert push_docs["docs_only"] is True and push_docs["gpu_validation_required"] is False
+
+    # main push code (2-dot)
+    push_code = run_cli("--event", "push", "--ref", "refs/heads/main", "--before", c_docs, "--after", c_code)
+    assert push_code["docs_only"] is False and push_code["gpu_validation_required"] is True
+
+    # Zero before SHA, tag push, workflow_dispatch, and unresolvable SHA MUST fail closed.
+    for bad_args in (
+        ("--event", "push", "--ref", "refs/heads/main", "--before", "0" * 40, "--after", c_docs),
+        ("--event", "push", "--ref", "refs/tags/v0.1.1", "--before", c_base, "--after", c_docs),
+        ("--event", "workflow_dispatch", "--ref", "refs/heads/main", "--before", c_base, "--after", c_docs),
+        ("--event", "push", "--ref", "refs/heads/main", "--before", "deadbeef" * 5, "--after", c_docs),
+        ("--event", "pull_request", "--ref", "refs/pull/3/merge", "--base", "", "--head", c_docs),
+    ):
+        res = run_cli(*bad_args)
+        assert res["docs_only"] is False, bad_args
+        assert res["gpu_validation_required"] is True, bad_args

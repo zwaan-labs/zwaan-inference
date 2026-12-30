@@ -480,7 +480,7 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Build native engine DLLs and verify 47-symbol C ABI / Win32 tests (Rust reused downstream)
+      - name: Build native engine DLLs and verify 47+57-symbol C ABI / Win32 tests (Rust reused downstream)
         env:
           ZWAAN_SKIP_RUST_BUILD: "1"
         shell: pwsh

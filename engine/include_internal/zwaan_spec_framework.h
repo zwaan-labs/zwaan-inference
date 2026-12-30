@@ -6,6 +6,7 @@
 
 #include "zwaan_admission.h"
 #include "zwaan_buffer_pool.h"
+#include "zwaan_internal_spec_abi.h"
 #include "zwaan_spec.h"
 #include "zwaan_spec_runner.h"
 
@@ -160,6 +161,11 @@ struct AdaptiveDecision {
 class AdaptiveSpecController {
 public:
     explicit AdaptiveSpecController(AdaptiveSpecConfig cfg = {});
+    ~AdaptiveSpecController();
+    AdaptiveSpecController(const AdaptiveSpecController &) = delete;
+    AdaptiveSpecController & operator=(const AdaptiveSpecController &) = delete;
+    AdaptiveSpecController(AdaptiveSpecController && other) noexcept;
+    AdaptiveSpecController & operator=(AdaptiveSpecController && other) noexcept;
 
     void set_admitted_methods(const std::vector<SpecMethodId> & methods);
     void set_method_enabled(SpecMethodId id, bool enabled);
@@ -176,59 +182,18 @@ public:
         const StepCostTelemetry & cost,
         bool                      from_composition = false);
 
-    double native_baseline_tok_s() const { return native_baseline_tps_; }
+    double native_baseline_tok_s() const;
     double bucket_ema_tok_s(SpecMethodId method, int32_t k) const;
-    uint64_t method_switches() const { return method_switches_; }
-    uint64_t fallback_events() const { return fallback_events_; }
-    bool     in_fallback_cooldown() const { return cooldown_remaining_ > 0; }
-    bool     composition_active() const { return composition_active_; }
-    SpecMethodId active_method() const { return active_method_; }
-    int32_t      active_k() const { return active_k_; }
+    uint64_t method_switches() const;
+    uint64_t fallback_events() const;
+    bool     in_fallback_cooldown() const;
+    bool     composition_active() const;
+    SpecMethodId active_method() const;
+    int32_t      active_k() const;
     void     reset_runtime();
 
 private:
-    struct BucketKey {
-        uint8_t method = 0;
-        int32_t k      = 0;
-        bool operator==(const BucketKey & o) const { return method == o.method && k == o.k; }
-    };
-    struct BucketKeyHash {
-        size_t operator()(const BucketKey & b) const {
-            return (static_cast<size_t>(b.method) << 16) ^ static_cast<size_t>(b.k * 2654435761u);
-        }
-    };
-    struct BucketStats {
-        double   ema_tok_s  = 0.0;
-        uint64_t steps      = 0;
-        uint64_t accepted   = 0;
-        uint64_t proposed   = 0;
-    };
-
-    void maybe_advance_window(uint64_t emitted, uint64_t step_us, bool is_composed, bool is_spec);
-
-    AdaptiveSpecConfig cfg_{};
-    std::vector<SpecMethodId> admitted_;
-    std::unordered_map<BucketKey, BucketStats, BucketKeyHash> buckets_;
-    BucketStats comp_stats_{};
-
-    SpecMethodId active_method_ = SpecMethodId::None;
-    int32_t      active_k_      = 0;
-    double       native_baseline_tps_ = 0.0;
-    uint64_t     native_steps_  = 0;
-
-    uint64_t     win_tokens_        = 0;
-    uint64_t     win_us_            = 0;
-    uint32_t     regress_wins_      = 0;
-    uint32_t     switch_wins_       = 0;
-    uint32_t     comp_wins_         = 0;
-    uint32_t     comp_drop_wins_    = 0;
-    SpecMethodId pending_method_    = SpecMethodId::None;
-    int32_t      pending_k_         = 0;
-    uint32_t     cooldown_remaining_ = 0;
-    uint32_t     tokens_since_explore_ = 0;
-    bool         composition_active_ = false;
-    uint64_t     method_switches_   = 0;
-    uint64_t     fallback_events_   = 0;
+    zwaan_internal_spec_controller_t * handle_ = nullptr;
 };
 
 // Shared admission helper mapping draft bytes into ZwaanResourceBudget.

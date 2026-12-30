@@ -3,6 +3,7 @@
 
 #include "zwaan_spec_ngram.h"
 #include "zwaan_spec_framework.h"
+#include "zwaan_internal_spec_abi.h"
 #include "zwaan_native_abi_internal.h"
 
 #include <algorithm>
@@ -16,7 +17,6 @@ namespace zwaan::native::spec {
 
 namespace {
 
-constexpr int32_t kMaxNgram    = 16;
 constexpr int32_t kMaxDraft    = 32;
 constexpr size_t  kDefWindow   = 4096u;
 
@@ -70,15 +70,13 @@ bool greedy_argmax_view(
 } // namespace
 
 bool validate_ngram_params(const zwaan_spec_ngram_params_t & p, std::string & err_out) {
-    if (p.n_gram_min < 1 || p.n_gram_max < p.n_gram_min || p.n_gram_max > kMaxNgram) {
-        err_out = "invalid n_gram range (require 1 <= n_gram_min <= n_gram_max <= 16)";
-        return false;
+    char err_buf[256]{};
+    if (zwaan_internal_spec_validate_ngram_params(
+            p.n_gram_min, p.n_gram_max, p.max_draft_tokens, err_buf, sizeof(err_buf)) != 0u) {
+        return true;
     }
-    if (p.max_draft_tokens < 1 || p.max_draft_tokens > kMaxDraft) {
-        err_out = "invalid max_draft_tokens (require 1 <= max_draft_tokens <= 32)";
-        return false;
-    }
-    return true;
+    err_out = err_buf[0] ? err_buf : "invalid n-gram parameters";
+    return false;
 }
 
 size_t ngram_draft_tokens(
@@ -87,35 +85,10 @@ size_t ngram_draft_tokens(
         const zwaan_spec_ngram_params_t & p,
         zwaan_token_t *                   out_draft,
         size_t                            out_draft_cap) {
-    if (!p.enabled || !history || !out_draft || out_draft_cap == 0) {
-        return 0;
-    }
-    const size_t max_k = std::min<size_t>(out_draft_cap, static_cast<size_t>(p.max_draft_tokens));
-    const size_t win   = (p.max_lookup_window > 0) ? p.max_lookup_window : kDefWindow;
-    const size_t search_start = (history_len > win) ? (history_len - win) : 0u;
-
-    for (int32_t n = p.n_gram_max; n >= p.n_gram_min; --n) {
-        const size_t nu = static_cast<size_t>(n);
-        if (history_len <= nu) { continue; }
-        const size_t needle_pos = history_len - nu;
-        // Scan backwards from needle_pos - 1 so the most recent matching context wins.
-        // Require at least 1 continuation token strictly before history_len (pos + nu < history_len).
-        if (needle_pos == 0) { continue; }
-        size_t pos = needle_pos - 1;
-        for (;;) {
-            if (pos < search_start) { break; }
-            if (pos + nu < history_len &&
-                std::memcmp(history + pos, history + needle_pos, nu * sizeof(zwaan_token_t)) == 0) {
-                const size_t avail = history_len - (pos + nu);
-                const size_t take  = std::min<size_t>(max_k, avail);
-                std::memcpy(out_draft, history + pos + nu, take * sizeof(zwaan_token_t));
-                return take;
-            }
-            if (pos == 0) { break; }
-            --pos;
-        }
-    }
-    return 0;
+    return zwaan_internal_spec_ngram_draft_tokens(
+        history, history_len, p.enabled ? 1u : 0u,
+        p.n_gram_min, p.n_gram_max, p.max_draft_tokens, p.max_lookup_window,
+        out_draft, out_draft_cap);
 }
 
 zwaan_status_t ngram_generate(

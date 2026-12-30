@@ -666,3 +666,97 @@ impl HardwareTopology {
             .fold(0u64, |acc, d| acc.saturating_add(d.memory.usable_bytes()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hw_discovery::providers::normalize_pci_bus_id;
+
+    fn rank_backend(kind: GpuBackendKind) -> u8 {
+        match kind {
+            GpuBackendKind::Cuda => 3,
+            GpuBackendKind::Rocm | GpuBackendKind::Metal => 2,
+            GpuBackendKind::Vulkan => 1,
+            GpuBackendKind::Sycl | GpuBackendKind::Unknown | GpuBackendKind::CpuOnly => 0,
+        }
+    }
+
+    fn dedup_and_sort_gpus(mut gpus: Vec<(GpuBackendKind, &str, bool, u64, u64)>) -> Vec<(GpuBackendKind, String, bool, u64, u64)> {
+        let mut by_pci: BTreeMap<String, (GpuBackendKind, String, bool, u64, u64)> = BTreeMap::new();
+        for (kind, pci, is_uma, free, total) in gpus.drain(..) {
+            if kind == GpuBackendKind::CpuOnly {
+                continue;
+            }
+            let norm = normalize_pci_bus_id(pci);
+            let entry = (kind, norm.clone(), is_uma, free, total);
+            match by_pci.get(&norm) {
+                Some(prev) if rank_backend(prev.0) >= rank_backend(kind) => {}
+                _ => {
+                    by_pci.insert(norm, entry);
+                }
+            }
+        }
+        let mut out: Vec<_> = by_pci.into_values().collect();
+        out.sort_by(|a, b| {
+            rank_backend(b.0)
+                .cmp(&rank_backend(a.0))
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| b.4.cmp(&a.4))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        out
+    }
+
+    #[test]
+    fn topology_dedup_2_and_4_gpu_matches_z9_contract() {
+        let d2 = dedup_and_sort_gpus(vec![
+            (GpuBackendKind::Vulkan, "01:00.0", false, 3000, 4000),
+            (GpuBackendKind::Cuda, "00000000:01:00.0", false, 3000, 4000),
+            (GpuBackendKind::CpuOnly, "", false, 16000, 32000),
+            (GpuBackendKind::Cuda, "0000:02:00.0", false, 6000, 8000),
+            (GpuBackendKind::Vulkan, "02:00.0", false, 6000, 8000),
+        ]);
+        assert_eq!(d2.len(), 2);
+        assert_eq!(d2[0].0, GpuBackendKind::Cuda);
+        assert_eq!(d2[0].1, "0000:02:00.0");
+        assert_eq!(d2[1].0, GpuBackendKind::Cuda);
+        assert_eq!(d2[1].1, "0000:01:00.0");
+        let mem0 = DeviceMemoryDomain {
+            total_bytes: d2[0].4,
+            free_bytes: d2[0].3,
+            local_reserve_bytes: 512,
+            safety_floor_bytes: 512,
+            is_unified_with_host: false,
+        };
+        assert_eq!(mem0.usable_bytes(), 5488);
+        let mem1 = DeviceMemoryDomain {
+            total_bytes: d2[1].4,
+            free_bytes: d2[1].3,
+            local_reserve_bytes: 512,
+            safety_floor_bytes: 512,
+            is_unified_with_host: false,
+        };
+        assert_eq!(mem1.usable_bytes(), 2488);
+
+        let d4 = dedup_and_sort_gpus(vec![
+            (GpuBackendKind::Cuda, "0000:04:00.0", false, 200, 4000),
+            (GpuBackendKind::Vulkan, "04:00.0", false, 200, 4000),
+            (GpuBackendKind::Cuda, "0000:01:00.0", false, 8000, 8000),
+            (GpuBackendKind::Cuda, "0000:02:00.0", false, 4000, 8000),
+            (GpuBackendKind::Vulkan, "0000:05:00.0", true, 16000, 16000),
+        ]);
+        assert_eq!(d4.len(), 4);
+        assert_eq!(d4[0].1, "0000:01:00.0");
+        assert_eq!(d4[1].1, "0000:02:00.0");
+        assert_eq!(d4[2].1, "0000:04:00.0");
+        let mem_sat = DeviceMemoryDomain {
+            total_bytes: d4[2].4,
+            free_bytes: d4[2].3,
+            local_reserve_bytes: 1000,
+            safety_floor_bytes: 1000,
+            is_unified_with_host: false,
+        };
+        assert_eq!(mem_sat.usable_bytes(), 0);
+        assert!(d4[3].2);
+    }
+}

@@ -1,10 +1,11 @@
 // Z10F Section 4 (C1b) — General Engram & Async Memory I/O Verification Suite.
 //
-// Exercises REAL production plan_joint_host_vram_tiers(), validate_engram_shard_spans(),
+// Exercises REAL production validate_engram_shard_spans(),
 // map_logical_range_to_requests(), PleStorageTable (Tier 1 RAM-head + Tier 2 CLOCK +
 // multi-shard cross-boundary rows + external GGUF + pressure demotion),
 // EngramTableManager, EngramIoRing (bounded tickets, priority, cancel/drain, zero UAF),
 // and fail-closed overflow/bounds/short-read/metadata-mismatch guards.
+// Joint tier planner tests moved to Rust `zwaan-core::policy::engram_budget`.
 // Zero llama.cpp dependencies, zero mandatory liburing dependency.
 
 #include "zwaan_engram_io_ring.h"
@@ -97,103 +98,6 @@ void write_external_engram_gguf(const std::string & path, const char * tname,
     CHECK(gguf_write_to_file(gctx, path.c_str(), false));
     gguf_free(gctx);
     ggml_free(ctx);
-}
-
-void test_joint_tier_planner() {
-    // 1. RAM-rich -> RamResident + optional VRAM Tier 0 ONLY after EC demand satisfied.
-    {
-        EngramTierInput in{};
-        in.host_mem.mem_total_bytes = 64 * kGiB;
-        in.host_mem.mem_available_bytes = 56 * kGiB;
-        in.free_vram_bytes = 12 * kGiB;
-        in.total_vram_bytes = 16 * kGiB;
-        in.vram_non_ec_required_bytes = 4 * kGiB;
-        in.expert_cache_demand_bytes = 6 * kGiB;
-        in.engram_table_bytes = 1 * kGiB;
-        in.gpu_supports_raw_quant = true;
-        auto p = plan_joint_host_vram_tiers(in);
-        CHECK(p.policy == PleResidencyPolicy::RamResident);
-        CHECK(p.ram_head_bytes == 1 * kGiB);
-        CHECK(p.vram_expert_cache_bytes == 6 * kGiB);
-        CHECK(p.vram_engram_hot_bytes == 1 * kGiB); // min(surplus/2=1G, table=1G)
-
-        // When ExpertCache is NOT fully served, Tier 0 stays strictly 0.
-        in.expert_cache_demand_bytes = 10 * kGiB;
-        auto p_ec = plan_joint_host_vram_tiers(in);
-        CHECK(p_ec.vram_expert_cache_bytes == 8 * kGiB);
-        CHECK(p_ec.vram_engram_hot_bytes == 0u);
-
-        // When backend lacks raw-quant gather, Tier 0 stays strictly 0.
-        in.expert_cache_demand_bytes = 6 * kGiB;
-        in.gpu_supports_raw_quant = false;
-        CHECK(plan_joint_host_vram_tiers(in).vram_engram_hot_bytes == 0u);
-    }
-
-    // 2. Partial RAM -> RAM-head + SSD-tail split.
-    {
-        EngramTierInput in{};
-        in.host_mem.mem_total_bytes = 32 * kGiB;
-        in.host_mem.mem_available_bytes = 24 * kGiB;
-        in.moe_expert_host_bytes = 12 * kGiB;
-        in.engram_table_bytes = 11 * kGiB;
-        in.ring_slab_bytes = 8 * kMiB;
-        auto p = plan_joint_host_vram_tiers(in);
-        CHECK(p.policy == PleResidencyPolicy::StorageBackedBoundedCache);
-        CHECK(p.ram_head_bytes > 0 && p.ram_head_bytes < in.engram_table_bytes);
-        CHECK(p.ssd_cache_bytes >= 64 * kMiB && p.ssd_cache_bytes <= 512 * kMiB);
-        CHECK(!p.swap_blocked_tier1 && !p.major_fault_demoted);
-    }
-
-    // 3. Swap / zram / Win32 commit / PSI / major-fault guards block Tier 1 cleanly.
-    auto check_tier1_blocked = [](EngramTierInput in, bool expect_swap_blk, bool expect_mf) {
-        in.moe_expert_host_bytes = 4 * kGiB;
-        in.engram_table_bytes = 20 * kGiB;
-        auto p = plan_joint_host_vram_tiers(in);
-        CHECK(p.ram_head_bytes == 0u);
-        if (expect_swap_blk) { CHECK(p.swap_blocked_tier1); }
-        if (expect_mf) { CHECK(p.major_fault_demoted); }
-    };
-    {
-        EngramTierInput z{}; z.host_mem.mem_total_bytes = 32 * kGiB; z.host_mem.mem_available_bytes = 24 * kGiB;
-        z.host_mem.zram_compr_bytes = 9 * kGiB;
-        check_tier1_blocked(z, true, false);
-    }
-    {
-        EngramTierInput s{}; s.host_mem.mem_total_bytes = 32 * kGiB; s.host_mem.mem_available_bytes = 24 * kGiB;
-        s.host_mem.swap_breakdown_available = true;
-        s.host_mem.disk_swap_total_bytes = 4 * kGiB; s.host_mem.disk_swap_free_bytes = 256 * kMiB;
-        check_tier1_blocked(s, true, false);
-    }
-    {
-        EngramTierInput w{}; w.host_mem.mem_total_bytes = 32 * kGiB; w.host_mem.mem_available_bytes = 24 * kGiB;
-        w.host_mem.win_commit_limit_bytes = 32 * kGiB; w.host_mem.win_commit_avail_bytes = 512 * kMiB;
-        check_tier1_blocked(w, true, false);
-    }
-    {
-        EngramTierInput m{}; m.host_mem.mem_total_bytes = 32 * kGiB; m.host_mem.mem_available_bytes = 24 * kGiB;
-        m.major_faults_delta = 2048; m.major_faults_demote_thresh = 1024;
-        check_tier1_blocked(m, false, true);
-    }
-
-    // 4. Critical pressure zeroes both Tier 1 and Tier 2; Elevated shrinks Tier 2.
-    {
-        EngramTierInput in{};
-        in.host_mem.mem_total_bytes = 32 * kGiB;
-        in.host_mem.mem_available_bytes = 24 * kGiB;
-        in.moe_expert_host_bytes = 4 * kGiB;
-        in.engram_table_bytes = 24 * kGiB;
-        in.has_active_pressure_override = true;
-        in.pressure_override = ZWAAN_PRESSURE_NORMAL;
-        const auto pn = plan_joint_host_vram_tiers(in);
-        in.pressure_override = ZWAAN_PRESSURE_ELEVATED;
-        const auto pe = plan_joint_host_vram_tiers(in);
-        in.pressure_override = ZWAAN_PRESSURE_CRITICAL;
-        const auto pc = plan_joint_host_vram_tiers(in);
-        CHECK(pn.policy == PleResidencyPolicy::StorageBackedBoundedCache && pn.ram_head_bytes > 0u);
-        CHECK(pe.ram_head_bytes == 0u && pe.ssd_cache_bytes > 0u && pe.ssd_cache_bytes < pn.ssd_cache_bytes);
-        CHECK(pc.ram_head_bytes == 0u && pc.ssd_cache_bytes == 0u);
-    }
-    std::puts("  [joint-tier-planner] OK");
 }
 
 void test_multi_shard_cross_boundary_and_tiers(const ScopedTempDir & tmp) {
@@ -400,7 +304,6 @@ void test_engram_io_ring_ticket_lifecycle(const ScopedTempDir & tmp) {
 
 int main() {
     ScopedTempDir tmp;
-    test_joint_tier_planner();
     test_multi_shard_cross_boundary_and_tiers(tmp);
     test_external_gguf_aliases_and_manager(tmp);
     test_engram_io_ring_ticket_lifecycle(tmp);

@@ -1,8 +1,7 @@
 #pragma once
-// Zwaan Native Multi-GPU Topology Discovery & Directional Peer Matrix (Z9.3).
+// Zwaan Native Multi-GPU Peer Matrix & Transfer Device Types (Z9.3).
 //
-// Reuses zwaan_dedup_physical_gpus() and zwaan_backend_classify_dev() from zwaan_backend.h so
-// multi-backend views (e.g. CUDA0 + Vulkan0) of the same physical PCI GPU are never double-counted.
+// Device discovery/deduplication/ranking is canonical in Rust (`zwaan-core::distributed::topology`).
 // Never infers P2P/NVLink capability from device names; direct P2P requires an explicit probe.
 
 #include "ggml-backend.h"
@@ -77,18 +76,5 @@ MgpuPeerMatrix build_peer_matrix(
     const std::vector<MgpuDeviceInfo> & devices,
     MgpuPeerProbeFn                     probe_fn = nullptr,
     void *                              ctx      = nullptr);
-
-// Pure candidate-to-device builder (deduplicates via zwaan_dedup_physical_gpus and sorts
-// deterministically by capability rank, free_mem, total_mem, normalized PCI bus ID, orig_index).
-std::vector<MgpuDeviceInfo> build_mgpu_devices_from_candidates(
-    const std::vector<ZwaanBackendCandidate> & candidates,
-    const std::vector<ggml_backend_dev_t> &    devs_by_orig_index,
-    uint64_t                                   default_reserve_bytes);
-
-// Enumerate unique physical GPUs across registered GGML backends in deterministic capability order.
-std::vector<MgpuDeviceInfo> enumerate_mgpu_devices(uint64_t default_reserve_bytes = 0);
-
-// Returns true when zero or one physical GPU is present (bypass multi-GPU staging overhead).
-bool is_single_gpu_fast_path(const std::vector<MgpuDeviceInfo> & devices);
 
 } // namespace zwaan::native

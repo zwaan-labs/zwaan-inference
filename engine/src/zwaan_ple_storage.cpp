@@ -1,7 +1,7 @@
 // Zwaan PLE / Engram Multi-Shard Storage Table & Registry (Z6.5 / Z10F C1b).
 //
 // Cache/residency/Tier-1 RAM-head live in zwaan_ple_cache.cpp.
-// Joint VRAM+RAM budget planner lives in zwaan_engram_budget.cpp.
+// Joint VRAM+RAM budget planner is canonical in Rust zwaan-core::policy::engram_budget.
 // Zero llama.cpp dependencies and zero ggml.h exposure.
 
 #include "zwaan_ple_storage.h"

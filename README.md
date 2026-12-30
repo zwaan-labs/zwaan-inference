@@ -17,13 +17,13 @@
 
 ---
 
-Zwaan Inference runs GGUF models natively with **zero `libllama` and zero `libgomp` dependencies** over unmodified upstream GGML `1579b02` (`0` GGML patches). It pairs a **Rust control plane** (`zwaan` CLI, `zwaand` OpenAI-compatible daemon, Z3 continuous-batching scheduler) with a **C++17 execution engine** behind a frozen **C99 ABI v1** (`47` core symbols + `57` optional extension symbols) and a **stdlib-only Python SDK**. *Apache-2.0 core — zero telemetry.*
+Zwaan Inference lets you run larger GGUF models on limited hardware by adapting placement and execution to the CPU, GPU, and memory actually available on your machine. It performs native inference directly over GGML without relying on `llama.cpp` (`libllama`) as the execution engine, pairing a Rust CLI and OpenAI-compatible daemon (`zwaan`, `zwaand`) with a C++17 runtime and a zero-dependency Python SDK. See [Architecture](docs/architecture/README.md) for C99 ABI, scheduler, and GGML substrate details. *Apache-2.0 core — zero telemetry.*
 
 ## Why Zwaan?
 
-- **Dynamic hardware-aware planning:** Probes GPU topology (with PCI bus deduplication), VRAM, RAM, swap, cgroup limits, and Linux PSI before allocating memory, rejecting impossible plans explicitly instead of crashing mid-load.
-- **Native execution control:** Owns its C99 ABI, read-only GGUF v2/v3 loader, buffer pool, contiguous and opt-in paged KV cache, tokenizer, and scheduling lifecycle over GGML as a swappable compute substrate.
-- **Low-VRAM heterogeneous memory:** Targets consumer 4–8 GB GPUs alongside larger accelerators with lazy logits (`n_outputs = 1`), GPU greedy argmax, quantized KV rotation, and opt-in MoE caching and streaming modules.
+- **Hardware-aware memory planning:** Reads GPU topology (with PCI bus deduplication), VRAM, RAM, swap, cgroup limits, and Linux PSI before allocating memory. Plans that will not fit are rejected upfront with a reason instead of crashing mid-load.
+- **Native execution without `libllama`:** Owns its C99 ABI, read-only GGUF v2/v3 loader, buffer pool, contiguous and opt-in paged KV cache, tokenizer, and scheduling lifecycle over unmodified GGML.
+- **Built for constrained GPUs:** Targets 4–8 GB consumer GPUs alongside larger accelerators using lazy logits (`n_outputs = 1`), GPU greedy argmax, quantized KV rotation, and opt-in MoE caching and streaming modules.
 
 ## Performance Highlights
 
@@ -31,17 +31,17 @@ Zwaan Inference runs GGUF models natively with **zero `libllama` and zero `libgo
   <img src="assets/branding/benchmark-overview.svg" alt="Zwaan Native vs Vanilla llama.cpp 1579b02 Decode Throughput and Peak VRAM chart">
 </p>
 
-Matched warm medians (`gen=64`) on the **native engine** (zero `libllama`) vs. unmodified upstream **`llama.cpp 1579b02`**:
+Matched medians (`gen=64`; warm and cold runs labeled per row) comparing Zwaan's **native engine** (zero `libllama`) against unmodified upstream **`llama.cpp 1579b02`**:
 
-| Hardware | Model & Quant | Context (`n_ctx/pp/gen`) | Zwaan Decode | Upstream `1579b02` | Peak VRAM (Van → Zwaan) |
+| Hardware | Model & Quant | Context (`n_ctx/pp/gen`) | Zwaan Decode | Upstream `1579b02` | Peak VRAM (`1579b02` → Zwaan) |
 | --- | --- | --- | ---: | ---: | ---: |
-| RTX 3050 Ti `4 GB` (SM 8.6) | `Qwen2.5-0.5B-Instruct` `Q4_0` | `2048 / 256 / 64` (warm, `n=5`) | **`331.8 tok/s`** | `297.5 tok/s` (`+11.5%`) | `676` → **`408 MiB`** |
-| RTX 3050 Ti `4 GB` (SM 8.6) | `Qwen2.5-0.5B-Instruct` `Q4_K_M` | `2048 / 256 / 64` (warm, `n=5`) | **`291.9 tok/s`** | `266.4 tok/s` (`+9.5%`) | `718` → **`450 MiB`** |
-| RTX 3050 Ti `4 GB` (SM 8.6) | `Qwen2.5-0.5B-Instruct` `Q4_K_M` | `2048 / 256 / 64` (**cold**, `n=5`) | **`263.6 tok/s`** | `254.0 tok/s` (`+3.8%`) | `718` → **`450 MiB`** |
 | Tesla T4 `16 GB` (SM 7.5, Colab) | `Gemma-4-26B` `Q4_0` | `2048 / 256 / 64` (warm, `n=3`) | **`20.86 tok/s`** | `12.80` (`oo=0`) / `14.27` (`oo=1`) | — |
 | Tesla T4 `16 GB` (SM 7.5, Colab) | `Qwen4-35B-A3B` `UD-Q4_K_XL` | `8192 / 512 / 64` (warm, `n=3`) | **`20.15 tok/s`** | `14.33` (`oo=0`) / `15.76` (`oo=1`) | — |
+| RTX 3050 Ti `4 GB` (SM 8.6) | `Qwen2.5-0.5B-Instruct` `Q4_0` | `2048 / 256 / 64` (warm, `n=5`) | **`331.8 tok/s`** (`+11.5%` vs. `1579b02`) | `297.5 tok/s` | `676` → **`408 MiB`** |
+| RTX 3050 Ti `4 GB` (SM 8.6) | `Qwen2.5-0.5B-Instruct` `Q4_K_M` | `2048 / 256 / 64` (warm, `n=5`) | **`291.9 tok/s`** (`+9.5%` vs. `1579b02`) | `266.4 tok/s` | `718` → **`450 MiB`** |
+| RTX 3050 Ti `4 GB` (SM 8.6) | `Qwen2.5-0.5B-Instruct` `Q4_K_M` | `2048 / 256 / 64` (**cold**, `n=5`) | **`263.6 tok/s`** (`+3.8%` vs. `1579b02`) | `254.0 tok/s` | `718` → **`450 MiB`** |
 
-**Scope & trade-offs:** Dense results cover `Qwen2.5-0.5B-Instruct` on RTX 3050 Ti vs. `1579b02` only — not a general claim over `llama.cpp`. First-call warm prefill trails vanilla by `3.7%–11.9%` (`~4–14 ms` cuBLAS/VMM init); cold prefill trails due to lazy CPU `token_embd` mmap faulting (combined cold `load + TTFT` is `-4.0%` faster). The `~268 MiB` VRAM delta stems from reserving `n_outputs = 1` logits instead of `n_ubatch = 512` and scales with `n_vocab`. Full tables, cold/warm splits, parity caveats, and historical patched-reference results live in [Performance & Benchmarks](docs/benchmarks/README.md).
+**Scope, parity & trade-offs:** MoE rows cover Tesla T4 (`16 GB`, SM 7.5) vs. `llama.cpp 1579b02` (`oo=0`/`oo=1` = `--op-offload` off/on) with `64/64` exact cold-vs-warm parity on both shown configs; dense rows cover `Qwen2.5-0.5B-Instruct` on RTX 3050 Ti (`4 GB`, SM 8.6) vs. `1579b02` with exact greedy hash parity (`7/7` on the charted runs). None of these rows is a general speedup claim over `llama.cpp`. On `Qwen2.5-0.5B`, first-call warm prefill trails `1579b02` by `3.7%–11.9%` (`~4–14 ms` cuBLAS/VMM init), and cold prefill trails due to lazy CPU `token_embd` mmap faulting, while combined cold `load + TTFT` is `4.0%` lower than `1579b02` (`1,508.2` vs. `1,571.1 ms`). The `~268 MiB` VRAM drop comes from reserving `n_outputs = 1` logits instead of `n_ubatch = 512` and scales with `n_vocab`. Full tables, cold/warm splits, parity caveats, and historical patched-reference baselines live in [Performance & Benchmarks](docs/benchmarks/README.md).
 
 ## Quick Start
 
@@ -51,7 +51,7 @@ Matched warm medians (`gen=64`) on the **native engine** (zero `libllama`) vs. u
 # CPU-only native wheel (zero libllama, zero libgomp, zero Python deps)
 pip install --pre "zwaan-inference==0.1.1a1"
 
-# With disjoint CUDA 12.8 backend plugin (requires system CUDA 12.8 runtime or nvidia-*-cu12)
+# With disjoint CUDA 12.8 plugin (installs zwaan-inference-cuda==0.1.1a1 + NVIDIA CUDA 12 runtime wheels)
 pip install --pre "zwaan-inference[cuda]==0.1.1a1"
 
 zwaan plan --model /path/to/qwen2.5-0.5b-instruct-q4_k_m.gguf
@@ -90,10 +90,10 @@ For Windows portable ZIPs, experimental macOS tarballs, or source builds, see [G
 | **Physically Verified** | Linux `x86_64` CPU (AVX2/AVX-512), Linux NVIDIA CUDA — RTX 3050 Ti SM 8.6 *(Z10-F/`v0.1.1-alpha.1` not re-run locally)* and Tesla T4 SM 7.5 *(Colab CUDA `13.0`)*; Windows `x86_64` CPU & SM 8.6 *(historical `v0.1.0-beta.2`, `Qwen2.5-0.5B` only)* |
 | **Hosted CI** | Windows `x86_64` CPU, macOS `arm64` CPU, macOS `x86_64` CPU *(no physical hardware sign-off)* |
 | **Compile-Only** | Windows `x86_64` CUDA 12.8 ZIP, macOS `arm64`/`x86_64` Metal, Linux CUDA L4 (SM 8.9) & A100 (SM 8.0), AMD ROCm/HIP |
-| **Experimental** | Intel Vulkan UMA (discovery verified), unsigned macOS `.tar.gz`, opt-in GLM Tier-B/C, synthetic multi-GPU & distributed |
-| **Unsupported** | Linux ARM64 prebuilt wheels, Windows/macOS PyPI wheels, NVIDIA Blackwell (SM 10.0/12.0), physical multi-GPU, QST |
+| **Experimental** | Intel Vulkan UMA (discovery verified), unsigned macOS `.tar.gz`, synthetic multi-GPU & distributed |
+| **Unsupported** | Linux ARM64 prebuilt wheels, Windows/macOS PyPI wheels, NVIDIA Blackwell (SM 10.0/12.0), physical multi-GPU |
 
-**Architecture registry vs. verified models:** [`compatibility-registry.json`](docs/architecture/compatibility-registry.json) tracks **`159` entries** (`45` `VERIFIED_REAL_MODEL`, `112` `VERIFIED_SYNTHETIC`, `2` `PARTIAL` [`gemma4-moe`, `plamo2`]). Do not confuse registry entries with physically tested checkpoints: **`56` real-model checkpoint records** span `45` CPU, `43` SM 7.5, and `7` SM 8.6 architectures (`metal`/`rocm`/`vulkan` are `HARDWARE_BLOCKED`). See [Hardware & Model Compatibility](docs/hardware/README.md) and [compatibility.md](docs/hardware/compatibility.md).
+**Architecture registry vs. verified models:** [`compatibility-registry.json`](docs/architecture/compatibility-registry.json) tracks **`159` entries** (`45` `VERIFIED_REAL_MODEL`, `112` `VERIFIED_SYNTHETIC`, `2` `PARTIAL` [`gemma4-moe`, `plamo2`]). Do not confuse registry entries with physically tested checkpoints: **`56` real-model checkpoint records** span `45` CPU, `43` SM 7.5, and `7` SM 8.6 architectures (`metal`/`rocm`/`vulkan` are `HARDWARE_BLOCKED`). Experimental and research-only `NO-GO` features (such as GLM Tier-B/C and QST) are listed separately under [Releases & Experimental Features](#releases--experimental-features). See [Hardware & Model Compatibility](docs/hardware/README.md) and [compatibility.md](docs/hardware/compatibility.md).
 
 ## Documentation
 
@@ -113,8 +113,8 @@ Start at the **[Documentation Hub (`docs/README.md`)](docs/README.md)**:
 - **Latest pre-release:** [`v0.1.1-alpha.1`](docs/releases/v0.1.1-alpha.1.md) — built on [`v0.1.0-beta.6`](docs/releases/v0.1.0-beta.6.md) (`0` GGML patches, frozen C99 ABI v1). Full history: [Release Notes](docs/releases/README.md) · [CHANGELOG.md](CHANGELOG.md) · [Roadmap](docs/roadmap/README.md).
 - **Opt-in experimental (default-OFF):**
   - **GLM Tier-B/C Elastic Memory ([ZAEF](docs/research/zaef/README.md)):** Enable with `enable_glm_elastic=true` or `ZWAAN_GLM_ELASTIC=1`. Verified on Tesla T4 only; carries disclosed trade-offs (`driver_vram_returned_bytes = 0`, `+46.0 MiB` peak VRAM at `n_ctx=512`, `-10.3%` committed tok/s on the OLMoE probe). No performance optimization is claimed.
-  - **Other opt-in flags:** Adaptive speculative decoding (`ZWAAN_SPEC_MODE_OFF`), `ExpertCacheMode::Off`, `ZWAAN_CPU_REPACK`, `Q4_0` KV cache, and `ZWAAN_ENABLE_IO_URING`. See [Configuration](docs/configuration/README.md).
-- **Excluded research (`NO-GO`):** **QST (Split-Tier Co-Execution)** stays research-only and is not compiled into the engine due to a confirmed CUDA `Q8_1` / CPU `Q8_K` seam.
+  - **Other opt-in controls (default-OFF):** MoE expert cache (`ZWAAN_EXPERT_CACHE_MODE=lfu|static`), adaptive speculative decoding (opt-in via the optional C extension ABI in [`include/zwaan_spec.h`](include/zwaan_spec.h) using `ZWAAN_SPEC_MODE_AUTO` or `ZWAAN_SPEC_MODE_FORCE`), `ZWAAN_CPU_REPACK`, `Q4_0` KV cache, and `ZWAAN_ENABLE_IO_URING`. See [Configuration](docs/configuration/README.md).
+- **Research-only / excluded (`NO-GO`):** **QST (Split-Tier Co-Execution)** stays research-only and is not compiled into the engine due to a confirmed CUDA `Q8_1` / CPU `Q8_K` mismatch.
 
 ## Community, Contributing & License
 

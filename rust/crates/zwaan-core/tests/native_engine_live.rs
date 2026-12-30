@@ -1,4 +1,4 @@
-//! Integration tests for `zwaan_core::engine` Rust RAII bindings over `libargus_engine.so`.
+//! Integration tests for `zwaan_core::engine` Rust RAII bindings over `libzwaan_native_engine.so`.
 //! Run live GPU tests with:
 //!   ZWAAN_LIVE_MODEL=scratch/models/gemma-4-E4B-it-Q4_K_M.gguf \
 //!     cargo test -p zwaan-core --test native_engine_live -- live_native_engine_lifecycle_cancel_and_concurrency --exact --ignored --nocapture
@@ -32,13 +32,9 @@ fn native_context_is_send_and_not_sync() {
 }
 
 fn required_reference_model() -> PathBuf {
-    let model = PathBuf::from(
-        std::env::var_os("ZWAAN_LIVE_MODEL")
-            .or_else(|| std::env::var_os("ARGUS_LIVE_MODEL"))
-            .expect(
-                "ZWAAN_LIVE_MODEL must point to a local GGUF when a reference live test is selected",
-            ),
-    );
+    let model = PathBuf::from(std::env::var_os("ZWAAN_LIVE_MODEL").expect(
+        "ZWAAN_LIVE_MODEL must point to a local GGUF when a reference live test is selected",
+    ));
     assert!(
         model.is_file(),
         "Model fixture missing: {}",
@@ -581,13 +577,10 @@ fn loaded_images_contain_libllama() -> bool {
 fn g3_native_engine_end_to_end_zero_libllama() {
     use zwaan_core::engine::EngineImplementation;
 
-    let model_path = PathBuf::from(
-        std::env::var_os("ZWAAN_G3_NATIVE_MODEL")
-            .or_else(|| std::env::var_os("ARGUS_G3_NATIVE_MODEL"))
-            .expect(
-                "ZWAAN_G3_NATIVE_MODEL must point to a local Qwen2 GGUF for the native live test",
-            ),
-    );
+    let model_path =
+        PathBuf::from(std::env::var_os("ZWAAN_G3_NATIVE_MODEL").expect(
+            "ZWAAN_G3_NATIVE_MODEL must point to a local Qwen2 GGUF for the native live test",
+        ));
     assert!(
         model_path.is_file(),
         "Model fixture missing: {}",

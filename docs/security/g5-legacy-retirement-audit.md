@@ -40,3 +40,24 @@
 1. **Phase A (Zero-risk cleanup, Z10-B.1+):** Migrate active `ARGUS_VOC_DIR` / `ARGUS_RS_GPU_OPT` callers and CLI help text to canonical `ZWAAN_*` names (with deprecation warnings during transition). Keep negative guards (`test_import_hygiene.py`, `build_native_wheel.py`, `build_windows_zip.py`, `build_macos_tarball.py`) permanently.
 2. **Phase B (Independent CI oracles):** Switch `ci.yml` `vulkan-compile` and `nightly.yml` `rocm-compile-only` to native `engine/cmake/ggml_substrate` builds (zero `argus.patch`) and replace `test_ggml_decode_attention` / `test_argus_adaptive_mtp` oracle jobs once native parity closes `#26`/`#27`/`#28`.
 3. **Phase C (Dedicated G5 PR `#43`, maintainer-approved):** Remove `include/argus_engine.h`, `engine/src/argus_abi_compat.cpp`, `engine/src/llama_ref_*`, `argus_cache/csrc/`, `integrations/llama.cpp/argus.patch`, `tests/test_native_libargus.py`, and `ARGUS_*` env/JSON fallbacks; update `MANIFEST.in` and `tools/packaging/verify_provenance.py`. Preserve Git history and all historical `docs/measurements/` unmodified.
+
+---
+
+## 4. Post-R5 Status Addendum (Rust-First Modernization R0–R5)
+
+Status updated following completion of the R0–R5 modernization series (targeting `v0.1.1-alpha.2` RC):
+
+- **Retired in R0–R5:**
+  - **R0:** Removed unused autotune, kernel dispatch, and unused multi-GPU topology paths; fixed extension ABI symbol count docs (`57`); decomposed oversized files below the 1,000-line ceiling; inventoried scattered environment variables.
+  - **R1–R2:** Unified policy, configuration, host PCG32 sampling, and stop-sequence/UTF-8 stream filtering inside Rust `zwaan-engine-core` staticlib; removed transitional C++ policy/sampling fallbacks.
+  - **R3:** Retired 6 obsolete C++ tokenizer/template files; canonical tokenizer and chat template handling live in `zwaan-engine-core`.
+  - **R4:** Migrated GGUF v2/v3 parsing, SafeTensors validation, FIPS 180-4 SHA-256, `ARGETRC` v1 trace parsing, and speculative/n-gram/DFlash2 header policy to `zwaan-engine-core`; removed `engine/src/zwaan_gguf_i2s.{h,cpp}` and final `#include "gguf.h"` usage in `engine/src/`; completed `57/57` extension C99 ABI bindings in `zwaan-core::ext_ffi`.
+  - **R5a:** Deleted `include/argus_engine.h` and `engine/src/argus_abi_compat.cpp`; replaced `ZWAAN_BUILD_LEGACY_ARGUS_LIBS` target generation in `engine/CMakeLists.txt` with a fail-closed `FATAL_ERROR` guard when set `ON`; removed obsolete `MANIFEST.in` / `verify_provenance.py` entries and added negative existence checks in `tests/test_import_hygiene.py`.
+  - **R5b:** Deleted 2 unreferenced Colab validation scripts (`tools/validation/colab_z10f_phase_d_spec_v2.py`, `tools/validation/colab_z10f_wave_b.py`); removed `ARGUS_LIVE_MODEL` / `ARGUS_G3_NATIVE_MODEL` test env fallbacks in `rust/crates/zwaan-core/tests/native_engine_live.rs` and `rust/crates/zwaand/tests/inprocess_integration.rs`.
+- **Still Oracle-Gated / Deprecation-Gated (Deferred to `v0.1.2-beta.1`):**
+  - `argus_cache/csrc/` (24 files), `integrations/llama.cpp/argus.patch`, `engine/src/llama_ref_{internal.h,lifecycle.cpp,exec.cpp}`, and `tests/test_native_libargus.py`.
+  - CI reference/oracle jobs: `.github/workflows/ci.yml` (`llama-cpp-patch-build`, `vulkan-compile`) and `.github/workflows/nightly.yml` (`rocm-compile-only`).
+  - `zwaand` `--engine subprocess` fallback (`supervisor.rs`, `chat_proxy.rs`, `command/*`, `vram_planner.rs`).
+  - 14 `tools/validation/colab_z10*.py` scripts transitively imported by `tests/test_colab_s1_harness.py`.
+  - `zwaan/_native_loader.py` discovery consolidation (held untouched pending open PR #131).
+  - Public `include/zwaan_engine.h` (`47` exports) and `include/zwaan_{encode,encdec,diffusion,mm,spec}.h` (`57` exports) remain frozen at C99 ABI `v1` (`SOVERSION 1`).

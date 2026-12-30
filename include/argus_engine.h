@@ -5,6 +5,7 @@
  * `libzwaan_native_engine.so` (`zwaan_*` symbols). This header is retained
  * strictly for legacy `argus_*` binary/source compatibility when built with
  * `-DZWAAN_BUILD_LEGACY_ARGUS_LIBS=ON`.
+ * Scheduled for removal in R5; no new features will be added.
  *
  * Original Design Contracts:
  *

@@ -537,36 +537,19 @@ impl ZwaanEngineSymbols {
     fn resolve(
         lib: Library,
         loaded_path: PathBuf,
-        impl_kind: EngineImplementation,
+        _impl_kind: EngineImplementation,
     ) -> Result<Self, String> {
-        let allow_legacy = impl_kind == EngineImplementation::Reference;
         macro_rules! sym {
-            ($zwaan:literal, $legacy:literal) => {{
-                // SAFETY: `Native` requires canonical `zwaan_*` symbols; legacy `argus_*`
-                // lookup is restricted to explicit opt-in `Reference` transition loads.
-                let found = unsafe { lib.get($zwaan) }.or_else(|e| {
-                    if allow_legacy {
-                        // SAFETY: `allow_legacy` is only true for explicit `Reference` backend loads.
-                        unsafe { lib.get($legacy) }
-                    } else {
-                        Err(e)
-                    }
-                });
+            ($zwaan:literal) => {{
+                // SAFETY: Both `Native` and `Reference` libraries export canonical `zwaan_*` symbols;
+                // legacy `argus_*` fallback lookups were removed in R0.
+                let found = unsafe { lib.get($zwaan) };
                 *found.map_err(|e| {
-                    if allow_legacy {
-                        format!(
-                            "missing symbol {}/{}: {}",
-                            String::from_utf8_lossy($zwaan),
-                            String::from_utf8_lossy($legacy),
-                            e
-                        )
-                    } else {
-                        format!(
-                            "missing canonical symbol {}: {}",
-                            String::from_utf8_lossy($zwaan),
-                            e
-                        )
-                    }
+                    format!(
+                        "missing canonical symbol {}: {}",
+                        String::from_utf8_lossy($zwaan),
+                        e
+                    )
                 })?
             }};
         }
@@ -577,7 +560,7 @@ impl ZwaanEngineSymbols {
             };
         }
         let engine_abi_version: unsafe extern "C" fn() -> u32 =
-            sym!(b"zwaan_engine_abi_version\0", b"argus_engine_abi_version\0");
+            sym!(b"zwaan_engine_abi_version\0");
         // SAFETY: `engine_abi_version` is a pure symbol resolved from the loaded Zwaan shared library returning `u32`.
         let abi = unsafe { engine_abi_version() };
         if abi != ZWAAN_ENGINE_ABI_VERSION {
@@ -588,86 +571,53 @@ impl ZwaanEngineSymbols {
         }
 
         Ok(Self {
-            engine_default_params: sym!(
-                b"zwaan_engine_default_params\0",
-                b"argus_engine_default_params\0"
-            ),
-            model_default_params: sym!(
-                b"zwaan_model_default_params\0",
-                b"argus_model_default_params\0"
-            ),
-            context_default_params: sym!(
-                b"zwaan_context_default_params\0",
-                b"argus_context_default_params\0"
-            ),
-            sampling_default_params: sym!(
-                b"zwaan_sampling_default_params\0",
-                b"argus_sampling_default_params\0"
-            ),
+            engine_default_params: sym!(b"zwaan_engine_default_params\0"),
+            model_default_params: sym!(b"zwaan_model_default_params\0"),
+            context_default_params: sym!(b"zwaan_context_default_params\0"),
+            sampling_default_params: sym!(b"zwaan_sampling_default_params\0"),
             engine_abi_version,
-            status_name: sym!(b"zwaan_status_name\0", b"argus_status_name\0"),
-            last_error_message: sym!(b"zwaan_last_error_message\0", b"argus_last_error_message\0"),
-            clear_last_error: sym!(b"zwaan_clear_last_error\0", b"argus_clear_last_error\0"),
-            engine_create: sym!(b"zwaan_engine_create\0", b"argus_engine_create\0"),
-            engine_free: sym!(b"zwaan_engine_free\0", b"argus_engine_free\0"),
-            engine_get_capabilities: sym!(
-                b"zwaan_engine_get_capabilities\0",
-                b"argus_engine_get_capabilities\0"
-            ),
-            engine_discover_devices: sym!(
-                b"zwaan_engine_discover_devices\0",
-                b"argus_engine_discover_devices\0"
-            ),
-            model_load: sym!(b"zwaan_model_load\0", b"argus_model_load\0"),
-            model_free: sym!(b"zwaan_model_free\0", b"argus_model_free\0"),
-            model_get_info: sym!(b"zwaan_model_get_info\0", b"argus_model_get_info\0"),
-            context_create: sym!(b"zwaan_context_create\0", b"argus_context_create\0"),
-            context_free: sym!(b"zwaan_context_free\0", b"argus_context_free\0"),
-            context_is_invalid: sym!(b"zwaan_context_is_invalid\0", b"argus_context_is_invalid\0"),
-            context_reset: sym!(b"zwaan_context_reset\0", b"argus_context_reset\0"),
-            context_cancel: sym!(b"zwaan_context_cancel\0", b"argus_context_cancel\0"),
-            context_reset_cancel: sym!(
-                b"zwaan_context_reset_cancel\0",
-                b"argus_context_reset_cancel\0"
-            ),
-            context_set_abort_callback: sym!(
-                b"zwaan_context_set_abort_callback\0",
-                b"argus_context_set_abort_callback\0"
-            ),
-            kv_rollback: sym!(b"zwaan_kv_rollback\0", b"argus_kv_rollback\0"),
-            kv_seq_pos_max: sym!(b"zwaan_kv_seq_pos_max\0", b"argus_kv_seq_pos_max\0"),
-            eval_prefill: sym!(b"zwaan_eval_prefill\0", b"argus_eval_prefill\0"),
-            eval_decode: sym!(b"zwaan_eval_decode\0", b"argus_eval_decode\0"),
-            eval_batch: sym!(b"zwaan_eval_batch\0", b"argus_eval_batch\0"),
-            context_get_logits_view: sym!(
-                b"zwaan_context_get_logits_view\0",
-                b"argus_context_get_logits_view\0"
-            ),
-            sample_next: sym!(b"zwaan_sample_next\0", b"argus_sample_next\0"),
+            status_name: sym!(b"zwaan_status_name\0"),
+            last_error_message: sym!(b"zwaan_last_error_message\0"),
+            clear_last_error: sym!(b"zwaan_clear_last_error\0"),
+            engine_create: sym!(b"zwaan_engine_create\0"),
+            engine_free: sym!(b"zwaan_engine_free\0"),
+            engine_get_capabilities: sym!(b"zwaan_engine_get_capabilities\0"),
+            engine_discover_devices: sym!(b"zwaan_engine_discover_devices\0"),
+            model_load: sym!(b"zwaan_model_load\0"),
+            model_free: sym!(b"zwaan_model_free\0"),
+            model_get_info: sym!(b"zwaan_model_get_info\0"),
+            context_create: sym!(b"zwaan_context_create\0"),
+            context_free: sym!(b"zwaan_context_free\0"),
+            context_is_invalid: sym!(b"zwaan_context_is_invalid\0"),
+            context_reset: sym!(b"zwaan_context_reset\0"),
+            context_cancel: sym!(b"zwaan_context_cancel\0"),
+            context_reset_cancel: sym!(b"zwaan_context_reset_cancel\0"),
+            context_set_abort_callback: sym!(b"zwaan_context_set_abort_callback\0"),
+            kv_rollback: sym!(b"zwaan_kv_rollback\0"),
+            kv_seq_pos_max: sym!(b"zwaan_kv_seq_pos_max\0"),
+            eval_prefill: sym!(b"zwaan_eval_prefill\0"),
+            eval_decode: sym!(b"zwaan_eval_decode\0"),
+            eval_batch: sym!(b"zwaan_eval_batch\0"),
+            context_get_logits_view: sym!(b"zwaan_context_get_logits_view\0"),
+            sample_next: sym!(b"zwaan_sample_next\0"),
             sampling_ex_default_params: opt_sym!(b"zwaan_sampling_ex_default_params\0"),
             sample_next_ex: opt_sym!(b"zwaan_sample_next_ex\0"),
             seq_create: opt_sym!(b"zwaan_seq_create\0"),
             seq_destroy: opt_sym!(b"zwaan_seq_destroy\0"),
             seq_reset: opt_sym!(b"zwaan_seq_reset\0"),
             seq_set_seed: opt_sym!(b"zwaan_seq_set_seed\0"),
-            context_get_telemetry: sym!(
-                b"zwaan_context_get_telemetry\0",
-                b"argus_context_get_telemetry\0"
-            ),
+            context_get_telemetry: sym!(b"zwaan_context_get_telemetry\0"),
             paged_kv_default_params: opt_sym!(b"zwaan_paged_kv_default_params\0"),
             context_create_paged: opt_sym!(b"zwaan_context_create_paged\0"),
             seq_fork_prefix: opt_sym!(b"zwaan_seq_fork_prefix\0"),
             kv_get_paged_stats: opt_sym!(b"zwaan_kv_get_paged_stats\0"),
             kv_migrate_seq: opt_sym!(b"zwaan_kv_migrate_seq\0"),
             context_get_exec_stats: opt_sym!(b"zwaan_context_get_exec_stats\0"),
-            tokenize: sym!(b"zwaan_tokenize\0", b"argus_tokenize\0"),
-            token_to_piece: sym!(b"zwaan_token_to_piece\0", b"argus_token_to_piece\0"),
-            detokenize: sym!(b"zwaan_detokenize\0", b"argus_detokenize\0"),
-            token_is_eog: sym!(b"zwaan_token_is_eog\0", b"argus_token_is_eog\0"),
-            apply_chat_template: sym!(
-                b"zwaan_apply_chat_template\0",
-                b"argus_apply_chat_template\0"
-            ),
+            tokenize: sym!(b"zwaan_tokenize\0"),
+            token_to_piece: sym!(b"zwaan_token_to_piece\0"),
+            detokenize: sym!(b"zwaan_detokenize\0"),
+            token_is_eog: sym!(b"zwaan_token_is_eog\0"),
+            apply_chat_template: sym!(b"zwaan_apply_chat_template\0"),
             loaded_path,
             _lib: lib,
         })
@@ -706,21 +656,11 @@ pub fn candidate_library_paths_for(
         ),
         EngineImplementation::Reference => (
             #[cfg(windows)]
-            &["zwaan_engine.dll", "argus_engine.dll"],
+            &["zwaan_engine.dll"],
             #[cfg(target_os = "macos")]
-            &[
-                "libzwaan_engine.dylib",
-                "libzwaan_engine.1.dylib",
-                "libargus_engine.dylib",
-                "libargus_engine.1.dylib",
-            ],
+            &["libzwaan_engine.dylib", "libzwaan_engine.1.dylib"],
             #[cfg(not(any(windows, target_os = "macos")))]
-            &[
-                "libzwaan_engine.so",
-                "libzwaan_engine.so.1",
-                "libargus_engine.so",
-                "libargus_engine.so.1",
-            ],
+            &["libzwaan_engine.so", "libzwaan_engine.so.1"],
             &["ZWAAN_ENGINE_LIB"],
             &[
                 "scratch/llama.cpp-v240/build-cuda/bin",
@@ -830,5 +770,24 @@ mod layout_tests {
         assert_eq!(size_of::<zwaan_paged_kv_params_t>(), 48);
         assert_eq!(size_of::<zwaan_paged_kv_stats_t>(), 160);
         assert_eq!(size_of::<zwaan_exec_stats_t>(), 112);
+
+        assert_eq!(std::mem::offset_of!(zwaan_model_params_t, pci_bus_id), 32);
+        assert_eq!(std::mem::offset_of!(zwaan_model_params_t, tensor_overrides), 40);
+        assert_eq!(std::mem::offset_of!(zwaan_model_params_t, n_tensor_overrides), 48);
+
+        assert_eq!(std::mem::offset_of!(zwaan_context_params_t, vram_margin_bytes), 64);
+        assert_eq!(std::mem::offset_of!(zwaan_context_params_t, pci_bus_id), 88);
+        assert_eq!(std::mem::offset_of!(zwaan_context_params_t, p3_min_tokens_by_k), 96);
+
+        assert_eq!(std::mem::offset_of!(zwaan_telemetry_t, p3_buffers_active), 96);
+        assert_eq!(std::mem::offset_of!(zwaan_telemetry_t, vram_free_bytes), 104);
+        assert_eq!(std::mem::offset_of!(zwaan_telemetry_t, vram_total_bytes), 112);
+
+        assert_eq!(std::mem::offset_of!(zwaan_paged_kv_stats_t, gpu_bytes_total), 56);
+        assert_eq!(std::mem::offset_of!(zwaan_paged_kv_stats_t, reclaims), 152);
+
+        assert_eq!(std::mem::offset_of!(zwaan_exec_stats_t, last_sched_splits), 96);
+        assert_eq!(std::mem::offset_of!(zwaan_exec_stats_t, using_flash_attn), 104);
+        assert_eq!(std::mem::offset_of!(zwaan_exec_stats_t, paged_kv_active), 107);
     }
 }

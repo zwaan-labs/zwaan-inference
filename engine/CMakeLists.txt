@@ -331,6 +331,7 @@ target_include_directories(zwaan_spec_objs
 # ---------- Legacy ARGUS Compatibility Shared Libraries (transition) ----------
 
 if(ZWAAN_BUILD_LEGACY_ARGUS_LIBS)
+    message(DEPRECATION "ZWAAN_BUILD_LEGACY_ARGUS_LIBS=ON is deprecated and scheduled for removal in R5; migrate consumers to libzwaan_native_engine (zwaan_engine.h).")
     add_library(argus_abi_compat_objs OBJECT
         src/argus_abi_compat.cpp
     )
@@ -459,7 +460,7 @@ endif()
 # [Z10F-W4-HYBRID-EXT-END]
 
 # [Z10F-W4-NATIVE-EXT-BEGIN]
-# Unified optional extension library exporting 51 C99 symbols (encode + encdec + diffusion + mm + spec/ngram).
+# Unified optional extension library exporting 57 C99 symbols (encode 8 + encdec 10 + diffusion 8 + mm 11 + spec 20).
 add_library(zwaan_native_ext SHARED
     $<TARGET_OBJECTS:zwaan_ext_hybrid_objs>
     $<TARGET_OBJECTS:zwaan_mm_objs>

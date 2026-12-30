@@ -225,3 +225,182 @@ pub fn compute_ddr_working_set_bytes(l3_bytes: u64, avail_ram_bytes: u64) -> u64
     }
     (desired / 4096) * 4096
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct OpOffloadH2dResolution {
+    pub effective_bps: f64,
+    pub effective_rel_iqr: f64,
+    pub source_kind: &'static str,
+}
+
+/// Select H2D bandwidth for `op_offload` from actual routed-expert host buffer placement.
+///
+/// Never forces pageable bandwidth unconditionally and never optimistically assumes pinned
+/// DMA speed for unmeasured pageable transfers: uses pinned bandwidth for pinned buffers,
+/// pageable bandwidth for pageable mmap/anon buffers, exact harmonic combined bandwidth for
+/// mixed placement when both probes succeeded, and fails closed (`"pageable_unavailable"`,
+/// `0.0`) whenever pageable bytes exist without a valid pageable probe.
+pub fn resolve_op_offload_h2d_bandwidth(
+    pinned_bytes: u64,
+    pageable_bytes: u64,
+    pinned_bps: f64,
+    pageable_bps: f64,
+    pinned_rel_iqr: f64,
+    pageable_rel_iqr: f64,
+) -> OpOffloadH2dResolution {
+    let pin_ok = pinned_bps.is_finite() && pinned_bps > 0.0;
+    let pg_ok = pageable_bps.is_finite() && pageable_bps > 0.0;
+    if pinned_bytes == 0 && pageable_bytes == 0 {
+        return if pin_ok {
+            OpOffloadH2dResolution {
+                effective_bps: pinned_bps,
+                effective_rel_iqr: pinned_rel_iqr,
+                source_kind: "pinned",
+            }
+        } else {
+            OpOffloadH2dResolution {
+                effective_bps: 0.0,
+                effective_rel_iqr: 0.0,
+                source_kind: "unavailable",
+            }
+        };
+    }
+    if pageable_bytes == 0 {
+        return if pin_ok {
+            OpOffloadH2dResolution {
+                effective_bps: pinned_bps,
+                effective_rel_iqr: pinned_rel_iqr,
+                source_kind: "pinned",
+            }
+        } else {
+            OpOffloadH2dResolution {
+                effective_bps: 0.0,
+                effective_rel_iqr: 0.0,
+                source_kind: "unavailable",
+            }
+        };
+    }
+    if !pg_ok {
+        return OpOffloadH2dResolution {
+            effective_bps: 0.0,
+            effective_rel_iqr: 0.0,
+            source_kind: "pageable_unavailable",
+        };
+    }
+    if pinned_bytes == 0 {
+        return OpOffloadH2dResolution {
+            effective_bps: pageable_bps,
+            effective_rel_iqr: pageable_rel_iqr,
+            source_kind: "pageable",
+        };
+    }
+    if !pin_ok {
+        return OpOffloadH2dResolution {
+            effective_bps: 0.0,
+            effective_rel_iqr: 0.0,
+            source_kind: "unavailable",
+        };
+    }
+    let t_s = (pinned_bytes as f64) / pinned_bps + (pageable_bytes as f64) / pageable_bps;
+    let total = pinned_bytes.saturating_add(pageable_bytes) as f64;
+    OpOffloadH2dResolution {
+        effective_bps: total / t_s,
+        effective_rel_iqr: pinned_rel_iqr.max(pageable_rel_iqr),
+        source_kind: "mixed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h2d_source_selection_respects_actual_buffer_placement() {
+        let pin = resolve_op_offload_h2d_bandwidth(1024, 0, 11.9e9, 5.5e9, 0.02, 0.04);
+        assert_eq!(pin.source_kind, "pinned");
+        assert!((pin.effective_bps - 11.9e9).abs() < 1.0);
+        assert!((pin.effective_rel_iqr - 0.02).abs() < 1e-9);
+
+        let pg = resolve_op_offload_h2d_bandwidth(0, 24_771_559_424, 11.9e9, 5.5e9, 0.02, 0.04);
+        assert_eq!(pg.source_kind, "pageable");
+        assert!((pg.effective_bps - 5.5e9).abs() < 1.0);
+        assert!((pg.effective_rel_iqr - 0.04).abs() < 1e-9);
+
+        let mix = resolve_op_offload_h2d_bandwidth(500, 500, 10.0e9, 5.0e9, 0.02, 0.05);
+        assert_eq!(mix.source_kind, "mixed");
+        let expected = 1000.0 / (500.0 / 10.0e9 + 500.0 / 5.0e9);
+        assert!((mix.effective_bps - expected).abs() < 1.0);
+        assert!((mix.effective_rel_iqr - 0.05).abs() < 1e-9);
+
+        let fb = resolve_op_offload_h2d_bandwidth(0, 4096, 11.9e9, 0.0, 0.03, 0.0);
+        assert_eq!(fb.source_kind, "pageable_unavailable");
+        assert_eq!(fb.effective_bps, 0.0);
+        assert_eq!(fb.effective_rel_iqr, 0.0);
+
+        let mix_fb = resolve_op_offload_h2d_bandwidth(4096, 4096, 11.9e9, 0.0, 0.03, 0.0);
+        assert_eq!(mix_fb.source_kind, "pageable_unavailable");
+        assert_eq!(mix_fb.effective_bps, 0.0);
+        assert_eq!(mix_fb.effective_rel_iqr, 0.0);
+
+        let fail_dec = estimate_op_offload(&OpOffloadModelInput {
+            n_tokens: 64,
+            n_moe_layers: 40,
+            n_experts: 256,
+            n_experts_used: 8,
+            cpu_exp_bytes: 24_771_559_424,
+            max_single_exp_tensor_bytes: 250_000_000,
+            free_vram_bytes: 8u64 << 30,
+            pcie_h2d_bps: fb.effective_bps,
+            ddr_bw_bps: 37.5e9,
+            cpu_moe_gflops: 100.0,
+            gpu_moe_gflops: 5286.0,
+            ..Default::default()
+        });
+        assert!(!fail_dec.enable_offload);
+        assert_eq!(fail_dec.reason, "probe_unavailable_fail_safe");
+
+        let unavail = resolve_op_offload_h2d_bandwidth(0, 4096, 0.0, 0.0, 0.0, 0.0);
+        assert_eq!(unavail.source_kind, "pageable_unavailable");
+        assert_eq!(unavail.effective_bps, 0.0);
+
+        let pin_unavail = resolve_op_offload_h2d_bandwidth(4096, 0, 0.0, 5.5e9, 0.0, 0.0);
+        assert_eq!(pin_unavail.source_kind, "unavailable");
+        assert_eq!(pin_unavail.effective_bps, 0.0);
+    }
+
+    #[test]
+    fn qwen4_pageable_h2d_prevents_knife_edge_flip_at_4_threads() {
+        let h2d_pg = resolve_op_offload_h2d_bandwidth(0, 24_771_559_424, 11.9e9, 5.5e9, 0.03, 0.03);
+        let h2d_pin =
+            resolve_op_offload_h2d_bandwidth(24_771_559_424, 0, 11.9e9, 5.5e9, 0.03, 0.03);
+        let base = OpOffloadModelInput {
+            n_tokens: 64,
+            n_moe_layers: 40,
+            n_experts: 256,
+            n_experts_used: 8,
+            cpu_exp_bytes: 24_771_559_424,
+            max_single_exp_tensor_bytes: 250_000_000,
+            exp_bytes_per_param: 0.5625,
+            free_vram_bytes: 8u64 << 30,
+            vram_reserve_bytes: 256u64 << 20,
+            ddr_bw_bps: 37.5e9,
+            cpu_moe_gflops: 100.0,
+            gpu_moe_gflops: 5286.0,
+            pcie_h2d_rel_iqr: h2d_pg.effective_rel_iqr,
+            cpu_moe_gflops_rel_iqr: 0.03,
+            gpu_moe_gflops_rel_iqr: 0.03,
+            ..Default::default()
+        };
+        let dec_pg = estimate_op_offload(&OpOffloadModelInput {
+            pcie_h2d_bps: h2d_pg.effective_bps,
+            ..base
+        });
+        let dec_pin = estimate_op_offload(&OpOffloadModelInput {
+            pcie_h2d_bps: h2d_pin.effective_bps,
+            ..base
+        });
+        assert!(!dec_pg.enable_offload);
+        assert!(dec_pin.enable_offload);
+    }
+}

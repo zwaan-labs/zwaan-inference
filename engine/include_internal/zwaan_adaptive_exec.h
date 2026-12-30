@@ -115,6 +115,45 @@ inline RobustProbeStats summarize_probe_samples(std::vector<double> samples) {
     return out;
 }
 
+struct OpOffloadH2dResolution {
+    double       effective_bps     = 0.0;
+    double       effective_rel_iqr = 0.0;
+    const char * source_kind       = "unavailable";
+};
+
+// Mirrors Rust `policy::adaptive_cost::resolve_op_offload_h2d_bandwidth`.
+inline OpOffloadH2dResolution resolve_op_offload_h2d_bandwidth(
+        uint64_t pinned_bytes,
+        uint64_t pageable_bytes,
+        double   pinned_bps,
+        double   pageable_bps,
+        double   pinned_rel_iqr,
+        double   pageable_rel_iqr) {
+    const bool pin_ok = std::isfinite(pinned_bps) && pinned_bps > 0.0;
+    const bool pg_ok  = std::isfinite(pageable_bps) && pageable_bps > 0.0;
+    if (pinned_bytes == 0 && pageable_bytes == 0) {
+        return pin_ok ? OpOffloadH2dResolution{pinned_bps, pinned_rel_iqr, "pinned"}
+                      : OpOffloadH2dResolution{};
+    }
+    if (pageable_bytes == 0) {
+        return pin_ok ? OpOffloadH2dResolution{pinned_bps, pinned_rel_iqr, "pinned"}
+                      : OpOffloadH2dResolution{};
+    }
+    if (!pg_ok) {
+        return OpOffloadH2dResolution{0.0, 0.0, "pageable_unavailable"};
+    }
+    if (pinned_bytes == 0) {
+        return OpOffloadH2dResolution{pageable_bps, pageable_rel_iqr, "pageable"};
+    }
+    if (!pin_ok) {
+        return OpOffloadH2dResolution{};
+    }
+    const double t_s = static_cast<double>(pinned_bytes) / pinned_bps +
+                       static_cast<double>(pageable_bytes) / pageable_bps;
+    const double total = static_cast<double>(pinned_bytes + pageable_bytes);
+    return OpOffloadH2dResolution{total / t_s, std::max(pinned_rel_iqr, pageable_rel_iqr), "mixed"};
+}
+
 // Pure analytical birthday-paradox op_offload selector (unit-testable, zero hardcoded crossover).
 inline OpOffloadDecision estimate_op_offload(const OpOffloadModelInput & in) {
     OpOffloadDecision out{};

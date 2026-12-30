@@ -292,11 +292,17 @@ ExecResult Qwen2Runner::eval_ubatch(
         mi.exp_bytes_per_param         = cpu_exp_bpp_;
         mi.free_vram_bytes             = static_cast<uint64_t>(free_vram);
         mi.vram_reserve_bytes          = cfg_.vram_reserve_bytes;
-        mi.pcie_h2d_bps                = hw_prof_.pcie_h2d_bps;
+        const OpOffloadH2dResolution h2d_res = resolve_op_offload_h2d_bandwidth(
+            cpu_exp_pinned_bytes_, cpu_exp_pageable_bytes_,
+            hw_prof_.pcie_h2d_bps, hw_prof_.pcie_pageable_h2d_bps,
+            hw_prof_.pcie_h2d_stats.rel_iqr, hw_prof_.pcie_pageable_h2d_stats.rel_iqr);
+        stats_.hw_op_offload_h2d_gbs    = h2d_res.effective_bps / 1e9;
+        stats_.hw_op_offload_h2d_source = h2d_res.source_kind;
+        mi.pcie_h2d_bps                = h2d_res.effective_bps;
         mi.ddr_bw_bps                  = hw_prof_.ddr_bw_bps;
         mi.cpu_moe_gflops              = hw_prof_.cpu_moe_gflops;
         mi.gpu_moe_gflops              = hw_prof_.gpu_moe_gflops;
-        mi.pcie_h2d_rel_iqr            = hw_prof_.pcie_h2d_stats.rel_iqr;
+        mi.pcie_h2d_rel_iqr            = h2d_res.effective_rel_iqr;
         mi.cpu_moe_gflops_rel_iqr      = hw_prof_.cpu_moe_stats.rel_iqr;
         mi.gpu_moe_gflops_rel_iqr      = hw_prof_.gpu_moe_stats.rel_iqr;
         mi.repack_active               = (model_->stats().repack_anon_bytes > 0) ? 1u : 0u;

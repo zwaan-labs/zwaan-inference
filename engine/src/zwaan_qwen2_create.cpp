@@ -641,12 +641,20 @@ ExecResult Qwen2Runner::create(
         : (r->is_hybrid_ ? 240u : (arch.is_mla_arch() ? 200u : (arch.ple_dim > 0 ? 160u : 128u)));
     r->graph_nodes_cap_ = std::max<size_t>(4096, static_cast<size_t>(arch.n_layers) * nodes_per_layer + 512);
 
-    // Collect CPU-resident routed MoE expert stats directly from materialized layers.
+    // Collect CPU-resident routed MoE expert stats directly from materialized layers,
+    // separating pinned host staging buffers from pageable mmap/anonymous buffers.
+    ggml_backend_buffer_type_t pinned_host_buft = gpu_dev ? ggml_backend_dev_host_buffer_type(gpu_dev) : nullptr;
     for (const auto & lw : model.layers()) {
-        for (ggml_tensor * et : {lw.ffn_gate_exps, lw.ffn_up_exps, lw.ffn_down_exps, lw.ffn_gate_up_exps}) {
+        for (ggml_tensor * et : {lw.ffn_gate_exps, lw.ffn_up_exps, lw.ffn_down_exps, lw.ffn_gate_up_exps,
+                                 lw.ffn_gate_chexps, lw.ffn_up_chexps, lw.ffn_down_chexps}) {
             if (!et || !et->buffer || !is_host_or_cpu_repack_buffer(et->buffer)) { continue; }
             const uint64_t nb = static_cast<uint64_t>(ggml_nbytes(et));
             r->cpu_exp_bytes_ += nb;
+            if (pinned_host_buft && ggml_backend_buffer_get_type(et->buffer) == pinned_host_buft) {
+                r->cpu_exp_pinned_bytes_ += nb;
+            } else {
+                r->cpu_exp_pageable_bytes_ += nb;
+            }
             r->max_cpu_exp_tensor_bytes_ = std::max(r->max_cpu_exp_tensor_bytes_, nb);
             r->cpu_exp_type_ = et->type;
             const int64_t blk = ggml_blck_size(et->type);
@@ -686,15 +694,24 @@ ExecResult Qwen2Runner::create(
                 model.stats().repack_anon_bytes > 0, r->cfg_.n_threads_batch, nullptr);
         }
         r->set_cpu_threads(r->cfg_.n_threads, /*is_batch=*/false);
-        r->stats_.hw_pcie_h2d_gbs       = r->hw_prof_.pcie_h2d_bps / 1e9;
-        r->stats_.hw_ddr_bw_gbs         = r->hw_prof_.ddr_bw_bps / 1e9;
-        r->stats_.hw_cpu_moe_gflops     = r->hw_prof_.cpu_moe_gflops;
-        r->stats_.hw_gpu_moe_gflops     = r->hw_prof_.gpu_moe_gflops;
-        r->stats_.hw_pcie_h2d_rel_iqr   = r->hw_prof_.pcie_h2d_stats.rel_iqr;
-        r->stats_.hw_cpu_moe_rel_iqr    = r->hw_prof_.cpu_moe_stats.rel_iqr;
-        r->stats_.hw_gpu_moe_rel_iqr    = r->hw_prof_.gpu_moe_stats.rel_iqr;
-        r->stats_.hw_probe_ms           = r->hw_prof_.probe_elapsed_ms;
-        r->stats_.hw_probe_samples_cpu  = r->hw_prof_.cpu_moe_stats.n_samples;
+        const OpOffloadH2dResolution h2d_res = resolve_op_offload_h2d_bandwidth(
+            r->cpu_exp_pinned_bytes_, r->cpu_exp_pageable_bytes_,
+            r->hw_prof_.pcie_h2d_bps, r->hw_prof_.pcie_pageable_h2d_bps,
+            r->hw_prof_.pcie_h2d_stats.rel_iqr, r->hw_prof_.pcie_pageable_h2d_stats.rel_iqr);
+        r->stats_.hw_pcie_h2d_gbs          = r->hw_prof_.pcie_h2d_bps / 1e9;
+        r->stats_.hw_pcie_pageable_h2d_gbs = r->hw_prof_.pcie_pageable_h2d_bps / 1e9;
+        r->stats_.hw_op_offload_h2d_gbs    = h2d_res.effective_bps / 1e9;
+        r->stats_.hw_op_offload_h2d_source = h2d_res.source_kind;
+        r->stats_.cpu_exp_pinned_bytes     = r->cpu_exp_pinned_bytes_;
+        r->stats_.cpu_exp_pageable_bytes   = r->cpu_exp_pageable_bytes_;
+        r->stats_.hw_ddr_bw_gbs            = r->hw_prof_.ddr_bw_bps / 1e9;
+        r->stats_.hw_cpu_moe_gflops        = r->hw_prof_.cpu_moe_gflops;
+        r->stats_.hw_gpu_moe_gflops        = r->hw_prof_.gpu_moe_gflops;
+        r->stats_.hw_pcie_h2d_rel_iqr      = r->hw_prof_.pcie_h2d_stats.rel_iqr;
+        r->stats_.hw_cpu_moe_rel_iqr       = r->hw_prof_.cpu_moe_stats.rel_iqr;
+        r->stats_.hw_gpu_moe_rel_iqr       = r->hw_prof_.gpu_moe_stats.rel_iqr;
+        r->stats_.hw_probe_ms              = r->hw_prof_.probe_elapsed_ms;
+        r->stats_.hw_probe_samples_cpu     = r->hw_prof_.cpu_moe_stats.n_samples;
         zwaan_policy_op_offload_input_c_t oi{};
         oi.n_tokens                    = 1;
         oi.n_moe_layers                = static_cast<int32_t>(model.arch().n_layers);
@@ -704,11 +721,11 @@ ExecResult Qwen2Runner::create(
         oi.max_single_exp_tensor_bytes = r->max_cpu_exp_tensor_bytes_;
         oi.exp_bytes_per_param         = r->cpu_exp_bpp_;
         oi.vram_reserve_bytes          = r->cfg_.vram_reserve_bytes;
-        oi.pcie_h2d_bps                = r->hw_prof_.pcie_h2d_bps;
+        oi.pcie_h2d_bps                = h2d_res.effective_bps;
         oi.ddr_bw_bps                  = r->hw_prof_.ddr_bw_bps;
         oi.cpu_moe_gflops              = r->hw_prof_.cpu_moe_gflops;
         oi.gpu_moe_gflops              = r->hw_prof_.gpu_moe_gflops;
-        oi.pcie_h2d_rel_iqr            = r->hw_prof_.pcie_h2d_stats.rel_iqr;
+        oi.pcie_h2d_rel_iqr            = h2d_res.effective_rel_iqr;
         oi.cpu_moe_gflops_rel_iqr      = r->hw_prof_.cpu_moe_stats.rel_iqr;
         oi.gpu_moe_gflops_rel_iqr      = r->hw_prof_.gpu_moe_stats.rel_iqr;
         oi.repack_active               = (model.stats().repack_anon_bytes > 0) ? 1u : 0u;

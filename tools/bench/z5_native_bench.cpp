@@ -7,6 +7,7 @@
 #include "zwaan_residency.h"
 #include "zwaan_tokenizer.h"
 #include "zwaan_weight_loader.h"
+#include "z5_bench_telemetry.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 
@@ -221,6 +222,7 @@ struct Options {
     std::string prompt_file;
     int32_t cancel_after_tokens = 0;
     int32_t dump_logits_topk = 0;
+    bool emit_per_token_latency = false;
 };
 
 } // namespace
@@ -278,6 +280,7 @@ int main(int argc, char ** argv) {
         else if (a == "--prompt-file")       opt.prompt_file = need();
         else if (a == "--cancel-after-tokens") opt.cancel_after_tokens = std::atoi(need().c_str());
         else if (a == "--dump-logits-topk") opt.dump_logits_topk = std::atoi(need().c_str());
+        else if (a == "--emit-per-token-latency") opt.emit_per_token_latency = true;
         else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); return 2; }
     }
 
@@ -457,7 +460,9 @@ int main(int argc, char ** argv) {
         }, [](const std::string & nm) { return nm.rfind("ffn_moe_topk-", 0) == 0; });
     }
 
+    int32_t trial_order_seq = 0;
     auto run_once = [&](int32_t trial_idx, bool is_warmup) {
+        const int32_t cur_trial_order = trial_order_seq++;
         runner->reset();
         if (runner->moe_streamer()) { runner->moe_streamer()->reset(); }
         if (opt.routing_ring) { runner->clear_routing_ring(); }
@@ -466,6 +471,11 @@ int main(int argc, char ** argv) {
         if (runner->split_executor()) { runner->split_executor()->reset_timers(); }
         if (runner->hybrid_split_executor()) { runner->hybrid_split_executor()->reset_timers(); }
         route_events = route_unique_sum = route_sel_sum = 0;
+        const auto mc_before = zwaan::bench::probe_shards_mincore_mib(model->gguf().shards());
+        const bool has_ec = (runner->expert_cache() != nullptr);
+        std::optional<uint32_t> ec_res_start;
+        ExpertCacheStats ec0{};
+        if (has_ec) { ec0 = runner->expert_cache()->stats(); ec_res_start = ec0.resident_slots; }
         const double swap0 = read_swap_used_mib();
         struct rusage ru0{}, ru1{};
         getrusage(RUSAGE_SELF, &ru0);
@@ -519,6 +529,7 @@ int main(int argc, char ** argv) {
         };
         std::vector<std::vector<std::pair<int32_t, float>>> topk_steps;
 
+        const auto io0 = zwaan::bench::read_proc_self_io_read_bytes();
         const auto tp0 = Clock::now();
         ExecResult er = runner->eval_tokens(prompt.data(), prompt.size(), 0, true);
         if (!er.ok()) {
@@ -533,6 +544,8 @@ int main(int argc, char ** argv) {
         }
         capture_topk(0, topk_steps);
         const auto tp1 = Clock::now();
+        const auto io1 = zwaan::bench::read_proc_self_io_read_bytes();
+        const RunnerStats st_pp = runner->stats();
         const double ttft_ms = ms_since(tp0, tp1);
 
         std::vector<int32_t> gen;
@@ -561,6 +574,8 @@ int main(int argc, char ** argv) {
             gen.push_back(tok);
         }
         const auto td1 = Clock::now();
+        const auto io2 = zwaan::bench::read_proc_self_io_read_bytes();
+        const auto mc_after = zwaan::bench::probe_shards_mincore_mib(model->gguf().shards());
         const double dec_ms = ms_since(td0, td1);
         getrusage(RUSAGE_SELF, &ru1);
         const RunnerStats st1 = runner->stats();
@@ -877,6 +892,46 @@ int main(int argc, char ** argv) {
                 }
                 js << "]}";
             }
+            js << "]";
+        }
+        const auto rep = zwaan::bench::analyze_token_repetition(gen);
+        const std::string in_hash = zwaan::bench::token_list_id_hash(prompt);
+        const std::string out_hash = zwaan::bench::token_list_id_hash(gen);
+        js << ",\"pid\":" << static_cast<long long>(getpid())
+           << ",\"trial_order\":" << cur_trial_order
+           << ",\"input_token_hash\":\"" << in_hash << "\""
+           << ",\"output_token_hash\":\"" << out_hash << "\""
+           << ",\"proc_io_read_bytes_prefill\":"; zwaan::bench::json_emit_opt_u64(js, zwaan::bench::delta_opt_u64(io0, io1));
+        js << ",\"proc_io_read_bytes_decode\":";  zwaan::bench::json_emit_opt_u64(js, zwaan::bench::delta_opt_u64(io1, io2));
+        js << ",\"proc_io_read_bytes_total\":";   zwaan::bench::json_emit_opt_u64(js, zwaan::bench::delta_opt_u64(io0, io2));
+        js << ",\"host_page_residency_before_mib\":"; zwaan::bench::json_emit_opt_double(js, mc_before ? std::optional<double>(mc_before->resident_mib()) : std::nullopt);
+        js << ",\"host_page_residency_after_mib\":";  zwaan::bench::json_emit_opt_double(js, mc_after ? std::optional<double>(mc_after->resident_mib()) : std::nullopt);
+        js << ",\"prefill_sched_splits\":" << st_pp.last_sched_splits
+           << ",\"decode_sched_splits\":" << st1.last_sched_splits
+           << ",\"op_offload_switches_trial\":" << (st1.op_offload_switches - st0.op_offload_switches)
+           << ",\"compute_workspace_gpu_after_prefill_mib\":" << (static_cast<double>(st_pp.compute_workspace_gpu) / (1024.0 * 1024.0))
+           << ",\"compute_workspace_gpu_after_decode_mib\":" << (static_cast<double>(st1.compute_workspace_gpu) / (1024.0 * 1024.0))
+           << ",\"ec_res_start\":"; zwaan::bench::json_emit_opt(js, ec_res_start);
+        std::optional<uint64_t> d_ec_hits, d_ec_miss, d_ec_promo, d_ec_evict;
+        if (has_ec) {
+            const auto ec1 = runner->expert_cache()->stats();
+            d_ec_hits  = ec1.hits >= ec0.hits ? (ec1.hits - ec0.hits) : ec1.hits;
+            d_ec_miss  = ec1.misses >= ec0.misses ? (ec1.misses - ec0.misses) : ec1.misses;
+            d_ec_promo = ec1.promotions_completed >= ec0.promotions_completed ? (ec1.promotions_completed - ec0.promotions_completed) : ec1.promotions_completed;
+            d_ec_evict = ec1.evictions >= ec0.evictions ? (ec1.evictions - ec0.evictions) : ec1.evictions;
+        }
+        js << ",\"ec_trial_hits\":"; zwaan::bench::json_emit_opt_u64(js, d_ec_hits);
+        js << ",\"ec_trial_misses\":"; zwaan::bench::json_emit_opt_u64(js, d_ec_miss);
+        js << ",\"ec_trial_promos_done\":"; zwaan::bench::json_emit_opt_u64(js, d_ec_promo);
+        js << ",\"ec_trial_evictions\":"; zwaan::bench::json_emit_opt_u64(js, d_ec_evict);
+        js << ",\"max_token_run\":" << rep.max_run_length
+           << ",\"unique_output_tokens\":" << rep.unique_tokens
+           << ",\"degenerate_repetition\":" << (rep.degenerate_repetition ? "true" : "false")
+           << ",\"cpu_freq_mhz\":"; zwaan::bench::json_emit_opt_double(js, zwaan::bench::read_cpu0_freq_mhz());
+        js << ",\"gpu_clock_sm_mhz\":null,\"gpu_util_pct\":null";
+        if (opt.emit_per_token_latency) {
+            js << ",\"itl_ms\":[";
+            for (size_t k = 0; k < itl_ms.size(); ++k) { if (k) js << ","; js << itl_ms[k]; }
             js << "]";
         }
         js << ",\"gen_tokens\":[";

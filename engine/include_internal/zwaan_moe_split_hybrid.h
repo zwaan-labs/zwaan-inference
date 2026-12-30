@@ -10,6 +10,7 @@
 
 #include "zwaan_arch_desc.h"
 #include "zwaan_expert_cache.h"
+#include "zwaan_internal_policy_abi.h"
 #include "zwaan_kv_cache.h"
 #include "zwaan_moe_split_exec.h"
 #include "zwaan_paged_kv.h"
@@ -455,6 +456,7 @@ private:
     std::vector<float>                    h_cap_norm_;
     int32_t                               cap_trace_topk_[32]{};
     float                                 cap_trace_topw_[32]{};
+    mutable ZwaanPolicySnapshot           policy_snap_{};
 };
 
 } // namespace zwaan::native

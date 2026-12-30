@@ -272,6 +272,15 @@ ZWAAN_INTERNAL_POLICY_API int32_t zwaan_internal_policy_pop_thread(void);
 /* Fill out_policy with the thread-top Rust policy if present, else canonical Rust env policy. */
 ZWAAN_INTERNAL_POLICY_API int32_t zwaan_internal_policy_resolve_effective(zwaan_internal_policy_v1_t * out_policy);
 
+/* Monotonic policy revision (high 32b global invalidation epoch, low 32b calling-thread stack rev). */
+ZWAAN_INTERNAL_POLICY_API uint64_t zwaan_internal_policy_revision(void);
+
+/* Depth of scoped policy frames currently pushed on the calling thread. */
+ZWAAN_INTERNAL_POLICY_API uint32_t zwaan_internal_policy_thread_depth(void);
+
+/* Bump process-wide invalidation epoch so context-scoped policy snapshots refresh on next access. */
+ZWAAN_INTERNAL_POLICY_API uint64_t zwaan_internal_policy_invalidate_cache(void);
+
 /* Canonical Rust policy evaluators exported strictly from libzwaan_native_core. */
 ZWAAN_INTERNAL_POLICY_API int32_t zwaan_internal_estimate_op_offload(
     const zwaan_policy_op_offload_input_c_t * input,
@@ -375,4 +384,26 @@ inline zwaan_internal_policy_v1_t zwaan_effective_policy() {
     (void) zwaan_internal_policy_resolve_effective(&p);
     return p;
 }
+
+struct ZwaanPolicySnapshot {
+    uint64_t                   revision = 0;
+    bool                       valid    = false;
+    zwaan_internal_policy_v1_t policy{};
+
+    void refresh() {
+        revision = zwaan_internal_policy_revision();
+        policy   = zwaan_effective_policy();
+        valid    = true;
+    }
+
+    const zwaan_internal_policy_v1_t & get() {
+        const uint64_t cur = zwaan_internal_policy_revision();
+        if (!valid || cur != revision) {
+            revision = cur;
+            policy   = zwaan_effective_policy();
+            valid    = true;
+        }
+        return policy;
+    }
+};
 #endif

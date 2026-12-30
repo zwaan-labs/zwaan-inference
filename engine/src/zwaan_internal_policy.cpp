@@ -13,6 +13,9 @@ zwaan_internal_policy_v1_t zwaan_ec_policy_defaults(void);
 int32_t zwaan_ec_policy_push_thread(const zwaan_internal_policy_v1_t * policy);
 int32_t zwaan_ec_policy_pop_thread(void);
 int32_t zwaan_ec_policy_resolve_effective(zwaan_internal_policy_v1_t * out_policy);
+uint64_t zwaan_ec_policy_revision(void);
+uint32_t zwaan_ec_policy_thread_depth(void);
+uint64_t zwaan_ec_policy_invalidate_cache(void);
 int32_t zwaan_ec_policy_estimate_op_offload(
     const zwaan_policy_op_offload_input_c_t * input,
     zwaan_policy_op_offload_decision_c_t * out);
@@ -139,6 +142,18 @@ int32_t zwaan_internal_policy_pop_thread(void) {
 
 int32_t zwaan_internal_policy_resolve_effective(zwaan_internal_policy_v1_t * out_policy) {
     return zwaan_ec_policy_resolve_effective(out_policy);
+}
+
+uint64_t zwaan_internal_policy_revision(void) {
+    return zwaan_ec_policy_revision();
+}
+
+uint32_t zwaan_internal_policy_thread_depth(void) {
+    return zwaan_ec_policy_thread_depth();
+}
+
+uint64_t zwaan_internal_policy_invalidate_cache(void) {
+    return zwaan_ec_policy_invalidate_cache();
 }
 
 int32_t zwaan_internal_estimate_op_offload(

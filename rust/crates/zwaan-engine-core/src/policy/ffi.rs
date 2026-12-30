@@ -12,7 +12,10 @@ use super::admission::{
     dynamic_vram_floor, evaluate_p3_admission, plan_separated_vram_budget,
     validate_resource_budget, P3AdmissionInput, ResourceBudget,
 };
-use super::config_policy::{pop_thread_policy, push_thread_policy, resolve_effective_policy};
+use super::config_policy::{
+    invalidate_policy_cache, policy_revision, pop_thread_policy, push_thread_policy,
+    resolve_effective_policy, thread_policy_depth,
+};
 use super::host_mem::{HostMemorySnapshot, PleResidencyPolicy};
 use super::internal_abi::{ZwaanInternalPolicyV1, ZWAAN_INTERNAL_POLICY_ABI_VERSION};
 use super::memory_estimate::compute_ple_memory_footprint;
@@ -327,6 +330,21 @@ pub unsafe extern "C" fn zwaan_ec_policy_push_thread(policy: *const ZwaanInterna
 #[no_mangle]
 pub extern "C" fn zwaan_ec_policy_pop_thread() -> i32 {
     ffi_guard(-1, pop_thread_policy)
+}
+
+#[no_mangle]
+pub extern "C" fn zwaan_ec_policy_revision() -> u64 {
+    ffi_guard(0, policy_revision)
+}
+
+#[no_mangle]
+pub extern "C" fn zwaan_ec_policy_thread_depth() -> u32 {
+    ffi_guard(0, thread_policy_depth)
+}
+
+#[no_mangle]
+pub extern "C" fn zwaan_ec_policy_invalidate_cache() -> u64 {
+    ffi_guard(0, invalidate_policy_cache)
 }
 
 /// # Safety

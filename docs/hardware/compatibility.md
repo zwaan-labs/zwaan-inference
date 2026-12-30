@@ -66,6 +66,28 @@ From [`../architecture/compatibility-registry.json`](../architecture/compatibili
 
 When one physical GPU appears simultaneously through CUDA and Vulkan, Zwaan normalizes its canonical lowercase PCI bus ID (`dddd:bb:dd.f`) and deduplicates VRAM accounting so the same memory pool is never budgeted twice.
 
+## Consolidated Hardware & Checkpoint Validation Backlog (`NOT TESTED`)
+
+Tracked here per project Issue Closure Policy (`2026-12-30`) after retiring hardware-only umbrella issues (`#42`, `#71`) and closing implementation-complete issues whose only remaining gate is physical hardware access. **Every entry below remains `NOT TESTED` or `VERIFIED_SYNTHETIC` until an owner-verified physical run report is attached.**
+
+| Hardware / Checkpoint Combination | Prior Issue(s) | Current Status | Notes / Validation Kit |
+| --- | --- | :---: | --- |
+| Linux NVIDIA L4 (`SM 8.9`) — native Z1–Z9 | `#42` | `NOT TESTED` | Multi-arch CUDA 12.8 wheel includes `89-real`; prior runs used legacy reference only |
+| Linux NVIDIA A100 (`SM 8.0`) — native Z1–Z9 | `#42` | `NOT TESTED` | CUDA 12.8 wheel includes `80-virtual` PTX |
+| Linux NVIDIA Blackwell (`SM 10.0 / 12.0`) | `#42` | `NOT TESTED` | No physical hardware access |
+| AMD ROCm / HIP (`MI300X` / RDNA) | `#42` | `NOT TESTED` | Compile-only (`rocm 6.3.3`); see [`../plans/rocm-mi300x-validation-plan.md`](../plans/rocm-mi300x-validation-plan.md) |
+| Linux `aarch64` / ARM64 native CPU | `#42` | `NOT TESTED` | Prebuilt wheels not shipped; source build only |
+| Physical Apple Silicon & Intel Mac — Metal GPU | `#71` | `NOT TESTED` | Paravirtual hosted `macos-15` Metal failed closed on `GGML_PREC_F32` FA; physical Mac untested |
+| Physical Apple Silicon & Intel Mac — CPU | `#71` | `NOT TESTED` | Hosted CI CPU verified only |
+| Windows `x86_64` CUDA `SM 7.5 / 8.0 / 8.9` & non-Qwen2 | `#42`, `#69` | `NOT TESTED` | Post-`beta.2` Windows CUDA 12.8 ZIP is compile-only CI |
+| Windows 11 hybrid CPU (`EfficiencyClass` P/E) & `>64` LP | `#33`, `#69` | `NOT TESTED` | CI runners are non-hybrid; MSVC `expf` L6 trace unrun |
+| Windows `v0.1.0-beta.5+` `@Alias4D` cliff confirmation | `#96` | `NOT TESTED` | Verified on Linux planner + unit/CI tests |
+| `>=48 GB` RAM `Qwen4-35B-A3B` `pp=2080 > 2048` needle | `#28`, `#61` | `NOT TESTED` | SM75 T4 ran cleanly up to `8192/512` (`25.50 tok/s`, `32/32`) |
+| Local RTX 3050 Ti (`SM 8.6`) Z10-F / `v0.1.1-alpha.1` GLM / `Gemma-4-26B` / `6`-sess `nootxlm` | `#26`, `#38` | `NOT TESTED` | Local thermal suspension active |
+| Multi-GPU physical execution (`zwaan_mgpu_*`) | `#30`, `#42` | `NOT TESTED` | `VERIFIED_SYNTHETIC` only; use `tools/validation/z9_external_hw_kit.py` |
+| Unreleased/unacquired real GGUFs (`phi3`, `phimoe`, `mistral3`, `openai-moe`, `MXFP4`, `deepseek32/4/41`, `glm-dsa/5-next`, `kimi-k3/k31`, `inkling2*`, clean `plamo2`, `bitnet-b1.58`, `Qwen3-Next`) | `#26`, `#27`, `#51`–`#55` | `VERIFIED_SYNTHETIC` | Synthetic contract parity only; differential `1579b02` runs pending released GGUFs |
+| FerrousLLM Linux/Windows runtime comparison (`src/tiered.rs`) | `#72` | `NOT TESTED` | Static source study complete; Win32-only loader |
+
 ## Reporting Your Hardware (Zero Telemetry)
 
 Zwaan includes **zero automatic telemetry** and never uploads data. Generate a local anonymized report, inspect it, and paste it manually into [Discussions — Hardware Reports](https://github.com/zwaan-labs/zwaan-inference/discussions/categories/hardware-reports):

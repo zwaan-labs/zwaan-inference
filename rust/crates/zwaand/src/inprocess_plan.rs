@@ -19,6 +19,8 @@ use zwaan_core::planner::{
     default_cpu_threads, plan_native_placement, reconcile_native_placement_after_init,
     NativeExecutionPlan, NativeRuntimeCaps, PlacementMode,
 };
+use zwaan_core::policy::config_policy::resolve_internal_policy_from_process_env;
+use zwaan_core::policy::internal_abi::ZwaanInternalPolicyV1;
 use zwaan_core::safety_floor::{MemorySafetyFloorConfig, SafetyFloorTracker};
 use zwaan_core::scheduler::{
     cached_hardware_snapshot, conservative_defaults_for, HardwareExecutionSnapshot,
@@ -110,6 +112,7 @@ pub(crate) struct ResolvedInProcessPlan {
     pub hw_snap: HardwareExecutionSnapshot,
     pub vram_reserve_bytes: Option<u64>,
     pub weight_split_bytes: Option<(u64, u64)>,
+    pub internal_policy: ZwaanInternalPolicyV1,
 }
 
 /// Minimal tokenizer/chat-template adapter so unit/integration tests can exercise the full
@@ -598,6 +601,19 @@ pub(crate) fn resolve_inprocess_params(
     sched_cfg.paged_kv = paged_params.is_some();
     sched_cfg.paged_block_size = paged_params.as_ref().map(|p| p.block_size).unwrap_or(16);
 
+    let mut internal_policy = resolve_internal_policy_from_process_env();
+    internal_policy.rust_admission_evaluated = 1;
+    internal_policy.rust_p3_plan_kind = match cp.prefill_mode {
+        PrefillMode::LayerMajorP3 => {
+            if cp.p3_buffers == 1 {
+                1
+            } else {
+                2
+            }
+        }
+        PrefillMode::BatchMajor | PrefillMode::Auto => 0,
+    };
+
     Ok(ResolvedInProcessPlan {
         model_params: mp,
         ctx_params: cp,
@@ -607,6 +623,7 @@ pub(crate) fn resolve_inprocess_params(
         hw_snap,
         vram_reserve_bytes: planned_vram_reserve_bytes,
         weight_split_bytes,
+        internal_policy,
     })
 }
 

@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use super::context::NativeContext;
 use super::ffi::{self, ZwaanEngineSymbols, ZWAAN_ENGINE_ABI_VERSION};
+use crate::policy::config_policy::resolve_internal_policy_from_process_env;
+use crate::policy::internal_abi::ZwaanInternalPolicyV1;
 use super::types::{
     ChatMessage, ContextParams, EngineError, EngineStatus, ModelInfo, PagedKvParams,
 };
@@ -66,7 +68,16 @@ impl NativeModel {
     }
 
     pub fn create_context(&self, params: &ContextParams) -> EngineResult<NativeContext> {
-        self.create_context_inner(params, None)
+        let policy = resolve_internal_policy_from_process_env();
+        self.create_context_inner(params, None, Some(&policy))
+    }
+
+    pub fn create_context_with_policy(
+        &self,
+        params: &ContextParams,
+        policy: &ZwaanInternalPolicyV1,
+    ) -> EngineResult<NativeContext> {
+        self.create_context_inner(params, None, Some(policy))
     }
 
     pub fn create_context_paged(
@@ -74,14 +85,34 @@ impl NativeModel {
         params: &ContextParams,
         paged: &PagedKvParams,
     ) -> EngineResult<NativeContext> {
-        self.create_context_inner(params, Some(paged))
+        let policy = resolve_internal_policy_from_process_env();
+        self.create_context_inner(params, Some(paged), Some(&policy))
+    }
+
+    pub fn create_context_paged_with_policy(
+        &self,
+        params: &ContextParams,
+        paged: &PagedKvParams,
+        policy: &ZwaanInternalPolicyV1,
+    ) -> EngineResult<NativeContext> {
+        self.create_context_inner(params, Some(paged), Some(policy))
     }
 
     fn create_context_inner(
         &self,
         params: &ContextParams,
         paged: Option<&PagedKvParams>,
+        policy: Option<&ZwaanInternalPolicyV1>,
     ) -> EngineResult<NativeContext> {
+        let _policy_guard = match (&self.inner.engine.internal_policy, policy) {
+            (Some(bridge), Some(pol)) => {
+                Some(bridge.push_scoped(pol).map_err(|e| EngineError::Native {
+                    status: EngineStatus::InvalidArgument,
+                    message: e,
+                })?)
+            }
+            _ => None,
+        };
         let c_pci = match &params.pci_bus_id {
             Some(s) if !s.trim().is_empty() => Some(to_cstring(s)?),
             _ => None,

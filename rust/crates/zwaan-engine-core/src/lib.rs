@@ -17,6 +17,7 @@ pub mod safetensors;
 pub mod sampling;
 pub mod sampling_ffi;
 pub mod sha256;
+pub mod spec_policy;
 pub mod stream_filter;
 pub mod tokenizer;
 

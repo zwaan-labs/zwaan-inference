@@ -40,6 +40,7 @@ zwaan_add_native_cpp_test(test_zwaan_r1_policy_parity_vectors "${ZWAAN_REPO_ROOT
 zwaan_add_native_cpp_test(test_zwaan_r2_policy_concurrency "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_r2_policy_concurrency.cpp")
 target_link_libraries(test_zwaan_r2_policy_concurrency PRIVATE zwaan_native_engine)
 zwaan_add_native_cpp_test(test_zwaan_o3_o5_perf "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_o3_o5_perf.cpp")
+zwaan_add_native_cpp_test(test_zwaan_reset_determinism "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_reset_determinism.cpp")
 if(UNIX AND NOT APPLE)
     target_link_libraries(test_zwaan_r2_policy_concurrency PRIVATE pthread)
 endif()

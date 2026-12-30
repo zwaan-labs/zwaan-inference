@@ -674,7 +674,12 @@ ExecResult Qwen2Runner::create(
     } else if (r->cfg_.op_offload_mode == OpOffloadMode::ForceOn) {
         sched_op_offload = true;
         r->stats_.last_op_offload_reason = "explicit_on";
+    } else if (pol.policy_source == ZWAAN_POLICY_SOURCE_RUST_CANONICAL &&
+               pol.rust_op_offload_decided != ZWAAN_POLICY_TRISTATE_UNSET) {
+        sched_op_offload = (pol.rust_op_offload_decided == ZWAAN_POLICY_TRISTATE_ON);
+        r->stats_.last_op_offload_reason = "rust_canonical_policy";
     } else if (r->gpu_backend_ && r->cpu_exp_bytes_ > 0) {
+        // TRANSITIONAL R1->R2 FALLBACK (requires R2 Rust staticlib to remove).
         {
             r->set_cpu_threads(r->cfg_.n_threads_batch, /*is_batch=*/true);
             ScopedThreadpoolPause tp_pause(r->cpu_tp_);

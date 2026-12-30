@@ -190,6 +190,12 @@ bool Qwen2Runner::try_prepare_glm_bipolar_slab(
     if (gcfg.max_slab_bytes > 0) {
         budget_bytes = std::min(budget_bytes, gcfg.max_slab_bytes);
     }
+    const bool use_rust_glm_plan = (pol.policy_source == ZWAAN_POLICY_SOURCE_RUST_CANONICAL) &&
+                                   (pol.glm_has_rust_budget_plan != 0u);
+    if (use_rust_glm_plan && pol.glm_rust_max_slab_bytes > 0u) {
+        budget_bytes = std::min(budget_bytes, pol.glm_rust_max_slab_bytes);
+    }
+    // TRANSITIONAL R1->R2 FALLBACK (requires R2 Rust staticlib to remove): local VRAM safety bound.
     if (gpu_dev || gcfg.simulated_free_vram_bytes_for_test > 0) {
         size_t free_vram = 0, total_vram = 0;
         if (gpu_dev) {
@@ -250,9 +256,12 @@ bool Qwen2Runner::try_prepare_glm_bipolar_slab(
     }
 
     const uint64_t max_ec_by_shared = shared_bytes / probe_frame.ec_slot_bytes;
-    const uint32_t max_ec_slots = static_cast<uint32_t>(std::min<uint64_t>(ec_cap_hint, max_ec_by_shared));
-    const uint32_t max_kv_blocks = static_cast<uint32_t>(
+    uint32_t max_ec_slots = static_cast<uint32_t>(std::min<uint64_t>(ec_cap_hint, max_ec_by_shared));
+    uint32_t max_kv_blocks = static_cast<uint32_t>(
         std::min<uint64_t>(shared_bytes / out_kv_plan.block_bytes, 0x7FFFFFFFu));
+    if (use_rust_glm_plan && pol.glm_rust_max_kv_blocks > 0u) {
+        max_kv_blocks = std::min(max_kv_blocks, pol.glm_rust_max_kv_blocks);
+    }
     if (max_ec_slots == 0 || max_kv_blocks < kv_min_blocks) {
         glm_admission_reason_ = "bipolar_budget_below_minimum";
         return false;
@@ -281,6 +290,9 @@ bool Qwen2Runner::try_prepare_glm_bipolar_slab(
             static_cast<uint32_t>((shared_bytes - kv_base_bytes) / ec_frame.ec_slot_bytes));
     } else {
         init_ec_slots = 0u;
+    }
+    if (use_rust_glm_plan && pol.glm_rust_init_ec_slots > 0u) {
+        init_ec_slots = std::min(init_ec_slots, pol.glm_rust_init_ec_slots);
     }
 
     GlmBipolarSlabConfig bcfg{};

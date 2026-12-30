@@ -22,7 +22,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use context::{LogitsView, NativeContext};
-use ffi::{ZwaanEngineSymbols, ZWAAN_ENGINE_ABI_VERSION};
+use ffi::{InternalPolicyBridge, ZwaanEngineSymbols, ZWAAN_ENGINE_ABI_VERSION};
+use crate::policy::config_policy::resolve_internal_policy_from_process_env;
+use crate::policy::internal_abi::ZwaanInternalPolicyV1;
 pub use model::NativeModel;
 pub use types::{
     BackendKind, ChatMessage, ContextParams, DeviceInfo, DeviceKind, EngineCapabilities,
@@ -36,6 +38,7 @@ pub type EngineResult<T> = std::result::Result<T, EngineError>;
 pub(super) struct EngineInner {
     raw: NonNull<ffi::zwaan_engine_t>,
     syms: ZwaanEngineSymbols,
+    pub(super) internal_policy: Option<InternalPolicyBridge>,
 }
 
 // SAFETY: `zwaan_engine_t` is documented thread-safe for concurrent discovery and model loads.
@@ -143,6 +146,7 @@ impl NativeEngine {
     ) -> EngineResult<Self> {
         let syms =
             ZwaanEngineSymbols::load_for(impl_kind, lib_path).map_err(EngineError::LibraryLoad)?;
+        let internal_policy = InternalPolicyBridge::try_load_sibling(&syms.loaded_path);
         // SAFETY: `engine_default_params` takes no pointers and returns a POD default struct by value.
         let mut raw_params = unsafe { (syms.engine_default_params)() };
         raw_params.quiet_logs = params.quiet_logs;
@@ -157,7 +161,11 @@ impl NativeEngine {
             message: "zwaan_engine_create returned NULL handle with OK status".to_string(),
         })?;
         Ok(Self {
-            inner: Arc::new(EngineInner { raw, syms }),
+            inner: Arc::new(EngineInner {
+                raw,
+                syms,
+                internal_policy,
+            }),
         })
     }
 
@@ -263,7 +271,28 @@ impl NativeEngine {
             .collect())
     }
 
+    pub fn internal_policy_bridge(&self) -> Option<&InternalPolicyBridge> {
+        self.inner.internal_policy.as_ref()
+    }
+
     pub fn load_model(&self, path: &Path, params: &ModelParams) -> EngineResult<NativeModel> {
+        let policy = resolve_internal_policy_from_process_env();
+        self.load_model_with_policy(path, params, &policy)
+    }
+
+    pub fn load_model_with_policy(
+        &self,
+        path: &Path,
+        params: &ModelParams,
+        policy: &ZwaanInternalPolicyV1,
+    ) -> EngineResult<NativeModel> {
+        let _policy_guard = match &self.inner.internal_policy {
+            Some(bridge) => Some(bridge.push_scoped(policy).map_err(|e| EngineError::Native {
+                status: EngineStatus::InvalidArgument,
+                message: e,
+            })?),
+            None => None,
+        };
         let c_path = to_cstring(&path.to_string_lossy())?;
         let c_pci = match &params.pci_bus_id {
             Some(s) if !s.trim().is_empty() => Some(to_cstring(s)?),

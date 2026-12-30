@@ -613,19 +613,20 @@ impl InProcessRuntime {
             let summary = resolved.summary;
             let hw_snap = resolved.hw_snap;
             let weight_split_bytes = resolved.weight_split_bytes;
+            let internal_policy = resolved.internal_policy;
             let model = Arc::new(
                 engine
-                    .load_model(&model_path, &model_params)
+                    .load_model_with_policy(&model_path, &model_params, &internal_policy)
                     .map_err(|e| e.to_string())?,
             );
             let model_info = model.info().map_err(|e| e.to_string())?;
             let ctx = if let Some(ref pkv) = paged_params {
                 model
-                    .create_context_paged(&ctx_params, pkv)
+                    .create_context_paged_with_policy(&ctx_params, pkv, &internal_policy)
                     .map_err(|e| e.to_string())?
             } else {
                 model
-                    .create_context(&ctx_params)
+                    .create_context_with_policy(&ctx_params, &internal_policy)
                     .map_err(|e| e.to_string())?
             };
             let mut batch_engine = NativeBatchEngine::new(

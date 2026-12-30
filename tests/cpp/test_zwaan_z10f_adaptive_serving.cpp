@@ -3,7 +3,9 @@
 // MgpuTransferEngine sub-tensor fallback, and Z10B-09 KV dtype policy check.
 // Runs on unmodified CPU GGML substrate (zero GPU requirement, ASan/UBSan friendly).
 
+#include "zwaan_adaptive_exec.h"
 #include "zwaan_backend_loader.h"
+#include "zwaan_internal_policy_abi.h"
 #include "zwaan_buffer_pool.h"
 #include "zwaan_cpu_isa.h"
 #include "zwaan_expert_cache.h"
@@ -713,9 +715,62 @@ void test_kv_migrate_zero_tier_fails_closed() {
     ggml_backend_free(cpu_be);
 }
 
+void test_op_offload_h2d_source_selection() {
+    const auto pin = resolve_op_offload_h2d_bandwidth(1024, 0, 11.9e9, 5.5e9, 0.02, 0.04);
+    check(std::string(pin.source_kind) == "pinned" && std::fabs(pin.effective_bps - 11.9e9) < 1.0,
+          "pinned-only MoE selects pinned H2D");
+    const auto pg = resolve_op_offload_h2d_bandwidth(0, 24771559424ULL, 11.9e9, 5.5e9, 0.02, 0.04);
+    check(std::string(pg.source_kind) == "pageable" && std::fabs(pg.effective_bps - 5.5e9) < 1.0,
+          "pageable-only MoE selects pageable H2D");
+    const auto mix = resolve_op_offload_h2d_bandwidth(500, 500, 10.0e9, 5.0e9, 0.02, 0.05);
+    const double exp_mix = 1000.0 / (500.0 / 10.0e9 + 500.0 / 5.0e9);
+    check(std::string(mix.source_kind) == "mixed" && std::fabs(mix.effective_bps - exp_mix) < 1.0,
+          "mixed MoE computes exact harmonic H2D");
+    const auto fb = resolve_op_offload_h2d_bandwidth(0, 4096, 11.9e9, 0.0, 0.03, 0.0);
+    check(std::string(fb.source_kind) == "pageable_unavailable" && fb.effective_bps == 0.0 && fb.effective_rel_iqr == 0.0,
+          "missing pageable probe fails closed instead of assuming pinned H2D");
+    const auto mix_fb = resolve_op_offload_h2d_bandwidth(4096, 4096, 11.9e9, 0.0, 0.03, 0.0);
+    check(std::string(mix_fb.source_kind) == "pageable_unavailable" && mix_fb.effective_bps == 0.0 && mix_fb.effective_rel_iqr == 0.0,
+          "mixed placement with missing pageable probe fails closed");
+    const auto pin_unavail = resolve_op_offload_h2d_bandwidth(4096, 0, 0.0, 5.5e9, 0.0, 0.0);
+    check(std::string(pin_unavail.source_kind) == "unavailable" && pin_unavail.effective_bps == 0.0,
+          "pinned-only placement with missing pinned probe reports unavailable");
+
+    zwaan_policy_op_offload_input_c_t oi{};
+    oi.n_tokens = 64;
+    oi.n_moe_layers = 40;
+    oi.n_experts = 256;
+    oi.n_experts_used = 8;
+    oi.cpu_exp_bytes = 24771559424ULL;
+    oi.max_single_exp_tensor_bytes = 250000000ULL;
+    oi.exp_bytes_per_param = 0.5625;
+    oi.free_vram_bytes = 8ULL << 30;
+    oi.vram_reserve_bytes = 256ULL << 20;
+    oi.pcie_h2d_bps = pg.effective_bps;
+    oi.ddr_bw_bps = 37.5e9;
+    oi.cpu_moe_gflops = 100.0;
+    oi.gpu_moe_gflops = 5286.0;
+    oi.pcie_h2d_rel_iqr = pg.effective_rel_iqr;
+    oi.cpu_moe_gflops_rel_iqr = 0.03;
+    oi.gpu_moe_gflops_rel_iqr = 0.03;
+    zwaan_policy_op_offload_decision_c_t dec{};
+    check(zwaan_internal_estimate_op_offload(&oi, &dec) == 0 && dec.enable_offload == 0u,
+          "pageable H2D keeps Qwen4-35B-A3B 4-thread prefill(64) on CPU");
+    zwaan_policy_op_offload_input_c_t oi_fb = oi;
+    oi_fb.pcie_h2d_bps = fb.effective_bps;
+    oi_fb.pcie_h2d_rel_iqr = fb.effective_rel_iqr;
+    zwaan_policy_op_offload_decision_c_t dec_fb{};
+    check(zwaan_internal_estimate_op_offload(&oi_fb, &dec_fb) == 0 &&
+              dec_fb.enable_offload == 0u &&
+              dec_fb.reason != nullptr &&
+              std::string(dec_fb.reason) == "probe_unavailable_fail_safe",
+          "unavailable pageable H2D triggers probe_unavailable_fail_safe on CPU");
+}
+
 } // namespace
 
 int main() {
+    test_op_offload_h2d_source_selection();
     test_q40_scale_shapes_noncontig_and_overflow();
     test_meta_controller_ratchet_and_sticky_reset();
     test_d11_fragmented_trim_and_cold_load_timeout();

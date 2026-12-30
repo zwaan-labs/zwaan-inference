@@ -180,6 +180,11 @@ struct RunnerStats {
     const char * last_op_offload_reason = "init";
     const char * last_prefill_op_offload_reason = "init";
     double   hw_pcie_h2d_gbs          = 0.0;
+    double   hw_pcie_pageable_h2d_gbs = 0.0;
+    double   hw_op_offload_h2d_gbs    = 0.0;
+    const char * hw_op_offload_h2d_source = "unset";
+    uint64_t cpu_exp_pinned_bytes     = 0;
+    uint64_t cpu_exp_pageable_bytes   = 0;
     double   hw_ddr_bw_gbs            = 0.0;
     double   hw_cpu_moe_gflops        = 0.0;
     double   hw_gpu_moe_gflops        = 0.0;
@@ -862,6 +867,8 @@ private:
     bool                      sched_create_fail_next_for_test_ = false;
     size_t                    graph_nodes_cap_   = 0;
     uint64_t                  cpu_exp_bytes_     = 0;
+    uint64_t                  cpu_exp_pinned_bytes_   = 0;
+    uint64_t                  cpu_exp_pageable_bytes_ = 0;
     uint64_t                  max_cpu_exp_tensor_bytes_ = 0;
     uint64_t                  measured_oo1_ws_delta_    = 0;
     ggml_type                 cpu_exp_type_      = GGML_TYPE_Q4_0;

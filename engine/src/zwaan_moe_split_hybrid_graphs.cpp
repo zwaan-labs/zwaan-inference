@@ -35,6 +35,7 @@ void MoESplitHybridExecutor::free_nkv_graphs() {
     built_kv_tag_ = nullptr;
     built_recr_tag_ = nullptr;
     built_kv_fingerprint_ = 0;
+    pre_moe_graphs_prebound_ = false;
 }
 
 void MoESplitHybridExecutor::free_static_subgraphs() {
@@ -53,6 +54,8 @@ void MoESplitHybridExecutor::free_static_subgraphs() {
     cpu_miss_.clear();
     built_arena_gen_ = 0;
     built_glm_epoch_ = 0;
+    static_graphs_prebound_ = false;
+    cpu_graphs_prebound_ = false;
 }
 
 void MoESplitHybridExecutor::emit_io_copy(
@@ -67,8 +70,10 @@ bool MoESplitHybridExecutor::reserve_and_bind_group(
         ggml_gallocr_t                     galloc,
         ggml_backend_buffer_type_t         buft,
         const std::vector<ggml_cgraph *> & graphs,
-        size_t &                           out_buf_size) {
+        size_t &                           out_buf_size,
+        bool *                             out_all_prebound) {
     out_buf_size = 0;
+    if (out_all_prebound) { *out_all_prebound = false; }
     if (!galloc || !buft || graphs.empty()) { return false; }
     ggml_gallocr_t probe = ggml_gallocr_new(buft);
     if (!probe) { return false; }
@@ -86,6 +91,10 @@ bool MoESplitHybridExecutor::reserve_and_bind_group(
     ggml_gallocr_free(probe);
     if (!max_gf || !ggml_gallocr_reserve(galloc, max_gf)) { return false; }
     const size_t reserved_sz = ggml_gallocr_get_buffer_size(galloc, 0);
+    const char * bname = ggml_backend_buft_name(buft);
+    bool all_prebound = bname && (std::strstr(bname, "CPU") || std::strstr(bname, "CUDA") ||
+                                  std::strstr(bname, "HIP") || std::strstr(bname, "Metal") ||
+                                  std::strstr(bname, "Vulkan"));
     for (ggml_cgraph * gf : graphs) {
         if (!gf) { continue; }
         if (!ggml_gallocr_alloc_graph(galloc, gf)) { return false; }
@@ -93,8 +102,19 @@ bool MoESplitHybridExecutor::reserve_and_bind_group(
             out_buf_size = ggml_gallocr_get_buffer_size(galloc, 0);
             return false;
         }
+        if (all_prebound) {
+            const int n_nodes = ggml_graph_n_nodes(gf);
+            for (int i = 0; i < n_nodes && all_prebound; ++i) {
+                const ggml_tensor * node = ggml_graph_node(gf, i);
+                if (!node || !node->data) { all_prebound = false; break; }
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    if (node->src[j] && !node->src[j]->data) { all_prebound = false; break; }
+                }
+            }
+        }
     }
     out_buf_size = reserved_sz;
+    if (out_all_prebound) { *out_all_prebound = all_prebound; }
     return true;
 }
 
@@ -588,9 +608,12 @@ bool MoESplitHybridExecutor::build_static_subgraphs() {
         }
 
         size_t cpu_buf_sz = 0;
-        const bool gpu_ok = reserve_and_bind_group(static_gpu_galloc_, gpu_buft, static_gpu_gfs, static_gpu_buf_size_);
-        const bool cpu_ok = gpu_ok && (cpu_gfs.empty() || reserve_and_bind_group(cpu_galloc_, cpu_buft, cpu_gfs, cpu_buf_sz));
+        bool static_pb = false, cpu_pb = false;
+        const bool gpu_ok = reserve_and_bind_group(static_gpu_galloc_, gpu_buft, static_gpu_gfs, static_gpu_buf_size_, &static_pb);
+        const bool cpu_ok = gpu_ok && (cpu_gfs.empty() || reserve_and_bind_group(cpu_galloc_, cpu_buft, cpu_gfs, cpu_buf_sz, &cpu_pb));
         if (gpu_ok && cpu_ok) {
+            static_graphs_prebound_ = static_pb;
+            cpu_graphs_prebound_ = !cpu_gfs.empty() && cpu_pb;
             built_arena_gen_ = cache_->arena_generation();
             built_glm_epoch_ = cache_->glm_coordinator() ? cache_->glm_coordinator()->graph_bucket_epoch() : 0u;
             timers_.static_rebuilds++; split_timers_.static_rebuilds++;
@@ -664,7 +687,9 @@ bool MoESplitHybridExecutor::rebuild_nkv_graphs(
             }
         }
 
-        if (reserve_and_bind_group(pre_moe_galloc_, gpu_buft, pre_gfs, pre_moe_buf_size_)) {
+        bool pre_pb = false;
+        if (reserve_and_bind_group(pre_moe_galloc_, gpu_buft, pre_gfs, pre_moe_buf_size_, &pre_pb)) {
+            pre_moe_graphs_prebound_ = pre_pb;
             built_n_kv_       = n_kv;
             built_qsa_n_pool_ = q_np;
             built_qsa_n_new_  = q_nn;

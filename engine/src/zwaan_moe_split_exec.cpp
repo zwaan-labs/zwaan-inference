@@ -44,6 +44,7 @@ void MoESplitDecodeExecutor::free_nkv_graphs() {
     built_n_kv_swa_ = 0;
     built_kv_tag_ = nullptr;
     built_kv_fingerprint_ = 0;
+    pre_moe_graphs_prebound_ = false;
 }
 
 void MoESplitDecodeExecutor::free_static_subgraphs() {
@@ -61,6 +62,8 @@ void MoESplitDecodeExecutor::free_static_subgraphs() {
     cpu_miss_.clear();
     built_arena_gen_ = 0;
     built_glm_epoch_ = 0;
+    static_graphs_prebound_ = false;
+    cpu_graphs_prebound_ = false;
 }
 
 void MoESplitDecodeExecutor::free_io_buffers() {
@@ -79,6 +82,7 @@ void MoESplitDecodeExecutor::free_io_buffers() {
     io_hit_slots_.clear(); io_hit_weights_.clear();
     if (cpu_io_ctx_) { ggml_free(cpu_io_ctx_); cpu_io_ctx_ = nullptr; }
     if (cpu_io_buf_) { ggml_backend_buffer_free(cpu_io_buf_); cpu_io_buf_ = nullptr; }
+    if (cpu_pin_alias_buf_) { ggml_backend_buffer_free(cpu_pin_alias_buf_); cpu_pin_alias_buf_ = nullptr; }
     c_moe_in_ = c_miss_sum_ = nullptr;
     c_miss_ids_.clear(); c_miss_weights_.clear();
     if (pin_buf_) { ggml_backend_buffer_free(pin_buf_); pin_buf_ = nullptr; }
@@ -469,6 +473,22 @@ bool MoESplitDecodeExecutor::reacquire_buffers(std::string * err_out) {
         c_miss_ids_[static_cast<size_t>(m)]     = ggml_new_tensor_2d(cpu_io_ctx_, GGML_TYPE_I32, m, 1);
         c_miss_weights_[static_cast<size_t>(m)] = ggml_new_tensor_3d(cpu_io_ctx_, GGML_TYPE_F32, 1, m, 1);
     }
+    // O6: alias h_moe_in_ / h_miss_sum_ directly in pin_base_ when aligned and supported (freed before pin_buf_/pin_fallback_).
+    const size_t cpu_align = std::max<size_t>(ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type()), 64u);
+    const bool pin_aligned =
+        (reinterpret_cast<uintptr_t>(pin_base_) % cpu_align) == 0u &&
+        (reinterpret_cast<uintptr_t>(h_moe_in_) % cpu_align) == 0u &&
+        (reinterpret_cast<uintptr_t>(h_miss_sum_) % cpu_align) == 0u;
+    cpu_pin_alias_buf_ = pin_aligned ? ggml_backend_cpu_buffer_from_ptr(pin_base_, pin_sz) : nullptr;
+    const bool aliased = cpu_pin_alias_buf_ &&
+        ggml_backend_tensor_alloc(cpu_pin_alias_buf_, c_moe_in_, h_moe_in_) == GGML_STATUS_SUCCESS &&
+        ggml_backend_tensor_alloc(cpu_pin_alias_buf_, c_miss_sum_, h_miss_sum_) == GGML_STATUS_SUCCESS;
+    if (!aliased && cpu_pin_alias_buf_) {
+        ggml_backend_buffer_free(cpu_pin_alias_buf_);
+        cpu_pin_alias_buf_ = nullptr;
+        c_moe_in_->data = nullptr; c_moe_in_->buffer = nullptr;
+        c_miss_sum_->data = nullptr; c_miss_sum_->buffer = nullptr;
+    }
     cpu_io_buf_ = ggml_backend_alloc_ctx_tensors_from_buft(cpu_io_ctx_, ggml_backend_cpu_buffer_type());
     if (!cpu_io_buf_) { release_buffers(); has_failed_arena_gen_ = true; failed_arena_gen_ = cur_gen; failed_glm_epoch_ = cur_glm; return false; }
 
@@ -632,8 +652,9 @@ SplitDecodeStepResult MoESplitDecodeExecutor::run_token(
     // 1b. Launch layer 0 pre_moe + single coalesced D2H [moe_in|topk|weights] + sync.
     {
         const uint64_t tr0 = tp ? now_us_se() : 0;
-        if (!ggml_gallocr_alloc_graph(pre_moe_galloc_, pre_0_.gf) ||
-            ggml_gallocr_get_buffer_size(pre_moe_galloc_, 0) != pre_moe_buf_size_) {
+        if (!pre_moe_graphs_prebound_ &&
+            (!ggml_gallocr_alloc_graph(pre_moe_galloc_, pre_0_.gf) ||
+             ggml_gallocr_get_buffer_size(pre_moe_galloc_, 0) != pre_moe_buf_size_)) {
             return fail_step(false, "pre_0 gallocr invariant violated");
         }
         kv_mutated = true;
@@ -724,9 +745,12 @@ SplitDecodeStepResult MoESplitDecodeExecutor::run_token(
             if (tp) { timers_.shared_ffn_launches++; }
         }
         if (branch_gf) {
-            if (!ggml_gallocr_alloc_graph(static_gpu_galloc_, branch_gf) ||
-                ggml_gallocr_get_buffer_size(static_gpu_galloc_, 0) != static_gpu_buf_size_ ||
-                ggml_backend_graph_compute_async(gpu_backend_, branch_gf) != GGML_STATUS_SUCCESS) {
+            if (!static_graphs_prebound_ &&
+                (!ggml_gallocr_alloc_graph(static_gpu_galloc_, branch_gf) ||
+                 ggml_gallocr_get_buffer_size(static_gpu_galloc_, 0) != static_gpu_buf_size_)) {
+                return fail_step(false, "gpu branch compute failed");
+            }
+            if (ggml_backend_graph_compute_async(gpu_backend_, branch_gf) != GGML_STATUS_SUCCESS) {
                 return fail_step(false, "gpu branch compute failed");
             }
         }
@@ -754,14 +778,14 @@ SplitDecodeStepResult MoESplitDecodeExecutor::run_token(
         const uint64_t tcpu0 = tp ? now_us_se() : 0;
         if (n_miss > 0) {
             const size_t ms = static_cast<size_t>(n_miss);
-            std::memcpy(c_moe_in_->data, h_moe_in_, embd_bytes);
+            if (c_moe_in_->data != h_moe_in_) { std::memcpy(c_moe_in_->data, h_moe_in_, embd_bytes); }
             std::memcpy(c_miss_ids_[ms]->data, miss_ids, ms * sizeof(int32_t));
             std::memcpy(c_miss_weights_[ms]->data, miss_w, ms * sizeof(float));
-            if (!ggml_gallocr_alloc_graph(cpu_galloc_, cpu_miss_[li][ms].gf) ||
+            if ((!cpu_graphs_prebound_ && !ggml_gallocr_alloc_graph(cpu_galloc_, cpu_miss_[li][ms].gf)) ||
                 ggml_backend_graph_compute(cpu_backend_, cpu_miss_[li][ms].gf) != GGML_STATUS_SUCCESS) {
                 return fail_step(false, "cpu miss_experts compute failed");
             }
-            std::memcpy(h_miss_sum_, c_miss_sum_->data, embd_bytes);
+            if (h_miss_sum_ != c_miss_sum_->data) { std::memcpy(h_miss_sum_, c_miss_sum_->data, embd_bytes); }
             if (tp) { timers_.miss_launches++; }
         }
         const uint64_t tcpu_dt = tp ? (now_us_se() - tcpu0) : 0;
@@ -783,8 +807,9 @@ SplitDecodeStepResult MoESplitDecodeExecutor::run_token(
         }
         const size_t pmode = (lmode == 0u) ? 0u : ((n_hit == 0) ? 0u : ((n_miss == 0) ? 1u : 2u));
         if (il + 1 < n_layers_) {
-            if (!ggml_gallocr_alloc_graph(pre_moe_galloc_, post_pre_[li][pmode].gf) ||
-                ggml_gallocr_get_buffer_size(pre_moe_galloc_, 0) != pre_moe_buf_size_ ||
+            if ((!pre_moe_graphs_prebound_ &&
+                 (!ggml_gallocr_alloc_graph(pre_moe_galloc_, post_pre_[li][pmode].gf) ||
+                  ggml_gallocr_get_buffer_size(pre_moe_galloc_, 0) != pre_moe_buf_size_)) ||
                 ggml_backend_graph_compute_async(gpu_backend_, post_pre_[li][pmode].gf) != GGML_STATUS_SUCCESS) {
                 return fail_step(false, "gpu post_pre compute failed");
             }
@@ -809,8 +834,9 @@ SplitDecodeStepResult MoESplitDecodeExecutor::run_token(
                 }
             }
         } else {
-            if (!ggml_gallocr_alloc_graph(static_gpu_galloc_, post_lm_[pmode].gf) ||
-                ggml_gallocr_get_buffer_size(static_gpu_galloc_, 0) != static_gpu_buf_size_ ||
+            if ((!static_graphs_prebound_ &&
+                 (!ggml_gallocr_alloc_graph(static_gpu_galloc_, post_lm_[pmode].gf) ||
+                  ggml_gallocr_get_buffer_size(static_gpu_galloc_, 0) != static_gpu_buf_size_)) ||
                 ggml_backend_graph_compute_async(gpu_backend_, post_lm_[pmode].gf) != GGML_STATUS_SUCCESS) {
                 return fail_step(false, "gpu post_lm compute failed");
             }

@@ -301,7 +301,8 @@ private:
         ggml_gallocr_t                     galloc,
         ggml_backend_buffer_type_t         buft,
         const std::vector<ggml_cgraph *> & graphs,
-        size_t &                           out_buf_size);
+        size_t &                           out_buf_size,
+        bool *                             out_all_prebound = nullptr);
     void emit_io_copy(ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * node, ggml_tensor * io_dst);
     ggml_tensor * build_layer_post_moe(ggml_context * ctx, int32_t il, int mode, bool has_mlp);
     ggml_tensor * build_layer_pre_moe(
@@ -424,17 +425,21 @@ private:
     // CPU-side IO context for cpu_miss[il][m].
     ggml_context *            cpu_io_ctx_          = nullptr;
     ggml_backend_buffer_t     cpu_io_buf_          = nullptr;
+    ggml_backend_buffer_t     cpu_pin_alias_buf_   = nullptr;
     ggml_tensor *             c_moe_in_            = nullptr;
     ggml_tensor *             c_miss_sum_          = nullptr;
     std::vector<ggml_tensor *> c_miss_ids_;
     std::vector<ggml_tensor *> c_miss_weights_;
 
     // Transient allocators & subgraphs.
-    ggml_gallocr_t            pre_moe_galloc_      = nullptr;
-    ggml_gallocr_t            static_gpu_galloc_   = nullptr;
-    ggml_gallocr_t            cpu_galloc_          = nullptr;
-    size_t                    pre_moe_buf_size_    = 0;
-    size_t                    static_gpu_buf_size_ = 0;
+    ggml_gallocr_t            pre_moe_galloc_          = nullptr;
+    ggml_gallocr_t            static_gpu_galloc_       = nullptr;
+    ggml_gallocr_t            cpu_galloc_              = nullptr;
+    size_t                    pre_moe_buf_size_        = 0;
+    size_t                    static_gpu_buf_size_     = 0;
+    bool                      pre_moe_graphs_prebound_ = false;
+    bool                      static_graphs_prebound_  = false;
+    bool                      cpu_graphs_prebound_     = false;
 
     Subgraph                              pre_0_{};
     std::vector<std::vector<Subgraph>>    post_pre_;

@@ -39,8 +39,10 @@ bool MoESplitDecodeExecutor::reserve_and_bind_group(
         ggml_gallocr_t                     galloc,
         ggml_backend_buffer_type_t         buft,
         const std::vector<ggml_cgraph *> & graphs,
-        size_t &                           out_buf_size) {
+        size_t &                           out_buf_size,
+        bool *                             out_all_prebound) {
     out_buf_size = 0;
+    if (out_all_prebound) { *out_all_prebound = false; }
     if (!galloc || !buft || graphs.empty()) { return false; }
     ggml_gallocr_t probe = ggml_gallocr_new(buft);
     if (!probe) { return false; }
@@ -59,6 +61,10 @@ bool MoESplitDecodeExecutor::reserve_and_bind_group(
     if (!max_gf) { return false; }
     if (!ggml_gallocr_reserve(galloc, max_gf)) { return false; }
     const size_t reserved_sz = ggml_gallocr_get_buffer_size(galloc, 0);
+    const char * bname = ggml_backend_buft_name(buft);
+    bool all_prebound = bname && (std::strstr(bname, "CPU") || std::strstr(bname, "CUDA") ||
+                                  std::strstr(bname, "HIP") || std::strstr(bname, "Metal") ||
+                                  std::strstr(bname, "Vulkan"));
     for (ggml_cgraph * gf : graphs) {
         if (!gf) { continue; }
         if (!ggml_gallocr_alloc_graph(galloc, gf)) { return false; }
@@ -66,8 +72,19 @@ bool MoESplitDecodeExecutor::reserve_and_bind_group(
             out_buf_size = ggml_gallocr_get_buffer_size(galloc, 0);
             return false;
         }
+        if (all_prebound) {
+            const int n_nodes = ggml_graph_n_nodes(gf);
+            for (int i = 0; i < n_nodes && all_prebound; ++i) {
+                const ggml_tensor * node = ggml_graph_node(gf, i);
+                if (!node || !node->data) { all_prebound = false; break; }
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    if (node->src[j] && !node->src[j]->data) { all_prebound = false; break; }
+                }
+            }
+        }
     }
     out_buf_size = reserved_sz;
+    if (out_all_prebound) { *out_all_prebound = all_prebound; }
     return true;
 }
 
@@ -506,9 +523,12 @@ bool MoESplitDecodeExecutor::build_static_subgraphs() {
         }
 
         size_t cpu_buf_sz = 0;
-        const bool gpu_ok = reserve_and_bind_group(static_gpu_galloc_, gpu_buft, static_gpu_gfs, static_gpu_buf_size_);
-        const bool cpu_ok = gpu_ok && (cpu_gfs.empty() || reserve_and_bind_group(cpu_galloc_, cpu_buft, cpu_gfs, cpu_buf_sz));
+        bool static_pb = false, cpu_pb = false;
+        const bool gpu_ok = reserve_and_bind_group(static_gpu_galloc_, gpu_buft, static_gpu_gfs, static_gpu_buf_size_, &static_pb);
+        const bool cpu_ok = gpu_ok && (cpu_gfs.empty() || reserve_and_bind_group(cpu_galloc_, cpu_buft, cpu_gfs, cpu_buf_sz, &cpu_pb));
         if (gpu_ok && cpu_ok) {
+            static_graphs_prebound_ = static_pb;
+            cpu_graphs_prebound_ = !cpu_gfs.empty() && cpu_pb;
             built_arena_gen_ = cache_->arena_generation();
             built_glm_epoch_ = cache_->glm_coordinator() ? cache_->glm_coordinator()->graph_bucket_epoch() : 0u;
             timers_.static_rebuilds++;
@@ -570,7 +590,9 @@ bool MoESplitDecodeExecutor::rebuild_nkv_graphs(
             }
         }
 
-        if (reserve_and_bind_group(pre_moe_galloc_, gpu_buft, pre_gfs, pre_moe_buf_size_)) {
+        bool pre_pb = false;
+        if (reserve_and_bind_group(pre_moe_galloc_, gpu_buft, pre_gfs, pre_moe_buf_size_, &pre_pb)) {
+            pre_moe_graphs_prebound_ = pre_pb;
             built_n_kv_ = n_kv;
             built_n_kv_swa_ = n_kv_swa;
             built_kv_tag_ = kv_paged ? static_cast<const void *>(kv_paged) : static_cast<const void *>(kv_contig);

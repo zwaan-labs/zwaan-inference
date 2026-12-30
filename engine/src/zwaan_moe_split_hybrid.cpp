@@ -254,8 +254,9 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
     float   miss_w[32];
 
     const uint64_t tr0 = tp ? now_us_hyb() : 0;
-    if (!ggml_gallocr_alloc_graph(pre_moe_galloc_, pre_0_.gf) ||
-        ggml_gallocr_get_buffer_size(pre_moe_galloc_, 0) != pre_moe_buf_size_) {
+    if (!pre_moe_graphs_prebound_ &&
+        (!ggml_gallocr_alloc_graph(pre_moe_galloc_, pre_0_.gf) ||
+         ggml_gallocr_get_buffer_size(pre_moe_galloc_, 0) != pre_moe_buf_size_)) {
         return fail_step(false, "hybrid pre_0 gallocr invariant violated");
     }
     state_mutated = true;
@@ -334,8 +335,9 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
             if (tp) { split_timers_.shared_ffn_launches++; }
         }
         if (branch_gf) {
-            if (!ggml_gallocr_alloc_graph(static_gpu_galloc_, branch_gf) ||
-                ggml_gallocr_get_buffer_size(static_gpu_galloc_, 0) != static_gpu_buf_size_ ||
+            if ((!static_graphs_prebound_ &&
+                 (!ggml_gallocr_alloc_graph(static_gpu_galloc_, branch_gf) ||
+                  ggml_gallocr_get_buffer_size(static_gpu_galloc_, 0) != static_gpu_buf_size_)) ||
                 ggml_backend_graph_compute_async(gpu_backend_, branch_gf) != GGML_STATUS_SUCCESS) {
                 return fail_step(false, "hybrid GPU branch compute failed");
             }
@@ -351,14 +353,14 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
         const uint64_t tcpu0 = tp ? now_us_hyb() : 0;
         if (n_miss > 0) {
             const size_t ms = static_cast<size_t>(n_miss);
-            std::memcpy(c_moe_in_->data, h_moe_in_, embd_b);
+            if (c_moe_in_->data != h_moe_in_) { std::memcpy(c_moe_in_->data, h_moe_in_, embd_b); }
             std::memcpy(c_miss_ids_[ms]->data, miss_ids, ms * sizeof(int32_t));
             std::memcpy(c_miss_weights_[ms]->data, miss_w, ms * sizeof(float));
-            if (!ggml_gallocr_alloc_graph(cpu_galloc_, cpu_miss_[li][ms].gf) ||
+            if ((!cpu_graphs_prebound_ && !ggml_gallocr_alloc_graph(cpu_galloc_, cpu_miss_[li][ms].gf)) ||
                 ggml_backend_graph_compute(cpu_backend_, cpu_miss_[li][ms].gf) != GGML_STATUS_SUCCESS) {
                 return fail_step(false, "hybrid CPU miss_experts compute failed");
             }
-            std::memcpy(h_miss_sum_, c_miss_sum_->data, embd_b);
+            if (h_miss_sum_ != c_miss_sum_->data) { std::memcpy(h_miss_sum_, c_miss_sum_->data, embd_b); }
             timers_.moe_miss_launches++;
             if (tp) { split_timers_.miss_launches++; }
         }
@@ -387,8 +389,9 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
                     return fail_step(false, perr.empty() ? "PLE wait_and_gather/dequant failed before layer 1" : perr);
                 }
             }
-            if (!ggml_gallocr_alloc_graph(pre_moe_galloc_, post_pre_[li][pmode].gf) ||
-                ggml_gallocr_get_buffer_size(pre_moe_galloc_, 0) != pre_moe_buf_size_ ||
+            if ((!pre_moe_graphs_prebound_ &&
+                 (!ggml_gallocr_alloc_graph(pre_moe_galloc_, post_pre_[li][pmode].gf) ||
+                  ggml_gallocr_get_buffer_size(pre_moe_galloc_, 0) != pre_moe_buf_size_)) ||
                 ggml_backend_graph_compute_async(gpu_backend_, post_pre_[li][pmode].gf) != GGML_STATUS_SUCCESS) {
                 return fail_step(false, "hybrid post_pre GPU compute failed");
             }
@@ -409,8 +412,9 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
                 }
             }
         } else {
-            if (!ggml_gallocr_alloc_graph(static_gpu_galloc_, post_lm_[pmode].gf) ||
-                ggml_gallocr_get_buffer_size(static_gpu_galloc_, 0) != static_gpu_buf_size_ ||
+            if ((!static_graphs_prebound_ &&
+                 (!ggml_gallocr_alloc_graph(static_gpu_galloc_, post_lm_[pmode].gf) ||
+                  ggml_gallocr_get_buffer_size(static_gpu_galloc_, 0) != static_gpu_buf_size_)) ||
                 ggml_backend_graph_compute_async(gpu_backend_, post_lm_[pmode].gf) != GGML_STATUS_SUCCESS) {
                 return fail_step(false, "hybrid post_lm GPU compute failed");
             }

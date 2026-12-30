@@ -32,6 +32,10 @@ impl StreamTextFilter {
         self.matched_stop.as_deref()
     }
 
+    pub fn has_pending(&self) -> bool {
+        !self.raw_pending.is_empty() || !self.text_pending.is_empty()
+    }
+
     pub fn reset(&mut self) {
         self.raw_pending.clear();
         self.text_pending.clear();
@@ -167,6 +171,15 @@ mod tests {
         assert!(f.is_stopped());
         assert_eq!(f.matched_stop(), Some("<|im_end|>"));
         assert_eq!(f.finish(), "");
+
+        // Incomplete UTF-8 pending state & reuse with empty stops.
+        let mut dec = StreamTextFilter::new(Vec::new());
+        assert!(!dec.has_pending());
+        assert_eq!(dec.push_bytes(b"\xC4"), "");
+        assert!(dec.has_pending());
+        assert_eq!(dec.finish(), "\u{FFFD}");
+        assert!(!dec.has_pending());
+        assert_eq!(dec.push_bytes(b"ok"), "ok");
 
         // 4-byte emoji split byte-by-byte.
         f.reset();

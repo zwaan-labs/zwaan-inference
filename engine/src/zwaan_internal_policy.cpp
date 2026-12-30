@@ -5,6 +5,7 @@
 
 #include "zwaan_internal_policy_abi.h"
 #include "zwaan_internal_sampling_abi.h"
+#include "zwaan_internal_tokenizer_abi.h"
 
 extern "C" {
 uint32_t zwaan_ec_abi_version(void);
@@ -64,6 +65,46 @@ int32_t zwaan_ec_stream_filter_finish(
     zwaan_stream_filter_t * h, const uint8_t ** out_ptr, size_t * out_len, uint8_t * out_stopped);
 uint8_t zwaan_ec_stream_filter_matched_stop(
     const zwaan_stream_filter_t * h, const uint8_t ** out_ptr, size_t * out_len);
+uint8_t zwaan_ec_stream_filter_has_pending(const zwaan_stream_filter_t * h);
+int32_t zwaan_ec_tok_create(
+    const zwaan_tok_load_input_c_t * input, zwaan_tokenizer_handle_t ** out_handle,
+    char * err_buf, size_t err_cap);
+void zwaan_ec_tok_destroy(zwaan_tokenizer_handle_t * handle);
+int32_t zwaan_ec_tok_info(const zwaan_tokenizer_handle_t * handle, zwaan_tok_info_c_t * out);
+void zwaan_ec_tok_get_meta_strings(
+    const zwaan_tokenizer_handle_t * handle, zwaan_tok_emit_bytes_fn emit_model,
+    zwaan_tok_emit_bytes_fn emit_pre, zwaan_tok_emit_bytes_fn emit_tmpl, void * ctx);
+int32_t zwaan_ec_tok_find_token(
+    const zwaan_tokenizer_handle_t * handle, const uint8_t * text, size_t len);
+uint8_t zwaan_ec_tok_token_flags(const zwaan_tokenizer_handle_t * handle, int32_t token_id);
+int32_t zwaan_ec_tok_encode(
+    const zwaan_tokenizer_handle_t * handle, const uint8_t * text, size_t len,
+    uint8_t add_special, uint8_t parse_special, zwaan_tok_emit_i32_fn emit_ids, void * ctx);
+int32_t zwaan_ec_tok_token_to_piece(
+    const zwaan_tokenizer_handle_t * handle, int32_t token_id, uint8_t special,
+    zwaan_tok_emit_bytes_fn emit_bytes, void * ctx);
+int32_t zwaan_ec_tok_decode(
+    const zwaan_tokenizer_handle_t * handle, const int32_t * tokens, size_t n_tokens,
+    uint8_t remove_special, uint8_t unparse_special, zwaan_tok_emit_bytes_fn emit_bytes, void * ctx);
+int32_t zwaan_ec_tok_apply_chat_template(
+    const zwaan_tokenizer_handle_t * handle,
+    const uint8_t * const * roles, const size_t * role_lens,
+    const uint8_t * const * contents, const size_t * content_lens, size_t n_msgs,
+    uint8_t add_assistant, const uint8_t * tmpl_override, size_t tmpl_override_len,
+    zwaan_tok_emit_bytes_fn emit_bytes, void * ctx, char * err_buf, size_t err_cap);
+uint8_t zwaan_ec_tok_resolve_bpe_pre(
+    const uint8_t * name, size_t len, zwaan_tok_resolved_pre_c_t * out);
+int32_t zwaan_ec_tok_pretokenize_family(
+    uint8_t pre_kind, const uint8_t * text, size_t len, uint8_t add_space_prefix,
+    zwaan_tok_emit_bytes_fn emit_word, void * ctx);
+int32_t zwaan_ec_chat_render(
+    const uint8_t * model_tmpl, size_t model_tmpl_len,
+    const uint8_t * tmpl_override, size_t tmpl_override_len,
+    const uint8_t * eos, size_t eos_len,
+    const uint8_t * const * roles, const size_t * role_lens,
+    const uint8_t * const * contents, const size_t * content_lens, size_t n_msgs,
+    uint8_t add_assistant, zwaan_tok_emit_bytes_fn emit_bytes, void * ctx,
+    char * err_buf, size_t err_cap);
 }
 
 extern "C" {
@@ -212,6 +253,93 @@ uint8_t zwaan_internal_stream_filter_matched_stop(
         const zwaan_stream_filter_t * handle,
         const uint8_t ** out_ptr, size_t * out_len) {
     return zwaan_ec_stream_filter_matched_stop(handle, out_ptr, out_len);
+}
+
+uint8_t zwaan_internal_stream_filter_has_pending(const zwaan_stream_filter_t * handle) {
+    return zwaan_ec_stream_filter_has_pending(handle);
+}
+
+int32_t zwaan_internal_tok_create(
+        const zwaan_tok_load_input_c_t * input, zwaan_tokenizer_handle_t ** out_handle,
+        char * err_buf, size_t err_cap) {
+    return zwaan_ec_tok_create(input, out_handle, err_buf, err_cap);
+}
+
+void zwaan_internal_tok_destroy(zwaan_tokenizer_handle_t * handle) {
+    zwaan_ec_tok_destroy(handle);
+}
+
+int32_t zwaan_internal_tok_info(const zwaan_tokenizer_handle_t * handle, zwaan_tok_info_c_t * out) {
+    return zwaan_ec_tok_info(handle, out);
+}
+
+void zwaan_internal_tok_get_meta_strings(
+        const zwaan_tokenizer_handle_t * handle, zwaan_tok_emit_bytes_fn emit_model,
+        zwaan_tok_emit_bytes_fn emit_pre, zwaan_tok_emit_bytes_fn emit_tmpl, void * ctx) {
+    zwaan_ec_tok_get_meta_strings(handle, emit_model, emit_pre, emit_tmpl, ctx);
+}
+
+int32_t zwaan_internal_tok_find_token(
+        const zwaan_tokenizer_handle_t * handle, const uint8_t * text, size_t len) {
+    return zwaan_ec_tok_find_token(handle, text, len);
+}
+
+uint8_t zwaan_internal_tok_token_flags(const zwaan_tokenizer_handle_t * handle, int32_t token_id) {
+    return zwaan_ec_tok_token_flags(handle, token_id);
+}
+
+int32_t zwaan_internal_tok_encode(
+        const zwaan_tokenizer_handle_t * handle, const uint8_t * text, size_t len,
+        uint8_t add_special, uint8_t parse_special, zwaan_tok_emit_i32_fn emit_ids, void * ctx) {
+    return zwaan_ec_tok_encode(handle, text, len, add_special, parse_special, emit_ids, ctx);
+}
+
+int32_t zwaan_internal_tok_token_to_piece(
+        const zwaan_tokenizer_handle_t * handle, int32_t token_id, uint8_t special,
+        zwaan_tok_emit_bytes_fn emit_bytes, void * ctx) {
+    return zwaan_ec_tok_token_to_piece(handle, token_id, special, emit_bytes, ctx);
+}
+
+int32_t zwaan_internal_tok_decode(
+        const zwaan_tokenizer_handle_t * handle, const int32_t * tokens, size_t n_tokens,
+        uint8_t remove_special, uint8_t unparse_special, zwaan_tok_emit_bytes_fn emit_bytes, void * ctx) {
+    return zwaan_ec_tok_decode(handle, tokens, n_tokens, remove_special, unparse_special, emit_bytes, ctx);
+}
+
+int32_t zwaan_internal_tok_apply_chat_template(
+        const zwaan_tokenizer_handle_t * handle,
+        const uint8_t * const * roles, const size_t * role_lens,
+        const uint8_t * const * contents, const size_t * content_lens, size_t n_msgs,
+        uint8_t add_assistant, const uint8_t * tmpl_override, size_t tmpl_override_len,
+        zwaan_tok_emit_bytes_fn emit_bytes, void * ctx, char * err_buf, size_t err_cap) {
+    return zwaan_ec_tok_apply_chat_template(
+        handle, roles, role_lens, contents, content_lens, n_msgs,
+        add_assistant, tmpl_override, tmpl_override_len, emit_bytes, ctx, err_buf, err_cap);
+}
+
+uint8_t zwaan_internal_tok_resolve_bpe_pre(
+        const uint8_t * name, size_t len, zwaan_tok_resolved_pre_c_t * out) {
+    return zwaan_ec_tok_resolve_bpe_pre(name, len, out);
+}
+
+int32_t zwaan_internal_tok_pretokenize_family(
+        uint8_t pre_kind, const uint8_t * text, size_t len, uint8_t add_space_prefix,
+        zwaan_tok_emit_bytes_fn emit_word, void * ctx) {
+    return zwaan_ec_tok_pretokenize_family(pre_kind, text, len, add_space_prefix, emit_word, ctx);
+}
+
+int32_t zwaan_internal_chat_render(
+        const uint8_t * model_tmpl, size_t model_tmpl_len,
+        const uint8_t * tmpl_override, size_t tmpl_override_len,
+        const uint8_t * eos, size_t eos_len,
+        const uint8_t * const * roles, const size_t * role_lens,
+        const uint8_t * const * contents, const size_t * content_lens, size_t n_msgs,
+        uint8_t add_assistant, zwaan_tok_emit_bytes_fn emit_bytes, void * ctx,
+        char * err_buf, size_t err_cap) {
+    return zwaan_ec_chat_render(
+        model_tmpl, model_tmpl_len, tmpl_override, tmpl_override_len, eos, eos_len,
+        roles, role_lens, contents, content_lens, n_msgs, add_assistant, emit_bytes, ctx,
+        err_buf, err_cap);
 }
 
 } // extern "C"

@@ -139,7 +139,6 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_arch_kimi.cpp
 # [Z10F-W4-HYBRID-END]
 # [Z10F-W4-HYBRID-EXT-BEGIN]
-    src/zwaan_tokenizer_plamo2.cpp
 # [Z10F-W4-HYBRID-EXT-END]
     src/zwaan_memory_estimate.cpp
     src/zwaan_ple_io_platform.cpp
@@ -198,9 +197,6 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_qwen2_lifecycle_seq.cpp
     src/zwaan_sampling.cpp
     src/zwaan_tokenizer.cpp
-    src/zwaan_tokenizer_pretok.cpp
-    src/zwaan_tokenizer_spm.cpp
-    src/zwaan_chat_template.cpp
     src/zwaan_mgpu_topology.cpp
     src/zwaan_mgpu_transfer.cpp
     src/zwaan_mgpu_exec.cpp

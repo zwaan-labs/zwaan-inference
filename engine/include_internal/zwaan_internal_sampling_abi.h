@@ -93,6 +93,9 @@ ZWAAN_INTERNAL_POLICY_API uint8_t zwaan_internal_stream_filter_matched_stop(
     const uint8_t **              out_ptr,
     size_t *                      out_len);
 
+ZWAAN_INTERNAL_POLICY_API uint8_t zwaan_internal_stream_filter_has_pending(
+    const zwaan_stream_filter_t * handle);
+
 #ifdef __cplusplus
 }
 #endif

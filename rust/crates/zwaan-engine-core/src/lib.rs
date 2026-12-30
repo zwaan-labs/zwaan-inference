@@ -8,10 +8,12 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+pub mod chat_template;
 pub mod policy;
 pub mod sampling;
 pub mod sampling_ffi;
 pub mod stream_filter;
+pub mod tokenizer;
 
 pub const ZWAAN_EC_ABI_VERSION: u32 = 1;
 

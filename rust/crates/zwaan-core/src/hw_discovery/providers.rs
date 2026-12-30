@@ -391,8 +391,12 @@ pub fn query_nvml_by_bus_ids(active_bus_ids: &[String]) -> BTreeMap<String, Nvml
             let lib = libloading::Library::new("libnvidia-ml.so.1")
                 .or_else(|_| libloading::Library::new("libnvidia-ml.so"))
                 .ok()?;
-            let init = *lib.get::<unsafe extern "C" fn() -> NvmlReturn>(b"nvmlInit_v2").ok()?;
-            let shutdown = *lib.get::<unsafe extern "C" fn() -> NvmlReturn>(b"nvmlShutdown").ok()?;
+            let init = *lib
+                .get::<unsafe extern "C" fn() -> NvmlReturn>(b"nvmlInit_v2")
+                .ok()?;
+            let shutdown = *lib
+                .get::<unsafe extern "C" fn() -> NvmlReturn>(b"nvmlShutdown")
+                .ok()?;
             let by_bus = *lib
                 .get::<unsafe extern "C" fn(*const c_char, *mut NvmlDevice) -> NvmlReturn>(
                     b"nvmlDeviceGetHandleByPciBusId_v2",

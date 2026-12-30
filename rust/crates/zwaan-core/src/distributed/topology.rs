@@ -681,8 +681,11 @@ mod tests {
         }
     }
 
-    fn dedup_and_sort_gpus(mut gpus: Vec<(GpuBackendKind, &str, bool, u64, u64)>) -> Vec<(GpuBackendKind, String, bool, u64, u64)> {
-        let mut by_pci: BTreeMap<String, (GpuBackendKind, String, bool, u64, u64)> = BTreeMap::new();
+    fn dedup_and_sort_gpus(
+        mut gpus: Vec<(GpuBackendKind, &str, bool, u64, u64)>,
+    ) -> Vec<(GpuBackendKind, String, bool, u64, u64)> {
+        let mut by_pci: BTreeMap<String, (GpuBackendKind, String, bool, u64, u64)> =
+            BTreeMap::new();
         for (kind, pci, is_uma, free, total) in gpus.drain(..) {
             if kind == GpuBackendKind::CpuOnly {
                 continue;

@@ -105,25 +105,13 @@ impl Default for DispatchWorkloadDesc {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DispatchUserOverrides {
     pub graph_opt: Option<bool>,
     pub flash_attn: Option<bool>,
     pub mixed_batch: Option<bool>,
     pub warmup_prefill: Option<bool>,
     pub disable_adaptive: bool,
-}
-
-impl Default for DispatchUserOverrides {
-    fn default() -> Self {
-        Self {
-            graph_opt: None,
-            flash_attn: None,
-            mixed_batch: None,
-            warmup_prefill: None,
-            disable_adaptive: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,8 +298,7 @@ pub fn resolve_kernel_dispatch(
     }
     if wl.quality_mode == QualityDispatchMode::StrictF32Acc
         && hw.backend == DispatchBackendKind::Cuda
-        && (hw.compute_cap_major == 7
-            || (hw.compute_cap_major == 8 && hw.compute_cap_minor == 6))
+        && (hw.compute_cap_major == 7 || (hw.compute_cap_major == 8 && hw.compute_cap_minor == 6))
     {
         p.use_strict_f32_acc = true;
         p.use_std_fa_fallback = true;

@@ -168,9 +168,10 @@ pub fn estimate_op_offload(input: &OpOffloadModelInput) -> OpOffloadDecision {
     let total_flops = 2.0 * active_params_per_tok * input.n_tokens as f64;
     let active_bytes = input.cpu_exp_bytes as f64 * f_uniq;
 
-    let mut est_cpu_s = active_bytes / input.ddr_bw_bps + total_flops / (input.cpu_moe_gflops * 1e9);
-    let mut est_gpu_s =
-        input.cpu_exp_bytes as f64 / input.pcie_h2d_bps + total_flops / (input.gpu_moe_gflops * 1e9);
+    let mut est_cpu_s =
+        active_bytes / input.ddr_bw_bps + total_flops / (input.cpu_moe_gflops * 1e9);
+    let mut est_gpu_s = input.cpu_exp_bytes as f64 / input.pcie_h2d_bps
+        + total_flops / (input.gpu_moe_gflops * 1e9);
     if input.observed_cpu_ms_per_tok > 0.0 {
         est_cpu_s = (input.observed_cpu_ms_per_tok * input.n_tokens as f64) / 1000.0;
     }

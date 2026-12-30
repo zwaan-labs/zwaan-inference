@@ -21,10 +21,10 @@ use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub use context::{LogitsView, NativeContext};
-use ffi::{InternalPolicyBridge, ZwaanEngineSymbols, ZWAAN_ENGINE_ABI_VERSION};
 use crate::policy::config_policy::resolve_internal_policy_from_process_env;
 use crate::policy::internal_abi::ZwaanInternalPolicyV1;
+pub use context::{LogitsView, NativeContext};
+use ffi::{InternalPolicyBridge, ZwaanEngineSymbols, ZWAAN_ENGINE_ABI_VERSION};
 pub use model::NativeModel;
 pub use types::{
     BackendKind, ChatMessage, ContextParams, DeviceInfo, DeviceKind, EngineCapabilities,
@@ -287,10 +287,14 @@ impl NativeEngine {
         policy: &ZwaanInternalPolicyV1,
     ) -> EngineResult<NativeModel> {
         let _policy_guard = match &self.inner.internal_policy {
-            Some(bridge) => Some(bridge.push_scoped(policy).map_err(|e| EngineError::Native {
-                status: EngineStatus::InvalidArgument,
-                message: e,
-            })?),
+            Some(bridge) => Some(
+                bridge
+                    .push_scoped(policy)
+                    .map_err(|e| EngineError::Native {
+                        status: EngineStatus::InvalidArgument,
+                        message: e,
+                    })?,
+            ),
             None => None,
         };
         let c_path = to_cstring(&path.to_string_lossy())?;

@@ -4,7 +4,7 @@
 //! Arbitration order:
 //! - VRAM: non-EC required -> ExpertCache -> optional Tier 0 hot-row surplus
 //! - RAM:  OS/KV/non-PLE/MoE/ring floors -> Tier 1 RAM-head (swap/zram/PSI/commit/fault guarded)
-//!         -> Tier 2 SSD-tail CLOCK cache
+//!   -> Tier 2 SSD-tail CLOCK cache
 
 use serde::{Deserialize, Serialize};
 
@@ -139,8 +139,7 @@ impl HostMemorySnapshot {
             let zram_ram_crit =
                 self.mem_total_bytes > 0 && self.zram_compr_bytes > (self.mem_total_bytes / 4);
             let zram_slot_crit = self.zram_swap_total_bytes > 0
-                && self.zram_swap_free_bytes
-                    < (256u64 << 20).min(self.zram_swap_total_bytes / 16);
+                && self.zram_swap_free_bytes < (256u64 << 20).min(self.zram_swap_total_bytes / 16);
             disk_swap_crit || zram_ram_crit || zram_slot_crit
         } else {
             self.swap_total_bytes > 0 && self.swap_free_bytes < (self.swap_total_bytes / 8)
@@ -151,8 +150,7 @@ impl HostMemorySnapshot {
             64u64 << 20
         };
         let swap_elev = self.proc_vmswap_bytes > swap_elev_thresh;
-        let commit_crit =
-            self.win_commit_limit_bytes > 0 && self.win_commit_avail_bytes < reserve;
+        let commit_crit = self.win_commit_limit_bytes > 0 && self.win_commit_avail_bytes < reserve;
         let commit_elev =
             self.win_commit_limit_bytes > 0 && self.win_commit_avail_bytes < elev_enter_bytes;
         let darwin_crit = self.darwin_pressure_level >= 4;
@@ -467,18 +465,19 @@ mod tests {
         assert!(!pp.swap_blocked_tier1 && !pp.major_fault_demoted);
 
         // 3. Swap / zram / Win32 commit / major-fault guards block Tier 1 cleanly.
-        let check_tier1_blocked = |mut input: EngramTierInput, expect_swap: bool, expect_mf: bool| {
-            input.moe_expert_host_bytes = 4 * GIB;
-            input.engram_table_bytes = 20 * GIB;
-            let res = plan_joint_host_vram_tiers(&input);
-            assert_eq!(res.ram_head_bytes, 0);
-            if expect_swap {
-                assert!(res.swap_blocked_tier1);
-            }
-            if expect_mf {
-                assert!(res.major_fault_demoted);
-            }
-        };
+        let check_tier1_blocked =
+            |mut input: EngramTierInput, expect_swap: bool, expect_mf: bool| {
+                input.moe_expert_host_bytes = 4 * GIB;
+                input.engram_table_bytes = 20 * GIB;
+                let res = plan_joint_host_vram_tiers(&input);
+                assert_eq!(res.ram_head_bytes, 0);
+                if expect_swap {
+                    assert!(res.swap_blocked_tier1);
+                }
+                if expect_mf {
+                    assert!(res.major_fault_demoted);
+                }
+            };
         check_tier1_blocked(
             EngramTierInput {
                 host_mem: HostMemorySnapshot {

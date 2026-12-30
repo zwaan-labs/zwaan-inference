@@ -285,9 +285,8 @@ pub fn evaluate_p3_admission(input: &P3AdmissionInput) -> P3AdmissionDecision {
             || (eff_ram_avail > 0 && input.hidden_state_staging_bytes > eff_ram_avail / 4));
 
     if !p3_staging_risky_under_pressure {
-        let want_double = (input.explicit_p3_buffers != 1)
-            && input.has_async_dma
-            && (input.n_moe_layers >= 2);
+        let want_double =
+            (input.explicit_p3_buffers != 1) && input.has_async_dma && (input.n_moe_layers >= 2);
         let vram_need_2 = slot0_inc.saturating_add(slot1_inc);
         let vram_ok_2 = vram_fits(vram_need_2, vram_floor_2);
         let ram_ok_2 = ram_fits(p3_ram_double) && (ram_pressure != HostPressureLevel::Critical);
@@ -522,7 +521,10 @@ pub fn validate_resource_budget(
     let vram_required = vram_need.saturating_add(if vram_need > 0 { vram_floor } else { 0 });
     let ram_required = ram_need.saturating_add(os_res);
 
-    if vram_need > 0 && (total_vram_bytes > 0 || free_vram_bytes > 0) && vram_required > free_vram_bytes {
+    if vram_need > 0
+        && (total_vram_bytes > 0 || free_vram_bytes > 0)
+        && vram_required > free_vram_bytes
+    {
         return BudgetValidation {
             admitted: false,
             vram_required_bytes: vram_required,

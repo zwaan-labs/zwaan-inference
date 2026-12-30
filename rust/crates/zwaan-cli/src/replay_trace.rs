@@ -1,44 +1,16 @@
-//! Binary `ARGETRC` v1 expert trace reader, SHA-256 prompt-hash disjointness verifier,
-//! per-layer distribution statistics, and 1st-order Markov cross-layer predictor.
+//! CLI analysis over canonical `zwaan_engine_core::replay_trace` (`ARGETRC` v1) reader:
+//! SHA-256 prompt-hash disjointness verifier, per-layer distribution stats,
+//! and 1st-order Markov cross-layer predictor.
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
-use std::path::Path;
 
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-pub const HEADER_SIZE: usize = 128;
-pub const REC_SIZE: usize = 140;
-pub const MAGIC: &[u8; 8] = b"ARGETRC\0";
-pub const ENDIAN_MAGIC: u32 = 0x0102_0304;
-
-pub const PHASE_PREFILL: u8 = 1;
-pub const PHASE_DECODE: u8 = 2;
-pub const PHASE_MIXED: u8 = 3;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TraceHeader {
-    pub version: u32,
-    pub n_layers: usize,
-    pub n_experts: usize,
-    pub max_k: usize,
-    pub flags: u32,
-    pub created_unix_s: u64,
-    pub model_fingerprint: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct TraceRecord {
-    pub step: u32,
-    pub layer: usize,
-    pub k: usize,
-    pub phase: u8,
-    pub _n_tokens_batch: u16,
-    pub backend_kind: u8,
-    pub _flags: u8,
-    pub ids: Vec<i32>,
-}
+pub use zwaan_engine_core::replay_trace::{
+    read_trace, TraceHeader, TraceRecord, PHASE_DECODE, PHASE_MIXED, PHASE_PREFILL,
+};
+#[cfg(test)]
+pub use zwaan_engine_core::replay_trace::{ENDIAN_MAGIC, HEADER_SIZE, MAGIC, REC_SIZE};
 
 pub(crate) fn r2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
@@ -48,114 +20,6 @@ pub(crate) fn r3(v: f64) -> f64 {
 }
 pub(crate) fn r4(v: f64) -> f64 {
     (v * 10_000.0).round() / 10_000.0
-}
-
-fn u16_le(b: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([b[off], b[off + 1]])
-}
-fn u32_le(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-fn i32_le(b: &[u8], off: usize) -> i32 {
-    i32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-fn u64_le(b: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        b[off],
-        b[off + 1],
-        b[off + 2],
-        b[off + 3],
-        b[off + 4],
-        b[off + 5],
-        b[off + 6],
-        b[off + 7],
-    ])
-}
-
-pub fn read_trace(path: &Path) -> Result<(TraceHeader, Vec<TraceRecord>), String> {
-    let raw = fs::read(path).map_err(|e| format!("{}: okunamadı ({e})", path.display()))?;
-    if raw.len() < HEADER_SIZE {
-        return Err(format!(
-            "{}: kesik trace ({} < {HEADER_SIZE} bayt)",
-            path.display(),
-            raw.len()
-        ));
-    }
-    if &raw[0..8] != MAGIC {
-        return Err(format!("{}: geçersiz magic", path.display()));
-    }
-    let version = u32_le(&raw, 8);
-    let endian = u32_le(&raw, 12);
-    let hbytes = u32_le(&raw, 16) as usize;
-    let rbytes = u32_le(&raw, 20) as usize;
-    let n_layers = u32_le(&raw, 24) as usize;
-    let n_experts = u32_le(&raw, 28) as usize;
-    let max_k = u32_le(&raw, 32) as usize;
-    let flags = u32_le(&raw, 36);
-    let created_unix_s = u64_le(&raw, 40);
-    if version != 1 {
-        return Err(format!(
-            "{}: desteklenmeyen sürüm {version}",
-            path.display()
-        ));
-    }
-    if endian != ENDIAN_MAGIC {
-        return Err(format!(
-            "{}: endian uyuşmazlığı {endian:#x}",
-            path.display()
-        ));
-    }
-    if hbytes != HEADER_SIZE || rbytes != REC_SIZE {
-        return Err(format!(
-            "{}: düzen uyuşmazlığı hdr={hbytes} rec={rbytes}",
-            path.display()
-        ));
-    }
-    let fp_slice = &raw[48..112];
-    let nul = fp_slice
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(fp_slice.len());
-    let model_fingerprint = String::from_utf8_lossy(&fp_slice[..nul]).into_owned();
-
-    let hdr = TraceHeader {
-        version,
-        n_layers,
-        n_experts,
-        max_k,
-        flags,
-        created_unix_s,
-        model_fingerprint,
-    };
-
-    let n_recs = (raw.len() - HEADER_SIZE) / REC_SIZE;
-    let mut recs = Vec::with_capacity(n_recs);
-    let mut off = HEADER_SIZE;
-    for _ in 0..n_recs {
-        let step = u32_le(&raw, off);
-        let layer = u16_le(&raw, off + 4) as usize;
-        let k = (raw[off + 6] as usize).min(32);
-        let phase = raw[off + 7];
-        let n_tokens_batch = u16_le(&raw, off + 8);
-        let backend_kind = raw[off + 10];
-        let rflags = raw[off + 11];
-        let mut ids = Vec::with_capacity(k);
-        for j in 0..k {
-            ids.push(i32_le(&raw, off + 12 + j * 4));
-        }
-        recs.push(TraceRecord {
-            step,
-            layer,
-            k,
-            phase,
-            _n_tokens_batch: n_tokens_batch,
-            backend_kind,
-            _flags: rflags,
-            ids,
-        });
-        off += REC_SIZE;
-    }
-    Ok((hdr, recs))
 }
 
 pub fn verify_disjoint_prompt_hashes(

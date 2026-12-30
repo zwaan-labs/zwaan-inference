@@ -1431,6 +1431,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "zwaan-core",
+ "zwaan-engine-core",
 ]
 
 [[package]]

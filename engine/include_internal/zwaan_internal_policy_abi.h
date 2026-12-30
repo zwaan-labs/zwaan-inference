@@ -325,6 +325,40 @@ ZWAAN_INTERNAL_POLICY_API int32_t zwaan_internal_compute_ple_memory_footprint(
     uint64_t explicit_cache_budget_bytes,
     zwaan_policy_ple_footprint_c_t * out);
 
+typedef struct zwaan_internal_argetrc_profile zwaan_internal_argetrc_profile_t;
+
+typedef struct zwaan_internal_argetrc_pair {
+    uint16_t layer;
+    uint16_t expert;
+} zwaan_internal_argetrc_pair_t;
+
+ZWAAN_INTERNAL_POLICY_API int32_t zwaan_internal_argetrc_load_profile(
+    const uint8_t * path,
+    size_t          path_len,
+    uint32_t        expected_layers,
+    uint32_t        expected_experts,
+    const uint8_t * expected_fp,
+    size_t          expected_fp_len,
+    zwaan_internal_argetrc_profile_t ** out_handle,
+    char *          err_buf,
+    size_t          err_cap);
+ZWAAN_INTERNAL_POLICY_API int32_t zwaan_internal_argetrc_profile_meta(
+    const zwaan_internal_argetrc_profile_t * h,
+    uint32_t *        out_n_layers,
+    uint32_t *        out_n_experts,
+    uint32_t *        out_max_k,
+    uint64_t *        out_decode_records,
+    const uint8_t **  out_fp,
+    size_t *          out_fp_len);
+ZWAAN_INTERNAL_POLICY_API const uint64_t * zwaan_internal_argetrc_profile_counts(
+    const zwaan_internal_argetrc_profile_t * h,
+    size_t * out_len);
+ZWAAN_INTERNAL_POLICY_API const zwaan_internal_argetrc_pair_t * zwaan_internal_argetrc_profile_ranked(
+    const zwaan_internal_argetrc_profile_t * h,
+    size_t * out_len);
+ZWAAN_INTERNAL_POLICY_API void zwaan_internal_argetrc_profile_free(
+    zwaan_internal_argetrc_profile_t * h);
+
 #ifdef __cplusplus
 } /* extern "C" */
 

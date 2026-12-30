@@ -36,6 +36,7 @@ zwaan_add_native_cpp_test(test_zwaan_z10b_kernels "${ZWAAN_REPO_ROOT}/tests/cpp/
 zwaan_add_native_cpp_test(test_zwaan_z10b_d04_d10 "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z10b_d04_d10.cpp")
 # [Z10F-NATIVE-BEGIN]
 zwaan_add_native_cpp_test(test_zwaan_z10f_adaptive_serving "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z10f_adaptive_serving.cpp")
+zwaan_add_native_cpp_test(test_zwaan_r1_policy_parity_vectors "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_r1_policy_parity_vectors.cpp")
 # [Z10F-NATIVE-END]
 zwaan_add_native_cpp_test(test_zwaan_repack_loader "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_repack_loader.cpp")
 target_include_directories(test_zwaan_repack_loader PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

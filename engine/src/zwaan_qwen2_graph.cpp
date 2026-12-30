@@ -478,7 +478,8 @@ bool Qwen2Runner::build_graph(
         // Z10B-22: consumer-aware adaptive PLE contiguity (STRICTLY DEFAULT OFF until A/B passes).
         // ZWAAN_PLE_CONT: unset/"0" -> off; "1" -> force ggml_cont; "auto" -> enable only when
         // inp_per_layer originates on GPU while at least one layer PLE consumer resides on CPU.
-        if (const char * ple_env = std::getenv("ZWAAN_PLE_CONT"); ple_env && ple_env[0] != '\0') {
+        const zwaan_internal_policy_v1_t ple_pol = zwaan_effective_policy();
+        if (const char * ple_env = ple_pol.ple_cont; ple_env[0] != '\0') {
             bool do_ple_cont = false;
             if (std::strcmp(ple_env, "1") == 0) {
                 do_ple_cont = true;

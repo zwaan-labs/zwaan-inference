@@ -201,8 +201,11 @@ ZWAAN_API zwaan_status_t zwaan_engine_create(
                               | ZWAAN_CAP_CHAT_TEMPLATE
                               | ZWAAN_CAP_MID_PREFILL_ABORT;
 
-        const ZwaanBackendRequest be_req = zwaan_parse_backend_request(std::getenv("ZWAAN_DEVICE_BACKEND"));
-        ggml_backend_dev_t gpu = select_gpu_device_dynamic(std::getenv("ZWAAN_DEVICE_PCI_BUS_ID"), be_req);
+        const zwaan_internal_policy_v1_t pol = zwaan_effective_policy();
+        const ZwaanBackendRequest be_req = zwaan_parse_backend_request(
+            pol.device_backend[0] ? pol.device_backend : nullptr);
+        ggml_backend_dev_t gpu = select_gpu_device_dynamic(
+            pol.device_pci_bus_id[0] ? pol.device_pci_bus_id : nullptr, be_req);
         if (gpu) {
             const auto gpu_caps = zwaan_backend_classify_dev(gpu);
             const ZwaanBackendKind bk = (gpu_caps.kind != ZWAAN_BACKEND_UNKNOWN)
@@ -359,7 +362,8 @@ ZWAAN_API zwaan_status_t zwaan_model_load(
         }
 
         ggml_backend_dev_t gpu_dev = nullptr;
-        const char * req_backend = std::getenv("ZWAAN_DEVICE_BACKEND");
+        const zwaan_internal_policy_v1_t pol = zwaan_effective_policy();
+        const char * req_backend = pol.device_backend[0] ? pol.device_backend : nullptr;
         const ZwaanBackendRequest be_req = zwaan_parse_backend_request(req_backend);
         if (be_req.mode == ZWAAN_BE_REQ_INVALID) {
             set_last_error(std::string("invalid ZWAAN_DEVICE_BACKEND value: '") +
@@ -370,7 +374,7 @@ ZWAAN_API zwaan_status_t zwaan_model_load(
                                            be_req.mode == ZWAAN_BE_REQ_SPECIFIC);
         const char * effective_pci = (eff.pci_bus_id && eff.pci_bus_id[0] != '\0')
             ? eff.pci_bus_id
-            : std::getenv("ZWAAN_DEVICE_PCI_BUS_ID");
+            : (pol.device_pci_bus_id[0] ? pol.device_pci_bus_id : nullptr);
         if (eff.n_gpu_layers > 0) {
             gpu_dev = select_gpu_device_dynamic(effective_pci, be_req);
             if (effective_pci && effective_pci[0] != '\0' && !gpu_dev) {
@@ -579,7 +583,8 @@ static zwaan_status_t create_context_impl(
         cfg.moe_ring_slots      = (eff.p3_buffers == 1u) ? 1u : 2u;
         cfg.vram_reserve_bytes  = eff.vram_margin_bytes > 0 ? eff.vram_margin_bytes : cfg.vram_reserve_bytes;
     }
-    if (const char * ec_env = std::getenv("ZWAAN_EXPERT_CACHE_MODE"); ec_env && ec_env[0] != '\0') {
+    const zwaan_internal_policy_v1_t ctx_pol = zwaan_effective_policy();
+    if (const char * ec_env = ctx_pol.expert_cache_mode; ec_env[0] != '\0') {
         if (std::strcmp(ec_env, "lfu") == 0) { cfg.expert_cache.mode = ExpertCacheMode::Lfu; }
         else if (std::strcmp(ec_env, "static") == 0) { cfg.expert_cache.mode = ExpertCacheMode::Static; }
         else if (std::strcmp(ec_env, "off") == 0) { cfg.expert_cache.mode = ExpertCacheMode::Off; }
@@ -588,7 +593,7 @@ static zwaan_status_t create_context_impl(
             return ZWAAN_STATUS_INVALID_ARGUMENT;
         }
     }
-    if (const char * slots_env = std::getenv("ZWAAN_EXPERT_CACHE_SLOTS"); slots_env && slots_env[0] != '\0') {
+    if (const char * slots_env = ctx_pol.expert_cache_slots_raw; slots_env[0] != '\0') {
         const bool all_digits = [&]() {
             for (const unsigned char * p = reinterpret_cast<const unsigned char *>(slots_env); *p; ++p) {
                 if (*p < '0' || *p > '9') { return false; }

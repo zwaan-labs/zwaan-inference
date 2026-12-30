@@ -11,6 +11,7 @@
 
 #include "zwaan_admission.h"
 #include "zwaan_gguf_loader.h"
+#include "zwaan_internal_policy_abi.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -34,8 +35,9 @@ enum class PleStorageOverride : uint8_t {
 };
 
 inline PleStorageOverride parse_ple_storage_override_env() {
-    const char * v = std::getenv("ZWAAN_PLE_STORAGE");
-    if (!v || v[0] == '\0' || std::strcmp(v, "auto") == 0) {
+    const zwaan_internal_policy_v1_t pol = zwaan_effective_policy();
+    const char * v = pol.ple_storage;
+    if (!v[0] || std::strcmp(v, "auto") == 0) {
         return PleStorageOverride::Auto;
     }
     if (std::strcmp(v, "1") == 0 || std::strcmp(v, "storage") == 0 || std::strcmp(v, "true") == 0) {
@@ -48,13 +50,7 @@ inline PleStorageOverride parse_ple_storage_override_env() {
 }
 
 inline uint64_t parse_ple_cache_mib_env() {
-    const char * v = std::getenv("ZWAAN_PLE_CACHE_MIB");
-    if (!v || v[0] == '\0') { return 0; }
-    char * end = nullptr;
-    const unsigned long long mib = std::strtoull(v, &end, 10);
-    if (end == v || mib == 0) { return 0; }
-    constexpr unsigned long long kMaxMib = (UINT64_MAX >> 20);
-    return (mib > kMaxMib) ? (kMaxMib << 20) : (static_cast<uint64_t>(mib) << 20);
+    return zwaan_effective_policy().ple_cache_bytes;
 }
 
 enum class PleResidencyPolicy : uint8_t {

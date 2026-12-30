@@ -3,6 +3,7 @@
 // Extracted from zwaan_qwen2_runner.h to keep headers cohesive and <850 lines.
 
 #include "zwaan_backend.h"
+#include "zwaan_internal_policy_abi.h"
 #include "zwaan_platform.h"
 #include "ggml-backend.h"
 
@@ -403,8 +404,8 @@ inline std::string canonical_path_posix(const std::string & path) {
 inline void ensure_ggml_backends_loaded() {
     static std::once_flag once;
     std::call_once(once, []() {
-        const char * disable_metal_env = std::getenv("ZWAAN_DISABLE_METAL");
-        const bool skip_metal = (disable_metal_env && std::strcmp(disable_metal_env, "1") == 0);
+        const zwaan_internal_policy_v1_t pol = zwaan_effective_policy();
+        const bool skip_metal = (pol.disable_metal != 0u);
         std::unordered_set<std::string> visited_dirs;
         std::unordered_set<std::string> visited_canonical_paths;
         std::unordered_set<std::string> visited_plugin_keys;
@@ -448,8 +449,8 @@ inline void ensure_ggml_backends_loaded() {
 #endif
 #endif
         };
-        if (const char * env_dir = std::getenv("ZWAAN_BACKEND_DIR"); env_dir && env_dir[0] != '\0') {
-            std::string dirs(env_dir);
+        if (pol.backend_dir[0] != '\0') {
+            std::string dirs(pol.backend_dir);
             size_t start = 0;
             while (start <= dirs.size()) {
                 const size_t sep = dirs.find(platform::kPathListSep, start);

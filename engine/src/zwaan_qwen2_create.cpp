@@ -83,14 +83,11 @@ ExecResult Qwen2Runner::create(
         }
     }
 
-    if (const char * env_mkv = std::getenv("ZWAAN_MIXED_KV_DTYPE")) {
-        if (std::strcmp(env_mkv, "0") == 0) { r->cfg_.enable_mixed_kv_dtype = false; }
-        else if (std::strcmp(env_mkv, "1") == 0) { r->cfg_.enable_mixed_kv_dtype = true; }
-    }
-    if (const char * env_pin = std::getenv("ZWAAN_PIN_P_CORES")) {
-        if (std::strcmp(env_pin, "0") == 0) { r->cfg_.pin_decode_p_cores = false; }
-        else if (std::strcmp(env_pin, "1") == 0) { r->cfg_.pin_decode_p_cores = true; }
-    }
+    const zwaan_internal_policy_v1_t pol = zwaan_effective_policy();
+    if (pol.mixed_kv_dtype_mode == ZWAAN_POLICY_TRISTATE_OFF) { r->cfg_.enable_mixed_kv_dtype = false; }
+    else if (pol.mixed_kv_dtype_mode == ZWAAN_POLICY_TRISTATE_ON) { r->cfg_.enable_mixed_kv_dtype = true; }
+    if (pol.pin_p_cores_mode == ZWAAN_POLICY_TRISTATE_OFF) { r->cfg_.pin_decode_p_cores = false; }
+    else if (pol.pin_p_cores_mode == ZWAAN_POLICY_TRISTATE_ON) { r->cfg_.pin_decode_p_cores = true; }
 
     const auto & arch = model.arch();
 // [Z10F-W4-DENSE-BEGIN]
@@ -243,8 +240,7 @@ ExecResult Qwen2Runner::create(
             mix(static_cast<uint64_t>(eff_kv_v[i]));
         }
     }
-    const char * env_rd_compat = std::getenv("ZWAAN_KV_ROT_DISABLE");
-    const bool kv_rot_on = !(env_rd_compat && std::strcmp(env_rd_compat, "1") == 0) && any_kv_quant;
+    const bool kv_rot_on = (pol.kv_rot_disable == 0u) && any_kv_quant;
     StateCompatDescriptor cd{};
     cd.model_sha256              = eff_verified_model_sha;
     cd.model_sampled_fingerprint = eff_sampled_fp;
@@ -389,10 +385,7 @@ ExecResult Qwen2Runner::create(
         pcfg.exec_config         = std::string(ggml_type_name(cfg.kv_type_k)) + "/" + ggml_type_name(cfg.kv_type_v) +
                                    "/fa=" + (r->use_flash_attn_ ? "1" : "0") +
                                    "/mixed=" + std::to_string(kv_promoted);
-        {
-            const char * env_rd = std::getenv("ZWAAN_KV_ROT_DISABLE");
-            pcfg.enable_kv_rotation = !(env_rd && std::strcmp(env_rd, "1") == 0);
-        }
+        pcfg.enable_kv_rotation = (pol.kv_rot_disable == 0u);
         const PagedKvConfig orig_pcfg = pcfg;
         saved_pcfg = orig_pcfg; has_saved_pcfg = true;
         const PagedKvStatus pst = r->allocate_paged_kv_with_glm(gpu_dev, use_gpu_kv, pcfg, &kv_err);
@@ -426,10 +419,7 @@ ExecResult Qwen2Runner::create(
 // [Z10F-DENSE-BEGIN]
         kv_cfg.enable_swa_ring = arch.any_swa_layer && !arch.swa_chunked && !r->is_z10f_hybrid_ && (cfg.n_seq_max == 1);
 // [Z10F-DENSE-END]
-        {
-            const char * env_rd = std::getenv("ZWAAN_KV_ROT_DISABLE");
-            kv_cfg.enable_kv_rotation = !(env_rd && std::strcmp(env_rd, "1") == 0);
-        }
+        kv_cfg.enable_kv_rotation = (pol.kv_rot_disable == 0u);
         if (!r->kv_.allocate(r->pool_, gpu_dev, kv_cfg, &kv_err)) {
             const ExecStatus st = (kv_err.find("unsupported") != std::string::npos ||
                                    kv_err.find("requires flash_attn") != std::string::npos)
@@ -523,8 +513,7 @@ ExecResult Qwen2Runner::create(
 
     // Capability check for GPU-side greedy argmax + finite guard (eliminates 608 KB D2H + CPU scan).
     if (r->gpu_backend_ && ms.output_on_gpu && !r->is_z10f_hybrid_) {
-        const char * env_ga = std::getenv("ZWAAN_NATIVE_GPU_ARGMAX");
-        if (!env_ga || std::strcmp(env_ga, "0") != 0) {
+        if (pol.native_gpu_argmax_disable == 0u) {
             std::vector<uint8_t> tmp(ggml_tensor_overhead() * 8 + 1024);
             ggml_init_params gp{tmp.size(), tmp.data(), true};
             if (ggml_context * pctx = ggml_init(gp)) {
@@ -594,19 +583,13 @@ ExecResult Qwen2Runner::create(
     r->stats_.using_pinned_host = r->pinned_logits_.is_pinned();
     r->stats_.using_gpu_argmax  = r->gpu_argmax_cap_;
 
-    const char * env_rt = std::getenv("ZWAAN_ROUTING_TRACE");
-    const char * env_rcap = std::getenv("ZWAAN_ROUTING_RING_CAP");
-    const char * env_pt = std::getenv("ZWAAN_PHASE_TIMERS");
-    if (env_rcap && env_rcap[0] != '\0') {
-        const long parsed = std::strtol(env_rcap, nullptr, 10);
-        if (parsed > 0) {
-            r->cfg_.routing_ring_capacity = RoutingRingBuffer::clamp_capacity(static_cast<uint32_t>(parsed));
-        }
+    if (pol.routing_ring_cap > 0u) {
+        r->cfg_.routing_ring_capacity = RoutingRingBuffer::clamp_capacity(pol.routing_ring_cap);
     } else {
         r->cfg_.routing_ring_capacity = RoutingRingBuffer::clamp_capacity(r->cfg_.routing_ring_capacity);
     }
-    r->routing_trace_enabled_ = cfg.enable_routing_trace || (env_rt && std::strcmp(env_rt, "1") == 0);
-    r->phase_timers_enabled_  = cfg.enable_phase_timers  || (env_pt && std::strcmp(env_pt, "1") == 0);
+    r->routing_trace_enabled_ = cfg.enable_routing_trace || (pol.routing_trace != 0u);
+    r->phase_timers_enabled_  = cfg.enable_phase_timers  || (pol.phase_timers != 0u);
     if (r->routing_trace_enabled_) {
         r->routing_ring_.reserve(r->cfg_.routing_ring_capacity);
     }
@@ -678,8 +661,8 @@ ExecResult Qwen2Runner::create(
         return ple_res;
     }
 
-    const char * env_oo = std::getenv("ZWAAN_SCHED_OP_OFFLOAD");
-    if (env_oo && env_oo[0] != '\0') {
+    const char * env_oo = pol.sched_op_offload;
+    if (env_oo[0] != '\0') {
         if      (std::strcmp(env_oo, "0") == 0)    { r->cfg_.op_offload_mode = OpOffloadMode::ForceOff; }
         else if (std::strcmp(env_oo, "1") == 0)    { r->cfg_.op_offload_mode = OpOffloadMode::ForceOn; }
         else if (std::strcmp(env_oo, "auto") == 0) { r->cfg_.op_offload_mode = OpOffloadMode::Auto; }

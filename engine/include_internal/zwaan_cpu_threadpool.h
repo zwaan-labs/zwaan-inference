@@ -16,6 +16,7 @@
 //   - Strict teardown order: detach_backends() -> free backends -> destroy().
 
 #include "zwaan_platform.h"
+#include "zwaan_internal_policy_abi.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 
@@ -35,19 +36,13 @@ namespace zwaan::native {
 inline constexpr uint32_t kDefaultCpuThreadpoolPoll = 5u;
 
 inline uint32_t parse_threadpool_poll_env(bool * out_explicit = nullptr) {
-    const char * env = std::getenv("ZWAAN_CPU_TP_POLL");
-    if (!env || env[0] == '\0') {
-        if (out_explicit) { *out_explicit = false; }
-        return kDefaultCpuThreadpoolPoll;
-    }
-    char * end = nullptr;
-    const long val = std::strtol(env, &end, 10);
-    if (end == env || *end != '\0' || val < 0 || val > 100) {
+    const int32_t poll = zwaan_effective_policy().cpu_tp_poll;
+    if (poll < 0 || poll > 100) {
         if (out_explicit) { *out_explicit = false; }
         return kDefaultCpuThreadpoolPoll;
     }
     if (out_explicit) { *out_explicit = true; }
-    return static_cast<uint32_t>(val);
+    return static_cast<uint32_t>(poll);
 }
 
 // Cache-line isolated barrier state + gated notify_all (Z10B-04 / Z10-A P1).

@@ -791,3 +791,140 @@ mod layout_tests {
         assert_eq!(std::mem::offset_of!(zwaan_exec_stats_t, paged_kv_active), 107);
     }
 }
+
+/// Optional internal bridge to sibling `libzwaan_native_core` policy ABI (never in public C99 ABI v1).
+pub struct InternalPolicyBridge {
+    defaults_fn: unsafe extern "C" fn() -> crate::policy::internal_abi::ZwaanInternalPolicyV1,
+    push_fn:
+        unsafe extern "C" fn(*const crate::policy::internal_abi::ZwaanInternalPolicyV1) -> i32,
+    pop_fn: unsafe extern "C" fn() -> i32,
+    resolve_fn:
+        unsafe extern "C" fn(*mut crate::policy::internal_abi::ZwaanInternalPolicyV1) -> i32,
+    _lib: Library,
+}
+
+// SAFETY: Resolved symbols are stateless C entry points manipulating a thread-local stack;
+// keeping `_lib` alive guarantees symbol pointers remain valid across threads.
+unsafe impl Send for InternalPolicyBridge {}
+// SAFETY: Resolved symbols are stateless C entry points manipulating a thread-local stack;
+// keeping `_lib` alive guarantees symbol pointers remain valid across threads.
+unsafe impl Sync for InternalPolicyBridge {}
+
+impl InternalPolicyBridge {
+    /// Load sibling `libzwaan_native_core` next to `engine_lib_path`.
+    /// Returns `None` gracefully when absent on older or external engine libraries.
+    pub fn try_load_sibling(engine_lib_path: &Path) -> Option<Self> {
+        let dir = engine_lib_path.parent()?;
+        #[cfg(windows)]
+        let names: &[&str] = &["zwaan_native_core.dll"];
+        #[cfg(target_os = "macos")]
+        let names: &[&str] = &["libzwaan_native_core.dylib", "libzwaan_native_core.1.dylib"];
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let names: &[&str] = &["libzwaan_native_core.so", "libzwaan_native_core.so.1"];
+
+        for name in names {
+            let cand = dir.join(name);
+            if !cand.is_file() {
+                continue;
+            }
+            // SAFETY: Loading sibling first-party `zwaan_native_core` shared library matching the engine.
+            let Ok(lib) = (unsafe { Library::new(&cand) }) else {
+                continue;
+            };
+            // SAFETY: Signatures match `engine/include_internal/zwaan_internal_policy_abi.h`.
+            let (Ok(defaults_fn), Ok(push_fn), Ok(pop_fn), Ok(resolve_fn)) = (
+                unsafe {
+                    lib.get::<unsafe extern "C" fn() -> crate::policy::internal_abi::ZwaanInternalPolicyV1>(
+                        b"zwaan_internal_policy_defaults\0",
+                    )
+                },
+                unsafe {
+                    lib.get::<unsafe extern "C" fn(*const crate::policy::internal_abi::ZwaanInternalPolicyV1) -> i32>(
+                        b"zwaan_internal_policy_push_thread\0",
+                    )
+                },
+                unsafe { lib.get::<unsafe extern "C" fn() -> i32>(b"zwaan_internal_policy_pop_thread\0") },
+                unsafe {
+                    lib.get::<unsafe extern "C" fn(*mut crate::policy::internal_abi::ZwaanInternalPolicyV1) -> i32>(
+                        b"zwaan_internal_policy_resolve_effective\0",
+                    )
+                },
+            ) else {
+                continue;
+            };
+            let defaults_fn = *defaults_fn;
+            let push_fn = *push_fn;
+            let pop_fn = *pop_fn;
+            let resolve_fn = *resolve_fn;
+            // SAFETY: Pure symbol returning POD `ZwaanInternalPolicyV1` by value.
+            let def = unsafe { defaults_fn() };
+            if def.abi_version != crate::policy::internal_abi::ZWAAN_INTERNAL_POLICY_ABI_VERSION
+                || def.struct_size as usize
+                    != std::mem::size_of::<crate::policy::internal_abi::ZwaanInternalPolicyV1>()
+            {
+                continue;
+            }
+            return Some(Self {
+                defaults_fn,
+                push_fn,
+                pop_fn,
+                resolve_fn,
+                _lib: lib,
+            });
+        }
+        None
+    }
+
+    pub fn defaults(&self) -> crate::policy::internal_abi::ZwaanInternalPolicyV1 {
+        // SAFETY: Pure symbol returning POD `ZwaanInternalPolicyV1` by value.
+        unsafe { (self.defaults_fn)() }
+    }
+
+    pub fn resolve_effective(
+        &self,
+    ) -> Result<crate::policy::internal_abi::ZwaanInternalPolicyV1, String> {
+        let mut out = self.defaults();
+        // SAFETY: `out` is a valid initialized stack local matching `ZwaanInternalPolicyV1`.
+        let rc = unsafe { (self.resolve_fn)(&mut out) };
+        if rc == 0 {
+            Ok(out)
+        } else {
+            Err(format!("zwaan_internal_policy_resolve_effective failed: {rc}"))
+        }
+    }
+
+    pub fn push_scoped<'a>(
+        &'a self,
+        policy: &crate::policy::internal_abi::ZwaanInternalPolicyV1,
+    ) -> Result<ScopedInternalPolicy<'a>, String> {
+        ScopedInternalPolicy::push(self, policy)
+    }
+}
+
+/// RAII thread-local policy frame guard ensuring balanced push/pop even on error unwind.
+pub struct ScopedInternalPolicy<'a> {
+    bridge: &'a InternalPolicyBridge,
+}
+
+impl<'a> ScopedInternalPolicy<'a> {
+    pub fn push(
+        bridge: &'a InternalPolicyBridge,
+        policy: &crate::policy::internal_abi::ZwaanInternalPolicyV1,
+    ) -> Result<Self, String> {
+        crate::policy::config_policy::validate_internal_policy(policy)?;
+        // SAFETY: `policy` is validated and borrowed synchronously by `zwaan_internal_policy_push_thread`.
+        let rc = unsafe { (bridge.push_fn)(policy) };
+        if rc == 0 {
+            Ok(Self { bridge })
+        } else {
+            Err(format!("zwaan_internal_policy_push_thread failed: {rc}"))
+        }
+    }
+}
+
+impl Drop for ScopedInternalPolicy<'_> {
+    fn drop(&mut self) {
+        // SAFETY: Balanced pop matching the successful push in `ScopedInternalPolicy::push`.
+        let _ = unsafe { (self.bridge.pop_fn)() };
+    }
+}

@@ -1,5 +1,7 @@
 # Zwaan Inference — Windows x86_64 Compatibility Matrix (Z4.4)
 
+> **Historical snapshot (`v0.1.0-beta.2` baseline):** Retained unchanged for Z4.4 audit provenance. For current platform status and `NOT TESTED` follow-ups, see [`../hardware/compatibility.md`](../hardware/compatibility.md) and [`../installation/windows.md`](../installation/windows.md). Community reports by `@Alias4D` in [Discussion `#93`](https://github.com/zwaan-labs/zwaan-inference/discussions/93) ran `v0.1.0-beta.4` `standalone_ephemeral` (`llama-server.exe`), not the native engine.
+
 > **Status:** Completed & independently audited for `v0.1.0-beta.2` (`sprint/z4.4-windows-support`)
 > **Baseline:** `v0.1.0-beta.1` (`3dd452595c771092c13ce7b3c051adfae98ea62a`)
 > **Target:** `v0.1.0-beta.2` (Python `0.1.0b2`; C99 ABI remains `1u`, 47 symbols)

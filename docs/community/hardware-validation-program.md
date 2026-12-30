@@ -9,9 +9,9 @@ Zwaan Inference is developed primarily on constrained consumer hardware. Reports
 - **NVIDIA Turing (`SM75`):** Tesla T4 (including Colab), RTX 20xx
 - **NVIDIA Ampere/Ada/Hopper/Blackwell (`>= 8 GB` VRAM):** L4, A100, H100, RTX 30/40/50 series
 - **High-RAM Hosts (`>= 48 GB` RAM):** Large MoE and long-context (`> 2048` prefill) checks
-- **Windows 11 (`x86_64` CPU / CUDA 12.x–13.x):** Issue `#69` follow-ups
-- **macOS (Apple Silicon Metal & Intel CPU):** Issue `#71` physical hardware checks
-- **AMD ROCm / HIP, Vulkan, Linux ARM64, Multi-GPU:** Issue `#42`
+- **Windows 11 (`x86_64` CPU / CUDA 12.x–13.x):** Tracked as `NOT TESTED` in [`compatibility.md`](../hardware/compatibility.md) *(prior issue `#69` closed)*
+- **macOS (Apple Silicon Metal & Intel CPU):** Tracked as `NOT TESTED` in [`compatibility.md`](../hardware/compatibility.md) *(prior issues `#67` and `#71` closed)*
+- **AMD ROCm / HIP, Vulkan, Linux ARM64, Multi-GPU:** Tracked as `NOT TESTED` in [`compatibility.md`](../hardware/compatibility.md) *(prior umbrella issue `#42` closed)*
 
 See [`docs/hardware/compatibility.md`](../hardware/compatibility.md) and [`docs/guides/matrices-and-limitations.md`](../guides/matrices-and-limitations.md) for current verified vs. `NOT_TESTED` / `HARDWARE_BLOCKED` gaps.
 

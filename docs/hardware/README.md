@@ -35,6 +35,6 @@ Do **not** conflate the 159-entry canonical architecture registry with physicall
 - [`../architecture/compatibility-registry.json`](../architecture/compatibility-registry.json) — Machine-validated canonical architecture registry
 - [`../architecture/compatibility-expansion-policy.md`](../architecture/compatibility-expansion-policy.md) — Admission and promotion rules for new architectures
 - [`../guides/matrices-and-limitations.md`](../guides/matrices-and-limitations.md) — Generated full compatibility table and `NOT_TESTED` / `HARDWARE_BLOCKED` register
-- [`../architecture/z8-capability-matrix.md`](../architecture/z8-capability-matrix.md) & [`../architecture/z4-architecture-matrix.md`](../architecture/z4-architecture-matrix.md) — Capability and architecture matrices
-- [`../architecture/windows-compatibility-matrix.md`](../architecture/windows-compatibility-matrix.md) & [`../architecture/macos-compatibility-matrix.md`](../architecture/macos-compatibility-matrix.md) — OS-specific matrices
+- [`../architecture/z8-capability-matrix.md`](../architecture/z8-capability-matrix.md) — Current capability matrix (`z4-architecture-matrix.md` is a **historical `v2.3` Z4.3b snapshot** from `2026-12-20`)
+- [`../architecture/windows-compatibility-matrix.md`](../architecture/windows-compatibility-matrix.md) *(historical `v0.1.0-beta.2` Z4.4 snapshot)* & [`../architecture/macos-compatibility-matrix.md`](../architecture/macos-compatibility-matrix.md) — OS-specific matrices
 - [`../community/hardware-validation-program.md`](../community/hardware-validation-program.md) — Voluntary community hardware testing protocol

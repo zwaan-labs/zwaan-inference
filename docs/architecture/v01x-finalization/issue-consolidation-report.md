@@ -42,7 +42,7 @@
 | # | Evidence & Destination |
 | ---: | --- |
 | `#42` | Native Z1–Z3 validation on L4/A100/Blackwell, ROCm/HIP, ARM64, Metal & Windows non-Qwen2 — moved to [`docs/hardware/compatibility.md`](../../hardware/compatibility.md) with explicit **`NOT TESTED`** status. |
-| `#71` | Physical Apple Silicon & Intel Mac Metal runtime validation — moved to [`docs/hardware/compatibility.md`](../../hardware/compatibility.md) with explicit **`NOT TESTED`** status (paravirtual hosted Metal `GGML_PREC_F32` fail-closed noted). |
+| `#71` | Physical Apple Silicon & Intel Mac Metal runtime validation — moved to [`docs/hardware/compatibility.md`](../../hardware/compatibility.md) with explicit **`NOT TESTED`** status (paravirtual hosted Metal `has_simdgroup_mm == false` fail-closed noted; corrected from earlier `GGML_PREC_F32` note). |
 
 ## 4. Closed as `FUTURE RESEARCH` (`not planned`, 4 Issues)
 

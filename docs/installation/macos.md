@@ -1,6 +1,6 @@
 # Installing & Building Zwaan Inference on macOS (`arm64` & `x86_64`)
 
-> **Status:** Experimental — Automated GitHub Actions builds and CPU runtime validation run on `macos-15` (Apple Silicon `arm64`) and `macos-15-intel` (`x86_64`). **The maintainer does not have access to physical Mac hardware.** Metal GPU acceleration remains **EXPERIMENTAL / NOT_TESTED** on physical Apple Silicon / Intel Mac hardware until community validation reports are received. See [`docs/architecture/macos-compatibility-matrix.md`](../architecture/macos-compatibility-matrix.md) for verified CI parity, paravirtual Metal probe findings (`FlashAttention` with `GGML_PREC_F32` returns `ZWAAN_STATUS_UNSUPPORTED` on hosted paravirtual GPUs without silent fallback), and artifact checksums. *GGML patch honesty (`D-04`):* **`0` GGML patches** on unmodified `1579b02` post-`f43162f` (historical `v0.1.0-beta.5` `x86_64` archives shipped `pr33386`).
+> **Status:** Experimental — Automated GitHub Actions builds and CPU runtime validation run on `macos-15` (Apple Silicon `arm64`) and `macos-15-intel` (`x86_64`). **The maintainer does not have access to physical Mac hardware.** Metal GPU acceleration remains **EXPERIMENTAL / NOT_TESTED** on physical Apple Silicon / Intel Mac hardware until community validation reports are received. See [`docs/architecture/macos-compatibility-matrix.md`](../architecture/macos-compatibility-matrix.md) for verified CI parity, paravirtual Metal probe findings (`FlashAttention` returns `ZWAAN_STATUS_UNSUPPORTED` on hosted paravirtual GPUs because `has_simdgroup_mm == false` at `ggml-metal-device.m:1849` — not `GGML_PREC_F32` — without silent fallback), and artifact checksums. *GGML patch honesty (`D-04`):* **`0` GGML patches** on unmodified `1579b02` post-`f43162f` (historical `v0.1.0-beta.5` `x86_64` archives shipped `pr33386`).
 
 ## Packaging Design Choice
 
@@ -110,7 +110,7 @@ Privacy guarantees: no usernames, hostnames, serial numbers, hardware UUIDs, per
 
 Zwaan Inference now provides automated macOS builds through GitHub Actions (`macos-15` `arm64` and `macos-15-intel` `x86_64`).
 
-The compatibility matrix documents our verified build and CPU runtime results (`x86_64` bit-exact vs. Linux GCC on `Qwen2.5-0.5B Q4_0`; `arm64` `16/16` with `fa=false` and `12/13` matched-history with `fa=true` at the step-12 `0.02244` near-tie). Metal acceleration remains experimental until sufficient runtime validation is available on physical hardware (hosted paravirtual Metal failed closed on `FlashAttention` with `GGML_PREC_F32`).
+The compatibility matrix documents our verified build and CPU runtime results (`x86_64` bit-exact vs. Linux GCC on `Qwen2.5-0.5B Q4_0`; `arm64` `16/16` with `fa=false` and `12/13` matched-history with `fa=true` at the step-12 `0.02244` near-tie). Metal acceleration remains experimental until sufficient runtime validation is available on physical hardware (hosted paravirtual Metal failed closed on `FlashAttention` because `has_simdgroup_mm == false` at `ggml-metal-device.m:1849`, not `GGML_PREC_F32`).
 
 The maintainer currently does not have access to physical Mac hardware.
 

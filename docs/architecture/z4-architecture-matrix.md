@@ -1,5 +1,7 @@
 # Zwaan Inference — Comprehensive Architecture Capability Matrix (v2.3, Z4.3b)
 
+> **Historical snapshot — superseded:** Retained unchanged for Z4.3b provenance (`2026-12-20`). For current architecture and hardware verification status, see [`compatibility-registry.json`](compatibility-registry.json), [`z8-capability-matrix.md`](z8-capability-matrix.md), and [`../hardware/compatibility.md`](../hardware/compatibility.md).
+
 > **Version:** `2.3` (`2026-12-20`)
 > **Baseline:** `v0.1.0-alpha.5` (`c64b411`), Z4.2 audited `f74e845527e15a16554bc53bdb612293358bf38e`, Z4.3 `851f4ad79cc61c3acb91428f0cc3e9774db33d7c`, Z4.3b correctness closure on `sprint/z4.3-native-moe-streaming`, pinned GGML/reference substrate `1579b02545274244eb159d204218d8dfab37baf0`
 > **Branch:** `sprint/z4.3-native-moe-streaming` (branched from `sprint/z4.2-hybrid-recurrent-state` @ `f74e845`)

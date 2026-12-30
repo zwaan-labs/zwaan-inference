@@ -1,5 +1,7 @@
 # Zwaan Inference Release & Packaging Strategy (`0.1.0-alpha.1` -> `1.0.0`)
 
+> **Status note (`2026-12-30`):** Historical strategy baseline retained unchanged below. Pre-releases `v0.1.0-alpha.1` through `v0.1.1-alpha.1` are now published; **`v0.1.0-alpha.2`** was intentionally published as a normal release to preserve a historical baseline, and **`v0.1.2`** is the planned first stable release (which will replace `/releases/latest` when published; see [`../architecture/v01x-finalization/README.md`](../architecture/v01x-finalization/README.md)).
+
 > **Status:** Proposed engineering roadmap. **No `v0.1.0-alpha.1` tag, GitHub Release, PyPI upload, or crates.io publish has been executed yet.**
 
 ## 1. Versioning & History Continuity (`ARGUS 2.6.0` -> `Zwaan 0.1.0-alpha.1`)

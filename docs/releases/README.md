@@ -4,6 +4,8 @@ Chronological index of Zwaan Inference pre-release notes. Historical release rec
 
 ## Current Pre-Release Line (`v0.1.1`)
 
+`v0.1.0-alpha.2` was intentionally published as a normal release to preserve a historical baseline, so GitHub's `/releases/latest` resolves there until **`v0.1.2`** (planned first stable release; see [`../architecture/v01x-finalization/README.md`](../architecture/v01x-finalization/README.md)) is published.
+
 | Release | Date / Status | Summary |
 | --- | --- | --- |
 | [v0.1.1-alpha.1.md](v0.1.1-alpha.1.md) | 2026-12-30 (Latest pre-release) | Opt-in default-OFF experimental GLM Tier-B/C elastic memory on unmodified GGML `1579b02`; QST excluded (`NO-GO`) |

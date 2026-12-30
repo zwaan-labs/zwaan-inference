@@ -4,7 +4,9 @@ Zwaan Inference currently ships on an iterative pre-release cadence (`v0.1.1-alp
 
 ## Core Strategy & Backlog
 
+- [../architecture/v01x-finalization/README.md](../architecture/v01x-finalization/README.md) — Current `v0.1.1-alpha.2` → `v0.1.2` first stable release plan, legacy audit, issue consolidation (`39 -> 15`), and `O1–O15` roadmap
 - [release-strategy-v3.md](release-strategy-v3.md) — Versioning, OIDC PyPI publishing, checksums, external hardware validation gates, and provenance checks
+- [GitHub Discussion `#62`](https://github.com/zwaan-labs/zwaan-inference/discussions/62) — Compatibility Expansion Waves program tracker (`#59`/`#60`/`#61` closed; `#29` open)
 - [post-alpha-backlog.md](post-alpha-backlog.md) — Consolidated post-alpha backlog across Z3–Z10-A milestones, packaging, CLI ergonomics, and permanent legacy retirement
 - [../plans/z10a-z10b-implementation-roadmap.md](../plans/z10a-z10b-implementation-roadmap.md) — Z10-A / Z10-B engineering roadmap (`D-01`..`D-11`)
 - [../plans/z10b-release-readiness.md](../plans/z10b-release-readiness.md) — Z10-B.8 release-readiness gate checklist

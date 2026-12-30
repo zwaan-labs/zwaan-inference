@@ -46,14 +46,14 @@
 
 ---
 
-## 3. Future `v0.1.0` Stable Draft *(Not Approved or Published)*
+## 3. Future `v0.1.2` Stable Draft *(Not Approved or Published)*
 
-> `v0.1.0` stable is **not** tagged or published. Keep placeholders until a maintainer signs off on the final stable envelope.
+> `v0.1.2` is the planned first stable release (not yet tagged or published). `v0.1.0-alpha.2` remains the intentional normal-release historical baseline on GitHub Releases until `v0.1.2` becomes `/releases/latest`. Keep placeholders until a maintainer signs off on the final stable envelope.
 
 - **Core story:** Hardware-adaptive native GGUF inference over unmodified GGML `1579b02` (zero `libllama`, zero `libgomp`, zero Python runtime dependencies, Apache-2.0 core).
 - **Required disclosures at release time:**
-  - Separate physically verified platforms (`Linux x86_64 CPU`, tested `SM 7.5` / `SM 8.6` GPUs) from hosted-CI, compile-only, and untested targets.
+  - Separate **Physically Verified** platforms (`Linux x86_64 CPU`, tested `SM 7.5` / `SM 8.6` GPUs, plus any newly verified silicon prior to cut) from **Hosted CI** (`Windows CPU`, `macOS arm64/x86_64 CPU`), **Compile-Only** (`Windows CUDA 12.8`, `macOS Metal`, `L4/A100`, `ROCm/HIP`), and **`NOT TESTED` / Unsupported** targets (physical Mac, Vulkan compute, Linux ARM64 prebuilt wheels, NVIDIA Blackwell, physical multi-GPU).
   - Keep experimental opt-in features (GLM Tier-B/C, `Q4_0` KV, `ZWAAN_CPU_REPACK`, `ZWAAN_EXPERT_CACHE_MODE`, optional C ABI speculative decoding) clearly marked default-OFF.
   - Keep QST listed as research-only (`NO-GO`).
   - Fill in final checksums and hardware verification links only after release approval: `[PENDING: final release notes and SHA-256 checksums]`.
-- See [Release Strategy](../roadmap/release-strategy-v3.md) and [`docs/releases/v0.1.0-draft.md`](../releases/v0.1.0-draft.md).
+- See [Release Strategy](../roadmap/release-strategy-v3.md), [`v0.1.x` Finalization](../architecture/v01x-finalization/README.md), and historical [`docs/releases/v0.1.0-draft.md`](../releases/v0.1.0-draft.md).

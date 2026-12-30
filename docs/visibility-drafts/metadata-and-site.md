@@ -1,64 +1,62 @@
-# Visibility Drafts — GitHub, PyPI & Docs-Site Metadata (Z10-B.7 Items #23–#25)
+# Visibility Drafts — GitHub, PyPI & Docs-Site Metadata
 
-> **DRAFT ONLY — DO NOT APPLY OR PUBLISH** without explicit maintainer approval (`D-08`). `pyproject.toml` was intentionally left untouched.
+> **DRAFT ONLY — DO NOT APPLY OR PUBLISH** without explicit maintainer approval. `pyproject.toml` is not modified by this document.
 
 ---
 
-## 1. GitHub Repository Description, Topics & Discoverability (#23)
+## 1. GitHub Repository Description, Topics & Discoverability
 
-- **Proposed repository description (<=160 chars):**
+- **Proposed repository description (`<=160` chars):**
   `Hardware-adaptive native LLM inference engine in Rust, C++ & CUDA. Zero libllama GGUF runtime, heterogeneous low-VRAM MoE/KV planning, Apache-2.0.` *(146 chars)*
 - **Proposed GitHub topics (max 20):**
   `llm`, `llm-inference`, `inference-engine`, `gguf`, `ggml`, `rust`, `cpp`, `cuda`, `moe`, `low-vram`, `quantization`, `kv-cache`, `heterogeneous-computing`, `local-llm`, `openai-compatible`, `memory-management`, `apache-2-0`
 - **Social preview / discoverability checklist:**
-  - Verify `assets/branding/benchmark-overview.svg` reflects Stage 4 canonical numbers (`docs/measurements/z10b-validation/b6-integrated-final-report.md` — keep hardware S1→S4 deltas separate from Z10-B software deltas!).
-  - Pin Discussion `#62` (Architecture & Compatibility Expansion) and a fresh Hardware Reports callout (`#42`, `#69`, `#71`, `#96`).
-  - Keep honest badge/copy wording: *"Zero `libllama`"* and *"0 GGML patches (unmodified `1579b02`; interim `pr33386` removed in `f43162f`)"*.
-  - Do **not** advertise synthetic multi-GPU (`zwaan_mgpu_*`) or distributed simulations as physical multi-GPU support.
+  - Keep `assets/branding/benchmark-overview.svg` aligned with verified `Qwen2.5-0.5B-Instruct` vs. `llama.cpp 1579b02` numbers and explicitly scoped to RTX 3050 Ti `4 GB`.
+  - Keep wording honest: zero `libllama`, zero `libgomp`, unmodified GGML `1579b02` (`0` patches).
+  - Do **not** advertise synthetic multi-GPU or distributed simulations as physical multi-GPU support.
+  - Keep experimental opt-in features (GLM Tier-B/C) and research-only `NO-GO` tracks (QST) distinct from unsupported hardware.
 
 ---
 
-## 2. PyPI Package Metadata Draft (#24)
+## 2. PyPI Package Metadata Notes (`v0.1.1-alpha.1` / `0.1.1a1`)
 
-Read-only review of `pyproject.toml` (`version = "0.1.0b5"`, `dependencies = []`, `Apache-2.0`, `requires-python = ">=3.10"`):
+Snapshot of `pyproject.toml` (`version = "0.1.1a1"`, `dependencies = []`, `Apache-2.0`, `requires-python = ">=3.10"`):
 
-- **Current strengths:** Accurate zero-dep claim, `license = "Apache-2.0"`, `license-files = ["LICENSE", "THIRD_PARTY_LICENSES.txt"]`, 16 clean keywords, Python `3.10–3.14` classifiers.
-- **Suggested edits for next maintainer-approved release PR (`pyproject.toml` untouched now):**
-  1. Add `"NOTICE"` to `license-files` (`["LICENSE", "THIRD_PARTY_LICENSES.txt", "NOTICE"]`) to match `MANIFEST.in` from `Z10-B.5`.
-  2. Add `[project.urls]` (`Homepage`, `Documentation`, `Repository`, `Issues`, `Changelog`, `Security`) so PyPI sidebar links resolve cleanly.
-  3. Update `docs/packaging/pypi-readme.md` for release cut to reflect `0` GGML patches (`f43162f`), `47/47` core + `57/57` ext ABI, `ZWAAN_KV_CACHE_TYPE=f16` default (`Q4_0` KV experimental), and `D-11` sequence-aware safety caveat.
-  4. Keep `version` untouched until explicit maintainer release approval (`D-08`, `D-09`).
+- **Already in place:** Zero runtime dependencies, `license = "Apache-2.0"`, `license-files = ["LICENSE", "THIRD_PARTY_LICENSES.txt"]`, `[project.urls]` (`Homepage`, `Repository`, `Documentation`, `Changelog`, `Issues`), `[project.optional-dependencies]` (`cuda = ["zwaan-inference-cuda==0.1.1a1; sys_platform == 'linux' and platform_machine == 'x86_64'"]`), Python `3.10–3.14` classifiers.
+- **Follow-up items for the next maintainer-approved release PR:**
+  1. Consider adding `"NOTICE"` to `license-files` if distribution policy requires it alongside `LICENSE` and `THIRD_PARTY_LICENSES.txt`.
+  2. Consider adding a `Security` link under `[project.urls]` pointing to `SECURITY.md`.
+  3. Keep `docs/packaging/pypi-readme.md` synchronized with root `README.md` (already aligned on `0` GGML patches, `f16` default KV, MoE-first benchmark order, accurate opt-in flags, and `159`-entry registry counts).
+  4. Do not bump `version` or republish existing releases without explicit maintainer approval.
 
 ---
 
-## 3. Documentation Website Structure & Search Discoverability (#25)
+## 3. Documentation Site Navigation Skeleton
 
-Static docs-site navigation skeleton (works cleanly with MkDocs Material, Starlight, or plain GitHub browsing — zero new dependency added):
+Works with plain GitHub browsing (hub: [`docs/README.md`](../README.md)), MkDocs Material, or Starlight without adding new dependencies:
 
 ```text
 docs/
-├── index (from README.md / README_TR.md)
-├── Getting Started
-│   ├── Quickstart (docs/getting-started/quickstart.md)
-│   ├── Installation: Linux / Source / Windows / macOS (docs/installation/*)
-│   └── Troubleshooting & Diagnostics (docs/guides/config-and-troubleshooting.md)
+├── index (README.md / README_TR.md)
+├── Getting Started & Installation
+│   ├── docs/getting-started/README.md (quickstart, troubleshooting)
+│   └── docs/installation/README.md (building from source, Windows, macOS)
 ├── Guides & References
-│   ├── CLI, Python SDK, C99 ABI & HTTP Serving (docs/guides/cli-python-http-reference.md)
-│   ├── Configuration Reference (docs/guides/config-and-troubleshooting.md)
-│   └── Architecture, Adaptive Control & D-10/D-11 (docs/guides/architecture-and-adaptive-control.md)
-├── Compatibility & Limits
-│   ├── Architecture, Format, Quant & HW Matrices (docs/guides/matrices-and-limitations.md)
-│   ├── Z8 Capability Matrix & Format Contract (docs/architecture/z8-*.md)
-│   └── Known Limitations & NOT_TESTED Register (docs/guides/matrices-and-limitations.md)
-├── Benchmarks & Validation
-│   ├── nootxlm Matched Protocol + D-11 Exp A–D (docs/benchmarks/nootxlm-matched-comparison-protocol.md)
-│   ├── Stage 4 Environment Isolation & Results (docs/measurements/z10b-baseline/, z10b-validation/)
-│   └── Reproducibility & Verification Guide (docs/guides/benchmarks-security-and-contributing.md)
-├── Security, Governance & Releases
-│   ├── Security Policy & B.5 Provenance (SECURITY.md, docs/security/*)
-│   ├── Accessibility, Support & Community (ACCESSIBILITY.md, SUPPORT.md, docs/community/*)
-│   ├── Migration & Changelog (docs/development/migration-from-argus.md, CHANGELOG.md)
-│   └── Roadmaps & Release Drafts (docs/plans/z10a-z10b-implementation-roadmap.md, z10b-release-readiness.md, z10f-documentation-audit.md, docs/releases/v0.1.0-draft.md)
+│   ├── docs/configuration/README.md
+│   ├── docs/api/README.md (core C99 ABI, extension ABI, OpenAI compatibility)
+│   └── docs/guides/ (CLI/Python/HTTP, config & troubleshooting, matrices)
+├── Architecture & Compatibility
+│   ├── docs/architecture/README.md
+│   └── docs/hardware/README.md (5-tier platform matrix, compatibility registry)
+├── Benchmarks & Research
+│   ├── docs/benchmarks/README.md
+│   ├── docs/measurements/README.md (immutable raw ledgers)
+│   └── docs/research/README.md (ZAEF GLM opt-in, QST NO-GO)
+└── Releases, Deployment & Governance
+    ├── docs/releases/README.md
+    ├── docs/deployment/README.md
+    ├── docs/roadmap/README.md
+    └── docs/development/README.md (CONTRIBUTING, SECURITY, SUPPORT, GOVERNANCE)
 ```
 
-**SEO / search hygiene rules:** canonical `<title>` / H1 containing exact technical terms (`GGUF`, `Rust`, `C++`, `CUDA`, `zero libllama`, `low VRAM`, `MoE`), alt text on diagrams/SVG charts, internal links pointing to `main` (never `scratch/` paths), and explicit verification labels (`VERIFIED_REAL_MODEL` / `VERIFIED_SYNTHETIC` / `EXPERIMENTAL` / `NOT_TESTED`) visible above the fold.
+**Search hygiene rules:** Clear H1 headings containing concrete terms (`GGUF`, `Rust`, `C++`, `CUDA`, `zero libllama`, `low VRAM`, `MoE`), descriptive alt text on images/SVGs, links pointing to `main` (never `scratch/`), and visible separation between physically verified, hosted-CI, compile-only, experimental, and unsupported targets.

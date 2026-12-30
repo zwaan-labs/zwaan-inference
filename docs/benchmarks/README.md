@@ -14,7 +14,7 @@ Full procedures: [methodology.md](methodology.md) and [`nootxlm-matched-comparis
   - **Greedy hash vs. margin:** Exact greedy equality does not capture near-tie logit margins under FP16 accumulation or batch-order shifts.
   - **Quantized KV:** Default KV is `f16`. Walsh-Hadamard rotated `q8_0` KV achieved `97.7%` teacher-forced greedy parity on `Qwen2.5-0.5B`; `q4_0` KV remains experimental (`PPL 774.173`, `KL=3.7120`, `Top-1=1/9` on `Qwen2.5-0.5B Q4_K_M` SM 8.6).
   - **SM 7.5 FlashAttention (`#35`) & MMQ (`#36`):** Upstream GGML `fattn-mma-f16` FP16 accumulation causes small-margin row-offset drift (`docs/research/ggml-fattn-fp16acc/`); GGML MMQ triggers `initcheck` uninitialized padding reads (`docs/research/ggml-mmq-initcheck/`).
-  - **SM 7.5 `ExpertCache` CUDA-vs-CPU `Q4_0`:** GPU-vs-CPU `Q4_0` numeric baseline differs on SM 7.5 (`ec_all_vs_gpu_ref` matched `48/48` argmax; `ExpertCacheMode::Off` remains default).
+  - **SM 7.5 `ExpertCache` CUDA-vs-CPU `Q4_0`:** GPU-vs-CPU `Q4_0` numeric baseline differs on SM 7.5 (`ec_all_vs_gpu_ref` matched `48/48` argmax; MoE `ExpertCache` stays off by default unless enabled via `ZWAAN_EXPERT_CACHE_MODE=lfu|static`).
   - **Speculative multi-token verify:** Small-margin drift observed on Qwen4 SM 7.5 (`L>=4/5`), Gemma-4 E2B (`fa=1`), and LFM3 GPU Turn-2 (CPU exact); speculative decoding defaults OFF.
   - **QST activation seam:** Tesla T4 Wave 4 physically confirmed CUDA `Q8_1` vs. CPU `Q8_K` mismatch (`NO-GO`, excluded from engine).
 
@@ -38,7 +38,7 @@ Full procedures: [methodology.md](methodology.md) and [`nootxlm-matched-comparis
 | `Q4_K_M` / `F16` KV / `256p/64d` | **Cold** | `254.0` / `3,307.5 tok/s` | **`263.6`** / `1,860.3 tok/s` | `+3.8%` | `1,493.7` → **`1,370.6 ms`** | `718` → **`450 MiB`** | Exact hash |
 
 **Trade-offs:**
-- **Prefill:** First-call warm prefill trails vanilla `1579b02` by `3.7%–11.9%` (`~4–14 ms` cuBLAS/VMM init; steady-state `Q4_0` `256p` is `13,868–14,146 tok/s`). Cold disk prefill trails due to lazy CPU `token_embd` mmap faulting, while combined cold `load + TTFT` is `-4.0%` faster (`1,508.2` vs. `1,571.1 ms`).
+- **Prefill:** First-call warm prefill trails vanilla `1579b02` by `3.7%–11.9%` (`~4–14 ms` cuBLAS/VMM init; steady-state `Q4_0` `256p` is `13,868–14,146 tok/s`). Cold disk prefill trails due to lazy CPU `token_embd` mmap faulting, while combined cold `load + TTFT` is `4.0%` lower than vanilla `1579b02` (`1,508.2` vs. `1,571.1 ms`).
 - **Peak VRAM (`~268 MiB` delta):** Vanilla reserves `n_outputs = n_ubatch = 512` logits (`305.77 MiB` on `151,936`-vocab Qwen2.5); Zwaan reserves `n_outputs = 1` (`34.01 MiB`, expanding on demand). Savings scale as `~(n_ubatch - 1) × n_vocab × 4 B` and are not a fixed constant across smaller-vocab models.
 - **Full-logits copy:** Copying full `608 KiB` logits every token narrows decode delta to `+5.4%` (`Q4_0`: `312.4` vs. `296.4`), `+4.3%` (`Q4_K_M`: `275.5` vs. `264.0`), and `+2.2%` (`F16`: `140.6` vs. `137.5`).
 

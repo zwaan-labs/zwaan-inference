@@ -34,11 +34,11 @@ Common fixes:
 
 ## Unsupported Platform / Source-Only `pip install`
 
-Prebuilt native wheels target **Linux `x86_64`**. On macOS, Windows, or Linux ARM64, `pip install zwaan-inference` falls back to the source distribution (installing the pure-Python `ZwaanClient` HTTP/SSE SDK only); calling `NativeEngine()` or `zwaan` will report that prebuilt native binaries are unavailable on your host. Build from source on supported toolchains or point `ZwaanClient` at a remote `zwaand` instance.
+Prebuilt native wheels target **Linux `x86_64`**. On macOS, Windows, or Linux ARM64, `pip install --pre "zwaan-inference==0.1.1a1"` falls back to the source distribution (installing the pure-Python `ZwaanClient` HTTP/SSE SDK only); calling `NativeEngine()` or `zwaan` will report that prebuilt native binaries are unavailable on your host. Build from source on supported toolchains or point `ZwaanClient` at a remote `zwaand` instance.
 
 ## CUDA Not Detected in a CUDA Wheel
 
-Zwaan wheels never redistribute proprietary NVIDIA CUDA runtime libraries (`libcudart`, `libcublas`, `libcublasLt`). On a Linux `x86_64` CUDA wheel, make sure either the system CUDA toolkit (`/usr/local/cuda/lib64` or `/opt/cuda/lib64`) or NVIDIA's official PyPI runtime packages (`pip install nvidia-cuda-runtime-cu12 nvidia-cublas-cu12`) are available. If no CUDA runtime or GPU is present, Zwaan falls back cleanly to CPU without crashing.
+Zwaan wheels never redistribute proprietary NVIDIA CUDA runtime libraries (`libcudart`, `libcublas`, `libcublasLt`). On Linux `x86_64`, `pip install --pre "zwaan-inference[cuda]==0.1.1a1"` installs `zwaan-inference-cuda==0.1.1a1` together with `nvidia-cuda-runtime-cu12` and `nvidia-cublas-cu12` automatically (you still need a CUDA 12–compatible NVIDIA host driver). If you installed with `--no-deps`, make sure either the system CUDA toolkit (`/usr/local/cuda/lib64` or `/opt/cuda/lib64`) or `pip install nvidia-cuda-runtime-cu12 nvidia-cublas-cu12` is available. When no CUDA runtime or GPU is present, Zwaan falls back cleanly to CPU without crashing.
 
 ## Diagnostics Snapshot & Privacy-Friendly Hardware Report
 

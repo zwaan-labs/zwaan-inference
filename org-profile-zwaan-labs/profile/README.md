@@ -16,7 +16,7 @@ Develop efficient, accessible, and hardware-aware AI systems through open-source
 
 ## Current Projects
 
-- **[zwaan-inference](https://github.com/zwaan-labs/zwaan-inference)** — Hardware-adaptive LLM inference engine built with Rust, C++, and CUDA (formerly ARGUS). Current stable releases are in the `v2.x` line; the native zero-`libllama` `v3.0` engine architecture (C99 ABI, native GGUF loader, and native Qwen2 runtime) is in **active development** (not yet released).
+- **[zwaan-inference](https://github.com/zwaan-labs/zwaan-inference)** — Hardware-adaptive native LLM inference engine built with Rust, C++, and CUDA. Runs GGUF models directly over unmodified GGML without `libllama`, adapting placement and memory usage to available CPU, GPU, and RAM. Currently in active `v0.1.x` pre-releases (latest: [`v0.1.1-alpha.1`](https://github.com/zwaan-labs/zwaan-inference/releases/tag/v0.1.1-alpha.1) on top of `v0.1.0-beta.6`).
 
 *(Future ecosystem concepts are documented in the project roadmap and will only become standalone repositories when real reuse and maintenance justify separation.)*
 

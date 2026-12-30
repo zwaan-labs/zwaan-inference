@@ -78,5 +78,6 @@
 ## 6. Post-Audit Open-Issue Reconciliation (`2026-12-30`)
 
 - **Newly opened after `bbc7204` baseline:** **`#134`** — `test(native): resolve 6 pre-existing CPU assertion failures in test_zwaan_spec_ngram, test_zwaan_z43_moe_qsa, and test_zwaan_spec_mtp`. Classified as **Active Non-Blocking `v0.1.x` Technical Debt (`OPEN`)**; tolerances must not be relaxed before root-causing sub-`5e-7` `FA=OFF` drift (`n-gram`, `QSA`) and canonical hidden-capture row slicing (`MTP`).
-- **Count reconciliation:** `15` (audit baseline) `+ 1` (`#134`) `= 16` open issues prior to Stage 4; closing **`#128`** (model-wide `n_cpu_moe` comment/docstring aligned) and **`#39`** (hybrid/recurrent state-reuse arms & compatibility matrix added; physical GPU sweep tracked `NOT TESTED` in `docs/hardware/compatibility.md`) after Stage 4 merge leaves **`14` open issues**:
-  `#18, #29, #30, #34, #37, #41, #43, #44, #45, #68, #126, #127, #129, #134`.
+- **Closed in PR `#131` (`7f81b36ba4337a551b125800c62fca82f8624049`):** **`#29`**, **`#126`**, and **`#129`** (`completed`, Project `#2` `Status = Done`), bringing open issues from `16` down to **`13`** prior to PR `#139`.
+- **Count reconciliation:** `13` open issues prior to PR `#139` (`[18, 30, 34, 37, 39, 41, 43, 44, 45, 68, 127, 128, 134]`); closing **`#128`** (model-wide `n_cpu_moe` comment/docstring aligned) and **`#39`** (hybrid/recurrent state-reuse arms & compatibility matrix added; physical GPU sweep tracked `NOT TESTED` in `docs/hardware/compatibility.md`) after PR `#139` merge leaves **`11` open issues**:
+  `#18, #30, #34, #37, #41, #43, #44, #45, #68, #127, #134`.

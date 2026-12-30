@@ -201,7 +201,7 @@ typedef struct zwaan_model_params {
     uint32_t              struct_size;
     uint32_t              abi_version;
     int32_t               n_gpu_layers;          /* 0 = CPU only, >= n_layers = full offload */
-    int32_t               n_cpu_moe;             /* >= 0 overrides blk.[0..n_cpu_moe-1].ffn_*_exps=CPU; <0 = none */
+    int32_t               n_cpu_moe;             /* > 0 keeps all routed MoE experts model-wide on CPU mmap; <= 0 = offload to GPU */
     uint32_t              load_mode;             /* zwaan_load_mode_t */
     uint32_t              lazy_mode;             /* zwaan_lazy_mode_t */
     bool                  no_host;               /* allow CPU repack / disable pinned host copy when load_mode=NONE */

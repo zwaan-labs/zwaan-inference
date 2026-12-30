@@ -3,9 +3,9 @@
 // full step-0 logits, and multi-step top-20 logprobs/tokens for bit-exact / numerical comparison.
 //
 // Build example (from repo root):
-//   c++ -std=c++17 -O2 -Iscratch/llama.cpp-v240/include -Iscratch/llama.cpp-v240/ggml/include \
-//       tools/diff_diag/llama_oracle_diff_diag.cpp -Lscratch/llama.cpp-v240/build-cuda/bin \
-//       -Wl,-rpath,'$ORIGIN/../scratch/llama.cpp-v240/build-cuda/bin' -lllama -lggml -lggml-base \
+//   c++ -std=c++17 -O2 -Iscratch/llama.cpp-v240/include -Iscratch/llama.cpp-v240/ggml/include
+//       tools/diff_diag/llama_oracle_diff_diag.cpp -Lscratch/llama.cpp-v240/build-cuda/bin
+//       -Wl,-rpath,'$ORIGIN/../scratch/llama.cpp-v240/build-cuda/bin' -lllama -lggml -lggml-base
 //       -o scratch/llama_oracle_diff_diag
 
 #include "llama.h"

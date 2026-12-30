@@ -547,7 +547,17 @@ ExecResult Qwen2Runner::eval_mixed_embeddings(const MixedEmbeddingsInput & input
     ggml_backend_sched_synchronize(sched_);
     stats_.sync_calls++;
     stats_.last_compute_us = mixed_elapsed_us(t0, std::chrono::steady_clock::now());
+    stats_.last_eval_used_split_exec = false;
     stats_.last_sched_splits = ggml_backend_sched_get_n_splits(sched_);
+    if (cst == GGML_STATUS_SUCCESS) {
+        uint64_t ws_gpu = 0;
+        if (gpu_backend_) {
+            ws_gpu = ggml_backend_sched_get_buffer_size(sched_, gpu_backend_);
+            stats_.compute_workspace_gpu = ws_gpu;
+        }
+        stats_.prefill_sched_splits = stats_.last_sched_splits;
+        stats_.prefill_workspace_gpu = ws_gpu;
+    }
     if (cst != GGML_STATUS_SUCCESS) {
         abort_plan();
         return {ExecStatus::InternalError, "ggml_backend_sched_graph_compute_async failed in eval_mixed_embeddings"};

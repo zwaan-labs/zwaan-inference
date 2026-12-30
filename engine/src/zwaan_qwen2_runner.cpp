@@ -226,6 +226,7 @@ bool Qwen2Runner::recreate_sched(bool op_offload) {
     last_eval_cb_ = false;
     cur_op_offload_ = op_offload;
     stats_.last_op_offload_enabled = op_offload;
+    stats_.last_sched_splits = 0;
     const bool need_cb = static_cast<bool>(node_observer_) || (abort_cb_ != nullptr);
     if (need_cb) {
         ggml_backend_sched_set_eval_callback(

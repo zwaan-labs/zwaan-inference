@@ -337,7 +337,10 @@ ExecResult Qwen2Runner::eval_batch(
             expert_cache_ && expert_cache_->active() && split_exec_ && !last_logits_tensor_) {
             if (recreate_sched(false)) {
                 stats_.op_offload_switches++;
-                if (gpu_backend_) { stats_.compute_workspace_gpu = ggml_backend_sched_get_buffer_size(sched_, gpu_backend_); }
+                const uint64_t split_ws_gpu = split_exec_ ? split_exec_->io_vram_bytes() : 0ULL;
+                if (gpu_backend_) {
+                    stats_.compute_workspace_gpu = ggml_backend_sched_get_buffer_size(sched_, gpu_backend_) + split_ws_gpu;
+                }
                 stats_.compute_workspace_cpu = ggml_backend_sched_get_buffer_size(sched_, cpu_backend_);
             }
         }

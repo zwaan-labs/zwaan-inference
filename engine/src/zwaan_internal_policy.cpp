@@ -108,6 +108,18 @@ int32_t zwaan_ec_chat_render(
     const uint8_t * const * contents, const size_t * content_lens, size_t n_msgs,
     uint8_t add_assistant, zwaan_tok_emit_bytes_fn emit_bytes, void * ctx,
     char * err_buf, size_t err_cap);
+int32_t zwaan_ec_argetrc_load_profile(
+    const uint8_t * path, size_t path_len, uint32_t expected_layers, uint32_t expected_experts,
+    const uint8_t * expected_fp, size_t expected_fp_len,
+    zwaan_internal_argetrc_profile_t ** out_handle, char * err_buf, size_t err_cap);
+int32_t zwaan_ec_argetrc_profile_meta(
+    const zwaan_internal_argetrc_profile_t * h, uint32_t * out_n_layers, uint32_t * out_n_experts,
+    uint32_t * out_max_k, uint64_t * out_decode_records, const uint8_t ** out_fp, size_t * out_fp_len);
+const uint64_t * zwaan_ec_argetrc_profile_counts(
+    const zwaan_internal_argetrc_profile_t * h, size_t * out_len);
+const zwaan_internal_argetrc_pair_t * zwaan_ec_argetrc_profile_ranked(
+    const zwaan_internal_argetrc_profile_t * h, size_t * out_len);
+void zwaan_ec_argetrc_profile_free(zwaan_internal_argetrc_profile_t * h);
 }
 
 extern "C" {
@@ -349,6 +361,36 @@ int32_t zwaan_internal_chat_render(
         model_tmpl, model_tmpl_len, tmpl_override, tmpl_override_len, eos, eos_len,
         roles, role_lens, contents, content_lens, n_msgs, add_assistant, emit_bytes, ctx,
         err_buf, err_cap);
+}
+
+int32_t zwaan_internal_argetrc_load_profile(
+        const uint8_t * path, size_t path_len, uint32_t expected_layers, uint32_t expected_experts,
+        const uint8_t * expected_fp, size_t expected_fp_len,
+        zwaan_internal_argetrc_profile_t ** out_handle, char * err_buf, size_t err_cap) {
+    return zwaan_ec_argetrc_load_profile(
+        path, path_len, expected_layers, expected_experts, expected_fp, expected_fp_len,
+        out_handle, err_buf, err_cap);
+}
+
+int32_t zwaan_internal_argetrc_profile_meta(
+        const zwaan_internal_argetrc_profile_t * h, uint32_t * out_n_layers, uint32_t * out_n_experts,
+        uint32_t * out_max_k, uint64_t * out_decode_records, const uint8_t ** out_fp, size_t * out_fp_len) {
+    return zwaan_ec_argetrc_profile_meta(
+        h, out_n_layers, out_n_experts, out_max_k, out_decode_records, out_fp, out_fp_len);
+}
+
+const uint64_t * zwaan_internal_argetrc_profile_counts(
+        const zwaan_internal_argetrc_profile_t * h, size_t * out_len) {
+    return zwaan_ec_argetrc_profile_counts(h, out_len);
+}
+
+const zwaan_internal_argetrc_pair_t * zwaan_internal_argetrc_profile_ranked(
+        const zwaan_internal_argetrc_profile_t * h, size_t * out_len) {
+    return zwaan_ec_argetrc_profile_ranked(h, out_len);
+}
+
+void zwaan_internal_argetrc_profile_free(zwaan_internal_argetrc_profile_t * h) {
+    zwaan_ec_argetrc_profile_free(h);
 }
 
 } // extern "C"

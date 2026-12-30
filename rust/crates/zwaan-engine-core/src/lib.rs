@@ -12,6 +12,7 @@ pub mod capabilities;
 pub mod chat_template;
 pub mod gguf;
 pub mod policy;
+pub mod replay_trace;
 pub mod safetensors;
 pub mod sampling;
 pub mod sampling_ffi;

@@ -2,10 +2,11 @@
 // Background Promoter Thread, and Byte-Budgeted Dynamic Arena Resize (Z6.2 / Z10F).
 
 #include "zwaan_expert_cache.h"
+#include "zwaan_internal_policy_abi.h"
 
 #include <chrono>
 #include <cstring>
-#include <fstream>
+#include <memory>
 
 namespace zwaan::native {
 
@@ -17,6 +18,12 @@ inline uint64_t now_us_eclfu() {
             std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+struct ArgetrcProfileDeleter {
+    void operator()(zwaan_internal_argetrc_profile_t * p) const noexcept {
+        if (p) { zwaan_internal_argetrc_profile_free(p); }
+    }
+};
+
 } // namespace
 
 bool load_argetrc_v1_profile(
@@ -27,94 +34,40 @@ bool load_argetrc_v1_profile(
         ArgetrcProfile &    out,
         std::string *       err_out) {
     out = ArgetrcProfile{};
-    if (path.empty()) {
-        if (err_out) { *err_out = "empty ARGETRC profile path"; }
+    zwaan_internal_argetrc_profile_t * raw = nullptr;
+    char err_buf[512]{};
+    const int32_t rc = zwaan_internal_argetrc_load_profile(
+        reinterpret_cast<const uint8_t *>(path.data()), path.size(),
+        expected_layers, expected_experts,
+        reinterpret_cast<const uint8_t *>(expected_fingerprint.data()), expected_fingerprint.size(),
+        &raw, err_buf, sizeof(err_buf));
+    std::unique_ptr<zwaan_internal_argetrc_profile_t, ArgetrcProfileDeleter> handle(raw);
+    if (rc != 0 || !handle) {
+        if (err_out) { *err_out = err_buf[0] ? err_buf : "failed to load ARGETRC profile"; }
         return false;
     }
-    std::ifstream fb(path, std::ios::binary);
-    if (!fb) {
-        if (err_out) { *err_out = "failed to open ARGETRC profile: " + path; }
+    const uint8_t * fp_ptr = nullptr;
+    size_t fp_len = 0;
+    if (zwaan_internal_argetrc_profile_meta(
+            handle.get(), &out.n_layers, &out.n_experts, &out.max_k,
+            &out.decode_records, &fp_ptr, &fp_len) != 0) {
+        if (err_out) { *err_out = "failed to read ARGETRC profile metadata"; }
         return false;
     }
-    RoutingTraceFileHeader hdr{};
-    fb.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
-    if (fb.gcount() != static_cast<std::streamsize>(sizeof(hdr))) {
-        if (err_out) { *err_out = "truncated ARGETRC header"; }
-        return false;
+    if (fp_ptr && fp_len > 0) {
+        out.model_fingerprint.assign(reinterpret_cast<const char *>(fp_ptr), fp_len);
     }
-    if (std::memcmp(hdr.magic, "ARGETRC\0", 8) != 0 ||
-        hdr.version != 1u ||
-        hdr.endian_magic != 0x01020304u ||
-        hdr.header_bytes != sizeof(RoutingTraceFileHeader) ||
-        hdr.record_bytes != sizeof(RoutingRingEntry)) {
-        if (err_out) { *err_out = "invalid ARGETRC v1 header"; }
-        return false;
+    size_t counts_len = 0;
+    if (const uint64_t * counts = zwaan_internal_argetrc_profile_counts(handle.get(), &counts_len)) {
+        out.counts.assign(counts, counts + counts_len);
     }
-    if (expected_layers > 0 && hdr.n_layers != expected_layers) {
-        if (err_out) { *err_out = "ARGETRC n_layers mismatch"; }
-        return false;
-    }
-    if (expected_experts > 0 && hdr.n_experts != expected_experts) {
-        if (err_out) { *err_out = "ARGETRC n_experts mismatch"; }
-        return false;
-    }
-    char fp_buf[65]{};
-    std::memcpy(fp_buf, hdr.model_fingerprint, 64);
-    const std::string fp(fp_buf);
-    if (!expected_fingerprint.empty() && !fp.empty()) {
-        const size_t cmp_len = std::min<size_t>(fp.size(), expected_fingerprint.size());
-        if (cmp_len < 8 || fp.compare(0, cmp_len, expected_fingerprint, 0, cmp_len) != 0) {
-            if (err_out) { *err_out = "ARGETRC model_fingerprint mismatch"; }
-            return false;
-        }
-    } else if (!expected_fingerprint.empty() && fp.empty()) {
-        if (err_out) { *err_out = "ARGETRC missing model_fingerprint"; }
-        return false;
-    }
-    const uint64_t total_pairs = static_cast<uint64_t>(hdr.n_layers) * static_cast<uint64_t>(hdr.n_experts);
-    if (total_pairs == 0 || total_pairs > (1ULL << 24)) {
-        if (err_out) { *err_out = "ARGETRC layer*expert count out of range"; }
-        return false;
-    }
-    out.n_layers = hdr.n_layers;
-    out.n_experts = hdr.n_experts;
-    out.max_k = std::min<uint32_t>(hdr.max_k, 32u);
-    out.model_fingerprint = fp;
-    out.counts.assign(static_cast<size_t>(total_pairs), 0);
-
-    RoutingRingEntry rec{};
-    while (fb.read(reinterpret_cast<char *>(&rec), sizeof(rec))) {
-        if (rec.phase != kRoutingPhaseDecode) { continue; }
-        if (rec.layer >= hdr.n_layers) { continue; }
-        const uint8_t k = std::min<uint8_t>(rec.k, 32u);
-        for (uint8_t j = 0; j < k; ++j) {
-            const int32_t eid = rec.ids[j];
-            if (eid >= 0 && static_cast<uint32_t>(eid) < hdr.n_experts) {
-                out.counts[static_cast<size_t>(rec.layer) * hdr.n_experts + static_cast<uint32_t>(eid)]++;
-            }
-        }
-        out.decode_records++;
-    }
-    if (out.decode_records == 0) {
-        if (err_out) { *err_out = "ARGETRC profile has zero decode records"; }
-        return false;
-    }
-    out.ranked_global.reserve(static_cast<size_t>(total_pairs));
-    for (uint32_t l = 0; l < hdr.n_layers; ++l) {
-        for (uint32_t e = 0; e < hdr.n_experts; ++e) {
-            out.ranked_global.emplace_back(static_cast<uint16_t>(l), static_cast<uint16_t>(e));
+    size_t ranked_len = 0;
+    if (const auto * ranked = zwaan_internal_argetrc_profile_ranked(handle.get(), &ranked_len)) {
+        out.ranked_global.reserve(ranked_len);
+        for (size_t i = 0; i < ranked_len; ++i) {
+            out.ranked_global.emplace_back(ranked[i].layer, ranked[i].expert);
         }
     }
-    const auto & cnts = out.counts;
-    const uint32_t ne = hdr.n_experts;
-    std::sort(out.ranked_global.begin(), out.ranked_global.end(),
-              [&](const std::pair<uint16_t, uint16_t> & a, const std::pair<uint16_t, uint16_t> & b) {
-                  const uint64_t ca = cnts[static_cast<size_t>(a.first) * ne + a.second];
-                  const uint64_t cb = cnts[static_cast<size_t>(b.first) * ne + b.second];
-                  if (ca != cb) { return ca > cb; }
-                  if (a.first != b.first) { return a.first < b.first; }
-                  return a.second < b.second;
-              });
     return true;
 }
 

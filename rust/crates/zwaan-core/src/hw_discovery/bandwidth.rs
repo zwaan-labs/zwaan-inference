@@ -232,7 +232,45 @@ pub fn probe_ddr_bandwidth(cpu: &CpuTopology, avail_ram_mib: Option<f64>) -> Ddr
     for t in sweep {
         points.push(measure_threads_point(&buf, t, PASSES_PER_POINT));
     }
-    summarize_curve(ws_bytes, cpu.caches.l3_kib, PASSES_PER_POINT, points)
+    let curve = summarize_curve(ws_bytes, cpu.caches.l3_kib, PASSES_PER_POINT, points);
+    publish_ddr_curve_to_engine_core(cpu, ws_bytes, &curve);
+    curve
+}
+
+fn publish_ddr_curve_to_engine_core(cpu: &CpuTopology, ws_bytes: usize, curve: &DdrBandwidthCurve) {
+    use zwaan_engine_core::policy::ddr_curve::{
+        store_ddr_curve, ZwaanPolicyDdrCurveC, ZwaanPolicyDdrPointC, ZWAAN_DDR_CURVE_MAX_POINTS,
+    };
+    if curve.points.is_empty() || !curve.peak_gbs.is_finite() || curve.peak_gbs <= 0.0 {
+        return;
+    }
+    let phys = cpu.physical_cores.max(1);
+    let logical = cpu.logical_cores.max(phys);
+    let n = curve.points.len().min(ZWAAN_DDR_CURVE_MAX_POINTS);
+    let mut c = ZwaanPolicyDdrCurveC {
+        phys_cores: phys as i32,
+        logical_cores: logical as i32,
+        l3_bytes: curve.l3_kib_reported.saturating_mul(1024),
+        working_set_bytes: ws_bytes as u64,
+        peak_bw_gbs: curve.peak_gbs,
+        optimal_threads: curve.optimal_threads.max(1) as i32,
+        n_points: 0,
+        ..Default::default()
+    };
+    let mut out_n = 0usize;
+    for pt in curve.points.iter().take(n) {
+        if pt.threads > 0 && pt.median_gbs.is_finite() && pt.median_gbs > 0.0 {
+            c.points[out_n] = ZwaanPolicyDdrPointC {
+                threads: pt.threads as i32,
+                bw_gbs: pt.median_gbs,
+            };
+            out_n += 1;
+        }
+    }
+    if out_n > 0 {
+        c.n_points = out_n as u32;
+        let _ = store_ddr_curve(c);
+    }
 }
 
 #[cfg(test)]
@@ -302,6 +340,69 @@ mod tests {
         assert_eq!(curve.peak_gbs, 38.5);
         assert!((curve.mt_over_st_ratio - 1.97).abs() < 0.02);
         assert_eq!(curve.confidence, "high");
+    }
+
+    // Zero-alloc cached curve publish test in pure Rust.
+    #[test]
+    fn publish_ddr_curve_roundtrips_into_engine_core() {
+        use zwaan_engine_core::policy::ddr_curve::{clear_ddr_curve, load_ddr_curve};
+        clear_ddr_curve();
+        let cpu = CpuTopology {
+            model_name: "test".to_string(),
+            arch: "x86_64".to_string(),
+            logical_cores: 8,
+            physical_cores: 4,
+            smt_enabled: true,
+            is_hybrid_pe: false,
+            p_core_logical_ids: vec![],
+            e_core_logical_ids: vec![],
+            numa_nodes: 1,
+            caches: super::super::CpuCacheHierarchy {
+                l1d_kib: 32,
+                l1i_kib: 32,
+                l2_kib: 256,
+                l3_kib: 8 * 1024,
+            },
+            isa: super::super::CpuIsaCapabilities {
+                avx2: true,
+                avx512f: false,
+                avx512vnni: false,
+                avx512bf16: false,
+                amx: false,
+                neon: false,
+                dotprod: false,
+                i8mm: false,
+                sve: false,
+            },
+            recommended_decode_threads: 4,
+            recommended_batch_threads: 8,
+            p_core_cpu_mask: None,
+        };
+        let pts = vec![
+            DdrBandPoint {
+                threads: 1,
+                median_gbs: 20.0,
+                min_gbs: 19.5,
+                max_gbs: 20.5,
+                spread_pct: 5.0,
+            },
+            DdrBandPoint {
+                threads: 4,
+                median_gbs: 38.0,
+                min_gbs: 37.0,
+                max_gbs: 39.0,
+                spread_pct: 5.3,
+            },
+        ];
+        let curve = summarize_curve(128 * 1024 * 1024, 8 * 1024, 3, pts);
+        publish_ddr_curve_to_engine_core(&cpu, 128 * 1024 * 1024, &curve);
+        let got = load_ddr_curve().expect("expected published curve");
+        assert_eq!(got.phys_cores, 4);
+        assert_eq!(got.logical_cores, 8);
+        assert_eq!(got.n_points, 2);
+        assert_eq!(got.optimal_threads, 4);
+        assert_eq!(got.peak_bw_gbs, 38.0);
+        clear_ddr_curve();
     }
 
     #[test]

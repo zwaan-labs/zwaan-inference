@@ -7,6 +7,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "zwaan_internal_policy_abi.h"
 
 #include <algorithm>
 #include <chrono>
@@ -242,6 +243,7 @@ struct AdaptiveProbeOptions {
     double   ddr_budget_ms          = 100.0; // T0 DDR probe budget cap
     double   max_valid_rel_iqr      = 0.35;  // >0.35 flags high variance & falls back
     bool     probe_matmul_compute   = true;  // set false for lightweight T0 link/DDR-only probe
+    bool     force_ddr_reprobe      = false; // bypass process-wide canonical Rust DDR curve cache (O3)
 };
 
 struct AdaptiveHardwareProfile {
@@ -466,7 +468,7 @@ inline AdaptiveHardwareProfile probe_adaptive_hardware(
     }
 
     // 2. Unified multi-threaded L3-exceeding DDR read sweep (16x L3, clamped 64..256 MiB, <=12.5% avail RAM).
-    //    Replaces legacy 32 MiB 1T probe that underestimated 4C/8T DDR4 by 2.37x.
+    //    Reuses canonical Rust DDR curve cache (O3) when available to avoid duplicate 64..256 MiB sweeps.
     {
         const auto t_ddr0 = Clock::now();
         const uint64_t l3_bytes = (opts.l3_bytes_override > 0) ? opts.l3_bytes_override : detect_host_l3_bytes();
@@ -482,67 +484,116 @@ inline AdaptiveHardwareProfile probe_adaptive_hardware(
         prof.ddr_working_set_bytes = static_cast<uint64_t>(kMemBytes);
         prof.ddr_probe_threads     = phys_t;
 
-        const size_t n_u64 = kMemBytes / sizeof(uint64_t);
-        std::vector<uint64_t> buf(n_u64, 0x123456789ABCDEF0ULL);
-        auto read_mt_bps = [&](int32_t nt) -> double {
-            const auto t0 = Clock::now();
-            if (nt <= 1) {
-                uint64_t acc = 0;
-                for (size_t i = 0; i + 7 < n_u64; i += 8) {
-                    acc += buf[i] + buf[i + 1] + buf[i + 2] + buf[i + 3] +
-                           buf[i + 4] + buf[i + 5] + buf[i + 6] + buf[i + 7];
+        bool ddr_cache_hit = false;
+        if (!opts.force_ddr_reprobe && opts.l3_bytes_override == 0 && opts.avail_ram_bytes == 0) {
+            zwaan_policy_ddr_curve_c_t cached_ddr{};
+            cached_ddr.struct_size = static_cast<uint32_t>(sizeof(cached_ddr));
+            cached_ddr.abi_version = ZWAAN_DDR_CURVE_ABI_VERSION;
+            if (zwaan_internal_ddr_curve_load(&cached_ddr) == 1 &&
+                cached_ddr.phys_cores == phys_t &&
+                cached_ddr.logical_cores == log_t &&
+                cached_ddr.peak_bw_gbs > 0.0 &&
+                cached_ddr.n_points > 0 && cached_ddr.n_points <= ZWAAN_DDR_CURVE_MAX_POINTS) {
+                prof.ddr_bw_bps            = cached_ddr.peak_bw_gbs * 1e9;
+                prof.ddr_l3_bytes_reported = cached_ddr.l3_bytes;
+                prof.ddr_working_set_bytes = cached_ddr.working_set_bytes;
+                prof.ddr_probe_threads     = (cached_ddr.optimal_threads > 0) ? cached_ddr.optimal_threads : phys_t;
+                prof.ddr_bw_stats.median   = prof.ddr_bw_bps;
+                prof.ddr_mt_sweep.reserve(cached_ddr.n_points);
+                for (uint32_t i = 0; i < cached_ddr.n_points; ++i) {
+                    prof.ddr_mt_sweep.emplace_back(cached_ddr.points[i].threads, cached_ddr.points[i].bw_gbs);
                 }
-                volatile uint64_t sink = acc;
-                (void) sink;
-            } else {
-                std::vector<std::thread> ths;
-                std::vector<uint64_t> sinks(static_cast<size_t>(nt), 0);
-                ths.reserve(static_cast<size_t>(nt));
-                const size_t chunk = n_u64 / static_cast<size_t>(nt);
-                for (int32_t tid = 0; tid < nt; ++tid) {
-                    ths.emplace_back([&, tid]() {
-                        const size_t beg = static_cast<size_t>(tid) * chunk;
-                        const size_t end = (tid + 1 == nt) ? n_u64 : (beg + chunk);
-                        uint64_t acc = 0;
-                        for (size_t i = beg; i + 7 < end; i += 8) {
-                            acc += buf[i] + buf[i + 1] + buf[i + 2] + buf[i + 3] +
-                                   buf[i + 4] + buf[i + 5] + buf[i + 6] + buf[i + 7];
-                        }
-                        sinks[static_cast<size_t>(tid)] = acc;
-                    });
-                }
-                for (auto & th : ths) { th.join(); }
-                volatile uint64_t keep = 0;
-                for (uint64_t v : sinks) { keep ^= v; }
-                (void) keep;
+                std::sort(prof.ddr_mt_sweep.begin(), prof.ddr_mt_sweep.end());
+                ddr_cache_hit = true;
             }
-            const double s = std::chrono::duration<double>(Clock::now() - t0).count();
-            return s > 1e-6 ? (static_cast<double>(kMemBytes) / s) : 0.0;
-        };
+        }
 
-        (void) read_mt_bps(phys_t); // warm pages + TLB
-        std::vector<double> peak_samples;
-        peak_samples.reserve(5);
-        for (int i = 0; i < 5; ++i) {
-            peak_samples.push_back(read_mt_bps(phys_t));
-            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t_ddr0).count();
-            if (peak_samples.size() >= 3 && ms > opts.ddr_budget_ms) { break; }
-        }
-        prof.ddr_bw_stats = summarize_probe_samples(std::move(peak_samples));
-        prof.ddr_bw_bps   = prof.ddr_bw_stats.median;
-        prof.ddr_mt_sweep.emplace_back(phys_t, prof.ddr_bw_bps / 1e9);
-        if (phys_t > 1 && std::chrono::duration<double, std::milli>(Clock::now() - t_ddr0).count() < opts.ddr_budget_ms) {
-            prof.ddr_mt_sweep.emplace_back(1, read_mt_bps(1) / 1e9);
-        }
-        if (log_t > phys_t && std::chrono::duration<double, std::milli>(Clock::now() - t_ddr0).count() < opts.ddr_budget_ms) {
-            const double log_bps = read_mt_bps(log_t);
-            prof.ddr_mt_sweep.emplace_back(log_t, log_bps / 1e9);
-            if (log_bps > prof.ddr_bw_bps) {
-                prof.ddr_bw_bps = log_bps;
-                prof.ddr_probe_threads = log_t;
+        if (!ddr_cache_hit) {
+            const size_t n_u64 = kMemBytes / sizeof(uint64_t);
+            std::vector<uint64_t> buf(n_u64, 0x123456789ABCDEF0ULL);
+            auto read_mt_bps = [&](int32_t nt) -> double {
+                const auto t0 = Clock::now();
+                if (nt <= 1) {
+                    uint64_t acc = 0;
+                    for (size_t i = 0; i + 7 < n_u64; i += 8) {
+                        acc += buf[i] + buf[i + 1] + buf[i + 2] + buf[i + 3] +
+                               buf[i + 4] + buf[i + 5] + buf[i + 6] + buf[i + 7];
+                    }
+                    volatile uint64_t sink = acc;
+                    (void) sink;
+                } else {
+                    std::vector<std::thread> ths;
+                    std::vector<uint64_t> sinks(static_cast<size_t>(nt), 0);
+                    ths.reserve(static_cast<size_t>(nt));
+                    const size_t chunk = n_u64 / static_cast<size_t>(nt);
+                    for (int32_t tid = 0; tid < nt; ++tid) {
+                        ths.emplace_back([&, tid]() {
+                            const size_t beg = static_cast<size_t>(tid) * chunk;
+                            const size_t end = (tid + 1 == nt) ? n_u64 : (beg + chunk);
+                            uint64_t acc = 0;
+                            for (size_t i = beg; i + 7 < end; i += 8) {
+                                acc += buf[i] + buf[i + 1] + buf[i + 2] + buf[i + 3] +
+                                       buf[i + 4] + buf[i + 5] + buf[i + 6] + buf[i + 7];
+                            }
+                            sinks[static_cast<size_t>(tid)] = acc;
+                        });
+                    }
+                    for (auto & th : ths) { th.join(); }
+                    volatile uint64_t keep = 0;
+                    for (uint64_t v : sinks) { keep ^= v; }
+                    (void) keep;
+                }
+                const double s = std::chrono::duration<double>(Clock::now() - t0).count();
+                return s > 1e-6 ? (static_cast<double>(kMemBytes) / s) : 0.0;
+            };
+
+            (void) read_mt_bps(phys_t); // warm pages + TLB
+            std::vector<double> peak_samples;
+            peak_samples.reserve(5);
+            for (int i = 0; i < 5; ++i) {
+                peak_samples.push_back(read_mt_bps(phys_t));
+                const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t_ddr0).count();
+                if (peak_samples.size() >= 3 && ms > opts.ddr_budget_ms) { break; }
+            }
+            prof.ddr_bw_stats = summarize_probe_samples(std::move(peak_samples));
+            prof.ddr_bw_bps   = prof.ddr_bw_stats.median;
+            prof.ddr_mt_sweep.emplace_back(phys_t, prof.ddr_bw_bps / 1e9);
+            if (phys_t > 1 && std::chrono::duration<double, std::milli>(Clock::now() - t_ddr0).count() < opts.ddr_budget_ms) {
+                prof.ddr_mt_sweep.emplace_back(1, read_mt_bps(1) / 1e9);
+            }
+            if (log_t > phys_t && std::chrono::duration<double, std::milli>(Clock::now() - t_ddr0).count() < opts.ddr_budget_ms) {
+                const double log_bps = read_mt_bps(log_t);
+                prof.ddr_mt_sweep.emplace_back(log_t, log_bps / 1e9);
+                if (log_bps > prof.ddr_bw_bps) {
+                    prof.ddr_bw_bps = log_bps;
+                    prof.ddr_probe_threads = log_t;
+                }
+            }
+            std::sort(prof.ddr_mt_sweep.begin(), prof.ddr_mt_sweep.end());
+            if (!opts.force_ddr_reprobe && opts.l3_bytes_override == 0 && opts.avail_ram_bytes == 0 &&
+                !prof.ddr_mt_sweep.empty() && std::isfinite(prof.ddr_bw_bps) && prof.ddr_bw_bps > 0.0) {
+                zwaan_policy_ddr_curve_c_t pub{};
+                pub.struct_size       = static_cast<uint32_t>(sizeof(pub));
+                pub.abi_version       = ZWAAN_DDR_CURVE_ABI_VERSION;
+                pub.phys_cores        = phys_t;
+                pub.logical_cores     = log_t;
+                pub.l3_bytes          = l3_bytes;
+                pub.working_set_bytes = static_cast<uint64_t>(kMemBytes);
+                pub.peak_bw_gbs       = prof.ddr_bw_bps / 1e9;
+                pub.optimal_threads   = prof.ddr_probe_threads;
+                uint32_t n = 0;
+                for (const auto & [nt, bw] : prof.ddr_mt_sweep) {
+                    if (n >= ZWAAN_DDR_CURVE_MAX_POINTS || nt <= 0 || !std::isfinite(bw) || bw <= 0.0) { continue; }
+                    pub.points[n].threads = nt;
+                    pub.points[n].bw_gbs  = bw;
+                    ++n;
+                }
+                if (n > 0) {
+                    pub.n_points = n;
+                    (void) zwaan_internal_ddr_curve_store(&pub);
+                }
             }
         }
-        std::sort(prof.ddr_mt_sweep.begin(), prof.ddr_mt_sweep.end());
     }
 
     if (!opts.probe_matmul_compute) {

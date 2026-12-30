@@ -4,6 +4,7 @@
 #include "zwaan_paged_kv.h"
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <string>
 #include <vector>
@@ -108,6 +109,11 @@ PagedKvStatus PagedKvCache::compact_tier(
         set_err_c(err_out, "GPU tier unavailable");
         return PagedKvStatus::Unsupported;
     }
+    const bool glm_tracked = (glm_coord_ && glm_coord_->is_initialized() && tier == glm_tracked_tier_);
+    if (glm_tracked && !glm_coord_->is_bipolar_physical()) {
+        set_err_c(err_out, "compaction unsupported on non-bipolar GLM tracked tier");
+        return PagedKvStatus::Unsupported;
+    }
     TierSlab & s = slab(tier);
     if (s.total_blocks == 0 || max_moves == 0) {
         return PagedKvStatus::Ok;
@@ -130,6 +136,9 @@ PagedKvStatus PagedKvCache::compact_tier(
         const BlockEntry & b = blocks_[id];
         if (b.state == BlockState::Free || b.tier != tier) { continue; }
         if (b.exec_pins > 0 || b.mig_pending || b.state == BlockState::Migrating) { continue; }
+        if (glm_tracked && (!b.glm_chunk.valid() || glm_coord_->is_chunk_fence_busy(b.glm_chunk))) {
+            continue;
+        }
         movable.push_back(id);
     }
     std::sort(movable.begin(), movable.end(), [&](uint32_t a, uint32_t c) {
@@ -144,6 +153,7 @@ PagedKvStatus PagedKvCache::compact_tier(
             for (uint32_t slot = 0u; slot < s.total_blocks; ++slot) {
                 if (!s.slot_used[slot]) { s.free_slots.push_back(slot); }
             }
+            std::make_heap(s.free_slots.begin(), s.free_slots.end(), std::greater<uint32_t>{});
             ++layout_epoch_;
         }
         if (out_moved) { *out_moved = moved; }
@@ -157,12 +167,20 @@ PagedKvStatus PagedKvCache::compact_tier(
             // Remaining blocks are already packed tightly at or below lowest free slot.
             break;
         }
+        GlmChunkHandle dst_glm{};
+        if (glm_tracked) {
+            if (!glm_acquire_slot_lease_locked(tier, dst_slot, -1, dst_glm, err_out)) {
+                flush_moved_state();
+                return PagedKvStatus::OutOfMemory;
+            }
+        }
         const uint32_t n_rows = std::min(b.valid_tokens, cfg_.block_size);
         if (n_rows > 0) {
             std::string cerr;
             const PagedKvStatus cst = copy_all_layers_locked(
                 tier, src_slot, tier, dst_slot, n_rows, /*async_transfer=*/false, nullptr, &cerr);
             if (cst != PagedKvStatus::Ok) {
+                glm_release_chunk_locked(dst_glm);
                 set_err_c(err_out, "compaction copy failed: " + cerr);
                 flush_moved_state();
                 return cst;
@@ -172,6 +190,7 @@ PagedKvStatus PagedKvCache::compact_tier(
                 probe.slot_index = dst_slot;
                 const uint64_t actual = compute_checksum_locked(probe);
                 if (actual != b.checksum) {
+                    glm_release_chunk_locked(dst_glm);
                     set_err_c(err_out, "compaction checksum mismatch; source slot preserved");
                     flush_moved_state();
                     return PagedKvStatus::IntegrityMismatch;
@@ -179,12 +198,20 @@ PagedKvStatus PagedKvCache::compact_tier(
             }
             if (aux_mirror_.copy_slots &&
                 !mirror_aux_slots_locked(tier, src_slot, dst_slot, n_rows, &cerr)) {
+                glm_release_chunk_locked(dst_glm);
                 set_err_c(err_out, "compaction auxiliary slot copy failed: " + cerr);
                 flush_moved_state();
                 return PagedKvStatus::InternalError;
             }
         }
-        // Atomic logical-to-physical relink: BlockHandle (id, generation), refs, and prefix seals stay valid.
+        // Atomic logical-to-physical relink: preserve BlockHandle, refs, prefix seals, and GLM lease.
+        if (glm_tracked) {
+            if (b.state == BlockState::SharedImmutable) {
+                (void)glm_coord_->promote_kv_shared(dst_glm);
+            }
+            glm_on_free_block_locked(b);
+            b.glm_chunk = dst_glm;
+        }
         s.slot_used[dst_slot] = true;
         s.slot_used[src_slot] = false;
         b.slot_index = dst_slot;

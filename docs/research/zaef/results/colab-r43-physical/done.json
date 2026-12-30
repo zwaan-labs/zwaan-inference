@@ -1,0 +1,38 @@
+{
+  "status": "GLM_PASS_QST_FAIL",
+  "waves": [
+    2,
+    4,
+    5
+  ],
+  "zwaan_head_sha": "4fcd214e0095013ed9d04253ef8eef036eaa9ab6",
+  "engine_tree_sha": "02e144a4efe92a930f444d093870d8f9e8ebace0",
+  "include_tree_sha": "d9ef653bdc4e765d126ba65a24956e6e9f417fe3",
+  "tests_tree_sha": "b3b9ac6b7e84371bbad456eea45b45ed845d4ed5",
+  "cpp_tree_sha": "aa46bd79a0b6aa32892a5afb9cdf2b0b61a0e0fc",
+  "runner_file_sha256": "9403dda70f4efb22307c836935552339e2534542390d89f5e9544c22df8f1e46",
+  "glm_overall_pass": true,
+  "qst_overall_pass": false,
+  "wave1_mb2": {
+    "ok": true,
+    "skipped_reused": true
+  },
+  "wave2_glm_ownership": {
+    "ok": true,
+    "rc": 0
+  },
+  "wave3_glm_e2e": {
+    "ok": true,
+    "skipped_reused": true
+  },
+  "wave4_qst": {
+    "ok": false,
+    "rc": 1
+  },
+  "wave5_asan_lsan_ubsan": {
+    "all_ok": true,
+    "glm_ok": true,
+    "lsan_ptrace_blocked": false
+  },
+  "elapsed_s": 1637.28
+}

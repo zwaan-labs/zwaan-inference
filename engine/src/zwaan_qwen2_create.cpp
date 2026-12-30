@@ -334,6 +334,8 @@ ExecResult Qwen2Runner::create(
     hu64(cd.recurrent_schema.layer_map_digest);
     hu64(cd.recurrent_schema.state_bytes_seq);
 
+    PagedKvConfig saved_pcfg{};
+    bool has_saved_pcfg = false;
     std::string kv_err;
     if (!r->has_kv_) {
         // Pure-recurrent SSM/RWKV models allocate zero KV cache.
@@ -391,7 +393,9 @@ ExecResult Qwen2Runner::create(
             const char * env_rd = std::getenv("ZWAAN_KV_ROT_DISABLE");
             pcfg.enable_kv_rotation = !(env_rd && std::strcmp(env_rd, "1") == 0);
         }
-        const PagedKvStatus pst = r->pkv_.allocate(r->pool_, gpu_dev, r->gpu_backend_, r->cpu_backend_, pcfg, &kv_err);
+        const PagedKvConfig orig_pcfg = pcfg;
+        saved_pcfg = orig_pcfg; has_saved_pcfg = true;
+        const PagedKvStatus pst = r->allocate_paged_kv_with_glm(gpu_dev, use_gpu_kv, pcfg, &kv_err);
         if (pst != PagedKvStatus::Ok) {
             const ExecStatus st = (pst == PagedKvStatus::Unsupported) ? ExecStatus::Unsupported :
                                   (pst == PagedKvStatus::OutOfMemory) ? ExecStatus::OutOfMemory :
@@ -571,8 +575,8 @@ ExecResult Qwen2Runner::create(
     }
     r->pinned_out_ids_.ensure_bytes(ubatch_sz * sizeof(int32_t));
     const size_t mask_elem_bytes = r->use_flash_attn_ ? sizeof(uint16_t) : sizeof(float);
-    const int32_t max_kv_rows = r->kv_tier_row_capacity();
-    const int32_t max_swa_kv_rows = r->kv_swa_row_capacity();
+    int32_t max_kv_rows = r->kv_tier_row_capacity();
+    int32_t max_swa_kv_rows = r->kv_swa_row_capacity();
     if (r->has_kv_) {
         r->pinned_mask_.ensure_bytes(ubatch_sz * static_cast<size_t>(max_kv_rows) * mask_elem_bytes);
     }
@@ -866,20 +870,20 @@ ExecResult Qwen2Runner::create(
     }
 
     // Z6.2: optional global expert residency cache + split-tier decode executor.
-    if (cfg.expert_cache.mode != ExpertCacheMode::Off && arch.moe.enabled && r->gpu_backend_ && !r->is_z10f_hybrid_) {
+    if (cfg.expert_cache.mode != ExpertCacheMode::Off && arch.moe.enabled &&
+        (r->gpu_backend_ || r->glm_elastic_active()) && !r->is_z10f_hybrid_) {
         ExpertCacheConfig ecfg = cfg.expert_cache;
         if (ecfg.vram_reserve_bytes == 0) { ecfg.vram_reserve_bytes = cfg.vram_reserve_bytes; }
-        // Dynamic VRAM budget: subtract estimated split-exec IO/gallocr footprint plus
-        // device-scaled runtime safety margin (CUDA Graphs + cuBLAS workspaces) and any
-        // measured oo=1 - oo=0 prefill workspace delta (zero hardcoded 96/104 MiB magic constant).
-        size_t ec_free_vram = 0, ec_total_vram = 0;
-        ggml_backend_dev_memory(gpu_dev, &ec_free_vram, &ec_total_vram);
-        const uint64_t split_est_ws = r->is_hybrid_
-            ? MoESplitHybridExecutor::estimate_vram_bytes(model, max_kv_rows, r->use_flash_attn_)
-            : MoESplitDecodeExecutor::estimate_vram_bytes(model, max_kv_rows, max_swa_kv_rows, r->use_flash_attn_);
-        const uint64_t runtime_margin = compute_expert_cache_runtime_margin(static_cast<uint64_t>(ec_total_vram));
-        uint64_t extra_ws = split_est_ws + runtime_margin;
-        if (r->cfg_.op_offload_mode == OpOffloadMode::Auto && !r->cur_op_offload_ && r->cpu_exp_bytes_ > 0 && !r->qsa_active_) {
+        uint64_t extra_ws = 0;
+        if (r->gpu_backend_) {
+            size_t ec_free_vram = 0, ec_total_vram = 0;
+            ggml_backend_dev_memory(gpu_dev, &ec_free_vram, &ec_total_vram);
+            const uint64_t split_est_ws = r->is_hybrid_
+                ? MoESplitHybridExecutor::estimate_vram_bytes(model, max_kv_rows, r->use_flash_attn_)
+                : MoESplitDecodeExecutor::estimate_vram_bytes(model, max_kv_rows, max_swa_kv_rows, r->use_flash_attn_);
+            extra_ws = split_est_ws + compute_expert_cache_runtime_margin(static_cast<uint64_t>(ec_total_vram));
+        }
+        if (r->gpu_backend_ && r->cfg_.op_offload_mode == OpOffloadMode::Auto && !r->cur_op_offload_ && r->cpu_exp_bytes_ > 0 && !r->qsa_active_) {
             const uint64_t ws_oo0 = r->stats_.compute_workspace_gpu;
             if (r->recreate_sched(true)) {
                 GraphHandles m1{};
@@ -916,14 +920,26 @@ ExecResult Qwen2Runner::create(
             }
         }
         ecfg.extra_ws_reserved_bytes = std::max(ecfg.extra_ws_reserved_bytes, extra_ws);
-        auto ec = std::make_unique<ExpertCache>();
         std::string ec_err;
-        const bool ec_ok = ec->init(model, gpu_dev, r->gpu_backend_, ecfg, &ec_err);
-        if (!ec_ok) {
+        if (!r->init_expert_cache_with_glm(model, gpu_dev, ecfg, has_saved_pcfg ? &saved_pcfg : nullptr, &ec_err)) {
             return {ExecStatus::InvalidArgument, ec_err.empty() ? "expert cache init failed" : ec_err};
         }
-        r->expert_cache_ = std::move(ec);
-        if (r->expert_cache_->active()) {
+        if (!r->glm_elastic_active() && cfg.paged_kv && r->has_kv_) {
+            max_kv_rows = r->kv_tier_row_capacity();
+            max_swa_kv_rows = r->kv_swa_row_capacity();
+            const auto pst = r->pkv_.stats();
+            r->stats_.kv_cache_bytes = pst.gpu_bytes_total + pst.host_bytes_total;
+        }
+        if (r->expert_cache_ && r->expert_cache_->active() && r->gpu_backend_) {
+            auto decline_split_glm = [&](const char * reason, const std::string & detail) {
+                r->glm_admission_reason_ = reason;
+                if (r->glm_coord_) {
+                    r->glm_coord_->set_reclaim_bytes_callback(nullptr);
+                    r->glm_coord_->set_reclaim_callback(nullptr);
+                    r->glm_coord_->set_admission_reason(reason);
+                }
+                r->expert_cache_->release_arena_with_reason(reason, detail);
+            };
             const char * env_hs = std::getenv("ZWAAN_HYBRID_SPLIT");
             const bool allow_hs = !(env_hs && std::strcmp(env_hs, "0") == 0);
             if (r->is_hybrid_ && allow_hs) {
@@ -940,7 +956,7 @@ ExecResult Qwen2Runner::create(
                     r->enforce_expert_cache_vram_reserve();
                 } else {
                     std::fprintf(stderr, "[zwaan-native] hybrid split init declined: %s\n", se_err.c_str());
-                    r->expert_cache_->release_arena_with_reason("hybrid_split_declined", se_err);
+                    decline_split_glm("hybrid_split_declined", se_err);
                 }
             } else if (!r->is_hybrid_) {
                 auto se = std::make_unique<MoESplitDecodeExecutor>();
@@ -952,14 +968,21 @@ ExecResult Qwen2Runner::create(
                     r->split_exec_ = std::move(se);
                     r->enforce_expert_cache_vram_reserve();
                 } else {
-                    r->expert_cache_->release_arena_with_reason("split_exec_declined", se_err);
+                    decline_split_glm("split_exec_declined", se_err);
                 }
             } else {
-                r->expert_cache_->release_arena_with_reason("hybrid_split_disabled_by_env", "ZWAAN_HYBRID_SPLIT=0");
+                decline_split_glm("hybrid_split_disabled_by_env", "ZWAAN_HYBRID_SPLIT=0");
             }
         }
-        log_expert_cache_summary(r->expert_cache_->stats());
-        emit_expert_cache_runtime_json_if_env(r->expert_cache_->stats(), r->hybrid_split_exec_ != nullptr);
+        if (r->expert_cache_) {
+            log_expert_cache_summary(r->expert_cache_->stats());
+            emit_expert_cache_runtime_json_if_env(r->expert_cache_->stats(), r->hybrid_split_exec_ != nullptr);
+        } else {
+            ExpertCacheStats off_st{};
+            off_st.mode = cfg.expert_cache.mode;
+            off_st.status_reason = r->glm_admission_reason_.empty() ? "disabled" : r->glm_admission_reason_.c_str();
+            emit_expert_cache_runtime_json_if_env(off_st, false);
+        }
     } else {
         ExpertCacheStats off_st{};
         off_st.mode = cfg.expert_cache.mode;

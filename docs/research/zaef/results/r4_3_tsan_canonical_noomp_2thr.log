@@ -1,0 +1,22 @@
+=== canonical OpenMP-free 2-thread TSan ===
+=== test_zwaan_glm_ownership ===
+load_backend: loaded CPU backend from /tmp/zwaan_r43_canonical/build-ggml-tsan/bin/libggml-cpu.so
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[GLM-OWN] pass=196 fail=0
+RC_OWN=0
+=== test_zwaan_glm_integration --threads 2 ===
+load_backend: loaded CPU backend from /tmp/zwaan_r43_canonical/build-ggml-tsan/bin/libggml-cpu.so
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[GLM-INT] pass=162 fail=0
+RC_INT=0
+=== test_zwaan_glm_elastic ===
+load_backend: loaded CPU backend from /tmp/zwaan_r43_canonical/build-ggml-tsan/bin/libggml-cpu.so
+[GLM-TEST] pass=1138 fail=0
+RC_ELA=0

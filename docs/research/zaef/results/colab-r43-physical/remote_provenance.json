@@ -1,0 +1,92 @@
+{
+  "substrate_origin": "clean_canonical_source_build",
+  "zwaan_head_sha": "4fcd214e0095013ed9d04253ef8eef036eaa9ab6",
+  "engine_tree_sha": "02e144a4efe92a930f444d093870d8f9e8ebace0",
+  "include_tree_sha": "d9ef653bdc4e765d126ba65a24956e6e9f417fe3",
+  "tests_tree_sha": "b3b9ac6b7e84371bbad456eea45b45ed845d4ed5",
+  "cpp_tree_sha": "aa46bd79a0b6aa32892a5afb9cdf2b0b61a0e0fc",
+  "runner_file_sha256": "9403dda70f4efb22307c836935552339e2534542390d89f5e9544c22df8f1e46",
+  "zwaan_archive_sha256": "ffd804f355d36b79a1f063d93e0b654e93ed1d173208d5c0f32280af50f6af7f",
+  "ggml": {
+    "canonical_commit": "1579b02545274244eb159d204218d8dfab37baf0",
+    "dirty": false,
+    "ggml_git_tree_sha1": "6ae59e0a8438b1aee132e1452ed885e7f4d8ca3b",
+    "ggml_source_sha256": "115dd8dde64de82496085f5e37f74e62225a22a4b33cbb6f0cd008a49e5cd0b4",
+    "ggml_file_count": 1716,
+    "verified_against_local_manifest": true
+  },
+  "ggml_release_cuda_cmake_flags": [
+    "-DCMAKE_BUILD_TYPE=Release",
+    "-DBUILD_SHARED_LIBS=ON",
+    "-DGGML_OPENMP=OFF",
+    "-DGGML_BACKEND_DL=ON",
+    "-DGGML_CPU_ALL_VARIANTS=OFF",
+    "-DGGML_NATIVE=OFF",
+    "-DGGML_AVX2=ON",
+    "-DGGML_FMA=ON",
+    "-DGGML_F16C=ON",
+    "-DGGML_CUDA=ON",
+    "-DCMAKE_CUDA_ARCHITECTURES=75",
+    "-DGGML_CCACHE=OFF"
+  ],
+  "ggml_release_cuda_so_sha256": {
+    "libggml-base.so.1.2.0": "6b10633580651b7a3169643bbc021b07b4a5d8b1356e004dba55b346649305ac",
+    "libggml-cpu.so": "f4462e88ff33c4ff3aabd1fccef0f77eb46c49fd766a888b454d4ceeb52b17f9",
+    "libggml-cuda.so": "ff83c8c6919d55f13f9330168e8d7af70d256fd0f6b520035602dc8dc7d25acb",
+    "libggml.so.1.2.0": "7d7957aa68dd45152b153da8807cd1a9a0bc02c711f2bab45e3c73953d7f4975"
+  },
+  "cuda_elf_archs": [
+    "ELF file    1: libggml-cuda.1.sm_75.cubin",
+    "ELF file    2: libggml-cuda.2.sm_75.cubin",
+    "ELF file    3: libggml-cuda.3.sm_75.cubin",
+    "ELF file    4: libggml-cuda.4.sm_75.cubin",
+    "ELF file    5: libggml-cuda.5.sm_75.cubin",
+    "ELF file    6: libggml-cuda.6.sm_75.cubin",
+    "ELF file    7: libggml-cuda.7.sm_75.cubin",
+    "ELF file    8: libggml-cuda.8.sm_75.cubin"
+  ],
+  "hw": {
+    "environment": "COLAB_INDEPENDENT_HW",
+    "gpu": {
+      "name": "Tesla T4",
+      "driver": "580.82.07",
+      "compute_cap": "7.5",
+      "vram_total_mib": 15360.0,
+      "vram_free_mib": 14913.0,
+      "power_limit_w": 70.0
+    },
+    "logical_cpus": 8,
+    "mem_mib": {
+      "MemTotal": 52214.0,
+      "MemAvailable": 50735.3
+    },
+    "disk_free_gib": 235.57,
+    "nvcc_version": "nvcc: NVIDIA (R) Cuda compiler driver | Copyright (c) 2005-2025 NVIDIA Corporation | Built on Wed_Aug_20_01:58:59_PM_PDT_2025 | Cuda compilation tools, release 13.0, V13.0.88 | Build cuda_13.0.r13.0/compiler.36424714_0",
+    "gxx_version": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+    "compute_sanitizer_version": "NVIDIA (R) Compute Sanitizer | Copyright (c) 2020-2025 NVIDIA Corporation | Version 2025.3.1.0 (build 36400806) (public-release)",
+    "proc_self_cgroup": "0::/../../jupyter-children"
+  },
+  "release_no_libgomp": true,
+  "ggml_asan_cmake_flags": [
+    "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+    "-DBUILD_SHARED_LIBS=ON",
+    "-DGGML_OPENMP=OFF",
+    "-DGGML_CUDA=OFF",
+    "-DGGML_BACKEND_DL=ON",
+    "-DGGML_CPU_ALL_VARIANTS=OFF",
+    "-DGGML_NATIVE=OFF",
+    "-DGGML_AVX2=ON",
+    "-DGGML_FMA=ON",
+    "-DGGML_F16C=ON",
+    "-DGGML_CCACHE=OFF",
+    "-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer -g",
+    "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer -g",
+    "-DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=address,undefined"
+  ],
+  "ggml_asan_so_sha256": {
+    "libggml-base.so.1.2.0": "53d9b54d32b41732da935cbcfffd74443475254dbdad30ab333f129b066683d3",
+    "libggml-cpu.so": "b49bffc62739995ac49753a149888f03e851538ecf4dc5d6a481230cf4c99e2b",
+    "libggml.so.1.2.0": "ca6b3c822add7829ff4b4decb6bd1903707fed53cd01083c2bb19c48c51371c5"
+  },
+  "asan_no_libgomp": true
+}

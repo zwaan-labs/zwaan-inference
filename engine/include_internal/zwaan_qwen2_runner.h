@@ -17,6 +17,7 @@
 #include "zwaan_buffer_pool.h"
 #include "zwaan_cpu_threadpool.h"
 #include "zwaan_expert_cache.h"
+#include "zwaan_glm_elastic.h"
 #include "zwaan_kv_cache.h"
 #include "zwaan_moe_split_exec.h"
 #include "zwaan_moe_split_hybrid.h"
@@ -103,6 +104,9 @@ struct Qwen2ContextConfig {
     OpOffloadMode     op_offload_mode                = OpOffloadMode::Auto;
     // Z6.2 expert residency cache (off by default; validated in docs/development/z6.2-expert-residency.md).
     ExpertCacheConfig expert_cache{};
+    // ZAEF R4-1 opt-in GLM Tier-B/C elastic KV <-> ExpertCache coordinator (default OFF).
+    bool              enable_glm_elastic             = false;
+    GlmElasticConfig  glm_elastic{};
     // Z6.4 kernel/HW efficiency controls.
     bool              enable_mixed_kv_dtype          = true;  // promote hd>256 quantized KV to F16 on GPU FA
     bool              pin_decode_p_cores             = false; // opt-in physical P-core decode thread pinning
@@ -434,6 +438,16 @@ public:
     const NativeMoEStreamer *  moe_streamer() const { return moe_streamer_.get(); }
     ExpertCache *              expert_cache() { return expert_cache_.get(); }
     const ExpertCache *        expert_cache() const { return expert_cache_.get(); }
+    bool                       glm_elastic_active() const;
+    GlmElasticCoordinator *    glm_coordinator() { return glm_coord_.get(); }
+    GlmElasticStats            glm_elastic_stats() const;
+    std::string                glm_admission_reason() const { return glm_admission_reason_; }
+    uint64_t                   current_glm_bucket_epoch() const;
+    uintptr_t                  current_kv_slab_base() const;
+    uint64_t                   current_kv_layout_fingerprint() const;
+    GlmStatus                  begin_glm_spec_tx(uint64_t tx_epoch, uint32_t shadow_chunks, std::vector<GlmChunkHandle> * out);
+    GlmStatus                  commit_glm_spec_tx(uint64_t tx_epoch);
+    GlmStatus                  rollback_glm_spec_tx(uint64_t tx_epoch);
     MoESplitDecodeExecutor *   split_executor() { return split_exec_.get(); }
     const MoESplitDecodeExecutor * split_executor() const { return split_exec_.get(); }
     MoESplitHybridExecutor *   hybrid_split_executor() { return hybrid_split_exec_.get(); }
@@ -498,9 +512,37 @@ private:
         int32_t        n_outputs     = 0;
         bool           host_embd     = false;
         bool           gpu_argmax    = false;
-        bool           valid         = false;
+        uint64_t       glm_bucket_epoch      = 0;
+        uint64_t       kv_layout_fingerprint = 0;
+        bool           valid                 = false;
     };
 
+    PagedKvStatus allocate_paged_kv_with_glm(
+        ggml_backend_dev_t    gpu_dev,
+        bool                  use_gpu_kv,
+        PagedKvConfig &       pcfg,
+        std::string *         err_out);
+    bool init_expert_cache_with_glm(
+        const NativeWeightModel & model,
+        ggml_backend_dev_t        gpu_dev,
+        const ExpertCacheConfig & ecfg,
+        const PagedKvConfig *     fallback_pcfg,
+        std::string *             err_out);
+    bool try_prepare_glm_bipolar_slab(
+        ggml_backend_dev_t      gpu_dev,
+        PagedKvConfig &         pcfg,
+        PagedKvInterleavedPlan & out_kv_plan,
+        std::string *           err_out);
+    bool try_init_glm_expert_cache(
+        const NativeWeightModel & model,
+        ggml_backend_dev_t        gpu_dev,
+        const ExpertCacheConfig & ecfg,
+        std::string *             err_out);
+    PagedKvStatus fallback_disable_glm_bipolar(
+        ggml_backend_dev_t    gpu_dev,
+        const PagedKvConfig & pcfg,
+        const std::string &   reason,
+        std::string *         err_out = nullptr);
     void invalidate_cached_graph();
     void release_last_temp_graph();
     void release_split_exec_buffers();
@@ -701,6 +743,11 @@ private:
     std::unique_ptr<ExpertCache>            expert_cache_;
     std::unique_ptr<MoESplitDecodeExecutor> split_exec_;
     std::unique_ptr<MoESplitHybridExecutor> hybrid_split_exec_;
+    std::unique_ptr<GlmElasticCoordinator>  glm_coord_;
+    std::string                             glm_admission_reason_ = "disabled";
+    ExpertBipolarFramePlan                  glm_pending_ec_frame_{};
+    uint32_t                                glm_pending_ec_slots_ = 0;
+    uint32_t                                glm_pending_init_ec_slots_ = 0;
     PleStorageTable                         ple_table_;
     bool                                    ple_storage_active_ = false;
     std::vector<int32_t>                    ple_rows_scratch_;
@@ -726,12 +773,16 @@ private:
         int32_t qsa_kpool      = 0;
         int32_t qsa_n_top_pool = 0;
         uint8_t flags          = 0; // bit0=host_embd, bit1=gpu_argmax, bit2=qsa_active, bit3=paged_kv, bit4=qsa_plan, bit5=qsa_f16_mask, bit6=ple_storage
+        uint64_t glm_bucket_epoch      = 0;
+        uint64_t kv_layout_fingerprint = 0;
         bool operator==(const GraphShapeKey & o) const {
             return n_tokens == o.n_tokens && n_seqs == o.n_seqs &&
                    n_kv == o.n_kv && n_out == o.n_out &&
                    qsa_n_pool == o.qsa_n_pool && qsa_n_new == o.qsa_n_new &&
                    qsa_kpool == o.qsa_kpool && qsa_n_top_pool == o.qsa_n_top_pool &&
-                   flags == o.flags;
+                   flags == o.flags &&
+                   glm_bucket_epoch == o.glm_bucket_epoch &&
+                   kv_layout_fingerprint == o.kv_layout_fingerprint;
         }
     };
     struct GraphBucketSlot {

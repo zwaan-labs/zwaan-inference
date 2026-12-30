@@ -109,6 +109,7 @@ void NativeKvCache::destroy() {
     total_bytes_      = 0;
     on_gpu_           = false;
     allocated_        = false;
+    ++allocation_generation_;
     cell_seq_id_.clear();
     cell_pos_.clear();
     swa_ring_active_ = false;
@@ -391,7 +392,35 @@ bool NativeKvCache::allocate(
     seq_n_used_.assign(static_cast<size_t>(cfg_.n_seq_max), 0);
     seq_cells_.assign(static_cast<size_t>(cfg_.n_seq_max), {});
     allocated_        = true;
+    ++allocation_generation_;
     return true;
+}
+
+uint64_t NativeKvCache::graph_layout_fingerprint() const {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    };
+    mix(allocation_generation_);
+    mix(static_cast<uint64_t>(kv_size_pad_));
+    mix(static_cast<uint64_t>(cfg_.n_layers));
+    mix(static_cast<uint64_t>(cfg_.type_k));
+    mix(static_cast<uint64_t>(cfg_.type_v));
+    mix(on_gpu_ ? 1u : 0u);
+    auto mix_t = [&](const ggml_tensor * t) {
+        if (!t) { mix(0u); return; }
+        mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(t->data)));
+        mix(static_cast<uint64_t>(t->type));
+        mix(static_cast<uint64_t>(t->ne[0]));
+        mix(static_cast<uint64_t>(t->ne[1]));
+        mix(static_cast<uint64_t>(t->nb[0]));
+        mix(static_cast<uint64_t>(t->nb[1]));
+    };
+    for (const ggml_tensor * tk : k_layers_) { mix_t(tk); }
+    for (const ggml_tensor * tv : v_layers_) { mix_t(tv); }
+    mix_t(k_rot_);
+    mix_t(v_rot_);
+    return h;
 }
 
 bool NativeKvCache::create_seq(int32_t requested_seq_id, int32_t & out_seq_id, std::string * err_out) {

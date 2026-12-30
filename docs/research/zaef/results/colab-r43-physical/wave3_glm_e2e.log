@@ -1,0 +1,12 @@
+RC=0
+[GLM-E2E] mode=REAL_MODEL scope=real_model_gpu phys=1 xfer_ec2kv=2097152 off_rsz_p50=0.00us on_rsz_p50=102.00us churn=0 addr_chg=0 parity=24/24 ok=1
+
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):
+  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB
+load_backend: loaded CUDA backend from /content/zaef/ggml_backend/libggml-cuda.so
+load_backend: loaded CPU backend from /content/zaef/ggml_backend/libggml-cpu.so
+load_backend: loaded CUDA backend from /content/zaef/ggml_backend/libggml-cuda.so
+load_backend: loaded CPU backend from /content/zaef/ggml_backend/libggml-cpu.so
+[zwaan-native] expert_cache: active=1 mode=lfu reason=capped_by_user groups=1/1 layers(cached=16,gpu=0,cpu_fb=0,dense=0) slots=0/256 fill=0 byte_hr=0 amort=0 arena_mib=864 unused_mib=11419.6
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=16,gpu=0,cpu_fb=0,dense=0) slots=0/255 fill=0 byte_hr=0 amort=0 arena_mib=860.625 unused_mib=0
+

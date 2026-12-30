@@ -1,0 +1,14 @@
+RC=1
+[R4-2] mode=CUDA_PHYSICAL status=FAIL threads=4/8(worker=4,cpu=4) alpha_rs=0.8224 alpha_lm=0.8073 lm_vocab=151936 decomp=6 sweep=10 flips=6 argmax_ok=1 num_gates=0 samp_gate=PASS
+[R4-2]   decomp f32  red=1.103e-06 acc=1.132e-06 cpu_q=5.960e-08 seam_phys=1 src=fp32_accumulation
+[R4-2]   decomp f16  red=1.073e-06 acc=1.103e-06 cpu_q=5.960e-08 seam_phys=1 src=cuda_cpu_act_quant_seam
+[R4-2]   decomp q8_0 red=1.371e-06 acc=1.311e-06 cpu_q=8.897e-04 seam_phys=1 src=fp32_reduction_order
+[R4-2]   decomp q4_0 red=9.537e-07 acc=9.686e-07 cpu_q=9.497e-04 seam_phys=1 src=cuda_cpu_act_quant_seam
+[R4-2]   decomp q4_K red=9.537e-07 acc=9.537e-07 cpu_q=1.416e-03 seam_phys=1 src=cuda_cpu_act_quant_seam
+[R4-2]   decomp q6_K red=1.103e-06 acc=1.073e-06 cpu_q=1.391e-03 seam_phys=1 src=cuda_cpu_act_quant_seam
+
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):
+  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB
+load_backend: loaded CUDA backend from /content/zaef/ggml_backend/libggml-cuda.so
+load_backend: loaded CPU backend from /content/zaef/ggml_backend/libggml-cpu.so
+

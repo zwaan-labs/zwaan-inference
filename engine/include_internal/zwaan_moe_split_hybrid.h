@@ -80,6 +80,9 @@ struct HybridSplitDecodeTimers {
     uint64_t batch_miss_pairs     = 0;
     uint64_t batch_unique_hits    = 0;
     uint64_t batch_unique_misses  = 0;
+    uint64_t static_rebuilds      = 0;
+    uint64_t nkv_rebuilds         = 0;
+    uint64_t step_reuses          = 0;
 };
 
 static constexpr int32_t kMaxHybridVerifyBatchTokens = 8;
@@ -205,8 +208,9 @@ public:
     void destroy();
     void release_buffers();
     bool reacquire_buffers(std::string * err_out = nullptr);
-    bool should_try_reacquire(uint64_t arena_gen) const {
-        return initialized_ && !ready_ && (!has_failed_arena_gen_ || failed_arena_gen_ != arena_gen);
+    bool should_try_reacquire(uint64_t arena_gen, uint64_t glm_epoch = 0) const {
+        return initialized_ && !ready_ &&
+               (!has_failed_arena_gen_ || failed_arena_gen_ != arena_gen || failed_glm_epoch_ != glm_epoch);
     }
     bool has_buffers() const;
 
@@ -223,6 +227,7 @@ public:
     int32_t                       max_mask_nkv() const { return max_mask_nkv_; }
     uint64_t                      io_vram_bytes() const;
     uint64_t                      owner_violations() const { return decode_owner_.violations(); }
+    void                          set_fail_next_reacquire_for_test(bool v) { fail_next_reacquire_.store(v, std::memory_order_release); }
 
     bool compute_token_ple_rows(
         int32_t                token_id,
@@ -333,7 +338,10 @@ private:
     bool                      ready_               = false;
     bool                      has_failed_arena_gen_ = false;
     uint64_t                  failed_arena_gen_    = 0;
+    uint64_t                  failed_glm_epoch_    = 0;
     uint64_t                  built_arena_gen_     = 0;
+    uint64_t                  built_glm_epoch_     = 0;
+    uint64_t                  built_kv_fingerprint_ = 0;
     int32_t                   max_mask_nkv_        = 0;
     int32_t                   qsa_kpool_           = 0;
     int32_t                   qsa_max_n_pool_      = 0;
@@ -348,6 +356,7 @@ private:
     int64_t                   hc_                  = 1;
     HybridSplitPlan           plan_{};
     SingleThreadOwner         decode_owner_;
+    std::atomic<bool>         fail_next_reacquire_{false};
     HybridSplitDecodeTimers   timers_{};
     SplitDecodeTimers         split_timers_{};
     double                    pre_only_ema_us_     = 0.0;

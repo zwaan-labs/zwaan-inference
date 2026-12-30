@@ -202,6 +202,14 @@ bool Qwen2Runner::try_eval_split_decode(
         if (rplan) { recr_.commit_batch_write(*rplan); }
         if (qsa_active_) { qsa_dirty_ = false; }
         if (!hcaps.empty()) { commit_hybrid_hidden_capture(hcaps); }
+        {
+            const uint64_t split_ws_gpu = hybrid_split_exec_->io_vram_bytes();
+            stats_.last_eval_used_split_exec = true;
+            stats_.last_sched_splits = 0;
+            stats_.decode_sched_splits = 0;
+            stats_.decode_workspace_gpu = split_ws_gpu;
+            stats_.compute_workspace_gpu = (gpu_backend_ && sched_ ? ggml_backend_sched_get_buffer_size(sched_, gpu_backend_) : 0ULL) + split_ws_gpu;
+        }
         if (time_phases) { stats_.phase_eval_count++; }
         plan_settled = true;
         logits_generation_++;
@@ -357,6 +365,14 @@ bool Qwen2Runner::try_eval_split_decode(
     n_outputs_ = 1;
     output_seq_ids_.assign(1, plan_seq_ids[0]);
     stats_.sync_calls += sres.sync_calls;
+    {
+        const uint64_t split_ws_gpu = split_exec_->io_vram_bytes();
+        stats_.last_eval_used_split_exec = true;
+        stats_.last_sched_splits = 0;
+        stats_.decode_sched_splits = 0;
+        stats_.decode_workspace_gpu = split_ws_gpu;
+        stats_.compute_workspace_gpu = (gpu_backend_ && sched_ ? ggml_backend_sched_get_buffer_size(sched_, gpu_backend_) : 0ULL) + split_ws_gpu;
+    }
     if (cfg_.paged_kv) { pkv_.commit_batch_write(pplan); pkv_.release_exec_pins(pplan); }
     else               { kv_.commit_batch_write(plan); }
     if (time_phases) { stats_.phase_eval_count++; }
@@ -571,6 +587,14 @@ bool Qwen2Runner::try_eval_split_prefill(
         }
         stats_.last_prefill_op_offload_enabled = (hres.misses == 0);
         stats_.last_prefill_op_offload_reason = (hres.misses == 0) ? "hybrid_split_batch_all_hit" : "hybrid_split_batch_partial_hit";
+        {
+            const uint64_t split_ws_gpu = hybrid_split_exec_->io_vram_bytes();
+            stats_.last_eval_used_split_exec = true;
+            stats_.last_sched_splits = 0;
+            stats_.prefill_sched_splits = 0;
+            stats_.prefill_workspace_gpu = split_ws_gpu;
+            stats_.compute_workspace_gpu = (gpu_backend_ && sched_ ? ggml_backend_sched_get_buffer_size(sched_, gpu_backend_) : 0ULL) + split_ws_gpu;
+        }
         if (cfg_.paged_kv) { pkv_.commit_batch_write(pplan); pkv_.release_exec_pins(pplan); }
         else               { kv_.commit_batch_write(plan); }
         if (rplan) { recr_.commit_batch_write(*rplan); }
@@ -678,6 +702,14 @@ bool Qwen2Runner::try_eval_split_prefill(
     stats_.sync_calls += sres.sync_calls;
     stats_.last_prefill_op_offload_enabled = sres.used_all_hit_fast;
     stats_.last_prefill_op_offload_reason = sres.used_all_hit_fast ? "expert_cache_all_hit" : "expert_cache_partial_hit";
+    {
+        const uint64_t split_ws_gpu = split_exec_->io_vram_bytes();
+        stats_.last_eval_used_split_exec = true;
+        stats_.last_sched_splits = 0;
+        stats_.prefill_sched_splits = 0;
+        stats_.prefill_workspace_gpu = split_ws_gpu;
+        stats_.compute_workspace_gpu = (gpu_backend_ && sched_ ? ggml_backend_sched_get_buffer_size(sched_, gpu_backend_) : 0ULL) + split_ws_gpu;
+    }
     if (cfg_.paged_kv) { pkv_.commit_batch_write(pplan); pkv_.release_exec_pins(pplan); }
     else               { kv_.commit_batch_write(plan); }
     if (time_phases) { stats_.phase_eval_count++; }

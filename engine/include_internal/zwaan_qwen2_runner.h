@@ -151,11 +151,16 @@ struct RunnerStats {
     uint64_t last_logits_d2h_us    = 0;
     uint64_t last_cancel_us        = 0;
     uint64_t compute_workspace_gpu = 0;
+    uint64_t prefill_workspace_gpu = 0;
+    uint64_t decode_workspace_gpu  = 0;
     uint64_t compute_workspace_cpu = 0;
     uint64_t kv_cache_bytes        = 0;
     uint64_t recurrent_bytes_total = 0;
     uint64_t recurrent_bytes_seq   = 0;
     int32_t  last_sched_splits     = 0;
+    int32_t  prefill_sched_splits  = 0;
+    int32_t  decode_sched_splits   = 0;
+    bool     last_eval_used_split_exec = false;
     uint32_t last_n_outputs        = 0;
     bool     using_flash_attn      = false;
     bool     using_pinned_host     = false;
@@ -423,6 +428,7 @@ public:
     bool supports_hidden_capture() const { return !is_z10f_w4_; }
     bool has_valid_scheduler() const { return sched_ != nullptr; }
     void set_sched_create_fail_next_for_test(bool fail) { sched_create_fail_next_for_test_ = fail; }
+    bool recreate_sched_for_test(bool op_offload) { return recreate_sched(op_offload); }
     const float * captured_hidden(int32_t layer_idx, int32_t & out_n_embd, int32_t & out_n_tokens) const;
     size_t hidden_capture_buffer_bytes() const;
 // [Z10F-W4-NATIVE-EXT-END]

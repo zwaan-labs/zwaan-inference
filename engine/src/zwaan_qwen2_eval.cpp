@@ -480,6 +480,16 @@ ExecResult Qwen2Runner::eval_ubatch(
         stats_.graph_reuses++;
         stats_.last_graph_build_us = 0;
         stats_.last_graph_alloc_us = 0;
+        stats_.last_eval_used_split_exec = false;
+        if (n_tokens == 1) {
+            stats_.last_sched_splits = ggml_backend_sched_get_n_splits(sched_);
+            stats_.decode_sched_splits = stats_.last_sched_splits;
+            if (gpu_backend_) {
+                const uint64_t ws_gpu = ggml_backend_sched_get_buffer_size(sched_, gpu_backend_);
+                stats_.compute_workspace_gpu = ws_gpu;
+                stats_.decode_workspace_gpu = ws_gpu;
+            }
+        }
     } else {
         release_last_temp_graph();
         invalidate_cached_graph();
@@ -511,9 +521,21 @@ ExecResult Qwen2Runner::eval_ubatch(
         step_alloc_us = elapsed_us(t_alloc0, t_alloc1);
         stats_.graph_allocs++;
         stats_.last_graph_alloc_us = step_alloc_us;
+        stats_.last_eval_used_split_exec = false;
         stats_.last_sched_splits = ggml_backend_sched_get_n_splits(sched_);
+        uint64_t ws_gpu = 0;
         if (alloc_ok && gpu_backend_) {
-            stats_.compute_workspace_gpu = ggml_backend_sched_get_buffer_size(sched_, gpu_backend_);
+            ws_gpu = ggml_backend_sched_get_buffer_size(sched_, gpu_backend_);
+            stats_.compute_workspace_gpu = ws_gpu;
+        }
+        if (alloc_ok) {
+            if (n_tokens > 1) {
+                stats_.prefill_sched_splits = stats_.last_sched_splits;
+                stats_.prefill_workspace_gpu = ws_gpu;
+            } else {
+                stats_.decode_sched_splits = stats_.last_sched_splits;
+                stats_.decode_workspace_gpu = ws_gpu;
+            }
         }
 
         if (!alloc_ok) {

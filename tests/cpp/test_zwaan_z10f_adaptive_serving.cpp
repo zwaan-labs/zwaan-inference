@@ -14,17 +14,23 @@
 #include "zwaan_native_q40.h"
 #include "zwaan_native_q4k.h"
 #include "zwaan_paged_kv.h"
+#include "zwaan_qwen2_runner.h"
 #include "zwaan_repack_loader.h"
 #include "zwaan_sequence_boundary.h"
+#include "zwaan_weight_loader.h"
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "gguf.h"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <limits>
+#include <memory>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace zwaan::native;
@@ -767,10 +773,164 @@ void test_op_offload_h2d_source_selection() {
           "unavailable pageable H2D triggers probe_unavailable_fail_safe on CPU");
 }
 
+void test_prefill_decode_sched_telemetry_separation() {
+    ensure_ggml_backends_loaded();
+    const std::string tmp_dir =
+        "/tmp/zwaan_sched_telemetry_" + std::to_string(static_cast<long long>(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    const std::string gguf_path = tmp_dir + "/tiny_qwen3moe.gguf";
+
+    gguf_context * gc = gguf_init_empty();
+    const int64_t n_embd = 64, n_head = 4, n_kv = 2, hd = 16, n_vocab = 32;
+    const int64_t n_layers = 1, n_exp = 2, n_used = 1, n_ff_exp = 32;
+    gguf_set_val_str(gc, "general.architecture", "qwen3moe");
+    gguf_set_val_str(gc, "general.name", "tiny-sched-telemetry");
+    gguf_set_val_u32(gc, "qwen3moe.block_count", n_layers);
+    gguf_set_val_u32(gc, "qwen3moe.context_length", 64);
+    gguf_set_val_u32(gc, "qwen3moe.embedding_length", n_embd);
+    gguf_set_val_u32(gc, "qwen3moe.feed_forward_length", n_ff_exp);
+    gguf_set_val_u32(gc, "qwen3moe.attention.head_count", n_head);
+    gguf_set_val_u32(gc, "qwen3moe.attention.head_count_kv", n_kv);
+    gguf_set_val_u32(gc, "qwen3moe.attention.key_length", hd);
+    gguf_set_val_u32(gc, "qwen3moe.attention.value_length", hd);
+    gguf_set_val_f32(gc, "qwen3moe.attention.layer_norm_rms_epsilon", 1e-6f);
+    gguf_set_val_f32(gc, "qwen3moe.rope.freq_base", 10000.0f);
+    gguf_set_val_u32(gc, "qwen3moe.vocab_size", n_vocab);
+    gguf_set_val_u32(gc, "qwen3moe.expert_count", n_exp);
+    gguf_set_val_u32(gc, "qwen3moe.expert_used_count", n_used);
+    gguf_set_val_u32(gc, "qwen3moe.expert_feed_forward_length", n_ff_exp);
+
+    std::vector<std::string> toks;
+    std::vector<const char *> tok_ptrs;
+    std::vector<float> scores(static_cast<size_t>(n_vocab), 0.0f);
+    std::vector<int32_t> ttypes(static_cast<size_t>(n_vocab), 1);
+    for (int i = 0; i < n_vocab; ++i) { toks.push_back("t" + std::to_string(i)); }
+    for (const auto & s : toks) { tok_ptrs.push_back(s.c_str()); }
+    gguf_set_val_str(gc, "tokenizer.ggml.model", "llama");
+    gguf_set_arr_str(gc, "tokenizer.ggml.tokens", tok_ptrs.data(), n_vocab);
+    gguf_set_arr_data(gc, "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, scores.data(), n_vocab);
+    gguf_set_arr_data(gc, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, ttypes.data(), n_vocab);
+    gguf_set_val_u32(gc, "tokenizer.ggml.bos_token_id", 1);
+    gguf_set_val_u32(gc, "tokenizer.ggml.eos_token_id", 2);
+    gguf_set_val_bool(gc, "tokenizer.ggml.add_bos_token", false);
+
+    ggml_init_params gp{8ULL << 20, nullptr, false};
+    ggml_context * tc = ggml_init(gp);
+    uint64_t seed = 0x51A7E22123456789ULL;
+    auto next_f32 = [&](float amp) -> float {
+        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+        return (static_cast<float>(seed & 0xFFFFu) / 32768.0f - 1.0f) * amp;
+    };
+    auto add_f32 = [&](const std::string & name, std::vector<int64_t> ne, float amp, bool fill_one = false) {
+        ggml_tensor * t = (ne.size() == 1) ? ggml_new_tensor_1d(tc, GGML_TYPE_F32, ne[0])
+                        : (ne.size() == 2) ? ggml_new_tensor_2d(tc, GGML_TYPE_F32, ne[0], ne[1])
+                                           : ggml_new_tensor_3d(tc, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
+        ggml_set_name(t, name.c_str());
+        float * p = static_cast<float *>(t->data);
+        for (int64_t i = 0; i < ggml_nelements(t); ++i) { p[i] = fill_one ? 1.0f : next_f32(amp); }
+        gguf_add_tensor(gc, t);
+    };
+    add_f32("token_embd.weight", {n_embd, n_vocab}, 0.10f);
+    add_f32("output_norm.weight", {n_embd}, 0.0f, true);
+    add_f32("output.weight", {n_embd, n_vocab}, 0.08f);
+    add_f32("blk.0.attn_norm.weight", {n_embd}, 0.0f, true);
+    add_f32("blk.0.attn_q.weight", {n_embd, n_head * hd}, 0.05f);
+    add_f32("blk.0.attn_k.weight", {n_embd, n_kv * hd}, 0.05f);
+    add_f32("blk.0.attn_v.weight", {n_embd, n_kv * hd}, 0.05f);
+    add_f32("blk.0.attn_output.weight", {n_head * hd, n_embd}, 0.05f);
+    add_f32("blk.0.attn_q_norm.weight", {hd}, 0.0f, true);
+    add_f32("blk.0.attn_k_norm.weight", {hd}, 0.0f, true);
+    add_f32("blk.0.ffn_norm.weight", {n_embd}, 0.0f, true);
+    add_f32("blk.0.ffn_gate_inp.weight", {n_embd, n_exp}, 0.10f);
+    add_f32("blk.0.ffn_gate_exps.weight", {n_embd, n_ff_exp, n_exp}, 0.05f);
+    add_f32("blk.0.ffn_up_exps.weight", {n_embd, n_ff_exp, n_exp}, 0.05f);
+    add_f32("blk.0.ffn_down_exps.weight", {n_ff_exp, n_embd, n_exp}, 0.05f);
+    gguf_write_to_file(gc, gguf_path.c_str(), false);
+    ggml_free(tc);
+    gguf_free(gc);
+
+    WeightMaterializeOptions opt{};
+    opt.use_mmap = true;
+    opt.n_gpu_layers = 0;
+    opt.offload_routed_experts = false;
+    std::unique_ptr<NativeWeightModel> model;
+    const auto lres = NativeWeightModel::load(gguf_path, opt, model);
+    check(lres.ok && model != nullptr, "load tiny CPU model for sched telemetry separation test");
+    if (lres.ok && model) {
+        Qwen2ContextConfig cc{};
+        cc.n_ctx = 64;
+        cc.n_ubatch = 32;
+        cc.n_threads = 2;
+        cc.n_threads_batch = 2;
+        cc.kv_offload = false;
+        cc.attn_dispatch = AttentionDispatch::Standard;
+        std::unique_ptr<Qwen2Runner> runner;
+        check(Qwen2Runner::create(*model, cc, runner).ok() && runner != nullptr,
+              "create Qwen2Runner for sched telemetry separation test");
+        if (runner) {
+            const std::vector<int32_t> prompt = {1, 3, 5, 7, 9, 11};
+            check(runner->eval_tokens(prompt.data(), prompt.size(), 0, true).ok(),
+                  "prefill eval succeeds");
+            const auto st_pre = runner->stats();
+            check(st_pre.prefill_sched_splits > 0 && st_pre.last_sched_splits == st_pre.prefill_sched_splits,
+                  "prefill records prefill_sched_splits and last_sched_splits");
+            check(st_pre.decode_sched_splits == 0 && !st_pre.last_eval_used_split_exec,
+                  "prefill leaves decode_sched_splits zero and marks monolithic path");
+
+            check(runner->recreate_sched_for_test(false), "recreate_sched_for_test succeeds");
+            const auto st_rec = runner->stats();
+            check(st_rec.last_sched_splits == 0 && st_rec.prefill_sched_splits == st_pre.prefill_sched_splits,
+                  "recreate_sched clears stale last_sched_splits without erasing prefill_sched_splits");
+
+            const int32_t d1 = 4;
+            check(runner->eval_tokens(&d1, 1, static_cast<int32_t>(prompt.size()), true).ok(),
+                  "first decode eval succeeds");
+            const auto st_dec1 = runner->stats();
+            check(st_dec1.decode_sched_splits > 0 &&
+                      st_dec1.last_sched_splits == st_dec1.decode_sched_splits &&
+                      st_dec1.prefill_sched_splits == st_pre.prefill_sched_splits &&
+                      !st_dec1.last_eval_used_split_exec,
+                  "decode populates decode_sched_splits while preserving prefill_sched_splits");
+
+            const int32_t d2 = 6;
+            check(runner->eval_tokens(&d2, 1, static_cast<int32_t>(prompt.size() + 1), true).ok(),
+                  "cached decode eval succeeds");
+            const auto st_dec2 = runner->stats();
+            check(st_dec2.decode_sched_splits == st_dec1.decode_sched_splits &&
+                      st_dec2.last_sched_splits == st_dec1.decode_sched_splits &&
+                      !st_dec2.last_eval_used_split_exec,
+                  "cached decode keeps decode_sched_splits and last_sched_splits synchronized");
+
+            check(runner->reset().ok(), "runner reset succeeds");
+
+            const std::vector<int32_t> m_toks = {2, 4};
+            const std::vector<int32_t> m_pos  = {0, 1};
+            std::vector<float> m_embd(static_cast<size_t>(2 * n_embd), 0.05f);
+            Qwen2Runner::MixedEmbeddingsInput minp{};
+            minp.tokens              = m_toks.data();
+            minp.embeddings          = m_embd.data();
+            minp.kv_positions        = m_pos.data();
+            minp.n_tokens            = 2;
+            minp.compute_last_logits = true;
+            check(runner->eval_mixed_embeddings(minp).ok(),
+                  "eval_mixed_embeddings succeeds");
+            const auto st_mix = runner->stats();
+            check(st_mix.prefill_sched_splits > 0 &&
+                      st_mix.last_sched_splits == st_mix.prefill_sched_splits &&
+                      !st_mix.last_eval_used_split_exec,
+                  "eval_mixed_embeddings updates prefill_sched_splits and clears split-exec flag");
+        }
+    }
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
 } // namespace
 
 int main() {
     test_op_offload_h2d_source_selection();
+    test_prefill_decode_sched_telemetry_separation();
     test_q40_scale_shapes_noncontig_and_overflow();
     test_meta_controller_ratchet_and_sticky_reset();
     test_d11_fragmented_trim_and_cold_load_timeout();

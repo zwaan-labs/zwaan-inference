@@ -374,17 +374,25 @@ void test_live_promoter_tsan_stress(const NativeWeightModel & model) {
     const uint32_t max_cap = ec->allocated_capacity();
     CHECK(max_cap >= 4u);
 
+    std::atomic<bool> obs_ready{false};
     std::atomic<bool> stop_obs{false};
     std::atomic<uint64_t> obs_checks{0};
+    std::atomic<uint64_t> obs_violations{0};
     std::thread obs([&]() {
-        while (!stop_obs.load(std::memory_order_acquire)) {
+        do {
             const auto st = runner->glm_elastic_stats();
             if (st.kv_frontier_bytes <= st.ec_frontier_bytes) {
                 obs_checks.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                obs_violations.fetch_add(1, std::memory_order_relaxed);
             }
+            obs_ready.store(true, std::memory_order_release);
             std::this_thread::yield();
-        }
+        } while (!stop_obs.load(std::memory_order_acquire));
     });
+    while (!obs_ready.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
 
     // Decode thread drives real live promoter_loop() + concurrent elastic resize / reclaim.
     std::string err;
@@ -405,6 +413,7 @@ void test_live_promoter_tsan_stress(const NativeWeightModel & model) {
     obs.join();
 
     CHECK(obs_checks.load() > 0u);
+    CHECK(obs_violations.load() == 0u);
     CHECK(ec->owner_violations() == 0u);
     const auto ecst = ec->stats();
     CHECK(ecst.promotions_enqueued > 0u && ecst.promotions_completed > 0u);

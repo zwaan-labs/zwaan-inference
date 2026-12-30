@@ -96,7 +96,7 @@ void test_internal_policy_abi_contracts() {
     bool child_isolated = false;
     std::thread worker([&]() {
         const auto eff = zwaan_effective_policy();
-        child_isolated = (eff.policy_source == ZWAAN_POLICY_SOURCE_ENV_TRANSITIONAL && eff.cpu_tp_poll != 7);
+        child_isolated = (eff.policy_source == ZWAAN_POLICY_SOURCE_RUST_CANONICAL && eff.cpu_tp_poll != 7);
         zwaan_internal_policy_v1_t child = zwaan_internal_policy_defaults();
         child.policy_source = ZWAAN_POLICY_SOURCE_RUST_CANONICAL;
         child.cpu_tp_poll = 33;

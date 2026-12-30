@@ -1,8 +1,9 @@
-//! Canonical Rust environment configuration parser & validator (R0d).
+//! Canonical Rust environment configuration parser, validator, and thread-local policy stack (R2b).
 //!
-//! Mirrors `engine/src/zwaan_internal_policy.cpp::read_policy_from_env()` so
-//! Rust, Python, and direct C99 callers share identical configuration semantics.
+//! Sole owner of `ZWAAN_*` engine policy parsing and scoped per-thread overrides.
+//! Eliminates all C++ `std::getenv` calls and transitional fallbacks.
 
+use std::cell::RefCell;
 use std::ffi::c_char;
 
 use super::internal_abi::{
@@ -10,6 +11,12 @@ use super::internal_abi::{
     ZWAAN_POLICY_SOURCE_RUST_CANONICAL, ZWAAN_POLICY_TRISTATE_OFF, ZWAAN_POLICY_TRISTATE_ON,
     ZWAAN_POLICY_TRISTATE_UNSET,
 };
+
+pub const POLICY_STACK_CAP: usize = 16;
+
+thread_local! {
+    static POLICY_STACK: RefCell<Vec<ZwaanInternalPolicyV1>> = const { RefCell::new(Vec::new()) };
+}
 
 fn parse_tristate(v: Option<&str>) -> u8 {
     match v {
@@ -167,7 +174,7 @@ pub fn validate_internal_policy(p: &ZwaanInternalPolicyV1) -> Result<(), String>
     if p.abi_version != ZWAAN_INTERNAL_POLICY_ABI_VERSION {
         return Err(format!("abi_version mismatch: {}", p.abi_version));
     }
-    if p.policy_source > ZWAAN_POLICY_SOURCE_RUST_CANONICAL {
+    if p.policy_source != ZWAAN_POLICY_SOURCE_RUST_CANONICAL {
         return Err(format!("invalid policy_source: {}", p.policy_source));
     }
     if !(-1..=100).contains(&p.cpu_tp_poll) {
@@ -198,6 +205,46 @@ pub fn validate_internal_policy(p: &ZwaanInternalPolicyV1) -> Result<(), String>
         return Err("policy string buffer missing NUL terminator".to_string());
     }
     Ok(())
+}
+
+/// Push a validated policy frame onto the calling thread's stack (cap `POLICY_STACK_CAP`).
+/// Returns `0` on success, `-1` on validation error, `-2` on stack overflow.
+pub fn push_thread_policy(policy: &ZwaanInternalPolicyV1) -> i32 {
+    if validate_internal_policy(policy).is_err() {
+        return -1;
+    }
+    POLICY_STACK.with(|cell| {
+        let mut stack = cell.borrow_mut();
+        if stack.len() >= POLICY_STACK_CAP {
+            return -2;
+        }
+        stack.push(*policy);
+        0
+    })
+}
+
+/// Pop the top policy frame from the calling thread's stack. Returns `0` on success, `-1` on underflow.
+pub fn pop_thread_policy() -> i32 {
+    POLICY_STACK.with(|cell| {
+        let mut stack = cell.borrow_mut();
+        if stack.pop().is_some() {
+            0
+        } else {
+            -1
+        }
+    })
+}
+
+/// Return the calling thread's top policy frame if present, else parse process env canonically.
+pub fn resolve_effective_policy() -> ZwaanInternalPolicyV1 {
+    POLICY_STACK.with(|cell| {
+        let stack = cell.borrow();
+        if let Some(top) = stack.last() {
+            *top
+        } else {
+            resolve_internal_policy_from_process_env()
+        }
+    })
 }
 
 #[cfg(test)]
@@ -237,14 +284,53 @@ mod tests {
     }
 
     #[test]
-    fn rejects_out_of_range_poll_and_missing_nul() {
+    fn rejects_invalid_source_poll_and_missing_nul() {
         let mut bad = ZwaanInternalPolicyV1 {
-            cpu_tp_poll: 101,
+            policy_source: 0,
             ..ZwaanInternalPolicyV1::default()
         };
+        assert!(validate_internal_policy(&bad).is_err());
+        bad.policy_source = ZWAAN_POLICY_SOURCE_RUST_CANONICAL;
+        bad.cpu_tp_poll = 101;
         assert!(validate_internal_policy(&bad).is_err());
         bad.cpu_tp_poll = 5;
         bad.ple_cont = [b'x' as c_char; 16];
         assert!(validate_internal_policy(&bad).is_err());
+    }
+
+    #[test]
+    fn thread_local_stack_nested_cap_and_isolation() {
+        assert_eq!(pop_thread_policy(), -1);
+        for i in 0..POLICY_STACK_CAP as i32 {
+            let f = ZwaanInternalPolicyV1 {
+                cpu_tp_poll: i,
+                ..ZwaanInternalPolicyV1::default()
+            };
+            assert_eq!(push_thread_policy(&f), 0);
+            assert_eq!(resolve_effective_policy().cpu_tp_poll, i);
+        }
+        let overflow = ZwaanInternalPolicyV1::default();
+        assert_eq!(push_thread_policy(&overflow), -2);
+        let worker_ok = std::thread::spawn(|| {
+            let eff = resolve_effective_policy();
+            assert_eq!(eff.policy_source, ZWAAN_POLICY_SOURCE_RUST_CANONICAL);
+            assert_ne!(eff.cpu_tp_poll, (POLICY_STACK_CAP - 1) as i32);
+            let child = ZwaanInternalPolicyV1 {
+                cpu_tp_poll: 77,
+                ..ZwaanInternalPolicyV1::default()
+            };
+            assert_eq!(push_thread_policy(&child), 0);
+            assert_eq!(resolve_effective_policy().cpu_tp_poll, 77);
+            assert_eq!(pop_thread_policy(), 0);
+            true
+        })
+        .join()
+        .unwrap();
+        assert!(worker_ok);
+        for i in (0..POLICY_STACK_CAP as i32).rev() {
+            assert_eq!(resolve_effective_policy().cpu_tp_poll, i);
+            assert_eq!(pop_thread_policy(), 0);
+        }
+        assert_eq!(pop_thread_policy(), -1);
     }
 }

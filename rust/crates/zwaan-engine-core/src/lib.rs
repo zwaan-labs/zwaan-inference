@@ -8,6 +8,8 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+pub mod policy;
+
 pub const ZWAAN_EC_ABI_VERSION: u32 = 1;
 
 /// Prevent Rust panics from unwinding across the `extern "C"` FFI boundary.

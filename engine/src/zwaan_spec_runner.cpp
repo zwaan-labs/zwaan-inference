@@ -116,7 +116,8 @@ bool select_draft_backend(
         return false;
     }
     const uint64_t total_need = weight_bytes + kv_bytes + scratch_bytes;
-    const size_t reserve = zwaan_dynamic_vram_floor(free_vram, total_vram, 256u, 3u, 0u, false);
+    const size_t reserve = static_cast<size_t>(zwaan_internal_dynamic_vram_floor(
+        free_vram, total_vram, 256u, 3u, 0u, 0u));
     if (free_vram <= reserve || total_need > static_cast<uint64_t>(free_vram - reserve)) {
         return false;
     }

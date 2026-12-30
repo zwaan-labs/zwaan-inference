@@ -674,12 +674,10 @@ ExecResult Qwen2Runner::create(
     } else if (r->cfg_.op_offload_mode == OpOffloadMode::ForceOn) {
         sched_op_offload = true;
         r->stats_.last_op_offload_reason = "explicit_on";
-    } else if (pol.policy_source == ZWAAN_POLICY_SOURCE_RUST_CANONICAL &&
-               pol.rust_op_offload_decided != ZWAAN_POLICY_TRISTATE_UNSET) {
+    } else if (pol.rust_op_offload_decided != ZWAAN_POLICY_TRISTATE_UNSET) {
         sched_op_offload = (pol.rust_op_offload_decided == ZWAAN_POLICY_TRISTATE_ON);
         r->stats_.last_op_offload_reason = "rust_canonical_policy";
     } else if (r->gpu_backend_ && r->cpu_exp_bytes_ > 0) {
-        // TRANSITIONAL R1->R2 FALLBACK (requires R2 Rust staticlib to remove).
         {
             r->set_cpu_threads(r->cfg_.n_threads_batch, /*is_batch=*/true);
             ScopedThreadpoolPause tp_pause(r->cpu_tp_);
@@ -697,8 +695,31 @@ ExecResult Qwen2Runner::create(
         r->stats_.hw_gpu_moe_rel_iqr    = r->hw_prof_.gpu_moe_stats.rel_iqr;
         r->stats_.hw_probe_ms           = r->hw_prof_.probe_elapsed_ms;
         r->stats_.hw_probe_samples_cpu  = r->hw_prof_.cpu_moe_stats.n_samples;
-        sched_op_offload = false; // start in sparse decode-safe mode; prefill switches dynamically if faster
-        r->stats_.last_op_offload_reason = "auto_init_cpu";
+        zwaan_policy_op_offload_input_c_t oi{};
+        oi.n_tokens                    = 1;
+        oi.n_moe_layers                = static_cast<int32_t>(model.arch().n_layers);
+        oi.n_experts                   = static_cast<int32_t>(model.arch().moe.n_expert);
+        oi.n_experts_used              = static_cast<int32_t>(model.arch().moe.n_expert_used);
+        oi.cpu_exp_bytes               = r->cpu_exp_bytes_;
+        oi.max_single_exp_tensor_bytes = r->max_cpu_exp_tensor_bytes_;
+        oi.exp_bytes_per_param         = r->cpu_exp_bpp_;
+        oi.vram_reserve_bytes          = r->cfg_.vram_reserve_bytes;
+        oi.pcie_h2d_bps                = r->hw_prof_.pcie_h2d_bps;
+        oi.ddr_bw_bps                  = r->hw_prof_.ddr_bw_bps;
+        oi.cpu_moe_gflops              = r->hw_prof_.cpu_moe_gflops;
+        oi.gpu_moe_gflops              = r->hw_prof_.gpu_moe_gflops;
+        oi.pcie_h2d_rel_iqr            = r->hw_prof_.pcie_h2d_stats.rel_iqr;
+        oi.cpu_moe_gflops_rel_iqr      = r->hw_prof_.cpu_moe_stats.rel_iqr;
+        oi.gpu_moe_gflops_rel_iqr      = r->hw_prof_.gpu_moe_stats.rel_iqr;
+        oi.repack_active               = (model.stats().repack_anon_bytes > 0) ? 1u : 0u;
+        zwaan_policy_op_offload_decision_c_t dec{};
+        if (zwaan_internal_estimate_op_offload(&oi, &dec) == 0) {
+            sched_op_offload = (dec.enable_offload != 0u);
+            r->stats_.last_op_offload_reason = dec.reason ? dec.reason : "decode_sparse_routing";
+        } else {
+            sched_op_offload = false;
+            r->stats_.last_op_offload_reason = "decode_sparse_routing";
+        }
     } else {
         sched_op_offload = true;
         r->stats_.last_op_offload_reason = "no_cpu_moe_experts";

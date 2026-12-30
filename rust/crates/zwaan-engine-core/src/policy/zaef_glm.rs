@@ -1,6 +1,7 @@
 //! Canonical ZAEF R4.1 Bipolar GLM slab admission & budget policy
-//! (mirroring `engine/src/zwaan_qwen2_glm.cpp`).
+//! (single owner across Rust and C++ engine).
 
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 fn align_up_u64(v: u64, a: u64) -> u64 {
@@ -53,7 +54,8 @@ pub fn estimate_glm_sched_ws_bytes(
     align_up_u64(ws, 4096)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct GlmBipolarInput {
     pub requested: bool,
     pub has_kv: bool,
@@ -81,7 +83,8 @@ pub struct GlmBipolarInput {
     pub alloc_overhead_frac: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct GlmBipolarPlan {
     pub admitted: bool,
     pub shared_bytes: u64,

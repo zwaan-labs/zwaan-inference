@@ -1,15 +1,15 @@
 //! Canonical VRAM/Host-RAM admission and 11-bucket resource budget evaluator
-//! (mirroring `engine/include_internal/zwaan_admission.h`).
+//! (single owner across Rust and C++ engine).
 
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use crate::adaptive_control::PSI_FULL_CRIT_ENTER;
-
-use super::engram_budget::{HostMemorySnapshot, HostPressureLevel};
+use super::host_mem::{HostMemorySnapshot, HostPressureLevel, PSI_FULL_CRIT_ENTER};
 
 pub const DEFAULT_FILE_RESIDENCY_FRAC: f64 = 0.85;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[repr(i32)]
 pub enum ExecutionPlanKind {
     Reject = -1,
@@ -90,7 +90,8 @@ pub fn plan_separated_vram_budget(
     base_budget
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct P3AdmissionInput {
     pub free_vram_bytes: u64,
     pub total_vram_bytes: u64,
@@ -153,7 +154,8 @@ impl Default for P3AdmissionInput {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct P3AdmissionDecision {
     pub plan: ExecutionPlanKind,
     pub admitted_buffers: i32,
@@ -393,7 +395,8 @@ pub fn evaluate_p3_admission(input: &P3AdmissionInput) -> P3AdmissionDecision {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct ResourceBudget {
     pub is_unified_memory: bool,
     pub kv_on_gpu: bool,
@@ -434,7 +437,8 @@ impl Default for ResourceBudget {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct BudgetValidation {
     pub admitted: bool,
     pub vram_required_bytes: u64,

@@ -19,8 +19,8 @@ use zwaan_core::policy::admission::{
 use zwaan_core::policy::config_policy::resolve_internal_policy_from_lookup;
 use zwaan_core::policy::engram_budget::{HostMemorySnapshot, PleResidencyPolicy};
 use zwaan_core::policy::internal_abi::{
-    read_c_buf, write_c_buf, ZwaanInternalPolicyV1, ZWAAN_POLICY_SOURCE_ENV_TRANSITIONAL,
-    ZWAAN_POLICY_SOURCE_RUST_CANONICAL, ZWAAN_POLICY_TRISTATE_OFF, ZWAAN_POLICY_TRISTATE_ON,
+    read_c_buf, write_c_buf, ZwaanInternalPolicyV1, ZWAAN_POLICY_SOURCE_RUST_CANONICAL,
+    ZWAAN_POLICY_TRISTATE_OFF, ZWAAN_POLICY_TRISTATE_ON,
 };
 use zwaan_core::policy::memory_estimate::{
     compute_ple_memory_footprint, estimate_kv_cache_bytes, estimate_qsa_kpool_bytes, KvLayerSpec,
@@ -331,12 +331,12 @@ fn live_internal_policy_bridge_round_trip_when_lib_present() {
         eprintln!("skipping live FFI policy bridge test: ZWAAN_NATIVE_ENGINE_LIB unset");
         return;
     };
-    let eng_path = Path::new(&eng_lib);
+    let eng_path = Path::new(&eng_lib).to_path_buf();
     if !eng_path.is_file() {
         eprintln!("skipping live FFI policy bridge test: lib missing at {eng_lib}");
         return;
     }
-    let bridge = InternalPolicyBridge::try_load_sibling(eng_path)
+    let bridge = InternalPolicyBridge::try_load_sibling(&eng_path)
         .expect("sibling libzwaan_native_core should expose internal policy ABI");
     let mut custom = ZwaanInternalPolicyV1 {
         policy_source: ZWAAN_POLICY_SOURCE_RUST_CANONICAL,
@@ -360,8 +360,31 @@ fn live_internal_policy_bridge_round_trip_when_lib_present() {
         assert_eq!(read_c_buf(&eff.device_backend), "cuda");
     }
     let after = bridge.resolve_effective().expect("resolve after pop");
-    assert_eq!(after.policy_source, ZWAAN_POLICY_SOURCE_ENV_TRANSITIONAL);
+    assert_eq!(after.policy_source, ZWAAN_POLICY_SOURCE_RUST_CANONICAL);
     assert_ne!(after.cpu_tp_poll, 19);
+
+    // Worker threads keep independent policy stacks through the live Rust->C->Rust bridge.
+    let _outer = bridge.push_scoped(&custom).expect("outer push");
+    let worker_ok = std::thread::spawn(move || {
+        let b2 = InternalPolicyBridge::try_load_sibling(&eng_path).expect("reload sibling");
+        let base = b2.resolve_effective().expect("worker resolve");
+        assert_eq!(base.policy_source, ZWAAN_POLICY_SOURCE_RUST_CANONICAL);
+        assert_ne!(base.cpu_tp_poll, 19);
+        let child = ZwaanInternalPolicyV1 {
+            cpu_tp_poll: 41,
+            ..b2.defaults()
+        };
+        let _g = b2.push_scoped(&child).expect("worker push");
+        let eff = b2.resolve_effective().expect("worker eff");
+        assert_eq!(eff.cpu_tp_poll, 41);
+        drop(_g);
+        assert_ne!(b2.resolve_effective().expect("worker post-pop").cpu_tp_poll, 41);
+        true
+    })
+    .join()
+    .expect("worker thread join");
+    assert!(worker_ok);
+    assert_eq!(bridge.resolve_effective().expect("main intact").cpu_tp_poll, 19);
 }
 
 #[test]

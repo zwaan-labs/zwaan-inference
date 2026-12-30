@@ -2,6 +2,7 @@
 // Pure deterministic policy optimizing committed output tokens/s (not raw acceptance rate).
 // Zero libllama / libgomp / libpython dependencies.
 
+#include "zwaan_internal_policy_abi.h"
 #include "zwaan_spec_framework.h"
 
 #include <algorithm>
@@ -73,9 +74,53 @@ SpecAdmissionResult check_draft_budget_admission(
     const size_t eff_free_vram = (caps.device_affinity == SpecDeviceAffinity::Gpu)
         ? (max_extra_vram_bytes > 0 ? std::min(free_vram_bytes, max_extra_vram_bytes) : free_vram_bytes)
         : free_vram_bytes;
-    const auto v = zwaan_validate_resource_budget(budget, eff_free_vram, total_vram_bytes, host_mem);
-    if (!v.admitted) {
-        return {false, v.reason.empty() ? "ZwaanResourceBudget rejected draft" : v.reason};
+    zwaan_policy_resource_budget_c_t bc{};
+    bc.is_unified_memory            = budget.is_unified_memory ? 1u : 0u;
+    bc.kv_on_gpu                    = budget.kv_on_gpu ? 1u : 0u;
+    bc.recurrent_on_gpu             = budget.recurrent_on_gpu ? 1u : 0u;
+    bc.file_residency_frac          = budget.file_residency_frac;
+    bc.resident_model_weights_bytes = budget.resident_model_weights_bytes;
+    bc.file_backed_tensor_bytes     = budget.file_backed_tensor_bytes;
+    bc.gpu_weights_bytes            = budget.gpu_weights_bytes;
+    bc.kv_cache_bytes               = budget.kv_cache_bytes;
+    bc.recurrent_state_bytes        = budget.recurrent_state_bytes;
+    bc.compute_workspace_bytes      = budget.compute_workspace_bytes;
+    bc.transient_p3_arena_bytes     = budget.transient_p3_arena_bytes;
+    bc.dma_staging_bytes            = budget.dma_staging_bytes;
+    bc.pinned_host_bytes            = budget.pinned_host_bytes;
+    bc.allocation_overhead_bytes    = budget.allocation_overhead_bytes;
+    bc.os_user_reserve_bytes        = budget.os_user_reserve_bytes;
+
+    zwaan_policy_host_mem_c_t hc{};
+    hc.mem_total_bytes            = host_mem.mem_total_bytes;
+    hc.mem_free_bytes             = host_mem.mem_free_bytes;
+    hc.mem_available_bytes        = host_mem.mem_available_bytes;
+    hc.file_cached_bytes          = host_mem.file_cached_bytes;
+    hc.swap_total_bytes           = host_mem.swap_total_bytes;
+    hc.swap_free_bytes            = host_mem.swap_free_bytes;
+    hc.swap_breakdown_available   = host_mem.swap_breakdown_available ? 1u : 0u;
+    hc.zram_swap_total_bytes      = host_mem.zram_swap_total_bytes;
+    hc.zram_swap_free_bytes       = host_mem.zram_swap_free_bytes;
+    hc.zram_compr_bytes           = host_mem.zram_compr_bytes;
+    hc.disk_swap_total_bytes      = host_mem.disk_swap_total_bytes;
+    hc.disk_swap_free_bytes       = host_mem.disk_swap_free_bytes;
+    hc.proc_vmswap_bytes          = host_mem.proc_vmswap_bytes;
+    hc.cgroup_limit_bytes         = host_mem.cgroup_limit_bytes;
+    hc.cgroup_current_bytes       = host_mem.cgroup_current_bytes;
+    hc.cgroup_inactive_file_bytes = host_mem.cgroup_inactive_file_bytes;
+    hc.win_commit_limit_bytes     = host_mem.win_commit_limit_bytes;
+    hc.win_commit_avail_bytes     = host_mem.win_commit_avail_bytes;
+    hc.darwin_pressure_level      = host_mem.darwin_pressure_level;
+    hc.psi_some_avg10             = host_mem.psi_some_avg10;
+    hc.psi_full_avg10             = host_mem.psi_full_avg10;
+    hc.psi_available              = host_mem.psi_available ? 1u : 0u;
+
+    zwaan_policy_budget_validation_c_t v{};
+    if (zwaan_internal_validate_resource_budget(&bc, eff_free_vram, total_vram_bytes, &hc, &v) != 0) {
+        return {false, "ZwaanResourceBudget rejected draft"};
+    }
+    if (v.admitted == 0u) {
+        return {false, v.reason ? v.reason : "ZwaanResourceBudget rejected draft"};
     }
     return {true, {}};
 }

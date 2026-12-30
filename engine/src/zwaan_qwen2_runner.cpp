@@ -62,6 +62,10 @@ Qwen2Runner::~Qwen2Runner() {
             static_cast<unsigned long long>(q4k::z4k_mul_mat_id_calls()),
             q4k::q4k_simd_backend_name(q4k::select_q4k_simd_backend()));
     }
+    if (glm_coord_) {
+        glm_coord_->set_reclaim_bytes_callback(nullptr);
+        glm_coord_->set_reclaim_callback(nullptr);
+    }
     if (expert_cache_) { expert_cache_->flush_promotions(); }
     if (hybrid_split_exec_) { hybrid_split_exec_->destroy(); hybrid_split_exec_.reset(); }
     if (split_exec_) { split_exec_->destroy(); split_exec_.reset(); }
@@ -70,7 +74,9 @@ Qwen2Runner::~Qwen2Runner() {
     moe_streamer_.reset();
     recr_.destroy();
     pkv_.destroy();
+    pkv_.set_glm_coordinator(nullptr, KvTier::Gpu);
     kv_.destroy();
+    if (glm_coord_) { glm_coord_->destroy(); glm_coord_.reset(); }
 // [Z10F-W4-DENSE-BEGIN]
     if (w4_state_) { w4_state_->destroy(pool_); w4_state_.reset(); }
 // [Z10F-W4-DENSE-END]

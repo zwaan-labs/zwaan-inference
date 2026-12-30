@@ -510,6 +510,8 @@ bool MoESplitDecodeExecutor::build_static_subgraphs() {
         const bool cpu_ok = gpu_ok && (cpu_gfs.empty() || reserve_and_bind_group(cpu_galloc_, cpu_buft, cpu_gfs, cpu_buf_sz));
         if (gpu_ok && cpu_ok) {
             built_arena_gen_ = cache_->arena_generation();
+            built_glm_epoch_ = cache_->glm_coordinator() ? cache_->glm_coordinator()->graph_bucket_epoch() : 0u;
+            timers_.static_rebuilds++;
             return true;
         }
     }
@@ -572,6 +574,7 @@ bool MoESplitDecodeExecutor::rebuild_nkv_graphs(
             built_n_kv_ = n_kv;
             built_n_kv_swa_ = n_kv_swa;
             built_kv_tag_ = kv_paged ? static_cast<const void *>(kv_paged) : static_cast<const void *>(kv_contig);
+            timers_.nkv_rebuilds++;
             return true;
         }
     }

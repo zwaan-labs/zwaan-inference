@@ -44,6 +44,9 @@ struct SplitDecodeTimers {
     uint64_t miss_launches        = 0;
     uint64_t shared_ffn_launches  = 0;
     uint64_t sync_calls           = 0;
+    uint64_t static_rebuilds      = 0;
+    uint64_t nkv_rebuilds         = 0;
+    uint64_t step_reuses          = 0;
     // Estimated overlap efficiency when overlap==true: sum(min(cpu, gpu_est)) / max(cpu, gpu_est).
     double   overlap_eff_num_us   = 0.0;
     double   overlap_eff_den_us   = 0.0;
@@ -176,8 +179,9 @@ public:
     // while retaining validated model/backend handles so reacquire_buffers() can recover on regrowth.
     void release_buffers();
     bool reacquire_buffers(std::string * err_out = nullptr);
-    bool should_try_reacquire(uint64_t arena_gen) const {
-        return initialized_ && !ready_ && (!has_failed_arena_gen_ || failed_arena_gen_ != arena_gen);
+    bool should_try_reacquire(uint64_t arena_gen, uint64_t glm_epoch = 0) const {
+        return initialized_ && !ready_ &&
+               (!has_failed_arena_gen_ || failed_arena_gen_ != arena_gen || failed_glm_epoch_ != glm_epoch);
     }
     bool has_buffers() const;
     bool can_reacquire() const { return initialized_; }
@@ -189,6 +193,7 @@ public:
     bool ready() const { return ready_; }
     uint64_t owner_violations() const { return decode_owner_.violations(); }
     void set_fail_next_static_rebuild_for_test(bool v) { fail_next_static_rebuild_.store(v, std::memory_order_release); }
+    void set_fail_next_reacquire_for_test(bool v) { fail_next_reacquire_.store(v, std::memory_order_release); }
     void set_fail_midstep_layer_for_test(int32_t il) { fail_midstep_layer_.store(il, std::memory_order_release); }
 
     // Executes one single-token decode step (pos_val -> kv_slot) updating KV in-place via ggml_set_rows.
@@ -296,11 +301,15 @@ private:
     int32_t                   built_n_kv_     = 0;
     int32_t                   built_n_kv_swa_ = 0;
     const void *              built_kv_tag_   = nullptr;
+    uint64_t                  built_kv_fingerprint_ = 0;
+    uint64_t                  built_glm_epoch_ = 0;
     uint64_t                  built_arena_gen_ = 0;
     bool                      has_failed_arena_gen_ = false;
     uint64_t                  failed_arena_gen_ = 0;
+    uint64_t                  failed_glm_epoch_ = 0;
     SingleThreadOwner         decode_owner_;
     std::atomic<bool>         fail_next_static_rebuild_{false};
+    std::atomic<bool>         fail_next_reacquire_{false};
     std::atomic<int32_t>      fail_midstep_layer_{-1};
 
     // Persistent GPU IO buffer + tensors (never touched by gallocr).

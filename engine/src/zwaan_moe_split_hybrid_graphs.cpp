@@ -34,6 +34,7 @@ void MoESplitHybridExecutor::free_nkv_graphs() {
     built_qsa_n_new_ = 0;
     built_kv_tag_ = nullptr;
     built_recr_tag_ = nullptr;
+    built_kv_fingerprint_ = 0;
 }
 
 void MoESplitHybridExecutor::free_static_subgraphs() {
@@ -51,6 +52,7 @@ void MoESplitHybridExecutor::free_static_subgraphs() {
     hit_experts_g_.clear();
     cpu_miss_.clear();
     built_arena_gen_ = 0;
+    built_glm_epoch_ = 0;
 }
 
 void MoESplitHybridExecutor::emit_io_copy(
@@ -590,6 +592,8 @@ bool MoESplitHybridExecutor::build_static_subgraphs() {
         const bool cpu_ok = gpu_ok && (cpu_gfs.empty() || reserve_and_bind_group(cpu_galloc_, cpu_buft, cpu_gfs, cpu_buf_sz));
         if (gpu_ok && cpu_ok) {
             built_arena_gen_ = cache_->arena_generation();
+            built_glm_epoch_ = cache_->glm_coordinator() ? cache_->glm_coordinator()->graph_bucket_epoch() : 0u;
+            timers_.static_rebuilds++; split_timers_.static_rebuilds++;
             return true;
         }
     }
@@ -666,6 +670,7 @@ bool MoESplitHybridExecutor::rebuild_nkv_graphs(
             built_qsa_n_new_  = q_nn;
             built_kv_tag_     = kv_paged ? static_cast<const void *>(kv_paged) : static_cast<const void *>(kv_contig);
             built_recr_tag_   = static_cast<const void *>(recr_store);
+            timers_.nkv_rebuilds++; split_timers_.nkv_rebuilds++;
             return true;
         }
     }

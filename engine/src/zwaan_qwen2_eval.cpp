@@ -448,12 +448,16 @@ ExecResult Qwen2Runner::eval_ubatch(
         cached_decode_.qsa.n_top_pool == static_cast<int32_t>(qsa_plan_ptr->n_top_pool) &&
         cached_decode_.qsa.pool_mask &&
         cached_decode_.qsa.pool_mask->type == (qsa_uses_f16_mask() ? GGML_TYPE_F16 : GGML_TYPE_F32));
+    const uint64_t  cur_glm_epoch = current_glm_bucket_epoch();
+    const uint64_t  cur_kv_fp     = current_kv_layout_fingerprint();
     const bool reusing_cached = can_cache_decode && cached_decode_.valid &&
                                 cached_decode_.n_tokens == 1 &&
                                 cached_decode_.n_seqs == eff_n_seqs &&
                                 cached_decode_.n_kv == n_kv &&
                                 cached_decode_.host_embd == use_host_embd &&
                                 cached_decode_.gpu_argmax == use_gpu_argmax &&
+                                cached_decode_.glm_bucket_epoch == cur_glm_epoch &&
+                                cached_decode_.kv_layout_fingerprint == cur_kv_fp &&
                                 qsa_shape_match;
 
     GraphHandles local_gh{};
@@ -509,6 +513,8 @@ ExecResult Qwen2Runner::eval_ubatch(
             abort_active_plan();
             return {ExecStatus::OutOfMemory, "ggml_backend_sched_alloc_graph failed"};
         }
+        target.glm_bucket_epoch      = cur_glm_epoch;
+        target.kv_layout_fingerprint = cur_kv_fp;
         gh_ptr = &target;
     }
     GraphHandles & gh = *gh_ptr;

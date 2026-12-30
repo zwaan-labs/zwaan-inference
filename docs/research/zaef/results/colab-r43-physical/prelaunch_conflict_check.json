@@ -1,0 +1,12 @@
+{
+  "clear": true,
+  "session_target": "zwaan-zaef-r43-t4",
+  "parallel_stable_allowed": false,
+  "free_gpu_slot": true,
+  "reasons": [],
+  "competing_zaef_launchers": [],
+  "sessions_raw": "[colab] No active sessions found on server.",
+  "active_assignments": 0,
+  "cu_balance": 975.94,
+  "usage_raw": "Current balance: 975.94 compute units\nUsage rate: 0.00/hr\nActive assignments: 0"
+}

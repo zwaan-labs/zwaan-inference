@@ -1,0 +1,4 @@
+========= COMPUTE-SANITIZER
+[MB2] mode=CUDA_SANITIZER pass=321 fail=0 neg_controls=10 fixed_addr=true neg_gpu_mismatches=4080
+========= ERROR SUMMARY: 0 errors
+

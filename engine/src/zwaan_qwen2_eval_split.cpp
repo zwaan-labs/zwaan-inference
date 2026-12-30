@@ -55,7 +55,7 @@ bool Qwen2Runner::try_eval_split_decode(
             return false;
         }
         if (!hybrid_split_exec_->ready() &&
-            hybrid_split_exec_->should_try_reacquire(expert_cache_->arena_generation())) {
+            hybrid_split_exec_->should_try_reacquire(expert_cache_->arena_generation(), current_glm_bucket_epoch())) {
             (void)hybrid_split_exec_->reacquire_buffers();
         }
         if (!hybrid_split_exec_->ready()) {
@@ -214,7 +214,7 @@ bool Qwen2Runner::try_eval_split_decode(
     if (qsa_active_ || !split_exec_ || n_kv > split_exec_->max_mask_nkv()) {
         return false;
     }
-    if (!split_exec_->ready() && split_exec_->should_try_reacquire(expert_cache_->arena_generation())) {
+    if (!split_exec_->ready() && split_exec_->should_try_reacquire(expert_cache_->arena_generation(), current_glm_bucket_epoch())) {
         (void)split_exec_->reacquire_buffers();
     }
     if (!split_exec_->ready()) {
@@ -465,7 +465,7 @@ bool Qwen2Runner::try_eval_split_prefill(
             return false;
         }
         if (!hybrid_split_exec_->ready() &&
-            hybrid_split_exec_->should_try_reacquire(expert_cache_->arena_generation())) {
+            hybrid_split_exec_->should_try_reacquire(expert_cache_->arena_generation(), current_glm_bucket_epoch())) {
             (void)hybrid_split_exec_->reacquire_buffers();
         }
         if (!hybrid_split_exec_->ready()) {
@@ -600,7 +600,7 @@ bool Qwen2Runner::try_eval_split_prefill(
     if (!can_hold_all && n_tokens > 256) {
         return false;
     }
-    if (!split_exec_->ready() && split_exec_->should_try_reacquire(expert_cache_->arena_generation())) {
+    if (!split_exec_->ready() && split_exec_->should_try_reacquire(expert_cache_->arena_generation(), current_glm_bucket_epoch())) {
         (void)split_exec_->reacquire_buffers();
     }
     if (!split_exec_->ready()) {

@@ -282,12 +282,17 @@ void PagedKvCache::destroy_locked() {
             b.mig_pending = false;
         }
     }
+    glm_on_destroy_all_locked();
     if (pool_) {
-        for (const auto & h : gpu_slab_.handles) {
-            if (h.valid()) { pool_->release(h, nullptr); }
+        if (!gpu_slab_.external_glm_slab) {
+            for (const auto & h : gpu_slab_.handles) {
+                if (h.valid()) { pool_->release(h, nullptr); }
+            }
         }
-        for (const auto & h : host_slab_.handles) {
-            if (h.valid()) { pool_->release(h, nullptr); }
+        if (!host_slab_.external_glm_slab) {
+            for (const auto & h : host_slab_.handles) {
+                if (h.valid()) { pool_->release(h, nullptr); }
+            }
         }
         for (const auto & h : rot_handles_) {
             if (h.valid()) { pool_->release(h, nullptr); }
@@ -309,6 +314,7 @@ void PagedKvCache::destroy_locked() {
     gpu_backend_ = nullptr;
     cpu_backend_ = nullptr;
     allocated_ = false;
+    ++allocation_generation_;
     has_gpu_ = false;
     swa_reclaim_active_ = false;
     has_latent_kv_ = false;
@@ -696,6 +702,7 @@ PagedKvStatus PagedKvCache::allocate(
     seqs_[0].active = true;
     seqs_[0].seq_gen = 1;
     allocated_ = true;
+    ++allocation_generation_;
     return PagedKvStatus::Ok;
 }
 
@@ -744,8 +751,7 @@ ggml_tensor * PagedKvCache::build_k_read_view(ggml_context * ctx, int32_t il, Kv
     if (hd <= 0 || nh <= 0) { return nullptr; }
     const int32_t cap = static_cast<int32_t>(s.total_blocks * cfg_.block_size);
     const int32_t rows = std::min(n_kv, cap);
-    ggml_tensor * v = ggml_view_2d(ctx, base, base->ne[0], rows, base->nb[1], 0);
-    return ggml_reshape_3d(ctx, v, hd, nh, rows);
+    return ggml_view_3d(ctx, base, hd, nh, rows, ggml_row_size(base->type, hd), base->nb[1], 0);
 }
 
 ggml_tensor * PagedKvCache::build_v_read_view(ggml_context * ctx, int32_t il, KvTier tier, int32_t n_kv) const {
@@ -761,8 +767,7 @@ ggml_tensor * PagedKvCache::build_v_read_view(ggml_context * ctx, int32_t il, Kv
     if (hd <= 0 || nh <= 0) { return nullptr; }
     const int32_t cap = static_cast<int32_t>(s.total_blocks * cfg_.block_size);
     const int32_t rows = std::min(n_kv, cap);
-    ggml_tensor * v = ggml_view_2d(ctx, base, base->ne[0], rows, base->nb[1], 0);
-    return ggml_reshape_3d(ctx, v, hd, nh, rows);
+    return ggml_view_3d(ctx, base, hd, nh, rows, ggml_row_size(base->type, hd), base->nb[1], 0);
 }
 
 std::string PagedKvCache::default_private_domain(int32_t seq_id, uint32_t seq_gen) const {
@@ -863,6 +868,7 @@ uint32_t PagedKvCache::reclaim_unused_locked(KvTier tier, uint32_t max_count) {
     for (uint32_t id : victims) {
         if (reclaimed >= max_count) { break; }
         BlockEntry & b = blocks_[id];
+        glm_on_free_block_locked(b);
         unindex_prefix_locked(id);
         free_tier_slot_locked(b.tier, b.slot_index);
         b.state = BlockState::Free;

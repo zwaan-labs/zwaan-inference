@@ -162,6 +162,32 @@ PagedKvStatus PagedKvCache::copy_all_layers_locked(
     }
     const bool use_gpu_stream = (src_tier == KvTier::Gpu || dst_tier == KvTier::Gpu) && gpu_backend_ != nullptr;
 
+    // Fast path: same-tier interleaved GLM slab copies a whole block contiguously across all layers.
+    if (src.interleaved_glm && dst.interleaved_glm && src_tier == dst_tier &&
+        src.row_stride_bytes == dst.row_stride_bytes && glm_coord_ && glm_coord_->is_bipolar_physical()) {
+        const size_t blk_b = static_cast<size_t>(cfg_.block_size) * static_cast<size_t>(src.row_stride_bytes);
+        const size_t copy_b = static_cast<size_t>(n_rows) * static_cast<size_t>(src.row_stride_bytes);
+        const size_t s_off = static_cast<size_t>(src_slot) * blk_b;
+        const size_t d_off = static_cast<size_t>(dst_slot) * blk_b;
+        uint8_t * base = glm_coord_->slab_base_ptr();
+        if (src_tier == KvTier::Host) {
+            if (s_off != d_off && base) { std::memcpy(base + d_off, base + s_off, copy_b); }
+        } else if (gpu_backend_ && glm_coord_->slab_buffer()) {
+            std::vector<uint8_t> meta(ggml_tensor_overhead() * 4 + 256);
+            ggml_init_params gp{ meta.size(), meta.data(), true };
+            ggml_context * tmp_ctx = ggml_init(gp);
+            if (!tmp_ctx) {
+                set_err(err_out, "ggml_init failed for interleaved GLM GPU->GPU block copy");
+                return PagedKvStatus::OutOfMemory;
+            }
+            ggml_tensor * st1 = ggml_new_tensor_1d(tmp_ctx, GGML_TYPE_I8, static_cast<int64_t>(copy_b));
+            ggml_tensor * dt1 = ggml_new_tensor_1d(tmp_ctx, GGML_TYPE_I8, static_cast<int64_t>(copy_b));
+            ggml_backend_tensor_alloc(glm_coord_->slab_buffer(), st1, base + s_off);
+            ggml_backend_tensor_alloc(glm_coord_->slab_buffer(), dt1, base + d_off);
+            ggml_backend_tensor_copy_async(gpu_backend_, gpu_backend_, st1, dt1);
+            ggml_free(tmp_ctx);
+        }
+    } else
     for (int32_t il = 0; il < static_cast<int32_t>(cfg_.n_layers); ++il) {
         if (!owns_kv_at(il)) { continue; }
         for (int is_v = 0; is_v < 2; ++is_v) {
@@ -173,7 +199,8 @@ PagedKvStatus PagedKvCache::copy_all_layers_locked(
                 set_err(err_out, "KV copy offset overflow");
                 return PagedKvStatus::IntegerOverflow;
             }
-            const size_t nbytes = static_cast<size_t>(n_rows) * (is_k ? k_row_bytes_at(il) : v_row_bytes_at(il));
+            const size_t row_bytes = is_k ? k_row_bytes_at(il) : v_row_bytes_at(il);
+            const size_t nbytes = static_cast<size_t>(n_rows) * row_bytes;
             ggml_tensor * st = is_k ? src.k_layers[static_cast<size_t>(il)] : src.v_layers[static_cast<size_t>(il)];
             ggml_tensor * dt = is_k ? dst.k_layers[static_cast<size_t>(il)] : dst.v_layers[static_cast<size_t>(il)];
             if (!st || !dt) {
@@ -181,7 +208,49 @@ PagedKvStatus PagedKvCache::copy_all_layers_locked(
                 return PagedKvStatus::InternalError;
             }
 
-            if (src_tier == KvTier::Host && dst_tier == KvTier::Host) {
+            if (src.interleaved_glm || dst.interleaved_glm) {
+                const size_t s_stride = st->nb[1];
+                const size_t d_stride = dt->nb[1];
+                if (src_tier == KvTier::Host && dst_tier == KvTier::Host) {
+                    for (uint32_t r = 0; r < n_rows; ++r) {
+                        const uint8_t * sp = static_cast<const uint8_t *>(st->data) + src_off + static_cast<size_t>(r) * s_stride;
+                        uint8_t *       dp = static_cast<uint8_t *>(dt->data) + dst_off + static_cast<size_t>(r) * d_stride;
+                        if (sp != dp) { std::memcpy(dp, sp, row_bytes); }
+                    }
+                } else if (src_tier == KvTier::Host && dst_tier == KvTier::Gpu) {
+                    for (uint32_t r = 0; r < n_rows; ++r) {
+                        const uint8_t * sp = static_cast<const uint8_t *>(st->data) + src_off + static_cast<size_t>(r) * s_stride;
+                        const size_t doff = dst_off + static_cast<size_t>(r) * d_stride;
+                        if (async_transfer && gpu_backend_) {
+                            ggml_backend_tensor_set_async(gpu_backend_, dt, sp, doff, row_bytes);
+                        } else {
+                            ggml_backend_tensor_set(dt, sp, doff, row_bytes);
+                        }
+                    }
+                } else if (src_tier == KvTier::Gpu && dst_tier == KvTier::Host) {
+                    for (uint32_t r = 0; r < n_rows; ++r) {
+                        uint8_t * dp = static_cast<uint8_t *>(dt->data) + dst_off + static_cast<size_t>(r) * d_stride;
+                        const size_t soff = src_off + static_cast<size_t>(r) * s_stride;
+                        if (async_transfer && gpu_backend_) {
+                            ggml_backend_tensor_get_async(gpu_backend_, st, dp, soff, row_bytes);
+                        } else {
+                            ggml_backend_tensor_get(st, dp, soff, row_bytes);
+                        }
+                    }
+                } else if (gpu_backend_) {
+                    std::vector<uint8_t> meta(ggml_tensor_overhead() * 4 + 256);
+                    ggml_init_params gp{ meta.size(), meta.data(), true };
+                    ggml_context * tmp_ctx = ggml_init(gp);
+                    if (!tmp_ctx) {
+                        set_err(err_out, "ggml_init failed for GPU->GPU interleaved view copy");
+                        return PagedKvStatus::OutOfMemory;
+                    }
+                    ggml_tensor * sv = ggml_view_2d(tmp_ctx, st, st->ne[0], static_cast<int64_t>(n_rows), s_stride, src_off);
+                    ggml_tensor * dv = ggml_view_2d(tmp_ctx, dt, dt->ne[0], static_cast<int64_t>(n_rows), d_stride, dst_off);
+                    ggml_backend_tensor_copy_async(gpu_backend_, gpu_backend_, sv, dv);
+                    ggml_free(tmp_ctx);
+                }
+            } else if (src_tier == KvTier::Host && dst_tier == KvTier::Host) {
                 const uint8_t * sp = static_cast<const uint8_t *>(st->data) + src_off;
                 uint8_t *       dp = static_cast<uint8_t *>(dt->data) + dst_off;
                 if (sp != dp) { std::memcpy(dp, sp, nbytes); }
@@ -267,6 +336,7 @@ PagedKvStatus PagedKvCache::seal_block_locked(
     }
     b->state = BlockState::SharedImmutable;
     b->sealed_prefix = true;
+    glm_on_promote_shared_locked(*b);
     if (cfg_.enable_checksums) {
         b->checksum = compute_checksum_locked(*b);
         b->has_checksum = true;

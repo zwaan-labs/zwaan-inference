@@ -1,0 +1,17 @@
+RC=0
+[GLM-OWN] pass=218 fail=0
+
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 14912 MiB):
+  Device 0: Tesla T4, compute capability 7.5, VMM: yes, VRAM: 14912 MiB
+load_backend: loaded CUDA backend from /content/zaef/ggml_backend/libggml-cuda.so
+load_backend: loaded CPU backend from /content/zaef/ggml_backend/libggml-cpu.so
+load_backend: loaded CUDA backend from /content/zaef/ggml_backend/libggml-cuda.so
+load_backend: loaded CPU backend from /content/zaef/ggml_backend/libggml-cpu.so
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=6 unused_mib=0
+

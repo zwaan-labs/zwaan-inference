@@ -20,6 +20,7 @@
 
 #include "zwaan_admission.h"
 #include "zwaan_expert_cache_meta.h"
+#include "zwaan_glm_elastic.h"
 #include "zwaan_routing_trace.h"
 #include "zwaan_weight_loader.h"
 #include "ggml.h"
@@ -291,6 +292,36 @@ struct ExpertGroupBudgetSpec {
     uint64_t slot_bytes    = 0;
     uint32_t total_experts = 0;
 };
+
+struct ExpertGroupSpecProbe {
+    ExpertGroupKey key{};
+    uint32_t       n_layers      = 0;
+    uint32_t       total_experts = 0;
+};
+
+struct ExpertBipolarFramePlan {
+    bool         ok                  = false;
+    const char * reason              = "disabled";
+    uint64_t     raw_slot_bytes      = 0;
+    uint64_t     ec_slot_bytes       = 0;
+    uint64_t     scale_tail_bytes    = 0;
+    uint64_t     tail_pad_bytes      = 0;
+    uint64_t     max_off_in_frame    = 0;
+    uint64_t     max_piece_sum       = 0;
+    uint64_t     align_lcm           = 16;
+    double       align_overhead_frac = 0.0;
+    uint64_t     off_gu              = 0;
+    uint64_t     off_g               = 0;
+    uint64_t     off_u               = 0;
+    uint64_t     off_d               = 0;
+};
+
+ExpertBipolarFramePlan compute_ec_bipolar_frame(
+    const ExpertGroupKey &     key,
+    uint32_t                   max_ec_slots,
+    ggml_backend_buffer_type_t buft,
+    uint64_t                   buf_align,
+    double                     max_overhead_frac);
 
 struct ExpertGroupBudgetResult {
     uint32_t admitted_slots  = 0;
@@ -568,6 +599,9 @@ struct ExpertArenaTensors {
     uint32_t      capacity   = 0;
 };
 
+// Overflow-safe per-piece 64B-aligned staging buffer size (4096B rounded, <= SIZE_MAX).
+bool checked_compute_expert_staging_bytes(const ExpertGroupKey & k, uint64_t & out_bytes);
+
 struct LayerRawExpertDesc {
     const TensorDesc *     gate_up    = nullptr;
     const TensorDesc *     gate       = nullptr;
@@ -617,6 +651,29 @@ public:
     // Drains async promoter, syncs compute+transfer streams, and resizes GPU arena(s) safely.
     bool resize_slots(uint32_t new_slots, std::string * err_out = nullptr);
     bool enforce_vram_reserve(std::string * err_out = nullptr);
+
+    // Opt-in GLM Tier-B/C fixed-address elastic resize & cooperative KV reclaim (default nullptr = STW).
+    static bool probe_group_specs(
+        const NativeWeightModel &           model,
+        std::vector<ExpertGroupSpecProbe> & out_groups,
+        uint32_t *                          out_fallback_layers = nullptr,
+        std::string *                       err_out = nullptr);
+    bool init_on_glm_slab(
+        const NativeWeightModel &      model,
+        ggml_backend_dev_t             gpu_dev,
+        ggml_backend_t                 compute_backend,
+        const ExpertCacheConfig &      cfg,
+        GlmElasticCoordinator &        coord,
+        const ExpertBipolarFramePlan & frame,
+        uint32_t                       initial_ec_slots,
+        std::string *                  err_out = nullptr);
+    void                    attach_glm_coordinator(GlmElasticCoordinator * coord);
+    GlmElasticCoordinator * glm_coordinator() const;
+    bool                    owns_arena_buf() const { return owns_arena_buf_; }
+    bool                    elastic_resize_group_targets(const std::vector<uint32_t> & targets, std::string * err_out = nullptr);
+    bool                    reclaim_elastic_slots_for_kv(uint32_t needed_chunks);
+    bool                    reclaim_elastic_bytes_for_kv(uint64_t needed_bytes);
+    uint32_t                allocated_capacity() const;
 
     // O(1) lock-free lookup during decode. Returns global slot index >= 0 if Ready/InUse, else -1.
     int32_t lookup_and_acquire(int32_t layer, int32_t expert_id, bool acquire = true);
@@ -673,16 +730,26 @@ public:
         uint64_t        step);
     int32_t  try_stage_shadow_expert(int32_t layer, int32_t expert_id, uint64_t step);
     uint32_t main_capacity() const {
+        std::lock_guard<std::mutex> lk(promo_mu_);
         const uint32_t cap = capacity_slots_.load(std::memory_order_acquire);
-        const uint32_t sh  = std::min(shadow_slots_, cap);
+        const uint32_t sh  = std::min(shadow_slots_.load(std::memory_order_acquire), cap);
         return cap - sh;
     }
-    uint32_t shadow_capacity() const { return std::min(shadow_slots_, capacity_slots_.load(std::memory_order_acquire)); }
+    uint32_t shadow_capacity() const {
+        std::lock_guard<std::mutex> lk(promo_mu_);
+        return std::min(shadow_slots_.load(std::memory_order_acquire), capacity_slots_.load(std::memory_order_acquire));
+    }
     uint32_t main_capacity_for_group(int32_t group_id) const;
     uint32_t shadow_capacity_for_group(int32_t group_id) const;
     uint32_t group_free_slots_count(int32_t group_id) const;
-    ExpertCachePolicy active_meta_policy() const { return meta_ctrl_.current_policy(); }
-    ExpertCacheControlParams active_meta_params() const { return meta_ctrl_.current_params(); }
+    ExpertCachePolicy active_meta_policy() const {
+        std::lock_guard<std::mutex> lk(promo_mu_);
+        return meta_ctrl_.current_policy();
+    }
+    ExpertCacheControlParams active_meta_params() const {
+        std::lock_guard<std::mutex> lk(promo_mu_);
+        return meta_ctrl_.current_params();
+    }
     MetaPolicyDecision update_meta_controller(const MetaCacheSignals & sig);
     ExpertCacheStats   stats() const;
     ExpertSlotState    slot_state(uint32_t slot) const;
@@ -695,8 +762,8 @@ private:
         std::atomic<bool>     use_pending{false};
         std::atomic<bool>     needs_compute_sync{false};
         int32_t               group_id        = -1;
-        int32_t               layer           = -1;
-        int32_t               expert_id       = -1;
+        std::atomic<int32_t>  layer{-1};
+        std::atomic<int32_t>  expert_id{-1};
         uint64_t              last_use_step   = 0;
         uint64_t              last_promo_step = 0;
         ggml_backend_event_t  use_event       = nullptr;
@@ -707,16 +774,21 @@ private:
     struct GroupState {
         ExpertGroupKey        key{};
         ExpertArenaTensors    arena{};
-        bool                  active             = false;
-        uint32_t              n_layers           = 0;
-        uint32_t              total_experts      = 0;
-        uint32_t              slot_base          = 0;
-        uint32_t              capacity           = 0;
-        uint32_t              main_cap           = 0;
-        uint32_t              shadow_slots       = 0;
-        uint32_t              victim_scan_cursor = 0;
-        uint32_t              shadow_cursor      = 0;
-        uint64_t              arena_vram_bytes   = 0;
+        bool                  active               = false;
+        bool                  reversed_arena_slots = false;
+        uint32_t              n_layers             = 0;
+        uint32_t              total_experts        = 0;
+        uint32_t              slot_base            = 0;
+        std::atomic<uint32_t> capacity{0};
+        uint32_t              allocated_cap        = 0;
+        uint32_t              max_physical_slots   = 0;
+        std::atomic<uint32_t> main_cap{0};
+        std::atomic<uint32_t> shadow_slots{0};
+        uint32_t              victim_scan_cursor   = 0;
+        uint32_t              shadow_cursor        = 0;
+        std::atomic<uint64_t> arena_vram_bytes{0};
+        std::vector<GlmChunkHandle> elastic_handles;
+        std::vector<GlmChunkHandle> pending_reclaim_handles;
         std::vector<uint32_t> free_slots; // O(1) main-slot freelist [slot_base, slot_base + main_cap), guarded by promo_mu_
         std::atomic<uint32_t> resident_slots{0};
         std::atomic<uint64_t> hits{0};
@@ -744,6 +816,7 @@ private:
     }
     bool allocate_grouped_arena(const std::vector<uint32_t> & group_caps, std::string * err_out);
     bool resize_group_targets(const std::vector<uint32_t> & targets, std::string * err_out);
+    bool try_elastic_vram_pressure_shrink(const std::vector<uint32_t> & targets, std::string * err_out);
     void free_arena();
     bool copy_expert_sync_on_backend(
         ggml_backend_t  be,
@@ -768,6 +841,16 @@ private:
     void sync_meta_and_shadow_after_resize();
     void rebuild_free_slots_locked();
     void update_adaptive_promo_budget();
+    void wait_slot_use_complete(SlotEntry & s);
+    uint32_t purge_queued_promos_for_range_locked(uint32_t begin_slot, uint32_t end_slot);
+    bool retire_pending_reclaim_handles(GroupState & gs, bool sync_wait, uint32_t * out_retired = nullptr);
+    struct ScopedPromoPause {
+        ExpertCache & ec;
+        explicit ScopedPromoPause(ExpertCache & e);
+        ~ScopedPromoPause();
+        ScopedPromoPause(const ScopedPromoPause &) = delete;
+        ScopedPromoPause & operator=(const ScopedPromoPause &) = delete;
+    };
     ggml_backend_event_t ensure_slot_event(ggml_backend_event_t & ev);
     bool adaptive_promo_active() const {
         return cfg_.mode == ExpertCacheMode::Lfu && !cfg_.meta_controller_enabled &&
@@ -780,6 +863,7 @@ private:
     ggml_backend_t            xfer_backend_    = nullptr;
     bool                      owns_xfer_be_    = false;
     ggml_backend_buffer_t     arena_buf_       = nullptr;
+    bool                      owns_arena_buf_  = true;
     ggml_context *            arena_ctx_       = nullptr;
     ExpertArenaTensors        arena_{};
     ggml_backend_buffer_t     stage_buf_       = nullptr;
@@ -820,7 +904,7 @@ private:
     std::vector<uint32_t>     lfu_last_decay_step_;
     uint64_t                  cur_step_        = 0;
     uint32_t                  promos_this_step_ = 0;
-    uint32_t                  shadow_slots_    = 0;
+    std::atomic<uint32_t>     shadow_slots_{0};
     double                    step_ema_us_     = 0.0;
     uint64_t                  last_step_t_us_  = 0;
     double                    dma_per_promo_ema_us_ = 0.0; // guarded by promo_mu_ (full promo wall cost)
@@ -828,18 +912,24 @@ private:
     std::atomic<uint32_t>     last_adaptive_budget_{0};
     MetaAdaptiveExpertController meta_ctrl_{};
 
+    // Lock order DAG: PagedKvCache::mu_ -> elastic_op_mu_ -> promo_mu_ -> GlmElasticCoordinator::mu_ -> ZwaanBufferPool::mu_.
+    // promoter_loop() NEVER acquires elastic_op_mu_.
+    mutable std::mutex        elastic_op_mu_;
     mutable std::mutex        promo_mu_;
     std::condition_variable   promo_cv_;
     std::condition_variable   promo_done_cv_;
     std::deque<PromoJob>      promo_q_;
     std::vector<uint8_t>      in_flight_promo_;
-    uint32_t                  promo_inflight_  = 0;
-    bool                      stop_promoter_   = false;
+    uint32_t                  promo_inflight_    = 0;
+    uint32_t                  promo_pause_count_ = 0;
+    bool                      stop_promoter_     = false;
     std::thread               promoter_thread_;
     std::atomic<bool>         cancel_flag_{false};
     std::atomic<bool>         fail_next_promo_{false};
     bool                      force_null_events_for_test_ = false;
     std::atomic<uint64_t>     arena_generation_{0};
+    GlmElasticCoordinator *   glm_coord_             = nullptr;
+    uint64_t                  last_glm_bucket_epoch_ = 0;
 
     std::atomic<const char *> status_reason_{"disabled"};
     std::string               detail_reason_;

@@ -91,8 +91,10 @@ PagedKvStatus PagedKvCache::migrate_block_locked(
     if (st == PagedKvStatus::OutOfMemory && !(dst_tier == KvTier::Gpu && fault_.force_gpu_exhaustion)) {
         // Guard victim selection against evicting/demoting our own source block during this call.
         b->exec_pins += 1;
+        glm_on_pin_locked(*b, true);
         const PagedKvStatus est = evict_or_demote_for_tier_locked(dst_tier, nullptr);
         b->exec_pins -= 1;
+        glm_on_pin_locked(*b, false);
         if (est == PagedKvStatus::Ok) {
             st = alloc_tier_slot_locked(dst_tier, dst_slot);
         }
@@ -108,22 +110,35 @@ PagedKvStatus PagedKvCache::migrate_block_locked(
     const uint32_t n_valid = b->valid_tokens;
     const BlockState prev_state = b->state;
 
+    // Acquire destination GLM physical lease BEFORE writing destination bytes.
+    GlmChunkHandle dst_glm{};
+    if (src_tier != glm_tracked_tier_ && dst_tier == glm_tracked_tier_) {
+        if (!glm_acquire_slot_lease_locked(dst_tier, dst_slot, -1, dst_glm, err_out)) {
+            free_tier_slot_locked(dst_tier, dst_slot);
+            counters_.mig_failures += 1;
+            return PagedKvStatus::OutOfMemory;
+        }
+    }
+
     ggml_backend_event_t ev = nullptr;
     std::string cerr;
     st = copy_all_layers_locked(src_tier, src_slot, dst_tier, dst_slot, n_valid, async_transfer, &ev, &cerr);
     if (st != PagedKvStatus::Ok) {
+        glm_release_chunk_locked(dst_glm);
         free_tier_slot_locked(dst_tier, dst_slot);
         counters_.mig_failures += 1;
         set_err(err_out, "migration transfer failed: " + cerr);
         return st;
     }
 
-    b->mig_prev_state = prev_state;
-    b->mig_dst_tier   = dst_tier;
-    b->mig_dst_slot   = dst_slot;
-    b->mig_event      = ev;
-    b->mig_pending    = true;
-    b->state          = BlockState::Migrating;
+    b->mig_prev_state    = prev_state;
+    b->mig_dst_tier      = dst_tier;
+    b->mig_dst_slot      = dst_slot;
+    b->mig_dst_glm_chunk = dst_glm;
+    b->mig_event         = ev;
+    b->mig_pending       = true;
+    b->state             = BlockState::Migrating;
+    glm_on_migrating_locked(*b, true);
 
     if (async_transfer && ev != nullptr) {
         return PagedKvStatus::Ok;
@@ -163,9 +178,11 @@ PagedKvStatus PagedKvCache::complete_migration_locked(BlockHandle h, std::string
         probe.slot_index = new_slot;
         const uint64_t actual = compute_checksum_locked(probe);
         if (actual != b->checksum) {
+            glm_release_chunk_locked(b->mig_dst_glm_chunk);
             free_tier_slot_locked(new_tier, new_slot);
             b->state = b->mig_prev_state;
             b->mig_pending = false;
+            glm_on_migrating_locked(*b, false);
             counters_.mig_failures += 1;
             set_err(err_out, "post-migration KV checksum mismatch; source block preserved");
             return PagedKvStatus::IntegrityMismatch;
@@ -175,15 +192,32 @@ PagedKvStatus PagedKvCache::complete_migration_locked(BlockHandle h, std::string
         std::string merr;
         const uint32_t n_rows = std::min(b->valid_tokens, cfg_.block_size);
         if (!mirror_aux_slots_locked(old_tier, old_slot, new_slot, n_rows, &merr)) {
+            glm_release_chunk_locked(b->mig_dst_glm_chunk);
             free_tier_slot_locked(new_tier, new_slot);
             b->state = b->mig_prev_state;
             b->mig_pending = false;
+            glm_on_migrating_locked(*b, false);
             counters_.mig_failures += 1;
             set_err(err_out, merr.empty() ? "auxiliary slab mirror failed during migration commit" : merr);
             return PagedKvStatus::InternalError;
         }
     }
 
+    // Transfer pre-acquired destination GLM lease into block ownership on commit.
+    if (old_tier != glm_tracked_tier_ && new_tier == glm_tracked_tier_) {
+        b->glm_chunk = b->mig_dst_glm_chunk;
+        b->mig_dst_glm_chunk = {};
+        if (b->mig_prev_state == BlockState::SharedImmutable) {
+            glm_on_promote_shared_locked(*b);
+        }
+    } else if (old_tier == glm_tracked_tier_ && new_tier != glm_tracked_tier_) {
+        glm_release_chunk_locked(b->mig_dst_glm_chunk);
+        glm_on_migrating_locked(*b, false);
+        glm_on_free_block_locked(*b);
+    } else {
+        glm_release_chunk_locked(b->mig_dst_glm_chunk);
+        glm_on_migrating_locked(*b, false);
+    }
     b->tier        = new_tier;
     b->slot_index  = new_slot;
     b->state       = b->mig_prev_state;
@@ -243,7 +277,7 @@ PagedKvStatus PagedKvCache::migrate_seq(int32_t seq_id, KvTier dst_tier, bool as
                 (void)orig_tier;
                 (void)complete_migration_locked(ph, nullptr);
             }
-            for (const auto & p : local_pins) { blocks_[p.id].exec_pins -= 1; }
+            for (const auto & p : local_pins) { blocks_[p.id].exec_pins -= 1; glm_on_pin_locked(blocks_[p.id], false); }
             set_err(err_out, paged_kv_status_name(lk_st));
             return lk_st;
         }
@@ -257,7 +291,7 @@ PagedKvStatus PagedKvCache::migrate_seq(int32_t seq_id, KvTier dst_tier, bool as
                     moved.emplace_back(ph, orig_tier);
                 }
             }
-            for (const auto & p : local_pins) { blocks_[p.id].exec_pins -= 1; }
+            for (const auto & p : local_pins) { blocks_[p.id].exec_pins -= 1; glm_on_pin_locked(blocks_[p.id], false); }
             for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
                 (void)migrate_block_locked(it->first, it->second, false, nullptr);
             }
@@ -270,10 +304,11 @@ PagedKvStatus PagedKvCache::migrate_seq(int32_t seq_id, KvTier dst_tier, bool as
                 moved.emplace_back(h, prev_tier);
             }
             blocks_[h.id].exec_pins += 1;
+            glm_on_pin_locked(blocks_[h.id], true);
             local_pins.push_back(h);
         }
     }
-    for (const auto & p : local_pins) { blocks_[p.id].exec_pins -= 1; }
+    for (const auto & p : local_pins) { blocks_[p.id].exec_pins -= 1; glm_on_pin_locked(blocks_[p.id], false); }
     return PagedKvStatus::Ok;
 }
 
@@ -331,9 +366,10 @@ PagedKvStatus PagedKvCache::restore_block_tiers(
             continue;
         }
         blocks_[h.id].exec_pins += 1;
+        glm_on_pin_locked(blocks_[h.id], true);
         local_pins.push_back(h);
     }
-    for (const auto & p : local_pins) { blocks_[p.id].exec_pins -= 1; }
+    for (const auto & p : local_pins) { blocks_[p.id].exec_pins -= 1; glm_on_pin_locked(blocks_[p.id], false); }
     return first_err;
 }
 
@@ -409,6 +445,7 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
     auto pin_once = [&](BlockHandle h) {
         if (pinned_ids.insert(h.id).second) {
             blocks_[h.id].exec_pins += 1;
+            glm_on_pin_locked(blocks_[h.id], true);
             plan.pinned_blocks.push_back(h);
         }
     };
@@ -417,6 +454,7 @@ PagedKvStatus PagedKvCache::prepare_batch_write(
         for (const auto & ph : plan.pinned_blocks) {
             if (ph.valid() && ph.id < blocks_.size() && blocks_[ph.id].generation == ph.generation && blocks_[ph.id].exec_pins > 0) {
                 blocks_[ph.id].exec_pins -= 1;
+                glm_on_pin_locked(blocks_[ph.id], false);
             }
         }
         plan.pinned_blocks.clear();
@@ -653,6 +691,7 @@ void PagedKvCache::abort_batch_write(PagedBatchPlan & plan) {
     for (const auto & ph : plan.pinned_blocks) {
         if (ph.valid() && ph.id < blocks_.size() && blocks_[ph.id].generation == ph.generation && blocks_[ph.id].exec_pins > 0) {
             blocks_[ph.id].exec_pins -= 1;
+            glm_on_pin_locked(blocks_[ph.id], false);
         }
     }
     plan.pinned_blocks.clear();
@@ -694,6 +733,7 @@ void PagedKvCache::release_exec_pins(PagedBatchPlan & plan) {
     for (const auto & ph : plan.pinned_blocks) {
         if (ph.valid() && ph.id < blocks_.size() && blocks_[ph.id].generation == ph.generation && blocks_[ph.id].exec_pins > 0) {
             blocks_[ph.id].exec_pins -= 1;
+            glm_on_pin_locked(blocks_[ph.id], false);
         }
     }
     plan.pinned_blocks.clear();
@@ -793,13 +833,20 @@ bool PagedKvCache::copy_block_k_to_host(BlockHandle h, int32_t il, std::vector<u
     if (!b) { return false; }
     size_t off = 0, nbytes = 0;
     if (!try_get_slab_offset_locked(b->tier, b->slot_index, il, true, off, nbytes)) { return false; }
-    out.resize(nbytes);
-    ggml_tensor * t = slab(b->tier).k_layers[static_cast<size_t>(il)];
+    const TierSlab & sl = slab(b->tier);
+    ggml_tensor * t = sl.k_layers[static_cast<size_t>(il)];
     if (!t) { return false; }
-    if (b->tier == KvTier::Host) {
-        std::memcpy(out.data(), static_cast<const uint8_t *>(t->data) + off, nbytes);
-    } else {
-        ggml_backend_tensor_get(t, out.data(), off, nbytes);
+    out.resize(nbytes);
+    if (!sl.interleaved_glm) {
+        if (b->tier == KvTier::Host) { std::memcpy(out.data(), static_cast<const uint8_t *>(t->data) + off, nbytes); }
+        else                         { ggml_backend_tensor_get(t, out.data(), off, nbytes); }
+        return true;
+    }
+    const size_t rb = k_row_bytes_at(il);
+    for (uint32_t r = 0; r < cfg_.block_size; ++r) {
+        const size_t roff = off + static_cast<size_t>(r) * t->nb[1];
+        if (b->tier == KvTier::Host) { std::memcpy(out.data() + static_cast<size_t>(r) * rb, static_cast<const uint8_t *>(t->data) + roff, rb); }
+        else                         { ggml_backend_tensor_get(t, out.data() + static_cast<size_t>(r) * rb, roff, rb); }
     }
     return true;
 }
@@ -811,13 +858,20 @@ bool PagedKvCache::copy_block_v_to_host(BlockHandle h, int32_t il, std::vector<u
     if (!b) { return false; }
     size_t off = 0, nbytes = 0;
     if (!try_get_slab_offset_locked(b->tier, b->slot_index, il, false, off, nbytes)) { return false; }
-    out.resize(nbytes);
-    ggml_tensor * t = slab(b->tier).v_layers[static_cast<size_t>(il)];
+    const TierSlab & sl = slab(b->tier);
+    ggml_tensor * t = sl.v_layers[static_cast<size_t>(il)];
     if (!t) { return false; }
-    if (b->tier == KvTier::Host) {
-        std::memcpy(out.data(), static_cast<const uint8_t *>(t->data) + off, nbytes);
-    } else {
-        ggml_backend_tensor_get(t, out.data(), off, nbytes);
+    out.resize(nbytes);
+    if (!sl.interleaved_glm) {
+        if (b->tier == KvTier::Host) { std::memcpy(out.data(), static_cast<const uint8_t *>(t->data) + off, nbytes); }
+        else                         { ggml_backend_tensor_get(t, out.data(), off, nbytes); }
+        return true;
+    }
+    const size_t rb = v_row_bytes_at(il);
+    for (uint32_t r = 0; r < cfg_.block_size; ++r) {
+        const size_t roff = off + static_cast<size_t>(r) * t->nb[1];
+        if (b->tier == KvTier::Host) { std::memcpy(out.data() + static_cast<size_t>(r) * rb, static_cast<const uint8_t *>(t->data) + roff, rb); }
+        else                         { ggml_backend_tensor_get(t, out.data() + static_cast<size_t>(r) * rb, roff, rb); }
     }
     return true;
 }
@@ -829,12 +883,19 @@ bool PagedKvCache::write_block_k_from_host(BlockHandle h, int32_t il, const std:
     if (!b || b->state != BlockState::PrivateWritable) { return false; }
     size_t off = 0, nbytes = 0;
     if (!try_get_slab_offset_locked(b->tier, b->slot_index, il, true, off, nbytes) || src.size() != nbytes) { return false; }
-    ggml_tensor * t = slab(b->tier).k_layers[static_cast<size_t>(il)];
+    const TierSlab & sl = slab(b->tier);
+    ggml_tensor * t = sl.k_layers[static_cast<size_t>(il)];
     if (!t) { return false; }
-    if (b->tier == KvTier::Host) {
-        std::memcpy(static_cast<uint8_t *>(t->data) + off, src.data(), nbytes);
+    if (!sl.interleaved_glm) {
+        if (b->tier == KvTier::Host) { std::memcpy(static_cast<uint8_t *>(t->data) + off, src.data(), nbytes); }
+        else                         { ggml_backend_tensor_set(t, src.data(), off, nbytes); }
     } else {
-        ggml_backend_tensor_set(t, src.data(), off, nbytes);
+        const size_t rb = k_row_bytes_at(il);
+        for (uint32_t r = 0; r < cfg_.block_size; ++r) {
+            const size_t roff = off + static_cast<size_t>(r) * t->nb[1];
+            if (b->tier == KvTier::Host) { std::memcpy(static_cast<uint8_t *>(t->data) + roff, src.data() + static_cast<size_t>(r) * rb, rb); }
+            else                         { ggml_backend_tensor_set(t, src.data() + static_cast<size_t>(r) * rb, roff, rb); }
+        }
     }
     if (b->valid_tokens == 0) { b->valid_tokens = cfg_.block_size; }
     if (cfg_.enable_checksums) { b->checksum = compute_checksum_locked(*b); b->has_checksum = true; }
@@ -848,12 +909,19 @@ bool PagedKvCache::write_block_v_from_host(BlockHandle h, int32_t il, const std:
     if (!b || b->state != BlockState::PrivateWritable) { return false; }
     size_t off = 0, nbytes = 0;
     if (!try_get_slab_offset_locked(b->tier, b->slot_index, il, false, off, nbytes) || src.size() != nbytes) { return false; }
-    ggml_tensor * t = slab(b->tier).v_layers[static_cast<size_t>(il)];
+    const TierSlab & sl = slab(b->tier);
+    ggml_tensor * t = sl.v_layers[static_cast<size_t>(il)];
     if (!t) { return false; }
-    if (b->tier == KvTier::Host) {
-        std::memcpy(static_cast<uint8_t *>(t->data) + off, src.data(), nbytes);
+    if (!sl.interleaved_glm) {
+        if (b->tier == KvTier::Host) { std::memcpy(static_cast<uint8_t *>(t->data) + off, src.data(), nbytes); }
+        else                         { ggml_backend_tensor_set(t, src.data(), off, nbytes); }
     } else {
-        ggml_backend_tensor_set(t, src.data(), off, nbytes);
+        const size_t rb = v_row_bytes_at(il);
+        for (uint32_t r = 0; r < cfg_.block_size; ++r) {
+            const size_t roff = off + static_cast<size_t>(r) * t->nb[1];
+            if (b->tier == KvTier::Host) { std::memcpy(static_cast<uint8_t *>(t->data) + roff, src.data() + static_cast<size_t>(r) * rb, rb); }
+            else                         { ggml_backend_tensor_set(t, src.data() + static_cast<size_t>(r) * rb, roff, rb); }
+        }
     }
     if (b->valid_tokens == 0) { b->valid_tokens = cfg_.block_size; }
     if (cfg_.enable_checksums) { b->checksum = compute_checksum_locked(*b); b->has_checksum = true; }

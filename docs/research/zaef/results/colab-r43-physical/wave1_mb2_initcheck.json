@@ -1,0 +1,33 @@
+{
+  "harness": "mb2_glm_sanitizer_harness",
+  "schema_version": 2,
+  "mode": "CUDA_SANITIZER",
+  "pass": 321,
+  "fail": 0,
+  "status": "PASS",
+  "address_and_vram": {
+    "fixed_addr_invariant": true,
+    "addr_changes": 0,
+    "cuda_cycles": 4,
+    "vram_free_before_mib": 14763.8,
+    "vram_free_after_alloc_mib": 14761.8,
+    "vram_free_after_churn_mib": 14761.8,
+    "slab_alloc_mib": 0.0625,
+    "dynamic_churn_mib": 0,
+    "neg_detected_mismatches": 4080
+  },
+  "negative_controls": {
+    "ErrBelowKvReserve": true,
+    "ErrCrossStreamHazard": true,
+    "ErrDoubleRelease": true,
+    "ErrFencePending": true,
+    "ErrLiveKvPinned": true,
+    "ErrMigratingBlock": true,
+    "ErrSharedKvReferenced": true,
+    "ErrSpecTxActive": true,
+    "ErrStaleGeneration": true,
+    "ErrTryBorrowReserve": true
+  },
+  "coordinator_impl": "production_zwaan_glm_elastic",
+  "scope_disclaimer": "Clean compute-sanitizer output validates the production GlmElasticCoordinator over an external slab; full multi-tenant GPU Qwen2Runner concurrency still requires physical GPU verification."
+}

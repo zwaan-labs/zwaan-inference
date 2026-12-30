@@ -217,7 +217,8 @@ bool Qwen2Runner::build_graph(
         (ple_storage_active_ ? 64u : 0u));
     const size_t slot = graph_bucket_slot(GraphShapeKey{
         n_tokens, eff_n_seqs, n_kv, static_cast<int32_t>(out_ids.size()),
-        qsa_n_pool, qsa_n_new, qsa_kpool, qsa_n_top_pool, bflags});
+        qsa_n_pool, qsa_n_new, qsa_kpool, qsa_n_top_pool, bflags,
+        current_glm_bucket_epoch(), current_kv_layout_fingerprint()});
     const size_t slot_off = slot * kGraphBucketStride;
     if (slot >= kGraphBucketSlots ||
         graph_meta_min_bytes_ > graph_meta_buf_.size() ||

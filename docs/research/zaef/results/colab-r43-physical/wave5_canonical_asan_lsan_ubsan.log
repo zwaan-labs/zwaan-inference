@@ -1,0 +1,55 @@
+=== test_zwaan_glm_elastic (detect_leaks=1) ===
+RC=0
+[GLM-TEST] pass=1138 fail=0
+
+load_backend: loaded CPU backend from /content/zaef/ggml_asan_backend/libggml-cpu.so
+
+=== test_zwaan_glm_integration (detect_leaks=1) ===
+RC=0
+[GLM-INT] pass=162 fail=0
+
+load_backend: loaded CPU backend from /content/zaef/ggml_asan_backend/libggml-cpu.so
+load_backend: loaded CPU backend from /content/zaef/ggml_asan_backend/libggml-cpu.so
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+
+=== test_zwaan_glm_ownership (detect_leaks=1) ===
+RC=0
+[GLM-OWN] pass=196 fail=0
+
+load_backend: loaded CPU backend from /content/zaef/ggml_asan_backend/libggml-cpu.so
+load_backend: loaded CPU backend from /content/zaef/ggml_asan_backend/libggml-cpu.so
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+
+=== mb2_glm_sanitizer_harness (detect_leaks=1) ===
+RC=0
+[MB2] mode=CPU_SELFTEST pass=173 fail=0 neg_controls=10 fixed_addr=true neg_gpu_mismatches=4080
+
+load_backend: loaded CPU backend from /content/zaef/ggml_asan_backend/libggml-cpu.so
+
+=== bench_zaef_glm_e2e (detect_leaks=1) ===
+RC=0
+[GLM-E2E] mode=CPU_SELFTEST scope=synthetic_olmoe_cpu_real_runner phys=1 xfer_ec2kv=8192 off_rsz_p50=0.00us on_rsz_p50=14.00us churn=0 addr_chg=0 parity=16/16 ok=1
+
+load_backend: loaded CPU backend from /content/zaef/ggml_asan_backend/libggml-cpu.so
+load_backend: loaded CPU backend from /content/zaef/ggml_asan_backend/libggml-cpu.so
+[zwaan-native] expert_cache: active=1 mode=lfu reason=admitted_bipolar_physical groups=1/1 layers(cached=2,gpu=0,cpu_fb=0,dense=0) slots=0/8 fill=0 byte_hr=0 amort=0 arena_mib=0.375 unused_mib=0
+
+=== mb1_r4_qst_parity_sweep (detect_leaks=1) ===
+RC=0
+[R4-2] mode=CPU_SELFTEST status=PASS threads=4/8(worker=2,cpu=2) alpha_rs=0.7500 alpha_lm=0.7500 lm_vocab=1024 decomp=6 sweep=10 flips=6 argmax_ok=1 num_gates=1 samp_gate=PASS
+[R4-2]   decomp f32  red=3.800e-07 acc=3.949e-07 cpu_q=1.490e-08 seam_phys=0 src=fp32_accumulation
+[R4-2]   decomp f16  red=3.539e-07 acc=3.586e-07 cpu_q=1.490e-08 seam_phys=0 src=fp32_accumulation
+[R4-2]   decomp q8_0 red=4.508e-07 acc=4.247e-07 cpu_q=1.649e-04 seam_phys=0 src=cpu_act_quant_unverified_gpu_seam
+[R4-2]   decomp q4_0 red=4.992e-07 acc=4.657e-07 cpu_q=1.789e-04 seam_phys=0 src=cpu_act_quant_unverified_gpu_seam
+[R4-2]   decomp q4_K red=3.614e-07 acc=3.427e-07 cpu_q=5.491e-04 seam_phys=0 src=cpu_act_quant_unverified_gpu_seam
+[R4-2]   decomp q6_K red=4.731e-07 acc=4.340e-07 cpu_q=5.478e-04 seam_phys=0 src=cpu_act_quant_unverified_gpu_seam
+
+load_backend: loaded CPU backend from /content/zaef/ggml_asan_backend/libggml-cpu.so
+

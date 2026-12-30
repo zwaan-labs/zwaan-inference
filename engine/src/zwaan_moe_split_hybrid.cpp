@@ -476,26 +476,31 @@ bool MoESplitHybridExecutor::reacquire_buffers(std::string * err_out) {
     }
     if (!initialized_ || !model_) { return false; }
     const uint64_t cur_gen = (cache_ && cache_->active()) ? cache_->arena_generation() : 0;
-    if (ready_ && built_arena_gen_ == cur_gen) { return true; }
-    if (has_failed_arena_gen_ && failed_arena_gen_ == cur_gen) { return false; }
+    const uint64_t cur_glm = (cache_ && cache_->glm_coordinator()) ? cache_->glm_coordinator()->graph_bucket_epoch() : 0u;
+    if (ready_ && built_arena_gen_ == cur_gen && built_glm_epoch_ == cur_glm) { return true; }
+    if (has_failed_arena_gen_ && failed_arena_gen_ == cur_gen && failed_glm_epoch_ == cur_glm) { return false; }
     release_buffers();
-
-    if (!allocate_staging(err_out)) {
+    if (fail_next_reacquire_.exchange(false, std::memory_order_acq_rel)) {
+        if (err_out) { *err_out = "injected_reacquire_failure"; }
         has_failed_arena_gen_ = true;
         failed_arena_gen_ = cur_gen;
+        failed_glm_epoch_ = cur_glm;
+        return false;
+    }
+
+    if (!allocate_staging(err_out)) {
+        has_failed_arena_gen_ = true; failed_arena_gen_ = cur_gen; failed_glm_epoch_ = cur_glm;
         return false;
     }
     if (cache_ && cache_->active() && gpu_dev_) {
         if (!build_static_subgraphs()) {
             if (err_out) { *err_out = "failed building hybrid split static subgraphs"; }
             release_buffers();
-            has_failed_arena_gen_ = true;
-            failed_arena_gen_ = cur_gen;
+            has_failed_arena_gen_ = true; failed_arena_gen_ = cur_gen; failed_glm_epoch_ = cur_glm;
             return false;
         }
     }
-    has_failed_arena_gen_ = false;
-    failed_arena_gen_ = 0;
+    has_failed_arena_gen_ = false; failed_arena_gen_ = 0; failed_glm_epoch_ = 0;
     ready_ = true;
     return true;
 }
@@ -514,6 +519,7 @@ void MoESplitHybridExecutor::destroy() {
     initialized_ = false;
     has_failed_arena_gen_ = false;
     failed_arena_gen_ = 0;
+    failed_glm_epoch_ = 0;
 }
 
 uint64_t MoESplitHybridExecutor::io_vram_bytes() const {
@@ -637,8 +643,12 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
     const int do_cap = prepare_tok_capture(inp.hidden_capture, &res.error);
     if (do_cap < 0) { (void)drain_ple(nullptr); res.fallback_monolithic = true; return res; }
     const uint64_t cur_gen = cache_->arena_generation();
-    if (built_arena_gen_ != cur_gen) {
-        if (has_failed_arena_gen_ && failed_arena_gen_ == cur_gen) {
+    const uint64_t cur_glm = cache_->glm_coordinator() ? cache_->glm_coordinator()->graph_bucket_epoch() : 0u;
+    const uint64_t cur_kv_fp = inp.kv_paged ? inp.kv_paged->graph_layout_fingerprint(inp.kv_paged->default_exec_tier())
+                                            : (inp.kv_contig ? inp.kv_contig->graph_layout_fingerprint() : 0u);
+    bool rebuilt_step = false;
+    if (built_arena_gen_ != cur_gen || built_glm_epoch_ != cur_glm) {
+        if (has_failed_arena_gen_ && failed_arena_gen_ == cur_gen && failed_glm_epoch_ == cur_glm) {
             (void)drain_ple(nullptr);
             res.fallback_monolithic = true;
             res.error = "hybrid split subgraph rebuild previously failed for current arena generation";
@@ -648,16 +658,13 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
         step_syncs++;
         if (!build_static_subgraphs()) {
             (void)drain_ple(nullptr);
-            has_failed_arena_gen_ = true;
-            failed_arena_gen_ = cur_gen;
+            has_failed_arena_gen_ = true; failed_arena_gen_ = cur_gen; failed_glm_epoch_ = cur_glm;
             release_buffers();
-            res.sync_calls = step_syncs;
-            res.fallback_monolithic = true;
+            res.sync_calls = step_syncs; res.fallback_monolithic = true;
             res.error = "failed rebuilding hybrid split static subgraphs";
             return res;
         }
-        has_failed_arena_gen_ = false;
-        failed_arena_gen_ = 0;
+        rebuilt_step = true; has_failed_arena_gen_ = false; failed_arena_gen_ = 0; failed_glm_epoch_ = 0;
     }
 
     const int32_t q_np = (qsa_active_ && inp.qsa_plan) ? static_cast<int32_t>(inp.qsa_plan->n_pool) : 0;
@@ -665,7 +672,7 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
     const void * kv_tag = inp.kv_paged ? static_cast<const void *>(inp.kv_paged) : static_cast<const void *>(inp.kv_contig);
     const void * recr_tag = static_cast<const void *>(inp.recr_store);
     if (built_n_kv_ != inp.n_kv || built_qsa_n_pool_ != q_np || built_qsa_n_new_ != q_nn ||
-        built_kv_tag_ != kv_tag || built_recr_tag_ != recr_tag) {
+        built_kv_tag_ != kv_tag || built_recr_tag_ != recr_tag || built_kv_fingerprint_ != cur_kv_fp) {
         if (!rebuild_nkv_graphs(inp.n_kv, inp.qsa_plan, inp.kv_contig, inp.kv_paged, inp.recr_store)) {
             (void)drain_ple(nullptr);
             res.sync_calls = step_syncs;
@@ -673,6 +680,7 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
             res.error = "failed rebuilding hybrid split n_kv/QSA graphs";
             return res;
         }
+        rebuilt_step = true; built_kv_fingerprint_ = cur_kv_fp;
         step_syncs++;
     }
 
@@ -984,6 +992,7 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
     const uint64_t total_dt = now_us_hyb() - t0;
     timers_.total_decode_us += total_dt;
     timers_.eval_tokens++;
+    if (!rebuilt_step) { timers_.step_reuses++; split_timers_.step_reuses++; }
     if (tp) { split_timers_.total_decode_us += total_dt; split_timers_.eval_tokens++; }
     res.sync_calls = step_syncs;
     res.ok = true;

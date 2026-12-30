@@ -228,6 +228,10 @@ ExecResult Qwen2Runner::reset() {
         expert_cache_->reset_cancel();
         enforce_expert_cache_vram_reserve();
     }
+    if (glm_coord_) {
+        glm_coord_->reset_cancel();
+        (void)glm_coord_->poll_reclaim_fences(true);
+    }
     return {ExecStatus::Ok, {}};
 }
 
@@ -877,6 +881,7 @@ void Qwen2Runner::cancel() {
     if (expert_cache_) {
         expert_cache_->cancel_promotions();
     }
+    if (glm_coord_) { glm_coord_->cancel(); }
 }
 
 void Qwen2Runner::reset_cancel() {
@@ -885,6 +890,7 @@ void Qwen2Runner::reset_cancel() {
     if (expert_cache_) {
         expert_cache_->reset_cancel();
     }
+    if (glm_coord_) { glm_coord_->reset_cancel(); }
 }
 
 void Qwen2Runner::set_abort_callback(NativeAbortCallbackFn cb, void * user_data) {

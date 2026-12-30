@@ -43,6 +43,7 @@ void MoESplitDecodeExecutor::free_nkv_graphs() {
     built_n_kv_ = 0;
     built_n_kv_swa_ = 0;
     built_kv_tag_ = nullptr;
+    built_kv_fingerprint_ = 0;
 }
 
 void MoESplitDecodeExecutor::free_static_subgraphs() {
@@ -59,6 +60,7 @@ void MoESplitDecodeExecutor::free_static_subgraphs() {
     hit_experts_g_.clear();
     cpu_miss_.clear();
     built_arena_gen_ = 0;
+    built_glm_epoch_ = 0;
 }
 
 void MoESplitDecodeExecutor::free_io_buffers() {
@@ -120,6 +122,7 @@ void MoESplitDecodeExecutor::destroy() {
     initialized_ = false;
     has_failed_arena_gen_ = false;
     failed_arena_gen_ = 0;
+    failed_glm_epoch_ = 0;
 }
 
 uint64_t MoESplitDecodeExecutor::io_vram_bytes() const {
@@ -285,13 +288,21 @@ bool MoESplitDecodeExecutor::reacquire_buffers(std::string * err_out) {
         if (err_out) { *err_out = "split executor cannot reacquire buffers without active cache"; }
         return false;
     }
-    if (ready_ && built_arena_gen_ == cache_->arena_generation()) { return true; }
     const uint64_t cur_gen = cache_->arena_generation();
-    if (has_failed_arena_gen_ && failed_arena_gen_ == cur_gen) {
+    const uint64_t cur_glm = cache_->glm_coordinator() ? cache_->glm_coordinator()->graph_bucket_epoch() : 0u;
+    if (ready_ && built_arena_gen_ == cur_gen && built_glm_epoch_ == cur_glm) { return true; }
+    if (has_failed_arena_gen_ && failed_arena_gen_ == cur_gen && failed_glm_epoch_ == cur_glm) {
         if (err_out) { *err_out = "split-exec static subgraph build previously failed for this arena generation"; }
         return false;
     }
     release_buffers();
+    if (fail_next_reacquire_.exchange(false, std::memory_order_acq_rel)) {
+        if (err_out) { *err_out = "injected_reacquire_failure"; }
+        has_failed_arena_gen_ = true;
+        failed_arena_gen_ = cur_gen;
+        failed_glm_epoch_ = cur_glm;
+        return false;
+    }
 
     // Pre-alloc VRAM reserve guard: fail closed cleanly instead of tripping device OOM on regrowth.
     size_t free_vram = 0, total_vram = 0;
@@ -304,6 +315,7 @@ bool MoESplitDecodeExecutor::reacquire_buffers(std::string * err_out) {
         if (err_out) { *err_out = "insufficient free VRAM above reserve to acquire split-exec buffers"; }
         has_failed_arena_gen_ = true;
         failed_arena_gen_ = cur_gen;
+        failed_glm_epoch_ = cur_glm;
         return false;
     }
 
@@ -312,7 +324,11 @@ bool MoESplitDecodeExecutor::reacquire_buffers(std::string * err_out) {
     const size_t align = std::max<size_t>(ggml_backend_buft_get_alignment(gpu_buft), 256u);
     const size_t io_meta = ggml_tensor_overhead() * static_cast<size_t>(48 + 3 * n_used_) + 2048;
     io_ctx_ = ggml_init({io_meta, nullptr, true});
-    if (!io_ctx_) { release_buffers(); return false; }
+    if (!io_ctx_) {
+        release_buffers();
+        has_failed_arena_gen_ = true; failed_arena_gen_ = cur_gen; failed_glm_epoch_ = cur_glm;
+        return false;
+    }
 
     const ggml_type mask_t = use_flash_attn_ ? GGML_TYPE_F16 : GGML_TYPE_F32;
     const size_t d2h_embd_b = align_up_sz(static_cast<size_t>(n_embd_) * sizeof(float), align);
@@ -383,7 +399,7 @@ bool MoESplitDecodeExecutor::reacquire_buffers(std::string * err_out) {
     if (!io_buf_) {
         if (err_out) { *err_out = "failed allocating split-exec GPU IO buffer"; }
         release_buffers();
-        has_failed_arena_gen_ = true; failed_arena_gen_ = cur_gen;
+        has_failed_arena_gen_ = true; failed_arena_gen_ = cur_gen; failed_glm_epoch_ = cur_glm;
         return false;
     }
     uint8_t * io_base = static_cast<uint8_t *>(ggml_backend_buffer_get_base(io_buf_));
@@ -410,7 +426,7 @@ bool MoESplitDecodeExecutor::reacquire_buffers(std::string * err_out) {
     if (!bind_ok) {
         if (err_out) { *err_out = "failed binding split-exec GPU IO tensors"; }
         release_buffers();
-        has_failed_arena_gen_ = true; failed_arena_gen_ = cur_gen;
+        has_failed_arena_gen_ = true; failed_arena_gen_ = cur_gen; failed_glm_epoch_ = cur_glm;
         return false;
     }
 
@@ -444,7 +460,7 @@ bool MoESplitDecodeExecutor::reacquire_buffers(std::string * err_out) {
     // 3. Allocate CPU IO context for cpu_miss[il][m].
     const size_t cpu_meta = ggml_tensor_overhead() * static_cast<size_t>(8 + 2 * n_used_) + 1024;
     cpu_io_ctx_ = ggml_init({cpu_meta, nullptr, true});
-    if (!cpu_io_ctx_) { release_buffers(); has_failed_arena_gen_ = true; failed_arena_gen_ = cur_gen; return false; }
+    if (!cpu_io_ctx_) { release_buffers(); has_failed_arena_gen_ = true; failed_arena_gen_ = cur_gen; failed_glm_epoch_ = cur_glm; return false; }
     c_moe_in_   = ggml_new_tensor_2d(cpu_io_ctx_, GGML_TYPE_F32, n_embd_, 1);
     c_miss_sum_ = ggml_new_tensor_2d(cpu_io_ctx_, GGML_TYPE_F32, n_embd_, 1);
     c_miss_ids_.assign(static_cast<size_t>(n_used_) + 1, nullptr);
@@ -454,14 +470,14 @@ bool MoESplitDecodeExecutor::reacquire_buffers(std::string * err_out) {
         c_miss_weights_[static_cast<size_t>(m)] = ggml_new_tensor_3d(cpu_io_ctx_, GGML_TYPE_F32, 1, m, 1);
     }
     cpu_io_buf_ = ggml_backend_alloc_ctx_tensors_from_buft(cpu_io_ctx_, ggml_backend_cpu_buffer_type());
-    if (!cpu_io_buf_) { release_buffers(); has_failed_arena_gen_ = true; failed_arena_gen_ = cur_gen; return false; }
+    if (!cpu_io_buf_) { release_buffers(); has_failed_arena_gen_ = true; failed_arena_gen_ = cur_gen; failed_glm_epoch_ = cur_glm; return false; }
 
     // 4. Isolated transient scratch allocators (pre_moe_ vs static GPU vs CPU miss).
     pre_moe_galloc_    = ggml_gallocr_new(gpu_buft);
     static_gpu_galloc_ = ggml_gallocr_new(gpu_buft);
     cpu_galloc_        = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
     if (!pre_moe_galloc_ || !static_gpu_galloc_ || !cpu_galloc_) {
-        release_buffers(); has_failed_arena_gen_ = true; failed_arena_gen_ = cur_gen; return false;
+        release_buffers(); has_failed_arena_gen_ = true; failed_arena_gen_ = cur_gen; failed_glm_epoch_ = cur_glm; return false;
     }
 
     if (!build_static_subgraphs()) {
@@ -469,10 +485,12 @@ bool MoESplitDecodeExecutor::reacquire_buffers(std::string * err_out) {
         release_buffers();
         has_failed_arena_gen_ = true;
         failed_arena_gen_ = cur_gen;
+        failed_glm_epoch_ = cur_glm;
         return false;
     }
     has_failed_arena_gen_ = false;
     failed_arena_gen_ = 0;
+    failed_glm_epoch_ = 0;
     ready_ = true;
     return true;
 }
@@ -512,17 +530,22 @@ SplitDecodeStepResult MoESplitDecodeExecutor::run_token(
     }
     uint64_t step_syncs = 0;
     const uint64_t cur_arena_gen = cache_->arena_generation();
-    if (has_failed_arena_gen_ && failed_arena_gen_ == cur_arena_gen) {
+    const uint64_t cur_glm_epoch = cache_->glm_coordinator() ? cache_->glm_coordinator()->graph_bucket_epoch() : 0u;
+    const uint64_t cur_kv_fp = kv_paged ? kv_paged->graph_layout_fingerprint(kv_paged->default_exec_tier())
+                                        : (kv_contig ? kv_contig->graph_layout_fingerprint() : 0u);
+    if (has_failed_arena_gen_ && failed_arena_gen_ == cur_arena_gen && failed_glm_epoch_ == cur_glm_epoch) {
         res.fallback_monolithic = true;
         res.error = "split-exec static subgraphs unavailable for current arena generation";
         return res;
     }
-    if (built_arena_gen_ != cur_arena_gen) {
+    bool rebuilt_step = false;
+    if (built_arena_gen_ != cur_arena_gen || built_glm_epoch_ != cur_glm_epoch) {
         ggml_backend_synchronize(gpu_backend_);
         step_syncs++;
         if (!build_static_subgraphs()) {
             has_failed_arena_gen_ = true;
             failed_arena_gen_ = cur_arena_gen;
+            failed_glm_epoch_ = cur_glm_epoch;
             release_buffers();
             timers_.sync_calls += step_syncs;
             res.sync_calls = step_syncs;
@@ -530,13 +553,15 @@ SplitDecodeStepResult MoESplitDecodeExecutor::run_token(
             res.error = "failed rebuilding split-exec static subgraphs after arena resize";
             return res;
         }
+        rebuilt_step = true;
         has_failed_arena_gen_ = false;
         failed_arena_gen_ = 0;
+        failed_glm_epoch_ = 0;
     }
     const int32_t n_kv_swa = (!kv_paged && kv_contig && kv_contig->is_swa_ring_active())
         ? std::min<int32_t>(n_kv, kv_contig->swa_kv_capacity()) : n_kv;
     const void * kv_tag = kv_paged ? static_cast<const void *>(kv_paged) : static_cast<const void *>(kv_contig);
-    if (built_n_kv_ != n_kv || built_n_kv_swa_ != n_kv_swa || built_kv_tag_ != kv_tag) {
+    if (built_n_kv_ != n_kv || built_n_kv_swa_ != n_kv_swa || built_kv_tag_ != kv_tag || built_kv_fingerprint_ != cur_kv_fp) {
         if (!rebuild_nkv_graphs(n_kv, kv_contig, kv_paged)) {
             timers_.sync_calls += step_syncs;
             res.sync_calls = step_syncs;
@@ -544,6 +569,8 @@ SplitDecodeStepResult MoESplitDecodeExecutor::run_token(
             res.error = "failed rebuilding split-exec n_kv graphs";
             return res;
         }
+        rebuilt_step = true;
+        built_kv_fingerprint_ = cur_kv_fp;
         step_syncs++; // rebuild_nkv_graphs synchronized gpu_backend_
     }
     const bool tp = time_phases_;
@@ -811,6 +838,7 @@ SplitDecodeStepResult MoESplitDecodeExecutor::run_token(
     }
 
     timers_.sync_calls += step_syncs;
+    if (!rebuilt_step) { timers_.step_reuses++; }
     if (tp) {
         timers_.total_decode_us += now_us_se() - t_step0;
         timers_.eval_tokens++;

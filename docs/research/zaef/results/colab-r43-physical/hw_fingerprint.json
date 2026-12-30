@@ -1,0 +1,21 @@
+{
+  "environment": "COLAB_INDEPENDENT_HW",
+  "gpu": {
+    "name": "Tesla T4",
+    "driver": "580.82.07",
+    "compute_cap": "7.5",
+    "vram_total_mib": 15360.0,
+    "vram_free_mib": 14913.0,
+    "power_limit_w": 70.0
+  },
+  "logical_cpus": 8,
+  "mem_mib": {
+    "MemTotal": 52214.0,
+    "MemAvailable": 50735.3
+  },
+  "disk_free_gib": 235.57,
+  "nvcc_version": "nvcc: NVIDIA (R) Cuda compiler driver | Copyright (c) 2005-2025 NVIDIA Corporation | Built on Wed_Aug_20_01:58:59_PM_PDT_2025 | Cuda compilation tools, release 13.0, V13.0.88 | Build cuda_13.0.r13.0/compiler.36424714_0",
+  "gxx_version": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+  "compute_sanitizer_version": "NVIDIA (R) Compute Sanitizer | Copyright (c) 2020-2025 NVIDIA Corporation | Version 2025.3.1.0 (build 36400806) (public-release)",
+  "proc_self_cgroup": "0::/../../jupyter-children"
+}

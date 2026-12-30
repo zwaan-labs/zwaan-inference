@@ -148,6 +148,11 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_expert_cache.cpp
     src/zwaan_expert_cache_groups.cpp
     src/zwaan_expert_cache_lfu.cpp
+    src/zwaan_glm_elastic.cpp
+    src/zwaan_glm_fence.cpp
+    src/zwaan_glm_bipolar.cpp
+    src/zwaan_expert_cache_elastic.cpp
+    src/zwaan_expert_cache_bipolar.cpp
     src/zwaan_moe_split_exec.cpp
     src/zwaan_moe_split_graphs.cpp
     src/zwaan_moe_split_prefill.cpp
@@ -174,6 +179,8 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_paged_kv_migrate.cpp
     src/zwaan_paged_kv_compact.cpp
     src/zwaan_paged_kv_caps.cpp
+    src/zwaan_paged_kv_glm.cpp
+    src/zwaan_qwen2_glm.cpp
     src/zwaan_qwen2_graph.cpp
     src/zwaan_qwen2_layer_major.cpp
     src/zwaan_qwen2_runner.cpp
@@ -640,5 +647,46 @@ if(ZWAAN_BUILD_TESTS)
         target_compile_options(test_zwaan_recurrent_tx PRIVATE ${ZWAAN_WARN_FLAGS})
     endif()
 # [Z10F-HYBRID-END]
+    add_executable(test_zwaan_glm_elastic "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_glm_elastic.cpp")
+    target_include_directories(test_zwaan_glm_elastic PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_glm_elastic PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_glm_elastic PRIVATE zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_glm_elastic PRIVATE ${ZWAAN_WARN_FLAGS} -pthread)
+    endif()
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(test_zwaan_glm_elastic PRIVATE pthread)
+    endif()
+    add_executable(test_zwaan_glm_integration "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_glm_integration.cpp")
+    target_include_directories(test_zwaan_glm_integration PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_glm_integration PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_glm_integration PRIVATE zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_glm_integration PRIVATE ${ZWAAN_WARN_FLAGS} -pthread)
+    endif()
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(test_zwaan_glm_integration PRIVATE pthread)
+    endif()
+    add_executable(test_zwaan_glm_ownership "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_glm_ownership.cpp")
+    target_include_directories(test_zwaan_glm_ownership PRIVATE
+        "${ZWAAN_REPO_ROOT}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${ZWAAN_GGML_INCLUDE_DIR}"
+    )
+    target_link_directories(test_zwaan_glm_ownership PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
+    target_link_libraries(test_zwaan_glm_ownership PRIVATE zwaan_native_ext zwaan_native_engine zwaan_native_runtime zwaan_native_core ggml ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT MSVC)
+        target_compile_options(test_zwaan_glm_ownership PRIVATE ${ZWAAN_WARN_FLAGS} -pthread)
+    endif()
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(test_zwaan_glm_ownership PRIVATE pthread)
+    endif()
 # [Z10F-W4-NATIVE-EXT-END]
 endif()

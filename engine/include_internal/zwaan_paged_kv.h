@@ -9,6 +9,7 @@
 // Contiguous NativeKvCache remains intact as the default comparison oracle.
 
 #include "zwaan_buffer_pool.h"
+#include "zwaan_glm_elastic.h"
 #include "zwaan_kv_cache.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -251,6 +252,25 @@ struct PagedAuxMirrorCallbacks {
     bool (*has_tier_coupled_aux)(void * user_data) = nullptr;
 };
 
+struct PagedKvInterleavedPlan {
+    bool                  ok                   = false;
+    std::string           reason;
+    uint64_t              raw_row_bytes        = 0;
+    uint64_t              row_stride_bytes     = 0;
+    uint64_t              block_bytes          = 0;
+    uint64_t              tail_pad_bytes       = 0;
+    double                stride_overhead_frac = 0.0;
+    std::vector<uint64_t> k_offs;
+    std::vector<uint64_t> v_offs;
+};
+
+PagedKvInterleavedPlan compute_interleaved_kv_plan(
+    const PagedKvConfig &      cfg,
+    ggml_backend_buffer_type_t buft,
+    uint64_t                   buf_align,
+    double                     max_overhead_frac,
+    bool                       is_gpu_tier);
+
 class PagedKvCache {
 public:
     PagedKvCache() = default;
@@ -266,6 +286,18 @@ public:
         ggml_backend_t        cpu_backend,
         const PagedKvConfig & cfg,
         std::string *         err_out = nullptr);
+
+    // Opt-in GLM Tier-B/C cooperative allocation directly inside GlmElasticCoordinator's physical slab.
+    PagedKvStatus allocate_on_glm_slab(
+        ZwaanBufferPool &              pool,
+        ggml_backend_dev_t             gpu_device,
+        ggml_backend_t                 gpu_backend,
+        ggml_backend_t                 cpu_backend,
+        const PagedKvConfig &          cfg,
+        GlmElasticCoordinator &        coord,
+        KvTier                         tracked_tier,
+        const PagedKvInterleavedPlan & plan,
+        std::string *                  err_out = nullptr);
 
     void destroy();
 
@@ -370,6 +402,12 @@ public:
     void set_aux_mirror(const PagedAuxMirrorCallbacks & cb);
     bool set_coordinated_aux_cross_tier(bool enabled);
 
+    // Opt-in GLM Tier-B/C elastic coordinator hook (zero overhead when nullptr / default OFF).
+    void set_glm_coordinator(GlmElasticCoordinator * coord, KvTier tracked_tier = KvTier::Gpu);
+    GlmElasticCoordinator * glm_coordinator() const;
+    const void * slab_base_ptr(KvTier tier) const;
+    uint64_t     graph_layout_fingerprint(KvTier tier) const;
+
     // Heterogeneous residency & explicit migration (Z2.3).
     PagedKvStatus migrate_block(BlockHandle h, KvTier dst_tier, bool async_transfer, std::string * err_out = nullptr);
     PagedKvStatus complete_migration(BlockHandle h, std::string * err_out = nullptr);
@@ -429,6 +467,8 @@ private:
         uint32_t             mig_dst_slot     = 0;
         ggml_backend_event_t mig_event        = nullptr;
         bool                 mig_pending      = false;
+        GlmChunkHandle       glm_chunk{};
+        GlmChunkHandle       mig_dst_glm_chunk{};
     };
 
     struct SeqState {
@@ -442,13 +482,16 @@ private:
     };
 
     struct TierSlab {
-        uint32_t                   total_blocks = 0;
+        uint32_t                   total_blocks     = 0;
         std::vector<bool>          slot_used;
         std::vector<uint32_t>      free_slots;
         std::vector<ggml_tensor *> k_layers;
         std::vector<ggml_tensor *> v_layers;
         std::vector<BufferHandle>  handles;
-        uint64_t                   total_bytes  = 0;
+        uint64_t                   total_bytes      = 0;
+        bool                       external_glm_slab = false;
+        bool                       interleaved_glm   = false;
+        uint64_t                   row_stride_bytes  = 0;
     };
 
     // Internal unlocked helpers (callers hold mu_).
@@ -489,6 +532,14 @@ private:
     std::string      default_private_domain(int32_t seq_id, uint32_t seq_gen) const;
     void             refresh_stats_locked(PagedKvStats & out) const;
     void             destroy_locked();
+    bool             glm_acquire_slot_lease_locked(KvTier tier, uint32_t slot, int32_t seq_id, GlmChunkHandle & out_ch, std::string * err_out);
+    void             glm_release_chunk_locked(GlmChunkHandle & ch);
+    bool             glm_on_alloc_block_locked(KvTier tier, uint32_t slot, int32_t seq_id, BlockEntry & b, std::string * err_out);
+    void             glm_on_free_block_locked(BlockEntry & b);
+    void             glm_on_promote_shared_locked(BlockEntry & b);
+    void             glm_on_pin_locked(BlockEntry & b, bool pin);
+    void             glm_on_migrating_locked(BlockEntry & b, bool migrating);
+    void             glm_on_destroy_all_locked();
 
     mutable std::mutex   mu_;
     ZwaanBufferPool *    pool_         = nullptr;
@@ -512,6 +563,7 @@ private:
     uint64_t             block_bytes_all_layers_ = 0;
     uint64_t             tick_         = 1;
     uint64_t             layout_epoch_ = 1;
+    uint64_t             allocation_generation_ = 0;
     int32_t              alloc_calls_  = 0;
     int32_t              copy_calls_   = 0;
 
@@ -530,6 +582,8 @@ private:
     PagedKvStats            counters_{};
     PagedAuxMirrorCallbacks aux_mirror_{};
     bool                    coordinated_aux_cross_tier_ = false;
+    GlmElasticCoordinator * glm_coord_        = nullptr;
+    KvTier                  glm_tracked_tier_ = KvTier::Gpu;
 };
 
 struct ScopedCoordinatedAuxCrossTier {

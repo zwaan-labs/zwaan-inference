@@ -1,0 +1,51 @@
+{
+  "no_libgomp": true,
+  "lsan_verified": true,
+  "lsan_ptrace_blocked": false,
+  "all_ok": true,
+  "glm_ok": true,
+  "binaries": {
+    "test_zwaan_glm_elastic": {
+      "rc": 0,
+      "rc_with_lsan": 0,
+      "sanitizer_error": false,
+      "lsan_ptrace_blocked": false,
+      "lsan_verified": true
+    },
+    "test_zwaan_glm_integration": {
+      "rc": 0,
+      "rc_with_lsan": 0,
+      "sanitizer_error": false,
+      "lsan_ptrace_blocked": false,
+      "lsan_verified": true
+    },
+    "test_zwaan_glm_ownership": {
+      "rc": 0,
+      "rc_with_lsan": 0,
+      "sanitizer_error": false,
+      "lsan_ptrace_blocked": false,
+      "lsan_verified": true
+    },
+    "mb2_glm_sanitizer_harness": {
+      "rc": 0,
+      "rc_with_lsan": 0,
+      "sanitizer_error": false,
+      "lsan_ptrace_blocked": false,
+      "lsan_verified": true
+    },
+    "bench_zaef_glm_e2e": {
+      "rc": 0,
+      "rc_with_lsan": 0,
+      "sanitizer_error": false,
+      "lsan_ptrace_blocked": false,
+      "lsan_verified": true
+    },
+    "mb1_r4_qst_parity_sweep": {
+      "rc": 0,
+      "rc_with_lsan": 0,
+      "sanitizer_error": false,
+      "lsan_ptrace_blocked": false,
+      "lsan_verified": true
+    }
+  }
+}

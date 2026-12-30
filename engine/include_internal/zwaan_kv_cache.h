@@ -193,6 +193,7 @@ public:
     // Direct per-layer cache tensor accessors (used with ggml_set_rows for invariant decode graphs).
     ggml_tensor * k_layer(int32_t il) const { return k_layers_[static_cast<size_t>(il)]; }
     ggml_tensor * v_layer(int32_t il) const { return v_layers_[static_cast<size_t>(il)]; }
+    uint64_t      graph_layout_fingerprint() const;
     int64_t n_head_kv_at(int32_t il) const {
         return (il >= 0 && il < static_cast<int32_t>(cfg_.n_head_kv_per_layer.size()))
             ? cfg_.n_head_kv_per_layer[static_cast<size_t>(il)] : cfg_.n_head_kv;
@@ -239,6 +240,7 @@ private:
     uint64_t                        total_bytes_      = 0;
     bool                            on_gpu_           = false;
     bool                            allocated_        = false;
+    uint64_t                        allocation_generation_ = 0;
     std::vector<int32_t>            cell_seq_id_;
     std::vector<int32_t>            cell_pos_;
     bool                            swa_ring_active_  = false;

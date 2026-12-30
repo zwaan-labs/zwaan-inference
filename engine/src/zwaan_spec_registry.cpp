@@ -289,6 +289,10 @@ SpecStatus SpecSession::create(
         out_session = std::move(sess);
         return SpecStatus::Ok;
     }
+    if (ctx->runner->glm_elastic_active()) {
+        err_out = "speculation_unsupported_with_glm_elastic";
+        return SpecStatus::Unsupported;
+    }
 
     std::vector<SpecMethodId> admitted_ids;
     if ((params.disabled_mask & (1u << ZWAAN_SPEC_METHOD_NGRAM)) == 0u) {

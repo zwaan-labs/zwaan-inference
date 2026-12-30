@@ -4,9 +4,9 @@
 //
 // Build example (from repo root):
 //   c++ -std=c++17 -O2 -Iscratch/llama.cpp-v240/include -Iscratch/llama.cpp-v240/ggml/include \
-//       tools/diff_diag/argus_diff_diag.cpp -Lscratch/llama.cpp-v240/build-cuda/bin \
+//       tools/diff_diag/llama_oracle_diff_diag.cpp -Lscratch/llama.cpp-v240/build-cuda/bin \
 //       -Wl,-rpath,'$ORIGIN/../scratch/llama.cpp-v240/build-cuda/bin' -lllama -lggml -lggml-base \
-//       -o scratch/argus_diff_diag
+//       -o scratch/llama_oracle_diff_diag
 
 #include "llama.h"
 #include "ggml.h"
@@ -208,7 +208,7 @@ int main(int argc, char ** argv) {
     }
 
     if (model_path.empty() || out_dir.empty()) {
-        std::fprintf(stderr, "Usage: argus_diff_diag --model <gguf> --out <dir> [--n-ctx N] [--n-ubatch N] [--tokens N] [--decode N] [--ngl N] [--ncmoe N] [--gpu-moe-first-n N] [--kv-type f16|q8_0|q4_0] [--no-tensors]\n");
+        std::fprintf(stderr, "Usage: llama_oracle_diff_diag --model <gguf> --out <dir> [--n-ctx N] [--n-ubatch N] [--tokens N] [--decode N] [--ngl N] [--ncmoe N] [--gpu-moe-first-n N] [--kv-type f16|q8_0|q4_0] [--no-tensors]\n");
         return 1;
     }
 
@@ -293,7 +293,7 @@ int main(int argc, char ** argv) {
         }
         pf << "\n";
     }
-    std::fprintf(stderr, "argus_diff_diag: prompt_tokens=%zu n_ctx=%u n_ubatch=%u ngl=%d ncmoe=%d\n",
+    std::fprintf(stderr, "llama_oracle_diff_diag: prompt_tokens=%zu n_ctx=%u n_ubatch=%u ngl=%d ncmoe=%d\n",
                  prompt.size(), n_ctx, n_ubatch, n_gpu_layers, n_cpu_moe);
 
     llama_batch batch = llama_batch_init(static_cast<int32_t>(prompt.size()), 0, 1);
@@ -335,7 +335,7 @@ int main(int argc, char ** argv) {
         const size_t written = llama_state_seq_get_data(ctx, st.data(), st.size(), 0);
         std::ofstream sf(fs::path(out_dir) / "state_post_prefill.bin", std::ios::binary);
         sf.write(reinterpret_cast<const char *>(st.data()), static_cast<std::streamsize>(written));
-        std::fprintf(stderr, "argus_diff_diag: state_post_prefill bytes=%zu\n", written);
+        std::fprintf(stderr, "llama_oracle_diff_diag: state_post_prefill bytes=%zu\n", written);
     }
 
     std::vector<int32_t> gen_ids;
@@ -401,7 +401,7 @@ int main(int argc, char ** argv) {
         }
         idf << "\n" << gen_text << "\n";
     }
-    std::fprintf(stderr, "argus_diff_diag: DONE (%zu tokens)\n", gen_ids.size());
+    std::fprintf(stderr, "llama_oracle_diff_diag: DONE (%zu tokens)\n", gen_ids.size());
 
     llama_free(ctx);
     llama_model_free(model);

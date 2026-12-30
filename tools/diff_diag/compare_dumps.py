@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare two `argus_diff_diag` dump directories at logit, state, and layer-tensor granularity.
+"""Compare two `llama_oracle_diff_diag` dump directories at logit, state, and layer-tensor granularity.
 
 Usage:
     python3 tools/diff_diag/compare_dumps.py <dir_a> <dir_b> [--layers 40]
@@ -128,7 +128,7 @@ def compare_layers(dir_a: Path, dir_b: Path, max_layer: int) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Differential comparison of two argus_diff_diag dumps.")
+    ap = argparse.ArgumentParser(description="Differential comparison of two llama_oracle_diff_diag dumps.")
     ap.add_argument("dir_a", type=Path)
     ap.add_argument("dir_b", type=Path)
     ap.add_argument("--layers", type=int, default=40)

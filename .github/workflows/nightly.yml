@@ -98,25 +98,37 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential cmake git ca-certificates pkg-config libssl-dev
-      - name: Fetch pinned llama.cpp & apply argus.patch
+      - name: Fetch unmodified isolated GGML substrate (zero libllama, zero patches)
         run: |
-          git init -q llama.cpp
-          git -C llama.cpp remote add origin https://github.com/ggml-org/llama.cpp.git
-          git -C llama.cpp fetch -q --depth 1 origin "$LLAMA_CPP_REV"
-          git -C llama.cpp checkout -q FETCH_HEAD
-          git -C llama.cpp apply "$GITHUB_WORKSPACE/integrations/llama.cpp/argus.patch"
-      - name: Compile-check ROCm/HIP gfx942;gfx1100 (compile-only; runtime HW NOT TESTED here)
+          git init -q ggml-substrate
+          git -C ggml-substrate remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C ggml-substrate fetch -q --depth 1 origin "$LLAMA_CPP_REV"
+          git -C ggml-substrate checkout -q FETCH_HEAD
+          rm -rf ggml-substrate/src ggml-substrate/include ggml-substrate/common ggml-substrate/tools ggml-substrate/examples
+      - name: Compile-check native GGML ROCm/HIP plugin gfx942;gfx1100 (compile-only; runtime HW NOT TESTED here)
         env:
           ROCM_PATH: /opt/rocm
         run: |
-          cmake -S llama.cpp -B llama.cpp/build-rocm -DCMAKE_BUILD_TYPE=Release \
+          set -euo pipefail
+          cmake -S engine/cmake/ggml_substrate -B ggml-substrate/build-rocm \
+            -DZWAAN_GGML_SRC_DIR="$PWD/ggml-substrate/ggml" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
             -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang \
             -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
             -DGGML_HIP=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_OPENMP=OFF \
             -DGPU_TARGETS="gfx942;gfx1100" \
             -DAMDGPU_TARGETS="gfx942;gfx1100" \
             -DCMAKE_HIP_ARCHITECTURES="gfx942;gfx1100" \
             -DGGML_CUDA_FA_QUANTS="q4_0-q4_0;f16-f16" \
-            -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF \
-            -DLLAMA_CURL=OFF -DARGUS_CORE_DIR="$GITHUB_WORKSPACE/argus_cache/csrc"
-          cmake --build llama.cpp/build-rocm --target llama-server -j4
+            -DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX512=OFF
+          cmake --build ggml-substrate/build-rocm -j4
+          HIP_SO="$(find ggml-substrate/build-rocm -name 'libggml-hip.so' | head -n1)"
+          test -n "$HIP_SO" && test -f "$HIP_SO"
+          if readelf -d "$HIP_SO" | grep -q 'libllama'; then
+            echo "ERROR: libggml-hip.so must not depend on libllama" >&2
+            exit 1
+          fi
+          echo "PASS: native GGML ROCm/HIP plugin compiled cleanly ($HIP_SO; zero libllama, zero patches)"

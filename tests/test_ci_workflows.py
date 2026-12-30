@@ -45,7 +45,7 @@ def _run_ci_gate(**overrides: str) -> subprocess.CompletedProcess[str]:
         "RES_RUST": "success",
         "RES_NATIVE": "success",
         "RES_WHEEL": "success",
-        "RES_PATCH": "success",
+        "RES_ORACLE": "success",
         "RES_VULKAN": "success",
         "RES_DEPREV": "success",
     }
@@ -63,9 +63,9 @@ def _run_ci_gate(**overrides: str) -> subprocess.CompletedProcess[str]:
 
 def test_ci_gate_passes_when_all_required_succeed_and_conditionals_succeed_or_skip():
     assert _run_ci_gate().returncode == 0
-    assert _run_ci_gate(RES_PATCH="skipped", RES_VULKAN="skipped").returncode == 0
+    assert _run_ci_gate(RES_ORACLE="skipped", RES_VULKAN="skipped").returncode == 0
     assert _run_ci_gate(RES_DEPREV="skipped").returncode == 0
-    assert _run_ci_gate(RES_PATCH="skipped", RES_VULKAN="skipped", RES_DEPREV="skipped").returncode == 0
+    assert _run_ci_gate(RES_ORACLE="skipped", RES_VULKAN="skipped", RES_DEPREV="skipped").returncode == 0
 
 
 @pytest.mark.parametrize("req_var", ["RES_PY", "RES_ABI", "RES_RUST", "RES_NATIVE", "RES_WHEEL"])
@@ -88,7 +88,7 @@ def test_ci_gate_docs_only_fast_path_and_fail_closed_guards():
                 RES_RUST="skipped",
                 RES_NATIVE="skipped",
                 RES_WHEEL="skipped",
-                RES_PATCH="skipped",
+                RES_ORACLE="skipped",
                 RES_VULKAN="skipped",
             ).returncode
             == 0
@@ -117,7 +117,7 @@ def test_ci_gate_docs_only_fast_path_and_fail_closed_guards():
         assert _run_ci_gate(EVENT_NAME="pull_request", DOCS_ONLY=bad_docs_flag, RES_RUST="skipped").returncode != 0
 
 
-@pytest.mark.parametrize("opt_var", ["RES_PATCH", "RES_VULKAN", "RES_DEPREV"])
+@pytest.mark.parametrize("opt_var", ["RES_ORACLE", "RES_VULKAN", "RES_DEPREV"])
 @pytest.mark.parametrize("bad_status", ["failure", "cancelled"])
 def test_ci_gate_fails_on_conditional_job_failure_or_cancel(opt_var: str, bad_status: str):
     res = _run_ci_gate(**{opt_var: bad_status})
@@ -577,4 +577,33 @@ def test_sanitizer_source_lists_stay_synced_with_engine_cmake():
     assert "./build-asan/test_zwaan_paged_kv" in nightly_text
     assert "ASAN_OPTIONS=detect_leaks=1" in nightly_text
     assert "UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1" in nightly_text
+
+
+def test_workflows_zero_argus_patch_and_native_vulkan_rocm_substrate():
+    forbidden = ("argus.patch", "argus_cache/csrc", "ARGUS_CORE_DIR")
+    for wf in sorted(WORKFLOWS_DIR.glob("*.yml")):
+        text = wf.read_text(encoding="utf-8")
+        for tok in forbidden:
+            assert tok not in text, f"{wf.name} must not reference retired legacy token {tok!r}"
+
+    ci_data = yaml.safe_load((WORKFLOWS_DIR / "ci.yml").read_text(encoding="utf-8"))
+    assert "llama-cpp-patch-build" not in ci_data["jobs"]
+    assert "llama-oracle-compile" in ci_data["jobs"]
+    oracle_txt = "\n".join(str(s.get("run", "")) for s in ci_data["jobs"]["llama-oracle-compile"]["steps"])
+    assert "llama_oracle_diff_diag.cpp" in oracle_txt
+    assert "llama_oracle_tokenize.cpp" in oracle_txt
+    assert "llama_oracle_trace.cpp" in oracle_txt
+    assert "git apply" not in oracle_txt
+
+    vk_txt = "\n".join(str(s.get("run", "")) for s in ci_data["jobs"]["vulkan-compile"]["steps"])
+    assert "cmake -S engine/cmake/ggml_substrate" in vk_txt
+    assert "-DGGML_VULKAN=ON" in vk_txt
+    assert "libggml-vulkan.so" in vk_txt
+
+    nightly_data = yaml.safe_load((WORKFLOWS_DIR / "nightly.yml").read_text(encoding="utf-8"))
+    rocm_txt = "\n".join(str(s.get("run", "")) for s in nightly_data["jobs"]["rocm-compile-only"]["steps"])
+    assert "cmake -S engine/cmake/ggml_substrate" in rocm_txt
+    assert "-DGGML_HIP=ON" in rocm_txt
+    assert "libggml-hip.so" in rocm_txt
+
 

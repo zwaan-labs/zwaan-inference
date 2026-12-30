@@ -1,4 +1,4 @@
-"""Optional pure-stdlib ctypes wrapper for unified `libzwaan_native_ext` (48 symbols)."""
+"""Optional pure-stdlib ctypes wrapper binding 48 Python-exposed symbols from the 57-symbol `libzwaan_native_ext` C99 ABI."""
 
 from __future__ import annotations
 
@@ -213,7 +213,7 @@ def is_available(explicit_path: Optional[Union[str, Path]] = None) -> bool:
 
 
 def load_extension_library(explicit_path: Optional[Union[str, Path]] = None) -> ZwaanExtLibrary:
-    """Load `libzwaan_native_ext` and bind all 48 C99 symbols."""
+    """Load `libzwaan_native_ext` and bind the 48 Python-exposed symbols (of 57 exported C99 ABI symbols)."""
     path = ext_library_path(explicit_path)
     if path is None or not path.is_file():
         raise FileNotFoundError(

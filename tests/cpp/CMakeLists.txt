@@ -37,6 +37,11 @@ zwaan_add_native_cpp_test(test_zwaan_z10b_d04_d10 "${ZWAAN_REPO_ROOT}/tests/cpp/
 # [Z10F-NATIVE-BEGIN]
 zwaan_add_native_cpp_test(test_zwaan_z10f_adaptive_serving "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z10f_adaptive_serving.cpp")
 zwaan_add_native_cpp_test(test_zwaan_r1_policy_parity_vectors "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_r1_policy_parity_vectors.cpp")
+zwaan_add_native_cpp_test(test_zwaan_r2_policy_concurrency "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_r2_policy_concurrency.cpp")
+target_link_libraries(test_zwaan_r2_policy_concurrency PRIVATE zwaan_native_engine)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_zwaan_r2_policy_concurrency PRIVATE pthread)
+endif()
 # [Z10F-NATIVE-END]
 zwaan_add_native_cpp_test(test_zwaan_repack_loader "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_repack_loader.cpp")
 target_include_directories(test_zwaan_repack_loader PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

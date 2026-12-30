@@ -203,18 +203,49 @@ PleMemoryFootprint compute_ple_memory_footprint(
         uint64_t                        non_ple_ram_bytes,
         uint64_t                        moe_expert_ram_bytes,
         uint64_t                        explicit_cache_budget_bytes) {
+    zwaan_policy_host_mem_c_t hm{};
+    hm.mem_total_bytes            = host_mem.mem_total_bytes;
+    hm.mem_free_bytes             = host_mem.mem_free_bytes;
+    hm.mem_available_bytes        = host_mem.mem_available_bytes;
+    hm.file_cached_bytes          = host_mem.file_cached_bytes;
+    hm.swap_total_bytes           = host_mem.swap_total_bytes;
+    hm.swap_free_bytes            = host_mem.swap_free_bytes;
+    hm.swap_breakdown_available   = host_mem.swap_breakdown_available ? 1u : 0u;
+    hm.zram_swap_total_bytes      = host_mem.zram_swap_total_bytes;
+    hm.zram_swap_free_bytes       = host_mem.zram_swap_free_bytes;
+    hm.zram_compr_bytes           = host_mem.zram_compr_bytes;
+    hm.disk_swap_total_bytes      = host_mem.disk_swap_total_bytes;
+    hm.disk_swap_free_bytes       = host_mem.disk_swap_free_bytes;
+    hm.proc_vmswap_bytes          = host_mem.proc_vmswap_bytes;
+    hm.cgroup_limit_bytes         = host_mem.cgroup_limit_bytes;
+    hm.cgroup_current_bytes       = host_mem.cgroup_current_bytes;
+    hm.cgroup_inactive_file_bytes = host_mem.cgroup_inactive_file_bytes;
+    hm.win_commit_limit_bytes     = host_mem.win_commit_limit_bytes;
+    hm.win_commit_avail_bytes     = host_mem.win_commit_avail_bytes;
+    hm.darwin_pressure_level      = host_mem.darwin_pressure_level;
+    hm.psi_some_avg10             = host_mem.psi_some_avg10;
+    hm.psi_full_avg10             = host_mem.psi_full_avg10;
+    hm.psi_available              = host_mem.psi_available ? 1u : 0u;
+
+    zwaan_policy_ple_footprint_c_t fp{};
     PleMemoryFootprint out{};
-    out.ple_table_bytes = ple_table_bytes;
-    out.non_ple_ram_bytes = non_ple_ram_bytes;
-    out.moe_expert_ram_bytes = moe_expert_ram_bytes;
-    out.decision = select_ple_residency_policy(
-        host_mem, ple_table_bytes, non_ple_ram_bytes, moe_expert_ram_bytes, explicit_cache_budget_bytes);
-    const uint64_t non_ple_total = sat_add_u64(non_ple_ram_bytes, moe_expert_ram_bytes);
-    out.ram_required_resident_bytes = sat_add_u64(non_ple_total, ple_table_bytes);
-    out.ram_required_storage_bytes = sat_add_u64(non_ple_total, out.decision.cache_budget_bytes);
-    out.effective_ram_required_bytes = (out.decision.policy == PleResidencyPolicy::RamResident)
-        ? out.ram_required_resident_bytes
-        : out.ram_required_storage_bytes;
+    if (zwaan_internal_compute_ple_memory_footprint(
+            &hm, ple_table_bytes, non_ple_ram_bytes, moe_expert_ram_bytes,
+            explicit_cache_budget_bytes, &fp) == 0) {
+        out.decision.policy = (fp.policy == 0)
+            ? PleResidencyPolicy::RamResident
+            : PleResidencyPolicy::StorageBackedBoundedCache;
+        out.decision.os_reserve_bytes   = fp.os_reserve_bytes;
+        out.decision.spare_ram_bytes    = fp.spare_ram_bytes;
+        out.decision.cache_budget_bytes = fp.cache_budget_bytes;
+        out.decision.reason             = fp.reason ? fp.reason : "unknown";
+        out.ple_table_bytes             = fp.ple_table_bytes;
+        out.non_ple_ram_bytes           = fp.non_ple_ram_bytes;
+        out.moe_expert_ram_bytes        = fp.moe_expert_ram_bytes;
+        out.ram_required_resident_bytes = fp.ram_required_resident_bytes;
+        out.ram_required_storage_bytes  = fp.ram_required_storage_bytes;
+        out.effective_ram_required_bytes = fp.effective_ram_required_bytes;
+    }
     return out;
 }
 

@@ -111,7 +111,7 @@ def test_live_python_ctypes_policy_abi_and_invalid_backend_semantics(
     monkeypatch.setenv("ZWAAN_CPU_TP_POLL", "17")
     eff = core.zwaan_internal_policy_defaults()
     assert core.zwaan_internal_policy_resolve_effective(ctypes.byref(eff)) == 0
-    assert eff.policy_source == 0
+    assert eff.policy_source == 1
     assert eff.cpu_tp_poll == 17
     assert eff.device_backend == b"bogus_backend_r1"
 
@@ -140,6 +140,6 @@ def test_live_python_ctypes_policy_abi_and_invalid_backend_semantics(
 
     eff3 = core.zwaan_internal_policy_defaults()
     assert core.zwaan_internal_policy_resolve_effective(ctypes.byref(eff3)) == 0
-    assert eff3.policy_source == 0
+    assert eff3.policy_source == 1
     assert eff3.cpu_tp_poll == 17
     assert eff3.device_backend == b"bogus_backend_r1"

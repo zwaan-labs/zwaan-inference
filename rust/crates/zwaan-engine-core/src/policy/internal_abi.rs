@@ -5,7 +5,6 @@
 use std::ffi::c_char;
 
 pub const ZWAAN_INTERNAL_POLICY_ABI_VERSION: u32 = 1;
-pub const ZWAAN_POLICY_SOURCE_ENV_TRANSITIONAL: u32 = 0;
 pub const ZWAAN_POLICY_SOURCE_RUST_CANONICAL: u32 = 1;
 
 pub const ZWAAN_POLICY_TRISTATE_UNSET: u8 = 0;
@@ -68,7 +67,7 @@ impl Default for ZwaanInternalPolicyV1 {
         Self {
             struct_size: std::mem::size_of::<Self>() as u32,
             abi_version: ZWAAN_INTERNAL_POLICY_ABI_VERSION,
-            policy_source: ZWAAN_POLICY_SOURCE_ENV_TRANSITIONAL,
+            policy_source: ZWAAN_POLICY_SOURCE_RUST_CANONICAL,
             _pad0: 0,
             ple_cache_bytes: 0,
             glm_rust_max_slab_bytes: 0,

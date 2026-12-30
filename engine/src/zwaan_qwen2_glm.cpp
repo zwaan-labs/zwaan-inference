@@ -43,33 +43,6 @@ inline uint64_t sat_mul_u64_qglm(uint64_t a, uint64_t b) {
     return checked_mul_u64_qglm(a, b, out) ? out : std::numeric_limits<uint64_t>::max();
 }
 
-uint64_t estimate_glm_sched_ws_bytes(
-        const ModelArchDesc & arch,
-        int32_t               n_ubatch,
-        int32_t               est_max_kv,
-        int32_t               n_seq_max,
-        bool                  use_flash_attn) {
-    const uint64_t ub    = static_cast<uint64_t>(std::max<int32_t>(1, n_ubatch));
-    const uint64_t nkv   = static_cast<uint64_t>(std::max<int32_t>(256, est_max_kv));
-    const uint64_t seqs  = static_cast<uint64_t>(std::max<int32_t>(1, n_seq_max));
-    const uint64_t embd  = static_cast<uint64_t>(std::max<int64_t>(1, arch.n_embd));
-    const uint64_t head  = static_cast<uint64_t>(std::max<int64_t>(1, arch.n_head));
-    const uint64_t vocab = static_cast<uint64_t>(std::max<int64_t>(1, arch.n_vocab));
-    const uint64_t hd_k  = static_cast<uint64_t>(std::max<int64_t>(1, arch.head_dim_k));
-    const uint64_t hd_v  = static_cast<uint64_t>(std::max<int64_t>(1, arch.head_dim_v));
-    const uint64_t ff    = static_cast<uint64_t>(std::max<int64_t>(arch.n_embd * 4, arch.n_ff));
-
-    uint64_t ws = 1ULL << 20;
-    ws = sat_add_u64_qglm(ws, sat_mul_u64_qglm(sat_mul_u64_qglm(embd, ub), 16ULL));
-    ws = sat_add_u64_qglm(ws, sat_mul_u64_qglm(sat_mul_u64_qglm(ff, ub), 8ULL));
-    ws = sat_add_u64_qglm(ws, sat_mul_u64_qglm(sat_mul_u64_qglm(vocab, seqs), 4ULL));
-    ws = sat_add_u64_qglm(ws, sat_mul_u64_qglm(sat_mul_u64_qglm(head, std::max(hd_k, hd_v)), sat_mul_u64_qglm(ub, 8ULL)));
-    if (!use_flash_attn) {
-        ws = sat_add_u64_qglm(ws, sat_mul_u64_qglm(sat_mul_u64_qglm(head, nkv), sat_mul_u64_qglm(ub, 4ULL)));
-    }
-    return align_up_u64_qglm(ws, 4096u);
-}
-
 } // namespace
 
 bool Qwen2Runner::try_prepare_glm_bipolar_slab(
@@ -157,51 +130,36 @@ bool Qwen2Runner::try_prepare_glm_bipolar_slab(
     }
 
     const uint32_t base_kv_blocks = std::max<uint32_t>(1u, gpu_dev ? pcfg.gpu_blocks : pcfg.host_blocks);
-    const uint32_t env_res = pol.glm_kv_reserve_min_chunks;
-    const uint32_t kv_min_blocks = std::min<uint32_t>(
-        base_kv_blocks,
-        (gcfg.kv_reserved_min_chunks > 0) ? gcfg.kv_reserved_min_chunks :
-        ((env_res > 0) ? env_res : std::min<uint32_t>(base_kv_blocks, 4u)));
-    const uint32_t ec_cap_hint = (cfg_.expert_cache.max_slots_cap > 0)
-        ? std::min<uint32_t>(grp.total_experts, cfg_.expert_cache.max_slots_cap)
-        : grp.total_experts;
-    if (ec_cap_hint == 0) {
-        glm_admission_reason_ = "no_ec_slots_requested";
-        return false;
-    }
-
-    uint64_t kv_base_bytes = 0, ec_want_bytes = 0, kv_min_bytes = 0;
-    if (!checked_mul_u64_qglm(base_kv_blocks, out_kv_plan.block_bytes, kv_base_bytes) ||
-        !checked_mul_u64_qglm(ec_cap_hint, probe_frame.ec_slot_bytes, ec_want_bytes) ||
-        !checked_mul_u64_qglm(kv_min_blocks, out_kv_plan.block_bytes, kv_min_bytes)) {
-        glm_admission_reason_ = "bipolar_size_overflow";
-        return false;
-    }
+    const uint32_t eff_kv_min_chunks = (gcfg.kv_reserved_min_chunks > 0)
+        ? gcfg.kv_reserved_min_chunks : pol.glm_kv_reserve_min_chunks;
 
     const uint64_t rough_tail = align_up_u64_qglm(
         std::max(out_kv_plan.row_stride_bytes, probe_frame.max_off_in_frame) +
         std::max(out_kv_plan.tail_pad_bytes, probe_frame.tail_pad_bytes),
         eff_align);
+    const uint32_t ec_cap_hint = (cfg_.expert_cache.max_slots_cap > 0)
+        ? std::min<uint32_t>(grp.total_experts, cfg_.expert_cache.max_slots_cap)
+        : grp.total_experts;
     const uint64_t rough_scale = grp.key.has_ds
         ? align_up_u64_qglm(static_cast<uint64_t>(ec_cap_hint) * grp.key.ds_stride, eff_align)
         : 0u;
-    uint64_t budget_bytes = sat_add_u64_qglm(sat_add_u64_qglm(kv_base_bytes, ec_want_bytes),
-                                             sat_add_u64_qglm(rough_tail, rough_scale));
-    if (gcfg.max_slab_bytes > 0) {
-        budget_bytes = std::min(budget_bytes, gcfg.max_slab_bytes);
-    }
-    const bool use_rust_glm_plan = (pol.policy_source == ZWAAN_POLICY_SOURCE_RUST_CANONICAL) &&
-                                   (pol.glm_has_rust_budget_plan != 0u);
+
+    uint64_t eff_max_slab = gcfg.max_slab_bytes;
+    const bool use_rust_glm_plan = (pol.glm_has_rust_budget_plan != 0u);
     if (use_rust_glm_plan && pol.glm_rust_max_slab_bytes > 0u) {
-        budget_bytes = std::min(budget_bytes, pol.glm_rust_max_slab_bytes);
+        eff_max_slab = (eff_max_slab > 0u)
+            ? std::min(eff_max_slab, pol.glm_rust_max_slab_bytes)
+            : pol.glm_rust_max_slab_bytes;
     }
-    // TRANSITIONAL R1->R2 FALLBACK (requires R2 Rust staticlib to remove): local VRAM safety bound.
+
+    uint64_t avail_free_vram = 0;
+    uint64_t reserved_vram = 0;
     if (gpu_dev || gcfg.simulated_free_vram_bytes_for_test > 0) {
         size_t free_vram = 0, total_vram = 0;
         if (gpu_dev) {
             ggml_backend_dev_memory(gpu_dev, &free_vram, &total_vram);
         }
-        const uint64_t avail_free_vram = (gcfg.simulated_free_vram_bytes_for_test > 0)
+        avail_free_vram = (gcfg.simulated_free_vram_bytes_for_test > 0)
             ? gcfg.simulated_free_vram_bytes_for_test
             : static_cast<uint64_t>(free_vram);
         const uint64_t eff_total_vram = (total_vram > 0)
@@ -213,8 +171,10 @@ bool Qwen2Runner::try_prepare_glm_bipolar_slab(
             sat_mul_u64_qglm(base_kv_blocks, std::max<uint32_t>(1u, pcfg.block_size)),
             static_cast<uint64_t>(std::max<int32_t>(cfg_.n_ctx, 256)));
         const int32_t est_max_kv = static_cast<int32_t>(std::min<uint64_t>(kv_rows_hint, 0x7FFFFFFFu));
-        const uint64_t sched_ws_est = estimate_glm_sched_ws_bytes(
-            model_->arch(), cfg_.n_ubatch, est_max_kv, cfg_.n_seq_max, use_flash_attn_);
+        const uint64_t sched_ws_est = zwaan_internal_estimate_glm_sched_ws(
+            model_->arch().n_embd, model_->arch().n_head, model_->arch().n_vocab,
+            model_->arch().head_dim_k, model_->arch().head_dim_v, model_->arch().n_ff,
+            cfg_.n_ubatch, est_max_kv, cfg_.n_seq_max, use_flash_attn_ ? 1u : 0u);
         const uint64_t split_est_ws = is_hybrid_
             ? MoESplitHybridExecutor::estimate_vram_bytes(*model_, est_max_kv, use_flash_attn_)
             : MoESplitDecodeExecutor::estimate_vram_bytes(*model_, est_max_kv, est_max_kv, use_flash_attn_);
@@ -227,38 +187,49 @@ bool Qwen2Runner::try_prepare_glm_bipolar_slab(
                 recurrent_est = sat_add_u64_qglm(recurrent_est, cfg_.recurrent_max_checkpoint_bytes);
             }
         }
-        uint64_t reserved = sat_add_u64_qglm(vram_res, rt_margin);
-        reserved = sat_add_u64_qglm(reserved, cfg_.expert_cache.extra_ws_reserved_bytes);
-        reserved = sat_add_u64_qglm(reserved, sched_ws_est);
-        reserved = sat_add_u64_qglm(reserved, split_est_ws);
-        reserved = sat_add_u64_qglm(reserved, recurrent_est);
-        if (avail_free_vram <= reserved) {
-            glm_admission_reason_ = "insufficient_vram_for_bipolar_slab";
-            return false;
-        }
-        const uint64_t gross = avail_free_vram - reserved;
-        const double ov = std::clamp(cfg_.expert_cache.alloc_overhead_frac, 0.0, 0.50);
-        const uint64_t net = static_cast<uint64_t>(std::floor(static_cast<double>(gross) * (1.0 - ov)));
-        budget_bytes = std::min(budget_bytes, net);
+        reserved_vram = sat_add_u64_qglm(vram_res, rt_margin);
+        reserved_vram = sat_add_u64_qglm(reserved_vram, cfg_.expert_cache.extra_ws_reserved_bytes);
+        reserved_vram = sat_add_u64_qglm(reserved_vram, sched_ws_est);
+        reserved_vram = sat_add_u64_qglm(reserved_vram, split_est_ws);
+        reserved_vram = sat_add_u64_qglm(reserved_vram, recurrent_est);
     }
-    if (budget_bytes <= rough_tail + rough_scale + kv_min_bytes) {
-        glm_admission_reason_ = "bipolar_budget_below_minimum";
+
+    zwaan_policy_glm_bipolar_input_c_t gi{};
+    gi.requested                = 1u;
+    gi.has_kv                   = has_kv_ ? 1u : 0u;
+    gi.paged_kv                 = cfg_.paged_kv ? 1u : 0u;
+    gi.is_z10f_hybrid           = is_z10f_hybrid_ ? 1u : 0u;
+    gi.is_uma                   = (gpu_dev && zwaan_backend_is_uma(gpu_dev)) ? 1u : 0u;
+    gi.on_gpu                   = gpu_dev ? 1u : 0u;
+    gi.kv_offload               = cfg_.kv_offload ? 1u : 0u;
+    gi.allow_host_slab_fallback = gcfg.allow_host_slab_fallback ? 1u : 0u;
+    gi.expert_cache_enabled     = (cfg_.expert_cache.mode != ExpertCacheMode::Off) ? 1u : 0u;
+    gi.moe_enabled              = (model_ && model_->arch().moe.enabled) ? 1u : 0u;
+    gi.ec_group_count           = static_cast<uint64_t>(ec_groups.size());
+    gi.base_kv_blocks           = base_kv_blocks;
+    gi.kv_reserved_min_chunks   = eff_kv_min_chunks;
+    gi.kv_block_bytes           = out_kv_plan.block_bytes;
+    gi.ec_total_experts         = grp.total_experts;
+    gi.ec_max_slots_cap         = cfg_.expert_cache.max_slots_cap;
+    gi.ec_slot_bytes            = probe_frame.ec_slot_bytes;
+    gi.align_lcm                = probe_frame.align_lcm;
+    gi.rough_tail_bytes         = rough_tail;
+    gi.rough_scale_bytes        = rough_scale;
+    gi.max_slab_bytes           = eff_max_slab;
+    gi.avail_free_vram_bytes    = avail_free_vram;
+    gi.reserved_vram_bytes      = reserved_vram;
+    gi.alloc_overhead_frac      = cfg_.expert_cache.alloc_overhead_frac;
+
+    zwaan_policy_glm_bipolar_plan_c_t gplan{};
+    if (zwaan_internal_plan_glm_bipolar(&gi, &gplan) != 0 || gplan.admitted == 0u) {
+        glm_admission_reason_ = gplan.reason ? gplan.reason : "bipolar_budget_below_minimum";
         return false;
     }
 
-    const uint64_t usable_for_shared = budget_bytes - rough_tail - rough_scale;
-    const uint64_t max_shared = align_up_u64_qglm(usable_for_shared, probe_frame.align_lcm);
-    uint64_t shared_bytes = (max_shared > usable_for_shared && max_shared >= probe_frame.align_lcm)
-        ? (max_shared - probe_frame.align_lcm) : max_shared;
-    if (shared_bytes < kv_min_bytes + probe_frame.ec_slot_bytes) {
-        glm_admission_reason_ = "bipolar_budget_below_minimum";
-        return false;
-    }
-
-    const uint64_t max_ec_by_shared = shared_bytes / probe_frame.ec_slot_bytes;
-    uint32_t max_ec_slots = static_cast<uint32_t>(std::min<uint64_t>(ec_cap_hint, max_ec_by_shared));
-    uint32_t max_kv_blocks = static_cast<uint32_t>(
-        std::min<uint64_t>(shared_bytes / out_kv_plan.block_bytes, 0x7FFFFFFFu));
+    const uint64_t shared_bytes = gplan.shared_bytes;
+    const uint32_t kv_min_blocks = gplan.kv_reserved_min_blocks;
+    const uint32_t max_ec_slots = gplan.max_ec_slots;
+    uint32_t max_kv_blocks = gplan.max_kv_blocks;
     if (use_rust_glm_plan && pol.glm_rust_max_kv_blocks > 0u) {
         max_kv_blocks = std::min(max_kv_blocks, pol.glm_rust_max_kv_blocks);
     }
@@ -283,7 +254,12 @@ bool Qwen2Runner::try_prepare_glm_bipolar_slab(
         return false;
     }
 
-    uint32_t init_ec_slots = max_ec_slots;
+    uint64_t kv_base_bytes = 0;
+    if (!checked_mul_u64_qglm(base_kv_blocks, out_kv_plan.block_bytes, kv_base_bytes)) {
+        glm_admission_reason_ = "bipolar_size_overflow";
+        return false;
+    }
+    uint32_t init_ec_slots = gplan.init_ec_slots;
     if (shared_bytes > kv_base_bytes) {
         init_ec_slots = std::min<uint32_t>(
             max_ec_slots,

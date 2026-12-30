@@ -1,14 +1,16 @@
 //! Canonical KV/QSA memory estimation and PLE residency policy
-//! (mirroring `engine/src/zwaan_memory_estimate.cpp` and `zwaan_ple_cache.cpp`).
+//! (single owner across Rust and C++ engine).
 
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-use super::engram_budget::{HostMemorySnapshot, HostPressureLevel, PleResidencyPolicy};
+use super::host_mem::{HostMemorySnapshot, HostPressureLevel, PleResidencyPolicy};
 
 pub const DEFAULT_MIN_PLE_CACHE_BYTES: u64 = 64u64 << 20;
 pub const DEFAULT_MAX_PLE_CACHE_BYTES: u64 = 512u64 << 20;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct KvLayerSpec {
     pub is_recurrent: bool,
     pub kv_source_layer: i32,
@@ -22,7 +24,7 @@ fn sat_ceil_div(val: u64, div: u64) -> u64 {
         return 0;
     }
     let q = val / div;
-    if val.is_multiple_of(div) {
+    if val % div == 0 {
         q
     } else {
         q.saturating_add(1)
@@ -81,7 +83,8 @@ pub fn estimate_qsa_kpool_bytes(
     total
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct PleResidencyDecision {
     pub policy: PleResidencyPolicy,
     pub os_reserve_bytes: u64,
@@ -177,7 +180,8 @@ pub fn select_ple_residency_policy(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize))]
 pub struct PleMemoryFootprint {
     pub decision: PleResidencyDecision,
     pub ple_table_bytes: u64,

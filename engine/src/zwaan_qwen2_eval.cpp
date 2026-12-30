@@ -281,7 +281,7 @@ ExecResult Qwen2Runner::eval_ubatch(
                 cached_auto_oo_tot_vram_  = static_cast<uint64_t>(tot_vram);
             }
         }
-        OpOffloadModelInput mi{};
+        zwaan_policy_op_offload_input_c_t mi{};
         mi.n_tokens                    = n_tokens;
         mi.n_moe_layers                = static_cast<int32_t>(arch.n_layers);
         mi.n_experts                   = static_cast<int32_t>(arch.moe.n_expert);
@@ -299,16 +299,19 @@ ExecResult Qwen2Runner::eval_ubatch(
         mi.pcie_h2d_rel_iqr            = hw_prof_.pcie_h2d_stats.rel_iqr;
         mi.cpu_moe_gflops_rel_iqr      = hw_prof_.cpu_moe_stats.rel_iqr;
         mi.gpu_moe_gflops_rel_iqr      = hw_prof_.gpu_moe_stats.rel_iqr;
-        mi.repack_active               = (model_->stats().repack_anon_bytes > 0);
-        mi.currently_enabled           = cur_op_offload_;
-        const OpOffloadDecision dec = estimate_op_offload(mi);
-        stats_.last_op_offload_reason = dec.reason;
+        mi.repack_active               = (model_->stats().repack_anon_bytes > 0) ? 1u : 0u;
+        mi.currently_enabled           = cur_op_offload_ ? 1u : 0u;
+        zwaan_policy_op_offload_decision_c_t dec{};
+        (void) zwaan_internal_estimate_op_offload(&mi, &dec);
+        const bool dec_enable = (dec.enable_offload != 0u);
+        const char * dec_reason = dec.reason ? dec.reason : "unset";
+        stats_.last_op_offload_reason = dec_reason;
         if (n_tokens > 1) {
-            stats_.last_prefill_op_offload_enabled = dec.enable_offload;
-            stats_.last_prefill_op_offload_reason  = dec.reason;
+            stats_.last_prefill_op_offload_enabled = dec_enable;
+            stats_.last_prefill_op_offload_reason  = dec_reason;
         }
-        if (dec.enable_offload != cur_op_offload_) {
-            if (recreate_sched(dec.enable_offload)) {
+        if (dec_enable != cur_op_offload_) {
+            if (recreate_sched(dec_enable)) {
                 stats_.op_offload_switches++;
                 if (gpu_backend_) { stats_.compute_workspace_gpu = ggml_backend_sched_get_buffer_size(sched_, gpu_backend_); }
                 stats_.compute_workspace_cpu = ggml_backend_sched_get_buffer_size(sched_, cpu_backend_);

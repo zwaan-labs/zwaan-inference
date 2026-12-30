@@ -1444,6 +1444,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+ "zwaan-engine-core",
 ]
 
 [[package]]

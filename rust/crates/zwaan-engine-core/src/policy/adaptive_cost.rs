@@ -1,9 +1,11 @@
 //! Canonical adaptive execution cost model & robust probe statistics
-//! (mirroring `engine/include_internal/zwaan_adaptive_exec.h`).
+//! (single owner across Rust and C++ engine).
 
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct RobustProbeStats {
     pub p25: f64,
     pub median: f64,
@@ -49,7 +51,8 @@ pub fn compute_robust_stats(samples: &[f64]) -> RobustProbeStats {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct OpOffloadModelInput {
     pub n_tokens: i32,
     pub n_moe_layers: i32,
@@ -102,7 +105,8 @@ impl Default for OpOffloadModelInput {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct OpOffloadDecision {
     pub enable_offload: bool,
     pub reason: &'static str,

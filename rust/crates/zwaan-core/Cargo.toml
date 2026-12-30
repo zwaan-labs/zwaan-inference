@@ -8,6 +8,7 @@ authors.workspace = true
 description = "Core GGUF layout parser, adaptive VRAM/RAM planner, Multi-LoRA verifier, config, and hardware telemetry for Zwaan Inference"
 
 [dependencies]
+zwaan-engine-core = { workspace = true, features = ["serde"] }
 libloading.workspace = true
 serde.workspace = true
 serde_json.workspace = true

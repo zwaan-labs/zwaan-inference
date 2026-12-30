@@ -27,18 +27,12 @@ use super::{
 
 const MIB: u64 = 1024 * 1024;
 
-// Canonical shared pressure thresholds synchronized 1:1 with `engine/include_internal/zwaan_admission.h` (Z10B-05).
-pub const PSI_SOME_ELEV_ENTER: f64 = 15.0;
-pub const PSI_SOME_ELEV_EXIT: f64 = 10.0;
-pub const PSI_FULL_ELEV_ENTER: f64 = 5.0;
-pub const PSI_FULL_ELEV_EXIT: f64 = 3.0;
-pub const PSI_SOME_CRIT_ENTER: f64 = 35.0;
-pub const PSI_SOME_CRIT_EXIT: f64 = 15.0;
-pub const PSI_FULL_CRIT_ENTER: f64 = 15.0;
-pub const PSI_FULL_CRIT_EXIT: f64 = 5.0;
-pub const RESERVE_ELEV_ENTER_RATIO: f64 = 0.25;
-pub const RESERVE_ELEV_EXIT_RATIO: f64 = 0.50;
-pub const RESERVE_CRIT_EXIT_RATIO: f64 = 0.25;
+// Canonical shared pressure thresholds owned by `zwaan-engine-core::policy::host_mem` (Z10B-05 / R2b).
+pub use zwaan_engine_core::policy::host_mem::{
+    PSI_FULL_CRIT_ENTER, PSI_FULL_CRIT_EXIT, PSI_FULL_ELEV_ENTER, PSI_FULL_ELEV_EXIT,
+    PSI_SOME_CRIT_ENTER, PSI_SOME_CRIT_EXIT, PSI_SOME_ELEV_ENTER, PSI_SOME_ELEV_EXIT,
+    RESERVE_CRIT_EXIT_RATIO, RESERVE_ELEV_ENTER_RATIO, RESERVE_ELEV_EXIT_RATIO,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ControllerConfig {

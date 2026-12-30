@@ -38,7 +38,6 @@ REQUIRED_MANIFEST_FILES = (
     "include/zwaan_mm.h",
     "include/zwaan_spec.h",
     "include/zwaan_diffusion.h",
-    "scripts/build_backend.sh",
     "tools/packaging/generate_sbom.py",
     "tools/packaging/verify_provenance.py",
     "tools/packaging/build_native_wheel.py",
@@ -206,6 +205,17 @@ def check_notice_and_licenses(repo_root: Path) -> list[str]:
                 errors.append(f"NOTICE missing required attribution token: {tok!r}")
     if (repo_root / REMOVED_PR33386_REL).exists():
         errors.append(f"Removed interim patch must not exist: {REMOVED_PR33386_REL}")
+    for retired_rel in (
+        "argus_cache",
+        "integrations/llama.cpp/argus.patch",
+        "engine/src/llama_ref_exec.cpp",
+        "engine/src/llama_ref_lifecycle.cpp",
+        "engine/src/llama_ref_internal.h",
+        "scripts/build_backend.sh",
+        "tests/test_native_libargus.py",
+    ):
+        if (repo_root / retired_rel).exists():
+            errors.append(f"Retired legacy surface must not exist (L2): {retired_rel}")
     wf_dir = repo_root / ".github" / "workflows"
     if wf_dir.is_dir():
         for wf in sorted(wf_dir.glob("*.yml")):

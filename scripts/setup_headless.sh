@@ -1,29 +1,28 @@
 #!/usr/bin/env bash
 # Headless Linux / Google Colab bootstrap for Zwaan Inference (zero systemd dependency).
-# Builds native Rust binaries (zwaan, zwaand) and the requested reference backend.
+# Builds native Rust binaries (zwaan, zwaand).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 
-BACKEND="${ZWAAN_BACKEND:-${ARGUS_BACKEND:-auto}}"
-PREFIX="${ZWAAN_PREFIX:-${ARGUS_PREFIX:-$HOME/.local}}"
-START_DAEMON="${ZWAAN_START_DAEMON:-${ARGUS_START_DAEMON:-0}}"
-PORT="${ZWAAN_PORT:-${ARGUS_PORT:-8899}}"
-HOST="${ZWAAN_HOST:-${ARGUS_HOST:-127.0.0.1}}"
+PREFIX="${ZWAAN_PREFIX:-$HOME/.local}"
+START_DAEMON="${ZWAAN_START_DAEMON:-0}"
+PORT="${ZWAAN_PORT:-8899}"
+HOST="${ZWAAN_HOST:-127.0.0.1}"
 
 usage() {
     cat <<EOF
-Usage: $0 [--backend auto|cpu|cuda|rocm|vulkan] [--start] [--port 8899] [--host 127.0.0.1]
+Usage: $0 [--start] [--port 8899] [--host 127.0.0.1]
 
-Builds Zwaan Rust binaries (zwaan, zwaand) and patched llama-server without systemd.
+Builds Zwaan Rust binaries (zwaan, zwaand) without systemd.
 Suitable for Google Colab, cloud VMs, and headless containers.
 EOF
 }
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --backend) BACKEND="$2"; shift 2 ;;
+        --backend) shift 2 ;;
         --start)   START_DAEMON=1; shift ;;
         --port)    PORT="$2"; shift 2 ;;
         --host)    HOST="$2"; shift 2 ;;
@@ -47,10 +46,6 @@ fi
 # 2. Build & install zwaan + zwaand (explicitly without systemd)
 echo "[zwaan-headless] Building Rust control plane (zwaan, zwaand)..."
 ZWAAN_INSTALL_BIN="$PREFIX/bin" "$SCRIPT_DIR/install_zwaan.sh"
-
-# 3. Build llama-server + reference adapter for the chosen backend
-echo "[zwaan-headless] Building reference llama.cpp backend (backend=$BACKEND)..."
-"$SCRIPT_DIR/build_backend.sh" "$BACKEND"
 
 export PATH="$PREFIX/bin:$PATH"
 export ZWAAN_REPO_ROOT="$REPO_ROOT"

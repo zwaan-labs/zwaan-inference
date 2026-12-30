@@ -231,7 +231,8 @@ void ExpertCache::maybe_schedule_lfu_promo(int32_t layer, int32_t expert_id, uin
         bool enqueued = false;
         {
             std::lock_guard<std::mutex> lk(promo_mu_);
-            if (cand_idx < in_flight_promo_.size() && in_flight_promo_[cand_idx]) {
+            if ((cand_idx < in_flight_promo_.size() && in_flight_promo_[cand_idx]) ||
+                lookup_[cand_idx].load(std::memory_order_acquire) >= 0) {
                 return;
             }
             while (!gs.free_slots.empty()) {

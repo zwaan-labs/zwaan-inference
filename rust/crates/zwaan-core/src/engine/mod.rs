@@ -178,6 +178,10 @@ impl NativeEngine {
         unsafe { (self.inner.syms.engine_abi_version)() }
     }
 
+    pub(crate) fn raw_ptr(&self) -> *mut ffi::zwaan_engine_t {
+        self.inner.raw.as_ptr()
+    }
+
     pub fn capabilities(&self) -> EngineResult<EngineCapabilities> {
         let mut caps = ffi::zwaan_engine_capabilities_t {
             struct_size: size_of::<ffi::zwaan_engine_capabilities_t>() as u32,

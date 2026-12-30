@@ -13,7 +13,7 @@ Implements Zwaan Inference's zero-`libllama` native runtime directly over unmodi
   - Runtime: `zwaan_arch_*.cpp`, `zwaan_qwen2_*.cpp`, `zwaan_kv_cache.cpp`, `zwaan_paged_kv_*.cpp`, `zwaan_expert_cache*.cpp`, `zwaan_moe_split_*.cpp`, `zwaan_recurrent_*.cpp`, `zwaan_sampling.cpp`, `zwaan_tokenizer*.cpp`, `zwaan_engram_*.cpp`, `zwaan_mgpu_*.cpp` *(synthetic-only)*.
   - Experimental opt-in: `zwaan_glm_*.cpp`, `zwaan_paged_kv_glm.cpp`, `zwaan_qwen2_glm.cpp`, `zwaan_spec_*.cpp`.
   - Public ABI facade: `zwaan_native_abi_{lifecycle,exec}.cpp`, `zwaan_ext_abi_*.cpp`.
-  - Optional legacy reference/compat (OFF by default): `llama_ref_*.cpp`, `argus_abi_compat.cpp`.
+  - Optional legacy reference oracle (OFF by default): `llama_ref_*.cpp`.
 - **`tests/`** — Internal engine tests wired when `-DZWAAN_BUILD_TESTS=ON`.
 
 ## Relationships

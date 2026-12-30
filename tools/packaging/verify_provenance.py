@@ -54,8 +54,6 @@ REQUIRED_MANIFEST_FILES = (
 REQUIRED_MANIFEST_EXCLUDES = (
     "argus_cache",
     "integrations",
-    "include/argus_engine.h",
-    "engine/src/argus_abi_compat.cpp",
     "engine/src/llama_ref_exec.cpp",
     "engine/src/llama_ref_lifecycle.cpp",
     "engine/src/llama_ref_internal.h",

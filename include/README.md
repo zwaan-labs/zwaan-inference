@@ -14,7 +14,6 @@ Defines Zwaan Inference's stable public C99 ABI boundary. Headers expose opaque 
 | `zwaan_mm.h` | `libzwaan_native_ext` | **`11` `ZWAAN_EXT_API`** | Optional additive extension |
 | `zwaan_spec.h` | `libzwaan_native_ext` | **`20` `ZWAAN_EXT_API`** | Optional additive extension |
 | `zwaan_diffusion.h` | `libzwaan_native_ext` | **`8` `ZWAAN_EXT_API`** | Optional additive extension |
-| `argus_engine.h` | Legacy compat only | — | Excluded from native-only source distributions (`MANIFEST.in`) |
 
 Total optional extension surface: **`57` `ZWAAN_EXT_API` symbols**. Product SemVer changes independently from `SOVERSION 1`.
 

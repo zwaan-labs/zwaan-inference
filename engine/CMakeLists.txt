@@ -11,7 +11,10 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 get_filename_component(ZWAAN_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 option(ZWAAN_BUILD_REFERENCE "Build optional legacy llama.cpp reference adapter libraries (oracle/transition only)" OFF)
-option(ZWAAN_BUILD_LEGACY_ARGUS_LIBS "Build legacy libargus_* compatibility shared libraries" OFF)
+option(ZWAAN_BUILD_LEGACY_ARGUS_LIBS "Retired in R5; setting ON fails closed" OFF)
+if(ZWAAN_BUILD_LEGACY_ARGUS_LIBS)
+    message(FATAL_ERROR "ZWAAN_BUILD_LEGACY_ARGUS_LIBS was retired in R5; migrate consumers to libzwaan_native_engine (include/zwaan_engine.h).")
+endif()
 option(ZWAAN_BUILD_TESTS "Build standalone C++ verification tests and benches with header dep tracking" OFF)
 option(ZWAAN_ENABLE_IO_URING "Enable optional Linux io_uring runtime probe for Engram/PLE I/O (zero liburing link dep)" OFF)
 
@@ -430,62 +433,6 @@ target_include_directories(zwaan_spec_objs
 )
 # [Z10F-W4-NATIVE-EXT-END]
 
-# ---------- Legacy ARGUS Compatibility Shared Libraries (transition) ----------
-
-if(ZWAAN_BUILD_LEGACY_ARGUS_LIBS)
-    message(DEPRECATION "ZWAAN_BUILD_LEGACY_ARGUS_LIBS=ON is deprecated and scheduled for removal in R5; migrate consumers to libzwaan_native_engine (zwaan_engine.h).")
-    add_library(argus_abi_compat_objs OBJECT
-        src/argus_abi_compat.cpp
-    )
-    target_compile_definitions(argus_abi_compat_objs PRIVATE ARGUS_ENGINE_BUILD=1 ZWAAN_ENGINE_BUILD=1)
-    target_compile_options(argus_abi_compat_objs PRIVATE -Wall -Wextra -fvisibility=hidden)
-    target_include_directories(argus_abi_compat_objs
-        PUBLIC
-            "${ZWAAN_REPO_ROOT}/include"
-    )
-
-    add_library(argus_native_core SHARED $<TARGET_OBJECTS:zwaan_native_core_objs>)
-    target_link_directories(argus_native_core PRIVATE "${ZWAAN_GGML_LIB_DIR}")
-    target_link_libraries(argus_native_core PRIVATE zwaan_engine_core_static ggml-base ${ZWAAN_RUST_SYS_LIBS} ${ZWAAN_PLATFORM_LIBS})
-    if(ZWAAN_ENGINE_CORE_BUILT_BY_CARGO)
-        add_dependencies(argus_native_core zwaan_engine_core_rust)
-    endif()
-    zwaan_hide_rust_staticlib_symbols(argus_native_core)
-    set_target_properties(argus_native_core PROPERTIES
-        VERSION ${ZWAAN_ABI_SO_VERSION}
-        SOVERSION ${ZWAAN_ABI_SOVERSION}
-        LIBRARY_OUTPUT_DIRECTORY "${ZWAAN_OUTPUT_DIR}"
-        BUILD_RPATH "$ORIGIN"
-        INSTALL_RPATH "$ORIGIN"
-    )
-
-    add_library(argus_native_runtime SHARED $<TARGET_OBJECTS:zwaan_native_runtime_objs>)
-    target_link_directories(argus_native_runtime PRIVATE "${ZWAAN_GGML_LIB_DIR}")
-    target_link_libraries(argus_native_runtime PUBLIC argus_native_core PRIVATE ggml ggml-base ${CMAKE_DL_LIBS})
-    set_target_properties(argus_native_runtime PROPERTIES
-        VERSION ${ZWAAN_ABI_SO_VERSION}
-        SOVERSION ${ZWAAN_ABI_SOVERSION}
-        LIBRARY_OUTPUT_DIRECTORY "${ZWAAN_OUTPUT_DIR}"
-        BUILD_RPATH "$ORIGIN"
-        INSTALL_RPATH "$ORIGIN"
-    )
-
-    add_library(argus_native_engine SHARED
-        $<TARGET_OBJECTS:zwaan_native_abi_objs>
-        $<TARGET_OBJECTS:argus_abi_compat_objs>
-    )
-    target_link_options(argus_native_engine PRIVATE -Wl,--allow-shlib-undefined)
-    target_link_directories(argus_native_engine PRIVATE "${ZWAAN_GGML_LIB_DIR}")
-    target_link_libraries(argus_native_engine PRIVATE argus_native_runtime argus_native_core ggml ggml-base ${CMAKE_DL_LIBS})
-    set_target_properties(argus_native_engine PROPERTIES
-        VERSION ${ZWAAN_ABI_SO_VERSION}
-        SOVERSION ${ZWAAN_ABI_SOVERSION}
-        LIBRARY_OUTPUT_DIRECTORY "${ZWAAN_OUTPUT_DIR}"
-        BUILD_RPATH "$ORIGIN"
-        INSTALL_RPATH "$ORIGIN"
-    )
-endif()
-
 # ---------- Optional Temporary Reference Adapter (llama.cpp) ----------
 
 if(ZWAAN_BUILD_REFERENCE)
@@ -524,23 +471,6 @@ if(ZWAAN_BUILD_REFERENCE)
         BUILD_RPATH "$ORIGIN"
         INSTALL_RPATH "$ORIGIN"
     )
-
-    if(ZWAAN_BUILD_LEGACY_ARGUS_LIBS)
-        add_library(argus_engine SHARED
-            $<TARGET_OBJECTS:zwaan_ref_objs>
-            $<TARGET_OBJECTS:argus_abi_compat_objs>
-        )
-        target_link_options(argus_engine PRIVATE -Wl,--allow-shlib-undefined)
-        target_link_directories(argus_engine PRIVATE "${ZWAAN_LLAMA_BIN}")
-        target_link_libraries(argus_engine PRIVATE llama ggml ggml-base)
-        set_target_properties(argus_engine PROPERTIES
-            VERSION ${ZWAAN_ABI_SO_VERSION}
-            SOVERSION ${ZWAAN_ABI_SOVERSION}
-            LIBRARY_OUTPUT_DIRECTORY "${ZWAAN_OUTPUT_DIR}"
-            BUILD_RPATH "$ORIGIN"
-            INSTALL_RPATH "$ORIGIN"
-        )
-    endif()
 endif()
 
 # [Z10F-W4-HYBRID-EXT-BEGIN]

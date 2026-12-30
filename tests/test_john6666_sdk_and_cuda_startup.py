@@ -153,3 +153,110 @@ def test_linux_discover_cuda_runtime_dirs_prefers_nvidia_wheels(
     assert dirs[0] == wheel_rt_lib
     assert dirs[1] == wheel_cb_lib
 
+
+def test_cuda_startup_diag_install_classification_glob_hazard_and_cuobjdump(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    sys.path.insert(0, str(REPO / "tools" / "validation"))
+    import cuda_startup_diag as cdiag
+
+    std = cdiag.classify_cuda_install(
+        {
+            "zwaan-inference": "0.1.0b6",
+            "zwaan-inference-cuda": "0.1.0b6",
+            "nvidia-cuda-runtime-cu12": "12.8.90",
+            "nvidia-cublas-cu12": "12.8.4.1",
+        }
+    )
+    assert std["install_mode"] == "standard_cuda_extra"
+
+    nodeps = cdiag.classify_cuda_install(
+        {
+            "zwaan-inference": "0.1.0b6",
+            "zwaan-inference-cuda": "0.1.0b6",
+            "nvidia-cuda-runtime-cu12": None,
+            "nvidia-cublas-cu12": None,
+        }
+    )
+    assert nodeps["install_mode"] == "cuda_plugin_without_cu12_deps"
+
+    cpu = cdiag.classify_cuda_install({"zwaan-inference": "0.1.1a1", "zwaan-inference-cuda": None})
+    assert cpu["install_mode"] == "cpu_only"
+
+    mixed_dir = tmp_path / "cuda_mixed"
+    mixed_dir.mkdir()
+    for base in ("libcudart.so", "libcublasLt.so", "libcublas.so"):
+        (mixed_dir / f"{base}.12.8.90").write_bytes(b"")
+        (mixed_dir / f"{base}.13.0.1").write_bytes(b"")
+    monkeypatch.setattr(_native_loader, "_cuda_plugin_lib_dirs", lambda _d: [])
+    monkeypatch.setattr(_native_loader, "_discover_cuda_runtime_dirs", lambda: [mixed_dir])
+    disc = cdiag.audit_cuda_discovery()
+    assert len(disc["linux_glob_hazards"]) == 3
+
+    arch = cdiag.parse_cuobjdump_arch_summary(
+        elf_stdout="ELF file 1: foo.1.sm_86.cubin\nELF file 2: foo.2.sm_89.cubin\n",
+        ptx_stdout="PTX file 1: foo.1.sm_75.ptx\nPTX file 2: foo.2.sm_80.ptx\n",
+    )
+    assert arch["targets"]["sm_75"] == "ptx_only_virtual"
+    assert arch["targets"]["sm_80"] == "ptx_only_virtual"
+    assert arch["targets"]["sm_86"] == "native_sass_real"
+    assert arch["targets"]["sm_89"] == "native_sass_real"
+    assert arch["sm75_jit_expected"] is True
+
+    jit = cdiag.summarize_jit_isolation(
+        {"files": 0, "bytes": 0},
+        {"files": 12, "bytes": 4096},
+        {"files": 12, "bytes": 4096},
+        {"phases": {"context_create_and_hw_probe": {"wall_ms": 15460.0}, "first_prefill": {"wall_ms": 92500.0}}},
+        {"phases": {"context_create_and_hw_probe": {"wall_ms": 340.0}, "first_prefill": {"wall_ms": 1500.0}}},
+    )
+    assert jit["cache_files_added_cold"] == 12
+    assert jit["cache_files_added_warm"] == 0
+    assert jit["cold_minus_warm_ctx_create_ms"] == 15120.0
+    assert jit["cold_minus_warm_first_prefill_ms"] == 91000.0
+
+
+def test_cuda_startup_diag_live_cpu_end_to_end() -> None:
+    import json
+    import subprocess
+    import sys
+
+    lib_env = os.environ.get("ZWAAN_NATIVE_ENGINE_LIB", "")
+    model_env = os.environ.get("ZWAAN_TEST_MODEL", "")
+    if not lib_env or not Path(lib_env).is_file():
+        pytest.skip("ZWAAN_NATIVE_ENGINE_LIB not set")
+    if not model_env or not Path(model_env).is_file():
+        pytest.skip("ZWAAN_TEST_MODEL not set")
+
+    env = os.environ.copy()
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO / "tools" / "validation" / "cuda_startup_diag.py"),
+            "--model",
+            model_env,
+            "--n-gpu-layers",
+            "0",
+            "--n-cpu-moe",
+            "1",
+            "--n-ctx",
+            "128",
+            "--n-pp",
+            "16",
+            "--n-threads",
+            "2",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(proc.stdout)
+    for phase in ("engine_init", "model_load", "context_create_and_hw_probe", "first_prefill", "steady_prefill"):
+        assert phase in data["phases"]
+        assert data["phases"][phase]["wall_ms"] >= 0.0
+    assert data["first_token_cold"] == data["first_token_steady"]
+    assert data["ptx_sass"]["available"] is False
+

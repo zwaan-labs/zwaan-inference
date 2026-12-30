@@ -145,38 +145,32 @@ ExecResult Qwen2Runner::init_expert_cache_and_split_subsystem(
         }
         if (gpu_backend_ && cfg_.op_offload_mode == OpOffloadMode::Auto && !cur_op_offload_ && cpu_exp_bytes_ > 0 && !qsa_active_) {
             const uint64_t ws_oo0 = stats_.compute_workspace_gpu;
-            if (recreate_sched(true)) {
+            ggml_backend_t probe_backends[2] = {gpu_backend_, cpu_backend_};
+            ggml_backend_buffer_type_t probe_bufts[2] = {
+                ggml_backend_get_default_buffer_type(gpu_backend_),
+                ggml_backend_get_default_buffer_type(cpu_backend_),
+            };
+            // Measure oo=1 workspace delta with an allocation-free probe scheduler so live oo=0 sched_ stays intact.
+            ggml_backend_sched_t probe_sched = ggml_backend_sched_new(
+                probe_backends, probe_bufts, 2, graph_nodes_cap_, /*parallel=*/false, /*op_offload=*/true);
+            if (probe_sched) {
                 GraphHandles m1{};
                 if (build_graph(cfg_.n_ubatch, max_kv_rows, measure_out, host_embd_cap_, gpu_argmax_cap_, m1, 1, measure_qsa_ptr)) {
                     if (last_trace_layers_) { tag_parity_trace_nodes(m1); }
+                    ggml_backend_sched_t saved_sched = sched_;
+                    sched_ = probe_sched;
                     pin_graph_inputs_to_gpu(m1);
-                    if (ggml_backend_sched_reserve(sched_, m1.gf)) {
-                        const uint64_t ws_oo1 = ggml_backend_sched_get_buffer_size(sched_, gpu_backend_);
-                        if (ws_oo1 > ws_oo0) {
-                            measured_oo1_ws_delta_ = ws_oo1 - ws_oo0;
-                            extra_ws += measured_oo1_ws_delta_;
-                        }
+                    size_t probe_sizes[2] = {0, 0};
+                    ggml_backend_sched_reserve_size(probe_sched, m1.gf, probe_sizes);
+                    sched_ = saved_sched;
+                    const uint64_t ws_oo1 = static_cast<uint64_t>(probe_sizes[0]);
+                    if (ws_oo1 > ws_oo0) {
+                        measured_oo1_ws_delta_ = ws_oo1 - ws_oo0;
+                        extra_ws += measured_oo1_ws_delta_;
                     }
                     ggml_free(m1.gctx);
                 }
-                if (!recreate_sched(false)) {
-                    return {ExecStatus::OutOfMemory, "failed restoring oo=0 sched after measuring oo=1 delta"};
-                }
-                GraphHandles m0{};
-                if (!build_graph(cfg_.n_ubatch, max_kv_rows, measure_out, host_embd_cap_, gpu_argmax_cap_, m0, 1, measure_qsa_ptr)) {
-                    return {ExecStatus::InternalError, "failed building measure graph while restoring oo=0 sched"};
-                }
-                if (last_trace_layers_) { tag_parity_trace_nodes(m0); }
-                pin_graph_inputs_to_gpu(m0);
-                const bool m0_ok = ggml_backend_sched_reserve(sched_, m0.gf);
-                ggml_free(m0.gctx);
-                if (!m0_ok) {
-                    return {ExecStatus::OutOfMemory, "failed reserving restored oo=0 sched after measuring oo=1 delta"};
-                }
-                if (gpu_backend_) {
-                    stats_.compute_workspace_gpu = ggml_backend_sched_get_buffer_size(sched_, gpu_backend_);
-                }
-                stats_.compute_workspace_cpu = ggml_backend_sched_get_buffer_size(sched_, cpu_backend_);
+                ggml_backend_sched_free(probe_sched);
             }
         }
         ecfg.extra_ws_reserved_bytes = std::max(ecfg.extra_ws_reserved_bytes, extra_ws);

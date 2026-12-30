@@ -12,14 +12,30 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-/// Process-wide cached `libnvidia-ml.so.1` handle.
+/// Process-wide cached `libnvidia-ml.so.1` handle and resolved symbol pointers.
 ///
 /// Repeated `dlopen` + `dlclose` cycles of `libnvidia-ml.so.1` leak 1 `anon_inode:[eventfd]`
 /// per poll on NVIDIA Linux drivers (exhausting default `RLIMIT_NOFILE=1024` in ~84 minutes of
 /// 5 s background telemetry polling and causing `EMFILE` accept errors). Keeping the shared
-/// library mapped once (lazily, ONLY when a non-suspended NVIDIA GPU is queried) while calling
-/// `nvmlInit_v2()` / `nvmlShutdown()` per poll preserves D3cold sleep safety with zero FD leaks.
-static NVML_LIB: OnceLock<Option<libloading::Library>> = OnceLock::new();
+/// library and its resolved `dlsym` pointers mapped once (lazily, ONLY when a non-suspended
+/// NVIDIA GPU is queried) while calling `nvmlInit_v2()` / `nvmlShutdown()` per poll preserves
+/// D3cold sleep safety with zero FD leaks and zero per-poll symbol lookup overhead.
+struct NvmlApi {
+    _lib: libloading::Library,
+    init: unsafe extern "C" fn() -> NvmlReturn,
+    shutdown: unsafe extern "C" fn() -> NvmlReturn,
+    by_bus: unsafe extern "C" fn(*const c_char, *mut NvmlDevice) -> NvmlReturn,
+    get_name: unsafe extern "C" fn(NvmlDevice, *mut c_char, c_uint) -> NvmlReturn,
+    get_mem: unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> NvmlReturn,
+    get_drv: Option<unsafe extern "C" fn(*mut c_char, c_uint) -> NvmlReturn>,
+    get_util: Option<unsafe extern "C" fn(NvmlDevice, *mut NvmlUtilization) -> NvmlReturn>,
+    get_temp: Option<unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> NvmlReturn>,
+    get_power: Option<unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn>,
+    get_power_lim: Option<unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn>,
+    get_uuid: Option<unsafe extern "C" fn(NvmlDevice, *mut c_char, c_uint) -> NvmlReturn>,
+}
+
+static NVML_API: OnceLock<Option<NvmlApi>> = OnceLock::new();
 static NVML_LOCK: Mutex<()> = Mutex::new(());
 
 #[repr(C)]
@@ -369,12 +385,79 @@ pub fn query_nvml_by_bus_ids(active_bus_ids: &[String]) -> BTreeMap<String, Nvml
         return map;
     }
     let _nvml_guard = NVML_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(lib) = NVML_LIB
-        // SAFETY: Loading the system NVML shared library once and retaining it in a static `OnceLock` so resolved symbols stay valid for process lifetime.
+    let Some(api) = NVML_API
+        // SAFETY: Loading NVML once and retaining `_lib` alongside the resolved fn pointers inside a static `OnceLock` keeps every pointer valid for process lifetime.
         .get_or_init(|| unsafe {
-            libloading::Library::new("libnvidia-ml.so.1")
+            let lib = libloading::Library::new("libnvidia-ml.so.1")
                 .or_else(|_| libloading::Library::new("libnvidia-ml.so"))
+                .ok()?;
+            let init = *lib.get::<unsafe extern "C" fn() -> NvmlReturn>(b"nvmlInit_v2").ok()?;
+            let shutdown = *lib.get::<unsafe extern "C" fn() -> NvmlReturn>(b"nvmlShutdown").ok()?;
+            let by_bus = *lib
+                .get::<unsafe extern "C" fn(*const c_char, *mut NvmlDevice) -> NvmlReturn>(
+                    b"nvmlDeviceGetHandleByPciBusId_v2",
+                )
+                .ok()?;
+            let get_name = *lib
+                .get::<unsafe extern "C" fn(NvmlDevice, *mut c_char, c_uint) -> NvmlReturn>(
+                    b"nvmlDeviceGetName",
+                )
+                .ok()?;
+            let get_mem = *lib
+                .get::<unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> NvmlReturn>(
+                    b"nvmlDeviceGetMemoryInfo",
+                )
+                .ok()?;
+            let get_drv = lib
+                .get::<unsafe extern "C" fn(*mut c_char, c_uint) -> NvmlReturn>(
+                    b"nvmlSystemGetDriverVersion",
+                )
                 .ok()
+                .map(|s| *s);
+            let get_util = lib
+                .get::<unsafe extern "C" fn(NvmlDevice, *mut NvmlUtilization) -> NvmlReturn>(
+                    b"nvmlDeviceGetUtilizationRates",
+                )
+                .ok()
+                .map(|s| *s);
+            let get_temp = lib
+                .get::<unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> NvmlReturn>(
+                    b"nvmlDeviceGetTemperature",
+                )
+                .ok()
+                .map(|s| *s);
+            let get_power = lib
+                .get::<unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn>(
+                    b"nvmlDeviceGetPowerUsage",
+                )
+                .ok()
+                .map(|s| *s);
+            let get_power_lim = lib
+                .get::<unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn>(
+                    b"nvmlDeviceGetEnforcedPowerLimit",
+                )
+                .ok()
+                .map(|s| *s);
+            let get_uuid = lib
+                .get::<unsafe extern "C" fn(NvmlDevice, *mut c_char, c_uint) -> NvmlReturn>(
+                    b"nvmlDeviceGetUUID",
+                )
+                .ok()
+                .map(|s| *s);
+            Some(NvmlApi {
+                _lib: lib,
+                init,
+                shutdown,
+                by_bus,
+                get_name,
+                get_mem,
+                get_drv,
+                get_util,
+                get_temp,
+                get_power,
+                get_power_lim,
+                get_uuid,
+            })
         })
         .as_ref()
     else {
@@ -383,68 +466,10 @@ pub fn query_nvml_by_bus_ids(active_bus_ids: &[String]) -> BTreeMap<String, Nvml
 
     // SAFETY: NVML function signatures match the stable C ABI, `NVML_LOCK` serializes init/shutdown, and all output pointers are valid stack locals.
     unsafe {
-        let Ok(init) = lib.get::<unsafe extern "C" fn() -> NvmlReturn>(b"nvmlInit_v2") else {
-            return map;
-        };
-        let Ok(shutdown) = lib.get::<unsafe extern "C" fn() -> NvmlReturn>(b"nvmlShutdown") else {
-            return map;
-        };
-        let Ok(by_bus) = lib
-            .get::<unsafe extern "C" fn(*const c_char, *mut NvmlDevice) -> NvmlReturn>(
-                b"nvmlDeviceGetHandleByPciBusId_v2",
-            )
-        else {
-            return map;
-        };
-        let Ok(get_name) = lib
-            .get::<unsafe extern "C" fn(NvmlDevice, *mut c_char, c_uint) -> NvmlReturn>(
-                b"nvmlDeviceGetName",
-            )
-        else {
-            return map;
-        };
-        let Ok(get_mem) = lib
-            .get::<unsafe extern "C" fn(NvmlDevice, *mut NvmlMemory) -> NvmlReturn>(
-                b"nvmlDeviceGetMemoryInfo",
-            )
-        else {
-            return map;
-        };
-        let get_drv = lib
-            .get::<unsafe extern "C" fn(*mut c_char, c_uint) -> NvmlReturn>(
-                b"nvmlSystemGetDriverVersion",
-            )
-            .ok();
-        let get_util = lib
-            .get::<unsafe extern "C" fn(NvmlDevice, *mut NvmlUtilization) -> NvmlReturn>(
-                b"nvmlDeviceGetUtilizationRates",
-            )
-            .ok();
-        let get_temp = lib
-            .get::<unsafe extern "C" fn(NvmlDevice, c_uint, *mut c_uint) -> NvmlReturn>(
-                b"nvmlDeviceGetTemperature",
-            )
-            .ok();
-        let get_power = lib
-            .get::<unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn>(
-                b"nvmlDeviceGetPowerUsage",
-            )
-            .ok();
-        let get_power_lim = lib
-            .get::<unsafe extern "C" fn(NvmlDevice, *mut c_uint) -> NvmlReturn>(
-                b"nvmlDeviceGetEnforcedPowerLimit",
-            )
-            .ok();
-        let get_uuid = lib
-            .get::<unsafe extern "C" fn(NvmlDevice, *mut c_char, c_uint) -> NvmlReturn>(
-                b"nvmlDeviceGetUUID",
-            )
-            .ok();
-
-        if init() != NVML_SUCCESS {
+        if (api.init)() != NVML_SUCCESS {
             return map;
         }
-        let driver_version = get_drv.and_then(|f| {
+        let driver_version = api.get_drv.and_then(|f| {
             let mut buf = [0 as c_char; 80];
             if f(buf.as_mut_ptr(), buf.len() as c_uint) == NVML_SUCCESS {
                 Some(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
@@ -458,11 +483,11 @@ pub fn query_nvml_by_bus_ids(active_bus_ids: &[String]) -> BTreeMap<String, Nvml
                 continue;
             };
             let mut handle: NvmlDevice = std::ptr::null_mut();
-            if by_bus(c_bus.as_ptr(), &mut handle) != NVML_SUCCESS || handle.is_null() {
+            if (api.by_bus)(c_bus.as_ptr(), &mut handle) != NVML_SUCCESS || handle.is_null() {
                 continue;
             }
             let mut name_buf = [0 as c_char; 96];
-            let name = if get_name(handle, name_buf.as_mut_ptr(), name_buf.len() as c_uint)
+            let name = if (api.get_name)(handle, name_buf.as_mut_ptr(), name_buf.len() as c_uint)
                 == NVML_SUCCESS
             {
                 CStr::from_ptr(name_buf.as_ptr())
@@ -476,7 +501,7 @@ pub fn query_nvml_by_bus_ids(active_bus_ids: &[String]) -> BTreeMap<String, Nvml
                 free: 0,
                 used: 0,
             };
-            if get_mem(handle, &mut mem) != NVML_SUCCESS {
+            if (api.get_mem)(handle, &mut mem) != NVML_SUCCESS {
                 continue;
             }
             let total_mib = mem.total as f64 / 1_048_576.0;
@@ -487,25 +512,25 @@ pub fn query_nvml_by_bus_ids(active_bus_ids: &[String]) -> BTreeMap<String, Nvml
             } else {
                 0.0
             };
-            if let Some(ref f) = get_util {
+            if let Some(f) = api.get_util {
                 let mut u = NvmlUtilization { gpu: 0, memory: 0 };
                 if f(handle, &mut u) == NVML_SUCCESS {
                     util_pct = f64::from(u.gpu);
                 }
             }
-            let temperature_c = get_temp.as_ref().and_then(|f| {
+            let temperature_c = api.get_temp.and_then(|f| {
                 let mut t: c_uint = 0;
                 (f(handle, NVML_TEMPERATURE_GPU, &mut t) == NVML_SUCCESS).then_some(t)
             });
-            let power_draw_w = get_power.as_ref().and_then(|f| {
+            let power_draw_w = api.get_power.and_then(|f| {
                 let mut mw: c_uint = 0;
                 (f(handle, &mut mw) == NVML_SUCCESS).then(|| round1(f64::from(mw) / 1000.0))
             });
-            let power_limit_w = get_power_lim.as_ref().and_then(|f| {
+            let power_limit_w = api.get_power_lim.and_then(|f| {
                 let mut mw: c_uint = 0;
                 (f(handle, &mut mw) == NVML_SUCCESS).then(|| round1(f64::from(mw) / 1000.0))
             });
-            let uuid = get_uuid.as_ref().and_then(|f| {
+            let uuid = api.get_uuid.and_then(|f| {
                 let mut ubuf = [0 as c_char; 96];
                 (f(handle, ubuf.as_mut_ptr(), ubuf.len() as c_uint) == NVML_SUCCESS).then(|| {
                     CStr::from_ptr(ubuf.as_ptr())
@@ -536,7 +561,7 @@ pub fn query_nvml_by_bus_ids(active_bus_ids: &[String]) -> BTreeMap<String, Nvml
                 },
             );
         }
-        let _ = shutdown();
+        let _ = (api.shutdown)();
     }
     map
 }
@@ -806,5 +831,10 @@ mod nvidia_smi_parse_tests {
         assert!(ok.has_intel_icd);
         assert!(ok.has_amd_icd);
         assert!(ok.has_nvidia_icd);
+    }
+
+    #[test]
+    fn nvml_empty_bus_ids_returns_empty_without_probing() {
+        assert!(query_nvml_by_bus_ids(&[]).is_empty());
     }
 }

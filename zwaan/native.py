@@ -243,8 +243,7 @@ class NativeEngine:
             (`engine/src/zwaan_native_abi_lifecycle.cpp`):
             - `<= 0` (`-1` default or `0`): offload routed experts to GPU when a GPU is active.
             - `> 0` (any positive integer, e.g. `1`): keep **all** routed MoE experts model-wide
-              on CPU mmap (not a per-layer count; `include/zwaan_engine.h` retains a legacy
-              per-layer comment).
+              on CPU mmap (not a per-layer count).
             - `< -1`: rejected (`ValueError` here; `ZWAAN_STATUS_INVALID_ARGUMENT` in C ABI).
         pci_bus_id:
             Optional canonical PCI bus ID to pin a physical GPU device.

@@ -148,11 +148,13 @@ void Qwen2Runner::upload_attention_mask(
         buf.ensure_bytes(mask_elems * sizeof(uint16_t));
         uint16_t * mptr = buf.as<uint16_t>();
         const bool contig_delta = allow_delta && use_flash_attn_ && !cfg_.paged_kv && !use_ring && single_seq_fast &&
+            !cached_mask_is_split_ &&
             reusing_cached && n_tokens == 1 && cached_mask_nkv_ == eff_n_kv &&
             plan_positions[0] == cached_mask_pos_ + 1 &&
             plan_positions[0] >= 0 && plan_positions[0] < eff_n_kv;
         const uint64_t cur_pkv_epoch = cfg_.paged_kv ? pkv_.layout_epoch() : 0u;
         const bool paged_delta = allow_delta && use_flash_attn_ && cfg_.paged_kv && !use_ring && swa_window == 0 &&
+            !cached_mask_is_split_ &&
             !plan_is_overwrite && reusing_cached && n_tokens == 1 &&
             cached_mask_nkv_ == eff_n_kv &&
             cached_mask_seq_id_ == plan_seq_ids[0] &&
@@ -175,11 +177,9 @@ void Qwen2Runner::upload_attention_mask(
                     cached_mask_nkv_ = eff_n_kv;
                     cached_mask_seq_id_ = plan_seq_ids[0];
                     cached_mask_paged_epoch_ = cur_pkv_epoch;
+                    cached_mask_is_split_ = false;
                 } else {
-                    cached_mask_pos_ = -2;
-                    cached_mask_nkv_ = 0;
-                    cached_mask_seq_id_ = -1;
-                    cached_mask_paged_epoch_ = 0;
+                    invalidate_cached_mask();
                 }
             }
         }
@@ -190,10 +190,7 @@ void Qwen2Runner::upload_attention_mask(
         if (cfg_.paged_kv) { fill_paged_mask_rows(mptr, -INFINITY); }
         else { fill_contig_mask_rows(mptr, 0.0f, -INFINITY); }
         if (allow_delta) {
-            cached_mask_pos_ = -2;
-            cached_mask_nkv_ = 0;
-            cached_mask_seq_id_ = -1;
-            cached_mask_paged_epoch_ = 0;
+            invalidate_cached_mask();
         }
         set_input(mptr, mask_elems * sizeof(float), buf.is_pinned());
     }

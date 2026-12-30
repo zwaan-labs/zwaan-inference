@@ -245,7 +245,7 @@ ExecResult Qwen2Runner::eval_mixed_embeddings(const MixedEmbeddingsInput & input
     // 2. Build full-layer compute graph (ALL layers + FFN/MoE + KV write + optional IMRoPE/DeepStack/Cross-KV).
     invalidate_cached_graph();
     release_last_temp_graph();
-    cached_mask_pos_ = -2;
+    invalidate_cached_mask();
 
     const size_t n_nodes_est = std::max<size_t>(4096u, static_cast<size_t>(arch.n_layers) * 96u + 512u);
     const size_t ctx_bytes   = ggml_tensor_overhead() * n_nodes_est + ggml_graph_overhead_custom(n_nodes_est, false) + (256ULL << 10);

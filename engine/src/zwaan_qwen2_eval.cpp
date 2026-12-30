@@ -204,33 +204,47 @@ ExecResult Qwen2Runner::eval_ubatch(
     }
 
     bool plan_settled = false;
-    auto abort_active_plan = [&]() {
-        if (plan_settled) { return; }
-        plan_settled = true;
-        if (has_kv_) {
-            if (cfg_.paged_kv) { pkv_.abort_batch_write(pplan); }
-            else               { kv_.abort_batch_write(plan); }
+    // RAII guard ensures exec_pins and staged sequence edits roll back without std::function allocation.
+    struct PlanAbortCtx {
+        Qwen2Runner *        self;
+        bool *               settled;
+        BatchKvPlan *        plan;
+        PagedBatchPlan *     pplan;
+        RecurrentBatchPlan * rplan;
+        bool                 skip_tx_backups;
+    } plan_ctx{this, &plan_settled, &plan, &pplan, &rplan, skip_tx_backups};
+    auto abort_fn = [](void * p) {
+        auto & c = *static_cast<PlanAbortCtx *>(p);
+        if (*c.settled) { return; }
+        *c.settled = true;
+        auto * self = c.self;
+        if (self->has_kv_) {
+            if (self->cfg_.paged_kv) { self->pkv_.abort_batch_write(*c.pplan); }
+            else                     { self->kv_.abort_batch_write(*c.plan); }
         }
         // When skip_tx_backups is true, eval_batch owns pre_snaps rollback (and invalidates on restore failure).
-        if (is_hybrid_ && !skip_tx_backups) {
+        if (self->is_hybrid_ && !c.skip_tx_backups) {
             std::string rerr;
-            if (recr_.abort_batch_write(rplan, &rerr) != RecurrentStatus::Ok) {
-                invalidated_.store(true, std::memory_order_release);
-                stats_.context_invalid = true;
+            if (self->recr_.abort_batch_write(*c.rplan, &rerr) != RecurrentStatus::Ok) {
+                self->invalidated_.store(true, std::memory_order_release);
+                self->stats_.context_invalid = true;
             }
         }
-        if (qsa_active_) { qsa_dirty_ = true; }
+        if (self->qsa_active_) { self->qsa_dirty_ = true; }
     };
-    auto release_pins_only = [&]() {
-        plan_settled = true;
-        if (has_kv_ && cfg_.paged_kv) { pkv_.release_exec_pins(pplan); }
+    auto release_pins_fn = [](void * p) {
+        auto & c = *static_cast<PlanAbortCtx *>(p);
+        *c.settled = true;
+        if (c.self->has_kv_ && c.self->cfg_.paged_kv) { c.self->pkv_.release_exec_pins(*c.pplan); }
     };
-    // RAII guard ensures exec_pins and staged sequence edits roll back if any allocation throws.
+    const SplitPlanHooks split_hooks{abort_fn, release_pins_fn, &plan_ctx};
+    auto abort_active_plan = [&]() { abort_fn(&plan_ctx); };
     struct PlanGuard {
         bool & settled;
-        const std::function<void()> on_abort;
-        ~PlanGuard() { if (!settled) { on_abort(); } }
-    } plan_guard{plan_settled, abort_active_plan};
+        void (*on_abort)(void *);
+        void * user;
+        ~PlanGuard() { if (!settled) { on_abort(user); } }
+    } plan_guard{plan_settled, abort_fn, &plan_ctx};
     const bool use_pplan         = has_kv_ && cfg_.paged_kv;
     const bool plan_is_overwrite = use_pplan ? pplan.is_overwrite : plan.is_overwrite;
     const auto & plan_seq_ids    = use_pplan ? pplan.seq_ids      : plan.seq_ids;
@@ -424,7 +438,7 @@ ExecResult Qwen2Runner::eval_ubatch(
         if (try_eval_split_decode(
                 tokens, out_ids, need_eval_cb, use_gpu_argmax, time_phases, n_kv,
                 plan, pplan, plan_seq_ids, plan_positions, plan_kv_idxs, plan_is_overwrite,
-                abort_active_plan, release_pins_only, plan_settled, split_res,
+                split_hooks, plan_settled, split_res,
                 rs_slots ? rs_slots[0] : (plan_seq_ids.empty() ? 0 : plan_seq_ids[0]),
                 qsa_plan_ptr, is_hybrid_ ? &rplan : nullptr)) {
             return split_res;
@@ -434,7 +448,7 @@ ExecResult Qwen2Runner::eval_ubatch(
         if (try_eval_split_prefill(
                 tokens, n_tokens, out_ids, need_eval_cb, use_gpu_argmax, time_phases, n_kv,
                 plan, pplan, plan_seq_ids, plan_positions, plan_kv_idxs, plan_is_overwrite,
-                abort_active_plan, release_pins_only, plan_settled, split_pp_res,
+                split_hooks, plan_settled, split_pp_res,
                 rs_slots ? rs_slots[0] : (plan_seq_ids.empty() ? 0 : plan_seq_ids[0]),
                 qsa_plan_ptr, is_hybrid_ ? &rplan : nullptr)) {
             return split_pp_res;
@@ -782,7 +796,7 @@ ExecResult Qwen2Runner::eval_ubatch(
         n_outputs_ = 0;
         output_seq_ids_.clear();
         if (plan_is_overwrite) {
-            release_pins_only();
+            release_pins_fn(&plan_ctx);
             invalidated_.store(true, std::memory_order_release);
             stats_.context_invalid = true;
             return {aborted ? ExecStatus::Cancelled : ExecStatus::InternalError,
@@ -887,10 +901,7 @@ ExecResult Qwen2Runner::rollback_recurrent_tx(RecurrentTxHandle & tx, int32_t po
     const int32_t seq_id = tx.seq_id;
     // Keep cached_decode_ alive across same-shape/same-tier rollbacks; clear only delta-mask cursors.
     release_last_temp_graph();
-    cached_mask_pos_ = -2;
-    cached_mask_nkv_ = 0;
-    cached_mask_seq_id_ = -1;
-    cached_mask_paged_epoch_ = 0;
+    invalidate_cached_mask();
     logits_generation_++;
     n_outputs_ = 0;
     output_seq_ids_.clear();

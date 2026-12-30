@@ -621,6 +621,13 @@ private:
         int32_t                      n_seqs,
         const int32_t *              rs_slots,
         const qsa::QsaKpoolPlan *    qsa_plan);
+    struct SplitPlanHooks {
+        void (*abort_fn)(void *)        = nullptr;
+        void (*release_pins_fn)(void *) = nullptr;
+        void * user                     = nullptr;
+        void abort() const { if (abort_fn) { abort_fn(user); } }
+        void release_pins() const { if (release_pins_fn) { release_pins_fn(user); } }
+    };
     bool try_eval_split_decode(
         const int32_t *              tokens,
         const std::vector<int32_t> & out_ids,
@@ -634,8 +641,7 @@ private:
         const std::vector<int32_t> & plan_positions,
         const std::vector<int64_t> & plan_kv_idxs,
         bool                         plan_is_overwrite,
-        const std::function<void()> & abort_active_plan,
-        const std::function<void()> & release_pins_only,
+        const SplitPlanHooks &       hooks,
         bool &                       plan_settled,
         ExecResult &                 out_res,
         int32_t                      rs_slot = 0,
@@ -655,13 +661,19 @@ private:
         const std::vector<int32_t> & plan_positions,
         const std::vector<int64_t> & plan_kv_idxs,
         bool                         plan_is_overwrite,
-        const std::function<void()> & abort_active_plan,
-        const std::function<void()> & release_pins_only,
+        const SplitPlanHooks &       hooks,
         bool &                       plan_settled,
         ExecResult &                 out_res,
         int32_t                      rs_slot = 0,
         const qsa::QsaKpoolPlan *    qsa_plan = nullptr,
         RecurrentBatchPlan *         rplan = nullptr);
+    void invalidate_cached_mask() {
+        cached_mask_pos_ = -2;
+        cached_mask_nkv_ = 0;
+        cached_mask_seq_id_ = -1;
+        cached_mask_paged_epoch_ = 0;
+        cached_mask_is_split_ = false;
+    }
     bool prepare_hybrid_hidden_capture(std::vector<HybridHiddenCaptureSpec> & out_specs);
     void commit_hybrid_hidden_capture(const std::vector<HybridHiddenCaptureSpec> & specs);
     static bool parity_trace_layers_enabled();
@@ -853,6 +865,10 @@ private:
     int32_t                   cached_mask_nkv_ = 0;
     int32_t                   cached_mask_seq_id_ = -1;
     uint64_t                  cached_mask_paged_epoch_ = 0;
+    bool                      cached_mask_is_split_ = false;
+    std::vector<float>        split_embd_scratch_;
+    std::vector<uint32_t>     paged_slots_scratch_;
+    std::vector<int32_t>      prev_toks_scratch_;
     uint64_t                  cached_auto_oo_free_vram_ = 0;
     uint64_t                  cached_auto_oo_tot_vram_  = 0;
     uint64_t                  auto_oo_vram_query_step_  = 0;

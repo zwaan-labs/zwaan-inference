@@ -152,10 +152,7 @@ void Qwen2Runner::invalidate_cached_graph() {
         ggml_free(cached_decode_.gctx);
     }
     cached_decode_ = GraphHandles{};
-    cached_mask_pos_ = -2;
-    cached_mask_nkv_ = 0;
-    cached_mask_seq_id_ = -1;
-    cached_mask_paged_epoch_ = 0;
+    invalidate_cached_mask();
     last_logits_tensor_ = nullptr;
     logits_host_valid_  = false;
     gpu_argmax_ready_   = false;

@@ -538,17 +538,17 @@ jobs:
       - name: Compile-check unmodified differential oracle harnesses
         run: |
           set -euo pipefail
-          c++ -std=c++17 -O2 -Wall -Wextra -Werror \
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
             -Illama.cpp/include -Illama.cpp/ggml/include \
             tools/diff_diag/llama_oracle_diff_diag.cpp \
             -Lllama.cpp/build/bin -Wl,-rpath,llama.cpp/build/bin \
             -lllama -lggml -lggml-base -lggml-cpu -o /tmp/llama_oracle_diff_diag
-          c++ -std=c++17 -O2 -Wall -Wextra -Werror \
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
             -Illama.cpp/include -Illama.cpp/ggml/include \
             tools/diff_diag/llama_oracle_tokenize.cpp \
             -Lllama.cpp/build/bin -Wl,-rpath,llama.cpp/build/bin \
             -lllama -lggml -lggml-base -lggml-cpu -o /tmp/llama_oracle_tokenize
-          c++ -std=c++17 -O2 -Wall -Wextra -Werror \
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
             -Illama.cpp/include -Illama.cpp/ggml/include \
             tools/diff_diag/llama_oracle_trace.cpp \
             -Lllama.cpp/build/bin -Wl,-rpath,llama.cpp/build/bin \

@@ -260,32 +260,6 @@ def test_publish_pypi_cuda_substrate_cache_invariants():
     assert "cache_valid != 'true'" in cond
 
 
-def test_validate_cuda_substrate_cache_workflow_isolation():
-    wf = WORKFLOWS_DIR / "validate-cuda-substrate-cache.yml"
-    text = wf.read_text(encoding="utf-8")
-    data = yaml.safe_load(text)
-    code_lines = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-
-    # Validation workflow must never hold OIDC or PyPI publishing permissions/credentials.
-    assert data.get("permissions") == {"contents": "read"}
-    assert "id-token" not in code_lines
-    assert "gh-action-pypi-publish" not in code_lines
-    for job_name, job in data["jobs"].items():
-        assert "environment" not in job, f"{job_name} must not attach a PyPI environment"
-        perms = job.get("permissions", {})
-        assert perms.get("id-token") is None, f"{job_name} must not request id-token"
-    assert "restore-keys" not in code_lines, "Validation workflow must use exact-key restore only"
-    cold_steps = {s["name"]: s for s in data["jobs"]["cold-run"]["steps"] if "name" in s}
-    cold_build = cold_steps["Clean CUDA substrate build, manifest, verify & wheel packaging (with timing)"]["run"]
-    assert "cuda_substrate_cache.py preflight --require-packaging" in cold_build
-    assert cold_build.index("preflight") < cold_build.index("cmake --build")
-    assert "--require-provenance" in cold_build
-    assert "--expected-source-sha" in cold_build
-    warm_steps = {s["name"]: s for s in data["jobs"]["warm-and-negative-checks"]["steps"] if "name" in s}
-    assert "--require-provenance" in warm_steps["Scenario 2: Verify warm hit & package wheel (no CUDA compile)"]["run"]
-    assert warm_steps["Scenario 3/4/5: Assert changed-key, corrupt artifact & incompatible CPU rejection"]["run"].count("--require-provenance") >= 2
-
-
 def test_cuda_substrate_cache_main_workflow_invariants():
     wf = WORKFLOWS_DIR / "cuda-substrate-cache.yml"
     text = wf.read_text(encoding="utf-8")
@@ -349,14 +323,9 @@ def test_cuda_substrate_cache_main_workflow_invariants():
     )
     assert '"$MANYLINUX_IMAGE"' in ci_wheel_run
 
-    # validate-cuda-substrate-cache.yml must assert canonical-cpu-hash == extract-cpu-hash.
-    val_text = (WORKFLOWS_DIR / "validate-cuda-substrate-cache.yml").read_text(encoding="utf-8")
-    assert "canonical-cpu-hash --base-so" in val_text
-    assert 'test "$CANON_SHA" = "$WHL_SHA"' in val_text
-
 
 def test_persistent_cuda_containers_cleaned_up_after_all_exec_steps():
-    for wf_name in ("cuda-substrate-cache.yml", "publish-pypi.yml", "validate-cuda-substrate-cache.yml"):
+    for wf_name in ("cuda-substrate-cache.yml", "publish-pypi.yml"):
         data = yaml.safe_load((WORKFLOWS_DIR / wf_name).read_text(encoding="utf-8"))
         for jname, job in (data.get("jobs") or {}).items():
             steps = job.get("steps") or []
@@ -506,20 +475,15 @@ def test_no_workflow_applies_removed_pr33386_patch():
         assert patch_token not in text, f"{wf.name} must not reference removed {patch_token}"
 
 
-def test_cuda_sharded_build_workflow_is_opt_in_and_isolated():
-    wf = WORKFLOWS_DIR / "cuda-sharded-build.yml"
-    assert wf.is_file(), "Missing opt-in .github/workflows/cuda-sharded-build.yml"
-    text = wf.read_text(encoding="utf-8")
-    data = yaml.safe_load(text)
-    triggers = data.get("on", data.get(True))
-    assert list(triggers.keys()) == ["workflow_dispatch"]
-    assert data.get("permissions") == {"contents": "read"}
-    assert "id-token" not in text
-    assert "gh-action-pypi-publish" not in text
-    assert "actions/cache/save" not in text
-    pub_data = yaml.safe_load((WORKFLOWS_DIR / "publish-pypi.yml").read_text(encoding="utf-8"))
-    assert data["env"]["LLAMA_CPP_REV"] == pub_data["env"]["LLAMA_CPP_REV"]
-    assert data["env"]["MANYLINUX_IMAGE"] == pub_data["env"]["MANYLINUX_IMAGE"]
+def test_retired_workflows_remain_removed():
+    for wf_name in (
+        "validate-z52-fast-gates.yml",
+        "validate-cuda-substrate-cache.yml",
+        "validate-windows-cuda-cache.yml",
+        "cuda-sharded-build.yml",
+        "hardware-manual.yml",
+    ):
+        assert not (WORKFLOWS_DIR / wf_name).exists(), f"Retired workflow must remain removed: {wf_name}"
 
 
 def test_sanitizer_source_lists_stay_synced_with_engine_cmake():

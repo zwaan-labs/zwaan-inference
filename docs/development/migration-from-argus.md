@@ -42,7 +42,7 @@ This document is the authoritative **ARGUS → Zwaan Migration Manifest** and ba
 | **Python SDK** (`zwaan/`) | 2 | 29 | **Migrated cleanly** (`zwaan/` only; legacy Python `argus_cache/{__init__,client}.py` removed) | Zero runtime deps, clean `zwaan-inference` wheel |
 | **Packaging** (`pyproject.toml`, `MANIFEST.in`) | 2 | 21 | **Migrated** (`zwaan-inference`, `zwaan-inference-cuda`, `zwaan-labs/zwaan-inference` URLs) | Ready for `v0.1.0-alpha.1` packaging validation |
 | **Systemd & Scripts** (`scripts/`) | 10 | 230 | **Additive** (`zwaand.service`, `install_zwaan.sh`) | Legacy scripts untouched until `v3.0.0` |
-| **CI/CD** (`.github/`) | 2 | 38 | **Modernized** (`ci.yml`, `nightly.yml`, `hardware-manual.yml`, `pr-policy.yml`, `dependabot.yml`) | Eliminates duplicate jobs, adds Native Independence CI, SHA-pins actions |
+| **CI/CD** (`.github/`) | 2 | 38 | **Modernized** (`ci.yml`, `nightly.yml`, `pr-policy.yml`, `dependabot.yml`; `hardware-manual.yml` retired post-R2) | Eliminates duplicate jobs, adds Native Independence CI, SHA-pins actions |
 | **Top-Level Docs** (`README.md`, `README_TR.md`, `CHANGELOG.md`) | 3 | 370 | **Redesigned** (`README.md`, `README_TR.md`); **`CHANGELOG.md` additive** | Preserves full `v2.x` release history |
 | **Documentation** (`docs/` non-measurements) | 9 | 295 | **Preserved + modular `docs/` hierarchy added** | Zero broken internal links |
 | **Historical Benchmarks** (`docs/measurements/`) | 150 | 2,050 | **Untouched (Frozen)** | Historical ARGUS evidence, raw JSONs, and commit hashes MUST remain unaltered |

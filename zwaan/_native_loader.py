@@ -6,6 +6,7 @@ import ctypes
 import importlib.util
 import os
 import platform
+import re
 from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
@@ -69,6 +70,36 @@ _REQUIRED_CUDA13_DLLS: Tuple[str, ...] = (
     "cublas64_13.dll",
 )
 _DEFAULT_WIN_CUDA_ROOT = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+_LINUX_CUDART_SONAME_RE = re.compile(rb"libcudart\.so\.(\d+)\x00")
+
+
+def _detect_linux_cuda_plugin_major(plugin_dirs: List[Path]) -> int:
+    """Detect required CUDA major SONAME from Linux `libggml-cuda.so` `.dynstr` (defaults to 12)."""
+    chunk_size = 1 << 20
+    overlap = 64
+    max_scan = 256 << 20
+    for directory in plugin_dirs:
+        for name in _CUDA_PLUGIN_NAMES:
+            cand = directory / name
+            if not cand.is_file():
+                continue
+            try:
+                with cand.open("rb") as fh:
+                    tail = b""
+                    scanned = 0
+                    while scanned < max_scan:
+                        chunk = fh.read(chunk_size)
+                        if not chunk:
+                            break
+                        scanned += len(chunk)
+                        buf = tail + chunk
+                        m = _LINUX_CUDART_SONAME_RE.search(buf)
+                        if m:
+                            return int(m.group(1))
+                        tail = buf[-overlap:]
+            except OSError:
+                continue
+    return 12
 
 
 def _add_dll_search_dir(path: Path) -> None:
@@ -217,11 +248,15 @@ def _discover_cuda_runtime_dirs(
     cuda_root: Optional[Path] = None,
     cuda_path_env: Optional[str] = None,
     path_env: Optional[str] = None,
+    cuda_major: int = 12,
+    sys_cuda_root: Optional[Path] = None,
 ) -> List[Path]:
     """Locate compatible user-installed NVIDIA CUDA runtime dirs.
 
     On Windows, strictly validates all required CUDA 12.x DLLs so CUDA 13.x or incomplete
-    directories are never added to AddDllDirectory/PATH.
+    directories are never added to AddDllDirectory/PATH. On Linux, prefers `nvidia.*` wheels,
+    `CUDA_HOME`/`CUDA_PATH`, and versioned `cuda-{major}*` toolkit directories matching the
+    plugin's `libcudart.so.<major>` SONAME.
     """
     search_dirs: List[Path] = []
     if _IS_WINDOWS:
@@ -283,19 +318,58 @@ def _discover_cuda_runtime_dirs(
                 cand = Path(loc) / "lib"
                 if cand.is_dir() and cand not in search_dirs:
                     search_dirs.append(cand)
-    for sys_dir in ("/usr/local/cuda/lib64", "/opt/cuda/lib64"):
+    if cuda_path_env is None:
+        env_candidates = (os.environ.get("CUDA_HOME", ""), os.environ.get("CUDA_PATH", ""))
+    else:
+        env_candidates = (cuda_path_env,)
+    for env_val in env_candidates:
+        env_val = env_val.strip()
+        if not env_val:
+            continue
+        cand = Path(env_val) / "lib64"
+        if cand.is_dir() and cand not in search_dirs:
+            search_dirs.append(cand)
+    root = Path("/usr/local") if sys_cuda_root is None else sys_cuda_root
+    if root.is_dir():
+        versioned: List[Tuple[Tuple[int, ...], Path]] = []
+        for child in root.iterdir():
+            if not child.is_dir() or not child.name.startswith("cuda-"):
+                continue
+            ver = _parse_cuda_version_tuple(child.name[len("cuda-") :])
+            if ver is None or ver[0] != cuda_major:
+                continue
+            cand = child / "lib64"
+            if cand.is_dir():
+                versioned.append((ver, cand))
+        versioned.sort(key=lambda item: item[0], reverse=True)
+        for _, cand in versioned:
+            if cand not in search_dirs:
+                search_dirs.append(cand)
+    fallback_dirs = (
+        (str(root / "cuda" / "lib64"),)
+        if sys_cuda_root is not None
+        else ("/usr/local/cuda/lib64", "/opt/cuda/lib64")
+    )
+    for sys_dir in fallback_dirs:
         p = Path(sys_dir)
         if p.is_dir() and p not in search_dirs:
             search_dirs.append(p)
     return search_dirs
 
 
+def _cuda_soname_sort_key(path: Path, lib_base: str) -> Tuple[int, ...]:
+    suffix = path.name[len(lib_base) + 1 :]
+    ver = _parse_cuda_version_tuple(suffix)
+    return ver if ver is not None else (0,)
+
+
 def _preload_optional_cuda_runtime(lib_dir: Path) -> None:
     """Best-effort preload of user-installed NVIDIA CUDA runtime libraries when ggml-cuda is present."""
-    if not _cuda_plugin_lib_dirs(lib_dir):
+    plugin_dirs = _cuda_plugin_lib_dirs(lib_dir)
+    if not plugin_dirs:
         return
-    search_dirs = _discover_cuda_runtime_dirs()
     if _IS_WINDOWS:
+        search_dirs = _discover_cuda_runtime_dirs()
         for d in search_dirs:
             _add_dll_search_dir(d)
         for dll_name in _REQUIRED_CUDA12_DLLS:
@@ -308,11 +382,22 @@ def _preload_optional_cuda_runtime(lib_dir: Path) -> None:
                     except OSError:
                         continue
         return
+    cuda_major = _detect_linux_cuda_plugin_major(plugin_dirs)
+    search_dirs = _discover_cuda_runtime_dirs(cuda_major=cuda_major)
     rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
     for lib_base in ("libcudart.so", "libcublasLt.so", "libcublas.so"):
         loaded = False
         for d in search_dirs:
-            for cand in sorted(d.glob(f"{lib_base}.*"), reverse=True):
+            exact = d / f"{lib_base}.{cuda_major}"
+            candidates = [exact] if exact.is_file() else []
+            candidates.extend(
+                sorted(
+                    d.glob(f"{lib_base}.{cuda_major}.*"),
+                    key=lambda p: _cuda_soname_sort_key(p, lib_base),
+                    reverse=True,
+                )
+            )
+            for cand in candidates:
                 if cand.is_file():
                     try:
                         ctypes.CDLL(str(cand), mode=rtld_global)

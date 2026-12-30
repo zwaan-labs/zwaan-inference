@@ -33,11 +33,17 @@ def test_only_zwaan_package_is_packaged():
     assert all_found == {"zwaan"}, (
         f"unexpected stray Python packages found at repo root: {sorted(all_found - {'zwaan'})}"
     )
-    assert not (REPO / "argus_cache" / "__init__.py").exists(), (
-        "legacy argus_cache Python shim must stay removed (only argus_cache/csrc C++/CUDA sources remain)"
+    assert not (REPO / "argus_cache").exists(), (
+        "retired legacy argus_cache/ directory must stay removed (L2)"
     )
-    assert not (REPO / "argus_cache" / "client.py").exists(), (
-        "legacy argus_cache/client.py must stay removed"
+    assert not (REPO / "integrations" / "llama.cpp" / "argus.patch").exists(), (
+        "retired legacy integrations/llama.cpp/argus.patch must stay removed (L2)"
+    )
+    assert not (REPO / "engine" / "src" / "llama_ref_exec.cpp").exists(), (
+        "retired legacy engine/src/llama_ref_exec.cpp must stay removed (L2)"
+    )
+    assert not (REPO / "engine" / "src" / "llama_ref_lifecycle.cpp").exists(), (
+        "retired legacy engine/src/llama_ref_lifecycle.cpp must stay removed (L2)"
     )
     assert not (REPO / "include" / "argus_engine.h").exists(), (
         "deprecated include/argus_engine.h must stay retired (R5a)"
@@ -137,18 +143,16 @@ def test_package_import_needs_no_torch():
     assert not (REPO / "argus_cache" / "voc.py").exists(), "legacy argus_cache/voc.py must stay removed"
 
 
-def test_ci_llama_cpp_rev_matches_readme():
-    """Keep CI LLAMA_CPP_REV synced with integrations/llama.cpp/README.md so argus.patch always applies."""
-    import re
-
-    ci_wf = REPO / ".github" / "workflows" / "ci.yml"
-    wf_path = ci_wf if ci_wf.exists() else (REPO / ".github" / "workflows" / "packaging.yml")
-    wf = wf_path.read_text(encoding="utf-8")
-    readme = (REPO / "integrations" / "llama.cpp" / "README.md").read_text(encoding="utf-8")
-    m_wf = re.search(r"LLAMA_CPP_REV:\s*([0-9a-f]{40})", wf)
-    m_rd = re.search(r"Pinned upstream revision:\s*`([0-9a-f]{40})`", readme)
-    assert m_wf and m_rd, f"Both {wf_path.name} and integrations/llama.cpp/README.md must pin a 40-char SHA"
-    assert m_wf.group(1) == m_rd.group(1), f"CI rev {m_wf.group(1)} != README rev {m_rd.group(1)}"
+def test_ci_llama_cpp_rev_synced_across_workflows():
+    """Keep LLAMA_CPP_REV pinned identically across all workflows that fetch unmodified GGML/llama.cpp."""
+    wf_dir = REPO / ".github" / "workflows"
+    revs: dict[str, str] = {}
+    for wf_path in sorted(wf_dir.glob("*.yml")):
+        m = re.search(r"LLAMA_CPP_REV:\s*([0-9a-f]{40})", wf_path.read_text(encoding="utf-8"))
+        if m:
+            revs[wf_path.name] = m.group(1)
+    assert "ci.yml" in revs, "ci.yml must pin a 40-char LLAMA_CPP_REV"
+    assert len(set(revs.values())) == 1, f"LLAMA_CPP_REV drifted across workflows: {revs}"
 
 
 def test_native_engine_load_model_and_create_context_use_imported_os():

@@ -49,9 +49,7 @@
 "area: reference-adapter":
   - changed-files:
       - any-glob-to-any-file:
-          - engine/src/llama_ref_*
-          - integrations/llama.cpp/**
-          - argus_cache/csrc/**
+          - tools/diff_diag/llama_oracle_*
 
 "area: rust-control-plane":
   - changed-files:

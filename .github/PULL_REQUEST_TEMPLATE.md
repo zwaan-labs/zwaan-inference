@@ -11,7 +11,7 @@
 - [ ] Does not leak `llama_*` or `ggml_*` types into `include/zwaan_engine.h`
 - [ ] Preserves native independence (`libzwaan_native_*` links zero `libllama`)
 - [ ] Public ABI / CLI / env var compatibility checked (or breaking change explicitly documented)
-- [ ] No historical benchmark artifacts (`docs/measurements/**`) or `argus.patch` altered unintentionally
+- [ ] No historical benchmark artifacts (`docs/measurements/**`) altered unintentionally
 
 ## Verification & Correctness
 

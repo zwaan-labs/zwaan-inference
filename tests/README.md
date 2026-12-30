@@ -8,7 +8,6 @@ Holds Zwaan Inference's Python unit/hygiene tests, C99 ABI compile/load checks, 
 
 - **`cpp/`** — C++17 native engine tests (`CMakeLists.txt` registers targets when `-DZWAAN_BUILD_TESTS=ON`): loader, buffer pool, paged KV, `ExpertCache`, GLM elastic/ownership, speculative framework, architectures, tokenizer, sampling, and C99 ABI tests (`test_zwaan_c99_abi.c`, `test_zwaan_ext_c99_abi.c`).
 - **`test_*.py`** — Python packaging, SDK, compatibility registry, CI workflow invariants, GPU-impact classifier, PR policy, triage, and native integration tests (`test_compatibility_registry.py`, `test_import_hygiene.py`, `test_ci_workflows.py`, `test_gpu_impact.py`, `test_pr_policy.py`, `test_python_client.py`, `test_ext_ffi.py`, `test_native_z1.py`, `test_native_z2.py`).
-- **`test_native_libargus.py`** — Legacy reference adapter test suite (excluded from native-only source distributions).
 
 ## Relationships
 

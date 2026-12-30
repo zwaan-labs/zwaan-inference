@@ -6,7 +6,6 @@ Covers:
   - Python runtime dependencies (`dependencies = []`) and optional/dev extras
   - Locked Rust workspace and crates.io packages (`rust/Cargo.lock`)
   - Isolated GGML compute substrate pin (`LLAMA_CPP_REV` from `.github/workflows/ci.yml`, `ggml_patches=0`)
-  - Excluded reference/oracle patch metadata (`integrations/llama.cpp/argus.patch` SHA-256)
 
 Stdlib-only; deterministic output when SOURCE_DATE_EPOCH or git HEAD timestamp is fixed.
 """
@@ -27,7 +26,6 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
-ARGUS_PATCH_REL = "integrations/llama.cpp/argus.patch"
 GGML_REPO_URL = "https://github.com/ggml-org/llama.cpp.git"
 DEFAULT_EPOCH_ISO = "1970-01-01T00:00:00Z"
 
@@ -90,8 +88,6 @@ def collect_inventory(repo_root: Path) -> dict[str, Any]:
         )
 
     ggml_rev = parse_llama_cpp_rev(repo_root)
-    argus_path = repo_root / ARGUS_PATCH_REL
-    argus_sha = sha256_file(argus_path) if argus_path.is_file() else ""
 
     return {
         "name": str(proj["name"]),
@@ -107,7 +103,6 @@ def collect_inventory(repo_root: Path) -> dict[str, Any]:
         "rust_packages": rust_pkgs,
         "ggml_rev": ggml_rev,
         "ggml_patches": 0,
-        "argus_patch_sha256": argus_sha,
         "timestamp": resolve_timestamp(repo_root),
     }
 
@@ -206,23 +201,6 @@ def build_cyclonedx(inv: dict[str, Any]) -> dict[str, Any]:
         }
     )
     root_depends_on.append(ggml_ref)
-
-    if inv["argus_patch_sha256"]:
-        components.append(
-            {
-                "type": "file",
-                "bom-ref": f"patch:argus-oracle@{inv['argus_patch_sha256'][:16]}",
-                "name": ARGUS_PATCH_REL,
-                "version": inv["argus_patch_sha256"][:16],
-                "hashes": [{"alg": "SHA-256", "content": inv["argus_patch_sha256"]}],
-                "licenses": [{"expression": "Apache-2.0 AND MIT"}],
-                "scope": "excluded",
-                "properties": [
-                    {"name": "zwaan:ecosystem", "value": "cpp-patch"},
-                    {"name": "zwaan:status", "value": "reference-oracle-only-not-shipped"},
-                ],
-            }
-        )
 
     deps.append({"ref": root_ref, "dependsOn": sorted(root_depends_on)})
 
@@ -342,19 +320,6 @@ def build_spdx(inv: dict[str, Any]) -> dict[str, Any]:
     )
 
     files: list[dict[str, Any]] = []
-    if inv["argus_patch_sha256"]:
-        fid = "SPDXRef-Patch-Argus-Oracle"
-        files.append(
-            {
-                "SPDXID": fid,
-                "fileName": ARGUS_PATCH_REL,
-                "checksums": [{"algorithm": "SHA256", "checksumValue": inv["argus_patch_sha256"]}],
-                "licenseConcluded": "Apache-2.0 AND MIT",
-                "licenseInfoInFiles": ["Apache-2.0", "MIT"],
-                "copyrightText": "2023-2026 The ggml authors; 2026 Muhammed Emin Çelik",
-                "comment": "Temporary reference/oracle patch only; excluded from all shipped distributions.",
-            }
-        )
 
     ns_hash = hashlib.sha256(f"{inv['name']}|{inv['semver_version']}|{inv['ggml_rev']}".encode("utf-8")).hexdigest()[:16]
     return {

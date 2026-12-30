@@ -10,7 +10,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 get_filename_component(ZWAAN_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
-option(ZWAAN_BUILD_REFERENCE "Build optional legacy llama.cpp reference adapter libraries (oracle/transition only)" OFF)
+option(ZWAAN_BUILD_REFERENCE "Retired in L2; setting ON fails closed" OFF)
+if(ZWAAN_BUILD_REFERENCE)
+    message(FATAL_ERROR "ZWAAN_BUILD_REFERENCE was retired in L2; use unmodified upstream llama.cpp (tools/diff_diag/llama_oracle_*) for independent differential validation.")
+endif()
 option(ZWAAN_BUILD_LEGACY_ARGUS_LIBS "Retired in R5; setting ON fails closed" OFF)
 if(ZWAAN_BUILD_LEGACY_ARGUS_LIBS)
     message(FATAL_ERROR "ZWAAN_BUILD_LEGACY_ARGUS_LIBS was retired in R5; migrate consumers to libzwaan_native_engine (include/zwaan_engine.h).")
@@ -27,24 +30,12 @@ set(ZWAAN_GGML_LIB_DIR "" CACHE PATH "Path to built libggml shared libraries")
 set(ZWAAN_GGML_IMPORT_LIB_DIR "" CACHE PATH "Path to MSVC .lib import libraries (defaults to ZWAAN_GGML_LIB_DIR or sibling ../lib)")
 set(ZWAAN_OUTPUT_DIR "${CMAKE_BINARY_DIR}/out" CACHE PATH "Output directory for built shared libraries")
 
-if(ZWAAN_BUILD_REFERENCE)
-    message(WARNING "ZWAAN_BUILD_REFERENCE=ON enables the deprecated llama.cpp oracle/transition adapter (non-production).")
-    set(ZWAAN_LLAMA_SRC "${ZWAAN_REPO_ROOT}/scratch/llama.cpp-v240" CACHE PATH "Path to isolated reference llama.cpp source tree")
-    set(ZWAAN_LLAMA_BIN "${ZWAAN_LLAMA_SRC}/build-cuda/bin" CACHE PATH "Path to built libllama/libggml shared libraries")
-    if(NOT ZWAAN_GGML_INCLUDE_DIR)
-        set(ZWAAN_GGML_INCLUDE_DIR "${ZWAAN_LLAMA_SRC}/ggml/include")
-    endif()
-    if(NOT ZWAAN_GGML_LIB_DIR)
-        set(ZWAAN_GGML_LIB_DIR "${ZWAAN_LLAMA_BIN}")
-    endif()
-else()
-    message(STATUS "Zwaan build mode: native-only (zero libllama compile/link/runtime dependency)")
-    if(NOT ZWAAN_GGML_INCLUDE_DIR)
-        message(FATAL_ERROR "Native-only build requires -DZWAAN_GGML_INCLUDE_DIR=/path/to/ggml/include (pass -DZWAAN_BUILD_REFERENCE=ON only for isolated oracle builds).")
-    endif()
-    if(NOT ZWAAN_GGML_LIB_DIR)
-        message(FATAL_ERROR "Native-only build requires -DZWAAN_GGML_LIB_DIR=/path/to/ggml/lib-dir.")
-    endif()
+message(STATUS "Zwaan build mode: native-only (zero libllama compile/link/runtime dependency)")
+if(NOT ZWAAN_GGML_INCLUDE_DIR)
+    message(FATAL_ERROR "Native-only build requires -DZWAAN_GGML_INCLUDE_DIR=/path/to/ggml/include.")
+endif()
+if(NOT ZWAAN_GGML_LIB_DIR)
+    message(FATAL_ERROR "Native-only build requires -DZWAAN_GGML_LIB_DIR=/path/to/ggml/lib-dir.")
 endif()
 if(NOT EXISTS "${ZWAAN_GGML_INCLUDE_DIR}/ggml.h")
     message(FATAL_ERROR "ggml.h not found under ZWAAN_GGML_INCLUDE_DIR='${ZWAAN_GGML_INCLUDE_DIR}'.")
@@ -74,7 +65,7 @@ else()
     set(ZWAAN_ABI_VIS_FLAGS -Wall -Wextra -fvisibility=hidden)
 endif()
 
-# ---------- Shared Object Libraries (compile once, ZERO argus_cache/csrc dependency) ----------
+# ---------- Shared Object Libraries (compile once, zero legacy reference dependency) ----------
 
 add_library(zwaan_native_core_objs OBJECT
     src/zwaan_gguf_loader.cpp
@@ -432,46 +423,6 @@ target_include_directories(zwaan_spec_objs
         "${ZWAAN_GGML_INCLUDE_DIR}"
 )
 # [Z10F-W4-NATIVE-EXT-END]
-
-# ---------- Optional Temporary Reference Adapter (llama.cpp) ----------
-
-if(ZWAAN_BUILD_REFERENCE)
-    add_library(zwaan_ref_objs OBJECT
-        src/llama_ref_lifecycle.cpp
-        src/llama_ref_exec.cpp
-    )
-    target_compile_definitions(zwaan_ref_objs PRIVATE ZWAAN_ENGINE_BUILD=1)
-    if(EXISTS "${ZWAAN_LLAMA_BIN}/libggml-cuda.so")
-        target_compile_definitions(zwaan_ref_objs PRIVATE ARGUS_CUDA=1)
-    elseif(EXISTS "${ZWAAN_LLAMA_BIN}/libggml-hip.so")
-        target_compile_definitions(zwaan_ref_objs PRIVATE ARGUS_HIP=1)
-    elseif(EXISTS "${ZWAAN_LLAMA_BIN}/libggml-vulkan.so")
-        target_compile_definitions(zwaan_ref_objs PRIVATE ARGUS_VULKAN=1)
-    elseif(EXISTS "${ZWAAN_LLAMA_BIN}/libggml-metal.dylib")
-        target_compile_definitions(zwaan_ref_objs PRIVATE ARGUS_METAL=1)
-    endif()
-    target_compile_options(zwaan_ref_objs PRIVATE -Wall -Wextra -fvisibility=hidden)
-    target_include_directories(zwaan_ref_objs
-        PUBLIC
-            "${ZWAAN_REPO_ROOT}/include"
-        PRIVATE
-            "${ZWAAN_REPO_ROOT}/argus_cache/csrc"
-            "${ZWAAN_LLAMA_SRC}/include"
-            "${ZWAAN_GGML_INCLUDE_DIR}"
-    )
-
-    add_library(zwaan_engine SHARED $<TARGET_OBJECTS:zwaan_ref_objs>)
-    target_link_options(zwaan_engine PRIVATE -Wl,--allow-shlib-undefined)
-    target_link_directories(zwaan_engine PRIVATE "${ZWAAN_LLAMA_BIN}")
-    target_link_libraries(zwaan_engine PRIVATE llama ggml ggml-base)
-    set_target_properties(zwaan_engine PROPERTIES
-        VERSION ${ZWAAN_ABI_SO_VERSION}
-        SOVERSION ${ZWAAN_ABI_SOVERSION}
-        LIBRARY_OUTPUT_DIRECTORY "${ZWAAN_OUTPUT_DIR}"
-        BUILD_RPATH "$ORIGIN"
-        INSTALL_RPATH "$ORIGIN"
-    )
-endif()
 
 # [Z10F-W4-HYBRID-EXT-BEGIN]
 add_library(zwaan_ext_hybrid_objs OBJECT

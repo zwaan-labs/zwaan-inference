@@ -54,16 +54,6 @@ precedence = "override"
 SPDX-FileCopyrightText = "2023-2026 The ggml authors"
 SPDX-License-Identifier = "MIT"
 
-# Temporary reference/oracle patch (diff context from MIT llama.cpp + Zwaan changes).
-[[annotations]]
-path = "integrations/llama.cpp/argus.patch"
-precedence = "override"
-SPDX-FileCopyrightText = [
-    "2023-2026 The ggml authors (llama.cpp 1579b02 diff context)",
-    "2026 Muhammed Emin Çelik",
-]
-SPDX-License-Identifier = "Apache-2.0 AND MIT"
-
 # Attributed community benchmark protocol (explicit Apache-2.0 inclusion permission).
 [[annotations]]
 path = "docs/benchmarks/nootxlm-matched-comparison-protocol.md"

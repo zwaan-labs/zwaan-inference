@@ -187,6 +187,7 @@ void MoESplitHybridExecutor::free_staging() {
     d2h_pkt_bytes_ = 0; hit_slots_stride_b_ = 0;
     if (cpu_io_ctx_) { ggml_free(cpu_io_ctx_); cpu_io_ctx_ = nullptr; }
     if (cpu_io_buf_) { ggml_backend_buffer_free(cpu_io_buf_); cpu_io_buf_ = nullptr; }
+    if (cpu_pin_alias_buf_) { ggml_backend_buffer_free(cpu_pin_alias_buf_); cpu_pin_alias_buf_ = nullptr; }
     c_moe_in_ = c_miss_sum_ = nullptr;
     c_miss_ids_.clear(); c_miss_weights_.clear();
     if (pin_buf_) { ggml_backend_buffer_free(pin_buf_); pin_buf_ = nullptr; }
@@ -380,6 +381,22 @@ bool MoESplitHybridExecutor::allocate_staging(std::string * err_out) {
         for (int32_t m = 1; m <= n_used; ++m) {
             c_miss_ids_[static_cast<size_t>(m)]     = ggml_new_tensor_2d(cpu_io_ctx_, GGML_TYPE_I32, m, 1);
             c_miss_weights_[static_cast<size_t>(m)] = ggml_new_tensor_3d(cpu_io_ctx_, GGML_TYPE_F32, 1, m, 1);
+        }
+        // O6: alias h_moe_in_ / h_miss_sum_ directly in pin_base_ when aligned and supported (freed before pin_buf_/pin_fallback_).
+        const size_t cpu_align = std::max<size_t>(ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type()), 64u);
+        const bool pin_aligned =
+            (reinterpret_cast<uintptr_t>(pin_base_) % cpu_align) == 0u &&
+            (reinterpret_cast<uintptr_t>(h_moe_in_) % cpu_align) == 0u &&
+            (reinterpret_cast<uintptr_t>(h_miss_sum_) % cpu_align) == 0u;
+        cpu_pin_alias_buf_ = pin_aligned ? ggml_backend_cpu_buffer_from_ptr(pin_base_, pin_sz) : nullptr;
+        const bool aliased = cpu_pin_alias_buf_ &&
+            ggml_backend_tensor_alloc(cpu_pin_alias_buf_, c_moe_in_, h_moe_in_) == GGML_STATUS_SUCCESS &&
+            ggml_backend_tensor_alloc(cpu_pin_alias_buf_, c_miss_sum_, h_miss_sum_) == GGML_STATUS_SUCCESS;
+        if (!aliased && cpu_pin_alias_buf_) {
+            ggml_backend_buffer_free(cpu_pin_alias_buf_);
+            cpu_pin_alias_buf_ = nullptr;
+            c_moe_in_->data = nullptr; c_moe_in_->buffer = nullptr;
+            c_miss_sum_->data = nullptr; c_miss_sum_->buffer = nullptr;
         }
         cpu_io_buf_ = ggml_backend_alloc_ctx_tensors_from_buft(cpu_io_ctx_, ggml_backend_cpu_buffer_type());
         pre_moe_galloc_    = ggml_gallocr_new(gpu_buft);

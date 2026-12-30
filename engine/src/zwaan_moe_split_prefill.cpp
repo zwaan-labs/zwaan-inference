@@ -769,9 +769,9 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
                     pp.hS[flat] = hit_w[static_cast<size_t>(hi)];
                     pp.hS_nz_idx.push_back(flat);
                 }
-                ggml_backend_tensor_set(htok_t, hit_tok.data(),  0, static_cast<size_t>(n_hits) * sizeof(int32_t));
-                ggml_backend_tensor_set(hid_t,  hit_slot.data(), 0, static_cast<size_t>(n_hits) * sizeof(int32_t));
-                ggml_backend_tensor_set(hS_t,   pp.hS.data(),    0, hs_elems * sizeof(float));
+                ggml_backend_tensor_set_async(gpu_backend_, htok_t, hit_tok.data(),  0, static_cast<size_t>(n_hits) * sizeof(int32_t));
+                ggml_backend_tensor_set_async(gpu_backend_, hid_t,  hit_slot.data(), 0, static_cast<size_t>(n_hits) * sizeof(int32_t));
+                ggml_backend_tensor_set_async(gpu_backend_, hS_t,   pp.hS.data(),    0, hs_elems * sizeof(float));
 
                 ggml_tensor * b_hit = ggml_reshape_3d(gpu_ctx, ggml_get_rows(gpu_ctx, pp.moe_in, htok_t), n_embd_, 1, n_hits);
                 ggml_tensor * gate = nullptr, * up = nullptr;
@@ -814,23 +814,38 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
             ggml_tensor * c_mtok = ggml_new_tensor_1d(cctx, GGML_TYPE_I32, n_misses);
             ggml_tensor * c_mid  = ggml_new_tensor_2d(cctx, GGML_TYPE_I32, 1, n_misses);
             ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
-            const size_t c1 = align_up_pp(ggml_backend_buft_get_alloc_size(cpu_buft, c_in), 64u);
+            const size_t c_in_bytes = ne * nt * sizeof(float);
+            const size_t c_in_align = std::max<size_t>(ggml_backend_buft_get_alignment(cpu_buft), 64u);
+            const bool c_in_aligned = (reinterpret_cast<uintptr_t>(h_moe_in.data()) % c_in_align) == 0u;
+            ggml_backend_buffer_t c_in_alias = c_in_aligned
+                ? ggml_backend_cpu_buffer_from_ptr(h_moe_in.data(), c_in_bytes)
+                : nullptr;
+            const bool c_in_aliased = c_in_alias &&
+                (ggml_backend_tensor_alloc(c_in_alias, c_in, h_moe_in.data()) == GGML_STATUS_SUCCESS);
+            if (!c_in_aliased && c_in_alias) {
+                ggml_backend_buffer_free(c_in_alias);
+                c_in_alias = nullptr;
+                c_in->data = nullptr; c_in->buffer = nullptr;
+            }
+            const size_t c1 = c_in_aliased ? 0u : align_up_pp(ggml_backend_buft_get_alloc_size(cpu_buft, c_in), 64u);
             const size_t c2 = align_up_pp(ggml_backend_buft_get_alloc_size(cpu_buft, c_mtok), 64u);
             const size_t c3 = align_up_pp(ggml_backend_buft_get_alloc_size(cpu_buft, c_mid), 64u);
             if (!ensure_reusable_buft_buf(cpu_buft, pp.cpu_tmp_buf, pp.cpu_tmp_cap, c1 + c2 + c3, 64u)) {
+                if (c_in_alias) { ggml_backend_buffer_free(c_in_alias); }
                 ggml_free(cctx);
                 if (gpu_ctx) { ggml_free(gpu_ctx); }
                 return fail_pp(false, "pp partial cpu io alloc failed");
             }
             uint8_t * cb = static_cast<uint8_t *>(ggml_backend_buffer_get_base(pp.cpu_tmp_buf));
-            if (ggml_backend_tensor_alloc(pp.cpu_tmp_buf, c_in, cb) != GGML_STATUS_SUCCESS ||
+            if ((!c_in_aliased && ggml_backend_tensor_alloc(pp.cpu_tmp_buf, c_in, cb) != GGML_STATUS_SUCCESS) ||
                 ggml_backend_tensor_alloc(pp.cpu_tmp_buf, c_mtok, cb + c1) != GGML_STATUS_SUCCESS ||
                 ggml_backend_tensor_alloc(pp.cpu_tmp_buf, c_mid, cb + c1 + c2) != GGML_STATUS_SUCCESS) {
+                if (c_in_alias) { ggml_backend_buffer_free(c_in_alias); }
                 ggml_free(cctx);
                 if (gpu_ctx) { ggml_free(gpu_ctx); }
                 return fail_pp(false, "pp partial cpu io bind failed");
             }
-            std::memcpy(c_in->data, h_moe_in.data(), ne * nt * sizeof(float));
+            if (!c_in_aliased) { std::memcpy(c_in->data, h_moe_in.data(), c_in_bytes); }
             std::memcpy(c_mtok->data, miss_tok.data(), static_cast<size_t>(n_misses) * sizeof(int32_t));
             std::memcpy(c_mid->data, miss_eid.data(), static_cast<size_t>(n_misses) * sizeof(int32_t));
             ggml_tensor * b_miss = ggml_reshape_3d(cctx, ggml_get_rows(cctx, c_in, c_mtok), n_embd_, 1, n_misses);
@@ -859,6 +874,7 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
                 }
             }
             ggml_free(cctx);
+            if (c_in_alias) { ggml_backend_buffer_free(c_in_alias); }
             if (!cok) {
                 if (gpu_ctx) { ggml_free(gpu_ctx); }
                 return fail_pp(false, "pp partial cpu miss compute failed");
@@ -876,7 +892,7 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
         }
 
         // Combine hit_sum + miss_sum + shared_ffn -> h_state for next layer.
-        ggml_backend_tensor_set(pp.miss_sum, h_miss_sum.data(), 0, ne * nt * sizeof(float));
+        ggml_backend_tensor_set_async(gpu_backend_, pp.miss_sum, h_miss_sum.data(), 0, ne * nt * sizeof(float));
         {
             ggml_context * pctx = init_ctx_from_scratch(
                 pp.meta_aux, ggml_tensor_overhead() * 64u + ggml_graph_overhead_custom(64, false) + 4096u);

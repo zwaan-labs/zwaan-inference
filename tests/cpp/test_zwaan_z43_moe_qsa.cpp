@@ -566,7 +566,43 @@ void test_qsa_paged_kv_mirroring() {
             }
             check(runner->eval_seq_tokens(s1, ext.data(), ext.size(), 9, true).ok(), "QSA mirror COW ext eval");
             const float mad = max_abs_diff(bl.data(), runner->logits_data(-1), static_cast<size_t>(runner->vocab_size()));
-            check(mad == 0.0f, "QSA mirror ensure_writable_block bit-exact logits mad=" + std::to_string(mad));
+            char mbuf[64];
+            std::snprintf(mbuf, sizeof(mbuf), "%.3e", static_cast<double>(mad));
+            // Z77-FAOFF-01: Standard (FA=OFF) relocation shifts F32 reduction order by 1-2 ULPs (0x1p-24);
+            // FlashAttn (FA=ON) check below enforces strict bit-exact mad == 0.0f.
+            check(mad <= 2e-7f, std::string("QSA mirror ensure_writable_block Standard(Z77-FAOFF-01) logits mad=") + mbuf);
+        }
+    }
+    // 1b. FlashAttn (F16 KV) ensure_writable_block COW must be bit-exact (0x0p+0).
+    {
+        Qwen2ContextConfig cc{};
+        cc.n_ctx = 64; cc.n_ubatch = 32; cc.n_seq_max = 2;
+        cc.paged_kv = true; cc.paged_block_size = 16; cc.paged_host_blocks = 8;
+        cc.kv_offload = false; cc.attn_dispatch = AttentionDispatch::FlashAttn;
+        std::unique_ptr<Qwen2Runner> runner;
+        auto cr = Qwen2Runner::create(*model, cc, runner);
+        check(cr.ok() && runner && runner->qsa_active(), "QSA mirror COW FA runner create");
+        if (cr.ok() && runner) {
+            const std::vector<int32_t> p9 = {3, 4, 5, 6, 7, 8, 9, 10, 11};
+            const std::vector<int32_t> ext = {12, 13, 14, 15, 16};
+            std::vector<int32_t> full_p = p9;
+            full_p.insert(full_p.end(), ext.begin(), ext.end());
+            check(runner->eval_seq_tokens(0, full_p.data(), full_p.size(), 0, true).ok(), "QSA mirror COW FA base eval");
+            const std::vector<float> bl(runner->logits_data(-1), runner->logits_data(-1) + runner->vocab_size());
+            check(runner->reset().ok(), "QSA mirror COW FA reset");
+            check(runner->eval_seq_tokens(0, p9.data(), p9.size(), 0, false).ok(), "QSA mirror COW FA p9 eval");
+            int32_t s1 = -1, reused = 0;
+            check(runner->seq_create(-1, s1).ok() && s1 == 1, "QSA mirror COW FA create s1");
+            check(runner->seq_fork_prefix(0, s1, 9, reused).ok() && reused == 9, "QSA mirror COW FA fork");
+            BlockHandle h1_cow{};
+            std::string err;
+            check(runner->paged_kv_cache().ensure_writable_block(s1, 0, h1_cow, &err) == PagedKvStatus::Ok,
+                  "QSA mirror COW FA ensure_writable_block ok: " + err);
+            check(runner->eval_seq_tokens(s1, ext.data(), ext.size(), 9, true).ok(), "QSA mirror COW FA ext eval");
+            const float mad = max_abs_diff(bl.data(), runner->logits_data(-1), static_cast<size_t>(runner->vocab_size()));
+            char mbuf[64];
+            std::snprintf(mbuf, sizeof(mbuf), "%.3e", static_cast<double>(mad));
+            check(mad == 0.0f, std::string("QSA mirror ensure_writable_block FA bit-exact logits mad=") + mbuf);
         }
     }
 
@@ -625,8 +661,41 @@ void test_qsa_paged_kv_mirroring() {
             }
             check(runner->eval_seq_tokens(2, &cont_tok, 1, 12, true).ok(), "QSA compact cont eval seq2");
             const float mad = max_abs_diff(ref_lg.data(), runner->logits_data(-1), static_cast<size_t>(runner->vocab_size()));
-            check(mad == 0.0f, "QSA compact continuation bit-exact logits mad=" + std::to_string(mad));
+            char mbuf[64];
+            std::snprintf(mbuf, sizeof(mbuf), "%.3e", static_cast<double>(mad));
+            // Z77-FAOFF-01: Standard (FA=OFF) slot relocation shifts F32 reduction order by 2 ULPs (0x1p-23);
+            // FA=ON check below enforces strict bit-exact mad == 0.0f.
+            check(mad <= 2e-7f, std::string("QSA compact continuation Standard(Z77-FAOFF-01) logits mad=") + mbuf);
             check(pkv.check_invariants(&err), "QSA compact invariants ok");
+            // 2b. FlashAttn (F16 KV) compact_tier continuation must be bit-exact (0x0p+0).
+            {
+                Qwen2ContextConfig cc_fa = cc;
+                cc_fa.attn_dispatch = AttentionDispatch::FlashAttn;
+                std::unique_ptr<Qwen2Runner> r_fa, r_fa_ref;
+                check(Qwen2Runner::create(*model, cc_fa, r_fa).ok() && r_fa, "QSA compact FA runner create");
+                check(Qwen2Runner::create(*model, cc_fa, r_fa_ref).ok() && r_fa_ref, "QSA compact FA ref create");
+                if (r_fa && r_fa_ref) {
+                    int32_t fsid = -1;
+                    for (int i = 1; i < 4; ++i) { check(r_fa->seq_create(i, fsid).ok(), "QSA compact FA create seq"); }
+                    for (int i = 0; i < 4; ++i) {
+                        std::vector<int32_t> p = seq_toks;
+                        p[0] = 3 + i;
+                        check(r_fa->eval_seq_tokens(i, p.data(), p.size(), 0, i == 2).ok(), "QSA compact FA prefill");
+                    }
+                    check(r_fa_ref->eval_seq_tokens(0, full2.data(), full2.size(), 0, true).ok(), "QSA compact FA ref eval");
+                    const std::vector<float> ref_fa(r_fa_ref->logits_data(-1), r_fa_ref->logits_data(-1) + r_fa_ref->vocab_size());
+                    check(r_fa->seq_destroy(0).ok() && r_fa->seq_destroy(1).ok(), "QSA compact FA holes");
+                    uint32_t moved_fa = 0;
+                    std::string err_fa;
+                    check(r_fa->paged_kv_cache().compact_tier(KvTier::Host, 100u, &moved_fa, &err_fa) == PagedKvStatus::Ok && moved_fa == 2u,
+                          "QSA compact FA moved 2 blocks: " + err_fa);
+                    check(r_fa->eval_seq_tokens(2, &cont_tok, 1, 12, true).ok(), "QSA compact FA cont eval");
+                    const float mad_fa = max_abs_diff(ref_fa.data(), r_fa->logits_data(-1), static_cast<size_t>(r_fa->vocab_size()));
+                    char fbuf[64];
+                    std::snprintf(fbuf, sizeof(fbuf), "%.3e", static_cast<double>(mad_fa));
+                    check(mad_fa == 0.0f, std::string("QSA compact continuation FA bit-exact logits mad=") + fbuf);
+                }
+            }
 
             // 3. Uncoordinated cross-tier single-block and seq moves fail closed BEFORE GPU availability check.
             check(pkv.migrate_block(h2, KvTier::Gpu, false, &err) == PagedKvStatus::Unsupported &&

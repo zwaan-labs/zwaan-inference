@@ -36,13 +36,10 @@ async fn inprocess_mode_never_enables_subprocess_supervisor() {
 #[tokio::test]
 #[ignore = "requires ZWAAN_LIVE_MODEL and a built reference engine"]
 async fn live_inprocess_http_sse_stop_and_disconnect_cancel_recovery() {
-    let model_path = PathBuf::from(
-        std::env::var_os("ZWAAN_LIVE_MODEL")
-            .or_else(|| std::env::var_os("ARGUS_LIVE_MODEL"))
-            .expect(
-                "ZWAAN_LIVE_MODEL must point to a local GGUF when the live HTTP test is selected",
-            ),
-    );
+    let model_path =
+        PathBuf::from(std::env::var_os("ZWAAN_LIVE_MODEL").expect(
+            "ZWAAN_LIVE_MODEL must point to a local GGUF when the live HTTP test is selected",
+        ));
     assert!(
         model_path.is_file(),
         "Model fixture missing: {}",

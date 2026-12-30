@@ -44,6 +44,8 @@ GPU_IMPACT_RULES: tuple[tuple[str, str], ...] = (
     ("engine/CMakeLists.txt", "Engine compiler flags, linkage, or DLL exports"),
     ("include/*", "Public C ABI headers"),
     ("zwaan/native.py", "Python native engine / CUDA plugin loader"),
+    ("zwaan/_native_loader.py", "Python native engine / sibling core loader"),
+    ("zwaan/_native_abi.py", "Python native C ABI bindings"),
     ("zwaan/_cli.py", "CLI wrapper CUDA runtime search path"),
     ("pyproject.toml", "Python packaging and toolchain configuration"),
     ("MANIFEST.in", "Python sdist packaging configuration"),
@@ -56,6 +58,7 @@ GPU_IMPACT_RULES: tuple[tuple[str, str], ...] = (
     ("rust/.cargo/*", "Rust toolchain/linker config"),
     ("rust/crates/*/Cargo.toml", "Rust crate manifest"),
     ("rust/crates/*/build.rs", "Rust native build script"),
+    ("rust/crates/zwaan-engine-core/*", "Canonical Rust engine core staticlib"),
     ("rust/crates/zwaan-core/src/engine/*", "Rust FFI execution bindings"),
     ("rust/crates/zwaan-core/src/planner/*", "Resource & VRAM admission planner"),
     ("rust/crates/zwaan-core/src/vram_planner.rs", "VRAM admission planner"),
@@ -130,9 +133,11 @@ def _norm(path: str) -> str:
 
 
 def _is_docs_only_path(path: str) -> bool:
+    low = path.lower()
+    if low.endswith(".md"):
+        return True
     if not any(fnmatch.fnmatch(path, pat) for pat in DOCS_ONLY_PATTERNS):
         return False
-    low = path.lower()
     basename = path.rsplit("/", 1)[-1]
     if basename in ("LICENSE",):
         return True
@@ -162,6 +167,9 @@ def classify_paths(paths: Iterable[str]) -> dict[str, object]:
     docs_only = True
 
     for p in cleaned:
+        if _is_docs_only_path(p):
+            non_gpu.append(p)
+            continue
         matched_reason = None
         for pattern, reason in GPU_IMPACT_RULES:
             if fnmatch.fnmatch(p, pattern):
@@ -173,8 +181,7 @@ def classify_paths(paths: Iterable[str]) -> dict[str, object]:
             continue
         if any(fnmatch.fnmatch(p, pat) for pat in NON_GPU_PATTERNS):
             non_gpu.append(p)
-            if not _is_docs_only_path(p):
-                docs_only = False
+            docs_only = False
         else:
             unknown.append(p)
             docs_only = False
@@ -204,21 +211,55 @@ def classify_paths(paths: Iterable[str]) -> dict[str, object]:
     }
 
 
-def _git_changed_files(base_ref: str, head_ref: str) -> list[str]:
+def _is_zero_sha(sha: str | None) -> bool:
+    if not sha:
+        return True
+    s = sha.strip()
+    return not s or set(s) == {"0"}
+
+
+def _verify_commit_exists(ref: str) -> None:
+    subprocess.check_call(
+        ["git", "cat-file", "-e", f"{ref}^{{commit}}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+
+def _git_changed_files(base_ref: str, head_ref: str, *, two_dot: bool = False) -> list[str]:
+    _verify_commit_exists(base_ref)
+    _verify_commit_exists(head_ref)
+    sep = ".." if two_dot else "..."
     # --no-renames ensures both old and new paths of any rename/deletion are classified.
     out = subprocess.check_output(
-        ["git", "diff", "--name-only", "--no-renames", "-z", f"{base_ref}...{head_ref}"],
+        ["git", "diff", "--name-only", "--no-renames", "-z", f"{base_ref}{sep}{head_ref}"],
         stderr=subprocess.PIPE,
     )
     return [tok.decode("utf-8", errors="surrogateescape") for tok in out.split(b"\0") if tok]
+
+
+def _fail_closed_report(reason: str) -> dict[str, object]:
+    return {
+        "gpu_validation_required": True,
+        "docs_only": False,
+        "reason": reason,
+        "impacting_files": [],
+        "non_gpu_files": [],
+        "unknown_files": [],
+        "recommended_profile": "full",
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
     import os
 
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--base", default=None, help="Base git ref (e.g. origin/main)")
-    ap.add_argument("--head", default="HEAD", help="Head git ref")
+    ap.add_argument("--event", default=None, help="GitHub event name (e.g. pull_request, push)")
+    ap.add_argument("--ref", default=None, help="Git ref (e.g. refs/heads/main)")
+    ap.add_argument("--base", default=None, help="PR base git ref (e.g. origin/main)")
+    ap.add_argument("--head", default="HEAD", help="PR head git ref")
+    ap.add_argument("--before", default=None, help="Push event before commit SHA")
+    ap.add_argument("--after", default=None, help="Push event after commit SHA")
     ap.add_argument("--paths", nargs="*", default=None, help="Explicit changed paths")
     ap.add_argument("--out", type=Path, default=None, help="Optional JSON output path")
     ap.add_argument("--github-output", action="store_true", help="Write classifier outputs to $GITHUB_OUTPUT")
@@ -227,23 +268,30 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.paths is not None:
-            paths = args.paths
+            report = classify_paths(args.paths)
+        elif args.event is not None:
+            if args.event == "pull_request":
+                if _is_zero_sha(args.base) or _is_zero_sha(args.head):
+                    report = _fail_closed_report("missing or zero PR base/head SHA (conservative fail-closed)")
+                else:
+                    report = classify_paths(_git_changed_files(args.base, args.head, two_dot=False))
+            elif args.event == "push" and args.ref == "refs/heads/main":
+                if _is_zero_sha(args.before) or _is_zero_sha(args.after):
+                    report = _fail_closed_report("missing or zero push before/after SHA (conservative fail-closed)")
+                else:
+                    report = classify_paths(_git_changed_files(args.before, args.after, two_dot=True))
+            else:
+                report = _fail_closed_report(
+                    f"event={args.event} ref={args.ref or ''} requires full validation (conservative fail-closed)"
+                )
         elif args.base:
-            paths = _git_changed_files(args.base, args.head)
+            report = classify_paths(_git_changed_files(args.base, args.head, two_dot=False))
         else:
             out = subprocess.check_output(["git", "status", "--porcelain", "-z", "--no-renames"])
             paths = [tok[3:].decode("utf-8", errors="surrogateescape") for tok in out.split(b"\0") if len(tok) > 3]
-        report = classify_paths(paths)
+            report = classify_paths(paths)
     except Exception as exc:
-        report = {
-            "gpu_validation_required": True,
-            "docs_only": False,
-            "reason": f"classifier error (conservative fail-closed): {exc}",
-            "impacting_files": [],
-            "non_gpu_files": [],
-            "unknown_files": [],
-            "recommended_profile": "full",
-        }
+        report = _fail_closed_report(f"classifier error (conservative fail-closed): {exc}")
 
     if args.github_output:
         gh_out = os.environ.get("GITHUB_OUTPUT")

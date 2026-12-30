@@ -64,21 +64,22 @@ jobs:
       - id: classify
         env:
           EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
-            echo "Non-PR event ($EVENT_NAME) or missing SHAs — full validation required."
-            exit 0
-          fi
           python3 tools/validation/classify_gpu_impact.py \
-            --base "$BASE_SHA" --head "$HEAD_SHA" --github-output
+            --event "$EVENT_NAME" --ref "$GITHUB_REF" \
+            --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --before "$BEFORE_SHA" --after "$AFTER_SHA" \
+            --github-output
 
   python-packaging:
     needs: [changes]
-    if: github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+    if: (github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')) || needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -153,7 +154,7 @@ jobs:
 
   rust-ci:
     needs: [changes]
-    if: github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+    if: (github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')) || needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -217,7 +218,7 @@ jobs:
   # runs C99 dlopen smoke, and executes standalone malformed-GGUF loader security tests.
   native-independence:
     needs: [changes]
-    if: github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+    if: (github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')) || needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -428,7 +429,7 @@ jobs:
 
   native-wheel-linux:
     needs: [changes]
-    if: github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
+    if: (github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')) || needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -518,7 +519,7 @@ jobs:
 
   llama-cpp-patch-build:
     needs: [changes]
-    if: github.event_name == 'push' || needs.changes.outputs.reference_patch == 'true'
+    if: ((github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')) || needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') && (github.event_name == 'push' || needs.changes.outputs.reference_patch == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -551,7 +552,7 @@ jobs:
 
   vulkan-compile:
     needs: [changes]
-    if: github.event_name == 'push' || needs.changes.outputs.reference_patch == 'true'
+    if: ((github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')) || needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') && (github.event_name == 'push' || needs.changes.outputs.reference_patch == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -607,6 +608,7 @@ jobs:
     timeout-minutes: 5
     env:
       EVENT_NAME: ${{ github.event_name }}
+      GITHUB_REF: ${{ github.ref }}
       RES_CHANGES: ${{ needs.changes.result }}
       DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
       RES_PY: ${{ needs.python-packaging.result }}
@@ -630,7 +632,7 @@ jobs:
             fi
           done
           INTENTIONAL_DOCS_SKIP=false
-          if [ "$EVENT_NAME" = "pull_request" ] && [ "$RES_CHANGES" = "success" ] && [ "$DOCS_ONLY" = "true" ]; then
+          if ([ "$EVENT_NAME" = "pull_request" ] || ([ "$EVENT_NAME" = "push" ] && [ "${GITHUB_REF:-}" = "refs/heads/main" ])) && [ "$RES_CHANGES" = "success" ] && [ "$DOCS_ONLY" = "true" ]; then
             INTENTIONAL_DOCS_SKIP=true
           fi
           echo "CLASSIFY  event=$EVENT_NAME docs_only=$DOCS_ONLY intentional_docs_skip=$INTENTIONAL_DOCS_SKIP"

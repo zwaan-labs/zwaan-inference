@@ -15,28 +15,8 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-    paths:
-      - 'engine/**'
-      - 'include/**'
-      - 'rust/**'
-      - 'zwaan/**'
-      - 'tools/packaging/**'
-      - 'tools/validation/**'
-      - 'tests/**'
-      - '.github/workflows/macos-ci.yml'
-      - '.github/workflows/release-macos.yml'
   pull_request:
     branches: [main]
-    paths:
-      - 'engine/**'
-      - 'include/**'
-      - 'rust/**'
-      - 'zwaan/**'
-      - 'tools/packaging/**'
-      - 'tools/validation/**'
-      - 'tests/**'
-      - '.github/workflows/macos-ci.yml'
-      - '.github/workflows/release-macos.yml'
   workflow_dispatch:
     inputs:
       arm64_runner:
@@ -66,8 +46,43 @@ env:
   PINNED_MODEL_SHA256: "7671c0c304e6ce5a7fc577bcb12aba01e2c155cc2efd29b2213c95b18edaf6ed"
 
 jobs:
+  classify-changes:
+    name: Classify macOS change impact (docs-only fast path, fail-closed)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+      gpu_validation_required: ${{ steps.classify.outputs.gpu_validation_required }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          python3 tools/validation/classify_gpu_impact.py \
+            --event "$EVENT_NAME" --ref "$GITHUB_REF" \
+            --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --before "$BEFORE_SHA" --after "$AFTER_SHA" \
+            --github-output
+
   resolve-macos-runner:
     name: Validate macOS ARM64 runner selection (allowlist)
+    needs: [classify-changes]
+    if: (github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')) || needs.classify-changes.result != 'success' || needs.classify-changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -708,23 +723,41 @@ jobs:
   macos-ci-gate:
     name: macos-ci-gate
     if: always()
-    needs: [resolve-macos-runner, macos-native, macos-parity-compare]
+    needs: [classify-changes, resolve-macos-runner, macos-native, macos-parity-compare]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
+      EVENT_NAME: ${{ github.event_name }}
+      GITHUB_REF: ${{ github.ref }}
+      RES_CLASSIFY: ${{ needs.classify-changes.result }}
+      DOCS_ONLY: ${{ needs.classify-changes.outputs.docs_only }}
       RES_RUNNER: ${{ needs.resolve-macos-runner.result }}
       RES_NATIVE: ${{ needs.macos-native.result }}
       RES_PARITY: ${{ needs.macos-parity-compare.result }}
     steps:
-      - name: Fail closed if runner preflight, macOS native, or parity job failed, cancelled, or skipped
+      - name: Fail closed if classifier, runner preflight, macOS native, or parity job failed, cancelled, or unexpectedly skipped
         run: |
           set -euo pipefail
+          if [ "$RES_CLASSIFY" != "success" ]; then
+            echo "FAIL: classify-changes ended with status '$RES_CLASSIFY'" >&2
+            exit 1
+          fi
+          INTENTIONAL_DOCS_SKIP=false
+          if ([ "$EVENT_NAME" = "pull_request" ] || ([ "$EVENT_NAME" = "push" ] && [ "${GITHUB_REF:-}" = "refs/heads/main" ])) && [ "$DOCS_ONLY" = "true" ]; then
+            INTENTIONAL_DOCS_SKIP=true
+          fi
+          echo "CLASSIFY  event=$EVENT_NAME ref=${GITHUB_REF:-} docs_only=$DOCS_ONLY intentional_docs_skip=$INTENTIONAL_DOCS_SKIP"
           for req in "resolve-macos-runner:$RES_RUNNER" "macos-native:$RES_NATIVE" "macos-parity-compare:$RES_PARITY"; do
             name="${req%%:*}"; status="${req#*:}"
             echo "REQUIRED  $name = $status"
-            if [ "$status" != "success" ]; then
-              echo "FAIL: required macOS job $name ended with status '$status'" >&2
-              exit 1
+            if [ "$status" = "success" ]; then
+              continue
             fi
+            if [ "$INTENTIONAL_DOCS_SKIP" = "true" ] && [ "$status" = "skipped" ]; then
+              echo "INFO: $name intentionally skipped for verified docs-only change"
+              continue
+            fi
+            echo "FAIL: required macOS job $name ended with status '$status' (intentional_docs_skip=$INTENTIONAL_DOCS_SKIP)" >&2
+            exit 1
           done
           echo "PASS: macos-ci-gate satisfied"

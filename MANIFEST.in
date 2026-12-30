@@ -23,8 +23,6 @@ recursive-include zwaan *.py
 # Exclude legacy reference/oracle trees from native-only source distributions.
 prune argus_cache
 prune integrations
-exclude include/argus_engine.h
-exclude engine/src/argus_abi_compat.cpp
 exclude engine/src/llama_ref_exec.cpp
 exclude engine/src/llama_ref_lifecycle.cpp
 exclude engine/src/llama_ref_internal.h

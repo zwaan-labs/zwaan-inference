@@ -39,6 +39,12 @@ def test_only_zwaan_package_is_packaged():
     assert not (REPO / "argus_cache" / "client.py").exists(), (
         "legacy argus_cache/client.py must stay removed"
     )
+    assert not (REPO / "include" / "argus_engine.h").exists(), (
+        "deprecated include/argus_engine.h must stay retired (R5a)"
+    )
+    assert not (REPO / "engine" / "src" / "argus_abi_compat.cpp").exists(), (
+        "deprecated engine/src/argus_abi_compat.cpp must stay retired (R5a)"
+    )
 
 
 def test_python_version_matches_pyproject():

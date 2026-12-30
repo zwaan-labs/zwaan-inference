@@ -16,6 +16,18 @@
 
 namespace zwaan::native {
 
+bool is_prebound_gallocr_buft_name(const char * bname);
+
+static bool tensor_chain_bound_h(const ggml_tensor * t) {
+    if (!t || !t->data) { return false; }
+    const ggml_tensor * cur = t;
+    for (int hop = 0; hop < 8 && cur->view_src; ++hop) {
+        if (!cur->data || (cur->view_src->buffer && !cur->buffer)) { return false; }
+        cur = cur->view_src;
+    }
+    return cur->data != nullptr && !cur->view_src;
+}
+
 namespace {
 
 inline void free_sg_h(ggml_context *& ctx, ggml_cgraph *& gf) {
@@ -91,24 +103,49 @@ bool MoESplitHybridExecutor::reserve_and_bind_group(
     ggml_gallocr_free(probe);
     if (!max_gf || !ggml_gallocr_reserve(galloc, max_gf)) { return false; }
     const size_t reserved_sz = ggml_gallocr_get_buffer_size(galloc, 0);
-    const char * bname = ggml_backend_buft_name(buft);
-    bool all_prebound = bname && (std::strstr(bname, "CPU") || std::strstr(bname, "CUDA") ||
-                                  std::strstr(bname, "HIP") || std::strstr(bname, "Metal") ||
-                                  std::strstr(bname, "Vulkan"));
+    bool all_prebound = is_prebound_gallocr_buft_name(ggml_backend_buft_name(buft));
+    ggml_backend_buffer_t expected_galloc_buf = nullptr;
+    std::vector<const ggml_tensor *> newly_bound;
     for (ggml_cgraph * gf : graphs) {
         if (!gf) { continue; }
+        newly_bound.clear();
+        if (all_prebound) {
+            const int n_nodes = ggml_graph_n_nodes(gf);
+            for (int i = 0; i < n_nodes; ++i) {
+                const ggml_tensor * node = ggml_graph_node(gf, i);
+                if (!node) { all_prebound = false; break; }
+                if (!node->data && !node->view_src) { newly_bound.push_back(node); }
+                for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                    const ggml_tensor * s = node->src[j];
+                    if (s && !s->data && !s->view_src) { newly_bound.push_back(s); }
+                }
+            }
+        }
         if (!ggml_gallocr_alloc_graph(galloc, gf)) { return false; }
         if (ggml_gallocr_get_buffer_size(galloc, 0) != reserved_sz) {
             out_buf_size = ggml_gallocr_get_buffer_size(galloc, 0);
             return false;
         }
         if (all_prebound) {
+            for (const ggml_tensor * t : newly_bound) {
+                if (!t->data || !t->buffer) { all_prebound = false; break; }
+                if (!expected_galloc_buf) { expected_galloc_buf = t->buffer; }
+                else if (t->buffer != expected_galloc_buf) { all_prebound = false; break; }
+            }
+        }
+    }
+    if (all_prebound && ggml_gallocr_get_buffer_size(galloc, 0) != reserved_sz) {
+        all_prebound = false;
+    }
+    if (all_prebound) {
+        for (ggml_cgraph * gf : graphs) {
+            if (!gf) { continue; }
             const int n_nodes = ggml_graph_n_nodes(gf);
             for (int i = 0; i < n_nodes && all_prebound; ++i) {
                 const ggml_tensor * node = ggml_graph_node(gf, i);
-                if (!node || !node->data) { all_prebound = false; break; }
+                if (!tensor_chain_bound_h(node)) { all_prebound = false; break; }
                 for (int j = 0; j < GGML_MAX_SRC; ++j) {
-                    if (node->src[j] && !node->src[j]->data) { all_prebound = false; break; }
+                    if (node->src[j] && !tensor_chain_bound_h(node->src[j])) { all_prebound = false; break; }
                 }
             }
         }

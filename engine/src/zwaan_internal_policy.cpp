@@ -69,6 +69,9 @@ uint8_t zwaan_ec_stream_filter_has_pending(const zwaan_stream_filter_t * h);
 int32_t zwaan_ec_tok_create(
     const zwaan_tok_load_input_c_t * input, zwaan_tokenizer_handle_t ** out_handle,
     char * err_buf, size_t err_cap);
+int32_t zwaan_ec_tok_load_from_gguf(
+    const void * kv_store, zwaan_tokenizer_handle_t ** out_handle,
+    char * err_buf, size_t err_cap);
 void zwaan_ec_tok_destroy(zwaan_tokenizer_handle_t * handle);
 int32_t zwaan_ec_tok_info(const zwaan_tokenizer_handle_t * handle, zwaan_tok_info_c_t * out);
 void zwaan_ec_tok_get_meta_strings(
@@ -263,6 +266,12 @@ int32_t zwaan_internal_tok_create(
         const zwaan_tok_load_input_c_t * input, zwaan_tokenizer_handle_t ** out_handle,
         char * err_buf, size_t err_cap) {
     return zwaan_ec_tok_create(input, out_handle, err_buf, err_cap);
+}
+
+int32_t zwaan_internal_tok_load_from_gguf(
+        const void * kv_store, zwaan_tokenizer_handle_t ** out_handle,
+        char * err_buf, size_t err_cap) {
+    return zwaan_ec_tok_load_from_gguf(kv_store, out_handle, err_buf, err_cap);
 }
 
 void zwaan_internal_tok_destroy(zwaan_tokenizer_handle_t * handle) {

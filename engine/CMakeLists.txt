@@ -76,7 +76,6 @@ endif()
 add_library(zwaan_native_core_objs OBJECT
     src/zwaan_gguf_loader.cpp
     src/zwaan_gguf_shards.cpp
-    src/zwaan_gguf_i2s.cpp
     src/zwaan_bitnet_i2s.cpp
     src/zwaan_gguf_kv.cpp
     src/zwaan_gguf_digest.cpp

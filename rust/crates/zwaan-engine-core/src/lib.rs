@@ -10,9 +10,12 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub mod capabilities;
 pub mod chat_template;
+pub mod gguf;
 pub mod policy;
+pub mod safetensors;
 pub mod sampling;
 pub mod sampling_ffi;
+pub mod sha256;
 pub mod stream_filter;
 pub mod tokenizer;
 

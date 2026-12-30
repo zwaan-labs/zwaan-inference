@@ -4,7 +4,6 @@
 
 #include "zwaan_arch_granite_switch.h"
 #include "zwaan_arch_ops.h"
-#include "gguf.h"
 
 #include <algorithm>
 #include <cmath>

@@ -184,6 +184,7 @@ ExecResult Qwen2Runner::reset() {
             samplers_[s].reset(42u, static_cast<uint64_t>(s) + 1u);
         }
         n_outputs_ = 0; output_seq_ids_.clear(); logits_generation_++;
+        for (auto & b : hidden_capture_bufs_) { b.n_embd = 0; b.n_tokens = 0; b.data.clear(); }
         cancel_flag_.store(false, std::memory_order_release);
         return {ExecStatus::Ok, {}};
     }
@@ -220,6 +221,7 @@ ExecResult Qwen2Runner::reset() {
     }
     n_outputs_ = 0;
     output_seq_ids_.clear();
+    for (auto & b : hidden_capture_bufs_) { b.n_embd = 0; b.n_tokens = 0; b.data.clear(); }
     logits_generation_++;
     cancel_flag_.store(false, std::memory_order_release);
     if (ple_storage_active_) { ple_table_.reset_cancel(); }
@@ -871,6 +873,7 @@ ExecResult Qwen2Runner::kv_migrate_seq(int32_t seq_id, KvTier dst_tier, bool asy
     invalidate_cached_graph();
     n_outputs_ = 0;
     output_seq_ids_.clear();
+    for (auto & b : hidden_capture_bufs_) { b.n_embd = 0; b.n_tokens = 0; b.data.clear(); }
     logits_generation_++;
     return {ExecStatus::Ok, {}};
 }

@@ -844,7 +844,7 @@ void MoESplitHybridExecutor::capture_tok_layer_out(
 }
 
 void MoESplitHybridExecutor::dump_split_timers_if_env() const {
-    if (zwaan_effective_policy().split_timers == 0u) { return; }
+    if (policy_snap_.get().split_timers == 0u) { return; }
     std::fprintf(stderr,
         "{\"type\":\"hybrid_split_timers\",\"eval_tokens\":%llu,\"moe_hit_launches\":%llu,"
         "\"moe_miss_launches\":%llu,\"sync_calls\":%llu,\"batch_calls\":%llu,"

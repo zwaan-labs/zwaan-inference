@@ -3,8 +3,9 @@
 //! Sole owner of `ZWAAN_*` engine policy parsing and scoped per-thread overrides.
 //! Eliminates all C++ `std::getenv` calls and transitional fallbacks.
 
-use std::cell::RefCell;
-use std::ffi::c_char;
+use std::cell::{Cell, RefCell};
+use std::ffi::{c_char, OsStr};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::internal_abi::{
     write_c_buf, ZwaanInternalPolicyV1, ZWAAN_INTERNAL_POLICY_ABI_VERSION,
@@ -14,8 +15,34 @@ use super::internal_abi::{
 
 pub const POLICY_STACK_CAP: usize = 16;
 
+static GLOBAL_POLICY_EPOCH: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
     static POLICY_STACK: RefCell<Vec<ZwaanInternalPolicyV1>> = const { RefCell::new(Vec::new()) };
+    static TLS_POLICY_REV: Cell<u64> = const { Cell::new(0) };
+}
+
+fn bump_tls_rev() {
+    TLS_POLICY_REV.with(|r| r.set(r.get().wrapping_add(1)));
+}
+
+/// Monotonic revision combining process-wide invalidation epoch (high 32 bits)
+/// and calling-thread policy stack revision (low 32 bits).
+pub fn policy_revision() -> u64 {
+    let g = GLOBAL_POLICY_EPOCH.load(Ordering::Acquire);
+    let t = TLS_POLICY_REV.with(Cell::get);
+    (g << 32) | (t & 0xFFFF_FFFF)
+}
+
+/// Number of scoped policy frames currently pushed on the calling thread.
+pub fn thread_policy_depth() -> u32 {
+    POLICY_STACK.with(|cell| cell.borrow().len() as u32)
+}
+
+/// Bump the global policy invalidation epoch so cached context snapshots refresh on next access.
+pub fn invalidate_policy_cache() -> u64 {
+    GLOBAL_POLICY_EPOCH.fetch_add(1, Ordering::AcqRel);
+    policy_revision()
 }
 
 fn parse_tristate(v: Option<&str>) -> u8 {
@@ -164,7 +191,58 @@ where
 }
 
 pub fn resolve_internal_policy_from_process_env() -> ZwaanInternalPolicyV1 {
-    resolve_internal_policy_from_lookup(|k| std::env::var(k).ok())
+    // Borrow via OsStr without allocating a fresh String when an env var is unset or non-UTF8.
+    let mut p = ZwaanInternalPolicyV1 {
+        policy_source: ZWAAN_POLICY_SOURCE_RUST_CANONICAL,
+        ..ZwaanInternalPolicyV1::default()
+    };
+    let with_env = |k: &str, f: &mut dyn FnMut(&str)| {
+        if let Some(val) = std::env::var_os(k) {
+            if let Some(s) = OsStr::to_str(&val) {
+                f(s);
+            }
+        }
+    };
+    macro_rules! read_env {
+        ($k:expr, $e:expr) => {
+            with_env($k, &mut |s| {
+                $e(s);
+            })
+        };
+    }
+    read_env!("ZWAAN_PLE_CACHE_MIB", |s| p.ple_cache_bytes = parse_ple_cache_bytes(Some(s)));
+    read_env!("ZWAAN_CPU_TP_POLL", |s| p.cpu_tp_poll = parse_tp_poll(Some(s)));
+    read_env!("ZWAAN_ROUTING_RING_CAP", |s| p.routing_ring_cap = parse_routing_ring_cap(Some(s)));
+    read_env!("ZWAAN_GLM_KV_RESERVE_MIN_CHUNKS", |s| p.glm_kv_reserve_min_chunks = parse_u32_glm(Some(s)));
+    read_env!("ZWAAN_GLM_BORROW_QUANTUM", |s| p.glm_borrow_quantum = parse_u32_glm(Some(s)));
+
+    read_env!("ZWAAN_DISABLE_METAL", |s| p.disable_metal = u8::from(s == "1"));
+    read_env!("ZWAAN_DRAFT_NGL", |s| p.draft_ngl_zero = u8::from(s == "0"));
+    read_env!("ZWAAN_GLM_ELASTIC", |s| p.glm_elastic = u8::from(s == "1"));
+    read_env!("ZWAAN_HYBRID_SPLIT", |s| p.hybrid_split_disable = u8::from(s == "0"));
+    read_env!("ZWAAN_KV_ROT_DISABLE", |s| p.kv_rot_disable = u8::from(s == "1"));
+    read_env!("ZWAAN_MIXED_KV_DTYPE", |s| p.mixed_kv_dtype_mode = parse_tristate(Some(s)));
+    read_env!("ZWAAN_NATIVE_GPU_ARGMAX", |s| p.native_gpu_argmax_disable = u8::from(s == "0"));
+    read_env!("ZWAAN_PARITY_TRACE_LAYERS", |s| p.parity_trace_layers = u8::from(s == "1"));
+    read_env!("ZWAAN_PHASE_TIMERS", |s| p.phase_timers = u8::from(s == "1"));
+    read_env!("ZWAAN_PIN_P_CORES", |s| p.pin_p_cores_mode = parse_tristate(Some(s)));
+    read_env!("ZWAAN_PLE_O_DIRECT", |s| p.ple_o_direct = u8::from(s == "1"));
+    read_env!("ZWAAN_QUIET_LOGS", |s| p.quiet_logs = u8::from(s == "1"));
+    read_env!("ZWAAN_RECR_D2D_BACKUP", |s| p.recr_d2d_backup_disable = u8::from(s == "0"));
+    read_env!("ZWAAN_REPACK_TRACE", |s| p.repack_trace = u8::from(s == "1"));
+    read_env!("ZWAAN_ROUTING_TRACE", |s| p.routing_trace = u8::from(s == "1"));
+    read_env!("ZWAAN_SPLIT_TIMERS", |s| p.split_timers = u8::from(s == "1"));
+
+    read_env!("ZWAAN_BACKEND_DIR", |s| write_c_buf(&mut p.backend_dir, s));
+    read_env!("ZWAAN_DEVICE_BACKEND", |s| write_c_buf(&mut p.device_backend, s));
+    read_env!("ZWAAN_DEVICE_PCI_BUS_ID", |s| write_c_buf(&mut p.device_pci_bus_id, s));
+    read_env!("ZWAAN_EXPERT_CACHE_MODE", |s| write_c_buf(&mut p.expert_cache_mode, s));
+    read_env!("ZWAAN_EXPERT_CACHE_SLOTS", |s| write_c_buf(&mut p.expert_cache_slots_raw, s));
+    read_env!("ZWAAN_CPU_REPACK", |s| write_c_buf(&mut p.cpu_repack_raw, s));
+    read_env!("ZWAAN_PLE_CONT", |s| write_c_buf(&mut p.ple_cont, s));
+    read_env!("ZWAAN_PLE_STORAGE", |s| write_c_buf(&mut p.ple_storage, s));
+    read_env!("ZWAAN_SCHED_OP_OFFLOAD", |s| write_c_buf(&mut p.sched_op_offload, s));
+    p
 }
 
 pub fn validate_internal_policy(p: &ZwaanInternalPolicyV1) -> Result<(), String> {
@@ -219,6 +297,7 @@ pub fn push_thread_policy(policy: &ZwaanInternalPolicyV1) -> i32 {
             return -2;
         }
         stack.push(*policy);
+        bump_tls_rev();
         0
     })
 }
@@ -228,6 +307,7 @@ pub fn pop_thread_policy() -> i32 {
     POLICY_STACK.with(|cell| {
         let mut stack = cell.borrow_mut();
         if stack.pop().is_some() {
+            bump_tls_rev();
             0
         } else {
             -1
@@ -332,5 +412,26 @@ mod tests {
             assert_eq!(pop_thread_policy(), 0);
         }
         assert_eq!(pop_thread_policy(), -1);
+    }
+
+    #[test]
+    fn policy_revision_tracks_push_pop_invalidate_and_thread_isolation() {
+        let r0 = policy_revision();
+        assert_eq!(thread_policy_depth(), 0);
+        let f = ZwaanInternalPolicyV1 {
+            cpu_tp_poll: 33,
+            ..ZwaanInternalPolicyV1::default()
+        };
+        assert_eq!(push_thread_policy(&f), 0);
+        let r1 = policy_revision();
+        assert_ne!(r1, r0);
+        assert_eq!(thread_policy_depth(), 1);
+        let worker_depth = std::thread::spawn(thread_policy_depth).join().unwrap();
+        assert_eq!(worker_depth, 0);
+        let r2 = invalidate_policy_cache();
+        assert!(r2 > r1);
+        assert_eq!(pop_thread_policy(), 0);
+        assert_ne!(policy_revision(), r2);
+        assert_eq!(thread_policy_depth(), 0);
     }
 }

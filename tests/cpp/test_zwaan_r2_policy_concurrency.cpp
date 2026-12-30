@@ -168,6 +168,28 @@ int main() {
     test_validation_and_nested_stack();
     test_canonical_policy_evaluators();
     test_concurrent_workers_and_live_c99_contexts();
+    {
+        ZwaanPolicySnapshot snap;
+        const uint64_t rev0 = zwaan_internal_policy_revision();
+        check(zwaan_internal_policy_thread_depth() == 0u, "initial depth 0");
+        const auto & p0 = snap.get();
+        check(snap.valid && snap.revision == rev0 && p0.policy_source == ZWAAN_POLICY_SOURCE_RUST_CANONICAL,
+              "snapshot populates initially");
+        zwaan_internal_policy_v1_t ov = zwaan_internal_policy_defaults();
+        ov.cpu_tp_poll = 42;
+        check(zwaan_internal_policy_push_thread(&ov) == 0, "snapshot test push");
+        check(zwaan_internal_policy_thread_depth() == 1u, "depth becomes 1 after push");
+        check(snap.get().cpu_tp_poll == 42, "snapshot refreshes on TLS push");
+        const uint64_t rev1 = snap.revision;
+        check(rev1 != rev0, "snapshot revision changed on push");
+        const uint64_t rev_inv = zwaan_internal_policy_invalidate_cache();
+        check(rev_inv > rev1, "global invalidation bumps revision");
+        (void) snap.get();
+        check(snap.revision == rev_inv, "snapshot refreshes on global invalidation");
+        check(zwaan_internal_policy_pop_thread() == 0, "snapshot test pop");
+        check(zwaan_internal_policy_thread_depth() == 0u, "depth returns to 0 after pop");
+        check(snap.get().cpu_tp_poll != 42, "snapshot refreshes on TLS pop");
+    }
     std::printf("test_zwaan_r2_policy_concurrency: %d passed, %d failed\n",
                 g_pass.load(), g_fail.load());
     return (g_fail.load() == 0) ? 0 : 1;

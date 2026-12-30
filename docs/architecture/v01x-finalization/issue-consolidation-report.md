@@ -72,3 +72,11 @@
 | `#127` | Active Parity Bug | Physical T4 `Qwen4-35B-A3B` `n_ctx=512` `oo=0/1` inversion (`13` vs `220`) & fixed-history replay root cause still `INCONCLUSIVE`. |
 | `#128` | Active Docs / SDK Bug | `include/zwaan_engine.h:204` comment still states per-layer `n_cpu_moe` while native loader is model-wide (SDK landed in PR `#130`). |
 | `#129` | Active Bug | Linux CUDA `.12` major SONAME preload & versioned toolkit discovery in `zwaan/_native_loader.py` (Draft PR `#131` Commit 3). |
+
+---
+
+## 6. Post-Audit Open-Issue Reconciliation (`2026-12-30`)
+
+- **Newly opened after `bbc7204` baseline:** **`#134`** — `test(native): resolve 6 pre-existing CPU assertion failures in test_zwaan_spec_ngram, test_zwaan_z43_moe_qsa, and test_zwaan_spec_mtp`. Classified as **Active Non-Blocking `v0.1.x` Technical Debt (`OPEN`)**; tolerances must not be relaxed before root-causing sub-`5e-7` `FA=OFF` drift (`n-gram`, `QSA`) and canonical hidden-capture row slicing (`MTP`).
+- **Count reconciliation:** `15` (audit baseline) `+ 1` (`#134`) `= 16` open issues prior to Stage 4; closing **`#128`** (model-wide `n_cpu_moe` comment/docstring aligned) and **`#39`** (hybrid/recurrent state-reuse arms & compatibility matrix added; physical GPU sweep tracked `NOT TESTED` in `docs/hardware/compatibility.md`) after Stage 4 merge leaves **`14` open issues**:
+  `#18, #29, #30, #34, #37, #41, #43, #44, #45, #68, #126, #127, #129, #134`.

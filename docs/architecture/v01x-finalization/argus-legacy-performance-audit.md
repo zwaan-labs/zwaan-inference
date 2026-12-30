@@ -93,3 +93,11 @@ All experiments follow the attributed `nootxlm` protocol (`A,B,A,B,A,B`, `6` alt
 | **Exp 4** | **A4** split-decode heap allocs, `paged_delta` gap & `c_moe_in_` memcpy add CPU overhead | `bbc7204` split decode (`paged_kv=true`, `ctx=8192/32768`) | Persistent `embd_row`→`h_embd_` direct dequant, `paged_delta` mask, zero-copy `c_moe_in_` alias, no `std::function` `PlanGuard` | `partition_us + cpu_overhead_us/tok`, `p99` ITL | Falsified if `Δ < 0.2 ms/tok` at `8K/32K`; verify bit-exact logits (`0.000e+00`). |
 | **Exp 5** | **A4e** Python `O(T^2)` `recent_tokens` ctypes copy slows long Python SDK generation | `zwaan/native.py` `generate_tokens_stream` (`max_tokens=1024`) | Reusable ctypes buffer + skip `recent_tokens` when penalties inactive (`repeat_penalty==1, freq==0, pres==0`) | Host overhead ms/tok vs `max_tokens` (`64, 256, 1024`) | Falsified if Python overhead `< 0.1 ms/tok` at `T=1024`. |
 | **Exp 6** | **Tier 4** `ggml_gallocr_alloc_graph` & `oo=0↔1` PR #131 flip impact | `bbc7204` (`n_threads=4`, `Qwen4-35B` `n_ctx=512/2048`) | PR #131 (`pageable` H2D) + skip redundant `gallocr_alloc` on immutable split graphs | TTFT (`1.44s` vs `4.41s`), split flips, `decode_sched_splits` | Verify `Qwen4` stays stably on `cost_model_keep_cpu` and zero VRAM leaks (`memcheck`). |
+
+### Final Performance Campaign — Three Preserved Comparison Points (`[NOT TESTED]`)
+
+No performance gains are claimed prior to physical measurement. Execute the matched alternating benchmark protocol (`Exp 1–Exp 6`, isolating individual optimization effects where practical, identical GGML `1579b02`, thermal gate active) across these three exact git points:
+
+1. **Baseline 1 — Pre-Rust-first:** `47b6b09d337108d98f1809a2376b7f69c3948a51` (last commit on `main` before PR `#119` R0–R1; engine tree identical to `v0.1.1-alpha.1` `852d269`).
+2. **Baseline 2 — Post-Rust-first, pre-legacy-retirement:** `bbc7204` (R5b completion, PR `#132`; last engine commit before `L1–L2` PR `#136`).
+3. **Point 3 — Final optimized native engine:** Post-PR `#138` (`8026192`: `O2–O4`, non-overlapping `O6–O7`, `ExpertCache` race fix) + rebased/revalidated PR `#131` + post-PR `#131` `O3` DDR bandwidth curve bridge and `O5`.

@@ -14,6 +14,12 @@ namespace zwaan::native {
 class Sha256 {
 public:
     Sha256();
+    ~Sha256();
+    Sha256(const Sha256 &) = delete;
+    Sha256 & operator=(const Sha256 &) = delete;
+    Sha256(Sha256 && other) noexcept;
+    Sha256 & operator=(Sha256 && other) noexcept;
+
     void update(const void * data, size_t len);
     void update_u8(uint8_t v) { update(&v, 1); }
     void update_le32(uint32_t v);
@@ -23,12 +29,7 @@ public:
     std::string finalize_hex();
 
 private:
-    void transform(const uint8_t block[64]);
-
-    uint32_t h_[8];
-    uint64_t total_bytes_ = 0;
-    uint8_t  buf_[64]{};
-    size_t   buf_len_     = 0;
+    void * state_ = nullptr;
 };
 
 enum class ModelIdentityKind : uint8_t {

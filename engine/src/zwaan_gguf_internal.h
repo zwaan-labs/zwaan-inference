@@ -1,10 +1,10 @@
 #pragma once
-// Private internal helpers shared strictly between zwaan_gguf_loader.cpp and zwaan_gguf_kv.cpp.
-// Links ONLY against libggml-base (ZERO libllama dependency).
+// Private internal helpers shared strictly across zwaan_gguf_{loader,shards,kv}.cpp.
+// Backed by canonical Rust `zwaan-engine-core::gguf` (zero gguf.h / libllama dependency).
 
 #include "zwaan_gguf_loader.h"
-#include "gguf.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -14,17 +14,22 @@
 #include <unordered_map>
 #include <vector>
 
+extern "C" {
+struct ZwaanEcGgufKv;
+void zwaan_ec_gguf_kv_free(ZwaanEcGgufKv * kv);
+}
+
 namespace zwaan::native {
 
-struct GgufDeleter {
-    void operator()(gguf_context * ctx) const noexcept {
-        if (ctx) { gguf_free(ctx); }
+struct RustGgufKvDeleter {
+    void operator()(ZwaanEcGgufKv * kv) const noexcept {
+        if (kv) { zwaan_ec_gguf_kv_free(kv); }
     }
 };
-using UniqueGguf = std::unique_ptr<gguf_context, GgufDeleter>;
+using UniqueRustGgufKv = std::unique_ptr<ZwaanEcGgufKv, RustGgufKvDeleter>;
 
 struct NativeGgufModel::KvStore {
-    UniqueGguf primary;
+    UniqueRustGgufKv primary;
 };
 
 struct NativeGgufModel::TranscodedStore {
@@ -52,14 +57,7 @@ struct NativeGgufModel::TranscodedStore {
 
 namespace detail {
 
-std::optional<std::string>          safe_kv_str(const gguf_context * ctx, const char * key);
-std::optional<int64_t>              safe_kv_i64(const gguf_context * ctx, const char * key);
-std::optional<uint64_t>             safe_kv_u64(const gguf_context * ctx, const char * key);
-std::optional<double>               safe_kv_f64(const gguf_context * ctx, const char * key);
-std::optional<bool>                 safe_kv_bool(const gguf_context * ctx, const char * key);
-std::optional<std::vector<int64_t>>     safe_kv_i64_array(const gguf_context * ctx, const char * key);
-std::optional<std::vector<std::string>> safe_kv_str_array(const gguf_context * ctx, const char * key);
-void populate_model_metadata(const gguf_context * gctx, uint32_t split_count, ModelMetadata & m);
+void populate_model_metadata(const ZwaanEcGgufKv * kv, uint32_t split_count, ModelMetadata & m);
 
 } // namespace detail
 } // namespace zwaan::native

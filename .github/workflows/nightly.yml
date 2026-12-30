@@ -56,14 +56,16 @@ jobs:
             -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_OPENMP=OFF
           cmake --build ggml-substrate/build -j4
           GGML_LIB_DIR="$(dirname "$(find ggml-substrate/build -name 'libggml.so' | head -n1)")"
+          cargo build --manifest-path rust/Cargo.toml -p zwaan-engine-core --release --no-default-features
+          RUST_EC_LIB="$PWD/rust/target/release/libzwaan_engine_core.a"
           c++ -std=c++17 -g -O1 -fsanitize=address,undefined -fno-omit-frame-pointer \
             -Iengine/include_internal -Iengine/src -Iggml-substrate/ggml/include \
-            engine/src/zwaan_gguf_loader.cpp engine/src/zwaan_gguf_i2s.cpp engine/src/zwaan_bitnet_i2s.cpp engine/src/zwaan_gguf_shards.cpp \
+            engine/src/zwaan_gguf_loader.cpp engine/src/zwaan_bitnet_i2s.cpp engine/src/zwaan_gguf_shards.cpp \
             engine/src/zwaan_gguf_kv.cpp \
             engine/src/zwaan_buffer_pool.cpp engine/src/zwaan_residency.cpp \
-            tests/cpp/test_zwaan_native_loader.cpp \
+            tests/cpp/test_zwaan_native_loader.cpp "$RUST_EC_LIB" \
             -L"$PWD/$GGML_LIB_DIR" -Wl,-rpath,"$PWD/$GGML_LIB_DIR" \
-            -lggml-base -o /tmp/test_native_loader_asan
+            -lggml-base -ldl -pthread -lm -o /tmp/test_native_loader_asan
           ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 /tmp/test_native_loader_asan
           cmake -S engine -B build-asan \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \

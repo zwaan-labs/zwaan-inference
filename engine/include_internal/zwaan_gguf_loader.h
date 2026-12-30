@@ -291,7 +291,10 @@ public:
     std::optional<double>               kv_f64(const std::string & key) const;
     std::optional<bool>                      kv_bool(const std::string & key) const;
     std::optional<std::vector<int64_t>>      kv_i64_array(const std::string & key) const;
+    std::optional<std::vector<float>>        kv_f32_array(const std::string & key) const;
     std::optional<std::vector<std::string>>  kv_string_array(const std::string & key) const;
+    // Opaque pointer to canonical Rust `GgufKvStore` (internal use inside `libzwaan_native_core`).
+    const void * kv_store_raw() const;
 
     // Release shard mmap regions deterministically while preserving metadata/tensor registry.
     void unmap();

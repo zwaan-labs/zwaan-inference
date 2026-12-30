@@ -3,7 +3,6 @@
 // Zero llama.cpp dependencies (links against zwaan_native_core + libggml-base only).
 
 #include "zwaan_arch_desc.h"
-#include "gguf.h"
 
 #include <algorithm>
 #include <cmath>
@@ -39,46 +38,23 @@ static bool read_f32_scalar_or_arr(
         out.assign(static_cast<size_t>(n_layers), v);
         return true;
     }
-    if (model.shards().empty()) {
-        err = "cannot read float array '" + key + "' without shard path";
+    auto arr = model.kv_f32_array(key);
+    if (!arr) {
+        err = "metadata key '" + key + "' must be float or float32/float64 array";
         return false;
     }
-    gguf_init_params gp{true, nullptr};
-    gguf_context * gctx = gguf_init_from_file(model.shards()[0].path.c_str(), gp);
-    if (!gctx) {
-        err = "failed reopening GGUF header for float array '" + key + "'";
+    if (static_cast<int64_t>(arr->size()) != n_layers) {
+        err = key + " array length mismatch vs block_count";
         return false;
     }
-    const int64_t kid = gguf_find_key(gctx, key.c_str());
-    bool ok = false;
-    if (kid >= 0 && gguf_get_kv_type(gctx, kid) == GGUF_TYPE_ARRAY) {
-        const gguf_type at = gguf_get_arr_type(gctx, kid);
-        const size_t n = gguf_get_arr_n(gctx, kid);
-        if (static_cast<int64_t>(n) != n_layers) {
-            err = key + " array length mismatch vs block_count";
-        } else if (at == GGUF_TYPE_FLOAT32 || at == GGUF_TYPE_FLOAT64) {
-            const void * data = gguf_get_arr_data(gctx, kid);
-            out.resize(static_cast<size_t>(n_layers));
-            ok = true;
-            for (int64_t i = 0; i < n_layers; ++i) {
-                const float v = (at == GGUF_TYPE_FLOAT32)
-                    ? static_cast<const float *>(data)[i]
-                    : static_cast<float>(static_cast<const double *>(data)[i]);
-                if (!std::isfinite(v)) {
-                    err = "non-finite value in '" + key + "'";
-                    ok = false;
-                    break;
-                }
-                out[static_cast<size_t>(i)] = v;
-            }
-        } else {
-            err = "metadata key '" + key + "' array element type must be float32 or float64";
+    for (float v : *arr) {
+        if (!std::isfinite(v)) {
+            err = "non-finite value in '" + key + "'";
+            return false;
         }
-    } else {
-        err = "metadata key '" + key + "' must be float or float array";
     }
-    gguf_free(gctx);
-    return ok;
+    out = std::move(*arr);
+    return true;
 }
 
 static void apply_extra_swa_pattern(

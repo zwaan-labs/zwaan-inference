@@ -118,6 +118,12 @@ ZWAAN_INTERNAL_POLICY_API int32_t zwaan_internal_tok_create(
     char *                           err_buf,
     size_t                           err_cap);
 
+ZWAAN_INTERNAL_POLICY_API int32_t zwaan_internal_tok_load_from_gguf(
+    const void *                kv_store,
+    zwaan_tokenizer_handle_t ** out_handle,
+    char *                      err_buf,
+    size_t                      err_cap);
+
 ZWAAN_INTERNAL_POLICY_API void zwaan_internal_tok_destroy(
     zwaan_tokenizer_handle_t * handle);
 

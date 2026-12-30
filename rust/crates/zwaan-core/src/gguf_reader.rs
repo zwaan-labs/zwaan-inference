@@ -103,13 +103,7 @@ pub(crate) struct ParsedGgufModel {
 }
 
 fn scalar_size(vtype: u32) -> Option<u64> {
-    match vtype {
-        0 | 1 | 7 => Some(1),
-        2 | 3 => Some(2),
-        4..=6 => Some(4),
-        10..=12 => Some(8),
-        _ => None,
-    }
+    zwaan_engine_core::gguf::parser::scalar_elem_size(vtype)
 }
 
 fn is_int_type(vtype: u32) -> bool {
@@ -411,44 +405,17 @@ fn compute_shard_tensor_sizes(hdr: &mut ParsedGgufHeader) -> Vec<(u64, String, u
 
 /// Discover sibling split-GGUF shards (`<prefix>-00001-of-0000N.gguf` .. `<prefix>-0000N-of-0000N.gguf`).
 pub(crate) fn discover_gguf_shards(path: &Path, split_count_hint: Option<usize>) -> Vec<PathBuf> {
-    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
-        return vec![path.to_path_buf()];
-    };
-    let Some(parent) = path.parent() else {
-        return vec![path.to_path_buf()];
-    };
-    let lower = fname.to_ascii_lowercase();
-    let Some(ext_pos) = lower.rfind(".gguf") else {
-        return vec![path.to_path_buf()];
-    };
-    let stem = &fname[..ext_pos];
-    let ext = &fname[ext_pos..];
-    let Some((left, total_s)) = stem.rsplit_once("-of-") else {
-        return vec![path.to_path_buf()];
-    };
-    let Some((prefix, idx_s)) = left.rsplit_once('-') else {
-        return vec![path.to_path_buf()];
-    };
-    if idx_s.len() != 5 || total_s.len() != 5 {
-        return vec![path.to_path_buf()];
-    }
-    let Ok(total_from_name) = total_s.parse::<usize>() else {
-        return vec![path.to_path_buf()];
-    };
-    let total = split_count_hint
-        .filter(|&c| c > 1)
-        .unwrap_or(total_from_name)
-        .min(MAX_SPLIT_SHARDS);
-    if total <= 1 {
-        return vec![path.to_path_buf()];
-    }
-    let mut shards = Vec::with_capacity(total);
-    for idx in 1..=total {
-        let cand = parent.join(format!("{prefix}-{idx:05}-of-{total:05}{ext}"));
-        if cand.is_file() {
-            shards.push(cand);
-        }
-    }
+    let hint = split_count_hint.map_or(0, |c| c.min(u32::MAX as usize) as u32);
+    let (cands, _, _) = zwaan_engine_core::gguf::shards::discover_gguf_shard_paths(
+        &path.to_string_lossy(),
+        hint,
+        MAX_SPLIT_SHARDS as u32,
+    );
+    let shards: Vec<PathBuf> = cands
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .collect();
     if shards.is_empty() {
         vec![path.to_path_buf()]
     } else {

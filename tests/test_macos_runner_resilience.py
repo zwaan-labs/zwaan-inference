@@ -138,12 +138,17 @@ def test_macos_workflows_wire_preflight_deployment_target_and_gates():
         assert 'test "$SYM_COUNT" -eq 47' in job_text
         assert '--deployment-target "$MACOS_DEPLOYMENT_TARGET"' in job_text
 
-    # macos-ci-gate must fail closed if resolve-macos-runner fails, cancels, or skips.
+    # macos-ci-gate must fail closed if classify-changes or resolve-macos-runner fails, cancels, or skips unexpectedly.
     gate = ci["jobs"]["macos-ci-gate"]
+    assert "classify-changes" in gate["needs"]
     assert "resolve-macos-runner" in gate["needs"]
     gate_script = str(gate["steps"][0]["run"])
     base_env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "EVENT_NAME": "pull_request",
+        "GITHUB_REF": "refs/pull/1/merge",
+        "RES_CLASSIFY": "success",
+        "DOCS_ONLY": "false",
         "RES_RUNNER": "success",
         "RES_NATIVE": "success",
         "RES_PARITY": "success",
@@ -152,6 +157,10 @@ def test_macos_workflows_wire_preflight_deployment_target_and_gates():
     for bad in ("failure", "cancelled", "skipped", ""):
         env = dict(base_env, RES_RUNNER=bad)
         assert subprocess.run([_resolve_bash(), "-c", gate_script], env=env, check=False).returncode != 0
+        env_cls = dict(base_env, RES_CLASSIFY=bad)
+        assert subprocess.run([_resolve_bash(), "-c", gate_script], env=env_cls, check=False).returncode != 0
+    docs_env = dict(base_env, DOCS_ONLY="true", RES_RUNNER="skipped", RES_NATIVE="skipped", RES_PARITY="skipped")
+    assert subprocess.run([_resolve_bash(), "-c", gate_script], env=docs_env, check=False).returncode == 0
 
     # Release upload remains strictly downstream of build-macos (and therefore preflight).
     assert rel["jobs"]["upload-release-assets"]["needs"] == ["build-macos"]

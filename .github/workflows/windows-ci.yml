@@ -14,7 +14,7 @@ on:
     branches: [main, "release/**"]
     tags: ["v*"]
   pull_request:
-    branches: [main, "sprint/**"]
+    branches: [main]
   merge_group:
   workflow_dispatch:
 
@@ -50,21 +50,23 @@ jobs:
       - id: classify
         env:
           EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" != "pull_request" ] || [ -z "$BASE_SHA" ] || [ -z "$HEAD_SHA" ]; then
-            echo "gpu_validation_required=true" >> "$GITHUB_OUTPUT"
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
-            echo "Non-PR event ($EVENT_NAME) or missing SHAs — running full validation."
-            exit 0
-          fi
           python3 tools/validation/classify_gpu_impact.py \
-            --base "$BASE_SHA" --head "$HEAD_SHA" --github-output
+            --event "$EVENT_NAME" --ref "$GITHUB_REF" \
+            --base "$BASE_SHA" --head "$HEAD_SHA" \
+            --before "$BEFORE_SHA" --after "$AFTER_SHA" \
+            --github-output
 
   windows-cpu:
     name: Windows x86_64 CPU (MSVC + Native Engine + Rust + Python)
+    needs: [classify-changes]
+    if: (github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')) || needs.classify-changes.result != 'success' || needs.classify-changes.outputs.docs_only != 'true'
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
@@ -220,7 +222,8 @@ jobs:
 
   windows-cuda-cache-key:
     name: Windows x86_64 CUDA Cache Identity Check (shared win-v1 config)
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push' || github.event_name == 'pull_request'
+    needs: [classify-changes]
+    if: (github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')) || needs.classify-changes.result != 'success' || needs.classify-changes.outputs.docs_only != 'true'
     runs-on: windows-2022
     timeout-minutes: 10
     steps:
@@ -245,7 +248,8 @@ jobs:
 
   linux-cpu-golden:
     name: Linux x86_64 pure-CPU golden (Qwen2.5-0.5B Q4_0, ngl=0)
-    if: github.event_name == 'push' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
+    needs: [classify-changes]
+    if: (github.event_name == 'push' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch') && ((github.event_name == 'push' && github.ref != 'refs/heads/main') || github.event_name != 'push' || needs.classify-changes.result != 'success' || needs.classify-changes.outputs.docs_only != 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -347,8 +351,10 @@ jobs:
     name: Windows x86_64 multi-arch CUDA 12.8 dry-run ZIP (no publish, main-scoped writes)
     needs: [classify-changes]
     if: >-
-      github.event_name != 'pull_request' ||
-      needs.classify-changes.outputs.gpu_validation_required != 'false'
+      needs.classify-changes.result != 'success' ||
+      (((github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/main')) ||
+        needs.classify-changes.outputs.docs_only != 'true') &&
+       (github.event_name != 'pull_request' || needs.classify-changes.outputs.gpu_validation_required != 'false'))
     runs-on: windows-2022
     timeout-minutes: 150
     steps:
@@ -610,3 +616,74 @@ jobs:
           & cmd.exe /d /c $warmVerifyCmd
           if ($LASTEXITCODE -ne 0) { throw "Warm Windows CUDA cache verification failed" }
           Write-Host "WARM_CACHE_VERIFIED_OK key=${{ steps.cuda-key.outputs.cache_key }}"
+
+  windows-ci-gate:
+    name: windows-ci-gate
+    if: always()
+    needs:
+      - classify-changes
+      - windows-cpu
+      - windows-cuda-cache-key
+      - linux-cpu-golden
+      - windows-cuda-dryrun
+      - package-windows-cuda-dryrun
+      - windows-cuda-warm-verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      GITHUB_REF: ${{ github.ref }}
+      RES_CLASSIFY: ${{ needs.classify-changes.result }}
+      DOCS_ONLY: ${{ needs.classify-changes.outputs.docs_only }}
+      GPU_REQ: ${{ needs.classify-changes.outputs.gpu_validation_required }}
+      RES_WIN_CPU: ${{ needs.windows-cpu.result }}
+      RES_CUDA_KEY: ${{ needs.windows-cuda-cache-key.result }}
+      RES_GOLDEN: ${{ needs.linux-cpu-golden.result }}
+      RES_WIN_CUDA: ${{ needs.windows-cuda-dryrun.result }}
+      RES_WIN_PKG: ${{ needs.package-windows-cuda-dryrun.result }}
+      RES_WARM: ${{ needs.windows-cuda-warm-verify.result }}
+    steps:
+      - name: Verify required and conditional Windows CI results
+        run: |
+          set -euo pipefail
+          if [ "$RES_CLASSIFY" != "success" ]; then
+            echo "FAIL: classify-changes ended with '$RES_CLASSIFY'" >&2
+            exit 1
+          fi
+          INTENTIONAL_DOCS_SKIP=false
+          if ([ "$EVENT_NAME" = "pull_request" ] || ([ "$EVENT_NAME" = "push" ] && [ "${GITHUB_REF:-}" = "refs/heads/main" ])) && [ "$DOCS_ONLY" = "true" ]; then
+            INTENTIONAL_DOCS_SKIP=true
+          fi
+          INTENTIONAL_NON_GPU_PR_SKIP=false
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$GPU_REQ" = "false" ]; then
+            INTENTIONAL_NON_GPU_PR_SKIP=true
+          fi
+          for req in "windows-cpu:$RES_WIN_CPU" "windows-cuda-cache-key:$RES_CUDA_KEY"; do
+            name="${req%%:*}"; status="${req#*:}"
+            echo "WIN_REQ   $name = $status"
+            if [ "$status" = "success" ]; then continue; fi
+            if [ "$INTENTIONAL_DOCS_SKIP" = "true" ] && [ "$status" = "skipped" ]; then continue; fi
+            echo "FAIL: $name ended with '$status' (docs_skip=$INTENTIONAL_DOCS_SKIP)" >&2
+            exit 1
+          done
+          for creq in "windows-cuda-dryrun:$RES_WIN_CUDA" "package-windows-cuda-dryrun:$RES_WIN_PKG"; do
+            name="${creq%%:*}"; status="${creq#*:}"
+            echo "CUDA_REQ  $name = $status"
+            if [ "$status" = "success" ]; then continue; fi
+            if ([ "$INTENTIONAL_DOCS_SKIP" = "true" ] || [ "$INTENTIONAL_NON_GPU_PR_SKIP" = "true" ]) && [ "$status" = "skipped" ]; then continue; fi
+            echo "FAIL: $name ended with '$status' (docs_skip=$INTENTIONAL_DOCS_SKIP non_gpu_pr=$INTENTIONAL_NON_GPU_PR_SKIP)" >&2
+            exit 1
+          done
+          echo "GOLDEN    linux-cpu-golden = $RES_GOLDEN"
+          if [ "$RES_GOLDEN" != "success" ]; then
+            if ! (([ "$EVENT_NAME" = "pull_request" ] || [ "$INTENTIONAL_DOCS_SKIP" = "true" ]) && [ "$RES_GOLDEN" = "skipped" ]); then
+              echo "FAIL: linux-cpu-golden ended with '$RES_GOLDEN'" >&2
+              exit 1
+            fi
+          fi
+          echo "WARM      windows-cuda-warm-verify = $RES_WARM"
+          if [ "$RES_WARM" != "success" ] && [ "$RES_WARM" != "skipped" ]; then
+            echo "FAIL: windows-cuda-warm-verify ended with '$RES_WARM'" >&2
+            exit 1
+          fi
+          echo "PASS: windows-ci-gate satisfied"

@@ -11,7 +11,12 @@
 mod controller;
 mod sequence;
 
-pub use controller::{ClosedLoopController, ControllerConfig};
+pub use controller::{
+    ClosedLoopController, ControllerConfig, PSI_FULL_CRIT_ENTER, PSI_FULL_CRIT_EXIT,
+    PSI_FULL_ELEV_ENTER, PSI_FULL_ELEV_EXIT, PSI_SOME_CRIT_ENTER, PSI_SOME_CRIT_EXIT,
+    PSI_SOME_ELEV_ENTER, PSI_SOME_ELEV_EXIT, RESERVE_CRIT_EXIT_RATIO, RESERVE_ELEV_ENTER_RATIO,
+    RESERVE_ELEV_EXIT_RATIO,
+};
 pub use sequence::{
     BoundaryEventKind, CapacityBreakdown, SequenceAdmissionAction, SequenceBoundaryDecision,
     SequenceDiagnosticCode, SequenceLifecycleEvent, SequenceResourceContext, SequenceTracker,

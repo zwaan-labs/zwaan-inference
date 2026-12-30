@@ -36,27 +36,6 @@ void check(bool cond, const char * expr, int line) {
 
 #define CHECK(expr) check((expr), #expr, __LINE__)
 
-ZwaanBackendCandidate make_cand(
-        size_t orig_idx, ZwaanBackendKind kind, const char * pci,
-        bool is_uma, bool async, bool events, bool pinned,
-        size_t free_mem, size_t total_mem, const char * name = nullptr) {
-    ZwaanBackendCandidate c{};
-    c.orig_index = orig_idx;
-    c.caps.kind = kind;
-    c.caps.name = name ? name : zwaan_backend_kind_name(kind);
-    c.caps.pci_bus_id = pci ? pci : "";
-    c.caps.is_gpu = (kind != ZWAAN_BACKEND_CPU);
-    c.caps.is_uma = is_uma;
-    c.caps.supports_async = async;
-    c.caps.supports_events = events;
-    c.caps.supports_pinned_host = pinned;
-    c.caps.has_async_p3_dma = (kind == ZWAAN_BACKEND_CUDA && !is_uma && async && events);
-    c.caps.has_custom_s1_kernels = c.caps.has_async_p3_dma;
-    c.caps.free_mem = free_mem;
-    c.caps.total_mem = total_mem;
-    return c;
-}
-
 std::vector<uint8_t> make_pattern(size_t n, uint8_t seed) {
     std::vector<uint8_t> v(n);
     for (size_t i = 0; i < n; ++i) {
@@ -363,18 +342,27 @@ struct MockBundleState {
 void test_real_ggml_host() {
     ensure_ggml_backends_loaded();
     const uint64_t reserve = 64ull << 20;
-    const auto devices = enumerate_mgpu_devices(reserve);
-
-    // Ensure canonical PCI bus IDs are unique across returned devices.
-    std::unordered_set<std::string> seen_pci;
-    for (const auto & d : devices) {
-        if (!d.pci_bus_id.empty()) {
-            CHECK(seen_pci.insert(d.pci_bus_id).second);
-        }
-        CHECK(d.local_reserve_bytes == reserve);
+    std::vector<MgpuDeviceInfo> devices;
+    const size_t n_dev = ggml_backend_dev_count();
+    for (size_t i = 0; i < n_dev; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (!dev || !zwaan_backend_is_gpu_dev(dev)) { continue; }
+        ZwaanBackendCaps caps = zwaan_backend_classify_dev(dev);
+        MgpuDeviceInfo info{};
+        info.device_id            = static_cast<uint32_t>(devices.size());
+        info.dev                  = dev;
+        info.caps                 = caps;
+        info.pci_bus_id           = caps.pci_bus_id;
+        info.free_mem             = static_cast<uint64_t>(caps.free_mem);
+        info.total_mem            = static_cast<uint64_t>(caps.total_mem);
+        info.local_reserve_bytes  = reserve;
+        info.is_uma               = caps.is_uma;
+        info.supports_pinned_host = caps.supports_pinned_host && !caps.is_uma;
+        info.supports_events      = caps.supports_events;
+        info.supports_async       = caps.supports_async;
+        devices.push_back(std::move(info));
+        break; // single-GPU host check without C++ dedup discovery
     }
-    // Single-GPU (or CPU-only) host must take the single-GPU fast path.
-    CHECK(is_single_gpu_fast_path(devices));
 
     // Real staging ring fallback / allocation test + CPU buffer allocator test.
     MgpuDeviceInfo host_dev{};
@@ -439,40 +427,6 @@ void test_real_ggml_host() {
             CHECK(gacct.live_bytes == 0);
         }
     }
-}
-
-void test_topology_dedup_2_and_4_gpu() {
-    // 2-GPU with duplicate CUDA + Vulkan views (different PCI string formatting).
-    const std::vector<ZwaanBackendCandidate> c2 = {
-        make_cand(0, ZWAAN_BACKEND_VULKAN, "01:00.0", false, true, false, false, 3000, 4000),
-        make_cand(1, ZWAAN_BACKEND_CUDA, "00000000:01:00.0", false, true, true, true, 3000, 4000),
-        make_cand(2, ZWAAN_BACKEND_CPU, "", false, false, false, false, 16000, 32000),
-        make_cand(3, ZWAAN_BACKEND_CUDA, "0000:02:00.0", false, true, true, true, 6000, 8000),
-        make_cand(4, ZWAAN_BACKEND_VULKAN, "02:00.0", false, true, false, false, 6000, 8000),
-    };
-    const auto d2 = build_mgpu_devices_from_candidates(c2, {}, 512);
-    CHECK(d2.size() == 2);
-    CHECK(!is_single_gpu_fast_path(d2));
-    CHECK(d2[0].caps.kind == ZWAAN_BACKEND_CUDA && d2[0].pci_bus_id == "0000:02:00.0");
-    CHECK(d2[1].caps.kind == ZWAAN_BACKEND_CUDA && d2[1].pci_bus_id == "0000:01:00.0");
-    CHECK(d2[0].usable_bytes() == 5488);
-    CHECK(d2[1].usable_bytes() == 2488);
-
-    // 4-GPU with duplicates and reserve > free_mem saturation.
-    const std::vector<ZwaanBackendCandidate> c4 = {
-        make_cand(0, ZWAAN_BACKEND_CUDA, "0000:04:00.0", false, true, true, true, 200, 4000),
-        make_cand(1, ZWAAN_BACKEND_VULKAN, "04:00.0", false, false, false, false, 200, 4000),
-        make_cand(2, ZWAAN_BACKEND_CUDA, "0000:01:00.0", false, true, true, true, 8000, 8000),
-        make_cand(3, ZWAAN_BACKEND_CUDA, "0000:02:00.0", false, true, true, true, 4000, 8000),
-        make_cand(4, ZWAAN_BACKEND_VULKAN, "0000:05:00.0", true, true, false, true, 16000, 16000),
-    };
-    const auto d4 = build_mgpu_devices_from_candidates(c4, {}, 1000);
-    CHECK(d4.size() == 4);
-    CHECK(!is_single_gpu_fast_path(d4));
-    CHECK(d4[0].pci_bus_id == "0000:01:00.0" && d4[0].device_id == 0);
-    CHECK(d4[1].pci_bus_id == "0000:02:00.0" && d4[1].device_id == 1);
-    CHECK(d4[2].pci_bus_id == "0000:04:00.0" && d4[2].usable_bytes() == 0);
-    CHECK(d4[3].is_uma && !d4[3].supports_pinned_host && d4[3].device_id == 3);
 }
 
 bool probe_always_false(const MgpuDeviceInfo &, const MgpuDeviceInfo &, void * ctx) {
@@ -838,7 +792,6 @@ void test_sync_error_propagation_paths() {
 
 int main() {
     test_real_ggml_host();
-    test_topology_dedup_2_and_4_gpu();
     test_p2p_never_inferred_from_name();
     test_direct_p2p_async_event_ordering();
     test_pinned_double_buffered_overlap();

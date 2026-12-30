@@ -172,47 +172,6 @@ struct EngramTableSpec {
     std::vector<PleShardSpec>    shards;
 };
 
-// Pure-function joint VRAM + Host RAM 3-tier arbitration input/output (zwaan_engram_budget.cpp).
-struct EngramTierInput {
-    ZwaanHostMemorySnapshot host_mem{};
-    uint64_t                free_vram_bytes             = 0;
-    uint64_t                total_vram_bytes            = 0;
-    uint64_t                non_ple_host_bytes          = 0;
-    uint64_t                moe_expert_host_bytes       = 0;
-    uint64_t                kv_host_reserve_bytes       = 0;
-    uint64_t                vram_non_ec_required_bytes  = 0;
-    uint64_t                expert_cache_demand_bytes   = 0;
-    uint64_t                engram_table_bytes          = 0;
-    uint64_t                ring_slab_bytes             = 0;
-    uint64_t                explicit_head_bytes         = 0;
-    uint64_t                explicit_cache_bytes        = 0;
-    uint64_t                explicit_vram_bytes         = 0;
-    uint64_t                min_cache_bytes             = 64ULL << 20;
-    uint64_t                max_cache_bytes             = 512ULL << 20;
-    uint64_t                min_vram_hot_bytes          = 16ULL << 20;
-    uint64_t                major_faults_delta          = 0;
-    uint64_t                major_faults_demote_thresh  = 1024;
-    bool                    gpu_supports_raw_quant      = false;
-    bool                    has_active_pressure_override = false;
-    ZwaanPressureLevel      pressure_override           = ZWAAN_PRESSURE_NORMAL;
-};
-
-struct EngramTierPlan {
-    PleResidencyPolicy policy                 = PleResidencyPolicy::StorageBackedBoundedCache;
-    uint64_t           os_reserve_bytes       = 0;
-    uint64_t           spare_ram_bytes        = 0;
-    uint64_t           vram_expert_cache_bytes = 0;
-    uint64_t           vram_engram_hot_bytes  = 0; // Tier 0 (strictly 0 unless surplus after KV+EC)
-    uint64_t           ram_head_bytes         = 0; // Tier 1 (commit/cgroup/zram/PSI/swap guarded)
-    uint64_t           ssd_cache_bytes        = 0; // Tier 2 (CLOCK/LRU row cache)
-    uint64_t           ring_slab_bytes        = 0;
-    bool               swap_blocked_tier1     = false;
-    bool               major_fault_demoted    = false;
-    const char *       reason                 = "uninitialized";
-};
-
-EngramTierPlan plan_joint_host_vram_tiers(const EngramTierInput & in);
-
 // Validates sorted non-overlapping spans covering [0, total_bytes).
 bool validate_engram_shard_spans(
     const std::vector<EngramShardSpan> & spans,

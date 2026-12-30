@@ -228,14 +228,40 @@ class NativeEngine:
         model_path: Union[str, Path],
         *,
         n_gpu_layers: Union[int, str] = "auto",
+        n_cpu_moe: int = -1,
         pci_bus_id: Optional[str] = None,
     ) -> "NativeModel":
+        """Load a GGUF model via the native C ABI v1 loader (`zwaan_model_load`).
+
+        Parameters
+        ----------
+        n_gpu_layers:
+            `"auto"` offloads layers (`99`) when a non-CPU device is enumerated, else `0`.
+        n_cpu_moe:
+            Model-wide routed-MoE expert placement toggle (zero C ABI change; ABI v1 already
+            carries `zwaan_model_params_t.n_cpu_moe`). Per the current native loader
+            (`engine/src/zwaan_native_abi_lifecycle.cpp`):
+            - `<= 0` (`-1` default or `0`): offload routed experts to GPU when a GPU is active.
+            - `> 0` (any positive integer, e.g. `1`): keep **all** routed MoE experts model-wide
+              on CPU mmap (not a per-layer count; `include/zwaan_engine.h` retains a legacy
+              per-layer comment).
+            - `< -1`: rejected (`ValueError` here; `ZWAAN_STATUS_INVALID_ARGUMENT` in C ABI).
+        pci_bus_id:
+            Optional canonical PCI bus ID to pin a physical GPU device.
+        """
+        n_cpu_moe_val = int(n_cpu_moe)
+        if n_cpu_moe_val < -1:
+            raise ValueError(
+                "n_cpu_moe must be >= -1 (-1/0 enables GPU offload of routed experts; "
+                ">0 keeps all routed MoE experts on CPU)"
+            )
         params = self._lib.zwaan_model_default_params()
         if n_gpu_layers == "auto":
             has_gpu = any(d.device_kind != "cpu" for d in self.devices())
             params.n_gpu_layers = 99 if has_gpu else 0
         else:
             params.n_gpu_layers = int(n_gpu_layers)
+        params.n_cpu_moe = n_cpu_moe_val
         pci_b = pci_bus_id.encode("utf-8") if pci_bus_id else None
         params.pci_bus_id = pci_b
         handle = ctypes.c_void_p()

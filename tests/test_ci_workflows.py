@@ -538,14 +538,21 @@ def test_sanitizer_source_lists_stay_synced_with_engine_cmake():
         f"missing={sorted(expected - actual)} extra={sorted(actual - expected)}"
     )
 
-    nightly_text = (WORKFLOWS_DIR / "nightly.yml").read_text(encoding="utf-8")
-    paged_idx = nightly_text.index("test_zwaan_paged_kv.cpp")
-    paged_cmd = nightly_text[nightly_text.rfind("c++ -std=c++17", 0, paged_idx) : paged_idx]
-    assert "-Iengine/src" in paged_cmd
-    for req in (
-        "engine/src/zwaan_arch_desc.cpp",
-        "engine/src/zwaan_arch_catalog_extra.cpp",
-        "engine/src/zwaan_native_q4k.cpp",
+    assert 'zwaan_add_native_cpp_test(test_zwaan_paged_kv "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_paged_kv.cpp")' in cmake
+    for glm_src in (
+        "src/zwaan_paged_kv_glm.cpp",
+        "src/zwaan_glm_elastic.cpp",
+        "src/zwaan_glm_fence.cpp",
+        "src/zwaan_glm_bipolar.cpp",
     ):
-        assert req in paged_cmd, f"nightly.yml test_paged_kv_asan missing {req}"
+        assert f"engine/{glm_src}" in expected, f"engine/CMakeLists.txt runtime missing {glm_src}"
+
+    nightly_text = (WORKFLOWS_DIR / "nightly.yml").read_text(encoding="utf-8")
+    assert "cmake -S engine -B build-asan" in nightly_text
+    assert "-DZWAAN_BUILD_TESTS=ON" in nightly_text
+    assert "-fsanitize=address,undefined" in nightly_text
+    assert "cmake --build build-asan --target test_zwaan_paged_kv" in nightly_text
+    assert "./build-asan/test_zwaan_paged_kv" in nightly_text
+    assert "ASAN_OPTIONS=detect_leaks=1" in nightly_text
+    assert "UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1" in nightly_text
 

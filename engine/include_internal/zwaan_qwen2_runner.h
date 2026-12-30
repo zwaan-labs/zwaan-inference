@@ -543,6 +543,22 @@ private:
         const PagedKvConfig & pcfg,
         const std::string &   reason,
         std::string *         err_out = nullptr);
+    ExecResult init_ple_storage_subsystem(
+        const NativeWeightModel & model,
+        size_t                    ubatch_sz);
+    ExecResult init_moe_streamer_subsystem(
+        const NativeWeightModel &  model,
+        ggml_backend_dev_t         gpu_dev,
+        const Qwen2ContextConfig & cfg);
+    ExecResult init_expert_cache_and_split_subsystem(
+        const NativeWeightModel &    model,
+        ggml_backend_dev_t           gpu_dev,
+        const Qwen2ContextConfig &   cfg,
+        const PagedKvConfig *        saved_pcfg,
+        int32_t &                    max_kv_rows,
+        int32_t &                    max_swa_kv_rows,
+        const std::vector<int32_t> & measure_out,
+        const qsa::QsaKpoolPlan *    measure_qsa_ptr);
     void invalidate_cached_graph();
     void release_last_temp_graph();
     void release_split_exec_buffers();

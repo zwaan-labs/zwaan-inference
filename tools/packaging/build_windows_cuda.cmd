@@ -76,9 +76,15 @@ cmake --build build-native || goto :fail
 dumpbin /exports build-native\out\zwaan_native_engine.dll > build-native\exports.txt || goto :fail
 python -c "import re, pathlib; txt=pathlib.Path('build-native/exports.txt').read_text(); syms=sorted(set(re.findall(r'^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(zwaan_[a-z0-9_]+)\s*$', txt, re.M))); print('Exported zwaan_* symbols:', len(syms)); assert len(syms)==47, syms" || goto :fail
 
+dumpbin /exports build-native\out\zwaan_native_ext.dll > build-native\ext_exports.txt || goto :fail
+python -c "import re, pathlib; txt=pathlib.Path('build-native/ext_exports.txt').read_text(); syms=sorted(set(re.findall(r'^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(zwaan_[a-z0-9_]+)\s*$', txt, re.M))); print('Exported ext zwaan_* symbols:', len(syms)); assert len(syms)==57, syms" || goto :fail
+
 cl /nologo /W4 /WX /TC /Iinclude tests\cpp\test_zwaan_c99_abi.c /Fe:build-native\test_zwaan_c99_abi.exe /Fo:build-native\test_zwaan_c99_abi.obj || goto :fail
+cl /nologo /W4 /WX /TC /Iinclude tests\cpp\test_zwaan_ext_c99_abi.c /Fe:build-native\test_zwaan_ext_c99_abi.exe /Fo:build-native\test_zwaan_ext_c99_abi.obj || goto :fail
 set "ZWAAN_BACKEND_DIR=%CD%\build-ggml\bin"
+set "PATH=%CD%\build-native\out;%CD%\build-ggml\bin;%PATH%"
 build-native\test_zwaan_c99_abi.exe build-native\out\zwaan_native_engine.dll || goto :fail
+build-native\test_zwaan_ext_c99_abi.exe build-native\out\zwaan_native_ext.dll || goto :fail
 
 cl /nologo /std:c++17 /EHsc /W4 /WX /utf-8 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Iengine\include_internal tests\cpp\test_win32_platform.cpp /Fe:build-native\test_win32_platform.exe /Fo:build-native\test_win32_platform.obj || goto :fail
 build-native\test_win32_platform.exe || goto :fail

@@ -76,21 +76,23 @@ def test_ci_gate_fails_on_any_required_job_failure_cancel_or_skip(req_var: str, 
 
 
 def test_ci_gate_docs_only_fast_path_and_fail_closed_guards():
-    # Verified docs-only PR allows intentionally skipped compute jobs.
-    assert (
-        _run_ci_gate(
-            EVENT_NAME="pull_request",
-            RES_CHANGES="success",
-            DOCS_ONLY="true",
-            RES_PY="skipped",
-            RES_RUST="skipped",
-            RES_NATIVE="skipped",
-            RES_WHEEL="skipped",
-            RES_PATCH="skipped",
-            RES_VULKAN="skipped",
-        ).returncode
-        == 0
-    )
+    # Verified docs-only PR AND verified docs-only main push allow intentionally skipped compute jobs.
+    for event_name, gh_ref in (("pull_request", "refs/pull/1/merge"), ("push", "refs/heads/main")):
+        assert (
+            _run_ci_gate(
+                EVENT_NAME=event_name,
+                GITHUB_REF=gh_ref,
+                RES_CHANGES="success",
+                DOCS_ONLY="true",
+                RES_PY="skipped",
+                RES_RUST="skipped",
+                RES_NATIVE="skipped",
+                RES_WHEEL="skipped",
+                RES_PATCH="skipped",
+                RES_VULKAN="skipped",
+            ).returncode
+            == 0
+        )
 
     # Always-required jobs still fail if skipped/failed/cancelled/missing on docs-only PRs.
     for always_var in ("RES_CHANGES", "RES_ABI"):
@@ -102,9 +104,15 @@ def test_ci_gate_docs_only_fast_path_and_fail_closed_guards():
         for bad in ("failure", "cancelled", ""):
             assert _run_ci_gate(DOCS_ONLY="true", **{comp_var: bad}).returncode != 0
 
-    # Non-PR events or ambiguous/empty classifier outputs NEVER allow skipping compute jobs.
-    for event in ("push", "workflow_dispatch", "release"):
-        assert _run_ci_gate(EVENT_NAME=event, DOCS_ONLY="true", RES_RUST="skipped").returncode != 0
+    # Tag pushes, non-main pushes, non-PR events, or ambiguous/empty classifier outputs NEVER allow skipping compute jobs.
+    for event, ref in (
+        ("push", "refs/tags/v0.1.1"),
+        ("push", "refs/heads/release/v0.1"),
+        ("push", ""),
+        ("workflow_dispatch", "refs/heads/main"),
+        ("release", "refs/tags/v0.1.1"),
+    ):
+        assert _run_ci_gate(EVENT_NAME=event, GITHUB_REF=ref, DOCS_ONLY="true", RES_RUST="skipped").returncode != 0
     for bad_docs_flag in ("", "false", "unknown", "TRUE"):
         assert _run_ci_gate(EVENT_NAME="pull_request", DOCS_ONLY=bad_docs_flag, RES_RUST="skipped").returncode != 0
 
@@ -484,6 +492,56 @@ def test_retired_workflows_remain_removed():
         "hardware-manual.yml",
     ):
         assert not (WORKFLOWS_DIR / wf_name).exists(), f"Retired workflow must remain removed: {wf_name}"
+
+
+def test_windows_ci_gate_decision_matrix():
+    data = yaml.safe_load((WORKFLOWS_DIR / "windows-ci.yml").read_text(encoding="utf-8"))
+    script = str(data["jobs"]["windows-ci-gate"]["steps"][0]["run"])
+
+    def run_gate(**overrides: str) -> int:
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "EVENT_NAME": "pull_request",
+            "GITHUB_REF": "refs/pull/1/merge",
+            "RES_CLASSIFY": "success",
+            "DOCS_ONLY": "false",
+            "GPU_REQ": "true",
+            "RES_WIN_CPU": "success",
+            "RES_CUDA_KEY": "success",
+            "RES_GOLDEN": "skipped",
+            "RES_WIN_CUDA": "success",
+            "RES_WIN_PKG": "success",
+            "RES_WARM": "skipped",
+        }
+        env.update(overrides)
+        return subprocess.run([_resolve_bash(), "-c", script], env=env, capture_output=True, check=False).returncode
+
+    assert run_gate() == 0
+    assert run_gate(DOCS_ONLY="true", GPU_REQ="false", RES_WIN_CPU="skipped", RES_CUDA_KEY="skipped", RES_WIN_CUDA="skipped", RES_WIN_PKG="skipped") == 0
+    assert run_gate(EVENT_NAME="push", GITHUB_REF="refs/heads/main", DOCS_ONLY="true", GPU_REQ="false", RES_WIN_CPU="skipped", RES_CUDA_KEY="skipped", RES_WIN_CUDA="skipped", RES_WIN_PKG="skipped", RES_GOLDEN="skipped") == 0
+    assert run_gate(GPU_REQ="false", RES_WIN_CUDA="skipped", RES_WIN_PKG="skipped") == 0
+    assert run_gate(EVENT_NAME="push", GITHUB_REF="refs/tags/v0.1.1", DOCS_ONLY="true", RES_WIN_CPU="skipped") != 0
+    assert run_gate(EVENT_NAME="push", GITHUB_REF="refs/heads/main", RES_GOLDEN="skipped") != 0
+    assert run_gate(RES_CLASSIFY="failure") != 0
+    assert run_gate(RES_WIN_CUDA="failure") != 0
+    assert run_gate(RES_WARM="failure") != 0
+
+
+def test_windows_cuda_cmd_verifies_47_and_57_abi_exports():
+    cmd_txt = (REPO / "tools" / "packaging" / "build_windows_cuda.cmd").read_text(encoding="utf-8")
+    assert "zwaan_native_engine.dll" in cmd_txt and "assert len(syms)==47" in cmd_txt
+    assert "zwaan_native_ext.dll" in cmd_txt and "assert len(syms)==57" in cmd_txt
+    assert "test_zwaan_c99_abi.exe" in cmd_txt
+    assert "test_zwaan_ext_c99_abi.exe" in cmd_txt
+
+
+def test_all_engine_building_workflows_provision_rust_toolchain():
+    for wf in sorted(WORKFLOWS_DIR.glob("*.yml")):
+        text = wf.read_text(encoding="utf-8")
+        if "cmake -S engine " in text or 'build_windows_cuda.cmd" native' in text:
+            assert ("dtolnay/rust-toolchain@" in text) or ("sh.rustup.rs" in text), (
+                f"{wf.name} builds engine/ without provisioning a Rust toolchain"
+            )
 
 
 def test_sanitizer_source_lists_stay_synced_with_engine_cmake():

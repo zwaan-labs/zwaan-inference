@@ -587,12 +587,6 @@ if(ZWAAN_BUILD_TESTS)
     zwaan_add_native_cpp_test(test_zwaan_z9_mgpu "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zwaan_z9_mgpu.cpp")
     add_executable(test_zwaan_z8_format_quant
         "${ZWAAN_REPO_ROOT}/tests/cpp/test_zwaan_z8_format_quant.cpp"
-        src/zwaan_gguf_loader.cpp
-        src/zwaan_gguf_shards.cpp
-        src/zwaan_gguf_i2s.cpp
-        src/zwaan_bitnet_i2s.cpp
-        src/zwaan_gguf_kv.cpp
-        src/zwaan_quant_caps.cpp
     )
     target_include_directories(test_zwaan_z8_format_quant PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/include_internal"
@@ -600,9 +594,13 @@ if(ZWAAN_BUILD_TESTS)
         "${ZWAAN_GGML_INCLUDE_DIR}"
     )
     target_link_directories(test_zwaan_z8_format_quant PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
-    target_link_libraries(test_zwaan_z8_format_quant PRIVATE ggml-base ${ZWAAN_PLATFORM_LIBS})
-    if(NOT MSVC)
+    target_link_libraries(test_zwaan_z8_format_quant PRIVATE zwaan_native_core ggml-base ${ZWAAN_PLATFORM_LIBS})
+    if(NOT WIN32)
         target_compile_options(test_zwaan_z8_format_quant PRIVATE ${ZWAAN_WARN_FLAGS})
+        set_target_properties(test_zwaan_z8_format_quant PROPERTIES
+            BUILD_RPATH "${ZWAAN_OUTPUT_DIR};${ZWAAN_GGML_LIB_DIR}"
+            INSTALL_RPATH "$ORIGIN"
+        )
     endif()
     add_executable(test_zwaan_z72_abi_info "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_zwaan_z72_abi_info.cpp")
     target_include_directories(test_zwaan_z72_abi_info PRIVATE "${ZWAAN_REPO_ROOT}/include")

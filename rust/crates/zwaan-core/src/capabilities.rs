@@ -8,81 +8,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// Canonical `ggml_type` numeric IDs relevant to quantization & CPU_REPACK compatibility.
-pub const GGML_TYPE_F32: u32 = 0;
-pub const GGML_TYPE_F16: u32 = 1;
-pub const GGML_TYPE_Q4_0: u32 = 2;
-pub const GGML_TYPE_Q8_0: u32 = 8;
-pub const GGML_TYPE_Q2_K: u32 = 10;
-pub const GGML_TYPE_Q4_K: u32 = 12;
-pub const GGML_TYPE_Q5_K: u32 = 13;
-pub const GGML_TYPE_Q6_K: u32 = 14;
-pub const GGML_TYPE_IQ4_NL: u32 = 20;
-pub const GGML_TYPE_BF16: u32 = 30;
-pub const GGML_TYPE_MXFP4: u32 = 39;
-pub const GGML_TYPE_Q1_0: u32 = 41;
-
-/// Human-readable short name for a `ggml_type` ID.
-pub fn ggml_type_name(ttype: u32) -> &'static str {
-    match ttype {
-        0 => "F32",
-        1 => "F16",
-        2 => "Q4_0",
-        3 => "Q4_1",
-        6 => "Q5_0",
-        7 => "Q5_1",
-        8 => "Q8_0",
-        9 => "Q8_1",
-        10 => "Q2_K",
-        11 => "Q3_K",
-        12 => "Q4_K",
-        13 => "Q5_K",
-        14 => "Q6_K",
-        15 => "Q8_K",
-        16 => "IQ2_XXS",
-        17 => "IQ2_XS",
-        18 => "IQ3_XXS",
-        19 => "IQ1_S",
-        20 => "IQ4_NL",
-        21 => "IQ3_S",
-        22 => "IQ2_S",
-        23 => "IQ4_XS",
-        29 => "IQ1_M",
-        30 => "BF16",
-        39 => "MXFP4",
-        41 => "Q1_0",
-        _ => "OTHER",
-    }
-}
-
-/// True if upstream `ggml-cpu/repack.cpp` supports `CPU_REPACK` for `ttype` on this ISA class.
-pub fn ggml_type_repack_supported(ttype: u32, is_neon_only: bool) -> bool {
-    if is_neon_only {
-        matches!(
-            ttype,
-            GGML_TYPE_Q4_0
-                | GGML_TYPE_Q8_0
-                | GGML_TYPE_Q2_K
-                | GGML_TYPE_Q4_K
-                | GGML_TYPE_Q5_K
-                | GGML_TYPE_Q6_K
-                | GGML_TYPE_IQ4_NL
-                | GGML_TYPE_MXFP4
-                | GGML_TYPE_Q1_0
-        )
-    } else {
-        // x86-64 AVX2 / AVX-512 / VNNI repack set in llama.cpp ggml-cpu/repack.cpp
-        matches!(
-            ttype,
-            GGML_TYPE_Q4_0 | GGML_TYPE_Q4_K | GGML_TYPE_Q2_K | GGML_TYPE_IQ4_NL | GGML_TYPE_MXFP4
-        )
-    }
-}
-
-/// True if ARGUS P3 streaming un-repacker supports streaming this repacked quant type to GPU.
-pub fn ggml_type_p3_unrepack_supported(ttype: u32) -> bool {
-    matches!(ttype, GGML_TYPE_Q4_0 | GGML_TYPE_Q4_K)
-}
+pub use zwaan_engine_core::capabilities::{
+    ggml_type_name, ggml_type_p3_unrepack_supported, ggml_type_repack_supported, GGML_TYPE_BF16,
+    GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_IQ4_NL, GGML_TYPE_MXFP4, GGML_TYPE_Q1_0,
+    GGML_TYPE_Q2_K, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
+};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]

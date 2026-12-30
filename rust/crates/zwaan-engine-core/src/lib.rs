@@ -8,6 +8,7 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+pub mod capabilities;
 pub mod chat_template;
 pub mod policy;
 pub mod sampling;

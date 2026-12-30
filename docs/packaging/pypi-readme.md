@@ -10,7 +10,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](https://github.com/zwaan-labs/zwaan-inference/blob/main/LICENSE)
 [![C99 ABI](https://img.shields.io/badge/C%20ABI-v1%20(zero%20libllama)-0a1633.svg)](https://github.com/zwaan-labs/zwaan-inference/blob/main/include/zwaan_engine.h)
 
-[GitHub Repository](https://github.com/zwaan-labs/zwaan-inference) · [Building from Source](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/installation/building-from-source.md) · [Hardware Matrix](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/hardware/compatibility.md) · [Release Notes](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/releases/v0.1.0-beta.6.md)
+[GitHub Repository](https://github.com/zwaan-labs/zwaan-inference) · [Building from Source](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/installation/building-from-source.md) · [Hardware Matrix](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/hardware/compatibility.md) · [Release Notes](https://github.com/zwaan-labs/zwaan-inference/blob/main/docs/releases/v0.1.1-alpha.1.md)
 
 </div>
 
@@ -25,14 +25,14 @@
   <img src="https://raw.githubusercontent.com/zwaan-labs/zwaan-inference/main/assets/branding/benchmark-overview.svg" alt="Zwaan Native vs Vanilla llama.cpp 1579b02 Decode Throughput and Peak VRAM chart">
 </p>
 
-## Platform & Distribution Scope (`v0.1.0-beta.6`)
+## Platform & Distribution Scope (`v0.1.1-alpha.1`)
 
 | Target Platform | `pip install` / Download Behavior | Verification & Scope |
 | --- | --- | --- |
-| **Linux `x86_64` (CPU — PyPI default wheel)** | `pip install --pre "zwaan-inference==0.1.0b6"` (`manylinux_2_28_x86_64`, `ZERO libllama`, `ZERO libgomp`) | Release wheel builds with `-DGGML_OPENMP=OFF` and `GGML_CPU_ALL_VARIANTS=ON`. Includes `libzwaan_native_{core,runtime,engine}.so.1` + `libggml` CPU variants, `zwaan`, `zwaand`, and `ZwaanClient` |
-| **Linux `x86_64` (NVIDIA CUDA — disjoint plugin)** | `pip install --pre "zwaan-inference[cuda]==0.1.0b6"` (`zwaan-inference-cuda==0.1.0b6`) | Z10-F verification ran on **Colab Tesla T4 (SM 7.5, CUDA `13.0`)** (`12/12` ASan, `8/8` TSan, `13/14` Release GPU); release plugin builds against **CUDA `12.8`** (`zwaan_cuda/_lib/libggml-cuda.so`, zero file overlap, zero bundled NVIDIA binaries) |
-| **Windows `x86_64` (CPU & CUDA 12.8 portable ZIPs)** | Download from [GitHub Releases](https://github.com/zwaan-labs/zwaan-inference/releases/tag/v0.1.0-beta.6) (no Windows PyPI wheels) | CPU verified on hosted CI (`windows-2022`); CUDA 12.8 ZIP is **compile-only CI** (`75-virtual;80-virtual;86-real;89-real`). Prior `v0.1.0-beta.2` physical test covered SM 8.6 + `Qwen2.5-0.5B Q4_0` only. Requires external NVIDIA driver, VC++ redist, and CUDA 12.8 runtime DLLs |
-| **macOS `arm64` & `x86_64` (Experimental portable `.tar.gz`)** | Download from [GitHub Releases](https://github.com/zwaan-labs/zwaan-inference/releases/tag/v0.1.0-beta.6) (no macOS PyPI wheels) | Unsigned, un-notarized `-cpu.tar.gz` (**hosted CI CPU only**, physical Mac `NOT_TESTED`) and experimental `-metal.tar.gz` (**compile-only / `NOT_TESTED`**) |
+| **Linux `x86_64` (CPU — PyPI default wheel)** | `pip install --pre "zwaan-inference==0.1.1a1"` (`manylinux_2_28_x86_64`, `ZERO libllama`, `ZERO libgomp`) | Release wheel builds with `-DGGML_OPENMP=OFF` and `GGML_CPU_ALL_VARIANTS=ON`. Includes `libzwaan_native_{core,runtime,engine}.so.1` + `libggml` CPU variants, `zwaan`, `zwaand`, and `ZwaanClient` |
+| **Linux `x86_64` (NVIDIA CUDA — disjoint plugin)** | `pip install --pre "zwaan-inference[cuda]==0.1.1a1"` (`zwaan-inference-cuda==0.1.1a1`) | ZAEF GLM opt-in (`default-OFF`) and Z10-F verification ran on **Colab Tesla T4 (SM 7.5, CUDA `13.0`)**; release plugin builds against **CUDA `12.8`** (`zwaan_cuda/_lib/libggml-cuda.so`, zero file overlap, zero bundled NVIDIA binaries). QST remains excluded (`NO-GO`) |
+| **Windows `x86_64` (CPU & CUDA 12.8 portable ZIPs)** | Download from [GitHub Releases](https://github.com/zwaan-labs/zwaan-inference/releases/tag/v0.1.1-alpha.1) (no Windows PyPI wheels) | CPU verified on hosted CI (`windows-2022`); CUDA 12.8 ZIP is **compile-only CI** (`75-virtual;80-virtual;86-real;89-real`). Prior `v0.1.0-beta.2` physical test covered SM 8.6 + `Qwen2.5-0.5B Q4_0` only. Requires external NVIDIA driver, VC++ redist, and CUDA 12.8 runtime DLLs |
+| **macOS `arm64` & `x86_64` (Experimental portable `.tar.gz`)** | Download from [GitHub Releases](https://github.com/zwaan-labs/zwaan-inference/releases/tag/v0.1.1-alpha.1) (no macOS PyPI wheels) | Unsigned, un-notarized `-cpu.tar.gz` (**hosted CI CPU only**, physical Mac `NOT_TESTED`) and experimental `-metal.tar.gz` (**compile-only / `NOT_TESTED`**) |
 | **Linux ARM64, ROCm** | **Unsupported for prebuilt native binaries** (sdist installs pure-Python `ZwaanClient` SDK only) | ROCm/HIP is compile-only (`NOT_TESTED` on hardware); Linux ARM64 native engine requires building from source |
 
 ## Quick Usage

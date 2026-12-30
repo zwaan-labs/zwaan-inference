@@ -19,9 +19,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Product version label for dry-run packaging (e.g. 0.1.0-beta.6)"
+        description: "Product version label for dry-run packaging (e.g. 0.1.1-alpha.1)"
         type: string
-        default: "0.1.0-beta.6"
+        default: "0.1.1-alpha.1"
       build_cuda:
         description: "Compile ggml-cuda.dll and package CUDA ZIP (compile-only, no physical GPU)"
         type: boolean

@@ -428,11 +428,21 @@ void test_shared_head_mtp_and_hidden_taps(const std::string & dir) {
     int32_t ne1 = 0, nt1 = 0, ne3 = 0, nt3 = 0;
     const float * h_norm = runner->captured_hidden(static_cast<int32_t>(Qwen2Runner::HiddenTapId::ResultNorm), ne1, nt1);
     const float * h_pre  = runner->captured_hidden(static_cast<int32_t>(Qwen2Runner::HiddenTapId::PreNormFinal), ne3, nt3);
-    check(h_norm != nullptr && ne1 == desc.n_embd && nt1 == 1 && finite_nz(h_norm, static_cast<size_t>(ne1)),
-          "ResultNorm (-1) captured on qwen3");
-    check(h_pre != nullptr && ne3 == desc.n_embd && nt3 == 1 && finite_nz(h_pre, static_cast<size_t>(ne3)),
-          "PreNormFinal (-3) captured on qwen3");
-    const std::vector<float> h_vec(h_pre, h_pre + ne3);
+    check(h_norm != nullptr && ne1 == desc.n_embd && nt1 == 3 && runner->n_outputs() == 1 &&
+              finite_nz(h_norm, static_cast<size_t>(ne1 * nt1)),
+          "ResultNorm (-1) captured full prompt rows (nt=3) on qwen3");
+    check(h_pre != nullptr && ne3 == desc.n_embd && nt3 == 3 && runner->n_outputs() == 1 &&
+              finite_nz(h_pre, static_cast<size_t>(ne3 * nt3)),
+          "PreNormFinal (-3) captured full prompt rows (nt=3) on qwen3");
+    const std::vector<float> h_vec(
+        h_pre + static_cast<size_t>(nt3 - 1) * static_cast<size_t>(ne3),
+        h_pre + static_cast<size_t>(nt3) * static_cast<size_t>(ne3));
+    const int32_t dec_tok = 7;
+    check(runner->eval_seq_tokens(0, &dec_tok, 1, 3, true).ok(), "shared mtp2 1-tok decode eval");
+    int32_t ned = 0, ntd = 0;
+    const float * h_dec = runner->captured_hidden(static_cast<int32_t>(Qwen2Runner::HiddenTapId::PreNormFinal), ned, ntd);
+    check(h_dec != nullptr && ned == desc.n_embd && ntd == 1 && finite_nz(h_dec, static_cast<size_t>(ned)),
+          "PreNormFinal (-3) captured single row (nt=1) on 1-token decode");
 
     {
         ZwaanBufferPool pool;
@@ -517,11 +527,14 @@ void test_qwen4_hc_mtp_and_trunk_isolation(const std::string & dir) {
             int32_t ne = 0, nt = 0;
             const float * h = runner->captured_hidden(static_cast<int32_t>(Qwen2Runner::HiddenTapId::HyperConnResidual), ne, nt);
             const int32_t expect_hc = static_cast<int32_t>(wm->arch().n_embd * wm->arch().hc.count);
-            check(h != nullptr && ne == expect_hc && nt == 1 && finite_nz(h, static_cast<size_t>(ne)),
-                  "HyperConnResidual (-2) captured with exact [n_embd*hc, 1]");
+            check(h != nullptr && ne == expect_hc && nt == 4 && runner->n_outputs() == 1 &&
+                      finite_nz(h, static_cast<size_t>(ne * nt)),
+                  "HyperConnResidual (-2) captured full prompt rows [n_embd*hc, 4]");
             if (h) {
                 hc_dim = ne;
-                out_hc->assign(h, h + ne);
+                out_hc->assign(
+                    h + static_cast<size_t>(nt - 1) * static_cast<size_t>(ne),
+                    h + static_cast<size_t>(nt) * static_cast<size_t>(ne));
             }
         }
         // Keep trunk kv_pos_max verification for isolation below when running MTP in parallel.

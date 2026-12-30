@@ -429,6 +429,9 @@ public:
     bool has_valid_scheduler() const { return sched_ != nullptr; }
     void set_sched_create_fail_next_for_test(bool fail) { sched_create_fail_next_for_test_ = fail; }
     bool recreate_sched_for_test(bool op_offload) { return recreate_sched(op_offload); }
+    // Canonical contract: taps return all prompt rows (nt == n_tokens) even when lm_head slices
+    // to n_outputs == 1 (matching llama.cpp t_layer_inp / result_norm and spec drafters);
+    // callers wanting the last token row index h + (nt - 1) * ne. Single-token decode yields nt == 1.
     const float * captured_hidden(int32_t layer_idx, int32_t & out_n_embd, int32_t & out_n_tokens) const;
     size_t hidden_capture_buffer_bytes() const;
 // [Z10F-W4-NATIVE-EXT-END]

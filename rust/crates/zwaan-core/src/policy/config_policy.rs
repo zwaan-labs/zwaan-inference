@@ -106,8 +106,7 @@ where
     p.ple_cache_bytes = parse_ple_cache_bytes(g("ZWAAN_PLE_CACHE_MIB").as_deref());
     p.cpu_tp_poll = parse_tp_poll(g("ZWAAN_CPU_TP_POLL").as_deref());
     p.routing_ring_cap = parse_routing_ring_cap(g("ZWAAN_ROUTING_RING_CAP").as_deref());
-    p.glm_kv_reserve_min_chunks =
-        parse_u32_glm(g("ZWAAN_GLM_KV_RESERVE_MIN_CHUNKS").as_deref());
+    p.glm_kv_reserve_min_chunks = parse_u32_glm(g("ZWAAN_GLM_KV_RESERVE_MIN_CHUNKS").as_deref());
     p.glm_borrow_quantum = parse_u32_glm(g("ZWAAN_GLM_BORROW_QUANTUM").as_deref());
 
     p.disable_metal = u8::from(g("ZWAAN_DISABLE_METAL").as_deref() == Some("1"));
@@ -181,7 +180,10 @@ pub fn validate_internal_policy(p: &ZwaanInternalPolicyV1) -> Result<(), String>
         return Err("invalid tristate field".to_string());
     }
     if !(-1..=2).contains(&p.rust_p3_plan_kind) {
-        return Err(format!("invalid rust_p3_plan_kind: {}", p.rust_p3_plan_kind));
+        return Err(format!(
+            "invalid rust_p3_plan_kind: {}",
+            p.rust_p3_plan_kind
+        ));
     }
     let nul_ok = has_nul(&p.backend_dir)
         && has_nul(&p.device_backend)

@@ -14,6 +14,7 @@ fn align_up_u64(v: u64, a: u64) -> u64 {
     v.saturating_add(a - rem)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn estimate_glm_sched_ws_bytes(
     n_embd: i64,
     n_head: i64,
@@ -157,9 +158,11 @@ pub fn plan_glm_bipolar_slab(input: &GlmBipolarInput) -> GlmBipolarPlan {
         return deny("bipolar_size_overflow");
     };
 
-    let mut budget_bytes = kv_base_bytes
-        .saturating_add(ec_want_bytes)
-        .saturating_add(input.rough_tail_bytes.saturating_add(input.rough_scale_bytes));
+    let mut budget_bytes = kv_base_bytes.saturating_add(ec_want_bytes).saturating_add(
+        input
+            .rough_tail_bytes
+            .saturating_add(input.rough_scale_bytes),
+    );
     if input.max_slab_bytes > 0 {
         budget_bytes = budget_bytes.min(input.max_slab_bytes);
     }

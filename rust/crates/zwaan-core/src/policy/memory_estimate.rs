@@ -22,7 +22,7 @@ fn sat_ceil_div(val: u64, div: u64) -> u64 {
         return 0;
     }
     let q = val / div;
-    if val % div == 0 {
+    if val.is_multiple_of(div) {
         q
     } else {
         q.saturating_add(1)

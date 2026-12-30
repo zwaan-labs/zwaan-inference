@@ -559,8 +559,7 @@ impl ZwaanEngineSymbols {
                 unsafe { lib.get($zwaan) }.ok().map(|s| *s)
             };
         }
-        let engine_abi_version: unsafe extern "C" fn() -> u32 =
-            sym!(b"zwaan_engine_abi_version\0");
+        let engine_abi_version: unsafe extern "C" fn() -> u32 = sym!(b"zwaan_engine_abi_version\0");
         // SAFETY: `engine_abi_version` is a pure symbol resolved from the loaded Zwaan shared library returning `u32`.
         let abi = unsafe { engine_abi_version() };
         if abi != ZWAAN_ENGINE_ABI_VERSION {
@@ -772,31 +771,63 @@ mod layout_tests {
         assert_eq!(size_of::<zwaan_exec_stats_t>(), 112);
 
         assert_eq!(std::mem::offset_of!(zwaan_model_params_t, pci_bus_id), 32);
-        assert_eq!(std::mem::offset_of!(zwaan_model_params_t, tensor_overrides), 40);
-        assert_eq!(std::mem::offset_of!(zwaan_model_params_t, n_tensor_overrides), 48);
+        assert_eq!(
+            std::mem::offset_of!(zwaan_model_params_t, tensor_overrides),
+            40
+        );
+        assert_eq!(
+            std::mem::offset_of!(zwaan_model_params_t, n_tensor_overrides),
+            48
+        );
 
-        assert_eq!(std::mem::offset_of!(zwaan_context_params_t, vram_margin_bytes), 64);
+        assert_eq!(
+            std::mem::offset_of!(zwaan_context_params_t, vram_margin_bytes),
+            64
+        );
         assert_eq!(std::mem::offset_of!(zwaan_context_params_t, pci_bus_id), 88);
-        assert_eq!(std::mem::offset_of!(zwaan_context_params_t, p3_min_tokens_by_k), 96);
+        assert_eq!(
+            std::mem::offset_of!(zwaan_context_params_t, p3_min_tokens_by_k),
+            96
+        );
 
-        assert_eq!(std::mem::offset_of!(zwaan_telemetry_t, p3_buffers_active), 96);
-        assert_eq!(std::mem::offset_of!(zwaan_telemetry_t, vram_free_bytes), 104);
-        assert_eq!(std::mem::offset_of!(zwaan_telemetry_t, vram_total_bytes), 112);
+        assert_eq!(
+            std::mem::offset_of!(zwaan_telemetry_t, p3_buffers_active),
+            96
+        );
+        assert_eq!(
+            std::mem::offset_of!(zwaan_telemetry_t, vram_free_bytes),
+            104
+        );
+        assert_eq!(
+            std::mem::offset_of!(zwaan_telemetry_t, vram_total_bytes),
+            112
+        );
 
-        assert_eq!(std::mem::offset_of!(zwaan_paged_kv_stats_t, gpu_bytes_total), 56);
+        assert_eq!(
+            std::mem::offset_of!(zwaan_paged_kv_stats_t, gpu_bytes_total),
+            56
+        );
         assert_eq!(std::mem::offset_of!(zwaan_paged_kv_stats_t, reclaims), 152);
 
-        assert_eq!(std::mem::offset_of!(zwaan_exec_stats_t, last_sched_splits), 96);
-        assert_eq!(std::mem::offset_of!(zwaan_exec_stats_t, using_flash_attn), 104);
-        assert_eq!(std::mem::offset_of!(zwaan_exec_stats_t, paged_kv_active), 107);
+        assert_eq!(
+            std::mem::offset_of!(zwaan_exec_stats_t, last_sched_splits),
+            96
+        );
+        assert_eq!(
+            std::mem::offset_of!(zwaan_exec_stats_t, using_flash_attn),
+            104
+        );
+        assert_eq!(
+            std::mem::offset_of!(zwaan_exec_stats_t, paged_kv_active),
+            107
+        );
     }
 }
 
 /// Optional internal bridge to sibling `libzwaan_native_core` policy ABI (never in public C99 ABI v1).
 pub struct InternalPolicyBridge {
     defaults_fn: unsafe extern "C" fn() -> crate::policy::internal_abi::ZwaanInternalPolicyV1,
-    push_fn:
-        unsafe extern "C" fn(*const crate::policy::internal_abi::ZwaanInternalPolicyV1) -> i32,
+    push_fn: unsafe extern "C" fn(*const crate::policy::internal_abi::ZwaanInternalPolicyV1) -> i32,
     pop_fn: unsafe extern "C" fn() -> i32,
     resolve_fn:
         unsafe extern "C" fn(*mut crate::policy::internal_abi::ZwaanInternalPolicyV1) -> i32,
@@ -839,15 +870,17 @@ impl InternalPolicyBridge {
                     )
                 },
                 unsafe {
-                    lib.get::<unsafe extern "C" fn(*const crate::policy::internal_abi::ZwaanInternalPolicyV1) -> i32>(
-                        b"zwaan_internal_policy_push_thread\0",
-                    )
+                    lib.get::<unsafe extern "C" fn(
+                        *const crate::policy::internal_abi::ZwaanInternalPolicyV1,
+                    ) -> i32>(b"zwaan_internal_policy_push_thread\0")
                 },
-                unsafe { lib.get::<unsafe extern "C" fn() -> i32>(b"zwaan_internal_policy_pop_thread\0") },
                 unsafe {
-                    lib.get::<unsafe extern "C" fn(*mut crate::policy::internal_abi::ZwaanInternalPolicyV1) -> i32>(
-                        b"zwaan_internal_policy_resolve_effective\0",
-                    )
+                    lib.get::<unsafe extern "C" fn() -> i32>(b"zwaan_internal_policy_pop_thread\0")
+                },
+                unsafe {
+                    lib.get::<unsafe extern "C" fn(
+                        *mut crate::policy::internal_abi::ZwaanInternalPolicyV1,
+                    ) -> i32>(b"zwaan_internal_policy_resolve_effective\0")
                 },
             ) else {
                 continue;
@@ -889,7 +922,9 @@ impl InternalPolicyBridge {
         if rc == 0 {
             Ok(out)
         } else {
-            Err(format!("zwaan_internal_policy_resolve_effective failed: {rc}"))
+            Err(format!(
+                "zwaan_internal_policy_resolve_effective failed: {rc}"
+            ))
         }
     }
 

@@ -7,12 +7,12 @@ use std::sync::{Arc, Mutex};
 
 use super::context::NativeContext;
 use super::ffi::{self, ZwaanEngineSymbols, ZWAAN_ENGINE_ABI_VERSION};
-use crate::policy::config_policy::resolve_internal_policy_from_process_env;
-use crate::policy::internal_abi::ZwaanInternalPolicyV1;
 use super::types::{
     ChatMessage, ContextParams, EngineError, EngineStatus, ModelInfo, PagedKvParams,
 };
 use super::{check_status, cstr_buf, to_cstring, CancelState, EngineResult, ModelInner};
+use crate::policy::config_policy::resolve_internal_policy_from_process_env;
+use crate::policy::internal_abi::ZwaanInternalPolicyV1;
 use std::marker::PhantomData;
 use std::mem::size_of;
 

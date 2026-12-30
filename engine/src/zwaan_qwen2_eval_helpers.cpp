@@ -360,8 +360,7 @@ void Qwen2Runner::commit_hybrid_hidden_capture(const std::vector<HybridHiddenCap
 }
 
 bool Qwen2Runner::parity_trace_layers_enabled() {
-    const char * e = std::getenv("ZWAAN_PARITY_TRACE_LAYERS");
-    return e && std::strcmp(e, "1") == 0;
+    return zwaan_effective_policy().parity_trace_layers != 0u;
 }
 
 void Qwen2Runner::tag_parity_trace_nodes(const GraphHandles & gh) {

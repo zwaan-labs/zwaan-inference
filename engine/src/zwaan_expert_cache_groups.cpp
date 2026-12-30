@@ -3,6 +3,7 @@
 // Zero llama.cpp dependencies (pure libggml + C++17 stdlib).
 
 #include "zwaan_expert_cache.h"
+#include "zwaan_internal_policy_abi.h"
 
 #include <algorithm>
 #include <chrono>
@@ -871,7 +872,7 @@ std::string format_expert_cache_summary(const ExpertCacheStats & st) {
 }
 
 void log_expert_cache_summary(const ExpertCacheStats & st) {
-    if (const char * ql = std::getenv("ZWAAN_QUIET_LOGS"); ql && std::strcmp(ql, "1") == 0) {
+    if (zwaan_effective_policy().quiet_logs != 0u) {
         return;
     }
     const std::string line = format_expert_cache_summary(st);
@@ -879,8 +880,7 @@ void log_expert_cache_summary(const ExpertCacheStats & st) {
 }
 
 void emit_expert_cache_runtime_json_if_env(const ExpertCacheStats & st, bool hybrid_split_active) {
-    const char * e = std::getenv("ZWAAN_SPLIT_TIMERS");
-    if (!e || std::strcmp(e, "1") != 0) { return; }
+    if (zwaan_effective_policy().split_timers == 0u) { return; }
     std::fprintf(stderr,
         "{\"type\":\"expert_cache_runtime\",\"active\":%d,\"mode\":\"%s\","
         "\"capacity_slots\":%u,\"cached_layers\":%u,\"hybrid_split_active\":%d,"

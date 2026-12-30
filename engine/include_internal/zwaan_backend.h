@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ggml-backend.h"
+#include "zwaan_internal_policy_abi.h"
 #include "zwaan_platform.h"
 
 #include <algorithm>
@@ -524,8 +525,10 @@ inline ggml_backend_dev_t zwaan_backend_find_primary_gpu() {
         cands.push_back({i, zwaan_backend_classify_dev(dev)});
     }
     const char * target_pci = zwaan_detail::active_device_pci_slot();
+    zwaan_internal_policy_v1_t pol{};
     if (!target_pci) {
-        target_pci = std::getenv("ZWAAN_DEVICE_PCI_BUS_ID");
+        pol = zwaan_effective_policy();
+        target_pci = pol.device_pci_bus_id[0] ? pol.device_pci_bus_id : nullptr;
     }
     const size_t chosen = zwaan_select_primary_gpu_index(cands, target_pci);
     if (chosen == static_cast<size_t>(-1) || chosen >= n) {

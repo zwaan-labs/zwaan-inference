@@ -3,6 +3,7 @@
 
 #include "zwaan_repack_loader.h"
 #include "zwaan_cpu_isa.h"
+#include "zwaan_internal_policy_abi.h"
 #include "zwaan_platform.h"
 #include "zwaan_residency.h"
 
@@ -86,8 +87,9 @@ enum class RepackEnvMode : uint8_t {
 };
 
 RepackEnvMode parse_repack_env() {
-    const char * v = std::getenv("ZWAAN_CPU_REPACK");
-    if (!v || !*v || std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0) {
+    const zwaan_internal_policy_v1_t pol = zwaan_effective_policy();
+    const char * v = pol.cpu_repack_raw;
+    if (!v[0] || std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0) {
         return RepackEnvMode::Off;
     }
     if (std::strcmp(v, "native") == 0 || std::strcmp(v, "zwaan") == 0 || std::strcmp(v, "2") == 0) {
@@ -274,13 +276,11 @@ void materialize_cpu_repack_tensors(
         std::unordered_map<const ggml_tensor *, q4k::CustomQ4KMatMulCtx *> * out_native_q4k_map) {
     out_remaining_cpu = cpu_list;
 
+    const zwaan_internal_policy_v1_t rp_pol = zwaan_effective_policy();
     const RepackEnvMode mode = parse_repack_env();
-    const char * raw_rp_env = std::getenv("ZWAAN_CPU_REPACK");
-    const char * req_rp_str = (raw_rp_env && raw_rp_env[0] != '\0') ? raw_rp_env : "off";
-    const auto trace_rp = []() {
-        const char * e1 = std::getenv("ZWAAN_SPLIT_TIMERS");
-        const char * e2 = std::getenv("ZWAAN_REPACK_TRACE");
-        return (e1 && std::strcmp(e1, "1") == 0) || (e2 && std::strcmp(e2, "1") == 0);
+    const char * req_rp_str = rp_pol.cpu_repack_raw[0] ? rp_pol.cpu_repack_raw : "off";
+    const auto trace_rp = [&rp_pol]() {
+        return rp_pol.split_timers != 0u || rp_pol.repack_trace != 0u;
     };
     struct RepackTraceGuard {
         const WeightMaterializeStats & st;

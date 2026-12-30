@@ -19,15 +19,6 @@ namespace zwaan::native {
 
 namespace {
 
-uint32_t env_u32_or(const char * name, uint32_t fallback) {
-    const char * v = std::getenv(name);
-    if (!v || v[0] == '\0') { return fallback; }
-    char * end = nullptr;
-    const unsigned long parsed = std::strtoul(v, &end, 10);
-    if (end == v || parsed > 0x7FFFFFFFu) { return fallback; }
-    return static_cast<uint32_t>(parsed);
-}
-
 inline uint64_t align_up_u64_qglm(uint64_t v, uint64_t a) {
     if (a <= 1u) { return v; }
     const uint64_t rem = v % a;
@@ -91,8 +82,8 @@ bool Qwen2Runner::try_prepare_glm_bipolar_slab(
     glm_pending_ec_slots_ = 0;
     glm_pending_init_ec_slots_ = 0;
 
-    const char * env_on = std::getenv("ZWAAN_GLM_ELASTIC");
-    const bool requested = cfg_.enable_glm_elastic || (env_on && std::strcmp(env_on, "1") == 0);
+    const zwaan_internal_policy_v1_t pol = zwaan_effective_policy();
+    const bool requested = cfg_.enable_glm_elastic || (pol.glm_elastic != 0u);
     if (!requested) {
         glm_admission_reason_ = "disabled";
         return false;
@@ -166,7 +157,7 @@ bool Qwen2Runner::try_prepare_glm_bipolar_slab(
     }
 
     const uint32_t base_kv_blocks = std::max<uint32_t>(1u, gpu_dev ? pcfg.gpu_blocks : pcfg.host_blocks);
-    const uint32_t env_res = env_u32_or("ZWAAN_GLM_KV_RESERVE_MIN_CHUNKS", 0u);
+    const uint32_t env_res = pol.glm_kv_reserve_min_chunks;
     const uint32_t kv_min_blocks = std::min<uint32_t>(
         base_kv_blocks,
         (gcfg.kv_reserved_min_chunks > 0) ? gcfg.kv_reserved_min_chunks :
@@ -302,7 +293,7 @@ bool Qwen2Runner::try_prepare_glm_bipolar_slab(
     bcfg.ec_slot_bytes            = ec_frame.ec_slot_bytes;
     bcfg.max_ec_slots             = max_ec_slots;
     bcfg.ec_base_offset_bytes     = shared_bytes - ec_span;
-    const uint32_t env_q = env_u32_or("ZWAAN_GLM_BORROW_QUANTUM", 0u);
+    const uint32_t env_q = pol.glm_borrow_quantum;
     bcfg.borrow_quantum           = (env_q > 0) ? env_q : (gcfg.borrow_quantum > 0 ? gcfg.borrow_quantum : 4u);
     bcfg.alignment                = eff_align;
     bcfg.allow_host_slab_fallback = gcfg.allow_host_slab_fallback;

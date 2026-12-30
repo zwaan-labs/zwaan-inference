@@ -2,6 +2,7 @@
 // Zero llama.cpp dependencies (wraps ZwaanBufferPool + libggml directly).
 
 #include "zwaan_checked_math.h"
+#include "zwaan_internal_policy_abi.h"
 #include "zwaan_recurrent_state.h"
 
 #include <algorithm>
@@ -34,8 +35,7 @@ inline uint64_t fnv1a_update(uint64_t h, const void * data, size_t len) {
 }
 
 inline bool d2d_backup_env_enabled() {
-    const char * v = std::getenv("ZWAAN_RECR_D2D_BACKUP");
-    return !(v && std::strcmp(v, "0") == 0);
+    return zwaan_effective_policy().recr_d2d_backup_disable == 0u;
 }
 
 } // namespace

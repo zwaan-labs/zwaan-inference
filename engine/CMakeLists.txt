@@ -81,7 +81,9 @@ add_library(zwaan_native_core_objs OBJECT
     src/zwaan_cpu_isa.cpp
     src/zwaan_residency.cpp
     src/zwaan_safetensors_loader.cpp
+    src/zwaan_internal_policy.cpp
 )
+target_compile_definitions(zwaan_native_core_objs PRIVATE ZWAAN_INTERNAL_POLICY_BUILD=1)
 target_compile_options(zwaan_native_core_objs PRIVATE ${ZWAAN_WARN_FLAGS})
 target_include_directories(zwaan_native_core_objs
     PUBLIC

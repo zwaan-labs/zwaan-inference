@@ -577,6 +577,7 @@ jobs:
           name: macos-validation-x86_64
           path: macos-x86_64/
 
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Fetch isolated GGML substrate and build Linux CPU golden reference
         run: |
           set -euo pipefail

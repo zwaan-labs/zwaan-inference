@@ -132,6 +132,7 @@ jobs:
             cmake -S engine -B /tmp/engine-build \
               -DCMAKE_BUILD_TYPE=Release \
               -DZWAAN_BUILD_REFERENCE=OFF -DZWAAN_BUILD_LEGACY_ARGUS_LIBS=OFF \
+              -DZWAAN_RUST_TARGET_DIR=/tmp/rust-target \
               -DZWAAN_GGML_INCLUDE_DIR=/work/ggml-substrate/ggml/include \
               -DZWAAN_GGML_LIB_DIR="$GGML_LIB_DIR" \
               -DZWAAN_OUTPUT_DIR=/tmp/engine-out

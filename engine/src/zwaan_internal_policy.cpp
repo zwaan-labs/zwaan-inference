@@ -152,9 +152,12 @@ bool validate_policy(const zwaan_internal_policy_v1_t * p) {
 
 } // namespace
 
+extern "C" uint32_t zwaan_ec_abi_version(void);
+
 extern "C" {
 
 zwaan_internal_policy_v1_t zwaan_internal_policy_defaults(void) {
+    (void) zwaan_ec_abi_version();
     zwaan_internal_policy_v1_t p{};
     p.struct_size = static_cast<uint32_t>(sizeof(zwaan_internal_policy_v1_t));
     p.abi_version = ZWAAN_INTERNAL_POLICY_ABI_VERSION;

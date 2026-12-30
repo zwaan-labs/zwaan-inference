@@ -202,6 +202,9 @@ jobs:
         with:
           path: .cuda-win-cache
           key: ${{ steps.cuda-key.outputs.isolated_key }}
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
       - name: "Stage D: Build native engine DLLs and verify 47-symbol C ABI / Win32 tests"
         env:
           ZWAAN_SKIP_RUST_BUILD: "1"
@@ -314,6 +317,9 @@ jobs:
         with:
           path: .cuda-win-cache
           key: ${{ steps.cuda-key.outputs.isolated_key }}
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
       - name: "Scenario 2: Verify warm hit, run substrate-warm + native (0s CUDA compile)"
         shell: pwsh
         run: |

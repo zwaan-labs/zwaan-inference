@@ -1447,6 +1447,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "zwaan-engine-core"
+version = "0.1.1-alpha.1"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "zwaand"
 version = "0.1.1-alpha.1"
 dependencies = [

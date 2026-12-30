@@ -1,36 +1,77 @@
 # Hardware Compatibility
 
-Zwaan selects execution policies via **runtime hardware capabilities** rather than hardcoded GPU model names or fixed device indices.
+Zwaan selects execution policies via **runtime hardware capabilities** rather than hardcoded GPU model names or fixed device indices. Platforms are classified into five explicit tiers so compile checks, hosted CI runs, and physical hardware tests are never conflated.
 
-## Verified & Planned Backends
+For the hub page, see [README.md](README.md). For release-specific verification notes, see [`../releases/v0.1.1-alpha.1.md`](../releases/v0.1.1-alpha.1.md) and [`../releases/v0.1.0-beta.6.md`](../releases/v0.1.0-beta.6.md).
 
-| Backend / Hardware | Discovery | Native Engine | Reference Engine | Verification Status |
-| --- | --- | --- | --- | --- |
-| **NVIDIA CUDA (RTX 3050 Ti 4 GB, SM 8.6)** | NVML (D3cold-safe) + CUDA runtime | Verified (`Qwen2` dense, Z0.2/Z1.0/Z1.1 + opt-in audited Z2 paged KV `v0.1.0-alpha.4`; Z3 `sprint/z3-continuous-batching` + independent adversarial audit `2026-12-20` verified: 5 P1 scheduler fixes + `z3_audit_regressions 4/4`, `z3_native_live` GPU/CPU, `z3_http_live` `paged=0/1`, `z3_bench` spot-check `c=8` `491–492 tok/s` vs `static 451`/`serial 242`, `test_zwaan_z2_boundary --gpu-only` `51` rows `3/3` neg-controls, teacher-forced batch-order matrix `0` Z3-vs-`alpha.4` mismatches (`GON`/`GOFF`), `compute-sanitizer` `4/4` paged `485/485`, `memcheck` `z3_native_live` Graphs ON `0 errors` (`197.86s`), `synccheck` `z3_native_live` Graphs ON `0 errors` (`44.48s`), bounded `racecheck` probe (`paged=0/1`, fork+mixed) Graphs ON/OFF `0 hazards (0 errors, 0 warnings)`; **Z5 (`v0.1.0-beta.4`, local CUDA `13.5` / driver `620.85.02` != release CUDA `12.8`):** E1 `Qwen3.5-0.8B` `8.10×` dec / `4.04×` pp, `690/690` hybrid, `113/113` MoE/QSA, `24/24` hetero KV, `264/264` multi-arch, opt-in E4 `Gemma-4-26B pp=256` ABBA + `MOE_ROUTER_CASCADE` hypothesis disclosed; **Z6 (`v0.1.0-beta.5`, local CUDA `13.5.79` != release CUDA `12.8`):** persistent CPU thread pool (`poll=5`, zero `libgomp`), `Gemma-4-26B` `32.97–33.34` span / `33.93–34.42` warm, `Qwen4-35B-A3B` `15.13` (`16.10` warm), `initcheck` `qwen4_hs` `280 -> 0` (remaining sanitizer gaps & `ZWAAN_CPU_REPACK` default OFF disclosed in `docs/measurements/z6-final-report/REPORT.md`); caveat: `initcheck` reports upstream `ggml-cuda` MMQ `src1_q8_1_padding` reads — see [`../research/ggml-mmq-initcheck/`](../research/ggml-mmq-initcheck/), and full `z3_native_live` `racecheck` timed out at `240s`) | Verified (Dense, MoE, Hybrid, P3, S1/K1) | **`VERIFIED` (not `initcheck`-clean; Z5/Z6 local CUDA `13.5.79`)** |
-| **NVIDIA CUDA (Tesla T4 SM 7.5)** | NVML + CUDA runtime | Verified on `COLAB_INDEPENDENT_HW` (`is_rtx_3050_ti: false`, **`9.86 CU`** cum. F1, `994.79 CU` left, `session_terminated: true`, `0` active; `100 tok/s` research target only, zero competitor claims): **34-ckpt** `33/34 OK` (`1/34 CPU_ONLY_OK` `plamo2`; Wave 3A confirmed `mmnga/plamo-2-1b-gguf` `Q8_0` emits `nonfinite=100,000/100,000` in upstream `llama.cpp 1579b02` too, `plamo2` tokenizer loads cleanly); Wave 3A post-`pr33386` removal (`f43162f`, `0` GGML patches) zero regression, `lfm2` post-NeoX `16/16` exact (`cos=1.0` CPU / `0.99985` GPU), `5/10` new HF OK (`bge_small`, `nomic_embed`, `jina_small`, `embeddinggemma`, `lfm3` `121.22 dec / 2438.52 pp`), `#39` `mig_rc=[8,0]`; ModernBERT `ChrisGVE` cosine **`0.99276699`**. `Qwen4-35B-A3B` R3 `ctx=8192/512` `25.50` peak / `22.47` mean (`32/32` vs `oo=0 13.135`), Phase D Step 2 `ec_slots` A/B/A (`16.68` vs `17.17`) + `NativeMtpDrafter` `15/15 rc=0` (`50–100%` acc, slower `3.35–5.14`), Phase 2 (`dflash2` `probe==load` fixed `"missing DFlash2 tensor: enc_output_norm.weight"`, `AUTO` `15/15 rc=0`, `xfer_us` `399–2714 ms`; `[UNVERIFIED]`: `ablation_groups` not reached at `max_wait_s=900`, `fallback_events=0` in 32-tok horizon, `editing k=1 (draft_len=0)` `pos=29` & `nl k=4` `pos=1` MoE top-`k` divergences). See [`closure-phase-d-spec-v2/SUMMARY.md`](../measurements/z10f-colab-sm75/closure-phase-d-spec-v2/SUMMARY.md). | Verified (Colab / cloud runs) | **`VERIFIED` (independent SM75 cloud; `0` GGML patches post-`f43162f`; Phase 2 `[UNVERIFIED]` gaps noted)** |
-| **NVIDIA CUDA (L4 SM 8.9, A100 SM 8.0)** | NVML + CUDA runtime | Multi-arch compiled (physical native matrix **`NOT_TESTED` / `HARDWARE_BLOCKED`**) | Verified (Colab / cloud runs) | **`VERIFIED` (Reference) / `NOT_TESTED` (native)** |
-| **CPU x86_64 Linux (AVX2)** | Sysfs topology + `/proc/meminfo` + PSI + cgroup v2 (`Z5` research: `19.9 GB/s` single-thread vs `38.1–38.7 GB/s` multi-thread DDR probe on `i5-11300H`) | Verified (`v0.1.0-alpha.4` Z2; Z3 `sprint/z3-continuous-batching`: `ASan+UBSan+LSan` `302/302` paged + loader clean, `TSan 454/454`, `z3_native_live` CPU, `z3_bench` CPU) | Verified | **`VERIFIED`** |
-| **Windows x86_64 CPU (MSVC 14.44, AVX2)** | `GlobalMemoryStatusEx` + Win32 platform layer (PSI/cgroup unavailable, swap=0 semantics documented) | Verified portable ZIP (`v0.1.0-beta.2`, `Qwen2.5-0.5B Q4_0`, 47 ABI symbols, zero `libllama`). Teacher-forced vs Linux CPU: `15/16` (`fa=true`, peak diff `0.675467`, step-12 margin `0.022440`), `16/16` (`fa=false`) | N/A (native-only ZIP) | **`VERIFIED` (Qwen2 only; non-Qwen2 `NOT_TESTED`)** |
-| **Windows x86_64 CUDA 12.8 (RTX 3050 Ti 4 GB, SM 8.6)** | `nvidia-smi` fallback + WDDM reconciled VRAM (`total - free`) | Verified portable ZIP (`v0.1.0-beta.2`, `Qwen2.5-0.5B Q4_0`, `16/16` teacher-forced vs Linux CPU, CUDA 12.8/13.5 coexistence, Unicode+space paths, `validate-windows-gpu.ps1 -Profile full`). Embedded `SM 7.5`/`8.0`/`8.9` via `cuobjdump` (`153` modules each) | N/A (native-only ZIP) | **`VERIFIED` (SM 8.6 + Qwen2 only; SM 7.5/8.0/8.9 & non-Qwen2 `NOT_TESTED`)** |
-| **Intel Integrated GPU (Vulkan UMA)** | Sysfs + Vulkan ICD check + PCI dedup | Experimental | Experimental (P3/S1 RAM->RAM copies disabled) | **`VERIFIED` discovery / Experimental compute** |
-| **AMD ROCm / HIP** | `amdgpu` sysfs/hwmon | Compile-only (`GGML_HIP` / Docker digest-pinned `rocm 6.3.3`) | Compile-only (`scripts/rocm_headless_bench.sh`) | **`COMPILE_VERIFIED` / Hardware `NOT TESTED`** |
-| **NVIDIA Blackwell (SM 10.0 / 12.0)** | — | — | — | **`NOT TESTED`** |
-| **Apple Silicon (`arm64` macOS CPU)** | `sysctlbyname` + `host_statistics64` + `kern.memorystatus_vm_pressure_level` (PSI/cgroup unavailable) | Verified in hosted CI (`macos-15`, `Qwen2.5-0.5B Q4_0`, 47 ABI symbols, zero `libllama`). vs Linux CPU: `12/13` teacher-forced (`fa=true`, step-12 near-tie margin `0.02244`, peak diff `0.678622`), `16/16` (`fa=false`). Unsigned/un-notarized `.tar.gz` | N/A (native-only archive) | **`VERIFIED` (hosted CI CPU; physical Mac `NOT_TESTED`)** |
-| **Apple Silicon (`arm64` macOS Metal)** | `MTL0` / `Metal` reg-name discovery + `integrated_uma` (`hw.optional.arm64`, advisory `recommendedMaxWorkingSetSize`) | Compiles with embedded shaders (`libggml-metal.so`); hosted paravirtual Metal probe discovered `integrated_uma` and failed closed (`ZWAAN_STATUS_UNSUPPORTED`) on `FlashAttention` (`GGML_PREC_F32`, `head_dim=64 / f16`) | N/A | **`EXPERIMENTAL` / `NOT_TESTED` (physical Mac needed)** |
-| **Intel macOS (`x86_64` CPU)** | `sysctlbyname` + `host_statistics64` + `kern.memorystatus_vm_pressure_level` | Verified in hosted CI (`macos-15-intel`, AVX2 portable, `Qwen2.5-0.5B Q4_0`, 47 ABI symbols, zero `libllama`). **Bit-exact (`0.0`)** vs Linux CPU on both `fa=true` and `fa=false` (`16/16`). Unsigned/un-notarized `.tar.gz`; runner retires Aug/Nov 2027 | N/A (native-only archive) | **`VERIFIED` (hosted CI CPU; physical Mac `NOT_TESTED`)** |
-| **Intel macOS (`x86_64` Metal)** | `MTL0` / `Metal` reg-name discovery (`discrete_gpu`) | Compiles with embedded shaders (`libggml-metal.so`); hosted paravirtual Metal failed closed on `FlashAttention` (`GGML_PREC_F32`) | N/A | **`EXPERIMENTAL` / `NOT_TESTED`** |
+## 1. Physically Verified
+
+| Platform / Backend | Discovery Signals | Verified Scope & Caveats | Ledger |
+| --- | --- | --- | --- |
+| **Linux `x86_64` CPU (AVX2 / AVX-512)** | Sysfs topology, `/proc/meminfo`, PSI, cgroup v2 | Native GGUF loader, tokenizer, CPU inference, paged KV, Rust CI. Multi-thread DDR probing verified on `i5-11300H`. | [`../measurements/v3-integration/V3_INTEGRATION_REPORT.md`](../measurements/v3-integration/V3_INTEGRATION_REPORT.md) |
+| **Linux NVIDIA CUDA — RTX 3050 Ti `4 GB` (SM 8.6)** | NVML (D3cold-safe) + CUDA runtime | Primary dev GPU: `Qwen2` dense (Z0–G3-P), Z3 continuous batching, Z5/Z6 MoE/hybrid (`v0.1.0-beta.4` / `beta.5` ran local CUDA `13.5`, not release CUDA `12.8`). **Z10-F and `v0.1.1-alpha.1` GLM were not re-run locally on SM 8.6.** Caveat: upstream GGML MMQ `initcheck` (`#36`). | [`../measurements/z6-final-report/REPORT.md`](../measurements/z6-final-report/REPORT.md) · [`../measurements/z10b-validation/b6-integrated-final-report.md`](../measurements/z10b-validation/b6-integrated-final-report.md) |
+| **Linux NVIDIA CUDA — Tesla T4 `16 GB` (SM 7.5)** | NVML + CUDA runtime | Independent Colab cloud GPU (`CUDA 13.0`; release wheel packages CUDA `12.8`). Verified Z10-F 34-checkpoint sweep (`33/34 OK`, `plamo2` CPU-only), zero-patch GGML `1579b02`, `v0.1.0-beta.6` gates, and `v0.1.1-alpha.1` opt-in GLM (`OLMoE-1B-7B Q4_0`). QST failed Wave 4 (`NO-GO`). | [`../measurements/z10f-colab-sm75/REPORT.md`](../measurements/z10f-colab-sm75/REPORT.md) · [`../research/zaef/14-r4-3-physical-gpu-validation-results.md`](../research/zaef/14-r4-3-physical-gpu-validation-results.md) |
+| **Windows `x86_64` CPU & CUDA 12.8 SM 8.6 *(historical `v0.1.0-beta.2` only)*** | `GlobalMemoryStatusEx`, `nvidia-smi` fallback, WDDM reconciled VRAM | Physically tested in `v0.1.0-beta.2` on **RTX 3050 Ti `4 GB` (SM 8.6) + `Qwen2.5-0.5B-Instruct Q4_0` only** (`CUDA 12.8/13.5` coexistence, Unicode paths). **Not re-verified physically post-`beta.2`**; `SM 7.5`/`8.0`/`8.9` and non-Qwen2 Windows runs are `NOT_TESTED`. | [`../architecture/windows-compatibility-matrix.md`](../architecture/windows-compatibility-matrix.md) · [`../releases/v0.1.0-beta.2.md`](../releases/v0.1.0-beta.2.md) |
+
+## 2. Hosted CI (No Physical Hardware Sign-Off)
+
+| Platform / Backend | Discovery Signals | CI Scope & Caveats | Ledger |
+| --- | --- | --- | --- |
+| **Windows `x86_64` CPU (MSVC, AVX2)** | `GlobalMemoryStatusEx` (no PSI/cgroup; `swap=0` semantics) | Portable ZIP (`windows-x86_64-cpu.zip`); no Windows PyPI wheel. Prior `beta.2` teacher-forced vs. Linux CPU: `15/16` (`fa=true`), `16/16` (`fa=false`). | [`../installation/windows.md`](../installation/windows.md) |
+| **macOS `arm64` CPU (`macos-15`)** | `sysctlbyname`, `host_statistics64`, `kern.memorystatus_vm_pressure_level` | Unsigned, un-notarized `.tar.gz`; `Qwen2.5-0.5B Q4_0` (`47` ABI symbols, zero `libllama`). vs. Linux CPU: `12/13` (`fa=true`, step-12 near-tie margin `0.02244`), `16/16` (`fa=false`). Physical Mac `NOT_TESTED`. | [`../architecture/macos-compatibility-matrix.md`](../architecture/macos-compatibility-matrix.md) |
+| **macOS `x86_64` CPU (`macos-15-intel`)** | `sysctlbyname`, `host_statistics64`, `kern.memorystatus_vm_pressure_level` | Unsigned, un-notarized `.tar.gz`; AVX2 portable, bit-exact (`16/16`) vs. Linux CPU on both `fa=true` and `fa=false`. Physical Mac `NOT_TESTED`. Runner retires Aug/Nov 2027. | [`../architecture/macos-compatibility-matrix.md`](../architecture/macos-compatibility-matrix.md) |
+
+## 3. Compile-Only (Runtime `NOT_TESTED` Physically)
+
+| Platform / Backend | Build Status | Caveats |
+| --- | --- | --- |
+| **Windows `x86_64` CUDA 12.8 ZIP** | Compile-only CI (`75-virtual;80-virtual;86-real;89-real`) | Requires external NVIDIA driver, `vc_redist.x64.exe`, and CUDA 12.8 runtime DLLs. Post-`beta.2` physical validation pending. |
+| **macOS `arm64` & `x86_64` Metal** | Compiles with embedded shaders (`libggml-metal.so`) | Paravirtual Metal discovered `MTL0` (`integrated_uma` on `arm64`) and failed closed on `FlashAttention` (`GGML_PREC_F32`). Physical Apple Silicon validation needed. |
+| **Linux NVIDIA CUDA — L4 (SM 8.9) / A100 (SM 8.0)** | Multi-arch PTX/SASS in CUDA 12.8 plugin | Prior Colab runs covered the legacy reference adapter only; physical native engine matrix is `HARDWARE_BLOCKED` / `NOT_TESTED`. |
+| **AMD ROCm / HIP** | `GGML_HIP` / Docker `rocm 6.3.3` compile-only | No physical MI300X/RDNA runtime validation yet. See [`../plans/rocm-mi300x-validation-plan.md`](../plans/rocm-mi300x-validation-plan.md). |
+
+## 4. Experimental
+
+| Feature / Backend | Current Scope |
+| --- | --- |
+| **Intel Integrated GPU (Vulkan UMA)** | Sysfs + Vulkan ICD discovery and PCI dedup verified; P3/S1 RAM→RAM copies disabled; compute runtime experimental. |
+| **macOS unsigned `.tar.gz` archives** | No Developer ID signature or notarization; hosted CI CPU only. |
+| **GLM Tier-B/C Elastic Memory (`v0.1.1-alpha.1`)** | Opt-in default-OFF (`enable_glm_elastic=true` / `ZWAAN_GLM_ELASTIC=1`); physically verified on Tesla T4 SM 7.5 only. |
+| **Adaptive Speculative Decoding / `Q4_0` KV / `ZWAAN_CPU_REPACK`** | Opt-in default-OFF; see [`../configuration/README.md`](../configuration/README.md). |
+| **Multi-GPU (`zwaan_mgpu_*`) & Distributed (`zwaan_core::distributed`)** | `VERIFIED_SYNTHETIC` only; physical multi-GPU is `HARDWARE_BLOCKED`. |
+
+## 5. Unsupported
+
+- **Linux ARM64 prebuilt native wheels** (sdist installs pure-Python `ZwaanClient` only)
+- **Windows and macOS PyPI wheels** (distributed via GitHub Releases archives only)
+- **NVIDIA Blackwell (SM 10.0 / 12.0)** (no hardware access yet)
+- **Physical multi-GPU / distributed inference**
+- **QST Split-Tier Co-Execution** (research-only `NO-GO`, excluded from production engine)
+
+## Architecture Registry vs. Physically Verified Models
+
+From [`../architecture/compatibility-registry.json`](../architecture/compatibility-registry.json) (rev `2026-12-28`, `159` entries, `33` primitives, `44` `ggml_type` enums):
+
+| Backend | `VERIFIED_REAL_MODEL` | `VERIFIED_SYNTHETIC` | `PARTIAL` | `IMPLEMENTED_UNVERIFIED` | `HARDWARE_BLOCKED` | `UNSUPPORTED` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Overall entry status** | `45` | `112` | `2` | `0` | `0` | `0` |
+| `cpu_x86_64` | `45` | `112` | `2` | `0` | `0` | `0` |
+| `cuda_sm75` (Tesla T4) | `43` | `0` | `1` | `114` | `0` | `1` |
+| `cuda_sm86` (RTX 3050 Ti) | `7` | `12` | `2` | `137` | `0` | `1` |
+| `metal` / `rocm` / `vulkan` | `0` | `0` | `0` | `0` | `158` | `1` |
+
+`PARTIAL` overall entries are `gemma4-moe` and `plamo2`. The registry holds `56` recorded `tested_checkpoints` entries; the remaining `112` architectures are synthetic contract tests only.
 
 ## Physical Device Deduplication
 
-When a single physical GPU is exposed simultaneously through CUDA and Vulkan, Zwaan normalizes its canonical lowercase PCI bus ID (`dddd:bb:dd.f`) and deduplicates VRAM accounting so the same memory pool is never budgeted twice.
+When one physical GPU appears simultaneously through CUDA and Vulkan, Zwaan normalizes its canonical lowercase PCI bus ID (`dddd:bb:dd.f`) and deduplicates VRAM accounting so the same memory pool is never budgeted twice.
 
-## Reporting Your Hardware (Manual, Privacy-Friendly, Zero Telemetry)
+## Reporting Your Hardware (Zero Telemetry)
 
-Zwaan Inference includes **zero automatic telemetry** and never sends data over the network. Help expand verified hardware coverage by generating a local anonymized report, reviewing it yourself, and pasting it into [Discussions — Hardware Reports](https://github.com/zwaan-labs/zwaan-inference/discussions/categories/hardware-reports) (or opening a **Hardware Compatibility Issue** for concrete bugs):
+Zwaan includes **zero automatic telemetry** and never uploads data. Generate a local anonymized report, inspect it, and paste it manually into [Discussions — Hardware Reports](https://github.com/zwaan-labs/zwaan-inference/discussions/categories/hardware-reports):
 
 ```bash
-# Hardware topology + DDR bandwidth only (local-only, strips paths, usernames, PCI IDs, tokens)
 zwaan bench --share --hardware-only --markdown
 ```
 
-To include an anonymized model benchmark alongside your hardware profile, pass `--model /path/to/model.gguf` (review the printed Markdown before posting manually).
+Pass `--model /path/to/model.gguf` to include an anonymized benchmark profile (paths, usernames, PCI IDs, and tokens are stripped locally).

@@ -616,7 +616,46 @@ ExecResult Qwen2Runner::create(
     r->stats_.hw_cpu_p_cores       = static_cast<int32_t>(cpu_topo.p_core_ids.size());
     r->stats_.hw_cpu_temp_c        = init_temp_c;
     if (cfg.n_threads <= 0 || cfg.n_threads_batch <= 0) {
-        const auto ddr_sweep = probe_ddr_thread_sweep(r->cpu_phys_cores_, r->cpu_logical_cores_);
+        std::vector<std::pair<int32_t, double>> ddr_sweep;
+        zwaan_policy_ddr_curve_c_t cached_ddr{};
+        cached_ddr.struct_size = static_cast<uint32_t>(sizeof(cached_ddr));
+        cached_ddr.abi_version = ZWAAN_DDR_CURVE_ABI_VERSION;
+        const int32_t hit = zwaan_internal_ddr_curve_load(&cached_ddr);
+        if (hit == 1 && cached_ddr.phys_cores == r->cpu_phys_cores_ &&
+            cached_ddr.logical_cores == r->cpu_logical_cores_ &&
+            cached_ddr.n_points > 0 && cached_ddr.n_points <= ZWAAN_DDR_CURVE_MAX_POINTS) {
+            ddr_sweep.reserve(cached_ddr.n_points);
+            for (uint32_t i = 0; i < cached_ddr.n_points; ++i) {
+                ddr_sweep.emplace_back(cached_ddr.points[i].threads, cached_ddr.points[i].bw_gbs);
+            }
+        } else {
+            ddr_sweep = probe_ddr_thread_sweep(r->cpu_phys_cores_, r->cpu_logical_cores_);
+            if (!ddr_sweep.empty()) {
+                zwaan_policy_ddr_curve_c_t pub{};
+                pub.struct_size   = static_cast<uint32_t>(sizeof(pub));
+                pub.abi_version   = ZWAAN_DDR_CURVE_ABI_VERSION;
+                pub.phys_cores    = std::max<int32_t>(1, r->cpu_phys_cores_);
+                pub.logical_cores = std::max<int32_t>(pub.phys_cores, r->cpu_logical_cores_);
+                pub.l3_bytes      = detect_host_l3_bytes();
+                pub.working_set_bytes = 64ULL << 20;
+                double peak = 0.0;
+                int32_t opt_t = pub.phys_cores;
+                uint32_t n = 0;
+                for (const auto & [nt, bw] : ddr_sweep) {
+                    if (n >= ZWAAN_DDR_CURVE_MAX_POINTS || nt <= 0 || !std::isfinite(bw) || bw <= 0.0) { continue; }
+                    pub.points[n].threads = nt;
+                    pub.points[n].bw_gbs  = bw;
+                    if (bw > peak) { peak = bw; opt_t = nt; }
+                    ++n;
+                }
+                if (n > 0 && peak > 0.0) {
+                    pub.peak_bw_gbs     = peak;
+                    pub.optimal_threads = opt_t;
+                    pub.n_points        = n;
+                    (void) zwaan_internal_ddr_curve_store(&pub);
+                }
+            }
+        }
         double peak_ddr = 0.0;
         for (const auto & [nt, bw] : ddr_sweep) { peak_ddr = std::max(peak_ddr, bw); }
         if (peak_ddr > 0.0) { r->stats_.hw_ddr_bw_gbs = peak_ddr; }

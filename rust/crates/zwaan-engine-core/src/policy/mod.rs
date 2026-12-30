@@ -7,6 +7,7 @@
 pub mod adaptive_cost;
 pub mod admission;
 pub mod config_policy;
+pub mod ddr_curve;
 pub mod ffi;
 pub mod host_mem;
 pub mod internal_abi;

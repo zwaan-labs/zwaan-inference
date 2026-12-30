@@ -123,6 +123,9 @@ const uint64_t * zwaan_ec_argetrc_profile_counts(
 const zwaan_internal_argetrc_pair_t * zwaan_ec_argetrc_profile_ranked(
     const zwaan_internal_argetrc_profile_t * h, size_t * out_len);
 void zwaan_ec_argetrc_profile_free(zwaan_internal_argetrc_profile_t * h);
+int32_t zwaan_ec_ddr_curve_store(const zwaan_policy_ddr_curve_c_t * curve);
+int32_t zwaan_ec_ddr_curve_load(zwaan_policy_ddr_curve_c_t * out);
+void zwaan_ec_ddr_curve_clear(void);
 }
 
 extern "C" {
@@ -406,6 +409,18 @@ const zwaan_internal_argetrc_pair_t * zwaan_internal_argetrc_profile_ranked(
 
 void zwaan_internal_argetrc_profile_free(zwaan_internal_argetrc_profile_t * h) {
     zwaan_ec_argetrc_profile_free(h);
+}
+
+int32_t zwaan_internal_ddr_curve_store(const zwaan_policy_ddr_curve_c_t * curve) {
+    return zwaan_ec_ddr_curve_store(curve);
+}
+
+int32_t zwaan_internal_ddr_curve_load(zwaan_policy_ddr_curve_c_t * out) {
+    return zwaan_ec_ddr_curve_load(out);
+}
+
+void zwaan_internal_ddr_curve_clear(void) {
+    zwaan_ec_ddr_curve_clear();
 }
 
 } // extern "C"

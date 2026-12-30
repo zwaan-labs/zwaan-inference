@@ -368,6 +368,32 @@ ZWAAN_INTERNAL_POLICY_API const zwaan_internal_argetrc_pair_t * zwaan_internal_a
 ZWAAN_INTERNAL_POLICY_API void zwaan_internal_argetrc_profile_free(
     zwaan_internal_argetrc_profile_t * h);
 
+#define ZWAAN_DDR_CURVE_ABI_VERSION 1u
+#define ZWAAN_DDR_CURVE_MAX_POINTS  32u
+
+typedef struct zwaan_policy_ddr_point_c {
+    int32_t threads;
+    double  bw_gbs;
+} zwaan_policy_ddr_point_c_t;
+
+typedef struct zwaan_policy_ddr_curve_c {
+    uint32_t                   struct_size;
+    uint32_t                   abi_version;
+    int32_t                    phys_cores;
+    int32_t                    logical_cores;
+    uint64_t                   l3_bytes;
+    uint64_t                   working_set_bytes;
+    double                     peak_bw_gbs;
+    int32_t                    optimal_threads;
+    uint32_t                   n_points;
+    zwaan_policy_ddr_point_c_t points[ZWAAN_DDR_CURVE_MAX_POINTS];
+} zwaan_policy_ddr_curve_c_t;
+
+/* Process-wide canonical Rust DDR bandwidth curve cache (O3). Strictly internal to libzwaan_native_core. */
+ZWAAN_INTERNAL_POLICY_API int32_t zwaan_internal_ddr_curve_store(const zwaan_policy_ddr_curve_c_t * curve);
+ZWAAN_INTERNAL_POLICY_API int32_t zwaan_internal_ddr_curve_load(zwaan_policy_ddr_curve_c_t * out);
+ZWAAN_INTERNAL_POLICY_API void    zwaan_internal_ddr_curve_clear(void);
+
 #ifdef __cplusplus
 } /* extern "C" */
 
@@ -378,6 +404,8 @@ static_assert(offsetof(zwaan_internal_policy_v1_t, glm_has_rust_budget_plan) == 
 static_assert(offsetof(zwaan_internal_policy_v1_t, backend_dir) == 80, "offset drift: backend_dir");
 static_assert(offsetof(zwaan_internal_policy_v1_t, device_backend) == 592, "offset drift: device_backend");
 static_assert(offsetof(zwaan_internal_policy_v1_t, sched_op_offload) == 848, "offset drift: sched_op_offload");
+static_assert(sizeof(zwaan_policy_ddr_point_c_t) == 16, "zwaan_policy_ddr_point_c_t size drift");
+static_assert(sizeof(zwaan_policy_ddr_curve_c_t) == 560, "zwaan_policy_ddr_curve_c_t size drift");
 
 inline zwaan_internal_policy_v1_t zwaan_effective_policy() {
     zwaan_internal_policy_v1_t p = zwaan_internal_policy_defaults();

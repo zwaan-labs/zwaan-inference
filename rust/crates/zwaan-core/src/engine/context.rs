@@ -73,6 +73,16 @@ impl NativeContext {
         &self.model.engine.syms
     }
 
+    pub(crate) fn raw_ptr(&self) -> *mut ffi::zwaan_context_t {
+        self.raw.as_ptr()
+    }
+
+    pub(crate) fn model_handle(&self) -> super::NativeModel {
+        super::NativeModel {
+            inner: Arc::clone(&self.model),
+        }
+    }
+
     pub fn cancel_token(&self) -> CancelToken {
         CancelToken {
             state: Arc::clone(&self.cancel),

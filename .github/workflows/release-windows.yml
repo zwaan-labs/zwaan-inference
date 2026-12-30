@@ -361,6 +361,10 @@ jobs:
           path: .cuda-win-cache
           key: ${{ steps.cuda-key.outputs.cache_key }}
 
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
       - name: Build native engine DLLs and verify 47-symbol C ABI / Win32 tests (Rust reused downstream)
         env:
           ZWAAN_SKIP_RUST_BUILD: "1"

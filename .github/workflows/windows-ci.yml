@@ -271,6 +271,7 @@ jobs:
           git -C ggml-substrate checkout -q FETCH_HEAD
           rm -rf ggml-substrate/src ggml-substrate/include ggml-substrate/common ggml-substrate/tools ggml-substrate/examples
 
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Build standalone Linux CPU native engine (portable AVX2, zero libllama)
         run: |
           set -euo pipefail
@@ -468,6 +469,10 @@ jobs:
         with:
           path: .cuda-win-cache
           key: ${{ steps.cuda-key.outputs.cache_key }}
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
 
       - name: Build native engine DLLs and verify 47-symbol C ABI / Win32 tests (Rust reused downstream)
         env:

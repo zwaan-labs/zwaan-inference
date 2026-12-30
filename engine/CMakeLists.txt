@@ -15,6 +15,10 @@ option(ZWAAN_BUILD_LEGACY_ARGUS_LIBS "Build legacy libargus_* compatibility shar
 option(ZWAAN_BUILD_TESTS "Build standalone C++ verification tests and benches with header dep tracking" OFF)
 option(ZWAAN_ENABLE_IO_URING "Enable optional Linux io_uring runtime probe for Engram/PLE I/O (zero liburing link dep)" OFF)
 
+set(ZWAAN_RUST_STATICLIB "" CACHE FILEPATH "Optional prebuilt zwaan-engine-core staticlib (.a/.lib); when unset, CMake invokes cargo")
+set(ZWAAN_RUST_TARGET_DIR "${CMAKE_BINARY_DIR}/rust-target" CACHE PATH "Cargo target directory for building zwaan-engine-core staticlib")
+set(ZWAAN_RUST_TARGET "" CACHE STRING "Optional Rust target triple for zwaan-engine-core staticlib")
+
 set(ZWAAN_GGML_INCLUDE_DIR "" CACHE PATH "Path to isolated GGML headers (zero llama.h required)")
 set(ZWAAN_GGML_LIB_DIR "" CACHE PATH "Path to built libggml shared libraries")
 set(ZWAAN_GGML_IMPORT_LIB_DIR "" CACHE PATH "Path to MSVC .lib import libraries (defaults to ZWAAN_GGML_LIB_DIR or sibling ../lib)")
@@ -226,12 +230,108 @@ target_include_directories(zwaan_native_abi_objs
         "${ZWAAN_GGML_INCLUDE_DIR}"
 )
 
+# ---------- Rust zwaan-engine-core staticlib (canonical policy, sampling & stream filter) ----------
+
+if(APPLE AND NOT ZWAAN_RUST_TARGET AND CMAKE_OSX_ARCHITECTURES)
+    list(LENGTH CMAKE_OSX_ARCHITECTURES _zwaan_osx_arch_count)
+    if(_zwaan_osx_arch_count EQUAL 1)
+        if(CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+            set(ZWAAN_RUST_TARGET "aarch64-apple-darwin")
+        elseif(CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
+            set(ZWAAN_RUST_TARGET "x86_64-apple-darwin")
+        endif()
+    endif()
+endif()
+
+if(WIN32)
+    set(ZWAAN_ENGINE_CORE_LIB_NAME "zwaan_engine_core.lib")
+    set(ZWAAN_RUST_SYS_LIBS ws2_32 advapi32 userenv bcrypt ntdll dbghelp synchronization)
+elseif(APPLE)
+    set(ZWAAN_ENGINE_CORE_LIB_NAME "libzwaan_engine_core.a")
+    set(ZWAAN_RUST_SYS_LIBS iconv)
+else()
+    set(ZWAAN_ENGINE_CORE_LIB_NAME "libzwaan_engine_core.a")
+    set(ZWAAN_RUST_SYS_LIBS pthread ${CMAKE_DL_LIBS} m)
+endif()
+
+set(ZWAAN_ENGINE_CORE_BUILT_BY_CARGO FALSE)
+if(ZWAAN_RUST_STATICLIB)
+    if(NOT EXISTS "${ZWAAN_RUST_STATICLIB}")
+        message(FATAL_ERROR "ZWAAN_RUST_STATICLIB='${ZWAAN_RUST_STATICLIB}' does not exist.")
+    endif()
+    set(ZWAAN_ENGINE_CORE_LIB "${ZWAAN_RUST_STATICLIB}")
+else()
+    find_program(ZWAAN_CARGO_EXECUTABLE cargo
+        HINTS "$ENV{CARGO_HOME}/bin" "$ENV{HOME}/.cargo/bin" "$ENV{USERPROFILE}/.cargo/bin")
+    if(NOT ZWAAN_CARGO_EXECUTABLE)
+        message(FATAL_ERROR "cargo not found; install Rust or pass -DZWAAN_RUST_STATICLIB=/path/to/${ZWAAN_ENGINE_CORE_LIB_NAME}.")
+    endif()
+    set(_zwaan_cargo_cmd "")
+    if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET)
+        list(APPEND _zwaan_cargo_cmd "${CMAKE_COMMAND}" -E env "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    endif()
+    list(APPEND _zwaan_cargo_cmd
+        "${ZWAAN_CARGO_EXECUTABLE}" build
+        --manifest-path "${ZWAAN_REPO_ROOT}/rust/Cargo.toml"
+        --package zwaan-engine-core
+        --lib
+        --release
+        --target-dir "${ZWAAN_RUST_TARGET_DIR}"
+    )
+    if(ZWAAN_RUST_TARGET)
+        list(APPEND _zwaan_cargo_cmd --target "${ZWAAN_RUST_TARGET}")
+        set(ZWAAN_ENGINE_CORE_LIB "${ZWAAN_RUST_TARGET_DIR}/${ZWAAN_RUST_TARGET}/release/${ZWAAN_ENGINE_CORE_LIB_NAME}")
+    else()
+        set(ZWAAN_ENGINE_CORE_LIB "${ZWAAN_RUST_TARGET_DIR}/release/${ZWAAN_ENGINE_CORE_LIB_NAME}")
+    endif()
+    add_custom_target(zwaan_engine_core_rust ALL
+        COMMAND ${_zwaan_cargo_cmd}
+        BYPRODUCTS "${ZWAAN_ENGINE_CORE_LIB}"
+        COMMENT "Building Rust zwaan-engine-core staticlib"
+        USES_TERMINAL
+    )
+    set(ZWAAN_ENGINE_CORE_BUILT_BY_CARGO TRUE)
+endif()
+
+add_library(zwaan_engine_core_static STATIC IMPORTED GLOBAL)
+set_target_properties(zwaan_engine_core_static PROPERTIES IMPORTED_LOCATION "${ZWAAN_ENGINE_CORE_LIB}")
+if(ZWAAN_ENGINE_CORE_BUILT_BY_CARGO)
+    add_dependencies(zwaan_engine_core_static zwaan_engine_core_rust)
+endif()
+
 # ---------- Canonical Zwaan Native Shared Libraries (ZERO libllama dependency) ----------
 
 set(ZWAAN_PLATFORM_LIBS "")
 if(WIN32)
     list(APPEND ZWAAN_PLATFORM_LIBS psapi)
 endif()
+
+function(zwaan_hide_rust_staticlib_symbols target_name)
+    if(APPLE)
+        target_link_options(${target_name} PRIVATE
+            -Wl,-unexported_symbol,_zwaan_ec_*
+            -Wl,-unexported_symbol,_rust_*
+            -Wl,-unexported_symbol,___rust_*
+            -Wl,-unexported_symbol,___rdl_*
+            -Wl,-unexported_symbol,__RN*
+            -Wl,-unexported_symbol,__ZN3std*
+            -Wl,-unexported_symbol,__ZN4core*
+            -Wl,-unexported_symbol,__ZN5alloc*
+            -Wl,-unexported_symbol,__ZN9hashbrown*
+            -Wl,-unexported_symbol,__ZN11panic_unwind*
+            -Wl,-unexported_symbol,__ZN11rustc_demangle*
+            -Wl,-unexported_symbol,__ZN6object*
+            -Wl,-unexported_symbol,__ZN9addr2line*
+            -Wl,-unexported_symbol,__ZN5gimli*
+            -Wl,-unexported_symbol,__ZN5miniz*
+        )
+    elseif(NOT MSVC)
+        target_link_options(${target_name} PRIVATE
+            -Wl,--exclude-libs,${ZWAAN_ENGINE_CORE_LIB_NAME}
+            -Wl,--as-needed
+        )
+    endif()
+endfunction()
 
 function(zwaan_configure_shared_target target_name export_all)
     if(WIN32)
@@ -266,7 +366,11 @@ endfunction()
 
 add_library(zwaan_native_core SHARED $<TARGET_OBJECTS:zwaan_native_core_objs>)
 target_link_directories(zwaan_native_core PRIVATE "${ZWAAN_GGML_LIB_DIR}" "${ZWAAN_GGML_IMPORT_LIB_DIR}")
-target_link_libraries(zwaan_native_core PRIVATE ggml-base ${ZWAAN_PLATFORM_LIBS})
+target_link_libraries(zwaan_native_core PRIVATE zwaan_engine_core_static ggml-base ${ZWAAN_RUST_SYS_LIBS} ${ZWAAN_PLATFORM_LIBS})
+if(ZWAAN_ENGINE_CORE_BUILT_BY_CARGO)
+    add_dependencies(zwaan_native_core zwaan_engine_core_rust)
+endif()
+zwaan_hide_rust_staticlib_symbols(zwaan_native_core)
 zwaan_configure_shared_target(zwaan_native_core TRUE)
 
 add_library(zwaan_native_runtime SHARED $<TARGET_OBJECTS:zwaan_native_runtime_objs>)
@@ -346,7 +450,11 @@ if(ZWAAN_BUILD_LEGACY_ARGUS_LIBS)
 
     add_library(argus_native_core SHARED $<TARGET_OBJECTS:zwaan_native_core_objs>)
     target_link_directories(argus_native_core PRIVATE "${ZWAAN_GGML_LIB_DIR}")
-    target_link_libraries(argus_native_core PRIVATE ggml-base)
+    target_link_libraries(argus_native_core PRIVATE zwaan_engine_core_static ggml-base ${ZWAAN_RUST_SYS_LIBS} ${ZWAAN_PLATFORM_LIBS})
+    if(ZWAAN_ENGINE_CORE_BUILT_BY_CARGO)
+        add_dependencies(argus_native_core zwaan_engine_core_rust)
+    endif()
+    zwaan_hide_rust_staticlib_symbols(argus_native_core)
     set_target_properties(argus_native_core PROPERTIES
         VERSION ${ZWAAN_ABI_SO_VERSION}
         SOVERSION ${ZWAAN_ABI_SOVERSION}

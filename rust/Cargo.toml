@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/zwaan-engine-core",
     "crates/zwaan-core",
     "crates/zwaand",
     "crates/zwaan-cli",

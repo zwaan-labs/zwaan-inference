@@ -378,13 +378,19 @@ fn live_internal_policy_bridge_round_trip_when_lib_present() {
         let eff = b2.resolve_effective().expect("worker eff");
         assert_eq!(eff.cpu_tp_poll, 41);
         drop(_g);
-        assert_ne!(b2.resolve_effective().expect("worker post-pop").cpu_tp_poll, 41);
+        assert_ne!(
+            b2.resolve_effective().expect("worker post-pop").cpu_tp_poll,
+            41
+        );
         true
     })
     .join()
     .expect("worker thread join");
     assert!(worker_ok);
-    assert_eq!(bridge.resolve_effective().expect("main intact").cpu_tp_poll, 19);
+    assert_eq!(
+        bridge.resolve_effective().expect("main intact").cpu_tp_poll,
+        19
+    );
 }
 
 #[test]

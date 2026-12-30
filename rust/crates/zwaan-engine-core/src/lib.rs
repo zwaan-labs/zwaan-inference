@@ -9,6 +9,9 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 pub mod policy;
+pub mod sampling;
+pub mod sampling_ffi;
+pub mod stream_filter;
 
 pub const ZWAAN_EC_ABI_VERSION: u32 = 1;
 

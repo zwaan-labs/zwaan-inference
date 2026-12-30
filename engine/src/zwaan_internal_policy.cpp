@@ -4,6 +4,7 @@
 // Symbols are exported strictly from `libzwaan_native_core`.
 
 #include "zwaan_internal_policy_abi.h"
+#include "zwaan_internal_sampling_abi.h"
 
 extern "C" {
 uint32_t zwaan_ec_abi_version(void);
@@ -43,6 +44,26 @@ int32_t zwaan_ec_policy_compute_ple_footprint(
     uint64_t ple_table_bytes, uint64_t non_ple_ram_bytes,
     uint64_t moe_expert_ram_bytes, uint64_t explicit_cache_budget_bytes,
     zwaan_policy_ple_footprint_c_t * out);
+void zwaan_ec_pcg32_seed(uint64_t * state, uint64_t * inc, uint64_t seed_val, uint64_t stream_seq);
+uint32_t zwaan_ec_pcg32_next_u32(uint64_t * state, uint64_t * inc);
+int32_t zwaan_ec_sampling_validate(const zwaan_sampling_config_c_t * cfg, char * err_buf, size_t err_cap);
+zwaan_sampler_scratch_t * zwaan_ec_sampler_scratch_create(void);
+void zwaan_ec_sampler_scratch_destroy(zwaan_sampler_scratch_t * scratch);
+int32_t zwaan_ec_sample_logits(
+    const float * logits, size_t n_vocab, const zwaan_sampling_config_c_t * cfg,
+    const int32_t * recent, size_t n_recent, uint64_t * rng_state, uint64_t * rng_inc,
+    zwaan_sampler_scratch_t * scratch, int32_t * out_token, char * err_buf, size_t err_cap);
+zwaan_stream_filter_t * zwaan_ec_stream_filter_create(
+    const char * const * stops, const size_t * stop_lens, size_t n_stops);
+void zwaan_ec_stream_filter_destroy(zwaan_stream_filter_t * h);
+void zwaan_ec_stream_filter_reset(zwaan_stream_filter_t * h);
+int32_t zwaan_ec_stream_filter_push(
+    zwaan_stream_filter_t * h, const uint8_t * bytes, size_t len,
+    const uint8_t ** out_ptr, size_t * out_len, uint8_t * out_stopped);
+int32_t zwaan_ec_stream_filter_finish(
+    zwaan_stream_filter_t * h, const uint8_t ** out_ptr, size_t * out_len, uint8_t * out_stopped);
+uint8_t zwaan_ec_stream_filter_matched_stop(
+    const zwaan_stream_filter_t * h, const uint8_t ** out_ptr, size_t * out_len);
 }
 
 extern "C" {
@@ -128,6 +149,69 @@ int32_t zwaan_internal_compute_ple_memory_footprint(
     return zwaan_ec_policy_compute_ple_footprint(
         host, ple_table_bytes, non_ple_ram_bytes, moe_expert_ram_bytes,
         explicit_cache_budget_bytes, out);
+}
+
+void zwaan_internal_pcg32_seed(
+        uint64_t * state, uint64_t * inc, uint64_t seed_val, uint64_t stream_seq) {
+    zwaan_ec_pcg32_seed(state, inc, seed_val, stream_seq);
+}
+
+uint32_t zwaan_internal_pcg32_next_u32(uint64_t * state, uint64_t * inc) {
+    return zwaan_ec_pcg32_next_u32(state, inc);
+}
+
+int32_t zwaan_internal_sampling_validate(
+        const zwaan_sampling_config_c_t * cfg, char * err_buf, size_t err_cap) {
+    return zwaan_ec_sampling_validate(cfg, err_buf, err_cap);
+}
+
+zwaan_sampler_scratch_t * zwaan_internal_sampler_scratch_create(void) {
+    return zwaan_ec_sampler_scratch_create();
+}
+
+void zwaan_internal_sampler_scratch_destroy(zwaan_sampler_scratch_t * scratch) {
+    zwaan_ec_sampler_scratch_destroy(scratch);
+}
+
+int32_t zwaan_internal_sample_logits(
+        const float * logits, size_t n_vocab, const zwaan_sampling_config_c_t * cfg,
+        const int32_t * recent_tokens, size_t n_recent_tokens,
+        uint64_t * rng_state, uint64_t * rng_inc, zwaan_sampler_scratch_t * scratch,
+        int32_t * out_token, char * err_buf, size_t err_cap) {
+    return zwaan_ec_sample_logits(
+        logits, n_vocab, cfg, recent_tokens, n_recent_tokens,
+        rng_state, rng_inc, scratch, out_token, err_buf, err_cap);
+}
+
+zwaan_stream_filter_t * zwaan_internal_stream_filter_create(
+        const char * const * stops, const size_t * stop_lens, size_t n_stops) {
+    return zwaan_ec_stream_filter_create(stops, stop_lens, n_stops);
+}
+
+void zwaan_internal_stream_filter_destroy(zwaan_stream_filter_t * handle) {
+    zwaan_ec_stream_filter_destroy(handle);
+}
+
+void zwaan_internal_stream_filter_reset(zwaan_stream_filter_t * handle) {
+    zwaan_ec_stream_filter_reset(handle);
+}
+
+int32_t zwaan_internal_stream_filter_push(
+        zwaan_stream_filter_t * handle, const uint8_t * bytes, size_t len,
+        const uint8_t ** out_ptr, size_t * out_len, uint8_t * out_stopped) {
+    return zwaan_ec_stream_filter_push(handle, bytes, len, out_ptr, out_len, out_stopped);
+}
+
+int32_t zwaan_internal_stream_filter_finish(
+        zwaan_stream_filter_t * handle,
+        const uint8_t ** out_ptr, size_t * out_len, uint8_t * out_stopped) {
+    return zwaan_ec_stream_filter_finish(handle, out_ptr, out_len, out_stopped);
+}
+
+uint8_t zwaan_internal_stream_filter_matched_stop(
+        const zwaan_stream_filter_t * handle,
+        const uint8_t ** out_ptr, size_t * out_len) {
+    return zwaan_ec_stream_filter_matched_stop(handle, out_ptr, out_len);
 }
 
 } // extern "C"

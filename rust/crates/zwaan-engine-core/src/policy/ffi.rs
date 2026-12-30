@@ -306,15 +306,16 @@ pub struct ZwaanPleFootprintC {
 
 #[no_mangle]
 pub extern "C" fn zwaan_ec_policy_defaults() -> ZwaanInternalPolicyV1 {
-    ffi_guard(ZwaanInternalPolicyV1::default(), ZwaanInternalPolicyV1::default)
+    ffi_guard(
+        ZwaanInternalPolicyV1::default(),
+        ZwaanInternalPolicyV1::default,
+    )
 }
 
 /// # Safety
 /// `policy` must be null or point to a valid initialized `ZwaanInternalPolicyV1`.
 #[no_mangle]
-pub unsafe extern "C" fn zwaan_ec_policy_push_thread(
-    policy: *const ZwaanInternalPolicyV1,
-) -> i32 {
+pub unsafe extern "C" fn zwaan_ec_policy_push_thread(policy: *const ZwaanInternalPolicyV1) -> i32 {
     ffi_guard(-1, || {
         let Some(p) = policy.as_ref() else {
             return -1;
@@ -338,7 +339,8 @@ pub unsafe extern "C" fn zwaan_ec_policy_resolve_effective(
         let Some(out) = out_policy.as_mut() else {
             return -1;
         };
-        if out.struct_size != 0 && out.struct_size as usize != std::mem::size_of::<ZwaanInternalPolicyV1>()
+        if out.struct_size != 0
+            && out.struct_size as usize != std::mem::size_of::<ZwaanInternalPolicyV1>()
         {
             return -1;
         }
@@ -398,7 +400,9 @@ pub unsafe extern "C" fn zwaan_ec_policy_estimate_op_offload(
 
 #[no_mangle]
 pub extern "C" fn zwaan_ec_policy_compute_ddr_ws_bytes(l3_bytes: u64, avail_ram_bytes: u64) -> u64 {
-    ffi_guard(0, || compute_ddr_working_set_bytes(l3_bytes, avail_ram_bytes))
+    ffi_guard(0, || {
+        compute_ddr_working_set_bytes(l3_bytes, avail_ram_bytes)
+    })
 }
 
 #[no_mangle]

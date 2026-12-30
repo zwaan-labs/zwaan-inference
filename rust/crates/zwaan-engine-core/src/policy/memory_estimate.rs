@@ -23,12 +23,7 @@ fn sat_ceil_div(val: u64, div: u64) -> u64 {
     if div == 0 {
         return 0;
     }
-    let q = val / div;
-    if val % div == 0 {
-        q
-    } else {
-        q.saturating_add(1)
-    }
+    val.div_ceil(div)
 }
 
 pub fn estimate_kv_cache_bytes(

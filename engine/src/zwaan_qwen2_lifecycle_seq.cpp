@@ -95,7 +95,7 @@ ExecResult Qwen2Runner::sample_next(
     st.ensure_seeded(cfg.seed, static_cast<uint64_t>(seq_id) + 1u);
     if (!sample_logits(
             logits, vocab_size(), cfg, recent_tokens, n_recent_tokens,
-            st.rng(), st.scratch(), out_token, err)) {
+            st.rng(), st.native_scratch(), out_token, err)) {
         return {ExecStatus::InternalError, err};
     }
     return {ExecStatus::Ok, {}};

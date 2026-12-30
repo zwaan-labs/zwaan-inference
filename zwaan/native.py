@@ -9,7 +9,6 @@ Loads `libzwaan_native_engine.so` (zero `libllama` dependency) from:
 
 from __future__ import annotations
 
-import codecs
 import ctypes
 import os
 import platform
@@ -59,6 +58,7 @@ from ._native_loader import (
     _diagnose_windows_cuda_runtime,
     _discover_cuda_runtime_dirs,
     _has_required_cuda12_dlls,
+    _load_sibling_core_lib,
     _metal_plugin_lib_dirs as _loader_metal_plugin_lib_dirs,
     _parse_cuda_version_tuple,
     _preload_optional_cuda_runtime,
@@ -141,6 +141,7 @@ class NativeEngine:
             ) from last_err
 
         self._lib = _bind_api(lib)
+        self._core_lib = _load_sibling_core_lib(self.library_path)
         abi = int(self._lib.zwaan_engine_abi_version())
         if abi != ZWAAN_ENGINE_ABI_VERSION:
             raise NativeEngineError(
@@ -255,6 +256,7 @@ class NativeModel:
     def __init__(self, engine: NativeEngine, handle: ctypes.c_void_p) -> None:
         self._engine = engine
         self._lib = engine._lib
+        self._core_lib = getattr(engine, "_core_lib", None)
         self._handle = handle
 
     def close(self) -> None:
@@ -507,6 +509,7 @@ class NativeContext:
     def __init__(self, model: NativeModel, handle: ctypes.c_void_p) -> None:
         self._model = model
         self._lib = model._lib
+        self._core_lib = getattr(model, "_core_lib", None)
         self._handle = handle
 
     def close(self) -> None:
@@ -726,48 +729,98 @@ class NativeContext:
         cfg = sampling or SamplingParams()
         stops = [s for s in cfg.stop_sequences if s]
         stop_tok_set = set(cfg.stop_tokens)
+        core_lib = getattr(self, "_core_lib", None)
+        if core_lib is None:
+            raise NativeEngineError(
+                "Sibling libzwaan_native_core with canonical Rust stream filter is unavailable"
+            )
         self.prefill(prompt_tokens, pos_start=0, compute_last_logits=True)
-        decoder = codecs.getincrementaldecoder("utf-8")("replace")
         history: List[int] = list(prompt_tokens)
-        pending = ""
         pos = len(prompt_tokens)
         stopped_by_seq = False
-        for step in range(max_tokens):
-            tok = self.sample_next(cfg, recent_tokens=history)
-            if self._model.is_eog(tok) or tok in stop_tok_set:
-                break
-            history.append(tok)
-            piece = decoder.decode(self._model.token_to_bytes(tok), final=False)
-            if piece:
-                pending += piece
-                if stops:
-                    cut = min((idx for idx in (pending.find(s) for s in stops) if idx >= 0), default=-1)
-                    if cut >= 0:
-                        if cut > 0:
-                            yield pending[:cut]
-                        pending = ""
-                        stopped_by_seq = True
-                        break
-                    hold = max(
-                        (k for s in stops for k in range(1, min(len(pending), len(s) - 1) + 1) if pending.endswith(s[:k])),
-                        default=0,
-                    )
-                    emit = len(pending) - hold
-                    if emit > 0:
-                        yield pending[:emit]
-                        pending = pending[emit:]
-                else:
-                    yield pending
-                    pending = ""
-            if step + 1 < max_tokens:
-                self.decode(tok, pos=pos, compute_logits=True)
-                pos += 1
-        if not stopped_by_seq:
-            tail = pending + decoder.decode(b"", final=True)
-            if tail:
-                if stops:
-                    cut = min((idx for idx in (tail.find(s) for s in stops) if idx >= 0), default=-1)
-                    if cut >= 0:
-                        tail = tail[:cut]
+        flt = _NativeStreamFilter(core_lib, stops)
+        try:
+            for step in range(max_tokens):
+                tok = self.sample_next(cfg, recent_tokens=history)
+                if self._model.is_eog(tok) or tok in stop_tok_set:
+                    break
+                history.append(tok)
+                text, stopped_by_seq = flt.push(self._model.token_to_bytes(tok))
+                if text:
+                    yield text
+                if stopped_by_seq:
+                    break
+                if step + 1 < max_tokens:
+                    self.decode(tok, pos=pos, compute_logits=True)
+                    pos += 1
+            if not stopped_by_seq:
+                tail, _ = flt.finish()
                 if tail:
                     yield tail
+        finally:
+            flt.close()
+
+
+class _NativeStreamFilter:
+    """RAII wrapper over the canonical Rust stream filter in `libzwaan_native_core`."""
+
+    def __init__(self, core_lib: object, stops: Sequence[str]) -> None:
+        self._core = core_lib
+        stop_bytes = [s.encode("utf-8") for s in stops if s]
+        c_stops = (ctypes.c_char_p * len(stop_bytes))(*stop_bytes) if stop_bytes else None
+        c_lens = (ctypes.c_size_t * len(stop_bytes))(*(len(b) for b in stop_bytes)) if stop_bytes else None
+        self._handle = self._core.zwaan_internal_stream_filter_create(  # type: ignore[attr-defined]
+            c_stops, c_lens, len(stop_bytes)
+        )
+        if not self._handle:
+            raise NativeEngineError("zwaan_internal_stream_filter_create returned NULL")
+
+    def push(self, data: bytes) -> Tuple[str, bool]:
+        out_ptr = ctypes.c_void_p()
+        out_len = ctypes.c_size_t(0)
+        stopped = ctypes.c_uint8(0)
+        rc = int(
+            self._core.zwaan_internal_stream_filter_push(  # type: ignore[attr-defined]
+                self._handle,
+                data if data else None,
+                len(data),
+                ctypes.byref(out_ptr),
+                ctypes.byref(out_len),
+                ctypes.byref(stopped),
+            )
+        )
+        if rc != 0:
+            raise NativeEngineError(f"zwaan_internal_stream_filter_push failed ({rc})")
+        text = (
+            ctypes.string_at(out_ptr.value, int(out_len.value)).decode("utf-8")
+            if out_ptr.value and out_len.value
+            else ""
+        )
+        return text, bool(stopped.value)
+
+    def finish(self) -> Tuple[str, bool]:
+        out_ptr = ctypes.c_void_p()
+        out_len = ctypes.c_size_t(0)
+        stopped = ctypes.c_uint8(0)
+        rc = int(
+            self._core.zwaan_internal_stream_filter_finish(  # type: ignore[attr-defined]
+                self._handle,
+                ctypes.byref(out_ptr),
+                ctypes.byref(out_len),
+                ctypes.byref(stopped),
+            )
+        )
+        if rc != 0:
+            raise NativeEngineError(f"zwaan_internal_stream_filter_finish failed ({rc})")
+        text = (
+            ctypes.string_at(out_ptr.value, int(out_len.value)).decode("utf-8")
+            if out_ptr.value and out_len.value
+            else ""
+        )
+        return text, bool(stopped.value)
+
+    def close(self) -> None:
+        handle = getattr(self, "_handle", None)
+        if handle:
+            self._handle = None
+            self._core.zwaan_internal_stream_filter_destroy(handle)  # type: ignore[attr-defined]

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1-alpha.1] — Experimental Opt-In GLM Tier-B/C Elastic Memory (`2026-12-30`)
+
+- **Opt-In Experimental GLM Tier-B/C (`default-OFF`):** Integrated single fixed bipolar physical backing slab shared between `PagedKvCache` and `ExpertCache` (`backing_allocations: 2 -> 1`) on top of `v0.1.0-beta.6` (`4598e9d`), preserving all `beta.6` fixes, unmodified upstream GGML `1579b02` (`0` patches), zero `libllama`/`libgomp`, and frozen C99 ABI `v1` (`47` core + `57` optional ext symbols; `0`-byte ABI diff in `include/`). Enabled only via `enable_glm_elastic=true` or `ZWAAN_GLM_ELASTIC=1`.
+- **Fail-Closed Exclusions & QST Decision:** Declines multi-group `ExpertCache`, UMA, heterogeneous CPU-KV/GPU-EC, `z10f_hybrid`, unsupported KV dtypes, excessive alignment overhead, and speculative decoding (`SpecTx`) combinations. **QST split-tier co-execution is `NO-GO` (research-only) and excluded from the production engine** after Wave 4 confirmed the Tesla T4 CUDA `Q8_1` / CPU `Q8_K` seam (`q4_K max_abs=0.001478`, `q6_K vocab=151936 max_abs=0.001460` and argmax flip at margin `2.09e-4`).
+- **Tesla T4 Physical Verification (`sm_75`, CUDA `13.0.88`, engine `c58e508`):** `compute-sanitizer` **`4/4 PASS`** (`0` errors/hazards, `321/321`, `NEG-12=4080`, `addr_changes=0`); live GPU ownership + `reacquire_buffers()` **`218/218 PASS`**; canonical OpenMP-free ASan/LSan/UBSan **`6/6 PASS`** (`lsan_verified=true`); canonical 2-thread TSan **`0` warnings**; real `OLMoE-1B-7B-0924-Instruct-Q4_0` **`24/24` exact parity** across pre/during/post resize (`EC->KV 2 MiB`, `KV->EC 864 MiB`, `6` mid-decode resizes `p50=102 us` / `p99=223.05 us`, `stw_fallbacks=0`).
+- **Honest Trade-Offs (No Perf Optimization Claimed):** On the single `--n-ctx 512 --max-ec-slots 256 --gen-tokens 24` probe: `driver_vram_returned_bytes=0` (`922 MiB` internal reclaimable only), `peak_vram_mib` `1292.875 -> 1338.875 MiB` (`+46.0 MiB`), `committed_tok_s` `28.30 -> 25.39` (`-10.3%`, split static rebuilds `1 -> 5`, `ITL p50` `34.83 -> 30.44 ms`, `p99` `45.25 -> 170.34 ms`). Physically tested only on Linux `x86_64` + Tesla T4 (`sm_75`); SM80/SM86/SM89/Blackwell, Windows CUDA, Metal, and Vulkan untested. Full report: [`docs/releases/v0.1.1-alpha.1.md`](docs/releases/v0.1.1-alpha.1.md).
+
 ## [0.1.0-beta.6] — Zero-Patch GGML, 159-Arch Registry & Native Speculative Extension (`2026-12-29`)
 
 - **Zero-Patch GGML `1579b02` (`D-04`):** Removed interim CPU-only `pr33386` patch (`f43162f`) with zero regression across dense CPU and MoE (`ZWAAN_CPU_REPACK={0,1,native}`).

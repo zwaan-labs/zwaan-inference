@@ -537,6 +537,8 @@ class NativeContext:
         self._lib = model._lib
         self._core_lib = getattr(model, "_core_lib", None)
         self._handle = handle
+        self._recent_buf: Optional[ctypes.Array[ctypes.c_int32]] = None
+        self._recent_cap: int = 0
 
     def close(self) -> None:
         if getattr(self, "_handle", None) and self._handle.value:
@@ -691,15 +693,40 @@ class NativeContext:
         )
         _check(self._lib, self._lib.zwaan_eval_batch(self._handle, ctypes.byref(view)), "zwaan_eval_batch")
 
-    def sample_next(
+    @staticmethod
+    def _penalties_active(cfg: SamplingParams) -> bool:
+        return int(cfg.repeat_last_n) != 0 and (
+            cfg.repeat_penalty != 1.0 or cfg.frequency_penalty != 0.0 or cfg.presence_penalty != 0.0
+        )
+
+    def _prepare_recent(self, cfg: SamplingParams, recent_tokens: Sequence[int]) -> Tuple[object, int]:
+        if not self._penalties_active(cfg) or not recent_tokens:
+            return (None, 0)
+        total = len(recent_tokens)
+        last_n = int(cfg.repeat_last_n)
+        win_len = total if last_n < 0 else min(total, last_n)
+        if win_len <= 0:
+            return (None, 0)
+        if self._recent_buf is None or self._recent_cap < win_len:
+            new_cap = max(64, self._recent_cap * 2, win_len)
+            self._recent_buf = (ctypes.c_int32 * new_cap)()
+            self._recent_cap = new_cap
+        start = total - win_len
+        if isinstance(recent_tokens, (list, tuple)):
+            self._recent_buf[:win_len] = recent_tokens[start:]
+        else:
+            for i in range(win_len):
+                self._recent_buf[i] = int(recent_tokens[start + i])
+        return (self._recent_buf, win_len)
+
+    def _sample_next_raw(
         self,
-        sampling: Optional[SamplingParams] = None,
+        cfg: SamplingParams,
         *,
-        output_index: int = -1,
-        recent_tokens: Sequence[int] = (),
+        output_index: int,
+        recent_ptr: object,
+        n_recent: int,
     ) -> int:
-        cfg = sampling or SamplingParams()
-        recent_arr = (ctypes.c_int32 * len(recent_tokens))(*recent_tokens) if recent_tokens else None
         out = ctypes.c_int32(-1)
         if (cfg.frequency_penalty != 0.0 or cfg.presence_penalty != 0.0 or cfg.stop_tokens) and hasattr(
             self._lib, "zwaan_sample_next_ex"
@@ -720,7 +747,7 @@ class NativeContext:
             _check(
                 self._lib,
                 self._lib.zwaan_sample_next_ex(
-                    self._handle, int(output_index), ctypes.byref(ex), recent_arr, len(recent_tokens), ctypes.byref(out)
+                    self._handle, int(output_index), ctypes.byref(ex), recent_ptr, n_recent, ctypes.byref(out)
                 ),
                 "zwaan_sample_next_ex",
             )
@@ -736,11 +763,22 @@ class NativeContext:
         _check(
             self._lib,
             self._lib.zwaan_sample_next(
-                self._handle, int(output_index), ctypes.byref(sp), recent_arr, len(recent_tokens), ctypes.byref(out)
+                self._handle, int(output_index), ctypes.byref(sp), recent_ptr, n_recent, ctypes.byref(out)
             ),
             "zwaan_sample_next",
         )
         return int(out.value)
+
+    def sample_next(
+        self,
+        sampling: Optional[SamplingParams] = None,
+        *,
+        output_index: int = -1,
+        recent_tokens: Sequence[int] = (),
+    ) -> int:
+        cfg = sampling or SamplingParams()
+        recent_ptr, n_recent = self._prepare_recent(cfg, recent_tokens)
+        return self._sample_next_raw(cfg, output_index=output_index, recent_ptr=recent_ptr, n_recent=n_recent)
 
     def sample_greedy(self, *, output_index: int = -1) -> int:
         return self.sample_next(SamplingParams(temperature=0.0), output_index=output_index)
@@ -761,16 +799,56 @@ class NativeContext:
                 "Sibling libzwaan_native_core with canonical Rust stream filter is unavailable"
             )
         self.prefill(prompt_tokens, pos_start=0, compute_last_logits=True)
-        history: List[int] = list(prompt_tokens)
+        use_recent = self._penalties_active(cfg)
+        hist_buf: Optional[ctypes.Array[ctypes.c_int32]] = None
+        hist_cap = 0
+        hist_len = 0
+        last_n = int(cfg.repeat_last_n)
+        elem_size = ctypes.sizeof(ctypes.c_int32)
+        i32_ptr_t = ctypes.POINTER(ctypes.c_int32)
+        if use_recent:
+            hist_len = len(prompt_tokens)
+            hist_cap = max(64, hist_len + max_tokens)
+            hist_buf = (ctypes.c_int32 * hist_cap)()
+            if hist_len > 0:
+                if isinstance(prompt_tokens, (list, tuple)):
+                    hist_buf[:hist_len] = prompt_tokens
+                else:
+                    for i, t in enumerate(prompt_tokens):
+                        hist_buf[i] = int(t)
         pos = len(prompt_tokens)
         stopped_by_seq = False
+        custom_sampler = type(self).sample_next is not NativeContext.sample_next
+        history: List[int] = list(prompt_tokens) if (custom_sampler and use_recent) else []
         flt = _NativeStreamFilter(core_lib, stops)
         try:
             for step in range(max_tokens):
-                tok = self.sample_next(cfg, recent_tokens=history)
+                if custom_sampler:
+                    tok = self.sample_next(cfg, recent_tokens=history)
+                elif use_recent and hist_buf is not None and hist_len > 0:
+                    win_len = hist_len if last_n < 0 else min(hist_len, last_n)
+                    start = hist_len - win_len
+                    recent_ptr: object = (
+                        hist_buf
+                        if start == 0
+                        else ctypes.cast(ctypes.addressof(hist_buf) + start * elem_size, i32_ptr_t)
+                    )
+                    tok = self._sample_next_raw(cfg, output_index=-1, recent_ptr=recent_ptr, n_recent=win_len)
+                else:
+                    tok = self._sample_next_raw(cfg, output_index=-1, recent_ptr=None, n_recent=0)
                 if self._model.is_eog(tok) or tok in stop_tok_set:
                     break
-                history.append(tok)
+                if custom_sampler and use_recent:
+                    history.append(tok)
+                elif use_recent and hist_buf is not None:
+                    if hist_len >= hist_cap:
+                        new_cap = max(64, hist_cap * 2)
+                        grown = (ctypes.c_int32 * new_cap)()
+                        ctypes.memmove(grown, hist_buf, hist_len * elem_size)
+                        hist_buf = grown
+                        hist_cap = new_cap
+                    hist_buf[hist_len] = tok
+                    hist_len += 1
                 text, stopped_by_seq = flt.push(self._model.token_to_bytes(tok))
                 if text:
                     yield text

@@ -157,6 +157,7 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_moe_split_graphs.cpp
     src/zwaan_moe_split_prefill.cpp
     src/zwaan_moe_split_hybrid.cpp
+    src/zwaan_moe_split_hybrid_init.cpp
     src/zwaan_moe_split_hybrid_graphs.cpp
     src/zwaan_moe_split_hybrid_batch.cpp
     src/zwaan_repack_loader.cpp
@@ -185,6 +186,7 @@ add_library(zwaan_native_runtime_objs OBJECT
     src/zwaan_qwen2_layer_major.cpp
     src/zwaan_qwen2_runner.cpp
     src/zwaan_qwen2_create.cpp
+    src/zwaan_qwen2_create_subsystems.cpp
     src/zwaan_qwen2_eval.cpp
 # [Z10F-W4-NATIVE-EXT-BEGIN]
     src/zwaan_qwen2_eval_helpers.cpp

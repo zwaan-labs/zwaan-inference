@@ -42,7 +42,8 @@
   - changed-files:
       - any-glob-to-any-file:
           - engine/src/zwaan_tokenizer.cpp
-          - engine/src/zwaan_unicode_tables.h
+          - rust/crates/zwaan-engine-core/src/tokenizer/**
+          - rust/crates/zwaan-engine-core/src/chat_template.rs
           - tests/cpp/test_zwaan_g3_m5_tokenizer.cpp
 
 "area: reference-adapter":

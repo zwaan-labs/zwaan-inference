@@ -313,3 +313,12 @@ pub unsafe extern "C" fn zwaan_ec_stream_filter_matched_stop(
         }
     })
 }
+
+/// # Safety
+/// `h` must be null or a valid live `StreamFilterFfi` handle.
+#[no_mangle]
+pub unsafe extern "C" fn zwaan_ec_stream_filter_has_pending(h: *const StreamFilterFfi) -> u8 {
+    ffi_guard(0, || {
+        h.as_ref().map_or(0, |f| u8::from(f.inner.has_pending()))
+    })
+}

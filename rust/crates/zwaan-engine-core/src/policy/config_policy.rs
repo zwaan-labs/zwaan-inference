@@ -210,38 +210,75 @@ pub fn resolve_internal_policy_from_process_env() -> ZwaanInternalPolicyV1 {
             })
         };
     }
-    read_env!("ZWAAN_PLE_CACHE_MIB", |s| p.ple_cache_bytes = parse_ple_cache_bytes(Some(s)));
-    read_env!("ZWAAN_CPU_TP_POLL", |s| p.cpu_tp_poll = parse_tp_poll(Some(s)));
-    read_env!("ZWAAN_ROUTING_RING_CAP", |s| p.routing_ring_cap = parse_routing_ring_cap(Some(s)));
-    read_env!("ZWAAN_GLM_KV_RESERVE_MIN_CHUNKS", |s| p.glm_kv_reserve_min_chunks = parse_u32_glm(Some(s)));
-    read_env!("ZWAAN_GLM_BORROW_QUANTUM", |s| p.glm_borrow_quantum = parse_u32_glm(Some(s)));
+    read_env!("ZWAAN_PLE_CACHE_MIB", |s| p.ple_cache_bytes =
+        parse_ple_cache_bytes(Some(s)));
+    read_env!("ZWAAN_CPU_TP_POLL", |s| p.cpu_tp_poll =
+        parse_tp_poll(Some(s)));
+    read_env!("ZWAAN_ROUTING_RING_CAP", |s| p.routing_ring_cap =
+        parse_routing_ring_cap(Some(s)));
+    read_env!("ZWAAN_GLM_KV_RESERVE_MIN_CHUNKS", |s| p
+        .glm_kv_reserve_min_chunks =
+        parse_u32_glm(Some(s)));
+    read_env!("ZWAAN_GLM_BORROW_QUANTUM", |s| p.glm_borrow_quantum =
+        parse_u32_glm(Some(s)));
 
-    read_env!("ZWAAN_DISABLE_METAL", |s| p.disable_metal = u8::from(s == "1"));
+    read_env!("ZWAAN_DISABLE_METAL", |s| p.disable_metal =
+        u8::from(s == "1"));
     read_env!("ZWAAN_DRAFT_NGL", |s| p.draft_ngl_zero = u8::from(s == "0"));
     read_env!("ZWAAN_GLM_ELASTIC", |s| p.glm_elastic = u8::from(s == "1"));
-    read_env!("ZWAAN_HYBRID_SPLIT", |s| p.hybrid_split_disable = u8::from(s == "0"));
-    read_env!("ZWAAN_KV_ROT_DISABLE", |s| p.kv_rot_disable = u8::from(s == "1"));
-    read_env!("ZWAAN_MIXED_KV_DTYPE", |s| p.mixed_kv_dtype_mode = parse_tristate(Some(s)));
-    read_env!("ZWAAN_NATIVE_GPU_ARGMAX", |s| p.native_gpu_argmax_disable = u8::from(s == "0"));
-    read_env!("ZWAAN_PARITY_TRACE_LAYERS", |s| p.parity_trace_layers = u8::from(s == "1"));
-    read_env!("ZWAAN_PHASE_TIMERS", |s| p.phase_timers = u8::from(s == "1"));
-    read_env!("ZWAAN_PIN_P_CORES", |s| p.pin_p_cores_mode = parse_tristate(Some(s)));
-    read_env!("ZWAAN_PLE_O_DIRECT", |s| p.ple_o_direct = u8::from(s == "1"));
+    read_env!("ZWAAN_HYBRID_SPLIT", |s| p.hybrid_split_disable =
+        u8::from(s == "0"));
+    read_env!("ZWAAN_KV_ROT_DISABLE", |s| p.kv_rot_disable =
+        u8::from(s == "1"));
+    read_env!("ZWAAN_MIXED_KV_DTYPE", |s| p.mixed_kv_dtype_mode =
+        parse_tristate(Some(s)));
+    read_env!("ZWAAN_NATIVE_GPU_ARGMAX", |s| p.native_gpu_argmax_disable =
+        u8::from(s == "0"));
+    read_env!("ZWAAN_PARITY_TRACE_LAYERS", |s| p.parity_trace_layers =
+        u8::from(s == "1"));
+    read_env!("ZWAAN_PHASE_TIMERS", |s| p.phase_timers =
+        u8::from(s == "1"));
+    read_env!("ZWAAN_PIN_P_CORES", |s| p.pin_p_cores_mode =
+        parse_tristate(Some(s)));
+    read_env!("ZWAAN_PLE_O_DIRECT", |s| p.ple_o_direct =
+        u8::from(s == "1"));
     read_env!("ZWAAN_QUIET_LOGS", |s| p.quiet_logs = u8::from(s == "1"));
-    read_env!("ZWAAN_RECR_D2D_BACKUP", |s| p.recr_d2d_backup_disable = u8::from(s == "0"));
-    read_env!("ZWAAN_REPACK_TRACE", |s| p.repack_trace = u8::from(s == "1"));
-    read_env!("ZWAAN_ROUTING_TRACE", |s| p.routing_trace = u8::from(s == "1"));
-    read_env!("ZWAAN_SPLIT_TIMERS", |s| p.split_timers = u8::from(s == "1"));
+    read_env!("ZWAAN_RECR_D2D_BACKUP", |s| p.recr_d2d_backup_disable =
+        u8::from(s == "0"));
+    read_env!("ZWAAN_REPACK_TRACE", |s| p.repack_trace =
+        u8::from(s == "1"));
+    read_env!("ZWAAN_ROUTING_TRACE", |s| p.routing_trace =
+        u8::from(s == "1"));
+    read_env!("ZWAAN_SPLIT_TIMERS", |s| p.split_timers =
+        u8::from(s == "1"));
 
     read_env!("ZWAAN_BACKEND_DIR", |s| write_c_buf(&mut p.backend_dir, s));
-    read_env!("ZWAAN_DEVICE_BACKEND", |s| write_c_buf(&mut p.device_backend, s));
-    read_env!("ZWAAN_DEVICE_PCI_BUS_ID", |s| write_c_buf(&mut p.device_pci_bus_id, s));
-    read_env!("ZWAAN_EXPERT_CACHE_MODE", |s| write_c_buf(&mut p.expert_cache_mode, s));
-    read_env!("ZWAAN_EXPERT_CACHE_SLOTS", |s| write_c_buf(&mut p.expert_cache_slots_raw, s));
-    read_env!("ZWAAN_CPU_REPACK", |s| write_c_buf(&mut p.cpu_repack_raw, s));
+    read_env!("ZWAAN_DEVICE_BACKEND", |s| write_c_buf(
+        &mut p.device_backend,
+        s
+    ));
+    read_env!("ZWAAN_DEVICE_PCI_BUS_ID", |s| write_c_buf(
+        &mut p.device_pci_bus_id,
+        s
+    ));
+    read_env!("ZWAAN_EXPERT_CACHE_MODE", |s| write_c_buf(
+        &mut p.expert_cache_mode,
+        s
+    ));
+    read_env!("ZWAAN_EXPERT_CACHE_SLOTS", |s| write_c_buf(
+        &mut p.expert_cache_slots_raw,
+        s
+    ));
+    read_env!("ZWAAN_CPU_REPACK", |s| write_c_buf(
+        &mut p.cpu_repack_raw,
+        s
+    ));
     read_env!("ZWAAN_PLE_CONT", |s| write_c_buf(&mut p.ple_cont, s));
     read_env!("ZWAAN_PLE_STORAGE", |s| write_c_buf(&mut p.ple_storage, s));
-    read_env!("ZWAAN_SCHED_OP_OFFLOAD", |s| write_c_buf(&mut p.sched_op_offload, s));
+    read_env!("ZWAAN_SCHED_OP_OFFLOAD", |s| write_c_buf(
+        &mut p.sched_op_offload,
+        s
+    ));
     p
 }
 

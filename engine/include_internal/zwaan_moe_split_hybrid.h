@@ -229,6 +229,14 @@ public:
     uint64_t                      io_vram_bytes() const;
     uint64_t                      owner_violations() const { return decode_owner_.violations(); }
     void                          set_fail_next_reacquire_for_test(bool v) { fail_next_reacquire_.store(v, std::memory_order_release); }
+    bool                          cpu_pin_aliased() const {
+        return cpu_pin_alias_buf_ != nullptr && c_moe_in_ != nullptr && c_miss_sum_ != nullptr &&
+               c_moe_in_->data == static_cast<void *>(h_moe_in_) &&
+               c_miss_sum_->data == static_cast<void *>(h_miss_sum_);
+    }
+    bool                          pre_moe_graphs_prebound() const { return pre_moe_graphs_prebound_; }
+    bool                          static_graphs_prebound() const { return static_graphs_prebound_; }
+    bool                          cpu_graphs_prebound() const { return cpu_graphs_prebound_; }
 
     bool compute_token_ple_rows(
         int32_t                token_id,

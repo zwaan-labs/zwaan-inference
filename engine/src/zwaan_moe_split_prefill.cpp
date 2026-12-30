@@ -726,6 +726,13 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
         }
 
         ggml_context * gpu_ctx = nullptr;
+        auto release_gpu_ctx = [&]() {
+            if (gpu_ctx) {
+                if (overlap_cpu_gpu_) { ggml_backend_synchronize(gpu_backend_); syncs++; }
+                ggml_free(gpu_ctx);
+                gpu_ctx = nullptr;
+            }
+        };
         const bool has_sh = is_gemma4_moe_
             ? (lw.ffn_gate && lw.ffn_up && lw.ffn_down)
             : (lw.ffn_gate_shexp && lw.ffn_up_shexp && lw.ffn_down_shexp);
@@ -806,7 +813,7 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
             ggml_context * cctx = init_ctx_from_scratch(
                 pp.meta_cpu, ggml_tensor_overhead() * 96u + ggml_graph_overhead_custom(96, false) + 4096u);
             if (!cctx) {
-                if (gpu_ctx) { ggml_free(gpu_ctx); }
+                release_gpu_ctx();
                 return fail_pp(false, "pp partial cpu ctx alloc failed");
             }
             ggml_cgraph * cgf = ggml_new_graph_custom(cctx, 96, false);
@@ -831,18 +838,18 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
             const size_t c2 = align_up_pp(ggml_backend_buft_get_alloc_size(cpu_buft, c_mtok), 64u);
             const size_t c3 = align_up_pp(ggml_backend_buft_get_alloc_size(cpu_buft, c_mid), 64u);
             if (!ensure_reusable_buft_buf(cpu_buft, pp.cpu_tmp_buf, pp.cpu_tmp_cap, c1 + c2 + c3, 64u)) {
-                if (c_in_alias) { ggml_backend_buffer_free(c_in_alias); }
                 ggml_free(cctx);
-                if (gpu_ctx) { ggml_free(gpu_ctx); }
+                if (c_in_alias) { ggml_backend_buffer_free(c_in_alias); }
+                release_gpu_ctx();
                 return fail_pp(false, "pp partial cpu io alloc failed");
             }
             uint8_t * cb = static_cast<uint8_t *>(ggml_backend_buffer_get_base(pp.cpu_tmp_buf));
             if ((!c_in_aliased && ggml_backend_tensor_alloc(pp.cpu_tmp_buf, c_in, cb) != GGML_STATUS_SUCCESS) ||
                 ggml_backend_tensor_alloc(pp.cpu_tmp_buf, c_mtok, cb + c1) != GGML_STATUS_SUCCESS ||
                 ggml_backend_tensor_alloc(pp.cpu_tmp_buf, c_mid, cb + c1 + c2) != GGML_STATUS_SUCCESS) {
-                if (c_in_alias) { ggml_backend_buffer_free(c_in_alias); }
                 ggml_free(cctx);
-                if (gpu_ctx) { ggml_free(gpu_ctx); }
+                if (c_in_alias) { ggml_backend_buffer_free(c_in_alias); }
+                release_gpu_ctx();
                 return fail_pp(false, "pp partial cpu io bind failed");
             }
             if (!c_in_aliased) { std::memcpy(c_in->data, h_moe_in.data(), c_in_bytes); }
@@ -876,7 +883,7 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
             ggml_free(cctx);
             if (c_in_alias) { ggml_backend_buffer_free(c_in_alias); }
             if (!cok) {
-                if (gpu_ctx) { ggml_free(gpu_ctx); }
+                release_gpu_ctx();
                 return fail_pp(false, "pp partial cpu miss compute failed");
             }
         }
@@ -886,10 +893,7 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
                                            nullptr, step_id, /*gpu_work_submitted=*/true);
             acquired_slots.clear();
         }
-        if (gpu_ctx) {
-            if (overlap_cpu_gpu_) { ggml_backend_synchronize(gpu_backend_); syncs++; }
-            ggml_free(gpu_ctx);
-        }
+        release_gpu_ctx();
 
         // Combine hit_sum + miss_sum + shared_ffn -> h_state for next layer.
         ggml_backend_tensor_set_async(gpu_backend_, pp.miss_sum, h_miss_sum.data(), 0, ne * nt * sizeof(float));
@@ -902,7 +906,9 @@ SplitPrefillResult MoESplitDecodeExecutor::run_prefill(
             ggml_tensor * mlp = has_sh ? pp.mlp_out : nullptr;
             ggml_tensor * h_next = build_pp_post_combine(pctx, *model_, il, is_gemma4_moe_, moe, mlp, pp.ffn_inp);
             emit_pp_io(pctx, pgf, pp.buf, h_next, pp.h_state);
-            const bool pok = run_gpu_graph(gpu_backend_, pp.gpu_galloc, pgf, syncs, /*sync_after=*/true);
+            bool post_launched = false;
+            const bool pok = run_gpu_graph(gpu_backend_, pp.gpu_galloc, pgf, syncs, /*sync_after=*/true, nullptr, &post_launched);
+            if (!pok && post_launched) { ggml_backend_synchronize(gpu_backend_); syncs++; }
             ggml_free(pctx);
             if (!pok) { return fail_pp(false, "pp partial post compute failed"); }
         }

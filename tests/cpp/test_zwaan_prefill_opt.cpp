@@ -233,8 +233,8 @@ void test_split_prefill_parity() {
         std::memcpy(ref_last.data(), ref_r->logits_data(1), ref_last.size() * sizeof(float));
     }
 
-    // Build shared kv/ec helper on CPU backend and test BOTH all-hit (cap=16) and partial-hit (cap=6).
-    for (int test_case = 0; test_case < 2; ++test_case) {
+    // Build shared kv/ec helper on CPU backend and test all-hit (cap=16), partial-hit overlap (cap=6), and partial-hit serial (cap=6).
+    for (int test_case = 0; test_case < 3; ++test_case) {
         const uint32_t cap = (test_case == 0) ? 16u : 6u;
         const bool expect_all_hit = (test_case == 0);
         const bool overlap = (test_case == 1);
@@ -299,6 +299,17 @@ void test_split_prefill_parity() {
             for (int32_t c = 0; c <= i; ++c) { mask[static_cast<size_t>(i) * n_kv + c] = 0.0f; }
         }
 
+        if (!expect_all_hit) {
+            kv.clear();
+            ZCHECK(kv.prepare_batch_write(nullptr, pos.data(), static_cast<size_t>(nt), plan));
+            std::atomic<bool> cancel_now{true};
+            auto sr_cancel = exec.run_prefill(
+                nt, n_kv, pos.data(), plan.kv_idxs.data(), embd.data(),
+                mask.data(), mask.size() * sizeof(float), nullptr, 0,
+                {nt - 1}, &kv, nullptr, 13, false, nullptr, &cancel_now);
+            ZCHECK(!sr_cancel.ok && sr_cancel.aborted);
+            for (uint32_t s = 0; s < ec.capacity(); ++s) { ZCHECK(ec.slot_refcount(s) == 0); }
+        }
         // Case A: multi-row out_ids {4, nt-1}.
         std::vector<float> out_multi(static_cast<size_t>(n_vocab) * 2u, 0.0f);
         auto sr = exec.run_prefill(
@@ -344,13 +355,17 @@ void test_split_prefill_parity() {
         ZCHECK(sr_am.argmax_token == ref_am);
         kv.commit_batch_write(plan);
 
-        std::printf("  [split-prefill %s] err=%.3e hits=%llu misses=%llu argmax=%d/%d\n",
+        std::printf("  [split-prefill %s%s] err=%.3e hits=%llu misses=%llu argmax=%d/%d\n",
                     expect_all_hit ? "all-hit" : "partial-hit",
+                    overlap ? "-ov" : "-ser",
                     err_m,
                     static_cast<unsigned long long>(sr.hits),
                     static_cast<unsigned long long>(sr.misses),
                     sr_am.argmax_token, ref_am);
         exec.destroy();
+        ZCHECK(!exec.has_buffers() && !exec.cpu_pin_aliased() &&
+               !exec.pre_moe_graphs_prebound() && !exec.static_graphs_prebound() &&
+               !exec.cpu_graphs_prebound());
         ec.destroy();
         kv.destroy();
     }

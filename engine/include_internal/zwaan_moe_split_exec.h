@@ -28,6 +28,8 @@
 
 namespace zwaan::native {
 
+bool is_prebound_gallocr_buft_name(const char * bname);
+
 struct SplitDecodeTimers {
     uint64_t eval_tokens          = 0;
     uint64_t total_decode_us      = 0;
@@ -243,6 +245,14 @@ public:
     int32_t       max_mask_swa_nkv() const { return max_mask_swa_nkv_; }
     uint64_t      built_arena_generation() const { return built_arena_gen_; }
     uint64_t      failed_arena_generation() const { return failed_arena_gen_; }
+    bool          cpu_pin_aliased() const {
+        return cpu_pin_alias_buf_ != nullptr && c_moe_in_ != nullptr && c_miss_sum_ != nullptr &&
+               c_moe_in_->data == static_cast<void *>(h_moe_in_) &&
+               c_miss_sum_->data == static_cast<void *>(h_miss_sum_);
+    }
+    bool          pre_moe_graphs_prebound() const { return pre_moe_graphs_prebound_; }
+    bool          static_graphs_prebound() const { return static_graphs_prebound_; }
+    bool          cpu_graphs_prebound() const { return cpu_graphs_prebound_; }
 
 private:
     struct Subgraph {

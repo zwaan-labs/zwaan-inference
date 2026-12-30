@@ -72,6 +72,9 @@ void MoESplitDecodeExecutor::free_io_buffers() {
     if (cpu_galloc_)        { ggml_gallocr_free(cpu_galloc_);        cpu_galloc_ = nullptr; }
     pre_moe_buf_size_ = 0;
     static_gpu_buf_size_ = 0;
+    pre_moe_graphs_prebound_ = false;
+    static_graphs_prebound_ = false;
+    cpu_graphs_prebound_ = false;
     if (io_ctx_) { ggml_free(io_ctx_); io_ctx_ = nullptr; }
     if (io_buf_) { ggml_backend_buffer_free(io_buf_); io_buf_ = nullptr; }
     io_h_state_ = io_ffn_inp_ = io_d2h_pkt_ = io_moe_in_ = io_topk_ = io_weights_ = nullptr;
@@ -108,7 +111,7 @@ void MoESplitDecodeExecutor::release_buffers() {
 bool MoESplitDecodeExecutor::has_buffers() const {
     return io_buf_ != nullptr || pre_moe_galloc_ != nullptr ||
            static_gpu_galloc_ != nullptr || cpu_galloc_ != nullptr ||
-           cpu_io_buf_ != nullptr || pin_buf_ != nullptr ||
+           cpu_io_buf_ != nullptr || cpu_pin_alias_buf_ != nullptr || pin_buf_ != nullptr ||
            pre_0_.ctx != nullptr || !post_pre_.empty() ||
            !branch_.empty() || !hit_experts_.empty() ||
            !cpu_miss_.empty() || post_lm_[0].ctx != nullptr;

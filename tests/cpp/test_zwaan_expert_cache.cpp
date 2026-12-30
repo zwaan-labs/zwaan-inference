@@ -823,6 +823,9 @@ static void test_thread_ownership_and_cpu_split_runtime(const ScopedTempDir & tm
         max_abs = std::max(max_abs, std::fabs(static_cast<double>(rlg[i]) - static_cast<double>(clg[i])));
     }
     ZWAAN_CHECK(max_abs <= 1e-3);
+    ZWAAN_CHECK(cand->split_executor()->static_graphs_prebound() &&
+                cand->split_executor()->cpu_graphs_prebound() &&
+                cand->split_executor()->pre_moe_graphs_prebound());
 
     // 2b. Static rebuild failure after resize -> safe monolithic fallback (0 IO bytes) -> recovery on next resize.
     std::string rerr;
@@ -830,20 +833,34 @@ static void test_thread_ownership_and_cpu_split_runtime(const ScopedTempDir & tm
     cand->split_executor()->set_fail_next_static_rebuild_for_test(true);
     ZWAAN_CHECK(cand->eval_tokens(&tok, 1, 7, true).ok());
     ZWAAN_CHECK(!cand->split_executor()->ready() && cand->split_executor()->io_vram_bytes() == 0);
+    ZWAAN_CHECK(!cand->split_executor()->has_buffers() && !cand->split_executor()->cpu_pin_aliased() &&
+                !cand->split_executor()->pre_moe_graphs_prebound() &&
+                !cand->split_executor()->static_graphs_prebound() &&
+                !cand->split_executor()->cpu_graphs_prebound());
     ZWAAN_CHECK(cand->eval_tokens(&tok, 1, 8, true).ok());
     ZWAAN_CHECK(!cand->split_executor()->ready()); // no thrashing at same generation
     ZWAAN_CHECK(cand->expert_cache()->resize_slots(4, &rerr));
     ZWAAN_CHECK(cand->eval_tokens(&tok, 1, 9, true).ok());
     ZWAAN_CHECK(cand->split_executor()->ready() && cand->split_executor()->io_vram_bytes() > 0);
+    ZWAAN_CHECK(cand->split_executor()->has_buffers() &&
+                cand->split_executor()->static_graphs_prebound() &&
+                cand->split_executor()->pre_moe_graphs_prebound());
     ZWAAN_CHECK(cand->split_executor()->built_arena_generation() == cand->expert_cache()->arena_generation());
 
     // 2c. resize_slots(0) releases split-exec buffers; explicit regrowth reacquires them.
     ZWAAN_CHECK(cand->expert_cache()->resize_slots(0, &rerr));
     ZWAAN_CHECK(cand->eval_tokens(&tok, 1, 10, true).ok());
     ZWAAN_CHECK(!cand->split_executor()->ready() && cand->split_executor()->io_vram_bytes() == 0);
+    ZWAAN_CHECK(!cand->split_executor()->has_buffers() && !cand->split_executor()->cpu_pin_aliased() &&
+                !cand->split_executor()->pre_moe_graphs_prebound() &&
+                !cand->split_executor()->static_graphs_prebound() &&
+                !cand->split_executor()->cpu_graphs_prebound());
     ZWAAN_CHECK(cand->expert_cache()->resize_slots(4, &rerr));
     ZWAAN_CHECK(cand->eval_tokens(&tok, 1, 11, true).ok());
     ZWAAN_CHECK(cand->split_executor()->ready() && cand->split_executor()->io_vram_bytes() > 0);
+    ZWAAN_CHECK(cand->split_executor()->has_buffers() &&
+                cand->split_executor()->static_graphs_prebound() &&
+                cand->split_executor()->pre_moe_graphs_prebound());
 
     // 2d. Mid-step failure after layer 0 KV write: append rolls back cleanly, overwrite invalidates.
     const int32_t used_before = cand->kv_n_used();
@@ -889,10 +906,22 @@ static void test_thread_ownership_and_cpu_split_runtime(const ScopedTempDir & tm
 #include "test_zwaan_expert_cache_b2.inl"
 #include "test_zwaan_expert_cache_b4.inl"
 
+static void test_prebound_buft_allowlist() {
+    const char * kPos[] = {"CPU", "CUDA0", "ROCm0", "MTL0", "Metal", "Vulkan0"};
+    for (const char * n : kPos) { ZWAAN_CHECK(is_prebound_gallocr_buft_name(n)); }
+    const char * kNeg[] = {
+        nullptr, "", "Meta", "Meta0", "OpenCL", "OpenCL_CPU", "SYCL0", "SYCL_CUDA",
+        "Meta_CPU", "CUDA_Host", "ROCm_Host", "Vulkan_Host", "ZDNN", "Unknown"
+    };
+    for (const char * n : kNeg) { ZWAAN_CHECK(!is_prebound_gallocr_buft_name(n)); }
+    std::puts("  [prebound-buft-allowlist] 6 positive + 14 negative OK");
+}
+
 int main() {
     ScopedTempDir tmp;
     test_budget_admission();
     test_host_pressure_separation();
+    test_prebound_buft_allowlist();
     test_argetrc_loader(tmp);
     test_production_expert_cache_runtime(tmp);
     test_thread_ownership_and_cpu_split_runtime(tmp);

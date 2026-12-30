@@ -817,9 +817,12 @@ void test_hybrid_batch_parity_suite(const ScopedTempDir & tmp, bool qwen4_mode) 
     ZB_CHECK(saw_dedup_saving);
     ZB_CHECK(t_end.batch_calls >= 10u && t_end.batch_unique_hits < t_end.batch_hit_pairs);
     ZB_CHECK(exec.owner_violations() == 0u && ec.stats().owner_violations == 0u);
+    ZB_CHECK(exec.pre_moe_graphs_prebound() && exec.static_graphs_prebound());
     ec.flush_promotions();
     ::setenv("ZWAAN_SPLIT_TIMERS", "1", 1);
     set_cap_stderr(true);
+    exec.destroy();
+    ZB_CHECK(!exec.has_buffers() && !exec.cpu_pin_aliased() && !exec.pre_moe_graphs_prebound() && !exec.static_graphs_prebound() && !exec.cpu_graphs_prebound());
     }
     set_cap_stderr(false);
     ::unsetenv("ZWAAN_SPLIT_TIMERS");

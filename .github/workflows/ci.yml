@@ -93,7 +93,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install pytest pillow setuptools build twine pyyaml
       - name: Packaging hygiene, SDK, CI workflow, and PR policy tests
-        run: python -m pytest -q tests/test_import_hygiene.py tests/test_python_client.py tests/test_pr_policy.py tests/test_ci_workflows.py tests/test_validation_runner.py tests/test_native_z1.py tests/test_native_z2.py
+        run: python -m pytest -q tests/test_import_hygiene.py tests/test_python_client.py tests/test_pr_policy.py tests/test_ci_workflows.py tests/test_validation_runner.py tests/test_native_z1.py tests/test_native_z2.py tests/test_r0_r1_config_parity.py tests/test_r2_sampling_stream_parity.py
       - name: Build wheel + sdist, verify metadata, and clean-venv smoke install
         run: |
           set -euo pipefail
@@ -510,6 +510,7 @@ jobs:
               assert len(devs) >= 1
               maps = Path("/proc/self/maps").read_text(encoding="utf-8")
               assert "libllama" not in maps, "libllama leaked into runtime maps!"
+              assert eng._core_lib is not None, "sibling libzwaan_native_core missing from wheel!"
           print("PASS: manylinux_2_28_x86_64 native wheel verified on clean Ubuntu host (ZERO libllama)")
           EOF
           popd >/dev/null

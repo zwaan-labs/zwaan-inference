@@ -22,7 +22,8 @@ def test_ctypes_layouts_match_z1_abi() -> None:
 
 
 def test_python_stream_stop_sequences_and_utf8_split_unit() -> None:
-    """Verify streaming UTF-8 + prefix stop holdback logic without requiring native SO."""
+    """Verify streaming delegates UTF-8 + stop holdback to sibling Rust filter (or fake stub)."""
+    from zwaan._native_loader import _load_sibling_core_lib, native_library_path
 
     class FakeModel:
         def __init__(self, pieces: Dict[int, bytes], eog: int = 999) -> None:
@@ -38,10 +39,87 @@ def test_python_stream_stop_sequences_and_utf8_split_unit() -> None:
     class FakeLib:
         pass
 
+    class _FakeCoreFilter:
+        def __init__(self) -> None:
+            self._handles: Dict[int, Dict[str, object]] = {}
+            self._next_id = 1
+            self.destroyed = 0
+
+        def _buf(self, data: bytes):
+            if not data:
+                return ctypes.c_void_p(0), ctypes.c_size_t(0)
+            arr = ctypes.create_string_buffer(data, len(data))
+            return ctypes.c_void_p(ctypes.addressof(arr)), ctypes.c_size_t(len(data))
+
+        def zwaan_internal_stream_filter_create(self, c_stops, c_lens, n_stops):
+            stops = [ctypes.string_at(c_stops[i], int(c_lens[i])).decode("utf-8") for i in range(int(n_stops))]
+            hid = self._next_id
+            self._next_id += 1
+            self._handles[hid] = {"stops": stops, "buf": b"", "stopped": False, "keep": None}
+            return hid
+
+        def zwaan_internal_stream_filter_push(self, hid, data, length, out_ptr, out_len, out_stopped):
+            st = self._handles[hid]
+            if data and length:
+                st["buf"] = st["buf"] + data[: int(length)]  # type: ignore[operator]
+            raw: bytes = st["buf"]  # type: ignore[assignment]
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                text = raw[: exc.start].decode("utf-8")
+                st["buf"] = raw[exc.start :]
+            else:
+                st["buf"] = b""
+            prev = str(st.get("text", "")) + text
+            for s in st["stops"]:  # type: ignore[attr-defined]
+                idx = prev.find(s)
+                if idx >= 0:
+                    emit = prev[:idx].encode("utf-8")
+                    st["stopped"] = True
+                    st["text"] = ""
+                    buf = ctypes.create_string_buffer(emit, len(emit)) if emit else None
+                    st["keep"] = buf
+                    out_ptr._obj.value = ctypes.addressof(buf) if buf else 0
+                    out_len._obj.value = len(emit)
+                    out_stopped._obj.value = 1
+                    return 0
+            hold = max(
+                (k for s in st["stops"] for k in range(1, min(len(prev), len(s) - 1) + 1) if prev.endswith(s[:k])),  # type: ignore[attr-defined]
+                default=0,
+            )
+            emit_str = prev[: len(prev) - hold]
+            st["text"] = prev[len(prev) - hold :]
+            emit = emit_str.encode("utf-8")
+            buf = ctypes.create_string_buffer(emit, len(emit)) if emit else None
+            st["keep"] = buf
+            out_ptr._obj.value = ctypes.addressof(buf) if buf else 0
+            out_len._obj.value = len(emit)
+            out_stopped._obj.value = 0
+            return 0
+
+        def zwaan_internal_stream_filter_finish(self, hid, out_ptr, out_len, out_stopped):
+            st = self._handles[hid]
+            emit = b"" if st["stopped"] else str(st.get("text", "")).encode("utf-8")
+            buf = ctypes.create_string_buffer(emit, len(emit)) if emit else None
+            st["keep"] = buf
+            out_ptr._obj.value = ctypes.addressof(buf) if buf else 0
+            out_len._obj.value = len(emit)
+            out_stopped._obj.value = 1 if st["stopped"] else 0
+            return 0
+
+        def zwaan_internal_stream_filter_destroy(self, hid):
+            self._handles.pop(hid, None)
+            self.destroyed += 1
+
+    eng_path = native_library_path()
+    live_core = _load_sibling_core_lib(eng_path) if eng_path is not None and eng_path.is_file() else None
+    fake_core = None if live_core is not None else _FakeCoreFilter()
+    core_lib = live_core if live_core is not None else fake_core
+
     seq_out = [1, 2, 3, 4, 5]
 
     class StubCtx(NativeContext):
-        def __init__(self) -> None:
+        def __init__(self, core) -> None:
             self._model = FakeModel(
                 {
                     1: b"Mer",
@@ -52,6 +130,7 @@ def test_python_stream_stop_sequences_and_utf8_split_unit() -> None:
                 }
             )
             self._lib = FakeLib()
+            self._core_lib = core
             self._handle = ctypes.c_void_p()
             self._idx = 0
             self.prefills: List[int] = []
@@ -68,7 +147,12 @@ def test_python_stream_stop_sequences_and_utf8_split_unit() -> None:
             self._idx += 1
             return tok
 
-    ctx = StubCtx()
+    # Missing sibling libzwaan_native_core must fail cleanly instead of falling back silently.
+    no_core_ctx = StubCtx(None)
+    with pytest.raises(NativeEngineError, match="libzwaan_native_core"):
+        list(no_core_ctx.generate_tokens_stream([10], max_tokens=1))
+
+    ctx = StubCtx(core_lib)
     chunks = list(
         ctx.generate_tokens_stream(
             [10],
@@ -80,7 +164,7 @@ def test_python_stream_stop_sequences_and_utf8_split_unit() -> None:
 
     # Now verify true stop sequence truncates cleanly before stop string
     seq_out2 = [1, 2, 3]
-    ctx2 = StubCtx()
+    ctx2 = StubCtx(core_lib)
     ctx2._model = FakeModel({1: b"abc ", 2: b"<ST", 3: b"OP>extra"})
     ctx2.sample_next = lambda *a, **k: seq_out2.pop(0)  # type: ignore[method-assign]
     text = "".join(
@@ -91,6 +175,8 @@ def test_python_stream_stop_sequences_and_utf8_split_unit() -> None:
         )
     )
     assert text == "abc "
+    if fake_core is not None:
+        assert fake_core.destroyed == 2
 
 
 def _live_model_and_lib():

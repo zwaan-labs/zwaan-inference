@@ -1,91 +1,75 @@
-// Zwaan Native Sampling & Per-Sequence Stop State (Z1.0 / Z1.1).
-// Zero external dependencies and zero global mutable state.
+// Thin C++ RAII adapter delegating PCG32 sampling & streaming UTF-8 stop-sequence
+// filtering to canonical Rust implementations in `zwaan-engine-core` (R2c).
 
 #include "zwaan_sampling.h"
 
 #include <algorithm>
-#include <cmath>
-#include <limits>
-#include <unordered_map>
+#include <cstddef>
+#include <type_traits>
+#include <utility>
 
 namespace zwaan::native {
 
+static_assert(std::is_standard_layout_v<SamplingConfig>);
+static_assert(sizeof(SamplingConfig) == sizeof(zwaan_sampling_config_c_t),
+              "SamplingConfig size must match zwaan_sampling_config_c_t");
+static_assert(offsetof(SamplingConfig, temperature) == offsetof(zwaan_sampling_config_c_t, temperature));
+static_assert(offsetof(SamplingConfig, top_k) == offsetof(zwaan_sampling_config_c_t, top_k));
+static_assert(offsetof(SamplingConfig, top_p) == offsetof(zwaan_sampling_config_c_t, top_p));
+static_assert(offsetof(SamplingConfig, min_p) == offsetof(zwaan_sampling_config_c_t, min_p));
+static_assert(offsetof(SamplingConfig, repeat_penalty) == offsetof(zwaan_sampling_config_c_t, repeat_penalty));
+static_assert(offsetof(SamplingConfig, frequency_penalty) == offsetof(zwaan_sampling_config_c_t, frequency_penalty));
+static_assert(offsetof(SamplingConfig, presence_penalty) == offsetof(zwaan_sampling_config_c_t, presence_penalty));
+static_assert(offsetof(SamplingConfig, repeat_last_n) == offsetof(zwaan_sampling_config_c_t, repeat_last_n));
+static_assert(offsetof(SamplingConfig, seed) == offsetof(zwaan_sampling_config_c_t, seed));
+
 namespace {
 
-// Compute longest suffix of `text` that is a non-empty strict prefix of any stop sequence
-// (starting at a UTF-8 codepoint boundary so emitted prefixes remain valid UTF-8).
-size_t longest_stop_prefix_holdback(
-        const std::string & text,
-        const std::vector<std::string> & stops) {
-    size_t max_hold = 0;
+inline const zwaan_sampling_config_c_t * as_c_cfg(const SamplingConfig & cfg) {
+    return reinterpret_cast<const zwaan_sampling_config_c_t *>(&cfg);
+}
+
+zwaan_stream_filter_t * create_native_filter(const std::vector<std::string> & stops) {
+    std::vector<const char *> ptrs;
+    std::vector<size_t> lens;
+    ptrs.reserve(stops.size());
+    lens.reserve(stops.size());
     for (const auto & s : stops) {
-        if (s.empty()) { continue; }
-        const size_t lim = std::min(text.size(), s.size() - 1);
-        for (size_t k = lim; k > max_hold; --k) {
-            if (text.compare(text.size() - k, k, s, 0, k) == 0) {
-                max_hold = k;
-                break;
-            }
+        if (!s.empty()) {
+            ptrs.push_back(s.data());
+            lens.push_back(s.size());
         }
     }
-    // Expand holdback leftward if landing in the middle of a multi-byte UTF-8 sequence.
-    while (max_hold < text.size() &&
-           (static_cast<uint8_t>(text[text.size() - max_hold]) & 0xC0u) == 0x80u) {
-        ++max_hold;
-    }
-    return max_hold;
+    return zwaan_internal_stream_filter_create(
+        ptrs.empty() ? nullptr : ptrs.data(),
+        lens.empty() ? nullptr : lens.data(),
+        ptrs.size());
 }
 
 } // namespace
 
 void Pcg32Rng::seed(uint64_t seed_val, uint64_t stream_seq) {
-    state_ = 0u;
-    inc_   = (stream_seq << 1u) | 1u;
-    (void)next_u32();
-    state_ += seed_val;
-    (void)next_u32();
+    zwaan_internal_pcg32_seed(&state_, &inc_, seed_val, stream_seq);
 }
 
 uint32_t Pcg32Rng::next_u32() {
-    const uint64_t oldstate = state_;
-    state_ = oldstate * 6364136223846793005ULL + inc_;
-    const uint32_t xorshifted = static_cast<uint32_t>(((oldstate >> 18u) ^ oldstate) >> 27u);
-    const uint32_t rot = static_cast<uint32_t>(oldstate >> 59u);
-    return (xorshifted >> rot) | (xorshifted << ((-rot) & 31u));
+    return zwaan_internal_pcg32_next_u32(&state_, &inc_);
 }
 
 double Pcg32Rng::next_f01() {
-    // 32-bit uniform double strictly in [0.0, 1.0).
     return static_cast<double>(next_u32()) * (1.0 / 4294967296.0);
 }
 
 bool SamplingConfig::validate(std::string * err_out) const {
-    auto fail = [&](const std::string & msg) {
-        if (err_out) { *err_out = msg; }
-        return false;
-    };
-    if (!std::isfinite(temperature) || temperature < 0.0f) {
-        return fail("temperature must be finite and >= 0.0");
+    char err_buf[256] = {};
+    const int32_t rc = zwaan_internal_sampling_validate(as_c_cfg(*this), err_buf, sizeof(err_buf));
+    if (rc == 0) {
+        return true;
     }
-    if (!std::isfinite(top_p) || top_p <= 0.0f || top_p > 1.0f) {
-        return fail("top_p must be finite and in (0.0, 1.0]");
+    if (err_out) {
+        *err_out = (err_buf[0] != '\0') ? err_buf : "invalid sampling config";
     }
-    if (!std::isfinite(min_p) || min_p < 0.0f || min_p > 1.0f) {
-        return fail("min_p must be finite and in [0.0, 1.0]");
-    }
-    if (!std::isfinite(repeat_penalty) || repeat_penalty <= 0.0f) {
-        return fail("repeat_penalty must be finite and > 0.0");
-    }
-    if (!std::isfinite(frequency_penalty)) {
-        return fail("frequency_penalty must be finite");
-    }
-    if (!std::isfinite(presence_penalty)) {
-        return fail("presence_penalty must be finite");
-    }
-    if (repeat_last_n < -1) {
-        return fail("repeat_last_n must be >= -1");
-    }
-    return true;
+    return false;
 }
 
 bool SamplingConfig::has_penalties() const {
@@ -95,6 +79,43 @@ bool SamplingConfig::has_penalties() const {
 
 bool SamplingConfig::is_greedy() const {
     return (temperature <= 0.0f) || (top_k == 1);
+}
+
+SequenceSamplerState::~SequenceSamplerState() {
+    zwaan_internal_stream_filter_destroy(filter_handle_);
+    zwaan_internal_sampler_scratch_destroy(scratch_handle_);
+}
+
+SequenceSamplerState::SequenceSamplerState(SequenceSamplerState && other) noexcept
+    : seeded_(other.seeded_),
+      explicit_seed_(other.explicit_seed_),
+      last_seed_(other.last_seed_),
+      rng_(other.rng_),
+      stop_tokens_(std::move(other.stop_tokens_)),
+      stop_sequences_(std::move(other.stop_sequences_)),
+      filter_handle_(std::exchange(other.filter_handle_, nullptr)),
+      scratch_handle_(std::exchange(other.scratch_handle_, nullptr)),
+      stopped_by_seq_(other.stopped_by_seq_),
+      matched_stop_seq_(std::move(other.matched_stop_seq_)),
+      scratch_(std::move(other.scratch_)) {}
+
+SequenceSamplerState & SequenceSamplerState::operator=(SequenceSamplerState && other) noexcept {
+    if (this != &other) {
+        zwaan_internal_stream_filter_destroy(filter_handle_);
+        zwaan_internal_sampler_scratch_destroy(scratch_handle_);
+        seeded_           = other.seeded_;
+        explicit_seed_    = other.explicit_seed_;
+        last_seed_        = other.last_seed_;
+        rng_              = other.rng_;
+        stop_tokens_      = std::move(other.stop_tokens_);
+        stop_sequences_   = std::move(other.stop_sequences_);
+        filter_handle_    = std::exchange(other.filter_handle_, nullptr);
+        scratch_handle_   = std::exchange(other.scratch_handle_, nullptr);
+        stopped_by_seq_   = other.stopped_by_seq_;
+        matched_stop_seq_ = std::move(other.matched_stop_seq_);
+        scratch_          = std::move(other.scratch_);
+    }
+    return *this;
 }
 
 void SequenceSamplerState::reset(uint32_t seed, uint64_t stream_seq) {
@@ -142,15 +163,37 @@ void SequenceSamplerState::set_stop_sequences(std::vector<std::string> sequences
             stop_sequences_.push_back(std::move(s));
         }
     }
+    zwaan_internal_stream_filter_destroy(filter_handle_);
+    filter_handle_ = create_native_filter(stop_sequences_);
+    stopped_by_seq_ = false;
+    matched_stop_seq_.clear();
 }
 
 bool SequenceSamplerState::is_stop_token(int32_t token) const {
     return std::find(stop_tokens_.begin(), stop_tokens_.end(), token) != stop_tokens_.end();
 }
 
+void SequenceSamplerState::ensure_filter() {
+    if (!filter_handle_) {
+        filter_handle_ = create_native_filter(stop_sequences_);
+    }
+}
+
+void SequenceSamplerState::sync_matched_stop() {
+    if (!stopped_by_seq_ || !filter_handle_) {
+        return;
+    }
+    const uint8_t * ptr = nullptr;
+    size_t len = 0;
+    if (zwaan_internal_stream_filter_matched_stop(filter_handle_, &ptr, &len) != 0 && ptr && len > 0) {
+        matched_stop_seq_.assign(reinterpret_cast<const char *>(ptr), len);
+    }
+}
+
 void SequenceSamplerState::clear_stream_state() {
-    utf8_.reset();
-    text_pending_.clear();
+    if (filter_handle_) {
+        zwaan_internal_stream_filter_reset(filter_handle_);
+    }
     stopped_by_seq_ = false;
     matched_stop_seq_.clear();
 }
@@ -159,76 +202,103 @@ std::string SequenceSamplerState::push_bytes(const char * data, size_t len) {
     if (stopped_by_seq_ || !data || len == 0) {
         return {};
     }
-    const std::string decoded = utf8_.push(std::string(data, len));
-    if (decoded.empty()) {
+    ensure_filter();
+    if (!filter_handle_) {
         return {};
     }
-    text_pending_.append(decoded);
-
-    if (stop_sequences_.empty()) {
-        std::string out = std::move(text_pending_);
-        text_pending_.clear();
-        return out;
+    const uint8_t * out_ptr = nullptr;
+    size_t out_len = 0;
+    uint8_t stopped = 0;
+    const int32_t rc = zwaan_internal_stream_filter_push(
+        filter_handle_,
+        reinterpret_cast<const uint8_t *>(data),
+        len,
+        &out_ptr,
+        &out_len,
+        &stopped);
+    if (rc != 0) {
+        return {};
     }
-
-    // Find earliest occurrence of any registered stop sequence.
-    size_t earliest_pos = std::string::npos;
-    std::string earliest_stop;
-    for (const auto & stop : stop_sequences_) {
-        const size_t pos = text_pending_.find(stop);
-        if (pos != std::string::npos &&
-            (earliest_pos == std::string::npos || pos < earliest_pos ||
-             (pos == earliest_pos && stop.size() > earliest_stop.size()))) {
-            earliest_pos  = pos;
-            earliest_stop = stop;
-        }
+    if (stopped != 0) {
+        stopped_by_seq_ = true;
+        sync_matched_stop();
     }
-
-    if (earliest_pos != std::string::npos) {
-        stopped_by_seq_   = true;
-        matched_stop_seq_ = std::move(earliest_stop);
-        std::string out   = text_pending_.substr(0, earliest_pos);
-        text_pending_.clear();
-        return out;
+    if (!out_ptr || out_len == 0) {
+        return {};
     }
-
-    const size_t hold = longest_stop_prefix_holdback(text_pending_, stop_sequences_);
-    const size_t emit = text_pending_.size() - hold;
-    std::string out   = text_pending_.substr(0, emit);
-    text_pending_.erase(0, emit);
-    return out;
+    return std::string(reinterpret_cast<const char *>(out_ptr), out_len);
 }
 
 std::string SequenceSamplerState::finish_stream() {
     if (stopped_by_seq_) {
-        utf8_.reset();
-        text_pending_.clear();
+        if (filter_handle_) {
+            zwaan_internal_stream_filter_reset(filter_handle_);
+        }
         return {};
     }
-    const std::string tail_utf8 = utf8_.flush();
-    text_pending_.append(tail_utf8);
-    if (!stop_sequences_.empty() && !text_pending_.empty()) {
-        size_t earliest_pos = std::string::npos;
-        std::string earliest_stop;
-        for (const auto & stop : stop_sequences_) {
-            const size_t pos = text_pending_.find(stop);
-            if (pos != std::string::npos &&
-                (earliest_pos == std::string::npos || pos < earliest_pos)) {
-                earliest_pos  = pos;
-                earliest_stop = stop;
-            }
-        }
-        if (earliest_pos != std::string::npos) {
-            stopped_by_seq_   = true;
-            matched_stop_seq_ = std::move(earliest_stop);
-            std::string out   = text_pending_.substr(0, earliest_pos);
-            text_pending_.clear();
-            return out;
-        }
+    if (!filter_handle_) {
+        return {};
     }
-    std::string out = std::move(text_pending_);
-    text_pending_.clear();
-    return out;
+    const uint8_t * out_ptr = nullptr;
+    size_t out_len = 0;
+    uint8_t stopped = 0;
+    const int32_t rc = zwaan_internal_stream_filter_finish(
+        filter_handle_, &out_ptr, &out_len, &stopped);
+    if (rc != 0) {
+        return {};
+    }
+    if (stopped != 0) {
+        stopped_by_seq_ = true;
+        sync_matched_stop();
+    }
+    if (!out_ptr || out_len == 0) {
+        return {};
+    }
+    return std::string(reinterpret_cast<const char *>(out_ptr), out_len);
+}
+
+zwaan_sampler_scratch_t * SequenceSamplerState::native_scratch() {
+    if (!scratch_handle_) {
+        scratch_handle_ = zwaan_internal_sampler_scratch_create();
+    }
+    return scratch_handle_;
+}
+
+bool sample_logits(
+        const float *             logits,
+        int32_t                   n_vocab,
+        const SamplingConfig &    cfg,
+        const int32_t *           recent_tokens,
+        size_t                    n_recent_tokens,
+        Pcg32Rng &                rng,
+        zwaan_sampler_scratch_t * scratch,
+        int32_t &                 out_token,
+        std::string &             err_out) {
+    if (!logits || n_vocab <= 0) {
+        err_out = "logits pointer null or n_vocab <= 0";
+        return false;
+    }
+    uint64_t st  = rng.state();
+    uint64_t inc = rng.inc();
+    char err_buf[256] = {};
+    const int32_t rc = zwaan_internal_sample_logits(
+        logits,
+        static_cast<size_t>(n_vocab),
+        as_c_cfg(cfg),
+        recent_tokens,
+        n_recent_tokens,
+        &st,
+        &inc,
+        scratch,
+        &out_token,
+        err_buf,
+        sizeof(err_buf));
+    if (rc != 0) {
+        err_out = (err_buf[0] != '\0') ? err_buf : "sample_logits failed";
+        return false;
+    }
+    rng.set_raw_state(st, inc);
+    return true;
 }
 
 bool sample_logits(
@@ -238,183 +308,12 @@ bool sample_logits(
         const int32_t *                 recent_tokens,
         size_t                          n_recent_tokens,
         Pcg32Rng &                      rng,
-        std::vector<SamplerCandidate> & scratch,
+        std::vector<SamplerCandidate> & /*scratch*/,
         int32_t &                       out_token,
         std::string &                   err_out) {
-    if (!cfg.validate(&err_out)) {
-        return false;
-    }
-    if (!logits || n_vocab <= 0) {
-        err_out = "logits pointer null or n_vocab <= 0";
-        return false;
-    }
-
-    std::vector<std::pair<int32_t, int32_t>> sorted_counts;
-    if (cfg.has_penalties() && recent_tokens && n_recent_tokens > 0) {
-        const size_t window = (cfg.repeat_last_n < 0)
-            ? n_recent_tokens
-            : std::min(n_recent_tokens, static_cast<size_t>(cfg.repeat_last_n));
-        const size_t start = n_recent_tokens - window;
-        std::unordered_map<int32_t, int32_t> counts;
-        counts.reserve(std::min<size_t>(window, 256u));
-        for (size_t i = start; i < n_recent_tokens; ++i) {
-            const int32_t tok = recent_tokens[i];
-            if (tok >= 0 && tok < n_vocab) {
-                counts[tok] += 1;
-            }
-        }
-        sorted_counts.assign(counts.begin(), counts.end());
-        std::sort(sorted_counts.begin(), sorted_counts.end(),
-                  [](const auto & a, const auto & b) { return a.first < b.first; });
-    }
-
-    auto apply_token_penalty = [&](float v, int32_t count) -> float {
-        if (cfg.repeat_penalty != 1.0f) {
-            v = (v > 0.0f) ? (v / cfg.repeat_penalty) : (v * cfg.repeat_penalty);
-        }
-        v -= static_cast<float>(count) * cfg.frequency_penalty;
-        v -= cfg.presence_penalty;
-        return v;
-    };
-
-    // Greedy path: O(vocab) linear scan, deterministic tie-breaking (lowest ID wins).
-    if (cfg.is_greedy()) {
-        int32_t best_id = -1;
-        float   best_v  = -std::numeric_limits<float>::infinity();
-        size_t  ci      = 0;
-        for (int32_t i = 0; i < n_vocab; ++i) {
-            while (ci < sorted_counts.size() && sorted_counts[ci].first < i) { ++ci; }
-            float v = logits[i];
-            if (std::isnan(v)) { continue; }
-            if (std::isinf(v)) {
-                if (v > 0.0f) {
-                    err_out = "non-finite (+inf) logit encountered during sampling";
-                    return false;
-                }
-                continue; // -Inf masked token
-            }
-            if (ci < sorted_counts.size() && sorted_counts[ci].first == i) {
-                v = apply_token_penalty(v, sorted_counts[ci].second);
-            }
-            if (best_id < 0 || v > best_v) {
-                best_v  = v;
-                best_id = i;
-            }
-        }
-        if (best_id < 0 || !std::isfinite(best_v)) {
-            err_out = "no finite logits available for greedy sampling";
-            return false;
-        }
-        out_token = best_id;
-        return true;
-    }
-
-    // Stochastic path: collect finite candidates, check for +Inf, apply penalties.
-    scratch.clear();
-    scratch.reserve(static_cast<size_t>(n_vocab));
-    size_t ci = 0;
-    for (int32_t i = 0; i < n_vocab; ++i) {
-        while (ci < sorted_counts.size() && sorted_counts[ci].first < i) { ++ci; }
-        float v = logits[i];
-        if (std::isnan(v)) { continue; }
-        if (std::isinf(v)) {
-            if (v > 0.0f) {
-                err_out = "non-finite (+inf) logit encountered during sampling";
-                return false;
-            }
-            continue; // -Inf masked token
-        }
-        if (ci < sorted_counts.size() && sorted_counts[ci].first == i) {
-            v = apply_token_penalty(v, sorted_counts[ci].second);
-        }
-        scratch.push_back({i, v});
-    }
-    if (scratch.empty()) {
-        err_out = "no finite logits available for sampling";
-        return false;
-    }
-
-    auto cand_cmp = [](const SamplerCandidate & a, const SamplerCandidate & b) {
-        if (a.logit != b.logit) { return a.logit > b.logit; }
-        return a.id < b.id; // deterministic lowest-ID tie-break
-    };
-
-    size_t k = scratch.size();
-    if (cfg.top_k > 0 && static_cast<size_t>(cfg.top_k) < k) {
-        k = static_cast<size_t>(cfg.top_k);
-        std::partial_sort(
-            scratch.begin(),
-            scratch.begin() + static_cast<ptrdiff_t>(k),
-            scratch.end(),
-            cand_cmp);
-        scratch.resize(k);
-    } else {
-        std::sort(scratch.begin(), scratch.end(), cand_cmp);
-    }
-
-    const float  max_l = scratch[0].logit;
-    const double inv_t = 1.0 / static_cast<double>(cfg.temperature);
-    // Reuse `logit` field temporarily in `probs` vector to avoid mutating or overflowing stack.
-    std::vector<double> probs(k);
-    double sum = 0.0;
-    for (size_t i = 0; i < k; ++i) {
-        const double scaled = (static_cast<double>(scratch[i].logit) - static_cast<double>(max_l)) * inv_t;
-        // Clamp exponent argument to avoid underflow/overflow edge cases.
-        const double p = (scaled < -700.0) ? 0.0 : std::exp(scaled);
-        probs[i] = p;
-        sum += p;
-    }
-    if (!(sum > 0.0) || !std::isfinite(sum)) {
-        out_token = scratch[0].id;
-        return true;
-    }
-
-    size_t keep = k;
-    if (cfg.min_p > 0.0f && cfg.min_p <= 1.0f) {
-        const double thresh = (probs[0] / sum) * static_cast<double>(cfg.min_p);
-        keep = 1;
-        while (keep < k && (probs[keep] / sum) >= thresh) {
-            ++keep;
-        }
-    }
-
-    if (cfg.top_p < 1.0f) {
-        double kept_sum = 0.0;
-        for (size_t i = 0; i < keep; ++i) {
-            kept_sum += probs[i];
-        }
-        double cum = 0.0;
-        size_t top_p_keep = 0;
-        for (size_t i = 0; i < keep; ++i) {
-            cum += probs[i] / kept_sum;
-            ++top_p_keep;
-            if (cum >= static_cast<double>(cfg.top_p)) {
-                break;
-            }
-        }
-        keep = std::max<size_t>(1u, top_p_keep);
-    }
-
-    double final_sum = 0.0;
-    for (size_t i = 0; i < keep; ++i) {
-        final_sum += probs[i];
-    }
-    if (!(final_sum > 0.0) || !std::isfinite(final_sum)) {
-        out_token = scratch[0].id;
-        return true;
-    }
-
-    const double target = rng.next_f01() * final_sum;
-    double accum = 0.0;
-    for (size_t i = 0; i < keep; ++i) {
-        accum += probs[i];
-        if (accum >= target) {
-            out_token = scratch[i].id;
-            return true;
-        }
-    }
-    out_token = scratch[keep - 1].id;
-    return true;
+    return sample_logits(
+        logits, n_vocab, cfg, recent_tokens, n_recent_tokens, rng,
+        static_cast<zwaan_sampler_scratch_t *>(nullptr), out_token, err_out);
 }
 
 } // namespace zwaan::native

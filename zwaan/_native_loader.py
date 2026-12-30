@@ -39,6 +39,15 @@ _NATIVE_LIB_NAMES: Tuple[str, ...] = (
         else ("libzwaan_native_engine.so", "libzwaan_native_engine.so.1")
     )
 )
+_CORE_LIB_NAMES: Tuple[str, ...] = (
+    ("zwaan_native_core.dll",)
+    if _IS_WINDOWS
+    else (
+        ("libzwaan_native_core.dylib", "libzwaan_native_core.1.dylib")
+        if _IS_MACOS
+        else ("libzwaan_native_core.so", "libzwaan_native_core.so.1")
+    )
+)
 _CUDA_PLUGIN_NAMES: Tuple[str, ...] = (
     ("ggml-cuda.dll",)
     if _IS_WINDOWS
@@ -445,3 +454,65 @@ def _bind_api(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.zwaan_apply_chat_template.restype = i32
     return lib
+
+
+def _bind_core_stream_filter_api(lib: ctypes.CDLL) -> ctypes.CDLL:
+    """Bind internal streaming UTF-8 + stop-sequence symbols from sibling `libzwaan_native_core`."""
+    vp = ctypes.c_void_p
+    sz = ctypes.c_size_t
+    cp = ctypes.c_char_p
+    u8 = ctypes.c_uint8
+    i32 = ctypes.c_int32
+
+    lib.zwaan_internal_stream_filter_create.argtypes = [
+        ctypes.POINTER(cp),
+        ctypes.POINTER(sz),
+        sz,
+    ]
+    lib.zwaan_internal_stream_filter_create.restype = vp
+    lib.zwaan_internal_stream_filter_destroy.argtypes = [vp]
+    lib.zwaan_internal_stream_filter_destroy.restype = None
+    lib.zwaan_internal_stream_filter_push.argtypes = [
+        vp,
+        cp,
+        sz,
+        ctypes.POINTER(vp),
+        ctypes.POINTER(sz),
+        ctypes.POINTER(u8),
+    ]
+    lib.zwaan_internal_stream_filter_push.restype = i32
+    lib.zwaan_internal_stream_filter_finish.argtypes = [
+        vp,
+        ctypes.POINTER(vp),
+        ctypes.POINTER(sz),
+        ctypes.POINTER(u8),
+    ]
+    lib.zwaan_internal_stream_filter_finish.restype = i32
+    return lib
+
+
+def _load_sibling_core_lib(engine_lib_path: Union[str, Path]) -> Optional[ctypes.CDLL]:
+    """Load sibling `libzwaan_native_core` next to `engine_lib_path` for Rust stream filtering."""
+    p = Path(engine_lib_path)
+    candidates: List[str] = []
+    if p.parent != Path(".") or p.is_absolute():
+        candidates.extend(str(p.parent / name) for name in _CORE_LIB_NAMES if (p.parent / name).is_file())
+    if not candidates:
+        candidates.extend(_CORE_LIB_NAMES)
+    for cand in candidates:
+        try:
+            core = ctypes.CDLL(cand)
+        except OSError:
+            continue
+        if not all(
+            hasattr(core, sym)
+            for sym in (
+                "zwaan_internal_stream_filter_create",
+                "zwaan_internal_stream_filter_destroy",
+                "zwaan_internal_stream_filter_push",
+                "zwaan_internal_stream_filter_finish",
+            )
+        ):
+            continue
+        return _bind_core_stream_filter_api(core)
+    return None

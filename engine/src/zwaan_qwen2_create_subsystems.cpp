@@ -143,7 +143,7 @@ ExecResult Qwen2Runner::init_expert_cache_and_split_subsystem(
                 : MoESplitDecodeExecutor::estimate_vram_bytes(model, max_kv_rows, max_swa_kv_rows, use_flash_attn_);
             extra_ws = split_est_ws + compute_expert_cache_runtime_margin(static_cast<uint64_t>(ec_total_vram));
         }
-        if (gpu_backend_ && cfg_.op_offload_mode == OpOffloadMode::Auto && !cur_op_offload_ && cpu_exp_bytes_ > 0 && !qsa_active_) {
+        if (gpu_backend_ && cfg_.op_offload_mode == OpOffloadMode::Auto && !cur_op_offload_ && cpu_exp_bytes_ > 0) {
             const uint64_t ws_oo0 = stats_.compute_workspace_gpu;
             ggml_backend_t probe_backends[2] = {gpu_backend_, cpu_backend_};
             ggml_backend_buffer_type_t probe_bufts[2] = {

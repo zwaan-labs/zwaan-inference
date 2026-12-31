@@ -610,6 +610,16 @@ static zwaan_status_t create_context_impl(
         }
         cfg.expert_cache.max_slots_cap = static_cast<uint32_t>(parsed);
     }
+    if (const char * ov_env = std::getenv("ZWAAN_EXPERT_CACHE_OVERLAP"); ov_env && ov_env[0] != '\0') {
+        if (std::strcmp(ov_env, "1") == 0) {
+            cfg.expert_cache.overlap_cpu_gpu = true;
+        } else if (std::strcmp(ov_env, "0") == 0) {
+            cfg.expert_cache.overlap_cpu_gpu = false;
+        } else {
+            set_last_error(std::string("invalid ZWAAN_EXPERT_CACHE_OVERLAP: ") + ov_env);
+            return ZWAAN_STATUS_INVALID_ARGUMENT;
+        }
+    }
 
     if (paged_params) {
         cfg.paged_kv                = true;

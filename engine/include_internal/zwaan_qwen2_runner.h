@@ -934,6 +934,8 @@ private:
     RoutingRingBuffer         routing_ring_;
     std::vector<int32_t>      topk_scratch_;
     mutable ZwaanPolicySnapshot policy_snap_{};
+    mutable std::vector<std::vector<std::pair<int32_t, int32_t>>> qsa_seq_cells_scratch_;
+    mutable std::vector<uint32_t> qsa_slots_scratch_;
     RunnerStats               stats_{};
 };
 

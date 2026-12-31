@@ -469,6 +469,7 @@ private:
     std::vector<float>                    h_cap_norm_;
     int32_t                               cap_trace_topk_[32]{};
     float                                 cap_trace_topw_[32]{};
+    std::vector<uint8_t>                  last_mask_shadow_;
     mutable ZwaanPolicySnapshot           policy_snap_{};
 };
 

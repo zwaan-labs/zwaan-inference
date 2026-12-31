@@ -187,6 +187,7 @@ void MoESplitHybridExecutor::free_staging() {
     io_qsa_new_idxs_ = io_qsa_new_rep_ = io_qsa_new_pos_ = nullptr;
     io_logits_ = io_argmax_ = io_logits_sum_ = nullptr;
     io_hit_pkt_.clear(); hit_pkt_bytes_.clear(); io_hit_slots_.clear(); io_hit_weights_.clear();
+    last_mask_shadow_.clear();
     d2h_pkt_bytes_ = 0; hit_slots_stride_b_ = 0;
     if (cpu_io_ctx_) { ggml_free(cpu_io_ctx_); cpu_io_ctx_ = nullptr; }
     if (cpu_io_buf_) { ggml_backend_buffer_free(cpu_io_buf_); cpu_io_buf_ = nullptr; }

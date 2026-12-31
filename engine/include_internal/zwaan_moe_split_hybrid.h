@@ -297,7 +297,7 @@ private:
     void free_batch_scratch();
     bool ensure_capture_io();
     void free_capture_io();
-    static bool parity_trace_enabled();
+    bool parity_trace_enabled() const;
     int  prepare_tok_capture(const std::vector<HybridHiddenCaptureSpec> * caps, std::string * err_out);
     void snapshot_tok_trace(uint8_t lmode, int32_t n_used);
     void capture_tok_layer_out(int32_t il, std::vector<HybridHiddenCaptureSpec> * caps, uint8_t lmode, int32_t n_used);

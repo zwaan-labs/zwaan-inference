@@ -21,10 +21,6 @@ inline bool set_err(std::string * err_out, const std::string & msg) {
     return false;
 }
 
-inline bool d2d_backup_env_enabled_ckpt() {
-    return zwaan_effective_policy().recr_d2d_backup_disable == 0u;
-}
-
 inline void reset_tx_keep_cap(RecurrentTxHandle & tx) {
     tx.valid            = false;
     tx.on_gpu_shadow    = false;
@@ -704,7 +700,7 @@ RecurrentStatus RecurrentStateStore::migrate_all_tier(
     bool new_has_shadow = false;
     if (!allocate_tier_buffers_locked(dst_tier, new_layers, new_handles, new_ctx, new_bytes, err_out, &new_has_shadow, /*allow_gpu_shadow=*/true)) {
         const bool can_retry_no_shadow =
-            dst_tier == KvTier::Gpu && cfg_.enable_tx_backups && gpu_backend_ && d2d_backup_env_enabled_ckpt() &&
+            dst_tier == KvTier::Gpu && cfg_.enable_tx_backups && gpu_backend_ && d2d_backup_env_enabled_locked() &&
             (!err_out || err_out->find("overflow") == std::string::npos);
         if (!can_retry_no_shadow ||
             !allocate_tier_buffers_locked(dst_tier, new_layers, new_handles, new_ctx, new_bytes, err_out, &new_has_shadow, /*allow_gpu_shadow=*/false)) {

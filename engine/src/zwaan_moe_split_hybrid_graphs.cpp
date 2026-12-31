@@ -740,8 +740,8 @@ bool MoESplitHybridExecutor::rebuild_nkv_graphs(
     return false;
 }
 
-bool MoESplitHybridExecutor::parity_trace_enabled() {
-    return zwaan_effective_policy().parity_trace_layers != 0u;
+bool MoESplitHybridExecutor::parity_trace_enabled() const {
+    return policy_snap_.get().parity_trace_layers != 0u;
 }
 
 bool MoESplitHybridExecutor::ensure_capture_io() {

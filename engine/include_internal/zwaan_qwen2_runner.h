@@ -679,7 +679,7 @@ private:
     }
     bool prepare_hybrid_hidden_capture(std::vector<HybridHiddenCaptureSpec> & out_specs);
     void commit_hybrid_hidden_capture(const std::vector<HybridHiddenCaptureSpec> & specs);
-    static bool parity_trace_layers_enabled();
+    bool parity_trace_layers_enabled() const;
     void tag_parity_trace_nodes(const GraphHandles & gh);
     void emit_parity_trace_layers(const GraphHandles & gh, int32_t n_tokens);
     void collect_qsa_seq_cells(
@@ -933,6 +933,7 @@ private:
     uint32_t                  routing_step_          = 0;
     RoutingRingBuffer         routing_ring_;
     std::vector<int32_t>      topk_scratch_;
+    mutable ZwaanPolicySnapshot policy_snap_{};
     RunnerStats               stats_{};
 };
 

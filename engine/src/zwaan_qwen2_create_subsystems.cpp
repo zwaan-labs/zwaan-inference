@@ -46,7 +46,7 @@ ExecResult Qwen2Runner::init_ple_storage_subsystem(
         pcfg.cache_budget_bytes    = explicit_cache;
         pcfg.non_ple_host_bytes    = non_ple_host;
         pcfg.moe_expert_host_bytes = cpu_exp_bytes_;
-        if (zwaan_effective_policy().ple_o_direct != 0u) {
+        if (policy_snap_.get().ple_o_direct != 0u) {
             pcfg.use_o_direct = true;
         }
         std::string ple_err;
@@ -194,7 +194,7 @@ ExecResult Qwen2Runner::init_expert_cache_and_split_subsystem(
                 }
                 expert_cache_->release_arena_with_reason(reason, detail);
             };
-            const bool allow_hs = (zwaan_effective_policy().hybrid_split_disable == 0u);
+            const bool allow_hs = (policy_snap_.get().hybrid_split_disable == 0u);
             if (is_hybrid_ && allow_hs) {
                 auto hse = std::make_unique<MoESplitHybridExecutor>();
                 hse->set_time_phases(phase_timers_enabled_);

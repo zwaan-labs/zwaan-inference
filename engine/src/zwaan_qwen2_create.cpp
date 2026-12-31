@@ -83,7 +83,7 @@ ExecResult Qwen2Runner::create(
         }
     }
 
-    const zwaan_internal_policy_v1_t pol = zwaan_effective_policy();
+    const zwaan_internal_policy_v1_t pol = r->policy_snap_.get();
     if (pol.mixed_kv_dtype_mode == ZWAAN_POLICY_TRISTATE_OFF) { r->cfg_.enable_mixed_kv_dtype = false; }
     else if (pol.mixed_kv_dtype_mode == ZWAAN_POLICY_TRISTATE_ON) { r->cfg_.enable_mixed_kv_dtype = true; }
     if (pol.pin_p_cores_mode == ZWAAN_POLICY_TRISTATE_OFF) { r->cfg_.pin_decode_p_cores = false; }
@@ -817,7 +817,7 @@ ExecResult Qwen2Runner::create(
                         r->host_embd_cap_, r->gpu_argmax_cap_, measure, 1, measure_qsa_ptr)) {
         return {ExecStatus::InternalError, "failed to construct worst-case measure graph"};
     }
-    if (parity_trace_layers_enabled()) {
+    if (r->parity_trace_layers_enabled()) {
         r->tag_parity_trace_nodes(measure);
         r->last_trace_layers_ = true;
     }

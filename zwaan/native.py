@@ -9,6 +9,7 @@ Loads `libzwaan_native_engine.so` (zero `libllama` dependency) from:
 
 from __future__ import annotations
 
+import codecs
 import ctypes
 import os
 import platform
@@ -831,7 +832,8 @@ class NativeContext:
         stopped_by_seq = False
         custom_sampler = type(self).sample_next is not NativeContext.sample_next
         history: List[int] = list(prompt_tokens) if (custom_sampler and use_recent) else []
-        flt = _NativeStreamFilter(core_lib, stops)
+        flt: Optional[_NativeStreamFilter] = _NativeStreamFilter(core_lib, stops) if stops else None
+        utf8_dec = codecs.getincrementaldecoder("utf-8")("replace") if flt is None else None
         try:
             for step in range(max_tokens):
                 if custom_sampler:
@@ -860,7 +862,12 @@ class NativeContext:
                         hist_cap = new_cap
                     hist_buf[hist_len] = tok
                     hist_len += 1
-                text, stopped_by_seq = flt.push(self._model.token_to_bytes(tok))
+                piece = self._model.token_to_bytes(tok)
+                if flt is not None:
+                    text, stopped_by_seq = flt.push(piece)
+                else:
+                    assert utf8_dec is not None
+                    text = utf8_dec.decode(piece, final=False)
                 if text:
                     yield text
                 if stopped_by_seq:
@@ -869,11 +876,16 @@ class NativeContext:
                     self.decode(tok, pos=pos, compute_logits=True)
                     pos += 1
             if not stopped_by_seq:
-                tail, _ = flt.finish()
+                if flt is not None:
+                    tail, _ = flt.finish()
+                else:
+                    assert utf8_dec is not None
+                    tail = utf8_dec.decode(b"", final=True)
                 if tail:
                     yield tail
         finally:
-            flt.close()
+            if flt is not None:
+                flt.close()
 
 
 class _NativeStreamFilter:
@@ -881,6 +893,11 @@ class _NativeStreamFilter:
 
     def __init__(self, core_lib: object, stops: Sequence[str]) -> None:
         self._core = core_lib
+        self._push_fn = core_lib.zwaan_internal_stream_filter_push  # type: ignore[attr-defined]
+        self._finish_fn = core_lib.zwaan_internal_stream_filter_finish  # type: ignore[attr-defined]
+        self._out_ptr = ctypes.c_void_p()
+        self._out_len = ctypes.c_size_t(0)
+        self._stopped = ctypes.c_uint8(0)
         stop_bytes = [s.encode("utf-8") for s in stops if s]
         c_stops = (ctypes.c_char_p * len(stop_bytes))(*stop_bytes) if stop_bytes else None
         c_lens = (ctypes.c_size_t * len(stop_bytes))(*(len(b) for b in stop_bytes)) if stop_bytes else None
@@ -891,48 +908,48 @@ class _NativeStreamFilter:
             raise NativeEngineError("zwaan_internal_stream_filter_create returned NULL")
 
     def push(self, data: bytes) -> Tuple[str, bool]:
-        out_ptr = ctypes.c_void_p()
-        out_len = ctypes.c_size_t(0)
-        stopped = ctypes.c_uint8(0)
+        self._out_ptr.value = None
+        self._out_len.value = 0
+        self._stopped.value = 0
         rc = int(
-            self._core.zwaan_internal_stream_filter_push(  # type: ignore[attr-defined]
+            self._push_fn(
                 self._handle,
                 data if data else None,
                 len(data),
-                ctypes.byref(out_ptr),
-                ctypes.byref(out_len),
-                ctypes.byref(stopped),
+                ctypes.byref(self._out_ptr),
+                ctypes.byref(self._out_len),
+                ctypes.byref(self._stopped),
             )
         )
         if rc != 0:
             raise NativeEngineError(f"zwaan_internal_stream_filter_push failed ({rc})")
         text = (
-            ctypes.string_at(out_ptr.value, int(out_len.value)).decode("utf-8")
-            if out_ptr.value and out_len.value
+            ctypes.string_at(self._out_ptr.value, int(self._out_len.value)).decode("utf-8")
+            if self._out_ptr.value and self._out_len.value
             else ""
         )
-        return text, bool(stopped.value)
+        return text, bool(self._stopped.value)
 
     def finish(self) -> Tuple[str, bool]:
-        out_ptr = ctypes.c_void_p()
-        out_len = ctypes.c_size_t(0)
-        stopped = ctypes.c_uint8(0)
+        self._out_ptr.value = None
+        self._out_len.value = 0
+        self._stopped.value = 0
         rc = int(
-            self._core.zwaan_internal_stream_filter_finish(  # type: ignore[attr-defined]
+            self._finish_fn(
                 self._handle,
-                ctypes.byref(out_ptr),
-                ctypes.byref(out_len),
-                ctypes.byref(stopped),
+                ctypes.byref(self._out_ptr),
+                ctypes.byref(self._out_len),
+                ctypes.byref(self._stopped),
             )
         )
         if rc != 0:
             raise NativeEngineError(f"zwaan_internal_stream_filter_finish failed ({rc})")
         text = (
-            ctypes.string_at(out_ptr.value, int(out_len.value)).decode("utf-8")
-            if out_ptr.value and out_len.value
+            ctypes.string_at(self._out_ptr.value, int(self._out_len.value)).decode("utf-8")
+            if self._out_ptr.value and self._out_len.value
             else ""
         )
-        return text, bool(stopped.value)
+        return text, bool(self._stopped.value)
 
     def close(self) -> None:
         handle = getattr(self, "_handle", None)

@@ -183,3 +183,31 @@ def test_live_rust_core_python_stream_filter_edge_cases() -> None:
 
     # Stop completed during finish() flush is suppressed
     assert "".join(run_stream({1: b"hi\xC4"}, [1], stops=("\uFFFD",))) == "hi"
+
+    # Empty stops bypasses native stream filter FFI completely while keeping UTF-8 replacement parity.
+    class FailIfCalledCore:
+        def __getattr__(self, name: str):
+            raise AssertionError(f"unexpected native stream filter call: {name}")
+
+    class NoStopCtx(NativeContext):
+        def __init__(self, pieces: Dict[int, bytes], seq: List[int]) -> None:
+            self._model = StubModel(pieces)
+            self._lib = object()
+            self._core_lib = FailIfCalledCore()
+            self._handle = ctypes.c_void_p()
+            self._seq = list(seq)
+
+        def prefill(self, tokens, *, pos_start=0, seq_id=0, compute_last_logits=True):
+            pass
+
+        def decode(self, token, *, pos, seq_id=0, compute_logits=True):
+            pass
+
+        def sample_next(self, sampling=None, *, output_index=-1, recent_tokens=()):
+            return self._seq.pop(0)
+
+    assert "".join(
+        NoStopCtx({1: b"\xC4", 2: b"\x9F", 3: b"\xF0\x9F", 4: b"\x9A\x80", 5: b"!\xFF\xC4"}, [1, 2, 3, 4, 5]).generate_tokens_stream(
+            [1], max_tokens=5, sampling=SamplingParams(stop_sequences=("",))
+        )
+    ) == "ğ🚀!\uFFFD\uFFFD"

@@ -14,6 +14,7 @@
 #include "zwaan_backend.h"
 #include "zwaan_expert_cache.h"
 #include "zwaan_hybrid_ops.h"
+#include "zwaan_internal_policy_abi.h"
 #include "zwaan_kv_cache.h"
 #include "zwaan_moe_split_hybrid.h"
 #include "zwaan_ple_storage.h"
@@ -709,6 +710,7 @@ void test_hybrid_batch_parity_suite(const ScopedTempDir & tmp, bool qwen4_mode) 
                     ZB_CHECK(!mr.ok && mr.fallback_monolithic);
                 }
                 ::setenv("ZWAAN_PARITY_TRACE_LAYERS", "1", 1);
+                zwaan_internal_policy_invalidate_cache();
                 set_cap_stderr(true);
                 const uint8_t all_m[4] = {1, 1, 1, 1};
                 ZB_CHECK(mono->eval_tokens_masked(&full_seq[static_cast<size_t>(prefix_len)], nt, prefix_len, all_m).ok());
@@ -810,6 +812,7 @@ void test_hybrid_batch_parity_suite(const ScopedTempDir & tmp, bool qwen4_mode) 
                 }
                 set_cap_stderr(false);
                 ::unsetenv("ZWAAN_PARITY_TRACE_LAYERS");
+                zwaan_internal_policy_invalidate_cache();
             }
         }
     }
@@ -820,12 +823,14 @@ void test_hybrid_batch_parity_suite(const ScopedTempDir & tmp, bool qwen4_mode) 
     ZB_CHECK(exec.pre_moe_graphs_prebound() && exec.static_graphs_prebound());
     ec.flush_promotions();
     ::setenv("ZWAAN_SPLIT_TIMERS", "1", 1);
+    zwaan_internal_policy_invalidate_cache();
     set_cap_stderr(true);
     exec.destroy();
     ZB_CHECK(!exec.has_buffers() && !exec.cpu_pin_aliased() && !exec.pre_moe_graphs_prebound() && !exec.static_graphs_prebound() && !exec.cpu_graphs_prebound());
     }
     set_cap_stderr(false);
     ::unsetenv("ZWAAN_SPLIT_TIMERS");
+    zwaan_internal_policy_invalidate_cache();
     ::close(tr_fd);
     ::close(saved_err);
     {

@@ -477,8 +477,6 @@ int main(int argc, char ** argv) {
         ExpertCacheStats ec0{};
         if (has_ec) { ec0 = runner->expert_cache()->stats(); ec_res_start = ec0.resident_slots; }
         const double swap0 = read_swap_used_mib();
-        struct rusage ru0{}, ru1{};
-        getrusage(RUSAGE_SELF, &ru0);
         const RunnerStats st0 = runner->stats();
         const uint64_t z4k_mm0 = q4k::z4k_mul_mat_calls();
         const uint64_t z4k_mmid0 = q4k::z4k_mul_mat_id_calls();
@@ -530,6 +528,8 @@ int main(int argc, char ** argv) {
         std::vector<std::vector<std::pair<int32_t, float>>> topk_steps;
 
         const auto io0 = zwaan::bench::read_proc_self_io_read_bytes();
+        struct rusage ru_pp0{}, ru_pp1{}, ru_dec0{}, ru_dec1{};
+        getrusage(RUSAGE_SELF, &ru_pp0);
         const auto tp0 = Clock::now();
         ExecResult er = runner->eval_tokens(prompt.data(), prompt.size(), 0, true);
         if (!er.ok()) {
@@ -544,6 +544,7 @@ int main(int argc, char ** argv) {
         }
         capture_topk(0, topk_steps);
         const auto tp1 = Clock::now();
+        getrusage(RUSAGE_SELF, &ru_pp1);
         const auto io1 = zwaan::bench::read_proc_self_io_read_bytes();
         const RunnerStats st_pp = runner->stats();
         const double ttft_ms = ms_since(tp0, tp1);
@@ -555,6 +556,7 @@ int main(int argc, char ** argv) {
         gen.push_back(tok);
 
         int32_t pos = opt.n_pp;
+        getrusage(RUSAGE_SELF, &ru_dec0);
         const auto td0 = Clock::now();
         for (int32_t g = 1; g < opt.n_gen; ++g) {
             const auto ts0 = Clock::now();
@@ -574,19 +576,22 @@ int main(int argc, char ** argv) {
             gen.push_back(tok);
         }
         const auto td1 = Clock::now();
+        getrusage(RUSAGE_SELF, &ru_dec1);
         const auto io2 = zwaan::bench::read_proc_self_io_read_bytes();
         const auto mc_after = zwaan::bench::probe_shards_mincore_mib(model->gguf().shards());
         const double dec_ms = ms_since(td0, td1);
-        getrusage(RUSAGE_SELF, &ru1);
         const RunnerStats st1 = runner->stats();
         const double swap1 = read_swap_used_mib();
 
         if (is_warmup) { return; }
 
-        const double user_ms = (ru1.ru_utime.tv_sec - ru0.ru_utime.tv_sec) * 1000.0 +
-                               (ru1.ru_utime.tv_usec - ru0.ru_utime.tv_usec) / 1000.0;
-        const double sys_ms = (ru1.ru_stime.tv_sec - ru0.ru_stime.tv_sec) * 1000.0 +
-                              (ru1.ru_stime.tv_usec - ru0.ru_stime.tv_usec) / 1000.0;
+        auto rusage_tv_ms = [](const struct timeval & a, const struct timeval & b) -> double {
+            return (b.tv_sec - a.tv_sec) * 1000.0 + (b.tv_usec - a.tv_usec) / 1000.0;
+        };
+        const double user_ms = rusage_tv_ms(ru_pp0.ru_utime, ru_pp1.ru_utime) +
+                               rusage_tv_ms(ru_dec0.ru_utime, ru_dec1.ru_utime);
+        const double sys_ms  = rusage_tv_ms(ru_pp0.ru_stime, ru_pp1.ru_stime) +
+                               rusage_tv_ms(ru_dec0.ru_stime, ru_dec1.ru_stime);
         const double prefill_tps = (opt.n_pp * 1000.0) / std::max(ttft_ms, 1e-6);
         const int32_t dec_steps = std::max<int32_t>(0, opt.n_gen - 1);
         const double decode_tps = dec_steps > 0 ? (dec_steps * 1000.0) / std::max(dec_ms, 1e-6) : 0.0;
@@ -663,8 +668,8 @@ int main(int argc, char ** argv) {
            << ",\"rss_file_mib\":" << (static_cast<double>(pmem.rss_file_bytes) / (1024.0 * 1024.0))
            << ",\"swap_proc_mib\":" << (static_cast<double>(pmem.swap_bytes) / (1024.0 * 1024.0))
            << ",\"swap_delta_mib\":" << (swap1 - swap0)
-           << ",\"minflt\":" << (ru1.ru_minflt - ru0.ru_minflt)
-           << ",\"majflt\":" << (ru1.ru_majflt - ru0.ru_majflt)
+           << ",\"minflt\":" << ((ru_pp1.ru_minflt - ru_pp0.ru_minflt) + (ru_dec1.ru_minflt - ru_dec0.ru_minflt))
+           << ",\"majflt\":" << ((ru_pp1.ru_majflt - ru_pp0.ru_majflt) + (ru_dec1.ru_majflt - ru_dec0.ru_majflt))
            << ",\"cpu_user_ms\":" << user_ms
            << ",\"cpu_sys_ms\":" << sys_ms
            << ",\"graph_builds\":" << (st1.graph_builds - st0.graph_builds)

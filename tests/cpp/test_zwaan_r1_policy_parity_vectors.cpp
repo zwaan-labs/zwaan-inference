@@ -111,6 +111,40 @@ void test_internal_policy_abi_contracts() {
     check(child_isolated, "thread-local stack isolates worker from caller");
     check(zwaan_effective_policy().cpu_tp_poll == 7, "main frame untouched by worker");
     check(zwaan_internal_policy_pop_thread() == 0, "main pop");
+
+    // Snapshot caching & invalidation regression checks (O2 / OPT-01).
+    ZwaanPolicySnapshot snap{};
+    check(!snap.valid, "snapshot starts invalid");
+    const uint64_t r0 = zwaan_internal_policy_revision();
+    const auto & p0 = snap.get();
+    check(snap.valid && snap.revision == r0 && p0.policy_source == ZWAAN_POLICY_SOURCE_RUST_CANONICAL,
+          "snapshot populates on first access");
+    const uint8_t orig_trace = p0.parity_trace_layers;
+    // Direct mutation without revision bump proves subsequent get() hits cache without re-resolving.
+    snap.policy.parity_trace_layers = static_cast<uint8_t>(orig_trace ^ 1u);
+    check(snap.get().parity_trace_layers == static_cast<uint8_t>(orig_trace ^ 1u),
+          "snapshot returns cached struct while revision unchanged");
+    // Scoped thread push bumps TLS revision -> snapshot invalidates and refreshes immediately.
+    zwaan_internal_policy_v1_t ov = zwaan_internal_policy_defaults();
+    ov.policy_source = ZWAAN_POLICY_SOURCE_RUST_CANONICAL;
+    ov.parity_trace_layers = 1u;
+    ov.cpu_tp_poll = 19;
+    check(zwaan_internal_policy_push_thread(&ov) == 0, "snapshot test push override");
+    const auto & p1 = snap.get();
+    check(snap.revision != r0 && p1.parity_trace_layers == 1u && p1.cpu_tp_poll == 19,
+          "snapshot refreshes immediately on thread policy push");
+    const uint64_t r1 = snap.revision;
+    check(zwaan_internal_policy_pop_thread() == 0, "snapshot test pop override");
+    const auto & p2 = snap.get();
+    check(snap.revision != r1 && p2.parity_trace_layers == orig_trace,
+          "snapshot refreshes immediately on thread policy pop");
+    // Global cache invalidation bumps global epoch -> snapshot refreshes cleanly.
+    const uint64_t r2 = snap.revision;
+    snap.policy.quiet_logs = static_cast<uint8_t>(p2.quiet_logs ^ 1u);
+    (void) zwaan_internal_policy_invalidate_cache();
+    const auto & p3 = snap.get();
+    check(snap.revision != r2 && p3.quiet_logs == static_cast<uint8_t>(p2.quiet_logs),
+          "snapshot refreshes immediately on global policy invalidation");
 }
 
 void emit_json_vectors() {

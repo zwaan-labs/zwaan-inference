@@ -14,6 +14,7 @@
 #include "zwaan_engine.h"
 #include "zwaan_spec.h"
 #include "zwaan_buffer_pool.h"
+#include "zwaan_internal_policy_abi.h"
 #include "zwaan_qwen2_runner.h"
 #include "zwaan_recurrent_state.h"
 #include "zwaan_native_abi_internal.h"
@@ -704,6 +705,7 @@ void test_hidden_capture_freshness(zwaan_engine_t * eng, const std::string & mod
     // P0-2: trace flip under injected failure returns OOM and preserves scheduler;
     // trace flip on success preserves both node_observer_ and abort_cb_.
     setenv("ZWAAN_PARITY_TRACE_LAYERS", "1", 1);
+    zwaan_internal_policy_invalidate_cache();
     r->set_sched_create_fail_next_for_test(true);
     check(zwaan_context_reset(ctx) == ZWAAN_STATUS_OK, "reset before trace-flip fail");
     check(zwaan_eval_prefill(ctx, 0, pa, 4, 0, true) == ZWAAN_STATUS_OUT_OF_MEMORY,
@@ -762,6 +764,7 @@ void test_hidden_capture_freshness(zwaan_engine_t * eng, const std::string & mod
     r->set_abort_callback(nullptr, nullptr);
     r->set_node_observer({});
     unsetenv("ZWAAN_PARITY_TRACE_LAYERS");
+    zwaan_internal_policy_invalidate_cache();
 
     // P0-4 & P1-6: Qwen4 HC n_outputs==0 replay expands res_hc & computes full-row ResultNorm without lm_head;
     // eval_mixed_embeddings rejects hidden capture fail-closed.

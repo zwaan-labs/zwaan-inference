@@ -257,8 +257,8 @@ void test_hybrid_variant(const HybridFixtureSpec & hs, const std::string & label
 
 void test_empirical_prefix_boundary_sweep(ggml_backend_dev_t gpu_dev, bool use_gpu) {
     HybridFixtureSpec hs;
-    hs.arch = "qwen35"; hs.n_layers = 4; hs.n_embd = 32; hs.n_ff = 64;
-    hs.n_head = 2; hs.n_head_kv = 1; hs.head_dim = 16; hs.rope_dim = 16;
+    hs.arch = "qwen35"; hs.n_layers = 4; hs.n_embd = 64; hs.n_ff = 128;
+    hs.n_head = 2; hs.n_head_kv = 1; hs.head_dim = 32; hs.rope_dim = 32;
     hs.ssm_state_size = 16; hs.ssm_n_group = 1; hs.ssm_dt_rank = 1; hs.n_ctx = 1024;
     const std::string fp = tmp_dir().file("sweep_qwen35.gguf");
     write_hybrid_gguf(hs, fp);
@@ -333,8 +333,8 @@ void test_e1_d2d_shadow_fault_injection(ggml_backend_dev_t gpu_dev, bool use_gpu
     }
 
     HybridFixtureSpec hs;
-    hs.arch = "qwen35"; hs.n_layers = 4; hs.n_embd = 32; hs.n_ff = 64;
-    hs.n_head = 2; hs.n_head_kv = 1; hs.head_dim = 16; hs.rope_dim = 16;
+    hs.arch = "qwen35"; hs.n_layers = 4; hs.n_embd = 64; hs.n_ff = 128;
+    hs.n_head = 2; hs.n_head_kv = 1; hs.head_dim = 32; hs.rope_dim = 32;
     hs.ssm_state_size = 16; hs.ssm_n_group = 1; hs.ssm_dt_rank = 1; hs.n_ctx = 128;
     const std::string fp = tmp_dir().file("e1_fault_qwen35.gguf");
     write_hybrid_gguf(hs, fp);
@@ -469,8 +469,8 @@ void test_e1_d2d_shadow_fault_injection(ggml_backend_dev_t gpu_dev, bool use_gpu
 void test_hybrid_multiseq_migration_scope(ggml_backend_dev_t gpu_dev, bool use_gpu) {
     if (!use_gpu || !gpu_dev) { return; }
     HybridFixtureSpec hs;
-    hs.arch = "qwen35"; hs.n_layers = 4; hs.n_embd = 32; hs.n_ff = 64;
-    hs.n_head = 2; hs.n_head_kv = 1; hs.head_dim = 16; hs.rope_dim = 16;
+    hs.arch = "qwen35"; hs.n_layers = 4; hs.n_embd = 64; hs.n_ff = 128;
+    hs.n_head = 2; hs.n_head_kv = 1; hs.head_dim = 32; hs.rope_dim = 32;
     hs.ssm_state_size = 16; hs.ssm_n_group = 1; hs.ssm_dt_rank = 1; hs.n_ctx = 128;
     const std::string fp = tmp_dir().file("mig_scope_qwen35.gguf");
     write_hybrid_gguf(hs, fp);
@@ -482,7 +482,12 @@ void test_hybrid_multiseq_migration_scope(ggml_backend_dev_t gpu_dev, bool use_g
         cc.paged_kv = true; cc.paged_gpu_blocks = 32; cc.paged_host_blocks = 32; cc.paged_block_size = 16;
         cc.kv_offload = true; cc.kv_type_k = GGML_TYPE_F16; cc.kv_type_v = GGML_TYPE_F16;
         std::unique_ptr<Qwen2Runner> r;
-        check(Qwen2Runner::create(*m, cc, r).ok(), "mig_scope create");
+        const ExecResult cr = Qwen2Runner::create(*m, cc, r);
+        check(cr.ok() && r, "mig_scope create: " + cr.error);
+        if (!r) {
+            std::filesystem::remove(fp);
+            return;
+        }
         int32_t s1 = -1;
         check(r->seq_create(1, s1).ok() && s1 == 1, "mig_scope seq_create s1");
         const std::vector<int32_t> p0 = {2, 3, 4, 5, 6}, p1 = {7, 8, 9, 10, 11};

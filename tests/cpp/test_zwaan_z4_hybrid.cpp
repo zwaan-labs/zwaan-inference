@@ -546,7 +546,7 @@ void test_z43_moe_streaming_stub() {
     check(s.wait_layer(0, g, u, d, gu, &err) == MoEStreamStatus::NotImplemented, "z43 stub wait_layer returns NotImplemented");
 }
 
-void test_fail_closed_unsupported() {
+void test_fail_closed_unsupported(ggml_backend_dev_t gpu_dev) {
     for (const char * bad_arch : {"mamba", "mamba2", "rwkv6", "rwkv7"}) {
         const std::string fp = tmp_dir().file(std::string("neg_") + bad_arch + ".gguf");
         gguf_context * gctx = gguf_init_empty();
@@ -605,6 +605,32 @@ void test_fail_closed_unsupported() {
         }
         std::filesystem::remove(fp);
     }
+    // Fail-closed Z77-FAOFF-01: GPU Auto attention with head_dim=16 (<32 FA minimum) and paged prefix cache.
+    if (gpu_dev) {
+        HybridFixtureSpec hs;
+        hs.arch = "qwen35"; hs.n_layers = 4; hs.n_embd = 32; hs.n_ff = 64;
+        hs.n_head = 2; hs.n_head_kv = 1; hs.head_dim = 16; hs.rope_dim = 16;
+        hs.ssm_state_size = 16; hs.ssm_n_group = 1; hs.ssm_dt_rank = 1; hs.n_ctx = 128;
+        const std::string fp = tmp_dir().file("neg_z77_faoff_hd16.gguf");
+        write_hybrid_gguf(hs, fp);
+        std::unique_ptr<NativeWeightModel> wm;
+        WeightMaterializeOptions wo{};
+        wo.gpu_device = gpu_dev;
+        wo.n_gpu_layers = 99;
+        if (NativeWeightModel::load(fp, wo, wm).ok) {
+            Qwen2ContextConfig cc{};
+            cc.n_ctx = 128; cc.n_ubatch = 32; cc.n_seq_max = 2;
+            cc.kv_offload = true; cc.paged_kv = true; cc.paged_block_size = 16;
+            cc.paged_prefix_cache = true; cc.attn_dispatch = AttentionDispatch::Auto;
+            std::unique_ptr<Qwen2Runner> r;
+            const ExecResult cr = Qwen2Runner::create(*wm, cc, r);
+            check(!cr.ok() && !r && cr.error.find("Z77-FAOFF-01") != std::string::npos,
+                  "fail-closed reject GPU head_dim=16 Auto paged prefix cache (Z77-FAOFF-01)");
+        } else {
+            check(false, "load neg_z77_faoff_hd16");
+        }
+        std::filesystem::remove(fp);
+    }
 }
 
 #include "test_zwaan_z4_hybrid_variants.inl"
@@ -628,7 +654,7 @@ int main(int argc, char ** argv) {
     test_real_qwen4_metadata();
     test_state_compat_matrix();
     test_z43_moe_streaming_stub();
-    test_fail_closed_unsupported();
+    test_fail_closed_unsupported(gpu_dev);
 
     auto run_suite = [&](bool ug) {
         {

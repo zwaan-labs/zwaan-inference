@@ -34,10 +34,6 @@ inline uint64_t fnv1a_update(uint64_t h, const void * data, size_t len) {
     return h;
 }
 
-inline bool d2d_backup_env_enabled() {
-    return zwaan_effective_policy().recr_d2d_backup_disable == 0u;
-}
-
 } // namespace
 
 const char * recurrent_status_name(RecurrentStatus st) {
@@ -145,7 +141,7 @@ bool RecurrentStateStore::allocate_tier_buffers_locked(
         return set_err(err_out, "null buffer type for recurrent state allocation");
     }
 
-    const bool use_gpu_shadow = allow_gpu_shadow && use_gpu && cfg_.enable_tx_backups && gpu_backend_ && d2d_backup_env_enabled();
+    const bool use_gpu_shadow = allow_gpu_shadow && use_gpu && cfg_.enable_tx_backups && gpu_backend_ && d2d_backup_env_enabled_locked();
     size_t n_tensors = 0;
     for (const auto & ls : cfg_.layers) {
         if (ls.is_recurrent) {
@@ -416,7 +412,7 @@ RecurrentStatus RecurrentStateStore::allocate(
     bool has_shadow = false;
     if (!allocate_tier_buffers_locked(active_tier_, layers_, handles_, ggml_ctx_, tier_bytes_, &aerr, &has_shadow, /*allow_gpu_shadow=*/true)) {
         const bool can_retry_no_shadow =
-            active_tier_ == KvTier::Gpu && cfg_.enable_tx_backups && gpu_backend_ && d2d_backup_env_enabled() &&
+            active_tier_ == KvTier::Gpu && cfg_.enable_tx_backups && gpu_backend_ && d2d_backup_env_enabled_locked() &&
             aerr.find("overflow") == std::string::npos;
         if (!can_retry_no_shadow ||
             !allocate_tier_buffers_locked(active_tier_, layers_, handles_, ggml_ctx_, tier_bytes_, &aerr, &has_shadow, /*allow_gpu_shadow=*/false)) {

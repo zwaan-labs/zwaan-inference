@@ -17,6 +17,7 @@
 // - Checksum-verified lossless GPU<->Host physical relocation preserves state validity.
 
 #include "zwaan_buffer_pool.h"
+#include "zwaan_internal_policy_abi.h"
 #include "zwaan_paged_kv.h"
 #include "zwaan_state_compat.h"
 #include "ggml.h"
@@ -310,6 +311,9 @@ private:
         size_t        ple_row_bytes  = 0;
     };
 
+    bool d2d_backup_env_enabled_locked() const {
+        return policy_snap_.get().recr_d2d_backup_disable == 0u;
+    }
     void sync_gpu_locked() const;
     bool copy_seq_shadow_locked(int32_t seq_id, bool save_to_shadow, std::string * err_out, bool sync_ops = true);
     RecurrentStatus copy_qsa_kpool_rows_locked(
@@ -368,6 +372,7 @@ private:
     std::vector<uint8_t>         shadow_meta_scratch_;
     std::list<RecurrentStateSnapshot> checkpoints_; // LRU: front = newest
     uint64_t                     checkpoint_bytes_ = 0;
+    mutable ZwaanPolicySnapshot  policy_snap_{};
     RecurrentStats               counters_{};
 };
 

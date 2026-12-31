@@ -427,6 +427,7 @@ class NativeModel:
         n_ubatch: int = 512,
         n_seq_max: int = 1,
         n_threads: Optional[int] = None,
+        n_threads_batch: Optional[int] = None,
         kv_type: str = "f16",
         kv_offload: bool = True,
         flash_attn: bool = True,
@@ -440,9 +441,16 @@ class NativeModel:
         params.n_batch = int(n_ctx)
         params.n_ubatch = int(min(n_ubatch, n_ctx))
         params.n_seq_max = int(n_seq_max)
+        # Explicit 0 passes through to native CpuThreadPolicy auto-tuning (zwaan_qwen2_create.cpp);
+        # None preserves the conservative <=4 SDK default for backwards compatibility.
         threads = int(n_threads) if n_threads is not None else max(1, min(4, os.cpu_count() or 1))
+        if threads < 0:
+            raise ValueError(f"n_threads must be >= 0 (0 = native auto), got {threads}")
+        batch_threads = int(n_threads_batch) if n_threads_batch is not None else threads
+        if batch_threads < 0:
+            raise ValueError(f"n_threads_batch must be >= 0 (0 = native auto), got {batch_threads}")
         params.n_threads = threads
-        params.n_threads_batch = threads
+        params.n_threads_batch = batch_threads
         params.kv_offload = bool(kv_offload)
         params.flash_attn = bool(flash_attn)
         params.kv_type_k = kv_code
@@ -485,6 +493,7 @@ class NativeModel:
         max_tokens: int = 64,
         n_ctx: int = 2048,
         n_threads: Optional[int] = None,
+        n_threads_batch: Optional[int] = None,
         kv_type: str = "f16",
         add_special: bool = True,
         parse_special: bool = False,
@@ -497,6 +506,7 @@ class NativeModel:
         with self.create_context(
             n_ctx=max(n_ctx, len(tokens) + max_tokens + 64),
             n_threads=n_threads,
+            n_threads_batch=n_threads_batch,
             kv_type=kv_type,
         ) as ctx:
             yield from ctx.generate_tokens_stream(tokens, max_tokens=max_tokens, sampling=sampling)
@@ -508,6 +518,7 @@ class NativeModel:
         max_tokens: int = 64,
         n_ctx: int = 2048,
         n_threads: Optional[int] = None,
+        n_threads_batch: Optional[int] = None,
         kv_type: str = "f16",
         add_special: bool = True,
         parse_special: bool = False,
@@ -520,6 +531,7 @@ class NativeModel:
                 max_tokens=max_tokens,
                 n_ctx=n_ctx,
                 n_threads=n_threads,
+                n_threads_batch=n_threads_batch,
                 kv_type=kv_type,
                 add_special=add_special,
                 parse_special=parse_special,

@@ -363,11 +363,72 @@ def _cuda_soname_sort_key(path: Path, lib_base: str) -> Tuple[int, ...]:
     return ver if ver is not None else (0,)
 
 
+_DEFAULT_CUDA_CACHE_MAXSIZE = "1073741824"  # 1 GiB prevents 256 MiB default evicting ~90 MiB SM75 JIT caches.
+
+
+def _default_cuda_cache_path() -> Optional[Path]:
+    explicit = os.environ.get("CUDA_CACHE_PATH", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    if _IS_WINDOWS:
+        appdata = os.environ.get("APPDATA", "").strip()
+        return (Path(appdata) / "NVIDIA" / "ComputeCache") if appdata else None
+    home = os.environ.get("HOME", "").strip()
+    return (Path(home) / ".nv" / "ComputeCache") if home else None
+
+
+def cuda_jit_cache_status(cache_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Inspect persistent CUDA PTX JIT cache configuration without waking or initializing any GPU."""
+    disabled = os.environ.get("CUDA_CACHE_DISABLE", "").strip() == "1"
+    target = _default_cuda_cache_path() if cache_path is None else Path(cache_path)
+    maxsize_raw = os.environ.get("CUDA_CACHE_MAXSIZE", "").strip()
+    maxsize_bytes: Optional[int]
+    if maxsize_raw.isdigit():
+        maxsize_bytes = int(maxsize_raw)
+    else:
+        maxsize_bytes = None
+
+    existing_files = 0
+    existing_bytes = 0
+    if target is not None and target.is_dir():
+        for item in target.rglob("*"):
+            if item.is_file():
+                existing_files += 1
+                try:
+                    existing_bytes += item.stat().st_size
+                except OSError:
+                    continue
+
+    return {
+        "disabled": disabled,
+        "cache_path": str(target) if target is not None else None,
+        "cache_maxsize_bytes": maxsize_bytes,
+        "existing_files": existing_files,
+        "existing_bytes": existing_bytes,
+        "default_applied": os.environ.get("CUDA_CACHE_MAXSIZE", "").strip() == _DEFAULT_CUDA_CACHE_MAXSIZE,
+    }
+
+
+def _apply_cuda_jit_cache_defaults(plugin_dirs: Sequence[Path]) -> bool:
+    """Apply a safe 1 GiB default CUDA_CACHE_MAXSIZE when a CUDA plugin is present and unset."""
+    if not plugin_dirs:
+        return False
+    if os.environ.get("CUDA_CACHE_DISABLE", "").strip() == "1":
+        return False
+    if os.environ.get("ZWAAN_NO_CUDA_CACHE_DEFAULTS", "").strip() == "1":
+        return False
+    if os.environ.get("CUDA_CACHE_MAXSIZE", "").strip():
+        return False
+    os.environ.setdefault("CUDA_CACHE_MAXSIZE", _DEFAULT_CUDA_CACHE_MAXSIZE)
+    return os.environ.get("CUDA_CACHE_MAXSIZE") == _DEFAULT_CUDA_CACHE_MAXSIZE
+
+
 def _preload_optional_cuda_runtime(lib_dir: Path) -> None:
     """Best-effort preload of user-installed NVIDIA CUDA runtime libraries when ggml-cuda is present."""
     plugin_dirs = _cuda_plugin_lib_dirs(lib_dir)
     if not plugin_dirs:
         return
+    _apply_cuda_jit_cache_defaults(plugin_dirs)
     if _IS_WINDOWS:
         search_dirs = _discover_cuda_runtime_dirs()
         for d in search_dirs:

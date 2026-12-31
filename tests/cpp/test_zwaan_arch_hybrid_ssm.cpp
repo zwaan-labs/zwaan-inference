@@ -10,6 +10,7 @@
 #include "zwaan_backend_loader.h"
 #include "zwaan_buffer_pool.h"
 #include "zwaan_gguf_loader.h"
+#include "zwaan_hybrid_ops.h"
 #include "zwaan_recurrent_state.h"
 #include "zwaan_ssm_ops.h"
 #include "ggml.h"
@@ -830,6 +831,83 @@ int main() {
         check(!resolve_trunk_layers(m, n, err), "block_count=0 rejected");
         m.block_count = 513;
         check(!resolve_trunk_layers(m, n, err), "block_count>512 rejected");
+    }
+
+    // 15. OPT-08: HyperConn fused ggml_dsv4_hc_pre_gated / ggml_dsv4_hc_post parity + fusion pattern check
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool fused_di = (mode == 1);
+        constexpr int64_t n_embd = 8, hc = 4, nt = 3, n_lo = 6;
+        TensorBag tb;
+        ggml_tensor * x      = tb.add3d(n_embd, hc, nt);
+        ggml_tensor * w_norm = tb.add1d(n_embd * hc);
+        ggml_tensor * w_down = fused_di ? nullptr : tb.add2d(n_embd * hc, n_lo);
+        ggml_tensor * w_inj  = fused_di ? nullptr : tb.add2d(n_embd * hc, hc);
+        ggml_tensor * w_di   = fused_di ? tb.add2d(n_embd * hc, n_lo + hc) : nullptr;
+        ggml_tensor * w_up   = tb.add2d(n_lo, n_embd * hc);
+        ggml_tensor * blk    = tb.add2d(n_embd, nt);
+        ggml_backend_t cpu = cpu_be();
+        tb.finalize();
+
+        ggml_init_params gp{16ULL << 20, nullptr, true};
+        ggml_context * gctx = ggml_init(gp);
+        ggml_cgraph * gf = ggml_new_graph(gctx);
+        auto mix = hybrid::build_hc_mix(gctx, x, w_norm, w_down, w_up, w_inj, w_di, n_embd, hc, 1e-5f, 0);
+        ggml_set_output(mix.mixed);
+        ggml_set_output(mix.inject);
+        ggml_build_forward_expand(gf, mix.mixed);
+        ggml_tensor * out = hybrid::build_hc_combine(gctx, x, blk, mix.inject, n_embd, hc, 0);
+        ggml_set_output(out);
+        ggml_build_forward_expand(gf, out);
+
+        bool saw_pre = false, saw_post_pat = false;
+        const int n_nodes = ggml_graph_n_nodes(gf);
+        for (int i = 0; i < n_nodes; ++i) {
+            const ggml_tensor * nd = ggml_graph_node(gf, i);
+            if (nd->op == GGML_OP_DSV4_HC_PRE) { saw_pre = true; }
+            if (i + 3 < n_nodes) {
+                const ggml_tensor * n1 = ggml_graph_node(gf, i + 1);
+                const ggml_tensor * n2 = ggml_graph_node(gf, i + 2);
+                const ggml_tensor * n3 = ggml_graph_node(gf, i + 3);
+                if (nd->op == GGML_OP_SCALE &&
+                    n1->op == GGML_OP_UNARY && ggml_get_unary_op(n1) == GGML_UNARY_OP_SIGMOID &&
+                    n2->op == GGML_OP_SCALE &&
+                    n3->op == GGML_OP_DSV4_HC_POST) {
+                    saw_post_pat = true;
+                }
+            }
+        }
+        check(saw_pre, fused_di ? "opt08 hc_mix fused_di uses GGML_OP_DSV4_HC_PRE" : "opt08 hc_mix split uses GGML_OP_DSV4_HC_PRE");
+        check(saw_post_pat, fused_di ? "opt08 hc_combine fused_di emits hc_post_gate pattern" : "opt08 hc_combine split emits hc_post_gate pattern");
+
+        ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
+        check(ggml_gallocr_alloc_graph(ga, gf) && ggml_backend_graph_compute(cpu, gf) == GGML_STATUS_SUCCESS,
+              fused_di ? "opt08 fused_di graph compute" : "opt08 split graph compute");
+        std::vector<float> got_mix(n_embd * nt), got_out(n_embd * hc * nt);
+        ggml_backend_tensor_get(mix.mixed, got_mix.data(), 0, got_mix.size() * sizeof(float));
+        ggml_backend_tensor_get(out, got_out.data(), 0, got_out.size() * sizeof(float));
+        std::vector<float> inj_v(hc * nt), blk_v(n_embd * nt), x_v(n_embd * hc * nt), ref_out(n_embd * hc * nt);
+        for (int64_t t = 0; t < nt; ++t) {
+            ggml_backend_tensor_get(
+                mix.inject,
+                inj_v.data() + static_cast<size_t>(t * hc),
+                static_cast<size_t>(t) * mix.inject->nb[1],
+                static_cast<size_t>(hc) * sizeof(float));
+        }
+        ggml_backend_tensor_get(blk, blk_v.data(), 0, blk_v.size() * sizeof(float));
+        ggml_backend_tensor_get(x, x_v.data(), 0, x_v.size() * sizeof(float));
+        for (int64_t t = 0; t < nt; ++t) {
+            for (int64_t h = 0; h < hc; ++h) {
+                const float w = 2.0f / (1.0f + std::exp(-inj_v[static_cast<size_t>(t * hc + h)]));
+                for (int64_t i = 0; i < n_embd; ++i) {
+                    const size_t idx = static_cast<size_t>((t * hc + h) * n_embd + i);
+                    ref_out[idx] = x_v[idx] + blk_v[static_cast<size_t>(t * n_embd + i)] * w;
+                }
+            }
+        }
+        check(all_finite_nonzero(got_mix) && max_abs_diff(got_out, ref_out) < 1e-5f,
+              fused_di ? "opt08 fused_di parity < 1e-5" : "opt08 split parity < 1e-5");
+        ggml_gallocr_free(ga);
+        ggml_free(gctx);
     }
 
     std::printf("[z10f_hybrid_ssm] pass=%d fail=%d\n", g_pass, g_fail);

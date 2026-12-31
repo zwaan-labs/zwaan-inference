@@ -411,8 +411,8 @@ ggml_tensor * MoESplitHybridExecutor::build_layer_pre_moe(
     if (arch.moe.weights_scale != 0.0f && arch.moe.weights_scale != 1.0f) {
         w2 = ggml_scale(ctx, w2, arch.moe.weights_scale);
     }
-    emit_io_copy(ctx, gf, sel, io_topk_);
     emit_io_copy(ctx, gf, w2,  io_weights_);
+    emit_io_copy(ctx, gf, sel, io_topk_);
     return res_after;
 }
 

@@ -172,63 +172,63 @@ ggml_tensor * build_dense_layer_attn(
         Qcur = build_qk_norm(ctx, Qcur, lw.attn_q_norm, qk_norm_kind, arch.norm_eps,
                              hd_k, n_head_l, cur_n_rows, lw.attn_q_norm_b, arch.qk_norm_no_weight);
         set_indexed_name(Qcur, "Qcur_normed", layer_idx);
-        if (has_kv_l) {
-            Kcur = build_qk_norm(ctx, Kcur, lw.attn_k_norm, qk_norm_kind, arch.norm_eps,
-                                 hd_k, hkv_l, cur_n_rows, lw.attn_k_norm_b, arch.qk_norm_no_weight);
-            set_indexed_name(Kcur, "Kcur_normed", layer_idx);
-        }
     }
-    if (has_kv_l && arch.v_unscaled_rms_norm) {
-        Vcur = ggml_reshape_3d(ctx, Vcur, hd_v, hkv_l, cur_n_rows);
-        Vcur = ggml_rms_norm(ctx, Vcur, arch.norm_eps);
-        set_indexed_name(Vcur, "Vcur_normed", layer_idx);
-    }
-
     if (use_rope_l) {
         Qcur = build_rope(ctx, Qcur, cur_pos, eff_rope_factors, arch.rope_mode,
                           rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale,
                           nullptr, &arch.rope_scaling);
-        if (has_kv_l) {
-            Kcur = build_rope(ctx, Kcur, cur_pos, eff_rope_factors, arch.rope_mode,
-                              rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale,
-                              nullptr, &arch.rope_scaling);
-        }
     }
     if (inp_attn_scale && (!arch.swa_chunked || !use_rope_l)) {
         Qcur = ggml_mul(ctx, Qcur, inp_attn_scale);
         set_indexed_name(Qcur, "Qcur_attn_temp_scaled", layer_idx);
     }
     set_indexed_name(Qcur, "Qcur", layer_idx);
-    if (has_kv_l) {
-        set_indexed_name(Kcur, "Kcur", layer_idx);
-        set_indexed_name(Vcur, "Vcur", layer_idx);
-    }
-
     if (apply_qk_norm && arch.qk_norm_after_rope) {
         Qcur = build_qk_norm(ctx, Qcur, lw.attn_q_norm, qk_norm_kind, arch.norm_eps,
                              hd_k, n_head_l, cur_n_rows, lw.attn_q_norm_b, arch.qk_norm_no_weight);
         set_indexed_name(Qcur, "Qcur_normed", layer_idx);
-        if (has_kv_l) {
-            Kcur = build_qk_norm(ctx, Kcur, lw.attn_k_norm, qk_norm_kind, arch.norm_eps,
-                                 hd_k, hkv_l, cur_n_rows, lw.attn_k_norm_b, arch.qk_norm_no_weight);
-            set_indexed_name(Kcur, "Kcur_normed", layer_idx);
-        }
     }
-
     if (arch.prescale_q) {
         Qcur = ggml_scale(ctx, Qcur, attn_scale);
     }
     if (k_rot) {
         Qcur = apply_hadamard_rot(ctx, Qcur, k_rot);
-        if (has_kv_l) { Kcur = apply_hadamard_rot(ctx, Kcur, k_rot); }
     }
-    if (has_kv_l && v_rot) {
-        Vcur = apply_hadamard_rot(ctx, Vcur, v_rot);
-    }
+
     if (has_kv_l) {
+        // Keep K norm->mul->rope->view->set_rows contiguous for GGML CUDA fusion matching (OPT-10).
+        if (apply_qk_norm && !arch.qk_norm_after_rope) {
+            Kcur = build_qk_norm(ctx, Kcur, lw.attn_k_norm, qk_norm_kind, arch.norm_eps,
+                                 hd_k, hkv_l, cur_n_rows, lw.attn_k_norm_b, arch.qk_norm_no_weight);
+            set_indexed_name(Kcur, "Kcur_normed", layer_idx);
+        }
+        if (use_rope_l) {
+            Kcur = build_rope(ctx, Kcur, cur_pos, eff_rope_factors, arch.rope_mode,
+                              rope_dim, arch.n_ctx_train, rope_base, arch.rope_freq_scale,
+                              nullptr, &arch.rope_scaling);
+        }
+        set_indexed_name(Kcur, "Kcur", layer_idx);
+        if (apply_qk_norm && arch.qk_norm_after_rope) {
+            Kcur = build_qk_norm(ctx, Kcur, lw.attn_k_norm, qk_norm_kind, arch.norm_eps,
+                                 hd_k, hkv_l, cur_n_rows, lw.attn_k_norm_b, arch.qk_norm_no_weight);
+            set_indexed_name(Kcur, "Kcur_normed", layer_idx);
+        }
+        if (k_rot) {
+            Kcur = apply_hadamard_rot(ctx, Kcur, k_rot);
+        }
         ggml_tensor * k_flat = ggml_view_2d(ctx, Kcur, hd_k * hkv_l, cur_n_rows, Kcur->nb[2], 0);
-        ggml_tensor * v_flat = ggml_reshape_2d(ctx, Vcur, hd_v * hkv_l, cur_n_rows);
         ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_k_dst, k_flat, layer_kv_idxs));
+
+        if (arch.v_unscaled_rms_norm) {
+            Vcur = ggml_reshape_3d(ctx, Vcur, hd_v, hkv_l, cur_n_rows);
+            Vcur = ggml_rms_norm(ctx, Vcur, arch.norm_eps);
+            set_indexed_name(Vcur, "Vcur_normed", layer_idx);
+        }
+        set_indexed_name(Vcur, "Vcur", layer_idx);
+        if (v_rot) {
+            Vcur = apply_hadamard_rot(ctx, Vcur, v_rot);
+        }
+        ggml_tensor * v_flat = ggml_reshape_2d(ctx, Vcur, hd_v * hkv_l, cur_n_rows);
         ggml_build_forward_expand(gf, ggml_set_rows(ctx, kv_v_dst, v_flat, layer_kv_idxs));
     }
 
@@ -508,8 +508,9 @@ ggml_tensor * build_moe_ffn(
         weights = ggml_scale(ctx, weights, moe.weights_scale);
     }
     set_indexed_name(weights, "ffn_moe_weights", layer_idx);
-    ggml_build_forward_expand(gf, selected_experts);
+    // Expand weights before selected_experts so argsort->view->get_rows->...->weights stays contiguous for topk_moe fusion (OPT-07).
     ggml_build_forward_expand(gf, weights);
+    ggml_build_forward_expand(gf, selected_experts);
     ggml_build_forward_expand(gf, cur);
 
     // 3. Routed expert projections via ggml_mul_mat_id / ggml_mul_mat_id_ext

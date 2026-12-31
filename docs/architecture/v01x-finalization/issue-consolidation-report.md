@@ -64,7 +64,7 @@
 | `#37` | Quality / Correctness | `Q4_0` KV `PPL 774.173` collapse on `qwen2.5-q4_k_m` SM86 `FA=1` + `bitnet` SM75 retest / `Z10B-35`. |
 | `#39` | Incomplete Mandatory AC | `tools/bench/state_reuse_and_benny_suite.py` lacks hybrid/recurrent long-context state-reuse arms (zero `hybrid`/`recurrent` hits on `origin/main`). |
 | `#41` | Packaging / Distribution | PEP 503 `--find-links` multi-arch (`75-real` Turing) wheel publishing & `GGML_CPU_ALL_VARIANTS=ON` evaluation. |
-| `#43` | Legacy Retirement (`G5`) | `argus_cache/csrc/`, `argus.patch`, `llama_ref_*`, and CI reference jobs still exist (`L1–L2` pending). |
+| `#43` | Legacy Retirement (`G5`) | `L1–L2` merged in PR `#136` (`3c184b1`, `-21,456` LOC, 45 files removed, Vulkan/ROCm on `ggml_substrate`, unmodified `llama.cpp 1579b02` oracle); **`L3–L4` (`--engine subprocess` and `ARGUS_*` env/CLI fallbacks) remain open**. |
 | `#44` | Unresolved Speculative / Research | `save_recurrent_snapshot` `xfer_us` (`2120–2714 ms` MTP), `AUTO` fallback horizon, `editing k=1`/`nl k=4` divergences, structured outputs / distributed scope. |
 | `#45` | Operational Readiness | Long-duration serving soak, `Z10B-27` HTTP `isolation_domain`, daemon/auth hardening (`Z10B-13`). |
 | `#68` | Config Defect | `DEFAULT_KV_CACHE_TYPE = "q4_0"` still active in `rust/crates/zwaan-core/src/config/mod.rs:56` (`L4` schema-v4 cutoff pending). |
@@ -75,9 +75,12 @@
 
 ---
 
-## 6. Post-Audit Open-Issue Reconciliation (`2026-12-30`)
+## 6. Post-Audit Open-Issue Reconciliation (`2026-12-31`)
 
-- **Newly opened after `bbc7204` baseline:** **`#134`** — `test(native): resolve 6 pre-existing CPU assertion failures in test_zwaan_spec_ngram, test_zwaan_z43_moe_qsa, and test_zwaan_spec_mtp`. Classified as **Active Non-Blocking `v0.1.x` Technical Debt (`OPEN`)**; tolerances must not be relaxed before root-causing sub-`5e-7` `FA=OFF` drift (`n-gram`, `QSA`) and canonical hidden-capture row slicing (`MTP`).
-- **Closed in PR `#131` (`7f81b36ba4337a551b125800c62fca82f8624049`):** **`#29`**, **`#126`**, and **`#129`** (`completed`, Project `#2` `Status = Done`), bringing open issues from `16` down to **`13`** prior to PR `#139`.
-- **Count reconciliation:** `13` open issues prior to PR `#139` (`[18, 30, 34, 37, 39, 41, 43, 44, 45, 68, 127, 128, 134]`); closing **`#128`** (model-wide `n_cpu_moe` comment/docstring aligned) and **`#39`** (hybrid/recurrent state-reuse arms & compatibility matrix added; physical GPU sweep tracked `NOT TESTED` in `docs/hardware/compatibility.md`) after PR `#139` merge leaves **`11` open issues**:
-  `#18, #30, #34, #37, #41, #43, #44, #45, #68, #127, #134`.
+- **Closed in PR `#131` (`7f81b36ba4337a551b125800c62fca82f8624049`):** **`#29`**, **`#126`**, and **`#129`** (`completed`, Project `#2` `Status = Done`), bringing open issues from `16` down to `13`.
+- **Closed in PR `#139` (`02af893`):** **`#128`** (model-wide `n_cpu_moe` comment/docstring aligned) and **`#39`** (hybrid/recurrent state-reuse arms & compatibility matrix added; physical GPU sweep tracked `NOT TESTED` in `docs/hardware/compatibility.md`), bringing open issues from `13` down to `11`.
+- **Optimization merge PR `#140` (`dd99fa5`, `7972a16`):** `O3` canonical Rust DDR curve bridge and `O5` split-decode zero-alloc / `paged_delta` mask fast path (`23/23` CI green; GPU A/B `NOT TESTED`).
+- **Closed in PR `#141` (`9871c9e`, `14d9eff`, `d9e842c`):** **`#134`** (`completed`, Project `#2` `Status = Done`) — all 6 original CPU failures resolved with zero tolerance relaxation (`test_zwaan_spec_mtp:431,433,520` invalid test assumptions vs canonical full-prompt hidden capture; `test_zwaan_spec_ngram:792` & `test_zwaan_z43_moe_qsa:569,628` `Z77-FAOFF-01` `1–2 ULP` drift while `FlashAttn` is `0x0p+0` bit-exact; zero shared mechanism with `#127`). **`#127`** remains **`OPEN` (`Testing`)** with `Qwen2Runner::reset()` `hidden_capture_bufs_` cleared and `test_zwaan_reset_determinism` (`86/0` Release + ASan/UBSan + `23/23` CI) pending physical T4 exit gates (`order_fresh_512_ec_off`, `n1_cand_replay_eng`).
+- **PR C updates (Phase 2–4):** **`#34`** gains default `1 GiB` `CUDA_CACHE_MAXSIZE` + `cuda_jit_cache_status()` + `cuda_startup_diag.py` `phase_attribution` / `plugin_so` fix (no native SM75 SASS claimed; `#34` and `#41` remain `OPEN`). **`O9`** adds `n_threads_batch` and explicit `0` auto passthrough in `zwaan/native.py`. **`#68`** runtime/CLI gaps are already resolved on `main`; retiring `DEFAULT_KV_CACHE_TYPE = "q4_0"` stays deferred to schema-v4 (`L4`). **`#43`** has `L1–L2` merged (`3c184b1`) with `L3–L4` remaining open. Consolidated validation plan extended with **`capitaharlock`'s** `2K/8K/16K/(32K)` + `64` gen T4 long-context matrix (`PREPARED / NOT LAUNCHED`).
+- **Final live open-issue count: `10` open issues** (`closed_not_done=[]`, `open_marked_done=[]`):
+  `#18, #30, #34, #37, #41, #43, #44, #45, #68, #127`.

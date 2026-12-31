@@ -106,6 +106,7 @@ jobs:
           git -C ggml-substrate checkout -q FETCH_HEAD
           rm -rf ggml-substrate/src ggml-substrate/include ggml-substrate/common ggml-substrate/tools ggml-substrate/examples
       - name: Compile-check native GGML ROCm/HIP plugin gfx942;gfx1100 (compile-only; runtime HW NOT TESTED here)
+        shell: bash
         env:
           ROCM_PATH: /opt/rocm
         run: |

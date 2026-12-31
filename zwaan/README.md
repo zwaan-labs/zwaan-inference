@@ -10,7 +10,7 @@ Provides the stdlib-only Python API and CLI launchers bundled in the `zwaan-infe
 
 ## Main Submodules
 
-- **`__init__.py`** — Public package exports and version (`0.1.1a1`).
+- **`__init__.py`** — Public package exports and version (`0.1.2`).
 - **`native.py`** — High-level `NativeEngine`, model/context lifecycle, and `SamplingParams`.
 - **`_native_abi.py`** — `ctypes` bindings for [`include/zwaan_engine.h`](../include/zwaan_engine.h).
 - **`_ext_ffi.py`** — Optional `ctypes` bindings for `libzwaan_native_ext`.

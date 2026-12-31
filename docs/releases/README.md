@@ -2,13 +2,14 @@
 
 Chronological index of Zwaan Inference pre-release notes. Historical release records in this directory are kept unmodified. For the consolidated changelog, see [`CHANGELOG.md`](../../CHANGELOG.md).
 
-## Current Pre-Release Line (`v0.1.1`)
+## Current Stable Release (`v0.1.2`)
 
-`v0.1.0-alpha.2` was intentionally published as a normal release to preserve a historical baseline, so GitHub's `/releases/latest` resolves there until **`v0.1.2`** (planned first stable release; see [`../architecture/v01x-finalization/README.md`](../architecture/v01x-finalization/README.md)) is published.
+`v0.1.2` is the first stable release (superseding `v0.1.0-alpha.2` as GitHub `/releases/latest`; `v0.1.1-alpha.2` was intentionally skipped). All historical tags and pre-release records remain preserved unmodified.
 
 | Release | Date / Status | Summary |
 | --- | --- | --- |
-| [v0.1.1-alpha.1.md](v0.1.1-alpha.1.md) | 2026-12-30 (Latest pre-release) | Opt-in default-OFF experimental GLM Tier-B/C elastic memory on unmodified GGML `1579b02`; QST excluded (`NO-GO`) |
+| [v0.1.2.md](v0.1.2.md) | 2026-12-31 (Stable, Latest) | Decode recovery, policy snapshot hot-path fix, zero-patch GGML `1579b02` fusions, ROCm nightly Bash fix, hybrid GPU fixture fix, verified T4 gates (`overlap` default-OFF) |
+| [v0.1.1-alpha.1.md](v0.1.1-alpha.1.md) | 2026-12-30 (Pre-release) | Opt-in default-OFF experimental GLM Tier-B/C elastic memory on unmodified GGML `1579b02`; QST excluded (`NO-GO`) |
 
 ## `v0.1.0` Pre-Release Series
 

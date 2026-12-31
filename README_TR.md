@@ -49,10 +49,10 @@ Zwaan **yerel motoru** (`libllama` yok) ile değiştirilmemiş upstream **`llama
 
 ```bash
 # Yalnızca CPU yerel wheel (libllama yok, libgomp yok, Python bağımlılığı yok)
-pip install --pre "zwaan-inference==0.1.1a1"
+pip install "zwaan-inference==0.1.2"
 
-# Ayrık CUDA 12.8 eklentisi ile (zwaan-inference-cuda==0.1.1a1 ve NVIDIA CUDA 12 runtime wheel'larını kurar)
-pip install --pre "zwaan-inference[cuda]==0.1.1a1"
+# Ayrık CUDA 12.8 eklentisi ile (zwaan-inference-cuda==0.1.2 ve NVIDIA CUDA 12 runtime wheel'larını kurar)
+pip install "zwaan-inference[cuda]==0.1.2"
 
 zwaan plan --model /yol/qwen2.5-0.5b-instruct-q4_k_m.gguf
 zwaan chat --engine inprocess --engine-backend native --model /yol/qwen2.5-0.5b-instruct-q4_k_m.gguf --temp 0 --max-tokens 64 "KV önbellek sayfalama mantığını 3 cümlede açıkla."
@@ -110,7 +110,7 @@ Windows taşınabilir ZIP'leri, deneysel macOS arşivleri ve kaynaktan derleme i
 
 ## Sürümler ve Deneysel Özellikler
 
-- **Son ön sürüm:** [`v0.1.1-alpha.1`](docs/releases/v0.1.1-alpha.1.md) — [`v0.1.0-beta.6`](docs/releases/v0.1.0-beta.6.md) üzerine kurulu (`0` GGML yaması, dondurulmuş C99 ABI v1). Tüm geçmiş: [Sürüm Notları](docs/releases/README.md) · [CHANGELOG.md](CHANGELOG.md) · [Yol Haritası](docs/roadmap/README.md).
+- **Son kararlı sürüm:** [`v0.1.2`](docs/releases/v0.1.2.md) — Rust-first kontrol düzlemi ve yamasız GGML `1579b02` üzerinde yerel C++/CUDA motoru (`0` GGML yaması, dondurulmuş C99 ABI v1 `47+57`). Ölçülen Tesla T4 sonuçları (`OLMoE` `+%2,76` decode, `Qwen4-35B 2K` varsayılan `ov=0` `15.92 tok/s` vs `9.20` base; opt-in `ov=1` `24.69 tok/s`, varsayılan KAPALI) ve açık kısıtlamalar (`llama.cpp`'ye göre `~3,10×` 16K prefill açığı, `oo_pp=1` 16K'da `+5,3 GiB` host RAM artışı). Tüm geçmiş: [Sürüm Notları](docs/releases/README.md) · [CHANGELOG.md](CHANGELOG.md) · [Yol Haritası](docs/roadmap/README.md).
 - **Opt-in deneysel (varsayılan KAPALI):**
   - **GLM Tier-B/C Elastic Memory ([ZAEF](docs/research/zaef/README.md)):** `enable_glm_elastic=true` veya `ZWAAN_GLM_ELASTIC=1` ile açılır. Yalnızca Tesla T4'te doğrulandı; ödünleşimler açıkça kayıtlıdır (`driver_vram_returned_bytes = 0`, `n_ctx=512`'de `+46,0 MiB` tepe VRAM, OLMoE probunda `-%10,3` committed tok/s). Performans artışı iddia edilmez.
   - **Diğer opt-in seçenekler (varsayılan KAPALI):** MoE uzman önbelleği (`ZWAAN_EXPERT_CACHE_MODE=lfu|static`), uyarlanabilir spekülatif çözümleme ([`include/zwaan_spec.h`](include/zwaan_spec.h) içindeki opsiyonel C uzantı ABI'sinde `ZWAAN_SPEC_MODE_AUTO` veya `ZWAAN_SPEC_MODE_FORCE` ile), `ZWAAN_CPU_REPACK`, `Q4_0` KV önbelleği ve `ZWAAN_ENABLE_IO_URING`. Bkz. [Yapılandırma](docs/configuration/README.md).

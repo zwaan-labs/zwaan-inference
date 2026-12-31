@@ -8,15 +8,15 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1-alpha.1"
+version = "0.1.2"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/zwaan-labs/zwaan-inference"
 authors = ["Muhammed Emin Çelik"]
 
 [workspace.dependencies]
-zwaan-engine-core = { path = "crates/zwaan-engine-core", version = "0.1.1-alpha.1" }
-zwaan-core = { path = "crates/zwaan-core", version = "0.1.1-alpha.1" }
+zwaan-engine-core = { path = "crates/zwaan-engine-core", version = "0.1.2" }
+zwaan-core = { path = "crates/zwaan-core", version = "0.1.2" }
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"

@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Security fixes are applied to the active `0.1.1` pre-release line (currently `0.1.1-alpha.1` / PyPI `0.1.1a1`) and the latest tagged release on `main` (prior baseline: `0.1.0-beta.6` / PyPI `0.1.0b6`). Legacy ARGUS `v0.5.0`–`v2.6.0` tags are archived and unsupported.
+Security fixes are applied to the active `0.1.2` stable release line (PyPI `0.1.2`) and `main` (prior pre-releases: `0.1.1-alpha.1` / `0.1.1a1`, `0.1.0-beta.6` / `0.1.0b6`). Legacy ARGUS `v0.5.0`–`v2.6.0` tags are archived and unsupported.
 
 | Version | Supported |
 | --- | --- |
-| `0.1.1-alpha.1` (PyPI `0.1.1a1`) / `main` | Yes |
-| `0.1.0-beta.6` (PyPI `0.1.0b6`) | Security backports (upgrade recommended) |
+| `0.1.2` (PyPI `0.1.2`) / `main` | Yes |
+| `0.1.1-alpha.1` (PyPI `0.1.1a1`) / `0.1.0-beta.6` (PyPI `0.1.0b6`) | Security backports (upgrade recommended) |
 | Earlier `v0.1.0-*` pre-releases | Best-effort (upgrade recommended) |
 | Legacy ARGUS `v0.5.0`–`v2.6.0` | No (archived) |
 

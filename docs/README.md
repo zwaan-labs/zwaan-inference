@@ -1,6 +1,6 @@
 # Zwaan Inference Documentation
 
-Central index for Zwaan Inference (`v0.1.1-alpha.1` pre-release). Zwaan combines a Rust control plane, a native zero-`libllama` C++/CUDA execution engine over unmodified GGML `1579b02`, a frozen C99 ABI v1 (`47` core symbols + `57` optional extension symbols), and a stdlib-only Python SDK.
+Central index for Zwaan Inference (`v0.1.2` stable release). Zwaan combines a Rust control plane, a native zero-`libllama` C++/CUDA execution engine over unmodified GGML `1579b02`, a frozen C99 ABI v1 (`47` core symbols + `57` optional extension symbols), and a stdlib-only Python SDK.
 
 ## Start by Role
 
@@ -26,7 +26,7 @@ Central index for Zwaan Inference (`v0.1.1-alpha.1` pre-release). Zwaan combines
 | **Deployment** | [deployment/README.md](deployment/README.md) | Release artifacts, systemd service, Docker recipes, headless bootstrap, and security |
 | **Development & Contributing** | [development/README.md](development/README.md) | Testing guides, contributor policies, security audits, and sprint records |
 | **Research & ZAEF** | [research/README.md](research/README.md) | ZAEF (GLM opt-in, QST NO-GO), Z10-A audits, GGML defect notes, and empirical verdicts |
-| **Release Notes** | [releases/README.md](releases/README.md) | Chronological pre-release notes (`v0.1.0-alpha.1` through `v0.1.1-alpha.1`) |
+| **Release Notes** | [releases/README.md](releases/README.md) | Release notes (`v0.1.0-alpha.1` through `v0.1.2` stable) |
 | **Roadmap** | [roadmap/README.md](roadmap/README.md) | Release strategy, active backlog, and sprint/audit plans |
 
 ## Component READMEs

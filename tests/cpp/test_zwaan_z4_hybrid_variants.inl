@@ -334,7 +334,7 @@ void test_e1_d2d_shadow_fault_injection(ggml_backend_dev_t gpu_dev, bool use_gpu
 
     HybridFixtureSpec hs;
     hs.arch = "qwen35"; hs.n_layers = 4; hs.n_embd = 64; hs.n_ff = 128;
-    hs.n_head = 2; hs.n_head_kv = 1; hs.head_dim = 32; hs.rope_dim = 32;
+    hs.n_head = 2; hs.n_head_kv = 1; hs.head_dim = 64; hs.rope_dim = 64;
     hs.ssm_state_size = 16; hs.ssm_n_group = 1; hs.ssm_dt_rank = 1; hs.n_ctx = 128;
     const std::string fp = tmp_dir().file("e1_fault_qwen35.gguf");
     write_hybrid_gguf(hs, fp);
@@ -470,7 +470,7 @@ void test_hybrid_multiseq_migration_scope(ggml_backend_dev_t gpu_dev, bool use_g
     if (!use_gpu || !gpu_dev) { return; }
     HybridFixtureSpec hs;
     hs.arch = "qwen35"; hs.n_layers = 4; hs.n_embd = 64; hs.n_ff = 128;
-    hs.n_head = 2; hs.n_head_kv = 1; hs.head_dim = 32; hs.rope_dim = 32;
+    hs.n_head = 2; hs.n_head_kv = 1; hs.head_dim = 64; hs.rope_dim = 64;
     hs.ssm_state_size = 16; hs.ssm_n_group = 1; hs.ssm_dt_rank = 1; hs.n_ctx = 128;
     const std::string fp = tmp_dir().file("mig_scope_qwen35.gguf");
     write_hybrid_gguf(hs, fp);

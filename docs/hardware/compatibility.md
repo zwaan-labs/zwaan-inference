@@ -89,6 +89,11 @@ Tracked here per project Issue Closure Policy (`2026-12-30`) after retiring hard
 | FerrousLLM Linux/Windows runtime comparison (`src/tiered.rs`) | `#72` | `NOT TESTED` | Static source study complete; Win32-only loader |
 | Long-context (2K–64K) dense & hybrid recurrent state-reuse benchmark sweep | `#39` | `NOT TESTED` | Harness self-test and unit tests verified (`tools/bench/state_reuse_and_benny_suite.py`); physical GPU sweep pending combined campaign |
 | Split-tier pinned-host alias (`cpu_pin_alias_buf_`), async prefill H2D streams, and pre-bound `gallocr` skip (`O6–O7`) | PR `#138` | `NOT TESTED` | CPU parity, negative allowlist/cancel/teardown checks, and 3/3 ASan+UBSan verified; physical CUDA/HIP/Metal/Vulkan `compute-sanitizer` (`memcheck`/`initcheck`) pending combined campaign |
+| `O3` Rust DDR curve bridge | PR `#140` (`dd99fa5`) | `NOT TESTED` | CPU unit test + 23/23 CI verified; GPU host cold `context_create_ms` queued in `docs/validation/v01x-consolidated-gpu-validation-plan.md` Scope 4 `Exp 3` |
+| `O5` split-decode `paged_delta` | PR `#140` (`7972a16`) | `NOT TESTED` | CPU parity verified (`test_zwaan_o3_o5_perf`, 23/23 CI); physical GPU split-decode queued Scope 4 `Exp 4` |
+| `#127` `Qwen4-35B` `ec=off` reset isolation & `english-ref` replay | `#127`, PR `#141` (`d9e842c`) | `NOT TESTED` | `reset()` `hidden_capture_bufs_` hardened (`test_zwaan_reset_determinism` `86/0`, 23/23 CI); remaining T4 exit gates (`order_fresh_512_ec_off`, `n1_cand_replay_eng`) queued Scope 1 |
+| `#34` clean-wheel SM75 JIT cache persistence | `#34` | `NOT TESTED` | `CUDA_CACHE_MAXSIZE=1 GiB` default unit-tested; clean-wheel 2-model T4 run queued Scope 3 |
+| Long-context `Qwen4-35B-A3B UD-Q4_K_M` `2K/8K/16K/(32K)` + `64` gen T4 matrix (`capitaharlock`, Hugging Face) | Scope 8 validation plan | `NOT TESTED` | Protocol prepared in `docs/validation/v01x-consolidated-gpu-validation-plan.md` (not launched); physical T4 run pending maintainer approval |
 
 ## Reporting Your Hardware (Zero Telemetry)
 

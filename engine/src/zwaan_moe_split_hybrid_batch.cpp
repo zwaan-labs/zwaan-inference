@@ -814,7 +814,8 @@ HybridSplitBatchResult MoESplitHybridExecutor::run_batch(const HybridSplitBatchI
         }
 
         if (!bs.uniq_acq.empty()) {
-            cache_->release_acquired_slots(bs.uniq_acq.data(), static_cast<int32_t>(bs.uniq_acq.size()), nullptr, inp.step_id, true);
+            // In serial mode (!overlap_cpu_gpu_), GPU branch was already synchronized above (OPT-17).
+            cache_->release_acquired_slots(bs.uniq_acq.data(), static_cast<int32_t>(bs.uniq_acq.size()), nullptr, inp.step_id, overlap_cpu_gpu_);
             bs.uniq_acq.clear();
         }
         if (launched_gpu_branch && overlap_cpu_gpu_) { ggml_backend_synchronize(gpu_backend_); step_syncs++; }

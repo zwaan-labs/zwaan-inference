@@ -795,8 +795,9 @@ SplitDecodeStepResult MoESplitDecodeExecutor::run_token(
         if (tp) { timers_.cpu_miss_us += tcpu_dt; }
 
         // Release refcounts using global slot IDs (not group-local arena indices!).
+        // In serial mode (!overlap_cpu_gpu_), GPU branch was already synchronized above (OPT-17).
         if (pending_hit_slots > 0) {
-            cache_->release_acquired_slots(global_hit_slots, pending_hit_slots, nullptr, step_id, /*gpu_work_submitted=*/true);
+            cache_->release_acquired_slots(global_hit_slots, pending_hit_slots, nullptr, step_id, /*gpu_work_submitted=*/overlap_cpu_gpu_);
             pending_hit_slots = 0;
         }
         if (lmode == 1u || lmode == 3u) {

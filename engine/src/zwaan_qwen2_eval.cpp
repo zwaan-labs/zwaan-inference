@@ -34,20 +34,23 @@ void Qwen2Runner::collect_qsa_seq_cells(
         int32_t                      n_tokens,
         std::vector<std::vector<std::pair<int32_t, int32_t>>> & out_cells) const {
     const int32_t n_seq_cap = std::max<int32_t>(1, cfg_.n_seq_max);
-    out_cells.assign(static_cast<size_t>(n_seq_cap), {});
+    if (static_cast<int32_t>(out_cells.size()) != n_seq_cap) {
+        out_cells.resize(static_cast<size_t>(n_seq_cap));
+    }
+    for (auto & dst : out_cells) { dst.clear(); }
     if (cfg_.paged_kv) {
         const uint32_t bs = pkv_.block_size();
         for (int32_t s = 0; s < n_seq_cap; ++s) {
             if (!pkv_.is_seq_active(s)) { continue; }
-            std::vector<uint32_t> slots;
-            pkv_.seq_block_slots(s, slots);
+            qsa_slots_scratch_.clear();
+            pkv_.seq_block_slots(s, qsa_slots_scratch_);
             const int32_t used = pkv_.seq_n_used(s);
             auto & dst = out_cells[static_cast<size_t>(s)];
             dst.reserve(static_cast<size_t>(std::max<int32_t>(0, used)) + static_cast<size_t>(n_tokens));
             for (int32_t p = 0; p < used; ++p) {
                 const size_t lb = static_cast<size_t>(p) / bs;
-                if (lb >= slots.size() || slots[lb] == std::numeric_limits<uint32_t>::max()) { continue; }
-                dst.emplace_back(p, static_cast<int32_t>(slots[lb] * bs + (static_cast<uint32_t>(p) % bs)));
+                if (lb >= qsa_slots_scratch_.size() || qsa_slots_scratch_[lb] == std::numeric_limits<uint32_t>::max()) { continue; }
+                dst.emplace_back(p, static_cast<int32_t>(qsa_slots_scratch_[lb] * bs + (static_cast<uint32_t>(p) % bs)));
             }
         }
     } else {
@@ -73,8 +76,11 @@ void Qwen2Runner::collect_qsa_seq_cells(
         }
         if (!replaced) { dst.emplace_back(p, c); }
     }
+    auto by_pos = [](const auto & a, const auto & b) { return a.first < b.first; };
     for (auto & dst : out_cells) {
-        std::sort(dst.begin(), dst.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+        if (!std::is_sorted(dst.begin(), dst.end(), by_pos)) {
+            std::sort(dst.begin(), dst.end(), by_pos);
+        }
     }
 }
 
@@ -279,11 +285,13 @@ ExecResult Qwen2Runner::eval_ubatch(
     }
     eval_aborted_.store(false, std::memory_order_release);
 
-    // Z6.1 B.1: cost-model-driven op_offload switching (skip prefill oo=1 switch when ExpertCache fits all experts).
+    // Z6.1 B.1 / v0.1.2: cost-model-driven op_offload switching.
+    // Allow QSA models to use op_offload=auto during prefill (n_tokens > 1) while locking single-token decode to oo=0.
     const bool ec_all_fit = expert_cache_ && expert_cache_->active() &&
                             expert_cache_->capacity() >= expert_cache_->total_model_experts() &&
                             split_exec_ && split_exec_->ready();
-    if (cfg_.op_offload_mode == OpOffloadMode::Auto && gpu_backend_ && cpu_exp_bytes_ > 0 && !qsa_active_ &&
+    const bool allow_auto_oo = !qsa_active_ || n_tokens > 1 || cur_op_offload_;
+    if (cfg_.op_offload_mode == OpOffloadMode::Auto && gpu_backend_ && cpu_exp_bytes_ > 0 && allow_auto_oo &&
         !(n_tokens > 1 && ec_all_fit)) {
         size_t free_vram = static_cast<size_t>(cached_auto_oo_free_vram_);
         size_t tot_vram  = static_cast<size_t>(cached_auto_oo_tot_vram_);
@@ -323,8 +331,12 @@ ExecResult Qwen2Runner::eval_ubatch(
         mi.currently_enabled           = cur_op_offload_ ? 1u : 0u;
         zwaan_policy_op_offload_decision_c_t dec{};
         (void) zwaan_internal_estimate_op_offload(&mi, &dec);
-        const bool dec_enable = (dec.enable_offload != 0u);
+        bool dec_enable = (dec.enable_offload != 0u);
         const char * dec_reason = dec.reason ? dec.reason : "unset";
+        if (qsa_active_ && n_tokens == 1 && dec_enable) {
+            dec_enable = false;
+            dec_reason = "qsa_decode_force_oo0";
+        }
         stats_.last_op_offload_reason = dec_reason;
         if (n_tokens > 1) {
             stats_.last_prefill_op_offload_enabled = dec_enable;
@@ -372,8 +384,7 @@ ExecResult Qwen2Runner::eval_ubatch(
     qsa::QsaKpoolPlan qsa_plan{};
     const qsa::QsaKpoolPlan * qsa_plan_ptr = nullptr;
     if (qsa_active_) {
-        std::vector<std::vector<std::pair<int32_t, int32_t>>> seq_cells;
-        collect_qsa_seq_cells(plan_seq_ids, plan_positions, plan_kv_idxs, n_tokens, seq_cells);
+        collect_qsa_seq_cells(plan_seq_ids, plan_positions, plan_kv_idxs, n_tokens, qsa_seq_cells_scratch_);
         const bool ok_kp = qsa::build_kpool_plan(
             static_cast<uint32_t>(arch.indexer.kpool),
             static_cast<uint32_t>(arch.indexer.top_k),
@@ -383,7 +394,7 @@ ExecResult Qwen2Runner::eval_ubatch(
             plan_positions.data(),
             plan_kv_idxs.data(),
             n_tokens,
-            seq_cells,
+            qsa_seq_cells_scratch_,
             use_flash_attn_ && qsa_use_li_op_,
             qsa_dirty_,
             qsa_plan);

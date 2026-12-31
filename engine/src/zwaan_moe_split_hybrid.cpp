@@ -142,6 +142,7 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
             ggml_backend_synchronize(gpu_backend_);
             step_syncs++;
         }
+        last_mask_shadow_.clear();
         if (pending_hit_slots > 0) {
             cache_->release_acquired_slots(global_hit_slots, pending_hit_slots, nullptr, inp.step_id, false);
             pending_hit_slots = 0;
@@ -202,7 +203,19 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
     ggml_backend_tensor_set_async(gpu_backend_, io_rs_read_, h_rs_read_, 0, sizeof(int32_t));
     ggml_backend_tensor_set_async(gpu_backend_, io_rs_write_, h_rs_write_, 0, sizeof(int64_t));
     if (io_mask_ && inp.mask_global && inp.mask_global_bytes > 0) {
-        ggml_backend_tensor_set_async(gpu_backend_, io_mask_, inp.mask_global, 0, inp.mask_global_bytes);
+        const auto * src = static_cast<const uint8_t *>(inp.mask_global);
+        const size_t nbytes = inp.mask_global_bytes;
+        if (rebuilt_step || last_mask_shadow_.size() != nbytes) {
+            ggml_backend_tensor_set_async(gpu_backend_, io_mask_, src, 0, nbytes);
+            last_mask_shadow_.assign(src, src + nbytes);
+        } else if (std::memcmp(last_mask_shadow_.data(), src, nbytes) != 0) {
+            size_t first = 0;
+            while (first < nbytes && last_mask_shadow_[first] == src[first]) { ++first; }
+            size_t last = nbytes;
+            while (last > first && last_mask_shadow_[last - 1] == src[last - 1]) { --last; }
+            ggml_backend_tensor_set_async(gpu_backend_, io_mask_, src + first, first, last - first);
+            std::memcpy(last_mask_shadow_.data() + first, src + first, last - first);
+        }
     }
     if (qsa_active_ && inp.qsa_plan && io_qsa_pool_cells_) {
         const auto & qp = *inp.qsa_plan;
@@ -368,7 +381,8 @@ HybridSplitStepResult MoESplitHybridExecutor::run_token(const HybridSplitStepInp
         if (tp) { split_timers_.cpu_miss_us += tcpu_dt; }
 
         if (pending_hit_slots > 0) {
-            cache_->release_acquired_slots(global_hit_slots, pending_hit_slots, nullptr, inp.step_id, true);
+            // In serial mode (!overlap_cpu_gpu_), GPU branch was already synchronized above (OPT-17).
+            cache_->release_acquired_slots(global_hit_slots, pending_hit_slots, nullptr, inp.step_id, overlap_cpu_gpu_);
             pending_hit_slots = 0;
         }
         if (lmode == 1u || lmode == 3u) {

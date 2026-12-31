@@ -218,11 +218,6 @@ ggml_tensor * build_qwen_gated_attention(
     ggml_tensor * k_cur = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.wk, cur), hd, arch.n_head_kv, n_tokens);
     ggml_tensor * v_cur = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.wv, cur), hd, arch.n_head_kv, n_tokens);
 
-    q_cur = ops::build_qk_norm(ctx, q_cur, lw.attn_q_norm, NormKind::RmsNorm, arch.norm_eps, hd, arch.n_head, n_tokens);
-    k_cur = ops::build_qk_norm(ctx, k_cur, lw.attn_k_norm, NormKind::RmsNorm, arch.norm_eps, hd, arch.n_head_kv, n_tokens);
-    ops::set_indexed_name(q_cur, "Qcur_normed", layer_idx);
-    ops::set_indexed_name(k_cur, "Kcur_normed", layer_idx);
-
     int32_t rsecs[4] = {
         static_cast<int32_t>(arch.hybrid.rope_sections[0]),
         static_cast<int32_t>(arch.hybrid.rope_sections[1]),
@@ -230,24 +225,32 @@ ggml_tensor * build_qwen_gated_attention(
         static_cast<int32_t>(arch.hybrid.rope_sections[3]),
     };
     const int32_t * rsecs_ptr = (arch.rope_mode == RopeMode::Imrope) ? rsecs : nullptr;
+
+    // Keep Q and K chains contiguous for GGML CUDA rms_norm_mul_rope / rope_set_rows fusion matching (OPT-10).
+    q_cur = ops::build_qk_norm(ctx, q_cur, lw.attn_q_norm, NormKind::RmsNorm, arch.norm_eps, hd, arch.n_head, n_tokens);
+    ops::set_indexed_name(q_cur, "Qcur_normed", layer_idx);
     q_cur = ops::build_rope(ctx, q_cur, inp_pos, lw.rope_freqs, arch.rope_mode,
                             arch.rope_dim, arch.n_ctx_train, arch.rope_freq_base, arch.rope_freq_scale, rsecs_ptr);
-    k_cur = ops::build_rope(ctx, k_cur, inp_pos, lw.rope_freqs, arch.rope_mode,
-                            arch.rope_dim, arch.n_ctx_train, arch.rope_freq_base, arch.rope_freq_scale, rsecs_ptr);
     ops::set_indexed_name(q_cur, "Qcur", layer_idx);
-    ops::set_indexed_name(k_cur, "Kcur", layer_idx);
-
     if (k_rot) {
         q_cur = ops::apply_hadamard_rot(ctx, q_cur, k_rot);
+    }
+
+    k_cur = ops::build_qk_norm(ctx, k_cur, lw.attn_k_norm, NormKind::RmsNorm, arch.norm_eps, hd, arch.n_head_kv, n_tokens);
+    ops::set_indexed_name(k_cur, "Kcur_normed", layer_idx);
+    k_cur = ops::build_rope(ctx, k_cur, inp_pos, lw.rope_freqs, arch.rope_mode,
+                            arch.rope_dim, arch.n_ctx_train, arch.rope_freq_base, arch.rope_freq_scale, rsecs_ptr);
+    ops::set_indexed_name(k_cur, "Kcur", layer_idx);
+    if (k_rot) {
         k_cur = ops::apply_hadamard_rot(ctx, k_cur, k_rot);
     }
+    ggml_tensor * k_flat = ggml_view_2d(ctx, k_cur, hd * arch.n_head_kv, n_tokens, k_cur->nb[2], 0);
+    ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_cache, k_flat, inp_kv_idxs));
+
     if (v_rot) {
         v_cur = ops::apply_hadamard_rot(ctx, v_cur, v_rot);
     }
-
-    ggml_tensor * k_flat = ggml_view_2d(ctx, k_cur, hd * arch.n_head_kv, n_tokens, k_cur->nb[2], 0);
     ggml_tensor * v_flat = ggml_reshape_2d(ctx, v_cur, hd * arch.n_head_kv, n_tokens);
-    ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_cache, k_flat, inp_kv_idxs));
     ggml_build_forward_expand(gf, ggml_set_rows(ctx, v_cache, v_flat, inp_kv_idxs));
 
     ggml_tensor * q4 = ggml_view_4d(ctx, q_cur, q_cur->ne[0], q_cur->ne[1], n_tokens, 1,
@@ -314,17 +317,10 @@ HcMixResult build_hc_mix(
         }
     }
     ggml_tensor * gate = ggml_mul_mat(ctx, w_up, ggml_silu(ctx, lo));
-    ggml_tensor * gated = ggml_reshape_3d(ctx, ggml_mul(ctx, xn, ggml_sigmoid(ctx, gate)), n_embd, hc, nt);
-
-    ggml_tensor * mixed = ggml_cont(ctx, ggml_view_2d(ctx, gated, n_embd, nt,
-                                                      ggml_row_size(gated->type, n_embd) * hc, 0));
-    for (int64_t c = 1; c < hc; ++c) {
-        ggml_tensor * s = ggml_view_2d(ctx, gated, n_embd, nt,
-                                       ggml_row_size(gated->type, n_embd) * hc,
-                                       ggml_row_size(gated->type, n_embd) * c);
-        mixed = ggml_add(ctx, mixed, s);
-    }
-    mixed = ggml_scale(ctx, mixed, inv_hc);
+    // OPT-08: fused HyperConn gated pre-mix supported on CPU/CUDA/Metal/Vulkan/OpenCL/SYCL.
+    ggml_tensor * x3 = ggml_reshape_3d(ctx, xn, n_embd, hc, nt);
+    ggml_tensor * g3 = ggml_reshape_3d(ctx, gate, n_embd, hc, nt);
+    ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx, x3, g3, inv_hc);
     ops::set_indexed_name(mixed, "hc_mixed", layer_idx);
     return {mixed, inject};
 }
@@ -338,9 +334,13 @@ ggml_tensor * build_hc_combine(
         int64_t        hc,
         int32_t        layer_idx) {
     const int64_t nt = residual->ne[2];
-    ggml_tensor * w = ggml_reshape_3d(ctx, ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f), 1, hc, nt);
-    ggml_tensor * b = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, block_out, n_embd, 1, nt), n_embd, hc, nt, 1);
-    ggml_tensor * cur = ggml_add(ctx, residual, ggml_mul(ctx, b, w));
+    // Leading scale(1.0f) matches GGML hc_post_gate pattern: SCALE -> SIGMOID -> SCALE -> DSV4_HC_POST (OPT-08).
+    ggml_tensor * inj = (inject->ne[0] == hc && inject->ne[1] == nt)
+        ? inject
+        : ggml_reshape_2d(ctx, inject, hc, nt);
+    ggml_tensor * w = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, inj, 1.0f)), 2.0f);
+    ggml_tensor * b = ggml_reshape_2d(ctx, block_out, n_embd, nt);
+    ggml_tensor * cur = ggml_dsv4_hc_post(ctx, b, residual, w, nullptr);
     ops::set_indexed_name(cur, "hc_combine", layer_idx);
     return cur;
 }

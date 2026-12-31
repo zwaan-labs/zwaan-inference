@@ -49,10 +49,10 @@ Matched medians (`gen=64`; warm and cold runs labeled per row) comparing Zwaan's
 
 ```bash
 # CPU-only native wheel (zero libllama, zero libgomp, zero Python deps)
-pip install --pre "zwaan-inference==0.1.1a1"
+pip install "zwaan-inference==0.1.2"
 
-# With disjoint CUDA 12.8 plugin (installs zwaan-inference-cuda==0.1.1a1 + NVIDIA CUDA 12 runtime wheels)
-pip install --pre "zwaan-inference[cuda]==0.1.1a1"
+# With disjoint CUDA 12.8 plugin (installs zwaan-inference-cuda==0.1.2 + NVIDIA CUDA 12 runtime wheels)
+pip install "zwaan-inference[cuda]==0.1.2"
 
 zwaan plan --model /path/to/qwen2.5-0.5b-instruct-q4_k_m.gguf
 zwaan chat --engine inprocess --engine-backend native --model /path/to/qwen2.5-0.5b-instruct-q4_k_m.gguf --temp 0 --max-tokens 64 "Explain KV cache paging in 3 sentences."
@@ -110,7 +110,7 @@ Start at the **[Documentation Hub (`docs/README.md`)](docs/README.md)**:
 
 ## Releases & Experimental Features
 
-- **Latest pre-release:** [`v0.1.1-alpha.1`](docs/releases/v0.1.1-alpha.1.md) — built on [`v0.1.0-beta.6`](docs/releases/v0.1.0-beta.6.md) (`0` GGML patches, frozen C99 ABI v1). Full history: [Release Notes](docs/releases/README.md) · [CHANGELOG.md](CHANGELOG.md) · [Roadmap](docs/roadmap/README.md).
+- **Latest stable release:** [`v0.1.2`](docs/releases/v0.1.2.md) — Rust-first control plane + native C++/CUDA engine over unmodified GGML `1579b02` (`0` patches, frozen C99 ABI v1 `47+57`). Measured Tesla T4 gains (`OLMoE` `+2.76%` decode, `Qwen4-35B 2K` default `ov=0` `15.92 tok/s` vs `9.20` base; opt-in `ov=1` `24.69 tok/s`, default-OFF) alongside disclosed limitations (`~3.10x` 16K prefill gap vs `llama.cpp`, `+5.3 GiB` host RAM on `oo_pp=1` 16K). Full history: [Release Notes](docs/releases/README.md) · [CHANGELOG.md](CHANGELOG.md) · [Roadmap](docs/roadmap/README.md).
 - **Opt-in experimental (default-OFF):**
   - **GLM Tier-B/C Elastic Memory ([ZAEF](docs/research/zaef/README.md)):** Enable with `enable_glm_elastic=true` or `ZWAAN_GLM_ELASTIC=1`. Verified on Tesla T4 only; carries disclosed trade-offs (`driver_vram_returned_bytes = 0`, `+46.0 MiB` peak VRAM at `n_ctx=512`, `-10.3%` committed tok/s on the OLMoE probe). No performance optimization is claimed.
   - **Other opt-in controls (default-OFF):** MoE expert cache (`ZWAAN_EXPERT_CACHE_MODE=lfu|static`), adaptive speculative decoding (opt-in via the optional C extension ABI in [`include/zwaan_spec.h`](include/zwaan_spec.h) using `ZWAAN_SPEC_MODE_AUTO` or `ZWAAN_SPEC_MODE_FORCE`), `ZWAAN_CPU_REPACK`, `Q4_0` KV cache, and `ZWAAN_ENABLE_IO_URING`. See [Configuration](docs/configuration/README.md).

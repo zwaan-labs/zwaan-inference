@@ -1421,7 +1421,7 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zwaan-cli"
-version = "0.1.1-alpha.1"
+version = "0.1.2"
 dependencies = [
  "clap",
  "futures-util",
@@ -1437,7 +1437,7 @@ dependencies = [
 
 [[package]]
 name = "zwaan-core"
-version = "0.1.1-alpha.1"
+version = "0.1.2"
 dependencies = [
  "libc",
  "libloading",
@@ -1451,14 +1451,14 @@ dependencies = [
 
 [[package]]
 name = "zwaan-engine-core"
-version = "0.1.1-alpha.1"
+version = "0.1.2"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "zwaand"
-version = "0.1.1-alpha.1"
+version = "0.1.2"
 dependencies = [
  "axum",
  "clap",

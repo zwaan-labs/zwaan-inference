@@ -75,10 +75,24 @@ def audit_cuda_discovery() -> Dict[str, Any]:
     glob_hazards: List[str] = []
     dt_needed: Optional[List[str]] = None
     plugin_so: Optional[Path] = None
-    for pd in plugin_dirs:
-        cand = pd / "libggml-cuda.so"
-        if cand.is_file():
-            plugin_so = cand
+    search_dirs: List[Path] = list(plugin_dirs)
+    if lib_dir not in search_dirs:
+        search_dirs.append(lib_dir)
+    plugin_names = ("ggml-cuda.dll", "libggml-cuda.so")
+    for pd in search_dirs:
+        if not pd.is_dir():
+            continue
+        for pname in plugin_names:
+            cand = pd / pname
+            if cand.is_file():
+                plugin_so = cand
+                break
+        if plugin_so is None:
+            for cand in sorted(pd.glob("libggml-cuda.so*")):
+                if cand.is_file():
+                    plugin_so = cand
+                    break
+        if plugin_so is not None:
             break
 
     if plugin_so is not None and shutil.which("readelf"):
@@ -170,15 +184,51 @@ def summarize_jit_isolation(
     warm_ctx = _phase_ms(warm_worker, "context_create_and_hw_probe")
     cold_pp = _phase_ms(cold_worker, "first_prefill")
     warm_pp = _phase_ms(warm_worker, "first_prefill")
+    warm_init = _phase_ms(warm_worker, "engine_init")
+    warm_steady = _phase_ms(warm_worker, "steady_prefill")
+    cold_model_load = _phase_ms(cold_worker, "model_load")
+    cold_model_phase = (cold_worker.get("phases") or {}).get("model_load") or {}
+    cold_mincore_before = cold_worker.get("mincore_before_mib")
+    cold_mincore_after = cold_worker.get("mincore_after_mib")
+    mincore_delta_mib = (
+        (cold_mincore_after - cold_mincore_before)
+        if (cold_mincore_before is not None and cold_mincore_after is not None)
+        else None
+    )
+    jit_ctx_delta = (cold_ctx - warm_ctx) if (cold_ctx is not None and warm_ctx is not None) else None
+    jit_pp_delta = (cold_pp - warm_pp) if (cold_pp is not None and warm_pp is not None) else None
+    jit_est = (
+        (jit_ctx_delta + jit_pp_delta)
+        if (jit_ctx_delta is not None and jit_pp_delta is not None)
+        else None
+    )
+    cuda_init_probe = (
+        (warm_init + warm_ctx) if (warm_init is not None and warm_ctx is not None) else None
+    )
+    cublas_vmm_warmup = (
+        (warm_pp - warm_steady) if (warm_pp is not None and warm_steady is not None) else None
+    )
+    files_added = cache_after_cold["files"] - cache_before["files"]
+    bytes_added = cache_after_cold["bytes"] - cache_before["bytes"]
     return {
         "cache_files_before": cache_before["files"],
         "cache_files_after_cold": cache_after_cold["files"],
         "cache_files_after_warm": cache_after_warm["files"],
-        "cache_files_added_cold": cache_after_cold["files"] - cache_before["files"],
+        "cache_files_added_cold": files_added,
         "cache_files_added_warm": cache_after_warm["files"] - cache_after_cold["files"],
-        "cache_bytes_added_cold": cache_after_cold["bytes"] - cache_before["bytes"],
-        "cold_minus_warm_ctx_create_ms": (cold_ctx - warm_ctx) if (cold_ctx is not None and warm_ctx is not None) else None,
-        "cold_minus_warm_first_prefill_ms": (cold_pp - warm_pp) if (cold_pp is not None and warm_pp is not None) else None,
+        "cache_bytes_added_cold": bytes_added,
+        "cold_minus_warm_ctx_create_ms": jit_ctx_delta,
+        "cold_minus_warm_first_prefill_ms": jit_pp_delta,
+        "phase_attribution": {
+            "model_io_cold_ms": cold_model_load,
+            "model_io_cold_read_bytes": cold_model_phase.get("read_bytes_delta"),
+            "model_io_mincore_delta_mib": mincore_delta_mib,
+            "cuda_init_and_hw_probe_warm_ms": cuda_init_probe,
+            "ptx_jit_estimated_ms": jit_est,
+            "ptx_jit_cache_files_added": files_added,
+            "ptx_jit_cache_bytes_added": bytes_added,
+            "cublas_vmm_warmup_ms": cublas_vmm_warmup,
+        },
     }
 
 
@@ -253,6 +303,7 @@ def _run_worker(args: argparse.Namespace) -> Dict[str, Any]:
     return {
         "pid": os.getpid(),
         "cuda_cache_path": os.environ.get("CUDA_CACHE_PATH"),
+        "jit_cache": _native_loader.cuda_jit_cache_status(),
         "install": install,
         "discovery": discovery,
         "ptx_sass": ptx_sass,
@@ -279,6 +330,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--n-gpu-layers", type=int, default=0, help="Default 0 (CPU-safe); opt in explicitly for GPU")
     ap.add_argument("--n-cpu-moe", type=int, default=1)
     ap.add_argument("--isolate-jit-cache", action="store_true", help="Run cold + warm workers with fresh temp CUDA_CACHE_PATH")
+    ap.add_argument("--cuda-cache-maxsize", type=str, default="1073741824", help="CUDA_CACHE_MAXSIZE for isolated workers (default: 1 GiB)")
     ap.add_argument("--json-out", type=Path, default=None)
     ap.add_argument("--_worker", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
@@ -295,6 +347,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 env = os.environ.copy()
                 env["CUDA_CACHE_PATH"] = str(cache_dir)
                 env["CUDA_CACHE_DISABLE"] = "0"
+                env["CUDA_CACHE_MAXSIZE"] = str(args.cuda_cache_maxsize)
                 cmd = [
                     sys.executable, str(Path(__file__).resolve()),
                     "--_worker",
